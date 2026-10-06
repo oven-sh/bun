@@ -10,10 +10,10 @@ use bun_sort::SortByNumber;
 pub struct FallbackHandler {
     color: Written,
     text_shadow: Written,
+    filter: Written,
+    backdrop_filter: Written,
     overridden: Vec<usize>,
     // The remaining fallback fields are not implemented yet.
-    // filter: Option<usize>,
-    // backdrop_filter: Option<usize>,
     // fill: Option<usize>,
     // stroke: Option<usize>,
     // caret_color: Option<usize>,
@@ -88,8 +88,48 @@ impl FallbackHandler {
 
         // Reshaped for borrowck — pre-borrow each self.<field> as &mut so the
         // macro body can both read and assign it without re-borrowing `self`.
+        // Like `handle_unprefixed!`, plus the vendor prefix: the value's prefixes are
+        // widened for the targets, and once color fallbacks were emitted the
+        // unprefixed property is the only one the lowered value goes out under.
+        macro_rules! handle_prefixed {
+            ($self_field:ident, $Variant:ident, $feature:ident) => {
+                if let Property::$Variant((payload, prefix)) = property {
+                    let mut val = payload.deep_clone(arena);
+                    let mut prefix = context
+                        .targets
+                        .prefixes(*prefix, css::prefixes::Feature::$feature);
+
+                    if $self_field.last.is_none() {
+                        let fallbacks = val.get_fallbacks(arena, &context.targets);
+                        let has_fallbacks = fallbacks.len() > 0;
+                        for fb in fallbacks.to_owned_slice().into_vec() {
+                            dest.push(Property::$Variant((fb, prefix)));
+                        }
+                        if has_fallbacks && prefix.contains(css::VendorPrefix::NONE) {
+                            prefix = css::VendorPrefix::NONE;
+                        }
+                    }
+
+                    if $self_field.last.is_none()
+                        || (context.targets.browsers.as_ref())
+                            .is_some_and(|browsers| !val.is_compatible(browsers))
+                    {
+                        $self_field.push(dest.len());
+                        dest.push(Property::$Variant((val, prefix)));
+                    } else if let Some(index) = $self_field.last {
+                        context.move_unparsed_fallbacks(dest.len(), index);
+                        dest[index] = Property::$Variant((val, prefix));
+                    }
+
+                    return true;
+                }
+            };
+        }
+
         let color = &mut self.color;
         let text_shadow = &mut self.text_shadow;
+        let filter = &mut self.filter;
+        let backdrop_filter = &mut self.backdrop_filter;
 
         // PropertyIdTag::Color has no vendor prefix.
         handle_unprefixed!(
@@ -127,6 +167,8 @@ impl FallbackHandler {
             is_compat = |v: &css::SmallList<css::css_properties::text::TextShadow, 1>, b| v
                 .is_compatible(b)
         );
+        handle_prefixed!(filter, Filter, Filter);
+        handle_prefixed!(backdrop_filter, BackdropFilter, BackdropFilter);
 
         if let Property::Unparsed(val) = property {
             let val: &UnparsedProperty = val;
@@ -140,10 +182,28 @@ impl FallbackHandler {
                     };
                 }
 
+                macro_rules! match_unparsed_prefixed {
+                    ($self_field:ident, $Variant:ident, $feature:ident) => {
+                        if val.property_id.tag() == PropertyIdTag::$Variant {
+                            let newval =
+                                if val.property_id.prefix().contains(css::VendorPrefix::NONE) {
+                                    val.get_prefixed(
+                                        arena,
+                                        &context.targets,
+                                        css::prefixes::Feature::$feature,
+                                    )
+                                } else {
+                                    val.deep_clone(arena)
+                                };
+                            break 'unparsed_and_index (newval, $self_field);
+                        }
+                    };
+                }
+
                 match_unparsed_unprefixed!(color, Color);
                 match_unparsed_unprefixed!(text_shadow, TextShadow);
-                // (no prefixed properties active yet — `match_unparsed_prefixed!` kept for
-                // when filter/backdrop_filter/etc. are re-enabled in this handler.)
+                match_unparsed_prefixed!(filter, Filter, Filter);
+                match_unparsed_prefixed!(backdrop_filter, BackdropFilter, BackdropFilter);
 
                 return false;
             };
@@ -178,6 +238,8 @@ impl FallbackHandler {
     ) {
         self.color = Written::default();
         self.text_shadow = Written::default();
+        self.filter = Written::default();
+        self.backdrop_filter = Written::default();
     }
 
     /// Runs last, because it moves the declarations to other indices.

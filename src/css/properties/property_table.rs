@@ -17,8 +17,8 @@ use crate::{PrintErr, Printer, SmallList, VendorPrefix};
 use super::custom::{CustomProperty, CustomPropertyName, UnparsedProperty};
 use super::{
     CSSWideKeyword, align, animation, background, border, border_image, border_radius, box_shadow,
-    css_modules, display, flex, font, margin_padding, masking, outline, overflow, position, size,
-    text, transform, transition, ui,
+    css_modules, display, effects, flex, font, margin_padding, masking, outline, overflow,
+    position, size, text, transform, transition, ui,
 };
 
 /// The first block for a row that has the optional part in brackets, the second for one without.
@@ -238,6 +238,8 @@ define_properties! {
     "background": Background(SmallList<background::Background<'bump>, 1>),
 
     "box-shadow": BoxShadow(SmallList<box_shadow::BoxShadow, 1>, VendorPrefix: WEBKIT | MOZ),
+    "filter": Filter(effects::FilterList, VendorPrefix: WEBKIT),
+    "backdrop-filter": BackdropFilter(effects::FilterList, VendorPrefix: WEBKIT),
     "opacity": Opacity(AlphaValue),
     "color": Color(CssColor),
     "display": Display(display::Display),

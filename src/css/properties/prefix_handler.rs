@@ -195,12 +195,15 @@ impl FallbackHandler {
 
         if let Property::Unparsed(val) = property {
             let val: &UnparsedProperty = val;
-            let (mut unparsed, written): (UnparsedProperty, &mut Written) = 'unparsed_and_index: {
+            // `filter` and `backdrop-filter` were never tracked before they were typed,
+            // so an earlier declaration survived an unparsed `filter: var(--x)`. Keep it:
+            // a target without custom properties drops the `var()` one and reads it.
+            let (mut unparsed, written, keep_earlier): (UnparsedProperty, &mut Written, bool) = 'unparsed_and_index: {
                 macro_rules! match_unparsed_unprefixed {
                     ($self_field:ident, $Variant:ident) => {
                         if val.property_id.tag() == PropertyIdTag::$Variant {
                             let newval = val.deep_clone(arena);
-                            break 'unparsed_and_index (newval, $self_field);
+                            break 'unparsed_and_index (newval, $self_field, false);
                         }
                     };
                 }
@@ -218,7 +221,7 @@ impl FallbackHandler {
                                 } else {
                                     val.deep_clone(arena)
                                 };
-                            break 'unparsed_and_index (newval, $self_field);
+                            break 'unparsed_and_index (newval, $self_field, true);
                         }
                     };
                 }
@@ -232,14 +235,14 @@ impl FallbackHandler {
             };
 
             context.add_unparsed_fallbacks(arena, &mut unparsed, dest.len());
-            let is_always_valid = unparsed.is_always_valid();
+            let replaces_earlier = !keep_earlier && unparsed.is_always_valid();
             let unparsed = Property::Unparsed(unparsed);
-            if is_always_valid {
+            if replaces_earlier {
                 overridden.append(&mut written.fallbacks);
             }
             if let Some(i) = written
                 .last
-                .filter(|&i| is_always_valid || dest[i].eql(&unparsed))
+                .filter(|&i| replaces_earlier || dest[i].eql(&unparsed))
             {
                 context.move_unparsed_fallbacks(dest.len(), i);
                 dest[i] = unparsed;

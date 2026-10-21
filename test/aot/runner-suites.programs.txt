@@ -346,6 +346,7 @@ test/bundler/bundler_compile_imports.test.ts: bundler > compile/DynamicImport
 test/bundler/bundler_compile_imports.test.ts: bundler > compile/DynamicRequire
 test/bundler/bundler_compile_imports.test.ts: bundler > compile/ImportMetaMain
 test/bundler/bundler_compile_imports.test.ts: bundler > compile/NoAutoInstall
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/NoSourceMapNonAsciiSource
 test/bundler/bundler_compile_imports.test.ts: bundler > compile/SourceMap
 test/bundler/bundler_compile_imports.test.ts: bundler > compile/SourceMapBigFile
 test/bundler/bundler_compile_imports.test.ts: bundler > compile/TextImport

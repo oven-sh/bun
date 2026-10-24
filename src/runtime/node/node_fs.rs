@@ -5939,7 +5939,7 @@ impl NodeFS {
             atfd,
             path.as_bytes(),
             sys::WindowsOpenDirOptions {
-                no_follow: true,
+                no_follow: false,
                 iterable: true,
                 ..Default::default()
             },

@@ -425,10 +425,6 @@ impl WebSocketProxyTunnel {
         !self.socket.get().is_detached()
     }
 
-    pub(crate) fn remote_address(&self) -> Option<core::net::SocketAddr> {
-        self.socket.get().remote_endpoint()
-    }
-
     pub(crate) fn us_socket(&self) -> Option<&bun_uws_sys::us_socket_t> {
         self.socket.get().socket.get()
     }

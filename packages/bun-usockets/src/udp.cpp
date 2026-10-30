@@ -84,22 +84,12 @@ int us_udp_socket_bound_port(struct us_udp_socket_t *s) {
     return s->port;
 }
 
-size_t us_udp_socket_bound_ip(struct us_udp_socket_t *s, char buf[16]) {
-  struct bsd_addr_t addr;
-  if (bsd_local_addr(us_poll_fd((struct us_poll_t *)s), &addr) || !bsd_addr_get_ip_length(&addr)) {
-    return 0;
-  }
-  memcpy(buf, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
-  return bsd_addr_get_ip_length(&addr);
+int us_udp_socket_local_sockaddr(struct us_udp_socket_t *s, struct sockaddr_storage *out) {
+    return bsd_local_sockaddr(us_poll_fd((struct us_poll_t *) s), out);
 }
 
-size_t us_udp_socket_remote_ip(struct us_udp_socket_t *s, char buf[16]) {
-  struct bsd_addr_t addr;
-  if (bsd_remote_addr(us_poll_fd((struct us_poll_t *)s), &addr) || !bsd_addr_get_ip_length(&addr)) {
-    return 0;
-  }
-  memcpy(buf, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
-  return bsd_addr_get_ip_length(&addr);
+int us_udp_socket_remote_sockaddr(struct us_udp_socket_t *s, struct sockaddr_storage *out) {
+    return bsd_remote_sockaddr(us_poll_fd((struct us_poll_t *) s), out);
 }
 
 __attribute__((always_inline)) void *us_udp_socket_user(struct us_udp_socket_t *udp) {

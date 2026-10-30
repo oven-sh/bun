@@ -3,7 +3,7 @@ import { socketFaultInjection } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, X509Certificate } from "crypto";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isIPv6, isLinux, tempDir, tls } from "harness";
 import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
@@ -1023,6 +1023,22 @@ describe("Bun.serve HTTP/3 adversarial", () => {
       expect(["IPv4", "IPv6"]).toContain(ip.family);
       expect(typeof ip.port).toBe("number");
     });
+  });
+
+  // A peer whose address is IPv6, and not an IPv4 address that a dual-stack socket mapped.
+  test.skipIf(!isIPv6())("server.requestIP(req) of a client on ::1", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "::1",
+      tls,
+      http3: true,
+      fetch: (req, server) => Response.json(server.requestIP(req)),
+    });
+    const response = await fetch(`https://[::1]:${server.port}/`, {
+      protocol: "http3",
+      tls: { rejectUnauthorized: false },
+    } as RequestInit);
+    expect(await response.json()).toEqual({ address: "::1", family: "IPv6", port: expect.any(Number) });
   });
 
   // bughunt #6: H3 bodies are FIN-terminated; Content-Length is optional.

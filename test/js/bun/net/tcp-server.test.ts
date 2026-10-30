@@ -1,6 +1,6 @@
-import { connect, listen, SocketHandler, TCPSocketListener } from "bun";
+import { connect, listen, type Socket, SocketHandler, TCPSocketListener } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isLinux, linkLocalIPv6, tls } from "harness";
 import { join } from "node:path";
 
 type Resolve = (value?: unknown) => void;
@@ -57,6 +57,72 @@ it("remoteAddress works", async () => {
   });
   await prom;
 });
+
+const addressesOf = (socket: Socket) => ({
+  localAddress: socket.localAddress,
+  localFamily: socket.localFamily,
+  remoteAddress: socket.remoteAddress,
+  remoteFamily: socket.remoteFamily,
+});
+const transports = [
+  ["TCP", undefined, undefined],
+  ["TLS", tls, { rejectUnauthorized: false }],
+] as const;
+
+// The getters of a Bun socket print a link-local address without its zone. Those of node:net print the zone, as
+// Node.js does: node-address-zone.test.ts.
+it.skipIf(!linkLocalIPv6()).each(transports)(
+  "localAddress and remoteAddress of a %s socket have no zone for a link-local address",
+  async (_name, serverTLS, clientTLS) => {
+    const { address, scoped } = linkLocalIPv6()!;
+    const accepted = Promise.withResolvers<ReturnType<typeof addressesOf>>();
+    using server = Bun.listen({
+      hostname: scoped,
+      port: 0,
+      tls: serverTLS,
+      socket: { open: socket => accepted.resolve(addressesOf(socket)), data() {} },
+    });
+    const client = await Bun.connect({ hostname: scoped, port: server.port, tls: clientTLS, socket: { data() {} } });
+    try {
+      const expected = { localAddress: address, localFamily: "IPv6", remoteAddress: address, remoteFamily: "IPv6" };
+      expect({ client: addressesOf(client), accepted: await accepted.promise }).toEqual({
+        client: expected,
+        accepted: expected,
+      });
+    } finally {
+      client.end();
+    }
+  },
+);
+
+// Where both ends of a connection have one address, nothing shows which of them a getter read. A connection to
+// 127.0.0.2 leaves from 127.0.0.1 on Linux.
+it.skipIf(!isLinux).each(transports)(
+  "localAddress and remoteAddress are the two ends of a %s connection",
+  async (_name, serverTLS, clientTLS) => {
+    const accepted = Promise.withResolvers<ReturnType<typeof addressesOf>>();
+    using server = Bun.listen({
+      hostname: "0.0.0.0",
+      port: 0,
+      tls: serverTLS,
+      socket: { open: socket => accepted.resolve(addressesOf(socket)), data() {} },
+    });
+    const client = await Bun.connect({
+      hostname: "127.0.0.2",
+      port: server.port,
+      tls: clientTLS,
+      socket: { data() {} },
+    });
+    try {
+      expect({ client: addressesOf(client), accepted: await accepted.promise }).toEqual({
+        client: { localAddress: "127.0.0.1", localFamily: "IPv4", remoteAddress: "127.0.0.2", remoteFamily: "IPv4" },
+        accepted: { localAddress: "127.0.0.2", localFamily: "IPv4", remoteAddress: "127.0.0.1", remoteFamily: "IPv4" },
+      });
+    } finally {
+      client.end();
+    }
+  },
+);
 
 it("should not allow invalid tls option", () => {
   [1, "string", Symbol("symbol")].forEach(value => {

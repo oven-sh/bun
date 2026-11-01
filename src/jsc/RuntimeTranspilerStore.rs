@@ -584,7 +584,7 @@ impl TranspilerJob {
         transpiler.set_arena(&arena);
         transpiler.resolver.log = &log;
         transpiler.resolver.package_manager_log = None;
-        // SAFETY: the copy is never dropped, so it can alias the job's list, which outlives it.
+        // SAFETY: `resolver.opts` is a value field of this copy, which is never dropped, so an alias of the job's list, which outlives the copy, can overwrite its list.
         unsafe {
             ptr::write(
                 &raw mut transpiler.resolver.opts.extra_cjs_extensions,

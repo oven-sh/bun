@@ -559,7 +559,7 @@ impl NetworkTask {
             b"",
             http::FetchRedirect::Follow,
             AsyncHTTPOptions {
-                tls_props: npm::registry::registry_tls_config(scope),
+                tls_props: pm.registry_tls_config(scope),
                 proxy_settings: pm.proxy_settings(),
                 idle_timeout_seconds: pm.idle_timeout_seconds(),
                 ..Default::default()
@@ -744,9 +744,13 @@ impl NetworkTask {
         debug_assert_eq!(header_builder.content.len, header_builder.content.cap);
         let header_buf = header_builder.content.move_to_slice().into_vec().into();
 
-        let tls_props = pm.options
-            .tarball_credentials(scope, url.get(), normalized)
-            .and_then(npm::registry::registry_tls_config);
+        let tls_props = match authorization {
+            Authorization::AllowAuthorization => pm
+                .options
+                .tarball_credentials(scope, url.get(), normalized)
+                .and_then(|registry| pm.registry_tls_config(registry)),
+            Authorization::NoAuthorization => None,
+        };
 
         let http_options = AsyncHTTPOptions {
             tls_props,

@@ -106,6 +106,7 @@ pub struct InternalStateFlags {
     pub(crate) received_last_chunk: bool,
     /// The body counts as received, but the transport ended abnormally.
     pub(crate) was_cut_short: bool,
+    pub(crate) strip_tls_identity_on_redirect: bool,
     pub(crate) resend_request_body_on_redirect: bool,
     pub(crate) waiting_for: Option<WaitingFor>,
     pub(crate) receive_paused: bool,
@@ -138,6 +139,7 @@ impl InternalStateFlags {
             allow_keepalive: true,
             received_last_chunk: false,
             was_cut_short: false,
+            strip_tls_identity_on_redirect: false,
             resend_request_body_on_redirect: false,
             waiting_for: None,
             receive_paused: false,

@@ -398,6 +398,7 @@ impl<'a> AsyncHTTP<'a> {
             redirect_type,
             Options {
                 proxy_settings,
+                tls_props,
                 ..Options::default()
             },
         )

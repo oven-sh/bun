@@ -4628,8 +4628,8 @@ impl<'a> HTTPClient<'a> {
                 }
                 follows_redirect = true;
                 self.state.flags.strip_tls_identity_on_redirect = !hop.same_origin
-                    && !hop.https_upgrade
-                    && self.flags.redirect_credentials == RedirectCredentialsPolicy::HttpsUpgrade
+                    && (!hop.https_upgrade
+                        || self.flags.redirect_credentials == RedirectCredentialsPolicy::SameOrigin)
                     && self.tls_props.is_some();
                 if self.method.has_request_body() {
                     self.state.flags.resend_request_body_on_redirect = true;

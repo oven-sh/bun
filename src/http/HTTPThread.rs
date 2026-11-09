@@ -420,6 +420,11 @@ impl HttpThread {
                 if !tls.get().requires_custom_request_ctx {
                     break 'custom_ctx;
                 }
+                let tls = if client.http_proxy().is_some() {
+                    crate::ssl_config::global_registry::intern(tls.get().without_client_identity())
+                } else {
+                    tls
+                };
                 let ctx = match self.custom_https_context(&tls) {
                     Ok(ctx) => ctx,
                     Err(err) => return client.fail(err),

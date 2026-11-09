@@ -729,7 +729,8 @@ impl NetworkTask {
 
         // Configured credentials win over the URL's userinfo, as in npm.
         match (credentials, &url_authorization) {
-            (Some(_), _) => {
+            (Some(scope), _) => {
+                let credentials = scope.authorization_parts(&URL::parse(&self.url_buf));
                 count_auth(&mut header_builder, credentials);
                 header_builder.allocate()?;
                 append_auth(&mut header_builder, credentials);

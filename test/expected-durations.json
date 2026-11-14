@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/passes-of-the-checker.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/an-import-of-a-required-module-beside-the-async-factory-of-its-mock.test.ts": {
     "default": 2300,
     "asan": 9200

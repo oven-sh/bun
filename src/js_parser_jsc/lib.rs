@@ -12,6 +12,4 @@ pub(crate) mod generated_bindgen;
 // Re-export the foreign `Expr` alongside its JSC extension trait so downstream
 // callers can write `bun_js_parser_jsc::Expr` / `expr.to_js(global)` without
 // also depending on `bun_js_parser` directly.
-pub use expr_jsc::{
-    ExprJsc, data_to_js, expr_to_js, string_to_js, to_js_error, value_string_to_js,
-};
+pub use expr_jsc::{ExprJsc, expr_to_js, to_js_error, value_string_to_js};

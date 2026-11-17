@@ -53,10 +53,3 @@ impl CookieMapRef {
         Self(NonNull::from(cookie_map))
     }
 }
-
-impl Clone for CookieMapRef {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self::new_ref(self)
-    }
-}

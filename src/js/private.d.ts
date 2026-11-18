@@ -379,6 +379,8 @@ declare module "bun" {
       open?(socket: $Node.SocketHandle<Data>): void;
       data?(socket: $Node.SocketHandle<Data>, data: Buffer): void;
       drain?(socket: $Node.SocketHandle<Data>): void;
+      /** How a `$write` that answered `false` ended: 0, or a negative errno. */
+      writeComplete?(socket: $Node.SocketHandle<Data>, status: number): void;
       close?(socket: $Node.SocketHandle<Data>, error?: Error): void;
     };
   }): Promise<$Node.SocketHandle<Data>>;

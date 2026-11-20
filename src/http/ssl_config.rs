@@ -165,6 +165,11 @@ impl core::ops::DerefMut for Builder {
 }
 
 impl Builder {
+    /// The options as given, without the VM's defaults.
+    pub fn into_config(self) -> SSLConfig {
+        self.config
+    }
+
     /// No `ciphers` means `default_ciphers`, and neither `ca` nor `caFile` means `default_ca`, as in Node's `configSecureContext`.
     pub fn build(
         self,

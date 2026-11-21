@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a0ca4ed32292bf4cd2a40fef6a821268228ec9c3f22cd6b046f31120f990d0a0.
+// Written against that file with the SHA-256 7cd82b8186665715c92d51ee30201a66c5036e3bbbeb07f749a6b9a5965e4eb9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -512,6 +512,7 @@ type InternalEnvMap = Record<string, string>;
 type EditWindowsEnvVarCb = (key: string, value: null | string) => void;
 type CoerceEnvVarForWrite = (key: string, value: unknown) => string;
 type ResetEnvVarForDelete = (key: string) => void;
+type GetSharedEnv = () => InternalEnvMap | undefined;
 
 export function windowsEnv(
   internalEnv: InternalEnvMap,
@@ -520,7 +521,19 @@ export function windowsEnv(
   coerceForWrite: CoerceEnvVarForWrite,
   resetForDelete: ResetEnvVarForDelete,
   customInspect: symbol,
+  getSharedEnv: GetSharedEnv,
 ) {
+  let sharedEnv: InternalEnvMap | undefined;
+  const shared = (): InternalEnvMap | undefined => {
+    if (sharedEnv === undefined) {
+      const env = getSharedEnv();
+      if (env) {
+        Reflect.setPrototypeOf(env, Reflect.getPrototypeOf(internalEnv));
+        sharedEnv = env;
+      }
+    }
+    return sharedEnv;
+  };
   (internalEnv as any)[customInspect] = () => {
     let o = {};
     for (let k of envMapList) {
@@ -547,6 +560,11 @@ export function windowsEnv(
     // Node's EnvSetter semantics (DEP0104 + ToString) and the TZ side effect;
     // name-matching TZ here survives a prior `delete process.env.TZ`.
     const coerced = coerceForWrite(k, value);
+    // Coercion can create the first SHARE_ENV worker on this thread.
+    const env = shared();
+    if (env) return Reflect.set(env, p, coerced);
+    // Node coerces the value even when it ignores an empty variable name.
+    if (k === "") return true;
     // Track the key for enumeration if it isn't already there. Don't gate on
     // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
     // always exist as DontEnum CustomAccessors even when the variable was never set.
@@ -557,10 +575,13 @@ export function windowsEnv(
       editWindowsEnvVar(k, coerced);
       internalEnv[k] = coerced;
     }
+    return true;
   }
 
   const envProxy = new Proxy(internalEnv, {
-    get(_, p) {
+    get(_, p, receiver) {
+      const env = shared();
+      if (env) return Reflect.get(env, p, receiver);
       if (typeof p !== "string") {
         // Symbol keys (e.g. Bun.inspect.custom) live on internalEnv as-is.
         return (internalEnv as any)[p];
@@ -588,16 +609,12 @@ export function windowsEnv(
         throw new TypeError("Cannot convert a Symbol value to a string");
       }
       const k = p.toUpperCase();
-      // Node silently ignores assignments to an empty variable name
-      // (https://github.com/nodejs/node/issues/32920).
-      if (k === "") {
-        return true;
-      }
       // If toString() throws, we want to avoid the key existing in envMapList.
-      writeEnvVar(p, k, value);
-      return true;
+      return writeEnvVar(p, k, value);
     },
     has(_, p) {
+      const env = shared();
+      if (env) return Reflect.has(env, p);
       // Case-insensitive env-var query first, then ordinary lookup so own
       // as-is properties and Object.prototype methods answer `in` like node
       // (`'hasOwnProperty' in process.env` is true on all platforms).
@@ -607,6 +624,8 @@ export function windowsEnv(
       return p in internalEnv;
     },
     deleteProperty(_, p) {
+      const env = shared();
+      if (env) return Reflect.deleteProperty(env, p);
       // Deleting a symbol key is a no-op that reports success in Node.
       if (typeof p === "symbol") {
         return true;
@@ -651,16 +670,13 @@ export function windowsEnv(
         throw new TypeError("Cannot convert a Symbol value to a string");
       }
       const k = p.toUpperCase();
-      // Node silently ignores an empty variable name, like the set trap.
-      if (k === "") {
-        return true;
-      }
       // Node's EnvDefiner delegates the validated value to EnvSetter, i.e.
       // plain assignment — never a real defineProperty on the target.
-      writeEnvVar(p, k, attributes.value);
-      return true;
+      return writeEnvVar(p, k, attributes.value);
     },
     getOwnPropertyDescriptor(target, p) {
+      const env = shared();
+      if (env) return Reflect.getOwnPropertyDescriptor(env, p);
       if (typeof p === "string") {
         const desc = Reflect.getOwnPropertyDescriptor(target, p.toUpperCase());
         if (desc) return desc;
@@ -668,7 +684,14 @@ export function windowsEnv(
       // Own as-is properties (toJSON, Bun.inspect.custom symbol).
       return Reflect.getOwnPropertyDescriptor(target, p);
     },
+    setPrototypeOf(target, prototype) {
+      const changed = Reflect.setPrototypeOf(target, prototype);
+      if (changed && sharedEnv) Reflect.setPrototypeOf(sharedEnv, prototype);
+      return changed;
+    },
     ownKeys() {
+      const env = shared();
+      if (env) return Reflect.ownKeys(env);
       // .slice() because paranoia that there is a way to call this without the engine cloning it for us
       return envMapList.slice();
     },

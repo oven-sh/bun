@@ -398,6 +398,10 @@ impl PosixStreamingWriter {
         mem::size_of::<Self>() + self.outgoing.memory_cost()
     }
 
+    pub fn has_poll(&self) -> bool {
+        self.base.handle.has_poll()
+    }
+
     pub fn set_force_sync(&self, value: bool) {
         self.force_sync.set(value);
     }

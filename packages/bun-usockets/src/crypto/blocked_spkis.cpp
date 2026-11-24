@@ -93,18 +93,26 @@ static constexpr us_spki_hash us_blocked_spkis[] = {
      0xb5, 0x29, 0xa8, 0xba, 0x32, 0x54, 0x2e, 0x94, 0x6b, 0x86},
 };
 
-// Like NSS's CKA_NSS_SERVER_DISTRUST_AFTER, whichever store supplied the root. The issuer chooses notBefore and no
-// Certificate Transparency timestamp is checked, so this does not stop a backdated certificate.
+// last_not_before is like NSS's CKA_NSS_SERVER_DISTRUST_AFTER, whichever store supplied the root. The issuer chooses
+// notBefore and no Certificate Transparency timestamp is checked, so a backdated certificate gets through, but only
+// until last_not_after, the latest that one issued in time can expire.
 struct us_distrusted_after {
   us_spki_hash spki;
-  int64_t last_not_before; // seconds since the epoch
+  // Seconds since the epoch.
+  int64_t last_not_before;
+  int64_t last_not_after;
 
   // A result of 0 means the date cannot be read, which is refused too.
-  bool refuses(const X509 *leaf) const { return X509_cmp_time_posix(X509_get0_notBefore(leaf), last_not_before) >= 0; }
+  bool refuses(const X509 *leaf) const {
+    return X509_cmp_time_posix(X509_get0_notBefore(leaf), last_not_before) >= 0 ||
+           X509_cmp_time_posix(X509_get0_notAfter(leaf), last_not_after) >= 0;
+  }
 };
 
 // 2026-11-16T23:59:59Z, https://bugzilla.mozilla.org/show_bug.cgi?id=2089115
 static constexpr int64_t us_emsign_g1_last_not_before = 1794873599;
+// 2027-06-04T23:59:59Z. Baseline Requirements 6.3.2 allow 200 days since 2026-03-15, and 398 days before that.
+static constexpr int64_t us_emsign_g1_last_not_after = us_emsign_g1_last_not_before + 200 * 24 * 60 * 60;
 
 static constexpr us_distrusted_after us_distrusted_after_spkis[] = {
     // 40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367
@@ -112,14 +120,14 @@ static constexpr us_distrusted_after us_distrusted_after_spkis[] = {
     {{0x37, 0x6a, 0x1a, 0x70, 0x82, 0xa5, 0x93, 0xdc, 0xcc, 0x20, 0xd5,
       0x61, 0xd1, 0x19, 0xe9, 0xab, 0x8d, 0x30, 0xf1, 0x1c, 0xc3, 0x21,
       0xd0, 0xa3, 0x7f, 0xa4, 0x1f, 0x0d, 0xf2, 0x84, 0xe0, 0x1c},
-     us_emsign_g1_last_not_before},
+     us_emsign_g1_last_not_before, us_emsign_g1_last_not_after},
     // G1 cross-signed this one, and a host's store may hold it as a root.
     // cef71e70b7c29addf6c30cd19e614b38fd5f02a435a0eeddd0087e183d101a51
     // C=IN, O=eMudhra Technologies Limited, CN=emSign Root TLS CA - G1
     {{0xec, 0xe2, 0x8e, 0x35, 0x28, 0x9c, 0xe8, 0x62, 0x1c, 0x72, 0x40,
       0x79, 0x49, 0xe5, 0x05, 0x00, 0x52, 0xad, 0x46, 0x07, 0xcc, 0x33,
       0x2e, 0xaf, 0x9b, 0x54, 0x60, 0x29, 0xaa, 0xcb, 0xfb, 0x7a},
-     us_emsign_g1_last_not_before},
+     us_emsign_g1_last_not_before, us_emsign_g1_last_not_after},
 };
 
 // Handshakes on every thread read these without a lock, so a test changes them only while none is running.
@@ -175,8 +183,8 @@ void us_add_blocked_spki_for_testing(const uint8_t *hash) {
   us_blocked_spkis_for_testing.push_back(entry);
 }
 
-void us_add_distrusted_after_spki_for_testing(const uint8_t *hash, int64_t last_not_before) {
-  us_distrusted_after entry{{}, last_not_before};
+void us_add_distrusted_after_spki_for_testing(const uint8_t *hash, int64_t last_not_before, int64_t last_not_after) {
+  us_distrusted_after entry{{}, last_not_before, last_not_after};
   memcpy(entry.spki.data(), hash, entry.spki.size());
   us_distrusted_after_spkis_for_testing.push_back(entry);
 }

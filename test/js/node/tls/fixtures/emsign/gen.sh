@@ -46,4 +46,7 @@ leaf forged-under-g1 emsign-root-ca-g1.pem 20261116235959Z 20270604235959Z
 leaf forged-under-g1-late emsign-root-ca-g1.pem 20261117000000Z 20270604235959Z
 leaf forged-under-tls-g1 emsign-root-tls-ca-g1.pem 20261116235959Z 20270604235959Z
 leaf forged-under-tls-g1-late emsign-root-tls-ca-g1.pem 20261117000000Z 20270604235959Z
+# Issued at the cut-off, expiring a second after the limit.
+leaf forged-under-g1-long emsign-root-ca-g1.pem 20261116235959Z 20270605000000Z
+leaf forged-under-tls-g1-long emsign-root-tls-ca-g1.pem 20261116235959Z 20270605000000Z
 rm -r "$tmp"

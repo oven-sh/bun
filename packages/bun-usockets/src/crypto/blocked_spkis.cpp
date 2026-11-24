@@ -1,4 +1,5 @@
-// The public keys no peer's chain may hold. us_x509_verify_chain (openssl.cpp) asks after every chain it verifies.
+// The public keys no peer's chain may hold, at all or past a date. us_x509_verify_chain (openssl.cpp) asks after every
+// chain it verifies.
 #include "./root_certs_header.h"
 #include <array>
 #include <string.h>
@@ -92,11 +93,42 @@ static constexpr us_spki_hash us_blocked_spkis[] = {
      0xb5, 0x29, 0xa8, 0xba, 0x32, 0x54, 0x2e, 0x94, 0x6b, 0x86},
 };
 
-// Handshakes on every thread read this without a lock, so a test changes it only while none is running.
+// Like NSS's CKA_NSS_SERVER_DISTRUST_AFTER, whichever store supplied the root. The issuer chooses notBefore and no
+// Certificate Transparency timestamp is checked, so this does not stop a backdated certificate.
+struct us_distrusted_after {
+  us_spki_hash spki;
+  int64_t last_not_before; // seconds since the epoch
+
+  // A result of 0 means the date cannot be read, which is refused too.
+  bool refuses(const X509 *leaf) const { return X509_cmp_time_posix(X509_get0_notBefore(leaf), last_not_before) >= 0; }
+};
+
+// 2026-11-16T23:59:59Z, https://bugzilla.mozilla.org/show_bug.cgi?id=2089115
+static constexpr int64_t us_emsign_g1_last_not_before = 1794873599;
+
+static constexpr us_distrusted_after us_distrusted_after_spkis[] = {
+    // 40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367
+    // C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Root CA - G1
+    {{0x37, 0x6a, 0x1a, 0x70, 0x82, 0xa5, 0x93, 0xdc, 0xcc, 0x20, 0xd5,
+      0x61, 0xd1, 0x19, 0xe9, 0xab, 0x8d, 0x30, 0xf1, 0x1c, 0xc3, 0x21,
+      0xd0, 0xa3, 0x7f, 0xa4, 0x1f, 0x0d, 0xf2, 0x84, 0xe0, 0x1c},
+     us_emsign_g1_last_not_before},
+    // G1 cross-signed this one, and a host's store may hold it as a root.
+    // cef71e70b7c29addf6c30cd19e614b38fd5f02a435a0eeddd0087e183d101a51
+    // C=IN, O=eMudhra Technologies Limited, CN=emSign Root TLS CA - G1
+    {{0xec, 0xe2, 0x8e, 0x35, 0x28, 0x9c, 0xe8, 0x62, 0x1c, 0x72, 0x40,
+      0x79, 0x49, 0xe5, 0x05, 0x00, 0x52, 0xad, 0x46, 0x07, 0xcc, 0x33,
+      0x2e, 0xaf, 0x9b, 0x54, 0x60, 0x29, 0xaa, 0xcb, 0xfb, 0x7a},
+     us_emsign_g1_last_not_before},
+};
+
+// Handshakes on every thread read these without a lock, so a test changes them only while none is running.
 static std::vector<us_spki_hash> us_blocked_spkis_for_testing;
+static std::vector<us_distrusted_after> us_distrusted_after_spkis_for_testing;
 
 // A key that cannot be encoded is X509_V_ERR_UNSPECIFIED rather than X509_V_OK, so that it is not let through.
-static int us_x509_blocked_key_error(X509 *cert) {
+// `server_leaf` is the server certificate whose chain goes through `cert`, if any.
+static int us_x509_blocked_key_error(X509 *cert, const X509 *server_leaf) {
   uint8_t *out = nullptr;
   int spki_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &out);
   us_unique_ptr<uint8_t, OPENSSL_free> spki{out};
@@ -109,12 +141,19 @@ static int us_x509_blocked_key_error(X509 *cert) {
   for (const us_spki_hash &blocked : us_blocked_spkis_for_testing) {
     if (digest == blocked) return X509_V_ERR_CERT_REVOKED;
   }
+  if (!server_leaf) return X509_V_OK;
+  for (const us_distrusted_after &entry : us_distrusted_after_spkis) {
+    if (digest == entry.spki && entry.refuses(server_leaf)) return X509_V_ERR_CERT_REVOKED;
+  }
+  for (const us_distrusted_after &entry : us_distrusted_after_spkis_for_testing) {
+    if (digest == entry.spki && entry.refuses(server_leaf)) return X509_V_ERR_CERT_REVOKED;
+  }
   return X509_V_OK;
 }
 
-static int us_x509_stack_blocked_key_error(const STACK_OF(X509) *certs) {
+static int us_x509_stack_blocked_key_error(const STACK_OF(X509) *certs, const X509 *server_leaf) {
   for (size_t i = 0; i < sk_X509_num(certs); i++) {
-    int error = us_x509_blocked_key_error(sk_X509_value(certs, i));
+    int error = us_x509_blocked_key_error(sk_X509_value(certs, i), server_leaf);
     if (error != X509_V_OK) return error;
   }
   return X509_V_OK;
@@ -122,9 +161,12 @@ static int us_x509_stack_blocked_key_error(const STACK_OF(X509) *certs) {
 
 // A chain that did not verify may stop short of the blocked key, so there everything the peer sent is looked at too.
 int us_x509_store_ctx_blocked_key_error(X509_STORE_CTX *ctx) {
-  int error = us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_chain(ctx));
+  // The HTTP/3 client verifies without an SSL here.
+  SSL *ssl = static_cast<SSL *>(X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx()));
+  const X509 *server_leaf = ssl && SSL_is_server(ssl) ? nullptr : X509_STORE_CTX_get0_cert(ctx);
+  int error = us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_chain(ctx), server_leaf);
   if (error != X509_V_OK || X509_STORE_CTX_get_error(ctx) == X509_V_OK) return error;
-  return us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_untrusted(ctx));
+  return us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_untrusted(ctx), nullptr);
 }
 
 void us_add_blocked_spki_for_testing(const uint8_t *hash) {
@@ -133,6 +175,13 @@ void us_add_blocked_spki_for_testing(const uint8_t *hash) {
   us_blocked_spkis_for_testing.push_back(entry);
 }
 
+void us_add_distrusted_after_spki_for_testing(const uint8_t *hash, int64_t last_not_before) {
+  us_distrusted_after entry{{}, last_not_before};
+  memcpy(entry.spki.data(), hash, entry.spki.size());
+  us_distrusted_after_spkis_for_testing.push_back(entry);
+}
+
 void us_clear_blocked_spkis_for_testing() {
   us_blocked_spkis_for_testing.clear();
+  us_distrusted_after_spkis_for_testing.clear();
 }

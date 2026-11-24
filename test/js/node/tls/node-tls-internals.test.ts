@@ -1,4 +1,5 @@
 import { addBlockedSPKIForTesting, canonicalizeIP, clearBlockedSPKIsForTesting } from "bun:internal-for-testing";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { createTest } from "node-harness";
 import { createHash, X509Certificate } from "node:crypto";
 import { once } from "node:events";
@@ -343,6 +344,64 @@ describe("blocked public keys", () => {
     });
   });
 
+  describe("after a date", () => {
+    const rootSpkiHash = spkiSha256(rootCert);
+    const issued = new X509Certificate(leafChain).validFromDate.getTime() / 1000;
+    const server = () => listen({ key: leafKey, cert: leafChain });
+
+    describe.each([
+      ["root", rootSpkiHash],
+      ["intermediate", intermediateSpkiHash],
+    ])("on the %s", (_name, hash) => {
+      test("a certificate at the limit is accepted", async () => {
+        addBlockedSPKIForTesting(hash, issued);
+        expect(await connectTo(await server(), { ca: rootCert })).toEqual({
+          authorized: true,
+          authorizationError: null,
+        });
+      });
+
+      test("a certificate issued a second later is rejected", async () => {
+        addBlockedSPKIForTesting(hash, issued - 1);
+        expect(await connectTo(await server(), { ca: rootCert })).toEqual({ error: "CERT_REVOKED" });
+      });
+    });
+
+    test("a chain anchored below the key is accepted", async () => {
+      addBlockedSPKIForTesting(rootSpkiHash, issued - 1);
+      expect(await connectTo(await server(), { ca: readKey("ca3-cert.pem"), allowPartialTrustChain: true })).toEqual({
+        authorized: true,
+        authorizationError: null,
+      });
+    });
+
+    test("an unused certificate the peer sent does not hide why the chain failed", async () => {
+      addBlockedSPKIForTesting(unrelatedSpkiHash, issued - 1);
+      const listening = await listen({ key: leafKey, cert: `${leafChain}\n${unrelatedCert}` });
+      expect(await connectTo(listening, { ca: unrelatedCert })).toEqual({ error: "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" });
+    });
+
+    test("a client certificate is accepted whatever its dates", async () => {
+      addBlockedSPKIForTesting(intermediateSpkiHash, issued - 1);
+      const listening = await listen({ key: unaffectedKey, cert: unaffectedCert, ca: rootCert, requestCert: true });
+      const seen = nextClientOf(listening);
+      connectTo(listening, { key: leafKey, cert: leafChain, ca: rootCert });
+      expect(await seen).toEqual({ authorized: true, authorizationError: null });
+    });
+
+    test("clearing the list accepts the chain again", async () => {
+      addBlockedSPKIForTesting(rootSpkiHash, issued - 1);
+      clearBlockedSPKIsForTesting();
+      expect(await connectTo(await server(), { ca: rootCert })).toEqual({ authorized: true, authorizationError: null });
+    });
+
+    test.each([[[0.5]]])("the hook refuses the dates %j", limits => {
+      expect(() => addBlockedSPKIForTesting(rootSpkiHash, ...limits)).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+      );
+    });
+  });
+
   // fetch() runs its handshakes on another thread than the one that fills the list.
   describe("fetch", () => {
     const serve = () =>
@@ -362,6 +421,148 @@ describe("blocked public keys", () => {
       addBlockedSPKIForTesting(intermediateSpkiHash);
       using server = serve();
       expect(await get(server.url)).toBe("CERT_REVOKED");
+    });
+  });
+});
+
+// fixtures/emsign/gen.sh says what the forged certificates are for.
+describe("eMudhra", () => {
+  const fixture = (name: string) => join(import.meta.dir, "fixtures", "emsign", name);
+  const read = (...names: string[]) => names.map(name => readFileSync(fixture(name), "utf8")).join("");
+  const key = read("leaf.key");
+
+  /**
+   * What every client makes of a server that sends `chain`. The host's certificates are out of the picture unless `env`
+   * names some. A forged leaf whose issuer is found and not refused gets CERT_SIGNATURE_FAILURE.
+   */
+  async function verdicts(chain: string[], env: Record<string, string> = {}) {
+    const cert = read(...chain);
+    using dir = tempDir("emsign", {
+      "package.json": JSON.stringify({ dependencies: { absent: "1.0.0" } }),
+      "chain.pem": cert,
+      "none.pem": "",
+      "none": {},
+    });
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      // With a `ca` of its own, the server does not complete the chain from this process's default store.
+      tls: { key, cert, ca: read("test-root.pem") },
+      fetch(request, server) {
+        if (server.upgrade(request)) return;
+        return new URL(request.url).pathname === "/" ? new Response("ok") : new Response(null, { status: 404 });
+      },
+      websocket: { message() {} },
+    });
+    const options = {
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        NODE_EXTRA_CA_CERTS: undefined,
+        NODE_USE_SYSTEM_CA: undefined,
+        NODE_TLS_REJECT_UNAUTHORIZED: undefined,
+        SSL_CERT_FILE: join(String(dir), "none.pem"),
+        SSL_CERT_DIR: join(String(dir), "none"),
+        BUN_INSTALL_CACHE_DIR: join(String(dir), "cache"),
+        PORT: String(server.port),
+        CHAIN: join(String(dir), "chain.pem"),
+        ...env,
+      },
+    };
+    await using clients = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", fixture("clients-fixture.ts")],
+      stderr: "inherit",
+      ...options,
+    });
+    await using install = Bun.spawn({
+      cmd: [bunExe(), "install", `--registry=${server.url}`, ...(env.CA ? [`--cafile=${env.CA}`] : [])],
+      stdout: "ignore",
+      stderr: "pipe",
+      ...options,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      clients.stdout.text(),
+      install.stderr.text(),
+      clients.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    return {
+      ...JSON.parse(stdout),
+      "bun install": / - 404$/m.test(stderr) ? "ok" : (/^error: (\w+) downloading/m.exec(stderr)?.[1] ?? stderr),
+    };
+  }
+
+  const everywhere = (verdict: string) => ({
+    "node:tls": verdict,
+    "node:tls rejectUnauthorized: false": verdict,
+    "node:https": verdict,
+    "fetch": verdict,
+    "WebSocket": verdict,
+    "Bun.connect": verdict,
+    "node:quic": verdict,
+    "fetch http3": verdict === "ok" ? verdict : "HTTP3HandshakeFailed",
+    "bun install": verdict,
+  });
+
+  test.concurrent("another root's certificate is accepted", async () => {
+    expect(await verdicts(["test-leaf.pem"], { NODE_EXTRA_CA_CERTS: fixture("test-root.pem") })).toEqual(
+      everywhere("ok"),
+    );
+  });
+
+  describe("distrusted after a date", () => {
+    const cross = "emsign-root-tls-ca-g1-cross.pem";
+    const underG1 = async (chain: string[], env?: Record<string, string>) => {
+      const seen = await verdicts(chain, env);
+      // These leaves expire in 2027, and a client that goes on after the first error reports the last one.
+      for (const client in seen) if (seen[client] === "CERT_HAS_EXPIRED") seen[client] = "CERT_SIGNATURE_FAILURE";
+      return seen;
+    };
+
+    describe.each<[string, string, string[], Record<string, string>]>([
+      ["emSign Root CA - G1, bundled", "forged-under-g1", [], {}],
+      ["emSign Root CA - G1, in `ca`", "forged-under-g1", [], { CA: fixture("emsign-root-ca-g1.pem") }],
+      ["emSign Root TLS CA - G1, cross-signed", "forged-under-tls-g1", [cross], {}],
+      [
+        "emSign Root TLS CA - G1, in NODE_EXTRA_CA_CERTS",
+        "forged-under-tls-g1",
+        [],
+        { NODE_EXTRA_CA_CERTS: fixture("emsign-root-tls-ca-g1.pem") },
+      ],
+    ])("%s", (_name, leaf, rest, env) => {
+      test.concurrent("issued at 2026-11-16T23:59:59Z: not refused for its date", async () => {
+        expect(await underG1([`${leaf}.pem`, ...rest], env)).toEqual(everywhere("CERT_SIGNATURE_FAILURE"));
+      });
+
+      test.concurrent("issued a second later: refused", async () => {
+        expect(await underG1([`${leaf}-late.pem`, ...rest], env)).toEqual(everywhere("CERT_REVOKED"));
+      });
+    });
+
+    // The same with a chain that verifies. `bun install` cannot call the hook.
+    const testRoot = createHash("sha256")
+      .update(new X509Certificate(read("test-root.pem")).publicKey.export({ type: "spki", format: "der" }))
+      .digest();
+    const issued = new X509Certificate(read("test-leaf.pem")).validFromDate.getTime() / 1000;
+    const distrust = (...limits: number[]) => ({
+      NODE_EXTRA_CA_CERTS: fixture("test-root.pem"),
+      DISTRUST: JSON.stringify([testRoot.toString("hex"), ...limits]),
+    });
+
+    test.concurrent("a certificate issued at the cut-off is accepted", async () => {
+      expect(await verdicts(["test-leaf.pem"], distrust(issued))).toEqual(everywhere("ok"));
+    });
+
+    test.concurrent("a certificate issued after the cut-off is refused", async () => {
+      expect(await verdicts(["test-leaf.pem"], distrust(issued - 1))).toEqual({
+        ...everywhere("CERT_REVOKED"),
+        "bun install": "ok",
+      });
+    });
+
+    test.concurrent("a leftover cross-certificate beside another root's chain is ignored", async () => {
+      const env = { NODE_EXTRA_CA_CERTS: fixture("test-root.pem") };
+      expect(await verdicts(["test-leaf.pem", cross], env)).toEqual(everywhere("ok"));
     });
   });
 });

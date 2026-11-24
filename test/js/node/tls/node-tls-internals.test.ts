@@ -315,6 +315,39 @@ describe("blocked public keys", () => {
     });
   });
 
+  // Their cross-certificates lead to AAA Certificate Services, past both G1 roots.
+  describe("eMudhra's G2A and G2A-1 intermediates", () => {
+    const read = (name: string) => readFileSync(join(import.meta.dir, "fixtures/emsign", name), "utf8");
+    const certificates = (name: string) => read(name).match(/-----BEGIN[^]+?-----END CERTIFICATE-----/g)!;
+    const crosses = certificates("emsign-g2a-cas-aaa-cross.pem");
+
+    test("there are six", () => expect(crosses.length).toBe(6));
+
+    describe.each(crosses.map((pem, i) => [/CN=(.*)/.exec(new X509Certificate(pem).subject)![1], i] as const))(
+      "%s",
+      (name, i) => {
+        const connectUnder = async (leaves: string) =>
+          connectTo(await listen({ key: read("leaf.key"), cert: `${certificates(leaves)[i]}\n${crosses[i]}\n` }), {
+            ca: unrelatedCert,
+            rejectUnauthorized: true,
+          });
+
+        // The G2A keys are blocked, the G2A-1 keys dated.
+        test("a certificate at both limits", async () => {
+          expect(await connectUnder("forged-under-g2a.pem")).toEqual({
+            error: expect.stringMatching(
+              name.endsWith("-1") ? /^CERT_(SIGNATURE_FAILURE|HAS_EXPIRED)$/ : /^CERT_REVOKED$/,
+            ),
+          });
+        });
+
+        test.each(["late", "long"])("a %s certificate is refused", async kind => {
+          expect(await connectUnder(`forged-under-g2a-${kind}.pem`)).toEqual({ error: "CERT_REVOKED" });
+        });
+      },
+    );
+  });
+
   describe("in the client's chain", () => {
     const server = (rejectUnauthorized: boolean) =>
       listen({ key: unaffectedKey, cert: unaffectedCert, ca: rootCert, requestCert: true, rejectUnauthorized });

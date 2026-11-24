@@ -49,4 +49,16 @@ leaf forged-under-tls-g1-late emsign-root-tls-ca-g1.pem 20261117000000Z 20270604
 # Issued at the cut-off, expiring a second after the limit.
 leaf forged-under-g1-long emsign-root-ca-g1.pem 20261116235959Z 20270605000000Z
 leaf forged-under-tls-g1-long emsign-root-tls-ca-g1.pem 20261116235959Z 20270605000000Z
+# g2a <name> <notBefore> <notAfter>: one leaf under each certificate of that file, in its order
+awk -v dir="$tmp" '/BEGIN/ { n++ } { print > (dir "/g2a-" n ".pem") }' emsign-g2a-cas-aaa-cross.pem
+g2a() {
+  : > "$1.pem"
+  for ca in "$tmp"/g2a-*.pem; do
+    leaf "$tmp/one" "$ca" "$2" "$3"
+    cat "$tmp/one.pem" >> "$1.pem"
+  done
+}
+g2a forged-under-g2a 20261116235959Z 20270604235959Z
+g2a forged-under-g2a-late 20261117000000Z 20270604235959Z
+g2a forged-under-g2a-long 20261116235959Z 20270605000000Z
 rm -r "$tmp"

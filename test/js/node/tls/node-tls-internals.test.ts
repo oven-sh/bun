@@ -348,6 +348,49 @@ describe("blocked public keys", () => {
     );
   });
 
+  describe("the non-TLS intermediates eMudhra revoked in June 2026", () => {
+    const read = (name: string) => readFileSync(join(import.meta.dir, "fixtures/emsign", name), "utf8");
+    const certificates = (name: string) => read(name).match(/-----BEGIN[^]+?-----END CERTIFICATE-----/g)!;
+    const revoked = certificates("revoked-client-cas.pem");
+    const leaves = certificates("forged-under-client-cas.pem");
+    const key = read("leaf.key");
+    const g1 = read("emsign-root-ca-g1.pem");
+
+    test("there are four", () => expect(revoked.length).toBe(4));
+
+    describe.each(revoked.map((pem, i) => [/CN=(.*)/.exec(new X509Certificate(pem).subject)![1], i] as const))(
+      "%s",
+      (_name, i) => {
+        const cert = `${leaves[i]}\n${revoked[i]}\n`;
+
+        test.each([
+          ["G1", { ca: g1 }],
+          ["the intermediate", { ca: revoked[i], allowPartialTrustChain: true }],
+        ])("a server certificate is refused when %s is trusted", async (_anchor, trust) => {
+          expect(await connectTo(await listen({ key, cert }), { ...trust, rejectUnauthorized: true })).toEqual({
+            error: "CERT_REVOKED",
+          });
+        });
+
+        test("a client certificate is not refused for its issuer", async () => {
+          const listening = await listen({
+            key: unaffectedKey,
+            cert: unaffectedCert,
+            ca: g1,
+            requestCert: true,
+            rejectUnauthorized: false,
+          });
+          const seen = nextClientOf(listening);
+          connectTo(listening, { key, cert, ca: rootCert });
+          expect(await seen).toEqual({
+            authorized: false,
+            authorizationError: expect.stringMatching(/^CERT_(SIGNATURE_FAILURE|HAS_EXPIRED)$/),
+          });
+        });
+      },
+    );
+  });
+
   describe("in the client's chain", () => {
     const server = (rejectUnauthorized: boolean) =>
       listen({ key: unaffectedKey, cert: unaffectedCert, ca: rootCert, requestCert: true, rejectUnauthorized });
@@ -404,6 +447,11 @@ describe("blocked public keys", () => {
         addBlockedSPKIForTesting(hash, issued, expires - 1);
         expect(await connectTo(await server(), { ca: rootCert })).toEqual({ error: "CERT_REVOKED" });
       });
+    });
+
+    test("limits of 0 reject a server certificate", async () => {
+      addBlockedSPKIForTesting(intermediateSpkiHash, 0, 0);
+      expect(await connectTo(await server(), { ca: rootCert })).toEqual({ error: "CERT_REVOKED" });
     });
 
     test("a chain anchored below the key is accepted", async () => {
@@ -541,6 +589,12 @@ describe("eMudhra", () => {
     "node:quic": verdict,
     "fetch http3": verdict === "ok" ? verdict : "HTTP3HandshakeFailed",
     "bun install": verdict,
+  });
+
+  test.concurrent("a server's chain through an intermediate revoked in June 2026 is refused", async () => {
+    // The first certificate is the leaf, and names the first of the four as its issuer.
+    const chain = ["forged-under-client-cas.pem", "revoked-client-cas.pem"];
+    expect(await verdicts(chain)).toEqual(everywhere("CERT_REVOKED"));
   });
 
   test.concurrent("another root's certificate is accepted", async () => {

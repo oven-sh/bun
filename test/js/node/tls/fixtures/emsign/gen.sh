@@ -41,6 +41,13 @@ leaf() {
 # This root's key is the throwaway one, so what it issues verifies.
 sign -selfsign -extensions root -in "$tmp/root.csr" -startdate 20260101000000Z -enddate 21260101000000Z -out test-root.pem
 leaf test-leaf test-root.pem 20260101000000Z 21260101000000Z
+# One leaf under each certificate of revoked-client-cas.pem, in its order: within both limits of G1, and older than 1970.
+awk -v dir="$tmp" '/BEGIN/ { n++ } { print > (dir "/client-" n ".pem") }' revoked-client-cas.pem
+: > forged-under-client-cas.pem
+for ca in "$tmp"/client-*.pem; do
+  leaf "$tmp/one" "$ca" 19600101000000Z 20270604235959Z
+  cat "$tmp/one.pem" >> forged-under-client-cas.pem
+done
 # Issued at the cut-off, and a second later.
 leaf forged-under-g1 emsign-root-ca-g1.pem 20261116235959Z 20270604235959Z
 leaf forged-under-g1-late emsign-root-ca-g1.pem 20261117000000Z 20270604235959Z

@@ -105,8 +105,6 @@ test("the protocol snapshot in packages/bun-inspector-protocol matches what bun 
       reportError(new Error("reported"));
       debugger;
       setInterval(() => {}, 60_000);
-      // The reported error ends the process once the entry point has been evaluated, timers or not.
-      await new Promise(() => {});
     `,
     "dep.cjs": `module.exports = 1;`,
   });
@@ -148,8 +146,9 @@ test("the protocol snapshot in packages/bun-inspector-protocol matches what bun 
     fail(new Error(`${what} (inspectee exit: ${exit})\ninspectee stderr:\n${stderr}`));
   }
   ws.addEventListener("error", () => failWith("WebSocket error"));
+  // The inspectee exits after Debugger.resume, and its exit closes the socket. The close event comes after every
+  // message that arrived before it, where a listener on `proc.exited` could reject before the last ones are read.
   ws.addEventListener("close", event => failWith(`WebSocket closed (${event.code})`));
-  proc.exited.then(() => failWith("inspectee exited"));
   failed.catch(() => {});
 
   const problems: string[] = [];

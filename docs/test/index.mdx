@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Install bun
         uses: oven-sh/setup-bun@v2
       - name: Install dependencies # (assuming your project has dependencies)
@@ -419,7 +419,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - run: bun install
       # last successful run's per-shard timings (nothing on the very first run)
@@ -432,7 +432,7 @@ jobs:
           bun test --parallel --shard=${{ matrix.shard }}/4 --update-timings \
             --timings=.bun-test-timings/next/${{ matrix.shard }}.json \
             $(ls .bun-test-timings/*.json 2>/dev/null | sed 's/^/--timings=/')
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: timings-${{ matrix.shard }}
           path: .bun-test-timings/next/${{ matrix.shard }}.json
@@ -440,12 +440,12 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: timings-*
           path: .bun-test-timings
           merge-multiple: true
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         with:
           path: .bun-test-timings
           key: bun-test-timings-${{ github.run_id }}

@@ -1137,6 +1137,15 @@ extern "C" JSC::EncodedJSValue Bun__createNodeModuleSourceMapOriginObject(
     return JSValue::encode(object);
 }
 
+// What `<` compares an argument of `SourceMap.prototype.findEntry` as: ToNumeric, with a BigInt as the nearest double.
+extern "C" double Bun__NodeModuleSourceMap__toNumeric(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSC::JSValue numeric = JSC::JSValue::decode(encodedValue).toNumeric(globalObject);
+    RETURN_IF_EXCEPTION(scope, 0);
+    return numeric.isBigInt() ? JSC::JSBigInt::toNumber(numeric).asNumber() : numeric.asNumber();
+}
+
 void addNodeModuleConstructorProperties(JSC::VM& vm,
     Zig::GlobalObject* globalObject)
 {

@@ -7,7 +7,7 @@ use bstr::BStr;
 
 use bun_core::{self as bstring, strings};
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{JSBigInt, JSGlobalObject, JSValue, JsResult, StringJsc as _, bun_string_jsc};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _, bun_string_jsc};
 use bun_sourcemap::{Mapping, Ordinal, ParsedSourceMap, mapping};
 
 use crate::generated_bindgen::sourcemap::js_SourceMap as js;
@@ -345,23 +345,14 @@ impl Argument {
         }
     }
 
-    /// What `<` compares the argument as. Node converts an object in each comparison, by ToNumeric. This converts it once, by ToNumber, so an object that converts to a BigInt throws.
+    /// What `<` compares the argument as: ToNumeric, where the nearest double stands for a BigInt. Node converts an object in each comparison. This converts it once.
     fn to_f64(self, global: &JSGlobalObject) -> JsResult<f64> {
-        let big_int = match self {
-            Argument::Number(_) => None,
-            Argument::Other(value) => JSBigInt::from_js(value),
-        };
-        let Some(big_int) = big_int else {
-            return self.to_number(global);
-        };
-        // `<` compares a BigInt by its value. Every mapping is from 0 to `i32::MAX`: the place among them is all that counts.
-        Ok(if big_int.order(i64::from(i32::MAX)).is_gt() {
-            f64::INFINITY
-        } else if big_int.order(0i64).is_lt() {
-            f64::NEG_INFINITY
-        } else {
-            big_int.to_int64() as f64
-        })
+        match self {
+            Argument::Number(number) => Ok(number),
+            Argument::Other(value) => bun_jsc::host_fn::from_js_host_call_generic(global, || {
+                Bun__NodeModuleSourceMap__toNumeric(global, value)
+            }),
+        }
     }
 }
 
@@ -393,4 +384,9 @@ unsafe extern "C" {
         originalColumn: JSValue,
         name: JSValue,
     ) -> JSValue;
+
+    safe fn Bun__NodeModuleSourceMap__toNumeric(
+        globalObject: &JSGlobalObject,
+        value: JSValue,
+    ) -> f64;
 }

@@ -40,6 +40,8 @@ const values = [
   ["2n ** 70n", 2n ** 70n],
   ["Symbol()", Symbol()],
   ["{ valueOf: () => 2 }", { valueOf: () => 2 }],
+  ["{ valueOf: () => 2n }", { valueOf: () => 2n }],
+  ["Object(0n)", Object(0n)],
 ];
 
 function answer(find) {

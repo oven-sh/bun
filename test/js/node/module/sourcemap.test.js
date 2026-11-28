@@ -839,15 +839,16 @@ test("SourceMap findOrigin calls no findEntry of the program and converts an obj
   expect(conversions).toEqual({ findOrigin: 1, findEntry: 1 });
 });
 
-// Node.js compares the BigInt. Bun converts an object with ToNumber, which throws
-// "TypeError: Conversion from 'BigInt' to 'number' is not allowed." The values are those of Node.js v26.3.0.
-test.todo("SourceMap findEntry compares an object that converts to a BigInt", () => {
+// `<` converts an object with ToNumeric, which keeps a BigInt. ToNumber throws a TypeError for these.
+test("SourceMap findEntry compares an object that converts to a BigInt", () => {
   const sourceMap = new SourceMap(threeLines);
 
   expect(sourceMap.findEntry({ valueOf: () => 0n }, 2)).toEqual(second);
   expect(sourceMap.findEntry(Object(2n), 0)).toEqual(third);
   expect(sourceMap.findEntry(0, { valueOf: () => 6n })).toEqual(second);
   expect(sourceMap.findEntry(0, { [Symbol.toPrimitive]: () => 6n })).toEqual(second);
+  expect(sourceMap.findEntry({ valueOf: () => 10n ** 400n }, 0)).toEqual(third);
+  expect(sourceMap.findEntry({ valueOf: () => -(10n ** 400n) }, 0)).toEqual({});
 });
 
 // A sort that moves each row past every row before it takes 19 s for these in a release build. The child has 10 s.

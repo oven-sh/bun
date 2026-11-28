@@ -1,7 +1,8 @@
 import jsc from "bun:jsc";
 import { describe, expect, it, mock, test } from "bun:test";
-import { bunEnv, bunExe, bunRun, isWindows } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import { clearInterval, clearTimeout, promises, setImmediate, setInterval, setTimeout } from "node:timers";
 import { promisify } from "util";
@@ -561,4 +562,377 @@ it("timers/promises clears its timers with the globals that were there when it s
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1,0,1,0,1,0\n", stderr: "", exitCode: 0 });
+});
+
+// One turn of Node's loop is the poll (I/O callbacks), the check phase (setImmediate), then the timers.
+// Each script prints the order of its events. Each expected order is what Node.js v26.3.0 prints.
+describe.concurrent("event loop phases", () => {
+  async function run(cmd: string[], env: Record<string, string | undefined> = bunEnv, cwd?: string) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...cmd], env, cwd, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  // `pair` runs `onData` in the first I/O callback of the client of a loopback connection.
+  // `log` returns a function that records events, prints them after `count`, then runs `finish`.
+  const prelude = `
+    const net = require("net");
+    function pair(onData) {
+      let serverSocket;
+      const server = net.createServer(socket => {
+        serverSocket = socket;
+        socket.write("go");
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const client = net.connect(server.address().port, "127.0.0.1");
+        client.once("data", () => onData(client, server, serverSocket));
+      });
+    }
+    function busy(ms) {
+      const end = performance.now() + ms;
+      while (performance.now() < end) {}
+    }
+    function log(count, finish) {
+      const order = [];
+      return what => {
+        if (order.push(what) === count) {
+          console.log(order.join(","));
+          finish();
+        }
+      };
+    }
+  `;
+  // The callback sets a 1 ms timer, queues an immediate, and returns after the timer is due.
+  const timerAndImmediate = `
+    setTimeout(() => seen("timeout"), 1);
+    setImmediate(() => seen("immediate"));
+    busy(5);
+  `;
+  const inSocketCallback = `
+    pair((client, server, serverSocket) => {
+      const seen = log(2, () => (client.destroy(), serverSocket.destroy(), server.close()));
+      ${timerAndImmediate}
+    });
+  `;
+
+  // Todo on Windows: libuv runs the timers inside the poll there, and the check phase still comes before the poll.
+  const nodeOrder: [string, string, string][] = [
+    ["a socket 'data' callback queues", inSocketCallback, "immediate,timeout"],
+    [
+      "an http request handler queues",
+      `const http = require("http");
+       const server = http.createServer((req, res) => {
+         const seen = log(2, () => (res.end(), server.close()));
+         ${timerAndImmediate}
+       });
+       server.listen(0, () => http.get({ port: server.address().port, agent: false }, res => res.resume()));`,
+      "immediate,timeout",
+    ],
+    [
+      "a dgram 'message' callback queues",
+      `const socket = require("dgram").createSocket("udp4");
+       socket.on("message", () => {
+         const seen = log(2, () => socket.close());
+         ${timerAndImmediate}
+       });
+       socket.bind(0, "127.0.0.1", () => socket.send("x", socket.address().port, "127.0.0.1"));`,
+      "immediate,timeout",
+    ],
+    [
+      "the 'exit' callback of a child process queues",
+      `const child = require("child_process").spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
+       child.on("exit", () => {
+         const seen = log(2, () => {});
+         ${timerAndImmediate}
+       });`,
+      "immediate,timeout",
+    ],
+    [
+      "an IPC 'message' callback queues",
+      `const child = require("child_process").spawn(
+         process.execPath,
+         ["-e", "process.send('hi'); process.on('message', () => {});"],
+         { stdio: ["ignore", "ignore", "inherit", "ipc"] },
+       );
+       child.on("message", () => {
+         const seen = log(2, () => child.disconnect());
+         ${timerAndImmediate}
+       });`,
+      "immediate,timeout",
+    ],
+    [
+      "a socket callback in a Worker queues",
+      `new (require("worker_threads").Worker)(${JSON.stringify(prelude + inSocketCallback)}, { eval: true });`,
+      "immediate,timeout",
+    ],
+    [
+      "a Bun.serve fetch handler queues",
+      `const server = Bun.serve({
+         port: 0,
+         fetch() {
+           const seen = log(2, () => server.stop(true));
+           ${timerAndImmediate}
+           return new Response("ok");
+         },
+       });
+       fetch(server.url).then(response => response.text());`,
+      "immediate,timeout",
+    ],
+  ];
+  for (const [what, script, expected] of nodeOrder) {
+    test.todoIf(isWindows)(`an immediate that ${what} runs before a timer that came due in that callback`, async () => {
+      expect(await run(["-e", prelude + script])).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+    });
+  }
+
+  // node:net emits 'close' from an immediate, and node:http's Agent drops the socket from its pool there.
+  test.todoIf(isWindows)(
+    "the 'close' of a socket that an I/O callback destroys comes before a timer that came due in that callback",
+    async () => {
+      const script = `${prelude}
+        pair((client, server, serverSocket) => {
+          const seen = log(2, () => (serverSocket.destroy(), server.close()));
+          client.on("close", () => seen("close"));
+          setTimeout(() => seen("timeout"), 1);
+          client.destroy();
+          busy(5);
+        });
+      `;
+      expect(await run(["-e", script])).toEqual({ stdout: "close,timeout\n", stderr: "", exitCode: 0 });
+    },
+  );
+
+  // The first immediate makes the client readable and returns with a timer due. Node runs the timer,
+  // then the poll, then the check phase for both the immediate it queued and the one the I/O callback queued.
+  test.todoIf(isWindows)("a due timer runs before the next poll, and a queued immediate after it", async () => {
+    const script = `${prelude}
+      pair((client, server, serverSocket) => {
+        const seen = log(5, () => (client.destroy(), serverSocket.destroy(), server.close()));
+        client.on("data", () => {
+          seen("io");
+          setImmediate(() => seen("immediate from io"));
+        });
+        setImmediate(() => {
+          seen("immediate");
+          setTimeout(() => seen("timeout"), 1);
+          setImmediate(() => seen("immediate from immediate"));
+          serverSocket.write("again");
+          busy(8);
+        });
+      });
+    `;
+    expect(await run(["-e", script])).toEqual({
+      stdout: "immediate,timeout,io,immediate from immediate,immediate from io\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.todoIf(isWindows)(
+    "an immediate that an I/O callback queues runs before a MessagePort message it posted",
+    async () => {
+      const script = `${prelude}
+        const { port1, port2 } = new (require("worker_threads").MessageChannel)();
+        pair((client, server, serverSocket) => {
+          const seen = log(2, () => (port1.close(), client.destroy(), serverSocket.destroy(), server.close()));
+          port2.on("message", () => seen("message"));
+          port1.postMessage(1);
+          setImmediate(() => seen("immediate"));
+        });
+      `;
+      expect(await run(["-e", script])).toEqual({ stdout: "immediate,message\n", stderr: "", exitCode: 0 });
+    },
+  );
+
+  test("a timer that came due in an I/O callback runs before a thread pool callback", async () => {
+    const script = `${prelude}
+      pair((client, server, serverSocket) => {
+        const seen = log(2, () => (client.destroy(), serverSocket.destroy(), server.close()));
+        require("crypto").pbkdf2("a", "b", 1, 8, "sha256", () => seen("pool"));
+        setTimeout(() => seen("timeout"), 1);
+        busy(20);
+      });
+    `;
+    expect(await run(["-e", script])).toEqual({ stdout: "timeout,pool\n", stderr: "", exitCode: 0 });
+  });
+
+  // Node runs a thread pool callback in the poll phase, so the connect it
+  // starts completes in a later poll, after the check phase.
+  test("an immediate that a thread pool callback queues runs before the connect that callback started", async () => {
+    const script = `${prelude}
+      const server = net.createServer(socket => socket.end());
+      server.listen(0, "127.0.0.1", () => {
+        require("fs").stat(".", () => {
+          const seen = log(2, () => {});
+          const client = net.connect(server.address().port, "127.0.0.1");
+          client.on("connect", () => seen("connect"));
+          setImmediate(() => seen("immediate"));
+          client.on("close", () => server.close());
+          client.resume();
+        });
+      });
+    `;
+    expect(await run(["-e", script])).toEqual({ stdout: "immediate,connect\n", stderr: "", exitCode: 0 });
+  });
+
+  test("an immediate that an immediate queues runs after the next poll", async () => {
+    const script = `${prelude}
+      pair((client, server, serverSocket) => {
+        let received = false;
+        serverSocket.on("data", () => (received = true));
+        setImmediate(() => {
+          client.write("x");
+          setImmediate(() => {
+            console.log(received ? "after the poll" : "before the poll");
+            client.destroy();
+            serverSocket.destroy();
+            server.close();
+          });
+        });
+      });
+    `;
+    expect(await run(["-e", script])).toEqual({ stdout: "after the poll\n", stderr: "", exitCode: 0 });
+  });
+
+  test("a MessagePort message arrives between an immediate and the immediate it queued", async () => {
+    const script = `${prelude}
+      const { port1, port2 } = new (require("worker_threads").MessageChannel)();
+      const seen = log(3, () => port1.close());
+      port2.on("message", () => seen("message"));
+      require("fs").stat(".", () => {
+        setImmediate(() => {
+          seen("immediate");
+          port1.postMessage(1);
+          setImmediate(() => seen("immediate from immediate"));
+        });
+      });
+    `;
+    expect(await run(["-e", script])).toEqual({
+      stdout: "immediate,message,immediate from immediate\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a due unref'd timer runs after an I/O callback unrefs the last handle", async () => {
+    const script = `${prelude}
+      const order = [];
+      process.on("exit", () => console.log(order.join(",")));
+      pair((client, server, serverSocket) => {
+        setTimeout(() => order.push("timeout"), 1).unref();
+        busy(5);
+        client.unref();
+        serverSocket.unref();
+        server.unref();
+        order.push("unref");
+      });
+    `;
+    expect(await run(["-e", script])).toEqual({ stdout: "unref,timeout\n", stderr: "", exitCode: 0 });
+  });
+
+  // The 'unhandledRejection' listener runs only if the rejection is still unhandled when it is reported.
+  test("a rejection that an I/O callback leaves unhandled is reported before an immediate can handle it", async () => {
+    const script = `${prelude}
+      pair((client, server, serverSocket) => {
+        const seen = log(2, () => (client.destroy(), serverSocket.destroy(), server.close()));
+        process.on("unhandledRejection", () => seen("unhandledRejection"));
+        const rejected = Promise.reject(new Error("made in an I/O callback"));
+        setImmediate(() => {
+          seen("immediate");
+          rejected.catch(() => {});
+        });
+      });
+    `;
+    expect(await run(["-e", script])).toEqual({ stdout: "unhandledRejection,immediate\n", stderr: "", exitCode: 0 });
+  });
+
+  test("a rejection in a timer is reported before the next I/O callback can handle it", async () => {
+    const script = `${prelude}
+      const order = [];
+      process.on("unhandledRejection", error => order.push("unhandled: " + error.message));
+      process.on("exit", () => console.log(order.join(",")));
+      let rejected;
+      pair((client, server, serverSocket) => {
+        serverSocket.on("data", () => {
+          order.push("data");
+          rejected.catch(() => {});
+          client.destroy();
+          server.close();
+        });
+        setTimeout(() => {
+          client.write("x");
+          rejected = Promise.reject(new Error("rejected in a timer"));
+        }, 1);
+      });
+    `;
+    const { stdout, exitCode } = await run(["-e", script]);
+    expect(stdout).toBe("unhandled: rejected in a timer,data\n");
+    expect(exitCode).toBe(0);
+  });
+
+  // Under `bun test` a delay of 0 is due at once, so no callback has to wait for the timer.
+  test.todoIf(isWindows)("setTimeout(0) beside setImmediate in an I/O callback of this process", async () => {
+    const order: string[] = [];
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const server = net.createServer(socket => socket.end("x"));
+    server.listen(0, "127.0.0.1", () => {
+      const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+      client.on("data", () => {
+        const seen = (what: string) => order.push(what) === 2 && (client.destroy(), server.close(), resolve());
+        setTimeout(() => seen("timeout"), 0);
+        setImmediate(() => seen("immediate"));
+      });
+    });
+    await promise;
+    expect(order).toEqual(["immediate", "timeout"]);
+  });
+
+  // `expect(promise).resolves` waits for a pending promise in a nested loop.
+  // There, an I/O callback does not drain the nextTick queue when it returns.
+  test("in a nested loop, a nextTick queued by an I/O callback runs before an immediate it queued", async () => {
+    const order: string[] = [];
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const server = net.createServer(socket => socket.end("x"));
+    server.listen(0, "127.0.0.1", () => {
+      const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+      client.on("data", () => {
+        setImmediate(() => {
+          order.push("immediate");
+          client.destroy();
+          server.close();
+          resolve();
+        });
+        process.nextTick(() => order.push("tick"));
+      });
+    });
+    await expect(promise).resolves.toBeUndefined();
+    expect(order).toEqual(["tick", "immediate"]);
+  });
+
+  // A preload's promise is awaited by the loop's caller. The listening server
+  // keeps the loop active and the GC timer is off, so a poll that waited after
+  // the promise settled would not return before the test times out.
+  const preloadTest = (what: string, awaited: string, todo = false) =>
+    test.todoIf(todo)(`a preload that awaits ${what} does not wait for I/O before the entry point runs`, async () => {
+      using dir = tempDir("timers-phase-preload", {
+        "preload.mjs": `
+          import net from "node:net";
+          globalThis.server = net.createServer();
+          await new Promise(resolve => globalThis.server.listen(0, resolve));
+          await new Promise(resolve => ${awaited});
+        `,
+        "main.mjs": `
+          console.log("main");
+          globalThis.server.close();
+        `,
+      });
+      const env = { ...bunEnv, BUN_GC_TIMER_DISABLE: "1" };
+      expect(await run(["--preload", "./preload.mjs", "./main.mjs"], env, String(dir))).toEqual({
+        stdout: "main\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  preloadTest("a timer", "setTimeout(resolve, 1)");
+  preloadTest("an immediate", "setImmediate(resolve)", isWindows);
 });

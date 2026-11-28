@@ -59,8 +59,8 @@ pub struct EventLoop {
     global_is_going: Cell<bool>,
 
     /// setImmediate() gets it's own two task queues
-    /// When you call `setImmediate` in JS, it queues to the start of the next tick
-    /// This is confusing, but that is how it works in Node.js.
+    /// When you call `setImmediate` in JS, it queues to the check phase, which follows the poll
+    /// of a turn of the loop (`auto_tick`). That is how it works in Node.js.
     ///
     /// So we have two queues:
     ///   - next_immediate_tasks: always empty, the buffer that replaces the one a tick takes
@@ -79,6 +79,12 @@ pub struct EventLoop {
     /// until the queue is empty (a task that re-posts itself there never lets
     /// the loop poll). Promoted into `tasks` by `auto_tick`, like immediates.
     yield_tasks: Cell<Vec<Task>>,
+    /// How many immediates the last turn of the loop left queued: what its check phase and its
+    /// timers queued. What the queue holds beyond this came from between two turns (the entry
+    /// point, a task of `tick()`). `usize::MAX` after a turn that did not poll.
+    immediates_left_by_turn: Cell<usize>,
+    /// Whether a task ran since the last turn of the loop ended.
+    ran_tasks_since_turn: Cell<bool>,
 
     pub(crate) concurrent_tasks: ConcurrentQueue,
     /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
@@ -136,6 +142,8 @@ impl EventLoop {
             immediate_tasks: Cell::default(),
             next_immediate_tasks: Cell::default(),
             yield_tasks: Cell::default(),
+            immediates_left_by_turn: Cell::new(0),
+            ran_tasks_since_turn: Cell::new(false),
             concurrent_tasks: ConcurrentQueue::default(),
             concurrent_plugin_requests: ConcurrentQueue::default(),
             plugin_requests: UnsafeCell::new(Queue::init()),
@@ -601,7 +609,11 @@ impl EventLoop {
         // Only this thread writes `task_drains`, so a plain load and store is enough.
         let drains = self.task_drains.load(Ordering::Relaxed);
         self.task_drains.store(drains + 1, Ordering::Relaxed);
-        __bun_tick_queue_with_count(self, virtual_machine, &mut counter)?;
+        let drained = __bun_tick_queue_with_count(self, virtual_machine, &mut counter);
+        if counter > 0 {
+            self.ran_tasks_since_turn.set(true);
+        }
+        drained?;
         Ok(counter)
     }
 
@@ -869,6 +881,19 @@ impl EventLoop {
             .map_err(|_| Stopped)
     }
 
+    /// Runs the tasks that this thread has queued, and takes none that other threads posted.
+    /// `auto_tick` calls it between the poll and the check phase: a task that an I/O callback
+    /// queued runs before an immediate that the callback queued.
+    pub fn tick_queued_tasks(&self) {
+        if self.queued_task_count() == 0 {
+            return;
+        }
+        jsc::mark_binding();
+        let _entered = self.enter_scope_without_checkpoint();
+        // `Err(Stopped)`: a fold or checkpoint met the VM's termination; the drain is over.
+        let _ = self.tick_with_count(self.vm_ref());
+    }
+
     /// Tick the task queue without draining microtasks afterward.
     pub fn tick_tasks_only(&self) {
         self.plugin_request_refills_left
@@ -1003,6 +1028,42 @@ impl EventLoop {
         self.immediate_tasks.len()
     }
 
+    /// Whether `auto_tick` runs the check phase with no poll before it. Node runs a thread-pool
+    /// callback in its poll phase, so its check phase follows that callback with no other poll
+    /// in between: what the callback started cannot complete ahead of a queued immediate. Here
+    /// such a callback is a task of `tick()`, between two turns. So this is true when an
+    /// immediate is queued and, since the last turn, a task ran or something other than the
+    /// loop (the entry point, a task) queued an immediate. It is false after a turn that did
+    /// not poll: tasks that each queue an immediate and start the next task would otherwise
+    /// keep the loop from the poll.
+    pub fn wants_turn_without_poll(&self) -> bool {
+        let queued = self.immediate_task_count();
+        let left = self.immediates_left_by_turn.get();
+        queued > 0 && left != usize::MAX && (queued > left || self.ran_tasks_since_turn.get())
+    }
+
+    /// `auto_tick`, as a turn ends: what is queued now waits for the next poll.
+    pub fn end_turn(&self) {
+        self.immediates_left_by_turn
+            .set(self.immediate_task_count());
+        self.ran_tasks_since_turn.set(false);
+    }
+
+    /// `auto_tick`, as a turn that did not poll ends: the next turn polls.
+    pub fn end_turn_without_poll(&self) {
+        self.immediates_left_by_turn.set(usize::MAX);
+        self.ran_tasks_since_turn.set(false);
+    }
+
+    /// A callback of a nested loop returns without a microtask checkpoint. `auto_tick` runs one
+    /// between the poll and the check phase, so what an I/O callback queued for the next tick
+    /// runs before the immediates.
+    pub fn drain_microtasks_if_nested(&self) {
+        if self.entered_event_loop_count.get() > 0 {
+            let _ = self.drain_microtasks();
+        }
+    }
+
     /// See [`EventLoop::yield_tasks`].
     pub fn enqueue_task_after_yield(&self, task: Task) {
         if self.closed_for_tasks.get() {
@@ -1036,10 +1097,9 @@ impl EventLoop {
     ///
     /// Note: the real `ImmediateObject` lives in `bun_runtime` (cycle), so
     /// the per-task body dispatches through `__bun_run_immediate_task` (link-
-    /// time, definer in `bun_runtime`). The swap always happens — this is
-    /// load-bearing for `auto_tick`'s `has_pending_immediate` read, which must
-    /// observe the post-swap `immediate_tasks` (next-tick immediates), not the
-    /// un-drained current batch (busy-spin hazard).
+    /// time, definer in `bun_runtime`). What the drain queues is in
+    /// `immediate_tasks` afterwards: it keeps the next poll of `auto_tick` from
+    /// blocking, and it runs in the check phase after that poll.
     pub fn tick_immediate_tasks(&self) {
         let virtual_machine = self.vm_ref();
         let mut to_run_now = self
@@ -1066,6 +1126,9 @@ impl EventLoop {
 
         // Frees the buffer that a nested call left here.
         self.next_immediate_tasks.set(to_run_now);
+        // What the drain queued is for the check phase after the next poll.
+        self.immediates_left_by_turn
+            .set(self.immediate_task_count());
     }
 
     pub fn ensure_waker(&self) {

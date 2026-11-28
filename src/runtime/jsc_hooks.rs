@@ -734,19 +734,66 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     }
 }
 
+/// The check phase of a turn: what `setImmediate` queued. It follows the poll and comes before
+/// the timers, as in Node, so an immediate that an I/O callback queues runs before a timer that
+/// came due in that callback.
+#[cfg(unix)]
+fn run_check_phase(vm: &VirtualMachine, el: &bun_jsc::event_loop::EventLoop) {
+    el.drain_microtasks_if_nested();
+    if el.immediate_task_count() > 0 {
+        // An immediate runs after the tasks that the callbacks before it queued on this thread,
+        // and after a rejection that they left unhandled is reported. Node reports it as the
+        // callback returns.
+        el.tick_queued_tasks();
+        // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
+        let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+    }
+    el.tick_immediate_tasks();
+}
+
+/// A turn with no poll: the check phase and the timers, for the immediates that are queued
+/// after the entry point or a task of `tick()` ran. See `EventLoop::wants_turn_without_poll`.
+/// Returns whether it ran. The caller then returns, and its next turn polls.
+#[cfg(unix)]
+fn run_turn_without_poll(
+    vm: &VirtualMachine,
+    el: &bun_jsc::event_loop::EventLoop,
+    state: Option<&RuntimeState>,
+) -> bool {
+    if !el.wants_turn_without_poll() {
+        return false;
+    }
+    run_check_phase(vm, el);
+    if let Some(state) = state {
+        state.timer.drain_timers(vm);
+    }
+    vm.on_after_event_loop();
+    el.end_turn_without_poll();
+    true
+}
+
 /// `eventLoop().autoTick()`. Needs
 /// `timer::All` for the poll-timeout calculation, hence dispatched here.
+///
+/// One call is one turn of the loop: the poll, the check phase, the timers. That is Node's
+/// order. On Windows libuv runs the timers inside the poll, so there the check phase is first.
 ///
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
+    let state = try_runtime_state();
 
-    // ── tick_immediate_tasks ────────────────────────────────────────────
-    // After this call `immediate_tasks` reflects next-tick immediates, so
-    // the `has_pending_immediate` read below is correct.
+    #[cfg(windows)]
     el.tick_immediate_tasks();
+    #[cfg(unix)]
+    if run_turn_without_poll(vm, el, state) {
+        // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
+        let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+        return;
+    }
+
     let has_yielded_tasks = el.promote_yield_tasks();
     #[cfg(windows)]
     if has_yielded_tasks || el.immediate_task_count() > 0 || el.has_pending_tasks() {
@@ -769,7 +816,6 @@ fn auto_tick(vm: &VirtualMachine) {
     }
 
     // ── DateHeaderTimer / imminent-GC ───────────────────────────────────
-    let state = try_runtime_state();
     if let Some(state) = state {
         state.timer.update_date_header_timer_if_necessary(loop_, vm);
     }
@@ -782,10 +828,13 @@ fn auto_tick(vm: &VirtualMachine) {
         // (`tick_with_timeout`/`tick_without_idle`); `EventLoop::tick()` would only
         // drain JS tasks and never touch kqueue/epoll.
         loop_.tick_without_idle();
+        #[cfg(unix)]
+        run_check_phase(vm, el);
         // Still run the post-poll hooks.
         vm.on_after_event_loop();
         // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
         let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+        el.end_turn();
         return;
     };
 
@@ -801,9 +850,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // due `WTFTimer` heap entries), so it must stay guarded by `is_active()`
     // rather than running unconditionally.
     {
-        // Read `immediate_tasks` AFTER
-        // `tickImmediateTasks` swaps `next_immediate_tasks` in, so this
-        // reflects next-tick immediates (queued during the drain above).
+        // The poll does not block while an immediate waits for the check phase.
         // A started idle handle keeps the poll from blocking, like in libuv.
         let has_pending_immediate = has_yielded_tasks
             || uv_idle_started
@@ -838,12 +885,14 @@ fn auto_tick(vm: &VirtualMachine) {
     {
         // ── addons' uv_check_t (libuv runs them right after its poll) ────
         state.uv_loop.after_poll(vm);
+        run_check_phase(vm, el);
         state.timer.drain_timers(vm);
     }
 
     vm.on_after_event_loop();
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
     let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+    el.end_turn();
 }
 
 fn run_pending_test_step(global: &JSGlobalObject) {
@@ -863,8 +912,15 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 fn auto_tick_active(vm: &VirtualMachine) {
     let el = vm.event_loop();
     let loop_ = el.usockets_loop();
+    let state = try_runtime_state();
 
+    #[cfg(windows)]
     el.tick_immediate_tasks();
+    #[cfg(unix)]
+    if run_turn_without_poll(vm, el, state) {
+        return;
+    }
+
     let has_yielded_tasks = el.promote_yield_tasks();
     #[cfg(windows)]
     if has_yielded_tasks || el.immediate_task_count() > 0 || el.has_pending_tasks() {
@@ -885,9 +941,12 @@ fn auto_tick_active(vm: &VirtualMachine) {
         }
     }
 
-    let Some(state) = try_runtime_state() else {
+    let Some(state) = state else {
         loop_.tick_without_idle();
+        #[cfg(unix)]
+        run_check_phase(vm, el);
         vm.on_after_event_loop();
+        el.end_turn();
         return;
     };
     state.timer.update_date_header_timer_if_necessary(loop_, vm);
@@ -928,10 +987,12 @@ fn auto_tick_active(vm: &VirtualMachine) {
     #[cfg(unix)]
     {
         state.uv_loop.after_poll(vm);
+        run_check_phase(vm, el);
         state.timer.drain_timers(vm);
     }
 
     vm.on_after_event_loop();
+    el.end_turn();
 }
 
 /// `printException` / `printErrorlikeObject` — formats `value` to stderr via

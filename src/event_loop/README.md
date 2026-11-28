@@ -67,31 +67,31 @@ Built-in JSC microtask queue for promises and queueMicrotask.
 └─────────────────────────────────────┘
 ```
 
-### autoTick Flow (`event_loop.rs:349-401`)
+### autoTick Flow (`jsc_hooks.rs`, `auto_tick`)
 
-This is called when the event loop is active and needs to wait for I/O:
+One call is one turn of the loop. It is called when the event loop is active and needs to wait for I/O:
 
 ```
 ┌─────────────────────────────────────┐
-│  1. Tick immediate tasks            │ ← setImmediate() callbacks
+│  1. Update date header timer        │
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  2. Update date header timer        │
+│  2. Process GC timer                │
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  3. Process GC timer                │
-└──────────────┬──────────────────────┘
-               │
-               ▼
-┌─────────────────────────────────────┐
-│  4. Poll I/O via uSockets            │ ← epoll_wait/kevent with timeout
+│  3. Poll I/O via uSockets            │ ← epoll_wait/kevent with timeout
 │     (epoll_kqueue.c:251-320)        │
 │     - Dispatch ready polls          │
 │     - Each I/O event treated as task│
+└──────────────┬──────────────────────┘
+               │
+               ▼
+┌─────────────────────────────────────┐
+│  4. Tick immediate tasks (POSIX)    │ ← setImmediate() callbacks
 └──────────────┬──────────────────────┘
                │
                ▼
@@ -109,6 +109,16 @@ This is called when the event loop is active and needs to wait for I/O:
 │  7. Handle rejected promises        │
 └─────────────────────────────────────┘
 ```
+
+Steps 3 to 5 are Node's phase order: poll, check (`setImmediate`), timers. An immediate that an I/O callback queues runs before a timer that came due in that callback. The poll does not wait while an immediate is queued.
+
+Before the first immediate, step 4 runs the tasks that the I/O callbacks queued on this thread, and it reports the rejections that they left unhandled. So the task and the rejection report of a callback come before the immediate of that callback.
+
+An immediate that step 4 or step 5 queues waits for step 4 of the next turn, after the next poll.
+
+Node runs a thread-pool callback in its poll phase. Bun runs it as a task in `tick()`, between two turns. So when the entry point or a task queues an immediate, the next `autoTick` runs steps 4 to 7 and returns without a poll. The turn after that one polls, whatever is queued.
+
+On Windows, libuv runs the timers inside the poll (step 3). There the immediates run before step 1, and steps 4 and 5 do not run.
 
 ## Task Draining Algorithm
 
@@ -281,13 +291,13 @@ When I/O becomes ready (socket readable/writable, file descriptor ready):
 
 Timers are handled differently based on platform:
 
-### POSIX (`event_loop.rs:396`)
+### POSIX (`jsc_hooks.rs`, `auto_tick`)
 
 ```rust
-ctx.timer.drain_timers(ctx);
+state.timer.drain_timers(vm);
 ```
 
-Timers are drained after I/O polling. Each timer callback:
+Timers are drained after I/O polling and after the immediates. Each timer callback:
 
 1. Is wrapped in `enter()`/`exit()`
 2. Triggers microtask draining after execution
@@ -295,7 +305,7 @@ Timers are drained after I/O polling. Each timer callback:
 
 ### Windows
 
-Uses the uv_timer_t mechanism integrated into the uSockets loop.
+Uses the uv_timer_t mechanism integrated into the uSockets loop. libuv runs the timers inside the poll.
 
 ### Timer vs. setImmediate Ordering
 
@@ -310,9 +320,8 @@ setImmediate(() => console.log("immediate"));
 
 This is because:
 
-- `setImmediate` runs in `tickImmediateTasks()` before I/O polling
-- `setTimeout` fires after I/O polling (even with 0ms)
-- However, this can vary based on timing and event loop state
+- At the top level, the first `autoTick` runs the immediates, then the timers that are due. A delay of 0 is 1 ms, and that time has usually not passed yet
+- In an I/O callback the order is always `immediate`, then `timeout`: the immediates follow the poll and the timers follow the immediates (POSIX)
 
 ## Enter/Exit Mechanism
 
@@ -338,8 +347,8 @@ This ensures microtasks are only drained once per top-level event loop task, eve
 
 The Bun event loop processes work in this order:
 
-1. **Immediate tasks** (setImmediate)
-2. **I/O polling** (epoll/kqueue)
+1. **I/O polling** (epoll/kqueue)
+2. **Immediate tasks** (setImmediate; on Windows these run before the poll)
 3. **Timer callbacks** (setTimeout/setInterval)
 4. **Regular tasks** from the task queue
    - For each task:

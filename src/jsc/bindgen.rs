@@ -214,6 +214,17 @@ impl<'a> JsHeap<'a> {
         })
     }
 
+    /// A string that takes over the allocation of `latin1`. Its error is not thrown: a `&mut self` method can call it.
+    #[inline]
+    pub fn create_latin1_string_from_vec(
+        &self,
+        latin1: Vec<u8>,
+    ) -> Result<'a, JsLocal<'a, JSString>> {
+        crate::bun_string_jsc::try_owned_latin1_into_js(self.global_object(), latin1)
+            .map(JsLocal::from_raw)
+            .ok_or_else(|| self.string_too_long())
+    }
+
     /// A string that takes over the allocation of `utf16`. Its error is not thrown: a `&mut self` method can call it.
     #[inline]
     pub fn create_utf16_string_from_vec(
@@ -760,12 +771,7 @@ impl<'a> JsLatin1<'a> {
                 .owner
                 .substrings_of_resolved(heap.global_object(), &offsets_and_lengths)
         };
-        // SAFETY: `JsLocal` is `repr(transparent)` over `JSValue`.
-        unsafe {
-            (&raw const substrings)
-                .cast::<[JsLocal<'a, JSString>; N]>()
-                .read()
-        }
+        substrings.map(JsLocal::from_raw)
     }
 
     /// `part` as a string: a [`substring`](Self::substring) if it is a slice of [`characters`](Self::characters), a copy if it lies elsewhere.
@@ -1230,6 +1236,14 @@ impl<'a, T: JsPayload> JsWrapper<'a, T> {
             }
             this
         }
+    }
+
+    /// As [`JsLocal::as_class_ref`], for an object whose class is known.
+    pub fn payload_guard(self) -> WrapperGuard<'a, T> {
+        const { assert!(T::SHARED_THIS) };
+        // SAFETY: a `JsWrapper` is only used from a frame that holds its cell, which holds the payload.
+        // No member takes `&mut self`.
+        unsafe { WrapperGuard::from_parts(self.to_js(), self.payload_ptr()) }
     }
 
     /// # Safety

@@ -134,15 +134,16 @@ test("the member of an enum whose text is a megabyte long has a value, and one t
 
 test("a text that is longer than that joins a member in another file, and does not double there", async () => {
   const text = Buffer.alloc(1_500_000, "t").toString();
+  const lines = rows(1_500, () => ` + "${text.slice(0, 1_000)}"`);
   const others = {
     "again.ts": 'import { LOGO as L } from "./logo";\nexport const LOGO = L;\n',
-    "logo.ts": `export const LOGO = "${text}";\nexport const enum M { a = LOGO }\n// ${text}${text}\n`,
+    "logo.ts": `const V = "1";\nexport const LOGO = "${text}", LINES = "" ${lines};\nexport const PARTS = \`${text.slice(0, 800_000)}\${V}${text.slice(0, 800_000)}\`;\nexport const enum M { a = LOGO }\n`,
   };
-  const imports = 'import { LOGO as B } from "./again";\nimport { M } from "./logo";\n';
+  const imports = 'import { LOGO as B } from "./again";\nimport { LINES, M, PARTS } from "./logo";\n';
   const [joined, doubled] = await Promise.all([
     check(
       "main.ts",
-      `${imports}const enum I { a = "data:" + B, b = \`data:\${B}\`, c = "data:" + M.a }\nconsole.log(I.a.length, I.b.length, I.c.length);\n`,
+      `${imports}const enum I { a = "data:" + B, b = \`data:\${B}\`, c = "data:" + M.a, d = LINES + "x", e = PARTS + "x" }\nconsole.log(I.a.length, I.b.length, I.c.length);\n`,
       others,
     ),
     check("main.ts", `${imports}enum I { a = B, b = a + a }\nconsole.log(I.b);\n`, others),
@@ -153,4 +154,30 @@ test("a text that is longer than that joins a member in another file, and does n
   });
   expect(doubled.output).toContain("TS18033");
   expect(doubled.exitCode).toBe(1);
+});
+
+test("a literal is joined twice in its own file, and with a text of another", async () => {
+  const [short, long] = [Buffer.alloc(600_000, "s").toString(), Buffer.alloc(1_500_000, "l").toString()];
+  const { output, exitCode } = await check(
+    "main.ts",
+    `import { A } from "./a";\nconst X = "${short}", B = "${long}";\nenum I { a = X + X, b = A + B }\nconsole.log(I.a.length, I.b.length);\n`,
+    { "a.ts": `export const A = "${short}";\n` },
+  );
+  expect({ output: exitCode ? output : "", exitCode }).toEqual({ output: "", exitCode: 0 });
+});
+
+// The constants of two files name one another in turn, and each adds its part.
+test("a text that goes from file to file does not grow for ever", async () => {
+  const build = (part: string) => {
+    const side = (of: number) =>
+      `${of ? `import { ${Array.from({ length: 12 }, (_, i) => `c${2 * i}`)} } from "./main";` : `import { ${Array.from({ length: 12 }, (_, i) => `c${2 * i + 1}`)} } from "./other";`}\nconst P = "${part}";\n${rows(
+        12,
+        index => `export const c${2 * index + of} = ${2 * index + of ? `c${2 * index + of - 1} + ` : ""}P;`,
+      )}\n${of ? "export enum E { last = c23 }" : 'import { E } from "./other";\nconsole.log(E.last);'}\n`;
+    return check("main.ts", side(0), { "other.ts": side(1) });
+  };
+  const [short, long] = await Promise.all([build("0123456789"), build(Buffer.alloc(1_000_000, "p").toString())]);
+  expect({ output: short.exitCode ? short.output : "", exitCode: short.exitCode }).toEqual({ output: "", exitCode: 0 });
+  expect(long.output).toContain("TS18033");
+  expect(long.exitCode).toBe(1);
 });

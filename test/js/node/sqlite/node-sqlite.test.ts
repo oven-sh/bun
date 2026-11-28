@@ -3281,3 +3281,116 @@ test.skipIf(process.platform !== "darwin")("reading process.versions does not de
   expect(stdout.trim()).toBe("ok");
   expect(exitCode).toBe(0);
 });
+
+const sqliteTraceCompiler = Bun.which("cc");
+
+test.skipIf(process.platform !== "darwin" || !sqliteTraceCompiler)(
+  "query diagnostics tolerate a custom SQLite library without sqlite3_trace_v2",
+  async () => {
+    // Interpose only the optional symbol lookup, retaining the system library's
+    // other SQLite entry points. The marker proves that the lazy loader ran.
+    using dir = tempDir("sqlite-optional-trace", {
+      "trace.c": `
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void *lookup(void *handle, const char *name) {
+    if (strcmp(name, "sqlite3_trace_v2") == 0) {
+        if (getenv("BUN_TEST_SQLITE_OMIT_TRACE")) {
+            const char marker[] = "trace missing\\n";
+            write(2, marker, sizeof(marker) - 1);
+            return NULL;
+        }
+        void *symbol = dlsym(handle, name);
+        if (symbol) {
+            const char marker[] = "trace available\\n";
+            write(2, marker, sizeof(marker) - 1);
+        }
+        return symbol;
+    }
+    return dlsym(handle, name);
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+    const void *replacement, *original;
+} interpose = { (const void *)lookup, (const void *)dlsym };
+`,
+    });
+    const library = path.join(String(dir), "trace.dylib");
+    await using compile = Bun.spawn({
+      cmd: [sqliteTraceCompiler!, "-dynamiclib", "-o", library, path.join(String(dir), "trace.c")],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [compileOut, compileErr, compileCode] = await Promise.all([
+      compile.stdout.text(),
+      compile.stderr.text(),
+      compile.exited,
+    ]);
+    expect({ stdout: compileOut, stderr: compileErr, exitCode: compileCode }).toEqual({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+
+    for (const missing of [true, false]) {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const assert = require("node:assert/strict");
+            require("bun:sqlite").Database.setCustomSQLite("/usr/lib/libsqlite3.dylib");
+            const { DatabaseSync } = require("node:sqlite");
+            const channel = require("node:diagnostics_channel").channel("sqlite.db.query");
+            let events = 0;
+            const subscriber = () => events++;
+            const db = new DatabaseSync(":memory:");
+            assert.equal(db.prepare("SELECT 1 AS n").get().n, 1);
+            for (let i = 0; i < 2; i++) {
+              channel.subscribe(subscriber);
+              const before = events;
+              db.exec("CREATE TABLE IF NOT EXISTS t(n)");
+              db.prepare("INSERT INTO t VALUES (?)").run(i);
+              assert.equal(db.prepare("SELECT count(*) AS n FROM t").get().n, i + 1);
+              assert.equal(db.prepare("SELECT * FROM t").all().length, i + 1);
+              assert.equal([...db.prepare("SELECT * FROM t").iterate()].length, i + 1);
+              if (process.env.BUN_TEST_SQLITE_OMIT_TRACE) assert.equal(events, 0);
+              else assert.ok(events > before);
+              channel.unsubscribe(subscriber);
+              const after = events;
+              db.exec("SELECT 1");
+              assert.equal(events, after);
+            }
+            db.close();
+            channel.subscribe(subscriber);
+            for (const close of ["close", Symbol.dispose]) {
+              const other = new DatabaseSync(":memory:");
+              assert.equal(other.prepare("SELECT 2 AS n").get().n, 2);
+              other[close]();
+            }
+            channel.unsubscribe(subscriber);
+            if (process.env.BUN_TEST_SQLITE_OMIT_TRACE) assert.equal(events, 0);
+            console.log("ok");
+          `,
+        ],
+        env: {
+          ...bunEnv,
+          DYLD_INSERT_LIBRARIES: library,
+          BUN_TEST_SQLITE_OMIT_TRACE: missing ? "1" : undefined,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: "ok\n",
+        stderr: missing ? "trace missing\n" : "trace available\n",
+        exitCode: 0,
+      });
+    }
+  },
+);

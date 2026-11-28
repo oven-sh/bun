@@ -479,7 +479,7 @@ describe.concurrent("a function compiles to the same code however large the prog
     const { features } = filesOf(dress);
     const { differences } = await compare(await both(dress, "alone", "another helper"), features);
     // The copy of isInteger() begins with the stub that runs the test of its pattern. Each feature has a function that held the copy.
-    const copy = /\n +calls, alone, \w+: Call Stub RegExpTest\.Literal\n/;
+    const copy = /\n +calls, alone, \w+: Call Stub RegExpTest\.Literal/;
     expect(new Set(differences.filter(difference => copy.test(difference)).map(fileOf))).toEqual(new Set(features));
   });
 });

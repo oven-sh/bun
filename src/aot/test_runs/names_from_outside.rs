@@ -621,6 +621,10 @@ impl<'a, 's> NamesFromOutside<'a, 's> {
             if object != mention {
                 return false;
             }
+            let stored = find_outermost_assertion(self.request, read);
+            if bound.get_assignment_target(hir, stored).is_some() {
+                return false;
+            }
             match bound.parent_of_expr(read) {
                 Parent::Expr(user) => match hir[user].kind {
                     ExprKind::Call(call) if hir[call].callee == read => matches!(
@@ -629,11 +633,7 @@ impl<'a, 's> NamesFromOutside<'a, 's> {
                             if find_member_of(BuiltinId::ArrayPrototype, atoms, method)
                                 .is_some_and(leaves_its_list_as_it_is)
                     ),
-                    ExprKind::Assign { target, .. } => target != read,
-                    ExprKind::Unary { op, .. } => !matches!(
-                        op,
-                        UnOp::Delete | UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec
-                    ),
+                    ExprKind::Unary { op, .. } => op != UnOp::Delete,
                     ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::New(_) => false,
                     _ => true,
                 },

@@ -78,6 +78,95 @@ fn this_in_a_long_row_of_operators() {
 }
 
 #[test]
+fn built_ins_in_a_long_row_of_operators() {
+    let source = format!("var found = {};", row("module.parent", "||", 20_000));
+    with_long(SCRIPT, &source, |_| {});
+    for count in [1, 40, 80] {
+        let source = format!("f({});", row("process", "||", count));
+        with_long(PROGRAM, &source, |case| {
+            assert!(
+                case.resolved.exposed().contains(&BuiltinId::Process),
+                "{count}"
+            );
+        });
+        let source = format!("({}) === null;", row("process", "||", count));
+        with_long(PROGRAM, &source, |case| {
+            assert!(
+                !case.resolved.exposed().contains(&BuiltinId::Process),
+                "{count}"
+            );
+        });
+    }
+}
+
+#[test]
+fn rows_of_mixed_operators_answer_as_short_ones() {
+    let exposes = |source: &str| {
+        with_long(PROGRAM, source, |case| {
+            case.resolved.exposed().contains(&BuiltinId::Process)
+        })
+    };
+    for count in [1, 40, 200] {
+        for operator in ["||", "&&", "??"] {
+            let before = row("a", operator, count);
+            let behind = row("b", operator, count);
+            let comes_out = operator != "&&";
+            for (source, expected) in [
+                (format!("f({before} {operator} process);"), true),
+                (format!("f(process {operator} {behind});"), comes_out),
+                (
+                    format!("f({before} {operator} process {operator} {behind});"),
+                    comes_out,
+                ),
+                (
+                    format!("if ({before} {operator} process {operator} {behind}) f();"),
+                    false,
+                ),
+                (format!("f(c ? ({before} {operator} process) : 1);"), true),
+                (format!("f((process {operator} {behind}) && 1);"), false),
+            ] {
+                assert_eq!(exposes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn module_objects_in_rows_are_only_tested() {
+    for count in [1, 40, 200] {
+        let row = row("require.main", "||", count);
+        for (source, expected) in [
+            (format!("if ({row}) f();"), ModuleObjectUse::Tested),
+            (format!("({row}) == null;"), ModuleObjectUse::Tested),
+            (format!("f({row});"), ModuleObjectUse::Escaped),
+        ] {
+            with_long(SCRIPT, &source, |case| {
+                let mentions = case.resolved.module_object_mentions();
+                let uses = || mentions.iter().filter(|it| it.object_use == expected);
+                assert_eq!(uses().count(), count, "{source}");
+            });
+        }
+    }
+}
+
+#[test]
+fn operators_that_ask_code_above_process_do_so_behind_rows() {
+    for count in [1, 40, 200] {
+        let row = row("process", "||", count);
+        for (source, expected) in [
+            (format!("f(`${{{row}}}`);"), true),
+            (format!("f(({row}) + 1);"), true),
+            (format!("f(({row}) === 1);"), false),
+        ] {
+            with_long(PROGRAM, &source, |case| {
+                let reaches = case.resolved.process_reaches_code_on_its_prototypes();
+                assert_eq!(reaches, expected, "{source}");
+            });
+        }
+    }
+}
+
+#[test]
 fn this_of_a_strict_function_in_a_sloppy_file() {
     for (directive, is_global) in [("", true), ("'use strict';", false)] {
         let row = row("this.a", "+", 100);

@@ -52,6 +52,7 @@ const decoders = [
   { name: "zstdDecompress", compress: zlib.zstdCompressSync, sync: zlib.zstdDecompressSync, callback: zlib.zstdDecompress, create: zlib.createZstdDecompress, frames: true },
 ] as unknown as Decoder[];
 const [inflate] = decoders;
+const gunzip = decoders.find(decoder => decoder.name === "gunzip")!;
 const zstd = decoders.find(decoder => decoder.frames)!;
 
 function viaCallback(decoder: Decoder, input: Buffer, options: Options): Promise<Buffer> {
@@ -264,7 +265,8 @@ describe("zstd frames with rejectGarbageAfterEnd: true", () => {
     const input = Buffer.concat([a, skippable(0x184d2a50), junk]);
     await assertFails(zstd, input, reject, trailingJunk);
     await assertDecodes(zstd, input, undefined, "a");
-    await assertFails(zstd, junk, reject, { name: "Error", code: "ZSTD_error_prefix_unknown" });
+    const unknownPrefix = { name: "Error", code: "ZSTD_error_prefix_unknown" };
+    await assertFails(zstd, junk, reject, unknownPrefix);
   });
 });
 
@@ -327,8 +329,31 @@ describe("validation", () => {
         assert.strictEqual(decoder.sync(Buffer.concat([decoder.compress("a"), zeros]), options).toString(), "a");
       }
       const [member, frame] = [zlib.gzipSync("b"), zlib.zstdCompressSync("b")];
-      assert.strictEqual(zlib.gunzipSync(Buffer.concat([zlib.gzipSync("a"), member]), options).toString(), "ab");
+      assert.strictEqual(gunzip.sync(Buffer.concat([gunzip.compress("a"), member]), options).toString(), "ab");
       assert.strictEqual(zstd.sync(Buffer.concat([zstd.compress("a"), frame, junk]), options).toString(), "ab");
+    }
+  });
+
+  // Node.js reads the option with a property get, so a key that `for...in` or a spread does not see counts too.
+  test("an option that is inherited, not enumerable or an accessor of a class counts", async () => {
+    const kept = (value: unknown): Options[] => [
+      Object.create({ rejectGarbageAfterEnd: value }),
+      Object.defineProperty({}, "rejectGarbageAfterEnd", { value }),
+      new (class {
+        get rejectGarbageAfterEnd() {
+          return value;
+        }
+      })(),
+    ];
+    const invalid = { name: "TypeError", code: "ERR_INVALID_ARG_TYPE" };
+    for (const decoder of decoders) {
+      const input = Buffer.concat([decoder.compress("a"), junk]);
+      for (const options of kept(true)) await assertFails(decoder, input, options, trailingJunk);
+      for (const options of kept("yes")) {
+        assert.throws(() => decoder.sync(input, options), invalid);
+        assert.throws(() => decoder.callback(input, options, () => {}), invalid);
+        assert.throws(() => decoder.create(options), invalid);
+      }
     }
   });
 

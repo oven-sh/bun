@@ -116,6 +116,23 @@ fn constants_that_hold_one_prototype() {
 }
 
 #[test]
+fn stores_behind_long_rows_of_tests() {
+    for (operator, test, is_replaced) in [
+        ("&&", "!Array.prototype.at", false),
+        ("&&", "Array.prototype.at", true),
+        ("||", "!Array.prototype.at", true),
+    ] {
+        let operands = row("globalThis.a", operator, 15_000);
+        let source = format!("if ({test} {operator} {operands}) Array.prototype.at = f;");
+        with_long(TEST_RUN, &source, |case| {
+            let replaced = case.resolved.replaced_members();
+            let is_listed = replaced.contains(&BuiltinId::ArrayPrototypeAt);
+            assert_eq!(is_listed, is_replaced, "{operator} {test}");
+        });
+    }
+}
+
+#[test]
 fn rows_of_mixed_operators_answer_as_short_ones() {
     let exposes = |source: &str| {
         with_long(PROGRAM, source, |case| {

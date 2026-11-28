@@ -419,6 +419,8 @@ pub(super) struct Evaluated {
     pub(super) is_syntactically_string: bool,
     pub(super) resolved_other_files: bool,
     pub(super) has_external_references: bool,
+    /// The length of the longest text that is written out and that the value is made of.
+    longest_literal: u32,
     /// What of the value a build leaves to the run time: the bits of `aot::enum_constants`. Found
     /// for the members of enums.
     pub(super) run_time_inputs: u8,
@@ -429,6 +431,7 @@ crate::types::follow_struct!(Evaluated {
     is_syntactically_string,
     resolved_other_files,
     has_external_references,
+    longest_literal,
     run_time_inputs,
 });
 
@@ -460,8 +463,8 @@ impl Evaluated {
     }
 }
 
-/// A text that is longer than this, and longer than its file, has no value: members that name one
-/// another twice double it each time.
+/// A text that is longer than its file, and longer than this and the longest literal it is made of
+/// together, has no value: members that name one another twice double it each time.
 const MAX_CONSTANT_TEXT_BYTES: usize = 1 << 20;
 
 /// An expression that `evaluate` has started. It says how to continue once the operand being
@@ -547,6 +550,7 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::String(text) => Evaluated {
                     value: Some(EnumValue::String(text)),
                     is_syntactically_string: true,
+                    longest_literal: self.atoms().bytes(text).len() as u32,
                     ..Evaluated::default()
                 },
                 ExprKind::Template { exprs } => {
@@ -567,6 +571,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     Evaluated {
                         value: Some(EnumValue::String(head)),
+                        longest_literal: self.atoms().bytes(head).len() as u32,
                         ..result
                     }
                 }
@@ -627,8 +632,9 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     Evaluating::Right(op, left) => result = self.evaluate_binary(op, left, result),
                     Evaluating::RightOfText(mut text, left) => {
-                        let is_within_limit = self.is_within_text_limit(file, &text);
                         let joined = self.evaluate_binary(Some(BinOp::Add), left, result);
+                        let longest = joined.longest_literal;
+                        let is_within_limit = self.is_within_text_limit(file, longest, &text);
                         result = match result.value {
                             Some(value) if is_within_limit => {
                                 self.append_constant_text(&mut text, self.constant_text(value));
@@ -653,7 +659,10 @@ impl<'p, 's> Checker<'p, 's> {
                         mut text,
                         result: mut template_result,
                     } => {
-                        let is_within_limit = self.is_within_text_limit(file, &text);
+                        template_result.longest_literal =
+                            template_result.longest_literal.max(result.longest_literal);
+                        let longest = template_result.longest_literal;
+                        let is_within_limit = self.is_within_text_limit(file, longest, &text);
                         let Some(value) = result.value.filter(|_| is_within_limit) else {
                             result = Evaluated {
                                 is_syntactically_string: true,
@@ -699,6 +708,7 @@ impl<'p, 's> Checker<'p, 's> {
                                 is_syntactically_string: false,
                                 resolved_other_files: true,
                                 has_external_references: true,
+                                longest_literal: result.longest_literal,
                                 run_time_inputs: result.run_time_inputs,
                             }
                         } else {
@@ -715,12 +725,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn is_within_text_limit(&self, file: FileId, text: &[u8]) -> bool {
-        text.len() <= MAX_CONSTANT_TEXT_BYTES.max(self.hir(file).text.len())
+    fn is_within_text_limit(&self, file: FileId, longest_literal: u32, text: &[u8]) -> bool {
+        let limit = MAX_CONSTANT_TEXT_BYTES + longest_literal as usize;
+        text.len() <= limit.max(self.hir(file).text.len())
     }
 
     fn with_text(&self, file: FileId, result: Evaluated, text: &[u8]) -> Evaluated {
-        let is_within_limit = self.is_within_text_limit(file, text);
+        let is_within_limit = self.is_within_text_limit(file, result.longest_literal, text);
         Evaluated {
             value: is_within_limit.then(|| EnumValue::String(self.atoms().intern(text))),
             ..result
@@ -744,6 +755,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && op == Some(BinOp::Add),
             resolved_other_files: l.resolved_other_files || r.resolved_other_files,
             has_external_references: l.has_external_references || r.has_external_references,
+            longest_literal: l.longest_literal.max(r.longest_literal),
             run_time_inputs: l.run_time_inputs
                 | r.run_time_inputs
                 | run_time_inputs_of_operator(op, l.value, r.value),

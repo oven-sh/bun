@@ -6,8 +6,8 @@ import { testOneByOne as test } from "./supported";
 
 const isSlowBuild = isDebug || isASAN;
 
-async function check(name: string, text: string) {
-  using dir = tempDir("aot-many-constants", { [name]: text });
+async function check(name: string, text: string, others: Record<string, string> = {}) {
+  using dir = tempDir("aot-many-constants", { [name]: text, ...others });
   await using checked = Bun.spawn({
     cmd: [bunExe(), "check", "--aot", `./${name}`],
     cwd: String(dir),
@@ -41,7 +41,7 @@ test("build time is linear in the number of object literals held by constants of
   const withMany = await processorSecondsOfCheck("main.ts", constants(4 * few));
   reads("four times the constants", withMany / withFew, 8, "times the processor seconds");
   expect(withMany / withFew).toBeLessThan(8);
-}, 240_000);
+});
 
 // For each piece the build read the whole function, the whole loop and every store of the string that the piece goes into.
 test("build time is linear in the number of pieces that are appended to one string", async () => {
@@ -55,7 +55,7 @@ test("build time is linear in the number of pieces that are appended to one stri
   const withMany = await processorSecondsOfCheck("main.js", pieces(4 * few));
   reads("four times the pieces", withMany / withFew, 6, "times the processor seconds");
   expect(withMany / withFew).toBeLessThan(6);
-}, 240_000);
+});
 
 // Each function followed all of the names behind its prototype object, and compared each with those before it.
 test("build time is not cubic in the number of names of one prototype object", async () => {
@@ -108,7 +108,7 @@ test("a call that copies an object of getters does not read the rest of the file
   const ratio = both / (copiesAlone + numbersAlone);
   reads("both together", ratio, 1.3, "times the processor seconds of each alone");
   expect(ratio).toBeLessThan(1.3);
-}, 240_000);
+});
 
 // The text of the last member would be 2 ** 59 letters long.
 test("the members of an enum that name one another twice do not double for ever", async () => {
@@ -116,4 +116,41 @@ test("the members of an enum that name one another twice do not double for ever"
   const { output, exitCode } = await check("main.ts", `enum E { m0 = "x", ${members} }\nconsole.log(E.m1);\n`);
   expect(output).toContain("TS18033");
   expect(exitCode).toBe(1);
+});
+
+test("the member of an enum whose text is a megabyte long has a value, and one that is longer has none", async () => {
+  const doublings = (count: number) => {
+    const members = rows(count, index => `m${index + 1} = m${index} + m${index},`);
+    return check("main.ts", `enum E { m0 = "x", ${members} }\nconsole.log(E.m1);\n`);
+  };
+  const [atLimit, beyond] = await Promise.all([doublings(20), doublings(21)]);
+  expect({ output: atLimit.exitCode ? atLimit.output : "", exitCode: atLimit.exitCode }).toEqual({
+    output: "",
+    exitCode: 0,
+  });
+  expect(beyond.output).toContain("TS18033");
+  expect(beyond.exitCode).toBe(1);
+});
+
+test("a text that is longer than that joins a member in another file, and does not double there", async () => {
+  const text = Buffer.alloc(1_500_000, "t").toString();
+  const others = {
+    "again.ts": 'import { LOGO as L } from "./logo";\nexport const LOGO = L;\n',
+    "logo.ts": `export const LOGO = "${text}";\nexport const enum M { a = LOGO }\n// ${text}${text}\n`,
+  };
+  const imports = 'import { LOGO as B } from "./again";\nimport { M } from "./logo";\n';
+  const [joined, doubled] = await Promise.all([
+    check(
+      "main.ts",
+      `${imports}const enum I { a = "data:" + B, b = \`data:\${B}\`, c = "data:" + M.a }\nconsole.log(I.a.length, I.b.length, I.c.length);\n`,
+      others,
+    ),
+    check("main.ts", `${imports}enum I { a = B, b = a + a }\nconsole.log(I.b);\n`, others),
+  ]);
+  expect({ output: joined.exitCode ? joined.output : "", exitCode: joined.exitCode }).toEqual({
+    output: "",
+    exitCode: 0,
+  });
+  expect(doubled.output).toContain("TS18033");
+  expect(doubled.exitCode).toBe(1);
 });

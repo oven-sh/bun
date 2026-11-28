@@ -471,30 +471,15 @@ describe.concurrent("OTLP/HTTP exporter", () => {
   });
 
   test("exit-time export is bounded by OTEL_BSP_EXPORT_TIMEOUT even when the per-request timeout is longer", async () => {
-    // A collector that accepts but never answers. The request timeout is 20s;
-    // the export deadline (1s, rounded up to the socket timer's granularity)
-    // is what bounds process exit.
-    const socks: any[] = [];
-    using hang = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: {
-        open(s) {
-          socks.push(s);
-        },
-        data() {},
-      },
-    });
-    const started = performance.now();
+    using hang = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
     const { exitCode } = await run(`Bun.otel.tracer("t").startSpan("a").end();`, {
       BUN_OTEL: "1",
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:" + hang.port,
-      OTEL_EXPORTER_OTLP_TIMEOUT: "20000",
-      OTEL_BSP_EXPORT_TIMEOUT: "1000",
+      OTEL_EXPORTER_OTLP_TIMEOUT: "600000",
+      OTEL_BSP_EXPORT_TIMEOUT: "100",
     });
-    expect(performance.now() - started).toBeLessThan(15_000);
     expect(exitCode).toBe(0);
-  }, 30_000);
+  });
 
   test("a start() that throws (bad URL) leaves the previously configured exporters in place", async () => {
     using c = collector();
@@ -1373,7 +1358,7 @@ describe.concurrent("OTLP/HTTP exporter", () => {
       },
     );
     expect(exitCode).toBe(0);
-  }, 20_000);
+  });
 
   test("exports do not take the connections of fetch()", async () => {
     let exports = 0;
@@ -1989,15 +1974,15 @@ describe.concurrent("OTLP/HTTP exporter", () => {
          ipc: took => next.resolve(took),
        });
        let next, seen = "";
-       const buffer = Buffer.alloc(65536);
+       const buffer = Buffer.alloc(65536), filler = Buffer.alloc(4096, "a");
        const slow = [];
        for (let i = 1; i <= 4; i++) {
-         repeat(() => fs.writeSync(fifo, "a"));
+         for (const size of [4096, 1]) repeat(() => fs.writeSync(fifo, filler, 0, size));
          next = Promise.withResolvers();
          child.send("go");
          slow.push((await next.promise) >= 240);
          while (seen.split("boom").length <= i) {
-           repeat(() => (seen += buffer.latin1Slice(0, fs.readSync(fifo, buffer)).replaceAll("a", "")));
+           repeat(() => (seen += buffer.latin1Slice(0, fs.readSync(fifo, buffer)).replace(/a+/g, "")));
            await Bun.sleep(5);
          }
          await Bun.sleep(20); // nothing tells that the writer is idle again

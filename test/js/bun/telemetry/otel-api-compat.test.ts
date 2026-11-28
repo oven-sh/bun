@@ -14,7 +14,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter } from "node:events";
-import { cpSync } from "node:fs";
+import { cpSync, mkdirSync, symlinkSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
@@ -23,6 +23,12 @@ const apiPackageDir = path.dirname(require.resolve("@opentelemetry/api/package.j
 
 /** It has another layout (dist/index.cjs, dist/index.mjs), and `context.attach()`. */
 const api110PackageDir = path.dirname(path.dirname(require.resolve("opentelemetry-api-1.10")));
+
+function linkApi(packageDir: string, ...project: string[]) {
+  const scope = path.join(...project, "node_modules/@opentelemetry");
+  mkdirSync(scope, { recursive: true });
+  symlinkSync(packageDir, path.join(scope, "api"), "junction");
+}
 
 const spans: any[] = [];
 Bun.otel.start({
@@ -324,7 +330,7 @@ describe("@opentelemetry/api", () => {
         console.log(before, metrics.setGlobalMeterProvider({ getMeter() {} }), diag.setLogger(logger), trace.getTracer("t").startSpan("s").isRecording());
       `,
     });
-    cpSync(packageDir, path.join(String(dir), "src/node_modules/@opentelemetry/api"), { recursive: true });
+    linkApi(packageDir, String(dir), "src");
     const outdir = path.join(String(dir), "out");
     await Bun.build({ entrypoints: [path.join(String(dir), "src/index.js")], outdir, target: "bun", minify });
     await using proc = Bun.spawn({
@@ -356,7 +362,7 @@ describe("@opentelemetry/api", () => {
         console.log(require("@opentelemetry/api").metrics.setGlobalMeterProvider({ getMeter() {} }), globalThis[key].version);
       `,
     });
-    cpSync(apiPackageDir, path.join(String(dir), "node_modules/@opentelemetry/api"), { recursive: true });
+    linkApi(apiPackageDir, String(dir));
     await using proc = Bun.spawn({
       cmd: [bunExe(), "index.cjs"],
       env: { ...bunEnv, BUN_OTEL: "1", OTEL_TRACES_EXPORTER: "none" },
@@ -388,7 +394,7 @@ describe("@opentelemetry/api", () => {
         ${sandbox ? `vm.runInContext(text, vm.createContext(${sandbox}))` : `vm.runInThisContext(text)`};
       `,
     });
-    cpSync(apiPackageDir, path.join(String(dir), "src/node_modules/@opentelemetry/api"), { recursive: true });
+    linkApi(apiPackageDir, String(dir), "src");
     const { outputs } = await Bun.build({ entrypoints: [path.join(String(dir), "src/api.js")], format: "iife" });
     const text = await outputs[0].text();
     const older = text.replace("does not match previously registered API v", "All versions must match ");
@@ -413,10 +419,8 @@ describe("@opentelemetry/api", () => {
         console.log(trace.getTracer("t").startSpan("s").isRecording(), metrics.setGlobalMeterProvider({ getMeter() {} }));
       `,
     });
-    cpSync(apiPackageDir, path.join(String(dir), "node_modules/lib/node_modules/@opentelemetry/api"), {
-      recursive: true,
-    });
-    cpSync(api110PackageDir, path.join(String(dir), "node_modules/@opentelemetry/api"), { recursive: true });
+    linkApi(apiPackageDir, String(dir), "node_modules/lib");
+    linkApi(api110PackageDir, String(dir));
     await using proc = Bun.spawn({
       cmd: [bunExe(), "index.js"],
       env: { ...bunEnv, BUN_OTEL: "1", OTEL_TRACES_EXPORTER: "none" },
@@ -550,7 +554,7 @@ describe("@opentelemetry/api", () => {
           console.log(JSON.stringify([before, during, spans.map(s => s.name), trace.getTracer("late").startSpan("c").isRecording()]));
         `,
       });
-      cpSync(apiPackageDir, path.join(String(dir), "node_modules", "@opentelemetry", "api"), { recursive: true });
+      linkApi(apiPackageDir, String(dir));
       await using proc = Bun.spawn({
         cmd: [bunExe(), "index.mjs"],
         env: bunEnv,
@@ -579,7 +583,7 @@ describe("@opentelemetry/api", () => {
         console.log(JSON.stringify([span.isRecording(), attached, trace.getActiveSpan(), metrics.setGlobalMeterProvider({ getMeter() {} })]));
       `,
     });
-    cpSync(api110PackageDir, path.join(String(dir), "node_modules", "@opentelemetry", "api"), { recursive: true });
+    linkApi(api110PackageDir, String(dir));
     await using proc = Bun.spawn({
       cmd: [bunExe(), "index.mjs"],
       env: { ...bunEnv, BUN_OTEL: "1", OTEL_TRACES_EXPORTER: "none" },
@@ -595,9 +599,7 @@ describe("@opentelemetry/api", () => {
       "node_modules/lib/index.js": `module.exports = require("@opentelemetry/api");`,
       "index.js": `console.log(require("lib").metrics.setGlobalMeterProvider({ getMeter() {} }));`,
     });
-    cpSync(apiPackageDir, path.join(String(dir), "node_modules/lib/node_modules/@opentelemetry/api"), {
-      recursive: true,
-    });
+    linkApi(apiPackageDir, String(dir), "node_modules/lib");
     await using proc = Bun.spawn({
       cmd: [bunExe(), "index.js"],
       env: { ...bunEnv, BUN_OTEL: "1", OTEL_TRACES_EXPORTER: "none" },

@@ -1307,8 +1307,11 @@ describe("memory", () => {
   test("the collector is told what abandoned spans hold", () => {
     const big = Buffer.alloc(1 << 20, "a").toString();
     const before = heapStats().objectTypeCounts.Span ?? 0;
-    for (let i = 0; i < 300; i++) tracer.startSpan("abandoned").setAttribute("k", big);
-    expect(heapStats().objectTypeCounts.Span - before).toBeLessThan(200);
+    let made = 0;
+    do {
+      for (const end = made + 20; made < end; made++) tracer.startSpan("abandoned").setAttribute("k", big);
+    } while (made < 300 && heapStats().objectTypeCounts.Span - before === made);
+    expect(made).toBeLessThan(200);
   });
 
   test("nested activations do not keep the spans they replaced", async () => {

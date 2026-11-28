@@ -1829,6 +1829,10 @@ pub mod node {
 
     /// An unbounded multi-producer-(non blocking)-multi-consumer queue of Node pointers.
     pub(crate) struct Queue {
+        // An address and two flags, not an `AtomicPtr`. `push` links to the address it loaded, and
+        // its compare-exchange also succeeds when that node was freed and a new one was pushed at
+        // the same address. The link must lead to the new node, which a pointer with the provenance
+        // of the freed one does not (rust-lang/unsafe-code-guidelines#480).
         stack: AtomicUsize,
         // `cache` is only mutated through `&self` while
         // `IS_CONSUMING` is held. `Cell` gives interior mutability without an
@@ -1879,6 +1883,12 @@ pub mod node {
                 let mut new_stack = head.as_ptr() as usize;
                 debug_assert!(new_stack & !Self::PTR_MASK == 0);
                 new_stack |= stack & !Self::PTR_MASK;
+
+                #[cfg(test)]
+                if let Some(mut hook) = tests::BEFORE_PUSH_EXCHANGE.take() {
+                    hook(self);
+                    tests::BEFORE_PUSH_EXCHANGE.set(Some(hook));
+                }
 
                 // Push to the stack with a release barrier for the consumer to see the proper list links.
                 match self.stack.compare_exchange_weak(
@@ -2323,10 +2333,13 @@ pub mod node {
     mod tests {
         use super::*;
         use core::cell::Cell;
+        use std::rc::Rc;
 
         std::thread_local! {
             /// Runs once in `consume`, where another thread's push finds the queue still held.
             pub(super) static AFTER_LAST_POP: Cell<Option<Box<dyn FnOnce(&Queue)>>> = const { Cell::new(None) };
+            /// Runs in `push` before each compare-exchange, where another thread can run. A `push` that it makes does not run it.
+            pub(super) static BEFORE_PUSH_EXCHANGE: Cell<Option<Box<dyn FnMut(&Queue)>>> = const { Cell::new(None) };
         }
 
         fn list_of(node: NonNull<Node>) -> List {
@@ -2362,6 +2375,52 @@ pub mod node {
             let stole = buffer.consume(&queue).unwrap();
             assert_eq!((stole.node, stole.pushed), (first, true));
             assert_eq!(buffer.consume(&queue).unwrap().node, late);
+        }
+
+        /// Each time `push` is before its compare-exchange, a worker takes the node on top, its
+        /// owner frees it, and a new node is pushed. The compare-exchange succeeds when the new node
+        /// has the address of the freed one. The link that `push` wrote then leads to a node that
+        /// did not exist when it was written.
+        #[test]
+        fn push_links_to_the_node_that_took_the_address_of_a_freed_one() {
+            fn on_heap() -> NonNull<Node> {
+                NonNull::from(Box::leak(Box::default()))
+            }
+            fn free(node: NonNull<Node>) {
+                // SAFETY: the node came from `on_heap` and the queue gave it up.
+                drop(unsafe { Box::from_raw(node.as_ptr()) });
+            }
+            let queue = Queue::default();
+            let top = Rc::new(Cell::new(on_heap()));
+            queue.push(&list_of(top.get()));
+
+            let tries_left = Rc::new(Cell::new(1000));
+            BEFORE_PUSH_EXCHANGE.set(Some(Box::new({
+                let (top, tries_left) = (top.clone(), tries_left.clone());
+                move |queue| {
+                    if tries_left.get() == 0 {
+                        return;
+                    }
+                    tries_left.set(tries_left.get() - 1);
+                    assert_eq!(queue.pop_one(), Some(top.get()));
+                    free(top.get());
+                    top.set(on_heap());
+                    queue.push(&list_of(top.get()));
+                }
+            })));
+            let mine = on_heap();
+            queue.push(&list_of(mine));
+            BEFORE_PUSH_EXCHANGE.take();
+            // Miri gives a freed address to about every second allocation. An allocator that
+            // never does leaves nothing to check.
+            assert!(!cfg!(miri) || tries_left.get() > 0);
+
+            assert_eq!(queue.pop_one(), Some(mine));
+            // Through the link that `push` wrote before its compare-exchange.
+            assert_eq!(queue.pop_one(), Some(top.get()));
+            assert_eq!(queue.pop_one(), None);
+            free(mine);
+            free(top.get());
         }
     }
 }

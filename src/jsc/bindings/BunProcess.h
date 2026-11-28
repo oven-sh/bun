@@ -36,6 +36,9 @@ class Process : public WebCore::JSEventEmitter {
     WriteBarrier<JSObject> m_onWarning;
     // A function of the library: it hands native code what it kept for a tick. No tick runs once the process exits.
     WriteBarrier<JSObject> m_runsWhenProcessExits;
+    // 'message' events that arrived with no listener, as message and handle in turn. Node's kPendingMessages.
+    WriteBarrier<JSArray> m_pendingIpcMessages;
+    bool m_pendingIpcReplayQueued = false;
 
     void installDefaultWarningListener(JSC::VM&);
 
@@ -83,6 +86,12 @@ public:
     void emitOnNextTick(Zig::GlobalObject* globalObject, ASCIILiteral eventName, JSValue event);
 
     JSObject* ensureOnWarning(Zig::GlobalObject*);
+
+    void addPendingIpcMessage(Zig::GlobalObject*, JSValue message, JSValue handle);
+    // Replays the pending messages on the next tick, once a 'message' listener can take them.
+    void queuePendingIpcReplay(Zig::GlobalObject*);
+    void replayPendingIpcMessages(Zig::GlobalObject*);
+    void dropPendingIpcMessages() { m_pendingIpcMessages.clear(); }
 
     static JSValue emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance);
     static JSValue emitWarning(JSC::JSGlobalObject* lexicalGlobalObject, JSValue warning, JSValue type, JSValue code, JSValue ctor);

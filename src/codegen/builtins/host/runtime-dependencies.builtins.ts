@@ -25,6 +25,7 @@ import {
   randomIntCallbackCell,
   readsWindowSizeCell,
   releaseCell,
+  replaysChannelMessagesCell,
   reportsExceptionCell,
   resetsEnvironmentValueCell,
   sendsOverChannelCell,
@@ -711,6 +712,13 @@ const nativeCalls = [
         onBehalfOf: ["process.nextTick"],
         calls: nextTickMaker,
       },
+      // A 'message' that no listener took waits for one. The tick after a listener is added hands the waiting ones out.
+      {
+        file: inBindings("BunProcess.cpp"),
+        caller: "Process::queuePendingIpcReplay",
+        onBehalfOf: channelUsers,
+        calls: queuedByNativeCode(replaysChannelMessagesCell),
+      },
       {
         file: inBindings("webcore/JSEventListener.cpp"),
         caller: "jsFunctionEmitUncaughtExceptionNextTick",
@@ -985,6 +993,15 @@ export default b.declarations(
       implementation: b.hostCall,
     },
   ),
+  // It emits on `process` each 'message' that waited for a listener.
+  b.hostFunction(replaysChannelMessagesCell, "BunProcess.cpp", "jsFunction_replayPendingIpcMessages", {
+    args: {},
+    returns: b.undefined,
+    capability: "js",
+    throws: true,
+    uses: {},
+    implementation: b.hostCall,
+  }),
   // It calls what it finds as process.emit, with its own operands.
   b.hostFunction(emitsProcessEventCell, "BunProcess.cpp", "Process_functionEmitHelper", {
     args: { operands: b.any.rest },

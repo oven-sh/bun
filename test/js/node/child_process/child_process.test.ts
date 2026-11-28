@@ -220,6 +220,105 @@ describe("fork() IPC", () => {
     });
     expect(exitCode).toBe(0);
   });
+
+  // Node keeps a 'message' that arrives while there is no listener, and emits it on the tick after
+  // one is added (kPendingMessages in lib/internal/child_process.js). An 'internalMessage' is never
+  // kept, so it tells the receiving side that "early" has arrived.
+  describe.each(["json", "advanced"] as const)("a 'message' with no listener yet (%s)", serialization => {
+    it("reaches a listener that the child adds later", async () => {
+      using dir = tempDir("ipc-pending-child", {
+        "child.js": `
+          process.channel.ref();
+          process.on("internalMessage", message => {
+            if (message.cmd !== "NODE_listen") return;
+            process.on("message", message => {
+              console.log(message);
+              if (message === "late") process.disconnect();
+            });
+            process.send("listening");
+          });
+          process.send("ready");
+        `,
+      });
+      const child = fork(path.join(String(dir), "child.js"), {
+        stdio: ["ignore", "pipe", "inherit", "ipc"],
+        serialization,
+      });
+      try {
+        child.on("message", message => {
+          if (message === "listening") child.send("late");
+        });
+        child.send("early");
+        child.send({ cmd: "NODE_listen" });
+
+        let stdout = "";
+        for await (const chunk of child.stdout!) stdout += chunk;
+        expect(stdout).toBe("early\nlate\n");
+      } finally {
+        if (child.connected) child.disconnect();
+        child.kill();
+      }
+    });
+
+    it("reaches a listener that the parent adds later", async () => {
+      using dir = tempDir("ipc-pending-parent", {
+        "child.js": `
+          process.on("message", message => {
+            if (message === "go") process.send("late");
+          });
+          process.send("early");
+          process.send({ cmd: "NODE_listen" });
+        `,
+      });
+      const child = fork(path.join(String(dir), "child.js"), { serialization });
+      try {
+        const received: unknown[] = [];
+        const { promise, resolve } = Promise.withResolvers<void>();
+        child.on("internalMessage", message => {
+          if (message.cmd !== "NODE_listen") return;
+          child.on("message", message => {
+            received.push(message);
+            if (message === "late") resolve();
+          });
+          child.send("go");
+        });
+        await promise;
+        expect(received).toEqual(["early", "late"]);
+      } finally {
+        if (child.connected) child.disconnect();
+        child.kill();
+      }
+    });
+
+    // The listener is added in the check phase, and the message can arrive in the poll before it.
+    it("reaches a child that sends first and listens from setImmediate", async () => {
+      using dir = tempDir("ipc-pending-immediate", {
+        "child.js": `
+          process.send("ready");
+          setImmediate(() => {
+            process.on("message", message => {
+              console.log(message);
+              process.disconnect();
+            });
+          });
+        `,
+      });
+      const child = fork(path.join(String(dir), "child.js"), {
+        stdio: ["ignore", "pipe", "inherit", "ipc"],
+        serialization,
+      });
+      try {
+        child.send("fork-time");
+
+        let stdout = "";
+        for await (const chunk of child.stdout!) stdout += chunk;
+        expect(stdout).toBe("fork-time\n");
+      } finally {
+        if (child.connected) child.disconnect();
+        child.kill();
+      }
+    });
+  });
 });
 
 describe("spawn()", () => {

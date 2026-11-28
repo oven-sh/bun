@@ -1677,6 +1677,14 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
 static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
 {
     if (Bun__isMainThreadVM()) {
+        if (isAdded) {
+            // Node replays on the tick after any listener is added:
+            // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L726-L742
+            auto* global = defaultGlobalObject(eventEmitter.scriptExecutionContext()->jsGlobalObject());
+            if (global->hasProcessObject())
+                global->processObject()->queuePendingIpcReplay(global);
+        }
+
         if (eventName == "memoryPressure") {
             auto* global = eventEmitter.scriptExecutionContext()->jsGlobalObject();
             if (isAdded) {
@@ -4936,6 +4944,7 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_cachedCwd);
     visitor.append(thisObject->m_onWarning);
     visitor.append(thisObject->m_runsWhenProcessExits);
+    visitor.append(thisObject->m_pendingIpcMessages);
 
     thisObject->m_cpuUsageStructure.visit(visitor);
     thisObject->m_resourceUsageStructure.visit(visitor);
@@ -6218,6 +6227,79 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
         args.append(message);
         args.append(JSValue::decode(handle));
         process->wrapped().emit(ident, args);
+    } else if (ident == vm.propertyNames->message) {
+        // Node keeps a 'message' that has no listener and emits it after one is added:
+        // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L954-L964
+        process->addPendingIpcMessage(global, message, JSValue::decode(handle));
+    }
+}
+
+void Process::addPendingIpcMessage(Zig::GlobalObject* globalObject, JSValue message, JSValue handle)
+{
+    // Node keeps the list on the channel, so a closed channel has none.
+    if (!JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__GlobalObject__connectedIPC>(globalObject))
+        return;
+
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSArray* pending = m_pendingIpcMessages.get();
+    if (!pending) {
+        pending = JSC::constructEmptyArray(globalObject, nullptr);
+        if (!pending) [[unlikely]] {
+            CLEAR_IF_EXCEPTION(scope);
+            return;
+        }
+        m_pendingIpcMessages.set(vm, this, pending);
+    }
+    pending->push(globalObject, message);
+    CLEAR_IF_EXCEPTION(scope);
+    pending->push(globalObject, handle.isEmpty() ? jsUndefined() : handle);
+    CLEAR_IF_EXCEPTION(scope);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunction_replayPendingIpcMessages, (JSC::JSGlobalObject * lexicalGlobalObject, CallFrame*))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    globalObject->processObject()->replayPendingIpcMessages(globalObject);
+    return JSValue::encode(jsUndefined());
+}
+
+void Process::queuePendingIpcReplay(Zig::GlobalObject* globalObject)
+{
+    if (!m_pendingIpcMessages || m_pendingIpcReplayQueued)
+        return;
+    m_pendingIpcReplayQueued = true;
+    auto& vm = JSC::getVM(globalObject);
+    auto* func = JSFunction::create(vm, globalObject, 0, ""_s, jsFunction_replayPendingIpcMessages, JSC::ImplementationVisibility::Private);
+    queueNextTick(globalObject, func);
+}
+
+void Process::replayPendingIpcMessages(Zig::GlobalObject* globalObject)
+{
+    m_pendingIpcReplayQueued = false;
+    JSArray* pending = m_pendingIpcMessages.get();
+    if (!pending)
+        return;
+    if (!JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__GlobalObject__connectedIPC>(globalObject)) {
+        m_pendingIpcMessages.clear();
+        return;
+    }
+
+    auto& vm = JSC::getVM(globalObject);
+    auto ident = vm.propertyNames->message;
+    if (!wrapped().hasEventListeners(ident))
+        return;
+
+    m_pendingIpcMessages.clear();
+    JSC::EnsureStillAliveScope keepPending(pending);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    unsigned length = pending->length();
+    for (unsigned i = 0; i + 1 < length; i += 2) {
+        JSC::MarkedArgumentBuffer args;
+        args.append(pending->getIndexQuickly(i));
+        args.append(pending->getIndexQuickly(i + 1));
+        wrapped().emit(ident, args);
+        RETURN_IF_EXCEPTION(scope, );
     }
 }
 
@@ -6225,6 +6307,7 @@ extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
 {
     auto* process = global->processObject();
     auto& vm = JSC::getVM(global);
+    process->dropPendingIpcMessages();
     auto ident = Identifier::fromString(vm, "disconnect"_s);
     if (process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;

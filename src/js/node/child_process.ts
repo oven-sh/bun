@@ -1544,6 +1544,9 @@ class ChildProcess extends EventEmitter {
       if (has_ipc) {
         this.send = this.#send;
         this.disconnect = this.#disconnect;
+        this.on("newListener", () => {
+          if (this.#pendingMessages !== undefined) process.nextTick(() => this.#replayPendingMessages());
+        });
         this.channel = new Control();
         Object.defineProperty(this, "_channel", {
           get() {
@@ -1599,8 +1602,30 @@ class ChildProcess extends EventEmitter {
     }
   }
 
+  // Node keeps a 'message' that has no listener and emits it on the tick after one is added:
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L954-L964
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L726-L742
+  // Each message is followed by its handle.
+  #pendingMessages: unknown[] | undefined;
+
   #emitIpcMessage(message, _, handle) {
-    this.emit(isInternalIpcMessage(message) ? "internalMessage" : "message", message, handle);
+    if (isInternalIpcMessage(message)) {
+      this.emit("internalMessage", message, handle);
+    } else if (this.listenerCount("message")) {
+      this.emit("message", message, handle);
+    } else {
+      (this.#pendingMessages ??= []).push(message, handle);
+    }
+  }
+
+  #replayPendingMessages() {
+    const messages = this.#pendingMessages;
+    if (messages === undefined || !this.connected || !this.listenerCount("message")) return;
+    const { length } = messages;
+    for (let i = 0; i < length; i += 2) {
+      this.emit("message", messages[i], messages[i + 1]);
+    }
+    this.#pendingMessages = undefined;
   }
 
   #send(message: unknown, handle?, options?, callback?: (error: Error | null) => unknown) {
@@ -1654,6 +1679,7 @@ class ChildProcess extends EventEmitter {
       return;
     }
     $assert(!this.connected);
+    this.#pendingMessages = undefined;
     process.nextTick(() => this.emit("disconnect"));
     process.nextTick(() => this.#maybeClose());
   }

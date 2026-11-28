@@ -60,6 +60,7 @@ export const formatsStackCell = "Error.formatsStack";
 export const reportsExceptionCell = "EventListener.reportsException";
 export const flushesDirectStreamCell = "DirectStreamController.flushesAtEndOfTick";
 export const emitsProcessEventCell = "Process.emitsEvent";
+export const replaysChannelMessagesCell = "Process.replaysChannelMessages";
 // The callbacks that crypto.randomInt was handed, which it queues with process.nextTick.
 export const randomIntCallbackCell = "NodeCrypto.randomIntCallback";
 // The functions that process.send and process.disconnect hold in a process that was started with a channel.

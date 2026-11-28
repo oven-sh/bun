@@ -1,0 +1,386 @@
+{
+ "repro/order.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "repro/close-order.js": {
+  "node": "close,timeout",
+  "pr2c": "close,timeout"
+ },
+ "p/beforeexit.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "p/c2.js": {
+  "node": "close,timeout",
+  "pr2c": "timeout"
+ },
+ "p/c3.js": {
+  "node": "immediate,close,timeout2",
+  "pr2c": "close,immediate,timeout2"
+ },
+ "p/c4.js": {
+  "node": "immediate,close",
+  "pr2c": "close,immediate"
+ },
+ "p/c5.js": {
+  "node": "close,timeout",
+  "pr2c": "close,timeout"
+ },
+ "p/c6.js": {
+  "node": "server-close,ss-close,client-close,timeout",
+  "pr2c": "server-close,client-close,ss-close,timeout"
+ },
+ "p/cluster-cjs.js": {
+  "node": "message:fork-time,immediate",
+  "pr2c": "immediate,message:fork-time"
+ },
+ "p/cluster-esm.mjs": {
+  "node": "message:fork-time,immediate",
+  "pr2c": "immediate,message:fork-time"
+ },
+ "p/fetchcb.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "p/http.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "p/ka.js": {
+  "node": "socket hang up; in handler sockets=1; in 1ms timer sockets=undefined total=0",
+  "pr2c": "socket hang up; in handler sockets=1; in 1ms timer sockets=undefined total=0"
+ },
+ "p/p1.js": {
+  "node": "immediate,timeout x4 ~ timeout,immediate x1",
+  "pr2c": "immediate,timeout"
+ },
+ "p/p1b.js": {
+  "node": "timeout,immediate",
+  "pr2c": "immediate,timeout"
+ },
+ "p/p4.js": {
+  "node": "timeout,immediate2",
+  "pr2c": "timeout,immediate2"
+ },
+ "p/p5.js": {
+  "node": "immediate,timeout2",
+  "pr2c": "immediate,timeout2"
+ },
+ "p/p6.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "p/p7.js": {
+  "node": "timeout,pool",
+  "pr2c": "timeout,pool"
+ },
+ "p/p8.js": {
+  "node": "immediate,connect",
+  "pr2c": "immediate,connect"
+ },
+ "p/pair.js": {
+  "node": "",
+  "pr2c": ""
+ },
+ "p/rej-imm.js": {
+  "node": " [exit 1   setImmediate(() => { Promise.reject(new Error('rejected in an immedi]",
+  "pr2c": " [exit 1 3 |   setImmediate(() => { Promise.reject(new Error('rejected in an im]"
+ },
+ "p/rej.js": {
+  "node": "unhandled: rejected in a timer,data",
+  "pr2c": "unhandled: rejected in a timer,data"
+ },
+ "p/serve.js": {
+  "node": " [exit 1 ReferenceError: Bun is not defined]",
+  "pr2c": "immediate,timeout"
+ },
+ "p/tunnel.js": {
+  "node": "client got ping|server end",
+  "pr2c": "client got ping|server end"
+ },
+ "p/tunnel2.js": {
+  "node": "client got ping|server end",
+  "pr2c": "client got ping|server end"
+ },
+ "p/unref-imm.js": {
+  "node": "unref,immediate,unref-immediate,unref-timeout",
+  "pr2c": "unref,immediate,unref-timeout"
+ },
+ "p/unref.js": {
+  "node": "unref,timeout",
+  "pr2c": "unref,timeout"
+ },
+ "p/worker.js": {
+  "node": "msg-immediate,msg-timeout,io-immediate,io-timeout",
+  "pr2c": "msg-immediate,msg-timeout,io-immediate,io-timeout"
+ },
+ "p/zero.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "p/ipc-parent.js ipc-child-a.js": {
+  "node": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "pr2c": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "p/ipc-parent.js ipc-child-b.js": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "pr2c": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "p/ipc-parent.js ipc-child-c.js": {
+  "node": "[\"timer\",\"message:fork-time\"] exit=0",
+  "pr2c": "[\"timer\"] exit=null"
+ },
+ "p/ipc-parent.js ipc-child-d.js": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "pr2c": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "p/ipc-parent.js ipc-child-e.mjs": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "pr2c": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "p/ipc-parent.js ipc-child-f.mjs": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "pr2c": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "layers/cc1.js": {
+  "node": "imm1,timeout,io,imm2,immP",
+  "pr2c": "imm1,timeout,io,imm2,immP"
+ },
+ "layers/cc2.js": {
+  "node": "close,timeout,pool",
+  "pr2c": "close,timeout,pool"
+ },
+ "layers/cc3.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "probe-hybrid/als-close.js": {
+  "node": "close store=create",
+  "pr2c": "close store=destroy"
+ },
+ "probe-hybrid/child-stdout-close.js": {
+  "node": "end,immediate,stdout-close,timeout,child-close",
+  "pr2c": "end,stdout-close,immediate,timeout,child-close"
+ },
+ "probe-hybrid/exit-first-imm.js": {
+  "node": "[]",
+  "pr2c": "[\"exit:0\",\"close:0\"]"
+ },
+ "probe-hybrid/exit-imm-io.js": {
+  "node": "[\"exit:0\"]",
+  "pr2c": "[\"exit:0\"]"
+ },
+ "probe-hybrid/exit-imm-timer.js": {
+  "node": "[]",
+  "pr2c": "[]"
+ },
+ "probe-hybrid/mp-close.js": {
+  "node": "immediate,port-close,timeout",
+  "pr2c": "port-close,immediate,timeout"
+ },
+ "probe-hybrid/par-imm-timer-slow.js": {
+  "node": "[\"early\"]",
+  "pr2c": "[]"
+ },
+ "probe-hybrid/par-imm-timer.js": {
+  "node": "[\"early\"]",
+  "pr2c": "[]"
+ },
+ "probe-hybrid/par-imm-top-slow.js": {
+  "node": "[\"early\"]",
+  "pr2c": "[\"early\"]"
+ },
+ "probe-hybrid/par-imm-top.js": {
+  "node": "[\"early\"]",
+  "pr2c": "[\"early\"]"
+ },
+ "probe-hybrid/par-late.js": {
+  "node": "[\"early\"]",
+  "pr2c": "[]"
+ },
+ "probe-hybrid/par-msg-phase.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "probe-hybrid/reset.js": {
+  "node": "immediate,close,timeout",
+  "pr2c": "close,immediate,timeout"
+ },
+ "probe-hybrid/srvhold.js": {
+  "node": "server-close,timeout,immediate,beforeExit",
+  "pr2c": "server-close,immediate,timeout,beforeExit"
+ },
+ "probe-hybrid/tls-wrap-close.js": {
+  "node": "immediate,raw-close,tls-close,timeout",
+  "pr2c": "raw-close,tls-close,immediate,timeout"
+ },
+ "probe-hybrid/tls-wrap-trace.js": {
+  "node": "at Socket.done (node:internal/tls/wrap:674:7)|at Object.onceWrapper (node:events:631:12)|at Socket.emit (node:events:521:24)|at TCP.<anonymous> (node:net:350:12)",
+  "pr2c": "Error|at <anonymous> (/tmp/probe-hybrid/tls-wrap-trace.js:8:57)|at emit (node:events:154:22)|at emitClose (node:net:3405:12)"
+ },
+ "blast-hybrid/als-close.js": {
+  "node": "close sees connect",
+  "pr2c": "close sees destroy"
+ },
+ "blast-hybrid/tls-in-tls-abort.js": {
+  "node": "immediate,outer-close,inner-close,timeout",
+  "pr2c": "outer-close,inner-close,immediate,timeout"
+ },
+ "blast-hybrid/tls-in-tls-path.js": {
+  "node": "inner._handle=object,outer-close,inner-close,outer-close-late",
+  "pr2c": "inner._handle=object,outer-close,outer-close-late,inner-close"
+ },
+ "blast-hybrid/tls-transport-abort.js": {
+  "node": "immediate,raw-close,tls-close,timeout",
+  "pr2c": "raw-close,tls-close,immediate,timeout"
+ },
+ "blast-hybrid/tls-transport-close.js": {
+  "node": "immediate,raw-close,tls-close,timeout",
+  "pr2c": "raw-close,tls-close,immediate,timeout"
+ },
+ "blast-hybrid/tls-transport-handle.js": {
+  "node": "raw._handle: object tls._handle: object|raw-close@after-immediate,tls-close@after-immediate",
+  "pr2c": "raw._handle: object tls._handle: object|raw-close@sync,tls-close@after-nextTick"
+ },
+ "blast-hybrid/wrap-destroy.js": {
+  "node": "raw close@after-immediate,close@after-immediate",
+  "pr2c": "raw close@after-nextTick,close@after-nextTick"
+ },
+ "blast-hybrid/wrap-eof.js": {
+  "node": " [exit 1       throw er; // Unhandled 'error' event]",
+  "pr2c": "raw close,close"
+ },
+ "blast-hybrid/wrap-reset.js": {
+  "node": " [exit 1 TypeError [ERR_INVALID_HANDLE_TYPE]: This handle type cannot be sent]",
+  "pr2c": "raw close@after-nextTick,close@after-nextTick"
+ },
+ "lane-ref/lifo.js": {
+  "node": "immediate,closeT,close2,close1,close0,timeout",
+  "pr2c": "close0,close1,close2,immediate,closeT,timeout"
+ },
+ "lane-ref/dgram-probe.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "lane-ref/exit-probe.js": {
+  "node": "immediate,timeout",
+  "pr2c": "immediate,timeout"
+ },
+ "candidates/hop.js": {
+  "node": "B-after-recv",
+  "pr2c": "B-after-recv"
+ },
+ "candidates/hop.js task": {
+  "node": "B-after-recv",
+  "pr2c": "B-after-recv"
+ },
+ "probe-fixes/n1.js": {
+  "node": "immediate,connect",
+  "pr2c": "immediate,connect"
+ },
+ "probe-fixes/n1b.js": {
+  "node": "immediate,connect",
+  "pr2c": "immediate,connect"
+ },
+ "probe-fixes/pool-timer-io.js": {
+  "node": "timeout,io",
+  "pr2c": "io,timeout"
+ },
+ "probe-fixes/rej-io-imm.js": {
+  "node": "unhandledRejection:made-in-io,immediate,caught exit=0",
+  "pr2c": "unhandledRejection:made-in-io,immediate,caught exit=0"
+ },
+ "probe-fixes/rej-io-timer.js": {
+  "node": "unhandledRejection:made-in-io,timeout,caught exit=0",
+  "pr2c": "timeout,caught exit=0"
+ },
+ "probe-fixes/hop-n2.js": {
+  "node": "B-after-recv",
+  "pr2c": "B-after-recv"
+ },
+ "probe-fixes/ipc-parent.js ipc-child-a2.js": {
+  "node": "[\"immediate2\",\"message:fork-time\"] exit=0",
+  "pr2c": "[\"immediate2\"] exit=null"
+ },
+ "probe-fixes/ipc-parent.js ipc-child-g.js": {
+  "node": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "pr2c": "[\"immediate\"] exit=null"
+ },
+ "probe-fixes/ipc-parent.js ipc-child-h.js": {
+  "node": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "pr2c": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "refute-br/err-imm.js": {
+  "node": "exit 1 [exit 1       throw er; // Unhandled 'error' event]",
+  "pr2c": "exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:33885] x1 ~ exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:38425] x1 ~ exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:46805] x1 ~ exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:46047] x1 ~ exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:37969] x1"
+ },
+ "refute-br/err-imm2.js": {
+  "node": "timer: net.connect + setImmediate(attach error listener)|UNCAUGHT ECONNREFUSED|exit 1|exit 1 [exit 1       throw er; // Unhandled 'error' event]",
+  "pr2c": "UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:33859] x1 ~ UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:33531] x1 ~ UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:42371] x1 ~ UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:33891] x1 ~ UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:34729] x1"
+ },
+ "refute-br/mp-io.js": {
+  "node": "immediate,message",
+  "pr2c": "immediate,message"
+ },
+ "refute-br/mp-task.js": {
+  "node": "imm1,message,imm2",
+  "pr2c": "imm1,message,imm2"
+ },
+ "refute-br/mp1.js": {
+  "node": "imm1,message,imm2",
+  "pr2c": "imm1,message,imm2"
+ },
+ "refute-br/mp2.js": {
+  "node": "imm1,message,imm2",
+  "pr2c": "imm1,message,imm2"
+ },
+ "refute-br/mp3.js": {
+  "node": "imm1,message,imm2",
+  "pr2c": "imm1,message,imm2"
+ },
+ "refute-br/mp1-esm.mjs": {
+  "node": "imm1,message,imm2",
+  "pr2c": "imm1,message,imm2"
+ },
+ "refute-br/rej-connect.js": {
+  "node": " [exit 1 ReferenceError: Bun is not defined]",
+  "pr2c": "unhandledRejection,immediate,rejectionHandled"
+ },
+ "refute-br/rej-io-nolistener.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "pr2c": "immediate [exit 1 6 |     const p = Promise.reject(new Error('boom'));]"
+ },
+ "refute-br/rej-io.js": {
+  "node": "unhandledRejection,immediate,rejectionHandled",
+  "pr2c": "unhandledRejection,immediate,rejectionHandled"
+ },
+ "refute-br/rej-io2.js": {
+  "node": "unhandledRejection,immediate,rejectionHandled",
+  "pr2c": "unhandledRejection,immediate,rejectionHandled"
+ },
+ "refute-br/rej-io3.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "pr2c": " [exit 1 6 |     const p = Promise.reject(new Error('boom'));]"
+ },
+ "refute-br/rej-io4.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "pr2c": " [exit 1 7 |     const p = Promise.reject(new Error('boom'));]"
+ },
+ "refute-br/rej-timer-nolistener.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "pr2c": ""
+ },
+ "refute-br/rej-timer.js": {
+  "node": "unhandledRejection,timeout,rejectionHandled",
+  "pr2c": "timeout"
+ },
+ "refute-br/t1.js": {
+  "node": "main|timeout|immediate",
+  "pr2c": "main|immediate|timeout"
+ },
+ "refute-br/ipc-parent.js ipc-child-sendfirst.js": {
+  "node": "[1,2] ok",
+  "pr2c": "[1,2] ok"
+ }
+}

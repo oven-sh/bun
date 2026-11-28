@@ -1,0 +1,12 @@
+const { getEventLoopStats } = require("bun:internal-for-testing");
+const mode = process.argv[2];
+const s0 = getEventLoopStats().iteration;
+process.on("exit", () => console.log(mode, "polls from script start to exit:", getEventLoopStats().iteration - s0));
+if (mode === "imm") setImmediate(() => {});
+if (mode === "imm-chain3") setImmediate(() => setImmediate(() => setImmediate(() => {})));
+if (mode === "timer0") setTimeout(() => {}, 0);
+if (mode === "timer1") setTimeout(() => {}, 1);
+if (mode === "stat") require("fs").stat(__filename, () => {});
+if (mode === "stat-imm") require("fs").stat(__filename, () => setImmediate(() => {}));
+if (mode === "nexttick") process.nextTick(() => {});
+if (mode === "promise") Promise.resolve().then(() => {});

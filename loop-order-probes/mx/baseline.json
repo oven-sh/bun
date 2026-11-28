@@ -1,0 +1,482 @@
+{
+ "repro/order.js": {
+  "node": "immediate,timeout",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "repro/close-order.js": {
+  "node": "close,timeout",
+  "main": "timeout",
+  "port": "close,timeout"
+ },
+ "p/beforeexit.js": {
+  "node": "immediate,timeout",
+  "main": "immediate,timeout",
+  "port": "immediate,timeout"
+ },
+ "p/c2.js": {
+  "node": "close,timeout",
+  "main": "timeout",
+  "port": "timeout"
+ },
+ "p/c3.js": {
+  "node": "immediate,close,timeout2",
+  "main": "close,immediate,timeout2",
+  "port": "close,immediate,timeout2"
+ },
+ "p/c4.js": {
+  "node": "immediate,close",
+  "main": "close,immediate",
+  "port": "close,immediate"
+ },
+ "p/c5.js": {
+  "node": "close,timeout",
+  "main": "timeout",
+  "port": "close,timeout"
+ },
+ "p/c6.js": {
+  "node": "server-close,ss-close,client-close,timeout",
+  "main": "server-close,timeout,client-close,ss-close",
+  "port": "server-close,client-close,ss-close,timeout"
+ },
+ "p/cluster-cjs.js": {
+  "node": "message:fork-time,immediate",
+  "main": "immediate,message:fork-time",
+  "port": "message:fork-time,immediate"
+ },
+ "p/cluster-esm.mjs": {
+  "node": "message:fork-time,immediate",
+  "main": "immediate,message:fork-time",
+  "port": "immediate,message:fork-time"
+ },
+ "p/fetchcb.js": {
+  "node": "immediate,timeout",
+  "main": "immediate,timeout",
+  "port": "immediate,timeout"
+ },
+ "p/http.js": {
+  "node": "immediate,timeout",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "p/ka.js": {
+  "node": "socket hang up; in handler sockets=1; in 1ms timer sockets=undefined total=0",
+  "main": "socket hang up; in handler sockets=1; in 1ms timer sockets=1 total=1",
+  "port": "socket hang up; in handler sockets=1; in 1ms timer sockets=undefined total=0"
+ },
+ "p/p1.js": {
+  "node": "immediate,timeout",
+  "main": "immediate,timeout",
+  "port": "immediate,timeout"
+ },
+ "p/p1b.js": {
+  "node": "timeout,immediate",
+  "main": "immediate,timeout",
+  "port": "immediate,timeout"
+ },
+ "p/p4.js": {
+  "node": "timeout,immediate2",
+  "main": "timeout,immediate2",
+  "port": "timeout,immediate2"
+ },
+ "p/p5.js": {
+  "node": "immediate,timeout2",
+  "main": "immediate,timeout2",
+  "port": "immediate,timeout2"
+ },
+ "p/p6.js": {
+  "node": "immediate,timeout",
+  "main": "immediate,timeout",
+  "port": "immediate,timeout"
+ },
+ "p/p7.js": {
+  "node": "timeout,pool",
+  "main": "timeout,pool",
+  "port": "timeout,pool"
+ },
+ "p/p8.js": {
+  "node": "immediate,connect",
+  "main": "immediate,connect",
+  "port": "immediate,connect"
+ },
+ "p/pair.js": {
+  "node": "",
+  "main": "",
+  "port": ""
+ },
+ "p/rej-imm.js": {
+  "node": " [exit 1   setImmediate(() => { Promise.reject(new Error('rejected in an immedi]",
+  "main": " [exit 1 3 |   setImmediate(() => { Promise.reject(new Error('rejected in an im]",
+  "port": " [exit 1 3 |   setImmediate(() => { Promise.reject(new Error('rejected in an im]"
+ },
+ "p/rej.js": {
+  "node": "unhandled: rejected in a timer,data",
+  "main": "unhandled: rejected in a timer,data",
+  "port": "unhandled: rejected in a timer,data"
+ },
+ "p/serve.js": {
+  "node": " [exit 1 ReferenceError: Bun is not defined]",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "p/tunnel.js": {
+  "node": "client got ping|server end",
+  "main": "client got ping|server end",
+  "port": "client got ping|server end"
+ },
+ "p/tunnel2.js": {
+  "node": "client got ping|server end",
+  "main": "client got ping|server end",
+  "port": "client got ping|server end"
+ },
+ "p/unref-imm.js": {
+  "node": "unref,immediate,unref-immediate,unref-timeout",
+  "main": "unref,unref-timeout,immediate",
+  "port": "unref,immediate,unref-timeout"
+ },
+ "p/unref.js": {
+  "node": "unref,timeout",
+  "main": "unref,timeout",
+  "port": "unref,timeout"
+ },
+ "p/worker.js": {
+  "node": "msg-immediate,msg-timeout,io-immediate,io-timeout",
+  "main": "msg-immediate,msg-timeout,io-timeout,io-immediate",
+  "port": "msg-immediate,msg-timeout,io-immediate,io-timeout"
+ },
+ "p/zero.js": {
+  "node": "immediate,timeout",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "p/ipc-parent.js ipc-child-a.js": {
+  "node": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "main": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "port": "[\"immediate\"] exit=null"
+ },
+ "p/ipc-parent.js ipc-child-b.js": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "main": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "port": "[\"message:fork-time\",\"immediate\"] exit=0"
+ },
+ "p/ipc-parent.js ipc-child-c.js": {
+  "node": "[\"timer\",\"message:fork-time\"] exit=0",
+  "main": "[\"timer\"] exit=null",
+  "port": "[\"timer\"] exit=null"
+ },
+ "p/ipc-parent.js ipc-child-d.js": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "main": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "port": "[\"message:fork-time\",\"immediate\"] exit=0"
+ },
+ "p/ipc-parent.js ipc-child-e.mjs": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "main": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "port": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "p/ipc-parent.js ipc-child-f.mjs": {
+  "node": "[\"message:fork-time\",\"immediate\"] exit=0",
+  "main": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "port": "[\"message:fork-time\",\"immediate\"] exit=0"
+ },
+ "layers/cc1.js": {
+  "node": "imm1,timeout,io,imm2,immP",
+  "main": "imm1,io,timeout,imm2,immP",
+  "port": "imm1,timeout,io,imm2,immP"
+ },
+ "layers/cc2.js": {
+  "node": "close,timeout,pool",
+  "main": "timeout,pool,close",
+  "port": "close,timeout,pool"
+ },
+ "layers/cc3.js": {
+  "node": "immediate,timeout",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "probe-hybrid/als-close.js": {
+  "node": "close store=create",
+  "main": "close store=destroy",
+  "port": "close store=destroy"
+ },
+ "probe-hybrid/child-stdout-close.js": {
+  "node": "end,immediate,stdout-close,timeout,child-close",
+  "main": "end,stdout-close,timeout,immediate,child-close",
+  "port": "end,stdout-close,child-close,immediate,timeout x2 ~ end,stdout-close,immediate,timeout,child-close x1"
+ },
+ "probe-hybrid/exit-first-imm.js": {
+  "node": "[]",
+  "main": "[\"exit:0\",\"close:0\"]",
+  "port": "[]"
+ },
+ "probe-hybrid/exit-imm-io.js": {
+  "node": "[\"exit:0\"]",
+  "main": "[\"exit:0\"]",
+  "port": "[\"exit:0\"]"
+ },
+ "probe-hybrid/exit-imm-timer.js": {
+  "node": "[]",
+  "main": "[\"exit:0\"]",
+  "port": "[]"
+ },
+ "probe-hybrid/mp-close.js": {
+  "node": "immediate,port-close,timeout",
+  "main": "timeout,port-close,immediate",
+  "port": "immediate,timeout,port-close"
+ },
+ "probe-hybrid/par-imm-timer-slow.js": {
+  "node": "[\"early\"]",
+  "main": "[\"early\"]",
+  "port": "[]"
+ },
+ "probe-hybrid/par-imm-timer.js": {
+  "node": "[\"early\"]",
+  "main": "[\"early\"]",
+  "port": "[]"
+ },
+ "probe-hybrid/par-imm-top-slow.js": {
+  "node": "[\"early\"]",
+  "main": "[\"early\"]",
+  "port": "[]"
+ },
+ "probe-hybrid/par-imm-top.js": {
+  "node": "[\"early\"]",
+  "main": "[\"early\"]",
+  "port": "[]"
+ },
+ "probe-hybrid/par-late.js": {
+  "node": "[\"early\"]",
+  "main": "[]",
+  "port": "[]"
+ },
+ "probe-hybrid/par-msg-phase.js": {
+  "node": "immediate,timeout",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "probe-hybrid/reset.js": {
+  "node": "immediate,close,timeout",
+  "main": "timeout,close,immediate",
+  "port": "close,immediate,timeout"
+ },
+ "probe-hybrid/srvhold.js": {
+  "node": "server-close,timeout,immediate,beforeExit",
+  "main": "server-close,immediate,timeout,beforeExit",
+  "port": "server-close,immediate,timeout,beforeExit"
+ },
+ "probe-hybrid/tls-wrap-close.js": {
+  "node": "immediate,raw-close,tls-close,timeout",
+  "main": "raw-close,timeout,tls-close,immediate",
+  "port": "raw-close,tls-close,immediate,timeout"
+ },
+ "probe-hybrid/tls-wrap-trace.js": {
+  "node": "at Socket.done (node:internal/tls/wrap:674:7)|at Object.onceWrapper (node:events:631:12)|at Socket.emit (node:events:521:24)|at TCP.<anonymous> (node:net:350:12)",
+  "main": "Error|at <anonymous> (/tmp/probe-hybrid/tls-wrap-trace.js:8:57)|at emit (node:events:154:22)|at emitClose (node:net:3405:12)",
+  "port": "Error|at <anonymous> (/tmp/probe-hybrid/tls-wrap-trace.js:8:57)|at emit (node:events:154:22)|at emitClose (node:net:3405:12)"
+ },
+ "blast-hybrid/als-close.js": {
+  "node": "close sees connect",
+  "main": "close sees destroy",
+  "port": "close sees destroy"
+ },
+ "blast-hybrid/tls-in-tls-abort.js": {
+  "node": "immediate,outer-close,inner-close,timeout",
+  "main": "timeout,outer-close,inner-close,immediate",
+  "port": "outer-close,inner-close,immediate,timeout"
+ },
+ "blast-hybrid/tls-in-tls-path.js": {
+  "node": "inner._handle=object,outer-close,inner-close,outer-close-late",
+  "main": "inner._handle=object,outer-close,outer-close-late,inner-close",
+  "port": "inner._handle=object,outer-close,outer-close-late,inner-close"
+ },
+ "blast-hybrid/tls-transport-abort.js": {
+  "node": "immediate,raw-close,tls-close,timeout",
+  "main": "raw-close,timeout,tls-close,immediate",
+  "port": "raw-close,tls-close,immediate,timeout"
+ },
+ "blast-hybrid/tls-transport-close.js": {
+  "node": "immediate,raw-close,tls-close,timeout",
+  "main": "raw-close,timeout,tls-close,immediate",
+  "port": "raw-close,tls-close,immediate,timeout"
+ },
+ "blast-hybrid/tls-transport-handle.js": {
+  "node": "raw._handle: object tls._handle: object|raw-close@after-immediate,tls-close@after-immediate",
+  "main": "raw._handle: object tls._handle: object|raw-close@sync,tls-close@after-nextTick",
+  "port": "raw._handle: object tls._handle: object|raw-close@sync,tls-close@after-nextTick"
+ },
+ "blast-hybrid/wrap-destroy.js": {
+  "node": "raw close@after-immediate,close@after-immediate",
+  "main": "raw close@after-nextTick,close@after-nextTick",
+  "port": "raw close@after-nextTick,close@after-nextTick"
+ },
+ "blast-hybrid/wrap-eof.js": {
+  "node": " [exit 1       throw er; // Unhandled 'error' event]",
+  "main": "raw close,close",
+  "port": "raw close,close"
+ },
+ "blast-hybrid/wrap-reset.js": {
+  "node": " [exit 1 TypeError [ERR_INVALID_HANDLE_TYPE]: This handle type cannot be sent]",
+  "main": "raw close@after-nextTick,close@after-nextTick",
+  "port": "raw close@after-nextTick,close@after-nextTick"
+ },
+ "lane-ref/lifo.js": {
+  "node": "immediate,closeT,close2,close1,close0,timeout",
+  "main": "timeout,close0,close1,close2,immediate,closeT",
+  "port": "close0,close1,close2,immediate,closeT,timeout"
+ },
+ "lane-ref/dgram-probe.js": {
+  "node": "immediate,timeout",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "lane-ref/exit-probe.js": {
+  "node": "immediate,timeout",
+  "main": "timeout,immediate",
+  "port": "immediate,timeout"
+ },
+ "candidates/hop.js": {
+  "node": "B-after-recv",
+  "main": "B-after-recv",
+  "port": "B-after-recv"
+ },
+ "candidates/hop.js task": {
+  "node": "B-after-recv",
+  "main": "B-after-recv",
+  "port": "B-after-recv"
+ },
+ "probe-fixes/n1.js": {
+  "node": "immediate,connect",
+  "main": "immediate,connect",
+  "port": "immediate,connect"
+ },
+ "probe-fixes/n1b.js": {
+  "node": "immediate,connect",
+  "main": "immediate,connect",
+  "port": "immediate,connect"
+ },
+ "probe-fixes/pool-timer-io.js": {
+  "node": "timeout,io",
+  "main": "io,timeout",
+  "port": "timeout,io"
+ },
+ "probe-fixes/rej-io-imm.js": {
+  "node": "unhandledRejection:made-in-io,immediate,caught exit=0",
+  "main": "unhandledRejection:made-in-io,immediate,caught exit=0",
+  "port": "immediate,caught exit=0"
+ },
+ "probe-fixes/rej-io-timer.js": {
+  "node": "unhandledRejection:made-in-io,timeout,caught exit=0",
+  "main": "timeout,caught exit=0",
+  "port": "timeout,caught exit=0"
+ },
+ "probe-fixes/hop-n2.js": {
+  "node": "B-after-recv",
+  "main": "B-after-recv",
+  "port": "B-after-recv"
+ },
+ "probe-fixes/ipc-parent.js ipc-child-a2.js": {
+  "node": "[\"immediate2\",\"message:fork-time\"] exit=0",
+  "main": "[\"immediate2\"] exit=null",
+  "port": "[\"immediate2\"] exit=null"
+ },
+ "probe-fixes/ipc-parent.js ipc-child-g.js": {
+  "node": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "main": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "port": "[\"immediate\"] exit=null"
+ },
+ "probe-fixes/ipc-parent.js ipc-child-h.js": {
+  "node": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "main": "[\"immediate\",\"message:fork-time\"] exit=0",
+  "port": "[\"immediate\",\"message:fork-time\"] exit=0"
+ },
+ "refute-br/err-imm.js": {
+  "node": "exit 1 [exit 1       throw er; // Unhandled 'error' event]",
+  "main": "handled ECONNREFUSED|exit 0",
+  "port": "exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:38369] x1 ~ exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:43075] x1 ~ exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:43591] x1"
+ },
+ "refute-br/err-imm2.js": {
+  "node": "timer: net.connect + setImmediate(attach error listener)|UNCAUGHT ECONNREFUSED|exit 1|exit 1 [exit 1       throw er; // Unhandled 'error' event]",
+  "main": "handled ECONNREFUSED|handled ECONNREFUSED|exit 0|exit 0",
+  "port": "UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:33549] x1 ~ UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:43887] x1 ~ UNCAUGHT ECONNREFUSED|immediate: attaching error listener|exit 1|exit 1 [exit 1 error: connect ECONNREFUSED 127.0.0.1:35075] x1"
+ },
+ "refute-br/mp-io.js": {
+  "node": "immediate,message",
+  "main": "message,immediate",
+  "port": "immediate,message"
+ },
+ "refute-br/mp-task.js": {
+  "node": "imm1,message,imm2",
+  "main": "imm1,message,imm2",
+  "port": "imm1,imm2,message"
+ },
+ "refute-br/mp1.js": {
+  "node": "imm1,message,imm2",
+  "main": "imm1,message,imm2",
+  "port": "imm1,message,imm2"
+ },
+ "refute-br/mp2.js": {
+  "node": "imm1,message,imm2",
+  "main": "imm1,message,imm2",
+  "port": "imm1,message,imm2"
+ },
+ "refute-br/mp3.js": {
+  "node": "imm1,message,imm2",
+  "main": "imm1,message,imm2",
+  "port": "imm1,message,imm2"
+ },
+ "refute-br/mp1-esm.mjs": {
+  "node": "imm1,message,imm2",
+  "main": "imm1,message,imm2",
+  "port": "imm1,imm2,message"
+ },
+ "refute-br/rej-connect.js": {
+  "node": " [exit 1 ReferenceError: Bun is not defined]",
+  "main": "unhandledRejection,immediate,rejectionHandled",
+  "port": "immediate"
+ },
+ "refute-br/rej-io-nolistener.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "main": "immediate [exit 1 6 |     const p = Promise.reject(new Error('boom'));]",
+  "port": "immediate"
+ },
+ "refute-br/rej-io.js": {
+  "node": "unhandledRejection,immediate,rejectionHandled",
+  "main": "unhandledRejection,immediate",
+  "port": "immediate"
+ },
+ "refute-br/rej-io2.js": {
+  "node": "unhandledRejection,immediate,rejectionHandled",
+  "main": "unhandledRejection,immediate,rejectionHandled",
+  "port": "immediate"
+ },
+ "refute-br/rej-io3.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "main": " [exit 1 6 |     const p = Promise.reject(new Error('boom'));]",
+  "port": "[TIMEOUT]"
+ },
+ "refute-br/rej-io4.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "main": " [exit 1 7 |     const p = Promise.reject(new Error('boom'));]",
+  "port": ""
+ },
+ "refute-br/rej-timer-nolistener.js": {
+  "node": " [exit 1     const p = Promise.reject(new Error('boom'));]",
+  "main": "",
+  "port": ""
+ },
+ "refute-br/rej-timer.js": {
+  "node": "unhandledRejection,timeout,rejectionHandled",
+  "main": "timeout",
+  "port": "timeout"
+ },
+ "refute-br/t1.js": {
+  "node": "main|timeout|immediate",
+  "main": "main|immediate|timeout",
+  "port": "main|immediate|timeout"
+ },
+ "refute-br/ipc-parent.js ipc-child-sendfirst.js": {
+  "node": "[1,2] ok",
+  "main": "[1,2] ok",
+  "port": "[2] ok"
+ }
+}

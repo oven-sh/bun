@@ -286,24 +286,18 @@ fn find_property_path(
             continue;
         }
         let root = bound_symbol(hir, bound, expression)?;
-        if followed.len() >= MOST_NAMES_FOLLOWED {
-            return None;
-        }
-        if !followed.contains(&root)
-            && let Some(initializer) = find_stable_initializer(hir, bound, expression)
-            && hir
-                .member_key(hir.skip_type_assertions(initializer))
-                .is_some()
-        {
+        let initializer = find_stable_initializer(hir, bound, expression)
+            .filter(|&it| hir.member_key(hir.skip_type_assertions(it)).is_some());
+        let behind = match followed.contains(&root) {
+            true => None,
+            false => initializer.or_else(|| find_argument_in_place(hir, bound, root)),
+        };
+        if let Some(behind) = behind {
+            if followed.len() >= MOST_NAMES_FOLLOWED {
+                return None;
+            }
             followed.push(root);
-            expression = initializer;
-            continue;
-        }
-        if !followed.contains(&root)
-            && let Some(argument) = find_argument_in_place(hir, bound, root)
-        {
-            followed.push(root);
-            expression = argument;
+            expression = behind;
             continue;
         }
         return Some(PropertyPath { root, names });

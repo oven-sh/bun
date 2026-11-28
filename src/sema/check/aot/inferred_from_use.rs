@@ -4,7 +4,7 @@ use super::answers::{
 };
 use super::builtin_types::BuiltinClassIndex;
 use super::class_stores::{BindingStoreKind, StoreForm, ThisOwner, find_stored_function};
-use super::constructor_evidence::MOST_NAMES_FOLLOWED;
+use super::constructor_evidence::CircleOfNames;
 use super::prototype_links::{NamedValue, PrototypeOperation};
 use super::queries::{GivenProduct, Queries};
 use super::type_identity::ObjectOrigin;
@@ -2443,7 +2443,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     fn find_variable_through_constants(&self, name: ExprId) -> Option<SymbolId> {
         let (hir, bound) = (self.hir(), self.bound());
-        let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
+        let mut circle = CircleOfNames::default();
         let mut name = name;
         loop {
             let (ExprKind::Ident(_), Binding::Symbol(symbol)) =
@@ -2451,13 +2451,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             else {
                 return None;
             };
-            if followed.len() >= MOST_NAMES_FOLLOWED
-                || followed.contains(&symbol)
-                || !is_untyped_variable(hir, bound, symbol)
-            {
+            if circle.is_closed_by(symbol) || !is_untyped_variable(hir, bound, symbol) {
                 return None;
             }
-            followed.push(symbol);
             match self
                 .find_initializer_of_constant(symbol)
                 .map(|it| (it, hir[it].kind))

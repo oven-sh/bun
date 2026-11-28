@@ -1,8 +1,8 @@
 use bun_sema::atom::{Atom, known, written_name};
 use bun_sema::bind::{Binding, BindingInitializer, Decl, FnOwner, Parent, SymbolId};
 use bun_sema::check::aot::{
-    ClassDeclaration, ClassMember, ClassMemberSource, ClassParent, ClassRef, ClassShape,
-    FunctionRef, MOST_NAMES_FOLLOWED, MemberLookup, MemberName, ObjectMember, ObjectMemberKind,
+    CircleOfNames, ClassDeclaration, ClassMember, ClassMemberSource, ClassParent, ClassRef,
+    ClassShape, FunctionRef, MemberLookup, MemberName, ObjectMember, ObjectMemberKind,
     PositionTypes, ShapeKind, UnknownParent,
 };
 use bun_sema::hir::{
@@ -909,7 +909,7 @@ impl FileLowering<'_, '_, '_, '_> {
         if modules.wrapped().of_file(self.file).is_empty() {
             return None;
         }
-        let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
+        let mut circle = CircleOfNames::default();
         let mut required = hir.skip_type_assertions(heritage);
         while let (ExprKind::Ident(_), Binding::Symbol(symbol)) =
             (hir[required].kind, bound.binding(required))
@@ -919,10 +919,9 @@ impl FileLowering<'_, '_, '_, '_> {
             else {
                 return None;
             };
-            if followed.len() >= MOST_NAMES_FOLLOWED || followed.contains(&symbol) {
+            if circle.is_closed_by(symbol) {
                 return None;
             }
-            followed.push(symbol);
             required = hir.skip_type_assertions(initializer);
         }
         let inner = modules
@@ -1249,7 +1248,7 @@ mod tests {
 
     use crate::compile::testing::lower_program_without;
     use crate::ir::FunctionId;
-    use crate::ir::generated::LayoutFlags;
+    use crate::ir::generated::{LayoutFlags, LayoutKind};
     use crate::lower::LeftOutDeclarations;
 
     const PROGRAM: &str = "export function Kept(x) { this.x = x; }
@@ -1291,6 +1290,104 @@ exports.origin = new point();
         let of_functions =
             layouts.filter(|layout| layout.flags.contains(LayoutFlags::IS_CONSTRUCTOR_FUNCTION));
         assert_eq!(of_functions.count(), 4);
+    }
+
+    fn what_constructors_are(program: &str) -> Vec<String> {
+        let lowered =
+            lower_program_without(&[("a.js", program)], |_| LeftOutDeclarations::default());
+        let fragment = &lowered[0].1.fragment;
+        let functions = fragment.functions.iter();
+        let functions = functions.map(|(_, it)| format!("{:?} {:?}", it.flags, it.this_type));
+        let all = &fragment.layouts;
+        let layouts = all.iter().filter(|(_, it)| it.kind == LayoutKind::Instance);
+        let layouts = layouts.map(|(_, it)| {
+            let base = it
+                .base
+                .and_then(|base| all.iter().find(|(id, _)| *id == base));
+            let of_base = base.map(|(_, base)| base.fields.len());
+            format!("{:?} {} {of_base:?}", it.flags, it.fields.len())
+        });
+        functions.chain(layouts).collect()
+    }
+
+    /// `P` is a path of names and `Q` the same object behind as many constants.
+    fn program_with_path(length: usize, text: &str) -> String {
+        let mut program = String::from("const ns = {}; let p = ns;\n");
+        let mut path = String::from("ns");
+        for at in 1..=length {
+            program += &format!("p.x{at} = {{}}; p = p.x{at};\n");
+            path += &format!(".x{at}");
+        }
+        program += "const a1 = ns.x1;\n";
+        for at in 2..=length {
+            program += &format!("const a{at} = a{}.x{at};\n", at - 1);
+        }
+        program += "function A() { this.aa = 1; } A.prototype.m = function () { return 1; };\n";
+        program += "function B() { this.bb = 'x'; this.bc = 1; } B.prototype.m = function () { return 2; };\n";
+        let text = text.replace("Q.", &format!("a{length}."));
+        program + &text.replace("P.", &format!("{path}."))
+    }
+
+    #[test]
+    fn what_is_known_of_a_path_is_the_same_behind_many_names() {
+        const PROGRAMS: [&str; 7] = [
+            "P.V = function F() { this.a = 1; this.b = 2; }; Q.V = function G() { this.b = 'x'; }; new P.V(); class D extends P.V { constructor() { super(); } } new D();",
+            "P.V = function F() { this.q = 1; }; P.V.prototype = Object.create(A.prototype); Q.V.prototype = Object.create(B.prototype); new P.V().m();",
+            "P.V = function F() { this.q = 1; }; Object.setPrototypeOf(P.V.prototype, A.prototype); Object.setPrototypeOf(Q.V.prototype, B.prototype); new P.V().m();",
+            "function make(parent) { function Child() { this.c = 1; } Child.prototype = Object.create(parent.prototype); return new Child(); } P.make = make; make(A).m(); Q.make(B).m();",
+            "P.V = function F() { this.init(); }; P.V.prototype.init = function I() { this.a = 1; }; Q.V.prototype.init = function J() { this.b = 'x'; }; new P.V();",
+            "P.V = function F() { Q.V.init.apply(this, arguments); }; P.V.init = function I() { this.a = 1; this.b = 2; }; new Q.V(1);",
+            "function G() { this.g = 1; } P.V = G; Q.V.prototype = A.prototype; function C() { this.c = 1; } C.prototype = Object.create(G.prototype); new C().m();",
+        ];
+        for text in PROGRAMS {
+            let few = what_constructors_are(&program_with_path(10, text));
+            let many = what_constructors_are(&program_with_path(70, text));
+            assert_eq!(many, few, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_circle_of_names_behind_many_ends_the_walk() {
+        let mut text = String::from("const y0 = y1.x; const y1 = y0.x; const t0 = y0.w;\n");
+        for at in 1..=40 {
+            text += &format!("const t{at} = t{}.w;\n", at - 1);
+        }
+        text += "t40.V = function F() { this.a = 1; }; new t40.V();\n";
+        assert!(!what_constructors_are(&text).is_empty());
+    }
+
+    #[test]
+    fn the_class_behind_many_names_is_the_parent() {
+        let program = |length: usize| {
+            let mut text = String::from(
+                "var b0; function start() { b0 = class { constructor() { this.b = 1; } }; } start();\n",
+            );
+            for at in 1..=length {
+                text += &format!("const b{at} = b{};\n", at - 1);
+            }
+            text +=
+                &format!("class D extends b{length} {{ m() {{ return this.b; }} }} new D().m();");
+            text
+        };
+        let few = what_constructors_are(&program(10));
+        assert_eq!(what_constructors_are(&program(70)), few);
+    }
+
+    #[test]
+    fn a_prototype_object_behind_many_names_has_each_of_its_constructors() {
+        let program = |length: usize| {
+            let mut text =
+                String::from("const p0 = { m() { return this.a; }, set(v) { this.a = v; } };\n");
+            for at in 1..=length {
+                text += &format!("const p{at} = p{};\n", at - 1);
+            }
+            text += "function F() { this.a = 1; this.b = 2; } F.prototype = p0;\n";
+            text += "function G() { this.b = 'x'; this.a = []; this.c = 0; }\n";
+            text += &format!("G.prototype = p{length};\nnew F().m(); new G().m();\n");
+            text
+        };
+        let few = what_constructors_are(&program(10));
+        assert_eq!(what_constructors_are(&program(70)), few);
     }
 
     #[test]

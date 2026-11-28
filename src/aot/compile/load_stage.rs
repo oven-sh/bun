@@ -149,8 +149,8 @@ fn warn_about_typed_files(
                 if of_site.is_empty() {
                     continue;
                 }
-                let sizes = of_site.iter().map(|it| host.size_on_disk(&it.path));
-                let size = bun_core::fmt::bytes(sizes.sum::<u64>() as usize);
+                let sizes = of_site.iter().map(|it| host.size_of_embedded_text(&it.path));
+                let size = bun_core::fmt::bytes(sizes.sum());
                 let count = match of_site.len() {
                     1 => format!("1 file ({size})"),
                     count => format!("{count} files ({size})"),

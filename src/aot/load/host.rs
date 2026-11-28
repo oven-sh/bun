@@ -201,6 +201,7 @@ pub(crate) struct LoadHost<'a> {
     other_products: Vec<Vec<u8>>,
     files_left_out_by_patterns: Guarded<FxHashSet<FileLeftOutByPattern>>,
     files_taken_by_types: Guarded<FxHashSet<FileTakenByType>>,
+    sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -466,6 +467,7 @@ impl<'a> LoadHost<'a> {
                 .collect(),
             files_left_out_by_patterns: Guarded::new(FxHashSet::default()),
             files_taken_by_types: Guarded::new(FxHashSet::default()),
+            sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -532,8 +534,15 @@ impl<'a> LoadHost<'a> {
         files
     }
 
-    pub(crate) fn size_on_disk(&self, path: &[u8]) -> u64 {
-        self.disk.file_stamp(path).map_or(0, |it| it.size)
+    pub(crate) fn size_of_embedded_text(&self, path: &[u8]) -> usize {
+        if !self.is_background_read(path) {
+            let sizes = self.sizes_of_embedded_texts.lock();
+            return sizes.get(path).copied().unwrap_or(0);
+        }
+        match self.plugins.read_bytes(path, self.default_loader(path)) {
+            ModuleText::Text(contents) => contents.len(),
+            ModuleText::Deferred | ModuleText::Missing | ModuleText::Failed => 0,
+        }
     }
 
     pub(crate) fn display_path_of(&self, path: &[u8]) -> Box<[u8]> {
@@ -1779,6 +1788,11 @@ impl CodeHost for LoadHost<'_> {
                 contents: bytes.as_deref().unwrap_or(text),
                 loader,
             };
+            if matches!(loader, Loader::Text | Loader::File) {
+                let mut sizes = self.sizes_of_embedded_texts.lock();
+                let size = sizes.entry(path.to_vec()).or_default();
+                *size = source.contents.len().max(*size);
+            }
             let said_of_text = LoadMessages::default();
             let (provider, messages) = (self.input.provider, &said_of_text);
             let parsed = parse_data_module(provider, messages, &source, arena, atoms);

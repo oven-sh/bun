@@ -355,6 +355,8 @@ pub(super) struct Resolver<'a, 's> {
     pub(super) kept_variables: RefCell<FxHashMap<(SymbolId, BuiltinId), bool>>,
     pub(super) variables_asked_for_numbers: RefCell<FxHashMap<(SymbolId, u32), bool>>,
     pub(super) variables_that_may_be_undefined: RefCell<FxHashMap<SymbolId, bool>>,
+    /// By variable, and by whether the key is the variable itself: what `symbol_that_key_is` found behind it.
+    variables_followed_to_symbols: RefCell<FxHashMap<(SymbolId, bool), bool>>,
     pub(super) variables_let_out_of_sight: OnceCell<FxHashSet<SymbolId>>,
     known_sets: RefCell<KnownSets<'a, 's>>,
     evaluated: Range<u32>,
@@ -497,6 +499,7 @@ impl<'a, 's> Resolver<'a, 's> {
             kept_variables: RefCell::default(),
             variables_asked_for_numbers: RefCell::default(),
             variables_that_may_be_undefined: RefCell::default(),
+            variables_followed_to_symbols: RefCell::default(),
             variables_let_out_of_sight: OnceCell::new(),
             known_sets: RefCell::new(KnownSets::new(
                 input.hir,
@@ -595,10 +598,22 @@ impl<'a, 's> Resolver<'a, 's> {
     ) -> Option<(ResolvedValue, WellKnownSymbol)> {
         let value = self.value_of(key)?;
         let symbol = table::well_known_symbol(value.path.id)?;
+        let mut followed: SmallVec<[(SymbolId, bool); 4]> = SmallVec::new();
+        let is_found = self.leads_to_symbol(key, &mut followed);
+        if followed.len() > 1 {
+            let mut answers = self.variables_followed_to_symbols.borrow_mut();
+            answers.extend(followed.into_iter().map(|variable| (variable, is_found)));
+        }
+        is_found.then_some((value, symbol))
+    }
+
+    fn leads_to_symbol(&self, key: ExprId, followed: &mut SmallVec<[(SymbolId, bool); 4]>) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
         let mut is_key_itself = true;
         let mut current = key;
+        // Twice as far each time, the step at which the walk looks whether it came back to where it was.
+        let mut marked = None;
+        let mut next_mark = 8;
         loop {
             current = hir.skip_type_assertions(current);
             current = match hir[current].kind {
@@ -610,11 +625,14 @@ impl<'a, 's> Resolver<'a, 's> {
                     match chain {
                         Chain::No => is_key_itself = false,
                         Chain::Start | Chain::Continue if is_key_itself && !is_constant() => {
-                            return None;
+                            return false;
                         }
                         Chain::Start | Chain::Continue => {}
                     }
-                    hir.member_key(current)?.0
+                    match hir.member_key(current) {
+                        Some((object, _)) => object,
+                        None => return false,
+                    }
                 }
                 ExprKind::Binary {
                     op: BinOp::Comma,
@@ -626,22 +644,35 @@ impl<'a, 's> Resolver<'a, 's> {
                         let is_filled_once =
                             bound.initial_state(variable) == InitialState::Uninitialized;
                         let may_be_replaced = self.input.runs_tests && self.is_exported(variable);
-                        if !is_filled_once || may_be_replaced || followed.contains(&variable) {
-                            return None;
+                        let place = (variable, is_key_itself);
+                        if !is_filled_once || may_be_replaced || marked == Some(place) {
+                            return false;
                         }
-                        followed.push(variable);
+                        let known = self
+                            .variables_followed_to_symbols
+                            .borrow()
+                            .get(&place)
+                            .copied();
+                        if let Some(is_found) = known {
+                            return is_found;
+                        }
+                        followed.push(place);
+                        if followed.len() == next_mark {
+                            marked = Some(place);
+                            next_mark *= 2;
+                        }
                         match bound.binding_initializer(hir, variable) {
                             BindingInitializer::Expression(initializer) => initializer,
                             BindingInitializer::PatternProperty { source, .. } => {
                                 is_key_itself = false;
                                 source
                             }
-                            _ => return None,
+                            _ => return false,
                         }
                     }
-                    _ => return Some((value, symbol)),
+                    _ => return true,
                 },
-                _ => return Some((value, symbol)),
+                _ => return true,
             };
         }
     }

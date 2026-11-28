@@ -24,3 +24,15 @@ fn mock_that_is_handed_on_through_many_constants() {
         assert!(!case.resolved.exposed().contains(&BuiltinId::Console));
     });
 }
+
+#[test]
+fn constants_that_hold_one_symbol_as_keys() {
+    let count = 4_000;
+    let mut source = String::from("const s0 = Symbol.iterator, list = [];\n");
+    for index in 1..count {
+        source += &format!("const s{index} = s{};\nlist[s{index}];\n", index - 1);
+    }
+    with_long(PROGRAM, &source, |case| {
+        assert!(!case.resolved.uses().lets_in_what_nobody_names);
+    });
+}

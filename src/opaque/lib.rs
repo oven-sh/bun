@@ -36,7 +36,7 @@
 ///
 /// ```ignore
 /// bun_opaque::opaque_ffi! {
-///     pub struct us_socket_t;
+///     pub struct Foo;
 /// }
 /// ```
 ///
@@ -45,7 +45,6 @@
 /// reaching into `_p` directly.
 #[macro_export]
 macro_rules! opaque_ffi {
-    // `pub struct Name;` form — preferred (reads like the decl it replaces).
     ($( $(#[$m:meta])* $v:vis struct $name:ident; )+) => {$(
         $(#[$m])*
         #[repr(C)]
@@ -94,11 +93,6 @@ macro_rules! opaque_ffi {
             }
         }
     )+};
-    // Comma-list `pub Name, pub(super) Name2` form — kept for the
-    // `bun_core::opaque_extern!` re-export.
-    ($( $(#[$m:meta])* $v:vis $name:ident ),+ $(,)?) => {
-        $crate::opaque_ffi! { $( $(#[$m])* $v struct $name; )+ }
-    };
 }
 
 /// [`opaque_ffi!`] without the constructors, and pointer-aligned so that [`opaque_deref`] rejects it too.
@@ -115,6 +109,35 @@ macro_rules! opaque_handle {
             #[inline(always)]
             pub fn as_mut_ptr(&self) -> *mut Self {
                 self._p.get().cast::<Self>()
+            }
+        }
+    )+};
+}
+
+/// The owner of a handle, which `$free` releases on drop. `Option<$name>` is a nullable `$handle *`.
+#[macro_export]
+macro_rules! owned_handle {
+    ($( $(#[$m:meta])* $v:vis $name:ident($handle:ident) => $(#[$f:meta])* $free:ident; )+) => {$(
+        #[doc = ::core::concat!("Owns one `", ::core::stringify!($handle), "`.")]
+        $(#[$m])*
+        #[repr(transparent)]
+        $v struct $name(::core::ptr::NonNull<$handle>);
+
+        impl ::core::ops::Deref for $name {
+            type Target = $handle;
+            $(#[$f])*
+            fn deref(&self) -> &$handle {
+                // SAFETY: only C and the invoking module make one, of a handle that nothing frees
+                // while it has this owner.
+                unsafe { self.0.as_ref() }
+            }
+        }
+
+        impl ::core::ops::Drop for $name {
+            $(#[$f])*
+            fn drop(&mut self) {
+                // SAFETY: as in `deref`. What it owns is released once, here.
+                unsafe { $free(self.0.as_ptr()) }
             }
         }
     )+};

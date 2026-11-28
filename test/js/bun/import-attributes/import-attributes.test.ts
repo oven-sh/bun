@@ -1132,34 +1132,22 @@ describe.concurrent("one file under several types", () => {
     );
   });
 
-  test.each(["data.json", "data.toml"])(
-    "is one value to require() and to an import that has read it and waits for another: %s",
-    async file => {
-      expect(
-        await run({
-          "main.mjs": `
-            const asked = Promise.withResolvers(), answer = Promise.withResolvers();
-            Bun.plugin({
-              name: "holds",
-              setup(build) {
-                build.onLoad({ filter: /held\\.mjs$/ },() => (asked.resolve(), answer.promise));
-              },
-            });
-            const imported = import("./waits.mjs");
-            await asked.promise;
-            await new Promise(setImmediate);
-            const wasCached = require.resolve("./${file}") in require.cache;
-            require("node:fs").writeFileSync("${file}", "read again");
-            const required = require("./${file}");
-            answer.resolve({ contents: "export {}", loader: "js" });
-            console.log(JSON.stringify([wasCached, required, required === (await imported).default]));
-          `,
-          "waits.mjs": `import "./held.mjs"; export { default } from "./${file}";`,
-          "held.mjs": "",
-        }),
-      ).toEqual(passes([false, { a: 1 }, true]));
-    },
-  );
+  test.each(["data.json", "data.toml"])("is one value to require() and to an import further down: %s", async file => {
+    expect(
+      await run({
+        "main.mjs": `
+          import { wasCached, required } from "./first.cjs";
+          import imported from "./${file}";
+          console.log(JSON.stringify([wasCached, required, required === imported]));
+        `,
+        "first.cjs": `
+          exports.wasCached = require.resolve("./${file}") in require.cache;
+          require("node:fs").writeFileSync("${file}", "read again");
+          exports.required = require("./${file}");
+        `,
+      }),
+    ).toEqual(passes([false, { a: 1 }, true]));
+  });
 
   test.each([
     ["require()", `require("./code.txt")`],

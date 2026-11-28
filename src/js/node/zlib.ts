@@ -320,6 +320,7 @@ function ZlibBase(
   this._info = opts && opts.info;
   this._maxOutputLength = maxOutputLength;
 
+  // As in Node.js, this can read the copy from above (own enumerable keys only): https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L305
   if (opts?.rejectGarbageAfterEnd === true) this._rejectGarbageAfterEnd = true;
 }
 $toClass(ZlibBase, "ZlibBase", Transform);

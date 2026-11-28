@@ -23,6 +23,9 @@ interface Options {
   finishFlush?: number;
   maxOutputLength?: number;
   autoDestroy?: boolean;
+  encoding?: string;
+  objectMode?: boolean;
+  writableObjectMode?: boolean;
 }
 const reject: Options = { rejectGarbageAfterEnd: true };
 type Stream = zlib.Inflate & {
@@ -354,6 +357,25 @@ describe("validation", () => {
         assert.throws(() => decoder.callback(input, options, () => {}), invalid);
         assert.throws(() => decoder.create(options), invalid);
       }
+    }
+  });
+
+  // ZlibBase copies the own enumerable keys of options that set `encoding`, `objectMode` or `writableObjectMode`, and
+  // stores its flag from the copy. gzip and zstd get their native flag from the options as given. Node.js does both:
+  // https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L270-L305
+  test("an inherited option is off in the JS driver when ZlibBase copies the options", async () => {
+    for (const extra of [{ encoding: "utf8" }, { objectMode: true }, { writableObjectMode: true }] as Options[]) {
+      const copied = (): Options => Object.assign(Object.create(reject), extra);
+      for (const decoder of decoders) {
+        const input = Buffer.concat([decoder.compress("a"), junk]);
+        assert.strictEqual(decoder.create(copied())._rejectGarbageAfterEnd, false);
+        if (decoder.frames) await assertFails(decoder, input, copied(), trailingJunk);
+        else await assertDecodes(decoder, input, copied(), "a");
+      }
+      // The gzip decoder does not go on to the second member, and the JS driver does not refuse it.
+      const members = Buffer.concat([gunzip.compress("a"), gunzip.compress("b")]);
+      await assertDecodes(gunzip, members, copied(), "a");
+      await assertFails(gunzip, members, { ...reject, ...extra }, trailingJunk);
     }
   });
 

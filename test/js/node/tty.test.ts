@@ -1850,15 +1850,19 @@ describe.concurrent("stdio in a terminal", () => {
       await child.waitForScreen("opened");
     });
 
-    it("prints a UTF-8 character split across two writes", async () => {
+    it.each([
+      ["2-byte", "\u00e9"],
+      ["3-byte", "\u4e16"],
+    ])("prints a %s UTF-8 character split across two writes", async (_, character) => {
       await using child = await spawnChild(`
         const sink = Bun.file(fs.openSync("CONOUT$", "r+")).writer();
-        const bytes = Buffer.from("<\\u4e16>");
+        const bytes = Buffer.from([${[...Buffer.from(`<${character}>`)]}]);
         sink.write(bytes.subarray(0, 2));
         sink.write(bytes.subarray(2));
         await waitForContinue();
       `);
-      await child.waitForScreen("\u4e16>");
+      await child.waitForScreen(character + ">");
+      expect(Bun.stripANSI(child.screen())).toContain(`<${character}>`);
     });
 
     it("a ReadStream on CONIN$ reads a line", async () => {

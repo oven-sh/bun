@@ -7,6 +7,7 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use bun_core::strings::{DecodedUtf8, decode_utf8_alloc_maybe_buffered};
 use bun_iocp::blocking::{self, CancelToken, ConcurrencyGate};
 use bun_iocp::{Completer, Port, Request};
 use bun_ptr::OptionCellExt as _;
@@ -574,18 +575,16 @@ impl Console {
             joined.extend_from_slice(bytes);
             &joined
         };
-        let text = match bun_core::handle_oom(bun_core::strings::to_utf16_alloc_maybe_buffered::<
-            false,
-            false,
-        >(bytes))
-        {
-            Some((text, incomplete, incomplete_len)) => {
-                self.0
-                    .incomplete_utf8
-                    .set(incomplete[..incomplete_len.into()].to_vec());
-                text
-            }
-            None => bytes.iter().map(|&byte| u16::from(byte)).collect(),
+        let (decoded, incomplete, incomplete_len) =
+            bun_core::handle_oom(decode_utf8_alloc_maybe_buffered::<false, false>(bytes));
+        self.0
+            .incomplete_utf8
+            .set(incomplete[..incomplete_len.into()].to_vec());
+        let widen = |latin1: &[u8]| latin1.iter().map(|&byte| u16::from(byte)).collect();
+        let text = match decoded {
+            DecodedUtf8::Ascii => widen(bytes),
+            DecodedUtf8::Latin1(latin1) => widen(&latin1),
+            DecodedUtf8::Utf16(utf16) => utf16,
         };
         let text = self.0.insert_carriage_returns(text);
         console::write_text(self.fd().native(), &text).map_err(|err| match err {

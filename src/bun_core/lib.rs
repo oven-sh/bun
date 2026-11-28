@@ -23,6 +23,8 @@ pub mod error;
 pub mod hint;
 pub mod result;
 pub mod scoped;
+#[cfg(unix)]
+pub mod signal;
 pub mod thread_id;
 pub mod tty;
 pub mod util;
@@ -2229,6 +2231,17 @@ pub mod ffi {
     // `bun_core::ffi::{wcslen,wstr_units,slice,slice_mut}` call paths are
     // unchanged.
     pub use bun_opaque::ffi::{slice, slice_mut, wcslen, wstr_units};
+
+    unsafe extern "C" {
+        #[cfg(unix)]
+        pub safe fn access(path: crate::CStrRef<'_>, mode: core::ffi::c_int) -> core::ffi::c_int;
+        pub safe fn getpid() -> core::ffi::c_int;
+        #[cfg(unix)]
+        pub safe fn clock_gettime(
+            clk_id: libc::clockid_t,
+            tp: &mut libc::timespec,
+        ) -> core::ffi::c_int;
+    }
 
     /// Borrow a NUL-terminated C string from an FFI pointer.
     ///

@@ -8,7 +8,6 @@
 //! `pretty_fmt!` itself (the `<red>…<r>` → ANSI substitution) is necessarily a proc-macro.
 
 use core::cell::Cell;
-use core::ffi::c_int;
 use core::fmt;
 // `#[macro_export]` macros land at crate root; re-import so order-of-definition
 // inside this module doesn't matter for the early call sites.
@@ -2338,11 +2337,6 @@ pub fn disable_scoped_debug_writer() {
     scoped_debug_writer::DISABLE_INSIDE_LOG.set(scoped_debug_writer::DISABLE_INSIDE_LOG.get() + 1);
 }
 
-unsafe extern "C" {
-    /// No preconditions; returns the calling process's PID.
-    pub(crate) safe fn getpid() -> c_int;
-}
-
 fn init_scoped_debug_writer_at_startup() {
     debug_assert!(SOURCE_SET.get());
 
@@ -2351,7 +2345,7 @@ fn init_scoped_debug_writer_at_startup() {
             // do not use libuv through this code path, since it might not be initialized yet.
             use std::io::Write as _;
             let mut pid = Vec::new();
-            write!(&mut pid, "{}", getpid()).expect("failed to allocate path");
+            write!(&mut pid, "{}", crate::ffi::getpid()).expect("failed to allocate path");
 
             let path_fmt = strings::replace_owned(path, b"{pid}", &pid);
 

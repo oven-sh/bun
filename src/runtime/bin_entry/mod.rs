@@ -30,7 +30,7 @@
 //! their translation unit's `.text` instead of interleaving with the
 //! startup chain.
 
-use core::ffi::{c_char, c_int};
+use core::ffi::c_int;
 
 mod c_abi_exports;
 
@@ -43,6 +43,7 @@ use bun_global_allocator as _;
 use bun_icu as _;
 use bun_icu_data as _;
 
+use bun_core::CStrRef;
 use bun_core::Global;
 use bun_core::StackCheck;
 use bun_core::output;
@@ -137,7 +138,7 @@ pub(crate) extern "C" fn __lsan_default_suppressions() -> *const core::ffi::c_ch
 /// `argv` must point to `argc` valid NUL-terminated C strings that live for
 /// the entire process — guaranteed by the C runtime that calls this symbol.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
+pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>) -> c_int {
     // Before the first allocation. With glibc that one comes before `main`, and so does this call.
     #[cfg(any(
         target_os = "android",

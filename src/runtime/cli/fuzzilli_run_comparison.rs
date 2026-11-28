@@ -331,8 +331,7 @@ fn set_limit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) {
         rlim_cur: soft,
         rlim_max: hard,
     };
-    // SAFETY: the kernel reads one `rlimit`.
-    unsafe { libc::setrlimit(resource, &raw const limit) };
+    bun_sys::c::setrlimit(resource.cast_signed(), &limit);
 }
 
 /// Starts Bun with `arguments` and this process's environment, less the variables that start with one of `removed`.
@@ -416,8 +415,7 @@ fn run(
     let mut pause = Duration::from_micros(200);
     let mut hit_a_limit = child < 0;
     let mut status = 0;
-    // SAFETY: the kernel writes one integer.
-    while child > 0 && unsafe { libc::waitpid(child, &raw mut status, libc::WNOHANG) } == 0 {
+    while child > 0 && bun_spawn::ffi::waitpid(child, Some(&mut status), libc::WNOHANG) == 0 {
         std::thread::sleep(pause);
         pause = (pause * 5 / 4).min(Duration::from_millis(10));
         if !hit_a_limit

@@ -83,12 +83,9 @@ pub(crate) mod testing_apis {
         #[cfg(unix)]
         {
             use crate::generated_bindgen::error_jsc::SigactionHandlerAndFlags;
+            use bun_core::signal::{sigaddset, sigemptyset};
             use bun_sys::posix::{Sigaction, sigaction, sigset_t};
             extern "C" fn sentry(_: core::ffi::c_int) {}
-            unsafe extern "C" {
-                fn sigemptyset(set: *mut sigset_t) -> core::ffi::c_int;
-                fn sigaddset(set: *mut sigset_t, signum: core::ffi::c_int) -> core::ffi::c_int;
-            }
             // From <signal.h>: SIGUSR2 is 12 on Linux/Android, 31 on macOS/FreeBSD.
             // SA_RESTART is 0x10000000 on Linux/Android, 0x0002 on macOS/FreeBSD.
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -99,17 +96,17 @@ pub(crate) mod testing_apis {
             const SA_RESTART: core::ffi::c_int = 0x10000000;
             #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             const SA_RESTART: core::ffi::c_int = 0x0002;
-            // SAFETY: sigemptyset/sigaddset/sigaction are thin libc wrappers;
+            // SAFETY: sigaction is a thin libc wrapper;
             // the sigset_t/sigaction storage is fully owned and initialized
             // here, and SIGUSR2's previous disposition is restored before
             // return so no process-level side effect leaks.
             let (act_flags, rb_handler, rb_flags) = unsafe {
-                let mut mask = core::mem::MaybeUninit::<sigset_t>::zeroed();
-                sigemptyset(mask.as_mut_ptr());
-                sigaddset(mask.as_mut_ptr(), SIGUSR2);
+                let mut mask: sigset_t = bun_core::ffi::zeroed();
+                sigemptyset(&mut mask);
+                sigaddset(&mut mask, SIGUSR2);
                 let mut act = core::mem::MaybeUninit::<Sigaction>::zeroed().assume_init();
                 act.sa_sigaction = sentry as *const () as usize;
-                act.sa_mask = mask.assume_init();
+                act.sa_mask = mask;
                 act.sa_flags = SA_RESTART;
                 let mut prev = core::mem::MaybeUninit::<Sigaction>::zeroed();
                 let mut readback = core::mem::MaybeUninit::<Sigaction>::zeroed();

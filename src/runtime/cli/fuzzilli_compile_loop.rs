@@ -175,8 +175,7 @@ pub(crate) fn compile_programs(ctx: Context<'_>) -> ! {
         }
         .compare_with_plain_bun(),
     };
-    // SAFETY: no preconditions.
-    unsafe { libc::_exit(i32::from(exit_code)) }
+    Global::_exit(i32::from(exit_code))
 }
 
 fn write_to_unnamed_file(bytes: &[u8]) -> Fd {
@@ -309,18 +308,14 @@ impl Channel {
             let child = unsafe { libc::fork() };
             if child == 0 {
                 #[cfg(target_os = "linux")]
-                // SAFETY: takes integers.
-                unsafe {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                }
+                bun_sys::linux::prctl(bun_sys::linux::PrctlOp::SET_PDEATHSIG, libc::SIGKILL as _);
                 limit_cpu_time(self.cpu_seconds);
                 RESIDENT_BYTES_AT_START.store(resident_bytes().max(1), Ordering::Relaxed);
                 watch_memory(self.memory_bytes);
                 return;
             }
             let mut ended = 0;
-            // SAFETY: the kernel writes one integer.
-            if child < 0 || unsafe { libc::waitpid(child, &raw mut ended, 0) } != child {
+            if child < 0 || bun_spawn::ffi::waitpid(child, Some(&mut ended), 0) != child {
                 stop("The process for a program could not be started");
             }
             // The low byte is a signal, the next one an exit code.
@@ -397,13 +392,11 @@ fn grow_stack_to(bytes: u32) {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: the kernel writes one `rlimit`.
-    unsafe { libc::getrlimit(libc::RLIMIT_STACK, &raw mut limit) };
+    bun_sys::c::getrlimit(libc::RLIMIT_STACK as _, &mut limit);
     let bytes = libc::rlim_t::from(bytes);
     if limit.rlim_cur < bytes {
         limit.rlim_cur = bytes.min(limit.rlim_max);
-        // SAFETY: the kernel reads one `rlimit`.
-        unsafe { libc::setrlimit(libc::RLIMIT_STACK, &raw const limit) };
+        bun_sys::c::setrlimit(libc::RLIMIT_STACK as _, &limit);
     }
 }
 
@@ -417,8 +410,7 @@ fn read_limit(name: &bun_core::ZStr, default: u32) -> u32 {
 fn stop(reason: &str) -> ! {
     Output::flush();
     let _ = bun_sys::write(Fd::stderr(), format!("fuzzilli: {reason}\n").as_bytes());
-    // SAFETY: no preconditions.
-    unsafe { libc::abort() }
+    std::process::abort()
 }
 
 /// A build that takes more processor time ends by SIGXCPU.
@@ -427,15 +419,13 @@ fn limit_cpu_time(seconds: u32) {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: the kernel writes one `timespec`.
-    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut used) };
+    bun_core::ffi::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut used);
     let used_seconds = libc::rlim_t::try_from(used.tv_sec).unwrap_or(0);
     let limit = libc::rlimit {
         rlim_cur: used_seconds + 1 + libc::rlim_t::from(seconds),
         rlim_max: libc::RLIM_INFINITY,
     };
-    // SAFETY: the kernel reads one `rlimit`.
-    unsafe { libc::setrlimit(libc::RLIMIT_CPU, &raw const limit) };
+    bun_sys::c::setrlimit(libc::RLIMIT_CPU as _, &limit);
 }
 
 fn resident_bytes() -> u64 {

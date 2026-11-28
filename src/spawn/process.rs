@@ -2196,7 +2196,7 @@ mod spawn_process_body {
 
         #[cfg(unix)]
         unsafe extern "C" {
-            // All by-value c_int/pid_t args; the kernel validates fd/pid/signal —
+            // All by-value c_int/pid_t args; the kernel validates fd/pid —
             // no memory-safety preconditions, so `safe fn` (Rust 2024) discharges
             // the link-time proof here and callers need no unsafe block.
             safe fn tcgetpgrp(fd: c_int) -> libc::pid_t;
@@ -2205,8 +2205,6 @@ mod spawn_process_body {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             safe fn getppid() -> libc::pid_t;
             safe fn isatty(fd: c_int) -> c_int;
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-            safe fn raise(sig: c_int) -> c_int;
             /// No args; returns -1/errno on failure. macOS-only caller below.
             #[cfg(target_os = "macos")]
             safe fn kqueue() -> c_int;
@@ -2260,7 +2258,7 @@ mod spawn_process_body {
                 Self::ttou_blocked(self.prev);
                 // SIGTSTP is not in `Bun__registerSignalsForForwarding`'s set, so
                 // default disposition (stop) applies and we suspend right here.
-                let _ = raise(libc::SIGTSTP);
+                let _ = Global::libc_raise(libc::SIGTSTP);
                 // — resumed by the shell's SIGCONT —
                 if tcgetpgrp(0) == getpgrp() {
                     Self::ttou_blocked(self.script_pgid);

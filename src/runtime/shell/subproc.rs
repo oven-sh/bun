@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use std::rc::Rc;
 
 #[cfg(unix)]
@@ -18,6 +18,7 @@ use bun_core::{CStrList, CStrRef};
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_jsc::{self as jsc, EventLoopHandle};
 use bun_ptr::RefPtr;
+use bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN;
 use bun_spawn::subprocess::PipeState;
 use bun_sys::{self, SystemError};
 use enumset::EnumSet;
@@ -984,13 +985,12 @@ impl<'a> SpawnArgs<'a> {
             // deliberate "search nothing" and substituting a default would
             // change argv[0] resolution on existing platforms.
             // SAFETY: `event_loop.env()` returns the long-lived `*mut Loader`
-            // owned by the VM (valid for the lifetime of the spawn args), and
-            // `BUN_DEFAULT_PATH_FOR_SPAWN` is a NUL-terminated C-string constant.
+            // owned by the VM (valid for the lifetime of the spawn args).
             path: unsafe {
                 if let Some(p) = (*event_loop.env()).get(b"PATH") {
                     p
                 } else if cfg!(unix) {
-                    core::ffi::CStr::from_ptr(BUN_DEFAULT_PATH_FOR_SPAWN).to_bytes()
+                    BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr().to_bytes()
                 } else {
                     b""
                 }
@@ -1567,14 +1567,4 @@ impl Drop for PipeReader {
         // reader drops automatically.
         // Box dealloc handled by Rc.
     }
-}
-
-// ───────────────────────────────────────────────────────────────────────────
-// StdioKind & helpers
-// ───────────────────────────────────────────────────────────────────────────
-
-unsafe extern "C" {
-    // `_PATH_DEFPATH` string literal emitted from C; immutable, load-time
-    // initialized, never null. Reading the pointer value has no precondition.
-    pub(crate) safe static BUN_DEFAULT_PATH_FOR_SPAWN: *const c_char;
 }

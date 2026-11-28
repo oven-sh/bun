@@ -9,6 +9,7 @@ import { test } from "./supported";
 
 const rows = (count: number, row: (index: number) => string) =>
   Array.from({ length: count }, (_, i) => row(i)).join("\n");
+const times = (count: number, text: string) => Buffer.alloc(count * text.length, text).toString();
 const declared = `declare const console: { log(...values: unknown[]): void };\n`;
 // Each: the extension, and the program that is `n` deep.
 const shapes: Record<string, [string, (n: number) => string]> = {
@@ -19,17 +20,17 @@ const shapes: Record<string, [string, (n: number) => string]> = {
   "a sum that an asynchronous loop asks for": [
     "js",
     n =>
-      `let a = 1;\nasync function f(n) {\n  for (let i = 0; i < n; i++) {\n    if (a${" + a".repeat(n)} || g()) continue;\n    await 1;\n  }\n}\nfunction g() {}\nf(1);`,
+      `let a = 1;\nasync function f(n) {\n  for (let i = 0; i < n; i++) {\n    if (a${times(n, " + a")} || g()) continue;\n    await 1;\n  }\n}\nfunction g() {}\nf(1);`,
   ],
   "a sum that a function passes to itself": [
     "js",
     n =>
-      `"use strict";\nfunction f(x) {\n  const a = x;\n  return x > 5 ? x : f(a${" + a".repeat(n)});\n}\nconsole.log(f(6));`,
+      `"use strict";\nfunction f(x) {\n  const a = x;\n  return x > 5 ? x : f(a${times(n, " + a")});\n}\nconsole.log(f(6));`,
   ],
   "appends with commas to a piece of a string": [
     "js",
     n =>
-      `function f(list) {\n  let whole = "";\n  for (const a of list) {\n    let s = "";\n    s += a${", s += a".repeat(n)};\n    whole += s;\n  }\n  return whole;\n}\nconsole.log(f([1]).length);`,
+      `function f(list) {\n  let whole = "";\n  for (const a of list) {\n    let s = "";\n    s += a${times(n, ", s += a")};\n    whole += s;\n  }\n  return whole;\n}\nconsole.log(f([1]).length);`,
   ],
   "calls": ["js", n => `const f = v => v;\nconst x = ${"f(".repeat(n)}0${")".repeat(n)};\nconsole.log(x);`],
   "arrays": ["js", n => `const x = ${"[".repeat(n)}${"]".repeat(n)};\nconsole.log(x.length);`],

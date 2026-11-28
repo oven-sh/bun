@@ -13,6 +13,7 @@
 
 use core::ffi::{c_int, c_uint, c_void};
 use core::mem::size_of;
+use core::net::SocketAddr;
 use core::ptr::NonNull;
 
 use bun_core::{Fd, ZBox, ZStr};
@@ -611,13 +612,11 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
         self.get_native_handle().map(|h| h.cast())
     }
 
-    /// The socket's `SSL` handle as a borrow (`SSL` is a zero-sized opaque,
-    /// so this is the safe spelling of [`ssl`](Self::ssl)).
+    /// SAFETY: the socket is detached, connecting, or open with TLS attached. The borrow is last used before it closes or anything else touches its `SSL`.
     #[inline]
-    pub fn ssl_mut(&self) -> Option<&mut bun_boringssl_sys::SSL> {
-        self.ssl()
-            .filter(|p| !p.is_null())
-            .map(bun_opaque::opaque_deref_mut)
+    pub unsafe fn ssl_mut<'a>(&self) -> Option<&'a mut bun_boringssl_sys::SSL> {
+        // SAFETY: fn contract; every transport reports a null handle as `None`.
+        self.ssl().map(|ssl| unsafe { &mut *ssl })
     }
 
     /// `*SSL` when `IS_SSL`, raw fd-as-ptr otherwise. Type-erased to
@@ -707,6 +706,20 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     pub fn remote_address<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]> {
         match self.socket {
             InternalSocket::Connected(s) => sock(s).remote_address(buf).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn local_endpoint(&self) -> Option<SocketAddr> {
+        match self.socket {
+            InternalSocket::Connected(s) => sock(s).local_endpoint(),
+            _ => None,
+        }
+    }
+
+    pub fn remote_endpoint(&self) -> Option<SocketAddr> {
+        match self.socket {
+            InternalSocket::Connected(s) => sock(s).remote_endpoint(),
             _ => None,
         }
     }
@@ -952,6 +965,13 @@ impl AnySocket {
         match self {
             AnySocket::SocketTcp(s) => &s.socket,
             AnySocket::SocketTls(s) => &s.socket,
+        }
+    }
+
+    pub fn as_tls(&self) -> Option<&SocketTLS> {
+        match self {
+            AnySocket::SocketTcp(_) => None,
+            AnySocket::SocketTls(s) => Some(s),
         }
     }
 

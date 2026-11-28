@@ -2,8 +2,11 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ops::ControlFlow::{self, Break, Continue};
 use core::ptr::NonNull;
+use std::sync::Arc;
 
 use crate::http_thread::InitOpts as HTTPThreadInitOpts;
+use crate::internal_state::TransportEnd;
+use crate::request_trace::Endpoints;
 use crate::ssl_config::{self, SSLConfig};
 use crate::{
     self as http, AlpnOffer, AsyncHTTP, HTTPCertError, HTTPClient, InFlightRequest, InitError,
@@ -224,6 +227,8 @@ pub struct PooledSocket<const SSL: bool> {
     pub(crate) pool_id: u64,
     /// `PoolOptions::idle_timeout_seconds` of the session that parked it.
     pub(crate) idle_timeout_seconds: u32,
+    /// If the request that parked it was traced.
+    pub(crate) endpoints: Option<Arc<Endpoints>>,
 }
 
 /// `&mut` access to a pooled / found-slot HTTP/2 session, for the field
@@ -283,6 +288,7 @@ struct ExistingSocket<const SSL: bool> {
     /// Present if the socket negotiated "h2"; ownership transferred.
     h2_session: Option<RefPtr<h2::ClientSession>>,
     verification: PeerVerification,
+    endpoints: Option<Arc<Endpoints>>,
 }
 
 #[inline(never)]
@@ -407,6 +413,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         match body(&mut request) {
             Continue(()) => {
                 debug_assert!(!socket.is_closed());
+                request.trace_request_stage();
                 Self::put_request(slot, request);
             }
             Break(step) => Self::run_next_step(request, socket, slot, step),
@@ -426,6 +433,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
             }
             NextStep::Finish => request.finish(),
             NextStep::Connect => request.connect(),
+            NextStep::FollowRedirect => request.follow_redirect(),
             NextStep::AttachH2 => {
                 let session = Self::get_tagged(slot.get()).session();
                 session
@@ -571,17 +579,9 @@ impl<const SSL: bool> HTTPContext<SSL> {
     ) -> Result<(), InitError> {
         debug_assert!(SSL, "ssl only");
         let opts = uws::SocketContext::BunSocketContextOptions {
-            ca: if !init_opts.ca.is_empty() {
-                init_opts.ca.as_ptr().cast()
-            } else {
-                core::ptr::null()
-            },
-            ca_count: u32::try_from(init_opts.ca.len()).expect("int cast"),
-            ca_file_name: if !init_opts.abs_ca_file_name.is_empty() {
-                init_opts.abs_ca_file_name.as_ptr()
-            } else {
-                core::ptr::null()
-            },
+            ca: (!init_opts.ca.is_empty()).then_some(init_opts.ca).into(),
+            ca_file_name: (!init_opts.abs_ca_file_name.is_empty())
+                .then_some(init_opts.abs_ca_file_name.into()),
             request_cert: 1,
             ..Default::default()
         };
@@ -633,6 +633,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         h2_session: Option<RefPtr<h2::ClientSession>>,
         unix_path: &[u8],
         pool: crate::PoolOptions,
+        endpoints: Option<Arc<Endpoints>>,
     ) {
         // log("releaseSocket(0x{f})", .{bun.fmt.hexIntUpper(@intFromPtr(socket.socket))});
 
@@ -680,6 +681,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 h2_session,
                 pool_id: pool.id,
                 idle_timeout_seconds: pool.idle_timeout_seconds,
+                endpoints,
             };
             let parked = match transport {
                 Transport::Tcp => Self::park(self.pending_sockets.get_or_init(), pooled, pool),
@@ -929,6 +931,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 let tunnel = socket.proxy_tunnel.take();
                 let h2_session = socket.h2_session.take();
                 let verification = socket.verification;
+                let endpoints = socket.endpoints.take();
                 // SAFETY: `socket_ptr` is a fully-initialized hive slot.
                 let ok = unsafe { pool.put(socket_ptr) };
                 debug_assert!(ok);
@@ -949,6 +952,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                     tunnel,
                     h2_session,
                     verification,
+                    endpoints,
                 });
             }
         }
@@ -1004,6 +1008,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         mut client: InFlightRequest,
         connected: Result<HTTPSocket<SSL>, uws::ConnectError>,
     ) {
+        client.trace(|_| crate::request_trace::Event::Connecting);
         let socket = match connected {
             Ok(socket) => socket,
             Err(err) => {
@@ -1101,6 +1106,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                     Self::tag_as_h2(sock, session.as_ptr());
                     return session.adopt(client);
                 }
+                client.trace_socket(sock, &mut found.endpoints);
                 let slot = Self::ext_slot(&sock).expect("connected");
                 if let Some(tunnel) = found.tunnel {
                     // Reattach the pooled tunnel BEFORE onOpen so the
@@ -1365,8 +1371,14 @@ impl<const SSL: bool> Handler<SSL> {
         HTTPContext::<SSL>::terminate_socket(socket);
     }
 
-    pub fn on_close(socket: HTTPSocket<SSL>, _: c_int, _: Option<*mut c_void>) {
-        let tagged = HTTPContext::<SSL>::enter_client(socket, |c| c.on_close::<SSL>(socket));
+    pub fn on_close(socket: HTTPSocket<SSL>, code: c_int, _: Option<*mut c_void>) {
+        // Past the `CloseCode`s, it is the error that the socket reported.
+        let end = if code > uws::CloseCode::FastShutdown as c_int {
+            TransportEnd::Failed
+        } else {
+            TransportEnd::Clean
+        };
+        let tagged = HTTPContext::<SSL>::enter_client(socket, |c| c.on_close::<SSL>(socket, end));
         let Some(tagged) = tagged else { return };
         HTTPContext::<SSL>::mark_socket_as_dead(socket);
 
@@ -1510,7 +1522,7 @@ impl<const SSL: bool> Handler<SSL> {
             } else {
                 socket.close(uws::CloseKind::Normal);
             }
-            client.on_close::<SSL>(socket)
+            client.on_close::<SSL>(socket, TransportEnd::Clean)
         });
         let Some(tagged) = tagged else { return };
         HTTPContext::<SSL>::mark_tagged_socket_as_dead(socket, tagged);

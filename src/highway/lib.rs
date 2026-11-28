@@ -157,9 +157,9 @@ unsafe extern "C" {
 
     fn highway_xxhash64(input: *const u8, len: usize, seed: u64) -> u64;
 
-    fn highway_xxhash64_reset(state: *mut u8, seed: u64);
-    fn highway_xxhash64_update(state: *mut u8, input: *const u8, len: usize);
-    fn highway_xxhash64_digest(state: *const u8) -> u64;
+    safe fn highway_xxhash64_reset(state: &mut XxHash64State, seed: u64);
+    fn highway_xxhash64_update(state: &mut XxHash64State, input: *const u8, len: usize);
+    safe fn highway_xxhash64_digest(state: &XxHash64State) -> u64;
 
     fn highway_parse_mappings(
         bytes: *const u8,
@@ -715,6 +715,16 @@ impl ByteSet {
         let len = unsafe { highway_byte_set_prefix_length(text.as_ptr(), text.len(), self) };
         debug_assert_eq!(len, scalar());
         len
+    }
+
+    /// [`Self::prefix_len`] for a loop over many short runs, each of which would pay for a call.
+    #[inline]
+    pub fn short_prefix_len(&self, text: &[u8]) -> usize {
+        let (head, rest) = text.split_at(text.len().min(SCALAR_CUTOFF - 1));
+        match self.prefix_len(head) {
+            len if len < head.len() => len,
+            len => len + self.prefix_len(rest),
+        }
     }
 }
 
@@ -1342,29 +1352,19 @@ impl XxHash64State {
     #[inline(always)]
     pub fn new(seed: u64) -> Self {
         let mut state = Self { _storage: [0; 10] };
-        // SAFETY: `state` is exactly `sizeof(XXH64State)` bytes of writable,
-        // 8-aligned storage; the kernel only writes within it.
-        unsafe { highway_xxhash64_reset(state._storage.as_mut_ptr().cast(), seed) };
+        highway_xxhash64_reset(&mut state, seed);
         state
     }
 
     #[inline(always)]
     pub fn update(&mut self, bytes: &[u8]) {
-        // SAFETY: `self._storage` is a valid XXH64State; `bytes.ptr/len` are a
-        // valid readable range (never dereferenced when empty).
-        unsafe {
-            highway_xxhash64_update(
-                self._storage.as_mut_ptr().cast(),
-                bytes.as_ptr(),
-                bytes.len(),
-            )
-        };
+        // SAFETY: `bytes.ptr/len` are a valid readable range (never dereferenced when empty).
+        unsafe { highway_xxhash64_update(self, bytes.as_ptr(), bytes.len()) };
     }
 
     #[inline(always)]
     pub fn digest(&self) -> u64 {
-        // SAFETY: `self._storage` is a valid XXH64State; digest only reads it.
-        unsafe { highway_xxhash64_digest(self._storage.as_ptr().cast()) }
+        highway_xxhash64_digest(self)
     }
 }
 

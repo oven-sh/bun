@@ -29,7 +29,7 @@ use bun_ptr::{CellExt, JsCell, RefPtr, RefPtrCellExt as _};
 use bun_uws::ssl_wrapper::{self, SslWrapper};
 use bun_uws::{NewSocketHandler, us_bun_verify_error_t};
 
-use crate::websocket_client::{CloseMode, ErrorCode, remote_address_of};
+use crate::websocket_client::{CloseMode, ErrorCode};
 
 use bun_http::ssl_config::SslConfig;
 
@@ -202,7 +202,7 @@ impl WebSocketProxyTunnel {
         if reject_unauthorized {
             wrapper.set_inline_reject();
         }
-        let ssl = wrapper.ssl.get();
+        let ssl = wrapper.ssl();
 
         // Configure SNI with hostname.
         //
@@ -221,13 +221,12 @@ impl WebSocketProxyTunnel {
                     // tier-neutral helper which does SNI + ALPN(h1) (no
                     // verify-hostname — that is checked manually in
                     // `on_handshake`).
-                    // `hostname_z` is a NUL-terminated owned buffer in scope.
                     bun_http::configure_http_client_with_alpn(
-                        bun_opaque::opaque_deref_mut(ssl_ptr.as_ptr()),
-                        hostname_z.as_ptr(),
+                        // SAFETY: the new wrapper's live `SSL`, used for this one call.
+                        unsafe { ssl_ptr.as_ref() },
+                        Some(hostname_z.as_zstr().into()),
                         bun_http::AlpnOffer::H1,
                     );
-                    // hostname_z dropped here (owned NUL-terminated copy)
                 }
             }
         }
@@ -290,6 +289,9 @@ impl ssl_wrapper::Handler for &WebSocketProxyTunnel {
 
         let Some(upgrade_client) = self.upgrade_client() else {
             self.renegotiation_ended.set(success);
+            if !success && let Some(ws) = self.connected_websocket() {
+                ws.report_tls_error(&ssl_error);
+            }
             return;
         };
 
@@ -301,8 +303,9 @@ impl ssl_wrapper::Handler for &WebSocketProxyTunnel {
         let ssl = self
             .wrapper
             .get()
-            .and_then(|w| w.ssl.get())
-            .map(|ssl| bun_opaque::opaque_deref_mut(ssl.as_ptr()));
+            .and_then(|w| w.ssl())
+            // SAFETY: the wrapper's live `SSL`, done with before `tls.checkServerIdentity` runs.
+            .map(|mut ssl| unsafe { ssl.as_mut() });
         let accepted = upgrade_client.accepts_tunnel_peer(
             ssl,
             ssl_error.error_no == 0,
@@ -388,6 +391,10 @@ impl bun_ptr::Detach for WebSocketProxyTunnel {
 impl WebSocketProxyTunnel {
     fn upgrade_client(&self) -> Option<UpgradeClientRef> {
         self.upgrade_client.with_taken(|client| client.clone())
+    }
+
+    pub(crate) fn connected_websocket(&self) -> Option<RefPtr<WebSocketClient>> {
+        self.connected_websocket.cloned()
     }
 
     /// Clear the upgrade client reference. Called before tunnel shutdown during
@@ -484,10 +491,10 @@ impl WebSocketProxyTunnel {
         !matches!(self.socket.get(), SocketUnion::None)
     }
 
-    pub(crate) fn remote_address(&self) -> Option<(core::net::IpAddr, u16)> {
+    pub(crate) fn remote_address(&self) -> Option<core::net::SocketAddr> {
         match self.socket.get() {
-            SocketUnion::Tcp(s) => remote_address_of(s),
-            SocketUnion::Ssl(s) => remote_address_of(s),
+            SocketUnion::Tcp(s) => s.remote_endpoint(),
+            SocketUnion::Ssl(s) => s.remote_endpoint(),
             SocketUnion::None => None,
         }
     }

@@ -1,7 +1,7 @@
 use core::ffi::{c_char, c_int, c_void};
 
 use bun_boringssl_sys::OwnedSslCtx;
-use bun_core::ZStr;
+use bun_core::{CStrRef, ZStr};
 
 use crate::{SslCtx, us_socket_t};
 
@@ -53,6 +53,11 @@ impl ListenSocket {
         ))
     }
 
+    /// Call before another process gets a duplicate of this socket (see `bsd_accept_socket`).
+    pub fn set_shared(&mut self) {
+        us_listen_socket_set_shared(self)
+    }
+
     /// `ssl_ctx` is `SSL_CTX_up_ref`'d for the SNI node; the listener drops
     /// that ref on close, or when `hostname` is registered again.
     ///
@@ -78,7 +83,7 @@ impl ListenSocket {
         &mut self,
         cb: extern "C" fn(
             *mut ListenSocket,
-            *const c_char,
+            CStrRef<'_>,
             Option<&mut c_int>,
             *mut c_void,
         ) -> *mut c_void,
@@ -93,6 +98,7 @@ impl ListenSocket {
 // `safe fn`. Shims with nullable raw / ctx ptr stay unsafe.
 unsafe extern "C" {
     safe fn us_listen_socket_close(ls: &mut ListenSocket);
+    safe fn us_listen_socket_set_shared(ls: &mut ListenSocket);
     fn us_listen_socket_add_server_name(
         ls: *mut ListenSocket,
         hostname: *const c_char,
@@ -103,7 +109,7 @@ unsafe extern "C" {
         ls: &mut ListenSocket,
         cb: extern "C" fn(
             *mut ListenSocket,
-            *const c_char,
+            CStrRef<'_>,
             Option<&mut c_int>,
             *mut c_void,
         ) -> *mut c_void,

@@ -23,8 +23,8 @@ bun_output::declare_scope!(IPC, visible);
 
 // ArrayHashMap::new() is not const, so the global is lazily seeded on first
 // access via `child_singleton()`.
-// PORTING.md §Global mutable state: JS-thread-only singleton with `!Sync`
-// fields (`Strong`). RacyCell — single-thread access is the contract.
+// One for each JS thread: a `Strong` belongs to the VM that made it.
+#[thread_local]
 pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>> =
     bun_core::RacyCell::new(None);
 
@@ -36,10 +36,8 @@ pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>>
 /// must not hold the borrow across a re-entrant `child_singleton()` call.
 #[inline]
 fn child_singleton<'a>() -> &'a mut InternalMsgHolder {
-    // SAFETY: only called on the single JS thread.
-    // `RacyCell::get` returns `*mut Option<_>`; the `Option` lives in
-    // `'static` storage so the returned `&mut` is valid for any caller-chosen
-    // `'a`. Aliasing: each of the three callers borrows for a single
+    // SAFETY: `RacyCell::get` returns `*mut Option<_>` into this thread's
+    // storage, which outlives every caller on this thread. Aliasing: each of the three callers borrows for a single
     // statement/block with no nested call to this fn.
     unsafe { (*CHILD_SINGLETON.get()).get_or_insert_with(Default::default) }
 }
@@ -55,7 +53,19 @@ pub(crate) fn on_internal_message_child<'a>(
     // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
     singleton.worker = StrongOptional::create(worker.to_js(), global);
     singleton.cb = StrongOptional::create(callback.to_js(), global);
-    singleton.flush(global)
+    for message in core::mem::take(&mut singleton.messages) {
+        if !is_child_listening() {
+            break; // the channel closed
+        }
+        if let Some(message) = message.get() {
+            handle_internal_message_child(global, message, JSValue::NULL)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_child_listening() -> bool {
+    child_singleton().is_ready()
 }
 
 pub(crate) fn handle_internal_message_child(
@@ -65,7 +75,22 @@ pub(crate) fn handle_internal_message_child(
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "handleInternalMessageChild");
 
-    child_singleton().dispatch(message, handle, global)
+    // The listener can close the channel, which drops the singleton.
+    let singleton = child_singleton();
+    let Some((cb, worker)) = singleton.cb.get().zip(singleton.worker.get()) else {
+        // Queued messages drop their handle; the cluster listener is
+        // installed before any handle-bearing reply can arrive.
+        singleton.enqueue(message, global);
+        return Ok(());
+    };
+    global.bun_vm().event_loop().run_callback(
+        bun_event_loop::ContextId::NONE,
+        cb,
+        global,
+        worker,
+        &[message, handle],
+    );
+    Ok(())
 }
 
 pub(crate) fn send_helper_primary<'a>(
@@ -325,13 +350,9 @@ pub(crate) fn cluster_raw_bind<'a>(
             BindAddressType::Family(_) | BindAddressType::Ignored(_) => {}
         }
 
-        let (host_owned, fallback_host): (Vec<u8>, Option<&[u8]>) = match address {
-            BindAddress::Text(host) => {
-                let mut v = host.to_vec();
-                v.push(0);
-                (v, None)
-            }
-            BindAddress::Ignored(_) => (b"::\0".to_vec(), Some(b"0.0.0.0\0")),
+        let (host_owned, fallback_host) = match address {
+            BindAddress::Text(host) => (bun_core::ZBox::from_bytes(host), None),
+            BindAddress::Ignored(_) => (bun_core::ZBox::from_bytes(b"::"), Some(c"0.0.0.0")),
         };
 
         let options: core::ffi::c_int = if flags & 1 != 0 {
@@ -342,30 +363,24 @@ pub(crate) fn cluster_raw_bind<'a>(
 
         let mut out_port: core::ffi::c_int = 0;
         let mut err: core::ffi::c_int = 0;
-        // SAFETY: `host_owned` is NUL-terminated; out params are live locals.
-        let mut fd = unsafe {
-            bun_uws::socket_transfer::bsd_create_bound_socket(
-                host_owned.as_ptr().cast(),
-                if port >= 0 { port } else { 0 },
-                options,
-                &mut out_port,
-                &mut err,
-            )
-        };
+        let mut fd = bun_uws::socket_transfer::bsd_create_bound_socket(
+            host_owned.as_zstr().into(),
+            if port >= 0 { port } else { 0 },
+            options,
+            &mut out_port,
+            &mut err,
+        );
         const WSAEADDRINUSE: core::ffi::c_int = 10048;
         if fd == bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX && err != WSAEADDRINUSE {
             if let Some(v4) = fallback_host {
                 let mut err2: core::ffi::c_int = 0;
-                // SAFETY: as above.
-                let retry = unsafe {
-                    bun_uws::socket_transfer::bsd_create_bound_socket(
-                        v4.as_ptr().cast(),
-                        if port >= 0 { port } else { 0 },
-                        options,
-                        &mut out_port,
-                        &mut err2,
-                    )
-                };
+                let retry = bun_uws::socket_transfer::bsd_create_bound_socket(
+                    v4.into(),
+                    if port >= 0 { port } else { 0 },
+                    options,
+                    &mut out_port,
+                    &mut err2,
+                );
                 if retry != bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX {
                     err = 0;
                     fd = retry;
@@ -478,11 +493,8 @@ pub(crate) fn cluster_raw_bind<'a>(
                 return Ok(BindResult::Errno(-(libc::EINVAL)));
             };
 
-            let parsed = if family == libc::AF_INET6 {
-                bun_cares_sys::pton::<16>(host).map(Into::into)
-            } else {
-                bun_cares_sys::pton::<4>(host).map(Into::into)
-            };
+            let parsed = bun_core::ip_address::parse_strict(addr_bytes)
+                .filter(|ip| ip.is_ipv6() == (family == libc::AF_INET6));
             let address = if let Some(ip) = parsed {
                 Address::from_ip(ip, port as u16)
             } else {

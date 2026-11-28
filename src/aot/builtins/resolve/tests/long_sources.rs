@@ -1,4 +1,5 @@
 use super::*;
+use crate::builtins::resolve::ModuleObjectUse;
 
 fn with_long<R>(setup: Setup, source: &str, then: impl FnOnce(&Case<'_, '_>) -> R) -> R {
     with_parts(setup, source, Some(&[source]), then)
@@ -34,5 +35,25 @@ fn constants_that_hold_one_symbol_as_keys() {
     }
     with_long(PROGRAM, &source, |case| {
         assert!(!case.resolved.uses().lets_in_what_nobody_names);
+    });
+}
+
+#[test]
+fn exports_that_are_given_by_descriptors() {
+    let source = "Object.defineProperty(module, 'exports', { value: 1, configurable: true });\n";
+    let count = 10_000;
+    with_long(SCRIPT, &source.repeat(count), |case| {
+        let mentions = case.resolved.module_object_mentions();
+        assert_eq!(mentions.len(), count);
+        assert!(
+            mentions
+                .iter()
+                .all(|it| it.object_use == ModuleObjectUse::Object)
+        );
+    });
+    let reads_this = "Object.defineProperty(module, 'exports', { get() { return this; } });";
+    with_long(SCRIPT, reads_this, |case| {
+        let mentions = case.resolved.module_object_mentions();
+        assert_eq!(mentions[0].object_use, ModuleObjectUse::Escaped);
     });
 }

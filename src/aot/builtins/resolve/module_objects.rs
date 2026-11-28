@@ -15,6 +15,7 @@ use bun_sema::hir::{
     StmtKind, UnOp,
 };
 use bun_sema::import_sites::{OwnRequire, answers_with_require, find_own_require, is_made_require};
+use core::ops::Range;
 use smallvec::{SmallVec, smallvec};
 
 const HOLDER_ESCAPED: (ModuleObjectOwner, ModuleObjectUse) = (
@@ -269,6 +270,23 @@ impl Resolver<'_, '_> {
         }
     }
 
+    fn names_this_within(&self, range: &Range<u32>) -> bool {
+        let hir = self.input.hir;
+        let places = self.places_of_this.get_or_init(|| {
+            let names_this = |it: &&hir::Expr| matches!(it.kind, ExprKind::This | ExprKind::Super);
+            let mut places: Vec<u32> = hir
+                .exprs
+                .iter()
+                .filter(names_this)
+                .map(|it| it.pos)
+                .collect();
+            places.sort_unstable();
+            places
+        });
+        let first = places.partition_point(|&place| place < range.start);
+        places.get(first).is_some_and(|&place| place < range.end)
+    }
+
     fn is_given_exports_by_descriptor(&self, e: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let operand = self.outermost_assertion_of(e);
@@ -319,12 +337,7 @@ impl Resolver<'_, '_> {
             }
         });
         let written_at = hir[user].pos..hir[user].end;
-        names_exports
-            && is_written_out
-            && !(0..hir.exprs.len() as u32).map(ExprId).any(|it| {
-                matches!(hir[it].kind, ExprKind::This | ExprKind::Super)
-                    && written_at.contains(&hir[it].pos)
-            })
+        names_exports && is_written_out && !self.names_this_within(&written_at)
     }
 
     fn find_use_of_object(&self, e: ExprId, owner: ModuleObjectOwner) -> Option<ModuleObjectUse> {

@@ -57,6 +57,23 @@ test("build time is linear in the number of pieces that are appended to one stri
   expect(withMany / withFew).toBeLessThan(6);
 }, 240_000);
 
+// Each function followed all of the names behind its prototype object, and compared each with those before it.
+test("build time is not cubic in the number of names of one prototype object", async () => {
+  const few = isSlowBuild ? 800 : 2_000;
+  const names = (count: number) =>
+    `const p0 = { m() { return 1; } };\n${rows(
+      count,
+      index =>
+        `const p${index + 1} = p${index}; function F${index}() { this.x = 1; } F${index}.prototype = p${index + 1};`,
+    )}\nconsole.log(new F0().m());\n`;
+  const withOne = await processorSecondsOfCheck("main.js", names(1));
+  const withFew = await processorSecondsOfCheck("main.js", names(few));
+  const withMany = await processorSecondsOfCheck("main.js", names(4 * few));
+  const ratio = (withMany - withOne) / (withFew - withOne);
+  reads("four times the names", ratio, 7, "times the processor seconds above those of one name");
+  expect(ratio).toBeLessThan(7);
+});
+
 // The helpers as esbuild writes them.
 const helpers = `
 var __defProp = Object.defineProperty;

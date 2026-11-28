@@ -257,6 +257,9 @@ enum InitializerHolder {
     Above(Atom),
 }
 
+/// Each expression that asks follows the names behind it once more.
+pub const MOST_NAMES_FOLLOWED: usize = 64;
+
 /// The names that lead from a variable to a property: `ns.math.Vector`, outermost last.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PropertyPath {
@@ -283,6 +286,9 @@ fn find_property_path(
             continue;
         }
         let root = bound_symbol(hir, bound, expression)?;
+        if followed.len() >= MOST_NAMES_FOLLOWED {
+            return None;
+        }
         if !followed.contains(&root)
             && let Some(initializer) = find_stable_initializer(hir, bound, expression)
             && hir
@@ -349,7 +355,7 @@ pub(super) fn find_named_literal(
     let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
     while matches!(hir[value].kind, ExprKind::Ident(_)) {
         let symbol = bound_symbol(hir, bound, value)?;
-        if followed.contains(&symbol) {
+        if followed.len() >= MOST_NAMES_FOLLOWED || followed.contains(&symbol) {
             return None;
         }
         followed.push(symbol);

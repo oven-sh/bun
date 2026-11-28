@@ -2,8 +2,8 @@ use bun_sema::atom::{Atom, known, written_name};
 use bun_sema::bind::{Binding, BindingInitializer, Decl, FnOwner, Parent, SymbolId};
 use bun_sema::check::aot::{
     ClassDeclaration, ClassMember, ClassMemberSource, ClassParent, ClassRef, ClassShape,
-    FunctionRef, MemberLookup, MemberName, ObjectMember, ObjectMemberKind, PositionTypes,
-    ShapeKind, UnknownParent,
+    FunctionRef, MOST_NAMES_FOLLOWED, MemberLookup, MemberName, ObjectMember, ObjectMemberKind,
+    PositionTypes, ShapeKind, UnknownParent,
 };
 use bun_sema::hir::{
     self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
@@ -919,7 +919,7 @@ impl FileLowering<'_, '_, '_, '_> {
             else {
                 return None;
             };
-            if followed.contains(&symbol) {
+            if followed.len() >= MOST_NAMES_FOLLOWED || followed.contains(&symbol) {
                 return None;
             }
             followed.push(symbol);

@@ -325,3 +325,114 @@ describe("a literal bun: specifier that is not a builtin", () => {
     });
   });
 });
+
+// A "#" specifier is a key of "imports" in package.json. It is not the name of a package.
+describe("a # specifier that does not resolve", () => {
+  const specifiers = ["#src/foo.ts", "#src", "#", "#/x"];
+  const entry = `
+    const dir = import.meta.dir;
+    const outcome = {};
+    for (const [i, specifier] of ${JSON.stringify(specifiers)}.entries()) {
+      const forms = {
+        "import()": () => import(specifier),
+        "import statement": () => import("./static-" + i + ".mjs"),
+        "import.meta.resolve()": () => import.meta.resolve(specifier),
+        "Bun.resolveSync()": () => Bun.resolveSync(specifier, dir),
+        "require()": () => require(specifier),
+      };
+      outcome[specifier] = {};
+      for (const [form, load] of Object.entries(forms)) {
+        try {
+          await load();
+          outcome[specifier][form] = "loaded";
+        } catch (error) {
+          const { message } = error;
+          const texts = {
+            message,
+            printed: Bun.inspect(error).split("\\n").find(line => line.startsWith("error: ")),
+            // Each of these has the text of the message.
+            agree:
+              String(error) === "ResolveMessage: " + message &&
+              error.stack === "ResolveMessage: " + message &&
+              error.toJSON().message === message,
+            specifier: error.specifier,
+          };
+          for (const [key, text] of Object.entries(texts)) {
+            if (typeof text === "string") texts[key] = text.replaceAll(dir, "<dir>").replaceAll("\\\\", "/");
+          }
+          outcome[specifier][form] = texts;
+        }
+      }
+    }
+    console.log(JSON.stringify(outcome));
+  `;
+  const files = {
+    "entry.mjs": entry,
+    ...Object.fromEntries(specifiers.map((specifier, i) => [`static-${i}.mjs`, `import "${specifier}";`])),
+  };
+
+  const imported = (specifier, referrer) => ({
+    message: `Cannot find module '${specifier}' imported from ${referrer}`,
+    printed: `error: Cannot find module '${specifier}' from '${referrer}'`,
+    agree: true,
+    specifier,
+  });
+  const required = specifier => ({
+    message: `Cannot find module '${specifier}'\nRequire stack:\n- <dir>/entry.mjs`,
+    printed: `error: Cannot find module '${specifier}' from '<dir>/entry.mjs'`,
+    agree: true,
+    specifier,
+  });
+
+  test.concurrent.each([
+    ["there is no package.json", {}],
+    ["no key of imports matches", { "package.json": JSON.stringify({ imports: { "#other/*": "./other/*" } }) }],
+    [
+      "the target of the key is missing",
+      { "package.json": JSON.stringify({ imports: { "#src": "./src/index.js", "#src/*": "./src/*" } }) },
+    ],
+  ])("names the whole specifier when %s", async (_, packageJson) => {
+    using dir = tempDir("hash-specifier", { ...files, ...packageJson });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "entry.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ outcome: JSON.parse(stdout || "null"), stderr }).toEqual({
+      outcome: Object.fromEntries(
+        specifiers.map((specifier, i) => [
+          specifier,
+          {
+            "import()": imported(specifier, "<dir>/entry.mjs"),
+            "import statement": imported(specifier, `<dir>/static-${i}.mjs`),
+            "import.meta.resolve()": imported(specifier, "<dir>/entry.mjs"),
+            "Bun.resolveSync()": imported(specifier, "<dir>"),
+            "require()": required(specifier),
+          },
+        ]),
+      ),
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("fails an entry point that imports it", async () => {
+    using dir = tempDir("hash-specifier-entry", { "entry.mjs": `import "#src";` });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "entry.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stdout).toBe("");
+    expect(stderr).toMatch(/^error: Cannot find module '#src' from '.*entry\.mjs'\r?$/m);
+    expect(exitCode).toBe(1);
+  });
+});

@@ -30,7 +30,6 @@ test("a build asks each file that CommonJS files spread once", async () => {
     [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", executable(String(dir))],
     String(dir),
   );
-  expect(built.errors).toEqual([]);
+  expect({ errors: built.errors, exitCode: built.exitCode }).toEqual({ errors: [], exitCode: 0 });
   expect((await run([executable(String(dir))], String(dir))).stdout).toBe("0 1\n");
-  expect(built.exitCode).toBe(0);
 });

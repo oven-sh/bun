@@ -80,7 +80,8 @@ for (const url of [new URL("../lib/a.mjs", import.meta.url), new URL("./_.._/lib
   console.log(await new Promise(resolve => (worker.onmessage = event => resolve(event.data))));
   worker.terminate();
 }
-console.log(readdirSync(import.meta.dir).every(name => name !== ""));
+const names = readdirSync(import.meta.dir);
+console.log(names.includes("_.._"), names.length === new Set(names).size, names.includes(""));
 `,
   });
   const folder = join(String(dir), "src");
@@ -92,5 +93,5 @@ console.log(readdirSync(import.meta.dir).every(name => name !== ""));
   );
   expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   const ran = await run([executable], folder, bunEnv);
-  expect(ran.stdout).toBe("above below\nabove\nbelow\ntrue\n");
+  expect(ran.stdout).toBe("above below\nabove\nbelow\ntrue true false\n");
 }, 120_000);

@@ -277,6 +277,26 @@ pub fn apply_permutation_in_place<T>(items: &mut [T], order: &mut [u32]) {
     }
 }
 
+/// [`apply_permutation_in_place`] for items that are not in one slice: `swap` exchanges two of them.
+pub fn apply_permutation_by_swaps(order: &mut [u32], mut swap: impl FnMut(usize, usize)) {
+    const DONE: u32 = u32::MAX;
+    for start in 0..order.len() {
+        if order[start] == DONE {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            let next = order[cur] as usize;
+            order[cur] = DONE;
+            if next == start {
+                break;
+            }
+            swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
 /// [`sort_vec_by`] for a slice.
 pub fn sort_slice_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
     if items.len() < 2 {

@@ -850,6 +850,48 @@ test.todo("SourceMap findEntry compares an object that converts to a BigInt", ()
   expect(sourceMap.findEntry(0, { [Symbol.toPrimitive]: () => 6n })).toEqual(second);
 });
 
+// A sort that moves each row past every row before it takes 19 s for these in a release build. The child has 10 s.
+test("SourceMap sorts 100,000 segments that are in reverse order", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { SourceMap } = require("node:module");
+// "gqjG" is 100,000. The first segment maps column 100,000 to column 100,000 of the source. Then 49,999 times: a
+// one-field segment one column to the left, and a segment one more column to the left that maps to its own column.
+const mappings = "gqjGAAgqjG" + Buffer.alloc(7 * 49_999, ",D,DAAF").toString();
+const sourceMap = new SourceMap({ version: 3, sources: ["a.ts"], names: [], mappings });
+const found = [1, 2, 3, 50_000, 50_001, 100_000, 100_005].map(column => {
+  const { generatedColumn = null, originalColumn = null } = sourceMap.findEntry(0, column);
+  return [generatedColumn, originalColumn];
+});
+console.log(JSON.stringify(found));`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 10_000,
+    killSignal: "SIGKILL",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+    stdout:
+      JSON.stringify([
+        [null, null],
+        [2, 2],
+        [3, null],
+        [50_000, 50_000],
+        [50_001, null],
+        [100_000, 100_000],
+        [100_000, 100_000],
+      ]) + "\n",
+    stderr: "",
+    exitCode: 0,
+    signalCode: null,
+  });
+});
+
 test("SourceMap handles mappings with truncated VLQ segments without crashing", async () => {
   await using proc = Bun.spawn({
     cmd: [
@@ -958,6 +1000,41 @@ test("error.stack of // @bun code keeps a frame on a line that has no segment wh
     originalSource: "a.ts",
     originalLine: 10,
     originalColumn: 4,
+  });
+  expect(exitCode).toBe(0);
+});
+
+test("error.stack of // @bun code finds its segment in a map whose segments are in reverse order", async () => {
+  // Line 2 has 3,000 segments, from column 2,999 ("u7F") down to column 0. The segment at column c maps to a.ts
+  // 11:c+1. The sort by insertion gives up on them, and the rows are then sorted through their numbers.
+  const mappings = ";u7FAUu7F" + Buffer.alloc(5 * 2999, ",DAAD").toString();
+  const map = { version: 3, sources: ["a.ts"], sourcesContent: [null], names: [], mappings };
+  using dir = tempDir("sourcemap-segments-in-reverse", {
+    "entry.js": [
+      "// @bun",
+      'function thrower() { throw new Error("boom"); }',
+      "try { thrower(); } catch (e) { console.log(e.stack); }",
+      "//# sourceMappingURL=data:application/json;base64," + Buffer.from(JSON.stringify(map)).toString("base64"),
+      "",
+    ].join("\n"),
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run", "entry.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const frames = [...stdout.matchAll(/^ +at (?:(\w+) \()?.*[\\/]([\w.]+:\d+:\d+)\)?$/gm)].map(frame => frame.slice(1));
+  expect({ frames, stderr }).toEqual({
+    frames: [
+      ["thrower", "a.ts:11:37"],
+      [undefined, "entry.js:3:14"],
+    ],
+    stderr: "",
   });
   expect(exitCode).toBe(0);
 });

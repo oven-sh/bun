@@ -9,7 +9,7 @@ use bun_sema::hir::{
     NodeData, ParamId, PatId, PatKind, PropId, PropKey, PropKind, StmtKind, TypeNodeId,
     TypeNodeKind, UnOp,
 };
-use bun_sema::import_sites::{ImportSiteKind, find_values_of_parameter};
+use bun_sema::import_sites::{ImportSiteKind, find_identifiers_written, find_values_of_parameter};
 use bun_sema::program::{CodeAnswer, FileId, Files};
 use bun_sema::resolve::{CodeResolution, FinishedFile, SiteResolution};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -600,9 +600,9 @@ impl<'a, 's> NamesFromOutside<'a, 's> {
             hir, bound, atoms, ..
         } = self.request;
         let text = bound.symbol(holder).name;
-        let mentions = (0..hir.exprs.len() as u32).map(ExprId).filter(|&it| {
+        let written = find_identifiers_written(hir, text).into_iter();
+        let mentions = written.filter(|&it| {
             it != arrived_by
-                && matches!(hir[it].kind, ExprKind::Ident(name) if name == text)
                 && bound.is_evaluated_ident(it)
                 && bound.binding(it) == Binding::Symbol(holder)
         });

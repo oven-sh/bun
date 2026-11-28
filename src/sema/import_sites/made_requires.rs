@@ -585,7 +585,8 @@ fn find_made_require(text: Text<'_, '_, '_, '_>, e: ExprId, left: StepsLeft) -> 
     }
 }
 
-fn find_identifiers_written(hir: &File<'_>, name: Atom) -> Vec<ExprId> {
+/// Every expression of the file that is this name, whatever the name is bound to, in ascending order.
+pub fn find_identifiers_written(hir: &File<'_>, name: Atom) -> Vec<ExprId> {
     let all = hir.lazy.cells.identifiers_by_name.get_or_init(|| {
         let exprs = (0..).map(ExprId).zip(hir.exprs.iter());
         let mut all: Vec<(Atom, ExprId)> = exprs

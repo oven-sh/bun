@@ -9,6 +9,11 @@ fn row(operand: &str, operator: &str, count: usize) -> String {
     vec![operand; count].join(operator)
 }
 
+fn adds(case: &Case<'_, '_>, holder: BuiltinId, name: &str) -> bool {
+    let name = case.atoms.intern(name.as_bytes());
+    case.resolved.names_added().contains(&(holder, name))
+}
+
 #[test]
 fn mocks_that_are_made_of_one_another() {
     let source = "import { spyOn } from 'bun:test'; function f() { const a = b.clone(), b = a.clone(); a.mockReturnThis(); } spyOn(console, 'log');";
@@ -133,6 +138,102 @@ fn stores_behind_long_rows_of_tests() {
 }
 
 #[test]
+fn keys_that_are_passed_from_function_to_function() {
+    let count = 10_000;
+    let mut source = String::new();
+    for index in 0..count {
+        source += &format!("function f{index}(key) {{ f{}(key) }}\n", index + 1);
+    }
+    source += &format!(
+        "function f{count}(key) {{ Object.defineProperty(globalThis, key, {{}}) }} f0('Map');"
+    );
+    with_long(TEST_RUN, &source, |case| {
+        assert!(case.resolved.replaced_members().contains(&BuiltinId::Map));
+        assert!(case.resolved.opened_holders().is_empty());
+    });
+}
+
+const PUT: &str = "function put(key) { Object.defineProperty(globalThis, key, {}); Object.defineProperty(Function.prototype, key, {}); }\n";
+
+#[test]
+fn keys_that_many_callers_pass() {
+    for count in [10, 400] {
+        let mut source = String::from(PUT);
+        source += "function plant(way) { const above = Reflect.get({ own: 1 }, way); above.planted = 1; }\n";
+        for index in 0..count {
+            source += &format!("function w{index}(key) {{ put(key); }} w{index}('p{index}');\n");
+            source += &format!("function v{index}(key) {{ plant(key); }} v{index}('__proto__');\n");
+        }
+        source += "put('Map'); put('polluted');";
+        with_long(TEST_RUN, &source, |case| {
+            assert!(
+                case.resolved.replaced_members().contains(&BuiltinId::Map),
+                "{count}"
+            );
+            assert!(
+                adds(case, BuiltinId::FunctionPrototype, "polluted"),
+                "{count}"
+            );
+            assert!(adds(case, BuiltinId::ObjectPrototype, "planted"), "{count}");
+        });
+        with_long(PROGRAM, &source, |case| {
+            assert!(
+                adds(case, BuiltinId::FunctionPrototype, "polluted"),
+                "{count}"
+            );
+        });
+    }
+}
+
+#[test]
+fn objects_of_many_parts() {
+    for count in [10, 400] {
+        let mut source = String::from("const first = { Map: 1, polluted: 1 };\n");
+        let mut parts = String::from("...first");
+        for index in 0..count {
+            source += &format!("const o{index} = {{ k{index}: 1 }};\n");
+            parts += &format!(", ...o{index}");
+        }
+        source += &format!(
+            "Object.assign(globalThis, {{ {parts} }}); Object.assign(Function.prototype, {{ {parts} }});"
+        );
+        with_long(TEST_RUN, &source, |case| {
+            assert!(
+                case.resolved.replaced_members().contains(&BuiltinId::Map),
+                "{count}"
+            );
+            assert!(
+                adds(case, BuiltinId::FunctionPrototype, "polluted"),
+                "{count}"
+            );
+        });
+        with_long(PROGRAM, &source, |case| {
+            assert!(
+                adds(case, BuiltinId::FunctionPrototype, "polluted"),
+                "{count}"
+            );
+        });
+    }
+}
+
+#[test]
+fn objects_that_spread_one_another() {
+    let mut source = String::from("const o0 = { log: 1 };\n");
+    let count = 1_500;
+    for index in 1..count {
+        source += &format!("const o{index} = {{ ...o{} }};\n", index - 1);
+    }
+    source += &format!("Object.assign(console, o{});", count - 1);
+    with_long(TEST_RUN, &source, |case| {
+        assert!(
+            case.resolved
+                .replaced_members()
+                .contains(&BuiltinId::ConsoleLog)
+        );
+    });
+}
+
+#[test]
 fn rows_of_mixed_operators_answer_as_short_ones() {
     let exposes = |source: &str| {
         with_long(PROGRAM, source, |case| {
@@ -208,4 +309,41 @@ fn this_of_a_strict_function_in_a_sloppy_file() {
             assert_eq!(case.resolved.exposes_global_object(), is_global, "{source}");
         });
     }
+}
+
+#[test]
+fn names_that_callers_spell_are_noted_beside_those_nobody_knows() {
+    for source in [
+        "function put(p) { Object.assign(globalThis, { [p]: 1 }); } put('Map'); put(unknown);",
+        "function put(p) { Object.assign(globalThis, { [p]: 1, [p]: 2 }); } put('Map'); put(unknown);",
+        "function put(p) { Object.assign(globalThis, { [p]: 1 }); } put(unknown); put('Map');",
+    ] {
+        with_long(TEST_RUN, source, |case| {
+            assert_eq!(
+                case.resolved.opened_holders(),
+                [BuiltinId::GlobalThis],
+                "{source}"
+            );
+            assert!(
+                case.resolved.replaced_members().contains(&BuiltinId::Map),
+                "{source}"
+            );
+        });
+    }
+}
+
+#[test]
+fn object_of_many_keys_that_one_parameter_passes() {
+    let (functions, keys) = (2_000, 2_000);
+    let mut source = String::new();
+    for index in 0..functions {
+        source += &format!("function f{index}(key) {{ f{}(key) }}\n", index + 1);
+    }
+    let written = "[key]: 1, ".repeat(keys);
+    source += &format!(
+        "function f{functions}(key) {{ Object.assign(globalThis, {{ {written} }}) }} f0('Map');"
+    );
+    with_long(TEST_RUN, &source, |case| {
+        assert!(case.resolved.replaced_members().contains(&BuiltinId::Map));
+    });
 }

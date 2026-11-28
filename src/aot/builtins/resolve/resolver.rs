@@ -21,7 +21,7 @@ use bun_sema::bind::{
     Binding, BindingInitializer, CommonJsVariable, Decl, InitialState, Parent, SymbolId,
 };
 use bun_sema::fold::{Constant, Decision, KnownSets};
-use bun_sema::hir::{BinOp, Chain, ExprId, ExprKind, Flags, FnId, MemberKey, UnOp};
+use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, Flags, FnId, MemberKey, UnOp};
 use bun_sema::import_sites::find_module_printed_as_require;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use core::cell::{Cell, OnceCell, RefCell};
@@ -181,6 +181,7 @@ pub struct FileFacts {
     symbols_exported_by_name: FxHashSet<SymbolId>,
     symbols_exported_where_declared: FxHashSet<SymbolId>,
     syntax_outside_expressions: OnceLock<SyntaxOutsideExpressions>,
+    names_by_text: OnceLock<Vec<(u32, u32)>>,
 }
 
 /// Each place of the file that names a variable, as (the variable, the expression), in ascending order.
@@ -196,6 +197,19 @@ fn list_names_by_variable(input: &ResolveInput<'_, '_>) -> Vec<(u32, u32)> {
         .collect();
     names_by_variable.sort_unstable();
     names_by_variable
+}
+
+/// Each expression of the file that is a name, as (the name, the expression), in ascending order.
+fn list_names_by_text(hir: &hir::File<'_>) -> Vec<(u32, u32)> {
+    let exprs = (0u32..).zip(hir.exprs.iter());
+    let mut names: Vec<(u32, u32)> = exprs
+        .filter_map(|(expr, written)| match written.kind {
+            ExprKind::Ident(name) => Some((name.0, expr)),
+            _ => None,
+        })
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 fn entries_within(entries: &[(u32, u32)], keys: Range<u32>) -> &[(u32, u32)] {
@@ -219,6 +233,7 @@ impl FileFacts {
             symbols_exported_by_name: core::mem::take(&mut resolver.exported_symbols),
             symbols_exported_where_declared: FxHashSet::default(),
             syntax_outside_expressions: OnceLock::new(),
+            names_by_text: OnceLock::new(),
         };
         for (name, symbol) in declared_names(input) {
             let flags = input.bound.modifier_flags(hir, Decl::Var(name));
@@ -355,6 +370,7 @@ pub(super) struct Resolver<'a, 's> {
     within: Option<&'a [Range<u32>]>,
     named_outside: OnceCell<FxHashSet<SymbolId>>,
     names_by_variable: OnceCell<Vec<(u32, u32)>>,
+    names_by_text: OnceCell<Vec<(u32, u32)>>,
     pub(super) kept_variables: RefCell<FxHashMap<(SymbolId, BuiltinId), bool>>,
     pub(super) variables_asked_for_numbers: RefCell<FxHashMap<(SymbolId, u32), bool>>,
     pub(super) variables_that_may_be_undefined: RefCell<FxHashMap<SymbolId, bool>>,
@@ -499,6 +515,7 @@ impl<'a, 's> Resolver<'a, 's> {
             has_seen_declarations: false,
             named_outside: OnceCell::new(),
             names_by_variable: OnceCell::new(),
+            names_by_text: OnceCell::new(),
             kept_variables: RefCell::default(),
             variables_asked_for_numbers: RefCell::default(),
             variables_that_may_be_undefined: RefCell::default(),
@@ -725,6 +742,20 @@ impl<'a, 's> Resolver<'a, 's> {
             .get_or_init(|| list_names_by_variable(self.input));
         let names = entries_within(names_by_variable, variable.0..variable.0 + 1);
         names.iter().map(|name| ExprId(name.1))
+    }
+
+    /// Every expression of the file that is this name, whatever the name is bound to, in ascending order.
+    pub(super) fn places_that_write(&self, name: Atom) -> Vec<ExprId> {
+        let names = match self.facts {
+            Some(facts) => facts
+                .names_by_text
+                .get_or_init(|| list_names_by_text(self.input.hir)),
+            None => self
+                .names_by_text
+                .get_or_init(|| list_names_by_text(self.input.hir)),
+        };
+        let places = entries_within(names, name.0..name.0 + 1).iter();
+        places.map(|place| ExprId(place.1)).collect()
     }
 
     pub(super) fn is_named_outside(&self, symbol: SymbolId) -> bool {

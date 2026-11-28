@@ -821,42 +821,50 @@ impl Resolver<'_, '_> {
     fn count_steps_up_where_only_looked_at(&self, value: ExprId) -> Option<u32> {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let is_of_bun = self.input.dialect == SourceDialect::Runtime;
-        match self.classify_use(value) {
-            MentionUse::Inspected => Some(0),
-            MentionUse::Aliased => {
-                let Parent::VarInit(declaration) =
-                    bound.parent_of_expr(self.outermost_assertion_of(value))
-                else {
-                    return None;
-                };
-                let Binding::Symbol(holder) = bound.initialized_binding(hir[declaration].pat)
-                else {
-                    return None;
-                };
-                let reads = self.names_of(holder);
-                let mut steps = reads.map(|read| self.count_steps_up_where_only_looked_at(read));
-                steps.try_fold(0, |most, steps| Some(most.max(steps?)))
-            }
-            MentionUse::Exposed => {
-                let operand = self.outermost_assertion_of(value);
-                match self.find_call_taking_first(operand)? {
-                    (
-                        answer,
-                        _,
-                        BuiltinId::ObjectGetPrototypeOf | BuiltinId::ReflectGetPrototypeOf,
-                    ) => Some(self.count_steps_up_where_only_looked_at(answer)? + 1),
-                    (_, _, BuiltinId::ReflectSetPrototypeOf) => is_of_bun.then_some(0),
-                    (answer, _, BuiltinId::ObjectSetPrototypeOf) => {
-                        (is_of_bun && self.is_answer_dropped(answer)).then_some(0)
-                    }
-                    _ => None,
+        let mut most = 0;
+        let mut pending: SmallVec<[(ExprId, u32); 4]> = smallvec![(value, 0)];
+        while let Some((value, steps)) = pending.pop() {
+            match self.classify_use(value) {
+                MentionUse::Inspected => most = most.max(steps),
+                MentionUse::Aliased => {
+                    let Parent::VarInit(declaration) =
+                        bound.parent_of_expr(self.outermost_assertion_of(value))
+                    else {
+                        return None;
+                    };
+                    let Binding::Symbol(holder) = bound.initialized_binding(hir[declaration].pat)
+                    else {
+                        return None;
+                    };
+                    most = most.max(steps);
+                    pending.extend(self.names_of(holder).map(|read| (read, steps)));
                 }
+                MentionUse::Exposed => {
+                    let operand = self.outermost_assertion_of(value);
+                    match self.find_call_taking_first(operand)? {
+                        (
+                            answer,
+                            _,
+                            BuiltinId::ObjectGetPrototypeOf | BuiltinId::ReflectGetPrototypeOf,
+                        ) => pending.push((answer, steps + 1)),
+                        (_, _, BuiltinId::ReflectSetPrototypeOf) if is_of_bun => {
+                            most = most.max(steps);
+                        }
+                        (answer, _, BuiltinId::ObjectSetPrototypeOf)
+                            if is_of_bun && self.is_answer_dropped(answer) =>
+                        {
+                            most = most.max(steps);
+                        }
+                        _ => return None,
+                    }
+                }
+                MentionUse::Holder
+                | MentionUse::ReadByComputedKey
+                | MentionUse::Called(_)
+                | MentionUse::Destructured(_) => return None,
             }
-            MentionUse::Holder
-            | MentionUse::ReadByComputedKey
-            | MentionUse::Called(_)
-            | MentionUse::Destructured(_) => None,
         }
+        Some(most)
     }
 
     fn hands_holder_to_nobody(&self, descriptor: ExprId) -> bool {

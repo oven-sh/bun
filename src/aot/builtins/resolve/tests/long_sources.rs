@@ -100,6 +100,22 @@ fn built_ins_in_a_long_row_of_operators() {
 }
 
 #[test]
+fn constants_that_hold_one_prototype() {
+    for count in [10, 40_000] {
+        let mut source = String::from("const p0 = Object.getPrototypeOf(process);\n");
+        for index in 1..count {
+            source += &format!("const p{index} = p{};\n", index - 1);
+        }
+        with_long(PROGRAM, &source, |case| {
+            assert!(
+                !case.resolved.exposed().contains(&BuiltinId::Process),
+                "{count}"
+            );
+        });
+    }
+}
+
+#[test]
 fn rows_of_mixed_operators_answer_as_short_ones() {
     let exposes = |source: &str| {
         with_long(PROGRAM, source, |case| {

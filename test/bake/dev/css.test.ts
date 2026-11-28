@@ -1,7 +1,7 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
+import { Dev, devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
 
 devTest("css file with syntax error does not kill old styles", {
   files: {
@@ -810,6 +810,12 @@ devTest("css import before create project relative", {
     await dev.fetch("/").expect.toContain("HELLO");
   },
 });
+// The stylesheets that an HTML route links. Each stylesheet has one rule, and the class of that rule names the file.
+const linkedStyles = async (dev: Dev, route: string) => {
+  const html = await dev.fetch(route).text();
+  const hrefs = Array.from(html.matchAll(/<link rel="stylesheet" href="(\/_bun\/asset\/[^"]+)">/g), m => m[1]);
+  return Promise.all(hrefs.map(async href => (await dev.fetch(href).text()).match(/\.(\w+) \{/)?.[1]));
+};
 // A page with its script between its stylesheets. It links the first stylesheet again at the end.
 const pageWithStylesheets = (first: string, second: string, last: string) => `
   <!DOCTYPE html>
@@ -849,12 +855,7 @@ devTest("html route links its stylesheets in source order", {
     ),
   },
   async test(dev) {
-    // Each stylesheet has one rule. The class of that rule names the file.
-    const linked = async () => {
-      const html = await dev.fetch("/").text();
-      const hrefs = Array.from(html.matchAll(/<link rel="stylesheet" href="(\/_bun\/asset\/[^"]+)">/g), m => m[1]);
-      return Promise.all(hrefs.map(async href => (await dev.fetch(href).text()).match(/\.(\w+) \{/)?.[1]));
-    };
+    const linked = () => linkedStyles(dev, "/");
     expect(await linked()).toEqual(["one", "two", "three", "four", "five", "six", "seven"]);
 
     // A rebuild links again the imports that a file already had.
@@ -907,10 +908,7 @@ devTest("html route links the stylesheet of a dynamic import after the static im
     "page.css": `.page { color: green; }`,
   },
   async test(dev) {
-    const html = await dev.fetch("/").text();
-    const hrefs = Array.from(html.matchAll(/<link rel="stylesheet" href="(\/_bun\/asset\/[^"]+)">/g), m => m[1]);
-    const linked = await Promise.all(hrefs.map(async href => (await dev.fetch(href).text()).match(/\.(\w+) \{/)?.[1]));
-    expect(linked).toEqual(["base", "other", "page"]);
+    expect(await linkedStyles(dev, "/")).toEqual(["base", "other", "page"]);
   },
 });
 function extractCssUrl(backgroundImage: string): string {

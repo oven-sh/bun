@@ -431,6 +431,7 @@ impl DevServer {
                         cached_module_list: jsc::StrongOptional::empty(),
                         cached_client_bundle_url: jsc::StrongOptional::empty(),
                         cached_css_file_array: jsc::StrongOptional::empty(),
+                        cached_css_generation: 0,
                     })
                 }
                 route_bundle::UnresolvedIndex::Html(html) => 'brk: {

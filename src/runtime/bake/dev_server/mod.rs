@@ -507,8 +507,9 @@ pub(crate) struct DevServer {
     pub(crate) spare_reload_event: HotReloadEvent,
     pub(crate) testing_batch_events: TestingBatchEvents,
 
-    /// Number of bundles that have been executed. This is currently not read, but
-    /// will be used later to determine when to invoke graph garbage collection.
+    /// Number of bundles that have been executed. A framework route compares it with the stamp
+    /// of its cached `meta.styles`, so `finalize_bundle` adds one after the last change that a
+    /// bundle makes to the graphs.
     pub(crate) generation: usize,
     /// Displayed in the HMR success indicator
     pub(crate) bundles_since_last_error: usize,

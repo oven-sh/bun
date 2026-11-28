@@ -2142,6 +2142,192 @@ devTest("dev server survives a css resolution error with an edge adjustment", {
   },
 });
 
+// The stylesheets in `meta.styles` of a route. Each stylesheet has one rule, and the class of that rule names the file.
+const listedStyles = async (dev: Dev, route: string) => {
+  const styles: string[] = await dev.fetch(route).json();
+  return Promise.all(styles.map(async href => (await dev.fetch(href).text()).match(/\.([\w-]+) \{/)?.[1]));
+};
+// A framework renders one <link> tag for each entry of `meta.styles`, in that order.
+{
+  const page = `
+    import "../one.css";
+    import "../shared.ts";
+    import "../Box.ts";
+    import "../seven.css";
+    export default function (req, meta) {
+      return Response.json(meta.styles);
+    }
+  `;
+  for (const { name, serverComponents } of [
+    { name: "no server components", serverComponents: undefined },
+    { name: "one server graph", serverComponents: oneServerGraph },
+    { name: "separate SSR graph", serverComponents: separateSSRGraph },
+  ]) {
+    const useClient = serverComponents ? `"use client";` : "";
+    devTest(`framework route lists its stylesheets in import order (${name})`, {
+      framework: { fileSystemRouterTypes: minimalFramework.fileSystemRouterTypes, serverComponents },
+      files: {
+        "routes/index.ts": page,
+        "shared.ts": `
+          import "./two.css";
+          import "./three.css";
+        `,
+        "Box.ts": `
+          ${useClient}
+          import "./four.css";
+          import "./shared.ts";
+          import "./inner.ts";
+          import "./six.css";
+          export const Box = 1;
+        `,
+        "inner.ts": `
+          import "./five.css";
+          import "./one.css";
+        `,
+        ...Object.fromEntries(
+          ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"].map(name => [
+            `${name}.css`,
+            `.${name} { color: red; }`,
+          ]),
+        ),
+      },
+      async test(dev) {
+        expect(await listedStyles(dev, "/")).toEqual(["one", "two", "three", "four", "five", "six", "seven"]);
+
+        // A swap adds no import and removes none.
+        await dev.write(
+          "shared.ts",
+          `
+            import "./three.css";
+            import "./two.css";
+          `,
+        );
+        expect(await listedStyles(dev, "/")).toEqual(["one", "three", "two", "four", "five", "six", "seven"]);
+
+        // The same for a client component.
+        await dev.write(
+          "Box.ts",
+          `
+            ${useClient}
+            import "./six.css";
+            import "./shared.ts";
+            import "./inner.ts";
+            import "./four.css";
+            export const Box = 1;
+          `,
+        );
+        expect(await listedStyles(dev, "/")).toEqual(["one", "three", "two", "six", "five", "four", "seven"]);
+
+        // A client component: a new import, and an import that is removed.
+        await dev.write(
+          "Box.ts",
+          `
+            ${useClient}
+            import "./six.css";
+            import "./inner.ts";
+            import "./eight.css";
+            import "./four.css";
+            export const Box = 1;
+          `,
+        );
+        expect(await listedStyles(dev, "/")).toEqual(["one", "three", "two", "six", "five", "eight", "four", "seven"]);
+
+        // A new import between two old imports.
+        await dev.write(
+          "shared.ts",
+          `
+            import "./three.css";
+            import "./nine.css";
+            import "./two.css";
+          `,
+        );
+        expect(await listedStyles(dev, "/")).toEqual([
+          "one",
+          "three",
+          "nine",
+          "two",
+          "six",
+          "five",
+          "eight",
+          "four",
+          "seven",
+        ]);
+      },
+    });
+  }
+}
+// No client listens for hot updates here. Each list is sorted: the order between a page and its layout is not under test.
+devTest("framework route lists the stylesheets of its last rebuild", {
+  framework: {
+    fileSystemRouterTypes: [
+      { ...minimalFramework.fileSystemRouterTypes![0], layouts: true, clientEntryPoint: "./client.ts" },
+    ],
+  },
+  files: {
+    "client.ts": `
+      import "./client-old.css";
+    `,
+    "routes/_layout.ts": `
+      import "../layout-old.css";
+      export default function () {}
+    `,
+    "routes/index.ts": `
+      import "../page-old.css";
+      export default function (req, meta) {
+        return Response.json(meta.styles);
+      }
+    `,
+    "routes/a/b/index.ts": `
+      export default function (req, meta) {
+        return Response.json(meta.styles);
+      }
+    `,
+    ...Object.fromEntries(
+      ["client-old", "client-new", "layout-old", "layout-new", "page-old", "page-new"].map(name => [
+        `${name}.css`,
+        `.${name} { color: red; }`,
+      ]),
+    ),
+  },
+  async test(dev) {
+    const listed = async (route: string) => (await listedStyles(dev, route)).sort();
+    expect(await listed("/")).toEqual(["client-old", "layout-old", "page-old"]);
+    expect(await listed("/a/b")).toEqual(["client-old", "layout-old"]);
+
+    await dev.write(
+      "routes/index.ts",
+      `
+        import "../page-new.css";
+        export default function (req, meta) {
+          return Response.json(meta.styles);
+        }
+      `,
+    );
+    expect(await listed("/")).toEqual(["client-old", "layout-old", "page-new"]);
+
+    // A layout has the routes below its directory too.
+    await dev.write(
+      "routes/_layout.ts",
+      `
+        import "../layout-new.css";
+        export default function () {}
+      `,
+    );
+    expect(await listed("/")).toEqual(["client-old", "layout-new", "page-new"]);
+    expect(await listed("/a/b")).toEqual(["client-old", "layout-new"]);
+
+    // No route file imports the client entry point.
+    await dev.write("client.ts", `import "./client-new.css";`);
+    expect(await listed("/")).toEqual(["client-new", "layout-new", "page-new"]);
+    expect(await listed("/a/b")).toEqual(["client-new", "layout-new"]);
+
+    // A deleted file is not bundled again, so no route is rebuilt.
+    await dev.delete("routes/_layout.ts", { errors: null });
+    expect(await listed("/")).toEqual(["client-new", "page-new"]);
+    expect(await listed("/a/b")).toEqual(["client-new"]);
+  },
+});
+
 // The dev server builds its define table from the env map once. Assigning to a proxy variable frees the map's value.
 const startupProxy = "http://proxy-at-startup.example:8080/" + Buffer.alloc(120, "a").toString();
 async function clientBundle(dev: Dev) {

@@ -1,5 +1,5 @@
 use super::aliases::declared_names;
-use super::mentions::expose_in;
+use super::mentions::{WhoseThis, expose_in};
 use super::unnamed_uses::SyntaxOutsideExpressions;
 use super::written_members::find_what_opens_where_handed_on;
 use super::{
@@ -347,6 +347,7 @@ pub(super) struct Resolver<'a, 's> {
     pub(super) hooks_of_instanceof_supposed: Cell<HooksOfInstanceof>,
     pub(super) functions_reading_this: OnceCell<FunctionsReadingThis>,
     pub(super) places_of_this: OnceCell<Vec<u32>>,
+    pub(super) whose_this_is_below: RefCell<FxHashMap<ExprId, WhoseThis>>,
     pub(super) exposes_spy_receivers: OnceCell<bool>,
     pub(super) imported_spy_implementations: OnceCell<Vec<ExprId>>,
     pub(super) output: ResolverOutput,
@@ -524,6 +525,7 @@ impl<'a, 's> Resolver<'a, 's> {
             hooks_of_instanceof_supposed: Cell::new(HooksOfInstanceof::OnWhatIsNoBuiltin),
             functions_reading_this: OnceCell::new(),
             places_of_this: OnceCell::new(),
+            whose_this_is_below: RefCell::default(),
             exposes_spy_receivers: OnceCell::new(),
             imported_spy_implementations: OnceCell::new(),
             output: ResolverOutput::default(),

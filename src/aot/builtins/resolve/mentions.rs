@@ -25,11 +25,15 @@ use bun_sema::hir::{
 use bun_sema::import_sites::ImportSiteKind;
 use smallvec::{SmallVec, smallvec};
 
-enum WhoseThis {
+#[derive(Copy, Clone)]
+pub(super) enum WhoseThis {
     OfFunction(FnId),
     OfFileOrMember,
     Unknown,
 }
+
+/// A climb from an expression that is longer than this notes where it came.
+pub(super) const STEPS_CLIMBED_WITHOUT_NOTES: u32 = 32;
 
 pub(super) fn expose_in(called: &mut Vec<BuiltinId>, exposed: &mut Vec<BuiltinId>, id: BuiltinId) {
     called.push(id);
@@ -236,11 +240,30 @@ impl Resolver<'_, '_> {
     }
 
     fn find_whose_this(&self, this: ExprId) -> WhoseThis {
+        let mut climbed = Vec::new();
+        let found = self.climb_to_whose_this(this, &mut climbed);
+        if !climbed.is_empty() {
+            let mut answers = self.whose_this_is_below.borrow_mut();
+            answers.extend(climbed.into_iter().map(|expr| (expr, found)));
+        }
+        found
+    }
+
+    /// Adds to `climbed` what a later climb need not climb again.
+    fn climb_to_whose_this(&self, this: ExprId, climbed: &mut Vec<ExprId>) -> WhoseThis {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut parent = bound.parent_of_expr(this);
+        let mut steps = 0;
         loop {
             let function = match parent {
                 Parent::Expr(user) => {
+                    steps += 1;
+                    if steps > STEPS_CLIMBED_WITHOUT_NOTES {
+                        if let Some(&found) = self.whose_this_is_below.borrow().get(&user) {
+                            return found;
+                        }
+                        climbed.push(user);
+                    }
                     parent = bound.parent_of_expr(user);
                     continue;
                 }

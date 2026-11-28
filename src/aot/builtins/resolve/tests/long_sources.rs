@@ -5,6 +5,10 @@ fn with_long<R>(setup: Setup, source: &str, then: impl FnOnce(&Case<'_, '_>) -> 
     with_parts(setup, source, Some(&[source]), then)
 }
 
+fn row(operand: &str, operator: &str, count: usize) -> String {
+    vec![operand; count].join(operator)
+}
+
 #[test]
 fn mocks_that_are_made_of_one_another() {
     let source = "import { spyOn } from 'bun:test'; function f() { const a = b.clone(), b = a.clone(); a.mockReturnThis(); } spyOn(console, 'log');";
@@ -56,4 +60,30 @@ fn exports_that_are_given_by_descriptors() {
         let mentions = case.resolved.module_object_mentions();
         assert_eq!(mentions[0].object_use, ModuleObjectUse::Escaped);
     });
+}
+
+#[test]
+fn this_in_a_long_row_of_operators() {
+    let sloppy = format!("function f() {{ return {}; }}", row("this.a", "+", 30_000));
+    with_long(SCRIPT, &sloppy, |_| {});
+    for (head, is_global) in [("", true), ("'use strict';", false)] {
+        let source = format!(
+            "{head} function f() {{ return {} + g(this); }}",
+            row("this.a", "+", 100)
+        );
+        with_long(SCRIPT, &source, |case| {
+            assert_eq!(case.resolved.exposes_global_object(), is_global, "{head}");
+        });
+    }
+}
+
+#[test]
+fn this_of_a_strict_function_in_a_sloppy_file() {
+    for (directive, is_global) in [("", true), ("'use strict';", false)] {
+        let row = row("this.a", "+", 100);
+        let source = format!("function f() {{ {directive} return g(this) + {row} + g(this); }}");
+        with_long(SCRIPT, &source, |case| {
+            assert_eq!(case.resolved.exposes_global_object(), is_global, "{source}");
+        });
+    }
 }

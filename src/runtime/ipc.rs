@@ -901,14 +901,12 @@ impl SendQueueOwner {
     }
 
     #[inline]
-    fn global_this(self) -> *const JSGlobalObject {
-        match self {
+    fn global_this(self) -> bun_jsc::GlobalRef {
+        bun_jsc::GlobalRef::from(match self {
             // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
-            SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }.global_this.as_ptr(),
-            SendQueueOwner::Instance => {
-                core::ptr::from_ref(bun_jsc::virtual_machine::VirtualMachine::get().global())
-            }
-        }
+            SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }.global_this(),
+            SendQueueOwner::Instance => bun_jsc::virtual_machine::VirtualMachine::get().global(),
+        })
     }
 
     fn handle_ipc_close(self) {
@@ -1760,7 +1758,7 @@ impl SendQueue {
     }
     fn get_global_this(&self) -> bun_jsc::GlobalRef {
         let owner = self.owner_ref().expect("SendQueue used after detach");
-        bun_jsc::GlobalRef::from(JSGlobalObject::opaque_ref(owner.global_this()))
+        owner.global_this()
     }
 
     /// # Safety

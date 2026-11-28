@@ -12,6 +12,7 @@ use core::ptr;
 
 use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
 
+use crate::abort_signal::WebCore__AbortSignal__addListener;
 use crate::virtual_machine::SweepResult;
 use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, VirtualMachineRef};
 
@@ -426,15 +427,15 @@ impl AbortHandle {
         handle.unfollow();
         let raw = signal.get();
         handle.signal.set(Some(signal));
-        // `AbortSignal` is an `opaque_ffi!` handle; the ref just stored keeps it live.
-        let signal = AbortSignal::opaque_ref(raw);
-        signal.add_listener(this.cast(), Self::signal_fired);
+        // SAFETY: the ref just stored keeps `raw` live, and C++ does not touch it after a callback that dropped the ref.
+        // The listener is removed (`unfollow`) before the handle moves or drops.
+        unsafe { WebCore__AbortSignal__addListener(raw, this.cast(), Self::signal_fired) };
     }
 
-    extern "C" fn signal_fired(this: *mut core::ffi::c_void, reason: JSValue) {
+    /// SAFETY: `this` is a handle as [`follow`](Self::follow) takes it.
+    unsafe extern "C" fn signal_fired(this: *mut core::ffi::c_void, reason: JSValue) {
         let this = this.cast::<AbortHandle>();
-        // SAFETY: registered in `follow` with the handle's address; the
-        // listener is removed (`unfollow`) before the handle moves or drops.
+        // SAFETY: fn contract.
         unsafe { ((*this).on_abort)(this, AbortCause::Signal(reason)) }
     }
 

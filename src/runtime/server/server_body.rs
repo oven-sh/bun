@@ -1295,12 +1295,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         self.vm.get()
     }
 
-    /// Shared `&JSGlobalObject` accessor (struct stores it as `*const`).
     #[inline(always)]
     fn global(&self) -> GlobalRef {
-        // `global_this` is set in `init()`; non-null and valid for the
-        // server's lifetime (LIFETIMES.tsv: STATIC).
-        GlobalRef::from(bun_opaque::opaque_deref(self.global_this))
+        self.global_this
     }
 
     /// `&mut` accessor for the live uws App. Only call from paths where the
@@ -2337,8 +2334,7 @@ where
         } else {
             Bun__ServerRouteList__callRoute
         };
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST — safe deref.
-        let global = bun_opaque::opaque_deref(server.global_this);
+        let global = server.global_this();
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
                 call_route(
@@ -2572,7 +2568,6 @@ where
                 if let Some(body) = ctx.request_body_mut() {
                     *body = BodyValue::Locked(crate::webcore::body::PendingValue {
                         task: Some(ctx_slot.cast::<c_void>()),
-                        global: self.global_this,
                         on_start_buffering: Some(Ctx::on_start_buffering_callback),
                         on_start_streaming: Some(Ctx::on_start_streaming_request_body_callback),
                         on_readable_stream_available: Some(
@@ -2581,7 +2576,7 @@ where
                         producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
                             AnyRequestContext::init(ctx_slot.as_ptr()),
                         ),
-                        ..Default::default()
+                        ..crate::webcore::body::PendingValue::new(self.global_this())
                     });
                 }
                 ctx.set_is_waiting_for_request_body(true);
@@ -2620,8 +2615,7 @@ where
             .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         let _entered = server.vm().enter_event_loop_scope_without_checkpoint();
         let server_request_list = Self::js_route_list_get_cached(server_js).unwrap();
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST — safe deref.
-        let global = bun_opaque::opaque_deref(server.global_this);
+        let global = server.global_this();
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
                 Bun__ServerRouteList__callRoute(

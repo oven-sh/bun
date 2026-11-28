@@ -14,6 +14,7 @@ namespace Bun {
 using namespace JSC;
 
 // Bytes. phys_footprint (Activity Monitor's number) on macOS, the resident set size elsewhere.
+// Both return 0 or a negative libuv error code (-errno on POSIX).
 extern "C" int getRSS(size_t* rss);
 extern "C" int getPeakRSS(size_t* peak);
 

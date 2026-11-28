@@ -520,6 +520,22 @@ mod _impl {
         }
     }
 
+    // ───────────────────────────── memoryUsage ─────────────────────────────
+
+    /// Node's `UVException(status, "uv_resident_set_memory")`. `status` is what C++ `getRSS` returned.
+    #[cold]
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__Process__createResidentSetMemoryError(
+        global_object: &JSGlobalObject,
+        status: core::ffi::c_int,
+    ) -> JSValue {
+        #[cfg(windows)]
+        let errno = bun_sys::windows::translate_uv_error_to_e(status);
+        #[cfg(not(windows))]
+        let errno = bun_sys::E::from_raw(status.unsigned_abs() as u16);
+        bun_sys::Error::from_code(errno, bun_sys::Tag::uv_resident_set_memory).to_js(global_object)
+    }
+
     // C++ (headers.h) declares
     // `EncodedJSValue Bun__Process__setCwd(JSGlobalObject*, const EncodedSlice*)`. Hand-roll
     // the shim; the second arg is a `const EncodedSlice*`, not a CallFrame.

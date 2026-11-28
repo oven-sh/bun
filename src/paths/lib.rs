@@ -325,6 +325,13 @@ pub fn is_package_path(path: &[u8]) -> bool {
     !is_absolute(path) && is_package_path_not_absolute(path)
 }
 
+/// Returns true if `specifier` is a key of "imports" in package.json (`#name`).
+/// [`is_package_path`] is true for it too, but npm accepts no package name that starts with `#`.
+#[inline]
+pub fn is_package_imports_specifier(specifier: &[u8]) -> bool {
+    specifier.starts_with(b"#")
+}
+
 /// Precondition: `non_absolute_path` is known to not be absolute.
 #[inline]
 pub fn is_package_path_not_absolute(non_absolute_path: &[u8]) -> bool {

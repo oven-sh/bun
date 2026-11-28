@@ -637,6 +637,8 @@ impl Resolver<'_, '_> {
     fn is_mock_of_another_object(&self, mock: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut mock = hir.skip_type_assertions(mock);
+        // Twice as far each time, the variable at which the walk looks whether it came back.
+        let (mut marked, mut followed, mut next_mark) = (None, 0, 8);
         loop {
             match hir[mock].kind {
                 ExprKind::Call(call) => {
@@ -671,8 +673,15 @@ impl Resolver<'_, '_> {
                                 && bound.binding_stability(name) == BindingStability::Stable =>
                         {
                             let initializer = hir.skip_type_assertions(hir[declaration].init);
-                            if matches!(hir[initializer].kind, ExprKind::Ident(_)) {
+                            if marked == Some(name)
+                                || matches!(hir[initializer].kind, ExprKind::Ident(_))
+                            {
                                 return false;
+                            }
+                            followed += 1;
+                            if followed == next_mark {
+                                marked = Some(name);
+                                next_mark *= 2;
                             }
                             mock = initializer;
                         }

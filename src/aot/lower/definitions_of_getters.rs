@@ -15,7 +15,7 @@ use crate::builtins::id::BuiltinId;
 use crate::ir::{FunctionId, FunctionKey, PropertyKeyId, ValueId};
 use crate::known_helpers::{Helper, KnownReference, Shape};
 
-/// How many calls and declarations are looked at in front of one call: a list of `n` calls would be
+/// How many calls, declarations and functions are looked at in front of one call: a list of `n` calls would be
 /// looked through `n` times.
 const MOST_LOOKED_AT: u32 = 4096;
 
@@ -199,7 +199,11 @@ impl FileLowering<'_, '_, '_, '_> {
     ) -> bool {
         let hir = self.hir;
         match hir[statement].kind {
-            StmtKind::Directive { .. } | StmtKind::Empty | StmtKind::Fn(_) => true,
+            StmtKind::Directive { .. } | StmtKind::Empty | StmtKind::Fn(_) => {
+                let left = left_to_look_at.checked_sub(1);
+                *left_to_look_at = left.unwrap_or(0);
+                left.is_some()
+            }
             StmtKind::Var(declarations) => {
                 let Some(left) = left_to_look_at.checked_sub(declarations.len() as u32) else {
                     return false;
@@ -399,6 +403,9 @@ impl FileLowering<'_, '_, '_, '_> {
         let [Some(first), Some(end)] = places else {
             return false;
         };
+        if first > end {
+            return false;
+        }
         let mut between = (first..end).map(|place| hir.id_at(hir.body, place as usize));
         between.all(|statement| {
             if self.leaves_names_alone(statement, target, &mut left) {
@@ -407,6 +414,10 @@ impl FileLowering<'_, '_, '_, '_> {
             let StmtKind::Expr(expression) = hir[statement].kind else {
                 return false;
             };
+            if left == 0 {
+                return false;
+            }
+            left -= 1;
             let Some(call) = self.find_plain_call(expression) else {
                 return false;
             };

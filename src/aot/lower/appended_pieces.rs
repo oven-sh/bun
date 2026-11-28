@@ -469,6 +469,10 @@ impl PieceScan<'_, '_, '_, '_, '_> {
         if statement.is_none() {
             return true;
         }
+        let Some(steps_left) = self.steps_left.checked_sub(1) else {
+            return false;
+        };
+        *self.steps_left = steps_left;
         match hir[statement].kind {
             StmtKind::Empty
             | StmtKind::Debugger

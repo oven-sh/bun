@@ -14,7 +14,10 @@ use crate::builtins::SourceDialect;
 use crate::ir::BlockId;
 use crate::modules::Member;
 
-/// The statements of a list lie in the order of the text.
+/// Where the order of the text does not lead to a statement, only so many are looked at for it.
+const MOST_MOVED: u32 = 4096;
+
+/// The statements of a list lie in the order of the text, unless the build has moved some of them.
 pub(in crate::lower) fn place_in_list(
     hir: &hir::File<'_>,
     list: IdList<StmtId>,
@@ -28,7 +31,10 @@ pub(in crate::lower) fn place_in_list(
             false => high = middle,
         }
     }
-    (low < list.len && hir.id_at(list, low as usize) == statement).then_some(low)
+    if low < list.len && hir.id_at(list, low as usize) == statement {
+        return Some(low);
+    }
+    (0..list.len.min(MOST_MOVED)).find(|&place| hir.id_at(list, place as usize) == statement)
 }
 
 pub(in crate::lower) fn statements_behind(list: IdList<StmtId>, index: u32) -> IdList<StmtId> {

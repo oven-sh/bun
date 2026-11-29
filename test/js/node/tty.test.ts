@@ -1862,7 +1862,8 @@ describe.concurrent("stdio in a terminal", () => {
         await waitForContinue();
       `);
       await child.waitForScreen(character + ">");
-      expect(Bun.stripANSI(child.screen())).toContain(`<${character}>`);
+      // Older console hosts end each frame with a space and a backspace.
+      expect(Bun.stripANSI(child.screen()).replaceAll(" \b", "")).toContain(`<${character}>`);
     });
 
     it("a ReadStream on CONIN$ reads a line", async () => {

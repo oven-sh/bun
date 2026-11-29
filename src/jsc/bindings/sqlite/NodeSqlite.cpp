@@ -95,9 +95,6 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #define SQLITE_CHANGESET_FOREIGN_KEY 5
 #endif
 
-// Defined in JSSQLStatement.cpp so bun:sqlite (which does not depend on this file) owns it.
-extern "C" void Bun__sqliteCheckpointForTermination(sqlite3*);
-
 // process.versions.sqlite — the loaded library's version if a library has
 // been loaded. Otherwise probe the library that WOULD be loaded via a
 // throwaway dlopen and cache the result, WITHOUT assigning the global
@@ -719,7 +716,7 @@ void JSDatabaseSync::publishFinishedQueries(JSStatementSync* statement)
 // joined: closes that VM's entries; others are skipped by the stored-VM comparison without
 // touching the foreign cell.
 // Not inlined: the link cuts the Sqlite feature at this call, and link-time optimization would copy the body into the caller's guard.
-extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC::JSGlobalObject* globalObject)
+extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC::JSGlobalObject* globalObject, bool readOnly)
 {
     JSC::VM* exitingVM = &globalObject->vm();
     WTF::Vector<JSDatabaseSync*> toClose;
@@ -736,8 +733,12 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
         // the same use-after-free a busy close() refuses. Leave it alone.
         if (db->isBusy())
             continue;
-        if (sqlite3* handle = db->connection())
-            Bun__sqliteCheckpointForTermination(handle);
+        // The read-only connections close first, as in Bun__closeAllSQLiteDatabasesForTermination.
+        sqlite3* handle = db->connection();
+        if (!handle || (sqlite3_db_readonly(handle, "main") == 1) != readOnly)
+            continue;
+        // Finalizing a parked write in rollback-journal mode commits through the busy handler.
+        sqlite3_busy_timeout(handle, 0);
         // closeInternal() re-takes openDatabasesLock to unregister, so the
         // snapshot lock above must already be dropped; it also nulls m_db,
         // making a later GC destructor a no-op rather than a double close.

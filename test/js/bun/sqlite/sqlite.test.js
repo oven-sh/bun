@@ -3438,8 +3438,8 @@ it("keeps database handles working when many Workers open databases concurrently
 it("exit-time WAL checkpoint runs even with a never-finalized prepared statement", async () => {
   // Sibling of the node:sqlite test. With un-finalized statements, close_v2
   // zombifies the connection and defers the WAL checkpoint to a finalize
-  // that never comes; Bun__closeAllSQLiteDatabasesForTermination now
-  // checkpoints explicitly first.
+  // that never comes; Bun__closeAllSQLiteDatabasesForTermination finalizes
+  // them first, so the close itself checkpoints.
   await using dir = tempDir("bun-sqlite-exit-zombie", {});
   await using proc = Bun.spawn({
     cmd: [
@@ -3462,13 +3462,191 @@ it("exit-time WAL checkpoint runs even with a never-finalized prepared statement
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stdout).toBe("true\n");
   const wal = path.join(dir, "exit.db-wal");
-  // TRUNCATE moved every frame into exit.db (or the sidecar was unlinked
-  // by a full close). Either way, no un-checkpointed data is stranded.
+  // The close of the last connection moved every frame into exit.db, then
+  // unlinked the sidecar (or emptied a persistent one). Either way, no
+  // un-checkpointed data is stranded.
   expect(existsSync(wal) ? statSync(wal).size : 0).toBe(0);
   const verify = new Database(path.join(dir, "exit.db"));
   expect(verify.query("SELECT x FROM t").get().x).toBe(42);
   verify.close();
   expect(exitCode).toBe(0);
+});
+
+// SQLite checkpoints inside a close only when the connection is the last one on the file. A checkpoint that restarts
+// the WAL from any other connection makes each connection that stays open drop its page cache, which it reports as a
+// new PRAGMA data_version.
+describe.concurrent("a connection that is open at exit", () => {
+  const count = `SELECT count(*) AS n FROM t`;
+  // `report` gives a value to the process, or to the thread, that started the script.
+  const prelude = /* js */ `
+    const { Database } = require("bun:sqlite");
+    const { parentPort } = require("worker_threads");
+    const report = value => (parentPort ? parentPort.postMessage(value) : console.log(value));
+  `;
+  const open = `${prelude} const db = new Database("x.sqlite");`;
+
+  // One process holds a Database open while `exiter` runs beside it: in a process of its own, or in a Worker of
+  // that process that ends ("worker") or is terminated ("terminate").
+  const beside = /* js */ `
+    import { Database } from "bun:sqlite";
+    import { statSync } from "node:fs";
+    import { Worker } from "node:worker_threads";
+
+    const [how, backfilled] = process.argv.slice(2);
+    const db = new Database("x.sqlite");
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t (a)");
+    const insert = db.prepare("INSERT INTO t VALUES (?)");
+    for (let i = 0; i < 20; i++) insert.run(i);
+    // With every frame in the database file, a checkpoint writes nothing there: a read-only connection can run it.
+    if (backfilled) db.run("PRAGMA wal_checkpoint(PASSIVE)");
+    const view = () => ({
+      dataVersion: db.query("PRAGMA data_version").get().data_version,
+      rows: db.query("${count}").get().n,
+      main: statSync("x.sqlite").size,
+      wal: statSync("x.sqlite-wal").size,
+    });
+    const before = view();
+    let reported;
+    if (how === "process") {
+      const { stdout, exitCode } = Bun.spawnSync([process.execPath, "exiter.js"], { env: process.env, stderr: "inherit" });
+      reported = [stdout.toString().trim(), exitCode];
+    } else {
+      const worker = new Worker("./exiter.js");
+      reported = await new Promise((resolve, reject) => {
+        let message;
+        worker.on("message", value => {
+          message = value;
+          if (how === "terminate") worker.terminate();
+        });
+        worker.on("error", reject);
+        worker.on("exit", code => resolve([String(message), how === "terminate" ? 0 : code]));
+      });
+    }
+    console.log(JSON.stringify({ reported, before, after: view() }));
+    db.close();
+  `;
+  async function exitBesideAnOpenDatabase(exiter, { how = "process", backfilled = false } = {}) {
+    using dir = tempDir("sqlite-exit-beside", { "beside.mjs": beside, "exiter.js": exiter });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "beside.mjs", how, ...(backfilled ? ["backfilled"] : [])],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  const readAndStay = `${open} globalThis.statement = db.prepare("${count}"); report(statement.get().n);`;
+  const readers = {
+    "process.exit()": [`${readAndStay} process.exit(0);`],
+    "the end of the script": [readAndStay],
+    "close() while a prepare() statement is live": [`${readAndStay} db.close();`],
+    "a database attached to another": [
+      `${prelude}
+       const db = new Database(":memory:");
+       db.run("ATTACH 'x.sqlite' AS other");
+       report(db.prepare("SELECT count(*) AS n FROM other.t").get().n);`,
+    ],
+    "Bun.SQL": [
+      `${prelude}
+       const sql = new Bun.SQL({ adapter: "sqlite", filename: "x.sqlite" });
+       report((await sql.unsafe("${count}"))[0].n);`,
+    ],
+    "a read-only Database": [
+      `${prelude}
+       const db = new Database("x.sqlite", { readonly: true });
+       report(db.prepare("${count}").get().n);`,
+      { backfilled: true },
+    ],
+    "the end of a Worker": [readAndStay, { how: "worker" }],
+    "process.exit() in a Worker": [`${readAndStay} process.exit(0);`, { how: "worker" }],
+    "a Worker that is terminated": [`${readAndStay} setInterval(() => {}, 100000);`, { how: "terminate" }],
+  };
+  it.each(Object.keys(readers))("a reader changes nothing for another connection: %s", async name => {
+    const { reported, before, after } = await exitBesideAnOpenDatabase(...readers[name]);
+    expect(reported).toEqual(["20", 0]);
+    expect(after).toEqual(before);
+  });
+
+  it.each(["process", "worker"])("a writer in a %s adds its commit to the WAL and does not truncate it", async how => {
+    const { reported, before, after } = await exitBesideAnOpenDatabase(
+      `${open} globalThis.insert = db.prepare("INSERT INTO t VALUES (?)"); report(insert.run(20).changes);`,
+      { how },
+    );
+    expect(reported).toEqual(["1", 0]);
+    expect(after.wal).toBeGreaterThan(before.wal);
+    expect({ ...after, wal: before.wal }).toEqual({ ...before, dataVersion: before.dataVersion + 1, rows: 21 });
+  });
+
+  // The two below hold before and after the explicit checkpoint at exit was removed: they are what it must not cost.
+
+  // A read-only connection cannot checkpoint. A writable one can only when it is the last on the file.
+  it.each([
+    ["a writable and then a read-only", [false, true]],
+    ["a read-only and then a writable", [true, false]],
+  ])("the last process with %s Database leaves no WAL", async (_, readonly) => {
+    using dir = tempDir("sqlite-exit-last", {});
+    const file = path.join(String(dir), "x.sqlite");
+    {
+      using db = new Database(file);
+      db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t (a)");
+    }
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { Database } = require("bun:sqlite");
+         globalThis.statements = ${JSON.stringify(readonly)}.map(readonly => {
+           const db = new Database("x.sqlite", readonly ? { readonly } : undefined);
+           if (!readonly) db.run("INSERT INTO t VALUES (1)");
+           return db.prepare("${count}");
+         });
+         console.log(statements.map(statement => statement.get().n).join(), require("fs").statSync("x.sqlite-wal").size > 0);`,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1,1 true\n", stderr: "", exitCode: 0 });
+    expect(existsSync(file + "-wal") ? statSync(file + "-wal").size : 0).toBe(0);
+    using db = new Database(file, { readonly: true });
+    expect(db.query("SELECT * FROM t").all()).toEqual([{ a: 1 }]);
+  });
+
+  // Without a WAL, the commit of a write that is under way needs every reader out of the file. The exit must not
+  // wait for that: when it does, this test ends at its timeout.
+  it("does not wait for the busy timeout of the connection", async () => {
+    using dir = tempDir("sqlite-exit-busy", {});
+    const file = path.join(String(dir), "x.sqlite");
+    using db = new Database(file);
+    db.exec("CREATE TABLE t (a); INSERT INTO t VALUES (1), (2)");
+    const reader = db.prepare("SELECT a FROM t").iterate();
+    expect(reader.next().value).toEqual({ a: 1 });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { Database } = require("bun:sqlite");
+         const db = new Database("x.sqlite");
+         db.run("PRAGMA busy_timeout=600000");
+         globalThis.writer = db.prepare("INSERT INTO t VALUES (3) RETURNING a").iterate();
+         console.log(writer.next().value.a);`,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
+    expect(reader.next().value).toEqual({ a: 2 });
+    reader.return();
+  });
 });
 
 // sqlite3_prepare_v3 treats an interior NUL byte as end-of-SQL. The exec/run

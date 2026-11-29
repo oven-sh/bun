@@ -2324,7 +2324,8 @@ export async function hostedGitRepository(cloneUrls: string[], files: Record<str
     return stdout.trim();
   };
   await git("-c", "init.defaultBranch=main", "init", "--quiet");
-  await git("add", "-A");
+  // `--force`: a global gitignore must not keep a path of `files`, like one in `node_modules`, out of the commit.
+  await git("add", "-A", "--force");
   await git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init");
   const key = `url.${Bun.pathToFileURL(String(dir)).href}.insteadOf`;
   const config: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: `${cloneUrls.length}` };

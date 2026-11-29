@@ -432,7 +432,8 @@ int us_internal_loop_prepare_wait(struct us_loop_t *loop) {
     return 0;
 }
 
-void us_internal_loop_wait(struct us_loop_t *loop, const struct timespec *timeout, int will_idle) {
+void us_internal_loop_wait(struct us_loop_t *loop, const struct timespec *timeout, uint64_t now_ns, int will_idle) {
+    (void) now_ns;
 #ifdef LIBUS_USE_EPOLL
     /* A zero timespec already has a fast path in ep_poll (fs/eventpoll.c):
      * it sets timed_out=1 (line 1952) and returns before any scheduler

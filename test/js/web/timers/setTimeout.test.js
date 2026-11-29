@@ -1146,3 +1146,77 @@ describe("a delay of 0", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+it.skipIf(!isWindows)("one clock reading that is too high holds up at most the timer that it arms", async () => {
+  using dir = tempDir("timers-clock", {
+    "clock.c": `
+      static int (*query_counter)(long long *);
+      static unsigned (*current_thread)(void);
+      static unsigned main_thread;
+      static int countdown;
+      static int query_counter_with_fault(long long *counter) {
+        int result = query_counter(counter);
+        if (current_thread() == main_thread && --countdown == 0) *counter += 1LL << 35;
+        return result;
+      }
+      void install(void **slot, void *get_current_thread) {
+        current_thread = get_current_thread;
+        main_thread = current_thread();
+        query_counter = *slot;
+        *slot = query_counter_with_fault;
+      }
+      void fail_reading(int nth) { countdown = nth; }
+    `,
+    "main.js": `
+      const { cc, dlopen, read, CString } = require("bun:ffi");
+      const k32 = dlopen("kernel32.dll", {
+        GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+        VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+        GetCurrentThreadId: { returns: "u32" },
+      }).symbols;
+      const clock = cc({
+        source: "clock.c",
+        symbols: { install: { args: ["ptr", "ptr"] }, fail_reading: { args: ["i32"] } },
+      }).symbols;
+      const image = k32.GetModuleHandleW(null);
+      const importDirectory = image + read.u32(image + read.u32(image, 0x3c) + 24 + 112 + 8);
+      for (let library = importDirectory; read.u32(library, 16); library += 20) {
+        for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+          if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "QueryPerformanceCounter") continue;
+          const slot = image + read.u32(library, 16) + i;
+          k32.VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+          clock.install(slot, k32.GetCurrentThreadId.ptr);
+        }
+      }
+      (async () => {
+        for (let nth = 1; nth <= 30; nth++) {
+          const { promise, resolve } = Promise.withResolvers();
+          const timers = [0, 1].map(i => {
+            let ticks = 0;
+            return setTimeout(function tick() {
+              if (++ticks === 8) return resolve();
+              timers[i] = setTimeout(tick, 2);
+            }, 2);
+          });
+          let isDrained = false;
+          setImmediate(() => (isDrained = true));
+          clock.fail_reading(nth);
+          await promise;
+          timers.forEach(clearTimeout);
+          if (!isDrained) console.log("reading", nth);
+        }
+        console.log("done");
+      })();
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("done\n");
+  expect(exitCode).toBe(0);
+});

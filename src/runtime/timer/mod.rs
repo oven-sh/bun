@@ -272,6 +272,13 @@ pub(crate) unsafe fn discard_js_timer(node: *const EventLoopTimer) {
 pub(crate) mod wtf_timer;
 pub(crate) use wtf_timer::WTFTimer;
 
+struct Drain {
+    /// Not read while the heap is empty.
+    now: Option<Timespec>,
+    epoch: u32,
+    is_past_delay: bool,
+}
+
 /// Timers fire JavaScript that schedules and clears timers, so this is only ever shared.
 pub(crate) struct All {
     /// Id of the next timer. Allocate ids with [`All::next_id`].
@@ -291,7 +298,7 @@ pub(crate) struct All {
     /// The latest `EventLoopTimer::epoch`.
     epoch: Cell<u32>,
     /// See `delay_next_drain`. `None` from the start of a drain until it sets a timer or ends.
-    earliest_drain: Cell<Option<Timespec>>,
+    delayed_at_ms: Cell<Option<i64>>,
     pub(crate) immediate_ref_count: Cell<i32>,
     pub(crate) event_loop_delay: EventLoopDelayMonitor,
     pub(crate) fake_timers: FakeTimers,
@@ -313,7 +320,7 @@ impl All {
             warned_not_number: Cell::new(false),
             zero_delay_is_due_when_idle: Cell::new(false),
             epoch: Cell::new(0),
-            earliest_drain: Cell::new(None),
+            delayed_at_ms: Cell::new(None),
             immediate_ref_count: Cell::new(0),
             event_loop_delay: EventLoopDelayMonitor::default(),
             fake_timers: FakeTimers::default(),
@@ -368,11 +375,14 @@ impl All {
 
     /// On Windows, I/O gets the rest of the millisecond, so that an interval that overruns does not slow it to one step per callback.
     fn delay_next_drain(&self) {
-        if cfg!(windows) && self.earliest_drain.get().is_none() {
+        if cfg!(windows) && self.delayed_at_ms.get().is_none() {
             let now_ms = Timespec::now(TimespecMockMode::ForceRealTime).ms();
-            let next_ms = Timespec::EPOCH.add_ms(now_ms + 1);
-            self.earliest_drain.set(Some(next_ms));
+            self.delayed_at_ms.set(Some(now_ms));
         }
+    }
+
+    fn is_delayed(&self, timer: &EventLoopTimer, now: &Timespec) -> bool {
+        self.delayed_at_ms.get() == Some(now.ms()) && timer.tag != EventLoopTimerTag::UvTimer
     }
 
     pub(crate) fn remove(&self, timer: &EventLoopTimer) {
@@ -452,6 +462,8 @@ impl All {
             // is the loop's to act on at its next gate, and the heap's next
             // deadline is still reported to the poll.
             let _ = fold_timer(vm, fired);
+            // It may have armed itself again, from a reading of its own.
+            *maybe_now = None;
         }
     }
 
@@ -483,11 +495,17 @@ impl All {
 
         let wtf_next = self.drain_due_wtf_timers(maybe_now, vm);
 
-        let earliest_drain = self.earliest_drain.get().unwrap_or(Timespec::EPOCH);
-        let reg_next = self
-            .timers
-            .first_deadline()
-            .map(|next| core::cmp::max_by(next, earliest_drain, Timespec::order));
+        let reg_next = self.timers.peek().map(|first| {
+            // SAFETY: `peek` returns a live heap node.
+            let first = unsafe { &*first };
+            let next = first.next.get();
+            let now =
+                maybe_now.get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime));
+            if !self.is_delayed(first, now) {
+                return next;
+            }
+            core::cmp::max_by(next, Timespec::EPOCH.add_ms(now.ms() + 1), Timespec::order)
+        });
 
         let Some(next) = Self::soonest(wtf_next, reg_next) else {
             if let Some(us) = quic_next_tick_us {
@@ -536,30 +554,30 @@ impl All {
         })
     }
 
-    /// Pop the next due timer. `now` is filled lazily on first call so we
-    /// don't pay for `clock_gettime` when the heap is empty.
+    /// Pop the next due timer.
     fn next(
         &self,
-        has_set_now: &mut bool,
-        now: &mut Timespec,
+        drain: &mut Drain,
         is_due_early: impl Fn(&EventLoopTimer) -> bool,
     ) -> Option<*mut EventLoopTimer> {
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
-        let is_first = !core::mem::replace(has_set_now, true);
-        if is_first {
-            // Real clock: this heap is the opt-out-of-fake-timers set.
-            *now = Timespec::now(TimespecMockMode::ForceRealTime);
-            let is_too_early = self.earliest_drain.get().is_some_and(|it| it.greater(now));
-            if is_too_early && !first.is_due_when_idle.get() {
-                return None;
-            }
-        }
+        // Real clock: this heap is the opt-out-of-fake-timers set.
+        let now = (drain.now).get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime));
         if first.next.get().greater(now) && !is_due_early(first) {
             return None;
         }
-        if is_first {
-            self.earliest_drain.set(None);
+        // Armed by this drain, which would not end for as long as `now` is ahead of the clock.
+        let armed_count = self.epoch().wrapping_sub(drain.epoch);
+        if self.epoch().wrapping_sub(first.epoch.get()) < armed_count {
+            return None;
+        }
+        if !drain.is_past_delay && first.tag != EventLoopTimerTag::UvTimer {
+            if self.is_delayed(first, now) && !first.is_due_when_idle.get() {
+                return None;
+            }
+            drain.is_past_delay = true;
+            self.delayed_at_ms.set(None);
         }
         self.timers.delete_min()
     }
@@ -573,9 +591,12 @@ impl All {
         let mut wtf_now: Option<Timespec> = None;
         let _ = self.drain_due_wtf_timers(&mut wtf_now, vm);
 
-        let mut now = Timespec { sec: 0, nsec: 0 };
-        let mut has_set_now = false;
         let epoch = self.epoch();
+        let mut drain = Drain {
+            now: None,
+            epoch,
+            is_past_delay: false,
+        };
         // Read once, so that what the first of them queues does not hold back the others.
         let last_early_epoch = LazyCell::new(|| {
             if self.fake_timers.is_waiting_for_turn() {
@@ -588,9 +609,11 @@ impl All {
                 && last_early_epoch
                     .is_some_and(|last| last.wrapping_sub(timer.epoch.get()) < u32::MAX / 2)
         };
-        while let Some(t) = self.next(&mut has_set_now, &mut now, is_due_early) {
+        while let Some(t) = self.next(&mut drain, is_due_early)
+            && let Some(now) = &drain.now
+        {
             // SAFETY: `t` was just popped from the intrusive heap and is live.
-            let fired = unsafe { crate::dispatch::fire_timer(t, &now, vm) };
+            let fired = unsafe { crate::dispatch::fire_timer(t, now, vm) };
             if fold_timer(vm, fired).is_err() {
                 break;
             }

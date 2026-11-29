@@ -508,7 +508,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     int will_idle_inside_event_loop = had_wakeups == 0 && (!timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0));
     /* `now_ns` is the reading the JS side took to pick `timeout`
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
-     * if it had none to share. Nothing measures a deadline against it. */
+     * if it had none to share. */
     int released_heap_access = 0;
     if (will_idle_inside_event_loop && loop->data.jsc_vm)
         Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
@@ -534,7 +534,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         }
     }
 
-    us_internal_loop_wait(loop, timeout, will_idle_inside_event_loop);
+    us_internal_loop_wait(loop, timeout, now_ns, will_idle_inside_event_loop);
 
     /* Before anything can allocate again. */
     if (handed_off)

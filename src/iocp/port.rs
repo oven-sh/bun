@@ -332,7 +332,8 @@ impl Port {
     }
 
     /// Returns an upper bound on the number of events. Neither allocates nor frees.
-    pub fn wait(&self, timeout_ns: Option<u64>) -> usize {
+    /// `start_ns` is the clock reading that the timeout was computed from.
+    pub fn wait(&self, timeout_ns: Option<u64>, start_ns: Option<u64>) -> usize {
         // A callback is running the loop. The kernel does not deliver these packets again.
         if self.batch_pos.get() < self.batch_len.get() {
             return self.undispatched_count();
@@ -341,13 +342,13 @@ impl Port {
             self.fill_batch(Timeout::Zero);
         } else {
             self.shared.is_parked.store(true, Ordering::SeqCst);
-            self.park(timeout_ns);
+            self.park(timeout_ns, start_ns);
             self.shared.is_parked.store(false, Ordering::SeqCst);
         }
         self.undispatched_count()
     }
 
-    fn park(&self, timeout_ns: Option<u64>) {
+    fn park(&self, timeout_ns: Option<u64>, start_ns: Option<u64>) {
         let mut now = now_ns();
         let next_due_ns = self
             .delayed
@@ -355,7 +356,9 @@ impl Port {
             .peek()
             .map(|&Reverse((due_ns, ..))| due_ns);
         let deadline_ns = timeout_ns
-            .map_or(u64::MAX, |timeout_ns| now.saturating_add(timeout_ns))
+            .map_or(u64::MAX, |timeout_ns| {
+                start_ns.unwrap_or(now).saturating_add(timeout_ns)
+            })
             .min(next_due_ns.unwrap_or(u64::MAX));
         loop {
             let timeout = if deadline_ns == u64::MAX {

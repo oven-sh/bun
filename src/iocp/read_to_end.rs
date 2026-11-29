@@ -49,7 +49,7 @@ pub fn read_to_end<const N: usize>(
         Some(reader)
     });
     while port.callback_count() > 0 {
-        port.wait(None);
+        port.wait(None, None);
         port.dispatch(|_| {});
     }
     Ok(readers.map(|reader| reader.map_or_default(|reader| reader.contents.take())))

@@ -47,7 +47,7 @@ fn advance_clock(duration: Duration) {
 fn run_iteration(port: &Port, timeout: Duration) -> usize {
     let wake_count = Cell::new(0);
     port.prepare();
-    port.wait(Some(timeout.as_nanos() as u64));
+    port.wait(Some(timeout.as_nanos() as u64), None);
     port.dispatch(|event| match event {
         Event::Wake => wake_count.update(|count| count + 1),
         Event::Socket(..) => unreachable!(),
@@ -384,7 +384,7 @@ fn wait_delay_and_completer_requests_complete() {
         completer.complete(7);
     });
     while port.callback_count() > 0 {
-        port.wait(None);
+        port.wait(None, None);
         port.dispatch(|_| {});
     }
     log.borrow_mut().retain(|name| *name != "result");
@@ -1097,7 +1097,7 @@ fn set_user_data_applies_to_pending_poll() {
     port.prepare();
     registration.set_user_data(new_data);
     let reported_data = Cell::new(None);
-    port.wait(Some(10_000_000_000));
+    port.wait(Some(10_000_000_000), None);
     port.dispatch(|event| match event {
         Event::Socket(user_data, _) => reported_data.set(Some(user_data)),
         Event::Wake => unreachable!(),

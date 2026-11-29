@@ -11,7 +11,7 @@ use bun_iocp::{Event, Port, Readiness, ReadinessHandler, SocketRegistration, Wak
 use bun_ptr::CellExt as _;
 
 use crate::loop_::LoopCb;
-use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop};
+use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop, NOW_NS_UNKNOWN};
 
 const LIBUS_SOCKET_READABLE: c_int = 1;
 const LIBUS_SOCKET_WRITABLE: c_int = 2;
@@ -128,7 +128,12 @@ extern "C" fn us_internal_loop_prepare_wait(loop_: &Loop) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn us_internal_loop_wait(loop_: &Loop, timeout: Option<&CTimespec>, _will_idle: c_int) {
+extern "C" fn us_internal_loop_wait(
+    loop_: &Loop,
+    timeout: Option<&CTimespec>,
+    now_ns: u64,
+    _will_idle: c_int,
+) {
     let timeout_ns = timeout.map(|timeout| {
         let sec = timeout.sec;
         let nsec = timeout.nsec.into();
@@ -138,7 +143,8 @@ extern "C" fn us_internal_loop_wait(loop_: &Loop, timeout: Option<&CTimespec>, _
             Timespec { sec, nsec }.ns()
         }
     });
-    let ready_count = loop_.port().wait(timeout_ns);
+    let start_ns = (now_ns != NOW_NS_UNKNOWN).then_some(now_ns);
+    let ready_count = loop_.port().wait(timeout_ns, start_ns);
     loop_.num_ready_polls.set(ready_count as c_int);
 }
 

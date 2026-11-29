@@ -64,8 +64,7 @@ fn stat_for_digest(path: &bun_core::ZStr) -> Option<[i64; 3]> {
     };
     let h = OwnedHandle::try_from(h).ok()?;
     let mut data: fs::BY_HANDLE_FILE_INFORMATION = bun_core::ffi::zeroed();
-    // SAFETY: `h` is a valid open handle; `data` is a valid out-ptr.
-    if unsafe { fs::GetFileInformationByHandle(h.as_raw_handle(), &raw mut data) } == 0 {
+    if fs::GetFileInformationByHandle(h.as_raw_handle(), &mut data) == 0 {
         return None;
     }
     let ft: FILETIME = data.ftLastWriteTime;

@@ -9,8 +9,8 @@
 #![allow(non_snake_case)]
 
 pub use bun_windows_sys::{
-    BOOL, CONSOLE_SCREEN_BUFFER_INFO, COORD, DWORD, FALSE, HANDLE, HRESULT, INVALID_HANDLE_VALUE,
-    SHORT, SMALL_RECT, TRUE, WCHAR, WORD,
+    CONSOLE_SCREEN_BUFFER_INFO, COORD, DWORD, FALSE, HANDLE, HRESULT, INVALID_HANDLE_VALUE, SHORT,
+    SMALL_RECT, TRUE,
 };
 
 pub const STD_INPUT_HANDLE: DWORD = (-10i32) as DWORD;
@@ -34,7 +34,7 @@ pub fn GetStdHandle(std_handle: DWORD) -> Option<HANDLE> {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// PEB access. `bun_core::output::windows_stdio`
+// PEB access. `bun_core::fd::windows_process_parameters`
 // reads `ProcessParameters.hStd{Input,Output,Error}` to snapshot the console
 // handles before libuv touches them. Canonical structs/asm live in the tier-0
 // `bun_windows_sys` leaf and are re-exported here for the

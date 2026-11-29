@@ -498,7 +498,6 @@ dependencies = [
  "bun_errno",
  "bun_io",
  "bun_paths",
- "bun_ptr",
  "bun_removable_features",
  "bun_sys",
  "bun_threading",

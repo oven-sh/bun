@@ -3645,8 +3645,7 @@ mod windows_impl {
         }
         if file_type == w::FILE_TYPE_CHAR {
             let mut mode: w::DWORD = 0;
-            // SAFETY: FFI; `handle` is a valid HANDLE, `mode` valid for write.
-            if unsafe { w::kernel32::GetConsoleMode(handle, &mut mode) } != 0 {
+            if w::kernel32::GetConsoleMode(handle, &mut mode) != 0 {
                 st.st_mode = S::IFCHR as u64;
                 st.st_nlink = 1;
                 st.st_rdev = (w::FILE_DEVICE_CONSOLE as u64) << 16;
@@ -4056,7 +4055,7 @@ mod windows_impl {
     pub fn get_file_size(fd: Fd) -> Maybe<u64> {
         // GetFileSizeEx.
         let mut size: i64 = 0;
-        let ok = unsafe { w::kernel32::GetFileSizeEx(fd.native() as w::HANDLE, &mut size) };
+        let ok = w::kernel32::GetFileSizeEx(fd.native(), &mut size);
         if ok == 0 {
             return Err(Error::from_win32(w::Win32Error::get(), Tag::fstat).with_fd(fd));
         }
@@ -4092,9 +4091,7 @@ mod windows_impl {
     pub fn lseek(fd: Fd, offset: i64, whence: i32) -> Maybe<i64> {
         // SetFilePointerEx.
         let mut new: i64 = 0;
-        let ok = unsafe {
-            w::SetFilePointerEx(fd.native() as w::HANDLE, offset, &mut new, whence as u32)
-        };
+        let ok = w::SetFilePointerEx(fd.native(), offset, Some(&mut new), whence as u32);
         if ok == 0 {
             return Err(Error::from_win32(w::Win32Error::get(), Tag::lseek).with_fd(fd));
         }
@@ -4109,7 +4106,7 @@ mod windows_impl {
         let mut wpath = super::win32_path(path, Tag::chdir)?;
         // So that `C:` is the root of the drive, and not its saved working directory.
         wpath.push_trailing_sep();
-        if unsafe { w::SetCurrentDirectoryW(wpath.as_ptr()) } == 0 {
+        if w::kernel32::SetCurrentDirectoryW((&*wpath).into()) == 0 {
             return Err(
                 Error::from_win32(w::Win32Error::get(), Tag::chdir).with_path(path.as_bytes())
             );
@@ -8093,7 +8090,7 @@ impl WindowsSymlinkOptions {
 #[cfg(windows)]
 mod win_symlink_impl {
     use super::{E, Error, Maybe, Tag, WindowsSymlinkOptions, ZStr, sys_uv, windows};
-    use bun_core::WStr;
+    use bun_core::{WStr, WStrRef};
     use core::sync::atomic::{AtomicU32, Ordering};
 
     // `CreateSymbolicLinkW` `dwFlags` bits (winbase.h). Not currently exported
@@ -8129,20 +8126,19 @@ mod win_symlink_impl {
         }
     }
 
-    fn path_ptr(path: &WStr, syscall: Tag) -> Maybe<*const u16> {
-        windows::path_ptr(path).map_err(|err| Error::from_win32(err, syscall))
+    fn path_ref(path: &WStr, syscall: Tag) -> Maybe<WStrRef<'_>> {
+        windows::path_ref(path).map_err(|err| Error::from_win32(err, syscall))
     }
 
     /// `symlinkW`. `dest` is the link path, `target` is
     /// the path the link points to. Retries once with `flags = 0` if the
     /// kernel rejects `ALLOW_UNPRIVILEGED_CREATE` (`INVALID_PARAMETER`).
     pub fn symlink_w(dest: &WStr, target: &WStr, options: WindowsSymlinkOptions) -> Maybe<()> {
-        let dest = path_ptr(dest, Tag::symlink)?;
-        let target = path_ptr(target, Tag::symlink)?;
+        let dest = path_ref(dest, Tag::symlink)?;
+        let target = path_ref(target, Tag::symlink)?;
         loop {
             let flags = options.flags();
-            // SAFETY: both inputs are NUL-terminated wide strings.
-            let rc = unsafe { windows::CreateSymbolicLinkW(dest, target, flags) };
+            let rc = windows::kernel32::CreateSymbolicLinkW(dest, target, flags);
             if rc == 0 {
                 let win_err = windows::Win32Error::get();
                 if win_err == windows::Win32Error::INVALID_PARAMETER
@@ -8198,8 +8194,7 @@ mod win_symlink_impl {
 
     /// `unlinkW` — `DeleteFileW` with errno mapping.
     pub fn unlink_w(from: &WStr) -> Maybe<()> {
-        // SAFETY: `from` is NUL-terminated.
-        let rc = unsafe { windows::DeleteFileW(path_ptr(from, Tag::unlink)?) };
+        let rc = windows::kernel32::DeleteFileW(path_ref(from, Tag::unlink)?);
         if rc == 0 {
             return Err(Error::from_win32(windows::Win32Error::get(), Tag::unlink));
         }
@@ -8209,7 +8204,7 @@ mod win_symlink_impl {
     /// `mkdirOSPath` (Windows arm) — `CreateDirectoryW` with
     /// errno mapping. Named `mkdir_w` for parity with `unlink_w`/`symlink_w`.
     pub fn mkdir_w(path: &WStr) -> Maybe<()> {
-        let path = path_ptr(path, Tag::mkdir)?;
+        let path = path_ref(path, Tag::mkdir)?.as_ptr();
         // SAFETY: `path` is NUL-terminated; null security attributes.
         let rc = unsafe { windows::CreateDirectoryW(path, core::ptr::null_mut()) };
         if rc == 0 {
@@ -8618,9 +8613,7 @@ fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
 #[cfg(windows)]
 fn sink_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
     let mut info: windows::CONSOLE_SCREEN_BUFFER_INFO = bun_core::ffi::zeroed();
-    // SAFETY: `info` is a valid out-pointer for the duration of the call; a
-    // handle that is not a console makes the call fail rather than misbehave.
-    let rc = unsafe { windows::kernel32::GetConsoleScreenBufferInfo(fd.native(), &raw mut info) };
+    let rc = windows::kernel32::GetConsoleScreenBufferInfo(fd.native(), &mut info);
     if rc == windows::FALSE {
         return None;
     }

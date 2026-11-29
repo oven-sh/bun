@@ -62,6 +62,10 @@ impl Context<'_> {
         interrupt: None,
     };
 
+    fn acquire_event(self) -> Result<Option<Event>, Win32Error> {
+        (!self.is_synchronous).then(Event::acquire).transpose()
+    }
+
     fn is_interrupted(self) -> bool {
         self.interrupt.is_some_and(Interrupt::is_set)
     }
@@ -115,7 +119,7 @@ fn complete_read(
     origin: Option<&ReadOrigin>,
     start: impl FnOnce(HANDLE, *mut IO_STATUS_BLOCK) -> NTSTATUS,
 ) -> (NTSTATUS, usize) {
-    let Ok(event) = (!context.is_synchronous).then(Event::acquire).transpose() else {
+    let Ok(event) = context.acquire_event() else {
         return (NTSTATUS::INSUFFICIENT_RESOURCES, 0);
     };
     let io = StatusBlock::new_pending();
@@ -126,8 +130,18 @@ fn complete_read(
     if status != NTSTATUS::PENDING {
         return (status, io.get().1);
     }
+    wait_for_request(handle, &io, event.as_ref(), context.interrupt, origin)
+}
+
+fn wait_for_request(
+    handle: HANDLE,
+    io: &StatusBlock,
+    event: Option<&Event>,
+    interrupt: Option<&Interrupt>,
+    origin: Option<&ReadOrigin>,
+) -> (NTSTATUS, usize) {
     let request = PendingRequest::new(handle, io.as_ptr());
-    let wait = || match (&event, context.interrupt) {
+    let wait = || match (event, interrupt) {
         (Some(event), Some(interrupt)) => interrupt.wait_for_request(event, request),
         (Some(event), None) => event.wait(),
         // Other code has closed the handle, and its value was reused.

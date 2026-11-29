@@ -81,6 +81,21 @@ pub(crate) struct OrderGuard {
 }
 
 impl OrderGuard {
+    fn new(cx: &JsThread<'_>, queue: &Arc<JobQueue>, access: Access) -> OrderGuard {
+        let (pending_write, queued_write) = match access {
+            Access::Write(device) => (
+                Some(cx.vm().uws_loop().port().add_pending_write()),
+                device.map(QueuedWrite::new),
+            ),
+            Access::Other => (None, None),
+        };
+        OrderGuard {
+            queue: Some(Arc::clone(queue)),
+            pending_write,
+            _queued_write: queued_write,
+        }
+    }
+
     /// The job returned by `create_job` must own the `OrderGuard`.
     pub(crate) fn enqueue_job(
         cx: &JsThread<'_>,
@@ -90,18 +105,7 @@ impl OrderGuard {
     ) {
         let io_order = &crate::jsc_hooks::runtime_state_of(cx.vm()).io_order;
         let queue = io_order.get_or_create_queue(key);
-        let (pending_write, queued_write) = match access {
-            Access::Write(device) => (
-                Some(cx.vm().uws_loop().port().add_pending_write()),
-                device.map(QueuedWrite::new),
-            ),
-            Access::Other => (None, None),
-        };
-        let job = create_job(OrderGuard {
-            queue: Some(Arc::clone(&queue)),
-            pending_write,
-            _queued_write: queued_write,
-        });
+        let job = create_job(OrderGuard::new(cx, &queue, access));
         let mut waiting = queue.waiting.lock();
         if let Some(jobs) = &mut *waiting {
             return jobs.push_back(job);

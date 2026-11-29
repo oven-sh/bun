@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/path.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8d6a23bacab67c3321206f429c1444c031eb6a6c131025d5026d6cbe74b2edcf.
+// Written against that file with the SHA-256 9c73c0f678bade8e64fb2056937dea00f66098d4f890fddea07ebc5a7410c40b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:path"
@@ -27,7 +27,7 @@ declare global {
       extname(path: unknown): string;
       format(pathObject: unknown): string;
       parse(path: unknown): ParsedPath;
-      matchesGlob(path: unknown, pattern: unknown): boolean;
+      matchesGlob(path: string, pattern: string): boolean;
       sep: "/" | "\\";
       delimiter: ":" | ";";
       win32: Win32Path;
@@ -41,6 +41,10 @@ declare global {
     }
   }
 }
+
+// Object lists a member from when it is first read. internal/validators, which is loaded at the first matchesGlob(), reads these three
+// when it loads: whoever imports this module finds them read, in this order.
+const { freeze: _ObjectFreeze, create: _ObjectCreate, defineProperty: _ObjectDefineProperty } = Object;
 
 const joinUnnormalizedPosix = $bindgen("node_path.bind.ts", "joinUnnormalizedPosix");
 const normalizePosix = $bindgen("node_path.bind.ts", "normalizePosix");
@@ -246,12 +250,12 @@ const win32 = {
   extname: $bindgen("node_path.bind.ts", "extnameWin32"),
   format: _format.bind(null, "\\"),
   parse: $bindgen("node_path.bind.ts", "parseWin32"),
-  matchesGlob: $bindgen("node_path.bind.ts", "matchesGlobWin32"),
   sep: "\\",
   delimiter: ";",
   win32: undefined! as $Node.Win32Path,
   posix: undefined! as $Node.Path,
   _makeLong: undefined! as $Node.Path["_makeLong"],
+  matchesGlob: undefined! as $Node.Path["matchesGlob"],
 } as $Node.Win32Path;
 
 function posixCwd() {
@@ -329,12 +333,12 @@ const posix = {
   extname: $bindgen("node_path.bind.ts", "extnamePosix"),
   format: _format.bind(null, "/"),
   parse: $bindgen("node_path.bind.ts", "parsePosix"),
-  matchesGlob: $bindgen("node_path.bind.ts", "matchesGlobPosix"),
   sep: "/",
   delimiter: ":",
   win32,
   posix: undefined! as $Node.Path,
   _makeLong: undefined! as $Node.Path["_makeLong"],
+  matchesGlob: undefined! as $Node.Path["matchesGlob"],
 } as $Node.Path;
 
 const originalResolveWin32 = win32.resolve;
@@ -344,5 +348,49 @@ win32.win32 = win32;
 posix.posix = win32.posix = posix;
 win32._makeLong = win32.toNamespacedPath;
 posix._makeLong = posix.toNamespacedPath;
+
+type Glob = import("bun").Glob;
+
+// the most-recently used glob is memoized in case `matchesGlob` is called in a
+// loop with the same pattern
+let prevGlob: Glob | undefined;
+let prevPattern: string | undefined;
+// What validateString() of internal/validators does. That module would keep node:url and util.inspect in every executable that imports node:path.
+function validateStringWithoutValidators(value: unknown, name: string) {
+  ("has no frames");
+  if (typeof value !== "string") throw $ERR_INVALID_ARG_TYPE(name, "string", value);
+}
+function matchesGlob(isWindows: boolean, path: string, pattern: string) {
+  const { validateString } =
+    IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS
+      ? { validateString: validateStringWithoutValidators }
+      : require("internal/validators");
+  let glob: Glob;
+
+  validateString(path, "path");
+  if (isWindows) path = path.replaceAll("\\", "/");
+
+  if (prevGlob) {
+    $assert(prevPattern !== undefined);
+    if (prevPattern === pattern) {
+      glob = prevGlob;
+    } else {
+      validateString(pattern, "pattern");
+      if (isWindows) pattern = pattern.replaceAll("\\", "/");
+      glob = prevGlob = new Bun.Glob(pattern);
+      prevPattern = pattern;
+    }
+  } else {
+    validateString(pattern, "pattern");
+    if (isWindows) pattern = pattern.replaceAll("\\", "/");
+    glob = prevGlob = new Bun.Glob(pattern);
+    prevPattern = pattern;
+  }
+
+  return glob.match(path);
+}
+
+posix.matchesGlob = matchesGlob.bind(null, false);
+win32.matchesGlob = matchesGlob.bind(null, true);
 
 export default process.platform === "win32" ? win32 : posix;

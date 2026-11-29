@@ -2126,13 +2126,6 @@ pub(crate) mod strings_impl {
             matches!(self, CodeUnits::U16(_))
         }
         #[inline(always)]
-        pub fn as_bytes(self) -> &'a [u8] {
-            match self {
-                CodeUnits::U8(units) => units,
-                CodeUnits::U16(units) => crate::slice_as_bytes(units),
-            }
-        }
-        #[inline(always)]
         pub fn slice(self, range: core::ops::Range<usize>) -> Self {
             match self {
                 CodeUnits::U8(units) => CodeUnits::U8(&units[range]),

@@ -76,7 +76,7 @@ test.each(
     "long names": text => text,
   }),
 )("returns the results recorded from Node.js, with %s", (kind, form) => {
-  expect(nodeResults).toHaveLength(2372);
+  expect(nodeResults).toHaveLength(2441);
   const { cwd, env } = process;
   const different = [];
   const long = Buffer.alloc(600, "n").toString();

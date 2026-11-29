@@ -2329,10 +2329,6 @@ path[parse] cew function
 path[parse]: function native name="parse" length=1 above=Function extensible=true
 path[parse][length] c-- number
 path[parse][name] c-- string
-path[matchesGlob] cew function
-path[matchesGlob]: function native name="matchesGlob" length=2 above=Function extensible=true
-path[matchesGlob][length] c-- number
-path[matchesGlob][name] c-- string
 path[sep] cew string
 path[delimiter] cew string
 path[win32] cew object
@@ -2381,10 +2377,6 @@ path[win32][parse] cew function
 path[win32][parse]: function native name="parse" length=1 above=Function extensible=true
 path[win32][parse][length] c-- number
 path[win32][parse][name] c-- string
-path[win32][matchesGlob] cew function
-path[win32][matchesGlob]: function native name="matchesGlob" length=2 above=Function extensible=true
-path[win32][matchesGlob][length] c-- number
-path[win32][matchesGlob][name] c-- string
 path[win32][sep] cew string
 path[win32][delimiter] cew string
 path[win32][win32] cew object
@@ -2393,10 +2385,18 @@ path[win32][posix] cew object
 path[win32][posix] = path
 path[win32][_makeLong] cew function
 path[win32][_makeLong] = path[win32][toNamespacedPath]
+path[win32][matchesGlob] cew function
+path[win32][matchesGlob]: function native name="bound matchesGlob" length=2 above=Function extensible=true
+path[win32][matchesGlob][length] c-- number
+path[win32][matchesGlob][name] c-- string
 path[posix] cew object
 path[posix] = path
 path[_makeLong] cew function
 path[_makeLong] = path[toNamespacedPath]
+path[matchesGlob] cew function
+path[matchesGlob]: function native name="bound matchesGlob" length=2 above=Function extensible=true
+path[matchesGlob][length] c-- number
+path[matchesGlob][name] c-- string
 querystring: object above=Object extensible=true
 querystring[unescapeBuffer] cew function
 querystring[unescapeBuffer]: function function name="unescapeBuffer" length=2 above=Function extensible=true

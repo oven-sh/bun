@@ -126,8 +126,6 @@ unsafe extern "C" {
 
     fn highway_index_of_untidy_backslash_or_slash_or_colon(path: *const u8, len: usize) -> usize;
 
-    fn highway_either_byte_bits(text: *const u8, len: usize, a: u8, b: u8) -> u64;
-
     fn highway_last_index_of_slash(path: *const u8, len: usize) -> usize;
 
     fn highway_last_index_of_slash_or_dot(path: *const u8, len: usize) -> usize;
@@ -1090,18 +1088,6 @@ path_searches! {
         rfind(|path, at| matches!(path[at], b'/' | b'\\'));
     last_index_of_slash_or_backslash_or_dot = highway_last_index_of_slash_or_backslash_or_dot,
         rfind(|path, at| matches!(path[at], b'/' | b'\\' | b'.'));
-}
-
-/// One bit for every byte of `text`, which has at most 64, the lowest bit first: whether it is `a` or `b`.
-#[inline(always)]
-pub fn either_byte_bits(text: &[u8], a: u8, b: u8) -> u64 {
-    assert!(text.len() <= 64);
-    if cfg!(miri) {
-        let bit = |at: usize| u64::from(text[at] == a || text[at] == b) << at;
-        return (0..text.len()).map(bit).sum();
-    }
-    // SAFETY: text.ptr/len are a valid readable range.
-    unsafe { highway_either_byte_bits(text.as_ptr(), text.len(), a, b) }
 }
 
 /// How many bytes `a` and `b` start with in common.

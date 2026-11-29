@@ -3,10 +3,10 @@
 
 use bun_core::strings::{CodeUnits, PathByte};
 use bun_node_path::fast_path::{self, StackBuffer};
-use bun_node_path::{Output, PathArgs, Platform, ResolveStep, Scratch, glob, posix, utf8, win32};
+use bun_node_path::{Output, PathArgs, ResolveStep, Scratch, posix, utf8, win32};
 use bun_paths::path_buffer_pool;
 
-use super::path_ffi::{self, Method};
+use super::path_ffi::{self, Method, Platform};
 use crate::generated_bindgen::node_path::ParsedPath;
 use crate::jsc::bindgen::{self, JsCharacters, JsHeap, JsLocal, JsScope, to_js};
 use crate::jsc::{ErrorCode, JSString};
@@ -696,79 +696,6 @@ pub(crate) fn drive_cwd<'a>(
         .transpose()
 }
 
-#[inline(always)]
-fn matches_glob<'a, const WIN32: bool>(
-    heap: &JsHeap<'a>,
-    path: JsStr<'a>,
-    pattern: JsStr<'a>,
-) -> bindgen::Result<'a, bool> {
-    let options = glob::Options {
-        platform: Platform::new(WIN32),
-        nocase: cfg!(any(windows, target_os = "macos")),
-    };
-    matches_glob_with_options(heap, path, pattern, options)
-}
-
-pub(crate) fn matches_glob_for_testing<'a>(
-    heap: &JsHeap<'a>,
-    path: JsStr<'a>,
-    pattern: JsStr<'a>,
-    win32: bool,
-    nocase: bool,
-) -> bindgen::Result<'a, bool> {
-    let platform = Platform::new(win32);
-    matches_glob_with_options(heap, path, pattern, glob::Options { platform, nocase })
-}
-
-fn matches_glob_with_options<'a>(
-    heap: &JsHeap<'a>,
-    path: JsStr<'a>,
-    pattern: JsStr<'a>,
-    options: glob::Options,
-) -> bindgen::Result<'a, bool> {
-    let (path, pattern) = (path.characters(heap)?, pattern.characters(heap)?);
-    let (path, pattern) = (path.units(), pattern.units());
-    let mut termination = None;
-    let mut should_continue = || {
-        termination = termination
-            .take()
-            .or_else(|| heap.check_termination().err());
-        termination.is_none()
-    };
-    let cache = &crate::jsc_hooks::runtime_state().path_glob_cache;
-    let result = (cache.borrow_mut()).matches(path, pattern, options, &mut should_continue);
-    result.map_err(|error| {
-        termination.unwrap_or_else(|| glob_error(heap, error, path.len(), pattern.len()))
-    })
-}
-
-#[cold]
-fn glob_error<'a>(
-    heap: &JsHeap<'a>,
-    error: glob::Error,
-    path_len: usize,
-    pattern_len: usize,
-) -> bindgen::Error<'a> {
-    match error {
-        glob::Error::PatternTooLong => heap.type_error(format_args!("pattern is too long")),
-        glob::Error::InvalidRegExp { message } => heap.syntax_error_from_utf16(&message),
-        glob::Error::Aborted(glob::Abort::StackOverflow) => {
-            heap.range_error(format_args!("Maximum call stack size exceeded"))
-        }
-        glob::Error::Aborted(glob::Abort::BudgetExceeded) => heap.error_with_code(
-            ErrorCode::INVALID_ARG_VALUE,
-            format_args!(
-                "The argument 'pattern' ({pattern_len} characters) is too complex to match against \
-                 'path' ({path_len} characters)"
-            ),
-        ),
-        glob::Error::Aborted(glob::Abort::Memory(error)) => to_js_error(heap, error),
-        glob::Error::Aborted(glob::Abort::Terminated) => {
-            unreachable!("the termination is thrown in its place")
-        }
-    }
-}
-
 macro_rules! on_both_platforms {
     ($( $posix:ident, $win32:ident = $body:ident($($parameter:ident: $type:ty),*) -> $result:ty; )*) => {$(
         #[inline(always)]
@@ -788,7 +715,6 @@ on_both_platforms! {
     is_absolute_posix, is_absolute_win32 = is_absolute(path: JsStr<'a>) -> bool;
     join_posix, join_win32 = join(cx: &mut JsScope<'a>, paths: &[JsStr<'a>]) -> ValueResult<'a>;
     join_unnormalized_posix, join_unnormalized_win32 = join_unnormalized(heap: &JsHeap<'a>, paths: &[JsStr<'a>]) -> StrResult<'a>;
-    matches_glob_posix, matches_glob_win32 = matches_glob(heap: &JsHeap<'a>, path: JsStr<'a>, pattern: JsStr<'a>) -> bindgen::Result<'a, bool>;
     normalize_posix, normalize_win32 = normalize(heap: &JsHeap<'a>, path: JsStr<'a>) -> StrResult<'a>;
     parse_posix, parse_win32 = parse(heap: &JsHeap<'a>, path: JsStr<'a>) -> bindgen::Result<'a, ParsedPath<'a>>;
     relative_posix, relative_win32 = relative(cx: &mut JsScope<'a>, from: JsStr<'a>, to: JsStr<'a>) -> StrResult<'a>;

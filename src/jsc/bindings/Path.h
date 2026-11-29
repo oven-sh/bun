@@ -5,7 +5,7 @@
 
 namespace Bun {
 
-// `Platform` in src/node_path/lib.rs.
+// `Platform` in src/runtime/node/path_ffi.rs.
 enum class PathPlatform : uint8_t {
     Posix,
     Win32,

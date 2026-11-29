@@ -770,15 +770,6 @@ unsafe extern "C" fn highway_count_slashes(p: *const u8, len: usize) -> usize {
 }
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
-unsafe extern "C" fn highway_either_byte_bits(p: *const u8, len: usize, a: u8, b: u8) -> u64 {
-    // SAFETY: the caller passes a slice, as a pointer and a length.
-    let text = unsafe { bytes(p, len) };
-    (0..len)
-        .map(|at| u64::from(text[at] == a || text[at] == b) << at)
-        .sum()
-}
-#[unsafe(no_mangle)]
-#[linkage = "weak"]
 unsafe extern "C" fn highway_count_backslashes(p: *const u8, len: usize) -> usize {
     // SAFETY: the caller passes a slice, as a pointer and a length.
     unsafe { highway_count_char(p, len, b'\\') }

@@ -83,7 +83,6 @@ test.each([
   expect(path.basename("/\ud800\udc00", "\udc00")).toBe("\ud800");
   expect(path.basename("/a\ud800", "\ud801")).toBe("a\ud800");
   expect(path.relative("/a/\ud800", "/a/\ud801")).toBe(`..${path.sep}\ud801`);
-  expect([path.matchesGlob("\ud800", "\ud800"), path.matchesGlob("\ud800", "\ud801")]).toEqual([true, false]);
 });
 
 test("lengths are counted in code units", () => {

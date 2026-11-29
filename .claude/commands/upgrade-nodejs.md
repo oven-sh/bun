@@ -36,7 +36,6 @@ Bun reports a Node.js version for compatibility with the Node.js ecosystem. This
 ### 5. `node:path`
 
 - Port what changed in `lib/path.js` to `src/node_path`, `src/runtime/node/path.rs`, `src/js/node/path.ts` and `src/js/ahead-of-time/node/path.ts`
-- Port what changed in `deps/minimatch` and in `matchGlobPattern` (`lib/internal/fs/glob.js`) to `src/node_path/glob`
 - Update the version and the line numbers in the permalinks of those files
 - Run `node src/node_path/generate_unicode_tables.mjs` with the new version of Node.js
 - Run `test/js/node/path/fixtures/record.cjs` with the new version of Node.js

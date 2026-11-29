@@ -48,10 +48,6 @@ export const xxHash3ForTesting: (view: ArrayBufferView, seed?: number | bigint) 
   2,
 );
 
-/** `path.matchesGlob` with the options of any host: macOS and Windows pass `nocase`. */
-export const matchesGlobForTesting: (path: string, pattern: string, win32: boolean, nocase: boolean) => boolean =
-  $bindgen("node_path.bind.ts", "matchesGlobForTesting");
-
 // Runtime-dispatched SIMD byte-search kernels (src/jsc/bindings/highway_strings.cpp)
 // behind `bun_core::strings`, driven directly so tests can sweep lengths and
 // alignments. Returns the kernel's raw result: an index (`haystack.length` =
@@ -88,7 +84,6 @@ export const highwayStringsForTesting: (
     | "lineStarts"
     | "oddBlocks"
     | "byteBits"
-    | "eitherByteBits"
     | "byteSetPrefixLength"
     | "zstdIsQuicker"
     | "zstdCountBytes"

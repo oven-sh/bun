@@ -293,6 +293,10 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
       "CAN_REPLACE_BUILT_INS &&",
       "parallel-test-runs/arms-of-the-library/format-while-a-name-lies-on-object-prototype/a_test.js",
     ],
+    [
+      "IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS",
+      "parallel-test-runs/arms-of-the-library/the-first-matches-glob-loads-the-validators/a_test.js",
+    ],
   ],
   "ahead-of-time/internal/fs/streams.ts": [
     [

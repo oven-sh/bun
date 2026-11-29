@@ -6,7 +6,6 @@ const taken = {
   dirname: 1,
   extname: 1,
   isAbsolute: 1,
-  matchesGlob: 2,
   normalize: 1,
   parse: 1,
   relative: 2,

@@ -487,34 +487,6 @@ describe("kernels for paths", () => {
     }
   });
 
-  it("eitherByteBits: each of the two at every position of a text of every length up to 64", () => {
-    const word = new BigUint64Array(1);
-    const bytesOfWord = new Uint8Array(word.buffer);
-    for (let len = 0; len <= 64; len++) {
-      for (let pos = -1; pos < len; pos++) {
-        for (const [a, b] of [
-          [SLASH, SLASH],
-          [SLASH, BACKSLASH],
-          [0, 0x7f],
-        ]) {
-          const p = exact(filler(len, 0));
-          let expected = 0n;
-          for (const [at, byte] of [
-            [pos, a],
-            [len - 1 - pos, b],
-          ]) {
-            if (at < 0 || at >= len) continue;
-            p[at] = byte;
-            expected |= 1n << BigInt(at);
-          }
-          bytesOfWord.set([a, b]);
-          hw("eitherByteBits", p, bytesOfWord);
-          compare("eitherByteBits", Number(word[0] ^ expected), 0, () => `len=${len} pos=${pos} bytes=${a},${b}`);
-        }
-      }
-    }
-  });
-
   it("commonPrefixLength: the first difference at every position, and none", () => {
     for (let len = 0; len <= 70; len++) {
       const a = filler(len, 1);

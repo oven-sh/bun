@@ -40,14 +40,10 @@ const basename = () =>
 
 const isAbsolute = () => b.fn({ name: "isAbsolute", ...stringArgs({ path: string }), returns: b.bool, ...pure });
 
-const matchesGlob = () =>
-  b.fn({ name: "matchesGlob", ...stringArgs({ path: string, pattern: string }), returns: b.bool, ...allocates });
-
 export const basenamePosix = basename();
 export const dirnamePosix = ofPath("dirname", string);
 export const extnamePosix = ofPath("extname", string);
 export const isAbsolutePosix = isAbsolute();
-export const matchesGlobPosix = matchesGlob();
 export const normalizePosix = ofPath("normalize", string);
 export const parsePosix = ofPath("parse", ParsedPath);
 
@@ -55,7 +51,6 @@ export const basenameWin32 = basename();
 export const dirnameWin32 = ofPath("dirname", string);
 export const extnameWin32 = ofPath("extname", string);
 export const isAbsoluteWin32 = isAbsolute();
-export const matchesGlobWin32 = matchesGlob();
 export const normalizeWin32 = ofPath("normalize", string);
 export const parseWin32 = ofPath("parse", ParsedPath);
 
@@ -155,12 +150,4 @@ export const resolveWithRealCwd = b.fn({
   returns: string,
   ...runsJs,
   runsOnlyOperandCode: true,
-});
-
-const pathAndPattern = stringArgs({ path: string, pattern: string });
-export const matchesGlobForTesting = b.fn({
-  ...pathAndPattern,
-  args: { ...pathAndPattern.args, win32: b.bool, nocase: b.bool },
-  returns: b.bool,
-  ...allocates,
 });

@@ -23,7 +23,7 @@ declare global {
       extname(path: unknown): string;
       format(pathObject: unknown): string;
       parse(path: unknown): ParsedPath;
-      matchesGlob(path: unknown, pattern: unknown): boolean;
+      matchesGlob(path: string, pattern: string): boolean;
       sep: "/" | "\\";
       delimiter: ":" | ";";
       win32: Path;
@@ -32,6 +32,10 @@ declare global {
     }
   }
 }
+
+// Object lists a member from when it is first read. internal/validators, which is loaded at the first matchesGlob(), reads these three
+// when it loads: whoever imports this module finds them read, in this order.
+const { freeze: _ObjectFreeze, create: _ObjectCreate, defineProperty: _ObjectDefineProperty } = Object;
 
 const CHAR_DOT = 46;
 const CHAR_COLON = 58;
@@ -121,12 +125,12 @@ const win32 = {
   extname: $bindgen("node_path.bind.ts", "extnameWin32"),
   format: _format.bind(null, "\\"),
   parse: $bindgen("node_path.bind.ts", "parseWin32"),
-  matchesGlob: $bindgen("node_path.bind.ts", "matchesGlobWin32"),
   sep: "\\",
   delimiter: ";",
   win32: undefined! as $Node.Path,
   posix: undefined! as $Node.Path,
   _makeLong: undefined! as $Node.Path["_makeLong"],
+  matchesGlob: undefined! as $Node.Path["matchesGlob"],
 } as $Node.Path;
 
 const posix = {
@@ -143,18 +147,54 @@ const posix = {
   extname: $bindgen("node_path.bind.ts", "extnamePosix"),
   format: _format.bind(null, "/"),
   parse: $bindgen("node_path.bind.ts", "parsePosix"),
-  matchesGlob: $bindgen("node_path.bind.ts", "matchesGlobPosix"),
   sep: "/",
   delimiter: ":",
   win32,
   posix: undefined! as $Node.Path,
   _makeLong: undefined! as $Node.Path["_makeLong"],
+  matchesGlob: undefined! as $Node.Path["matchesGlob"],
 } as $Node.Path;
 
 win32.win32 = win32;
 posix.posix = win32.posix = posix;
 win32._makeLong = win32.toNamespacedPath;
 posix._makeLong = posix.toNamespacedPath;
+
+type Glob = import("bun").Glob;
+
+// the most-recently used glob is memoized in case `matchesGlob` is called in a
+// loop with the same pattern
+let prevGlob: Glob | undefined;
+let prevPattern: string | undefined;
+function matchesGlob(isWindows: boolean, path: string, pattern: string) {
+  const { validateString } = require("internal/validators");
+  let glob: Glob;
+
+  validateString(path, "path");
+  if (isWindows) path = path.replaceAll("\\", "/");
+
+  if (prevGlob) {
+    $assert(prevPattern !== undefined);
+    if (prevPattern === pattern) {
+      glob = prevGlob;
+    } else {
+      validateString(pattern, "pattern");
+      if (isWindows) pattern = pattern.replaceAll("\\", "/");
+      glob = prevGlob = new Bun.Glob(pattern);
+      prevPattern = pattern;
+    }
+  } else {
+    validateString(pattern, "pattern");
+    if (isWindows) pattern = pattern.replaceAll("\\", "/");
+    glob = prevGlob = new Bun.Glob(pattern);
+    prevPattern = pattern;
+  }
+
+  return glob.match(path);
+}
+
+posix.matchesGlob = matchesGlob.bind(null, false);
+win32.matchesGlob = matchesGlob.bind(null, true);
 
 $bindgen("node_path.bind.ts", "registerModule")(posix, win32);
 

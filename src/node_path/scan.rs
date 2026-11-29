@@ -46,23 +46,12 @@ pub(crate) fn indices_of<U: CodeUnit>(text: &[U], ascii: u8) -> impl Iterator<It
     })
 }
 
-/// The most units that [`either_bits`] takes.
-pub(crate) const BLOCK: usize = u64::BITS as usize;
-
-/// Bit `i` is set if `block[i]` is `a` or `b`.
 #[inline(always)]
-pub(crate) fn either_bits<U: CodeUnit>(block: &[U], a: u8, b: u8) -> u64 {
-    match U::units(block) {
-        CodeUnits::U8(block) => bun_highway::either_byte_bits(block, a, b),
-        CodeUnits::U16(block) => utf16::mask(block, |unit| unit.eq_ascii(a) | unit.eq_ascii(b)),
-    }
-}
-
 pub(crate) fn index_of_slash_or_backslash<U: CodeUnit>(path: &[U]) -> Option<usize> {
-    path.chunks(BLOCK).enumerate().find_map(|(index, block)| {
-        let at = either_bits(block, SLASH, BACKSLASH).lowest_one()?;
-        Some(index * BLOCK + at as usize)
-    })
+    match U::units(path) {
+        CodeUnits::U8(path) => strings::index_of_any(path, &[SLASH, BACKSLASH]),
+        CodeUnits::U16(path) => utf16::first(path, is_sep::<u16, true>),
+    }
 }
 
 #[inline(always)]
@@ -199,21 +188,6 @@ mod utf16 {
     #[inline(always)]
     pub(super) fn first(text: &[u16], is: impl Fn(u16) -> bool + Copy) -> Option<usize> {
         first_pair(text, text, |unit, _| is(unit), |_| true)
-    }
-
-    #[inline(always)]
-    pub(super) fn mask(text: &[u16], is: impl Fn(u16) -> bool + Copy) -> u64 {
-        debug_assert!(text.len() <= super::BLOCK);
-        let is_pair = |unit, _| is(unit);
-        let Some(end) = text.last_chunk::<HALF>() else {
-            let bit = |(at, &unit)| u64::from(is(unit)) << at;
-            return text.iter().enumerate().map(bit).sum();
-        };
-        let mut found = u64::from(bits(end, end, is_pair)) << (text.len() - HALF);
-        for (index, block) in text.as_chunks::<HALF>().0.iter().enumerate() {
-            found |= u64::from(bits(block, block, is_pair)) << (index * HALF);
-        }
-        found
     }
 
     /// Also stops where `is_stop` holds, except at the last unit.

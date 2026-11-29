@@ -4803,9 +4803,9 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
       fs.mkdtempDisposableSync("sync-").remove();
       await (await fs.promises.mkdtempDisposable("async-")).remove();
       console.log(fs.readdirSync(".").sort().join(), fs.readdirSync(other).join());
-      console.log(path.basename(fs.realpathSync(".")), fs.globSync("o*", { cwd: "." }).join());`;
+      console.log(path.basename(fs.realpathSync(".")));`;
     expect(await run(join(String(dir), "real"), script)).toEqual({
-      lines: ["real", "in.txt,out.txt in.txt", "real out.txt"],
+      lines: ["real", "in.txt,out.txt in.txt", "real"],
       stderr: "",
       exitCode: 0,
     });
@@ -4819,28 +4819,6 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
       process.cwd = () => "/other";
       fs.unwatchFile("file");`;
     expect(await run(String(dir), script)).toEqual({ lines: ["stopped"], stderr: "", exitCode: 0 });
-  });
-
-  it("when path.normalize is replaced", async () => {
-    using dir = tempDir("fs-replaced-normalize", { "a/b/file": "" });
-    const script = `
-      import fs from "node:fs";
-      import path from "node:path";
-      path.normalize = () => "replaced";
-      console.log(fs.globSync("a/*/*").join().replaceAll(path.sep, "/"));
-      console.log((await Array.fromAsync(fs.promises.glob("a/*/*"))).join().replaceAll(path.sep, "/"));`;
-    expect(await run(String(dir), script)).toEqual({ lines: ["a/b/file", "a/b/file"], stderr: "", exitCode: 0 });
-  });
-
-  it.skipIf(isWindows)("when the cwd is removed, glob() does not need it for an absolute `cwd`", async () => {
-    using dir = tempDir("fs-removed-cwd-glob", { "removed": {}, "kept/file": "" });
-    const script = `
-      import fs from "node:fs";
-      const cwd = fs.realpathSync("kept");
-      process.chdir("removed");
-      fs.rmdirSync("../removed");
-      console.log(fs.globSync("*", { cwd }).join(), (await Array.fromAsync(fs.promises.glob("*", { cwd }))).join());`;
-    expect(await run(String(dir), script)).toEqual({ lines: ["file file"], stderr: "", exitCode: 0 });
   });
 
   it.skipIf(!isLinux)("when the cwd is removed, mkdtempDisposable() removes what it made elsewhere", async () => {

@@ -686,37 +686,6 @@ size_t IndexOfUntidyBackslashOrSlashOrColonImpl(const uint8_t* HWY_RESTRICT path
 // Entered only at the target the build is compiled for: see highway_last_index_of_slash.
 #if HWY_TARGET == HWY_STATIC_TARGET
 
-template<class D>
-static HWY_INLINE uint64_t EitherByteBitsAt(D d, const uint8_t* HWY_RESTRICT text, size_t start, uint8_t a, uint8_t b)
-{
-    const auto bytes = hn::LoadU(d, text + start);
-    return hn::BitsFromMask(d, hn::Or(hn::Eq(bytes, hn::Set(d, a)), hn::Eq(bytes, hn::Set(d, b)))) << start;
-}
-
-// One bit for every byte of `text`, which has at most 64, the lowest bit first: whether it is `a` or `b`.
-uint64_t EitherByteBitsImpl(const uint8_t* HWY_RESTRICT text, size_t len, uint8_t a, uint8_t b)
-{
-    const hn::CappedTag<uint8_t, 16> d16;
-    const hn::CappedTag<uint8_t, 8> d8;
-    const hn::CappedTag<uint8_t, 4> d4;
-    // The last block ends with the text, so it may overlap the one before it.
-    if (len >= hn::Lanes(d16)) {
-        const size_t last = len - hn::Lanes(d16);
-        uint64_t bits = EitherByteBitsAt(d16, text, last, a, b);
-        for (size_t start = 0; start < last; start += hn::Lanes(d16)) {
-            bits |= EitherByteBitsAt(d16, text, start, a, b);
-        }
-        return bits;
-    }
-    if (len >= hn::Lanes(d8)) return EitherByteBitsAt(d8, text, 0, a, b) | EitherByteBitsAt(d8, text, len - hn::Lanes(d8), a, b);
-    if (len >= hn::Lanes(d4)) return EitherByteBitsAt(d4, text, 0, a, b) | EitherByteBitsAt(d4, text, len - hn::Lanes(d4), a, b);
-    uint64_t bits = 0;
-    for (size_t at = 0; at < len; ++at) {
-        bits |= uint64_t { text[at] == a || text[at] == b } << at;
-    }
-    return bits;
-}
-
 template<uint8_t a, uint8_t b, uint8_t c, class D>
 static HWY_INLINE intptr_t LastIndexOfAnyInBlock(D d, const uint8_t* HWY_RESTRICT block)
 {
@@ -3032,11 +3001,6 @@ size_t highway_count_slashes(const uint8_t* HWY_RESTRICT path, size_t len)
 size_t highway_count_backslashes(const uint8_t* HWY_RESTRICT path, size_t len)
 {
     return HWY_STATIC_DISPATCH(CountBackslashesImpl)(path, len);
-}
-
-uint64_t highway_either_byte_bits(const uint8_t* HWY_RESTRICT text, size_t len, uint8_t a, uint8_t b)
-{
-    return HWY_STATIC_DISPATCH(EitherByteBitsImpl)(text, len, a, b);
 }
 
 size_t highway_index_of_char(const uint8_t* HWY_RESTRICT haystack, size_t haystack_len,

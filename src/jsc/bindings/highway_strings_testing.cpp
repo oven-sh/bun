@@ -25,7 +25,6 @@ extern "C" size_t highway_index_of_untidy_backslash(const uint8_t* path, size_t 
 extern "C" size_t highway_index_of_untidy_backslash_or_slash_or_colon(const uint8_t* path, size_t len);
 extern "C" size_t highway_last_index_of_slash(const uint8_t* path, size_t len);
 extern "C" size_t highway_last_index_of_slash_or_dot(const uint8_t* path, size_t len);
-extern "C" uint64_t highway_either_byte_bits(const uint8_t* text, size_t len, uint8_t a, uint8_t b);
 extern "C" size_t highway_last_index_of_backslash(const uint8_t* path, size_t len);
 extern "C" size_t highway_last_index_of_slash_or_backslash(const uint8_t* path, size_t len);
 extern "C" size_t highway_last_index_of_slash_or_backslash_or_dot(const uint8_t* path, size_t len);
@@ -57,7 +56,6 @@ namespace Bun {
 // writes its three bitmaps into `arg`, a third of the view each, and returns 0.
 // lineStarts writes uint32 offsets into `arg` and returns how many.
 // oddBlocks writes its uint64 words into `arg` and returns 0. So does byteBits, for the byte in a fourth argument.
-// eitherByteBits looks for the first two bytes of `arg`, and writes its uint64 there.
 // byteSetPrefixLength takes the 16 rows and the 16 columns of the set in `arg`.
 // The kernels that look for slashes ignore `arg`. commonPrefixLength compares `haystack` with `arg`.
 // zstdCountBytes adds to 256 uint32 in `arg`. zstdWriteCodes takes 3 uint64 to set, 256 uint16 and the room. Only on x64.
@@ -173,14 +171,6 @@ BUN_DEFINE_HOST_FUNCTION(Bun__highwayStringsForTesting, (JSC::JSGlobalObject * g
             return {};
         }
         highway_byte_bits(haystack, len, static_cast<uint8_t>(callFrame->argument(3).asInt32()), reinterpret_cast<uint64_t*>(const_cast<uint8_t*>(needle)));
-        result = 0;
-    } else if (op == "eitherByteBits"_s) {
-        if (len > 64 || needle_len != sizeof(uint64_t)) {
-            throwRangeError(globalObject, scope, "needs at most 64 bytes of text, and a uint64"_s);
-            return {};
-        }
-        const uint64_t bits = highway_either_byte_bits(haystack, len, needle[0], needle[1]);
-        memcpy(const_cast<uint8_t*>(needle), &bits, sizeof(bits));
         result = 0;
     } else if (op == "byteSetPrefixLength"_s) {
         if (len < 16 || needle_len != 32) {

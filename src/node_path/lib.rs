@@ -22,7 +22,6 @@ macro_rules! match_code_units {
 
 mod error;
 pub mod fast_path;
-pub mod glob;
 mod normalize_string;
 pub mod posix;
 mod scan;
@@ -36,27 +35,8 @@ const SLASH: u8 = b'/';
 const BACKSLASH: u8 = b'\\';
 const DOT: u8 = b'.';
 const COLON: u8 = b':';
-/// Stands in for a unit above Latin-1 and for an index out of bounds. No path or glob syntax uses it.
+/// Stands in for a unit above Latin-1 and for an index out of bounds. No path syntax uses it.
 const NOT_SPECIAL: u8 = u8::MAX;
-
-/// `path.posix` or `path.win32`. `Bun::PathPlatform` in Path.h.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Platform {
-    Posix,
-    Win32,
-}
-
-impl Platform {
-    #[inline(always)]
-    pub const fn new(win32: bool) -> Self {
-        if win32 {
-            Platform::Win32
-        } else {
-            Platform::Posix
-        }
-    }
-}
 
 /// `u8` (Latin-1) or `u16` (UTF-16).
 pub trait CodeUnit: PathChar + Into<u16> {

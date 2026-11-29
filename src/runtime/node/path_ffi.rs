@@ -1,9 +1,26 @@
 //! What path.rs, which forbids `unsafe`, needs from Path.cpp and BunProcess.cpp.
 
-use bun_node_path::Platform;
-
 use crate::jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use crate::jsc::{JSGlobalObject, JSString, JSValue, call_zero_is_throw};
+
+/// `path.posix` or `path.win32`. `Bun::PathPlatform` in Path.h.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum Platform {
+    Posix,
+    Win32,
+}
+
+impl Platform {
+    #[inline(always)]
+    pub(super) const fn new(win32: bool) -> Self {
+        if win32 {
+            Platform::Win32
+        } else {
+            Platform::Posix
+        }
+    }
+}
 
 /// The methods that other methods call through the object. `Bun::PathMethod` in Path.h.
 #[derive(Clone, Copy)]

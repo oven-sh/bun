@@ -271,8 +271,6 @@ describe.each(Object.entries(platforms))("path.%s", (_, p) => {
     expect(p.basename("a.b", undefined)).toBe("a.b");
     expect(() => p.relative(5 as any, 5 as any)).toThrow(message("from", "type number (5)"));
     expect(() => p.relative("a", 6 as any)).toThrow(message("to", "type number (6)"));
-    expect(() => p.matchesGlob(5 as any, 6 as any)).toThrow(message("path", "type number (5)"));
-    expect(() => p.matchesGlob("a", 6 as any)).toThrow(message("pattern", "type number (6)"));
     expect(() => p.join(5 as any)).toThrow(message("path", "type number (5)"));
     expect(() => p.join("a", "b", {} as any)).toThrow(message("path", "an instance of Object"));
     expect(() => p.join(true as any, {} as any)).toThrow(message("path", "type boolean (true)"));

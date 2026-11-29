@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import path from "node:path";
 import { inspect } from "node:util";
 
-test.each(["posix", "win32"] as const)("path.%s has the properties of Node.js, in the same order", flavor => {
+test.each(["posix", "win32"] as const)("the properties of path.%s, in order", flavor => {
   const describe = (value: any) => (typeof value === "function" ? `${value.name}/${value.length}` : typeof value);
   expect(Object.entries(path[flavor]).map(([key, value]) => [key, describe(value)])).toEqual([
     ["resolve", "resolve/0"],
@@ -16,17 +16,19 @@ test.each(["posix", "win32"] as const)("path.%s has the properties of Node.js, i
     ["extname", "extname/1"],
     ["format", "bound _format/1"],
     ["parse", "parse/1"],
-    ["matchesGlob", "matchesGlob/2"],
     ["sep", "string"],
     ["delimiter", "string"],
     ["win32", "object"],
     ["posix", "object"],
     ["_makeLong", "toNamespacedPath/1"],
+    ["matchesGlob", "bound matchesGlob/2"],
   ]);
 });
 
 test.each(["posix", "win32"] as const)("the functions of path.%s print their names", flavor => {
-  const { format, toNamespacedPath, _makeLong, sep, delimiter, win32, posix, ...natives } = path[flavor] as any;
+  const { format, toNamespacedPath, _makeLong, matchesGlob, sep, delimiter, win32, posix, ...natives } = path[
+    flavor
+  ] as any;
   for (const [name, native] of Object.entries<Function>(natives)) {
     expect([inspect(native), Bun.inspect(native), String(native).replace(/\s+/g, " ")]).toEqual([
       `[Function: ${name}]`,
@@ -40,8 +42,8 @@ test.each(["posix", "win32"] as const)("the functions of path.%s print their nam
   );
 });
 
-test.each(["posix", "win32"] as const)("of the functions of path.%s only format is a constructor", flavor => {
-  const { format, ...methods } = path[flavor] as any;
+test.each(["posix", "win32"] as const)("of the functions of path.%s only the bound ones are constructors", flavor => {
+  const { format, matchesGlob, ...methods } = path[flavor] as any;
   for (const method of Object.values<any>(methods)) {
     if (typeof method !== "function") continue;
     expect(Object.hasOwn(method, "prototype")).toBe(false);

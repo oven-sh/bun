@@ -371,15 +371,6 @@ impl<'a> JsHeap<'a> {
         Error::unthrown(self.global_object().create_syntax_error_instance(args))
     }
 
-    /// As [`syntax_error`](Self::syntax_error), for a message that can have lone surrogates.
-    #[cold]
-    pub fn syntax_error_from_utf16(&self, message: &[u16]) -> Error<'a> {
-        Error::unthrown(crate::EncodedSliceJsc::to_syntax_error_instance(
-            &bun_core::EncodedSlice::utf16(message),
-            self.global_object(),
-        ))
-    }
-
     /// As [`error`](Self::error), with a `code`, which also picks the class.
     #[cold]
     pub fn error_with_code(&self, code: ErrorCode, args: core::fmt::Arguments<'_>) -> Error<'a> {

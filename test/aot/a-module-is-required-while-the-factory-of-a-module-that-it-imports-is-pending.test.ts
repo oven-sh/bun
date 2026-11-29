@@ -35,7 +35,7 @@ async function compare(testFile: string, flags: string[]) {
   };
   const [plain, compiled] = await Promise.all([seenWith(), seenWith("--aot")]);
   expect(plain.lines.at(-1)).toBe("| top importer mock");
-  expect({ ...compiled, lines: compiled.lines.toSorted() }).toEqual({ ...plain, lines: plain.lines.toSorted() });
+  expect(compiled).toEqual(plain);
   return plain.lines;
 }
 

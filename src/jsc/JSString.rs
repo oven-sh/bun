@@ -4,16 +4,18 @@ use crate::{JSGlobalObject, JSValue, JsResult};
 use bun_core::StringView;
 use bun_core::Utf8Bytes;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque JSC `JSString*` cell. Never constructed in Rust; only handled by reference.
+    /// A reference keeps the cell alive only from the stack, whatever its lifetime.
     pub struct JSString;
 }
 
 unsafe extern "C" {
-    pub(crate) safe fn JSC__JSString__view<'a>(
+    /// SAFETY: `owner` is kept alive for as long as the view is used.
+    pub(crate) fn JSC__JSString__view<'a>(
         this: &'a JSString,
         global: &JSGlobalObject,
-        owner: &mut *const JSString,
+        owner: &mut &'a JSString,
     ) -> StringView<'a>;
     fn JSC__JSString__iterator(this: &JSString, global_object: &JSGlobalObject, iter: *mut c_void);
     safe fn JSC__JSString__length(this: &JSString) -> usize;
@@ -79,12 +81,14 @@ impl JSString {
     /// Throws when resolving a rope runs out of memory.
     #[track_caller]
     pub fn view<'a>(&'a self, global: &JSGlobalObject) -> JsResult<JSStringView<'a>> {
-        let mut owner: *const JSString = self;
-        let view =
-            crate::call_check_slow(global, || JSC__JSString__view(self, global, &mut owner))?;
+        let mut owner = self;
+        // SAFETY: the guard holds `owner`, which roots it while the guard is on the stack.
+        let view = crate::call_check_slow(global, || unsafe {
+            JSC__JSString__view(self, global, &mut owner)
+        })?;
         Ok(JSStringView {
             cell: self,
-            owner: JSString::opaque_ref(owner),
+            owner,
             view,
         })
     }

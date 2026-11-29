@@ -1,5 +1,4 @@
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use crate::{
@@ -7,9 +6,9 @@ use crate::{
     WrapperGuard,
 };
 use bun_core::{Timespec, TimespecMockMode};
-use bun_event_loop::EventLoopTimer::{Clock, Tag as TimerTag};
+use bun_event_loop::EventLoopTimer::{Clock, State as TimerState, Tag as TimerTag};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle to WebCore::AbortSignal (C++ side owns layout & refcount).
     ///
     /// The `UnsafeCell` field makes this `!Freeze`: every method takes `&self` but
@@ -25,17 +24,14 @@ bun_opaque::opaque_ffi! {
 // handles, so `&AbortSignal` is ABI-identical to a non-null `AbortSignal*`
 // and C++ mutating through it (refcount, listener list, abort flag) is
 // interior mutation invisible to Rust. Shims that take only such handles +
-// scalars are declared `safe fn`; those that take an opaque `*mut c_void` ctx
-// or out-param keep raw pointers and stay `unsafe fn`.
+// scalars are declared `safe fn`.
 unsafe extern "C" {
     safe fn WebCore__AbortSignal__aborted(arg0: &AbortSignal) -> bool;
-    // safe: `arg1` is an opaque round-trip pointer C++ stores into the listener
-    // entry and forwards to `arg_fn2` on abort (never dereferenced as Rust
-    // data) — same contract as `cleanNativeBindings` / `queueMicrotaskCallback`.
-    safe fn WebCore__AbortSignal__addListener(
-        arg0: &AbortSignal,
+    /// SAFETY: `arg_fn2` can be called with `arg1` until `clean_native_bindings(arg1)`, also before this returns.
+    pub(crate) fn WebCore__AbortSignal__addListener(
+        arg0: *mut AbortSignal,
         arg1: *mut c_void,
-        arg_fn2: Option<unsafe extern "C" fn(*mut c_void, JSValue)>,
+        arg_fn2: unsafe extern "C" fn(*mut c_void, JSValue),
     ) -> *mut AbortSignal;
     // safe: `arg1` is an opaque round-trip pointer used only for identity
     // comparison on the C++ side (removes the listener entry whose `ctx == arg1`);
@@ -45,7 +41,7 @@ unsafe extern "C" {
     safe fn WebCore__AbortSignal__fromJS(value0: JSValue) -> *mut AbortSignal;
     safe fn WebCore__AbortSignal__ref(arg0: &AbortSignal) -> AbortSignalRef;
     safe fn WebCore__AbortSignal__toJS(arg0: &AbortSignal, arg1: &JSGlobalObject) -> JSValue;
-    safe fn WebCore__AbortSignal__unref(arg0: &AbortSignal);
+    fn WebCore__AbortSignal__unref(arg0: *mut AbortSignal);
     // `*mut Timeout` is round-tripped opaquely through C++ (stored from
     // `AbortSignal__Timeout__create`, never dereferenced on the C++ side), so
     // its interior is irrelevant to FFI.
@@ -70,19 +66,6 @@ unsafe extern "C" {
 }
 
 impl AbortSignal {
-    /// For [`AbortHandle`](crate::AbortHandle), which removes `ctx` before it moves or drops.
-    pub(crate) fn add_listener(
-        &self,
-        ctx: *mut c_void,
-        callback: unsafe extern "C" fn(*mut c_void, JSValue),
-    ) -> &AbortSignal {
-        // C++ `addListener` returns `this` — discard the round-trip pointer and
-        // hand back the borrow we already hold instead of re-deriving it from
-        // the raw FFI return.
-        let _ = WebCore__AbortSignal__addListener(self, ctx, Some(callback));
-        self
-    }
-
     pub(crate) fn clean_native_bindings(&self, ctx: *mut c_void) {
         WebCore__AbortSignal__cleanNativeBindings(self, ctx)
     }
@@ -159,41 +142,31 @@ impl AbortSignal {
         WebCore__AbortSignal__new(global)
     }
 
-    /// Returns a borrowed handle to the internal Timeout, or null.
-    ///
-    /// Lifetime: owned by AbortSignal; may become invalid if the timer fires/cancels.
-    ///
-    /// Thread-safety: not thread-safe; call only on the owning thread/loop.
-    ///
-    /// Usage: if you need to operate on the Timeout (run/cancel/deinit), hold a ref
-    /// to `this` for the duration (`let _ref = this.ref_();`) and avoid caching the
-    /// pointer across turns.
-    pub fn get_timeout(&self) -> Option<&Timeout> {
-        let ptr = WebCore__AbortSignal__getTimeout(self);
-        // SAFETY: returned Timeout is owned by `self` and valid while `self` is held
-        // (see doc comment).
-        NonNull::new(ptr).map(|p| unsafe { p.as_ref() })
+    /// When `AbortSignal.timeout()` aborts this signal, if the real clock decides that.
+    pub fn real_timeout(&self) -> Option<Timespec> {
+        // SAFETY: null, or the box in `m_timeout`, which nothing here clears.
+        let timer = &unsafe { WebCore__AbortSignal__getTimeout(self).as_ref() }?.event_loop_timer;
+        (timer.state.get() == TimerState::ACTIVE && timer.clock.get() == Clock::Real)
+            .then(|| timer.next.get())
     }
 }
 
 // SAFETY: `WebCore::AbortSignal` is intrusively refcounted on the C++ side
 // (`WTF::RefCounted<AbortSignal>`); `ref()`/`unref()` are the canonical
 // retain/release pair, and the pointee remains valid while the count is > 0.
-// `AbortSignal` is an `opaque_ffi!` type (`!Freeze` via `UnsafeCell`), so
+// `AbortSignal` is an `opaque_handle!` type (`!Freeze` via `UnsafeCell`), so
 // `&AbortSignal` derived from the stored pointer carries no read-only
 // assumption that C++-side mutation could violate.
 unsafe impl bun_ptr::ExternalSharedDescriptor for AbortSignal {
     #[inline]
     unsafe fn ext_ref(this: *mut Self) {
-        // `opaque_ref` is the centralised ZST-handle deref proof; caller
-        // contract guarantees `this` is a live `WebCore::AbortSignal`.
-        WebCore__AbortSignal__ref(Self::opaque_ref(this)).into_raw();
+        // SAFETY: trait contract.
+        WebCore__AbortSignal__ref(unsafe { &*this }).into_raw();
     }
     #[inline]
     unsafe fn ext_deref(this: *mut Self) {
-        // `opaque_ref` is the centralised ZST-handle deref proof; C++ frees
-        // the object iff the count reaches zero.
-        WebCore__AbortSignal__unref(Self::opaque_ref(this));
+        // SAFETY: trait contract.
+        unsafe { WebCore__AbortSignal__unref(this) };
     }
 }
 
@@ -252,7 +225,7 @@ pub struct Timeout {
     /// Raw back-pointer to the owning `AbortSignal`; no refcount held. The
     /// `Timeout` is owned by the signal (`m_timeout`),
     /// so while this box is live the signal is too.
-    pub signal: *mut AbortSignal,
+    signal: *const AbortSignal,
 
     /// `VirtualMachine::hot_reload_counter` when it was set.
     pub hot_reload_counter: u32,
@@ -261,7 +234,13 @@ pub struct Timeout {
 bun_event_loop::impl_timer_owner!(Timeout; from_timer_ptr => event_loop_timer);
 
 impl Timeout {
-    fn init(vm: &VirtualMachine, signal_: *mut AbortSignal, milliseconds: u64) -> *mut Timeout {
+    /// SAFETY: `signal_` takes the result (`m_timeout`) and frees it before it is destroyed itself.
+    #[unsafe(export_name = "AbortSignal__Timeout__create")]
+    unsafe extern "C" fn init(
+        vm: &VirtualMachine,
+        signal_: &AbortSignal,
+        milliseconds: u64,
+    ) -> *mut Timeout {
         let milliseconds = milliseconds.max(u64::from(VirtualMachine::timer_min_delay_ms()));
         let clock = VirtualMachine::abort_signal_timeout_clock();
         let deadline = Timespec::now(match clock {
@@ -284,9 +263,7 @@ impl Timeout {
         ScriptTimer::track(timer, vm, context);
 
         #[cfg(debug_assertions)]
-        // `AbortSignal` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-        // centralised non-null deref proof (caller contract: non-null).
-        if AbortSignal::opaque_ref(signal_).aborted() {
+        if signal_.aborted() {
             panic!("unreachable: signal is already aborted");
         }
 
@@ -316,11 +293,9 @@ impl Timeout {
     pub unsafe fn discard(this: *mut Timeout) {
         // SAFETY: `this` is live per the fn contract, and a live box implies a
         // live owning signal (see the `signal` field doc).
-        let signal = AbortSignal::opaque_ref(unsafe { (*this).signal });
+        let signal = unsafe { &*(*this).signal };
         debug_assert!(
-            signal
-                .get_timeout()
-                .is_some_and(|owned| core::ptr::eq(owned, this)),
+            WebCore__AbortSignal__getTimeout(signal) == this,
             "AbortSignal.timeout timer is not the one its signal owns"
         );
         WebCore__AbortSignal__cancelTimer(signal);
@@ -332,9 +307,9 @@ impl Timeout {
     /// # Safety
     /// `this` is a live boxed `Timeout`.
     pub unsafe fn run(this: *mut Timeout, vm: &VirtualMachine) {
-        // SAFETY: caller passes a live Timeout; we stop touching `this` before
-        // `dispatch`, which may free it.
-        unsafe {
+        // SAFETY: caller passes a live Timeout, which implies a live signal (see
+        // the field doc); we stop touching `this` before `signal()`, which may free it.
+        let signal = unsafe {
             // The signal and its handlers belong to a previous isolated test
             // file's global; firing now would run them against the new global.
             // (The file swap's `cancel_all_timeout_objects` normally discards
@@ -343,36 +318,12 @@ impl Timeout {
                 Self::discard(this);
                 return;
             }
-
-            // `signal` is a raw back-pointer with no refcount of its own;
-            // see the field doc for why it is valid here. `dispatch` may free
-            // `this` re-entrantly (markAborted → cancelTimer → deinit), so
-            // capture the pointer first.
-            let signal_ptr: *mut AbortSignal = (*this).signal;
-            debug_assert!(!signal_ptr.is_null());
-            Self::dispatch(vm, signal_ptr);
-        }
-    }
-
-    fn dispatch(vm: &VirtualMachine, signal_ptr: *mut AbortSignal) {
+            &*(*this).signal
+        };
         let _guard = vm.enter_event_loop_scope();
-        // `AbortSignal` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-        // centralised non-null deref proof. `signalAbort()` takes
-        // `Ref protectedThis` internally so `signal_ptr` stays valid for the
-        // whole dispatch even though abort listeners can trigger GC.
-        AbortSignal::opaque_ref(signal_ptr).signal(vm.global(), CommonAbortReason::Timeout);
+        // `signalAbort()` holds a ref while the listeners run, which can trigger GC.
+        signal.signal(vm.global(), CommonAbortReason::Timeout);
     }
-}
-
-/// The returned `Timeout` is owned by `signal_` (stored in `m_timeout`) and
-/// holds a raw back-pointer to it; caller retains its own ref on `signal_`.
-#[unsafe(no_mangle)]
-extern "C" fn AbortSignal__Timeout__create(
-    vm: &VirtualMachine,
-    signal_: *mut AbortSignal,
-    milliseconds: u64,
-) -> *mut Timeout {
-    Timeout::init(vm, signal_, milliseconds)
 }
 
 /// # Safety

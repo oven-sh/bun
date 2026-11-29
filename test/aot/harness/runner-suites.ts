@@ -10,7 +10,7 @@ import { run } from "./run";
 // Bun's own tests of its test runner start `bun test` on small projects and hold what Jest and Vitest print for them. Here each of those child runs gets
 // `--aot`, so what the runner learns to do reaches compiled runs too, or shows up here.
 // ../runner-suites.known.txt names the tests that still fail so, `<file>: <test>` a line. A test that fails and isn't named there fails its file here, and so
-// does one that is named and passes: take its line out.
+// does one that is named and passes: take its line out. So does a suite that ends otherwise than it counts: with 1 where a test failed, and with 0 where none did.
 // `~ ` before a line: that test fails in some runs and passes in others. `~ASAN `: so in a Bun built with a sanitizer, and it is held to pass in every other.
 // `! ` before a line: that test fails, and in a Bun built with assertions one of them stops its child run: an invariant of the engine is broken there.
 // `x64 ` or `arm64 ` before a line: that test fails on that architecture alone, and has to pass on the other.
@@ -35,6 +35,7 @@ const asksForFrame = /^Expected to (?:contain|end with): ".*(?:\bat .+ \(|:\d+:\
 /**
  * Each is the path of a suite, or `<path> 2/4` for the second of four parts of one. The length of a test's name says which part it is in, so a test that
  * is added to the suite is in one of them. `<path> 2/4 2`: no more than two of its tests at a time, for a suite whose tests have short time limits of their own.
+ * `<path> 1,3/4`: the first and the third of four parts in one run.
  */
 export const holdSuites = (...parts: string[]) =>
   hold("with its child runs under --aot", "children-under-aot.ts", "runner-suites.known.txt", parts);
@@ -81,7 +82,10 @@ function hold(title: string, preloaded: string, list: string, parts: string[]) {
       "%s",
       async part => {
         const [suite, share = "1/1", atATime = "20"] = part.split(" ");
-        const [nth, of] = share.split("/").map(Number);
+        const [nths, total] = share.split("/");
+        const of = Number(total);
+        // A name is in part n when its length leaves n - 1 behind whole rounds of `of`.
+        const left = nths.split(",").map(nth => `[^]{${Number(nth) - 1}}`);
         using directory = tempDir("aot-runner-suites", { started: "", stopped: "" });
         const started = join(String(directory), "started");
         const stopped = join(String(directory), "stopped");
@@ -93,7 +97,7 @@ function hold(title: string, preloaded: string, list: string, parts: string[]) {
           AOT_CHILDREN_STOPPED: stopped,
           BUN_FEATURE_FLAG_NO_ORPHANS: "1",
         };
-        const { stdout, stderr } = await run(
+        const { stdout, stderr, exitCode } = await run(
           [
             bunExe(),
             "test",
@@ -101,7 +105,7 @@ function hold(title: string, preloaded: string, list: string, parts: string[]) {
             preload,
             "--timeout=300000",
             `--max-concurrency=${Math.min(Number(atATime), processors)}`,
-            ...(of > 1 ? ["-t", `^(?:[^]{${of}})*[^]{${nth - 1}}$`] : []),
+            ...(of > 1 ? ["-t", `^(?:[^]{${of}})*${left.length > 1 ? `(?:${left.join("|")})` : left[0]}$`] : []),
             suite,
           ],
           root,
@@ -118,6 +122,10 @@ function hold(title: string, preloaded: string, list: string, parts: string[]) {
         const count = lines.findLast(line => /^ *\d+ fail$/.test(line))!;
         const printed = count === " 0 fail" ? [] : lines.slice(listed + 1).filter(line => line.startsWith("(fail) "));
         const failed = [...new Set(printed)];
+        // A run that was cut off counts nothing, and one that ends otherwise than it counts has failed behind its tests. Of either, the exit code and the last lines are printed.
+        const sayHowItEnded = () =>
+          console.error(`${part}: the suite ended with ${exitCode}. It printed last:\n${lines.slice(-40).join("\n")}`);
+        if (!count) sayHowItEnded();
         expect(` ${failed.length} fail`).toBe(count);
         const ran = new Set(lines.filter(line => /^\((?:pass|fail)\) /.test(line)).map(nameOf));
         const named = (mark: string) =>
@@ -151,6 +159,11 @@ function hold(title: string, preloaded: string, list: string, parts: string[]) {
           expect(said).toContain("is damaged. Its embedded program can't be read.");
           expect(said).toContain('+   "exitCode": 1,');
         }
+        // How the run ended, asked last so that a test which fails is named first. A run ends with 1 where it counts a failure and with 0 where it counts none.
+        // With any other number it failed where no result says so: an error that no test owns, or a fault or an assertion of the engine while the process ends.
+        const ended = failed.length ? 1 : 0;
+        if (exitCode !== ended) sayHowItEnded();
+        expect(exitCode).toBe(ended);
       },
       1_200_000,
     );

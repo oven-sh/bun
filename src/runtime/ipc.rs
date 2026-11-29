@@ -1219,12 +1219,8 @@ impl SendQueue {
             }
             #[cfg(windows)]
             if self.read_before_close.get() {
-                let reader = &self.windows.reader;
-                // No read is requested while a listener runs.
-                reader.pause();
-                let _ = reader.unpause();
                 // What was read ahead, then what is in the pipe.
-                for event in core::iter::from_fn(|| reader.try_read()).take(2) {
+                for event in core::iter::from_fn(|| self.windows.reader.try_read()).take(2) {
                     self.on_io(event);
                 }
             }
@@ -1796,14 +1792,22 @@ impl SendQueue {
             let _scope = vm.enter_event_loop_scope();
             return self.windows.writer.on_io(self, event);
         }
-        let reader = &self.windows.reader;
+        let (reader, held_input) = (&self.windows.reader, &self.windows.held_input);
+        // The end recurs on the read that follows the held input.
+        if !matches!(event, IoEvent::Read(ReadEvent::Data(_)))
+            && held_input.with_taken(|held| held.is_some())
+        {
+            return;
+        }
         let result = reader.read_chunks(vm.loop_ctx(), Some(event), |chunk, _| {
-            let held_input = &self.windows.held_input;
             if let Some(mut held) = held_input.replace(Some(Vec::new())) {
                 held.extend_from_slice(&chunk);
                 held_input.set(Some(held));
                 return true;
             }
+            // Requests the next read, because a listener can wait for the peer to finish writing.
+            reader.pause();
+            let _ = reader.unpause();
             self.decode_frames(&chunk);
             while let Some(held) = held_input.take().filter(|held| !held.is_empty()) {
                 held_input.set(Some(Vec::new()));

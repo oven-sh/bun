@@ -873,29 +873,67 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
     expect(received).toEqual([0, 1, 2, 3, 4, 5]);
   });
 
-  it.each([0, 1, 2])(
-    "delivers every message if listener call %d runs the event loop until the child exits",
-    async at => {
+  it.skipIf(!isWindows)("disconnects after the messages that arrive while a listener runs the event loop", async () => {
+    await using proc = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const events = [];
+         const script = "for (let i = 0; i < 6; i++) process.send(i); process.send(6, () => process.disconnect()); process.on('disconnect', console.log); process.stdin.resume()";
+         const child = Bun.spawn([process.execPath, "-e", script], {
+           serialization: "${serialization}",
+           stdin: "pipe",
+           ipc(message) {
+             events.push(message);
+             if (message !== 1) return;
+             const setup = async () => {
+               await child.stdout.getReader().read();
+               for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+             };
+             Bun.build({ entrypoints: ["missing"], throw: false, plugins: [{ name: "wait", setup }] });
+           },
+           onDisconnect() {
+             console.log(events.join("") + "D");
+             child.stdin.end();
+           },
+         });`,
+      ],
+      env: bunEnv,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    expect(await proc.stdout.text()).toBe("0123456D\n");
+    expect(await proc.exited).toBe(0);
+  });
+
+  it.each([
+    [0, 6],
+    [1, 6],
+    [2, 6],
+    [1, 256],
+  ])(
+    "delivers every message if listener call %d of %d runs the event loop until the child exits",
+    async (at, count) => {
       await using proc = spawn({
         cmd: [
           bunExe(),
           "-e",
           `const received = [];
-         Bun.spawn([process.execPath, "-e", "for (let i = 0; i < 6; i++) process.send(i)"], {
+         const script = "for (let i = 0; i < ${count}; i++) process.send([i, Buffer.alloc(4096, 'x').toString()])";
+         Bun.spawn([process.execPath, "-e", script], {
            serialization: "${serialization}",
-           ipc(message, child) {
+           ipc([message], child) {
              received.push(message);
              if (message !== ${at}) return;
              const setup = () => child.exited.then(() => new Promise(setImmediate));
              Bun.build({ entrypoints: ["missing"], throw: false, plugins: [{ name: "wait", setup }] });
            },
          });
-         process.on("exit", () => console.log(received.join("")));`,
+         process.on("exit", () => console.log(received.join()));`,
         ],
         env: bunEnv,
         stdio: ["ignore", "pipe", "inherit"],
       });
-      expect(await proc.stdout.text()).toBe("012345\n");
+      expect(await proc.stdout.text()).toBe(Array.from({ length: count }, (_, i) => i).join() + "\n");
       expect(await proc.exited).toBe(0);
     },
   );
@@ -937,6 +975,25 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
     });
     expect(await child.stdout.text()).toBe("100\n");
     expect(await child.exited).toBe(0);
+  });
+
+  it("is connected in onExit while a grandchild holds the channel", async () => {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    await using child = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const stdio = ["inherit", "ignore", "ignore", 3];
+         require("child_process").spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio, detached: true });
+         process.exit(0);`,
+      ],
+      env: bunEnv,
+      stdio: ["pipe", "inherit", "inherit"],
+      serialization,
+      ipc() {},
+      onExit: child => resolve(child.connected),
+    });
+    expect(await promise).toBe(true);
   });
 
   it("disconnects when the child is killed with messages still queued", async () => {

@@ -732,11 +732,6 @@ impl Subprocess<'_> {
             pipe.on_attached_process_exit(status);
         }
 
-        // Before the exit callbacks, so that they see the IPC channel as disconnected even if its EOF is still unread.
-        if let Some(ipc_data) = self.ipc() {
-            ipc_data.close_after_exit();
-        }
-
         let mut did_update_has_pending_activity = false;
 
         let event_loop = jsc_vm.event_loop();
@@ -820,6 +815,9 @@ impl Subprocess<'_> {
 
         if !did_update_has_pending_activity {
             self.update_has_pending_activity();
+        }
+        if let Some(ipc_data) = self.ipc() {
+            ipc_data.close_after_exit();
         }
     }
 

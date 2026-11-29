@@ -13,9 +13,9 @@ use std::os::windows::io::{AsRawHandle as _, HandleOrInvalid, OwnedHandle};
 use bun_core::WStr;
 use bun_windows_sys::externs::{
     FILE_ACCESS_INFORMATION, FILE_FLAG_OVERLAPPED, FILE_FS_DEVICE_INFORMATION,
-    FILE_PIPE_INFORMATION, FILE_PIPE_LOCAL_INFORMATION, FILE_PIPE_QUEUE_OPERATION,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, GENERIC_READ, GENERIC_WRITE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, WAIT_OBJECT_0,
+    FILE_PIPE_INFORMATION, FILE_PIPE_QUEUE_OPERATION, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_WRITE_ATTRIBUTES, GENERIC_READ, GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    WAIT_OBJECT_0,
 };
 
 use super::{
@@ -87,16 +87,6 @@ pub fn max_transfer_len(handle: HANDLE) -> usize {
         Ok(device) if device.Characteristics & FILE_REMOTE_DEVICE != 0 => MAX_REMOTE_TRANSFER_LEN,
         _ => usize::MAX,
     }
-}
-
-/// Bytes that the pipe buffers for this end before a writer blocks.
-pub fn input_quota(handle: HANDLE) -> Result<usize, NTSTATUS> {
-    const FILE_PIPE_SERVER_END: ULONG = 1;
-    let info = nt::query_file_info::<FILE_PIPE_LOCAL_INFORMATION>(handle)?;
-    Ok(match info.NamedPipeEnd {
-        FILE_PIPE_SERVER_END => info.InboundQuota,
-        _ => info.OutboundQuota,
-    } as usize)
 }
 
 /// Clears `PIPE_NOWAIT`.
@@ -235,34 +225,4 @@ pub fn peer_process_id(handle: HANDLE) -> Option<u32> {
         return Some(id);
     }
     (GetNamedPipeServerProcessId(handle, &mut id) != 0).then_some(id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn input_quota_depends_on_pipe_end() {
-        let name = format!(r"\\.\pipe\bun-quota-{}", std::process::id());
-        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        let out_buffer_size = 4096;
-        let in_buffer_size = 8192;
-        // SAFETY: `name` is NUL-terminated; the result is a new handle or `INVALID_HANDLE_VALUE`.
-        let server = unsafe {
-            HandleOrInvalid::from_raw_handle(kernel32::CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                0,
-                1,
-                out_buffer_size,
-                in_buffer_size,
-                0,
-                ptr::null_mut(),
-            ))
-        };
-        let server = OwnedHandle::try_from(server).unwrap();
-        let client = connect(WStr::from_slice_with_nul(&name)).unwrap();
-        let quotas = [&client, &server].map(|end| input_quota(end.as_raw_handle()));
-        assert_eq!(quotas, [Ok(4096), Ok(8192)]);
-    }
 }

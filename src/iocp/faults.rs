@@ -156,15 +156,9 @@ define_calls! {
         NtRemoveIoCompletionEx(a b c d e f)
         NtSetIoCompletion(a b c d e)
         OpenThread(a b c)
-        SetEvent(a)
-        NtSetInformationThread(a b c d)
-        NtQueryInformationThread(a b c d e)
-        GetPriorityClass(a)
-        GetThreadPriorityBoost(a b)
         SetFileCompletionNotificationModes(a b)
         SetWaitableTimer(a b c d e f)
         SleepConditionVariableSRW(a b c d)
-        SwitchToThread()
         WSAIoctl(a b c d e f g h i)
     }
     dynamic {

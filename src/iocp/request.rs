@@ -339,7 +339,6 @@ impl Request {
         port: &Rc<Port>,
         done: impl FnOnce(T) + 'static,
     ) -> (Request, Completer<T>) {
-        port.note_send();
         let (token, slot) = port.requests.slab.borrow_mut().acquire();
         let done = Callback::Result(Box::new(move |result: Box<dyn Any + Send>| {
             let result = result
@@ -702,9 +701,6 @@ impl OverlappedFile {
         done: Box<dyn FnOnce(Completion)>,
     ) -> Result<Request, Completion> {
         let port = &self.port;
-        if let Operation::Write = operation {
-            port.note_send();
-        }
         let (token, slot) = port.requests.slab.borrow_mut().acquire();
         let (data, len) = match buffer {
             IoBuffer::Destination {

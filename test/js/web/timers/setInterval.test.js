@@ -179,23 +179,17 @@ it.skipIf(!isWindows)("an overrunning interval yields the CPU to other threads b
 });
 
 describe.concurrent.skipIf(!isWindows)("I/O while an interval overruns", () => {
-  async function run(intervalBody, script) {
+  async function run(script) {
     using dir = tempDir("interval-overrun-io", {
+      "in": Buffer.alloc(4 << 20),
       "main.mjs": `
-        import crypto from "crypto";
         import fs from "fs";
-        const ready = Promise.withResolvers(), chunks = [];
-        let bytes = crypto.randomBytes(2e6), iterationCount = 0, maxStepSize = 0, outputSize = 0;
-        fs.writeFileSync("in", bytes);
-        const recordStep = len => (maxStepSize = Math.max(maxStepSize, len));
-        const collectChunk = chunk => {
-          chunks.push(chunk);
-          recordStep(chunk.length);
-        };
+        const ready = Promise.withResolvers();
+        let iterationCount = 0, stepCount = 0, maxStepCount = 0;
         setInterval(() => {
-          ${intervalBody}
-          // Blocks longer on each iteration so that a slow disk can keep up.
-          Bun.sleepSync(Math.min(4 * 1.2 ** iterationCount, 200));
+          maxStepCount = Math.max(maxStepCount, stepCount);
+          stepCount = 0;
+          Bun.sleepSync(4);
           if (++iterationCount === 3) ready.resolve();
         }, 1);
         await ready.promise;
@@ -214,25 +208,16 @@ describe.concurrent.skipIf(!isWindows)("I/O while an interval overruns", () => {
   }
 
   it.each([
-    ["file stream", `for await (const chunk of Bun.file("in").stream()) collectChunk(chunk);`],
+    ["awaited calls", `await fs.promises.stat("in")`],
     [
-      "sliced file stream",
-      `for await (const chunk of Bun.file("in").slice(1001, 1_500_003).stream()) collectChunk(chunk);
-       bytes = bytes.subarray(1001, 1_500_003);`,
+      "chunks of a file stream",
+      `if ((await (reader ??= Bun.file("in").stream().getReader()).read()).done) reader = undefined`,
     ],
-    [
-      "file stream with setImmediate between chunks",
-      `for await (const chunk of Bun.file("in").stream()) { collectChunk(chunk); await new Promise(setImmediate); }`,
-    ],
-    ["shell cat with redirect", "await Bun.$`cat in > out`;"],
-    [
-      "subprocess stdout written to a file",
-      `await Bun.write("out", new Response(Bun.spawn([process.execPath, "-e", "fs.writeSync(1, fs.readFileSync('in'))"]).stdout));`,
-    ],
-  ])("transfers at least 512 KiB in one step: %s", async (_, transfer) => {
-    const trackOutputSize = `const size = fs.statSync("out", { throwIfNoEntry: false })?.size ?? 0; recordStep(size - outputSize); outputSize = size;`;
-    const report = `console.log(maxStepSize >= 512 * 1024 || maxStepSize, bytes.equals(chunks.length ? Buffer.concat(chunks) : fs.readFileSync("out")));`;
-    expect(await run(trackOutputSize, transfer + report)).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
+  ])("several %s fit between two callbacks", async (_, step) => {
+    const script = `
+      for (let reader; maxStepCount < 3 && iterationCount < 200; stepCount++) ${step};
+      console.log(maxStepCount >= 3 || maxStepCount);`;
+    expect(await run(script)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
   });
 
   it("writes to a pipe with free space do not take an iteration each", async () => {
@@ -242,6 +227,6 @@ describe.concurrent.skipIf(!isWindows)("I/O while an interval overruns", () => {
       for (let i = 0; i < 5; i++) { child.stdin.write("x"); await child.stdin.write("y"); }
       console.log(iterationCount - startIteration < 5 || iterationCount - startIteration);
       child.kill();`;
-    expect(await run("", script)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+    expect(await run(script)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
   });
 });

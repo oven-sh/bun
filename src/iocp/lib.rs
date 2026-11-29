@@ -15,7 +15,6 @@ mod sys;
 #[cfg(test)]
 mod tests;
 mod timer;
-mod wake_event;
 
 pub use afd::{Readiness, ReadinessHandler, SocketRegistration};
 pub use port::{Event, LoopRef, PendingClose, PendingWrite, Port, Waker, WriteProgress};

@@ -13,7 +13,6 @@ use std::sync::OnceLock;
 
 use bun_sys::windows::kernel32::GetCurrentThreadId;
 use bun_sys::windows::{StatusBlock, find_export};
-use bun_windows_sys::externs::{GetCurrentProcess, GetCurrentThread};
 use bun_windows_sys::{
     BOOL, BOOLEAN, DWORD, FILETIME, HANDLE, INFINITE, INVALID_HANDLE_VALUE, IO_STATUS_BLOCK,
     NT_SUCCESS, NTSTATUS, OBJECT_ATTRIBUTES, ULONG, UNICODE_STRING, Win32Error,
@@ -58,19 +57,6 @@ unsafe extern "system" {
         ApcContext: usize,
         IoStatus: NTSTATUS,
         IoStatusInformation: usize,
-    ) -> NTSTATUS;
-    fn NtQueryInformationThread(
-        ThreadHandle: HANDLE,
-        ThreadInformationClass: ULONG,
-        ThreadInformation: &mut THREAD_BASIC_INFORMATION,
-        ThreadInformationLength: ULONG,
-        ReturnLength: Option<&mut ULONG>,
-    ) -> NTSTATUS;
-    fn NtSetInformationThread(
-        ThreadHandle: HANDLE,
-        ThreadInformationClass: ULONG,
-        ThreadInformation: &i32,
-        ThreadInformationLength: ULONG,
     ) -> NTSTATUS;
     /// `IoRequestToCancel` is compared, never dereferenced.
     safe fn NtCancelIoFileEx(
@@ -127,8 +113,6 @@ unsafe extern "system" {
         fResume: BOOL,
     ) -> BOOL;
     safe fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: &mut FILETIME);
-    safe fn GetPriorityClass(hProcess: HANDLE) -> DWORD;
-    safe fn GetThreadPriorityBoost(hThread: HANDLE, pDisablePriorityBoost: &mut BOOL) -> BOOL;
     safe fn CancelSynchronousIo(hThread: HANDLE) -> BOOL;
     safe fn OpenThread(
         dwDesiredAccess: DWORD,
@@ -322,75 +306,6 @@ pub(crate) fn cancel_io(file: HANDLE, request: &StatusBlock) {
 
 pub(crate) fn cancel_synchronous_io(thread: HANDLE) {
     CancelSynchronousIo(thread);
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub(crate) struct THREAD_BASIC_INFORMATION {
-    _unused: [usize; 5],
-    pub(crate) Priority: i32,
-    /// Relative to the base priority of the process.
-    pub(crate) BasePriority: i32,
-}
-
-pub(crate) const IDLE_PRIORITY_CLASS: DWORD = 0x40;
-const BELOW_NORMAL_PRIORITY_CLASS: DWORD = 0x4000;
-pub(crate) const NORMAL_PRIORITY_CLASS: DWORD = 0x20;
-const ABOVE_NORMAL_PRIORITY_CLASS: DWORD = 0x8000;
-
-/// The scheduling priority of the current thread.
-pub(crate) struct Priority {
-    base: i32,
-    dynamic: i32,
-}
-
-impl Priority {
-    /// `None` if the thread has a non-default base priority or boosting disabled, or the class is high or realtime.
-    pub(crate) fn query() -> Option<Priority> {
-        const ThreadBasicInformation: ULONG = 0;
-        let base = match GetPriorityClass(GetCurrentProcess()) {
-            IDLE_PRIORITY_CLASS => 4,
-            BELOW_NORMAL_PRIORITY_CLASS => 6,
-            NORMAL_PRIORITY_CLASS => 8,
-            ABOVE_NORMAL_PRIORITY_CLASS => 10,
-            _ => return None,
-        };
-        let mut info = THREAD_BASIC_INFORMATION::default();
-        let size = size_of_val(&info) as ULONG;
-        // SAFETY: the class and the size are those of `info`.
-        unsafe {
-            NtQueryInformationThread(
-                GetCurrentThread(),
-                ThreadBasicInformation,
-                &mut info,
-                size,
-                None,
-            )
-        };
-        let dynamic = info.Priority;
-        let mut is_boost_disabled = 0;
-        GetThreadPriorityBoost(GetCurrentThread(), &mut is_boost_disabled);
-        (info.BasePriority == 0 && is_boost_disabled == 0).then_some(Priority { base, dynamic })
-    }
-
-    pub(crate) fn boost(&self) -> i32 {
-        self.dynamic - self.base
-    }
-
-    /// Decays like an I/O boost: one level per quantum, and after a long wait.
-    pub(crate) fn set_boost(&self, levels: i32) {
-        // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetinformationthread
-        const ThreadPriority: ULONG = 2;
-        // SAFETY: the value of this class is an `i32`.
-        unsafe {
-            NtSetInformationThread(
-                GetCurrentThread(),
-                ThreadPriority,
-                &(self.base + levels),
-                size_of::<i32>() as ULONG,
-            )
-        };
-    }
 }
 
 /// The handle has the `THREAD_TERMINATE` right that `CancelSynchronousIo` requires.

@@ -1196,6 +1196,28 @@ test("file stdin is read to EOF when paused after every chunk", async () => {
   expect(await proc.exited).toBe(0);
 });
 
+test.skipIf(!isWindows)("timers run between the chunks of a shell pipe that is refilled at once", async () => {
+  using dir = tempDir("stdin-fast-writer", {
+    "writer.js": `for (const block = Buffer.alloc(4096); ; ) require("fs").writeSync(1, block);`,
+    "reader.js": `
+      let chunkCount = 0;
+      process.stdin.on("data", () => {
+        if (++chunkCount === 10) setTimeout(() => (console.log(chunkCount < 20 || chunkCount), process.exit()), 1);
+        Bun.sleepSync(2);
+      });
+    `,
+    "pipe.cmd": `@"${bunExe()}" writer.js 2>nul | "${bunExe()}" reader.js`,
+  });
+  await using proc = Bun.spawn({
+    cmd: ["cmd.exe", "/d", "/c", "pipe.cmd"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdin: "ignore",
+  });
+  expect(await proc.stdout.text()).toBe("true\n");
+  expect(await proc.exited).toBe(0);
+});
+
 test.skipIf(!isWindows)("timers run after a data listener has started another read of stdin", async () => {
   const script = `
     const fs = require("fs");

@@ -1217,16 +1217,6 @@ impl WindowsStreamingWriter {
             && self.base.with_source(WriteSource::is_file) == Some(true)
     }
 
-    /// `true` if the I/O budget covers the `len` bytes just queued, so their producer needs no backpressure.
-    pub fn try_take_io_budget(&self, len: usize) -> bool {
-        const MAX_QUEUED_LEN: usize = 1024 * 1024;
-        self.queued_len() < MAX_QUEUED_LEN
-            && self
-                .base
-                .with_source(|source| source.try_take_io_budget(len))
-                == Some(true)
-    }
-
     /// Blocks until the disk write in flight is done.
     pub fn finish_disk_write(&self) -> sys::Result<()> {
         self.base

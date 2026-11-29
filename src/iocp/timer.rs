@@ -1,24 +1,8 @@
 use core::cell::{Cell, OnceCell};
 use std::os::windows::io::{AsHandle as _, OwnedHandle};
 
-use bun_threading::spin::has_multiple_cpus;
-
 use crate::port::key;
-use crate::sys::{self, Priority, Timeout, WaitPacket};
-
-const MAX_EXCESS_RUN_NS: u64 = 30_000_000;
-
-thread_local! {
-    static IS_BOOSTED: Cell<bool> = const { Cell::new(false) };
-}
-
-fn clear_boost() {
-    if IS_BOOSTED.take()
-        && let Some(priority) = Priority::query()
-    {
-        priority.set_boost(0);
-    }
-}
+use crate::sys::{self, Timeout, WaitPacket};
 
 /// A wait timeout expires on a clock tick, up to 15.6 ms late, so a high-resolution timer ends the wait instead.
 #[derive(Default)]
@@ -27,13 +11,6 @@ pub(crate) struct Timer {
     /// In the past while the timer is not set.
     due_ns: Cell<u64>,
     is_associated: Cell<bool>,
-    /// Since a deadline was last reached. Whatever ends a sleep early boosts the thread by itself.
-    sleep_count: Cell<u32>,
-    /// Recent run time in excess of sleep time.
-    excess_run_ns: Cell<u64>,
-    /// When a run can next be exempt from the fair-share check.
-    next_exemption_ns: Cell<u64>,
-    is_exempt: Cell<bool>,
 }
 
 impl Timer {
@@ -55,67 +32,6 @@ impl Timer {
             Timeout::WallClock(ticks + BACKSTOP_DELAY_MS * TICKS_PER_MS)
         } else {
             Timeout::Relative(ticks.max(TICKS_PER_MS))
-        }
-    }
-
-    /// Called before a sleep. A timer expiry gives no priority boost, so this applies that of a socket completion.
-    pub(crate) fn update_boost(
-        &self,
-        now_ns: u64,
-        run_ns: u64,
-        is_short_run: bool,
-        remaining_ns: u64,
-    ) {
-        const MAX_BOOSTED_SLEEP_NS: u64 = 1_000_000_000;
-        const MAX_BOOSTED_SLEEPS: u32 = 4;
-        const LONG_SLEEP_THRESHOLD_NS: u64 = 15_000_000;
-        const BOOST_LEVELS: i32 = 2;
-        if remaining_ns > MAX_BOOSTED_SLEEP_NS || self.sleep_count.get() == MAX_BOOSTED_SLEEPS {
-            return clear_boost();
-        }
-        let is_first_sleep = self.sleep_count.get() == 0;
-        self.sleep_count.update(|count| count + 1);
-        let is_fair_share =
-            self.excess_run_ns.get() + run_ns <= MAX_EXCESS_RUN_NS / 2 + remaining_ns;
-        if !((is_first_sleep || is_short_run) && (is_fair_share || self.try_exempt(now_ns))) {
-            return clear_boost();
-        }
-        // A foreground process gets this boost at the end of every wait.
-        if let Some(priority) = Priority::query()
-            && (IS_BOOSTED.get() || priority.boost() < BOOST_LEVELS)
-        {
-            priority.set_boost(BOOST_LEVELS + i32::from(remaining_ns > LONG_SLEEP_THRESHOLD_NS));
-            IS_BOOSTED.set(true);
-        }
-    }
-
-    fn try_exempt(&self, now_ns: u64) -> bool {
-        const EXEMPTION_INTERVAL_NS: u64 = 5_000_000_000;
-        let is_exempt = now_ns >= self.next_exemption_ns.get();
-        self.is_exempt.set(is_exempt);
-        if is_exempt {
-            self.next_exemption_ns.set(now_ns + EXEMPTION_INTERVAL_NS);
-        }
-        is_exempt
-    }
-
-    pub(crate) fn record_wait(&self, run_ns: u64, sleep_ns: u64) {
-        self.excess_run_ns.update(|excess_ns| {
-            if self.is_exempt.take() {
-                0
-            } else {
-                (excess_ns + run_ns)
-                    .min(MAX_EXCESS_RUN_NS)
-                    .saturating_sub(sleep_ns)
-            }
-        });
-    }
-
-    pub(crate) fn note_deadline(&self, has_packets: bool) {
-        self.sleep_count.set(0);
-        // GC helper threads would run next to this thread, and a thread that yields on a lock loses a time slice.
-        if !has_packets && has_multiple_cpus() {
-            clear_boost();
         }
     }
 

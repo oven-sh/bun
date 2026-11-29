@@ -83,8 +83,9 @@ struct Inner {
     /// Others may read this end too, so data is consumed only when the reader is known to want it.
     is_input_shared: Cell<bool>,
     is_last_read_large: Cell<bool>,
+    /// The last read left data behind, or filled its buffer.
+    has_unread_data: Cell<bool>,
     should_drain_eagerly: Cell<bool>,
-    quota: OnceCell<usize>,
     inflight_read: Cell<Option<InflightRequest>>,
     inflight_write: Cell<Option<InflightRequest>>,
 }
@@ -111,8 +112,8 @@ impl Pipe {
             io_mode: OnceCell::new(),
             is_input_shared: Cell::new(is_input_shared),
             is_last_read_large: Cell::new(false),
+            has_unread_data: Cell::new(false),
             should_drain_eagerly: Cell::new(false),
-            quota: OnceCell::new(),
             inflight_read: Cell::new(None),
             inflight_write: Cell::new(None),
         }))
@@ -131,12 +132,10 @@ impl Pipe {
     pub(super) fn new_client(port: &Rc<Port>, end: OwnedHandle) -> Pipe {
         let handle = Handle::from_owned(end);
         let max_transfer_len = named_pipe::max_transfer_len(handle.raw());
-        let pipe = Pipe::from_exclusive_file(
+        Pipe::from_exclusive_file(
             Rc::new(OverlappedFile::new_exclusive(port, handle)),
             max_transfer_len,
-        );
-        pipe.0.init_quota();
-        pipe
+        )
     }
 
     pub(super) fn from_exclusive_file(file: Rc<OverlappedFile>, max_transfer_len: usize) -> Pipe {
@@ -348,30 +347,11 @@ impl Inner {
             Kind::Overlapped => {
                 let file = OverlappedFile::new_shared(&self.state.port, Arc::clone(&self.handle));
                 file.set_max_write_len(self.max_transfer_len);
-                self.init_quota();
                 IoMode::Overlapped(Rc::new(file))
             }
             Kind::Synchronous => IoMode::Synchronous,
             Kind::NotAPipe => IoMode::NotAPipe,
         });
-    }
-
-    /// For a pipe created elsewhere, whose quota is often 4 KiB or zero.
-    fn init_quota(&self) {
-        const MIN_QUOTA: usize = 4096;
-        if self.max_transfer_len == usize::MAX {
-            self.quota.get_or_init(|| {
-                let quota = named_pipe::input_quota(self.handle.raw());
-                quota.map_or(LARGE_READ_SIZE, |quota| {
-                    quota.clamp(MIN_QUOTA, LARGE_READ_SIZE)
-                })
-            });
-        }
-    }
-
-    /// Whether `len` bytes fill the pipe, which blocks the writer.
-    fn is_quota_reached(&self, len: usize) -> bool {
-        len >= self.quota.get().copied().unwrap_or(LARGE_READ_SIZE)
     }
 
     // ── reading ──────────────────────────────────────────────────────────
@@ -420,9 +400,11 @@ impl Inner {
             Some(IoMode::Overlapped(file)) if self.is_input_shared.get() => {
                 let callback = self.make_read_callback(Inner::on_readable);
                 self.set_inflight_read(file.read(Vec::new(), 0, callback));
+                self.defer_read_unless(self.has_unread_data.get());
             }
             Some(IoMode::Overlapped(file)) => {
-                self.set_inflight_read(self.read_overlapped(file, max_len))
+                self.set_inflight_read(self.read_overlapped(file, max_len));
+                self.defer_read_unless(self.has_unread_data.get());
             }
             Some(IoMode::NotAPipe) => {
                 let err = sys::Error::from_code(E::ENOTSOCK, Tag::open);
@@ -434,7 +416,6 @@ impl Inner {
             Some(IoMode::Synchronous)
                 if mode == ConsumeMode::Immediate && named_pipe::is_sole_reader(handle) =>
             {
-                self.init_quota();
                 match named_pipe::peek_available(handle) {
                     Ok(Some(available)) => self.read_inline(available, max_len),
                     _ => self.spawn_blocking_read(max_len, ConsumeMode::WaitReadable),
@@ -447,11 +428,24 @@ impl Inner {
     fn read_inline(self: &Rc<Self>, available: usize, max_len: usize) {
         let mut buffer = self.state.acquire_buffer_with_hint(available, max_len);
         let result = named_pipe::read(self.handle.raw(), &mut buffer, max_len);
+        let had_unread_data = self.has_unread_data.replace(buffer.len() < available);
         self.set_inflight_read(Err(Completion {
             status: result.unwrap_or_else(|status| status),
             transferred: buffer.len(),
             buffer,
         }));
+        self.defer_read_unless(had_unread_data);
+    }
+
+    /// A reader that has caught up lets timers and other I/O run, however fast the writer refills the pipe.
+    fn defer_read_unless(&self, is_behind: bool) {
+        if !is_behind {
+            self.inflight_read.with_taken(|inflight| {
+                inflight
+                    .as_ref()
+                    .map(|inflight| inflight.request.defer_to_next_iteration())
+            });
+        }
     }
 
     fn read_overlapped(
@@ -534,9 +528,6 @@ impl Inner {
                     self.update_read_size(&completion.buffer);
                     buffer.extend_from_slice(&completion.buffer);
                     last_read_len = completion.buffer.len();
-                    if self.is_quota_reached(buffer.len()) {
-                        self.state.port.expect_more_data();
-                    }
                     self.state.reuse_buffer(completion.buffer);
                 }
                 Ok(Err(request)) => return self.set_inflight_read(Ok(request)),
@@ -576,15 +567,12 @@ impl Inner {
         let status = completion.status;
         let mut buffer = completion.buffer;
         let is_full_read = self.update_read_size(&buffer);
+        if let Some(IoMode::Overlapped(_)) = self.io_mode.get() {
+            self.has_unread_data.set(is_full_read);
+        }
         if !buffer.is_empty() {
-            if is_full_read || self.is_quota_reached(buffer.len()) {
-                self.state.port.expect_more_data();
-            } else {
-                self.state.port.note_receive();
-            }
             if !(is_full_read && self.try_start_bulk_read(buffer.len())) {
-                let mode = if self.should_drain_eagerly.get() || self.state.port.is_iteration_slow()
-                {
+                let mode = if self.should_drain_eagerly.get() {
                     FillMode::Drain
                 } else {
                     FillMode::StopOnShortRead
@@ -611,8 +599,13 @@ impl Inner {
         let callback = self.make_read_callback(|this, (kind, read): (Kind, BlockingRead)| {
             this.init_io_mode(kind);
             match read {
-                BlockingRead::Completed(completion) => this.on_read_complete(completion),
+                BlockingRead::Completed(completion) => {
+                    let buffer = &completion.buffer;
+                    this.has_unread_data.set(buffer.len() == buffer.capacity());
+                    this.on_read_complete(completion);
+                }
                 BlockingRead::Readable(buffer) => {
+                    this.has_unread_data.set(true);
                     this.state.reuse_buffer(buffer);
                     this.maybe_start_read(ConsumeMode::Immediate);
                 }

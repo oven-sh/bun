@@ -484,17 +484,8 @@ fn path_ptr(path: &WStr) -> Result<*const u16, Win32Error> {
 
 /// Manual-reset, not signalled, and without a name.
 pub fn CreateEventW() -> Result<OwnedHandle, Win32Error> {
-    create_event(TRUE)
-}
-
-pub fn create_auto_reset_event() -> Result<OwnedHandle, Win32Error> {
-    create_event(FALSE)
-}
-
-fn create_event(is_manual_reset: BOOL) -> Result<OwnedHandle, Win32Error> {
     // SAFETY: both pointers are optional.
-    let event =
-        unsafe { kernel32::CreateEventW(ptr::null_mut(), is_manual_reset, FALSE, ptr::null()) };
+    let event = unsafe { kernel32::CreateEventW(ptr::null_mut(), TRUE, FALSE, ptr::null()) };
     OwnedHandle::try_from(event).map_err(|_| Win32Error::get())
 }
 

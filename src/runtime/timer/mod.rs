@@ -290,6 +290,8 @@ pub(crate) struct All {
     pub(crate) zero_delay_is_due_when_idle: Cell<bool>,
     /// The latest `EventLoopTimer::epoch`.
     epoch: Cell<u32>,
+    /// See `delay_next_drain`. `None` from the start of a drain until it sets a timer or ends.
+    earliest_drain: Cell<Option<Timespec>>,
     pub(crate) immediate_ref_count: Cell<i32>,
     pub(crate) event_loop_delay: EventLoopDelayMonitor,
     pub(crate) fake_timers: FakeTimers,
@@ -311,6 +313,7 @@ impl All {
             warned_not_number: Cell::new(false),
             zero_delay_is_due_when_idle: Cell::new(false),
             epoch: Cell::new(0),
+            earliest_drain: Cell::new(None),
             immediate_ref_count: Cell::new(0),
             event_loop_delay: EventLoopDelayMonitor::default(),
             fake_timers: FakeTimers::default(),
@@ -359,6 +362,16 @@ impl All {
             // SAFETY: see fn contract
             unsafe { self.timers.insert(timer) };
             node.state.set(EventLoopTimerState::ACTIVE);
+            self.delay_next_drain();
+        }
+    }
+
+    /// On Windows, I/O gets the rest of the millisecond, so that an interval that overruns does not slow it to one step per callback.
+    fn delay_next_drain(&self) {
+        if cfg!(windows) && self.earliest_drain.get().is_none() {
+            let now_ms = Timespec::now(TimespecMockMode::ForceRealTime).ms();
+            let next_ms = Timespec::EPOCH.add_ms(now_ms + 1);
+            self.earliest_drain.set(Some(next_ms));
         }
     }
 
@@ -463,17 +476,6 @@ impl All {
     ) -> bool {
         if has_pending_immediate {
             *spec = Timespec { sec: 0, nsec: 0 };
-            #[cfg(windows)]
-            if let Some(next) = self.timers.first_deadline()
-                && !next.greater(
-                    now_out.get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime)),
-                )
-            {
-                vm.event_loop()
-                    .usockets_loop()
-                    .port()
-                    .note_overdue_timer_and_tasks();
-            }
             return true;
         }
 
@@ -481,7 +483,11 @@ impl All {
 
         let wtf_next = self.drain_due_wtf_timers(maybe_now, vm);
 
-        let reg_next = self.timers.first_deadline();
+        let earliest_drain = self.earliest_drain.get().unwrap_or(Timespec::EPOCH);
+        let reg_next = self
+            .timers
+            .first_deadline()
+            .map(|next| core::cmp::max_by(next, earliest_drain, Timespec::order));
 
         let Some(next) = Self::soonest(wtf_next, reg_next) else {
             if let Some(us) = quic_next_tick_us {
@@ -508,10 +514,6 @@ impl All {
             }
         } else {
             *spec = Timespec { sec: 0, nsec: 0 };
-            #[cfg(windows)]
-            if !next.greater(&now) {
-                vm.event_loop().usockets_loop().port().note_overdue_timer();
-            }
         }
         true
     }
@@ -544,13 +546,20 @@ impl All {
     ) -> Option<*mut EventLoopTimer> {
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
-        if !*has_set_now {
+        let is_first = !core::mem::replace(has_set_now, true);
+        if is_first {
             // Real clock: this heap is the opt-out-of-fake-timers set.
             *now = Timespec::now(TimespecMockMode::ForceRealTime);
-            *has_set_now = true;
+            let is_too_early = self.earliest_drain.get().is_some_and(|it| it.greater(now));
+            if is_too_early && !first.is_due_when_idle.get() {
+                return None;
+            }
         }
         if first.next.get().greater(now) && !is_due_early(first) {
             return None;
+        }
+        if is_first {
+            self.earliest_drain.set(None);
         }
         self.timers.delete_min()
     }
@@ -586,8 +595,7 @@ impl All {
                 break;
             }
         }
-        #[cfg(windows)]
-        vm.event_loop().usockets_loop().port().note_timers_drained();
+        self.delay_next_drain();
     }
 
     /// `uws_loop` is the calling VM's uws loop.

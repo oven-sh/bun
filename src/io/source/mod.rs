@@ -250,11 +250,6 @@ impl WriteSource {
         }
     }
 
-    /// A disk write completes one loop iteration later at best, which is slow while the loop is I/O-starved.
-    pub(crate) fn try_take_io_budget(&self, len: usize) -> bool {
-        matches!(&self.0, Source::File(file) if file.try_take_io_budget(len))
-    }
-
     /// The write's event is still reported.
     pub(crate) fn finish_disk_write(&self) -> sys::Result<()> {
         let job = self.0.state().owners.disk_write.take();

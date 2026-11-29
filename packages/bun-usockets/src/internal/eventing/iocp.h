@@ -44,9 +44,6 @@ struct us_loop_t {
      * If non-zero, the event loop will return immediately so we can skip the GC safepoint. */
     unsigned int pending_wakeups;
 
-    /* Whether a stream socket was written to since the last wait */
-    int has_sent;
-
     /* Box<Rc<bun_iocp::Port>> */
     void *port;
 };

@@ -138,9 +138,6 @@ extern "C" fn us_internal_loop_wait(loop_: &Loop, timeout: Option<&CTimespec>, _
             Timespec { sec, nsec }.ns()
         }
     });
-    if loop_.has_sent.take() != 0 {
-        loop_.port().note_send();
-    }
     let ready_count = loop_.port().wait(timeout_ns);
     loop_.num_ready_polls.set(ready_count as c_int);
 }
@@ -162,9 +159,6 @@ unsafe extern "C" fn us_internal_loop_dispatch(loop_: *mut Loop) {
         Event::Socket(user_data, ready) => {
             // SAFETY: the registration is dropped before the poll it points to is freed.
             let poll = unsafe { user_data.cast::<Poll>().as_ref() };
-            if ready.contains(Readiness::RECEIVE) && poll.is_connected_stream() {
-                port.note_receive();
-            }
             let (error, eof, events) = poll.translate_readiness(ready);
             // SAFETY: as above.
             unsafe { us_internal_dispatch_ready_poll(user_data.as_ptr(), error, eof, events) };

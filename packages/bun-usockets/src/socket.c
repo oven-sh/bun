@@ -419,10 +419,6 @@ void us_internal_rearm_writable(struct us_socket_t *s) {
  * may follow them. ECONNABORTED is a peer-gone errno, so it is never retried; the shutdown is for the writers that
  * take any failed send for backpressure. No write may close under its caller: the writable event does. */
 static ssize_t us_internal_reject_excess_send(struct us_socket_t *s, ssize_t written, size_t length) {
-#ifdef LIBUS_USE_IOCP
-    /* Every stream send passes through here. */
-    s->group->loop->has_sent = 1;
-#endif
     if (written < 0 || (size_t) written <= length) {
         return written;
     }

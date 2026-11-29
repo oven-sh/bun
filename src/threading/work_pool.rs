@@ -190,7 +190,6 @@ impl FilePool {
                 // Addons run on these threads, and libuv gives them this much.
                 stack_size: 8 * 1024 * 1024,
                 on_thread_start: bun_core::Output::Source::configure_thread_no_js,
-                has_warmup: true,
                 keeps_idle_threads: true,
             })
         });
@@ -212,7 +211,6 @@ pub static DEVICE_POOL: FifoPool = FifoPool::new(Config {
     max_threads: 512,
     stack_size: 4 * 1024 * 1024,
     on_thread_start: bun_core::Output::Source::configure_thread_no_js,
-    has_warmup: false,
     keeps_idle_threads: false,
 });
 

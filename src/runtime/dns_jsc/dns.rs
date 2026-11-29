@@ -104,7 +104,6 @@ mod resolver_pool {
         FifoPool::new(Config {
             // Follows a `UV_THREADPOOL_SIZE` that the script has assigned to `process.env`.
             max_threads: config().max_threads.max(FilePool::get().max_threads()),
-            has_warmup: true,
             ..config()
         })
     });
@@ -116,7 +115,6 @@ mod resolver_pool {
             max_threads: bun_core::get_thread_count().max(4).into(),
             stack_size: 1024 * 1024,
             on_thread_start: bun_core::Output::Source::configure_thread_no_js,
-            has_warmup: false,
             keeps_idle_threads: false,
         }
     }

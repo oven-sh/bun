@@ -11,7 +11,7 @@ use bun_sys::{self as sys, E, Fd, FdExt as _, Tag};
 use bun_threading::Guarded;
 use bun_threading::work_pool::FilePool;
 
-use super::state::{HasSourceState, LARGE_READ_SIZE, SourceState};
+use super::state::{HasSourceState, SourceState};
 use crate::Closer;
 use crate::pipe_reader::ReadEvent;
 use crate::pipe_writer::WriteEvent;
@@ -67,11 +67,8 @@ struct Inner {
     is_on_disk: bool,
     /// `None` uses the current file position.
     offset: Cell<Option<u64>>,
-    /// Length and loop iteration of the last read, if it was a disk read that filled its buffer.
-    last_full_read: Cell<Option<(usize, u64)>>,
     inflight_read: Cell<Option<(Request, Option<CancelToken>)>>,
     inflight_write: Cell<Option<(Request, Arc<WriteJob>)>>,
-    is_last_write_slow: Cell<bool>,
 }
 
 impl File {
@@ -88,10 +85,8 @@ impl File {
             }),
             is_on_disk: w::GetFileType(fd.native()) == w::FILE_TYPE_DISK,
             offset: Cell::new(None),
-            last_full_read: Cell::new(None),
             inflight_read: Cell::new(None),
             inflight_write: Cell::new(None),
-            is_last_write_slow: Cell::new(false),
         }))
     }
 
@@ -115,11 +110,8 @@ impl File {
     pub(super) fn write(&self, buffer: Vec<u8>) {
         // A strong reference: the write outlives `self` and keeps the loop alive.
         let this = Rc::clone(&self.0);
-        let start_iteration = self.0.state.port.iteration();
         let callback = move |(buffer, result): (Vec<u8>, sys::Result<()>)| {
             this.inflight_write.take();
-            this.is_last_write_slow
-                .set(this.state.port.iteration() - start_iteration > 1);
             this.state.owners.disk_write.take();
             this.report_write(match result {
                 Ok(()) => WriteEvent::Wrote(buffer),
@@ -146,17 +138,6 @@ impl File {
         self.0.state.owners.disk_write.set(disk_write);
         self.0.inflight_write.set(Some((request, job)));
         self.0.state.set_writing(true);
-    }
-
-    pub(super) fn try_take_io_budget(&self, len: usize) -> bool {
-        let this = &self.0;
-        this.is_on_disk
-            && !this.is_last_write_slow.get()
-            && this
-                .state
-                .port
-                .take_io_budget(len.div_ceil(LARGE_READ_SIZE))
-                > 0
     }
 
     pub(super) fn write_sync(&self, bytes: &[u8]) -> sys::Result<()> {
@@ -206,29 +187,6 @@ impl Inner {
         }
     }
 
-    /// While the loop is I/O-starved, the buffer grows for a reader that reads again within one iteration.
-    fn acquire_buffer(&self, max_len: usize) -> Vec<u8> {
-        /// The chunk size a native `ReadableStream` grows to on POSIX.
-        const MAX_FILE_READ_SIZE: usize = 512 * 1024;
-        let port = &self.state.port;
-        let target_len = match self.last_full_read.take() {
-            Some((len, iteration)) if port.iteration() - iteration <= 1 => {
-                (len * 4).min(MAX_FILE_READ_SIZE)
-            }
-            _ => 0,
-        };
-        let extra_chunk_count = target_len
-            .min(max_len)
-            .div_ceil(LARGE_READ_SIZE)
-            .saturating_sub(1);
-        match port.take_io_budget(extra_chunk_count) {
-            0 => self.state.acquire_buffer(max_len),
-            granted_count => {
-                Vec::with_capacity(((1 + granted_count) * LARGE_READ_SIZE).min(max_len))
-            }
-        }
-    }
-
     fn maybe_start_read(self: &Rc<Self>) {
         let Some(max_len) = self.state.read_limit() else {
             return;
@@ -250,9 +208,6 @@ impl Inner {
                 let Some(this) = this.upgrade() else { return };
                 this.inflight_read.take();
                 if let ReadEvent::Data(data) = &event {
-                    let is_full = this.is_on_disk && data.len() == data.capacity();
-                    this.last_full_read
-                        .set(is_full.then(|| (data.len(), this.state.port.iteration())));
                     this.offset
                         .update(|offset| Some(offset? + data.len() as u64));
                 }
@@ -261,7 +216,7 @@ impl Inner {
             });
         let fd = Arc::clone(&self.fd);
         let worker_token = CancelToken::default();
-        let buffer = self.acquire_buffer(max_len);
+        let buffer = self.state.acquire_buffer(max_len);
         let offset = self.offset.get();
         let cancel_token = worker_token.clone();
         let is_on_disk = self.is_on_disk;

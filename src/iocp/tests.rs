@@ -6,16 +6,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::windows::io::{
-    AsHandle as _, AsRawHandle as _, AsRawSocket, BorrowedHandle, OwnedHandle,
-};
+use std::os::windows::io::{AsHandle as _, AsRawHandle as _, AsRawSocket, OwnedHandle};
 use std::rc::Rc;
 use std::sync::{Arc, Barrier, OnceLock, mpsc};
 use std::time::Instant;
 
 use bun_sys::windows::{self as w, NTSTATUS, PipeDirection, PipeMode};
-use bun_threading::fifo_pool::{Config, FifoPool, has_warming_thread, try_during_warmup};
-use bun_threading::spin::has_multiple_cpus;
+use bun_threading::fifo_pool::{Config, FifoPool};
 
 use crate::blocking::{self, CancelToken, ConcurrencyGate};
 use crate::faults::{self, Call, fail, intercept};
@@ -23,14 +20,13 @@ use crate::port::key;
 use crate::sys;
 use crate::{
     Completer, Completion, Event, Handle, LoopRef, OverlappedFile, Port, Readiness,
-    ReadinessHandler, Request, SocketRegistration, Waker, WriteProgress,
+    ReadinessHandler, Request, SocketRegistration, WriteProgress,
 };
 
 thread_local! {
     static CLOCK_OFFSET: Cell<Duration> = const { Cell::new(Duration::from_secs(1)) };
     /// Added to `CLOCK_OFFSET` on every clock read.
     static CLOCK_STEP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
-    static FROZEN_TIME: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 #[unsafe(no_mangle)]
@@ -38,18 +34,13 @@ extern "C" fn clock_gettime_monotonic(sec: &mut i64, nsec: &mut i64) {
     static START: OnceLock<Instant> = OnceLock::new();
     advance_clock(CLOCK_STEP.get());
     let start = *START.get_or_init(Instant::now);
-    let now = FROZEN_TIME.get().unwrap_or_else(Instant::now);
-    let elapsed = now.saturating_duration_since(start) + CLOCK_OFFSET.get();
+    let elapsed = start.elapsed() + CLOCK_OFFSET.get();
     *sec = elapsed.as_secs() as i64;
     *nsec = elapsed.subsec_nanos().into();
 }
 
 fn advance_clock(duration: Duration) {
     CLOCK_OFFSET.set(CLOCK_OFFSET.get() + duration);
-}
-
-fn freeze_clock() {
-    FROZEN_TIME.set(Some(Instant::now()));
 }
 
 /// Returns the number of `Event::Wake` events.
@@ -255,19 +246,40 @@ fn request_dropped_before_dispatch_skips_callback() {
 
 #[test]
 fn dispatch_returns_despite_endless_deferral() {
-    fn defer_repeatedly(port: &Rc<Port>, request: Rc<Cell<Option<Request>>>) {
+    fn defer_repeatedly(
+        port: &Rc<Port>,
+        request: Rc<Cell<Option<Request>>>,
+        round_count: Rc<Cell<usize>>,
+    ) {
         let port_clone = Rc::clone(port);
         let request_clone = Rc::clone(&request);
         request.set(Some(Request::defer(port, move || {
-            defer_repeatedly(&port_clone, request_clone)
+            round_count.update(|count| count + 1);
+            defer_repeatedly(&port_clone, request_clone, round_count)
         })));
     }
     let port = Port::new().unwrap();
     let request = Rc::default();
-    defer_repeatedly(&port, Rc::clone(&request));
+    let round_count = Rc::default();
+    defer_repeatedly(&port, Rc::clone(&request), Rc::clone(&round_count));
     run_iteration(&port, Duration::from_secs(10));
+    assert_eq!(round_count.get(), 9);
     assert!(port.prepare());
     request.take();
+}
+
+#[test]
+fn iteration_reads_until_pipe_is_empty() {
+    for (len, expected_len) in [(100, 100), (3000, 1025)] {
+        let port = Port::new().unwrap();
+        let (file, peer) = create_pipe(&port, OverlappedFile::new_exclusive);
+        peer.write_all(&vec![b'x'; len]).unwrap();
+        let log = Rc::<RefCell<String>>::default();
+        start_read_loop(Rc::new(file), Rc::clone(&log), Rc::new(|| {}));
+        run_iteration(&port, Duration::ZERO);
+        assert_eq!(log.borrow().len(), expected_len);
+        port.shutdown();
+    }
 }
 
 /// Reads one byte at a time until a read returns no data.
@@ -732,7 +744,7 @@ fn all_tests_pass_without_wait_packets() {
 }
 
 #[test]
-fn iteration_drains_multiple_batches() {
+fn iteration_dispatches_one_batch() {
     let port = Port::new().unwrap();
     let mut writes = Vec::new();
     let completed_count = Rc::new(Cell::new(0));
@@ -744,32 +756,11 @@ fn iteration_drains_multiple_batches() {
         });
         writes.push(write.unwrap_or_else(|_| panic!("failed to start")));
     }
-    run_iteration(&port, Duration::from_secs(10));
-    assert_eq!(completed_count.get(), 300);
-}
-
-#[test]
-fn dispatch_returns_despite_endless_full_batches() {
-    fn write_repeatedly(file: &Rc<OverlappedFile>, writes: &Rc<RefCell<Vec<Request>>>) {
-        let file_clone = Rc::clone(file);
-        let writes_clone = Rc::clone(writes);
-        let write = file.write(Vec::new(), 0, move |_| {
-            write_repeatedly(&file_clone, &writes_clone)
-        });
-        writes
-            .borrow_mut()
-            .push(write.unwrap_or_else(|_| panic!("failed to start")));
-    }
-    let port = Port::new().unwrap();
-    let (file, _peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-    let file = Rc::new(file);
-    let writes = Rc::default();
-    for _ in 0..200 {
-        write_repeatedly(&file, &writes);
-    }
-    run_iteration(&port, Duration::from_secs(10));
-    assert_eq!(port.callback_count(), 200);
-    writes.take();
+    let counts = [(); 3].map(|()| {
+        run_iteration(&port, Duration::from_secs(10));
+        completed_count.take()
+    });
+    assert_eq!(counts, [128, 128, 44]);
 }
 
 #[test]
@@ -791,420 +782,12 @@ fn wake_panics_when_post_fails() {
     port.waker().wake();
 }
 
-const SPAWN_WARMING: fn(Box<dyn FnOnce() + Send>) = |job| new_warmup_pool().go(job);
-const SPAWN_AFTER_FAILED_ATTEMPTS: fn(Box<dyn FnOnce() + Send>) =
-    |job| spawn_after_attempts(3, false, job);
-const SPAWN_AFTER_ONE_SUCCESS: fn(Box<dyn FnOnce() + Send>) =
-    |job| spawn_after_attempts(1, true, job);
-const SPAWN_AFTER_MAX_SUCCESSES: fn(Box<dyn FnOnce() + Send>) =
-    |job| spawn_after_attempts(2, true, job);
-const SPAWN_WITHOUT_WARMUP: fn(Box<dyn FnOnce() + Send>) = |job| leak_pool(false).go(job);
-const SPAWN_UNPOOLED: fn(Box<dyn FnOnce() + Send>) = |job| drop(std::thread::spawn(job));
-
-fn spawn_after_attempts(attempt_count: usize, should_succeed: bool, job: Box<dyn FnOnce() + Send>) {
-    let pool = new_warmup_pool();
-    pool.go(move || {
-        pool.go(job);
-        for _ in 0..attempt_count {
-            try_during_warmup(|| should_succeed);
-        }
-    });
-}
-
-fn new_warmup_pool() -> &'static FifoPool {
-    leak_pool(true)
-}
-
-fn leak_pool(has_warmup: bool) -> &'static FifoPool {
-    Box::leak(Box::new(FifoPool::new(Config {
-        name: "Test",
-        max_threads: 1,
-        stack_size: 256 * 1024,
-        on_thread_start: || {},
-        has_warmup,
-        keeps_idle_threads: false,
-    })))
-}
-
-/// The thread stays in warm-up until the returned sender is dropped.
-fn spawn_warming_thread() -> mpsc::Sender<()> {
-    let (tx, rx) = mpsc::channel();
-    new_warmup_pool().go(move || assert!(try_during_warmup(|| rx.recv().is_err())));
-    tx
-}
-
-/// `measure_wake` after a long run of the port's thread, while a pool thread is warming up.
-fn measure_wake_after_long_run(
-    port: &Port,
-    spawn: fn(Box<dyn FnOnce() + Send>),
-    job: impl FnOnce() + Send + 'static,
-) -> (usize, usize) {
-    let _warming_thread = spawn_warming_thread();
-    advance_clock(Duration::from_millis(2));
-    measure_wake(port, spawn, job)
-}
-
-/// Runs one iteration and spawns `job` when the port blocks. Returns the wake count and how many packets `job` posted.
-fn measure_wake(
-    port: &Port,
-    spawn: fn(Box<dyn FnOnce() + Send>),
-    job: impl FnOnce() + Send + 'static,
-) -> (usize, usize) {
-    let mut job = Some(job);
-    let post_count = Rc::new(Cell::new(0));
-    let post_count_clone = Rc::clone(&post_count);
-    let _guard = intercept(Call::NtRemoveIoCompletionEx, move |args| {
-        // SAFETY: `args[4]` is the `Timeout` pointer, which is null or valid during the call.
-        let timeout = unsafe { ptr::with_exposed_provenance::<i64>(args[4]).as_ref() };
-        let job = job.take_if(|_| timeout != Some(&0))?;
-        let (tx, rx) = mpsc::channel();
-        spawn(Box::new(move || {
-            let (_guard, post_count) = count_calls(Call::NtSetIoCompletion);
-            job();
-            tx.send(post_count.get()).unwrap();
-        }));
-        post_count_clone.set(rx.recv().unwrap());
-        None
-    });
-    let wake_count = run_iteration(port, Duration::from_secs(10));
-    (wake_count, post_count.get())
-}
-
 fn new_counted_request(
     port: &Rc<Port>,
     completed_count: &Rc<Cell<usize>>,
 ) -> (Request, Completer<()>) {
     let completed_count = Rc::clone(completed_count);
     Request::with_completer(port, move |()| completed_count.update(|count| count + 1))
-}
-
-fn assert_wait_times_out(port: &Port) {
-    let _warming_thread = spawn_warming_thread();
-    let start = Instant::now();
-    assert_eq!(run_iteration(port, Duration::from_millis(20)), 0);
-    assert!(start.elapsed() >= Duration::from_millis(20));
-}
-
-#[test]
-fn warming_thread_wakes_parked_port_with_event() {
-    let port = Port::new().unwrap();
-    let completed_count = Rc::default();
-    let fallback_post_count = usize::from(!has_wait_packets());
-    for (spawn, post_count) in [
-        (SPAWN_WARMING, fallback_post_count),
-        (SPAWN_AFTER_FAILED_ATTEMPTS, fallback_post_count),
-        (SPAWN_AFTER_ONE_SUCCESS, fallback_post_count),
-        (SPAWN_AFTER_MAX_SUCCESSES, 1),
-        (SPAWN_WITHOUT_WARMUP, 1),
-        (SPAWN_UNPOOLED, 1),
-        (SPAWN_WARMING, fallback_post_count),
-    ] {
-        let waker = port.waker();
-        let counts = measure_wake_after_long_run(&port, spawn, move || waker.wake());
-        assert_eq!(counts, (1, post_count));
-        assert_wait_times_out(&port);
-
-        let (_request, completer) = new_counted_request(&port, &completed_count);
-        let counts = measure_wake_after_long_run(&port, spawn, || completer.complete(()));
-        assert_eq!((counts, completed_count.take()), ((0, post_count), 1));
-        assert_wait_times_out(&port);
-
-        for is_wake_first in [true, false] {
-            let (_request, completer) = new_counted_request(&port, &completed_count);
-            let waker = port.waker();
-            let counts = measure_wake_after_long_run(&port, spawn, move || {
-                if is_wake_first {
-                    waker.wake();
-                    completer.complete(());
-                } else {
-                    completer.complete(());
-                    waker.wake();
-                }
-            });
-            assert_eq!((counts, completed_count.take()), ((1, post_count + 1), 1));
-            assert_wait_times_out(&port);
-        }
-    }
-}
-
-#[test]
-fn timed_wait_boosts_thread_priority() {
-    const REALTIME_PRIORITY_CLASS: usize = 0x100;
-    if !has_multiple_cpus() {
-        return;
-    }
-    let port = Port::new().unwrap();
-    let set_priorities = Rc::new(RefCell::new(Vec::new()));
-    let set_priorities_clone = Rc::clone(&set_priorities);
-    let _set_guard = intercept(Call::NtSetInformationThread, move |args| {
-        // SAFETY: `args[2]` is `ThreadInformation`, which points to the new priority.
-        let priority = unsafe { *ptr::with_exposed_provenance::<i32>(args[2]) };
-        set_priorities_clone.borrow_mut().push(priority);
-        None
-    });
-    let class = Rc::new(Cell::new(sys::NORMAL_PRIORITY_CLASS as usize));
-    let class_clone = Rc::clone(&class);
-    let _class_guard = intercept(Call::GetPriorityClass, move |_| Some(class_clone.get()));
-    let queried_priorities = Rc::new(Cell::new([0, 0]));
-    let queried_priorities_clone = Rc::clone(&queried_priorities);
-    let _query_guard = intercept(Call::NtQueryInformationThread, move |args| {
-        // SAFETY: `args[2]` is the `ThreadInformation` out-pointer.
-        let info: &mut sys::THREAD_BASIC_INFORMATION =
-            unsafe { &mut *ptr::with_exposed_provenance_mut(args[2]) };
-        [info.Priority, info.BasePriority] = queried_priorities_clone.get();
-        Some(0)
-    });
-    freeze_clock();
-    let advance_ms = |ms| advance_clock(Duration::from_millis(ms));
-    // Returns the priorities that were set during the iteration.
-    let sleep = |timeout_ms, is_woken_early: bool| {
-        let waker = port.waker();
-        let _guard = intercept(Call::NtRemoveIoCompletionEx, move |_| {
-            if is_woken_early {
-                waker.wake();
-                None
-            } else {
-                advance_ms(timeout_ms);
-                Some(to_return_value(NTSTATUS::TIMEOUT))
-            }
-        });
-        run_iteration(&port, Duration::from_millis(timeout_ms));
-        set_priorities.take()
-    };
-    assert_eq!(sleep(1_001, false), []);
-    assert_eq!(sleep(10, false), [10, 8]);
-    assert_eq!(sleep(20, false), [11, 8]);
-
-    let counts_after_long_runs = [50, 0, 50, 5_000, 0].map(|run_ms| {
-        advance_ms(run_ms);
-        sleep(1, false).len()
-    });
-    assert_eq!(counts_after_long_runs, [2, 2, 0, 2, 2]);
-
-    let counts_under_load = [(); 8].map(|()| {
-        advance_ms(4);
-        sleep(1, false).len()
-    });
-    assert_eq!(counts_under_load, [2, 2, 2, 2, 2, 0, 0, 0]);
-    assert_eq!(sleep(60, false), [11, 8]);
-
-    let early_wake_priorities = [(); 5].map(|()| sleep(10, true)).concat();
-    assert_eq!(early_wake_priorities, [10, 10, 10, 10, 8]);
-    assert_eq!(sleep(10, false), []);
-
-    let busy_early_wake_priorities = [(); 3]
-        .map(|()| {
-            advance_ms(5);
-            sleep(500, true)
-        })
-        .concat();
-    assert_eq!(busy_early_wake_priorities, [11, 8]);
-    assert_eq!(sleep(10, false), [10, 8]);
-
-    class.set(sys::IDLE_PRIORITY_CLASS as usize);
-    assert_eq!(sleep(10, false), [6, 4]);
-    class.set(REALTIME_PRIORITY_CLASS);
-    assert_eq!(sleep(10, false), []);
-    class.set(sys::NORMAL_PRIORITY_CLASS as usize);
-    for (dynamic_and_base, expected_count) in [([9, 0], 2), ([10, 0], 0), ([9, 1], 0)] {
-        queried_priorities.set(dynamic_and_base);
-        assert_eq!(sleep(10, false).len(), expected_count);
-    }
-    queried_priorities.set([8, 0]);
-    let _boost_guard = intercept(Call::GetThreadPriorityBoost, |args| {
-        // SAFETY: `args[1]` is the `pDisablePriorityBoost` out-pointer.
-        unsafe { ptr::with_exposed_provenance_mut::<i32>(args[1]).write(1) };
-        Some(1)
-    });
-    assert_eq!(sleep(10, false), []);
-}
-
-#[test]
-fn delayed_set_event_still_delivers_wake() {
-    if !has_wait_packets() {
-        return;
-    }
-    let port = Port::new().unwrap();
-    let completed_count = Rc::default();
-    for is_prefetched in [false, true] {
-        let (_request, completer) = new_counted_request(&port, &completed_count);
-        let waker = port.waker();
-        let (event_tx, event_rx) = mpsc::channel();
-        let counts = measure_wake_after_long_run(&port, SPAWN_WARMING, move || {
-            let _guard = intercept(Call::SetEvent, move |args| {
-                event_tx.send(args[0]).unwrap();
-                Some(1)
-            });
-            waker.wake();
-            completer.complete(());
-        });
-        assert_eq!((counts, completed_count.take()), ((0, 1), 1));
-
-        let (_request, completer) = new_counted_request(&port, &completed_count);
-        let counts = measure_wake_after_long_run(&port, SPAWN_WARMING, || completer.complete(()));
-        assert_eq!((counts, completed_count.take()), ((0, 1), 1));
-
-        let event = ptr::with_exposed_provenance_mut(event_rx.recv().unwrap());
-        // SAFETY: the port keeps the event handle open.
-        let event = unsafe { BorrowedHandle::borrow_raw(event) };
-        w::set_event(&event.try_clone_to_owned().unwrap());
-        if is_prefetched {
-            assert!(port.prefetch_packets(sys::Timeout::Zero));
-        }
-        assert_eq!(run_iteration(&port, Duration::ZERO), 1);
-        assert_wait_times_out(&port);
-    }
-}
-
-#[test]
-fn wake_falls_back_to_post_when_event_setup_fails() {
-    for (call, result) in [
-        (Call::NtCreateWaitCompletionPacket, NO_RESOURCES),
-        (Call::CreateEventW, WIN32_FAILURE),
-        (Call::NtAssociateWaitCompletionPacket, NO_RESOURCES),
-    ] {
-        let port = Port::new().unwrap();
-        let failure = fail(call, usize::MAX, result);
-        let waker = port.waker();
-        assert_eq!(
-            measure_wake_after_long_run(&port, SPAWN_WARMING, move || waker.wake()),
-            (1, 1)
-        );
-        drop(failure);
-        let waker = port.waker();
-        let fallback_post_count = usize::from(!has_wait_packets());
-        let counts = measure_wake_after_long_run(&port, SPAWN_WARMING, move || waker.wake());
-        assert_eq!(counts, (1, fallback_post_count));
-    }
-}
-
-#[test]
-fn wake_skips_event_for_running_or_dropped_port() {
-    let port = Port::new().unwrap();
-    let wake_sets_event = |waker: Waker| {
-        let (tx, rx) = mpsc::channel();
-        new_warmup_pool().go(move || {
-            let (_guard, set_count) = count_calls(Call::SetEvent);
-            waker.wake();
-            tx.send(set_count.get() > 0).unwrap();
-        });
-        rx.recv().unwrap()
-    };
-    assert_wait_times_out(&port);
-    assert!(!wake_sets_event(port.waker()));
-    assert_eq!(run_iteration(&port, Duration::ZERO), 1);
-
-    assert_wait_times_out(&port);
-    let waker = port.waker();
-    drop(port);
-    assert!(!wake_sets_event(waker));
-}
-
-#[test]
-fn event_wake_without_warming_thread_requires_short_run() {
-    const ISOLATED_ENV: &str = "BUN_IOCP_TEST_ALONE";
-    static POOL: FifoPool = FifoPool::new(Config {
-        name: "Test",
-        max_threads: 2,
-        stack_size: 256 * 1024,
-        on_thread_start: || {},
-        has_warmup: true,
-        keeps_idle_threads: false,
-    });
-    // The count of warming threads is process-wide, so rerun in a separate process.
-    if std::env::var_os(ISOLATED_ENV).is_none() {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("event_wake_without_warming_thread_requires_short_run");
-        let output = command.env(ISOLATED_ENV, "1").output().unwrap();
-        assert!(output.status.success());
-        return;
-    }
-    let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
-    let (started_tx, started_rx) = mpsc::channel();
-    POOL.go(move || {
-        started_tx.send(()).unwrap();
-        assert!(try_during_warmup(|| unblock_rx.recv().is_err()));
-    });
-    started_rx.recv().unwrap();
-    let failure = fail(Call::CreateThread, 1, WIN32_FAILURE);
-    POOL.go(|| {});
-    assert!(has_warming_thread());
-    drop((failure, unblock_tx));
-
-    let port = Port::new().unwrap();
-    let other_port = Port::new().unwrap();
-    let start = Instant::now();
-    run_until(&other_port, || !has_warming_thread());
-
-    let pool = new_warmup_pool();
-    let (state_tx, state_rx) = mpsc::channel();
-    let recv_state = || state_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    for (attempt_count, should_succeed, is_warming) in
-        [(1, false, true), (1, true, true), (1, true, false)]
-    {
-        let state_tx = state_tx.clone();
-        pool.go(move || {
-            let call_count = Cell::new(0);
-            for _ in 0..attempt_count {
-                try_during_warmup(|| {
-                    call_count.update(|count| count + 1);
-                    should_succeed
-                });
-            }
-            state_tx
-                .send((call_count.get() == attempt_count, has_warming_thread()))
-                .unwrap();
-        });
-        assert_eq!(recv_state(), (is_warming, is_warming));
-        run_iteration(&other_port, Duration::from_millis(20));
-        run_until(&other_port, || has_warming_thread() != should_succeed);
-    }
-    let send_state = move || {
-        state_tx
-            .send((try_during_warmup(|| true), has_warming_thread()))
-            .unwrap()
-    };
-    spawn_after_attempts(2, true, Box::new(send_state));
-    assert_eq!(recv_state(), (false, false));
-    assert!(
-        start.elapsed() < Duration::from_secs(9),
-        "pool threads reached the idle timeout"
-    );
-
-    freeze_clock();
-    let (_guard, created_count) = count_calls(Call::CreateEventW);
-    let event_count = usize::from(has_wait_packets());
-    for (run_us, signal_count) in [(2_000, 0), (900, event_count), (1_000, 0), (0, event_count)] {
-        advance_clock(Duration::from_micros(run_us));
-        let waker = port.waker();
-        let counts = measure_wake(&port, SPAWN_UNPOOLED, move || waker.wake());
-        assert_eq!(counts, (1, 1 - signal_count));
-        assert_eq!(
-            created_count.get(),
-            if run_us == 2_000 { 0 } else { event_count }
-        );
-    }
-    for (requester, signal_count) in [("self", 0), ("thread", 0), ("loop", event_count)] {
-        let waker = port.waker();
-        let counts = measure_wake(&port, SPAWN_UNPOOLED, move || {
-            let sender_port = Port::new().unwrap();
-            let sender_waker = sender_port.waker();
-            let wake_sender = move || {
-                let _loop_waker = (requester == "loop").then(|| Port::new().unwrap().waker());
-                sender_waker.wake();
-            };
-            match requester {
-                "self" => wake_sender(),
-                _ => std::thread::spawn(wake_sender).join().unwrap(),
-            }
-            run_iteration(&sender_port, Duration::ZERO);
-            waker.wake();
-        });
-        assert_eq!(
-            counts,
-            (1, 1 - signal_count + usize::from(requester == "self"))
-        );
-    }
 }
 
 #[test]
@@ -1217,7 +800,7 @@ fn concurrent_wakes_and_completions_are_not_lost() {
         let has_completion = round % 3 != 1;
         let _request = has_completion.then(|| {
             let (request, completer) = new_counted_request(&port, &completed_count);
-            new_warmup_pool().go(move || {
+            blocking::spawn(move || {
                 spin(round * 7);
                 completer.complete(());
             });
@@ -1225,7 +808,7 @@ fn concurrent_wakes_and_completions_are_not_lost() {
         });
         if has_wake {
             let waker = port.waker();
-            new_warmup_pool().go(move || {
+            blocking::spawn(move || {
                 spin(round * 13);
                 waker.wake();
             });
@@ -1233,7 +816,6 @@ fn concurrent_wakes_and_completions_are_not_lost() {
         let start = Instant::now();
         let mut wake_count = 0;
         while (wake_count, completed_count.get()) != (has_wake.into(), has_completion.into()) {
-            port.note_receive();
             wake_count += run_iteration(&port, Duration::from_secs(10));
             assert!(start.elapsed() < Duration::from_secs(9));
         }
@@ -1621,7 +1203,6 @@ fn queued_task_runs_after_thread_spawn_failure() {
         max_threads: 2,
         stack_size: 256 * 1024,
         on_thread_start: || {},
-        has_warmup: false,
         keeps_idle_threads: false,
     });
     let (started_tx, started_rx) = mpsc::channel();
@@ -1656,7 +1237,6 @@ fn pool_keeps_last_idle_thread() {
         max_threads: 2,
         stack_size: 256 * 1024,
         on_thread_start: || {},
-        has_warmup: false,
         keeps_idle_threads: false,
     });
     static BARRIER: Barrier = Barrier::new(2);
@@ -1685,7 +1265,6 @@ fn pool_can_keep_all_idle_threads() {
         max_threads: 2,
         stack_size: 256 * 1024,
         on_thread_start: || {},
-        has_warmup: false,
         keeps_idle_threads: true,
     });
     static BARRIER: Barrier = Barrier::new(2);
@@ -1700,299 +1279,6 @@ fn pool_can_keep_all_idle_threads() {
         [is_timed_rx.recv(), is_timed_rx.recv()],
         [Ok(false), Ok(false)]
     );
-}
-
-#[test]
-fn idle_timeout_ends_warmup() {
-    let pool = new_warmup_pool();
-    let (is_timed_tx, is_timed_rx) = mpsc::channel();
-    pool.go(move || expire_timed_waits(is_timed_tx));
-    assert_eq!(
-        [is_timed_rx.recv(), is_timed_rx.recv()],
-        [Ok(true), Ok(false)]
-    );
-
-    let (is_warming_tx, is_warming_rx) = mpsc::channel();
-    pool.go(move || is_warming_tx.send(try_during_warmup(|| true)).unwrap());
-    assert_eq!(is_warming_rx.recv(), Ok(false));
-}
-
-#[test]
-fn deferred_dispatch_time_scales_with_busy_time() {
-    fn defer_repeatedly(
-        port: &Rc<Port>,
-        request: Rc<Cell<Option<Request>>>,
-        round_count: Rc<Cell<usize>>,
-    ) {
-        let port_clone = Rc::clone(port);
-        let request_clone = Rc::clone(&request);
-        request.set(Some(Request::defer(port, move || {
-            round_count.update(|count| count + 1);
-            defer_repeatedly(&port_clone, request_clone, round_count)
-        })));
-    }
-    let port = Port::new().unwrap();
-    let request = Rc::default();
-    let round_count = Rc::default();
-    defer_repeatedly(&port, Rc::clone(&request), Rc::clone(&round_count));
-    CLOCK_STEP.set(Duration::from_millis(1));
-    for (busy_ms, expected) in [(0, 2..16), (50, 30..80), (0, 2..24), (9000, 60..120)] {
-        advance_clock(Duration::from_millis(busy_ms));
-        run_iteration(&port, Duration::ZERO);
-        assert!(expected.contains(&round_count.take()), "{busy_ms}");
-    }
-    request.take();
-}
-
-#[test]
-fn slow_iteration_spins_for_expected_data() {
-    let port = Port::new().unwrap();
-    for (busy_ms, should_spin) in [(0, false), (50, true)] {
-        let start = Instant::now();
-        run_iteration(&port, Duration::ZERO);
-        let is_completed = Rc::new(Cell::new(false));
-        let is_completed_clone = Rc::clone(&is_completed);
-        let pending = Rc::new(Cell::new(None));
-        let port_clone = Rc::clone(&port);
-        let pending_clone = Rc::clone(&pending);
-        let _deferred = Request::defer(&port, move || {
-            let (request, completer) =
-                Request::with_completer(&port_clone, move |()| is_completed_clone.set(true));
-            pending_clone.set(Some(request));
-            completer.complete(());
-            port_clone.expect_more_data();
-        });
-        advance_clock(Duration::from_millis(busy_ms));
-        run_iteration(&port, Duration::ZERO);
-        if has_multiple_cpus() && (should_spin || start.elapsed() < Duration::from_millis(2)) {
-            assert_eq!(is_completed.get(), should_spin);
-        }
-        run_until(&port, || is_completed.get());
-    }
-    port.expect_more_data();
-    advance_clock(Duration::from_millis(50));
-    assert_eq!(run_iteration(&port, Duration::ZERO), 0);
-}
-
-fn simulate_timer_overrun(port: &Port, busy_ms: u64) {
-    advance_clock(Duration::from_millis(busy_ms));
-    port.note_timers_drained();
-    port.note_overdue_timer();
-    run_iteration(port, Duration::ZERO);
-}
-
-#[test]
-fn repeated_timer_overrun_grants_io_budget() {
-    let port = Port::new().unwrap();
-    freeze_clock();
-    let take_full_budget = |busy_ms| {
-        simulate_timer_overrun(&port, busy_ms);
-        let granted = port.take_io_budget(usize::MAX);
-        assert_eq!(port.is_io_starved(), granted > 0);
-        granted
-    };
-    assert_eq!([50, 50, 1, 0].map(take_full_budget), [0, 16, 16, 0]);
-    run_iteration(&port, Duration::ZERO);
-    assert_eq!([50, 50].map(take_full_budget), [0, 16]);
-    assert_eq!(port.iteration(), 7);
-
-    port.note_timers_drained();
-    advance_clock(Duration::from_millis(50));
-    port.note_overdue_timer_and_tasks();
-    run_iteration(&port, Duration::ZERO);
-    assert!(!port.is_io_starved());
-
-    let take_shares = || {
-        simulate_timer_overrun(&port, 50);
-        [99, 0, 1, 99, 99].map(|requested| port.take_io_budget(requested))
-    };
-    assert_eq!(take_shares(), [16, 0, 0, 0, 0]);
-    simulate_timer_overrun(&port, 50);
-    assert_eq!(take_shares(), [4, 0, 1, 4, 4]);
-}
-
-#[test]
-fn sync_write_completes_in_same_iteration_when_io_starved() {
-    for is_io_starved in [false, true] {
-        let port = Port::new().unwrap();
-        let (file, _peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-        if is_io_starved {
-            simulate_timer_overrun(&port, 50);
-        }
-        let result = Rc::default();
-        let write = Rc::new(Cell::new(None));
-        let done = store_completion(&result);
-        let write_clone = Rc::clone(&write);
-        let _deferred = Request::defer(&port, move || {
-            write_clone.set(Some(file.write(vec![1], 0, done)));
-        });
-        simulate_timer_overrun(&port, 50);
-        assert_eq!(result.borrow().is_some(), is_io_starved);
-        run_until(&port, || result.borrow().is_some());
-    }
-}
-
-#[test]
-fn sync_write_does_not_overtake_readable_socket() {
-    let port = Port::new().unwrap();
-    let (file, _peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-    let (ours, mut theirs) = create_socket_pair();
-    let (registration, events) = register_socket(&port, &ours);
-    registration.set_interest(Readiness::RECEIVE);
-    theirs.write_all(b"x").unwrap();
-    run_until(&port, || !events.take().is_empty());
-    simulate_timer_overrun(&port, 50);
-    let result = Rc::default();
-    let write = Rc::new(Cell::new(None));
-    let done = store_completion(&result);
-    let write_clone = Rc::clone(&write);
-    let _deferred = Request::defer(&port, move || {
-        write_clone.set(Some(file.write(vec![1], 0, done)))
-    });
-    simulate_timer_overrun(&port, 50);
-    assert!(port.is_io_starved() && result.borrow().is_none());
-}
-
-#[test]
-fn sync_write_does_not_overtake_queued_socket_update() {
-    let port = Port::new().unwrap();
-    let (file, _peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-    let (ours, _theirs) = create_socket_pair();
-    let registration = Rc::new(register_socket(&port, &ours).0);
-    simulate_timer_overrun(&port, 50);
-    let result = Rc::default();
-    let write = Rc::new(Cell::new(None));
-    let port_clone = Rc::clone(&port);
-    let done = store_completion(&result);
-    let write_clone = Rc::clone(&write);
-    let registration_clone = Rc::clone(&registration);
-    let _deferred = Request::defer(&port, move || {
-        core::mem::forget(Request::defer(&port_clone, move || {
-            registration_clone.set_interest(Readiness::RECEIVE);
-            write_clone.set(Some(file.write(vec![1], 0, done)));
-        }));
-    });
-    simulate_timer_overrun(&port, 50);
-    assert!(port.is_io_starved() && result.borrow().is_none());
-}
-
-#[test]
-fn always_ready_socket_does_not_extend_iteration() {
-    let port = Port::new().unwrap();
-    let (file, _peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-    let (ours, _theirs) = create_socket_pair();
-    let event_count = Rc::new(Cell::new(0));
-    let event_count_clone = Rc::clone(&event_count);
-    let handler = ReadinessHandler::Callback(Rc::new(move |_| {
-        event_count_clone.update(|count| count + 1);
-        core::mem::forget(file.write(vec![1], 0, |_| {}));
-    }));
-    let registration =
-        SocketRegistration::new(&port, ours.as_raw_socket() as usize, handler).unwrap();
-    registration.set_interest(Readiness::SEND);
-    let counts = [(); 4].map(|()| {
-        simulate_timer_overrun(&port, 50);
-        event_count.take()
-    });
-    assert_eq!(counts, [1, 2, 2, 2]);
-    assert!(port.is_io_starved());
-    port.shutdown();
-}
-
-#[test]
-fn repeated_timer_overrun_yields_cpu() {
-    let port = Port::new().unwrap();
-    let advance_ms = |ms| advance_clock(Duration::from_millis(ms));
-    let yield_ms = Rc::new(Cell::new(0));
-    let waker = port.waker();
-    let yield_ms_clone = Rc::clone(&yield_ms);
-    let _guard = intercept(Call::SwitchToThread, move |_| {
-        advance_ms(yield_ms_clone.get());
-        waker.wake();
-        Some(1)
-    });
-    freeze_clock();
-    let count_yields = |busy_ms| {
-        advance_ms(busy_ms);
-        port.note_overdue_timer();
-        run_iteration(&port, Duration::ZERO)
-    };
-    assert_eq!([50; 3].map(count_yields), [0, 1, 1]);
-    assert_eq!([1; 6].map(count_yields), [0, 1, 0, 1, 0, 1]);
-
-    advance_ms(50);
-    assert_eq!(run_iteration(&port, Duration::ZERO), 0);
-    let _deferred = Request::defer(&port, || {});
-    assert_eq!([0; 2].map(count_yields), [0, 1]);
-    advance_ms(50);
-    port.note_timers_drained();
-    port.note_overdue_timer_and_tasks();
-    assert_eq!(run_iteration(&port, Duration::ZERO), 0);
-    assert!(port.is_io_starved());
-
-    let park = || {
-        port.waker().wake();
-        assert_eq!(run_iteration(&port, Duration::from_secs(10)), 1);
-    };
-    park();
-    assert_eq!([500; 2].map(count_yields), [0, 1]);
-
-    yield_ms.set(10);
-    assert_eq!([20, 8, 5].map(count_yields), [1, 0, 1]);
-    yield_ms.set(50);
-    assert_eq!([50; 6].map(count_yields), [1, 0, 0, 0, 1, 0]);
-    park();
-    assert_eq!([20, 20, 100].map(count_yields), [0, 0, 1]);
-    yield_ms.set(3_600_000);
-    assert_eq!([200, 2200, 100].map(count_yields), [1, 0, 1]);
-}
-
-#[test]
-fn receive_streak_triggers_coalescing_delay() {
-    let port = Port::new().unwrap();
-    freeze_clock();
-    CLOCK_STEP.set(Duration::from_nanos(100));
-    let measure_iteration_us = |should_send: bool| {
-        let start = CLOCK_OFFSET.get();
-        port.note_receive();
-        if should_send {
-            port.note_send();
-        }
-        port.waker().wake();
-        run_iteration(&port, Duration::from_secs(10));
-        (CLOCK_OFFSET.get() - start).as_micros()
-    };
-    let delay_range = if has_multiple_cpus() { 19..22 } else { 0..2 };
-    for _ in 0..2 {
-        assert!((0..4).all(|_| measure_iteration_us(false) < 2));
-        assert!((0..4).all(|_| delay_range.contains(&measure_iteration_us(false))));
-        assert!(measure_iteration_us(true) < 2);
-    }
-    let delay_count = (0..128)
-        .filter(|_| measure_iteration_us(false) >= 2)
-        .count();
-    assert_eq!(delay_count, if has_multiple_cpus() { 120 } else { 0 });
-}
-
-#[test]
-fn blocking_waits_do_not_trigger_coalescing_delay() {
-    let port = Port::new().unwrap();
-    freeze_clock();
-    CLOCK_STEP.set(Duration::from_nanos(100));
-    let waker = port.waker();
-    let _guard = intercept(Call::NtRemoveIoCompletionEx, move |args| {
-        // SAFETY: `args[4]` is the `Timeout` pointer, which is null or valid during the call.
-        if unsafe { ptr::with_exposed_provenance::<i64>(args[4]).as_ref() } != Some(&0) {
-            waker.wake();
-        }
-        None
-    });
-    for _ in 0..8 {
-        let start = CLOCK_OFFSET.get();
-        port.note_receive();
-        run_iteration(&port, Duration::from_secs(10));
-        assert!((CLOCK_OFFSET.get() - start).as_micros() < 5);
-    }
 }
 
 #[test]

@@ -50,9 +50,6 @@ pub struct Loop {
     /// Other threads write it, so Rust never reads it.
     pending_wakeups: Cell<u32>,
 
-    #[cfg(windows)]
-    pub(crate) has_sent: Cell<i32>,
-
     /// A `Box<Rc<Port>>`.
     #[cfg(windows)]
     pub(crate) port: Cell<*mut c_void>,
@@ -104,7 +101,7 @@ const _: () = {
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(offset_of!(Loop, num_polls) == size_of::<InternalLoopData>());
-    assert!(offset_of!(Loop, port) == offset_of!(Loop, num_polls) + 24);
+    assert!(offset_of!(Loop, port) == offset_of!(Loop, num_polls) + 16);
     assert!(size_of::<Loop>() == (offset_of!(Loop, port) + 8).next_multiple_of(16));
 };
 

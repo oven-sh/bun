@@ -427,8 +427,6 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             JSC::Options::useWasmMemory64() = false;
             // Node.js defaults Error.stackTraceLimit to 10.
             JSC::Options::defaultErrorStackTraceLimit() = DEFAULT_ERROR_STACK_TRACE_LIMIT;
-            // GC, JIT and Wasm keep their own threads until the shared pool is measured in Bun. WebKit/WebKit@6a719e0b40 removes the choice. BUN_JSC_useSharedHelperThreadPool=1 turns the pool on.
-            JSC::Options::useSharedHelperThreadPool() = false;
             // As in Node, where V8's --js-nonextensible-applies-to-private is off: a frozen object takes a private name. BUN_JSC_useNonExtensibleAppliesToPrivate=1 turns the rule on, but not in a compiled executable.
             JSC::Options::useNonExtensibleAppliesToPrivate() = false;
 #if OS(WINDOWS)
@@ -447,14 +445,13 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             if (oneShotStartup) {
                 // One-shot invocations (`bun -e ...` / `bun --print ...`) run a
                 // trivial amount of JavaScript and then exit; they never reach a
-                // long-running event loop. Creating the JSC worker threads that
-                // VM construction otherwise spawns eagerly — the concurrent JIT
-                // worklist thread and the Heap parallel-marking helpers — is pure
-                // overhead here (clone3 + faulting fresh thread stacks) and none
+                // long-running event loop. The first compile and the first
+                // collection otherwise ask JSC's helper pool for threads, which is
+                // pure overhead here (clone3 + faulting fresh thread stacks): none
                 // of those threads do useful work before the process exits. Run
-                // the DFG/FTL on the executing thread and use a single GC marker.
-                // A `BUN_JSC_<option>` environment override below can still flip
-                // either knob back on for debugging.
+                // the DFG/FTL on the executing thread and use a single GC marker,
+                // so that nothing asks the pool. A `BUN_JSC_<option>` environment
+                // override below can still flip either knob back on for debugging.
                 JSC::Options::useConcurrentJIT() = false;
                 JSC::Options::numberOfGCMarkers() = 1;
             }

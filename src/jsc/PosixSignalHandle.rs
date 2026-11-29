@@ -279,5 +279,12 @@ extern "C" fn Bun__ensureSignalHandler() {
                 boxed,
             ))));
         }
+        // A macro can wait for a signal that it listens for.
+        #[cfg(unix)]
+        if let Some(caller) = VirtualMachine::get_or_null()
+            && core::ptr::eq(caller, vm)
+        {
+            caller.event_loop().signal_handler.set(handler.get());
+        }
     }
 }

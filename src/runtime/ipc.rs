@@ -883,9 +883,6 @@ struct WindowsState {
     /// An ACK or NACK that arrived before the write of its handle reported completion.
     deferred_ack_nack: Cell<Option<AckNack>>,
     try_close_after_write: Cell<bool>,
-    /// Messages sent since microtasks last drained.
-    burst_message_count: Cell<u32>,
-    is_flush_scheduled: Cell<bool>,
     /// The parent process. Only set in a child.
     parent: core::cell::OnceCell<(u32, std::os::windows::io::OwnedHandle)>,
 }
@@ -1091,8 +1088,6 @@ impl SendQueue {
                 inflight_write_len: Cell::new(None),
                 try_close_after_write: Cell::new(false),
                 deferred_ack_nack: Cell::new(None),
-                burst_message_count: Cell::new(0),
-                is_flush_scheduled: Cell::new(false),
                 parent: core::cell::OnceCell::new(),
             },
         });
@@ -1135,9 +1130,6 @@ impl SendQueue {
         #[cfg(windows)]
         {
             let _ = reason;
-            if from != CloseFrom::Deinit {
-                self.flush_deferred_write();
-            }
             self.windows.reader.pause();
             if self.windows.inflight_write_len.get().is_some() && from != CloseFrom::Deinit {
                 log!("SendQueue#closeSocket -> mark ready for close");
@@ -1164,7 +1156,6 @@ impl SendQueue {
         log!("SendQueue#_socketClosed");
         #[cfg(windows)]
         {
-            self.unschedule_flush();
             self.windows.inflight_write_len.set(None);
             self.windows.reader.deinit();
             self.windows.writer.close_without_reporting(self);
@@ -1528,12 +1519,6 @@ impl SendQueue {
                 log!("IPC call continueSend() from empty item");
                 Some(reason)
             }
-            #[cfg(windows)]
-            Next::Send
-                if reason == ContinueSendReason::NewMessageAppended && self.try_defer_write() =>
-            {
-                None
-            }
             Next::Send => {
                 debug_assert!(!self.write_in_progress.get());
                 self.write_in_progress.set(true);
@@ -1722,58 +1707,6 @@ impl SendQueue {
         }
     }
 
-    /// Coalesces a burst of messages into large writes. Returns `true` if the write is left to `flush_deferred_write`.
-    #[cfg(windows)]
-    fn try_defer_write(&self) -> bool {
-        const MAX_UNCOALESCED_MESSAGES: u32 = 3;
-        const MAX_COALESCED_LEN: usize = 64 * 1024;
-        let vm = VirtualMachine::get();
-        if vm.is_inside_deferred_task_queue.get() || vm.is_shutting_down() || !self.socket_is_open()
-        {
-            return false;
-        }
-        if !self.windows.is_flush_scheduled.replace(true) {
-            for tasks in vm.deferred_tasks_of_both_loops() {
-                tasks.post_task(self.root.get().map(|root| root.cast()), Self::on_flush);
-            }
-        }
-        self.windows.burst_message_count.update(|count| count + 1);
-        if self.windows.burst_message_count.get() == MAX_UNCOALESCED_MESSAGES + 1 {
-            // A microtask checkpoint does not follow every call into script, but it follows every wait.
-            vm.wakeup();
-        }
-        let queue = self.queue.get();
-        self.windows.burst_message_count.get() > MAX_UNCOALESCED_MESSAGES
-            && queue.len() == 1
-            && queue[0].handle.is_none()
-            && queue[0].data.list.len() < MAX_COALESCED_LEN
-    }
-
-    #[cfg(windows)]
-    fn unschedule_flush(&self) {
-        if self.windows.is_flush_scheduled.take() {
-            for tasks in VirtualMachine::get().deferred_tasks_of_both_loops() {
-                tasks.unregister_task(self.root.get().map(|root| root.cast()));
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    unsafe extern "C" fn on_flush(this: *mut c_void) -> bool {
-        // SAFETY: the root of a `SendQueue`, which `socket_closed_notify` unregisters before it is freed.
-        let this = unsafe { RefPtr::init_ref(this.cast::<SendQueue>()) };
-        this.unschedule_flush();
-        this.flush_deferred_write();
-        this.windows.is_flush_scheduled.get()
-    }
-
-    #[cfg(windows)]
-    fn flush_deferred_write(&self) {
-        if self.windows.burst_message_count.take() > 0 && self.socket_is_open() {
-            self.continue_send(&self.get_global_this(), ContinueSendReason::OnWritable);
-        }
-    }
-
     #[cfg(windows)]
     pub(crate) fn parent_pid(&self) -> u32 {
         self.windows.parent.get().map_or(0, |&(pid, _)| pid)
@@ -1799,13 +1732,7 @@ impl SendQueue {
             let header_len = ipc_frame::write_header(&mut header, data.len() as u32, socket);
             let header = &header[..header_len];
             self.windows.inflight_write_len.set(Some(data.len()));
-            let writer = &self.windows.writer;
-            if VirtualMachine::get().is_inside_deferred_task_queue.get() {
-                // The nextTick queue has already drained, so complete through `on_io`, which drains it again.
-                writer.enqueue(header);
-                writer.enqueue(data);
-                let _ = writer.flush(self);
-            } else if writer.try_write(self, &[header, data]) {
+            if self.windows.writer.try_write(self, &[header, data]) {
                 self.windows.inflight_write_len.set(None);
                 return self.on_write_complete(data.len() as i32);
             }

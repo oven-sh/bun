@@ -983,14 +983,14 @@ it.each(["json", "advanced"] as const)("delivers messages while the sender is bl
     cmd: [
       bunExe(),
       "-e",
-      `for (let i = 0; i < 2; i++) process.send(i);
+      `for (let i = 0; i < 10; i++) process.send(i);
        while (!require("fs").existsSync("received")) Bun.sleepSync(1);`,
     ],
     cwd: String(dir),
     env: bunEnv,
     serialization,
     ipc() {
-      if (++count === 2) Bun.write(`${dir}/received`, "");
+      if (++count === 10) Bun.write(`${dir}/received`, "");
     },
   });
   expect(await child.exited).toBe(0);

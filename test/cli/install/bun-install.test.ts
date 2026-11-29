@@ -13,6 +13,7 @@ import {
   isLinux,
   isWindows,
   joinP,
+  libcFamily,
   MAX_PATH_BYTES,
   normalizeBunSnapshot,
   readdirSorted,
@@ -26,6 +27,7 @@ import {
   toHaveBins,
 } from "harness";
 import { connect, createServer, type AddressInfo, type Socket as NetSocket } from "net";
+import { release } from "os";
 import { basename, join, relative, resolve, sep } from "path";
 import {
   createTestContext,
@@ -17825,4 +17827,388 @@ it.concurrent("doesn't install a bun.lock folder package whose path is longer th
   expect(err).toContain("ENAMETOOLONG: folder path for package okpkg is too long");
   expect(out).not.toContain("1 package installed");
   expect(exitCode).toBe(1);
+});
+
+describe.concurrent("devEngines", () => {
+  const bunVersion = Bun.version.replace(/-debug$/, "");
+  const header = "The developer of this package has specified the following through devEngines";
+  const failure = (level: "error" | "warn", engine: string, ...details: string[]) =>
+    [`${level}: ${header}`, `Invalid devEngines.${engine}`, ...details].join("\n");
+  const laterWarning = (engine: string, ...details: string[]) =>
+    [`warn: Invalid devEngines.${engine}`, ...details].join("\n");
+
+  async function bunWith(devEngines: unknown, command: string[] = ["install"], files: Record<string, string> = {}) {
+    using dir = tempDir("dev-engines", {
+      "package.json": JSON.stringify({ name: "foo", version: "0.0.1", devEngines, dependencies: { dep: "file:./dep" } }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+      ...files,
+    });
+    const packageJsonBefore = await file(join(String(dir), "package.json")).text();
+    await using proc = spawn({
+      cmd: [bunExe(), ...command],
+      cwd: String(dir),
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return {
+      stdout,
+      stderr: stderr.replaceAll("\r\n", "\n").trim(),
+      exitCode,
+      installed: await exists(join(String(dir), "node_modules", "dep", "package.json")),
+      packageJsonChanged: (await file(join(String(dir), "package.json")).text()) !== packageJsonBefore,
+    };
+  }
+
+  async function expectPasses(devEngines: unknown) {
+    const { stderr, exitCode, installed } = await bunWith(devEngines);
+    expect(stderr).not.toContain("devEngines");
+    expect(installed).toBe(true);
+    expect(exitCode).toBe(0);
+  }
+
+  async function expectFails(devEngines: unknown, expectedStderr: string) {
+    const { stderr, exitCode, installed } = await bunWith(devEngines);
+    expect(stderr).toBe(expectedStderr);
+    expect(installed).toBe(false);
+    expect(exitCode).toBe(1);
+  }
+
+  async function expectWarns(devEngines: unknown, expectedWarning: string) {
+    const { stderr, exitCode, installed } = await bunWith(devEngines);
+    expect(stderr).toContain(expectedWarning);
+    expect(stderr).not.toContain("error:");
+    expect(installed).toBe(true);
+    expect(exitCode).toBe(0);
+  }
+
+  describe.concurrent("nothing to check", () => {
+    it("without devEngines", () => expectPasses(undefined));
+    it("with an empty devEngines", () => expectPasses({}));
+    it("with an empty array for a key", () =>
+      expectPasses({ packageManager: [], runtime: [], os: [], cpu: [], libc: [] }));
+  });
+
+  describe.concurrent("packageManager", () => {
+    it("passes for bun without a version", () => expectPasses({ packageManager: { name: "bun" } }));
+    it("passes for bun at the running version", () =>
+      expectPasses({ packageManager: { name: "bun", version: bunVersion } }));
+    it("passes for a range the running version satisfies", () =>
+      expectPasses({ packageManager: { name: "bun", version: `>=${bunVersion}` } }));
+    it("passes for a range with several comparators", () =>
+      expectPasses({ packageManager: { name: "bun", version: ">=1.0.0 <100.0.0 || 0.1.0" } }));
+
+    it("fails for a range the running version does not satisfy", () =>
+      expectFails(
+        { packageManager: { name: "bun", version: "<1.0.0" } },
+        failure(
+          "error",
+          "packageManager",
+          `Invalid semver version "<1.0.0" does not match "${bunVersion}" for "packageManager"`,
+        ),
+      ));
+    it("fails for an exact version that is not the running one", () =>
+      expectFails(
+        { packageManager: { name: "bun", version: "1.0.0" } },
+        failure(
+          "error",
+          "packageManager",
+          `Invalid semver version "1.0.0" does not match "${bunVersion}" for "packageManager"`,
+        ),
+      ));
+    it("compares a version that is not a range as a string", () =>
+      expectFails(
+        { packageManager: { name: "bun", version: "latest" } },
+        failure("error", "packageManager", `Invalid version "latest" does not match "${bunVersion}" for "packageManager"`),
+      ));
+
+    for (const name of ["npm", "pnpm", "yarn", "Bun", "bun "]) {
+      it(`fails for ${JSON.stringify(name)}`, () =>
+        expectFails(
+          { packageManager: { name } },
+          failure("error", "packageManager", `Invalid name "${name}" does not match "bun" for "packageManager"`),
+        ));
+    }
+  });
+
+  describe.concurrent("runtime", () => {
+    const nodeVersion = process.version;
+
+    it("passes for bun", () => expectPasses({ runtime: { name: "bun" } }));
+    it("passes for bun with a range the running version satisfies", () =>
+      expectPasses({ runtime: { name: "bun", version: `>=${bunVersion}` } }));
+    it("fails for bun with a range the running version does not satisfy", () =>
+      expectFails(
+        { runtime: { name: "bun", version: "<1.0.0" } },
+        failure("error", "runtime", `Invalid semver version "<1.0.0" does not match "${bunVersion}" for "runtime"`),
+      ));
+
+    it("passes for node", () => expectPasses({ runtime: { name: "node" } }));
+    it("passes for node with a range the reported Node.js version satisfies", () =>
+      expectPasses({ runtime: { name: "node", version: `>=${process.versions.node}` } }));
+    it("passes for node at the reported Node.js version", () =>
+      expectPasses({ runtime: { name: "node", version: process.versions.node } }));
+    it("fails for node with a range the reported Node.js version does not satisfy", () =>
+      expectFails(
+        { runtime: { name: "node", version: "<1.0.0" } },
+        failure("error", "runtime", `Invalid semver version "<1.0.0" does not match "${nodeVersion}" for "runtime"`),
+      ));
+
+    for (const name of ["deno", "Node", "nodejs"]) {
+      it(`fails for ${JSON.stringify(name)}`, () =>
+        expectFails(
+          { runtime: { name } },
+          failure("error", "runtime", `Invalid name "${name}" does not match "bun" for "runtime"`),
+        ));
+    }
+  });
+
+  describe.concurrent("os", () => {
+    it("passes for the running platform", () => expectPasses({ os: { name: process.platform } }));
+    it("passes for the running platform at its release", () =>
+      expectPasses({ os: { name: process.platform, version: release() } }));
+    const other = process.platform === "aix" ? "sunos" : "aix";
+    it("fails for another platform", () =>
+      expectFails(
+        { os: { name: other } },
+        failure("error", "os", `Invalid name "${other}" does not match "${process.platform}" for "os"`),
+      ));
+  });
+
+  describe.concurrent("cpu", () => {
+    it("passes for the running architecture", () => expectPasses({ cpu: { name: process.arch } }));
+    const other = process.arch === "s390x" ? "ppc64" : "s390x";
+    it("fails for another architecture", () =>
+      expectFails(
+        { cpu: { name: other } },
+        failure("error", "cpu", `Invalid name "${other}" does not match "${process.arch}" for "cpu"`),
+      ));
+  });
+
+  describe.concurrent("libc", () => {
+    it.skipIf(!isLinux)("passes for the running libc on Linux", () => expectPasses({ libc: { name: libcFamily } }));
+    const other = libcFamily === "glibc" ? "musl" : "glibc";
+    it.skipIf(!isLinux)("fails for another libc on Linux", () =>
+      expectFails(
+        { libc: { name: other } },
+        failure("error", "libc", `Invalid name "${other}" does not match "${libcFamily}" for "libc"`),
+      ));
+    it.skipIf(isLinux)("cannot be determined outside Linux, whatever onFail says", () =>
+      expectFails({ libc: { name: "glibc", onFail: "ignore" } }, `error: Unable to determine "name" for "libc"`));
+  });
+
+  describe.concurrent("onFail", () => {
+    const npm = (onFail?: unknown) => ({ packageManager: { name: "npm", onFail } });
+    const npmDetail = `Invalid name "npm" does not match "bun" for "packageManager"`;
+
+    it("defaults to error", () => expectFails(npm(), failure("error", "packageManager", npmDetail)));
+    it("error stops the command", () => expectFails(npm("error"), failure("error", "packageManager", npmDetail)));
+    it("download is error", () => expectFails(npm("download"), failure("error", "packageManager", npmDetail)));
+    it("warn prints a warning and continues", () => expectWarns(npm("warn"), failure("warn", "packageManager", npmDetail)));
+    it("ignore prints nothing and continues", () => expectPasses(npm("ignore")));
+    it("does not affect a key that passes", () => expectPasses({ packageManager: { name: "bun", onFail: "error" } }));
+
+    it("prints every warning, with the header once, in the order of the keys", async () => {
+      const { stderr, exitCode, installed } = await bunWith({
+        runtime: { name: "deno", onFail: "warn" },
+        packageManager: { name: "npm", onFail: "warn" },
+      });
+      expect(stderr).toContain(
+        [
+          failure("warn", "runtime", `Invalid name "deno" does not match "bun" for "runtime"`),
+          laterWarning("packageManager", npmDetail),
+        ].join("\n"),
+      );
+      expect(stderr).not.toContain("error:");
+      expect(installed).toBe(true);
+      expect(exitCode).toBe(0);
+    });
+
+    it("prints the warnings before the error", () =>
+      expectFails(
+        {
+          packageManager: { name: "npm" },
+          runtime: { name: "deno", onFail: "warn" },
+        },
+        [
+          failure("warn", "runtime", `Invalid name "deno" does not match "bun" for "runtime"`),
+          failure("error", "packageManager", npmDetail),
+        ].join("\n"),
+      ));
+
+    it("prints only the first error", () =>
+      expectFails(
+        {
+          packageManager: { name: "npm" },
+          runtime: { name: "deno" },
+        },
+        failure("error", "packageManager", npmDetail),
+      ));
+  });
+
+  describe.concurrent("an array of entries", () => {
+    it("passes if any entry matches", () =>
+      expectPasses({ packageManager: [{ name: "npm" }, { name: "bun" }], runtime: [{ name: "deno" }, { name: "node" }] }));
+    it("passes if a later entry matches the version", () =>
+      expectPasses({
+        packageManager: [
+          { name: "bun", version: "<1.0.0" },
+          { name: "bun", version: `>=${bunVersion}` },
+        ],
+      }));
+
+    it("fails with the reason of every entry if none matches", () =>
+      expectFails(
+        { packageManager: [{ name: "npm" }, { name: "bun", version: "<1.0.0" }] },
+        failure(
+          "error",
+          "packageManager",
+          `Invalid name "npm" does not match "bun" for "packageManager"`,
+          `Invalid semver version "<1.0.0" does not match "${bunVersion}" for "packageManager"`,
+        ),
+      ));
+
+    it("takes onFail from the last entry", async () => {
+      await expectWarns(
+        { packageManager: [{ name: "npm" }, { name: "pnpm", onFail: "warn" }] },
+        failure(
+          "warn",
+          "packageManager",
+          `Invalid name "npm" does not match "bun" for "packageManager"`,
+          `Invalid name "pnpm" does not match "bun" for "packageManager"`,
+        ),
+      );
+      await expectFails(
+        { packageManager: [{ name: "npm", onFail: "warn" }, { name: "pnpm" }] },
+        failure(
+          "error",
+          "packageManager",
+          `Invalid name "npm" does not match "bun" for "packageManager"`,
+          `Invalid name "pnpm" does not match "bun" for "packageManager"`,
+        ),
+      );
+      await expectPasses({ packageManager: [{ name: "npm", onFail: "error" }, { name: "pnpm", onFail: "ignore" }] });
+    });
+  });
+
+  describe.concurrent("an invalid devEngines is an error whatever onFail says", () => {
+    const invalid: [string, unknown, string][] = [
+      ["an array", [{ name: "bun" }], `Invalid non-object value for "devEngines"`],
+      ["a string", "bun", `Invalid non-object value for "devEngines"`],
+      ["null", null, `Invalid non-object value for "devEngines"`],
+      ["an unknown key", { bun: { name: "bun" } }, `Invalid property "devEngines.bun"`],
+      ["an engines-style key", { node: ">=20" }, `Invalid property "devEngines.node"`],
+      ["a string entry", { runtime: "bun" }, `Invalid non-object value for "runtime"`],
+      ["a null entry", { runtime: null }, `Invalid non-object value for "runtime"`],
+      ["a nested array", { runtime: [[{ name: "bun" }]] }, `Invalid non-object value for "runtime"`],
+      [
+        "an unknown property",
+        { runtime: { name: "bun", onFail: "ignore", range: ">=1" } },
+        `Invalid property "range" for "runtime"`,
+      ],
+      ["a missing name", { runtime: { version: ">=1", onFail: "ignore" } }, `Missing "name" property for "runtime"`],
+      [
+        "a name that is not a string",
+        { runtime: { name: 1, onFail: "ignore" } },
+        `Invalid non-string value for "name" within "runtime"`,
+      ],
+      [
+        "an onFail that is not a string",
+        { runtime: { name: "bun", onFail: true } },
+        `Invalid non-string value for "onFail" within "runtime"`,
+      ],
+      [
+        "an unknown onFail",
+        { runtime: { name: "bun", onFail: "sometimes" } },
+        `Invalid onFail value "sometimes" for "runtime"`,
+      ],
+      [
+        "a version that is not a string",
+        { runtime: { name: "bun", version: 1, onFail: "ignore" } },
+        `Invalid non-string value for "version" within "runtime"`,
+      ],
+      [
+        "an invalid entry beside one that matches",
+        { packageManager: [{ name: "bun" }, { name: "npm", onFail: "never" }] },
+        `Invalid onFail value "never" for "packageManager"`,
+      ],
+    ];
+    for (const [what, devEngines, message] of invalid) {
+      it(`with ${what}`, () => expectFails(devEngines, `error: ${message}`));
+    }
+  });
+
+  describe.concurrent("commands", () => {
+    const npmFailure = failure(
+      "error",
+      "packageManager",
+      `Invalid name "npm" does not match "bun" for "packageManager"`,
+    );
+
+    it.each([
+      [["install"]],
+      [["i"]],
+      [["add", "file:./other"]],
+      [["remove", "dep"]],
+      [["update"]],
+    ])("bun %j checks before it changes anything", async command => {
+      const { stderr, exitCode, installed, packageJsonChanged } = await bunWith({ packageManager: { name: "npm" } }, command, {
+        "other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
+      });
+      expect(stderr).toBe(npmFailure);
+      expect(installed).toBe(false);
+      expect(packageJsonChanged).toBe(false);
+      expect(exitCode).toBe(1);
+    });
+
+    it("checks before it reads the lockfile", async () => {
+      const { stderr, exitCode, installed } = await bunWith({ packageManager: { name: "npm" } }, ["install"], {
+        "bun.lock": "{ this is not a lockfile",
+      });
+      expect(stderr).toBe(npmFailure);
+      expect(installed).toBe(false);
+      expect(exitCode).toBe(1);
+    });
+
+    it("checks the package.json above a directory that has none", async () => {
+      using dir = tempDir("dev-engines-subdir", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+        "sub/.keep": "",
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "install"],
+        cwd: join(String(dir), "sub"),
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure);
+      expect(exitCode).toBe(1);
+    });
+
+    it("bun add -g does not check the package.json of the cwd", async () => {
+      using dir = tempDir("dev-engines-global", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+        "other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
+        "global/.keep": "",
+        "bin/.keep": "",
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "add", "-g", `file:${join(String(dir), "other")}`],
+        cwd: String(dir),
+        env: {
+          ...env,
+          BUN_INSTALL_GLOBAL_DIR: join(String(dir), "global"),
+          BUN_INSTALL_BIN: join(String(dir), "bin"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).not.toContain("devEngines");
+      expect(exitCode).toBe(0);
+    });
+  });
 });

@@ -387,3 +387,81 @@ describe.concurrent.each([
     expect(exitCode).toBe(0);
   });
 });
+
+describe.concurrent("devEngines", () => {
+  const header = "The developer of this package has specified the following through devEngines";
+  const npmDetail = `Invalid name "npm" does not match "bun" for "packageManager"`;
+  const npmFailure = (level: "error" | "warn") =>
+    [`${level}: ${header}`, "Invalid devEngines.packageManager", npmDetail].join("\n");
+
+  async function runScript(devEngines: unknown, command: string[] = ["run", "hello"], cwd = "") {
+    using dir = tempDir("run-dev-engines", {
+      "package.json": JSON.stringify({ name: "foo", devEngines, scripts: { hello: "echo ran" } }),
+      "nested/package.json": JSON.stringify({ name: "nested", scripts: { hello: "echo nested ran" } }),
+      "plain/.keep": "",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...command],
+      cwd: join(String(dir), cwd),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: stderr.replaceAll("\r\n", "\n").trim(), exitCode };
+  }
+
+  test("a script runs when devEngines passes", async () => {
+    const { stdout, stderr, exitCode } = await runScript({
+      packageManager: { name: "bun" },
+      runtime: [{ name: "node" }, { name: "bun" }],
+    });
+    expect(stdout).toBe("ran\n");
+    expect(stderr).not.toContain("devEngines");
+    expect(exitCode).toBe(0);
+  });
+
+  for (const command of [["run", "hello"], ["hello"], ["run", "--silent", "hello"]]) {
+    test(`bun ${command.join(" ")} does not run the script when devEngines fails`, async () => {
+      const { stdout, stderr, exitCode } = await runScript({ packageManager: { name: "npm" } }, command);
+      expect(stdout).toBe("");
+      expect(stderr).toBe(npmFailure("error"));
+      expect(exitCode).toBe(1);
+    });
+  }
+
+  test("a script runs after the warning when onFail is warn", async () => {
+    const { stdout, stderr, exitCode } = await runScript({ packageManager: { name: "npm", onFail: "warn" } });
+    expect(stdout).toBe("ran\n");
+    expect(stderr).toStartWith(npmFailure("warn"));
+    expect(exitCode).toBe(0);
+  });
+
+  test("a script runs silently when onFail is ignore", async () => {
+    const { stdout, stderr, exitCode } = await runScript({ packageManager: { name: "npm", onFail: "ignore" } });
+    expect(stdout).toBe("ran\n");
+    expect(stderr).not.toContain("devEngines");
+    expect(exitCode).toBe(0);
+  });
+
+  test("an invalid devEngines stops the script", async () => {
+    const { stdout, stderr, exitCode } = await runScript({ bun: { name: "bun" } });
+    expect(stdout).toBe("");
+    expect(stderr).toBe(`error: Invalid property "devEngines.bun"`);
+    expect(exitCode).toBe(1);
+  });
+
+  test("the package.json that has the script is the one checked", async () => {
+    const { stdout, stderr, exitCode } = await runScript({ packageManager: { name: "npm" } }, ["run", "hello"], "nested");
+    expect(stdout).toBe("nested ran\n");
+    expect(stderr).not.toContain("devEngines");
+    expect(exitCode).toBe(0);
+  });
+
+  test("a directory without a package.json checks the one above it", async () => {
+    const { stdout, stderr, exitCode } = await runScript({ packageManager: { name: "npm" } }, ["run", "hello"], "plain");
+    expect(stdout).toBe("");
+    expect(stderr).toBe(npmFailure("error"));
+    expect(exitCode).toBe(1);
+  });
+});

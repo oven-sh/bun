@@ -2045,14 +2045,6 @@ impl VirtualMachine {
         }
     }
 
-    /// For a task that has to run whether or not a macro starts or returns first.
-    #[cfg(windows)]
-    pub fn deferred_tasks_of_both_loops(
-        &self,
-    ) -> [&crate::DeferredTaskQueue::DeferredTaskQueue; 2] {
-        [&self.regular_event_loop, &self.macro_event_loop].map(|it| &it.deferred_tasks)
-    }
-
     fn run_deferred_tasks(&self) {
         if !self.is_inside_deferred_task_queue.get() {
             let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
@@ -4272,7 +4264,8 @@ impl VirtualMachine {
         // the JSC module loader registry.
         self.global().reload().expect("Failed to reload");
         // An unhandled error stops all timers. The next run starts them again, without those of the failed run.
-        let timers_ran = self.timers_ran_after_error.take();
+        // On Windows they fire, error or not.
+        let timers_ran = self.timers_ran_after_error.take() || cfg!(windows);
         let cancel = if self.unhandled_error_counter.take() == 0 {
             CancelHotRunTimers::None
         } else {

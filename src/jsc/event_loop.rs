@@ -1244,24 +1244,25 @@ impl EventLoop {
 
         if !loop_.is_active() {
             self.hold_forever_poll(loop_);
-            #[cfg(windows)]
-            if vm.is_event_loop_alive() {
-                return;
-            }
         }
 
-        vm.gc_controller.process_gc_timer();
-        // An earlier tick may have consumed the wakeup of a queued task, so don't park while one is queued.
-        let sec = if self.has_pending_tasks() { 0 } else { 1 };
-        // `tick()` below can start work (e.g. a --hot reload) whose only wake
-        // source is a cross-thread `wakeup()`; bound the park, same as the GC
-        // timerfd used to.
-        loop_.tick_with_timeout(
-            Some(&bun_core::Timespec { sec, nsec: 0 }),
-            uws::NOW_NS_UNKNOWN,
-        );
+        if cfg!(windows) {
+            // An unhandled error does not stop the timers.
+            self.auto_tick_active();
+        } else {
+            vm.gc_controller.process_gc_timer();
+            // An earlier tick may have consumed the wakeup of a queued task, so don't park while one is queued.
+            let sec = if self.has_pending_tasks() { 0 } else { 1 };
+            // `tick()` below can start work (e.g. a --hot reload) whose only wake
+            // source is a cross-thread `wakeup()`; bound the park, same as the GC
+            // timerfd used to.
+            loop_.tick_with_timeout(
+                Some(&bun_core::Timespec { sec, nsec: 0 }),
+                uws::NOW_NS_UNKNOWN,
+            );
+            vm.on_after_event_loop();
+        }
 
-        vm.on_after_event_loop();
         self.tick_concurrent();
         self.tick();
     }

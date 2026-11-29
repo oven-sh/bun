@@ -4106,12 +4106,7 @@ describe.each(["TLSv1.2", "TLSv1.3"] as const)("server names after close() (%s)"
   });
 
   // In a process of its own: a count taken here would include what earlier tests left for the GC.
-  const printRetainer = `--preload=${join(import.meta.dir, "fixtures", "print-context-retainer.cjs")}`;
-  it.each([
-    ["", [], {}],
-    [" (prints the retainer)", [printRetainer], {}],
-    [" (prints the retainer, from the last round)", [printRetainer], { CAPTURE_IN_GC: "1" }],
-  ] as const)("the names last as long as the connections, and no longer%s", async (_, flags, env) => {
+  it("the names last as long as the connections, and no longer", async () => {
     const script = `
       const { sslCtxLiveCount } = require("bun:internal-for-testing");
       const net = require("node:net"), tls = require("node:tls"), { once } = require("node:events");
@@ -4164,8 +4159,7 @@ describe.each(["TLSv1.2", "TLSv1.3"] as const)("server names after close() (%s)"
       result.left = sslCtxLiveCount() - before;
       console.log(JSON.stringify(result));
     `;
-    const cmd = [bunExe(), ...flags, "-e", script];
-    await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stdout: "pipe", stderr: "pipe" });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stderr, result: JSON.parse(stdout || "null") }).toEqual({
       stderr: "",

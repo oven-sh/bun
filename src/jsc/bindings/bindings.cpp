@@ -5642,6 +5642,11 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
     return vm->heap.sizeAfterLastFullCollection();
 }
 
+void JSC__VM__sanitizeStack(JSC::VM* vm)
+{
+    JSC::sanitizeStackForVM(*vm);
+}
+
 NEVER_INLINE bool JSC__JSValue__isTerminationException(JSC::EncodedJSValue JSValue0)
 {
     JSC::Exception* exception = dynamicDowncast<JSC::Exception>(JSC::JSValue::decode(JSValue0));

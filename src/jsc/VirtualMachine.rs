@@ -365,6 +365,8 @@ pub struct VirtualMachine {
     pub timers_ran_after_error: Cell<bool>,
 
     pub aggressive_garbage_collection: Cell<GCLevel>,
+    /// Since the last `on_after_event_loop`.
+    has_collected_from_js: Cell<bool>,
 
     pub module_loader: ModuleLoader::ModuleLoader,
     /// Kept between calls of `Bun.TOML.parse` and its siblings.
@@ -1589,6 +1591,10 @@ impl VirtualMachine {
     }
 
     pub fn on_after_event_loop(&self) {
+        // The frames between here and JS leave slots unwritten. What is in them must not outlast the `Bun.gc(true)` of later turns.
+        if self.has_collected_from_js.take() {
+            self.jsc_vm().sanitize_stack();
+        }
         #[cfg(not(windows))]
         if let Some(cb) = self.after_event_loop_callback.take() {
             let ctx = self.after_event_loop_callback_ctx.take();
@@ -1733,6 +1739,7 @@ impl VirtualMachine {
     pub fn garbage_collect_from_js(&self, sync: bool) -> usize {
         let size = self.garbage_collect(sync);
         if sync {
+            self.has_collected_from_js.set(true);
             bun_core::Global::mimalloc_cleanup(true);
         }
         size
@@ -3056,6 +3063,7 @@ impl VirtualMachine {
             hot_run_failed: Cell::new(false),
             timers_ran_after_error: Cell::new(false),
             aggressive_garbage_collection: Default::default(),
+            has_collected_from_js: Cell::new(false),
             module_loader: Default::default(),
             text_format_arena: Cell::new(None),
             gc_controller: Default::default(),

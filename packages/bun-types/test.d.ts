@@ -67,10 +67,9 @@ declare module "bun:test" {
      *
      * If the module is already loaded and `factory` returns a promise that is
      * still pending, the exports are overwritten once it settles and the
-     * returned promise resolves after that. A promise is also returned,
-     * whatever `factory` returns, if the module is imported but hasn't run yet
-     * and has to wait for a top-level `await`, its own or one in a module it
-     * imports. Otherwise nothing is returned.
+     * returned promise resolves after that. A promise can also be returned
+     * when `factory` is synchronous, if the update can't finish before the
+     * call returns. Don't rely on the return value being `undefined`.
      *
      * @param id module ID to mock
      * @param factory a function returning an object used as the exports of the mocked module. It receives a function
@@ -450,6 +449,8 @@ declare module "bun:test" {
      * Without a factory, the module is replaced with the file of the same name in a `__mocks__` directory. If there
      * isn't one, it's replaced with a copy of the module where every function is a mock. With `{ spy: true }`, the
      * functions keep their implementation.
+     *
+     * A promise is returned in the same cases as for `mock.module()`.
      *
      * @example
      * ```ts

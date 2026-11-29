@@ -426,6 +426,9 @@ pub struct Job<C: OwnedJob> {
     /// What [`Running::finish`] queues on the JS thread.
     concurrent_task: ConcurrentTask,
     _keep_alive: JsKeepAlive,
+    /// `None` selects the [`WorkPool`].
+    #[cfg(windows)]
+    pool: Option<&'static FifoPool>,
     off: C::OffThread,
     js: C::Js,
 }
@@ -455,6 +458,24 @@ impl<C: OwnedJob> Job<C> {
         js: C::Js,
         shared: C::Shared,
     ) -> UnscheduledJob {
+        Self::create_with(cx, off, js, shared, false)
+    }
+
+    /// Like [`create`](Self::create). On Windows, a job that `can_block` indefinitely is for the device pool.
+    #[track_caller]
+    #[cfg_attr(not(windows), expect(unused_variables))]
+    pub fn create_with(
+        cx: &JsThread<'_>,
+        off: C::OffThread,
+        js: C::Js,
+        shared: C::Shared,
+        can_block: bool,
+    ) -> UnscheduledJob {
+        #[cfg(windows)]
+        let pool = match can_block {
+            true => Some(&DEVICE_POOL),
+            false => C::IS_FILE_IO.then(FilePool::get),
+        };
         let job = heap::into_raw(Box::new(Self {
             header: JobHeader {
                 // SAFETY: (this and the entry below) the erased dispatchers are
@@ -488,6 +509,8 @@ impl<C: OwnedJob> Job<C> {
             },
             concurrent_task: ConcurrentTask::default(),
             _keep_alive: JsKeepAlive::active(),
+            #[cfg(windows)]
+            pool,
             off,
             js,
         }));
@@ -499,7 +522,7 @@ impl<C: OwnedJob> Job<C> {
             UnscheduledJob {
                 task: &raw mut (*job).pooled.task,
                 #[cfg(windows)]
-                pool: C::IS_FILE_IO.then(FilePool::get),
+                pool,
             }
         }
     }
@@ -553,7 +576,6 @@ impl<C: OwnedJob> Job<C> {
 #[must_use = "a job must be scheduled"]
 pub struct UnscheduledJob {
     task: *mut WorkPoolTask,
-    /// `None` selects the [`WorkPool`].
     #[cfg(windows)]
     pool: Option<&'static FifoPool>,
 }
@@ -578,28 +600,10 @@ impl UnscheduledJob {
         self.task
     }
 
-    /// See [`FifoPool::schedule_continuation`].
-    #[cfg(windows)]
-    pub fn schedule_as_continuation(self) {
-        match self.pool {
-            // SAFETY: as in `schedule`.
-            Some(pool) => unsafe { pool.schedule_continuation(self.task) },
-            None => self.schedule(),
-        }
-    }
-
     #[cfg(windows)]
     pub fn run_inline(self) {
         // SAFETY: `task` belongs to a live job, and consuming `self` makes this its only run.
         unsafe { ((*self.task).callback)(self.task) };
-    }
-
-    #[cfg(windows)]
-    pub fn use_device_pool(mut self, can_block: bool) -> Self {
-        if can_block {
-            self.pool = Some(&DEVICE_POOL);
-        }
-        self
     }
 }
 
@@ -658,6 +662,32 @@ impl<C: OwnedJob> Running<C> {
         // SAFETY: nothing else touches the node of a job that is not finished, and `task` owns the job.
         let node = unsafe { ConcurrentTask::in_place(&raw mut (*job).concurrent_task, task) };
         self.ticket.post(node);
+    }
+    /// [`finish`](Self::finish), then schedules `next`. The last action of a job that its pool has called.
+    #[cfg(windows)]
+    pub fn finish_before(self, next: Option<UnscheduledJob>) {
+        // SAFETY: see `Unfinished`.
+        let pool = unsafe { (*self.job.0).pool };
+        self.finish();
+        let Some(next) = next else { return };
+        match pool.zip(next.pool) {
+            // SAFETY: as in `UnscheduledJob::schedule`.
+            Some((pool, next_pool)) if core::ptr::eq(pool, next_pool) => unsafe {
+                pool.schedule_before_return(next.task);
+            },
+            _ => next.schedule(),
+        }
+    }
+    /// Calls `then` on the device pool, where it can block indefinitely.
+    #[cfg(windows)]
+    pub fn continue_on_device_pool(self, then: impl FnOnce(Self) + Send + 'static) {
+        // SAFETY: see `Unfinished`.
+        let pool = unsafe { (*self.job.0).pool.replace(&DEVICE_POOL) };
+        if pool.is_some_and(|pool| core::ptr::eq(pool, &raw const DEVICE_POOL)) {
+            then(self);
+        } else {
+            DEVICE_POOL.go(move || then(self));
+        }
     }
 }
 

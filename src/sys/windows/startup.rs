@@ -87,5 +87,5 @@ pub fn register_inherited_descriptors() {
     let inherited_count = crt_descriptors::handles(inherited_descriptors()).count();
     (0..inherited_count.max(3) as i32)
         .filter(|&fd| Fd::from_crt(fd).native() != INVALID_HANDLE_VALUE)
-        .for_each(fd_table::register);
+        .for_each(|fd| fd_table::register(fd, false));
 }

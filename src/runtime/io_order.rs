@@ -5,10 +5,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bun_collections::ArrayHashMap;
+use bun_core::Stdio;
 use bun_iocp::PendingWrite;
 use bun_jsc::JsThread;
 use bun_jsc::job::UnscheduledJob;
-use bun_sys::windows::{QueuedWrite, ReadOrigin};
+use bun_sys::windows::{Device, QueuedWrite, ReadOrigin};
 use bun_sys::{self as sys, Fd, File};
 use bun_threading::Guarded;
 
@@ -41,6 +42,12 @@ impl Key {
     }
 }
 
+pub(crate) enum Access {
+    /// Later reads of the device wait for it.
+    Write(Option<Arc<Device>>),
+    Other,
+}
+
 #[derive(Default)]
 struct JobQueue {
     /// The jobs behind the scheduled one. `None` while no job is scheduled.
@@ -65,10 +72,10 @@ impl IoOrder {
     }
 }
 
-/// Holds back the later jobs of a key. Dropping it schedules the next one after the current task returns.
+/// Holds back the later jobs of a key. Dropping it schedules the next one.
 pub(crate) struct OrderGuard {
-    queue: Arc<JobQueue>,
-    schedule_next: fn(UnscheduledJob),
+    /// `None` once released.
+    queue: Option<Arc<JobQueue>>,
     pending_write: Option<PendingWrite>,
     _queued_write: Option<QueuedWrite>,
 }
@@ -78,19 +85,22 @@ impl OrderGuard {
     pub(crate) fn enqueue_job(
         cx: &JsThread<'_>,
         key: Key,
-        is_write: bool,
+        access: Access,
         create_job: impl FnOnce(OrderGuard) -> UnscheduledJob,
     ) {
         let io_order = &crate::jsc_hooks::runtime_state_of(cx.vm()).io_order;
         let queue = io_order.get_or_create_queue(key);
+        let (pending_write, queued_write) = match access {
+            Access::Write(device) => (
+                Some(cx.vm().uws_loop().port().add_pending_write()),
+                device.map(QueuedWrite::new),
+            ),
+            Access::Other => (None, None),
+        };
         let job = create_job(OrderGuard {
-            queue: Arc::clone(&queue),
-            schedule_next: UnscheduledJob::schedule_as_continuation,
-            pending_write: is_write.then(|| cx.vm().uws_loop().port().add_pending_write()),
-            _queued_write: match key {
-                Key::Device(origin) if is_write => QueuedWrite::new(origin),
-                _ => None,
-            },
+            queue: Some(Arc::clone(&queue)),
+            pending_write,
+            _queued_write: queued_write,
         });
         let mut waiting = queue.waiting.lock();
         if let Some(jobs) = &mut *waiting {
@@ -103,42 +113,60 @@ impl OrderGuard {
 
     /// For a task that is about to block: the next job does not wait for it to return.
     pub(crate) fn release_early(mut self) -> Option<PendingWrite> {
-        self.schedule_next = UnscheduledJob::schedule;
         self.pending_write.take()
+    }
+
+    /// Returns the next job, for [`Running::finish_before`](bun_jsc::job::Running::finish_before).
+    pub(crate) fn release(mut self) -> Option<UnscheduledJob> {
+        self.take_next()
+    }
+
+    fn take_next(&mut self) -> Option<UnscheduledJob> {
+        let queue = self.queue.take()?;
+        let mut waiting = queue.waiting.lock();
+        let next = waiting.as_mut().and_then(VecDeque::pop_front);
+        if next.is_none() {
+            *waiting = None;
+        }
+        next
     }
 }
 
 impl Drop for OrderGuard {
     fn drop(&mut self) {
-        let mut waiting = self.queue.waiting.lock();
-        let Some(next) = waiting.as_mut().and_then(VecDeque::pop_front) else {
-            *waiting = None;
-            return;
-        };
-        drop(waiting);
-        (self.schedule_next)(next);
+        if let Some(next) = self.take_next() {
+            next.schedule();
+        }
     }
 }
 
 /// A job's reference to a caller-supplied descriptor. A duplicate stays open after the caller closes its own.
 pub(crate) enum RetainedFile {
-    Duplicate { file: File, origin: ReadOrigin },
+    Duplicate {
+        file: File,
+        /// `None` for a disk file.
+        origin: Option<ReadOrigin>,
+    },
     Borrowed(Fd),
 }
 
 impl RetainedFile {
     pub(crate) fn new(fd: Fd) -> Self {
-        if let Some(tag) = fd.stdio_tag() {
-            if tag == bun_core::Stdio::StdIn {
-                sys::windows::named_pipe::mark_concurrent_reader();
-            }
+        let tag = fd.stdio_tag();
+        let device = match tag {
+            None | Some(Stdio::StdIn) => sys::windows::find_device(fd),
+            Some(Stdio::StdOut | Stdio::StdErr) => None,
+        };
+        if let Some(device) = &device {
+            device.mark_concurrent_reader();
+        }
+        if tag.is_some() {
             return Self::Borrowed(fd);
         }
-        let origin = ReadOrigin::new(fd);
         match sys::dup(fd) {
             Ok(duplicate) => Self::Duplicate {
                 file: File::from_fd(duplicate),
-                origin,
+                origin: device.map(ReadOrigin::new),
             },
             // A bad descriptor is reported by the job's own system call.
             Err(_) => {
@@ -147,12 +175,15 @@ impl RetainedFile {
         }
     }
 
-    /// For `io` that can block on a read of this file.
-    pub(crate) fn run_blocking<T>(&self, io: impl FnOnce() -> T) -> T {
+    pub(crate) fn origin(&self) -> Option<&ReadOrigin> {
         match self {
-            Self::Duplicate { origin, .. } => origin.run(io),
-            Self::Borrowed(_) => io(),
+            Self::Duplicate { origin, .. } => origin.as_ref(),
+            Self::Borrowed(_) => None,
         }
+    }
+
+    pub(crate) fn write_access(&self) -> Access {
+        Access::Write(self.origin().map(|origin| Arc::clone(origin.device())))
     }
 }
 

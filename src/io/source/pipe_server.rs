@@ -162,13 +162,28 @@ struct ConnectQueue {
     last_progress: Cell<Instant>,
 }
 
-thread_local! {
-    static CONNECT_QUEUES: RefCell<Vec<Weak<ConnectQueue>>> = const { RefCell::new(Vec::new()) };
+/// The waiting clients of one port.
+#[derive(Default)]
+pub struct ConnectQueues(RefCell<Vec<Weak<ConnectQueue>>>);
+
+impl ConnectQueues {
+    fn find(&self, path: &[u16]) -> Option<Rc<ConnectQueue>> {
+        let mut queues = self.0.borrow_mut();
+        queues.retain(|queue| queue.strong_count() > 0);
+        let mut queues = queues.iter().filter_map(Weak::upgrade);
+        queues.find(|queue| queue.inflight_wait.is_some() && queue.path == path)
+    }
+
+    fn add(&self, queue: Rc<ConnectQueue>) -> Rc<ConnectQueue> {
+        self.0.borrow_mut().push(Rc::downgrade(&queue));
+        queue
+    }
 }
 
 impl PipeConnect {
     pub fn start(
         port: &Rc<Port>,
+        queues: &ConnectQueues,
         name: &[u8],
         on_connect: impl FnOnce(sys::Result<Pipe>) + 'static,
     ) -> sys::Result<PipeConnect> {
@@ -178,10 +193,12 @@ impl PipeConnect {
             let pipe = result.map(|handle| Pipe::new_client(&pipe_port, handle));
             on_connect(pipe.map_err(|err| sys::Error::from_win32(err, Tag::connect)));
         };
-        let queue = match ConnectQueue::find(port, &path) {
+        let queue = match queues.find(&path) {
             Some(queue) => Ok(queue),
             None => match named_pipe::connect(WStr::from_slice_with_nul(&path)) {
-                Err(Win32Error::PIPE_BUSY) => ConnectQueue::new(port, path).map_err(Err),
+                Err(Win32Error::PIPE_BUSY) => ConnectQueue::new(port, path)
+                    .map(|queue| queues.add(queue))
+                    .map_err(Err),
                 result => Err(result),
             },
         };
@@ -203,17 +220,6 @@ fn connect_timeout() -> Duration {
 }
 
 impl ConnectQueue {
-    fn find(port: &Rc<Port>, path: &[u16]) -> Option<Rc<ConnectQueue>> {
-        CONNECT_QUEUES.with_borrow_mut(|queues| {
-            queues.retain(|queue| queue.strong_count() > 0);
-            queues.iter().filter_map(Weak::upgrade).find(|queue| {
-                queue.inflight_wait.is_some()
-                    && queue.path == path
-                    && Rc::ptr_eq(queue.npfs_root.port(), port)
-            })
-        })
-    }
-
     fn new(port: &Rc<Port>, path: Vec<u16>) -> Result<Rc<ConnectQueue>, Win32Error> {
         let npfs_root = w::open_pipe_file_system(w::PipeMode::Overlapped)?;
         let queue = Rc::new(ConnectQueue {
@@ -223,7 +229,6 @@ impl ConnectQueue {
             inflight_wait: Cell::new(None),
             last_progress: Cell::new(Instant::now()),
         });
-        CONNECT_QUEUES.with_borrow_mut(|queues| queues.push(Rc::downgrade(&queue)));
         queue.wait_for_instance();
         Ok(queue)
     }

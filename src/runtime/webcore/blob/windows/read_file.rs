@@ -46,8 +46,7 @@ impl OwnedJob for ReadFile {
         let order_guard = job.off().order_guard.take();
         let opened = job.off().open();
         let can_block = matches!(&opened, Ok((_, stat)) if !sys::S::ISREG(stat.st_mode as _));
-        run_and_finish(job, can_block, move |this| {
-            let _order_guard = order_guard;
+        run_and_finish(job, can_block, order_guard, move |this| {
             this.result = opened.and_then(|(file, stat)| {
                 let result = if can_block {
                     read_stream(
@@ -116,9 +115,9 @@ impl ReadFile {
         } else {
             Key::from_fd(fd)
         };
-        io_order::OrderGuard::enqueue_job(cx, key, false, |order_guard| {
+        io_order::OrderGuard::enqueue_job(cx, key, io_order::Access::Other, |order_guard| {
             read.order_guard = Some(order_guard);
-            Job::<Self>::create(cx, read, completion, cancel_tokens).use_device_pool(can_block)
+            Job::<Self>::create_with(cx, read, completion, cancel_tokens, can_block)
         });
     }
 

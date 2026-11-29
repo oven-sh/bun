@@ -11,7 +11,6 @@ use std::os::windows::io::{
 };
 use std::sync::OnceLock;
 
-use bun_sys::windows::kernel32::GetCurrentThreadId;
 use bun_sys::windows::{StatusBlock, find_export};
 use bun_windows_sys::{
     BOOL, BOOLEAN, DWORD, FILETIME, HANDLE, INFINITE, INVALID_HANDLE_VALUE, IO_STATUS_BLOCK,
@@ -113,12 +112,6 @@ unsafe extern "system" {
         fResume: BOOL,
     ) -> BOOL;
     safe fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: &mut FILETIME);
-    safe fn CancelSynchronousIo(hThread: HANDLE) -> BOOL;
-    safe fn OpenThread(
-        dwDesiredAccess: DWORD,
-        bInheritHandle: BOOL,
-        dwThreadId: DWORD,
-    ) -> HandleOrNull;
 }
 
 #[link(name = "ws2_32")]
@@ -302,16 +295,6 @@ pub(crate) fn post_packet(port: &OwnedHandle, key: usize, context: usize) {
 /// Asynchronous: the request still completes, possibly with success.
 pub(crate) fn cancel_io(file: HANDLE, request: &StatusBlock) {
     NtCancelIoFileEx(file, request.as_ptr(), &mut bun_core::ffi::zeroed());
-}
-
-pub(crate) fn cancel_synchronous_io(thread: HANDLE) {
-    CancelSynchronousIo(thread);
-}
-
-/// The handle has the `THREAD_TERMINATE` right that `CancelSynchronousIo` requires.
-pub(crate) fn open_current_thread() -> Option<OwnedHandle> {
-    const THREAD_TERMINATE: DWORD = 1;
-    OwnedHandle::try_from(OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId())).ok()
 }
 
 pub(crate) fn create_high_resolution_timer() -> Option<OwnedHandle> {

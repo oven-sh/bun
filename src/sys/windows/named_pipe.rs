@@ -6,7 +6,6 @@
 )]
 
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::os::windows::io::{AsRawHandle as _, HandleOrInvalid, OwnedHandle};
 
@@ -18,8 +17,9 @@ use bun_windows_sys::externs::{
     WAIT_OBJECT_0,
 };
 
+use super::sync_io::{self, Context};
 use super::{
-    BOOL, DWORD, HANDLE, NT_ERROR, NTSTATUS, ULONG, Win32Error, kernel32, nt, ntdll, sync_io,
+    BOOL, DWORD, HANDLE, Interrupt, NT_ERROR, NTSTATUS, ULONG, Win32Error, kernel32, nt, ntdll,
 };
 
 #[link(name = "kernel32")]
@@ -31,25 +31,6 @@ unsafe extern "system" {
 /// Non-blocking snapshot of whether `handle` has no request in progress.
 pub fn is_idle(handle: HANDLE) -> bool {
     kernel32::WaitForSingleObject(handle, 0) == WAIT_OBJECT_0
-}
-
-static HAS_CONCURRENT_READER: AtomicBool = AtomicBool::new(false);
-
-/// Records that another process or thread may read from a pipe end that a stream reads.
-pub fn mark_concurrent_reader() {
-    HAS_CONCURRENT_READER.store(true, Ordering::Relaxed);
-}
-
-pub fn has_concurrent_reader() -> bool {
-    HAS_CONCURRENT_READER.load(Ordering::Relaxed)
-}
-
-/// Best-effort check that a call will not block behind a concurrent reader. The caller has no request in progress on `handle`.
-pub fn is_sole_reader(handle: HANDLE) -> bool {
-    if !has_concurrent_reader() && !is_idle(handle) {
-        mark_concurrent_reader();
-    }
-    !has_concurrent_reader()
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -105,21 +86,36 @@ pub fn peek_available(handle: HANDLE) -> Result<Option<usize>, NTSTATUS> {
     Ok((available_len > 0 || message_count > 0).then_some(available_len as usize))
 }
 
-/// Appends up to `max_len` bytes within the capacity of `buffer`. A zero-length read waits for data without consuming it.
+/// For a [`Kind::Synchronous`] pipe. Appends up to `max_len` bytes within the capacity of `buffer`. A zero-length read waits for data without consuming it.
 pub fn read(handle: HANDLE, buffer: &mut Vec<u8>, max_len: usize) -> Result<NTSTATUS, NTSTATUS> {
-    read_device(handle, buffer, max_len, None)
+    append(handle, buffer, max_len, None, Context::SYNCHRONOUS)
 }
 
-/// [`read`] for other devices. An overlapped device rejects a request without an offset.
+/// [`read`] for any device. An overlapped device rejects a request without an offset.
 pub fn read_device(
     handle: HANDLE,
     buffer: &mut Vec<u8>,
     max_len: usize,
     offset: Option<i64>,
+    interrupt: &Interrupt,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let context = Context {
+        is_synchronous: false,
+        interrupt: Some(interrupt),
+    };
+    append(handle, buffer, max_len, offset, context)
+}
+
+fn append(
+    handle: HANDLE,
+    buffer: &mut Vec<u8>,
+    max_len: usize,
+    offset: Option<i64>,
+    context: Context<'_>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let spare = buffer.spare_capacity_mut();
     let len = spare.len().min(max_len).min(crate::MAX_COUNT);
-    let (status, bytes_read) = sync_io::complete_transfer(handle, |event, io| {
+    let (status, bytes_read) = sync_io::complete(handle, context, |event, io| {
         // SAFETY: `spare` is writable for `len` bytes and outlives the request.
         unsafe {
             ntdll::NtReadFile(
@@ -143,12 +139,13 @@ pub fn read_device(
     Ok(status)
 }
 
-/// The write may be short.
+/// For a [`Kind::Synchronous`] pipe. The write may be short.
 pub fn write(handle: HANDLE, bytes: &[u8]) -> Result<usize, NTSTATUS> {
     let len = bytes.len().min(crate::MAX_COUNT);
+    let context = Context::SYNCHRONOUS;
     // SAFETY: `bytes` is readable for `len` bytes.
     let (status, written) =
-        unsafe { sync_io::write(handle, bytes.as_ptr(), len as DWORD, ptr::null()) };
+        unsafe { sync_io::write(handle, bytes.as_ptr(), len as DWORD, ptr::null(), context) };
     if NT_ERROR(status) {
         Err(status)
     } else {

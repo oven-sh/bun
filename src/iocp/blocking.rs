@@ -1,12 +1,12 @@
 //! Threads for calls that can block indefinitely, which would exhaust a fixed-size pool.
 
 use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::os::windows::io::{AsHandle as _, AsRawHandle as _, BorrowedHandle, OwnedHandle};
+use std::os::windows::io::{BorrowedHandle, OwnedHandle};
 use std::sync::Arc;
 
-use bun_sys::windows::{self as w, Win32Error};
-use bun_threading::Guarded;
+use bun_sys::windows::{Interrupt, Win32Error};
 use bun_threading::fifo_pool::{Config, FifoPool};
 
 use crate::sys::{self, Packet, Timeout, WaitPacket};
@@ -78,99 +78,55 @@ impl ConcurrencyGate {
     }
 }
 
-struct InterruptibleThread {
-    handle: OwnedHandle,
-    interrupt_event: OwnedHandle,
-}
-
-impl InterruptibleThread {
-    fn current() -> Option<Arc<InterruptibleThread>> {
-        let handle = sys::open_current_thread()?;
-        let interrupt_event = w::CreateEventW().ok()?;
-        Some(Arc::new(InterruptibleThread {
-            handle,
-            interrupt_event,
-        }))
-    }
-}
-
 #[derive(Default)]
 struct CancelState {
-    is_cancelled: bool,
-    has_retry_job: bool,
-    thread: Option<Arc<InterruptibleThread>>,
+    interrupt: Interrupt,
+    has_retry_job: AtomicBool,
 }
 
 /// Interrupts the blocking I/O of another thread.
 #[derive(Clone, Default)]
-pub struct CancelToken(Arc<Guarded<CancelState>>);
+pub struct CancelToken(Arc<CancelState>);
 
 impl CancelToken {
     /// Returns `None` if the token was cancelled before `io` started.
     pub fn run<R>(&self, io: impl FnOnce() -> R) -> Option<R> {
-        thread_local! {
-            static THREAD: Option<Arc<InterruptibleThread>> = InterruptibleThread::current();
-        }
-        let thread = THREAD.with(Clone::clone);
-        {
-            let mut state = self.0.lock();
-            if state.is_cancelled {
-                return None;
-            }
-            state.thread.clone_from(&thread);
-        }
-        let Some(thread) = thread else {
-            return Some(io());
-        };
-        let result = w::with_interrupt_event(thread.interrupt_event.as_handle(), io);
-        let mut state = self.0.lock();
-        state.thread = None;
-        if state.is_cancelled {
-            w::reset_event(&thread.interrupt_event);
-        }
-        Some(result)
+        self.0.interrupt.run(io)
+    }
+
+    /// For the calls inside `run` on a handle that may be overlapped.
+    pub fn interrupt(&self) -> &Interrupt {
+        &self.0.interrupt
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().is_cancelled
+        self.0.interrupt.is_set()
     }
 
     /// Does not interrupt I/O that has already started.
     pub fn mark_cancelled(&self) {
-        self.0.lock().is_cancelled = true;
+        self.0.interrupt.set();
     }
 
     /// `run` has usually returned when this returns. Otherwise a background job keeps retrying.
     pub fn cancel(&self) {
         for _ in 0..16 {
-            if self.try_cancel() {
+            if self.0.interrupt.try_end() {
                 return;
             }
             std::thread::yield_now();
         }
         // There is nothing to cancel yet while the thread waits for another process's I/O on the same file.
-        if core::mem::replace(&mut self.0.lock().has_retry_job, true) {
+        if self.0.has_retry_job.swap(true, Ordering::SeqCst) {
             return;
         }
         let this = self.clone();
         spawn(move || {
             let mut backoff = Duration::from_micros(500);
-            while !this.try_cancel() {
+            while !this.0.interrupt.try_end() {
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_millis(250));
             }
         });
-    }
-
-    /// Returns `true` once the thread has left `run`. The lock keeps it from starting unrelated I/O meanwhile.
-    fn try_cancel(&self) -> bool {
-        let mut state = self.0.lock();
-        state.is_cancelled = true;
-        let Some(thread) = &state.thread else {
-            return true;
-        };
-        w::set_event(&thread.interrupt_event);
-        sys::cancel_synchronous_io(thread.handle.as_raw_handle());
-        false
     }
 }

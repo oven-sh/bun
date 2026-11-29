@@ -227,12 +227,12 @@ pub(super) fn query_directory_entry<T: NtInformation<FILE_INFORMATION_CLASS>>(
     let mut pattern = to_unicode_string(pattern)?;
     let null = ptr::null_mut();
     fill_info(|info, len| {
-        let (status, _) = sync_io::complete(directory, |io| {
+        let (status, _) = sync_io::complete(directory, Default::default(), |event, io| {
             // SAFETY: the pointers are null or valid until `complete` returns.
             unsafe {
                 ntdll::NtQueryDirectoryFile(
                     directory,
-                    null,
+                    event,
                     null,
                     null,
                     io,
@@ -305,13 +305,13 @@ pub(super) fn set_file_info<T: NtInformation<FILE_INFORMATION_CLASS>>(
 fn fs_control(file: HANDLE, code: u32, input: &[u8], output: &mut [u8]) -> (NTSTATUS, usize) {
     let null = ptr::null_mut();
     let ptr_or_null = |buf: *mut u8, len: usize| if len == 0 { null } else { buf.cast() };
-    sync_io::complete(file, |io| {
+    sync_io::complete(file, Default::default(), |event, io| {
         // SAFETY: the buffers are valid for their lengths until `complete` returns.
         // The control codes that this module passes have no pointers in their buffers.
         unsafe {
             ntdll::NtFsControlFile(
                 file,
-                null,
+                event,
                 null,
                 null,
                 io,

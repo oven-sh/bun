@@ -1,108 +1,70 @@
 //! On a handle that was opened for overlapped I/O a request can outlast the call that starts it, and uses its buffers until it ends.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use core::time::Duration;
-use std::os::windows::io::{
-    AsRawHandle as _, BorrowedHandle, FromRawHandle as _, IntoRawHandle as _, OwnedHandle,
-};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
-use bun_windows_sys::externs::{IO_STATUS_BLOCK, NT_SUCCESS, WAIT_TIMEOUT};
+use bun_windows_sys::externs::{IO_STATUS_BLOCK, NT_SUCCESS};
 
-use super::duplicate_io::{PendingRead, wait_for_queued_writes};
-use super::kernel32::{
-    CancelIoEx, GetCurrentThreadId, ReadFile, WaitForMultipleObjects, WaitForSingleObject,
-    WriteFile,
-};
+use super::device::ReadOrigin;
+use super::interrupt::{Interrupt, PendingRequest};
+use super::kernel32::{ReadFile, WaitForSingleObject, WriteFile};
 use super::named_pipe::MAX_REMOTE_TRANSFER_LEN;
 use super::{
-    BOOL, DWORD, FALSE, FILE_TYPE_PIPE, GetFileType, HANDLE, INFINITE, NTSTATUS, OVERLAPPED,
-    Win32Error, ntdll,
+    BOOL, DWORD, FILE_TYPE_PIPE, GetFileType, HANDLE, INFINITE, NTSTATUS, OVERLAPPED, Win32Error,
+    nt, ntdll,
 };
 use crate::{Fd, IoVec, IoVecMut};
 
-#[repr(align(64))]
-struct EventSlot(AtomicPtr<c_void>);
-
-/// Indexed by thread id. The crash handler writes through this path, so it must not lock or allocate.
-static EVENT_CACHE: [EventSlot; 64] = [const { EventSlot(AtomicPtr::new(ptr::null_mut())) }; 64];
-
-pub(super) struct Event {
-    pub(super) handle: HANDLE,
-    slot: &'static AtomicPtr<c_void>,
+thread_local! {
+    /// A thread waits for one request at a time.
+    static SPARE_EVENT: Cell<Option<OwnedHandle>> = const { Cell::new(None) };
 }
+
+pub(super) struct Event(Option<OwnedHandle>);
 
 impl Event {
     pub(super) fn acquire() -> Result<Event, Win32Error> {
-        let slot = &EVENT_CACHE[GetCurrentThreadId() as usize / 4 % EVENT_CACHE.len()].0;
-        // Relaxed: the slot publishes only the handle value.
-        let mut handle = slot.swap(ptr::null_mut(), Ordering::Relaxed);
-        if handle.is_null() {
-            handle = super::CreateEventW()?.into_raw_handle();
-        }
-        Ok(Event { handle, slot })
+        let spare = SPARE_EVENT.try_with(Cell::take).ok().flatten();
+        spare
+            .map_or_else(super::CreateEventW, Ok)
+            .map(|event| Event(Some(event)))
     }
 
-    /// A synchronous handle needs no event, and passing one costs a reset and a signal per request.
-    fn acquire_if_needed(file: HANDLE) -> Result<Option<Event>, Win32Error> {
-        let is_overlapped = overlapped_cache_slot(file).load(Ordering::Relaxed) == file;
-        (is_overlapped || is_interruptible())
-            .then(Event::acquire)
-            .transpose()
+    pub(super) fn raw(&self) -> HANDLE {
+        (self.0.as_ref()).map_or(ptr::null_mut(), OwnedHandle::as_raw_handle)
     }
 
-    fn wait(&self) {
+    pub(super) fn wait(&self) {
         // The kernel uses the request's buffers until it signals the event.
-        assert_eq!(WaitForSingleObject(self.handle, INFINITE), 0);
-    }
-
-    /// Returns `false` if the thread was interrupted first.
-    pub(super) fn wait_or_interrupt(&self) -> bool {
-        let handles = [self.handle, INTERRUPT_EVENT.get()];
-        let count = if handles[1].is_null() { 1 } else { 2 };
-        // SAFETY: `handles` has two elements.
-        unsafe { WaitForMultipleObjects(count, handles.as_ptr(), FALSE, INFINITE) == 0 }
-    }
-
-    fn wait_or_cancel(&self, file: HANDLE, request: *mut IO_STATUS_BLOCK) {
-        if !self.wait_or_interrupt() {
-            // SAFETY: `CancelIoEx` only compares the address of `request`.
-            unsafe { CancelIoEx(file, request.cast()) };
-            self.wait();
-        }
+        assert_eq!(WaitForSingleObject(self.raw(), INFINITE), 0);
     }
 }
 
 impl Drop for Event {
     fn drop(&mut self) {
-        let evicted = self.slot.swap(self.handle, Ordering::Relaxed);
-        if !evicted.is_null() {
-            // SAFETY: swapping a handle out of its slot transfers ownership of it.
-            drop(unsafe { OwnedHandle::from_raw_handle(evicted) });
-        }
+        let _ = SPARE_EVENT.try_with(|spare| spare.set(self.0.take()));
     }
 }
 
-thread_local! {
-    static INTERRUPT_EVENT: Cell<HANDLE> = const { Cell::new(ptr::null_mut()) };
+/// What the caller knows about a request.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Context<'a> {
+    /// Such a handle needs no event, and passing one costs a reset and a signal per request.
+    pub(super) is_synchronous: bool,
+    pub(super) interrupt: Option<&'a Interrupt>,
 }
 
-/// Signaling `event` cancels the overlapped request that `io` waits for, which `CancelSynchronousIo` cannot do.
-pub fn with_interrupt_event<T>(event: BorrowedHandle<'_>, io: impl FnOnce() -> T) -> T {
-    let previous = INTERRUPT_EVENT.replace(event.as_raw_handle());
-    let result = io();
-    INTERRUPT_EVENT.set(previous);
-    result
-}
+impl Context<'_> {
+    pub(crate) const SYNCHRONOUS: Self = Context {
+        is_synchronous: true,
+        interrupt: None,
+    };
 
-pub(super) fn is_interruptible() -> bool {
-    !INTERRUPT_EVENT.get().is_null()
-}
-
-fn is_interrupted() -> bool {
-    is_interruptible() && WaitForSingleObject(INTERRUPT_EVENT.get(), 0) == 0
+    fn is_interrupted(self) -> bool {
+        self.interrupt.is_some_and(Interrupt::is_set)
+    }
 }
 
 /// An `IO_STATUS_BLOCK` that the kernel writes after the initiating call has returned.
@@ -138,64 +100,46 @@ impl StatusBlock {
     }
 }
 
-/// Returns when the request that `start` makes on `handle` has ended. It names no event, APC routine or context, so no completion port hears of it.
+/// Returns when the request that `start` makes on `handle` has ended. `start` passes the given event, which may be null, and no APC routine or context, so no completion port hears of it.
 pub(crate) fn complete(
     handle: HANDLE,
-    start: impl FnOnce(*mut IO_STATUS_BLOCK) -> NTSTATUS,
-) -> (NTSTATUS, usize) {
-    let io = StatusBlock::new_pending();
-    wait(handle, None, &io, start(io.as_ptr()))
-}
-
-/// [`complete`] for a read or write. `start` passes the given event, which may be null, to the request.
-pub(super) fn complete_transfer(
-    handle: HANDLE,
+    context: Context<'_>,
     start: impl FnOnce(HANDLE, *mut IO_STATUS_BLOCK) -> NTSTATUS,
 ) -> (NTSTATUS, usize) {
-    let Ok(event) = Event::acquire_if_needed(handle) else {
+    complete_read(handle, context, None, start)
+}
+
+fn complete_read(
+    handle: HANDLE,
+    context: Context<'_>,
+    origin: Option<&ReadOrigin>,
+    start: impl FnOnce(HANDLE, *mut IO_STATUS_BLOCK) -> NTSTATUS,
+) -> (NTSTATUS, usize) {
+    let Ok(event) = (!context.is_synchronous).then(Event::acquire).transpose() else {
         return (NTSTATUS::INSUFFICIENT_RESOURCES, 0);
     };
     let io = StatusBlock::new_pending();
-    let event_handle = event.as_ref().map_or(ptr::null_mut(), |event| event.handle);
-    wait(
-        handle,
-        event.as_ref(),
-        &io,
-        start(event_handle, io.as_ptr()),
-    )
-}
-
-/// Direct-mapped cache of the handles that have returned `STATUS_PENDING`.
-fn overlapped_cache_slot(handle: HANDLE) -> &'static AtomicPtr<c_void> {
-    static OVERLAPPED_HANDLES: [AtomicPtr<c_void>; 64] =
-        [const { AtomicPtr::new(ptr::null_mut()) }; 64];
-    &OVERLAPPED_HANDLES[handle.addr() / 4 % OVERLAPPED_HANDLES.len()]
-}
-
-fn wait(
-    handle: HANDLE,
-    event: Option<&Event>,
-    io: &StatusBlock,
-    status: NTSTATUS,
-) -> (NTSTATUS, usize) {
+    let status = start(
+        event.as_ref().map_or(ptr::null_mut(), Event::raw),
+        io.as_ptr(),
+    );
     if status != NTSTATUS::PENDING {
         return (status, io.get().1);
     }
-    if let Some(event) = event {
-        event.wait_or_cancel(handle, io.as_ptr());
-        return io.get();
+    let request = PendingRequest::new(handle, io.as_ptr());
+    let wait = || match (&event, context.interrupt) {
+        (Some(event), Some(interrupt)) => interrupt.wait_for_request(event, request),
+        (Some(event), None) => event.wait(),
+        // Other code has closed the handle, and its value was reused.
+        (None, _) => _ = WaitForSingleObject(handle, INFINITE),
+    };
+    match origin {
+        Some(origin) => origin.wait_for_read(request, wait),
+        None => wait(),
     }
-    overlapped_cache_slot(handle).store(handle, Ordering::Relaxed);
-    loop {
-        // Every request on the handle resets its signal when it starts and sets it when it ends.
-        let waited = WaitForSingleObject(handle, 100);
-        if io.get().0 != NTSTATUS::PENDING {
-            return io.get();
-        }
-        if waited != WAIT_TIMEOUT {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    let result = io.get();
+    assert_ne!(result.0, NTSTATUS::PENDING);
+    result
 }
 
 /// [`complete`] for a call of kernel32. The offset in the `OVERLAPPED` is 0.
@@ -205,7 +149,7 @@ pub(crate) fn complete_overlapped(
     let mut overlapped: OVERLAPPED = bun_core::ffi::zeroed();
     let event = Event::acquire()?;
     // The low bit keeps the request from a completion port.
-    overlapped.hEvent = event.handle.map_addr(|handle| handle | 1);
+    overlapped.hEvent = event.raw().map_addr(|handle| handle | 1);
     match super::check(start(&raw mut overlapped)) {
         Err(Win32Error::IO_PENDING) => event.wait(),
         result => return result,
@@ -232,6 +176,7 @@ fn is_console(handle: HANDLE) -> bool {
 fn transfer_chunks(
     chunks: impl Iterator<Item = (*mut u8, usize)>,
     offset: Option<i64>,
+    context: Context<'_>,
     mut request: impl FnMut(*mut u8, DWORD, *const i64) -> Result<usize, Win32Error>,
 ) -> Result<usize, Win32Error> {
     let mut total = 0;
@@ -239,7 +184,7 @@ fn transfer_chunks(
         let offset = offset.map(|offset| offset.saturating_add_unsigned(total as u64));
         let offset = offset.as_ref().map_or(ptr::null(), ptr::from_ref);
         // A `CancelSynchronousIo` that raced with the previous request's completion would wait for this request.
-        let result = if is_interrupted() {
+        let result = if context.is_interrupted() {
             Err(Win32Error::OPERATION_ABORTED)
         } else {
             request(base, len as DWORD, offset)
@@ -259,21 +204,26 @@ pub(crate) fn readv(
     handle: HANDLE,
     vecs: &[IoVecMut<'_>],
     offset: Option<i64>,
+    context: Context<'_>,
+    origin: Option<&ReadOrigin>,
 ) -> Result<usize, Win32Error> {
     let null = ptr::null_mut();
     let is_console = is_console(handle);
-    let chunks = IoVecMut::chunks(vecs).inspect(|_| wait_for_queued_writes(handle));
-    transfer_chunks(chunks, offset, |buf, len, offset| {
+    let chunks = IoVecMut::chunks(vecs).inspect(|_| {
+        if let Some((origin, interrupt)) = origin.zip(context.interrupt) {
+            origin.wait_for_queued_writes(handle, interrupt);
+        }
+    });
+    transfer_chunks(chunks, offset, context, |buf, len, offset| {
         if is_console {
             let mut read = 0;
             // SAFETY: `buf` is writable for `len` bytes, and the call is synchronous.
             let rc = unsafe { ReadFile(handle, buf, len, &raw mut read, null) };
             return super::check(rc).map(|()| read as usize);
         }
-        let mut pending_read = None;
-        let result = complete_transfer(handle, |event, io| {
-            // SAFETY: `buf` is writable for `len` bytes, and `io` is live, until `complete_transfer` returns.
-            let status = unsafe {
+        let result = complete_read(handle, context, origin, |event, io| {
+            // SAFETY: `buf` is writable for `len` bytes, and `io` is live, until `complete_read` returns.
+            unsafe {
                 ntdll::NtReadFile(
                     handle,
                     event,
@@ -285,15 +235,12 @@ pub(crate) fn readv(
                     offset,
                     ptr::null(),
                 )
-            };
-            if status == NTSTATUS::PENDING {
-                pending_read = PendingRead::register(handle, io);
             }
-            status
         });
-        let was_closed = pending_read.is_some_and(PendingRead::unregister);
         match result {
-            (NTSTATUS::CANCELLED, _) if was_closed && !is_interrupted() => {
+            (NTSTATUS::CANCELLED, _)
+                if origin.is_some_and(ReadOrigin::is_closed) && !context.is_interrupted() =>
+            {
                 Err(Win32Error::BROKEN_PIPE)
             }
             // A partial message read: the next read returns the remainder.
@@ -308,10 +255,11 @@ pub(crate) fn writev(
     handle: HANDLE,
     vecs: &[IoVec<'_>],
     offset: Option<i64>,
+    context: Context<'_>,
 ) -> Result<usize, Win32Error> {
     let null = ptr::null_mut();
     let is_console = is_console(handle);
-    transfer_chunks(IoVec::chunks(vecs), offset, |buf, len, offset| {
+    transfer_chunks(IoVec::chunks(vecs), offset, context, |buf, len, offset| {
         if is_console {
             let mut written = 0;
             // SAFETY: `buf` is readable for `len` bytes, and the call is synchronous.
@@ -319,7 +267,7 @@ pub(crate) fn writev(
             return super::check(rc).map(|()| written as usize);
         }
         // SAFETY: `buf` is readable for `len` bytes, and `offset` is null or from `transfer_chunks`.
-        transferred(unsafe { write(handle, buf, len, offset) })
+        transferred(unsafe { write(handle, buf, len, offset, context) })
     })
 }
 
@@ -329,11 +277,12 @@ pub(super) unsafe fn write(
     buf: *const u8,
     len: DWORD,
     offset: *const i64,
+    context: Context<'_>,
 ) -> (NTSTATUS, usize) {
     let issue_write = |len| {
-        complete_transfer(handle, |event, io| {
+        complete(handle, context, |event, io| {
             let null = ptr::null_mut();
-            // SAFETY: fn contract. It holds, and `io` is live, until `complete_transfer` returns.
+            // SAFETY: fn contract. It holds, and `io` is live, until `complete` returns.
             unsafe {
                 ntdll::NtWriteFile(
                     handle,
@@ -356,5 +305,33 @@ pub(super) unsafe fn write(
             issue_write(MAX_REMOTE_TRANSFER_LEN as DWORD)
         }
         result => result,
+    }
+}
+
+/// For the crash handler: the first use of `SPARE_EVENT` locks and allocates.
+pub fn write_after_crash(fd: Fd, bytes: &[u8]) {
+    let handle = fd.native();
+    if is_console(handle) || nt::is_synchronous(handle) == Ok(true) {
+        let _ = writev(handle, &[IoVec::new(bytes)], None, Context::SYNCHRONOUS);
+    } else if let Ok(event) = super::CreateEventW() {
+        let null = ptr::null_mut();
+        let io = StatusBlock::new_pending();
+        // SAFETY: `bytes` and `io` are live until the event is signaled.
+        let status = unsafe {
+            ntdll::NtWriteFile(
+                handle,
+                event.as_raw_handle(),
+                null,
+                null,
+                io.as_ptr(),
+                bytes.as_ptr().cast(),
+                bytes.len().min(crate::MAX_COUNT) as DWORD,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if status == NTSTATUS::PENDING {
+            WaitForSingleObject(event.as_raw_handle(), INFINITE);
+        }
     }
 }

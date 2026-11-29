@@ -2,7 +2,6 @@
 
 use core::ptr;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::sync::OnceLock;
 
 use bun_windows_sys::externs as w;
 
@@ -79,15 +78,6 @@ pub fn open_pipe_file_system(mode: PipeMode) -> Result<OwnedHandle, Win32Error> 
     open_file(None, Some(name), access, mode.create_options())
 }
 
-fn pipe_file_system() -> Result<HANDLE, Win32Error> {
-    static ROOT: OnceLock<OwnedHandle> = OnceLock::new();
-    if let Some(root) = ROOT.get() {
-        return Ok(root.as_raw_handle());
-    }
-    let root = open_pipe_file_system(PipeMode::Synchronous)?;
-    Ok(ROOT.get_or_init(|| root).as_raw_handle())
-}
-
 pub fn create_pipe_pair(
     our_mode: PipeMode,
     their_mode: PipeMode,
@@ -103,29 +93,34 @@ pub fn create_pipe_pair(
             w::FILE_SHARE_READ | w::FILE_SHARE_WRITE,
         ),
     };
-    let server = create_nt_handle(Some(pipe_file_system()?), None, |handle, attributes, io| {
-        // Required, but only used to wait for an instance by name. 50 ms is the `CreateNamedPipeW` default.
-        let default_timeout: i64 = -500_000;
-        // SAFETY: the pointers are valid for the call.
-        unsafe {
-            ntdll::NtCreateNamedPipeFile(
-                handle,
-                our_access,
-                attributes,
-                io,
-                share,
-                w::FILE_CREATE,
-                our_mode.create_options(),
-                w::FILE_PIPE_BYTE_STREAM_TYPE,
-                w::FILE_PIPE_BYTE_STREAM_MODE,
-                w::FILE_PIPE_QUEUE_OPERATION,
-                1,
-                PIPE_QUOTA,
-                PIPE_QUOTA,
-                &raw const default_timeout,
-            )
-        }
-    })?;
+    let root = open_pipe_file_system(PipeMode::Synchronous)?;
+    let server = create_nt_handle(
+        Some(root.as_raw_handle()),
+        None,
+        |handle, attributes, io| {
+            // Required, but only used to wait for an instance by name. 50 ms is the `CreateNamedPipeW` default.
+            let default_timeout: i64 = -500_000;
+            // SAFETY: the pointers are valid for the call.
+            unsafe {
+                ntdll::NtCreateNamedPipeFile(
+                    handle,
+                    our_access,
+                    attributes,
+                    io,
+                    share,
+                    w::FILE_CREATE,
+                    our_mode.create_options(),
+                    w::FILE_PIPE_BYTE_STREAM_TYPE,
+                    w::FILE_PIPE_BYTE_STREAM_MODE,
+                    w::FILE_PIPE_QUEUE_OPERATION,
+                    1,
+                    PIPE_QUOTA,
+                    PIPE_QUOTA,
+                    &raw const default_timeout,
+                )
+            }
+        },
+    )?;
     let client = open_file(
         Some(server.as_raw_handle()),
         None,
@@ -148,11 +143,19 @@ mod tests {
 
     fn read(reader: &OwnedHandle) -> Result<usize, Win32Error> {
         let mut buf = [MaybeUninit::uninit(); 8];
-        sync_io::readv(reader.as_raw_handle(), &[IoVecMut::new(&mut buf)], None)
+        let vecs = [IoVecMut::new(&mut buf)];
+        sync_io::readv(
+            reader.as_raw_handle(),
+            &vecs,
+            None,
+            Default::default(),
+            None,
+        )
     }
 
     fn write_and_read(writer: &OwnedHandle, reader: &OwnedHandle) -> Result<usize, Win32Error> {
-        sync_io::writev(writer.as_raw_handle(), &[IoVec::new(b"abc")], None)?;
+        let vecs = [IoVec::new(b"abc")];
+        sync_io::writev(writer.as_raw_handle(), &vecs, None, Default::default())?;
         read(reader)
     }
 

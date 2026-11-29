@@ -7,7 +7,7 @@ use bun_iocp::blocking::{self, CancelToken};
 use bun_iocp::{Completion, Handle, OverlappedFile, Port, Request};
 use bun_ptr::{CellExt as _, OptionCellExt as _};
 use bun_sys::windows::named_pipe::{self, Kind};
-use bun_sys::windows::{self as w, NT_ERROR, NTSTATUS, Win32Error, Win32ErrorExt as _};
+use bun_sys::windows::{self as w, Device, NT_ERROR, NTSTATUS, Win32Error, Win32ErrorExt as _};
 use bun_sys::{self as sys, E, Fd, Tag};
 
 use super::Payload;
@@ -82,6 +82,8 @@ struct Inner {
     io_mode: OnceCell<IoMode>,
     /// Others may read this end too, so data is consumed only when the reader is known to want it.
     is_input_shared: Cell<bool>,
+    /// `None` for an end that is known to be overlapped.
+    device: Option<Arc<Device>>,
     is_last_read_large: Cell<bool>,
     /// The last read left data behind, or filled its buffer.
     has_unread_data: Cell<bool>,
@@ -103,14 +105,15 @@ impl Pipe {
         port: &Rc<Port>,
         handle: Arc<Handle>,
         max_transfer_len: usize,
-        is_input_shared: bool,
+        device: Option<Arc<Device>>,
     ) -> Pipe {
         Pipe(Rc::new(Inner {
             state: SourceState::new(port),
             handle,
             max_transfer_len,
             io_mode: OnceCell::new(),
-            is_input_shared: Cell::new(is_input_shared),
+            is_input_shared: Cell::new(device.is_some()),
+            device,
             is_last_read_large: Cell::new(false),
             has_unread_data: Cell::new(false),
             should_drain_eagerly: Cell::new(false),
@@ -143,7 +146,7 @@ impl Pipe {
             file.port(),
             Arc::clone(file.handle()),
             max_transfer_len,
-            false,
+            None,
         );
         file.set_max_write_len(max_transfer_len);
         pipe.0.io_mode.get_or_init(|| IoMode::Overlapped(file));
@@ -152,11 +155,13 @@ impl Pipe {
 
     /// For an end of unknown origin, which is returned if it is not a pipe.
     pub(super) fn open_for_reading(port: &Rc<Port>, end: sys::File) -> Result<Pipe, sys::File> {
-        if named_pipe::is_idle(end.fd().native()) {
-            Pipe::open(port, end)
+        let pipe = if named_pipe::is_idle(end.fd().native()) {
+            Pipe::open(port, end)?
         } else {
-            Ok(Pipe::new_shared(port, end.into_raw(), None))
-        }
+            Pipe::new_shared(port, end.into_raw(), None)
+        };
+        pipe.0.device.iter().for_each(|it| it.add_stream_reader());
+        Ok(pipe)
     }
 
     /// Like `open_for_reading`, for an end whose first write has to start immediately.
@@ -186,7 +191,8 @@ impl Pipe {
 
     fn new_shared(port: &Rc<Port>, fd: Fd, kind: Option<Kind>) -> Pipe {
         let max_transfer_len = named_pipe::max_transfer_len(fd.native());
-        let pipe = Pipe::new(port, Handle::new(fd), max_transfer_len, true);
+        let device = w::find_device(fd).unwrap_or_default();
+        let pipe = Pipe::new(port, Handle::new(fd), max_transfer_len, Some(device));
         if let Some(kind) = kind {
             pipe.0.init_io_mode(kind);
         }
@@ -414,7 +420,8 @@ impl Inner {
             // A synchronous handle serializes I/O, so the read starts when the write in flight ends.
             Some(IoMode::Synchronous) if self.inflight_write.is_some() => {}
             Some(IoMode::Synchronous)
-                if mode == ConsumeMode::Immediate && named_pipe::is_sole_reader(handle) =>
+                if mode == ConsumeMode::Immediate
+                    && self.device.iter().all(|it| it.is_sole_reader(handle)) =>
             {
                 match named_pipe::peek_available(handle) {
                     Ok(Some(available)) => self.read_inline(available, max_len),
@@ -620,13 +627,14 @@ impl Inner {
         let cancel_token = worker_token.clone();
         let is_kind_known = self.io_mode.get().is_some();
         let is_remote = self.max_transfer_len != usize::MAX;
+        let device = self.device.clone();
         blocking::spawn(move || {
             let kind = resolve_kind(&handle, is_kind_known);
             let read = match kind {
                 Kind::Synchronous => {
                     // A reader that waits for the handle goes first, and running JS may be about to pause.
                     let can_consume = || {
-                        (is_remote || !named_pipe::has_concurrent_reader())
+                        (is_remote || !device.iter().any(|it| it.has_concurrent_reader()))
                             && completer.is_port_parked()
                     };
                     read_synchronous(&handle, buffer, max_len, mode, &worker_token, can_consume)

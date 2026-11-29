@@ -6,6 +6,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _, OwnedHandle};
 
+use bun_core::vec::BorrowedCursor;
 use bun_core::{PathBuffer, S, WStr, ZBox, ZStr};
 use bun_paths::{path_buffer_pool, w_path_buffer_pool};
 use bun_windows_sys::externs as w;
@@ -13,7 +14,8 @@ use bun_windows_sys::externs as w;
 use super::nt::{self, NtPath};
 use super::{
     FILE_OPEN_FOR_BACKUP_INTENT, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
-    HANDLE, NTSTATUS, NtCreateFile, Win32Error, Win32ErrorExt as _, check, fd_table, sync_io,
+    HANDLE, Interrupt, NTSTATUS, NtCreateFile, ReadOrigin, Win32Error, Win32ErrorExt as _, check,
+    fd_table, sync_io,
 };
 use crate::windows_format::reparse::{self, JunctionError, LinkTarget};
 use crate::windows_format::wtf16::{self, EncodeError};
@@ -192,19 +194,24 @@ const WIN32_EISDIR: Win32Error = Win32Error::INVALID_FUNCTION;
 
 /// Transfers ownership of `handle` to a new CRT descriptor. Returns -1 and sets `errno` on failure.
 pub fn open_osfhandle(handle: HANDLE) -> i32 {
+    allocate_crt_fd(handle, false)
+}
+
+fn allocate_crt_fd(handle: HANDLE, is_synchronous: bool) -> i32 {
     unsafe extern "C" {
         /// Fails if the descriptor table is full or the file type of `handle` is unknown.
         safe fn _open_osfhandle(handle: HANDLE, flags: i32) -> i32;
     }
     let crt_fd = _open_osfhandle(handle, 0);
     if crt_fd != -1 {
-        fd_table::register(crt_fd);
+        fd_table::register(crt_fd, is_synchronous);
     }
     crt_fd
 }
 
+/// `file` was opened for synchronous I/O.
 fn into_crt_fd(file: OwnedHandle) -> Result<Fd, Win32Error> {
-    match open_osfhandle(file.as_raw_handle()) {
+    match allocate_crt_fd(file.as_raw_handle(), true) {
         -1 if crate::last_errno() == libc::EMFILE => Err(Win32Error::TOO_MANY_OPEN_FILES),
         -1 => Err(Win32Error::get()),
         crt_fd => {
@@ -269,12 +276,29 @@ impl IoPosition {
 }
 
 fn read_impl(fd: Fd, vecs: &[IoVecMut<'_>], position: IoPosition) -> Maybe<usize> {
+    read_with(fd, vecs, position, None, None)
+}
+
+fn read_with(
+    fd: Fd,
+    vecs: &[IoVecMut<'_>],
+    position: IoPosition,
+    interrupt: Option<&Interrupt>,
+    origin: Option<&ReadOrigin>,
+) -> Maybe<usize> {
     let result = loop {
-        match position.run_request(fd, |handle, offset| sync_io::readv(handle, vecs, offset)) {
+        let result = position.run_request(fd, |handle, offset| {
+            let context = sync_io::Context {
+                is_synchronous: fd_table::is_synchronous(fd, true),
+                interrupt,
+            };
+            sync_io::readv(handle, vecs, offset, context, origin)
+        });
+        match result {
             Err(Win32Error::HANDLE_EOF | Win32Error::BROKEN_PIPE) => break Ok(0),
             Err(Win32Error::OPERATION_ABORTED)
                 if fd.kind() == FdKind::System
-                    && !sync_io::is_interruptible()
+                    && interrupt.is_none()
                     && matches!(guess_handle(fd), HandleKind::Pipe | HandleKind::Tty) => {}
             result => break result,
         }
@@ -283,12 +307,60 @@ fn read_impl(fd: Fd, vecs: &[IoVecMut<'_>], position: IoPosition) -> Maybe<usize
 }
 
 fn write_impl(fd: Fd, vecs: &[IoVec<'_>], position: IoPosition) -> Maybe<usize> {
-    let result =
-        match position.run_request(fd, |handle, offset| sync_io::writev(handle, vecs, offset)) {
-            Err(Win32Error::BROKEN_PIPE | Win32Error::NO_DATA) => Err(Win32Error::BAD_PIPE),
-            result => result,
+    write_with(fd, vecs, position, None)
+}
+
+fn write_with(
+    fd: Fd,
+    vecs: &[IoVec<'_>],
+    position: IoPosition,
+    interrupt: Option<&Interrupt>,
+) -> Maybe<usize> {
+    let result = position.run_request(fd, |handle, offset| {
+        let context = sync_io::Context {
+            is_synchronous: fd_table::is_synchronous(fd, false),
+            interrupt,
         };
+        sync_io::writev(handle, vecs, offset, context)
+    });
+    let result = match result {
+        Err(Win32Error::BROKEN_PIPE | Win32Error::NO_DATA) => Err(Win32Error::BAD_PIPE),
+        result => result,
+    };
     map_fd_error(result, Tag::write, fd)
+}
+
+/// Reads and writes inside [`Interrupt::run`].
+#[derive(Clone, Copy)]
+pub struct InterruptibleIo<'a> {
+    pub interrupt: &'a Interrupt,
+    /// Set if the file is a duplicate of a descriptor that the caller can close.
+    pub origin: Option<&'a ReadOrigin>,
+}
+
+impl InterruptibleIo<'_> {
+    pub fn readv(self, fd: Fd, vecs: &[IoVecMut<'_>], offset: Option<i64>) -> Maybe<usize> {
+        let position = offset.map_or(IoPosition::Current, IoPosition::Offset);
+        read_with(fd, vecs, position, Some(self.interrupt), self.origin)
+    }
+
+    pub fn read_buf(
+        self,
+        fd: Fd,
+        mut cursor: BorrowedCursor<'_, u8>,
+        offset: Option<i64>,
+    ) -> Maybe<usize> {
+        // SAFETY: the system initializes as many bytes as it reports, and uninitializes none.
+        unsafe {
+            self.readv(fd, &[IoVecMut::new(cursor.as_mut())], offset)
+                .inspect(|&count| _ = cursor.advance(count))
+        }
+    }
+
+    pub fn writev(self, fd: Fd, vecs: &[IoVec<'_>], offset: Option<i64>) -> Maybe<usize> {
+        let position = offset.map_or(IoPosition::Current, IoPosition::Offset);
+        write_with(fd, vecs, position, Some(self.interrupt))
+    }
 }
 
 pub(crate) fn read_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {

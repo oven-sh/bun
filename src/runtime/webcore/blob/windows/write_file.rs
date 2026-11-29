@@ -47,8 +47,8 @@ impl OwnedJob for WriteFile {
         let pending_write = order_guard
             .take_if(|_| is_own_connection)
             .and_then(io_order::OrderGuard::release_early);
-        run_and_finish(job, can_block, move |this| {
-            let _guards = (order_guard, pending_write);
+        run_and_finish(job, can_block, order_guard, move |this| {
+            let _pending_write = pending_write;
             let bytes = &this.source.shared_view()[this.range.clone()];
             let io = can_block.then_some(&this.blocking_io);
             this.result = file.and_then(|file| file.write_all(bytes, io));
@@ -101,11 +101,12 @@ impl WriteFile {
         };
         let promise = JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        io_order::OrderGuard::enqueue_job(cx, key, true, |order_guard| {
+        let access = write.target.write_access();
+        io_order::OrderGuard::enqueue_job(cx, key, access, |order_guard| {
             write.order_guard = Some(order_guard);
             let js = (promise, BackRef::new(cx.global()));
             let cancel_tokens = write.blocking_io.cancel_tokens(cx);
-            Job::<Self>::create(cx, write, js, cancel_tokens).use_device_pool(can_block)
+            Job::<Self>::create_with(cx, write, js, cancel_tokens, can_block)
         });
         value
     }

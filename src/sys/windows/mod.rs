@@ -493,10 +493,6 @@ pub fn set_event(event: &OwnedHandle) {
     kernel32::SetEvent(event.as_raw_handle());
 }
 
-pub fn reset_event(event: &OwnedHandle) {
-    kernel32::ResetEvent(event.as_raw_handle());
-}
-
 pub fn wait_for_any(handles: &[BorrowedHandle<'_>]) {
     let count = handles.len() as DWORD;
     let handles = handles.as_ptr().cast();
@@ -2301,16 +2297,21 @@ pub fn SetEnvironmentVariableW(name: &WStr, value: Option<&WStr>) -> Result<(), 
 }
 
 pub mod console;
-mod duplicate_io;
+mod device;
 pub mod env;
-pub use duplicate_io::{QueuedWrite, ReadOrigin};
+pub use device::{Device, QueuedWrite, ReadOrigin};
 pub(crate) mod fd_table;
-pub use fd_table::{fd_identity, is_disk_file, pin_fd_generation};
+pub use fd_table::{
+    fd_identity, find_device, has_disk_file_origin, is_disk_file, pin_fd_generation,
+};
 pub(crate) mod fs;
 pub use fs::{
-    HandleKind, copy_expected_file, create_junction, current_umask, device_path, guess_handle,
-    is_delete_pending, mkdtemp, open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
+    HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
+    guess_handle, is_delete_pending, mkdtemp, open_osfhandle, reopen_buffered, symlink_dir,
+    verbatim_path,
 };
+mod interrupt;
+pub use interrupt::Interrupt;
 pub mod named_pipe;
 mod nt;
 mod pipe;
@@ -2324,7 +2325,7 @@ pub use startup::{
     configure_error_handling, disable_stdio_inheritance, register_inherited_descriptors,
 };
 pub(crate) mod sync_io;
-pub use sync_io::{StatusBlock, with_interrupt_event};
+pub use sync_io::{StatusBlock, write_after_crash};
 
 pub mod console_title;
 pub mod cpu;

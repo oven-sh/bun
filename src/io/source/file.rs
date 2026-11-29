@@ -224,7 +224,8 @@ impl Inner {
             let event = if is_on_disk {
                 (!worker_token.is_cancelled()).then(|| read_disk(fd.fd, buffer, max_len, offset))
             } else {
-                worker_token.run(|| read_device(fd.fd, buffer, max_len, offset))
+                let interrupt = worker_token.interrupt();
+                worker_token.run(|| read_device(fd.fd, buffer, max_len, offset, interrupt))
             };
             drop(fd);
             completer.complete(event.unwrap_or(ReadEvent::Eof));
@@ -245,10 +246,16 @@ fn read_disk(fd: Fd, mut buffer: Vec<u8>, max_len: usize, offset: Option<u64>) -
     }
 }
 
-fn read_device(fd: Fd, mut buffer: Vec<u8>, max_len: usize, offset: Option<u64>) -> ReadEvent {
+fn read_device(
+    fd: Fd,
+    mut buffer: Vec<u8>,
+    max_len: usize,
+    offset: Option<u64>,
+    interrupt: &w::Interrupt,
+) -> ReadEvent {
     let offset = offset.map(|offset| offset as i64);
     loop {
-        match named_pipe::read_device(fd.native(), &mut buffer, max_len, offset) {
+        match named_pipe::read_device(fd.native(), &mut buffer, max_len, offset, interrupt) {
             Ok(_) if !buffer.is_empty() => return ReadEvent::Data(buffer),
             Err(NTSTATUS::PIPE_EMPTY) if named_pipe::set_blocking(fd.native()).is_ok() => {}
             Err(NTSTATUS::PIPE_EMPTY) => {

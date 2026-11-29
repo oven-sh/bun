@@ -87,6 +87,8 @@ pub(crate) struct RuntimeState {
     pub(crate) body_value_pool: Box<core::mem::ManuallyDrop<crate::webcore::body::HiveAllocator>>,
     #[cfg(windows)]
     pub(crate) io_order: crate::io_order::IoOrder,
+    #[cfg(windows)]
+    pub(crate) pipe_connect_queues: bun_io::ConnectQueues,
     pub(crate) request_pools: crate::server::RequestPools,
     /// The wrappers of the running `Bun.cron()` jobs of the main thread under `--hot`, which a reload stops.
     pub(crate) cron_jobs: JsCell<Vec<bun_jsc::Strong>>,
@@ -310,6 +312,8 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         },
         #[cfg(windows)]
         io_order: Default::default(),
+        #[cfg(windows)]
+        pipe_connect_queues: Default::default(),
         request_pools: Default::default(),
         cron_jobs: JsCell::default(),
         cron_os_jobs: Default::default(),
@@ -978,6 +982,7 @@ pub(crate) fn with_node_fs<R>(
             sync_error_buf: bun_paths::Path::new(),
             // `vm` gates the embedded-file lookups inside `node:fs`.
             vm: vm.standalone_module_graph.is_some().then_some(vm),
+            io: Default::default(),
         }))
     })
 }

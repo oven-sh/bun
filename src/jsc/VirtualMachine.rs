@@ -2061,10 +2061,10 @@ impl VirtualMachine {
         #[cfg(windows)]
         {
             self.run_deferred_tasks();
-            bun_io::source::finish_all_disk_writes();
-            let loop_ = uws::Loop::get();
+            let port = self.uws_loop().port();
+            port.finish_writes();
             // A worker keeps waiting while the writes make progress. The main thread waits once.
-            while loop_.port().wait_for_pending_writes() == bun_iocp::WriteProgress::Partial
+            while port.wait_for_pending_writes() == bun_iocp::WriteProgress::Partial
                 && !self.is_main_thread()
             {}
         }
@@ -2411,7 +2411,7 @@ impl VirtualMachine {
         // The exiting main thread leaves its pipes, consoles and files for the OS to close.
         #[cfg(windows)]
         if matches!(kind, Teardown::Worker) {
-            bun_io::source::stop_all_for_vm_teardown();
+            self.uws_loop().port().stop_exit_handlers();
         }
         let _ = kind;
         if self.rare_data.get().is_some() {

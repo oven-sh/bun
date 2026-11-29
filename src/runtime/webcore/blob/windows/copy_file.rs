@@ -41,8 +41,7 @@ impl OwnedJob for CopyFile {
         let mut order_guard = this.order_guard.take();
         if let Some(result) = this.try_copy_file() {
             this.result = result;
-            drop(order_guard);
-            return job.finish();
+            return job.finish_before(order_guard.and_then(io_order::OrderGuard::release));
         }
         let transfer = this.open();
         let (source_can_block, destination_can_block) =
@@ -56,8 +55,9 @@ impl OwnedJob for CopyFile {
             .take_if(|_| source_can_block || is_own_connection)
             .and_then(io_order::OrderGuard::release_early)
             .filter(|_| !source_can_block);
-        run_and_finish(job, source_can_block || destination_can_block, |this| {
-            let _guards = (order_guard, pending_write);
+        let can_block = source_can_block || destination_can_block;
+        run_and_finish(job, can_block, order_guard, |this| {
+            let _pending_write = pending_write;
             this.result = transfer.and_then(|transfer| transfer.run(&this.blocking_io));
         });
     }
@@ -104,7 +104,8 @@ impl CopyFile {
         let can_block = is_device(from) || is_device(to);
         let promise = JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        io_order::OrderGuard::enqueue_job(cx, destination.key(to), true, |order_guard| {
+        let access = destination.write_access();
+        io_order::OrderGuard::enqueue_job(cx, destination.key(to), access, |order_guard| {
             let copy = CopyFile {
                 source,
                 destination,
@@ -116,7 +117,7 @@ impl CopyFile {
                 blocking_io: BlockingIo::default(),
             };
             let cancel_tokens = copy.blocking_io.cancel_tokens(cx);
-            Job::<Self>::create(cx, copy, promise, cancel_tokens).use_device_pool(can_block)
+            Job::<Self>::create_with(cx, copy, promise, cancel_tokens, can_block)
         });
         value
     }

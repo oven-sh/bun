@@ -7,20 +7,22 @@ use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, AsRawSocket, OwnedHandle};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{Arc, Barrier, OnceLock, mpsc};
 use std::time::Instant;
 
-use bun_sys::windows::{self as w, NTSTATUS, PipeDirection, PipeMode};
+use bun_sys::windows::{self as w, InterruptibleIo, NTSTATUS, PipeDirection, PipeMode};
+use bun_sys::{E, Fd, IoVecMut};
 use bun_threading::fifo_pool::{Config, FifoPool};
+use bun_threading::work_pool::Task;
 
 use crate::blocking::{self, CancelToken, ConcurrencyGate};
 use crate::faults::{self, Call, fail, intercept};
 use crate::port::key;
 use crate::sys;
 use crate::{
-    Completer, Completion, Event, Handle, LoopRef, OverlappedFile, Port, Readiness,
-    ReadinessHandler, Request, SocketRegistration, WriteProgress,
+    Completer, Completion, Event, ExitHandler, ExitRegistration, Handle, LoopRef, OverlappedFile,
+    Port, Readiness, ReadinessHandler, Request, SocketRegistration, WriteProgress,
 };
 
 thread_local! {
@@ -391,6 +393,17 @@ fn wait_delay_and_completer_requests_complete() {
     assert_eq!(*log.borrow(), ["signal", "short delay", "long delay"]);
 }
 
+fn read_byte(token: &CancelToken, fd: Fd) -> Result<usize, E> {
+    let io = InterruptibleIo {
+        interrupt: token.interrupt(),
+        origin: None,
+    };
+    let mut byte = 0;
+    // SAFETY: `byte` is not used otherwise.
+    let vecs = [unsafe { IoVecMut::from_raw(&raw mut byte, 1) }];
+    io.readv(fd, &vecs, None).map_err(|err| err.get_errno())
+}
+
 #[test]
 fn cancel_interrupts_blocking_read() {
     let port = Port::new().unwrap();
@@ -406,8 +419,7 @@ fn cancel_interrupts_blocking_read() {
             let fd = file.fd();
             let token_clone = token.clone();
             blocking::spawn(move || {
-                let read = || bun_sys::read(fd, &mut [0; 8]).map_err(|err| err.get_errno());
-                completer.complete(token_clone.run(read));
+                completer.complete(token_clone.run(|| read_byte(&token_clone, fd)));
             });
             for _ in 0..round * 50 {
                 core::hint::spin_loop();
@@ -415,7 +427,7 @@ fn cancel_interrupts_blocking_read() {
             token.cancel();
             run_until(&port, || result.get().is_some());
             let result = result.get().unwrap();
-            assert!(result.is_none_or(|read| read == Err(bun_sys::E::ECANCELED)));
+            assert!(result.is_none_or(|read| read == Err(E::ECANCELED)));
         }
     }
 }
@@ -429,7 +441,7 @@ fn read_after_cancel_fails_with_ecanceled() {
     let theirs = bun_sys::File::from(pair.theirs);
     bun_sys::write(theirs.fd(), b"ab").unwrap();
     let token = CancelToken::default();
-    let read = || bun_sys::read(ours.fd(), &mut [0; 1]).map_err(|err| err.get_errno());
+    let read = || read_byte(&token, ours.fd());
     let results = token.run(|| {
         let first = read();
         let token_clone = token.clone();
@@ -438,7 +450,7 @@ fn read_after_cancel_fails_with_ecanceled() {
             .unwrap();
         (first, read())
     });
-    assert_eq!(results, Some((Ok(1), Err(bun_sys::E::ECANCELED))));
+    assert_eq!(results, Some((Ok(1), Err(E::ECANCELED))));
 }
 
 #[test]
@@ -1158,14 +1170,34 @@ fn base_socket_lookup_tries_every_bsp_handle() {
 }
 
 #[test]
-fn cancel_token_runs_closure_when_thread_setup_fails() {
-    for call in [Call::OpenThread, Call::CreateEventW] {
-        let run = move || {
-            let _failure = fail(call, 1, WIN32_FAILURE);
-            CancelToken::default().run(|| 7)
-        };
-        assert_eq!(std::thread::spawn(run).join().unwrap(), Some(7));
+fn cancel_is_retried_when_thread_cannot_be_opened() {
+    let mode = PipeMode::Synchronous;
+    let pair = w::create_pipe_pair(mode, mode, PipeDirection::Inbound).unwrap();
+    let file = bun_sys::File::from(pair.ours);
+    let fd = file.fd();
+    let token = CancelToken::default();
+    let token_clone = token.clone();
+    let reader = std::thread::spawn(move || token_clone.run(|| read_byte(&token_clone, fd)));
+    while w::named_pipe::is_idle(fd.native()) {
+        assert!(!reader.is_finished());
+        std::thread::yield_now();
     }
+    let _failure = fail(Call::OpenThread, usize::MAX, WIN32_FAILURE);
+    token.cancel();
+    assert_eq!(reader.join().unwrap(), Some(Err(E::ECANCELED)));
+}
+
+#[test]
+fn read_fails_when_event_cannot_be_created() {
+    let mode = PipeMode::Overlapped;
+    let pair = w::create_pipe_pair(mode, mode, PipeDirection::Inbound).unwrap();
+    let file = bun_sys::File::from(pair.ours);
+    // A new thread has no spare event.
+    let reader = std::thread::spawn(move || {
+        let _failure = fail(Call::CreateEventW, 1, WIN32_FAILURE);
+        read_byte(&CancelToken::default(), file.fd())
+    });
+    assert!(reader.join().unwrap().is_err());
 }
 
 #[test]
@@ -1186,14 +1218,80 @@ fn cancel_is_retried_until_call_returns() {
         token_clone.run(|| {
             entered_tx.send(()).unwrap();
             proceed_rx.recv().unwrap();
-            bun_sys::read(fd, &mut [0; 8]).map_err(|err| err.get_errno())
+            read_byte(&token_clone, fd)
         })
     });
     entered_rx.recv().unwrap();
     token.cancel();
     token.cancel();
     proceed_tx.send(()).unwrap();
-    assert_eq!(reader.join().unwrap(), Some(Err(bun_sys::E::ECANCELED)));
+    assert_eq!(reader.join().unwrap(), Some(Err(E::ECANCELED)));
+}
+
+#[test]
+fn task_queued_before_return_needs_no_thread() {
+    static POOL: FifoPool = FifoPool::new(Config {
+        name: "Test",
+        max_threads: 8,
+        stack_size: 256 * 1024,
+        on_thread_start: || {},
+        keeps_idle_threads: false,
+    });
+    static BARRIER: Barrier = Barrier::new(3);
+    let (count_tx, count_rx) = mpsc::channel();
+    POOL.go(move || {
+        let (_guard, spawn_count) = count_calls(Call::CreateThread);
+        let task = Box::leak(Box::new(Task {
+            node: Default::default(),
+            callback: |_| _ = BARRIER.wait(),
+        }));
+        // SAFETY: the task is leaked and scheduled once.
+        unsafe { POOL.schedule_before_return(task) };
+        POOL.go(|| _ = BARRIER.wait());
+        count_tx.send(spawn_count.get()).unwrap();
+    });
+    BARRIER.wait();
+    assert_eq!(count_rx.recv(), Ok(1));
+}
+
+#[test]
+fn exit_handlers_are_stopped_once() {
+    struct Handler {
+        tag: char,
+        log: Rc<RefCell<String>>,
+        on_stop: Cell<Option<Box<dyn FnOnce()>>>,
+        _registration: ExitRegistration,
+    }
+    impl ExitHandler for Handler {
+        fn finish_write(self: Rc<Self>) {
+            self.log.borrow_mut().push(self.tag);
+        }
+        fn stop(self: Rc<Self>) {
+            self.log.borrow_mut().push(self.tag.to_ascii_uppercase());
+            self.on_stop.take().into_iter().for_each(|f| f());
+        }
+    }
+    fn register(port: &Rc<Port>, log: &Rc<RefCell<String>>, tag: char) -> Rc<Handler> {
+        Rc::new_cyclic(|this: &Weak<Handler>| Handler {
+            tag,
+            log: Rc::clone(log),
+            on_stop: Cell::new(None),
+            _registration: ExitRegistration::new(port, Weak::clone(this) as _),
+        })
+    }
+    let [port, other_port] = [(); 2].map(|()| Port::new().unwrap());
+    let log = Rc::default();
+    let [first, dropped, _last] = ['a', 'b', 'c'].map(|tag| register(&port, &log, tag));
+    let _other = register(&other_port, &log, 'x');
+    drop(dropped);
+    let port_clone = Rc::clone(&port);
+    let log_clone = Rc::clone(&log);
+    let register_late = move || core::mem::forget(register(&port_clone, &log_clone, 'd'));
+    first.on_stop.set(Some(Box::new(register_late)));
+    port.finish_writes();
+    port.stop_exit_handlers();
+    port.stop_exit_handlers();
+    assert_eq!(*log.borrow(), "acCAD");
 }
 
 #[test]

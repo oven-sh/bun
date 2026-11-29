@@ -305,7 +305,7 @@ pub use pipe_writer::{
     WriteStatus,
 };
 #[cfg(windows)]
-pub use source::{Pipe, PipeConnect, PipeServer};
+pub use source::{ConnectQueues, Pipe, PipeConnect, PipeServer};
 
 pub use pipe_reader::{BufferedReader, ReadResult, ReaderFlags};
 

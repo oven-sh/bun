@@ -5,7 +5,7 @@ use bun_sys::windows_format::wtf16;
 use bun_sys::{self as sys, E, File, FileKind, O, Tag};
 
 use super::blocking::BlockingIo;
-use crate::io_order::{Key, RetainedFile};
+use crate::io_order::{Access, Key, RetainedFile};
 use crate::node::fs::DEFAULT_PERMISSION;
 use crate::node::types::PathLikeExt as _;
 use crate::webcore::blob::mkdirp;
@@ -44,6 +44,13 @@ impl Target {
         match self {
             Self::Fd(_) => Key::from_fd(pathlike.fd()),
             Self::Path { resolved_path, .. } => Key::from_path(resolved_path.as_bytes()),
+        }
+    }
+
+    pub(super) fn write_access(&self) -> Access {
+        match self {
+            Self::Fd(file) => file.write_access(),
+            Self::Path { .. } => Access::Write(None),
         }
     }
 
@@ -118,7 +125,7 @@ impl JobFile {
 
     /// Whether this is a pipe, a console or another device.
     pub(super) fn can_block(&self) -> sys::Result<bool> {
-        if self.fd().origin().is_some() {
+        if sys::windows::has_disk_file_origin(self.fd()) {
             return Ok(false);
         }
         Ok(self.kind()? != FileKind::File)

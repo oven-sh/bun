@@ -403,7 +403,7 @@ impl Write for StderrWriter {
             // Not the C runtime, whose lock of the descriptor this thread may hold.
             let handle = kernel32::GetStdHandle(STD_ERROR_HANDLE);
             if handle != INVALID_HANDLE_VALUE && !bytes.is_empty() {
-                let _ = bun_sys::write(bun_sys::Fd::from_system(handle), bytes);
+                bun_sys::windows::write_after_crash(bun_sys::Fd::from_system(handle), bytes);
             }
         }
         #[cfg(not(windows))]

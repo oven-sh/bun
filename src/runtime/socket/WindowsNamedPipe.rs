@@ -426,7 +426,9 @@ impl WindowsNamedPipe {
         self.init_tls_wrapper(ssl_options, owned_ctx).transpose()?;
 
         let context = self.keep_alive();
-        let pending_connect = PipeConnect::start(self.vm.uws_loop().port(), path, move |result| {
+        let port = self.vm.uws_loop().port();
+        let queues = &crate::jsc_hooks::runtime_state_of(self.vm).pipe_connect_queues;
+        let pending_connect = PipeConnect::start(port, queues, path, move |result| {
             context.named_pipe.pending_connect.take();
             context.named_pipe.on_connect(result);
         })?;

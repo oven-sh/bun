@@ -7,7 +7,6 @@ mod pipe;
 mod pipe_server;
 mod state;
 
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::rc::Rc;
 
 use bun_iocp::Port;
@@ -18,9 +17,8 @@ use crate::Owner;
 use crate::pipe_reader::ReadEvent;
 use console::Console;
 use file::File;
-pub use owners::{finish_all_disk_writes, stop_all_for_vm_teardown};
 pub use pipe::Pipe;
-pub use pipe_server::{PipeConnect, PipeServer};
+pub use pipe_server::{ConnectQueues, PipeConnect, PipeServer};
 use state::SourceState;
 
 pub(crate) enum Payload {
@@ -112,21 +110,18 @@ impl ReadSource {
         file: MaybeOwnedFile,
         offset: Option<u64>,
     ) -> sys::Result<ReadSource> {
-        static HAS_OPENED_PIPE: AtomicBool = AtomicBool::new(false);
         let source = Source::open(port, file, w::guess_handle, Pipe::open_for_reading)?;
-        match (&source, offset) {
-            (Source::File(file), Some(offset)) => file.set_offset(offset),
-            (Source::Pipe(_), _) if HAS_OPENED_PIPE.swap(true, Ordering::Relaxed) => {
-                w::named_pipe::mark_concurrent_reader();
-            }
-            _ => {}
+        if let (Source::File(file), Some(offset)) = (&source, offset) {
+            file.set_offset(offset);
         }
         Ok(ReadSource(source))
     }
 
     /// Reads with plain blocking calls, like a child process would.
     pub(crate) fn open_as_file(port: &Rc<Port>, file: MaybeOwnedFile) -> sys::Result<ReadSource> {
-        w::named_pipe::mark_concurrent_reader();
+        if let Some(device) = w::find_device(file.fd()) {
+            device.mark_concurrent_reader();
+        }
         Source::open(port, file, |_| HandleKind::File, Pipe::open_for_reading).map(ReadSource)
     }
 

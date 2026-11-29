@@ -35,7 +35,7 @@ impl SourceState {
     pub(super) fn new(port: &Rc<Port>) -> SourceState {
         SourceState {
             port: Rc::clone(port),
-            owners: Owners::new(),
+            owners: Owners::new(port),
             loop_ref: LoopRef::new(port),
             has_ref: Cell::new(true),
             is_writing: Cell::new(false),

@@ -6,16 +6,17 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::{BinaryHeap, VecDeque};
 use std::os::windows::io::OwnedHandle;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use bun_core::{Timespec, TimespecMockMode};
+use bun_ptr::CellExt as _;
 use bun_threading::{Condition, Guarded};
 use bun_windows_sys::Win32Error;
 
 use crate::afd::{Readiness, Sockets};
 use crate::request::Requests;
-use crate::slab::Token;
+use crate::slab::{Slab, Token};
 use crate::sys::{self, Packet, Timeout};
 use crate::timer::Timer;
 
@@ -140,6 +141,7 @@ pub struct Port {
     /// `(due_ns, key, context)` of packets to defer.
     delayed: RefCell<BinaryHeap<Reverse<(u64, usize, usize)>>>,
     loop_ref_count: Cell<usize>,
+    exit_handlers: RefCell<Slab<Cell<Option<Weak<dyn ExitHandler>>>>>,
     is_shutdown: Cell<bool>,
     is_thread_exiting: Cell<bool>,
 }
@@ -175,6 +177,7 @@ impl Port {
             deferred_round: Cell::new(0),
             delayed: RefCell::default(),
             loop_ref_count: Cell::new(0),
+            exit_handlers: RefCell::new(Slab::new()),
             is_shutdown: Cell::new(false),
             is_thread_exiting: Cell::new(false),
         }))
@@ -193,6 +196,35 @@ impl Port {
         let count = &self.shared.pending_close_count;
         count.fetch_add(1, Ordering::SeqCst);
         PendingClose(self.waker())
+    }
+
+    fn exit_handlers(&self) -> Vec<Rc<dyn ExitHandler>> {
+        let handlers = self.exit_handlers.borrow();
+        let upgrade = |handler: &Option<Weak<_>>| handler.as_ref()?.upgrade();
+        (handlers.iter())
+            .filter_map(|(_, slot)| slot.with_taken(|handler| upgrade(handler)))
+            .collect()
+    }
+
+    /// For a loop that will not run again.
+    pub fn finish_writes(&self) {
+        for handler in self.exit_handlers() {
+            handler.finish_write();
+        }
+    }
+
+    /// Calls each handler once, including those that are registered meanwhile.
+    pub fn stop_exit_handlers(&self) {
+        loop {
+            let handlers = self.exit_handlers();
+            if handlers.is_empty() {
+                return;
+            }
+            for (_, slot) in self.exit_handlers.borrow().iter() {
+                slot.take();
+            }
+            handlers.into_iter().rev().for_each(ExitHandler::stop);
+        }
     }
 
     /// For a thread that is about to exit.
@@ -565,6 +597,39 @@ impl Drop for Port {
         }
         self.sockets.leak_in_flight();
         self.requests.leak_in_flight();
+    }
+}
+
+/// A user of a port that has to act when the loop ends.
+pub trait ExitHandler {
+    /// Does the write that waits for another thread, if it cannot block.
+    fn finish_write(self: Rc<Self>);
+    /// Releases whatever is kept alive while waiting for an event.
+    fn stop(self: Rc<Self>);
+}
+
+/// Lists an [`ExitHandler`] until it is dropped.
+pub struct ExitRegistration {
+    port: Rc<Port>,
+    token: Token,
+}
+
+impl ExitRegistration {
+    pub fn new(port: &Rc<Port>, handler: Weak<dyn ExitHandler>) -> ExitRegistration {
+        let (token, slot) = port.exit_handlers.borrow_mut().acquire();
+        slot.set(Some(handler));
+        let port = Rc::clone(port);
+        ExitRegistration { port, token }
+    }
+}
+
+impl Drop for ExitRegistration {
+    fn drop(&mut self) {
+        let mut handlers = self.port.exit_handlers.borrow_mut();
+        if let Some(slot) = handlers.get(self.token) {
+            slot.take();
+        }
+        handlers.release(self.token);
     }
 }
 

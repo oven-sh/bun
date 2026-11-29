@@ -1313,8 +1313,10 @@ mod spawn_process_body {
         let map_win32_error = |err| Error::from_win32(err, Tag::uv_spawn);
         let duplicate_fd = |fd: Fd| {
             let tag = fd.stdio_tag();
-            if tag == Some(bun_core::Stdio::StdIn) {
-                w::named_pipe::mark_concurrent_reader();
+            if let None | Some(bun_core::Stdio::StdIn) = tag
+                && let Some(device) = w::find_device(fd)
+            {
+                device.mark_concurrent_reader();
             }
             match Descriptor::duplicate(fd.native()) {
                 Err(w::Win32Error::INVALID_HANDLE) if !fd.is_valid() || tag.is_some() => Ok(None),
@@ -1392,10 +1394,6 @@ mod spawn_process_body {
                 }
                 (Stdio::Pipe(fd), _) => {
                     has_inherited_fd = true;
-                    // `fd` can be a duplicate of a handle that this process reads.
-                    if index == 0 {
-                        w::named_pipe::mark_concurrent_reader();
-                    }
                     duplicate_fd(*fd)?
                 }
                 (Stdio::Path(path), _) => {

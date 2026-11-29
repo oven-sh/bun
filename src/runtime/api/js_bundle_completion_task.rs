@@ -601,6 +601,7 @@ impl JSBundleCompletionTask {
                     };
                     let write_result = NodeFS::write_file_with_path_buffer(
                         &mut bun_paths::Path::new(),
+                        &Default::default(),
                         &fs_args::WriteFile {
                             flag: FileSystemFlags::W,
                             mode: node_fs::DEFAULT_PERMISSION,

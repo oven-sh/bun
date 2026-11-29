@@ -526,12 +526,15 @@ pub mod dir_iterator {
                         }
                         None => core::ptr::null_mut(),
                     };
-                    let (rc, filled) = crate::windows::sync_io::complete(dir.native(), |io| {
+                    use crate::windows::sync_io::{Context, complete};
+                    let handle = dir.native();
+                    // Only watchers open a directory for overlapped I/O.
+                    let (rc, filled) = complete(handle, Context::SYNCHRONOUS, |event, io| {
                         // SAFETY: all pointer args are valid until `complete` returns.
                         unsafe {
                             w::ntdll::NtQueryDirectoryFile(
-                                dir.native(),
-                                core::ptr::null_mut(),
+                                handle,
+                                event,
                                 core::ptr::null_mut(),
                                 core::ptr::null_mut(),
                                 io,

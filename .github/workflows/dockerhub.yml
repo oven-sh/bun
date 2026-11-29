@@ -39,7 +39,7 @@ jobs:
     # The daily run is for this repository only.
     if: github.event_name != 'schedule' || github.repository == 'oven-sh/bun'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}
       # A push to a pull request supersedes the run of the push before it. A run on main is not cancelled.
@@ -58,8 +58,9 @@ jobs:
           status=0
           for file in test/js/bun/test/parallel/test-docker-build*; do
             echo "::group::$file"
-            # The command of scripts/runner.node.ts for a file of this folder.
-            bun run --config=bunfig.node-test.toml "$file" && result=0 || result=$?
+            # The command of scripts/runner.node.ts for a file of this folder. A build takes about 15 seconds here.
+            # `timeout` ends one that stalls after 5 minutes, with 124, so that the files after it still run.
+            timeout --kill-after=10 300 bun run --config=bunfig.node-test.toml "$file" && result=0 || result=$?
             echo "::endgroup::"
             if [ "$result" != 0 ]; then
               echo "::error file=$file::$file exited with $result"

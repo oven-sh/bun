@@ -567,12 +567,7 @@ fn spawn_maybe_sync(
                         .throw_invalid_arguments(format_args!("env must be an object")));
                 };
 
-                // `JSObject` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-                // centralised non-null-ZST deref proof.
-                let (object, lines) = (
-                    JSObject::opaque_ref(object),
-                    env_override.insert(Vec::new()),
-                );
+                let lines = env_override.insert(Vec::new());
                 path = append_envp_from_js(cx.global(), object, lines)?;
             }
 
@@ -1195,10 +1190,9 @@ fn spawn_maybe_sync(
         exited_due_to_maxbuf: Cell::new(None),
     });
     let subprocess_ptr = subprocess_ref.as_ptr();
-    // SAFETY: `subprocess_ref`, and then the wrapper that takes it, outlive this borrow.
-    let subprocess = unsafe { &*subprocess_ptr };
+    let subprocess = &*subprocess_ref;
     #[cfg(windows)]
-    SubprocessT::record_stdio_pipe_ownership(subprocess_ptr);
+    subprocess_ref.record_stdio_pipe_ownership();
     let subprocess_nn = subprocess_ref.as_non_null();
 
     // Address-dependent fields, filled now that `subprocess` has a stable address.
@@ -1219,7 +1213,6 @@ fn spawn_maybe_sync(
             subprocess.ipc_data.set(Some(IPC::SendQueue::new(
                 ipc_mode,
                 subprocess_ipc_owner(subprocess_ptr),
-                IPC::SocketUnion::Uninitialized,
             )));
         }
     }
@@ -1308,57 +1301,27 @@ fn spawn_maybe_sync(
         )
     });
 
-    // Note: Option (rather than an uninitialized value) since `IPC::Socket`
-    // is a tagged union (zeroed enum is UB) and it is only read on the
-    // assigned path.
     #[cfg(unix)]
-    let mut posix_ipc_info: Option<IPC::Socket> = None;
-    #[cfg(unix)]
-    if !is_sync {
-        if let Some(mode) = maybe_ipc_mode {
-            let loop_ = jsc_vm.uws_loop();
-            let raw_socket = jsc_vm.rare_data().spawn_ipc_group(loop_).from_fd(
-                bun_uws::SocketKind::SpawnIpc,
-                None,
-                core::mem::size_of::<*mut IPC::SendQueue>() as core::ffi::c_int,
-                posix_ipc_fd.native(),
-                0,
-                true,
-            );
-            if !raw_socket.is_null() {
-                let socket = raw_socket;
-                subprocess.ipc_data.set(Some(IPC::SendQueue::new(
-                    mode,
-                    subprocess_ipc_owner(subprocess_ptr),
-                    IPC::SocketUnion::Uninitialized,
-                )));
-                posix_ipc_info = Some(IPC::Socket::from(socket));
-            }
-        }
+    if !is_sync && let Some(mode) = maybe_ipc_mode {
+        let owner = subprocess_ipc_owner(subprocess_ptr);
+        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
     }
 
-    let (out, _sync_wrapper) = if is_sync {
-        (JSValue::ZERO, Some(SyncWrapper(subprocess_ref)))
+    let (sync_wrapper, wrapper);
+    let (out, subprocess) = if is_sync {
+        sync_wrapper = SyncWrapper(subprocess_ref);
+        (JSValue::ZERO, &*sync_wrapper.0)
     } else {
-        let wrapper = Subprocess::js::wrap(subprocess_ref, cx.global());
+        wrapper = Subprocess::js::wrap(subprocess_ref, cx.global());
         wrapper.set_js_ref_weak();
-        let out = wrapper.to_js();
         // Immediately upgrade to strong if there's pending activity to prevent premature GC
-        subprocess.update_has_pending_activity();
-        (out, None)
+        wrapper.update_has_pending_activity();
+        (wrapper.to_js(), &*wrapper)
     };
 
     if let Some(ipc_data) = subprocess.ipc() {
         #[cfg(unix)]
         {
-            if let Some(posix_ipc_info) = posix_ipc_info {
-                if let Some(ctx) = posix_ipc_info.ext::<*mut IPC::SendQueue>() {
-                    // SAFETY: `ctx` is the live ext-slot pointer returned by uSockets;
-                    // it stays valid for the socket's lifetime.
-                    unsafe { *ctx = ipc_data.as_ctx_ptr() };
-                    ipc_data.socket.set(IPC::SocketUnion::Open(posix_ipc_info));
-                }
-            }
             // uws owns the fd now (owns_fd=1).
             subprocess.stdio_pipes.with_mut(|v| {
                 let slot = &mut v[usize::try_from(ipc_channel).expect("int cast")];
@@ -1579,21 +1542,12 @@ fn spawn_maybe_sync(
         // Specifying both `timeout: number` and `AbortSignal.timeout` chooses the soonest one.
         // This does mean if an AbortSignal times out it will throw
         if let Some(signal) = subprocess.abort_signal_ref() {
-            if let Some(abort_signal_timeout) = signal.get_timeout() {
-                // A fake-heap deadline is on the mocked clock, which cannot
-                // advance while this call blocks; only a real-heap one is
-                // comparable with `now`.
-                if abort_signal_timeout.event_loop_timer.state.get()
-                    == crate::timer::EventLoopTimerState::ACTIVE
-                    && abort_signal_timeout.event_loop_timer.clock.get()
-                        == crate::timer::Clock::Real
+            // The mocked clock cannot advance while this call blocks.
+            if let Some(next_ts) = signal.real_timeout() {
+                if user_timespec.eql(&Timespec::EPOCH)
+                    || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
                 {
-                    let next_ts = abort_signal_timeout.event_loop_timer.next.get();
-                    if user_timespec.eql(&Timespec::EPOCH)
-                        || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
-                    {
-                        user_timespec = next_ts;
-                    }
+                    user_timespec = next_ts;
                 }
             }
         }

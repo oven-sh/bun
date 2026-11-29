@@ -91,10 +91,7 @@ impl<'a> Report<'a> {
         ignore_sourcemap_: bool,
     ) -> Option<Report<'a>> {
         bun_jsc::mark_binding();
-        // Use the raw `*mut VM` accessor instead of narrowing through `&VM` and
-        // casting back to `*mut` — C++ mutates the VM (controlFlowProfiler /
-        // functionHasExecutedCache), so we must preserve write provenance.
-        let vm = global_this.vm_ptr();
+        let vm = global_this.vm();
 
         let mut generator = Generator::default();
 
@@ -543,7 +540,7 @@ pub mod lcov {
 
 unsafe extern "C" {
     fn CodeCoverage__withBlocksAndFunctions(
-        vm: *mut VM,
+        vm: &VM,
         source_id: i32,
         ctx: *mut c_void,
         cb: extern "C" fn(&mut Generator, *const BasicBlockRange, usize, usize),

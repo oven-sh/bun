@@ -15,11 +15,10 @@ use bun_boringssl::c as boring;
 use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::{Mutex, Output};
-use bun_libdeflate_sys::libdeflate;
 use bun_paths::MAX_PATH_BYTES;
 use bun_ptr::RefPtr;
 use bun_sys::{self as syscall, Fd, Mode, Stdio};
-use bun_uws::{self as uws, SocketGroup};
+use bun_uws::{self as uws, InitializedGroup, SocketGroup};
 
 use super::uuid::UUID;
 
@@ -226,8 +225,6 @@ pub struct RareData {
     compression_scratch: JsCell<Option<Vec<u8>>>,
     /// Inflated payload of one `new WebSocket()` client message; see [`Self::take_websocket_inflate_scratch`].
     websocket_inflate_scratch: JsCell<Option<Vec<u8>>>,
-    /// One libdeflate handle for every JS-thread one-shot inflate; see [`Self::libdeflate_decompressor`].
-    libdeflate_decompressor: OnceCell<libdeflate::OwnedDecompressor>,
 
     // There is intentionally no `aws_signature_cache` field — storage lives in
     // `bun_s3_signing::credentials::AWS_SIGNATURE_CACHE` (process static; it
@@ -253,8 +250,8 @@ pub struct RareData {
 #[cfg(not(windows))]
 pub(crate) type FilePollStore = bun_io::file_poll::Store;
 
-impl Default for RareData {
-    fn default() -> Self {
+impl RareData {
+    pub(crate) fn new() -> Self {
         Self {
             stdio: Default::default(),
             entropy_cache: JsCell::new(None),
@@ -265,14 +262,13 @@ impl Default for RareData {
             file_polls: OnceCell::new(),
             spawn_ipc_group: SocketGroup::default(),
             test_parallel_ipc_group: SocketGroup::default(),
-            socket_groups: SocketGroups::default(),
+            socket_groups: SocketGroups::new(),
             default_client_ssl_ctx: JsCell::new(None),
             listening_sockets_for_watch_mode: Mutex::new(Vec::new()),
             pipe_read_scratch: Box::new(bun_event_loop::PipeReadScratch::new()),
             h2_padded_frame_buffer: JsCell::new(None),
             compression_scratch: JsCell::new(None),
             websocket_inflate_scratch: JsCell::new(None),
-            libdeflate_decompressor: OnceCell::new(),
             s3_default_client: JsCell::new(Strong::empty()),
             node_quic_callbacks: JsCell::new(Strong::empty()),
             default_csrf_secret: OnceCell::new(),
@@ -472,7 +468,6 @@ impl RefCountedEnvValue {
 /// per [`ScriptExecutionContext`](crate::ScriptExecutionContext) that owns
 /// sockets (the VM's own contexts share `RareData`'s), so a context that stops
 /// closes exactly what its script connected.
-#[derive(Default)]
 pub struct SocketGroups {
     /// `Bun.connect` client sockets — one group per context (not per connection).
     bun_connect_group_tcp: SocketGroup,
@@ -499,6 +494,23 @@ impl SocketGroups {
     /// compile with any other.
     const COUNT: usize = 12;
 
+    pub(crate) fn new() -> Self {
+        Self {
+            bun_connect_group_tcp: SocketGroup::default(),
+            bun_connect_group_tls: SocketGroup::default(),
+            postgres_group: SocketGroup::default(),
+            postgres_tls_group: SocketGroup::default(),
+            mysql_group_: SocketGroup::default(),
+            mysql_tls_group: SocketGroup::default(),
+            valkey_group_: SocketGroup::default(),
+            valkey_tls_group: SocketGroup::default(),
+            ws_upgrade_group_: SocketGroup::default(),
+            ws_upgrade_tls_group: SocketGroup::default(),
+            ws_client_group_: SocketGroup::default(),
+            ws_client_tls_group: SocketGroup::default(),
+        }
+    }
+
     fn each(&self) -> [&SocketGroup; Self::COUNT] {
         [
             &self.bun_connect_group_tcp,
@@ -516,67 +528,79 @@ impl SocketGroups {
         ]
     }
 
-    /// The set `group` is one of: where a socket in `group` moves to when it
+    /// The set that the group of `socket` is one of: where it moves to when it
     /// changes kind (STARTTLS, WebSocket upgrade → client), so it stays with
     /// the context that connected it.
     ///
     /// # Safety
-    /// `group` is a linked group of some `SocketGroups`.
-    pub unsafe fn of<'a>(group: &SocketGroup) -> &'a SocketGroups {
+    /// `socket` is in a group of some `SocketGroups`.
+    pub unsafe fn of<'a>(socket: &uws::us_socket_t) -> &'a SocketGroups {
         // SAFETY: fn contract — `lazy` set the owner to the embedding set,
         // which is boxed (in `RareData` or on its own) and outlives its sockets.
-        unsafe { &*group.owner::<SocketGroups>() }
+        unsafe { &*socket.group_owner::<SocketGroups>() }
     }
 
     #[inline]
-    fn lazy(&self, group: fn(&Self) -> &SocketGroup, loop_: &'static uws::Loop) -> &SocketGroup {
+    fn lazy(
+        &self,
+        group: fn(&Self) -> &SocketGroup,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
         let owner = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        let g = group(self);
-        if g.loop_.get().is_null() {
-            g.init(loop_, None, owner);
-        }
-        g
+        lazy_group(group(self), loop_, None, owner)
     }
 
     /// One shared group per (context, ssl) for every `Bun.connect` / `tls.connect`
     /// client socket. Replaces the old per-connection `us_socket_context_t`
     /// allocation that was the root of the SSL_CTX-per-connect leak.
-    pub fn bun_connect_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> &SocketGroup {
+    pub fn bun_connect_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
         if SSL {
             self.lazy(|s| &s.bun_connect_group_tls, loop_)
         } else {
             self.lazy(|s| &s.bun_connect_group_tcp, loop_)
         }
     }
-    pub fn postgres_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> &SocketGroup {
+    pub fn postgres_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
         if SSL {
             self.lazy(|s| &s.postgres_tls_group, loop_)
         } else {
             self.lazy(|s| &s.postgres_group, loop_)
         }
     }
-    pub fn mysql_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> &SocketGroup {
+    pub fn mysql_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
         if SSL {
             self.lazy(|s| &s.mysql_tls_group, loop_)
         } else {
             self.lazy(|s| &s.mysql_group_, loop_)
         }
     }
-    pub fn valkey_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> &SocketGroup {
+    pub fn valkey_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
         if SSL {
             self.lazy(|s| &s.valkey_tls_group, loop_)
         } else {
             self.lazy(|s| &s.valkey_group_, loop_)
         }
     }
-    pub fn ws_upgrade_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> &SocketGroup {
+    pub fn ws_upgrade_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
         if SSL {
             self.lazy(|s| &s.ws_upgrade_tls_group, loop_)
         } else {
             self.lazy(|s| &s.ws_upgrade_group_, loop_)
         }
     }
-    pub fn ws_client_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> &SocketGroup {
+    pub fn ws_client_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
         if SSL {
             self.lazy(|s| &s.ws_client_tls_group, loop_)
         } else {
@@ -586,25 +610,27 @@ impl SocketGroups {
 
     /// No socket is open, connecting or listening in any of these groups.
     pub(crate) fn is_empty(&self) -> bool {
-        self.each().into_iter().all(Self::group_is_empty)
+        self.each().into_iter().all(SocketGroup::is_empty)
     }
 
     /// Close every socket in these groups (JS thread), for a context that has stopped: nothing
     /// connects for it any more, so one pass leaves them empty.
     pub(crate) fn close_all(&self) {
         for group in self.each() {
-            if !group.loop_.get().is_null() {
-                group.close_all();
-            }
+            group.close_all();
         }
     }
+}
 
-    fn group_is_empty(g: &SocketGroup) -> bool {
-        g.head_sockets.get().is_null()
-            && g.head_connecting_sockets.get().is_null()
-            && g.head_listen_sockets.get().is_null()
-            && g.low_prio_count.get() == 0
-    }
+#[inline]
+fn lazy_group<'a>(
+    g: &'a SocketGroup,
+    loop_: &'static uws::Loop,
+    vt: Option<&'static uws::socket_group::VTable>,
+    owner: *mut c_void,
+) -> InitializedGroup<'a> {
+    // SAFETY: a field of a boxed `RareData` or `SocketGroups`, which is only freed once its groups are empty.
+    (g.initialized()).unwrap_or_else(|| unsafe { g.init(loop_, vt, owner) })
 }
 
 impl RareData {
@@ -687,16 +713,6 @@ impl RareData {
         }
     }
 
-    /// libdeflate keeps no state between calls, so one handle serves every one-shot inflate on
-    /// this thread. `None` when libdeflate cannot allocate it; callers fall back to zlib.
-    pub fn libdeflate_decompressor(&self) -> Option<&libdeflate::OwnedDecompressor> {
-        let cell = &self.libdeflate_decompressor;
-        if cell.get().is_none() {
-            let _ = cell.set(libdeflate::OwnedDecompressor::new()?);
-        }
-        cell.get()
-    }
-
     pub fn default_csrf_secret(&self) -> &[u8] {
         self.default_csrf_secret.get_or_init(|| {
             let mut secret = [0u8; 16];
@@ -773,19 +789,16 @@ impl RareData {
     }
 
     // ── socket groups: lazy init ──────────────────────────────────────────
-    #[inline]
-    fn lazy_group<'a>(g: &'a SocketGroup, loop_: &'static uws::Loop) -> &'a SocketGroup {
-        if g.loop_.get().is_null() {
-            g.init(loop_, None, core::ptr::null_mut());
-        }
-        g
+    pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+        lazy_group(&self.spawn_ipc_group, loop_, None, core::ptr::null_mut())
     }
-
-    pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> &SocketGroup {
-        Self::lazy_group(&self.spawn_ipc_group, loop_)
-    }
-    pub fn test_parallel_ipc_group(&self, loop_: &'static uws::Loop) -> &SocketGroup {
-        Self::lazy_group(&self.test_parallel_ipc_group, loop_)
+    pub fn test_parallel_ipc_group(
+        &self,
+        loop_: &'static uws::Loop,
+        vt: &'static uws::socket_group::VTable,
+    ) -> InitializedGroup<'_> {
+        let group = &self.test_parallel_ipc_group;
+        lazy_group(group, loop_, Some(vt), core::ptr::null_mut())
     }
 
     // ── close_all_socket_groups ───────────────────────────────────────────
@@ -823,7 +836,8 @@ impl RareData {
         // every us_socket_t is libc-allocated and otherwise becomes an LSAN leak
         // (the only pointer into it lives in mimalloc-backed RareData, which LSAN
         // can't trace once we unregister the root region).
-        vm.uws_loop().drain_closed_sockets();
+        // SAFETY: teardown holds no socket, and does not return to an event that called `process.exit()`.
+        unsafe { uws::us_internal_free_closed_sockets(vm.uws_loop()) };
         result
     }
 }

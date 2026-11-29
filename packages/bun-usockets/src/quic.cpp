@@ -50,7 +50,7 @@ extern struct us_bun_verify_error_t us_ssl_socket_verify_error_from_ssl(SSL *ssl
 
 extern size_t BUN_DEFAULT_MAX_HTTP_HEADER_SIZE;
 
-/* lsquic is built with the same width, see lsxpackDefines in scripts/build/deps/lshpack.ts. */
+/* lsquic is built with the same width, see lsxpackDefines in scripts/build/deps/lsqpack.ts. */
 static_assert(sizeof(lsxpack_strlen_t) == 4 && offsetof(struct lsxpack_header, chain_next_idx) == sizeof(char *) + 24,
     "LSXPACK_MAX_STRLEN must be UINT32_MAX");
 
@@ -224,7 +224,7 @@ void us_quic_loop_process(struct us_loop_t *loop) {
 #ifdef LIBUS_USE_LIBUV
     if (have_tick) {
         if (!loop->data.quic_timer)
-            loop->data.quic_timer = us_create_timer(loop, 1, 0);
+            loop->data.quic_timer = us_create_timer(loop, 1);
         int ms = min_diff <= 0 ? 1 : (min_diff + 999) / 1000;
         us_timer_set(loop->data.quic_timer, us_quic_on_timer, ms, 0);
     }

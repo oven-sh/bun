@@ -41,7 +41,7 @@ unsafe extern "C" {
     safe fn Process__emitMemoryPressureEvent(global: &JSGlobalObject, level: i32);
 }
 
-/// `run_task` target for `task_tag::MemoryPressureTask`. `lvl` is the packed
+/// `run_task` target for `task_tag::MemoryPressureTask`. `lvl` is the
 /// task payload (macOS kevent `fflags`, or `level::CRITICAL` elsewhere).
 pub(crate) fn emit(global: &JSGlobalObject, lvl: i32) {
     // macOS can deliver WARN|CRITICAL together under EV_CLEAR; pick the more severe.
@@ -53,21 +53,17 @@ pub(crate) fn emit(global: &JSGlobalObject, lvl: i32) {
     Process__emitMemoryPressureEvent(global, lvl);
 }
 
-/// The queued form of a pressure notification: `Task::ptr` packs the level,
-/// there is no allocation.
+/// The queued form of a pressure notification.
 pub(crate) struct MemoryPressureTask;
 impl bun_event_loop::Taskable for MemoryPressureTask {
     const TAG: bun_event_loop::TaskTag = task_tag::MemoryPressureTask;
-    /// Nothing is owned (`this` is the packed level).
-    unsafe fn release_unrun(_: *mut Self) {}
+    /// The level.
+    type Payload = i32;
+    fn release_unrun(_: i32) {}
     /// The process's memory pressure: listeners of the realm.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &i32) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
-}
-
-fn pressure_task(lvl: i32) -> *mut MemoryPressureTask {
-    lvl as usize as *mut MemoryPressureTask
 }
 
 #[cfg(not(windows))]
@@ -294,7 +290,7 @@ mod posix {
             let _ = fflags;
             super::level::CRITICAL
         };
-        vm.enqueue_task(bun_event_loop::Task::init(super::pressure_task(lvl)));
+        vm.enqueue_task(bun_event_loop::Task::new::<super::MemoryPressureTask>(lvl));
     }
 }
 
@@ -305,7 +301,6 @@ mod posix {
 #[cfg(windows)]
 mod windows {
     use core::ffi::c_void;
-    use core::ptr;
 
     use bun_jsc::JSGlobalObject;
     use std::os::windows::io::{AsRawHandle as _, HandleOrNull, OwnedHandle};
@@ -324,12 +319,6 @@ mod windows {
 
     unsafe extern "system" {
         safe fn CreateMemoryResourceNotification(kind: i32) -> HANDLE;
-        fn CreateEventW(
-            attrs: *mut c_void,
-            manual_reset: BOOL,
-            initial: BOOL,
-            name: *const u16,
-        ) -> HANDLE;
         /// A bad handle yields `FALSE`.
         safe fn SetEvent(h: HANDLE) -> BOOL;
         /// A bad handle yields `WAIT_FAILED`.
@@ -360,9 +349,9 @@ mod windows {
             if rc != WAIT_OBJECT_0 + 1 {
                 break;
             }
-            let task = super::pressure_task(super::level::CRITICAL);
+            let lvl = super::level::CRITICAL;
             if let bun_jsc::vm_handle::Posted::Refused(_) =
-                vm.post(bun_jsc::LoopKind::Regular, task)
+                vm.post::<super::MemoryPressureTask>(bun_jsc::LoopKind::Regular, lvl)
             {
                 // VM torn down: drop the notification.
                 break;
@@ -385,10 +374,7 @@ mod windows {
         else {
             return;
         };
-        // SAFETY: FFI; manual-reset, initially non-signalled, unnamed. A new handle, or null.
-        let Ok(shutdown) = OwnedHandle::try_from(unsafe {
-            HandleOrNull::from_raw_handle(CreateEventW(ptr::null_mut(), 1, 0, ptr::null()))
-        }) else {
+        let Ok(shutdown) = bun_sys::windows::CreateEventW() else {
             return;
         };
 

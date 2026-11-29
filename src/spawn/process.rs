@@ -22,7 +22,7 @@ use bun_io::ParentDeathWatchdog;
 use bun_io::{FilePoll, KeepAlive, OwnedFilePoll};
 #[cfg(unix)]
 use bun_ptr::JsCell;
-use bun_ptr::{RefPtr, ThisPtr};
+use bun_ptr::RefPtr;
 #[cfg(windows)]
 use bun_sys::ReturnCodeExt as _;
 #[cfg(windows)]
@@ -100,16 +100,24 @@ bun_opaque::opaque_ffi! {
     pub struct SyncProcessPosix;
 }
 
-#[inline]
-fn call_exit_handler(h: ProcessExitHandler, status: Status, rusage: &Rusage) {
-    let Some(h) = h else { return };
-    if h.owner().is_null() {
-        return;
-    }
-    h.on_process_exit(status, rusage);
+/// An exit that is left to report. It does not borrow the process, which the handler may free.
+#[must_use]
+pub struct PendingExit {
+    handler: ProcessExitHandler,
+    status: Status,
 }
 
-/// Shared borrows only. What may free the process, or hands out its address, takes a `ThisPtr`.
+impl PendingExit {
+    pub fn dispatch(self, rusage: &Rusage) {
+        let Some(h) = self.handler else { return };
+        if h.owner().is_null() {
+            return;
+        }
+        h.on_process_exit(self.status, rusage);
+    }
+}
+
+/// Shared borrows only. What hands out its address takes a `&RefPtr`.
 // bun.ptr.ThreadSafeRefCount → intrusive (FFI-crossing: *mut Process recovered
 // via `container_of` in on_exit_uv / on_close_uv). Per PORTING.md §Pointers,
 // keep the embedded count; the derive emits `ThreadSafeRefCounted` +
@@ -156,42 +164,22 @@ impl Drop for Process {
 pub struct ProcessHandle(RefPtr<Process>);
 
 impl core::ops::Deref for ProcessHandle {
-    type Target = Process;
+    type Target = RefPtr<Process>;
     #[inline]
-    fn deref(&self) -> &Process {
+    fn deref(&self) -> &RefPtr<Process> {
         &self.0
     }
 }
 
 impl ProcessHandle {
     /// Dispatch this process's exit to `owner` (see the type-level contract).
-    pub fn set_exit_handler<T: crate::ProcessExitOwner>(&self, owner: bun_ptr::ThisPtr<T>) {
-        // SAFETY: `owner` is live now (`ThisPtr` invariant) and, per the
-        // type-level contract, for every dispatch.
+    pub fn set_exit_owner<T>(&self, owner: &RefPtr<T>)
+    where
+        T: crate::ProcessExitOwner + bun_ptr::AnyRefCounted,
+    {
+        // SAFETY: `owner` is live now and, per the type-level contract, for every dispatch.
         let h = unsafe { ProcessExit::of(owner.as_ptr()) };
         self.0.set_exit_handler(h);
-    }
-
-    pub fn watch(&self) -> bun_sys::Result<()> {
-        Process::watch(self.this_ptr())
-    }
-
-    /// See [`Process::watch_or_reap`]; may synchronously run the exit handler,
-    /// so call this on a handle the handler does not re-borrow (a local, not
-    /// the owner's slot).
-    pub fn watch_or_reap(&self) -> bun_sys::Result<bool> {
-        Process::watch_or_reap(self.this_ptr())
-    }
-
-    /// See [`Process::on_exit`]; runs the exit handler (same rule as
-    /// [`watch_or_reap`](Self::watch_or_reap)).
-    pub fn on_exit(&self, status: Status, rusage: &Rusage) {
-        Process::on_exit(self.this_ptr(), status, rusage)
-    }
-
-    /// For a call that may run an exit handler which drops or overwrites this handle.
-    pub fn this_ptr(&self) -> ThisPtr<Process> {
-        self.0.this_ptr()
     }
 }
 
@@ -254,76 +242,70 @@ pub fn event_loop_handle_to_ctx(handle: EventLoopHandle) -> bun_io::EventLoopCtx
 impl Process {
     // has_exited / has_killed live in the always-on impl above.
 
-    /// May free `this`.
-    pub fn on_exit(this: ThisPtr<Self>, status: Status, rusage: &Rusage) {
+    pub fn on_exit(&self, status: Status) -> PendingExit {
         debug_assert!(!matches!(status, Status::Running));
-        let exit_handler = this.exit_handler.get();
-        let _ = this.status.set(status.clone());
-        this.detach();
-        call_exit_handler(exit_handler, status, rusage);
+        let handler = self.exit_handler.get();
+        let _ = self.status.set(status.clone());
+        self.detach();
+        PendingExit { handler, status }
     }
 
-    /// May free `this`. Returns whether it has exited.
+    /// After a `None`, call [`Self::rewatch_or_reap`].
     #[cfg(unix)]
-    fn wait_posix(this: ThisPtr<Self>, sync_: bool) -> bool {
-        let mut rusage = rusage_zeroed();
+    #[must_use]
+    pub fn wait_posix(&self, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         let waitpid_result = posix_spawn::wait4(
-            this.pid,
+            self.pid,
             if sync_ { 0 } else { libc::WNOHANG as u32 },
-            Some(&mut rusage),
+            Some(rusage),
         );
-        Self::on_wait_pid(this, &waitpid_result, &rusage)
+        self.on_wait_pid(&waitpid_result)
     }
 
-    /// May free `this`.
-    pub fn wait(this: ThisPtr<Self>, sync_: bool) {
+    #[must_use]
+    pub fn wait(self: &RefPtr<Self>, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         #[cfg(unix)]
-        Self::wait_posix(this, sync_);
+        return self
+            .wait_posix(sync_, rusage)
+            .or_else(|| self.rewatch_or_reap(rusage));
         #[cfg(windows)]
-        let _ = (this, sync_);
+        {
+            let _ = (sync_, rusage);
+            None
+        }
     }
 
-    /// May free `this`. Returns whether it has exited.
     #[cfg(unix)]
-    fn on_wait_pid(
-        this: ThisPtr<Self>,
-        waitpid_result: &bun_sys::Result<WaitPidResult>,
-        rusage: &Rusage,
-    ) -> bool {
+    #[must_use]
+    fn on_wait_pid(&self, waitpid_result: &bun_sys::Result<WaitPidResult>) -> Option<PendingExit> {
         // `kill_and_reap` leaves the reaping to a thread on macOS, and its caller has reported the exit by now.
-        if this.has_exited() {
-            return true;
+        if self.has_exited() {
+            return None;
         }
-        let pid = this.pid;
-        let mut rusage_result = *rusage;
+        Status::from(self.pid, waitpid_result).map(|status| self.on_exit(status))
+    }
 
-        let status: Option<Status> = Status::from(pid, waitpid_result).or_else(|| 'brk: {
-            match Self::rewatch_posix(this) {
-                Ok(()) => {}
-                Err(err_) => {
-                    #[cfg(target_os = "macos")]
-                    if err_.get_errno() == bun_sys::E::ESRCH {
-                        // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
-                        // but isn't a zombie yet. That can last: see `reap_on_thread`.
-                        if Self::reap_on_thread(this).is_ok() {
-                            break 'brk None;
-                        }
-                        // No thread could start. Try once more, then report the error rather than block the loop.
-                        let retry =
-                            posix_spawn::wait4(pid, libc::WNOHANG as u32, Some(&mut rusage_result));
-                        break 'brk Status::from(pid, &retry).or(Some(Status::Err(err_)));
-                    }
-                    break 'brk Some(
-                        Self::kill_and_reap(this, &mut rusage_result).unwrap_or(Status::Err(err_)),
-                    );
-                }
+    #[cfg(unix)]
+    #[must_use]
+    pub fn rewatch_or_reap(self: &RefPtr<Self>, rusage: &mut Rusage) -> Option<PendingExit> {
+        if self.has_exited() {
+            return None;
+        }
+        let err_ = self.rewatch_posix().err()?;
+        #[cfg(target_os = "macos")]
+        if err_.get_errno() == bun_sys::E::ESRCH {
+            // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
+            // but isn't a zombie yet. That can last: see `reap_on_thread`.
+            if self.reap_on_thread().is_ok() {
+                return None;
             }
-            None
-        });
-
-        let Some(status) = status else { return false };
-        Self::on_exit(this, status, &rusage_result);
-        true
+            // No thread could start. Try once more, then report the error rather than block the loop.
+            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage));
+            let status = Status::from(self.pid, &retry).unwrap_or(Status::Err(err_));
+            return Some(self.on_exit(status));
+        }
+        let status = self.kill_and_reap(rusage).unwrap_or(Status::Err(err_));
+        Some(self.on_exit(status))
     }
 
     /// Waits for a child that is exiting on a thread of its own, and delivers the result to this loop.
@@ -331,49 +313,55 @@ impl Process {
     /// A blocking `wait4` here can deadlock. The session leader of a pty drains its controlling terminal while it
     /// exits (`ttywait` in xnu's `proc_exit`), before it can be reaped, and this loop is what reads the pty's master.
     #[cfg(target_os = "macos")]
-    fn reap_on_thread(this: ThisPtr<Self>) -> Result<(), std::io::Error> {
-        if this.is_on_waiter_thread() {
+    fn reap_on_thread(self: &RefPtr<Self>) -> Result<(), std::io::Error> {
+        if self.is_on_waiter_thread() {
             return Ok(());
         }
-        this.leave_to_waiter_thread();
-        waiter_thread_posix::reap_on_thread(RefPtr::from_this(this))
-            .inspect_err(|_| this.detach_poller())
+        self.leave_to_waiter_thread();
+        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
     }
 
-    /// May free `this`, if it returns `Ok(true)`.
-    pub fn watch_or_reap(this: ThisPtr<Self>) -> bun_sys::Result<bool> {
-        if let Some(status) = this.status() {
-            let zeroed = rusage_zeroed();
-            Self::on_exit(this, status.clone(), &zeroed);
-            return Ok(true);
+    /// As [`Self::watch_or_reap`], with its error as the exit.
+    #[must_use]
+    pub fn watch_or_exit(self: &RefPtr<Self>, rusage: &mut Rusage) -> Option<PendingExit> {
+        self.watch_or_reap(rusage)
+            .unwrap_or_else(|err| Some(self.on_exit(Status::Err(err))))
+    }
+
+    pub fn watch_or_reap(
+        self: &RefPtr<Self>,
+        rusage: &mut Rusage,
+    ) -> bun_sys::Result<Option<PendingExit>> {
+        if let Some(status) = self.status() {
+            return Ok(Some(self.on_exit(status.clone())));
         }
 
-        match Self::watch(this) {
+        match self.watch() {
             Err(err) => {
                 #[cfg(unix)]
                 {
                     if err.get_errno() == bun_sys::E::ESRCH {
                         // Not blocking on macOS, so a child that is still exiting goes to `reap_on_thread`.
-                        return Ok(Self::wait_posix(this, cfg!(not(target_os = "macos"))));
+                        return Ok(self.wait(cfg!(not(target_os = "macos")), rusage));
                     }
-                    let mut rusage = rusage_zeroed();
-                    if let Some(status) = Self::kill_and_reap(this, &mut rusage) {
-                        Self::on_exit(this, status, &rusage);
-                        return Ok(true);
+                    if let Some(status) = self.kill_and_reap(rusage) {
+                        return Ok(Some(self.on_exit(status)));
                     }
                     // The pid may be another process's from here on, and `kill` leaves alone what is not watched.
-                    this.close();
+                    self.close();
                 }
+                #[cfg(windows)]
+                let _ = rusage;
                 Err(err)
             }
-            Ok(()) => Ok(false),
+            Ok(()) => Ok(None),
         }
     }
 
-    pub fn watch(this: ThisPtr<Self>) -> bun_sys::Result<()> {
+    pub fn watch(self: &RefPtr<Self>) -> bun_sys::Result<()> {
         #[cfg(windows)]
         {
-            this.with_handle(|p| p.ref_());
+            self.with_handle(|p| p.ref_());
             return Ok(());
         }
 
@@ -381,27 +369,27 @@ impl Process {
         {
             if WaiterThread::should_use_waiter_thread() {
                 WaiterThread::start()?;
-                this.leave_to_waiter_thread();
-                WaiterThread::append(RefPtr::from_this(this));
+                self.leave_to_waiter_thread();
+                WaiterThread::append(self.clone());
                 return Ok(());
             }
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            let Some(watchfd) = this.pidfd.get().as_ref().map(|file| file.fd().native()) else {
-                debug_assert!(this.has_exited());
+            let Some(watchfd) = self.pidfd.get().as_ref().map(|file| file.fd().native()) else {
+                debug_assert!(self.has_exited());
                 return Err(bun_sys::Error::from_code(
                     bun_sys::E::ESRCH,
                     bun_sys::Tag::pidfd_open,
                 ));
             };
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let watchfd = this.pid;
+            let watchfd = self.pid;
 
-            let poll = match this.poller.replace(Poller::Detached) {
+            let poll = match self.poller.replace(Poller::Detached) {
                 Poller::Fd(poll) => poll,
                 Poller::WaiterThread(_) | Poller::Detached => {
-                    let owner = bun_io::Owner::new(bun_io::PollTag::Process, this.as_ptr().cast());
-                    let ctx = this.event_loop_ctx();
+                    let owner = bun_io::Owner::new(bun_io::PollTag::Process, self.as_ptr().cast());
+                    let ctx = self.event_loop_ctx();
                     // SAFETY: the poll becomes a field of its owner.
                     unsafe { OwnedFilePoll::new(ctx, Fd::from_native(watchfd), owner) }
                 }
@@ -411,26 +399,26 @@ impl Process {
             let registered = poll
                 .register(bun_io::PollKind::Process, PROCESS_POLL_ONE_SHOT)
                 .inspect_err(|_| poll.disable_keeping_process_alive());
-            this.poller.set(Poller::Fd(poll));
+            self.poller.set(Poller::Fd(poll));
             registered
         }
     }
 
     #[cfg(unix)]
-    fn rewatch_posix(this: ThisPtr<Self>) -> bun_sys::Result<()> {
+    fn rewatch_posix(self: &RefPtr<Self>) -> bun_sys::Result<()> {
         if WaiterThread::should_use_waiter_thread() {
             WaiterThread::start()?;
-            this.leave_to_waiter_thread();
-            WaiterThread::append(RefPtr::from_this(this));
+            self.leave_to_waiter_thread();
+            WaiterThread::append(self.clone());
             return Ok(());
         }
         // A `reap_on_thread` thread is waiting for this pid already, and its result will arrive.
         #[cfg(target_os = "macos")]
-        if this.is_on_waiter_thread() {
+        if self.is_on_waiter_thread() {
             return Ok(());
         }
 
-        this.with_poll(|fd| fd.register(bun_io::PollKind::Process, PROCESS_POLL_ONE_SHOT))
+        self.with_poll(|fd| fd.register(bun_io::PollKind::Process, PROCESS_POLL_ONE_SHOT))
         .expect(
             "Internal Bun error: poll_ref in Subprocess is null unexpectedly. Please file a bug report.",
         )
@@ -440,11 +428,9 @@ impl Process {
     extern "C" fn on_exit_uv(process: *mut uv::uv_process_t, exit_status: i64, term_signal: c_int) {
         // SAFETY: libuv passes the live handle; only reads its POD fields.
         let rusage = uv_getrusage(unsafe { &mut *process });
-        // SAFETY: raw read of POD `pid` field on the live handle.
-        let _pid = unsafe { (*process).pid };
         // SAFETY: `data` was set to the owning `*mut Process` before
         // `uv_spawn`; libuv never overwrites it.
-        let this = unsafe { ThisPtr::new((*process).data.cast::<Process>()) };
+        let this = unsafe { &*(*process).data.cast::<Process>() };
         let exit_code: u8 = if exit_status >= 0 {
             (exit_status as u64) as u8
         } else {
@@ -454,46 +440,38 @@ impl Process {
 
         bun_sys::windows::libuv::log!(
             "Process.onExit({}) code: {}, signal: {:?}",
-            _pid,
+            this.pid,
             exit_code,
             signal_code
         );
 
         if let Some(sig) = signal_code {
             this.close();
-            Self::on_exit(this, Status::Signaled(sig), &rusage);
+            this.on_exit(Status::Signaled(sig)).dispatch(&rusage);
         } else if exit_status >= 0 {
             // The check is on the signed libuv `exit_status`, so a negative
             // `-UV_E*` reaches the Err arm.
             this.close();
-            Self::on_exit(
-                this,
-                Status::Exited(Exited {
-                    code: exit_code,
-                    signal: 0,
-                    raw: exit_status as u32,
-                }),
-                &rusage,
-            );
+            this.on_exit(Status::Exited(Exited {
+                code: exit_code,
+                signal: 0,
+                raw: exit_status as u32,
+            }))
+            .dispatch(&rusage);
         } else {
-            Self::on_exit(
-                this,
-                Status::Err(bun_sys::Error::from_code(
-                    bun_sys::windows::translate_uv_error_to_e(exit_status as c_int),
-                    bun_sys::Tag::waitpid,
-                )),
-                &rusage,
-            );
+            this.on_exit(Status::Err(bun_sys::Error::from_code(
+                bun_sys::windows::translate_uv_error_to_e(exit_status as c_int),
+                bun_sys::Tag::waitpid,
+            )))
+            .dispatch(&rusage);
         }
     }
 
     #[cfg(windows)]
     extern "C" fn on_close_uv(uv_handle: *mut uv::uv_process_t) {
-        // SAFETY: libuv passes the live handle.
-        let _pid = unsafe { (*uv_handle).pid };
         // SAFETY: adopts the ref that `close` took, through the back-pointer stashed at spawn.
         let this = unsafe { RefPtr::from_raw((*uv_handle).data.cast::<Process>()) };
-        bun_sys::windows::libuv::log!("Process.onClose({})", _pid);
+        bun_sys::windows::libuv::log!("Process.onClose({})", this.pid);
         this.handle_has_closed.set(true);
     }
 
@@ -544,7 +522,7 @@ impl Process {
         self.with_handle(|p| p.ref_());
     }
 
-    pub fn detach(&self) {
+    fn detach(&self) {
         self.close();
         self.exit_handler.set(None);
     }
@@ -571,23 +549,23 @@ impl Process {
     #[cfg(unix)]
     #[cold]
     #[inline(never)]
-    pub fn kill_and_reap(this: ThisPtr<Self>, rusage: &mut Rusage) -> Option<Status> {
+    pub fn kill_and_reap(self: &RefPtr<Self>, rusage: &mut Rusage) -> Option<Status> {
         // Reaped already, so the pid may be another process's by now.
-        if this.has_exited() {
+        if self.has_exited() {
             return None;
         }
-        this.send_signal(libc::SIGKILL as u8).ok()?;
+        self.send_signal(libc::SIGKILL as u8).ok()?;
         // Blocking here has the deadlock of `reap_on_thread` too: a killed child drains its terminal like any other.
         #[cfg(target_os = "macos")]
         let Some(status) = Status::from(
-            this.pid,
-            &posix_spawn::wait4(this.pid, libc::WNOHANG as u32, Some(rusage)),
+            self.pid,
+            &posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage)),
         ) else {
-            let _ = Self::reap_on_thread(this);
+            let _ = self.reap_on_thread();
             return None;
         };
         #[cfg(not(target_os = "macos"))]
-        let status = Status::from(this.pid, &posix_spawn::wait4(this.pid, 0, Some(rusage)))?;
+        let status = Status::from(self.pid, &posix_spawn::wait4(self.pid, 0, Some(rusage)))?;
         match status {
             Status::Signaled(signal) if signal == libc::SIGKILL as u8 => None,
             status @ (Status::Exited(_) | Status::Signaled(_)) => Some(status),
@@ -800,7 +778,7 @@ pub use waiter_thread_posix::WaiterThreadPosix as WaiterThread;
 #[cfg(unix)]
 pub mod waiter_thread_posix {
     use super::*;
-    use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, New as AnyTaskNew};
+    use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
     use bun_event_loop::ConcurrentTask::TaskTag;
     use bun_event_loop::task_tag;
     use bun_threading::UnboundedQueue;
@@ -832,20 +810,13 @@ pub mod waiter_thread_posix {
     /// Intrusive node pushed onto `ConcurrentQueue` from the JS thread and
     /// drained on the waiter thread.
     pub struct TaskQueueEntry<T: ProcessLike> {
-        pub(crate) process: RefPtr<T>,
+        process: SendPtr<T>,
         pub(crate) next: bun_threading::Link<TaskQueueEntry<T>>,
     }
 
-    // SAFETY: `next` is the sole intrusive link for `UnboundedQueue<TaskQueueEntry<T>>`.
-    unsafe impl<T: ProcessLike> bun_threading::Linked for TaskQueueEntry<T> {
-        #[inline]
-        unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-            // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-            unsafe { core::ptr::addr_of!((*item).next) }
-        }
-    }
+    bun_core::intrusive_field!([T: ProcessLike] TaskQueueEntry<T>, next: bun_threading::Link<Self>);
 
-    pub type ConcurrentQueue<T> = UnboundedQueue<TaskQueueEntry<T>>;
+    pub type ConcurrentQueue<T> = UnboundedQueue<Box<TaskQueueEntry<T>>>;
 
     /// Posted to the JS event loop from the waiter thread when a `wait4()`
     /// resolves. Maps to `task_tag::ProcessWaiterThreadTask` in `jsc::Task`.
@@ -872,36 +843,21 @@ pub mod waiter_thread_posix {
             self.run_from_main_thread();
         }
 
-        pub(crate) fn run_from_main_thread(self) {
-            T::on_wait_pid_from_waiter_thread(self.subprocess, &self.result, &self.rusage);
+        pub(crate) fn run_from_main_thread(mut self) {
+            T::on_wait_pid_from_waiter_thread(self.subprocess, &self.result, &mut self.rusage);
         }
     }
 
-    /// Posted to `MiniEventLoop` from the waiter thread. Self-referential via
-    /// the embedded intrusive `task: AnyTaskWithExtraContext` (`.ctx == self`).
-    #[repr(C)]
+    /// Posted to `MiniEventLoop` from the waiter thread.
     pub(crate) struct ResultTaskMini<T: ProcessLike> {
         pub(crate) result: bun_sys::Result<WaitPidResult>,
         pub(crate) subprocess: RefPtr<T>,
         pub(crate) task: AnyTaskWithExtraContext,
     }
 
-    impl<T: ProcessLike> ResultTaskMini<T> {
-        #[inline]
-        pub(crate) fn new(v: ResultTaskMini<T>) -> *mut ResultTaskMini<T> {
-            bun_core::heap::into_raw(Box::new(v))
-        }
-
-        pub(crate) fn run_from_main_thread(self) {
-            T::on_wait_pid_from_waiter_thread(self.subprocess, &self.result, &rusage_zeroed());
-        }
-
-        /// Stored thunk for `AnyTaskWithExtraContext` (`fn(*mut T, *mut C)`
-        /// shape — `C = ()`). Default Rust ABI.
-        fn run_from_main_thread_mini(this: *mut Self, _: *mut ()) {
-            // SAFETY: `this` was heap-allocated in `loop_()` below; the mini
-            // event loop hands ownership back here exactly once.
-            unsafe { bun_core::heap::take(this) }.run_from_main_thread();
+    impl<T: ProcessLike> MiniTask for ResultTaskMini<T> {
+        fn run_from_main_thread(self: Box<Self>) {
+            T::on_wait_pid_from_waiter_thread(self.subprocess, &self.result, &mut rusage_zeroed());
         }
     }
 
@@ -916,9 +872,9 @@ pub mod waiter_thread_posix {
         /// The poster for a JS-owned process (see `Process::js_poster`).
         fn js_poster(&self) -> Option<&bun_event_loop::JsPoster>;
         fn on_wait_pid_from_waiter_thread(
-            this: RefPtr<Self>,
+            self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
-            rusage: &Rusage,
+            rusage: &mut Rusage,
         );
     }
 
@@ -937,43 +893,32 @@ pub mod waiter_thread_posix {
             self.js_poster.as_ref()
         }
         fn on_wait_pid_from_waiter_thread(
-            this: RefPtr<Self>,
+            self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
-            rusage: &Rusage,
+            rusage: &mut Rusage,
         ) {
-            if this.is_on_waiter_thread() {
-                this.detach_poller();
+            if self.is_on_waiter_thread() {
+                self.detach_poller();
             }
-            Process::on_wait_pid(this.this_ptr(), result, rusage);
+            let exit = self.on_wait_pid(result);
+            if let Some(exit) = exit.or_else(|| self.rewatch_or_reap(rusage)) {
+                exit.dispatch(rusage);
+            }
         }
     }
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) fn append(&self, process: RefPtr<T>) {
             self.watched.fetch_add(1, Ordering::SeqCst);
-            self.queue.push(bun_core::heap::alloc_nn(TaskQueueEntry {
-                process,
+            self.queue.push(Box::new(TaskQueueEntry {
+                process: SendPtr(process),
                 next: bun_threading::Link::new(),
             }));
         }
 
         /// `active` is the waiter thread's list of the processes it has taken off the queue and not reaped yet.
         fn loop_(&self, active: &mut Vec<RefPtr<T>>) {
-            {
-                let batch = self.queue.pop_batch();
-                active.reserve(batch.count);
-                let mut iter = batch.iterator();
-                loop {
-                    let task = iter.next();
-                    if task.is_null() {
-                        break;
-                    }
-                    // SAFETY: task was heap-allocated in append(). Its process crosses threads here: this one
-                    // reads what never changes, and drops a ref only if there is no loop to post to.
-                    let task = unsafe { bun_core::heap::take(task) };
-                    active.push(task.process);
-                }
-            }
+            active.extend(self.queue.pop_batch().map(|task| task.process.get()));
 
             let mut i: usize = 0;
             while i < active.len() {
@@ -1013,38 +958,25 @@ pub mod waiter_thread_posix {
                 }));
             }
             EventLoopHandle::Mini(mini) => {
-                let out = ResultTaskMini::<T>::new(ResultTaskMini {
+                let task = Box::new(ResultTaskMini {
                     result,
                     subprocess: process,
                     task: AnyTaskWithExtraContext::default(),
                 });
-                // SAFETY: `out` just produced by heap::alloc — non-null.
-                unsafe {
-                    (*out).task = AnyTaskNew::<ResultTaskMini<T>, ()>::init(
-                        out,
-                        ResultTaskMini::<T>::run_from_main_thread_mini,
-                    );
-                    mini.enqueue_task_concurrent(core::ptr::NonNull::new_unchecked(
-                        core::ptr::addr_of_mut!((*out).task),
-                    ));
-                }
-                // `out` is now owned by the mini queue; freed in `run_from_main_thread_mini`.
+                mini.inbox.post_intrusive(task, |task| &mut task.task);
             }
         }
     }
 
-    /// The ref that [`reap_on_thread`] moves to its thread.
-    #[cfg(target_os = "macos")]
-    struct SendPtr(RefPtr<Process>);
-    // SAFETY: the pointee is refcounted (`ThreadSafeRefCount`) and the thread touches it only through
-    // `post_wait_result`, as the shared waiter thread does with the pointers in its queue.
-    #[cfg(target_os = "macos")]
-    unsafe impl Send for SendPtr {}
+    /// The ref that moves to a thread that waits for the process.
+    struct SendPtr<T: ProcessLike>(RefPtr<T>);
+    // SAFETY: the pointee is refcounted (`ThreadSafeRefCount`). The thread reads what never changes, and
+    // drops the ref only if there is no loop to post to.
+    unsafe impl Send for SendPtr<Process> {}
 
-    #[cfg(target_os = "macos")]
-    impl SendPtr {
+    impl<T: ProcessLike> SendPtr<T> {
         /// By value, so that a closure captures the `Send` wrapper and not its field.
-        fn get(self) -> RefPtr<Process> {
+        fn get(self) -> RefPtr<T> {
             self.0
         }
     }
@@ -1136,9 +1068,7 @@ pub mod waiter_thread_posix {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 let one: [u8; 8] = (1usize).to_ne_bytes();
-                // SAFETY: write(2) is async-signal-safe; eventfd valid after start().
-                let n = unsafe { libc::write(INSTANCE.eventfd().native(), one.as_ptr().cast(), 8) };
-                if n < 0 {
+                if bun_sys::write(INSTANCE.eventfd(), &one).is_err() {
                     panic!("Failed to write to eventfd");
                 }
             }
@@ -1277,13 +1207,8 @@ impl WindowsStdioResult {
 
 #[cfg(windows)]
 impl WindowsSpawnResult {
-    pub fn to_process(&mut self, _event_loop: impl Sized) -> RefPtr<Process> {
-        self.process.take().unwrap()
-    }
-
-    /// [`to_process`](Self::to_process) as the exit-handler owner's handle.
-    pub fn to_process_handle(&mut self, event_loop: impl Sized) -> ProcessHandle {
-        ProcessHandle(self.to_process(event_loop))
+    pub fn to_process_handle(&mut self, _event_loop: impl Sized) -> ProcessHandle {
+        ProcessHandle(self.process.take().unwrap())
     }
 }
 
@@ -1382,20 +1307,14 @@ pub enum WindowsStdio {
 
 /// Event-loop-aware extension on the raw [`PosixSpawnResult`] from
 /// `bun_spawn_sys`. The result type itself lives in the leaf `-sys` crate (no
-/// `Process`/`EventLoopHandle` dependency); `to_process` is added here as a
-/// trait method so callers keep the `.to_process(loop_, sync)` spelling.
+/// `Process`/`EventLoopHandle` dependency).
 pub trait SpawnResultExt: Sized {
-    fn to_process(self, event_loop: EventLoopHandle) -> RefPtr<Process>;
-
-    /// [`to_process`](Self::to_process) as the exit-handler owner's handle.
-    fn to_process_handle(self, event_loop: EventLoopHandle) -> ProcessHandle {
-        ProcessHandle(self.to_process(event_loop))
-    }
+    fn to_process_handle(self, event_loop: EventLoopHandle) -> ProcessHandle;
 }
 
 #[cfg(unix)]
 impl SpawnResultExt for PosixSpawnResult {
-    fn to_process(self, event_loop: EventLoopHandle) -> RefPtr<Process> {
+    fn to_process_handle(self, event_loop: EventLoopHandle) -> ProcessHandle {
         let mut status = OnceCell::new();
         if self.has_exited {
             let mut rusage = rusage_zeroed();
@@ -1404,7 +1323,7 @@ impl SpawnResultExt for PosixSpawnResult {
                 status = OnceCell::from(reaped);
             }
         }
-        RefPtr::new(Process {
+        ProcessHandle(RefPtr::new(Process {
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
             pid: self.pid,
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1414,7 +1333,7 @@ impl SpawnResultExt for PosixSpawnResult {
             poller: JsCell::new(Poller::Detached),
             status,
             exit_handler: Cell::default(),
-        })
+        }))
     }
 }
 
@@ -1478,16 +1397,15 @@ mod spawn_process_body {
     ) -> Result<bun_sys::Result<WindowsSpawnResult>, crate::Error> {
         bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
 
-        // SAFETY: all-zero is a valid uv_process_options_t
-        let mut uv_process_options: uv::uv_process_options_t =
-            unsafe { bun_core::ffi::zeroed_unchecked() };
-
-        uv_process_options.args = argv.as_ptr();
-        // libuv: a null `env` inherits the parent's environment.
-        uv_process_options.env = envp.map_or(core::ptr::null(), CStrList::as_ptr);
         let argv0 = options.argv0.or_else(|| argv.first());
-        uv_process_options.file = argv0.expect("argv[0] is required").as_ptr();
-        uv_process_options.exit_cb = Some(Process::on_exit_uv);
+        let mut uv_process_options = uv::uv_process_options_t {
+            args: argv.as_ptr(),
+            // libuv: a null `env` inherits the parent's environment.
+            env: envp.map_or(core::ptr::null(), CStrList::as_ptr),
+            file: argv0.expect("argv[0] is required").as_ptr(),
+            exit_cb: Some(Process::on_exit_uv),
+            ..Default::default()
+        };
         // `WindowsOptions::default()` leaves a null handle, which `uv_loop()` would dereference.
         assert!(
             !matches!(options.windows.loop_, EventLoopHandle::Js { owner } if owner.owner().is_null()),
@@ -1682,7 +1600,6 @@ mod spawn_process_body {
 
         uv_process_options.stdio = stdio_containers.as_mut_ptr();
         uv_process_options.stdio_count = c_int::try_from(stdio_containers.len()).expect("int cast");
-        uv_process_options.exit_cb = Some(Process::on_exit_uv);
 
         let process = RefPtr::new(Process {
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
@@ -1750,7 +1667,7 @@ mod spawn_process_body {
     /// The files opened for a child to inherit.
     #[cfg(windows)]
     struct OpenedFiles {
-        files: Vec<uv::uv_file>,
+        files: Vec<bun_sys::File>,
         loop_: *mut uv::uv_loop_t,
     }
 
@@ -1774,7 +1691,8 @@ mod spawn_process_body {
             if let Some(err) = rc.to_error(bun_sys::Tag::open) {
                 return Ok(Err(err));
             }
-            self.files.push(rc.int());
+            self.files
+                .push(bun_sys::File::from_fd(Fd::from_uv(rc.int())));
             Ok(Ok(rc.int()))
         }
     }
@@ -1782,8 +1700,8 @@ mod spawn_process_body {
     #[cfg(windows)]
     impl Drop for OpenedFiles {
         fn drop(&mut self) {
-            for &fd in &self.files {
-                bun_io::Closer::close(Fd::from_uv(fd), self.loop_);
+            for file in self.files.drain(..) {
+                bun_io::Closer::close(file, self.loop_);
             }
         }
     }
@@ -1917,7 +1835,7 @@ mod spawn_process_body {
             pending_alloc: Option<Box<[u8]>>,
             pub(crate) pipe: uv::Owned<uv::Pipe>,
             pub(crate) err: bun_sys::E,
-            pub(crate) context: *mut SyncWindowsProcess,
+            context: *const SyncWindowsProcess,
             pub(crate) tag: OutFd,
         }
 
@@ -2022,17 +1940,15 @@ mod spawn_process_body {
                 } else {
                     this.err
                 };
-                // SAFETY: `context` is the live `SyncWindowsProcess` that owns
-                // this reader (set in `spawn_windows_with_pipes`); the callback
-                // is non-reentrant field writes only.
-                unsafe { &mut *this.context }.on_reader_done(this.tag, this.chunks, err);
+                // SAFETY: `context` is the local of `spawn_windows_with_pipes`, which waits for this call.
+                unsafe { &*this.context }.on_reader_done(this.tag, this.chunks, err);
             }
 
             pub(crate) fn start(self) -> Maybe<()> {
-                let this = bun_ptr::AliasableBox::new(self);
-                // SAFETY: just allocated; nothing else borrows it.
-                let pipe = unsafe { &mut (*this.as_ptr()).pipe };
-                pipe.set_data(this.as_ptr().cast());
+                let mut this = bun_ptr::AliasableBox::new(self);
+                let data = this.as_ptr().cast();
+                let pipe = &mut this.pipe;
+                pipe.set_data(data);
                 pipe.ref_();
                 pipe.read_start(Some(Self::uv_alloc_cb), Some(Self::uv_read_cb))
                     .to_result(bun_sys::Tag::listen)?;
@@ -2061,38 +1977,34 @@ mod spawn_process_body {
 
         #[cfg(windows)]
         pub struct SyncWindowsProcess {
-            pub(crate) stderr: Vec<Box<[u8]>>,
-            pub(crate) stdout: Vec<Box<[u8]>>,
-            pub(crate) err: bun_sys::E,
-            pub(crate) waiting_count: u8,
-            pub(crate) status: Option<Status>,
+            stderr: Cell<Vec<Box<[u8]>>>,
+            stdout: Cell<Vec<Box<[u8]>>>,
+            err: Cell<bun_sys::E>,
+            waiting_count: Cell<u8>,
+            status: OnceCell<Status>,
         }
 
         #[cfg(windows)]
         impl SyncWindowsProcess {
-            pub fn on_process_exit(this: *mut SyncWindowsProcess, status: Status) {
-                // SAFETY: `this` is the local of spawn_windows_with_pipes;
-                // single-threaded uv loop, no overlapping borrow of SyncWindowsProcess.
-                unsafe {
-                    (*this).status = Some(status);
-                    (*this).waiting_count -= 1;
-                }
+            pub(crate) fn on_process_exit(&self, status: Status) {
+                let _ = self.status.set(status);
+                self.waiting_count.update(|count| count - 1);
             }
 
             pub(crate) fn on_reader_done(
-                &mut self,
+                &self,
                 tag: OutFd,
                 chunks: Vec<Box<[u8]>>,
                 err: bun_sys::E,
             ) {
                 match tag {
-                    OutFd::Stderr => self.stderr = chunks,
-                    OutFd::Stdout => self.stdout = chunks,
+                    OutFd::Stderr => self.stderr.set(chunks),
+                    OutFd::Stdout => self.stdout.set(chunks),
                 }
                 if err != bun_sys::E::SUCCESS {
-                    self.err = err;
+                    self.err.set(err);
                 }
-                self.waiting_count -= 1;
+                self.waiting_count.update(|count| count - 1);
             }
         }
 
@@ -2153,18 +2065,18 @@ mod spawn_process_body {
                     Err(err) => return Ok(Err(err)),
                     Ok(process) => process,
                 };
-            let mut this = SyncWindowsProcess {
-                stderr: Vec::new(),
-                stdout: Vec::new(),
-                err: bun_sys::E::SUCCESS,
-                waiting_count: 1,
-                status: None,
+            let this = SyncWindowsProcess {
+                stderr: Cell::default(),
+                stdout: Cell::default(),
+                err: Cell::new(bun_sys::E::SUCCESS),
+                waiting_count: Cell::new(1),
+                status: OnceCell::new(),
             };
-            // The only path to `this` until the callbacks are done.
-            let this_ptr = &raw mut this;
-            let process = spawned.to_process(());
+            let this_ptr = &raw const this;
+            let process = spawned.to_process_handle(());
             // SAFETY: `this` outlives the dispatch of the exit.
-            let handler = unsafe { ProcessExit::new(ProcessExitKind::SyncWindows, this_ptr) };
+            let handler =
+                unsafe { ProcessExit::new(ProcessExitKind::SyncWindows, this_ptr.cast_mut()) };
             process.set_exit_handler(handler);
             process.enable_keeping_event_loop_alive();
 
@@ -2181,10 +2093,7 @@ mod spawn_process_body {
                         pending_alloc: None,
                         err: bun_sys::E::SUCCESS,
                     };
-                    // SAFETY: sole owner via `this_ptr`; no uv callback has fired yet.
-                    unsafe {
-                        (*this_ptr).waiting_count += 1;
-                    }
+                    this.waiting_count.update(|count| count + 1);
                     match reader.start() {
                         Err(err) => {
                             let _ = process.kill(1);
@@ -2199,18 +2108,17 @@ mod spawn_process_body {
                 }
             }
 
-            // SAFETY: read-only field access between uv ticks; callbacks fired
-            // inside `tick()` write through the same `this_ptr` root.
-            while unsafe { (*this_ptr).waiting_count } > 0 {
+            while this.waiting_count.get() > 0 {
                 loop_.platform_event_loop().tick();
             }
 
             Ok(Ok(Result {
                 status: this
                     .status
+                    .into_inner()
                     .expect("Expected Process to have exited when waiting_count == 0"),
-                stdout: flatten_owned_chunks(this.stdout),
-                stderr: flatten_owned_chunks(this.stderr),
+                stdout: flatten_owned_chunks(this.stdout.into_inner()),
+                stderr: flatten_owned_chunks(this.stderr.into_inner()),
             }))
         }
 
@@ -2855,8 +2763,7 @@ mod spawn_process_body {
             let mut child_exited = false;
             let mut child_status: Option<Status> = None;
             loop {
-                // SAFETY: an empty changelist registers nothing.
-                let got = match unsafe { bun_sys::kevent(kq_fd, &[], &mut events[..], None) } {
+                let got = match bun_sys::kevent_wait(kq_fd, &mut events[..], None) {
                     Err(err) => return Some(Err(err)),
                     Ok(c) => c,
                 };

@@ -3,8 +3,9 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use bun_core::zstr;
+use bun_core::{ZBox, zstr};
 use bun_ptr::AliasableBox;
+use bun_sys::{DynLib, RTLD};
 use bun_threading::{Guarded, Mutex, Semaphore, UnboundedQueue};
 
 // Both siblings are wired into `crate::node`, and intra-crate module cycles
@@ -52,6 +53,15 @@ pub(crate) struct CFRunLoopSourceContext {
     pub(crate) perform: unsafe extern "C" fn(*mut c_void),
 }
 
+#[repr(C)]
+struct FSEventStreamContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+}
+
 const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: c_int = 2;
 const K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS: c_int = 16;
 
@@ -78,22 +88,6 @@ const K_FS_EVENTS_RENAMED: c_int = K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CREATED
 static FSEVENTS_DEFAULT_LOOP_MUTEX: Mutex = Mutex::new();
 static FSEVENTS_DEFAULT_LOOP: std::sync::OnceLock<&'static FSEventsLoop> =
     std::sync::OnceLock::new();
-
-fn dlsym<T>(handle: *mut c_void, symbol: &core::ffi::CStr) -> Option<T> {
-    const { assert!(core::mem::size_of::<T>() == core::mem::size_of::<*mut c_void>()) };
-    // SAFETY: handle is a valid dlopen handle; symbol is NUL-terminated
-    let ptr = unsafe { bun_sys::c::dlsym(handle, symbol.as_ptr()) };
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: genuine FFI — dlsym yields an opaque address that must be reinterpreted
-    // as the symbol's true type. Callers monomorphise T to the matching `extern "C" fn`
-    // (or pointer-sized data symbol) declared by CoreFoundation/CoreServices; the const
-    // assert above enforces size parity, and the null check rules out the absent-symbol
-    // case so the resulting fn pointer is always non-null. Not expressible via
-    // `as`, which can't cast data→fn pointers.
-    Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
-}
 
 // Clone/Copy: bitwise OK — resolved fn pointers plus a framework-static
 // `*const CFStringRef`; the dlopen handle they came from is leaked (never
@@ -178,74 +172,52 @@ static FSEVENTS_CF: std::sync::OnceLock<CoreFoundation> = std::sync::OnceLock::n
 static FSEVENTS_CS: std::sync::OnceLock<CoreServices> = std::sync::OnceLock::new();
 
 fn init_core_foundation() -> CoreFoundation {
-    let fsevents_cf_handle = bun_sys::dlopen(
-        zstr!("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"),
-        bun_sys::RTLD::LAZY | bun_sys::RTLD::LOCAL,
-    );
-    let Some(fsevents_cf_handle) = fsevents_cf_handle else {
-        panic!("Cannot Load CoreFoundation");
+    let path =
+        zstr!("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation");
+    let load = || {
+        // SAFETY: a framework of the system, which stays loaded, and the types that its headers give the symbols.
+        unsafe {
+            let cf = DynLib::open_with_flags(path, RTLD::LAZY | RTLD::LOCAL)?.leak();
+            Some(CoreFoundation {
+                array_create: cf.lookup_as(zstr!("CFArrayCreate"))?,
+                retain: cf.lookup_as(zstr!("CFRetain"))?,
+                release: cf.lookup_as(zstr!("CFRelease"))?,
+                run_loop_add_source: cf.lookup_as(zstr!("CFRunLoopAddSource"))?,
+                run_loop_get_current: cf.lookup_as(zstr!("CFRunLoopGetCurrent"))?,
+                run_loop_remove_source: cf.lookup_as(zstr!("CFRunLoopRemoveSource"))?,
+                run_loop_run: cf.lookup_as(zstr!("CFRunLoopRun"))?,
+                run_loop_source_create: cf.lookup_as(zstr!("CFRunLoopSourceCreate"))?,
+                run_loop_source_signal: cf.lookup_as(zstr!("CFRunLoopSourceSignal"))?,
+                run_loop_stop: cf.lookup_as(zstr!("CFRunLoopStop"))?,
+                run_loop_wake_up: cf.lookup_as(zstr!("CFRunLoopWakeUp"))?,
+                string_create_with_file_system_representation: cf
+                    .lookup_as(zstr!("CFStringCreateWithFileSystemRepresentation"))?,
+                run_loop_default_mode: cf.lookup_as(zstr!("kCFRunLoopDefaultMode"))?,
+            })
+        }
     };
-
-    CoreFoundation {
-        array_create: dlsym(fsevents_cf_handle, c"CFArrayCreate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        retain: dlsym(fsevents_cf_handle, c"CFRetain")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        release: dlsym(fsevents_cf_handle, c"CFRelease")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_add_source: dlsym(fsevents_cf_handle, c"CFRunLoopAddSource")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_get_current: dlsym(fsevents_cf_handle, c"CFRunLoopGetCurrent")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_remove_source: dlsym(fsevents_cf_handle, c"CFRunLoopRemoveSource")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_run: dlsym(fsevents_cf_handle, c"CFRunLoopRun")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_source_create: dlsym(fsevents_cf_handle, c"CFRunLoopSourceCreate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_source_signal: dlsym(fsevents_cf_handle, c"CFRunLoopSourceSignal")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_stop: dlsym(fsevents_cf_handle, c"CFRunLoopStop")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_wake_up: dlsym(fsevents_cf_handle, c"CFRunLoopWakeUp")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        string_create_with_file_system_representation: dlsym(
-            fsevents_cf_handle,
-            c"CFStringCreateWithFileSystemRepresentation",
-        )
-        .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_default_mode: dlsym(fsevents_cf_handle, c"kCFRunLoopDefaultMode")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-    }
+    load().expect("Cannot Load CoreFoundation")
 }
 
 fn init_core_services() -> CoreServices {
-    let fsevents_cs_handle = bun_sys::dlopen(
-        zstr!("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-        bun_sys::RTLD::LAZY | bun_sys::RTLD::LOCAL,
-    );
-    let Some(fsevents_cs_handle) = fsevents_cs_handle else {
-        panic!("Cannot Load CoreServices");
+    let path = zstr!("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices");
+    let load = || {
+        // SAFETY: as in `init_core_foundation`.
+        unsafe {
+            let cs = DynLib::open_with_flags(path, RTLD::LAZY | RTLD::LOCAL)?.leak();
+            Some(CoreServices {
+                fs_event_stream_create: cs.lookup_as(zstr!("FSEventStreamCreate"))?,
+                fs_event_stream_invalidate: cs.lookup_as(zstr!("FSEventStreamInvalidate"))?,
+                fs_event_stream_release: cs.lookup_as(zstr!("FSEventStreamRelease"))?,
+                fs_event_stream_schedule_with_run_loop: cs
+                    .lookup_as(zstr!("FSEventStreamScheduleWithRunLoop"))?,
+                fs_event_stream_start: cs.lookup_as(zstr!("FSEventStreamStart"))?,
+                fs_event_stream_stop: cs.lookup_as(zstr!("FSEventStreamStop"))?,
+                k_fs_event_stream_event_id_since_now: 18446744073709551615,
+            })
+        }
     };
-
-    CoreServices {
-        fs_event_stream_create: dlsym(fsevents_cs_handle, c"FSEventStreamCreate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_invalidate: dlsym(fsevents_cs_handle, c"FSEventStreamInvalidate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_release: dlsym(fsevents_cs_handle, c"FSEventStreamRelease")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_schedule_with_run_loop: dlsym(
-            fsevents_cs_handle,
-            c"FSEventStreamScheduleWithRunLoop",
-        )
-        .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_start: dlsym(fsevents_cs_handle, c"FSEventStreamStart")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_stop: dlsym(fsevents_cs_handle, c"FSEventStreamStop")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        k_fs_event_stream_event_id_since_now: 18446744073709551615,
-    }
+    load().expect("Cannot Load CoreServices")
 }
 
 pub(crate) struct FSEventsLoop {
@@ -253,13 +225,13 @@ pub(crate) struct FSEventsLoop {
     loop_: AtomicPtr<c_void>,
     mutex: Guarded<FSEventsLoopState>,
     sem: Semaphore,
-    tasks: UnboundedQueue<ConcurrentTask>,
+    tasks: UnboundedQueue<Box<ConcurrentTask>>,
     thread: UnsafeCell<Option<std::thread::JoinHandle<()>>>,
 }
 
 struct FSEventsLoopState {
     has_scheduled_watchers: bool,
-    stream: Option<StartedStream>,
+    streams: Vec<StartedStream>,
 }
 
 /// The array does not retain the strings in it.
@@ -305,7 +277,7 @@ impl Drop for StartedStream {
     }
 }
 
-// SAFETY: cross-thread pointers are `AtomicPtr`; the pointers in `FSEventsLoopState` are only used under `mutex`; `thread` is only touched by `init()`/`shutdown()` on the JS thread.
+// SAFETY: cross-thread pointers are `AtomicPtr`; the pointers in `FSEventsLoopState` are only used on the CF thread; `thread` is only touched by `init()`/`shutdown()` on the JS thread.
 unsafe impl Sync for FSEventsLoop {}
 
 pub(crate) struct Task {
@@ -328,14 +300,7 @@ pub(crate) struct ConcurrentTask {
     pub(crate) next: bun_threading::Link<ConcurrentTask>,
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<ConcurrentTask>`.
-unsafe impl bun_threading::Linked for ConcurrentTask {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(ConcurrentTask, next: bun_threading::Link<Self>);
 
 impl FSEventsLoop {
     fn cf_thread_loop(&'static self) {
@@ -369,21 +334,8 @@ impl FSEventsLoop {
         // SAFETY: `arg` is the leaked `&'static FSEventsLoop` set as `ctx.info` in `init()`.
         let this: &FSEventsLoop = unsafe { &*arg.cast::<FSEventsLoop>() };
 
-        let concurrent = this.tasks.pop_batch();
-        let count = concurrent.count;
-        if count == 0 {
-            return;
-        }
-
-        let mut iter = concurrent.iterator();
-        loop {
-            let task = iter.next();
-            if task.is_null() {
-                break;
-            }
-            // SAFETY: heap-allocated in `enqueue_task_concurrent`; this thread
-            // owns it exclusively once popped.
-            unsafe { bun_core::heap::take(task) }.task.run();
+        for mut concurrent in this.tasks.pop_batch() {
+            concurrent.task.run();
         }
     }
 
@@ -396,7 +348,7 @@ impl FSEventsLoop {
             thread: UnsafeCell::new(None),
             mutex: Guarded::new(FSEventsLoopState {
                 has_scheduled_watchers: false,
-                stream: None,
+                streams: Vec::new(),
             }),
         });
         // SAFETY: leaked once the CF thread has it, and not used after an early return.
@@ -451,7 +403,7 @@ impl FSEventsLoop {
 
     fn enqueue_task_concurrent(&self, task: Task) {
         let cf = CoreFoundation::get();
-        self.tasks.push(bun_core::heap::alloc_nn(ConcurrentTask {
+        self.tasks.push(Box::new(ConcurrentTask {
             task,
             next: bun_threading::Link::new(),
         }));
@@ -469,7 +421,7 @@ impl FSEventsLoop {
     // `FSEventStreamCallback` pointer type.
     extern "C" fn events_cb(
         _: FSEventStreamRef,
-        _: *mut c_void,
+        index: *mut c_void,
         num_events: usize,
         event_paths: *mut c_void,
         event_flags: *mut FSEventStreamEventFlags,
@@ -481,7 +433,7 @@ impl FSEventsLoop {
         // SAFETY: event_flags is an array of length num_events per FSEvents API
         let event_flags = unsafe { bun_core::ffi::slice(event_flags.cast_const(), num_events) };
 
-        for watcher in PathWatcherManager::lock().watchers() {
+        for watcher in PathWatcherManager::lock().watchers_of_stream(index.addr()) {
             let watcher_path = watcher.path.as_bytes();
 
             for (i, path_ptr) in paths.iter().enumerate() {
@@ -489,7 +441,10 @@ impl FSEventsLoop {
                 // SAFETY: each path_ptr is a NUL-terminated C string from FSEvents
                 let mut path = unsafe { bun_core::ffi::cstr(*path_ptr) }.to_bytes();
                 // Filter out paths that are outside watcher's request
-                if path.len() < watcher_path.len() || !path.starts_with(watcher_path) {
+                let Some(rest) = path.strip_prefix(watcher_path) else {
+                    continue;
+                };
+                if !matches!(rest.first(), None | Some(b'/')) && !watcher_path.ends_with(b"/") {
                     continue;
                 }
                 let is_file = (flags & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR) == 0;
@@ -547,10 +502,19 @@ impl FSEventsLoop {
 
     // Runs on CF Thread
     fn schedule(&self) {
+        // Not held while the streams are rebuilt, which is slow: `reschedule` takes it on the JS thread.
         let mut state = self.mutex.lock();
         state.has_scheduled_watchers = false;
-        state.stream = None;
+        let previous = core::mem::take(&mut state.streams);
+        drop(state);
+        drop(previous);
 
+        let count = PathWatcherManager::lock().stream_count();
+        let streams = (0..count).filter_map(|i| self.start_stream(i)).collect();
+        self.mutex.lock().streams = streams;
+    }
+
+    fn start_stream(&self, index: usize) -> Option<StartedStream> {
         let cf = CoreFoundation::get();
         let cs = CoreServices::get();
 
@@ -558,21 +522,26 @@ impl FSEventsLoop {
         unsafe {
             let manager = PathWatcherManager::lock();
             let mut paths = StreamPaths {
-                strings: Vec::with_capacity(manager.watcher_count()),
+                strings: Vec::new(),
                 array: ptr::null_mut(),
             };
-            for watcher in manager.watchers() {
+            for watcher in manager.watchers_of_stream(index) {
+                // A FIFO is watched through its directory, so that nothing has to open it.
+                let parent = watcher
+                    .is_fifo
+                    .then(|| bun_paths::dirname(watcher.path.as_bytes()).map(ZBox::from_bytes))
+                    .flatten();
                 // SAFETY: a `ZBox` is NUL-terminated.
                 paths
                     .strings
                     .push((cf.string_create_with_file_system_representation)(
                         ptr::null_mut(),
-                        watcher.path.as_ptr().cast(),
+                        parent.as_ref().unwrap_or(&watcher.path).as_ptr().cast(),
                     ));
             }
             drop(manager);
             if paths.strings.is_empty() {
-                return;
+                return None;
             }
 
             paths.array = (cf.array_create)(
@@ -604,10 +573,17 @@ impl FSEventsLoop {
             // that is being watched now. Which will cause FSEventStream API to report
             // changes to files from the past.
             //
+            let mut context = FSEventStreamContext {
+                version: 0,
+                info: ptr::without_provenance_mut(index),
+                retain: ptr::null(),
+                release: ptr::null(),
+                copy_description: ptr::null(),
+            };
             let r#ref = (cs.fs_event_stream_create)(
                 ptr::null_mut(),
                 Self::events_cb,
-                ptr::null_mut(),
+                (&raw mut context).cast(),
                 paths.array,
                 cs.k_fs_event_stream_event_id_since_now,
                 latency,
@@ -616,7 +592,7 @@ impl FSEventsLoop {
             let Some(stream) = NonNull::new(r#ref).map(EventStream) else {
                 // FSEventStreamCreate can fail under rapid stream churn (resource
                 // exhaustion); passing NULL into ScheduleWithRunLoop crashes the CF thread.
-                return;
+                return None;
             };
 
             (cs.fs_event_stream_schedule_with_run_loop)(
@@ -624,12 +600,13 @@ impl FSEventsLoop {
                 self.loop_.load(Ordering::Relaxed),
                 *cf.run_loop_default_mode,
             );
-            if (cs.fs_event_stream_start)(r#ref) != 0 {
-                state.stream = Some(StartedStream {
-                    stream,
-                    _paths: paths,
-                });
+            if (cs.fs_event_stream_start)(r#ref) == 0 {
+                return None;
             }
+            Some(StartedStream {
+                stream,
+                _paths: paths,
+            })
         }
     }
 
@@ -686,7 +663,7 @@ pub(crate) fn start() -> crate::Result<()> {
     Ok(())
 }
 
-/// Rebuilds the stream for the paths that are watched now.
+/// Rebuilds the streams for the paths that are watched now.
 pub(crate) fn reschedule() {
     FSEVENTS_DEFAULT_LOOP.wait().reschedule();
 }

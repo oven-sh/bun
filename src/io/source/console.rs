@@ -1,9 +1,10 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::VecDeque;
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bun_core::strings::{DecodedUtf8, decode_utf8_alloc_maybe_buffered};
@@ -33,26 +34,38 @@ struct Input {
     watcher_gate: ConcurrencyGate,
     shared: Guarded<Shared>,
     line_read_done: Condition,
+    /// The input flags of the raw mode that was requested last, or 0 in normal mode.
+    raw_flags: AtomicU32,
+    /// The descriptor of the last `set_mode`. Checking one is a round trip to the console.
+    checked_descriptor: Guarded<Option<(u64, usize)>>,
 }
 
-static CURRENT_INPUT: Guarded<Option<&'static Input>> = Guarded::new(None);
+/// A process is attached to one console at a time, and all of its threads read from it.
+static CURRENT_INPUT: Guarded<Option<Arc<Input>>> = Guarded::new(None);
 
 impl Input {
     /// `handle` is an input handle of the console that the process is attached to.
-    fn open(handle: HANDLE) -> Result<&'static Input, Win32Error> {
+    fn open(handle: HANDLE) -> Result<Arc<Input>, Win32Error> {
         let mut current = CURRENT_INPUT.lock();
         // The handles of a console that the process has left fail, and their reads stay pending.
-        if let Some(input) = current.filter(|input| console::is_input(input.raw())) {
-            return Ok(input);
+        if let Some(input) = &*current
+            && console::is_input(input.raw())
+        {
+            return Ok(Arc::clone(input));
         }
         let input = Input {
             handle: console::open_input().or_else(|_| w::duplicate_handle(handle))?,
             watcher_gate: ConcurrencyGate::new()?,
             shared: Guarded::default(),
             line_read_done: Condition::new(),
+            raw_flags: AtomicU32::new(0),
+            checked_descriptor: Guarded::default(),
         };
-        RAW_FLAGS.store(0, Ordering::SeqCst);
-        Ok(current.insert(Box::leak(Box::new(input))))
+        Ok(Arc::clone(current.insert(Arc::new(input))))
+    }
+
+    fn is_raw(&self) -> bool {
+        self.raw_flags.load(Ordering::SeqCst) != 0
     }
 
     fn raw(&self) -> HANDLE {
@@ -101,9 +114,6 @@ impl Input {
                 == Ok(true)
     }
 }
-
-/// The input flags of the raw mode that was requested last, or 0 in normal mode.
-static RAW_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Default)]
 enum LineReadState {
@@ -289,18 +299,21 @@ fn has_line_remainder(handle: HANDLE, text: &[u16]) -> bool {
     })
 }
 
-fn read_line(input: &'static Input) {
+fn read_line(input: &Arc<Input>) {
     /// Older consoles stop accepting keys once the buffer is full.
     const BUFFER_LEN: usize = 8192;
     let mut buffer = vec![0; BUFFER_LEN];
     let mut shared = input.shared.lock();
-    if !shared.readers.is_empty() && RAW_FLAGS.load(Ordering::SeqCst) == 0 {
+    if !shared.readers.is_empty() && !input.is_raw() {
         let spare_handle = shared.spare_line_handle.take();
         let is_spare = spare_handle.is_some();
         let private_handle = spare_handle.or_else(|| console::open_input().ok());
         let cancel_token = CancelToken::default();
-        shared.has_watcher_thread =
-            shared.has_watcher_thread || blocking::try_spawn_dedicated(|| watch_line_reads(input));
+        if !shared.has_watcher_thread {
+            let input = Arc::clone(input);
+            shared.has_watcher_thread =
+                blocking::try_spawn_dedicated(move || watch_line_reads(&input));
+        }
         input.watcher_gate.post();
         shared.line_read_count += 1;
         shared.line_state =
@@ -423,22 +436,20 @@ enum Mode {
 fn set_mode(fd: Fd, mode: Mode) -> sys::Result<()> {
     const COOKED: u32 = w::ENABLE_ECHO_INPUT | w::ENABLE_LINE_INPUT | w::ENABLE_PROCESSED_INPUT;
     const VT: u32 = w::ENABLE_VIRTUAL_TERMINAL_INPUT;
-    /// The descriptor of the last call. Checking it is a round trip to the console.
-    static CHECKED: Guarded<Option<((u64, usize), &'static Input)>> = Guarded::new(None);
 
     let handle = fd.native();
     let map_error = |err| sys::Error::from_win32(err, Tag::uv_tty_set_mode);
-    let descriptor = (w::fd_identity(fd), handle.addr());
-    let checked = *CHECKED.lock();
-    let input = match checked {
-        Some((checked, input)) if checked == descriptor => input,
+    let descriptor = Some((w::fd_identity(fd), handle.addr()));
+    let current = CURRENT_INPUT.lock().clone();
+    let input = match current {
+        Some(input) if *input.checked_descriptor.lock() == descriptor => input,
         _ if console::is_input(handle) => Input::open(handle).map_err(map_error)?,
         _ => {
             let errno = console::mode(handle).map_or(E::EBADF, |_| E::EINVAL);
             return Err(sys::Error::from_code(errno, Tag::uv_tty_set_mode));
         }
     };
-    *CHECKED.lock() = Some((descriptor, input));
+    *input.checked_descriptor.lock() = descriptor;
     let flags = match mode {
         Mode::Normal => COOKED,
         Mode::Raw => w::ENABLE_WINDOW_INPUT,
@@ -446,11 +457,11 @@ fn set_mode(fd: Fd, mode: Mode) -> sys::Result<()> {
     };
     // Set before the console leaves normal mode and cleared after it is back, so that no line read starts in raw mode.
     let previous_flags = match mode {
-        Mode::Normal => RAW_FLAGS.load(Ordering::SeqCst),
-        Mode::Raw | Mode::RawVt => RAW_FLAGS.swap(flags, Ordering::SeqCst),
+        Mode::Normal => input.raw_flags.load(Ordering::SeqCst),
+        Mode::Raw | Mode::RawVt => input.raw_flags.swap(flags, Ordering::SeqCst),
     };
     if mode != Mode::Normal {
-        stop_line_read(input);
+        stop_line_read(&input);
     } else if previous_flags == 0 {
         return Ok(());
     }
@@ -461,11 +472,11 @@ fn set_mode(fd: Fd, mode: Mode) -> sys::Result<()> {
         // The mode is restored through `handle` at exit, so it must have the access to change it.
         console::set_mode(handle, flags)
             .or_else(|_| console::set_mode(handle, flags & !VT))
-            .inspect_err(|_| RAW_FLAGS.store(previous_flags, Ordering::SeqCst))
+            .inspect_err(|_| input.raw_flags.store(previous_flags, Ordering::SeqCst))
             .map_err(map_error)?;
     }
     if mode == Mode::Normal {
-        RAW_FLAGS.store(0, Ordering::SeqCst);
+        input.raw_flags.store(0, Ordering::SeqCst);
         notify_readers(input.shared.lock());
     }
     Ok(())
@@ -487,7 +498,8 @@ extern "C" fn Bun__ttySetMode(fd: c_int, mode: c_int, _state: *mut u8, _drain: c
 
 #[unsafe(no_mangle)]
 extern "C" fn uv_tty_reset_mode() -> c_int {
-    if RAW_FLAGS.swap(0, Ordering::SeqCst) != 0 {
+    let current = CURRENT_INPUT.lock().clone();
+    if current.is_some_and(|input| input.raw_flags.swap(0, Ordering::SeqCst) != 0) {
         bun_core::output::windows_stdio::restore_stdin_mode();
     }
     0
@@ -500,7 +512,7 @@ pub(crate) struct Console(Rc<Inner>);
 struct Inner {
     state: SourceState,
     file: File,
-    input: Cell<Option<&'static Input>>,
+    input: OnceCell<Arc<Input>>,
     inflight_read: Cell<Option<Request>>,
     /// Completed through this reader's entry in `Shared::readers`.
     notification: Cell<Option<Request>>,
@@ -515,7 +527,7 @@ impl Console {
         Console(Rc::new(Inner {
             state: SourceState::new(port),
             file,
-            input: Cell::new(None),
+            input: OnceCell::new(),
             inflight_read: Cell::new(None),
             notification: Cell::new(None),
             inflight_write: Cell::new(None),
@@ -670,15 +682,14 @@ impl Inner {
             Some(input) => input,
             None if !console::is_input(handle) => return make_error_event(E::ENOTCONN),
             None => match Input::open(handle) {
-                Ok(input) => input,
+                Ok(input) => self.input.get_or_init(|| input),
                 Err(err) => return Some(ReadEvent::Err(sys::Error::from_win32(err, Tag::recv))),
             },
         };
-        self.input.set(Some(input));
         let mut shared = input.shared.lock();
         let address = Rc::as_ptr(self).addr();
         shared.readers.retain(|reader| reader.0 != address);
-        let should_read_keys = RAW_FLAGS.load(Ordering::SeqCst) != 0 && !shared.is_reading_line();
+        let should_read_keys = input.is_raw() && !shared.is_reading_line();
         shared.translate_records();
         if should_read_keys && has_waited && shared.untranslated_records.is_empty() {
             shared.read_keys(input);
@@ -708,7 +719,8 @@ impl Inner {
                 Err(_) => return make_error_event(E::ENOMEM),
             }
         } else if let LineReadState::Idle = shared.line_state {
-            blocking::spawn(|| read_line(input));
+            let input = Arc::clone(input);
+            blocking::spawn(move || read_line(&input));
             shared.line_state = LineReadState::Starting;
         }
         let callback = make_callback();

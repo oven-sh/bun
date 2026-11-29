@@ -3,7 +3,6 @@
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
-use std::sync::{Once, OnceLock};
 
 use bun_sys::windows::{self as w, BOOL, DWORD, FALSE, TRUE, console};
 use bun_threading::Guarded;
@@ -17,11 +16,30 @@ unsafe extern "C" {
     safe fn Bun__onPosixSignal(signal: c_int);
 }
 
-/// One bit per signal that has a listener.
-static WATCHED_SIGNALS: AtomicU32 = AtomicU32::new(0);
+struct Signals {
+    /// One bit per signal that has a listener.
+    watched: AtomicU32,
+    window: Guarded<Window>,
+}
+
+struct Window {
+    output: Option<OwnedHandle>,
+    last_size: Option<(u16, u16)>,
+    was_watched: bool,
+}
+
+/// Windows has no table of signal handlers, and passes no context to `on_control_event`.
+static SIGNALS: Signals = Signals {
+    watched: AtomicU32::new(0),
+    window: Guarded::new(Window {
+        output: None,
+        last_size: None,
+        was_watched: false,
+    }),
+};
 
 fn is_watched(signal: c_int) -> bool {
-    WATCHED_SIGNALS.load(Ordering::SeqCst) & (1 << signal) != 0
+    SIGNALS.watched.load(Ordering::SeqCst) & (1 << signal) != 0
 }
 
 fn try_raise_signal(signal: c_int) -> bool {
@@ -57,45 +75,45 @@ extern "C" fn Bun__installConsoleControlHandler() {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__watchConsoleSignal(signal: c_int, is_watched: bool) {
     if !is_watched {
-        WATCHED_SIGNALS.fetch_and(!(1 << signal), Ordering::SeqCst);
+        SIGNALS.watched.fetch_and(!(1 << signal), Ordering::SeqCst);
         return;
     }
-    WATCHED_SIGNALS.fetch_or(1 << signal, Ordering::SeqCst);
+    SIGNALS.watched.fetch_or(1 << signal, Ordering::SeqCst);
     if signal == SIGWINCH {
         watch_window_size();
     }
 }
 
-static LAST_WINDOW_SIZE: Guarded<Option<(u16, u16)>> = Guarded::new(None);
+impl Window {
+    fn query_size(&mut self) -> Option<(u16, u16)> {
+        let query = |output: &OwnedHandle| console::window_size(output.as_raw_handle());
+        // The handles of a console that the process has left fail.
+        self.output.as_ref().and_then(query).or_else(|| {
+            self.output = console::open(bun_core::wstr!("CONOUT$")).ok();
+            self.output.as_ref().and_then(query)
+        })
+    }
+}
 
-/// Returns `false` if there is no console.
-pub(crate) fn check_window_size() -> bool {
-    static OUTPUT: OnceLock<Option<OwnedHandle>> = OnceLock::new();
-    let output = OUTPUT.get_or_init(|| console::open(bun_core::wstr!("CONOUT$")).ok());
-    let mut last_size = LAST_WINDOW_SIZE.lock();
-    let size = output
-        .as_ref()
-        .and_then(|output| console::window_size(output.as_raw_handle()));
-    let Some(size) = size else { return false };
-    if last_size
-        .replace(size)
-        .is_some_and(|previous| previous != size)
+pub(crate) fn check_window_size() {
+    let mut window = SIGNALS.window.lock();
+    if let Some(size) = window.query_size()
+        && (window.last_size.replace(size)).is_some_and(|previous| previous != size)
     {
         try_raise_signal(SIGWINCH);
     }
-    true
 }
 
 /// A pseudoconsole has no window and only reports a resize through its input records.
 fn watch_window_size() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        *LAST_WINDOW_SIZE.lock() = None;
-        let has_console = check_window_size();
-        if has_console {
-            bun_iocp::blocking::try_spawn_dedicated(|| {
-                console::run_resize_message_loop(|| _ = check_window_size())
-            });
-        }
-    });
+    let mut window = SIGNALS.window.lock();
+    if core::mem::replace(&mut window.was_watched, true) {
+        return;
+    }
+    window.last_size = window.query_size();
+    if window.last_size.is_some() {
+        bun_iocp::blocking::try_spawn_dedicated(|| {
+            console::run_resize_message_loop(check_window_size)
+        });
+    }
 }

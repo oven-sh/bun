@@ -1512,6 +1512,27 @@ describe.concurrent("stdio in a terminal", () => {
       await child.expectData("a\r\n");
     });
 
+    it.skipIf(!isWindows)("emits SIGWINCH for the console that the process has moved to", async () => {
+      await using other = await spawnChild(`send("ready");`);
+      expect(await other.receive()).toBe("ready");
+      await using child = await spawnChild(`
+        const { FreeConsole, AttachConsole } = require("bun:ffi").dlopen("kernel32.dll", {
+          FreeConsole: { returns: "i32" },
+          AttachConsole: { args: ["u32"], returns: "i32" },
+        }).symbols;
+        process.on("SIGWINCH", () => send("SIGWINCH"));
+        FreeConsole();
+        AttachConsole(${other.proc.pid});
+        new (process.binding("tty_wrap").TTY)(fs.openSync("\\\\\\\\.\\\\CONIN$", "r+")).setRawMode(1);
+        Bun.file("CONIN$").stream().getReader().read();
+        await settleEventLoop();
+        send("ready");
+      `);
+      expect(await child.receive()).toBe("ready");
+      other.proc.terminal!.resize(100, 30);
+      expect(await child.receive()).toBe("SIGWINCH");
+    });
+
     // microsoft/terminal#18816
     it.each([
       ["the previous line", ``],

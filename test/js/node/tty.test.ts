@@ -1497,7 +1497,8 @@ describe.concurrent("stdio in a terminal", () => {
           AttachConsole: { args: ["u32"], returns: "i32" },
         }).symbols;
         ${setupScript}
-        process.stdin.resume();
+        // The console host can exit with its last client, which fails the read.
+        process.stdin.on("error", () => {}).resume();
         await settleEventLoop();
         FreeConsole();
         AttachConsole(${other.proc.pid});

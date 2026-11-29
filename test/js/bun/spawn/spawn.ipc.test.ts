@@ -987,7 +987,7 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
          require("child_process").spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio, detached: true });
          process.exit(0);`,
       ],
-      env: bunEnv,
+      env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
       stdio: ["pipe", "inherit", "inherit"],
       serialization,
       ipc() {},

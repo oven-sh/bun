@@ -2719,8 +2719,8 @@ describe.concurrent("a database that is open at exit", () => {
   });
 
   // Without a WAL, the commit of a write that is under way needs every reader
-  // out of the file. The exit must not wait for that: when it does, this test
-  // ends at its timeout.
+  // out of the file. The exit does not wait for that, and the write is rolled
+  // back. When the exit waits, this test ends at its timeout.
   test("does not wait for the busy timeout of the connection", async () => {
     using dir = tempDir("node-sqlite-exit-busy", {});
     using db = new DatabaseSync(path.join(String(dir), "exit.db"));
@@ -2744,6 +2744,8 @@ describe.concurrent("a database that is open at exit", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: expect.any(String), exitCode: 0 });
     expect(reader.next().value).toEqual({ x: 2 });
+    expect(reader.next().done).toBe(true);
+    expect(db.prepare("SELECT x FROM t").all()).toEqual([{ x: 1 }, { x: 2 }]);
   });
 });
 

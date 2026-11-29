@@ -3618,8 +3618,8 @@ describe.concurrent("a connection that is open at exit", () => {
     expect(db.query("SELECT * FROM t").all()).toEqual([{ a: 1 }]);
   });
 
-  // Without a WAL, the commit of a write that is under way needs every reader out of the file. The exit must not
-  // wait for that: when it does, this test ends at its timeout.
+  // Without a WAL, the commit of a write that is under way needs every reader out of the file. The exit does not
+  // wait for that, and the write is rolled back. When the exit waits, this test ends at its timeout.
   it("does not wait for the busy timeout of the connection", async () => {
     using dir = tempDir("sqlite-exit-busy", {});
     const file = path.join(String(dir), "x.sqlite");
@@ -3646,6 +3646,7 @@ describe.concurrent("a connection that is open at exit", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
     expect(reader.next().value).toEqual({ a: 2 });
     reader.return();
+    expect(db.query("SELECT a FROM t").all()).toEqual([{ a: 1 }, { a: 2 }]);
   });
 });
 

@@ -221,7 +221,7 @@ describe("the preview of a test file's output", () => {
   });
 
   test("endThatFits keeps the end of a preview that is too long for an annotation", () => {
-    // buildkite-agent takes no annotation over 1 MiB: the runner would have no annotation for the file.
+    // Buildkite takes no annotation over 1 MiB: the file would have none, or would leave no room for the next file.
     const omittedBytes = (count: number) => `\x1b[90m... omitted ${count} bytes ...\x1b[0m\n`;
     const text = `the first line\n${Buffer.alloc(200, "x")}\nerror: the last line\n`;
     const longLine = `${Buffer.alloc(2 * 1024 * 1024, "x")}\nerror: the last line\n`;
@@ -236,7 +236,7 @@ describe("the preview of a test file's output", () => {
       whatFits: text,
       cut: `${omittedBytes(172)}${Buffer.alloc(43, "x")}\nerror: the last line\n`,
       cutAtACharacter: `${omittedBytes(136)}${Buffer.alloc(64, "é")}`,
-      ofTheRunner: { bytes: maxPreviewBytes, start: omittedBytes(1114173), end: "\nerror: the last line\n" },
+      ofTheRunner: { bytes: maxPreviewBytes, start: omittedBytes(1310781), end: "\nerror: the last line\n" },
     });
   });
 });

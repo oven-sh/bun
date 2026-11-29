@@ -538,10 +538,11 @@ export function appendCrashes(preview: string, crashes: string | undefined): str
 }
 
 /**
- * The most that one annotation holds of a preview. `buildkite-agent annotate` takes no body
- * over 1 MiB, and the summary line of the annotation needs room too.
+ * The most that one entry of an annotation holds of a preview. Buildkite takes 1 MiB for an
+ * annotation, and the flaky files of a build share one. A quarter of it stays free for the
+ * summary line and for the entries of the other files.
  */
-export const maxPreviewBytes = 1024 * 1024 - 64 * 1024;
+export const maxPreviewBytes = 768 * 1024;
 
 /**
  * The end of `text` in at most `bytes` bytes of UTF-8, after a line that says how many bytes

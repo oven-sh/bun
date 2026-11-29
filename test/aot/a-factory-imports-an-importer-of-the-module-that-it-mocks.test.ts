@@ -19,6 +19,10 @@ const modules: Record<string, Record<string, string>> = {
     "below.mjs": `import { basename } from "node:path";\nimport { name } from "./name.cjs";\nconsole.log("| below runs");\nexport const below = () => basename("/x/b") + name();`,
     "name.cjs": `console.log("| name runs");\nexports.name = () => "name";`,
   },
+  "a CommonJS file by name": {
+    "mocked.mjs": `import { name } from "./name.cjs";\nconsole.log("| mocked runs");\nexport const value = () => "original " + name();`,
+    "name.cjs": `console.log("| name runs");\nexports.name = () => "name";`,
+  },
   "a module that is mocked too": {
     "mocked.mjs": `import { below } from "./below.mjs";\nconsole.log("| mocked runs");\nexport const value = () => "original " + below();`,
     "below.mjs": `console.log("| below runs");\nexport const below = () => "below";`,

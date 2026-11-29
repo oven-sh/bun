@@ -278,7 +278,6 @@ pub(crate) fn prefer_async_stack<'a>(
     promise: JsLocal<'a>,
 ) {
     if let Some(promise) = promise.to_js().as_promise() {
-        let promise = JSPromise::opaque_ref(promise);
         (error.to_js()).prefer_async_stack_from_promise(cx.global(), promise);
     }
 }

@@ -516,7 +516,9 @@ impl CheckCommand {
             let passed = bun_sema_baselines::run_from_command_line(&rest);
             Global::exit(u32::from(!passed));
         }
-        Self::exec_with(&parse(args))
+        let options = parse(args);
+        crate::cli::dev_engines::check_cwd();
+        Self::exec_with(&options)
     }
 
     /// `bun --check` without an entry point behaves like `bun check` without arguments. `bun` has

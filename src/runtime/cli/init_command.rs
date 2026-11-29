@@ -395,6 +395,7 @@ impl InitCommand {
                 Global::exit(1);
             }
         }
+        crate::cli::dev_engines::check_cwd();
 
         let _ = Fs::FileSystem::init(None)?;
         let pathname =

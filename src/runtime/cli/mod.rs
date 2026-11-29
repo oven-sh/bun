@@ -1792,6 +1792,7 @@ pub(crate) mod command {
             tag_print_help(Tag::CreateCommand, true);
             Global::exit(0);
         }
+        super::dev_engines::check_cwd();
 
         let template_name = positionals[1];
 

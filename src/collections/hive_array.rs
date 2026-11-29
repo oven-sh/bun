@@ -211,7 +211,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         let index = self.used.find_first_unset()?;
         self.used.set(index);
         let slot = NonNull::from_ref(&self.buffer[index]).cast::<MaybeUninit<T>>();
-        asan::unpoison(slot.as_ptr().cast(), size_of::<T>());
+        asan::unpoison(&self.buffer[index]);
         Some(HiveSlot {
             slot,
             owner: Some(self),
@@ -264,7 +264,9 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         // before recycling so the put/get cycle does not leak it.
         // SAFETY: caller contract — `value` is a fully-initialized `T` in `buffer`.
         unsafe { core::ptr::drop_in_place(value) };
-        asan::poison(value.cast(), size_of::<T>());
+        if cfg!(bun_asan) {
+            asan::poison(&self.buffer[index as usize]);
+        }
 
         self.used.unset(index as usize);
         true
@@ -285,7 +287,7 @@ impl<T, const CAPACITY: usize> Drop for HiveArray<T, CAPACITY> {
                 // instead (`write`, `ManuallyDrop`) has written the slot. So by the
                 // time `&mut self` is obtainable every `used` slot is fully initialized.
                 unsafe { core::ptr::drop_in_place(slot) };
-                asan::poison(slot.cast(), size_of::<T>());
+                asan::poison(&self.buffer[index]);
             }
         }
         self.used = HiveBitSet::init_empty();
@@ -348,7 +350,9 @@ impl<T, const CAPACITY: usize> Drop for HiveSlot<'_, T, CAPACITY> {
             let index = hive
                 .index_of(self.slot.as_ptr().cast::<T>())
                 .expect("HiveSlot points outside its owning hive");
-            asan::poison(self.slot.as_ptr().cast(), size_of::<T>());
+            if cfg!(bun_asan) {
+                asan::poison(&hive.buffer[index as usize]);
+            }
             hive.used.unset(index as usize);
         } else {
             // Heap fallback slot: reclaim the `Box<MaybeUninit<T>>` allocation.

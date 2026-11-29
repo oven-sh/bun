@@ -1,4 +1,4 @@
-use crate::jsc::{JSGlobalObject, JSValue, JsResult, Strong};
+use crate::jsc::{JSGlobalObject, JSObject, JSValue, JsResult, Strong};
 
 use crate::shared::cached_structure::{CachedStructure, column_name_to_js, describe_statement};
 use crate::shared::sql_data_cell::{Flags as DataCellFlags, dedupe_columns};
@@ -57,19 +57,19 @@ impl Columns {
         }
         let description = describe(global_object, query, parameters, &self.fields)?;
         self.structure.set_description(global_object, description);
-        Ok(description)
+        Ok(description.to_js())
     }
 }
 
 pub(crate) type ResultDescription = (Box<[int4]>, Vec<protocol::FieldDescription>);
 
 /// `result.statement` in JS.
-pub(crate) fn describe(
-    global_object: &JSGlobalObject,
+pub(crate) fn describe<'a>(
+    global_object: &'a JSGlobalObject,
     query: &bun_core::String,
     parameters: &[int4],
     fields: &[protocol::FieldDescription],
-) -> JsResult<JSValue> {
+) -> JsResult<&'a JSObject> {
     describe_statement(
         global_object,
         query,

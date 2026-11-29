@@ -59,14 +59,14 @@ extern "C" void* Bun__FFIFunction_getDataPtr(JSC::EncodedJSValue jsValue)
     return function->dataPtr;
 }
 
-extern "C" void Bun__FFIFunction_setDataPtr(JSC::EncodedJSValue jsValue, void* ptr)
+extern "C" void Bun__FFIFunction_clearDataPtr(JSC::EncodedJSValue jsValue)
 {
 
     Zig::JSFFIFunction* function = dynamicDowncast<Zig::JSFFIFunction>(JSC::JSValue::decode(jsValue));
     if (!function)
         return;
 
-    function->dataPtr = ptr;
+    function->dataPtr = nullptr;
 }
 
 extern "C" JSC::EncodedJSValue Bun__CreateFFIFunctionValue(Zig::GlobalObject* globalObject, const EncodedSlice* symbolName, unsigned argCount, Zig::FFIFunction functionPointer, bool addPtrField, void* symbolFromDynamicLibrary)

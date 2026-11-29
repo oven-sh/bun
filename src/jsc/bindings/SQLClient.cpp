@@ -483,7 +483,7 @@ extern "C" EncodedJSValue JSC__createStructure(JSC::JSGlobalObject* globalObject
 }
 
 // `result.statement`. `columnValues` holds one value for each of `keys`, column after column.
-extern "C" EncodedJSValue SQL__createStatementDescription(JSC::JSGlobalObject* globalObject, const BunString* query, const uint32_t* parameterTypes, size_t parameterCount, const char* const* keys, size_t keyCount, MarkedArgumentBuffer* columnValues)
+extern "C" JSObject* SQL__createStatementDescription(JSC::JSGlobalObject* globalObject, const BunString* query, const uint32_t* parameterTypes, size_t parameterCount, const char* const* keys, size_t keyCount, MarkedArgumentBuffer* columnValues)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -520,7 +520,7 @@ extern "C" EncodedJSValue SQL__createStatementDescription(JSC::JSGlobalObject* g
     Bun::putDirectNamed(vm, statement, "string"_s, string);
     Bun::putDirectNamed(vm, statement, "types"_s, typesArray);
     Bun::putDirectNamed(vm, statement, "columns"_s, columnsArray);
-    return JSValue::encode(statement);
+    return statement;
 }
 
 extern "C" uint32_t JSC__JSObject__maxInlineCapacity = JSC::JSFinalObject::maxInlineCapacity;

@@ -39,6 +39,7 @@ pub(crate) use crate::webcore::s3::simple_request::S3UploadResult;
 
 use crate::webcore::s3::simple_request as s3_simple_request;
 
+use crate::api::native_promise_context::{self, Claim};
 use crate::generated_bindgen::s3_upload_stream::{
     Bun__S3UploadStream__onRejectStream, Bun__S3UploadStream__onResolveStream,
 };
@@ -558,7 +559,7 @@ pub(crate) fn upload_stream(
         // The ref rides a cell the reaction owns: a pump that never settles releases it when the promise is collected.
         bun_jsc::js_promise::Status::Pending => pump.then_with_value(
             cx.global(),
-            crate::api::native_promise_context::create(cx.global(), sink, JSValue::ZERO),
+            native_promise_context::create(cx.global(), Claim::S3UploadStream(sink), JSValue::ZERO),
             Bun__S3UploadStream__onResolveStream,
             Bun__S3UploadStream__onRejectStream,
         ),

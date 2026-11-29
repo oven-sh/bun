@@ -77,16 +77,16 @@ String DOMFormData::toURLEncodedString()
     return WTF::URLParser::serialize(form);
 }
 
-extern "C" void DOMFormData__forEach(DOMFormData* form, void* context, void (*callback)(void* context, EncodedSlice*, void*, EncodedSlice*, uint8_t))
+extern "C" void DOMFormData__forEach(DOMFormData* form, void* context, void (*callback)(void* context, const EncodedSlice* name, const EncodedSlice* valueOrFileName, BlobImpl*))
 {
     for (auto& item : form->items()) {
         auto name = toEncodedSlice(item.name);
         if (auto value = std::get_if<String>(&item.data)) {
             auto value_ = toEncodedSlice(*value);
-            callback(context, &name, &value_, nullptr, 0);
+            callback(context, &name, &value_, nullptr);
         } else if (auto value = std::get_if<RefPtr<Blob>>(&item.data)) {
             auto filename = toEncodedSlice(value->get()->fileName());
-            callback(context, &name, value->get()->impl(), &filename, 1);
+            callback(context, &name, &filename, value->get()->impl());
         }
     }
 }

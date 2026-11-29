@@ -1369,6 +1369,11 @@ extern "C" fn Zig__GlobalObject__onCrash() {
 // defined in `bun_runtime::webcore::wasm_streaming` rather than here, to
 // avoid a forward dep cycle. See `src/runtime/webcore/wasm_streaming.rs`.
 
+bun_opaque::opaque_handle! {
+    /// `JSC::Wasm::StreamingCompiler`.
+    pub struct StreamingCompiler;
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // extern "C" declarations
 // ──────────────────────────────────────────────────────────────────────────────

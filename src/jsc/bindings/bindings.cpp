@@ -7029,7 +7029,7 @@ CPP_DECL bool WebCore__DOMFormData__append(WebCore::DOMFormData* arg0, JSC::JSGl
     return true;
 }
 
-CPP_DECL bool WebCore__DOMFormData__appendBlob(WebCore::DOMFormData* arg0, JSC::JSGlobalObject* arg1, const EncodedSlice* arg2, void* blobValueInner, const EncodedSlice* fileName)
+CPP_DECL [[ZIG_EXPORT(false_is_throw)]] bool WebCore__DOMFormData__appendBlob(WebCore::DOMFormData* arg0, JSC::JSGlobalObject* arg1, [[ZIG_NONNULL]] const EncodedSlice* arg2, [[ZIG_NONNULL]] const WebCore::BlobImpl* blobValueInner, [[ZIG_NONNULL]] const EncodedSlice* fileName)
 {
     auto throwScope = DECLARE_THROW_SCOPE(arg1->vm());
     RefPtr<Blob> blob = WebCore::Blob::create(blobValueInner);

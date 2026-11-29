@@ -5,7 +5,7 @@ use core::ptr::NonNull;
 use crate::webcore::jsc::SysErrorJsc as _;
 use crate::webcore::jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use crate::webcore::jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult,
+    self as jsc, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult, WeakRefType,
 };
 // `bun_jsc` not yet a dep; alias to local shim so `bun_jsc::Strong` etc. resolve.
 use crate::webcore::jsc as bun_jsc;
@@ -87,7 +87,11 @@ impl Strong {
     /// here.
     pub(crate) fn downgrade(&mut self, global: &JSGlobalObject) {
         if let Self::Held(s) = self {
-            *self = Self::Weak(bun_jsc::Weak::create_passive(s.get(), global));
+            // SAFETY: `init` and `set` store the `value` of a `ReadableStream`: a stream object, or empty.
+            // There is no finalize callback.
+            *self = Self::Weak(unsafe {
+                bun_jsc::Weak::create(s.get(), global, WeakRefType::None, core::ptr::null_mut())
+            });
         }
     }
 

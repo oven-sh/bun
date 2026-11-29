@@ -85,7 +85,7 @@ impl FetchTrace {
 
     pub(crate) fn capture_stores(&mut self, global: &JSGlobalObject) {
         let stores = bun_jsc::cpp::Bun__currentAsyncLocalStores(global);
-        if stores.is_object() {
+        if let Some(stores) = stores.get_object() {
             self.stores = Weak::create_passive(stores, global);
             self.root_stores(global);
         }

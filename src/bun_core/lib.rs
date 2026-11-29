@@ -2453,21 +2453,16 @@ pub mod asan {
     //! registration (`VirtualMachine::rare_data`, `Listener.group`) silently
     //! does nothing and every malloc-backed `us_socket_t` reachable only via a
     //! mimalloc page is reported as a leak.
+    use core::cell::UnsafeCell;
     use core::ffi::c_void;
+    use core::mem::MaybeUninit;
 
     #[cfg(bun_asan)]
     unsafe extern "C" {
-        // The ASAN/LSAN runtime never dereferences `ptr` — it indexes shadow
-        // memory by address value (poison/unpoison/is_poisoned/describe) or
-        // records the range in an internal table (LSAN root regions). Misuse
-        // produces a controlled abort, not UB, so `safe fn` discharges the
-        // link-time proof and callers need no `unsafe` block. The *logical*
-        // "you own this region" precondition is advisory only — violating it
-        // trips an ASAN report (controlled abort), never language-level UB —
-        // so the public wrappers below are likewise safe `fn`s.
-        safe fn __asan_poison_memory_region(ptr: *const c_void, size: usize);
-        safe fn __asan_unpoison_memory_region(ptr: *const c_void, size: usize);
-        safe fn __asan_address_is_poisoned(ptr: *const c_void) -> bool;
+        fn __asan_poison_memory_region(ptr: *const c_void, size: usize);
+        fn __asan_unpoison_memory_region(ptr: *const c_void, size: usize);
+        fn __asan_region_is_poisoned(ptr: *const c_void, size: usize) -> *const c_void;
+        // safe: these look `ptr` up in the runtime's own tables or record it, and LSAN scans only what is mapped.
         safe fn __asan_describe_address(ptr: *const c_void);
         safe fn __lsan_register_root_region(ptr: *const c_void, size: usize);
         safe fn __lsan_unregister_root_region(ptr: *const c_void, size: usize);
@@ -2476,23 +2471,30 @@ pub mod asan {
     }
 
     #[inline]
-    pub fn poison(ptr: *const u8, size: usize) {
+    pub fn poison<T>(slot: &UnsafeCell<MaybeUninit<T>>) {
         #[cfg(bun_asan)]
-        __asan_poison_memory_region(ptr.cast(), size);
+        // SAFETY: `slot` is allocated, and `!Sync`: no other thread has it. An access from now on is a report.
+        unsafe {
+            __asan_poison_memory_region(slot.get().cast(), size_of::<T>())
+        };
         #[cfg(not(bun_asan))]
-        let _ = (ptr, size);
+        let _ = slot;
     }
     #[inline]
-    pub fn unpoison(ptr: *const u8, size: usize) {
+    pub fn unpoison<T>(slot: &UnsafeCell<MaybeUninit<T>>) {
         #[cfg(bun_asan)]
-        __asan_unpoison_memory_region(ptr.cast(), size);
+        // SAFETY: `slot` is allocated, and `!Sync`: no other thread has it.
+        unsafe {
+            __asan_unpoison_memory_region(slot.get().cast(), size_of::<T>())
+        };
         #[cfg(not(bun_asan))]
-        let _ = (ptr, size);
+        let _ = slot;
     }
     #[inline]
     pub fn assert_unpoisoned<T>(ptr: *const T) {
         #[cfg(bun_asan)]
-        if __asan_address_is_poisoned(ptr.cast()) {
+        // SAFETY: the runtime checks that both ends of the region have a shadow before it reads it, and one byte is both.
+        if !unsafe { __asan_region_is_poisoned(ptr.cast(), 1) }.is_null() {
             __asan_describe_address(ptr.cast());
             panic!("Address is poisoned");
         }

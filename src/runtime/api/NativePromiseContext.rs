@@ -9,7 +9,7 @@
 //! Usage pattern:
 //!
 //! ```ignore
-//! let cell = native_promise_context::create(global, ctx.clone(), JSValue::ZERO);
+//! let cell = native_promise_context::create(global, ctx.clone().into(), JSValue::ZERO);
 //! promise.then_with_value(global, cell, on_resolve, on_reject)?;
 //!
 //! // In on_resolve/on_reject, with `context: b.nativePromiseContext("crate::..::RequestContext")` in the schema:
@@ -17,6 +17,7 @@
 //! // ... process; the ref drops with `ctx` ...
 //! ```
 
+use core::any::TypeId;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
@@ -92,15 +93,6 @@ impl Tag {
     }
 }
 
-/// Maps a concrete native type to its `Tag`, expressed as a compile-time
-/// mapping via a trait impl per type.
-pub(crate) trait NativePromiseContextType: AnyRefCounted {
-    const TAG: Tag;
-}
-
-// Layering note: blanket-impl over `ThisServer` so that ANY server
-// type (mod.rs::NewServer or server_body::NewServer) yields the same Tag —
-// the tag depends only on (SSL, DBG, MUX), never on the server type.
 const fn npc_tag_for(ssl: bool, dbg: bool, mux: bool) -> Tag {
     match (ssl, dbg, mux) {
         (false, false, false) => Tag::HTTPServerRequestContext,
@@ -113,45 +105,37 @@ const fn npc_tag_for(ssl: bool, dbg: bool, mux: bool) -> Tag {
         (true, true, true) => Tag::DebugHTTPSServerMuxRequestContext,
     }
 }
-impl<ThisServer, const SSL: bool, const DBG: bool, const MUX: bool> NativePromiseContextType
-    for server::NewRequestContext<ThisServer, SSL, DBG, MUX>
+impl<ThisServer, const SSL: bool, const DBG: bool, const MUX: bool>
+    From<RefPtr<server::NewRequestContext<ThisServer, SSL, DBG, MUX>>> for Claim
 where
     ThisServer: server::ServerLike + 'static,
 {
-    const TAG: Tag = npc_tag_for(SSL, DBG, MUX);
-}
-impl NativePromiseContextType for html_rewriter::RewriterPipe {
-    const TAG: Tag = Tag::HTMLRewriterSuspension;
-}
-impl NativePromiseContextType for NetworkSink {
-    const TAG: Tag = Tag::S3UploadStream;
+    fn from(ctx: RefPtr<server::NewRequestContext<ThisServer, SSL, DBG, MUX>>) -> Self {
+        assert!(TypeId::of::<ThisServer>() == TypeId::of::<server::NewServer<SSL, DBG>>());
+        // SAFETY: with that server, the type of `ctx` is the one that the tag stands for.
+        unsafe { Self::from_raw(ctx.into_raw().cast(), const { npc_tag_for(SSL, DBG, MUX) }) }
+    }
 }
 
-// `&JSGlobalObject` is ABI-identical to a non-null pointer. `ctx` is stored
-// opaquely (never dereferenced by the C++ side), so the FFI itself has no
-// pointer-validity precondition.
 unsafe extern "C" {
-    safe fn Bun__NativePromiseContext__create(
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        tag: u8,
-        held: JSValue,
-    ) -> JSValue;
-    safe fn Bun__NativePromiseContext__take(value: JSValue) -> *mut c_void;
-    safe fn Bun__NativePromiseContext__takeHeld(value: JSValue) -> JSValue;
+    fn Bun__NativePromiseContext__take(value: JSValue) -> *mut c_void;
+    /// Clears the cell's `held` slot and returns its old value (`JSValue::ZERO` if it was empty).
+    /// SAFETY: `cell` is a live cell that [`create`] made.
+    #[link_name = "Bun__NativePromiseContext__takeHeld"]
+    pub(crate) fn take_held(cell: JSValue) -> JSValue;
 }
 
-/// The cell owns `ctx` until `take()` transfers it back
+/// The cell owns `claim` until `take()` transfers it back
 /// or GC runs the destructor (which defers to [`DeferredDerefTask`]). `held`
-/// is visited by the cell, so whatever GC object keeps `ctx` alive can ride
+/// is visited by the cell, so whatever GC object keeps `claim` alive can ride
 /// along for as long as the promise can settle; pass `JSValue::ZERO` when
 /// nothing needs rooting.
-pub(crate) fn create<T: NativePromiseContextType>(
-    global: &JSGlobalObject,
-    ctx: RefPtr<T>,
-    held: JSValue,
-) -> JSValue {
-    Bun__NativePromiseContext__create(global, ctx.into_raw().cast(), T::TAG as u8, held)
+pub(crate) fn create(global: &JSGlobalObject, claim: Claim, held: JSValue) -> JSValue {
+    let (ctx, tag) = claim.into_raw();
+    // SAFETY: the pair that `Bun__NativePromiseContext__destroy` expects back.
+    unsafe {
+        bun_jsc::cpp::Bun__NativePromiseContext__create(global.as_ptr(), ctx, tag as u8, held)
+    }
 }
 
 /// Transfers the ref back to the caller and nulls the cell so the destructor
@@ -159,15 +143,11 @@ pub(crate) fn create<T: NativePromiseContextType>(
 /// and the ref was released via the destructor on a prior GC cycle).
 ///
 /// SAFETY: `cell` is a live cell that [`create`] made of a `T`.
-pub(crate) unsafe fn take<T: NativePromiseContextType>(cell: JSValue) -> Option<RefPtr<T>> {
-    let ctx = NonNull::new(Bun__NativePromiseContext__take(cell).cast::<T>())?;
+pub(crate) unsafe fn take<T: AnyRefCounted>(cell: JSValue) -> Option<RefPtr<T>> {
+    // SAFETY: fn contract.
+    let ctx = NonNull::new(unsafe { Bun__NativePromiseContext__take(cell) }.cast::<T>())?;
     // SAFETY: the ref that `create` gave the cell.
     Some(unsafe { RefPtr::from_raw(ctx.as_ptr()) })
-}
-
-/// Clears the cell's `held` slot and returns its old value (`JSValue::ZERO` if it was empty).
-pub(crate) fn take_held(cell: JSValue) -> JSValue {
-    Bun__NativePromiseContext__takeHeld(cell)
 }
 
 /// Called from the C++ destructor when a cell is collected with a non-null

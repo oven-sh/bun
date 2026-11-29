@@ -5,6 +5,7 @@
 use bun_core::strings;
 use bun_paths::Path;
 use core::cell::UnsafeCell;
+use core::pin::{Pin, pin};
 use core::ptr::NonNull;
 use std::io::Write as _;
 use std::sync::OnceLock;
@@ -26,7 +27,7 @@ use bun_core::{String as BunString, StringView};
 use bun_dotenv as dotenv;
 use bun_jsc::bun_string_jsc;
 use bun_jsc::js_promise::{UnwrapMode, Unwrapped};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{BakeGlobalObject, VirtualMachine};
 use bun_jsc::{
     self as jsc, AnyPromise, JSGlobalObject, JSModuleLoader, JSPromise, JSValue, JsResult,
     StringJsc as _,
@@ -114,7 +115,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         smol: ctx.runtime_options.smol,
         ..Default::default()
     };
-    let vm = VirtualMachine::init_bake(ctx.log, vm_options)?;
+    let (vm, bake_global) = VirtualMachine::init_bake(ctx.log, vm_options)?;
 
     vm.event_loop().ensure_waker();
     vm.preload.set(ctx.preloads.clone());
@@ -183,12 +184,12 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     // releases the lock.
     let _api_lock = vm.jsc_vm().get_api_lock();
 
-    // Note: `PerThread` owns its data. Start with an empty placeholder so Drop
+    // Note: `PerThread` owns its data. Start with an empty slot so Drop
     // (which detaches the C++-side per-thread pointer) runs in this frame's
     // LIFO order — under the API lock.
-    let mut pt = PerThread::placeholder(vm);
+    let pt = pin!(None);
 
-    match build_with_vm(ctx, &cwd, &mut pt) {
+    match build_with_vm(ctx, &cwd, vm, bake_global, pt) {
         Err(crate::Error::JSError) => {
             let err_value = vm.global().take_exception(jsc::JsError::Thrown);
             vm.print_error_like_object_to_console(err_value.to_error().unwrap_or(err_value));
@@ -236,8 +237,13 @@ fn write_sourcemap_to_disk(
     Ok(())
 }
 
-fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<()> {
-    let vm = pt.vm;
+fn build_with_vm(
+    ctx: Context,
+    cwd: &[u8],
+    vm: &'static VirtualMachine,
+    bake_global: &'static BakeGlobalObject,
+    pt: Pin<&mut Option<PerThread>>,
+) -> crate::Result<()> {
     let global = vm.global();
     // allocator = bun.default_allocator — dropped per §Allocators
 
@@ -712,15 +718,18 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     }
 
-    *pt = PerThread::init(
-        pt.vm,
+    let pt = PerThread::init(
+        vm,
+        bake_global,
         entry_points,
         bundled_outputs_list,
         module_keys,
         &output_module_map,
         source_maps,
-    )?;
-    pt.attach();
+    )?
+    .attach(pt);
+    // Indexed by entry point index (OpaqueFileId)
+    let mut loaded_files = AutoBitSet::init_empty(pt.entry_points.files.count())?;
 
     // Static site generator
     let server_render_funcs =
@@ -865,9 +874,6 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
 
         let route = router.route_ptr(route_index);
         let main_file_route_index = route.file_page.unwrap();
-        // Note: reshaped for borrowck — `pt.output_file()` borrows `pt`
-        // immutably, but `pt.preload_bundled_module()` below needs `&mut pt`.
-        // Fetch the output file fresh at each use site instead of binding it.
 
         // Count how many JS+CSS files associated with this route and prepare `pattern`
         let mut file_count: u32 = 1;
@@ -903,7 +909,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             .put_index(
                 global,
                 0,
-                pt.preload_bundled_module(main_file_route_index)
+                pt.preload_bundled_module(&mut loaded_files, main_file_route_index)
                     .map_err(js_err)?,
             )
             .map_err(js_err)?;
@@ -926,7 +932,8 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                 .put_index(
                     global,
                     file_count,
-                    pt.preload_bundled_module(file).map_err(js_err)?,
+                    pt.preload_bundled_module(&mut loaded_files, file)
+                        .map_err(js_err)?,
                 )
                 .map_err(js_err)?;
             for r#ref in pt.output_file(file).referenced_css_chunks.iter() {
@@ -949,7 +956,8 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                     .put_index(
                         global,
                         file_count,
-                        pt.preload_bundled_module(file).map_err(js_err)?,
+                        pt.preload_bundled_module(&mut loaded_files, file)
+                            .map_err(js_err)?,
                     )
                     .map_err(js_err)?;
                 for r#ref in pt.output_file(file).referenced_css_chunks.iter() {
@@ -1045,7 +1053,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     let render_promise = BakeRenderRoutesForProdStatic(
         global,
         &StringView::from_bytes(&root_dir_path),
-        pt.all_server_files.as_ref().unwrap().get(),
+        pt.all_server_files.get(),
         server_render_funcs,
         server_param_funcs,
         client_entry_urls,

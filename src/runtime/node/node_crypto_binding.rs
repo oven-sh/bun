@@ -5,11 +5,14 @@
 use ::argon2 as rust_argon2;
 use bun_boringssl as boringssl;
 use bun_core::String as BunString;
+use bun_core::vec::BorrowedBuf;
 use bun_jsc::bindgen::{self, BufferSource, Callable, JsHeap, JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::{
-    self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, Job, JobContext, JsPtr,
-    JsResult, JsThread, ProtectedJSValue, Strong, UUID, UUID7,
+    self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsPtr, JsResult,
+    JsThread, ProtectedJSValue, Strong, UUID, UUID7,
 };
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 
 use crate::crypto::pbkdf2::{self, PBKDF2};
 use crate::generated_bindgen::node_crypto_binding::{RandomUUIDOptions, ScryptOptions};
@@ -168,7 +171,7 @@ enum RandomFillJob {
     /// `randomBytes`: the ArrayBuffer was allocated by us and nothing else
     /// can observe it yet, so fill its bytes directly (under the job's ticket,
     /// which keeps its VM alive).
-    InPlace { bytes: JsPtr<[u8]> },
+    InPlace { bytes: JsPtr<[MaybeUninit<u8>]> },
     /// `randomFill`: the caller's buffer stays untouched until completion;
     /// `scratch` (empty, `size` bytes reserved) is filled off-thread and copied in at `offset` on the JS thread.
     /// `offset` counts from the start of `memory` if the job has one.
@@ -194,6 +197,10 @@ const MAX_POSSIBLE_LENGTH: usize = {
 };
 const MAX_RANGE: i64 = 0xffff_ffff_ffff;
 
+fn fill_random(bytes: &mut [MaybeUninit<u8>]) {
+    boringssl::c::rand_bytes_buf(BorrowedBuf::from(bytes).unfilled());
+}
+
 impl JobContext for RandomFillJob {
     type OffThread = Self;
     type Js = RandomFillJs;
@@ -207,7 +214,7 @@ impl JobContext for RandomFillJob {
             RandomFillJob::InPlace { bytes } => {
                 // SAFETY: `bytes` is the ArrayBuffer `value` keeps alive;
                 // the ticket keeps the VM (and so that buffer) alive.
-                boringssl::rand_bytes(unsafe { bytes.under_ticket(done.ticket()) });
+                fill_random(unsafe { bytes.under_ticket(done.ticket()) });
             }
         }
         Some(done)
@@ -493,21 +500,20 @@ pub(crate) fn random_bytes<'a>(
 
     let size = assert_size(global, size, 1, 0, MAX_POSSIBLE_LENGTH + 1)?;
 
-    let (result, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, size)?;
-
     let Some(callback) = callback else {
         // sync
-        boringssl::rand_bytes(bytes);
+        let (result, ()) = ArrayBuffer::alloc(global, size, fill_random)?;
         return Ok(Some(result));
     };
 
+    let (result, bytes) = ArrayBuffer::alloc(global, size, NonNull::from_mut)?;
     schedule(
         &cx.js_thread(),
         callback.to_js(),
         RandomFillJob::InPlace {
             // SAFETY: `bytes` is `result`'s backing store, kept alive by the job's
             // Js side.
-            bytes: unsafe { JsPtr::new(core::ptr::NonNull::from_mut(bytes)) },
+            bytes: unsafe { JsPtr::new(bytes) },
         },
         result,
         None,
@@ -729,7 +735,12 @@ impl Scrypt {
     }
 
     /// `Some(err)` on failure (`0` when there is no BoringSSL error code).
-    fn run_task_impl(&self, password: &[u8], salt: &[u8], key: &mut [u8]) -> Option<u32> {
+    fn run_task_impl(
+        &self,
+        password: &[u8],
+        salt: &[u8],
+        key: &mut [MaybeUninit<u8>],
+    ) -> Option<u32> {
         if key.is_empty() {
             // result will be an empty buffer
             return None;
@@ -750,7 +761,7 @@ impl Scrypt {
                 u64::from(self.r),
                 u64::from(self.p),
                 self.maxmem as usize,
-                key.as_mut_ptr(),
+                key.as_mut_ptr().cast(),
                 key.len(),
             )
         };
@@ -770,7 +781,7 @@ pub(crate) struct ScryptJob {
     params: Scrypt,
     password: ThreadIsolated<StringOrBuffer<'static>>,
     salt: ThreadIsolated<StringOrBuffer<'static>>,
-    result: JsPtr<[u8]>,
+    result: JsPtr<[MaybeUninit<u8>]>,
     err: Option<u32>,
 }
 
@@ -972,7 +983,7 @@ pub(crate) fn scrypt<'a>(
     if params.keylen as usize > jsc::virtual_machine::synthetic_allocation_limit() {
         return Err(global.throw_out_of_memory());
     }
-    let (buf, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, params.keylen)?;
+    let (buf, bytes) = ArrayBuffer::alloc(global, params.keylen, NonNull::from_mut)?;
     Job::<ScryptJob>::schedule(
         &cx,
         ScryptJob {
@@ -980,7 +991,7 @@ pub(crate) fn scrypt<'a>(
             password,
             salt,
             // SAFETY: `bytes` is `buf`'s backing store, kept alive by the job's Js side.
-            result: unsafe { JsPtr::new(core::ptr::NonNull::from(bytes)) },
+            result: unsafe { JsPtr::new(bytes) },
             err: None,
         },
         ScryptJs {
@@ -1021,8 +1032,10 @@ pub(crate) fn scrypt_sync(
     // SAFETY: it only allocates the result and throws, and nothing borrowed is read after a throw.
     let global = unsafe { heap.global() };
     let ctx = Scrypt::new(global, keylen, options)?;
-    let (buf, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, ctx.keylen)?;
-    if ctx.run_task_impl(password, salt, bytes).is_some() {
+    let (buf, err) = ArrayBuffer::alloc(global, ctx.keylen, |key| {
+        ctx.run_task_impl(password, salt, key)
+    })?;
+    if err.is_some() {
         return Err(global
             .err(
                 ErrorCode::CRYPTO_OPERATION_FAILED,

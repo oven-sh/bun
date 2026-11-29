@@ -918,7 +918,7 @@ where
             UpgradeState::Pending(_) => self.server_js_for_error_handler(),
             UpgradeState::None | UpgradeState::Upgraded => JSValue::ZERO,
         };
-        let cell = native_promise_context::create(global, claim, held);
+        let cell = native_promise_context::create(global, claim.into(), held);
         self.promise_cell.set(cell);
         cell
     }
@@ -945,7 +945,8 @@ where
         // SAFETY: from `create_promise_cell`; the field is cleared when the cell is collected.
         let claim = unsafe { native_promise_context::take::<Self>(cell) };
         if claim.is_some() && !self.did_upgrade_web_socket() {
-            native_promise_context::take_held(cell);
+            // SAFETY: as above.
+            unsafe { native_promise_context::take_held(cell) };
         }
     }
 
@@ -1007,7 +1008,8 @@ where
             // A termination path (abort, end, upgrade) reclaimed the cell's
             // claim; the context may already be gone. Only an upgrade leaves
             // the server wrapper in the cell to report the error through.
-            let server_js = native_promise_context::take_held(cell.to_js());
+            // SAFETY: only the promise calls a reaction, with the cell from `create_promise_cell`.
+            let server_js = unsafe { native_promise_context::take_held(cell.to_js()) };
             if !server_js.is_empty() {
                 Self::report_error_after_upgrade(cx.global(), server_js, err);
             }
@@ -4344,9 +4346,6 @@ where
 
         if !this.flags.has_abort_handler() {
             if let Some(req) = this.req.get() {
-                // Inlined `req_url` body to avoid carrying the
-                // `Transport`/`NativePromiseContextType` bounds onto this
-                // formatter impl.
                 // SAFETY: req is the live uWS request handle.
                 let url: &[u8] = unsafe {
                     if MUX {

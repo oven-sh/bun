@@ -124,7 +124,8 @@ fn thread_main(waker: &Waker) -> ! {
             has_bundled = true;
         }
         if has_bundled {
-            bun_jsc::cached_bytecode::destroy_bytecode_cache_vm();
+            // SAFETY: an encoder is a local of a build, and the builds have returned.
+            unsafe { bun_jsc::cached_bytecode::destroy_bytecode_cache_vm() };
             bun_alloc::mimalloc::mi_collect(false);
         }
 

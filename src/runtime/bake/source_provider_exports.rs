@@ -77,8 +77,7 @@ impl SourceProvider for BakeSourceProvider {
             // no bundled outputs exist yet, so fall back to disk.
             return None;
         }
-        // SAFETY: `pt` is the live non-null `*mut PerThread` attached above;
-        // called on the JS thread.
+        // SAFETY: from `PerThread::attach`, until its `Drop` detaches it; the JS thread is this one, or is parked.
         let pt = unsafe { &*pt.cast::<super::production::PerThread>() };
         let Some(idx) = pt.source_maps.get(source_filename) else {
             // Under a bake global the output table is authoritative: an empty

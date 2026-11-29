@@ -1249,7 +1249,8 @@ impl RewriterPipe {
             return self.abandon_suspension();
         };
         let cell = self.cell.get_or_undefined();
-        let context = native_promise_context::create(&self.global, self.ref_guard(), cell);
+        let claim = Claim::HTMLRewriterSuspension(self.ref_guard());
+        let context = native_promise_context::create(&self.global, claim, cell);
         promise.then_with_value(
             &self.global,
             context,

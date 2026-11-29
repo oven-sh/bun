@@ -1,5 +1,4 @@
-use core::ffi::c_void;
-
+use crate::webcore_types::Blob;
 use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard};
 use bun_core::EncodedSlice;
 
@@ -20,18 +19,6 @@ unsafe extern "C" {
         arg1: &JSGlobalObject,
         arg2: &EncodedSlice,
         arg3: &EncodedSlice,
-    ) -> bool;
-    // safe: `DOMFormData`/`JSGlobalObject` are opaque `UnsafeCell`-backed ZST
-    // handles; `&EncodedSlice` is ABI-identical to non-null `*const EncodedSlice` and
-    // C++ only reads the named struct via `toStringCopy`. `arg3` is an opaque
-    // `*Blob` C++ owns (never dereferenced as Rust data) — same round-trip
-    // contract as `Zig__GlobalObject__resetModuleRegistryMap`'s `map` param.
-    safe fn WebCore__DOMFormData__appendBlob(
-        arg0: &DOMFormData,
-        arg1: &JSGlobalObject,
-        arg2: &EncodedSlice,
-        arg3: *mut c_void,
-        arg4: &EncodedSlice,
     ) -> bool;
     safe fn WebCore__DOMFormData__count(arg0: &DOMFormData) -> usize;
 }
@@ -71,17 +58,14 @@ impl DOMFormData {
         })
     }
 
-    #[track_caller]
     pub fn append_blob(
         &self,
         global: &JSGlobalObject,
         name_: &EncodedSlice,
-        blob: *mut c_void,
+        blob: &Blob,
         filename_: &EncodedSlice,
     ) -> JsResult<()> {
-        crate::call_false_is_throw(global, || {
-            WebCore__DOMFormData__appendBlob(self, global, name_, blob, filename_)
-        })
+        crate::cpp::WebCore__DOMFormData__appendBlob(self, global, name_, blob, filename_)
     }
 
     pub fn count(&self) -> usize {

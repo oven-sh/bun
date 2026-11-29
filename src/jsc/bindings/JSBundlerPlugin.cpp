@@ -743,7 +743,7 @@ extern "C" void JSBundlerPlugin__freezeFilters(Bun::JSBundlerPlugin* plugin)
     plugin->plugin.filtersFrozen = true;
 }
 
-extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundlerPlugin* plugin, JSC::EncodedJSValue encodedBuildPromise, JSC::EncodedJSValue encodedBuildResult, JSC::EncodedJSValue encodedRejection)
+extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundlerPlugin* plugin, JSC::JSPromise* buildPromise, JSC::EncodedJSValue encodedBuildResult, JSC::EncodedJSValue encodedRejection)
 {
     auto& vm = plugin->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -759,7 +759,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundler
     }
 
     MarkedArgumentBuffer arguments;
-    arguments.append(JSValue::decode(encodedBuildPromise));
+    arguments.append(buildPromise);
     arguments.append(JSValue::decode(encodedBuildResult));
     arguments.append(JSValue::decode(encodedRejection));
 

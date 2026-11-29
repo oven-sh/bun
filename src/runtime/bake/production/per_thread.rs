@@ -21,26 +21,19 @@ pub(crate) struct PerThread {
     pub(crate) source_maps: StringArrayHashMap<OutputFileIndex>,
 
     // Thread-local
-    pub(crate) vm: &'static VirtualMachine,
-    /// Indexed by entry point index (OpaqueFileId)
-    pub(crate) loaded_files: AutoBitSet,
+    vm: &'static VirtualMachine,
+    bake_global: &'static BakeGlobalObject,
     /// JSArray of JSString, indexed by entry point index (OpaqueFileId)
-    // Strong is required for JSValue struct fields. `None` is the pre-init
-    // state; `PerThread::init` fills it. Strong's Drop releases the GC root.
-    pub(crate) all_server_files: Option<bun_jsc::Strong>,
-    /// `attach()` was called and Drop should detach. The placeholder created in
-    /// `build_command` before `init` must not call into C++ on drop.
-    attached: bool,
+    pub(crate) all_server_files: bun_jsc::Strong,
+    _pin: core::marker::PhantomPinned,
 }
 
 // C++ treats `PerThread` as an opaque pointer (Bake::ProductionPerThread*); the Rust
 // layout is irrelevant across the FFI boundary, so silence the improper_ctypes lint.
-// C++ stores `pt` opaquely on the global (never dereferenced C++-side; null
-// detaches), so the call has no precondition beyond a live `&JSGlobalObject`
-// — declare `safe fn`.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    safe fn BakeGlobalObject__attachPerThreadData(global: &JSGlobalObject, pt: *mut PerThread);
+    /// SAFETY: `pt` is null, or live until another replaces it.
+    fn BakeGlobalObject__attachPerThreadData(global: &BakeGlobalObject, pt: *const PerThread);
 }
 
 impl PerThread {
@@ -50,39 +43,21 @@ impl PerThread {
         self.vm.global()
     }
 
-    /// Empty placeholder used in `build_command` before `build_with_vm` fills it.
-    pub(super) fn placeholder(vm: &'static VirtualMachine) -> PerThread {
-        PerThread {
-            entry_points: EntryPointMap::default(),
-            bundled_outputs: Vec::new(),
-            module_keys: Vec::new(),
-            module_map: StringArrayHashMap::default(),
-            source_maps: StringArrayHashMap::default(),
-            vm,
-            loaded_files: AutoBitSet::init_empty(0).expect("unreachable"),
-            all_server_files: None,
-            attached: false,
-        }
-    }
-
     /// After initializing, call `attach`
     pub(crate) fn init(
         vm: &'static VirtualMachine,
+        bake_global: &'static BakeGlobalObject,
         entry_points: EntryPointMap,
         mut bundled_outputs: Vec<OutputFile>,
         module_keys: Vec<BunString>,
         module_indexes: &StringArrayHashMap<OutputFileIndex>,
         source_maps: StringArrayHashMap<OutputFileIndex>,
     ) -> crate::Result<PerThread> {
-        let n = entry_points.files.count();
-        let loaded_files = AutoBitSet::init_empty(n)?;
-        // errdefer loaded_files.deinit() — handled by Drop on error path
-
         let global = vm.global();
-        let all_server_files = Some(bun_jsc::Strong::create(
-            JSValue::create_empty_array(global, n).map_err(js_err)?,
+        let all_server_files = bun_jsc::Strong::create(
+            JSValue::create_empty_array(global, entry_points.files.count()).map_err(js_err)?,
             global,
-        ));
+        );
 
         let mut module_map = StringArrayHashMap::with_capacity(module_indexes.count());
         for (key, index) in module_indexes.keys().iter().zip(module_indexes.values()) {
@@ -103,20 +78,18 @@ impl PerThread {
             module_map,
             source_maps,
             vm,
-            loaded_files,
+            bake_global,
             all_server_files,
-            attached: false,
+            _pin: core::marker::PhantomPinned,
         })
     }
 
-    pub(crate) fn attach(&mut self) {
-        // `self.global()` derefs the JSC_BORROW `vm` back-pointer (live for the
-        // VM lifetime); C++ stores `pt` opaquely and hands it back via
-        // `BakeProdResolve`, so passing `from_mut(self)` is just identity —
-        // detached in Drop.
-        let global = self.global();
-        BakeGlobalObject__attachPerThreadData(global, std::ptr::from_mut::<PerThread>(self));
-        self.attached = true;
+    pub(crate) fn attach(self, mut slot: Pin<&mut Option<Self>>) -> &Self {
+        slot.set(Some(self));
+        let this = slot.into_ref().get_ref().as_ref().unwrap();
+        // SAFETY: pinned, so it stays where it is until `Drop` detaches it.
+        unsafe { BakeGlobalObject__attachPerThreadData(this.bake_global, this) };
+        this
     }
 
     pub(crate) fn output_index(&self, id: OpaqueFileId) -> OutputFileIndex {
@@ -150,11 +123,15 @@ impl PerThread {
     // What could be done here is generating a new index type, which is
     // specifically for referenced files. This would remove the holes, but make
     // it harder to pre-allocate. It's probably worth it.
-    pub(crate) fn preload_bundled_module(&mut self, id: OpaqueFileId) -> JsResult<JSValue> {
+    pub(crate) fn preload_bundled_module(
+        &self,
+        loaded_files: &mut AutoBitSet,
+        id: OpaqueFileId,
+    ) -> JsResult<JSValue> {
         let global = self.global();
-        if !self.loaded_files.is_set(id.get() as usize) {
-            self.loaded_files.set(id.get() as usize);
-            self.all_server_files.as_ref().unwrap().get().put_index(
+        if !loaded_files.is_set(id.get() as usize) {
+            loaded_files.set(id.get() as usize);
+            self.all_server_files.get().put_index(
                 global,
                 id.get(),
                 self.module_keys[id.get() as usize].to_js(global)?,
@@ -169,11 +146,8 @@ impl PerThread {
 
 impl Drop for PerThread {
     fn drop(&mut self) {
-        if self.attached {
-            // Passing null detaches the previously-attached pointer; `global()`
-            // goes through the safe `vm()` accessor (VM outlives PerThread).
-            BakeGlobalObject__attachPerThreadData(self.global(), core::ptr::null_mut());
-        }
+        // SAFETY: null.
+        unsafe { BakeGlobalObject__attachPerThreadData(self.bake_global, core::ptr::null()) };
         // `all_server_files: Strong` is dropped automatically, releasing the GC root.
     }
 }

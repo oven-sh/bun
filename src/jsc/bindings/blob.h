@@ -19,7 +19,7 @@ enum class BlobBytes : uint8_t {
 };
 
 extern "C" void* Blob__dupeFromJS(JSC::EncodedJSValue impl);
-extern "C" void* Blob__dupe(void* impl);
+extern "C" void* Blob__dupe(const void* impl);
 // Borrows the bytes of the Blob that `value` holds: a Blob, or a `Bun.build()` output. Writes `ptr` and `len` only for `InMemory`. `ptr` is only valid while `value` is alive.
 extern "C" BlobBytes Blob__sharedView(JSC::EncodedJSValue value, const uint8_t** ptr, size_t* len);
 extern "C" void* Blob__fromBytes(JSC::JSGlobalObject* globalThis, const void* ptr, size_t len);
@@ -76,7 +76,7 @@ public:
         return createAdopted(Blob__fromBytes(globalThis, bytes.data(), bytes.size()));
     }
 
-    static RefPtr<Blob> create(void* ptr)
+    static RefPtr<Blob> create(const BlobImpl* ptr)
     {
         return createAdopted(Blob__dupe(ptr));
     }

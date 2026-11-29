@@ -48,7 +48,6 @@ use crate::JsCell;
 use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -65,9 +64,7 @@ bun_core::define_scoped_log!(log, Worker, hidden);
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub struct WebWorker {
     // ---- Immutable after `create()` (any thread) ----------------------------
-    /// The C++ `WorkerMessagingProxy`; the thread holds a ref on it, so it is
-    /// valid for as long as this thread runs. Opaque here.
-    messaging_proxy: *mut c_void,
+    messaging_proxy: NonNull<WorkerMessagingProxy>,
     /// The `VirtualMachine` of the thread that created this worker.
     /// **Parent thread only** (`child_workers`, `parent_poll_ref`); the worker
     /// thread never dereferences it — what it needs was copied below.
@@ -172,6 +169,7 @@ struct OwnedByThread {
 unsafe impl Send for OwnedByThread {}
 
 /// The address space for the tables of a thread that has not started. Null if it needs none.
+#[repr(transparent)]
 struct ReservedPages(*mut c_void);
 
 impl ReservedPages {
@@ -181,14 +179,15 @@ impl ReservedPages {
     }
 
     fn adopt(self) -> PagesOfThread {
-        Bun__AOT__adoptPagesForNewThread(ManuallyDrop::new(self).0);
+        Bun__AOT__adoptPagesForNewThread(self);
         PagesOfThread(PhantomData)
     }
 }
 
 impl Drop for ReservedPages {
     fn drop(&mut self) {
-        Bun__AOT__releasePagesForNewThread(self.0);
+        // SAFETY: `try_new` reserved them, and no thread has adopted them.
+        unsafe { Bun__AOT__releasePagesForNewThread(self.0) };
     }
 }
 
@@ -237,38 +236,47 @@ pub enum Status {
     Terminated,
 }
 
+bun_opaque::opaque_handle! {
+    /// `WebCore::WorkerMessagingProxy`.
+    pub struct WorkerMessagingProxy;
+}
+
 // `JSGlobalObject` is an opaque FFI handle (ZST); it crosses FFI as `&`/`*const`
-// even when C++ mutates through it. `proxy` is the opaque C++ `WorkerMessagingProxy*`
-// round-tripped from `create()`; it is only ever handed back to C++.
+// even when C++ mutates through it.
 unsafe extern "C" {
-    safe fn WebWorker__workerThreadStarted(proxy: *mut c_void);
-    safe fn WebWorker__workerGlobalScopeStarted(proxy: *mut c_void, global: &JSGlobalObject);
-    safe fn WebWorker__workerGlobalScopeDestroyed(
-        proxy: *mut c_void,
+    safe fn WebWorker__workerThreadStarted(proxy: &WorkerMessagingProxy);
+    safe fn WebWorker__workerGlobalScopeStarted(
+        proxy: &WorkerMessagingProxy,
+        global: &JSGlobalObject,
+    );
+    /// SAFETY: once for each proxy.
+    fn WebWorker__workerGlobalScopeDestroyed(
+        proxy: &WorkerMessagingProxy,
         exit_code: i32,
         stopped_by_parent: bool,
     );
-    safe fn WebWorker__parentContextWillDestroy(proxy: *mut c_void);
+    /// SAFETY: on the parent thread, which runs no more tasks. Frees the worker, and may free `proxy`.
+    fn WebWorker__parentContextWillDestroy(proxy: NonNull<WorkerMessagingProxy>);
     safe fn WebWorker__entrySettled(global: &JSGlobalObject);
     /// Loads `node:worker_threads` in this VM (it rebinds process stdio and
     /// registers parentPort). May leave an exception pending.
     safe fn Bun__Worker__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
     safe fn WebWorker__dispatchError(
         global: &JSGlobalObject,
-        proxy: *mut c_void,
+        proxy: &WorkerMessagingProxy,
         message: BunString,
         err: JSValue,
     );
-    safe fn WebWorker__postOutOfMemoryError(proxy: *mut c_void);
-    safe fn WebWorker__postFailedToStartError(proxy: *mut c_void);
+    safe fn WebWorker__postOutOfMemoryError(proxy: &WorkerMessagingProxy);
+    safe fn WebWorker__postFailedToStartError(proxy: &WorkerMessagingProxy);
     /// The address space a compiled program's thread needs for its tables, taken
     /// by the thread that starts it. False: there is none. `*pages` may be null.
     safe fn Bun__AOT__tryReservePagesForNewThread(
         pages: &mut *mut c_void,
         threads_are_ending: bool,
     ) -> bool;
-    safe fn Bun__AOT__releasePagesForNewThread(pages: *mut c_void);
-    safe fn Bun__AOT__adoptPagesForNewThread(pages: *mut c_void);
+    fn Bun__AOT__releasePagesForNewThread(pages: *mut c_void);
+    safe fn Bun__AOT__adoptPagesForNewThread(pages: ReservedPages);
     safe fn Bun__AOT__releaseUnusedPagesOfThread();
     safe fn Bun__AOT__didStartThread();
     // Raw FFI (no RAII guard) so `run` can take the API lock and abandon
@@ -282,13 +290,12 @@ unsafe extern "C" {
 /// have done (that task can no longer run: this context refuses new tasks).
 /// Children created by a child are handled by that child's own `shutdown()`
 /// before it can be joined, so this is transitively complete.
-/// `children` is what was left in the VM's `child_workers`: each release re-enters and reads that field.
-pub(crate) fn join_child_workers(children: Vec<*mut WebWorker>) {
+/// SAFETY: `children` is what was left in the exiting VM's `child_workers`: each release re-enters and reads that field.
+pub(crate) unsafe fn join_child_workers(children: Vec<*mut WebWorker>) {
     for child in children {
         // SAFETY: registered children are live until the parent releases them
         // (the proxy's ref); this is that release.
-        let messaging_proxy = unsafe { (*child).messaging_proxy };
-        WebWorker__parentContextWillDestroy(messaging_proxy);
+        unsafe { WebWorker__parentContextWillDestroy((*child).messaging_proxy) };
     }
 }
 
@@ -305,7 +312,7 @@ extern "C" fn WebWorker__endForExhaustedHeap(vm: &VirtualMachine) {
         return;
     }
     vm.exit_handler.exit_code.set(1);
-    WebWorker__postOutOfMemoryError(worker.messaging_proxy);
+    WebWorker__postOutOfMemoryError(worker.messaging_proxy());
     worker.exit();
 }
 
@@ -313,10 +320,8 @@ extern "C" fn WebWorker__endForExhaustedHeap(vm: &VirtualMachine) {
 /// main thread. Used by the worker-side script bindings (parentPort.postMessage,
 /// workerData, ...).
 #[unsafe(no_mangle)]
-extern "C" fn WebWorker__getMessagingProxy(vm: &VirtualMachine) -> *mut c_void {
-    vm.worker_ref()
-        .map(|w| w.messaging_proxy)
-        .unwrap_or(core::ptr::null_mut())
+extern "C" fn WebWorker__getMessagingProxy(vm: &VirtualMachine) -> Option<&WorkerMessagingProxy> {
+    vm.worker_ref().map(WebWorker::messaging_proxy)
 }
 
 impl Drop for WebWorker {
@@ -387,9 +392,10 @@ impl WebWorker {
     /// keep-alive on the parent event loop, register as a child of the parent VM,
     /// and spawn the thread, now or once a sibling has ended (see "Room" above).
     /// On any failure returns null with `error_message` set and nothing to clean up.
+    /// SAFETY: `proxy` and the strings of its options outlive the worker.
     #[unsafe(export_name = "WebWorker__create")]
     pub(crate) unsafe extern "C" fn create(
-        proxy: *mut c_void,
+        proxy: NonNull<WorkerMessagingProxy>,
         parent: &VirtualMachine,
         name_str: &BunString,
         specifier_str: &BunString,
@@ -732,7 +738,7 @@ impl WebWorker {
                 }
                 StartOutcome::NoRoom if Self::has_ending_child(parent) => return,
                 StartOutcome::NoRoom | StartOutcome::Failed => {
-                    WebWorker__postFailedToStartError(worker.messaging_proxy);
+                    WebWorker__postFailedToStartError(worker.messaging_proxy());
                     worker.end_without_thread(1);
                 }
             }
@@ -767,7 +773,7 @@ impl WebWorker {
                 self.arm_room_timer();
             }
             StartOutcome::NoRoom | StartOutcome::Failed => {
-                WebWorker__postFailedToStartError(self.messaging_proxy);
+                WebWorker__postFailedToStartError(self.messaging_proxy());
                 self.end_without_thread(1);
             }
         }
@@ -778,8 +784,9 @@ impl WebWorker {
         log!("[{}] ends without a thread", self.execution_context_id);
         WORKERS_WAITING_FOR_ROOM.fetch_sub(1, Ordering::Relaxed);
         self.room_timer.disarm();
-        self.thread_start.set(None);
-        WebWorker__workerGlobalScopeDestroyed(self.messaging_proxy, exit_code, false);
+        drop(self.thread_start.take().expect("not started"));
+        // SAFETY: no thread had taken `thread_start`. Without it none starts, and no call gets here again.
+        unsafe { WebWorker__workerGlobalScopeDestroyed(self.messaging_proxy(), exit_code, false) };
     }
 
     /// Drop one ref; the last one frees the allocation (`Drop` below). Any thread.
@@ -890,11 +897,11 @@ impl WebWorker {
         self.execution_context_id
     }
 
-    /// The C++ `WorkerMessagingProxy`, handed to `Zig__GlobalObject__create` so
-    /// the worker's global is born knowing its options (env, argv, workerData).
     #[inline]
-    pub(crate) fn messaging_proxy(&self) -> *mut c_void {
-        self.messaging_proxy
+    pub(crate) fn messaging_proxy(&self) -> &WorkerMessagingProxy {
+        // SAFETY: the contract of `create()`: the proxy keeps a ref on itself until it has joined the
+        // thread and dropped the last ref on `self` (`releaseWorkerThread()`).
+        unsafe { self.messaging_proxy.as_ref() }
     }
 
     #[inline]
@@ -924,11 +931,14 @@ impl WebWorker {
 
         // Last: the parent joins this thread from the task that this posts.
         self.will_wait_for_nothing_more();
-        WebWorker__workerGlobalScopeDestroyed(
-            self.messaging_proxy,
-            exit_code,
-            self.stopped_by_parent(),
-        );
+        // SAFETY: `init` comes out of `thread_start`, so this runs once, and `end_without_thread` reports nothing.
+        unsafe {
+            WebWorker__workerGlobalScopeDestroyed(
+                self.messaging_proxy(),
+                exit_code,
+                self.stopped_by_parent(),
+            )
+        };
     }
 
     /// Owns what the VM borrows. Returns the exit code.
@@ -1041,7 +1051,7 @@ impl WebWorker {
         }
 
         // 'online' before the entry runs, as in node: it precedes anything the entry posts.
-        WebWorker__workerThreadStarted(self.messaging_proxy);
+        WebWorker__workerThreadStarted(self.messaging_proxy());
 
         // `preloads` is owned by `self` (heap `WebWorker` outlives the VM).
         // `preload: Vec<Box<[u8]>>` — clone the boxes (cheap, ≤handful).
@@ -1166,7 +1176,7 @@ impl WebWorker {
         self.flush_logs(vm);
         log!("[{}] event loop start", self.execution_context_id);
         // Pending -> Running: messages and tasks queued while the entry loaded are delivered.
-        WebWorker__workerGlobalScopeStarted(self.messaging_proxy, vm.global());
+        WebWorker__workerGlobalScopeStarted(self.messaging_proxy(), vm.global());
         self.set_status(Status::Running);
 
         // don't run the GC if we don't actually need to
@@ -1325,7 +1335,7 @@ impl WebWorker {
             }
         };
         let dispatch = jsc::host_fn::from_js_host_call_generic(global, || {
-            WebWorker__dispatchError(global, self.messaging_proxy, str, err)
+            WebWorker__dispatchError(global, self.messaging_proxy(), str, err)
         });
         if let Err(e) = dispatch {
             let _ = crate::task::report_error_or_terminate(global, e);
@@ -1409,7 +1419,7 @@ fn on_unhandled_rejection(
     if jsc::host_fn::from_js_host_call_generic(global_object, || {
         WebWorker__dispatchError(
             global_object,
-            worker.messaging_proxy,
+            worker.messaging_proxy(),
             error_message,
             error_instance,
         );

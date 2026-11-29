@@ -158,10 +158,7 @@ extern "C" fn BakeProdResolve(
 
 /// Given a key, returns the source code to load.
 #[unsafe(no_mangle)]
-extern "C" fn BakeProdLoad(pt: *mut PerThread, key: &BunString) -> BunString {
-    // SAFETY: `pt` is the non-null pointer previously attached via
-    // BakeGlobalObject__attachPerThreadData; C++ only calls this while attached.
-    let pt = unsafe { &*pt };
+extern "C" fn BakeProdLoad(pt: &PerThread, key: &BunString) -> BunString {
     let utf8 = key.to_utf8();
     log!("BakeProdLoad: {}\n", BStr::new(utf8.slice()));
     if let Some(source) = pt.module_map.get(utf8.slice()) {

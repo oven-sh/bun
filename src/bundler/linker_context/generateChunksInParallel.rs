@@ -988,7 +988,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                                 &source_provider_url,
                                 c.options.bytecode_depth,
                                 c.options.optimize_bytecode,
-                                external_string_table.as_ref().and_then(|table| table.get()),
+                                external_string_table.as_deref(),
                             )
                         };
                         if let Some(bytecode) = bytecode {
@@ -1235,11 +1235,10 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
     .then(|| builtins_of(c.options.target_builtins))
     .flatten()
     .map(|builtins| (wanted_internal_modules(c, &builtins), builtins));
-    let mut linked_bytecode: Option<LinkedBytecode> = None;
+    let mut linked_bytecode: Option<LinkedBytecode<'_>> = None;
     if let Some(order) = bytecode_order {
         let table = external_string_table
-            .as_ref()
-            .and_then(|table| table.get())
+            .as_deref()
             .expect("an order file is only loaded for --compile --bytecode");
         let encoder = crate::bundle_v2::dispatch::BytecodeLinkEncoderHandle::new(table, order);
         linked_bytecode_chunks
@@ -1352,7 +1351,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             c,
             log,
             &mut result,
-            external_string_table.as_ref().and_then(|t| t.get()),
+            external_string_table.as_deref(),
             linked_bytecode.as_mut(),
             internal_modules,
         );
@@ -1541,8 +1540,8 @@ fn debug_assert_no_placeholder_left(c: &LinkerContext, files: &[options::OutputF
 
 /// The link's one bytecode payload (`--bytecode-order`), and for each module added to it its `Bytecode` or
 /// `BuiltinBytecode` output file.
-struct LinkedBytecode {
-    encoder: crate::bundle_v2::dispatch::BytecodeLinkEncoderHandle,
+struct LinkedBytecode<'a> {
+    encoder: crate::bundle_v2::dispatch::BytecodeLinkEncoderHandle<'a>,
     output_files: Vec<u32>,
     /// What the code of the internal modules that will join the link is called, in their order.
     internal_names: Vec<Option<crate::bytecode_order::CodeNames>>,
@@ -1634,10 +1633,10 @@ fn append_internal_module_bytecode(
     c: &LinkerContext,
     log: &mut bun_ast::Log,
     output_files: &mut Vec<options::OutputFile>,
-    external_strings: Option<core::ptr::NonNull<crate::bundle_v2::dispatch::EncoderStringTable>>,
+    external_strings: Option<&crate::bundle_v2::dispatch::EncoderStringTable>,
     // With an order file the internal modules are more modules of the link's one payload, and their output files say
     // where in it, like the chunks'.
-    mut linked_bytecode: Option<&mut LinkedBytecode>,
+    mut linked_bytecode: Option<&mut LinkedBytecode<'_>>,
     (wanted, builtins): (Vec<u32>, bun_exe_format::builtins::Builtins<'_>),
 ) {
     use crate::bundle_v2::dispatch;
@@ -1645,6 +1644,11 @@ fn append_internal_module_bytecode(
     // `wanted`'s modules as the builtins section has them, and (for a link) what the order files call their code.
     let modules: Vec<Option<bun_exe_format::builtins::Module<'_>>> =
         wanted.iter().map(|&id| builtins.module(id)).collect();
+    let target = |index: usize| {
+        let module = target_section.and(modules[index].as_ref())?;
+        // SAFETY: from the builtins section of the target's Bun, whose engine stamp `builtins_of` compared.
+        Some(unsafe { dispatch::TargetModule::new(module, builtins.source_stamp) })
+    };
     for (index, id) in wanted.into_iter().enumerate() {
         let bytecode = if let Some(linked) = linked_bytecode.as_deref_mut() {
             // This executable's own builtins section has every module it has an id for.
@@ -1668,8 +1672,7 @@ fn append_internal_module_bytecode(
                 .encoder
                 .add_internal_module(
                     id,
-                    module,
-                    target_section.map(|_| builtins.source_stamp),
+                    target(index).as_ref(),
                     c.options.bytecode_depth,
                     names.as_ref(),
                 )
@@ -1686,10 +1689,9 @@ fn append_internal_module_bytecode(
                 })
         } else {
             match target_section {
-                Some(_) => builtins.module(id).and_then(|m| {
+                Some(_) => target(index).and_then(|target| {
                     dispatch::generate_internal_module_bytecode_from_source(
-                        &m,
-                        builtins.source_stamp,
+                        &target,
                         c.options.bytecode_depth,
                         external_strings,
                     )

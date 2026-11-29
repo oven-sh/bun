@@ -822,20 +822,24 @@ impl JSMySQLConnection {
             raw: result_mode == ResultMode::Raw,
             bigint: request.bigint,
         };
-        let mut cells = match row.decode(reader) {
+        let cells = match row.decode(reader) {
             Ok(cells) => cells,
             Err(err) => return self.on_undecodable_row(request, err),
         };
         let pending_value = request.get_pending_value().unwrap_or(JSValue::UNDEFINED);
-        let Ok(row_value) = SQLDataCell::to_js_object(
-            &self.global_object,
-            pending_value,
-            structure.unwrap_or(JSValue::UNDEFINED),
-            &mut cells,
-            statement.fields_flags.get(),
-            result_mode as u8,
-            cached_structure,
-        ) else {
+        // SAFETY: by `structure()`, and `handle_reply` clears them when a column is replaced or renamed.
+        let row_value = unsafe {
+            SQLDataCell::to_js_object(
+                &self.global_object,
+                pending_value,
+                structure.unwrap_or(JSValue::UNDEFINED),
+                &cells,
+                statement.fields_flags.get(),
+                result_mode as u8,
+                cached_structure,
+            )
+        };
+        let Ok(row_value) = row_value else {
             return self.on_undecodable_row(request, AnyMySQLErrorT::JSError);
         };
 

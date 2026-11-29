@@ -485,7 +485,8 @@ impl ReadAhead {
                             tools.printer = BufferPrinter::init(BufferWriter::init());
                         }
                     });
-                    bun_jsc::cached_bytecode::destroy_bytecode_cache_vm();
+                    // SAFETY: an encoder is a local of a build, and this thread is between jobs.
+                    unsafe { bun_jsc::cached_bytecode::destroy_bytecode_cache_vm() };
                     bun_core::Global::mimalloc_cleanup(true);
                     state = self.state.lock();
                     if state.jobs.is_empty() && state.guesses.is_empty() {

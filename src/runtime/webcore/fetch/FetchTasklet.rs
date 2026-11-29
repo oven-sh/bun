@@ -1876,12 +1876,15 @@ impl FetchTasklet {
         let wrapper = response.clone().wrap(&global_this);
         let response_js = wrapper.to_js();
         response_js.ensure_still_alive();
-        self.response = jsc::Weak::<FetchTasklet>::create(
-            response_js,
-            &global_this,
-            jsc::WeakRefType::FetchResponse,
-            self,
-        );
+        // SAFETY: a wrapper is an object; the tasklet is on the heap and owns the handle.
+        self.response = unsafe {
+            jsc::Weak::create(
+                response_js,
+                &global_this,
+                jsc::WeakRefType::FetchResponse,
+                self,
+            )
+        };
         if self.is_waiting_body
             && let Some(trace) = &self.trace
         {
@@ -2609,7 +2612,7 @@ pub(crate) fn on_reject_request_stream(
 
 impl FetchTasklet {
     #[bun_uws::uws_callback(export = "Bun__FetchResponse_finalize", no_catch)]
-    pub(crate) fn on_response_finalize(&mut self) {
+    pub(crate) fn on_response_finalize(&self) {
         bun_output::scoped_log!(FetchTasklet, "onResponseFinalize");
         let Some(response) = self.native_response.get().as_deref() else {
             return;

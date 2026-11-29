@@ -18,19 +18,9 @@ use super::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
 const NS_PER_S: i64 = bun_core::time::NS_PER_S as i64;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `WTF::RunLoop::TimerBase` from WebKit — opaque FFI handle.
     pub(crate) struct RunLoopTimer;
-}
-
-impl RunLoopTimer {
-    /// Takes `NonNull` (not `&self`) so callers holding the raw FFI handle
-    /// don't need an `unsafe { as_ref() }` just to forward it — `NonNull<T>`
-    /// is ABI-identical to `*mut T` and the extern is `safe fn`.
-    #[inline]
-    fn fire(this: NonNull<RunLoopTimer>) {
-        WTFTimer__fire(this)
-    }
 }
 
 /// A timer created by WTF code and invoked by Bun's event loop.
@@ -63,10 +53,11 @@ impl WTFTimer {
     /// `this` was published by [`WTFTimer::update`] into
     /// `imminent_gc_timer` and remains live; `vm` owns this timer.
     pub(crate) unsafe fn run(this: *mut Self, vm: &VirtualMachine) {
-        // SAFETY: per fn contract — `this` is live until `fire`, which is handed a copy.
+        // SAFETY: per fn contract — `this` is live until `WTFTimer__fire`, which is handed a copy.
         let t = unsafe { &*this };
         crate::jsc_hooks::timer_all_of(vm).wtf_disarm(&t.event_loop_timer);
-        RunLoopTimer::fire(t.run_loop_timer);
+        // SAFETY: the owner of `this`, on the thread of its run loop.
+        unsafe { WTFTimer__fire(t.run_loop_timer) };
     }
 
     #[bun_uws::uws_callback(export = "WTFTimer__isActive", no_catch)]
@@ -191,7 +182,8 @@ impl WTFTimer {
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
-        RunLoopTimer::fire(t.run_loop_timer);
+        // SAFETY: the owner of `this`, on the thread of its run loop.
+        unsafe { WTFTimer__fire(t.run_loop_timer) };
     }
 
     /// # Safety
@@ -261,5 +253,5 @@ unsafe extern "C" fn WTFTimer__cancel(this: *mut WTFTimer) {
 }
 
 unsafe extern "C" {
-    safe fn WTFTimer__fire(this: NonNull<RunLoopTimer>);
+    fn WTFTimer__fire(this: NonNull<RunLoopTimer>);
 }

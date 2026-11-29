@@ -1618,17 +1618,14 @@ pub(crate) type DirentKind = bun_sys::FileKind;
 
 // Externs stay in this crate per PORTING.md §FFI: "If your file has externs
 // and isn't already *_sys, leave them in place".
-// `&JSGlobalObject` / `&mut bun_core::String` are ABI-identical to non-null
-// pointers; `Option<&mut *mut JSString>` uses the niche-optimization layout
-// (`*mut *mut JSString`), so the validity proof lives in the type signature.
 unsafe extern "C" {
     safe fn Bun__JSDirentObjectConstructor(global: &JSGlobalObject) -> JSValue;
-    safe fn Bun__Dirent__toJS(
-        global: &JSGlobalObject,
+    safe fn Bun__Dirent__toJS<'a>(
+        global: &'a JSGlobalObject,
         kind: i32,
         name: bun_core::String,
         path: bun_core::String,
-        cached_previous_path_jsvalue: Option<&mut *mut jsc::JSString>,
+        cached_previous_path_jsvalue: &mut Option<&'a jsc::JSString>,
     ) -> JSValue;
 }
 
@@ -1637,10 +1634,10 @@ impl Dirent {
         Bun__JSDirentObjectConstructor(global)
     }
 
-    pub(crate) fn into_js(
+    pub(crate) fn into_js<'a>(
         self,
-        global_object: &JSGlobalObject,
-        cached_previous_path_jsvalue: Option<&mut *mut jsc::JSString>,
+        global_object: &'a JSGlobalObject,
+        cached_previous_path_jsvalue: &mut Option<&'a jsc::JSString>,
     ) -> JsResult<JSValue> {
         use bun_libuv_sys::{
             UV_DIRENT_BLOCK, UV_DIRENT_CHAR, UV_DIRENT_DIR, UV_DIRENT_FIFO, UV_DIRENT_FILE,

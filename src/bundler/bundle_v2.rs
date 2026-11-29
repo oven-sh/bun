@@ -834,15 +834,8 @@ pub mod bv2_impl {
                 safe fn JSBundlerPlugin__hasOnBeforeParsePlugins(this: &Plugin) -> i32;
                 #[link_name = "JSBundlerPlugin__freezeFilters"]
                 safe fn JSBundlerPlugin__freezeFilters(this: &Plugin);
-                // `ctx`/`args`/`result` are opaque cookies the C++ side round-trips
-                // to Rust-registered native-plugin callbacks without dereferencing
-                // in `JSBundlerPlugin.cpp` itself (same posture as `matchOnLoad`
-                // above); `&Plugin`/`&BunString` discharge the only direct C++-side
-                // dereferences, and `should_continue_running` validity is upheld by
-                // the `&Cell<i32>` borrow in the safe wrapper — no caller-side
-                // precondition remains, so `safe fn`.
                 #[link_name = "JSBundlerPlugin__callOnBeforeParsePlugins"]
-                safe fn JSBundlerPlugin__callOnBeforeParsePlugins(
+                pub(crate) fn JSBundlerPlugin__callOnBeforeParsePlugins(
                     this: &Plugin,
                     ctx: *mut core::ffi::c_void,
                     namespace: &BunString,
@@ -870,30 +863,6 @@ pub mod bv2_impl {
                 /// Call on the JS thread before a bundle pass. After this, `addFilter` and `onBeforeParse` throw.
                 pub fn freeze_filters(&self) {
                     JSBundlerPlugin__freezeFilters(self)
-                }
-
-                #[inline]
-                pub(crate) fn call_on_before_parse_plugins(
-                    &self,
-                    ctx: *mut core::ffi::c_void,
-                    namespace: &BunString,
-                    path: &BunString,
-                    args: *mut crate::parse_task::parse_worker::OnBeforeParseArguments,
-                    result: *mut crate::parse_task::parse_worker::OnBeforeParseResult,
-                    should_continue_running: &core::cell::Cell<i32>,
-                ) -> i32 {
-                    // `Cell<i32>` is repr(transparent) over `UnsafeCell<i32>`;
-                    // `.as_ptr()` yields the `*mut i32` C++ expects, kept valid
-                    // for the duration of the call by the `&Cell` borrow.
-                    JSBundlerPlugin__callOnBeforeParsePlugins(
-                        self,
-                        ctx,
-                        namespace,
-                        path,
-                        args.cast(),
-                        result.cast(),
-                        should_continue_running.as_ptr(),
-                    )
                 }
 
                 pub(crate) fn has_any_matches(
@@ -1373,6 +1342,9 @@ pub mod bv2_impl {
     // static instances and registers hooks at init. See PORTING.md §Dispatch.
     // ══════════════════════════════════════════════════════════════════════════
     pub mod dispatch {
+        use bun_exe_format::builtins::Module;
+        use core::marker::PhantomData;
+        use core::ptr::NonNull;
         use core::sync::atomic::{AtomicBool, Ordering};
 
         pub use crate::{DevServerHandle, DevServerHandleKind};
@@ -1393,10 +1365,59 @@ pub mod bv2_impl {
             }
         }
 
-        /// Opaque `JSC::EncoderStringTable` — one instance shared by every chunk's `encodeCodeBlock` in a `--compile --bytecode` build.
-        pub(crate) enum EncoderStringTable {}
-        /// Opaque `JSC::BytecodeLinkEncoder` — every chunk of a `--compile --bytecode` link encoded into one payload (`bytecode_order`).
-        pub(crate) enum BytecodeLinkEncoder {}
+        bun_opaque::opaque_handle! {
+            /// Opaque `JSC::EncoderStringTable` — one instance shared by every chunk's `encodeCodeBlock` in a `--compile --bytecode` build.
+            pub struct EncoderStringTable;
+            /// Opaque `JSC::BytecodeLinkEncoder` — every chunk of a `--compile --bytecode` link encoded into one payload (`bytecode_order`).
+            pub struct BytecodeLinkEncoder;
+        }
+
+        /// An internal module of another bun executable (cross-compiling), and the stamp of its builtins section.
+        pub struct TargetModule<'a> {
+            module: &'a Module<'a>,
+            source_stamp: u32,
+        }
+
+        impl<'a> TargetModule<'a> {
+            /// SAFETY: `module.source` is what a build of Bun with this engine embeds.
+            pub(crate) unsafe fn new(module: &'a Module<'a>, source_stamp: u32) -> Self {
+                Self {
+                    module,
+                    source_stamp,
+                }
+            }
+            pub fn module(&self) -> &Module<'a> {
+                self.module
+            }
+            pub fn source_stamp(&self) -> u32 {
+                self.source_stamp
+            }
+        }
+
+        unsafe extern "C" {
+            fn Bun__EncoderStringTable__destroy(this: *mut EncoderStringTable);
+            fn Bun__BytecodeLinkEncoder__destroy(this: *mut BytecodeLinkEncoder);
+            /// This executable's internal module `id` as a module of the link; false if there is none or it does not parse.
+            safe fn Bun__BytecodeLinkEncoder__addInternalModule(
+                this: &BytecodeLinkEncoder,
+                id: u32,
+                depth: u32,
+                names: &crate::bytecode_order::CodeNamesRef<'_>,
+            ) -> bool;
+            /// Same, for an internal module of another bun executable (cross-compiling).
+            fn Bun__BytecodeLinkEncoder__addInternalModuleFromSource(
+                this: &BytecodeLinkEncoder,
+                text: *const u8,
+                text_len: usize,
+                name: *const u8,
+                name_len: usize,
+                url: *const u8,
+                url_len: usize,
+                source_stamp: u32,
+                depth: u32,
+                names: &crate::bytecode_order::CodeNamesRef<'_>,
+            ) -> bool;
+        }
 
         unsafe extern "Rust" {
             /// Defined `#[no_mangle]` in `bun_jsc::cached_bytecode`. Generic
@@ -1411,7 +1432,7 @@ pub mod bv2_impl {
                 source_provider_url: &bun_core::String,
                 depth: u32,
                 optimize: bool,
-                external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+                external_strings: Option<&EncoderStringTable>,
             ) -> Option<Box<[u8]>>;
 
             /// Defined `#[no_mangle]` in `bun_jsc::cached_bytecode`: this executable's builtins section
@@ -1421,35 +1442,30 @@ pub mod bv2_impl {
             safe fn __bun_jsc_generate_internal_module_bytecode(
                 id: u32,
                 depth: u32,
-                external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+                external_strings: Option<&EncoderStringTable>,
             ) -> Option<Box<[u8]>>;
-            /// Same, for another executable's internal module given its source, registry name, url and source stamp.
+            /// Same, for another executable's internal module.
             safe fn __bun_jsc_generate_internal_module_bytecode_from_source(
-                source: &[u8],
-                name: &[u8],
-                url: &[u8],
-                source_stamp: u32,
+                target: &TargetModule<'_>,
                 depth: u32,
-                external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+                external_strings: Option<&EncoderStringTable>,
             ) -> Option<Box<[u8]>>;
 
-            safe fn __bun_jsc_encoder_string_table_new() -> core::ptr::NonNull<EncoderStringTable>;
-            safe fn __bun_jsc_encoder_string_table_take(
-                table: core::ptr::NonNull<EncoderStringTable>,
+            safe fn __bun_jsc_encoder_string_table_new() -> NonNull<EncoderStringTable>;
+            safe fn __bun_jsc_encoder_string_table_serialize(
+                table: &EncoderStringTable,
                 hot_strings: &[u64],
             ) -> Box<[u8]>;
+            /// The encoder keeps `external_strings`.
             safe fn __bun_jsc_bytecode_link_encoder_new(
-                external_strings: core::ptr::NonNull<EncoderStringTable>,
+                external_strings: &EncoderStringTable,
                 hot_functions: &[u64],
                 known_functions: &[u64],
                 evaluated_modules: &[u64],
                 not_evaluated_modules: &[u64],
-            ) -> core::ptr::NonNull<BytecodeLinkEncoder>;
-            safe fn __bun_jsc_bytecode_link_encoder_destroy(
-                encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
-            );
+            ) -> NonNull<BytecodeLinkEncoder>;
             safe fn __bun_jsc_bytecode_link_encoder_add_module(
-                encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
+                encoder: &BytecodeLinkEncoder,
                 format: crate::options_impl::Format,
                 source: &[u8],
                 source_provider_url: &bun_core::String,
@@ -1457,28 +1473,13 @@ pub mod bv2_impl {
                 optimize: bool,
                 names: &crate::bytecode_order::CodeNamesRef<'_>,
             ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_add_internal_module(
-                encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
-                id: u32,
-                depth: u32,
-                names: &crate::bytecode_order::CodeNamesRef<'_>,
-            ) -> bool;
-            safe fn __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
-                encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
-                source: &[u8],
-                name: &[u8],
-                url: &[u8],
-                source_stamp: u32,
-                depth: u32,
-                names: &crate::bytecode_order::CodeNamesRef<'_>,
-            ) -> bool;
             safe fn __bun_jsc_bytecode_link_encoder_finish(
-                encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
+                encoder: &BytecodeLinkEncoder,
                 module_count: usize,
             ) -> Option<crate::bytecode_order::LinkedPayload>;
-            /// The runtime-resolvable slot for one module-info string (`EncoderStringTable::slot_for_wtf8`).
+            /// The runtime-resolvable slot for one module-info string (`EncoderStringTable::slotFor`).
             safe fn __bun_jsc_encoder_string_table_slot(
-                table: core::ptr::NonNull<EncoderStringTable>,
+                table: &EncoderStringTable,
                 wtf8: &[u8],
             ) -> u32;
             /// `WTF::StringImpl::hash()` of the string with these WTF-8 contents.
@@ -1500,7 +1501,7 @@ pub mod bv2_impl {
             source_provider_url: &bun_core::String,
             depth: u32,
             optimize: bool,
-            external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+            external_strings: Option<&EncoderStringTable>,
         ) -> Option<Box<[u8]>> {
             // A CJS chunk is wrapped in `(function(exports, require, module, ...) {})`, so the module's top level is one function deep.
             let depth = match format {
@@ -1517,57 +1518,50 @@ pub mod bv2_impl {
             )
         }
 
-        /// Owns a `JSC::EncoderStringTable` for one link; `take()` serializes and frees it, `Drop` frees it on early return.
-        pub(crate) struct EncoderStringTableHandle(Option<core::ptr::NonNull<EncoderStringTable>>);
+        bun_opaque::owned_handle! {
+            pub(crate) EncoderStringTableHandle(EncoderStringTable) => Bun__EncoderStringTable__destroy;
+            /// Only in a `BytecodeLinkEncoderHandle`, which borrows its table. Its destructor does not read the table.
+            OwnedBytecodeLinkEncoder(BytecodeLinkEncoder) => Bun__BytecodeLinkEncoder__destroy;
+        }
 
         impl EncoderStringTableHandle {
             #[inline]
             pub(crate) fn new() -> Self {
-                Self(Some(__bun_jsc_encoder_string_table_new()))
-            }
-            #[inline]
-            pub(crate) fn get(&self) -> Option<core::ptr::NonNull<EncoderStringTable>> {
-                self.0
+                Self(__bun_jsc_encoder_string_table_new())
             }
             /// `hot_strings`: a payload order file's strings (`bytecode_order`), whose records go first.
             #[inline]
-            pub(crate) fn take(mut self, hot_strings: &[u64]) -> Box<[u8]> {
-                __bun_jsc_encoder_string_table_take(self.0.take().expect("taken once"), hot_strings)
+            pub(crate) fn take(self, hot_strings: &[u64]) -> Box<[u8]> {
+                __bun_jsc_encoder_string_table_serialize(&self, hot_strings)
             }
             #[inline]
             pub(crate) fn slot(&self, wtf8: &[u8]) -> u32 {
-                __bun_jsc_encoder_string_table_slot(self.0.expect("not yet taken"), wtf8)
-            }
-        }
-
-        impl Drop for EncoderStringTableHandle {
-            fn drop(&mut self) {
-                if let Some(table) = self.0.take() {
-                    drop(__bun_jsc_encoder_string_table_take(table, &[]));
-                }
+                __bun_jsc_encoder_string_table_slot(self, wtf8)
             }
         }
 
         /// Owns a `JSC::BytecodeLinkEncoder`. Lives and dies on the thread that created it (it uses that thread's bytecode VM).
-        pub(crate) struct BytecodeLinkEncoderHandle {
-            encoder: core::ptr::NonNull<BytecodeLinkEncoder>,
+        pub(crate) struct BytecodeLinkEncoderHandle<'a> {
+            encoder: OwnedBytecodeLinkEncoder,
             module_count: usize,
+            external_strings: PhantomData<&'a EncoderStringTable>,
         }
 
-        impl BytecodeLinkEncoderHandle {
+        impl<'a> BytecodeLinkEncoderHandle<'a> {
             pub(crate) fn new(
-                external_strings: core::ptr::NonNull<EncoderStringTable>,
+                external_strings: &'a EncoderStringTable,
                 order: &crate::bytecode_order::BytecodeOrder,
             ) -> Self {
                 Self {
-                    encoder: __bun_jsc_bytecode_link_encoder_new(
+                    encoder: OwnedBytecodeLinkEncoder(__bun_jsc_bytecode_link_encoder_new(
                         external_strings,
                         &order.hot_functions,
                         &order.known_functions,
                         &order.evaluated_modules,
                         &order.not_evaluated_modules,
-                    ),
+                    )),
                     module_count: 0,
+                    external_strings: PhantomData,
                 }
             }
             /// Same arguments as `generate_cached_bytecode`, and what an order file calls the chunk's code; false on a
@@ -1586,7 +1580,7 @@ pub mod bv2_impl {
                     _ => depth,
                 };
                 let ok = __bun_jsc_bytecode_link_encoder_add_module(
-                    self.encoder,
+                    &self.encoder,
                     format,
                     source,
                     source_provider_url,
@@ -1597,31 +1591,34 @@ pub mod bv2_impl {
                 self.module_count += ok as usize;
                 ok
             }
-            /// An internal module (this executable's, or with `target_source_stamp` another executable's) as its
+            /// An internal module (this executable's, or with `target` another executable's) as its
             /// builtins section has it, as one more module of the link.
             pub(crate) fn add_internal_module(
                 &mut self,
                 id: u32,
-                module: &bun_exe_format::builtins::Module<'_>,
-                target_source_stamp: Option<u32>,
+                target: Option<&TargetModule<'_>>,
                 depth: u32,
                 names: Option<&crate::bytecode_order::CodeNames>,
             ) -> bool {
                 let names = names.into();
-                let ok = match target_source_stamp {
-                    Some(source_stamp) => {
-                        __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
-                            self.encoder,
-                            module.source,
-                            module.name,
-                            module.url,
-                            source_stamp,
+                let ok = match target {
+                    // SAFETY: the slices are valid for the duration of the call; `TargetModule::new` vouches for the text.
+                    Some(target) => unsafe {
+                        Bun__BytecodeLinkEncoder__addInternalModuleFromSource(
+                            &self.encoder,
+                            target.module.source.as_ptr(),
+                            target.module.source.len(),
+                            target.module.name.as_ptr(),
+                            target.module.name.len(),
+                            target.module.url.as_ptr(),
+                            target.module.url.len(),
+                            target.source_stamp,
                             depth,
                             &names,
                         )
-                    }
-                    None => __bun_jsc_bytecode_link_encoder_add_internal_module(
-                        self.encoder,
+                    },
+                    None => Bun__BytecodeLinkEncoder__addInternalModule(
+                        &self.encoder,
                         id,
                         depth,
                         &names,
@@ -1631,13 +1628,7 @@ pub mod bv2_impl {
                 ok
             }
             pub(crate) fn finish(&mut self) -> Option<crate::bytecode_order::LinkedPayload> {
-                __bun_jsc_bytecode_link_encoder_finish(self.encoder, self.module_count)
-            }
-        }
-
-        impl Drop for BytecodeLinkEncoderHandle {
-            fn drop(&mut self) {
-                __bun_jsc_bytecode_link_encoder_destroy(self.encoder);
+                __bun_jsc_bytecode_link_encoder_finish(&self.encoder, self.module_count)
             }
         }
 
@@ -1650,26 +1641,18 @@ pub mod bv2_impl {
         pub(crate) fn generate_internal_module_bytecode(
             id: u32,
             depth: u32,
-            external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+            external_strings: Option<&EncoderStringTable>,
         ) -> Option<Box<[u8]>> {
             __bun_jsc_generate_internal_module_bytecode(id, depth, external_strings)
         }
 
         #[inline]
         pub(crate) fn generate_internal_module_bytecode_from_source(
-            module: &bun_exe_format::builtins::Module<'_>,
-            source_stamp: u32,
+            target: &TargetModule<'_>,
             depth: u32,
-            external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
+            external_strings: Option<&EncoderStringTable>,
         ) -> Option<Box<[u8]>> {
-            __bun_jsc_generate_internal_module_bytecode_from_source(
-                module.source,
-                module.name,
-                module.url,
-                source_stamp,
-                depth,
-                external_strings,
-            )
+            __bun_jsc_generate_internal_module_bytecode_from_source(target, depth, external_strings)
         }
 
         /// How a `Bun.build` reaches the VM that called it, which owns the plugins.

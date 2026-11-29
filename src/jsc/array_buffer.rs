@@ -1,4 +1,5 @@
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr;
 
 use crate::{
@@ -66,11 +67,6 @@ unsafe extern "C" {
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle;
     // `&mut *mut u8` is ABI-identical to a non-null `void**` out-param the
     // callee fills on success.
-    safe fn Bun__allocUint8ArrayForCopy(
-        global: &JSGlobalObject,
-        len: usize,
-        out: &mut *mut u8,
-    ) -> JSValue;
     safe fn Bun__allocArrayBufferForCopy(
         global: &JSGlobalObject,
         len: usize,
@@ -276,23 +272,21 @@ impl ArrayBuffer {
         crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false)
     }
 
-    pub fn alloc<'a, const KIND: JSType>(
+    /// What `with_bytes` does not write reaches script as it was.
+    pub fn alloc<R>(
         global: &JSGlobalObject,
         len: u32,
-    ) -> JsResult<(JSValue, &'a mut [u8])> {
+        with_bytes: impl FnOnce(&mut [MaybeUninit<u8>]) -> R,
+    ) -> JsResult<(JSValue, R)> {
         let mut ptr_out: *mut u8 = ptr::null_mut();
-        let buf = match KIND {
-            JSType::Uint8Array => crate::host_fn::from_js_host_call(global, || {
-                Bun__allocUint8ArrayForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            JSType::ArrayBuffer => crate::host_fn::from_js_host_call(global, || {
-                Bun__allocArrayBufferForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            _ => panic!("ArrayBuffer::alloc: KIND not implemented"),
-        };
-        // SAFETY: Bun__alloc*ForCopy writes a valid `len`-byte buffer pointer into ptr_out on success.
-        let slice = unsafe { bun_core::ffi::slice_mut(ptr_out, len as usize) };
-        Ok((buf, slice))
+        let buf = crate::host_fn::from_js_host_call(global, || {
+            Bun__allocArrayBufferForCopy(global, len as usize, &mut ptr_out)
+        })?;
+        let _keep = crate::EnsureStillAlive(buf);
+        // SAFETY: C++ writes a valid `len`-byte buffer pointer into ptr_out on success.
+        // `_keep` roots `buf`, which nothing else has until it is returned.
+        let slice = unsafe { bun_core::ffi::slice_mut(ptr_out.cast(), len as usize) };
+        Ok((buf, with_bytes(slice)))
     }
 
     pub fn from_typed_array(ctx: &JSGlobalObject, value: JSValue) -> ArrayBuffer {

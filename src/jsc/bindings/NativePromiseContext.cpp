@@ -54,7 +54,7 @@ void NativePromiseContext::destroy(JSC::JSCell* cell)
 
 } // namespace Bun
 
-extern "C" JSC::EncodedJSValue Bun__NativePromiseContext__create(Zig::GlobalObject* globalObject, void* ctx, uint8_t tag, JSC::EncodedJSValue held)
+extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__NativePromiseContext__create(Zig::GlobalObject* globalObject, void* ctx, uint8_t tag, JSC::EncodedJSValue held)
 {
     auto& vm = JSC::getVM(globalObject);
     auto* cell = Bun::NativePromiseContext::create(

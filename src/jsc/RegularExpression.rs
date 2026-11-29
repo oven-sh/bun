@@ -36,7 +36,7 @@ pub enum RegularExpressionError {
 unsafe extern "C" {
     safe fn Yarr__RegularExpression__init(
         pattern: &BunString,
-        flags: u16,
+        flags: Flags,
     ) -> NonNull<RegularExpression>;
     fn Yarr__RegularExpression__deinit(pattern: *mut RegularExpression);
     safe fn Yarr__RegularExpression__isValid(this: &RegularExpression) -> bool;
@@ -49,7 +49,7 @@ impl RegularExpression {
         pattern: &BunString,
         flags: Flags,
     ) -> Result<NonNull<RegularExpression>, RegularExpressionError> {
-        let regex = Yarr__RegularExpression__init(pattern, flags as u16);
+        let regex = Yarr__RegularExpression__init(pattern, flags);
         // SAFETY: just allocated.
         if !unsafe { regex.as_ref() }.is_valid() {
             // SAFETY: `regex` is a valid live Yarr handle we just allocated; consumed here.

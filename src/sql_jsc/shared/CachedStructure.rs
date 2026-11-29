@@ -30,7 +30,11 @@ impl CachedStructure {
         self.description.get()
     }
 
-    pub(crate) fn set_description(&mut self, global_object: &JSGlobalObject, description: JSValue) {
+    pub(crate) fn set_description(
+        &mut self,
+        global_object: &JSGlobalObject,
+        description: &JSObject,
+    ) {
         self.description = Weak::create_passive(description, global_object);
     }
 
@@ -125,28 +129,28 @@ impl<T> Undescribed<T> {
 }
 
 /// Makes `result.statement`. `append_columns` appends a value per key, column after column.
-pub(crate) fn describe_statement<const KEYS: usize>(
-    global_object: &JSGlobalObject,
+pub(crate) fn describe_statement<'a, const KEYS: usize>(
+    global_object: &'a JSGlobalObject,
     query: &bun_core::String,
     parameter_types: &[u32],
     keys: [&CStr; KEYS],
     append_columns: impl FnOnce(&mut MarkedArgumentBuffer) -> JsResult<()>,
-) -> JsResult<JSValue> {
+) -> JsResult<&'a JSObject> {
     unsafe extern "C" {
-        fn SQL__createStatementDescription(
-            global_object: &JSGlobalObject,
+        fn SQL__createStatementDescription<'a>(
+            global_object: &'a JSGlobalObject,
             query: &bun_core::String,
             parameter_types: *const u32,
             parameter_count: usize,
             keys: *const *const c_char,
             key_count: usize,
             column_values: &MarkedArgumentBuffer,
-        ) -> JSValue;
+        ) -> Option<&'a JSObject>;
     }
     let keys = keys.map(|key| key.as_ptr());
     MarkedArgumentBuffer::new(|column_values| {
         append_columns(column_values)?;
-        bun_jsc::host_fn::from_js_host_call(global_object, || {
+        bun_jsc::call_null_is_throw(global_object, || {
             // SAFETY: each pointer has as many live elements as the count after it; C++ keeps none.
             unsafe {
                 SQL__createStatementDescription(

@@ -4859,9 +4859,9 @@ pub(crate) mod ret {
             match self {
                 Readdir::WithFileTypes(items) => {
                     let array = JSValue::create_empty_array(global_object, items.len())?;
-                    let mut previous_jsstring: *mut bun_jsc::JSString = core::ptr::null_mut();
+                    let mut previous_jsstring = None;
                     for (i, item) in items.into_vec().into_iter().enumerate() {
-                        let res = item.into_js(global_object, Some(&mut previous_jsstring))?;
+                        let res = item.into_js(global_object, &mut previous_jsstring)?;
                         array.put_index(global_object, i as u32, res)?;
                     }
                     Ok(array)

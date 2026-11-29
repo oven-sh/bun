@@ -291,7 +291,7 @@ fn ssl_ctx_cache_get_or_create(
 
 /// Timer state + body hive-allocator + debugger configuration — everything
 /// VM init does that names a `bun_runtime` type.
-fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeState {
+fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions<'_>) -> OpaqueRuntimeState {
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
         timer: timer::All::init(),
         sql_rare: Default::default(),
@@ -357,9 +357,9 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
     // break.
 
     // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_ptr` to keep `vm.debugger == None` for
+    // debugger, so gate on `messaging_proxy` to keep `vm.debugger == None` for
     // workers.
-    if opts.worker_ptr.is_null() {
+    if opts.messaging_proxy.is_none() {
         configure_debugger(vm, &opts.debugger);
     }
 

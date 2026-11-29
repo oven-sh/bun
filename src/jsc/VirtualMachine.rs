@@ -85,7 +85,7 @@ pub struct EntryPointResult {
 /// `RuntimeHooks::init_runtime_state` need. `transform_options`/`debugger`
 /// live in `bun_options_types` (already a dep of `bun_jsc`), so they thread
 /// through here instead of being dropped at the CLI call-site.
-pub struct InitOptions {
+pub struct InitOptions<'a> {
     /// The CLI's `api.TransformOptions`, for `Transpiler::init`.
     pub transform_options: bun_options_types::schema::api::TransformOptions,
     /// Consumed by `RuntimeHooks::init_runtime_state` → `configureDebugger`.
@@ -101,9 +101,9 @@ pub struct InitOptions {
     /// The arguments of the program.
     pub argv: &'static [Box<[u8]>],
     /// Forwarded to `Zig__GlobalObject__create` so the C++ ZigGlobalObject is
-    /// created with its `WebCore::Worker*` already wired. `null` for the
+    /// created with the worker's options already wired. `None` for the
     /// main-thread / bake paths.
-    pub worker_ptr: *mut c_void,
+    pub messaging_proxy: Option<&'a crate::web_worker::WorkerMessagingProxy>,
     /// Debugger script-execution-context id. Main thread = 1, workers receive
     /// `WebWorker::execution_context_id`; `None` lets [`init`] derive it from
     /// `is_main_thread` (matches the previous behaviour for non-worker init).
@@ -113,7 +113,7 @@ pub struct InitOptions {
     pub mini_mode: bool,
 }
 
-impl Default for InitOptions {
+impl Default for InitOptions<'_> {
     fn default() -> Self {
         Self {
             transform_options: Default::default(),
@@ -125,7 +125,7 @@ impl Default for InitOptions {
             eval_mode: false,
             is_main_thread: false,
             argv: &[],
-            worker_ptr: core::ptr::null_mut(),
+            messaging_proxy: None,
             context_id: None,
             mini_mode: false,
         }
@@ -2318,7 +2318,8 @@ impl VirtualMachine {
             unsafe { (hooks.disarm_all_timers_for_vm_teardown)() };
         }
         self.gc_controller.disabled.set(true);
-        crate::web_worker::join_child_workers(self.child_workers.take());
+        // SAFETY: this VM's list. What is queued on it from here on is released, never run.
+        unsafe { crate::web_worker::join_child_workers(self.child_workers.take()) };
         // Children have closed their own; now this VM's sqlite connections
         // checkpoint and close, before finalizers could.
         self.close_sqlite_databases_for_exit();
@@ -2622,7 +2623,7 @@ pub struct RuntimeHooks {
     /// `bun.api.Timer.All.init()` + `Body.Value.HiveAllocator.init()` +
     /// `configureDebugger()` — everything `init()` does that names a
     /// `bun_runtime` type. Called once, before the global object exists.
-    pub init_runtime_state: fn(vm: &VirtualMachine, opts: &InitOptions) -> RuntimeState,
+    pub init_runtime_state: fn(vm: &VirtualMachine, opts: &InitOptions<'_>) -> RuntimeState,
     /// Frees what `init_runtime_state` returned and clears the high tier's thread-local.
     pub deinit_runtime_state: unsafe fn(state: RuntimeState),
     /// `loadPreloads()` — runs `--preload` scripts. Returns the first rejected
@@ -2883,13 +2884,14 @@ pub fn runtime_hooks() -> Option<&'static RuntimeHooks> {
 
 #[allow(improper_ctypes)] // VirtualMachine is opaque to C++; passed as `void*`
 unsafe extern "C" {
-    // safe: `worker_ptr` is C++'s own pointer handed back; remaining args are by-value scalars.
-    safe fn Zig__GlobalObject__create(
+    /// SAFETY: this thread's `VirtualMachine` is published, has its runtime state, and has no global yet.
+    /// `'a` ends before teardown or an isolation swap.
+    fn Zig__GlobalObject__create<'a>(
         context_id: i32,
         mini_mode: bool,
         eval_mode: bool,
-        worker_ptr: *mut c_void,
-    ) -> *mut JSGlobalObject;
+        messaging_proxy: Option<&crate::web_worker::WorkerMessagingProxy>,
+    ) -> &'a JSGlobalObject;
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
     // ABI-identical to a non-null `*mut`); remaining args are by-value scalars.
     safe fn Bun__loadBuiltinEntryPoint(
@@ -2924,7 +2926,7 @@ impl VirtualMachine {
     /// not name those types directly. `log` outlives what the VM runs.
     pub fn init(
         log: *mut bun_ast::Log,
-        mut opts: InitOptions,
+        mut opts: InitOptions<'_>,
     ) -> crate::CrateResult<&'static VirtualMachine> {
         jsc::mark_binding();
 
@@ -3115,14 +3117,20 @@ impl VirtualMachine {
                 crate::compiled_program::use_image(graph);
             }
         }
-        let global =
-            Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, opts.worker_ptr);
+        // SAFETY: `vm` was published and got its runtime state above. The reference ends with this function.
+        let global_ref = unsafe {
+            Zig__GlobalObject__create(
+                context_id,
+                opts.mini_mode,
+                opts.eval_mode,
+                opts.messaging_proxy,
+            )
+        };
+        let global = global_ref.as_ptr();
         // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
         bun_core::StackCheck::configure_thread();
         vm.global.0.set(global);
         vm.regular_event_loop.copy_global_from(vm);
-        // SAFETY: freshly created; live until teardown or an isolation swap.
-        let global_ref = unsafe { &*global };
         vm.root_context.bind(crate::ContextId::from_raw(
             Zig__GlobalObject__contextIdentifier(global_ref),
         ));
@@ -3790,6 +3798,11 @@ fn normalize_source(source: &[u8]) -> &[u8] {
     source
 }
 
+bun_opaque::opaque_handle! {
+    /// `Bake::GlobalObject`. Live until teardown, whatever the lifetime says.
+    pub struct BakeGlobalObject;
+}
+
 // `JSGlobalObject` / `VM` are opaque `UnsafeCell`-backed ZST handles, so
 // `&T` is ABI-identical to a non-null `T*`.
 unsafe extern "C" {
@@ -3804,7 +3817,8 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         reason: JSValue,
     ) -> JSValue;
-    safe fn BakeCreateProdGlobal() -> *mut JSGlobalObject;
+    /// SAFETY: this thread's `VirtualMachine` is published.
+    fn BakeCreateProdGlobal() -> &'static BakeGlobalObject;
 }
 
 impl VirtualMachine {
@@ -4447,7 +4461,7 @@ impl VirtualMachine {
             is_main_thread: false,
             // The global is created with the worker's messaging proxy, context id
             // and `mini` so the C++ ZigGlobalObject is born with its options wired.
-            worker_ptr: worker.messaging_proxy(),
+            messaging_proxy: Some(worker.messaging_proxy()),
             context_id: Some(worker.execution_context_id() as i32),
             mini_mode: worker.mini(),
             ..Default::default()
@@ -4479,7 +4493,7 @@ impl VirtualMachine {
     pub fn init_bake(
         log: *mut bun_ast::Log,
         opts: Options,
-    ) -> crate::CrateResult<&'static VirtualMachine> {
+    ) -> crate::CrateResult<(&'static VirtualMachine, &'static BakeGlobalObject)> {
         let init_opts = InitOptions {
             transform_options: opts.args,
             env_loader: opts.env_loader,
@@ -4495,7 +4509,9 @@ impl VirtualMachine {
         // instead of `ZigGlobalObject__create`. Route through `init` then
         // swap the global.
         let vm = Self::init(log, init_opts)?;
-        let new_global = BakeCreateProdGlobal();
+        // SAFETY: `init` published `vm`, whose global this becomes: C++ protects it until `teardown`.
+        let bake_global = unsafe { BakeCreateProdGlobal() };
+        let new_global = bake_global.as_mut_ptr().cast::<JSGlobalObject>();
         vm.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));
         vm.regular_event_loop.copy_global_from(vm);
@@ -4509,7 +4525,7 @@ impl VirtualMachine {
             // SAFETY: process-global written once at startup.
             IS_SMOL_MODE.store(true, core::sync::atomic::Ordering::Relaxed);
         }
-        Ok(vm)
+        Ok((vm, bake_global))
     }
 
     /// Whether what is made of a file on disk is static code (`ResolvedSource::is_static`). A standalone executable is

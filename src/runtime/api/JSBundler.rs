@@ -2135,7 +2135,7 @@ pub(crate) mod js_bundler {
         safe fn JSBundlerPlugin__tombstone(plugin: &Plugin);
         safe fn JSBundlerPlugin__runOnEndCallbacks(
             plugin: &Plugin,
-            build_promise: JSValue,
+            build_promise: &jsc::JSPromise,
             build_result: JSValue,
             rejection: JSValue,
         ) -> JSValue;
@@ -2261,7 +2261,7 @@ pub(crate) mod js_bundler {
             bun_jsc::top_scope!(scope, global_this);
             let value = JSBundlerPlugin__runOnEndCallbacks(
                 self,
-                build_promise.as_value(global_this),
+                build_promise,
                 build_result,
                 rejection_value,
             );

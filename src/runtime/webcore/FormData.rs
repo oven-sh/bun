@@ -5,7 +5,6 @@ use bun_core::{EncodedSlice, strings};
 use bun_jsc::bindgen::JsHeap;
 use bun_jsc::{AnyPromise, DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
 use bun_semver::{self, SlicedString};
-use core::ffi::c_void;
 
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
@@ -161,7 +160,7 @@ pub(crate) fn to_js_from_multipart_data(
             if field.is_file {
                 let filename_str = field.filename.slice(buf);
 
-                let mut blob = Blob::try_create(value_str, wrap.global, false)
+                let blob = Blob::try_create(value_str, wrap.global, false)
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
                 let filename = EncodedSlice::utf8(filename_str);
 
@@ -191,12 +190,7 @@ pub(crate) fn to_js_from_multipart_data(
                     }
                 }
 
-                wrap.form.append_blob(
-                    wrap.global,
-                    &key,
-                    (&raw mut blob).cast::<c_void>(),
-                    &filename,
-                )
+                wrap.form.append_blob(wrap.global, &key, &blob, &filename)
             } else {
                 let value = EncodedSlice::utf8(
                     // > Each part whose `Content-Disposition` header does not

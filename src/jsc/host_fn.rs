@@ -214,15 +214,10 @@ pub fn from_js_host_call_generic<R>(
 mod private {
     use super::*;
 
-    // safe fn: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&`
-    // is ABI-identical to non-null `*mut`); `Option<&EncodedSlice>` is ABI-identical
-    // to a nullable `*const EncodedSlice` via the guaranteed null-pointer
-    // optimization (C++ reads `nullptr` as "no name"). `data` /
-    // `input_function_ptr` are opaque round-trip pointers C++ only stores into
-    // the JSFunction's private slot (never dereferenced as Rust data) — same
-    // contract as `Bun__FFIFunction_setDataPtr` below.
     unsafe extern "C" {
-        pub(super) safe fn Bun__CreateFFIFunctionWithDataValue(
+        /// SAFETY: script may call `function`, and `data` is what it expects of its callee until that is cleared.
+        #[link_name = "Bun__CreateFFIFunctionWithDataValue"]
+        pub fn new_function_with_data(
             global: &JSGlobalObject,
             symbol_name: Option<&EncodedSlice>,
             arg_count: u32,
@@ -232,13 +227,11 @@ mod private {
             data: *mut c_void,
         ) -> JSValue;
 
-        // safe: `JSValue` is a by-value tagged i64; `data` is an opaque
-        // round-trip pointer the C++ side stores in the JSFunction's private
-        // slot without dereferencing it as Rust data.
         pub(super) safe fn Bun__FFIFunction_getDataPtr(value: JSValue) -> *mut c_void;
-        pub(super) safe fn Bun__FFIFunction_setDataPtr(value: JSValue, data: *mut c_void);
+        pub(super) safe fn Bun__FFIFunction_clearDataPtr(value: JSValue);
     }
 }
+pub use private::new_function_with_data;
 
 #[track_caller]
 pub fn get_function_data(function: JSValue) -> Option<*mut c_void> {
@@ -248,27 +241,9 @@ pub fn get_function_data(function: JSValue) -> Option<*mut c_void> {
 }
 
 #[track_caller]
-pub fn set_function_data(function: JSValue, value: Option<*mut c_void>) {
+pub fn clear_function_data(function: JSValue) {
     jsc::mark_binding();
-    private::Bun__FFIFunction_setDataPtr(function, value.unwrap_or(core::ptr::null_mut()))
-}
-
-#[track_caller]
-pub fn new_function_with_data(
-    global_object: &JSGlobalObject,
-    symbol_name: Option<&EncodedSlice>,
-    arg_count: u32,
-    function: JSHostFn,
-    data: *mut c_void,
-) -> JSValue {
-    jsc::mark_binding();
-    private::Bun__CreateFFIFunctionWithDataValue(
-        global_object,
-        symbol_name,
-        arg_count,
-        function,
-        data,
-    )
+    private::Bun__FFIFunction_clearDataPtr(function)
 }
 
 // ───────────────────────── DOMCall codegen helpers ─────────────────────────

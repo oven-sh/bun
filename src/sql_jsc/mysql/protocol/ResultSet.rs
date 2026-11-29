@@ -23,7 +23,7 @@ pub(crate) struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn parse_value(&self, column: &ColumnDefinition41, value: &[u8]) -> SQLDataCell {
+    fn parse_value(&self, column: &ColumnDefinition41, value: &'a [u8]) -> SQLDataCell<'a> {
         bun_core::scoped_log!(
             MySQLResultSet,
             "parseValue: {} {}",
@@ -136,7 +136,7 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn decode_text(&self, reader: PacketReader<'_>) -> Result<Vec<SQLDataCell>, AnyMySQLError> {
+    fn decode_text(&self, reader: PacketReader<'a>) -> Result<Vec<SQLDataCell<'a>>, AnyMySQLError> {
         let mut cells = Vec::with_capacity(self.columns.len());
 
         for (index, column) in self.columns.iter().enumerate() {
@@ -165,7 +165,10 @@ impl<'a> Row<'a> {
         Ok(cells)
     }
 
-    fn decode_binary(&self, reader: PacketReader<'_>) -> Result<Vec<SQLDataCell>, AnyMySQLError> {
+    fn decode_binary(
+        &self,
+        reader: PacketReader<'a>,
+    ) -> Result<Vec<SQLDataCell<'a>>, AnyMySQLError> {
         // Header
         let _ = reader.int::<u8>()?;
 
@@ -196,8 +199,8 @@ impl<'a> Row<'a> {
 
     pub(crate) fn decode(
         &self,
-        reader: PacketReader<'_>,
-    ) -> Result<Vec<SQLDataCell>, AnyMySQLError> {
+        reader: PacketReader<'a>,
+    ) -> Result<Vec<SQLDataCell<'a>>, AnyMySQLError> {
         if self.binary {
             self.decode_binary(reader)
         } else {

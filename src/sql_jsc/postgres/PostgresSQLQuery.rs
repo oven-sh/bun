@@ -214,7 +214,9 @@ impl PostgresSQLQuery {
             .undescribed
             .with_mut(|results| results.take(number.to_js()))
         {
-            Some((parameters, fields)) => describe(cx.global(), &self.query, &parameters, &fields),
+            Some((parameters, fields)) => {
+                Ok(describe(cx.global(), &self.query, &parameters, &fields)?.to_js())
+            }
             None => Ok(JSValue::NULL),
         }
     }

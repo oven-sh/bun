@@ -244,7 +244,7 @@ impl JSMySQLQuery {
             .undescribed
             .with_mut(|results| results.take(number.to_js()))
         {
-            Some(columns) => describe(cx.global(), &self.query, &[], &columns),
+            Some(columns) => Ok(describe(cx.global(), &self.query, &[], &columns)?.to_js()),
             None => Ok(JSValue::NULL),
         }
     }

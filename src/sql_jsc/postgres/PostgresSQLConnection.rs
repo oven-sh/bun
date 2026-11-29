@@ -1568,15 +1568,19 @@ impl PostgresSQLConnection {
         let pending_value =
             postgres_sql_query::js::pending_value_get_cached(this_value).unwrap_or_default();
         pending_value.ensure_still_alive();
-        match putter.to_js(
-            pending_value,
-            structure
-                .and_then(|structure| structure.js_value())
-                .unwrap_or(JSValue::UNDEFINED),
-            columns.flags,
-            result_mode,
-            structure,
-        ) {
+        // SAFETY: by `build_structure`, and by the loop of `decode`.
+        let result = unsafe {
+            putter.to_js(
+                pending_value,
+                structure
+                    .and_then(|structure| structure.js_value())
+                    .unwrap_or(JSValue::UNDEFINED),
+                columns.flags,
+                result_mode,
+                structure,
+            )
+        };
+        match result {
             Ok(result) if pending_value.is_empty() => {
                 postgres_sql_query::js::pending_value_set_cached(this_value, global, result)
             }

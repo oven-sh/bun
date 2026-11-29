@@ -1,6 +1,6 @@
 use core::ptr::NonNull;
 
-use crate::{JSGlobalObject, JSValue, JsResult, Strong};
+use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, Strong};
 
 // Opaque pointer to C++ SecretsJobOptions struct
 bun_opaque::opaque_handle! { struct SecretsJobOptions; }
@@ -8,11 +8,10 @@ bun_opaque::opaque_handle! { struct SecretsJobOptions; }
 // safe fn: `SecretsJobOptions` and `JSGlobalObject` are opaque ZST
 // handles (`!Freeze` via `UnsafeCell`); `&mut`/`&` are ABI-identical to
 // non-null `*mut`/`*const` and C++ mutating job state through them is interior
-// to the cell. `deinit` consumes/frees the C++ allocation and so stays
-// `unsafe fn` (double-free precondition).
+// to the cell.
 unsafe extern "C" {
     safe fn Bun__SecretsJobOptions__runTask(ctx: &SecretsJobOptions);
-    safe fn Bun__SecretsJobOptions__runFromJS(
+    fn Bun__SecretsJobOptions__runFromJS(
         ctx: &SecretsJobOptions,
         global: &JSGlobalObject,
         promise: JSValue,
@@ -61,7 +60,8 @@ impl crate::JobContext for SecretsJob {
         // scope here, `drainMicrotasks`'s `TopExceptionScope` ctor asserts on the
         // unchecked simulated throw — same shape as `JSCDeferredWorkTask::run`.
         crate::validation_scope!(scope, global);
-        Bun__SecretsJobOptions__runFromJS(&this.options, global, promise.get());
+        // SAFETY: only `Bun__Secrets__scheduleJob` makes a `SecretsJob`, next to the root of a promise.
+        unsafe { Bun__SecretsJobOptions__runFromJS(&this.options, global, promise.get()) };
         scope.assert_no_exception_except_termination()
     }
 }
@@ -71,12 +71,12 @@ impl crate::JobContext for SecretsJob {
 extern "C" fn Bun__Secrets__scheduleJob(
     global: &JSGlobalObject,
     options: SecretsOptions,
-    promise: JSValue,
+    promise: &JSPromise,
 ) {
     let cx = global.js_thread_of_caller();
     crate::Job::<SecretsJob>::schedule(
         &cx,
         SecretsJob { options },
-        Strong::create(promise, global),
+        Strong::create(promise.to_js(), global),
     );
 }

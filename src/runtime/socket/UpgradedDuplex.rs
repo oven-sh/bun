@@ -46,10 +46,10 @@ pub(crate) struct UpgradedDuplex {
     pub vm: Option<&'static VirtualMachine>,
     /// Holds `self` as `.upgrade`.
     ctx: *mut DuplexUpgradeContext,
-    pub on_data_callback: Cell<JSValue>,
-    pub on_end_callback: Cell<JSValue>,
-    pub on_writable_callback: Cell<JSValue>,
-    pub on_close_callback: Cell<JSValue>,
+    on_data_callback: Cell<JSValue>,
+    on_end_callback: Cell<JSValue>,
+    on_writable_callback: Cell<JSValue>,
+    on_close_callback: Cell<JSValue>,
     pub event_loop_timer: EventLoopTimer,
     pub current_timeout: Cell<u32>,
     /// Transport bytes that arrived before the TLS engine existed.
@@ -95,31 +95,6 @@ pub(crate) struct ServerVerify {
 }
 
 use crate::jsc_hooks::timer_all;
-
-/// Lazily create-and-cache a JS host-function callback in `shadow`, mirrored
-/// into the owning `JSTLSSocket` wrapper's internal field (the GC
-/// root). All four `get_js_handlers` slots follow the identical
-/// `NewFunctionWithData(global, null, 0, fn, self)` → `ensureStillAlive` →
-/// `setFunctionData(self)` → store pattern.
-#[inline]
-fn lazy_js_handler(
-    shadow: &Cell<JSValue>,
-    js_wrapper: JSValue,
-    set_slot: fn(JSValue, &JSGlobalObject, JSValue),
-    global: &JSGlobalObject,
-    func: host_fn::JSHostFn,
-    this_ptr: *mut c_void,
-) -> JSValue {
-    if !shadow.get().is_empty() {
-        return shadow.get();
-    }
-    let callback = host_fn::new_function_with_data(global, None, 0, func, this_ptr);
-    callback.ensure_still_alive();
-    host_fn::set_function_data(callback, Some(this_ptr));
-    set_slot(js_wrapper, global, callback);
-    shadow.set(callback);
-    callback
-}
 
 impl UpgradedDuplex {
     #[inline]
@@ -467,7 +442,8 @@ impl UpgradedDuplex {
         ctx.on_timeout();
     }
 
-    pub(crate) fn from(
+    /// SAFETY: the result is written to `(*ctx).upgrade`, and stays there until it is dropped.
+    pub(crate) unsafe fn from(
         global: &JSGlobalObject,
         js_wrapper: JSValue,
         origin: JSValue,
@@ -500,54 +476,44 @@ impl UpgradedDuplex {
         array.ensure_still_alive();
 
         let this_ptr = std::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        let js_wrapper = self.js_wrapper;
-        array.put_index(
-            global,
+        let put = |index: u32,
+                   shadow: &Cell<JSValue>,
+                   set_slot: fn(JSValue, &JSGlobalObject, JSValue),
+                   listener: host_fn::JSHostFn| {
+            if shadow.get().is_empty() {
+                // SAFETY: one of the four listeners, which read the data as `*mut Self`. `self` does not
+                // move (`from`), and `teardown` clears the data of what it finds in `shadow`.
+                let callback =
+                    unsafe { host_fn::new_function_with_data(global, None, 0, listener, this_ptr) };
+                callback.ensure_still_alive();
+                set_slot(self.js_wrapper, global, callback);
+                shadow.set(callback);
+            }
+            array.put_index(global, index, shadow.get())
+        };
+        put(
             0,
-            lazy_js_handler(
-                &self.on_data_callback,
-                js_wrapper,
-                js_TLSSocket::duplex_on_data_set_cached,
-                global,
-                listeners::Bun__UpgradedDuplex__onReceivedData,
-                this_ptr,
-            ),
+            &self.on_data_callback,
+            js_TLSSocket::duplex_on_data_set_cached,
+            listeners::Bun__UpgradedDuplex__onReceivedData,
         )?;
-        array.put_index(
-            global,
+        put(
             1,
-            lazy_js_handler(
-                &self.on_end_callback,
-                js_wrapper,
-                js_TLSSocket::duplex_on_end_set_cached,
-                global,
-                listeners::Bun__UpgradedDuplex__onEnd,
-                this_ptr,
-            ),
+            &self.on_end_callback,
+            js_TLSSocket::duplex_on_end_set_cached,
+            listeners::Bun__UpgradedDuplex__onEnd,
         )?;
-        array.put_index(
-            global,
+        put(
             2,
-            lazy_js_handler(
-                &self.on_writable_callback,
-                js_wrapper,
-                js_TLSSocket::duplex_on_writable_set_cached,
-                global,
-                listeners::Bun__UpgradedDuplex__onWritable,
-                this_ptr,
-            ),
+            &self.on_writable_callback,
+            js_TLSSocket::duplex_on_writable_set_cached,
+            listeners::Bun__UpgradedDuplex__onWritable,
         )?;
-        array.put_index(
-            global,
+        put(
             3,
-            lazy_js_handler(
-                &self.on_close_callback,
-                js_wrapper,
-                js_TLSSocket::duplex_on_close_set_cached,
-                global,
-                listeners::Bun__UpgradedDuplex__onCloseJS,
-                this_ptr,
-            ),
+            &self.on_close_callback,
+            js_TLSSocket::duplex_on_close_set_cached,
+            listeners::Bun__UpgradedDuplex__onCloseJS,
         )?;
 
         Ok(array)
@@ -706,7 +672,7 @@ impl UpgradedDuplex {
         ] {
             let value = cb.get();
             if !value.is_empty() {
-                host_fn::set_function_data(value, None);
+                host_fn::clear_function_data(value);
                 cb.set(JSValue::ZERO);
             }
         }

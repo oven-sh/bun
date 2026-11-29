@@ -27,15 +27,12 @@ not_called_by_tests! {
     __bun_jsc_generate_internal_module_bytecode_from_source
     __bun_jsc_generate_internal_module_bytecode
     __bun_jsc_generate_cached_bytecode
-    __bun_jsc_encoder_string_table_take
     __bun_jsc_encoder_string_table_slot
+    __bun_jsc_encoder_string_table_serialize
     __bun_jsc_encoder_string_table_new
     __bun_jsc_bytecode_link_encoder_new
     __bun_jsc_bytecode_link_encoder_finish
-    __bun_jsc_bytecode_link_encoder_destroy
     __bun_jsc_bytecode_link_encoder_add_module
-    __bun_jsc_bytecode_link_encoder_add_internal_module_from_source
-    __bun_jsc_bytecode_link_encoder_add_internal_module
     __bun_dispatch__JsEventLoop__Jsc__tick
     __bun_dispatch__JsEventLoop__Jsc__js_poster
     __bun_dispatch__JsEventLoop__Jsc__auto_tick
@@ -55,6 +52,10 @@ not_called_by_tests! {
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
     JSBundlerPlugin__anyMatches
+    Bun__EncoderStringTable__destroy
+    Bun__BytecodeLinkEncoder__destroy
+    Bun__BytecodeLinkEncoder__addInternalModule
+    Bun__BytecodeLinkEncoder__addInternalModuleFromSource
 }
 
 #[unsafe(no_mangle)]

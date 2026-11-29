@@ -49,7 +49,7 @@ declare_scope!(ParseTask, hidden);
 // borrows directly. No erasure helper is needed; `StoreStr::new` covers the
 // remaining AST-string sites (`E::String.data`, `FileLoaderHash.key`).
 
-// `JSBundlerPlugin::{has_on_before_parse_plugins, call_on_before_parse_plugins}`
+// `JSBundlerPlugin::has_on_before_parse_plugins` and its siblings
 // live on the canonical `impl Plugin` in `bundle_v2.rs::api::JSBundler` next to
 // the other FFI wrappers; `bundler::JSBundlerPlugin` re-exports that type.
 //
@@ -1583,7 +1583,7 @@ pub mod parse_worker {
     // OnBeforeParsePlugin
     // ───────────────────────────────────────────────────────────────────────────
 
-    pub struct OnBeforeParsePlugin<'a, 'b: 'a, 'bump> {
+    struct OnBeforeParsePlugin<'a, 'b: 'a, 'bump> {
         task: &'a mut ParseTask<'static>,
         log: &'a mut Log,
         bump: &'bump Bump,
@@ -1606,7 +1606,7 @@ pub mod parse_worker {
     }
 
     #[repr(C)]
-    pub struct OnBeforeParseArguments {
+    struct OnBeforeParseArguments {
         pub(crate) struct_size: usize,
         pub(crate) context: *mut OnBeforeParsePlugin<'static, 'static, 'static>, // FFI (LIFETIMES.tsv)
         pub(crate) path_ptr: *const u8,
@@ -1650,7 +1650,7 @@ pub mod parse_worker {
     }
 
     #[repr(C)]
-    pub struct BunLogOptions {
+    struct BunLogOptions {
         pub(crate) struct_size: usize,
         message: PluginString,
         path: PluginString,
@@ -1750,7 +1750,7 @@ pub mod parse_worker {
     }
 
     #[repr(C)]
-    pub struct OnBeforeParseResult {
+    struct OnBeforeParseResult {
         pub(crate) struct_size: usize,
         pub(crate) source_ptr: *const u8,
         pub(crate) source_len: usize,
@@ -1977,14 +1977,19 @@ pub mod parse_worker {
             let self_ptr =
                 std::ptr::from_mut(self).cast::<OnBeforeParsePlugin<'static, 'static, 'static>>();
             args.context = self_ptr;
-            let count = plugin.call_on_before_parse_plugins(
-                self_ptr.cast(),
-                namespace,
-                &path_str,
-                &raw mut args,
-                result_ptr,
-                should_continue_running,
-            );
+            // SAFETY: `self`, `args` and `wrapper` point to each other as the functions above expect,
+            // and only C++, the plugins and those functions use them until the call returns.
+            let count = unsafe {
+                crate::bundle_v2::api::JSBundler::JSBundlerPlugin__callOnBeforeParsePlugins(
+                    plugin,
+                    self_ptr.cast(),
+                    namespace,
+                    &path_str,
+                    (&raw mut args).cast(),
+                    result_ptr.cast(),
+                    should_continue_running.as_ptr(),
+                )
+            };
             if count > 0 {
                 let ctx = wrapper.result.user_context;
                 let user_context = ExternalFreeFunction {

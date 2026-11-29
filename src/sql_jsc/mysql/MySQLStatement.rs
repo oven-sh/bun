@@ -1,6 +1,6 @@
 use core::cell::Cell;
 
-use crate::jsc::{JSGlobalObject, JSValue, JsCell, JsResult, bun_string_jsc};
+use crate::jsc::{JSGlobalObject, JSObject, JSValue, JsCell, JsResult, bun_string_jsc};
 
 use crate::shared::CachedStructure;
 use crate::shared::cached_structure::{column_name_to_js, describe_statement};
@@ -114,7 +114,7 @@ impl MySQLStatement {
     ) -> JsResult<JSValue> {
         let wire = self.wire.get();
         if !has_columns && !wire.columns.is_empty() {
-            return describe(global_object, query, &wire.params, &[]);
+            return Ok(describe(global_object, query, &wire.params, &[])?.to_js());
         }
         if let Some(description) = self.cached_structure.get().description() {
             return Ok(description);
@@ -122,7 +122,7 @@ impl MySQLStatement {
         let description = describe(global_object, query, &wire.params, &wire.columns)?;
         self.cached_structure
             .with_mut(|cached| cached.set_description(global_object, description));
-        Ok(description)
+        Ok(description.to_js())
     }
 
     /// The columns of the result that just ended, for `describe`.
@@ -137,12 +137,12 @@ impl MySQLStatement {
 }
 
 /// `result.statement` in JS.
-pub(crate) fn describe(
-    global_object: &JSGlobalObject,
+pub(crate) fn describe<'a>(
+    global_object: &'a JSGlobalObject,
     query: &bun_core::String,
     params: &[FieldType],
     columns: &[ColumnDefinition41],
-) -> JsResult<JSValue> {
+) -> JsResult<&'a JSObject> {
     let parameter_types: Vec<u32> = params.iter().map(|&param| param as u32).collect();
     describe_statement(
         global_object,

@@ -4149,7 +4149,8 @@ pub(crate) fn resolve_embedded_file_to_buf(input_path: &[u8], out_buf: &mut [u8]
     }
 
     if let Some(path) = bun_standalone_graph::find_written_code(input_path) {
-        return Some(bun_paths::Path::from(&path));
+        out_buf.get_mut(..path.len())?.copy_from_slice(&path);
+        return Some(path.len());
     }
     let graph = bun_standalone_graph::Graph::get_ref()?;
     let file_index = graph.find_index(graph.find_library(input_path)?.name)?;

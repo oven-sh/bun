@@ -147,13 +147,14 @@ unsafe extern "C" {
 /// An open socket.
 #[derive(Clone, Copy)]
 pub struct Binding {
-    pub socket: *mut udp::Socket,
+    socket: *mut udp::Socket,
     pub address: SocketAddr,
     can_segment: bool,
 }
 
 impl Binding {
-    pub fn new(socket: *mut udp::Socket) -> Self {
+    pub fn new(socket: &udp::OwnedSocket) -> Self {
+        let socket = socket.as_ptr();
         let (udp, mut address) = (udp::Socket::opaque_mut(socket), Address::default());
         let mut size = 0;
         udp.buffer_size(true, 0, &mut size);
@@ -167,6 +168,10 @@ impl Binding {
             address: address.into(),
             can_segment: us_quic_enable_offload(udp),
         }
+    }
+
+    pub fn socket(&self) -> *mut udp::Socket {
+        self.socket
     }
 
     #[inline]

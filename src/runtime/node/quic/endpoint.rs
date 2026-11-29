@@ -184,7 +184,7 @@ pub(crate) struct QuicEndpoint {
     driver_pending: Cell<bool>,
     /// Set while the pass runs from the microtask drain: session Closed events
     /// are requeued for the next loop point instead of dispatching mid-chain.
-    pub(super) defer_closes: Cell<bool>,
+    defer_closes: Cell<bool>,
     /// Native-entry depth, node's Session::SendPendingDataScope. Non-zero means
     /// a native callback (on_data, the driver) is on the stack and owns the
     /// flush when it unwinds.
@@ -299,7 +299,11 @@ extern "C" fn on_drain(_socket: *mut uws::udp::Socket) {
 
 extern "C" fn on_close(socket: *mut uws::udp::Socket) {
     for endpoint in registered_endpoints() {
-        if endpoint.binding.get().is_some_and(|it| it.socket == socket) {
+        if endpoint
+            .binding
+            .get()
+            .is_some_and(|it| it.socket() == socket)
+        {
             let _ = endpoint.socket.take().map(uws::udp::OwnedSocket::into_raw);
             endpoint.binding.set(None);
             endpoint.closing.set(true);
@@ -832,7 +836,7 @@ impl QuicEndpoint {
             self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, err);
             return Ok(false);
         };
-        let binding = Binding::new(socket.as_ptr());
+        let binding = Binding::new(&socket);
         self.socket.set(Some(socket));
         self.binding.set(Some(binding));
         self.local_addr.set(Some(binding.address));
@@ -924,7 +928,7 @@ impl QuicEndpoint {
             let session = self.marked_sessions.with_mut(VecDeque::pop_front);
             if let Some(session) = session.and_then(|it| self.live_session(it)) {
                 session.is_marked.set(false);
-                session.process_events(global);
+                session.process_events(global, self.defer_closes.get());
             }
         }
         self.sweep_verneg_probes();
@@ -1430,7 +1434,7 @@ impl QuicEndpoint {
         self.add_stat(IDX_STATS_CLIENT_SESSIONS, 1);
         if let Some(binding) = self.binding.get() {
             let remote = socket_address(remote);
-            uws::udp::Socket::opaque_mut(binding.socket).send(
+            uws::udp::Socket::opaque_mut(binding.socket()).send(
                 &[probe.as_ptr()],
                 &[probe.len()],
                 &[(&raw const remote._addr).cast()],

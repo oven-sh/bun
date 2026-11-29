@@ -1,8 +1,9 @@
-use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use core::ffi::{CStr, c_int, c_uint, c_void};
 use core::ptr::{NonNull, null, null_mut};
 use std::rc::Rc;
 
 use bun_boringssl_sys::{self as ssl, SSL, SSL_CIPHER, SSL_CTX, SSL_SESSION};
+use bun_core::CStrRef;
 use bun_core::ffi::slice;
 use bun_quic::crypto::Cipher;
 use bun_quic::tls::{self, Alert, Handshake, Level, Status};
@@ -443,11 +444,9 @@ pub unsafe fn enable_tickets(ctx: &SSL_CTX) {
 /// # Safety
 /// `ctx` is not shared yet.
 pub unsafe fn enable_key_log(ctx: &ssl::OwnedSslCtx) {
-    unsafe extern "C" fn key_log(ssl: *const SSL, line: *const c_char) {
-        // SAFETY: BoringSSL passes the `SSL` that it is working on, and a string.
-        let (ssl, line) = unsafe { (&*ssl, CStr::from_ptr(line)) };
+    extern "C" fn key_log(ssl: &SSL, line: CStrRef<'_>) {
         Call::with(ssl, |call| {
-            call.handshake.key_log(line.to_bytes());
+            call.handshake.key_log(line.to_cstr().to_bytes());
             Some(())
         });
     }

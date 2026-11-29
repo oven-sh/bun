@@ -28,7 +28,7 @@ const MAX_HEADER_SIZE: usize = 0xff_ffff;
 /// As in Http2Context.h.
 const MIN_TOLERATED_HEADER_SIZE: usize = 16 * 1024;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     struct NameTree;
 }
 
@@ -52,7 +52,8 @@ struct ServerNames(NonNull<NameTree>);
 
 impl ServerNames {
     fn tree(&self) -> &NameTree {
-        NameTree::opaque_ref(self.0.as_ptr())
+        // SAFETY: it is only freed on drop.
+        unsafe { self.0.as_ref() }
     }
 
     fn find(&self, name: &[u8]) -> Option<OwnedSslCtx> {

@@ -3,7 +3,7 @@ use core::ffi::{c_int, c_uint};
 use bun_boringssl_sys::{EVP_MD, EVP_sha256, EVP_sha384};
 use bun_quic::crypto::{Cipher, Crypto, HeaderKey, NONCE_LEN, PacketKey, SAMPLE_LEN, TAG_LEN};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     struct EVP_AEAD;
     struct EVP_AEAD_CTX;
 }

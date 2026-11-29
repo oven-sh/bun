@@ -271,7 +271,7 @@ impl Engine {
         let udp = udp::Socket::create(
             self.loop_, on_data, on_drain, on_close, None, host, port, flags, None, user,
         )?;
-        let binding = Binding::new(udp.as_ptr());
+        let binding = Binding::new(&udp);
         socket.udp.set(Some(udp));
         socket.binding.set(Some(binding));
         socket.local.set(binding.address);

@@ -763,7 +763,7 @@ impl QuicSession {
         }
     }
 
-    pub(super) fn process_events(&self, global: &JSGlobalObject) {
+    pub(super) fn process_events(&self, global: &JSGlobalObject, defer_closes: bool) {
         // Every callback below can run user JS that destroys this session
         // (dropping the wrapper Strong) and can trigger GC, so hold a Strong
         // for the duration -- `deliver_pending_tickets` touches `self` after.
@@ -807,9 +807,6 @@ impl QuicSession {
                 });
                 continue;
             }
-            let endpoint = self.endpoint.get();
-            // SAFETY: teardown clears `endpoint` before the endpoint can die.
-            let defer_closes = !endpoint.is_null() && unsafe { (*endpoint).defer_closes.get() };
             let is_deferred = match event {
                 SessionEvent::Closed(_) | SessionEvent::GoawayReceived { .. } => {
                     dispatched_js || defer_closes
@@ -1453,17 +1450,18 @@ impl QuicSession {
         // Each `teardown` can run user JS that destroys a later entry and
         // lets GC free it mid-loop; the taken Vec is not a GC root, so
         // root every wrapper up front.
-        let _roots: Vec<Strong> = streams
-            .iter()
-            .map(|&(_, qs)| {
+        let rooted: Vec<_> = streams
+            .into_iter()
+            .map(|(_, qs)| {
                 // SAFETY: entries are live here -- a stream is only downgraded
                 // after `remove_stream` drops it from `self.streams`.
-                Strong::create(unsafe { (*qs).handle() }, _global)
+                // The reference is kept next to the root that holds the stream from here on.
+                let qs = unsafe { &*qs };
+                (Strong::create(qs.handle(), _global), qs)
             })
             .collect();
-        for (_, qs) in streams {
-            // SAFETY: rooted by `_roots` above; teardown is idempotent.
-            unsafe { (*qs).teardown(_global) };
+        for (_, qs) in &rooted {
+            qs.teardown(_global);
         }
         self.pending_local_bidi.with_mut(VecDeque::clear);
         self.pending_local_uni.with_mut(VecDeque::clear);

@@ -226,6 +226,10 @@ pub struct HTTPClient<const SSL: bool> {
     span: SpanCell,
 }
 
+fn failure(code: ErrorCode) -> Failed<'static> {
+    Failed(<&'static str>::from(code).as_bytes(), b"")
+}
+
 impl<const SSL: bool> HTTPClient<SSL>
 where
     Self: IntoUpgradeClientRef,
@@ -435,6 +439,7 @@ where
                             // connection succeed against a host the user didn't
                             // trust. The C++ caller emits an `error` event on null.
                             log!("createSSLContext failed for WebSocket: {:?}", err);
+                            span.settle(failure(ErrorCode::FailedToConnect));
                             return None;
                         };
                         let raw = ctx.as_ptr();
@@ -484,7 +489,10 @@ where
         let ssl_ctx = secure_ptr.map(|ctx| unsafe { &*ctx });
         group
             .connect(ssl_ctx, target, 0, this.clone())
-            .inspect_err(|_| *connect_error_code = last_connect_error_code())
+            .inspect_err(|_| {
+                *connect_error_code = last_connect_error_code();
+                this.fail_span(ErrorCode::FailedToConnect);
+            })
             .ok()?;
         bun_analytics::features::web_socket.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
@@ -592,7 +600,7 @@ where
     }
 
     fn fail_span(&self, code: ErrorCode) {
-        (self.span.take()).settle(Failed(<&'static str>::from(code).as_bytes(), b""));
+        self.span.take().settle(failure(code));
     }
 
     /// Notifies C++ at most once. If we're reading a non-upgrade response's body, that response was

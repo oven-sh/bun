@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir, tls as tlsCert } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCert } from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -696,6 +696,17 @@ describe("WebSocket", () => {
     const [connect] = await collect("bun.websocket");
     expect(connect.status.code).toBe(2);
     expect(connect.attributes["error.type"]).toEqual(expect.any(String));
+  });
+
+  test.each([
+    ...(isWindows ? [] : [["ws+unix:///missing/missing.sock", {}] as const]),
+    ["wss://127.0.0.1:1/", { tls: { ca: "not a certificate" } }] as const,
+  ])("a connect to %s that fails before it begins", async (url, options) => {
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    new WebSocket(url, options).onclose = resolve;
+    await promise;
+    const got = await collect("bun.websocket");
+    expect(got.map(s => [s.status.code, s.attributes["error.type"]])).toEqual([[2, "failed_to_connect"]]);
   });
 });
 

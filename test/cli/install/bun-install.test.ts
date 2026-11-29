@@ -18217,6 +18217,10 @@ describe.concurrent("devEngines", () => {
         [["publish", "--dry-run"]],
         [["init", "-y"]],
         [["patch", "dep"]],
+        [["patch-commit", "node_modules/dep"]],
+        [["update", "--interactive"]],
+        [["dedupe"]],
+        [["prune"]],
       ])("bun %j", async command => {
         using dir = tempDir("dev-engines-command", {
           "package.json": JSON.stringify({

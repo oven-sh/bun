@@ -464,6 +464,10 @@ describe.concurrent("devEngines", () => {
       ["run", "index.js"],
       ["test", "./index.test.js"],
       ["build", "./index.js", "--outdir", "out"],
+      ["compile", "./index.js", "--outfile", "out"],
+      ["check"],
+      ["lint"],
+      ["fmt"],
     ]) {
       test(`bun ${command.join(" ")}`, async () => {
         using dir = tempDir("run-dev-engines-file", {
@@ -482,9 +486,29 @@ describe.concurrent("devEngines", () => {
         expect(stdout).toBe("");
         expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
         expect(existsSync(join(String(dir), "out"))).toBe(false);
+        expect(await Bun.file(join(String(dir), "index.js")).text()).toBe("console.log('ran')");
         expect(exitCode).toBe(1);
       });
     }
+
+    test("node, the shim that scripts run", async () => {
+      using dir = tempDir("run-dev-engines-node", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+        "index.js": "console.log('ran')",
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "index.js"],
+        argv0: "node",
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).toBe("");
+      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
+      expect(exitCode).toBe(1);
+    });
 
     test("bun repl, which reads the .env and bunfig.toml of the cwd", async () => {
       using dir = tempDir("run-dev-engines-repl", {

@@ -1485,6 +1485,32 @@ describe.concurrent("stdio in a terminal", () => {
       await child.expectData("ab\r\n");
     });
 
+    it.skipIf(!isWindows).each([
+      ["a line read", ``],
+      ["a raw read", `process.stdin.setRawMode(true);`],
+    ])("reads from the console that the process moves to during %s", async (_, setupScript) => {
+      await using other = await spawnChild(`send("ready");`);
+      expect(await other.receive()).toBe("ready");
+      await using child = await spawnChild(`
+        const { FreeConsole, AttachConsole } = require("bun:ffi").dlopen("kernel32.dll", {
+          FreeConsole: { returns: "i32" },
+          AttachConsole: { args: ["u32"], returns: "i32" },
+        }).symbols;
+        ${setupScript}
+        process.stdin.resume();
+        await settleEventLoop();
+        FreeConsole();
+        AttachConsole(${other.proc.pid});
+        const line = Bun.file("CONIN$").stream().getReader().read();
+        await settleEventLoop();
+        send("ready");
+        send(["data", Buffer.from((await line).value).toString()]);
+      `);
+      expect(await child.receive()).toBe("ready");
+      other.type("a\r");
+      await child.expectData("a\r\n");
+    });
+
     // microsoft/terminal#18816
     it.each([
       ["the previous line", ``],
@@ -1575,7 +1601,7 @@ describe.concurrent("stdio in a terminal", () => {
       await child.expectData(isRaw ? "a\r" : "a\r\n");
     });
 
-    it("a pending line read ends when the console host exits", async () => {
+    it("a pending line read fails when the console host exits", async () => {
       await using child = await spawnChild(`
         const { dlopen } = require("bun:ffi");
         const ProcessConsoleHostProcess = 49;
@@ -1583,12 +1609,12 @@ describe.concurrent("stdio in a terminal", () => {
         dlopen("ntdll.dll", {
           NtQueryInformationProcess: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
         }).symbols.NtQueryInformationProcess(-1, ProcessConsoleHostProcess, hostPid, 8, null);
-        forwardData(process.stdin);
+        process.stdin.on("error", error => send(error.code)).resume();
         await settleEventLoop();
         // The two low bits are flags.
         process.kill(Number(hostPid[0] & ~3n));
       `);
-      expect(await child.receive()).toEqual(["data", "end"]);
+      expect(await child.receive()).toBe("EPIPE");
     });
 
     it("resizing a console from AllocConsole() raises SIGWINCH", async () => {

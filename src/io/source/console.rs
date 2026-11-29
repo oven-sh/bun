@@ -1,10 +1,9 @@
-use core::cell::{Cell, OnceCell};
+use core::cell::Cell;
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::VecDeque;
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bun_core::strings::{DecodedUtf8, decode_utf8_alloc_maybe_buffered};
@@ -27,24 +26,33 @@ const LF: u16 = 0x0A;
 
 // ── input ────────────────────────────────────────────────────────────────
 
-/// One per process: every handle to the console's input reads from the same input buffer.
+/// One per console: every handle to the console's input reads from the same input buffer.
 struct Input {
     handle: OwnedHandle,
     /// Holds `watch_line_reads` back until the thread in `read_line` blocks.
     watcher_gate: ConcurrencyGate,
+    shared: Guarded<Shared>,
+    line_read_done: Condition,
 }
 
+static CURRENT_INPUT: Guarded<Option<&'static Input>> = Guarded::new(None);
+
 impl Input {
-    fn get(fallback: HANDLE) -> Result<&'static Input, Win32Error> {
-        static INPUT: OnceLock<Input> = OnceLock::new();
-        if let Some(input) = INPUT.get() {
+    /// `handle` is an input handle of the console that the process is attached to.
+    fn open(handle: HANDLE) -> Result<&'static Input, Win32Error> {
+        let mut current = CURRENT_INPUT.lock();
+        // The handles of a console that the process has left fail, and their reads stay pending.
+        if let Some(input) = current.filter(|input| console::is_input(input.raw())) {
             return Ok(input);
         }
         let input = Input {
-            handle: console::open_input().or_else(|_| w::duplicate_handle(fallback))?,
+            handle: console::open_input().or_else(|_| w::duplicate_handle(handle))?,
             watcher_gate: ConcurrencyGate::new()?,
+            shared: Guarded::default(),
+            line_read_done: Condition::new(),
         };
-        Ok(INPUT.get_or_init(|| input))
+        RAW_FLAGS.store(0, Ordering::SeqCst);
+        Ok(current.insert(Box::leak(Box::new(input))))
     }
 
     fn raw(&self) -> HANDLE {
@@ -97,13 +105,16 @@ impl Input {
 /// The input flags of the raw mode that was requested last, or 0 in normal mode.
 static RAW_FLAGS: AtomicU32 = AtomicU32::new(0);
 
+#[derive(Default)]
 enum LineReadState {
+    #[default]
     Idle,
     Starting,
     /// The console keeps a cancelled read going until its handle is closed, so only a read on a private handle has a token.
     Reading(Option<CancelToken>),
 }
 
+#[derive(Default)]
 struct Shared {
     line_state: LineReadState,
     line_read_count: usize,
@@ -120,20 +131,6 @@ struct Shared {
     /// Private input handle kept for the next line read.
     spare_line_handle: Option<OwnedHandle>,
 }
-
-static SHARED: Guarded<Shared> = Guarded::new(Shared {
-    line_state: LineReadState::Idle,
-    line_read_count: 0,
-    has_watcher_thread: false,
-    readers: Vec::new(),
-    buffered_text: Vec::new(),
-    untranslated_records: VecDeque::new(),
-    end_event: None,
-    decoder: Utf16Decoder::new(),
-    pending_wake_count: 0,
-    spare_line_handle: None,
-});
-static LINE_READ_DONE: Condition = Condition::new();
 
 /// Ends a line read without an echo or a history entry.
 const WAKE_CHAR: u16 = 0x1E;
@@ -174,9 +171,7 @@ impl Shared {
 
     fn record_error(&mut self, err: Win32Error) {
         self.end_event = Some(match err {
-            Win32Error::BROKEN_PIPE | Win32Error::NO_DATA | Win32Error::PIPE_NOT_CONNECTED => {
-                ReadEvent::Eof
-            }
+            Win32Error::BROKEN_PIPE => ReadEvent::Eof,
             err => ReadEvent::Err(sys::Error::from_win32(err, Tag::recv)),
         });
     }
@@ -263,7 +258,7 @@ fn watch_line_reads(input: &Input) {
     let mut last_signaled_read = None;
     loop {
         input.watcher_gate.wait();
-        let shared = SHARED.lock();
+        let shared = input.shared.lock();
         let current_read = (shared.is_reading_line() && !shared.readers.is_empty())
             .then_some(shared.line_read_count);
         drop(shared);
@@ -298,7 +293,7 @@ fn read_line(input: &'static Input) {
     /// Older consoles stop accepting keys once the buffer is full.
     const BUFFER_LEN: usize = 8192;
     let mut buffer = vec![0; BUFFER_LEN];
-    let mut shared = SHARED.lock();
+    let mut shared = input.shared.lock();
     if !shared.readers.is_empty() && RAW_FLAGS.load(Ordering::SeqCst) == 0 {
         let spare_handle = shared.spare_line_handle.take();
         let is_spare = spare_handle.is_some();
@@ -319,7 +314,7 @@ fn read_line(input: &'static Input) {
         shared = loop {
             let line = cancel_token.run(|| console::read_text(handle, &mut buffer, WAKE_CHAR));
             let line = line.unwrap_or(Ok(&[]));
-            let mut shared = SHARED.lock();
+            let mut shared = input.shared.lock();
             match line {
                 Ok(line) => shared.add_line(line),
                 // Cancelled, or the console failed to process a character.
@@ -343,7 +338,7 @@ fn read_line(input: &'static Input) {
         shared.forget_taken_wake_keys(input);
     }
     shared.line_state = LineReadState::Idle;
-    LINE_READ_DONE.notify_all();
+    input.line_read_done.notify_all();
     notify_readers(shared);
 }
 
@@ -358,11 +353,11 @@ fn notify_readers(mut shared: GuardedLock<'_, Shared, Mutex>) {
 
 /// Whatever the read returns is buffered for the next reader, even if the read outlasts the timeout.
 fn stop_line_read(input: &Input) {
-    let mut shared = SHARED.lock();
+    let mut shared = input.shared.lock();
     // A blocked read leaves nothing queued. One that ends on typed-ahead input would leave the keys to the next program.
     if shared.is_reading_line()
         && console::queued_record_count(input.raw()).is_ok_and(|count| count > 0)
-        && wait_for_line_read(&mut shared)
+        && wait_for_line_read(input, &mut shared)
     {
         return;
     }
@@ -382,7 +377,7 @@ fn stop_line_read(input: &Input) {
         // Cancelling also ends the console reads of other processes.
         cancel_token.cancel();
     }
-    if wait_for_line_read(&mut shared) || !is_written {
+    if wait_for_line_read(input, &mut shared) || !is_written {
         if shared.pending_wake_count > earlier_wake_count && !shared.is_reading_line() {
             shared.remove_wake_keys(input, [spare, end, wake]);
         }
@@ -400,11 +395,11 @@ fn stop_line_read(input: &Input) {
         }
         let _ = write_wake_keys();
     }
-    wait_for_line_read(&mut shared);
+    wait_for_line_read(input, &mut shared);
 }
 
 /// Returns `false` on timeout.
-fn wait_for_line_read(shared: &mut GuardedLock<'_, Shared, Mutex>) -> bool {
+fn wait_for_line_read(input: &Input, shared: &mut GuardedLock<'_, Shared, Mutex>) -> bool {
     const TIMEOUT: Duration = Duration::from_millis(50);
     let deadline = Instant::now() + TIMEOUT;
     let line_read_count = shared.line_read_count;
@@ -412,7 +407,7 @@ fn wait_for_line_read(shared: &mut GuardedLock<'_, Shared, Mutex>) -> bool {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
-        let _ = LINE_READ_DONE.timed_wait_guarded(shared, remaining.as_nanos() as u64);
+        let _ = (input.line_read_done).timed_wait_guarded(shared, remaining.as_nanos() as u64);
     }
     true
 }
@@ -425,16 +420,25 @@ enum Mode {
     RawVt,
 }
 
-fn set_mode(handle: HANDLE, mode: Mode) -> sys::Result<()> {
+fn set_mode(fd: Fd, mode: Mode) -> sys::Result<()> {
     const COOKED: u32 = w::ENABLE_ECHO_INPUT | w::ENABLE_LINE_INPUT | w::ENABLE_PROCESSED_INPUT;
     const VT: u32 = w::ENABLE_VIRTUAL_TERMINAL_INPUT;
+    /// The descriptor of the last call. Checking it is a round trip to the console.
+    static CHECKED: Guarded<Option<((u64, usize), &'static Input)>> = Guarded::new(None);
 
-    if !console::is_input(handle) {
-        let errno = console::mode(handle).map_or(E::EBADF, |_| E::EINVAL);
-        return Err(sys::Error::from_code(errno, Tag::uv_tty_set_mode));
-    }
+    let handle = fd.native();
     let map_error = |err| sys::Error::from_win32(err, Tag::uv_tty_set_mode);
-    let input = Input::get(handle).map_err(map_error)?;
+    let descriptor = (w::fd_identity(fd), handle.addr());
+    let checked = *CHECKED.lock();
+    let input = match checked {
+        Some((checked, input)) if checked == descriptor => input,
+        _ if console::is_input(handle) => Input::open(handle).map_err(map_error)?,
+        _ => {
+            let errno = console::mode(handle).map_or(E::EBADF, |_| E::EINVAL);
+            return Err(sys::Error::from_code(errno, Tag::uv_tty_set_mode));
+        }
+    };
+    *CHECKED.lock() = Some((descriptor, input));
     let flags = match mode {
         Mode::Normal => COOKED,
         Mode::Raw => w::ENABLE_WINDOW_INPUT,
@@ -462,7 +466,7 @@ fn set_mode(handle: HANDLE, mode: Mode) -> sys::Result<()> {
     }
     if mode == Mode::Normal {
         RAW_FLAGS.store(0, Ordering::SeqCst);
-        notify_readers(SHARED.lock());
+        notify_readers(input.shared.lock());
     }
     Ok(())
 }
@@ -470,12 +474,12 @@ fn set_mode(handle: HANDLE, mode: Mode) -> sys::Result<()> {
 /// `mode` is a `uv_tty_mode_t`. Returns 0 or a libuv error code.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__ttySetMode(fd: c_int, mode: c_int, _state: *mut u8, _drain: c_int) -> c_int {
-    let handle = Fd::from_crt(fd).native();
+    let fd = Fd::from_crt(fd);
     let result = match mode {
-        0 => set_mode(handle, Mode::Normal),
-        1 => set_mode(handle, Mode::Raw),
+        0 => set_mode(fd, Mode::Normal),
+        1 => set_mode(fd, Mode::Raw),
         2 => Err(sys::Error::from_code(E::ENOTSUP, Tag::uv_tty_set_mode)),
-        3 => set_mode(handle, Mode::RawVt),
+        3 => set_mode(fd, Mode::RawVt),
         _ => Err(sys::Error::from_code(E::EINVAL, Tag::uv_tty_set_mode)),
     };
     result.map_or_else(|err| err.js_errno(), |()| 0)
@@ -496,7 +500,7 @@ pub(crate) struct Console(Rc<Inner>);
 struct Inner {
     state: SourceState,
     file: File,
-    is_input: OnceCell<bool>,
+    input: Cell<Option<&'static Input>>,
     inflight_read: Cell<Option<Request>>,
     /// Completed through this reader's entry in `Shared::readers`.
     notification: Cell<Option<Request>>,
@@ -511,7 +515,7 @@ impl Console {
         Console(Rc::new(Inner {
             state: SourceState::new(port),
             file,
-            is_input: OnceCell::new(),
+            input: Cell::new(None),
             inflight_read: Cell::new(None),
             notification: Cell::new(None),
             inflight_write: Cell::new(None),
@@ -554,9 +558,9 @@ impl Console {
         self.0.state.set_read_limit(None);
         self.0.inflight_read.take();
         if self.0.notification.take().is_some()
-            && let Ok(input) = Input::get(self.fd().native())
+            && let Some(input) = self.0.input.get()
         {
-            let mut shared = SHARED.lock();
+            let mut shared = input.shared.lock();
             shared
                 .readers
                 .retain(|(address, _)| *address != Rc::as_ptr(&self.0).addr());
@@ -662,14 +666,16 @@ impl Inner {
         let make_error_event =
             |errno| Some(ReadEvent::Err(sys::Error::from_code(errno, Tag::recv)));
         let handle = self.file.fd().native();
-        if !*self.is_input.get_or_init(|| console::is_input(handle)) {
-            return make_error_event(E::ENOTCONN);
-        }
-        let input = match Input::get(handle) {
-            Ok(input) => input,
-            Err(err) => return Some(ReadEvent::Err(sys::Error::from_win32(err, Tag::recv))),
+        let input = match self.input.get() {
+            Some(input) => input,
+            None if !console::is_input(handle) => return make_error_event(E::ENOTCONN),
+            None => match Input::open(handle) {
+                Ok(input) => input,
+                Err(err) => return Some(ReadEvent::Err(sys::Error::from_win32(err, Tag::recv))),
+            },
         };
-        let mut shared = SHARED.lock();
+        self.input.set(Some(input));
+        let mut shared = input.shared.lock();
         let address = Rc::as_ptr(self).addr();
         shared.readers.retain(|reader| reader.0 != address);
         let should_read_keys = RAW_FLAGS.load(Ordering::SeqCst) != 0 && !shared.is_reading_line();

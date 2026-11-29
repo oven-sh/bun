@@ -12,10 +12,13 @@ use bun_ast::ExprData;
 use bun_bundler::Transpiler;
 use bun_core::{self, Global, Output};
 use bun_core::{ZBox, ZStr, strings};
-use bun_install::dependency::VersionTag;
+use bun_install::CommandLineArguments;
+use bun_install::bin::bin_target_in_package;
+use bun_install::dependency::{self, VersionTag};
+use bun_install::postinstall_optimizer;
 use bun_install::update_request::{self, UpdateRequest};
 use bun_parsers::json;
-use bun_paths::{self, DELIMITER};
+use bun_paths::{self, DELIMITER, Path, from_portable, without_trailing_sep};
 use bun_resolver::fs::RealFS;
 use bun_sys::{self, Fd, FdDirExt as _, O};
 use bun_wyhash::hash;
@@ -33,6 +36,19 @@ struct PackageBin {
     name: Box<[u8]>,
     /// The path of the bin's file, relative to the package's directory.
     file: Box<[u8]>,
+}
+
+/// What the project has of the package that a request without a version names.
+enum InProject {
+    Absent,
+    Run(ZBox),
+    NotExecutable(ZBox),
+    /// `realpath` of the bin's file failed.
+    Unresolved {
+        file: ZBox,
+        err: bun_sys::Error,
+        is_in_node_modules: bool,
+    },
 }
 
 /// `flock` on `<bunx cache dir>.lock`, next to the tree. CLOEXEC: exec'ing the target releases it.
@@ -61,7 +77,8 @@ enum Tree {
     Fresh,
 }
 
-/// The directory that holds every tree of this user; see [`BunxCommand::cache_dir`]. Windows has none.
+/// Returns the name of the directory that contains all of this user's trees. See
+/// [`BunxCommand::cache_dir`]. Windows doesn't have one.
 pub(crate) fn cache_root_name() -> Vec<u8> {
     #[cfg(unix)]
     let uid = bun_sys::c::getuid();
@@ -70,10 +87,18 @@ pub(crate) fn cache_root_name() -> Vec<u8> {
     format!(".bunx-{uid}").into_bytes()
 }
 
-/// How many packages `<base>/.bunx-<uid>` holds. The packages of one scope count as one.
+/// Where `.bunx-<uid>` is for `dir`. Node.js refuses to import a module whose path has a `\` in a name.
+pub(crate) fn cache_base(dir: &[u8]) -> Path {
+    Path::join(&[&strings::replace_char(dir, b'\\', b'/')])
+}
+
+fn is_below(path: &[u8], dir: &[u8]) -> bool {
+    bun_paths::strip_prefix(path, dir).is_some_and(|rest| !rest.is_empty())
+}
+
+/// Returns how many packages are in `<base>/.bunx-<uid>`. All packages of one scope count as one.
 pub(crate) fn count_cached_packages(base: &[u8]) -> usize {
-    const SEP: &[u8] = &[bun_paths::SEP];
-    let root = [base, SEP, cache_root_name().as_slice()].concat();
+    let root = Path::from_parts(&[base, &cache_root_name()]);
     let Ok(root) = bun_sys::Dir::open(&root) else {
         return 0;
     };
@@ -102,10 +127,17 @@ pub(crate) struct Options {
     pub(crate) silent_install: bool,
     /// Only run the target command if it is already downloaded; otherwise `bunx` exits with an error.
     pub(crate) no_install: bool,
-    /// `bun add --trust`: the lifecycle scripts of the package and of everything it depends on run.
+    /// Passes `--trust` to `bun add`, so the lifecycle scripts of the package and of everything it
+    /// depends on run.
     pub(crate) trust: bool,
-    /// Seconds, as typed: forwarded to `bun add` and part of the cache directory's name.
+    /// Passes `--ignore-scripts` to `bun add`, which wins over `--trust`.
+    pub(crate) ignore_scripts: bool,
+    /// In seconds, as typed. It's forwarded to `bun add` and is part of the cache directory's name.
     pub(crate) minimum_release_age: Option<&'static [u8]>,
+    /// Forwarded to `bun add`, like `ca` and `cafile`. It's part of the cache directory's name.
+    pub(crate) registry: Option<&'static [u8]>,
+    pub(crate) ca: Vec<&'static [u8]>,
+    pub(crate) cafile: Option<&'static [u8]>,
 }
 
 impl Options {
@@ -144,8 +176,10 @@ impl Options {
 
         let mut opts = Options::default();
         opts.passthrough_list.reserve_exact(argv.len());
+        let mut ca_store_flags: Vec<&[u8]> = Vec::new();
 
-        // `BUN_OPTIONS` is for every command: what bunx does not know there is not for it.
+        // `BUN_OPTIONS` applies to every command, so flags in it that bunx doesn't know are meant
+        // for something else.
         let bun_options = (bun_core::argv().as_slice())
             .get(1..1 + bun_core::bun_options_argc())
             .unwrap_or_default();
@@ -172,7 +206,11 @@ impl Options {
                     opts.silent_install = true;
                 } else if positional == b"--bun" || positional == b"-b" {
                     ctx.debug.run_in_bun = true;
-                } else if positional == b"--no-install" {
+                } else if matches!(
+                    positional,
+                    // The others are npm's names for it.
+                    b"--no-install" | b"--no" | b"--no-yes" | b"--yes=false" | b"-n" | b"--offline"
+                ) {
                     opts.no_install = true;
                 } else if positional == b"--package" || positional == b"-p" {
                     i += 1;
@@ -186,8 +224,15 @@ impl Options {
                     .or_else(|| positional.strip_prefix(b"-p="))
                 {
                     opts.specified_package = Some(Self::non_empty_package(package));
+                } else if positional == b"--yes"
+                    && (argv.get(i + 1)).is_some_and(|next| next.as_bytes() == b"false")
+                {
+                    opts.no_install = true;
+                    i += 1;
                 } else if positional == b"--trust" {
                     opts.trust = true;
+                } else if matches!(positional, b"--ignore-scripts" | b"--ignore-scripts=true") {
+                    opts.ignore_scripts = true;
                 } else if let Some(file) = Self::flag_value(argv, &mut i, "--env-file") {
                     ctx.args.env_files.push(Box::<[u8]>::from(file));
                 } else if let Some(dir) = Self::flag_value(argv, &mut i, "--cwd") {
@@ -200,7 +245,8 @@ impl Options {
                         Global::exit(1);
                     }
                 } else if let Some(age) = Self::flag_value(argv, &mut i, "--minimum-release-age") {
-                    // The whole value, as for `bun add`: it names a directory.
+                    // Validate the whole value, like `bun add` does, because it becomes part of a
+                    // directory name.
                     if bun_core::fmt::parse_seconds(age).is_none() {
                         Output::err_generic(
                             "Expected --minimum-release-age to be a positive number: {}",
@@ -209,12 +255,28 @@ impl Options {
                         Global::exit(1);
                     }
                     opts.minimum_release_age = Some(age);
+                } else if let Some(url) = Self::flag_value(argv, &mut i, "--registry")
+                    // The names that npm and pnpm also have for it.
+                    .or_else(|| Self::flag_value(argv, &mut i, "--reg"))
+                    .or_else(|| Self::flag_value(argv, &mut i, "--config.registry"))
+                {
+                    opts.registry = Some(url);
+                } else if let Some(ca) = Self::flag_value(argv, &mut i, "--ca") {
+                    opts.ca.push(ca);
+                } else if let Some(path) = Self::flag_value(argv, &mut i, "--cafile") {
+                    opts.cafile = Some(path);
                 } else if positional == b"--help" || positional == b"-h" {
                     crate::cli::command::tag_print_help(Command::Tag::BunxCommand, false);
                     Global::exit(0);
-                } else if !matches!(positional, b"--" | b"--yes" | b"-y")
-                    && !is_from_bun_options(argv[i])
-                {
+                } else if Global::is_ca_store_flag(positional) {
+                    ca_store_flags.push(positional);
+                } else if positional == b"--" || is_from_bun_options(argv[i]) {
+                } else if let Some(value_is_next_arg) = CommandLineArguments::bunx_skips_flag(
+                    positional,
+                    argv.get(i + 1).map_or(b"".as_slice(), |arg| arg.as_bytes()),
+                ) {
+                    i += usize::from(value_is_next_arg);
+                } else {
                     // Skipping it would make the value of `--flag value` the package that is downloaded and run.
                     Output::err_generic(
                         "bunx has no <b>{}<r> flag. Flags for the package go after its name.",
@@ -232,6 +294,8 @@ impl Options {
 
             i += 1;
         }
+
+        Global::set_ca_store_from_flags(|flag| ca_store_flags.contains(&flag));
 
         let maybe_package_name = maybe_package_name.filter(|name| !name.is_empty());
         if let Some(specified_package) = opts.specified_package {
@@ -325,19 +389,17 @@ impl BunxCommand {
                     for prop in object.get().properties() {
                         let bin_name = prop.key.slice();
                         // Same values the bin linker does not link (`bin.rs`).
-                        let Some(target) = prop.value.as_str().filter(|target| {
-                            !target.is_empty()
-                                && !bun_install::bin::bin_target_escapes_package_dir(target)
-                        }) else {
+                        let Some(target) = prop.value.as_str().and_then(bin_target_in_package)
+                        else {
                             continue;
                         };
                         if !Self::is_safe_bin_name(bin_name) {
                             continue;
                         }
                         if bin_name == preferred {
-                            return Ok(package_bin(bin_name, target));
+                            return Ok(package_bin(bin_name, &target));
                         }
-                        first.get_or_insert_with(|| package_bin(bin_name, target));
+                        first.get_or_insert_with(|| package_bin(bin_name, &target));
                     }
                     if let Some(bin) = first {
                         return Ok(bin);
@@ -352,7 +414,7 @@ impl BunxCommand {
                     {
                         let bin_name = bun_install::dependency::unscoped_package_name(name);
                         if Self::is_safe_bin_name(bin_name) {
-                            return Ok(package_bin(bin_name, target));
+                            return Ok(package_bin(bin_name, &from_portable(target)));
                         }
                     }
                 }
@@ -364,16 +426,15 @@ impl BunxCommand {
         if let Some(dirs) = expr.as_property(b"directories")
             && let Some(bin_prop) = dirs.expr.as_property(b"bin")
             && let Some(dir_name) = bin_prop.expr.as_utf8_string_literal()
-            && !dir_name.is_empty()
-            && !bun_install::bin::bin_target_escapes_package_dir(dir_name)
+            && let Some(dir_name) = bin_target_in_package(dir_name)
         {
-            use bun_paths::{platform::Auto, resolve_path::dirname, resolve_path::join_z};
             // `directories.bin` is relative to the package, not to `dir_fd`.
-            let path = join_z::<Auto>(&[dirname::<Auto>(subpath_z.as_bytes()), dir_name]);
-            let bin_dir = bun_sys::openat(dir_fd, path, O::RDONLY | O::DIRECTORY, 0)?;
-            let _close_bin_dir = bun_sys::CloseOnDrop::new(bin_dir);
-            let mut iterator = bun_sys::dir_iterator::iterate(bin_dir);
-            let bin_in_dir = |name: &[u8]| package_bin(name, &[dir_name, b"/", name].concat());
+            let path = Path::join(&[bun_paths::dirname_or_root(subpath_z), &dir_name]);
+            let bin_dir = bun_sys::openat(dir_fd, &path, O::RDONLY | O::DIRECTORY, 0)
+                .map(bun_sys::Dir::from_fd)?;
+            let mut iterator = bun_sys::dir_iterator::iterate(bin_dir.fd());
+            let bin_in_dir =
+                |name: &[u8]| package_bin(name, &[&dir_name, &b"/"[..], name].concat());
             let mut first: Option<PackageBin> = None;
             while let Ok(Some(current)) = iterator.next() {
                 if current.kind == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
@@ -400,62 +461,198 @@ impl BunxCommand {
         package_name: &[u8],
         bin_name: &[u8],
         only_that_bin: bool,
-    ) -> crate::Result<Option<ZBox>> {
-        const SEP: &[u8] = &[bun_paths::SEP];
-        let project = strings::without_trailing_slash(project);
-        let mut next_dir = Some(cwd);
-        while let Some(dir) = next_dir.map(strings::without_trailing_slash) {
-            if !dir.starts_with(project) {
-                break;
-            }
-            next_dir = bun_paths::dirname(dir);
-            let node_modules = [dir, SEP, b"node_modules", SEP].concat();
-            let package_dir = [node_modules.as_slice(), package_name].concat();
-            let package_json = [package_dir.as_slice(), SEP, b"package.json"].concat();
-            let bin = match Self::get_bin_from_subpath(
-                transpiler,
-                Fd::cwd(),
-                &ZBox::from_vec(package_json),
-                bin_name,
-            ) {
-                Ok(bin) => bin,
-                Err(err @ crate::Error::NoBinFound) => return Err(err),
-                Err(_) => continue,
-            };
+    ) -> crate::Result<InProject> {
+        let project = without_trailing_sep(project);
+        for dir in bun_paths::ancestors(cwd).take_while(|dir| dir.starts_with(project)) {
+            let package_dir = Path::from_parts(&[dir, b"node_modules", package_name]);
+            let package_json = Path::from_parts(&[&package_dir, b"package.json"]);
+            let bin =
+                match Self::get_bin_from_subpath(transpiler, Fd::cwd(), &package_json, bin_name) {
+                    Ok(bin) => bin,
+                    Err(err @ crate::Error::NoBinFound) => return Err(err),
+                    Err(_) => continue,
+                };
             if only_that_bin && *bin.name != *bin_name {
                 return Err(crate::Error::NoBinFound);
             }
 
             let mut buf = bun_paths::path_buffer_pool::get();
-            let bin_dir = [node_modules.as_slice(), b".bin"].concat();
-            let entry = bun_which::which(&mut buf, &bin_dir, b"", &bin.name)
-                .map(|entry| ZBox::from_bytes(entry.as_bytes()));
+            let bin_dir = Path::from_parts(&[dir, b"node_modules/.bin"]);
+            let entry = bun_which::which(&bin_dir, b"", &bin.name).map(|entry| entry.to_zbox());
             // On Windows the `.bin` entry is a shim executable, not a link, and a script cannot be
             // started without it.
             if cfg!(windows) {
-                return Ok(entry);
+                return Ok(entry.map_or(InProject::Absent, InProject::Run));
             }
-            let file = [package_dir.as_slice(), SEP, &*bin.file].concat();
-            let file = bun_which::which(&mut buf, b"", b"", &file)
-                .map(|file| ZBox::from_bytes(file.as_bytes()));
+            let file_path = [package_dir.as_bytes(), b"/", &*bin.file].concat();
+            let file = bun_which::which(b"", b"", &file_path).map(|file| file.to_zbox());
 
             let mut real_dir = bun_paths::path_buffer_pool::get();
-            let Ok(real_dir) = bun_sys::realpath(&ZBox::from_vec(package_dir), &mut real_dir)
-            else {
-                return Ok(None);
+            let Ok(real_dir) = bun_sys::realpath(&package_dir, &mut real_dir) else {
+                return Ok(InProject::Absent);
             };
-            return Ok([entry, file].into_iter().flatten().find(|candidate| {
-                bun_sys::realpath(candidate, &mut buf).is_ok_and(|real| {
-                    (real.strip_prefix(real_dir)).is_some_and(|rest| rest.starts_with(SEP))
-                })
-            }));
+            let is_in_package = |real: &[u8]| is_below(real, real_dir);
+            // The installer links the bin of a native dependency into its platform package, and skips
+            // the install script that replaces the package's own file.
+            let entry = match entry {
+                Some(entry)
+                    if bun_sys::realpath(&entry, &mut buf).is_ok_and(|real| {
+                        is_in_package(real)
+                            || Self::is_in_platform_package(
+                                transpiler,
+                                project,
+                                &package_json,
+                                real_dir,
+                                real,
+                            )
+                    }) =>
+                {
+                    return Ok(InProject::Run(entry));
+                }
+                entry => entry,
+            };
+            let Some(file) = file else {
+                return Ok(Self::find_without_executable_file(
+                    transpiler,
+                    &package_json,
+                    package_name,
+                    entry,
+                    file_path,
+                    real_dir,
+                ));
+            };
+            return Ok(match bun_sys::realpath(&file, &mut buf) {
+                Ok(real) if is_in_package(real) => InProject::Run(file),
+                // The file links out of the package.
+                _ => InProject::Absent,
+            });
         }
-        Ok(None)
+        Ok(InProject::Absent)
+    }
+
+    /// The project has the package, and the file of its bin is not an executable file.
+    #[cold]
+    fn find_without_executable_file(
+        transpiler: &mut Transpiler,
+        package_json: &ZStr,
+        package_name: &[u8],
+        entry: Option<ZBox>,
+        file: Vec<u8>,
+        real_dir: &[u8],
+    ) -> InProject {
+        let mut buf = bun_paths::path_buffer_pool::get();
+        let kinds = [b"optionalDependencies".as_slice()];
+        if let Some(entry) = entry
+            && let Ok(real) = bun_sys::realpath(&entry, &mut buf)
+            && Self::dependencies_with(transpiler, package_json, real_dir, real, &kinds)
+                .iter()
+                .any(|dependency_json| bun_sys::exists(dependency_json))
+        {
+            return InProject::Run(entry);
+        }
+
+        let file = ZBox::from_vec(file);
+        match bun_sys::realpath(&file, &mut buf) {
+            Ok(real) if is_below(real, real_dir) => InProject::NotExecutable(file),
+            // The file links out of the package.
+            Ok(_) => InProject::Absent,
+            Err(err) => InProject::Unresolved {
+                file,
+                err,
+                is_in_node_modules: (real_dir.strip_suffix(package_name))
+                    .is_some_and(|parent| parent.ends_with(b"/node_modules/")),
+            },
+        }
+    }
+
+    /// Whether the installer linked the bin of the package at `package_json` to `real`. It does that
+    /// for a native dependency of `project`, into a dependency with an `os` and a `cpu`.
+    fn is_in_platform_package(
+        transpiler: &mut Transpiler,
+        project: &[u8],
+        package_json: &ZStr,
+        real_dir: &[u8],
+        real: &[u8],
+    ) -> bool {
+        let kinds = [b"dependencies".as_slice(), b"optionalDependencies"];
+        let dependencies =
+            Self::dependencies_with(transpiler, package_json, real_dir, real, &kinds);
+        let has_platform = dependencies.iter().any(|dependency_json| {
+            Self::read_package_json(transpiler, dependency_json, |dependency| {
+                dependency.get(b"os").is_some() && dependency.get(b"cpu").is_some()
+            })
+            .unwrap_or(false)
+        });
+        if !has_platform {
+            return false;
+        }
+        // Under an alias, the folder does not have the name of the package.
+        let name = Self::read_package_json(transpiler, package_json.as_bytes(), |root| {
+            Some(root.get(b"name")?.as_utf8_string_literal()?.to_vec())
+        });
+        let Some(Some(name)) = name else {
+            return false;
+        };
+        let project_json = Path::from_parts(&[project, b"package.json"]);
+        Self::read_package_json(transpiler, &project_json, |root| {
+            postinstall_optimizer::List::is_native_dependency(root, &name)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Where the package.json is of each dependency of the package at `package_json`, in `real_dir`,
+    /// that `real` can be in. `kinds` are the fields of package.json that list the dependencies.
+    fn dependencies_with(
+        transpiler: &mut Transpiler,
+        package_json: &ZStr,
+        real_dir: &[u8],
+        real: &[u8],
+        kinds: &[&[u8]],
+    ) -> Vec<Vec<u8>> {
+        Self::read_package_json(transpiler, package_json.as_bytes(), |root| {
+            let mut found = Vec::new();
+            for kind in kinds {
+                let Some(dependencies) = root.get(kind) else {
+                    continue;
+                };
+                let ExprData::EObjectJSON(dependencies) = &dependencies.data else {
+                    continue;
+                };
+                for dependency in dependencies.get().properties().iter() {
+                    let name = dependency.key.slice();
+                    // `node_modules` can be a link to a folder of another name, which is the name in `real`.
+                    let Some((parent, _)) =
+                        strings::rsplit_once(real, &[b"/", name, b"/"].concat())
+                    else {
+                        continue;
+                    };
+                    let dir = [parent, b"/", name, b"/"].concat();
+                    // A folder above the project, which the package is in too, or `@scope/<name>`.
+                    if real_dir.starts_with(&dir) || bun_paths::basename(parent).starts_with(b"@") {
+                        continue;
+                    }
+                    found.push([dir.as_slice(), b"package.json"].concat());
+                }
+            }
+            found
+        })
+        .unwrap_or_default()
+    }
+
+    fn read_package_json<T>(
+        transpiler: &mut Transpiler,
+        path: &[u8],
+        read: impl FnOnce(&bun_ast::Expr) -> T,
+    ) -> Option<T> {
+        let contents = bun_sys::File::read_from(Fd::cwd(), path).ok()?;
+        let source = bun_ast::Source::init_path_string(path, contents.as_slice());
+        bun_ast::initialize_store();
+        let parsed = json::ParsedJson::parse_package_json(&source, transpiler.log_mut()).ok()?;
+        Some(read(&parsed.root))
     }
 
     fn tree_state(bunx_cache_dir: &[u8]) -> Tree {
-        let package_json = [bunx_cache_dir, &[bun_paths::SEP], b"package.json"].concat();
-        let stat = match bun_sys::stat(&ZBox::from_vec(package_json)) {
+        let stat = match bun_sys::stat(&Path::from_parts(&[bunx_cache_dir, b"package.json"])) {
             Ok(stat) => stat,
             Err(err) if err.get_errno() == bun_sys::E::ENOENT => return Tree::Missing,
             Err(_) => return Tree::Stale,
@@ -475,22 +672,18 @@ impl BunxCommand {
         package_name: &[u8],
         preferred: &[u8],
     ) -> crate::Result<Box<[u8]>> {
-        let mut subpath = bun_paths::path_buffer_pool::get();
-        let subpath_z = bun_core::fmt::buf_print_z(
-            &mut subpath[..],
-            format_args!(
-                "{cache}{sep}node_modules{sep}{pkg}{sep}package.json",
-                cache = BStr::new(bunx_cache_dir),
-                sep = bun_paths::SEP as char,
-                pkg = BStr::new(package_name),
-            ),
-        )
-        .map_err(|_| crate::Error::PathTooLong)?;
-        Ok(Self::get_bin_from_subpath(transpiler, Fd::cwd(), subpath_z, preferred)?.name)
+        let parts = [
+            bunx_cache_dir,
+            b"node_modules",
+            package_name,
+            b"package.json",
+        ];
+        let subpath = Path::from_parts(&parts);
+        Ok(Self::get_bin_from_subpath(transpiler, Fd::cwd(), &subpath, preferred)?.name)
     }
 
-    /// `.bunx-<uid>`, this user's with mode 0700, is the trust boundary: nothing below is checked.
-    /// `configured` is the result of `user_cache_directory`.
+    /// `.bunx-<uid>`, owned by this user with mode 0700, is the trust boundary. Nothing below it is
+    /// checked. `configured` is the result of `user_cache_directory`.
     #[cfg(unix)]
     fn cache_dir(
         env: &mut bun_dotenv::Loader,
@@ -506,20 +699,19 @@ impl BunxCommand {
                 .filter(|dir| !dir.is_cwd_fallback);
         // `$TMPDIR` can be relative. It is made absolute because the install runs in a different
         // working directory than this command.
-        let mut temp_dir_buf = bun_paths::path_buffer_pool::get();
-        let temp_dir = bun_resolver::fs::FileSystem::instance()
-            .abs_buf_checked(&[RealFS::platform_temp_dir()], &mut temp_dir_buf[..]);
+        let mut temp_dir = Path::from_top_level_dir();
+        temp_dir.resolve_in_place(&[RealFS::platform_temp_dir()]);
         let bases = [
             install_cache.as_ref().map(|dir| dir.path.as_slice()),
-            temp_dir,
+            Some(temp_dir.as_bytes()),
         ];
         for (base, is_shared) in bases.into_iter().zip([false, true]) {
-            let Some(base) = base.map(strings::without_trailing_slash) else {
+            let Some(base) = base.map(cache_base) else {
                 continue;
             };
-            let root = ZBox::from_vec([base, b"/", root_name.as_slice()].concat());
+            let root = Path::from_parts(&[&base, root_name.as_slice()]);
             if create {
-                let _ = Fd::cwd().make_path(base);
+                let _ = Fd::cwd().make_path(&base);
                 let _ = bun_sys::mkdirat(Fd::cwd(), &root, 0o700);
             }
             if !bun_sys::lstat(&root).is_ok_and(|st| {
@@ -533,7 +725,8 @@ impl BunxCommand {
                 bun_core::warn!(
                     "no usable private cache directory, installing into shared temp directory. Set <b>BUN_INSTALL_CACHE_DIR<r> to a directory only you can write."
                 );
-                // macOS replaces this process with the tool, which drops what is still buffered.
+                // macOS replaces this process with the tool, which would drop anything that's still
+                // buffered.
                 Output::flush();
             }
             return Some([root.as_bytes(), b"/", package_fmt].concat());
@@ -558,8 +751,9 @@ impl BunxCommand {
         bunx_cache_dir: &[u8],
         path: &[u8],
     ) -> crate::Result<()> {
-        const SEP: &[u8] = &[bun_paths::SEP];
-        let mut new_path = [bunx_cache_dir, SEP, b"node_modules", SEP, b".bin"].concat();
+        let mut bin_dir = Path::from(bunx_cache_dir);
+        bin_dir.push(b"node_modules/.bin");
+        let mut new_path = bin_dir.to_vec();
         if !path.is_empty() {
             new_path.push(DELIMITER);
             new_path.extend_from_slice(path);
@@ -568,30 +762,16 @@ impl BunxCommand {
         Ok(())
     }
 
-    fn which_in_cache<'a>(
-        buf: &'a mut bun_paths::PathBuffer,
+    fn which_in_cache(
         bunx_cache_dir: &[u8],
         cwd: &[u8],
         bin_name: &[u8],
-    ) -> crate::Result<Option<&'a ZStr>> {
-        let mut absolute_buf = bun_paths::path_buffer_pool::get();
-        let absolute = bun_core::fmt::buf_print_z(
-            &mut absolute_buf[..],
-            format_args!(
-                "{cache}{sep}node_modules{sep}.bin{sep}{bin}{exe}",
-                cache = BStr::new(bunx_cache_dir),
-                sep = bun_paths::SEP as char,
-                bin = BStr::new(bin_name),
-                exe = EXE_SUFFIX,
-            ),
-        )
-        .map_err(|_| crate::Error::PathTooLong)?;
-        Ok(bun_which::which(
-            buf,
-            bunx_cache_dir,
-            cwd,
-            absolute.as_bytes(),
-        ))
+    ) -> crate::Result<Option<Path>> {
+        let file_name = [bin_name, EXE_SUFFIX.as_bytes()].concat();
+        let absolute = Path::from_parts(&[bunx_cache_dir, b"node_modules/.bin", &file_name])
+            .check_len()
+            .map_err(|_| crate::Error::PathTooLong)?;
+        Ok(bun_which::which(bunx_cache_dir, cwd, &absolute))
     }
 
     /// Exits if the package has no bin, because installing it again would not give it one.
@@ -604,6 +784,34 @@ impl BunxCommand {
             Global::exit(1);
         }
         found
+    }
+
+    /// The project has the package, so no other copy of it is run in its place.
+    #[cold]
+    fn exit_unresolved(
+        file: &[u8],
+        err: bun_sys::Error,
+        is_in_node_modules: bool,
+        package_name: &[u8],
+    ) -> ! {
+        let package_name = BStr::new(package_name);
+        Output::err(
+            err,
+            "could not find the bin of <b>{}<r>: {}",
+            (package_name, bun_core::fmt::quote(file)),
+        );
+        if is_in_node_modules {
+            bun_core::note!(
+                "run 'bun install --force', or 'bun pm trust {}' and 'bun install' if an install script writes the bin",
+                package_name,
+            );
+        } else {
+            bun_core::note!(
+                "{} is a package of this project, and its bin is not built",
+                package_name,
+            );
+        }
+        Global::exit(1);
     }
 
     /// Finds the bin in the tree that `bunx` installed. `package_name` is `None` with `--package`,
@@ -626,15 +834,13 @@ impl BunxCommand {
             Some(Ok(own_bin_name)) => &**own_bin_name,
             _ => initial_bin_name,
         };
-        let mut buf = bun_paths::path_buffer_pool::get();
-        if let Some(bin) = Self::which_in_cache(&mut buf, bunx_cache_dir, cwd, bin_name)? {
-            return Ok(Some(ZBox::from_bytes(bin.as_bytes())));
+        if let Some(bin) = Self::which_in_cache(bunx_cache_dir, cwd, bin_name)? {
+            return Ok(Some(bin.to_zbox()));
         }
         match own_bin_name {
             Some(Err(err @ crate::Error::NoBinFound)) => Err(err),
             Some(_) => Ok(None),
-            None => Ok(bun_which::which(&mut buf, path, cwd, initial_bin_name)
-                .map(|bin| ZBox::from_bytes(bin.as_bytes()))),
+            None => Ok(bun_which::which(path, cwd, initial_bin_name).map(|bin| bin.to_zbox())),
         }
     }
 
@@ -686,12 +892,8 @@ impl BunxCommand {
             b"tsc"
         } else if update_request.name == b"@anthropic-ai/claude-code" {
             b"claude"
-        } else if update_request.version.tag == VersionTag::Github {
-            update_request
-                .version
-                .github()
-                .repo
-                .slice(update_request.version_buf())
+        } else if let dependency::Value::Github(github) = &update_request.version.value {
+            github.repo.slice(update_request.version_buf())
         } else if let Some(index) = strings::last_index_of_char(update_request.name, b'/') {
             initial_bin_name_is_a_guess = true;
             &update_request.name[index + 1..]
@@ -700,9 +902,9 @@ impl BunxCommand {
         };
         bun_output::scoped_log!(bunx, "initial_bin_name: {}", BStr::new(initial_bin_name));
 
-        let mut this_transpiler_slot = ::core::mem::MaybeUninit::<Transpiler<'static>>::uninit();
+        let mut this_transpiler_slot = None;
 
-        let root_dir_info = Run::configure_env_for_run(
+        let (this_transpiler, root_dir_info) = Run::configure_env_for_run(
             ctx,
             &mut this_transpiler_slot,
             None,
@@ -711,8 +913,6 @@ impl BunxCommand {
                 store_root_fd: false,
             },
         )?;
-        // SAFETY: `configure_env_for_run` returned `Ok`, so the slot is initialized.
-        let this_transpiler = unsafe { this_transpiler_slot.assume_init_mut() };
 
         let force_using_bun = ctx.debug.run_in_bun;
         Run::configure_path_for_run(
@@ -778,7 +978,7 @@ impl BunxCommand {
             format!(
                 "{}@{}@{}",
                 BStr::new(initial_bin_name),
-                <&'static str>::from(update_request.version.tag),
+                <&'static str>::from(update_request.version.tag()),
                 hash(update_request.name).wrapping_add(hash(display_version)),
             )
         } else {
@@ -789,13 +989,19 @@ impl BunxCommand {
             )
         };
         let mut package_fmt: Vec<u8> = package_fmt.into_bytes();
-        // What decides the content of a tree is part of its name.
+        // Every option that affects a tree's contents is part of its name.
         if opts.trust {
             package_fmt.extend_from_slice(b"+trust");
+        }
+        if opts.ignore_scripts {
+            package_fmt.extend_from_slice(b"+ignore-scripts");
         }
         if let Some(age) = opts.minimum_release_age {
             package_fmt.extend_from_slice(b"+min-age=");
             package_fmt.extend_from_slice(age);
+        }
+        if let Some(registry) = opts.registry {
+            package_fmt.extend_from_slice(format!("+registry={:x}", hash(registry)).as_bytes());
         }
         bun_output::scoped_log!(bunx, "package_fmt: {}", BStr::new(&package_fmt));
 
@@ -826,9 +1032,8 @@ impl BunxCommand {
             let mut new_path: Vec<u8> = Vec::with_capacity(path.len());
             for (i, segment) in strings::tokenize(&path, &[DELIMITER]).enumerate() {
                 if !strings::eql_long(
-                    strings::without_trailing_slash(segment),
-                    strings::without_trailing_slash(&ignore_cwd),
-                    true,
+                    without_trailing_sep(segment),
+                    without_trailing_sep(&ignore_cwd),
                 ) {
                     if i > 0 {
                         new_path.push(DELIMITER);
@@ -839,8 +1044,7 @@ impl BunxCommand {
             new_path
         };
 
-        // SAFETY: `Transpiler::init` always sets `fs` to the process singleton.
-        let top_level_dir: &[u8] = unsafe { &*this_transpiler.fs }.top_level_dir;
+        let top_level_dir: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
         let which_cwd: &[u8] = if ignore_cwd.is_empty() {
             top_level_dir
         } else {
@@ -853,13 +1057,12 @@ impl BunxCommand {
         // An explicit dist-tag (`pkg@latest`, `pkg@next`) checks the registry on every run, except
         // with `--no-install`.
         let look_for_existing_bin =
-            opts.no_install || !is_versioned || update_request.version.tag != VersionTag::DistTag;
+            opts.no_install || !is_versioned || update_request.version.tag() != VersionTag::DistTag;
         let package_with_bin = opts.binary_name.is_none().then_some(result_package_name);
 
         let find_on_path = || {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            bun_which::which(&mut buf, &path_for_bin_dirs, which_cwd, initial_bin_name)
-                .map(|bin| ZBox::from_bytes(bin.as_bytes()))
+            bun_which::which(&path_for_bin_dirs, which_cwd, initial_bin_name)
+                .map(|bin| bin.to_zbox())
         };
 
         // 1. Like npx, when one word names both the package and its bin, look for that bin in
@@ -881,11 +1084,11 @@ impl BunxCommand {
             for bin_dir in strings::tokenize(&path_for_bin_dirs, &[DELIMITER])
                 .filter(|dir| cfg!(unix) && dir.ends_with(b"/node_modules/.bin"))
             {
-                let bin = [bin_dir, b"/", initial_bin_name].concat();
-                if bun_sys::exists(&bin) {
+                let bin = Path::from_parts(&[bin_dir, initial_bin_name]);
+                if bun_sys::exists_z(&bin) {
                     Output::err_generic(
                         "{} is not executable",
-                        format_args!("{}", BStr::new(&bin)),
+                        format_args!("{}", BStr::new(bin.as_bytes())),
                     );
                     Global::exit(126);
                 }
@@ -905,19 +1108,43 @@ impl BunxCommand {
                 opts.binary_name.is_some(),
             ) {
                 // Like npx, `--package` runs any command on $PATH once the package is installed.
-                Err(crate::Error::NoBinFound) if opts.binary_name.is_some() => find_on_path(),
-                found => Self::exit_if_no_bin(found, update_request.name).unwrap_or(None),
+                Err(crate::Error::NoBinFound) if opts.binary_name.is_some() => {
+                    find_on_path().map_or(InProject::Absent, InProject::Run)
+                }
+                found => {
+                    Self::exit_if_no_bin(found, update_request.name).unwrap_or(InProject::Absent)
+                }
             };
-            if let Some(bin) = found {
-                Run::run_binary(
-                    ctx,
-                    bin.as_bytes(),
-                    &bin,
-                    top_level_dir,
-                    env_loader,
-                    passthrough,
-                    None,
-                )?;
+            match found {
+                InProject::Absent => {}
+                InProject::Run(bin) => {
+                    Run::run_binary(
+                        ctx,
+                        bin.as_bytes(),
+                        &bin,
+                        top_level_dir,
+                        env_loader,
+                        passthrough,
+                        None,
+                    )?;
+                }
+                InProject::NotExecutable(file) => {
+                    Output::err_generic(
+                        "{} is not executable",
+                        format_args!("{}", BStr::new(file.as_bytes())),
+                    );
+                    Global::exit(126);
+                }
+                InProject::Unresolved {
+                    file,
+                    err,
+                    is_in_node_modules,
+                } => Self::exit_unresolved(
+                    file.as_bytes(),
+                    err,
+                    is_in_node_modules,
+                    update_request.name,
+                ),
             }
         }
 
@@ -976,7 +1203,7 @@ impl BunxCommand {
             Global::exit(1);
         }
 
-        // The install cache comes first again, whichever root the lookups above found.
+        // The install cache comes first again, regardless of which root the lookups above found.
         let Some(bunx_cache_dir) =
             Self::cache_dir(env_loader, configured_cache, &package_fmt, true)
         else {
@@ -990,10 +1217,12 @@ impl BunxCommand {
         Self::prepend_to_path(env_loader, bunx_cache_dir, &path)?;
         let bunx_install_dir = Fd::cwd().make_open_path(bunx_cache_dir)?;
 
-        // Held through the install and the bin lookups, until exec. Unlockable: install without it.
+        // Held during the install and the bin lookups, until exec. If the lock can't be taken,
+        // install without it.
         let mut install_lock = InstallLock::acquire(bunx_cache_dir);
 
-        // Looked at under the lock: the holder this run queued behind may just have installed the tree.
+        // Checked under the lock, because the process that held it before may have just installed
+        // the tree.
         let tree = Self::tree_state(bunx_cache_dir);
         let installed = if tree == Tree::Fresh {
             match Self::find_in_cache(
@@ -1050,22 +1279,37 @@ impl BunxCommand {
         }
         // An install into a fresh tree only updates the requested package, so package.json gets its
         // old mtime back afterward. Otherwise the dependencies' refresh would be postponed again.
-        let package_json_path =
-            ZBox::from_vec([bunx_cache_dir, &[bun_paths::SEP], b"package.json"].concat());
+        let package_json_path = Path::from_parts(&[bunx_cache_dir, b"package.json"]);
         let last_refresh = (tree == Tree::Fresh)
             .then(|| bun_sys::stat(&package_json_path).ok())
             .flatten();
 
-        let minimum_release_age_arg = opts
-            .minimum_release_age
-            .map(|age| [b"--minimum-release-age=".as_slice(), age].concat());
+        // `bun add` runs in another directory.
+        let cafile = opts.cafile.map(|path| {
+            let spelling = bun_sys::typed_spelling(top_level_dir, path, bun_paths::from_portable);
+            let mut resolved = Path::resolve(&[top_level_dir, &spelling]);
+            resolved.copy_trailing_sep_from(path);
+            resolved
+        });
+        let flags_with_value: Vec<Vec<u8>> = [
+            (
+                b"--minimum-release-age=".as_slice(),
+                opts.minimum_release_age,
+            ),
+            (b"--registry=", opts.registry),
+            (b"--cafile=", cafile.as_deref().map(ZStr::as_bytes)),
+        ]
+        .into_iter()
+        .chain(opts.ca.iter().map(|ca| (b"--ca=".as_slice(), Some(*ca))))
+        .filter_map(|(name, value)| Some([name, value?].concat()))
+        .collect();
         let mut args: Vec<&[u8]> = vec![
             bun_core::self_exe_path()?.as_bytes(),
             b"add",
             install_param.as_slice(),
             b"--no-summary",
         ];
-        if update_request.version.tag == VersionTag::DistTag || tree == Tree::Stale {
+        if update_request.version.tag() == VersionTag::DistTag || tree == Tree::Stale {
             // No manifest cache, so that @latest is fetched from the registry.
             args.push(b"--no-cache");
         }
@@ -1082,9 +1326,11 @@ impl BunxCommand {
         if opts.trust {
             args.push(b"--trust");
         }
-        if let Some(arg) = &minimum_release_age_arg {
-            args.push(arg);
+        if opts.ignore_scripts {
+            args.push(b"--ignore-scripts");
         }
+        args.extend(Global::ca_store_flag().map(|flag| flag.as_bytes()));
+        args.extend(flags_with_value.iter().map(Vec::as_slice));
 
         bun_output::scoped_log!(
             bunx,
@@ -1103,11 +1349,11 @@ impl BunxCommand {
             .map
             .put(b"BUN_INTERNAL_BUNX_HAS_COPY", has_copy)?;
 
-        let envp = env_loader.map.create_null_delimited_env_map()?;
+        let envp = env_loader.map.to_envp();
 
         let spawn_result = match proc_sync::spawn(&proc_sync::Options {
             argv: args.iter().map(|s| Box::<[u8]>::from(*s)).collect(),
-            envp: Some(envp.as_ptr().cast::<*const ::core::ffi::c_char>()),
+            envp: Some(envp.as_list()),
             cwd: Box::<[u8]>::from(bunx_cache_dir),
             stderr: proc_sync::SyncStdio::Inherit,
             stdout: proc_sync::SyncStdio::Inherit,
@@ -1119,7 +1365,6 @@ impl BunxCommand {
                     bun_event_loop::MiniEventLoop::init_global(
                         // SAFETY: a reborrow through the live `env_loader`, not a second `env_mut()` aliasing it.
                         Some(unsafe { &mut *(env_loader as *mut _) }),
-                        None,
                     ),
                 ),
                 ..Default::default()
@@ -1143,7 +1388,7 @@ impl BunxCommand {
         env_loader.map.remove(b"BUN_INTERNAL_BUNX_INSTALL");
         env_loader.map.remove(b"BUN_INTERNAL_BUNX_HAS_COPY");
 
-        /// The raw byte: `signal_code()` would drop RT signals (>31).
+        /// Takes the raw byte, because `signal_code()` would drop real-time signals (>31).
         fn raise(signal: u8) -> ! {
             if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
                 .get()

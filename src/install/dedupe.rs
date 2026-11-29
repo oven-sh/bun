@@ -10,10 +10,9 @@ use crate::lockfile::override_map::OverrideRule;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{LoadResult, Lockfile, Package, PackageIndexEntry, print_log_errors};
 use crate::package_manager::Options::{Enable, LogLevel};
-use crate::package_manager::ROOT_PACKAGE_JSON_PATH;
 use crate::{
-    Dependency, DependencyID, DependencyVersionTag, Features, GetJsonResult, PackageID,
-    PackageManager, ResolutionTag, dependency, invalid_package_id,
+    Dependency, DependencyID, Features, GetJsonResult, PackageID, PackageManager, ResolutionTag,
+    dependency, invalid_package_id,
 };
 
 struct Pass<'a> {
@@ -21,11 +20,12 @@ struct Pass<'a> {
     groups: &'a [Vec<PackageID>],
     group_of: &'a [u32],
     pinned: &'a DynamicBitSet,
-    /// Versions no edge may move onto; see `dedupe_lockfile`.
+    /// Versions that no dependency may move onto. See `dedupe_lockfile`.
     closed: &'a DynamicBitSet,
-    /// `collapse_appended`: edges onto loaded packages (ids below) and root/workspace rows stay.
+    /// For `collapse_appended`: dependencies on loaded packages (ids below this) and the
+    /// dependencies of the root and workspaces don't move.
     frozen_below: Option<PackageID>,
-    /// Per group: each edge with the package that owns it.
+    /// For each group, every dependency with the package that owns it.
     edges: Vec<Vec<(DependencyID, PackageID)>>,
     candidates: Vec<PackageID>,
     edge_count: usize,
@@ -82,8 +82,8 @@ impl<'a> Pass<'a> {
     fn cover(&mut self) -> usize {
         let n = self.candidates.len();
         let m = self.edge_count;
-        self.required.copy_into(&mut self.chosen);
-        self.covered.unmanaged.set_all(false);
+        self.chosen.copy_from(&self.required);
+        self.covered.set_all(false);
         // `count[c]` is how many uncovered edges candidate `c` satisfies. `mark_covered` updates it.
         self.count.clear();
         self.count.resize(n, 0);
@@ -143,12 +143,13 @@ impl<'a> Pass<'a> {
         (0..n).find(|&c| self.survivors.is_set(c) && self.sat.is_set(row + c))
     }
 
-    // `collapse_appended`: a bundled edge neither votes nor holds its target.
+    // For `collapse_appended`: a bundled dependency doesn't vote and doesn't keep its target.
     fn counts(&self, dep: &Dependency) -> bool {
         self.frozen_below.is_none() || !dep.behavior.is_bundled()
     }
 
-    // Like `placement`, but a version that stays whatever else resolved (`required`) is first.
+    // Like `placement`, but prefers a version that stays no matter what else is resolved
+    // (`required`).
     fn anchored_placement(&self, e: usize) -> Option<usize> {
         let n = self.candidates.len();
         let row = e * n;
@@ -178,7 +179,7 @@ impl<'a> Pass<'a> {
         for edges in &mut self.edges {
             edges.clear();
         }
-        self.voted.unmanaged.set_all(false);
+        self.voted.set_all(false);
         for (pkg_id, slice) in dep_slices.iter().enumerate() {
             if !self.voters.is_set(pkg_id) {
                 continue;
@@ -221,10 +222,10 @@ impl<'a> Pass<'a> {
                 },
                 false,
             );
-            self.movable.unmanaged.set_all(false);
+            self.movable.set_all(false);
             self.cur_c.clear();
             self.cur_c.resize(m, 0);
-            self.required.unmanaged.set_all(false);
+            self.required.set_all(false);
             let mut can_move = false;
 
             for (e, &(dep_id, owner)) in edges.iter().enumerate() {
@@ -253,7 +254,7 @@ impl<'a> Pass<'a> {
                         self.required.set(cur_c);
                     }
                     Some(range) => {
-                        let query = &range.npm().version;
+                        let query = &range.npm.version;
                         // The candidates are sorted, so the ones that an exact version can match
                         // are next to each other.
                         let in_question = match query.get_exact_version() {
@@ -280,7 +281,8 @@ impl<'a> Pass<'a> {
                                 can_move |= c != cur_c;
                             }
                         }
-                        // No version in range: an unmet peer goes along (`existing_peer_target`).
+                        // No version is in range. An unmet peer follows the others (see
+                        // `installed_peer_target`).
                         if !self.movable.is_set(e) && dep.behavior.is_peer() {
                             self.movable.set(e);
                             can_move = true;
@@ -304,7 +306,7 @@ impl<'a> Pass<'a> {
             }
 
             let base_size = self.cover();
-            self.chosen.copy_into(&mut self.survivors);
+            self.survivors.copy_from(&self.chosen);
 
             self.protected.clear();
             for (e, &(_, owner)) in edges.iter().enumerate() {
@@ -328,7 +330,7 @@ impl<'a> Pass<'a> {
                     }
                     self.required.set(k);
                     if self.cover() == base_size {
-                        self.chosen.copy_into(&mut self.survivors);
+                        self.survivors.copy_from(&self.chosen);
                     } else {
                         self.required.unset(k);
                     }
@@ -361,19 +363,19 @@ impl<'a> Pass<'a> {
 
     // Packages the pass itself removes must not vote (pnpm/pnpm#9213): shrink voters until the outcome agrees.
     fn settle(&mut self, cur: &[PackageID], live: &DynamicBitSet) -> Vec<PackageID> {
-        live.copy_into(&mut self.voters);
+        self.voters.copy_from(live);
         let mut best: Option<Vec<PackageID>> = None;
         loop {
             let next = self.vote(cur, live);
             let after = reachable(self.lockfile, &next, self.frozen_below);
-            if !after.unmanaged.subset_of(&self.voters.unmanaged) {
+            if !after.subset_of(&self.voters) {
                 return best.unwrap_or(next);
             }
-            self.voted.unmanaged.set_exclude(&after.unmanaged);
+            self.voted.set_exclude(&after);
             if self.voted.count() == 0 {
                 return next;
             }
-            self.voters.unmanaged.set_exclude(&self.voted.unmanaged);
+            self.voters.set_exclude(&self.voted);
             best = Some(next);
         }
     }
@@ -524,7 +526,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
             loop {
                 cur = pass.settle(&cur, &live);
                 let after = reachable(lockfile, &cur, frozen_below);
-                if after.unmanaged.eql(&live.unmanaged) {
+                if after.eql(&live) {
                     break;
                 }
                 live = after;
@@ -697,13 +699,22 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     }
 }
 
+/// A `dependency::Version` that is an npm range.
+pub(crate) struct NpmRange {
+    pub literal: bun_semver::String,
+    pub npm: dependency::NpmInfo,
+}
+
 pub(crate) fn effective_npm_range(
     lockfile: &Lockfile,
     dep_id: DependencyID,
     dep: &Dependency,
-) -> Option<dependency::Version> {
-    effective_version(lockfile, dep_id, dep)
-        .filter(|version| version.tag == DependencyVersionTag::Npm)
+) -> Option<NpmRange> {
+    let dependency::Version { literal, value } = effective_version(lockfile, dep_id, dep)?;
+    match value {
+        dependency::Value::Npm(npm) => Some(NpmRange { literal, npm }),
+        _ => None,
+    }
 }
 
 /// Like the resolver, never overrides a `workspace:` edge.
@@ -741,17 +752,12 @@ fn version_under(
     dep: &Dependency,
     rule: Option<OverrideRule<'_>>,
 ) -> Option<dependency::Version> {
-    let mut version = rule.map_or_else(|| dep.version.clone(), |rule| rule.version().clone());
-    if version.tag == DependencyVersionTag::Catalog {
-        version = lockfile
-            .catalogs
-            .get(lockfile, *version.catalog(), dep.name)?
-            .version;
-    }
-    Some(version)
+    // A rule's `catalog:` names the catalog entry of its key, as in the resolver.
+    lockfile.resolve_catalog_dependency(rule.map_or(dep, OverrideRule::dep))
 }
 
-// `collapse_appended` skips bundled edges: sharing what ships in a tarball costs a download.
+// `collapse_appended` skips bundled dependencies, because sharing a package that ships in a tarball
+// would cost a download.
 fn reachable(
     lockfile: &Lockfile,
     resolutions: &[PackageID],
@@ -769,7 +775,7 @@ fn reachable(
 
 pub fn dedupe_before_install(
     manager: &mut PackageManager,
-    load_result: &LoadResult<'_>,
+    load_result: &LoadResult,
 ) -> crate::Result<()> {
     let quiet = manager.options.log_level == LogLevel::Silent;
 
@@ -812,8 +818,7 @@ pub fn dedupe_before_install(
 fn package_json_declares_dependencies(manager: &mut PackageManager) -> crate::Result<bool> {
     let quiet = manager.options.log_level == LogLevel::Silent;
     let log = manager.log_mut();
-    // SAFETY: written once inside `PackageManager::init` on this thread; only read afterwards.
-    let path: &[u8] = unsafe { ROOT_PACKAGE_JSON_PATH.read() }.as_bytes();
+    let path: &[u8] = manager.root_package_json_path.as_bytes();
     let (source, json) =
         match manager
             .workspace_package_json_cache
@@ -1031,7 +1036,8 @@ pub fn dedupe_after_differ(manager: &mut PackageManager) {
         .set(Enable::FORCE_SAVE_LOCKFILE, true);
 }
 
-/// After resolution: the versions appended this session, onto the fewest that satisfy their edges.
+/// Runs after resolution. Collapses the versions that were appended in this session onto the fewest
+/// versions that satisfy their dependents.
 pub fn collapse_appended(manager: &mut PackageManager) {
     let lockfile = &mut *manager.lockfile;
     let frozen_below = lockfile.loaded_package_count;

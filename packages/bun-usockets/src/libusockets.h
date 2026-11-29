@@ -98,7 +98,7 @@
 #define LIBUS_SEND_BUFFER_LENGTH (1 << 14)
 /* A timeout granularity of 4 seconds means give or take 4 seconds from set timeout */
 #define LIBUS_TIMEOUT_GRANULARITY 4
-/* 32 byte padding of receive buffer ends */
+/* Without it mimalloc commits a page of 4 MiB for a receive buffer (MI_LARGE_MAX_OBJ_SIZE) */
 #define LIBUS_RECV_BUFFER_PADDING 32
 /* Guaranteed alignment of extension memory */
 #define LIBUS_EXT_ALIGNMENT 16
@@ -250,10 +250,7 @@ int us_udp_socket_bind(struct us_udp_socket_t *s, const char *hostname, unsigned
 #ifdef _WIN32
 
 /* Create a new high precision, low performance timer. May fail and return null */
-struct us_timer_t *us_create_timer(us_loop_r loop, int fallthrough, unsigned int ext_size);
-
-/* Returns user data extension for this timer */
-void *us_timer_ext(struct us_timer_t *timer);
+struct us_timer_t *us_create_timer(us_loop_r loop, int fallthrough);
 
 /* */
 void us_timer_close(struct us_timer_t *timer, int fallthrough);
@@ -415,14 +412,10 @@ struct us_listen_socket_t *us_socket_group_listen_fd(us_socket_group_r group,
 void us_listen_socket_close(struct us_listen_socket_t *ls) nonnull_fn_decl;
 
 /* SNI: the names outlive us_listen_socket_close() for the connections already
- * accepted. ssl_ctx is up_ref'd; user is opaque (uWS stores a per-domain
- * HttpRouter*). user may be NULL. The last registration of a name replaces the
+ * accepted. ssl_ctx is up_ref'd. The last registration of a name replaces the
  * earlier one. */
 void us_listen_socket_add_server_name(struct us_listen_socket_t *ls,
-    const char *hostname_pattern, struct ssl_ctx_st *ssl_ctx, void *user)
-    __attribute__((nonnull(1, 2, 3)));
-void *us_listen_socket_find_server_name_userdata(struct us_listen_socket_t *ls,
-    const char *hostname_pattern) nonnull_fn_decl;
+    const char *hostname_pattern, struct ssl_ctx_st *ssl_ctx) nonnull_fn_decl;
 /* Returns an owned reference; the caller must release it. */
 struct ssl_ctx_st *us_listen_socket_find_server_name_ctx(struct us_listen_socket_t *ls,
     const char *hostname_pattern) nonnull_fn_decl;
@@ -431,8 +424,8 @@ struct ssl_ctx_st *us_listen_socket_find_server_name_ctx(struct us_listen_socket
  * connections keep the previous context alive through their own SSL refs. */
 void us_listen_socket_set_default_ssl_ctx(struct us_listen_socket_t *ls,
     struct ssl_ctx_st *ctx) __attribute__((nonnull(1, 2)));
-/* Parses a PKCS#12 blob into malloc'd PEM key/cert/ca strings (caller frees);
- * returns 0 with a static *err_reason tag on failure. */
+/* Parses a PKCS#12 blob into malloc'd PEM key/cert/ca strings (caller frees,
+ * whatever the result); returns 0 with a static *err_reason tag on failure. */
 int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
     char **out_key, size_t *out_key_len, char **out_cert, size_t *out_cert_len,
     char **out_ca, size_t *out_ca_len, const char **err_reason);
@@ -444,7 +437,6 @@ void us_listen_socket_on_server_name(struct us_listen_socket_t *ls,
  * call consumes the reference. `error` != 0 aborts the handshake. Safe to call
  * after the socket closed (no-op). */
 void us_socket_sni_resolve(us_socket_r s, struct ssl_ctx_st *ctx, int error);
-void *us_socket_server_name_userdata(us_socket_r s);
 /* Records a per-serverName entry's client-certificate policy on its SSL_CTX
  * so the SNI switch adds it to the connection's inherited one, and gives the
  * context its own session-id context so sessions from other contexts are not
@@ -511,12 +503,14 @@ struct us_bun_socket_context_options_t {
     const char *ca_file_name;
     const char *ssl_ciphers;
     int ssl_prefer_low_memory_usage;
+    /* Sets X509_V_FLAG_PARTIAL_CHAIN on the context's certificate store. */
+    int allow_partial_trust_chain;
     const char * const *key;
-    unsigned int key_count;
+    size_t key_count;
     const char * const *cert;
-    unsigned int cert_count;
+    size_t cert_count;
     const char * const *ca;
-    unsigned int ca_count;
+    size_t ca_count;
     unsigned int secure_options;
     // Minimum/maximum TLS protocol version (TLS1_VERSION..TLS1_3_VERSION); 0 = unset/default.
     int ssl_min_version;
@@ -529,9 +523,7 @@ struct us_bun_socket_context_options_t {
     int session_timeout;
     /* PEM-encoded CRLs added to the context's X509_STORE (enables CRL checking). */
     const char * const *crl;
-    unsigned int crl_count;
-    /* Sets X509_V_FLAG_PARTIAL_CHAIN on the context's certificate store. */
-    int allow_partial_trust_chain;
+    size_t crl_count;
     /* Colon-separated signature algorithm list applied via
      * SSL_CTX_set1_sigalgs_list. */
     const char *sigalgs;
@@ -551,9 +543,7 @@ enum create_bun_socket_error_t {
 
 /* Build an SSL_CTX from options. Returns the BoringSSL SSL_CTX*; caller owns
  * one reference and releases with SSL_CTX_free() (no wrapper struct — the
- * SSL_CTX's own refcount is the refcount). The strdup'd passphrase is freed
- * inside this call once private-key load completes, so a plain SSL_CTX_free()
- * is sufficient on every path.
+ * SSL_CTX's own refcount is the refcount).
  *
  * Mode-neutral: the same SSL_CTX may back client connects and server accepts
  * (Node's createSecureContext semantics). CTX-level verify mode is derived
@@ -705,6 +695,10 @@ int us_socket_is_closed(us_socket_r s) nonnull_fn_decl;
  * from one the peer has already written to or closed. */
 int us_socket_queued_input(us_socket_r s) nonnull_fn_decl;
 
+/* TLS sockets only: nothing sets the bit up for a plain one. The kernel rejected a send of TLS records, so the error
+ * code of the close that follows stands for the lost records, not for a failed read. */
+int us_socket_ssl_send_rejected(us_socket_r s) nonnull_fn_decl;
+
 int us_socket_is_ssl_handshake_finished(us_socket_r s) nonnull_fn_decl;
 int us_socket_ssl_handshake_callback_has_fired(us_socket_r s) nonnull_fn_decl;
 /* TLS ciphertext bytes already sealed for this socket and reported as
@@ -730,6 +724,8 @@ void *us_listen_socket_ext(struct us_listen_socket_t *ls) nonnull_fn_decl;
 LIBUS_SOCKET_DESCRIPTOR us_listen_socket_get_fd(struct us_listen_socket_t *ls) nonnull_fn_decl;
 int us_listen_socket_port(struct us_listen_socket_t *ls) nonnull_fn_decl;
 struct us_socket_group_t *us_listen_socket_group(struct us_listen_socket_t *ls) nonnull_fn_decl;
+/* Call before another process gets a duplicate of the listening socket. */
+void us_listen_socket_set_shared(struct us_listen_socket_t *ls) nonnull_fn_decl;
 /* Walk a group's live listeners. The list is the source of truth — anything
  * that caches us_listen_socket_t* across event-loop ticks (e.g. a std::vector
  * in C++) is a UAF once a listener is closed and freed in loop_post. */
@@ -769,6 +765,9 @@ int us_socket_set_tos(us_socket_r s, int tos);
 int us_socket_get_tos(us_socket_r s);
 void us_socket_resume(us_socket_r s);
 void us_socket_pause(us_socket_r s);
+#ifndef WIN32
+void us_socket_read_now(us_socket_r s);
+#endif
 
 #ifdef __cplusplus
 }

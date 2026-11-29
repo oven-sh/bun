@@ -17,7 +17,6 @@ use bun_install::{Behavior, Dependency, Lockfile, PackageManager, PackageNameHas
 use bun_semver::SlicedString;
 use bun_semver::String;
 use bun_semver::string::{ArrayHashContext, Buf as StringBuf, Builder as StringBuilderNs};
-use core::mem::ManuallyDrop;
 
 // `Map` is keyed by `bun_semver::String` whose hash/eq depend on an external
 // string buffer. The default `AutoContext` cannot satisfy `String: Hash`, so
@@ -43,6 +42,13 @@ fn ctx(buf: &[u8]) -> ArrayHashContext<'_> {
 impl CatalogMap {
     pub(crate) fn has_any(&self) -> bool {
         self.default.count() > 0 || self.groups.count() > 0
+    }
+
+    /// The entries of every catalog.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Dependency> {
+        core::iter::once(&self.default)
+            .chain(self.groups.values())
+            .flat_map(|catalog| catalog.values())
     }
 
     /// `catalog:` and `catalog:default` name the same catalog.
@@ -141,7 +147,8 @@ impl CatalogMap {
         .cloned()
     }
 
-    /// `bun update --latest`. The map is cloned by re-parsing literals: the entry gets a real one.
+    /// For `bun update --latest`. The map is cloned by parsing the literals again, so the entry
+    /// gets a real literal.
     pub(crate) fn steer_to_latest(
         &mut self,
         string_buf: &mut StringBuf,
@@ -158,7 +165,7 @@ impl CatalogMap {
         };
         let entry = &mut map.values_mut()[i];
         if !matches!(
-            entry.version.tag,
+            entry.version.tag(),
             DependencyVersionTag::Npm | DependencyVersionTag::DistTag
         ) {
             return Ok(());
@@ -196,10 +203,10 @@ impl CatalogMap {
         string_buf: &[u8],
         dep: &'a Dependency,
     ) -> &'a DependencyVersion {
-        if dep.version.tag != DependencyVersionTag::Catalog {
+        let DependencyVersionValue::Catalog(catalog) = dep.version.value else {
             return &dep.version;
-        }
-        match self.get_ref(string_buf, *dep.version.catalog(), dep.name) {
+        };
+        match self.get_ref(string_buf, catalog, dep.name) {
             Some(entry) => &entry.version,
             None => &dep.version,
         }
@@ -207,32 +214,21 @@ impl CatalogMap {
 
     /// Only the root and its workspaces may reference catalogs; elsewhere a `catalog:` dependency is left unresolvable and a `catalog:` peer becomes an optional `*` peer, binding to whatever the importer provides.
     pub(crate) fn strip_reference(dep: &mut Dependency) {
-        if dep.version.tag != DependencyVersionTag::Catalog {
+        if dep.version.tag() != DependencyVersionTag::Catalog {
             return;
         }
-        let literal = dep.version.literal;
         if !dep.behavior.is_peer() {
-            dep.version = DependencyVersion {
-                tag: DependencyVersionTag::Uninitialized,
-                literal,
-                value: DependencyVersionValue::default(),
-            };
+            dep.version.value = DependencyVersionValue::Uninitialized;
             return;
         }
         let star = bun_semver::query::parse(b"*", SlicedString::init(b"*", b"*"))
             .unwrap_or_else(|_| bun_core::out_of_memory());
         dep.behavior.insert(Behavior::OPTIONAL);
-        dep.version = DependencyVersion {
-            tag: DependencyVersionTag::Npm,
-            literal,
-            value: DependencyVersionValue {
-                npm: ManuallyDrop::new(NpmInfo {
-                    name: dep.name,
-                    version: star,
-                    is_alias: false,
-                }),
-            },
-        };
+        dep.version.value = DependencyVersionValue::Npm(NpmInfo {
+            name: dep.name,
+            version: star,
+            is_alias: false,
+        });
     }
 
     pub(crate) fn get_or_put_group(
@@ -445,7 +441,8 @@ impl CatalogMap {
             let group_name = string_buf.append(group_name_str)?;
             let group =
                 Self::get_or_put_named_group(groups, string_buf.bytes.as_slice(), group_name)?;
-            // package.json's `catalogs.default` is a named group: `default`'s entries move there.
+            // `catalogs.default` in package.json is a named group, so the entries of `default` are
+            // moved there.
             let recorded = (group_name_str == b"default").then_some(&mut *default);
             put_declared_entries(group, recorded, &declared, string_buf)
         })
@@ -602,7 +599,7 @@ fn put_entries_from_pnpm_lockfile(
     Ok(())
 }
 
-/// Recorded entries stay as recorded. The next install reports an entry that does not parse.
+/// Recorded entries are kept as recorded. The next install reports an entry that doesn't parse.
 fn put_declared_entries(
     group: &mut Map,
     mut lockfile_default: Option<&mut Map>,
@@ -644,7 +641,7 @@ fn put_declared_entries(
     })
 }
 
-/// `dep_name` is already in `string_buf`; `None` means `specifier` is not a dependency version.
+/// `dep_name` is already in `string_buf`. Returns `None` if `specifier` isn't a dependency version.
 fn parse_entry(
     dep_name: String,
     dep_name_hash: PackageNameHash,

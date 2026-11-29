@@ -8,7 +8,8 @@ import {
   isDebug,
   isLinux,
   isWindows,
-  tempDir,
+  runCommandMaxRSS,
+  autoInstallTempDir as tempDir,
   tls,
   unprivilegedSpawnOptions,
 } from "harness";
@@ -134,6 +135,24 @@ async function runAutoInstallWithEnv(env: Record<string, string>, cwd: string, .
 }
 
 const printNoDepsVersion = `console.log(require("no-deps").version);\n`;
+
+test.skipIf(isWindows)("auto-install works when HOME contains a backslash", async () => {
+  using registry = fixtureRegistry();
+  using dir = tempDir("autoinstall-home-backslash", {
+    "DOMAIN\\user/.keep": "",
+    "app/index.js": `console.log(require.resolve("no-deps"));`,
+    "app/bunfig.toml": registry.bunfig,
+  });
+  const HOME = join(String(dir), "DOMAIN\\user");
+  const env = { HOME, BUN_INSTALL: "", BUN_INSTALL_CACHE_DIR: "", XDG_CACHE_HOME: "" };
+
+  const { stdout, stderr, exitCode } = await runAutoInstallWithEnv(env, join(String(dir), "app"), "index.js");
+
+  expect(stderr).toBe("");
+  expect(stdout).toStartWith(join(HOME, ".bun/install/cache/no-deps@2.0.0"));
+  expect(readdirSync(String(dir)).sort()).toEqual(["DOMAIN\\user", "app"]);
+  expect(exitCode).toBe(0);
+});
 
 // docs/runtime/auto-install.mdx: a bare import resolves to the version range the
 // nearest package.json declares for it, and only falls back to `latest` when no
@@ -508,7 +527,7 @@ describe.concurrent("auto-install reads every dependency group of the project's 
     expect(exitCode).toBe(0);
   });
 
-  test("a package.json further up lists what the nearest one does not", async () => {
+  test("a package.json further up lists a dependency that the nearest one doesn't", async () => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-group-up", {
       "package.json": JSON.stringify({
@@ -568,7 +587,7 @@ describe.concurrent("auto-install reads every dependency group of the project's 
     expect(exitCode).toBe(0);
   });
 
-  // Nothing is auto-installed here, so what the packages depend on is never looked at.
+  // Nothing is auto-installed here, so the packages' own dependencies are never read.
   test("the dependencies of packages that load from node_modules take no memory", async () => {
     const range = "^1.2.3 || ^2.0.0 || >=3.1.0 <4.0.0-beta.1 || ~5.6.7";
     const dependencies = Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`dep-number-${i}`, range]));
@@ -584,16 +603,12 @@ describe.concurrent("auto-install reads every dependency group of the project's 
       ),
     });
     const peak = async (...flags: string[]) => {
-      await using proc = Bun.spawn({
+      const { stdout, stderr, exitCode, maxRSS } = await runCommandMaxRSS({
         cmd: [bunExe(), ...flags, "index.js"],
         cwd: String(dir),
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "pipe",
       });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
-      return proc.resourceUsage()!.maxRSS;
+      return maxRSS;
     };
 
     const without = await peak("--no-install");
@@ -651,7 +666,10 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
 
     const { stdout, exitCode } = await runAutoInstall(String(dir), "index.js");
     expect(stdout).toBe("1.0.1\n");
-    expect(registry.tarballs()).toEqual(["/one-range-dep/-/one-range-dep-1.0.0.tgz", "/no-deps/-/no-deps-1.0.1.tgz"]);
+    expect(registry.tarballs().sort()).toEqual([
+      "/no-deps/-/no-deps-1.0.1.tgz",
+      "/one-range-dep/-/one-range-dep-1.0.0.tgz",
+    ]);
     expect(exitCode).toBe(0);
   });
 
@@ -687,6 +705,7 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
     ["a member that is not listed", { workspaces: ["local"] }],
     ["file:", { dependencies: { "no-deps": "file:./local" } }],
     ["link:", { dependencies: { "no-deps": "link:./local" } }],
+    ["file: written with a backslash", { dependencies: { "no-deps": "file:.\\local" } }],
   ])("%s is the folder on disk", async (_, packageJson) => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-local-folder", {
@@ -703,7 +722,7 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
   });
 
   // The registry's copy is loaded, as without the rule.
-  describe.each(["overrides", "resolutions"])("%s with file: is passed over", field => {
+  describe.each(["overrides", "resolutions"])("%s with file: is ignored", field => {
     const files = (bunfig: string) => ({
       ...local,
       "package.json": JSON.stringify({
@@ -738,7 +757,7 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
     });
   });
 
-  test("overrides with link: is passed over", async () => {
+  test("overrides with link: is ignored", async () => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-override-link", {
       "package.json": JSON.stringify({
@@ -898,7 +917,7 @@ describe.concurrent("auto-install reads a package.json dependency version from t
   ])("JSON escape in a dependency %s", async (_, dependency) => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-escaped", {
-      // left-pad has no escape, but shares the buffer with the one that does
+      // left-pad has no escape, but it shares the buffer with the one that does.
       "package.json": `{"name":"app","dependencies":{"left-pad":"npm:no-deps@1.0.1",${dependency}}}`,
       "index.js": `for (const id of ["my-alias", "left-pad"]) {\n  const { name, version } = require(id);\n  console.log(name + "@" + version);\n}\n`,
       "bunfig.toml": registry.bunfig,
@@ -1256,7 +1275,7 @@ const optionalPackageGuards = Object.entries({
 
 // `bun install` prints these and exits. In a running program they belong to the
 // import that asked for the package.
-describe.concurrent("auto-install throws what it cannot do instead of ending the process", () => {
+describe.concurrent("auto-install throws when it can't do something instead of exiting the process", () => {
   test.each(optionalPackageGuards)("no directory to extract into, %s", async (_, guard) => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-no-tmpdir", {
@@ -1277,7 +1296,7 @@ describe.concurrent("auto-install throws what it cannot do instead of ending the
     expect(exitCode).toBe(0);
   });
 
-  test("no directory to extract into, said again by an import in a later turn of the event loop", async () => {
+  test("no directory to extract into, reported again by an import in a later turn of the event loop", async () => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-no-tmpdir-again", {
       "index.js": `
@@ -1336,7 +1355,7 @@ describe.concurrent("auto-install throws what it cannot do instead of ending the
       return { stdout, stderr, exitCode };
     }
 
-    test("and lacks the package", async () => {
+    test("and doesn't have the package", async () => {
       using registry = fixtureRegistry();
       using dir = tempDir("autoinstall-read-only-cache", {
         "index.js": optionalPackageGuards[0][1]("no-deps"),
@@ -1359,7 +1378,7 @@ describe.concurrent("auto-install throws what it cannot do instead of ending the
       }
     });
 
-    test("and holds the package, but not its manifest", async () => {
+    test("and has the package, but not its manifest", async () => {
       using registry = fixtureRegistry();
       using dir = tempDir("autoinstall-read-only-cache-warm", {
         "index.js": optionalPackageGuards[0][1]("no-deps"),
@@ -1404,7 +1423,7 @@ describe.concurrent("auto-install throws what it cannot do instead of ending the
 // `npm pack` puts bundledDependencies under node_modules in the tarball. bundled-conflict-host
 // ships bundled-shipped-inner, which ships no-deps@1.0.0, and takes no-deps@2.0.0 from the registry.
 describe.concurrent("auto-install of a package whose tarball ships a node_modules folder", () => {
-  test("loads what it ships from there, and its other dependencies from the cache", async () => {
+  test("loads the packages that it ships from there, and its other dependencies from the cache", async () => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-bundled", {
       "index.js": `console.log(JSON.stringify(require("bundled-conflict-host")));\n`,
@@ -1463,11 +1482,12 @@ test.concurrent("--install=fallback to install missing packages", async () => {
 // program's own fetch() calls at 4 at a time.
 describe.concurrent("a failed auto-install download does not lower the concurrency of fetch()", () => {
   const fixture = /* js */ `
-    // A burst is as large as the cap: all of it is in flight at once only while the cap is whole.
+    // A burst is as large as the limit, so all of it can only be in flight at the same time if the whole limit is
+    // available.
     const requests = Number(process.env.BUN_CONFIG_MAX_HTTP_REQUESTS);
     let inFlight = 0;
     let release;
-    // Holds every response until all the requests of a burst are in flight at once.
+    // Holds every response until all the requests of a burst are in flight.
     using server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -1557,11 +1577,10 @@ describe.concurrent("a failed auto-install download does not lower the concurren
   });
 });
 
-// Without node_modules the runtime keeps one package manager for the life of
-// the process. A manifest request that failed stayed recorded in it as "already
-// requested", so every later resolve of that name failed without a request,
-// also after the registry was healthy again.
-describe.concurrent("a failed registry lookup is asked again by the next resolve", () => {
+// Without node_modules, the runtime keeps one package manager for the life of the process. A failed manifest request
+// stayed recorded in it as "already requested", so every later resolve of that name failed without a request, even
+// after the registry was healthy again.
+describe.concurrent("a failed registry lookup is retried by the next resolve", () => {
   // Fails every manifest (or tarball) request with `respond` until the script asks for /__heal.
   // The script asks for /__next between its resolves: `lookups` is one list of requests per resolve.
   function flakyRegistry(
@@ -1641,8 +1660,8 @@ describe.concurrent("a failed registry lookup is asked again by the next resolve
     using dir = tempDir("autoinstall-failed-lookup", {
       ...files,
       "bunfig.toml": `[install]\nregistry = "${registry.url}"\n`,
-      // A failed lookup stands until the event loop has run something. An awaited fetch() is enough,
-      // also when its continuation runs in the iteration of the loop that started it.
+      // A failed lookup is remembered until the event loop has run something. An awaited fetch() is enough, even if its
+      // continuation runs in the same iteration of the loop that started it.
       "index.js": `const registry = ${JSON.stringify(registry.url)};
         const next = path => fetch(registry + path);
         ${script}`,
@@ -1669,7 +1688,8 @@ describe.concurrent("a failed registry lookup is asked again by the next resolve
     expect(requests).toEqual(Array(requestsPerLookup).fill(path));
   }
 
-  // A 404 is an answer, and stands for as long as a manifest would (300 seconds) unless the registry says otherwise.
+  // A 404 is a real response. It's remembered for as long as a manifest would be (300 seconds), unless the registry
+  // says otherwise.
   const notFound = (headers: HeadersInit = { "Cache-Control": "no-cache" }) =>
     new Response("{}", { status: 404, headers });
 
@@ -1688,6 +1708,24 @@ describe.concurrent("a failed registry lookup is asked again by the next resolve
       requestsPerLookup: 2,
     },
   };
+
+  test("a lookup in a beforeExit listener leaves nothing for the event loop to run", async () => {
+    using registry = flakyRegistry(() => notFound());
+    const { stdout, exitCode } = await run(
+      registry,
+      `
+        let emitted = 0;
+        process.on("beforeExit", () => {
+          if (++emitted < 3) try { require("flaky-pkg"); } catch {}
+        });
+        process.on("exit", () => console.log(emitted));
+      `,
+    );
+
+    expect(stdout).toBe("1");
+    expect(registry.lookups).toEqual([["/flaky-pkg"]]);
+    expect(exitCode).toBe(0);
+  });
 
   test.each(Object.entries(failures))("%s", async (_, { respond, requestsPerLookup }) => {
     using registry = flakyRegistry(respond);
@@ -1740,7 +1778,7 @@ describe.concurrent("a failed registry lookup is asked again by the next resolve
     expect(exitCode).toBe(0);
   });
 
-  test("a loop that never yields asks once, and again once the event loop has gone around", async () => {
+  test("a loop that never yields sends one request, and another one after the next event loop iteration", async () => {
     using registry = flakyRegistry(() => notFound());
     const { stdout, exitCode } = await run(
       registry,
@@ -1806,8 +1844,8 @@ describe.concurrent("a failed registry lookup is asked again by the next resolve
     expect(exitCode).toBe(0);
   });
 
-  // Now and then the fetch() was answered before the thread went to sleep. Its continuation then ran
-  // in the same iteration of the loop, and the second attempt failed without a request.
+  // Occasionally, the fetch() got its response before the thread went to sleep. Its continuation then ran in the same
+  // iteration of the loop, and the second attempt failed without a request.
   test.each(["manifest", "tarball"] as const)("after nothing but an awaited fetch(): the %s", async failing => {
     using registry = flakyRegistry(() => notFound(), failing);
     const { stdout, exitCode } = await run(
@@ -1831,7 +1869,7 @@ describe.concurrent("a failed registry lookup is asked again by the next resolve
     expect(exitCode).toBe(0);
   });
 
-  // The package is resolved by then. The failed download stayed recorded, and no later import asked again.
+  // The package is resolved by then. The failed download stayed recorded, and no later import requested it again.
   describe.each([
     ["found through its manifest", {}],
     [
@@ -2026,8 +2064,8 @@ describe.concurrent("auto-install does not run the event loop inside", () => {
               process.kill(process.pid, "SIGUSR2");
             }
 
-            // Nothing may read the request before the call: a read copies the head
-            // out of the receive buffer, and the url below has to come from there.
+            // Nothing may read the request before the call. A read copies the head out of the receive buffer, and the
+            // url below has to come from there.
             insideTheCall = true;
             try {
               door("not-installed");
@@ -2374,7 +2412,7 @@ describe.concurrent("--prefer-offline resolves an auto-installed package from th
 describe.concurrent("auto-install is off when a security scanner is configured", () => {
   const scanner = `[install.security]\nscanner = "./scanner.ts"\n`;
   const configured = `Cannot find package "no-deps": auto-install is off because a security scanner is configured. Run "bun install"`;
-  const unreadable = `Cannot find package "no-deps": auto-install is off because a package.json, bunfig.toml or .npmrc cannot be read or parsed. Run "bun install"`;
+  const unreadable = `Cannot find package "no-deps": auto-install is off because a package.json or bunfig.toml cannot be read or parsed. Run "bun install"`;
   const print = (expression: string) =>
     `try { console.log("loaded", ${expression}); } catch (e) { console.log(e.message); }\n`;
   const requireIt = print(`require("no-deps").version`);
@@ -2428,6 +2466,14 @@ describe.concurrent("auto-install is off when a security scanner is configured",
   }
 
   const refused = (why: string) => ({ stdout: why + "\n", stderr: "", exitCode: 0, requests: [] });
+  // `bun install` in `app/src` reads the bunfig.toml of `app`, and none above it.
+  const project = { "app/package.json": JSON.stringify({ name: "app" }), "app/src/index.js": requireIt };
+  const installed = {
+    stdout: "loaded 2.0.0\n",
+    stderr: "",
+    exitCode: 0,
+    requests: ["/no-deps", "/no-deps/-/no-deps-2.0.0.tgz"],
+  };
 
   test.each([
     `require("no-deps").version`,
@@ -2547,13 +2593,13 @@ describe.concurrent("auto-install is off when a security scanner is configured",
     [".npmrc", "a folder of the project", { cwd: "app/src" }],
     [".npmrc", "outside the project", { cwd: "elsewhere", args: ["../app/src/index.js"] }],
     ["bunfig.toml", "outside the project", { cwd: "elsewhere", args: ["../app/src/index.js"] }],
-  ])("the project's %s cannot be read, run from %s", async (name, _, options) => {
+  ])("on when the project's %s cannot be read, run from %s", async (name, _, options) => {
     const files = {
       [`app/${name}`]: UNREADABLE,
       "app/package.json": JSON.stringify({ name: "app" }),
       "app/src/index.js": requireIt,
     };
-    expect(await run(files, options)).toEqual(refused(unreadable));
+    expect(await run(files, options)).toEqual(installed);
   });
 
   test("configured with --config", async () => {
@@ -2570,38 +2616,25 @@ describe.concurrent("auto-install is off when a security scanner is configured",
     ["the user's bunfig", "home/.bunfig.toml"],
     ["the user's .npmrc", "home/.npmrc"],
     ["the project's .npmrc", "app/.npmrc"],
-  ])("%s cannot be read", async (_, path) => {
-    expect(await run({ [path]: UNREADABLE, "app/index.js": requireIt })).toEqual(refused(unreadable));
+    ["the project's bunfig.toml", "app/bunfig.toml"],
+  ])("on when %s cannot be read", async (_, path) => {
+    expect(await run({ [path]: UNREADABLE, "app/index.js": requireIt })).toEqual(installed);
   });
 
-  // `bun install` in `app/src` reads the bunfig.toml of `app`, and none above it.
-  const project = { "app/package.json": JSON.stringify({ name: "app" }), "app/src/index.js": requireIt };
-  const installed = {
-    stdout: "loaded 2.0.0\n",
-    stderr: "",
-    exitCode: 0,
-    requests: ["/no-deps", "/no-deps/-/no-deps-2.0.0.tgz"],
-  };
-
-  describe.each(
-    [
-      ["cannot be read", UNREADABLE, unreadable],
-      ["cannot be parsed", "[install.security\n", unreadable],
-      ["configures a scanner", scanner, configured],
-    ].filter(([, bunfig]) => !isWindows || bunfig !== UNREADABLE),
-  )("a bunfig.toml that %s", (_, bunfig, why) => {
-    const cell = test.serialIf(bunfig === UNREADABLE);
-
-    cell("in the project root", async () => {
+  describe.each([
+    ["cannot be parsed", "[install.security\n", unreadable],
+    ["configures a scanner", scanner, configured],
+  ])("a bunfig.toml that %s", (_, bunfig, why) => {
+    test("in the project root", async () => {
       expect(await run({ ...project, "app/bunfig.toml": bunfig }, { cwd: "app/src" })).toEqual(refused(why));
     });
 
-    cell("between the working directory and the project root", async () => {
+    test("between the working directory and the project root", async () => {
       const files = { ...project, "app/src/bunfig.toml": bunfig, "app/src/deep/index.js": requireIt };
       expect(await run(files, { cwd: "app/src/deep" })).toEqual(refused(why));
     });
 
-    cell("above the project root is not read", async () => {
+    test("above the project root is not read", async () => {
       expect(await run({ ...project, "bunfig.toml": bunfig }, { cwd: "app/src" })).toEqual(installed);
     });
   });
@@ -2642,13 +2675,7 @@ describe.concurrent("auto-install is off when a security scanner is configured",
     expect({ ...result, stderr: "" }).toEqual({ stdout: "", stderr: "", exitCode: 1, requests: [] });
   });
 
-  test.serial.skipIf(isWindows)("the project's bunfig.toml cannot be read", async () => {
-    const result = await run({ "app/bunfig.toml": UNREADABLE, "app/index.js": requireIt });
-    expect(result.stderr).toMatch(/^ignoring settings in \S+bunfig\.toml$/m);
-    expect({ ...result, stderr: "" }).toEqual(refused(unreadable));
-  });
-
-  // What Docker makes of a `-v` mount of a file that the host does not have. It holds no settings.
+  // This is what Docker creates for a `-v` mount of a file that doesn't exist on the host. It contains no settings.
   test.each(["home/.bunfig.toml", "home/.npmrc", "app/.npmrc", "app/bunfig.toml"])(
     "on when %s is a directory",
     async path => {
@@ -2672,7 +2699,7 @@ describe.concurrent("auto-install is off when a security scanner is configured",
 // to the registry that `.npmrc` names, but the runtime's auto-install read
 // only bunfig.toml and asked the default registry.
 describe("auto-install reads the registries and credentials of .npmrc", () => {
-  // An ASAN build starts too slowly to run all of these at once within the default timeout.
+  // An ASAN build starts too slowly to run all of these at the same time within the default timeout.
   const cell = test.concurrentIf(!isASAN);
   const token = "SECRET-TOKEN";
 
@@ -3071,9 +3098,23 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
       });
       expect(result).toEqual(fromDefaultRegistry);
     });
+
+    cell("is not the one above a project whose folder is spelled with two separators", async () => {
+      const result = await autoInstall({
+        args: ["x.cjs"],
+        cwd: dir => join(dir, "app", "inner"),
+        files: r => ({
+          [`app/${name}`]: settings(r),
+          "app/inner/package.json": packageJson,
+          "app/inner/src/.keep": "",
+          "app/inner/x.cjs": `console.log(require(Bun.resolveSync("@corp/thing", __dirname + "//src")));\n`,
+        }),
+      });
+      expect(result).toEqual(fromDefaultRegistry);
+    });
   });
 
-  // Whether `app` is the project of `app/<folder>` is what `bun install` in that folder says.
+  // `app` is the project of `app/<folder>` if `bun install` in that folder says so.
   cell.each([
     [true, "packages/member", ["packages/*"]],
     [true, "packages/member", ["./packages/*/"]],
@@ -3372,7 +3413,7 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
     expect(result).toEqual({ ...fromPrivateRegistry, created: ["app", "bun-install", "home"] });
   });
 
-  // Neither `.npmrc` path fits a path buffer, so the default registry answers.
+  // Neither `.npmrc` path fits in a path buffer, so the default registry is used.
   cell.skipIf(!isLinux)("a start directory and a home directory at the path length limit", async () => {
     const atLimit = (dir: string, name: string) => directoryPathOfLength(join(dir, name), 4092);
     const result = await autoInstall({

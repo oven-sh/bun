@@ -18,8 +18,12 @@ use bun_install::dependency::{self, Dependency, DependencyExt as _, Tag as DepTa
 use bun_install::install::{self, PackageID, PackageManager};
 use bun_install::integrity::Integrity;
 use bun_install::npm;
-use bun_paths::AutoAbsPath;
+use bun_paths::{Path, from_portable};
 use bun_semver::{self as Semver, String as SemverString};
+
+fn is_tarball(file: &[u8]) -> bool {
+    file.ends_with(b".tgz") || file.ends_with(b".tar.gz")
+}
 
 #[derive(Default)]
 pub(crate) struct YarnLock<'a> {
@@ -31,7 +35,7 @@ pub(crate) struct YarnLock<'a> {
 #[derive(Default)]
 pub struct Entry<'a> {
     pub(crate) specs: Vec<&'a [u8]>,
-    /// Name of the package the entry resolves to; see `package_name_of`.
+    /// The name of the package that the entry resolves to. See `package_name_of`.
     pub(crate) name: &'a [u8],
     pub(crate) version: &'a [u8],
     // Usually borrows from the input; owned when `set_git_source` rewrites a
@@ -42,10 +46,10 @@ pub struct Entry<'a> {
     pub(crate) dependencies: [Option<StringHashMap<&'a [u8]>>; 4],
     pub(crate) commit: Option<&'a [u8]>,
     pub(crate) workspace: bool,
-    pub(crate) file: Option<&'a [u8]>,
+    pub(crate) file: Option<Box<[u8]>>,
     /// The directory that a `link:` spec points to. yarn writes it relative to yarn.lock, even when
     /// the dependency is declared in a workspace.
-    pub(crate) link: Option<Cow<'a, [u8]>>,
+    pub(crate) link: Option<Box<[u8]>>,
     pub(crate) os: npm::Negatable<npm::OperatingSystem>,
     pub(crate) cpu: npm::Negatable<npm::Architecture>,
     pub(crate) git_repo_name: Option<Box<[u8]>>,
@@ -70,7 +74,8 @@ impl<'a> Entry<'a> {
             .unwrap_or(first)
     }
 
-    /// `alias@npm:<name>@<range>` -> `<name>`; `None` for every other kind of spec.
+    /// Returns `<name>` for `alias@npm:<name>@<range>`, and `None` for every other kind of
+    /// specifier.
     pub(crate) fn npm_alias_target(spec: &[u8]) -> Option<&[u8]> {
         let alias_end = strings::index_of(spec, b"@npm:")?;
         let range = dependency::without_npm_protocol(&spec[alias_end + 1..]);
@@ -85,7 +90,8 @@ impl<'a> Entry<'a> {
         })
     }
 
-    /// Identity shared by consolidation and the package-id pass; git entries go by repository.
+    /// The identity that consolidation and the package-id pass both use. Git entries are identified
+    /// by repository.
     pub(crate) fn dedupe_name(&self) -> &[u8] {
         match &self.git_repo_name {
             Some(repo_name) if !self.has_direct_url_spec() => repo_name,
@@ -171,12 +177,18 @@ impl<'a> Entry<'a> {
         }
     }
 
-    pub(crate) fn file_path_from_spec(spec: &[u8]) -> &[u8] {
-        let mut path = spec.strip_prefix(b"file:").unwrap_or(spec);
+    pub(crate) fn file_path_from_spec(spec: &[u8]) -> Box<[u8]> {
+        let written = spec.strip_prefix(b"file:").unwrap_or(spec);
+        let converted = from_portable(written);
+        // A tarball is stored as package.json spells it.
+        let mut path = match is_tarball(written) {
+            true => written,
+            false => &converted,
+        };
         while let Some(rest) = path.strip_prefix(b"./") {
             path = rest;
         }
-        strings::without_trailing_slash(path)
+        bun_paths::without_trailing_sep(path).into()
     }
 
     /// `https://registry.npmjs.org/@scope/name/-/name-1.0.0.tgz` -> `@scope/name`
@@ -227,7 +239,8 @@ impl<'a> Entry<'a> {
         self.resolved = Some(Cow::Borrowed(url));
     }
 
-    /// `npm:<name>@<range>` -> (name, range); the `@` of a scoped `<name>` is not the separator.
+    /// Splits `npm:<name>@<range>` into (name, range). The `@` of a scoped `<name>` isn't the
+    /// separator.
     pub(crate) fn parse_npm_alias(version: &[u8]) -> (&[u8], &[u8]) {
         let target = version.strip_prefix(b"npm:").unwrap_or(version);
         let scope_len = usize::from(target.starts_with(b"@"));
@@ -291,7 +304,10 @@ impl<'a> YarnLock<'a> {
                     let name = Entry::get_name_from_spec(spec);
                     let range = spec.get(name.len() + 1..).unwrap_or(b"");
                     if let Some(path) = range.strip_prefix(b"link:") {
-                        new_entry.link = Some(dependency::link_path_for_lockfile(path));
+                        // `link:./ui/` and `link:./ui` are the same package.
+                        let path = from_portable(path);
+                        let path = bun_paths::without_trailing_sep(&path);
+                        new_entry.link = Some(dependency::link_path_for_lockfile(path).into());
                         break;
                     }
                     // yarn treats a bare relative path the same as a `file:` path.
@@ -393,7 +409,7 @@ impl<'a> YarnLock<'a> {
             Default::default()
         } else {
             (
-                new_entry.file.unwrap_or_default(),
+                new_entry.file.as_deref().unwrap_or_default(),
                 new_entry.resolved.as_deref().unwrap_or_default(),
                 new_entry.commit.unwrap_or_default(),
             )
@@ -423,28 +439,24 @@ impl<'a> YarnLock<'a> {
     }
 }
 
-/// `<workspace_path>/package.json` (`None`: the root's), parsed the way `bun install` does.
+/// Parses `<workspace_path>/package.json` (the root's for `None`) the way `bun install` does.
 fn append_package_json(
     this: &mut Lockfile,
     manager: &mut PackageManager,
     log: &mut bun_ast::Log,
     workspace_path: Option<SemverString>,
 ) -> Result<LockfilePackage, Error> {
-    let mut path = AutoAbsPath::init_top_level_dir();
-    let _ = path.append(match &workspace_path {
-        Some(workspace_path) => workspace_path.slice(this.buffers.string_bytes.as_slice()),
-        None => b"",
-    });
-    let _ = path.append(b"package.json");
-    let (source, json) = match manager.workspace_package_json_cache.get_with_path(
-        log,
-        path.slice(),
-        Default::default(),
-    ) {
+    let mut path = Path::from_top_level_dir();
+    if let Some(workspace_path) = &workspace_path {
+        path.push(workspace_path.slice(this.buffers.string_bytes.as_slice()));
+    }
+    path.push(b"package.json");
+    let cache = &mut manager.workspace_package_json_cache;
+    let (source, json) = match cache.get_with_path(log, &path, Default::default()) {
         // Cloned because parsing the root's `workspaces` grows the cache holding this entry.
         GetJsonResult::Entry(entry) => (entry.source.clone(), entry.root),
         GetJsonResult::ReadErr(err) => {
-            let path = bstr::BStr::new(path.slice());
+            let path = bstr::BStr::new(path.as_bytes());
             let loc = bun_ast::Loc::EMPTY;
             log.add_error_fmt(
                 None,
@@ -465,7 +477,8 @@ fn append_package_json(
     Ok(this.append_package(&package)?)
 }
 
-/// Only the exact `name@range` key binds; an entry that merely satisfies it is another resolution.
+/// Only the exact `name@range` key binds. An entry that merely satisfies the range is a different
+/// resolution.
 fn bind_importer_dependency(
     this: &Lockfile,
     dep: &Dependency,
@@ -474,22 +487,24 @@ fn bind_importer_dependency(
     spec: &mut Vec<u8>,
 ) -> Option<PackageID> {
     let string_bytes = this.buffers.string_bytes.as_slice();
-    if dep.version.tag == dependency::Tag::Workspace {
-        let path = dep.version.workspace().slice(string_bytes);
+    if let dependency::Value::Workspace(workspace) = &dep.version.value {
+        let path = workspace.slice(string_bytes);
         return workspace_id_by_path.get(path).copied();
     }
-    // yarn never locked these peers; bind them the way loading a bun.lock does.
+    // Yarn never locked these peers, so bind them the way loading a bun.lock does.
     if dep.behavior.is_peer() {
         if dep.behavior.is_optional_peer() {
             // Bound by the hoister, as after a fresh resolve.
             return Some(install::INVALID_PACKAGE_ID);
         }
-        // Overrides are not consulted: yarn applied them to the entries the candidates come from.
+        // Overrides aren't consulted, because Yarn already applied them to the entries that the
+        // candidates come from.
         let range = this.catalogs.resolve_range(string_bytes, dep);
         let name_hash = lockfile::bun_lock::peer_candidate_name_hash(dep, range, string_bytes);
         let resolutions = this.packages.items_resolution();
         let index = &this.package_index;
-        // Nothing satisfies it: the highest version there is, as a fresh install's peer pass picks.
+        // Nothing satisfies it, so use the highest version there is, like the peer pass of a fresh
+        // install.
         let newest = || index.get(&name_hash)?.as_slice().first().copied();
         return lockfile::bun_lock::resolve_peer_dep_by_range(
             range,
@@ -503,9 +518,9 @@ fn bind_importer_dependency(
     }
     // yarn.lock spells a `file:` or `link:` path relative to yarn.lock. The parsed path matches
     // that; the literal in a workspace's package.json is relative to the workspace.
-    let (protocol, range) = match dep.version.tag {
-        dependency::Tag::Folder => (b"file:".as_slice(), dep.version.folder()),
-        dependency::Tag::Symlink => (b"link:".as_slice(), dep.version.symlink()),
+    let (protocol, range) = match &dep.version.value {
+        dependency::Value::Folder(folder) => (b"file:".as_slice(), folder),
+        dependency::Value::Symlink(symlink) => (b"link:".as_slice(), symlink),
         _ => (b"".as_slice(), &dep.version.literal),
     };
     spec.clear();
@@ -568,12 +583,12 @@ fn bind_importer_dependencies(
     unlocked
 }
 
-pub(crate) fn migrate_yarn_lockfile<'a>(
-    this: &'a mut Lockfile,
+pub(crate) fn migrate_yarn_lockfile(
+    this: &mut Lockfile,
     manager: &mut PackageManager,
     log: &mut bun_ast::Log,
     data: &[u8],
-) -> Result<LoadResult<'a>, Error> {
+) -> Result<LoadResult, Error> {
     // Yarn reads a file as v1 only when the marker is in the comment lines at its top.
     let is_berry = strings::contains(data, b"\n__metadata:") || data.starts_with(b"__metadata:");
     let has_v1_marker = match strings::index_of(data, b"# yarn lockfile v1") {
@@ -605,7 +620,9 @@ pub(crate) fn migrate_yarn_lockfile<'a>(
         if !dep.behavior.is_workspace() {
             continue;
         }
-        let workspace_path = *dep.version.workspace();
+        let dependency::Value::Workspace(workspace_path) = dep.version.value else {
+            continue;
+        };
         let workspace = append_package_json(this, manager, log, Some(workspace_path))?;
         workspace_id_by_path.put(
             workspace_path.slice(this.buffers.string_bytes.as_slice()),
@@ -640,8 +657,8 @@ pub(crate) fn migrate_yarn_lockfile<'a>(
                 break 'blk Resolution::init(ResolutionValue::Workspace(
                     sbuf!(this).append(base_name)?,
                 ));
-            } else if let Some(file) = entry.file {
-                if file.ends_with(b".tgz") || file.ends_with(b".tar.gz") {
+            } else if let Some(file) = entry.file.as_deref() {
+                if is_tarball(file) {
                     break 'blk Resolution::init(ResolutionValue::LocalTarball(
                         sbuf!(this).append(file)?,
                     ));
@@ -722,7 +739,7 @@ pub(crate) fn migrate_yarn_lockfile<'a>(
                     break 'blk Resolution::default();
                 }
 
-                // The bare URL a fresh install records; empty means the configured registry.
+                // The bare URL that a fresh install records. Empty means the configured registry.
                 let url = match resolved_url {
                     Some(resolved)
                         if !(resolved.starts_with(b"https://registry.yarnpkg.com/")
@@ -789,13 +806,12 @@ pub(crate) fn migrate_yarn_lockfile<'a>(
         if matches!(
             resolution.tag,
             crate::resolution::Tag::Folder | crate::resolution::Tag::Symlink
-        ) && let Some(folder) = entry.file.or(entry.link.as_deref())
+        ) && let Some(folder) = entry.file.as_deref().or(entry.link.as_deref())
             && let Some(path) = lockfile::join_top_level_dir(&[folder, b"package.json"])
-            && let GetJsonResult::Entry(json) = manager.workspace_package_json_cache.get_with_path(
-                log,
-                path.slice(),
-                Default::default(),
-            )
+            && let GetJsonResult::Entry(json) =
+                manager
+                    .workspace_package_json_cache
+                    .get_with_path(log, &path, Default::default())
         {
             let manifest = json.root;
             crate::migration::parse_manifest_bin(this, &mut package, &manifest)?;
@@ -814,7 +830,7 @@ pub(crate) fn migrate_yarn_lockfile<'a>(
         }
         // yarn.lock spells the path as package.json does, with or without `./`.
         // `bind_importer_dependency` looks it up in normalized form, so that form is added too.
-        if let Some(file) = entry.file {
+        if let Some(file) = entry.file.as_deref() {
             spec_to_package_id.put(&[entry.name, b"@file:", file].concat(), package_id)?;
         } else if let Some(link) = entry.link.as_deref() {
             spec_to_package_id.put(&[entry.name, b"@link:", link].concat(), package_id)?;
@@ -915,7 +931,6 @@ pub(crate) fn migrate_yarn_lockfile<'a>(
     )?;
 
     Ok(LoadResult::Ok(lockfile::LoadResultOk {
-        lockfile: this,
         migrated: lockfile::Migrated::Yarn,
         serializer_result: Default::default(),
         format: lockfile::LockfileFormat::Binary,

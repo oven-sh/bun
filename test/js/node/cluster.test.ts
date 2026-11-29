@@ -11,7 +11,10 @@ import {
   tempDirWithFiles,
   tls as tlsCerts,
 } from "harness";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
+import { text } from "node:stream/consumers";
 
 test.concurrent("cloneable and transferable equals", async () => {
   const dir = tempDirWithFiles("bun-test", {
@@ -451,6 +454,46 @@ if (cluster.isPrimary) {
   expect(stdout).toContain("listening workers: 2 distinct ports: 1");
 });
 
+// Every worker is woken for every connection. On Windows one that lost the race could wait inside accept().
+test("SCHED_NONE: the workers that do not get a connection go on running", async () => {
+  using dir = tempDir("cluster-shared-accept", {
+    "main.js": `
+const cluster = require("node:cluster");
+const net = require("node:net");
+const { once } = require("node:events");
+
+cluster.schedulingPolicy = cluster.SCHED_NONE;
+
+if (cluster.isPrimary) {
+  (async () => {
+    const workers = Array.from({ length: 2 }, () => cluster.fork());
+    const [[{ port }]] = await Promise.all(workers.map(worker => once(worker, "listening")));
+    for (let round = 0; round < 300; round++) {
+      const client = net.connect(port, "127.0.0.1");
+      await once(client, "connect");
+      const expected = client.localAddress + ":" + client.localPort;
+      const [seen] = await once(client, "data");
+      if (String(seen) !== expected) throw new Error(seen + " is not " + expected);
+      client.destroy();
+      await Promise.all(workers.map(worker => (worker.send("ping"), once(worker, "message"))));
+    }
+    console.log("done");
+    cluster.disconnect();
+  })();
+} else {
+  process.on("message", () => process.send("pong"));
+  net.createServer(socket => {
+    socket.on("error", () => {});
+    socket.end(socket.remoteAddress + ":" + socket.remotePort);
+  }).listen(0, "127.0.0.1");
+}
+`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: "done", exitCode: 0 });
+});
+
 test("SCHED_NONE: close() releases the shared handle so the worker can re-listen on the same port", async () => {
   using dir = tempDir("cluster-shared-relisten", {
     "main.ts": `
@@ -581,6 +624,50 @@ test("disconnect() on a cluster.Worker built around a plain object does not abor
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: "returned self: true", exitCode: 0 });
 });
+
+// cluster._getServer() copies every key of its options into the worker's queryServer message.
+// Node compares `ack` and `addressType` with ===, so each of these queries binds IPv4 and gets a handle.
+const malformedQueryFixture = `
+const cluster = require("node:cluster");
+const fs = require("node:fs");
+
+// Under SCHED_NONE the primary binds the address itself, which is where it reads addressType.
+cluster.schedulingPolicy = cluster.SCHED_NONE;
+
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  worker.on("message", reply => {
+    // If it were treated as a pipe (addressType -1), "127.0.0.1" would be a unix socket in the cwd.
+    console.log(JSON.stringify({ ...reply, unixSocket: fs.existsSync("127.0.0.1") }));
+    worker.kill();
+    process.exit(0);
+  });
+  worker.on("exit", (code, signal) => {
+    console.error("worker exited before the primary answered (" + code + ", " + signal + ")");
+    process.exit(1);
+  });
+} else {
+  const query = { address: "127.0.0.1", port: 0, addressType: 4, fd: -1, ...JSON.parse(process.env.MALFORMED) };
+  cluster._getServer({ once() {} }, query, (errno, handle) => {
+    process.send({ errno, handle: handle != null });
+  });
+}
+`;
+
+test.concurrent.each([{ ack: {} }, { addressType: {} }, { addressType: false }])(
+  "primary handles %j in a worker's queryServer message like node",
+  async malformed => {
+    using dir = tempDir("cluster-malformed-query", { "fixture.js": malformedQueryFixture });
+    const { stdout, stderr, exitCode } = await bunRun(joinP(String(dir), "fixture.js"), {
+      MALFORMED: JSON.stringify(malformed),
+    });
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ errno: 0, handle: true, unixSocket: false }),
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+);
 
 const listeningPayloadFixture = `
 const cluster = require("node:cluster");
@@ -932,21 +1019,19 @@ if (cluster.isPrimary) {
   },
 );
 
-test.skipIf(isWindows)("dgram worker releases a shared fd it failed to adopt", async () => {
-  using dir = tempDir("cluster-dgram-adopt-fail", {
+test.skipIf(isWindows)("dgram bind({ fd }) on a stream socket doesn't close the primary's server", async () => {
+  using dir = tempDir("cluster-dgram-stream-fd", {
     "main.ts": `
 const cluster = require("node:cluster");
 const dgram = require("node:dgram");
 const net = require("node:net");
 
 if (cluster.isPrimary) {
-  // A stream socket passes the primary's fd check but cannot be adopted as a dgram socket in the worker.
   const tcp = net.createServer().listen(0, "127.0.0.1", () => {
     const { port } = tcp.address();
     const worker = cluster.fork();
     worker.on("message", m => {
       console.log("worker error code:", m.code);
-      // Refused once both processes closed their copy; a leaked copy in either keeps the socket accepting.
       const probe = net.connect(port, "127.0.0.1");
       probe.on("connect", () => { console.log("probe: connected"); probe.destroy(); finish(); });
       probe.on("error", err => { console.log("probe:", err.code); finish(); });
@@ -976,7 +1061,109 @@ if (cluster.isPrimary) {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr }).toEqual({
-    stdout: "worker error code: EINVAL\nprobe: ECONNREFUSED",
+    stdout: "worker error code: EINVAL\nprobe: connected",
+    stderr: "",
+  });
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)("dgram worker releases a shared fd it failed to adopt", async () => {
+  using dir = tempDir("cluster-dgram-adopt-fail", {
+    "main.ts": `
+const cluster = require("node:cluster");
+const dgram = require("node:dgram");
+const fs = require("node:fs");
+
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  worker.on("message", m => {
+    console.log("worker error code:", m.code);
+    // The port is free once both processes have closed their copy.
+    const probe = dgram.createSocket("udp4");
+    probe.on("listening", () => { console.log("probe: listening"); probe.close(finish); });
+    probe.on("error", err => { console.log("probe:", err.code); finish(); });
+    probe.bind(Number(process.env.PORT), "127.0.0.1");
+  });
+  function finish() {
+    worker.kill();
+    worker.on("exit", () => process.exit(0));
+  }
+} else {
+  // A worker can adopt any datagram socket the primary shares, so point the handle at a regular file to make it fail.
+  const getServer = cluster._getServer;
+  cluster._getServer = (socket, options, callback) =>
+    getServer(socket, options, (err, handle) => {
+      if (handle) handle.sharedFd = fs.openSync(__filename, "r");
+      callback(err, handle);
+    });
+  const socket = dgram.createSocket("udp4");
+  socket.on("listening", () => process.send({ code: "listening" }));
+  socket.on("error", err => process.send({ code: err.code }));
+  socket.bind({ fd: 3 });
+}
+`,
+  });
+  const udp = await Bun.udpSocket({ hostname: "127.0.0.1", port: 0 });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.ts"],
+    env: { ...bunEnv, PORT: String(udp.port) },
+    cwd: String(dir),
+    // Becomes fd 3 in the primary.
+    stdio: ["ignore", "pipe", "pipe", (udp as typeof udp & { fd: number }).fd],
+  });
+  // Close this process's copy, which would otherwise keep the port bound.
+  udp.close();
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr }).toEqual({
+    stdout: "worker error code: ENOTSOCK\nprobe: listening",
+    stderr: "",
+  });
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)("a second listen({ fd }) on an fd that a handle already owns fails with EEXIST", async () => {
+  using dir = tempDir("cluster-fd-held", {
+    "main.ts": `
+const cluster = require("node:cluster");
+const fs = require("node:fs");
+const net = require("node:net");
+
+cluster.schedulingPolicy = cluster.SCHED_NONE;
+
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  worker.on("message", second => {
+    console.log("second listen:", second);
+    try {
+      fs.fstatSync(3);
+      console.log("primary's fd: open");
+    } catch (err) {
+      console.log("primary's fd:", err.code);
+    }
+    worker.kill();
+    worker.on("exit", () => process.exit(0));
+  });
+} else {
+  net.createServer().listen({ fd: 3 }, () => {
+    const second = net.createServer();
+    second.on("listening", () => process.send("listening"));
+    second.on("error", err => process.send(err.code));
+    second.listen({ fd: 3 });
+  });
+}
+`,
+  });
+  using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    // Becomes fd 3 in the primary.
+    stdio: ["ignore", "pipe", "pipe", (listener as typeof listener & { fd: number }).fd],
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr }).toEqual({
+    stdout: "second listen: EEXIST\nprimary's fd: open",
     stderr: "",
   });
   expect(exitCode).toBe(0);
@@ -1386,5 +1573,72 @@ test.concurrent("require('cluster') does not throw when NODE_UNIQUE_ID is set af
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr }).toEqual({ stdout: "loaded\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
+// The test writes the wire format of a POSIX socket to the channel. Windows frames what goes through its pipe.
+test.concurrent.skipIf(isWindows)("the channel closes while a worker replays the messages it queued", async () => {
+  using dir = tempDir("cluster-close-in-replay", {
+    "empty.js": "",
+    "index.js": `
+      process.on("message", () => {
+        process.on("internalMessage", ({ act }) => {
+          console.log(act);
+          if (act !== "second") return;
+          const { promise, resolve } = Promise.withResolvers();
+          process.once("disconnect", resolve);
+          // Bun.build() runs the event loop until the setup() of a plugin has settled.
+          Bun.build({ entrypoints: ["./empty.js"], plugins: [{ name: "wait", setup: () => promise }] });
+        });
+        require("node:cluster");
+        console.log("replayed");
+      });
+    `,
+  });
+  const proc = spawn(bunExe(), ["index.js"], {
+    env: { ...bunEnv, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "json", NODE_UNIQUE_ID: "1" },
+    cwd: String(dir),
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+  });
+  try {
+    const channel = proc.stdio[3] as net.Socket;
+    // ECONNRESET if the worker crashes, which its output says better.
+    channel.on("error", () => {}).resume();
+    channel.write('\x02{"act":"disconnect"}\n\x02{"act":"second"}\n\x02{"act":"third"}\n"load node:cluster"\n');
+    const [stdout, stderr, exit] = await Promise.all([text(proc.stdout!), text(proc.stderr!), once(proc, "exit")]);
+    expect({ stdout, stderr }).toEqual({ stdout: "disconnect\nsecond\nreplayed\n", stderr: "" });
+    expect(exit).toEqual([0, null]);
+  } finally {
+    proc.kill();
+  }
+});
+
+test.concurrent("a Worker thread that sets up node:cluster does not take the messages of its process", async () => {
+  using dir = tempDir("cluster-in-worker-thread", {
+    "index.js": `
+      const { Worker, isMainThread } = require("node:worker_threads");
+      const cluster = require("node:cluster");
+      if (!isMainThread) {
+        cluster._setupWorker();
+      } else if (cluster.isPrimary) {
+        const worker = cluster.fork();
+        worker.on("listening", () => worker.disconnect());
+        worker.on("exit", (code, signal) => console.log("exit", code, signal));
+      } else {
+        new Worker(__filename, { env: { ...process.env, NODE_UNIQUE_ID: "1" } }).on("exit", () => {
+          require("node:net").createServer().listen(0, "127.0.0.1", () => console.log("listening"));
+        });
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--no-orphans", "index.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "listening\nexit 0 null\n", stderr: "" });
   expect(exitCode).toBe(0);
 });

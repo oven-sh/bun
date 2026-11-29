@@ -1,13 +1,15 @@
 //! Finds the files to lint: ESLint's `findFiles`.
 //!
-//! An argument is a file, a directory or a pattern. A file is taken as it is. A directory stands
-//! for everything in it that the configuration has `files` for. Directories are listed on all
-//! threads, one level of the tree at a time, and one that the configuration ignores is not entered.
+//! An argument is a file, a directory or a pattern. A file is used as is. A directory means everything in it that the
+//! configuration has `files` for. Directories are listed on all threads, one level of the tree at a time, and a
+//! directory the configuration ignores isn't entered.
 
 use crate::configs::{Flavor, Loaded, Loader, inherit_frameworks, read_frameworks};
 use crate::embedded::Framework;
+use crate::fmt::Exclusions;
 use crate::gitignore::{self, Files};
 use crate::run::{Environment, Fatal, Pool};
+use crate::walk::{AwaitTurn, walk};
 use crate::{Linter, fs, paths};
 use bun_core::strings;
 use bun_lint::glob::{Minimatch, MinimatchOptions};
@@ -17,10 +19,11 @@ use bun_lint::linter::{FileConfig, ResolvedConfig};
 use bun_lint::modules::Listed;
 use bun_lint::rule::Frameworks;
 use bun_threading::Guarded;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
-/// What the configuration says about a file: ESLint's `getConfigStatus`.
+/// A file's status under the configuration: ESLint's `getConfigStatus`.
 #[derive(Clone)]
 pub(crate) enum Status {
     Matched(Arc<ResolvedConfig>),
@@ -40,22 +43,22 @@ impl From<FileConfig> for Status {
     }
 }
 
-/// A file to lint, or one that is named on the command line and is not linted.
+/// A file to lint, or one that was passed on the command line but isn't linted.
 pub(crate) struct Target {
     pub(crate) path: Vec<u8>,
-    /// In bytes, when it was found.
+    /// Size in bytes when it was found.
     pub(crate) size: u64,
     pub(crate) loaded: Arc<Loaded>,
     pub(crate) status: Status,
 }
 
 impl Target {
-    /// What kind of file with scripts in it this is, if these are what is linted.
+    /// Its [`Framework`], if its embedded scripts are what gets linted.
     pub(crate) fn framework(&self) -> Option<Framework> {
         self.loaded.framework(&self.path)
     }
 
-    /// How it is linted.
+    /// How it's linted.
     pub(crate) fn route(&self) -> Route {
         match &self.status {
             Status::Matched(config) => self.loaded.routes(config, &self.path),
@@ -64,7 +67,7 @@ impl Target {
     }
 }
 
-/// A pattern, relative to the directory that is searched.
+/// A pattern, relative to the directory being searched.
 enum Matcher {
     /// `**`
     Everything,
@@ -76,11 +79,14 @@ impl Matcher {
         match relative {
             b"**" => Matcher::Everything,
             relative => {
-                let dot = true;
+                // `src/!(a).js` is searched for as `!(a).js`. Without `nonegate`, minimatch would read that as the
+                // negation of `(a).js`.
+                let (dot, nonegate) = (true, true);
                 Matcher::Pattern(Minimatch::with(
                     relative,
                     MinimatchOptions {
                         dot,
+                        nonegate,
                         ..MinimatchOptions::default()
                     },
                 ))
@@ -88,7 +94,7 @@ impl Matcher {
         }
     }
 
-    /// Whether something in the directory can match.
+    /// True if something in the directory could match.
     fn matches_partially(&self, relative: &[u8]) -> bool {
         match self {
             Matcher::Everything => true,
@@ -108,39 +114,42 @@ impl Matcher {
 struct Wanted {
     /// Absolute.
     pattern: Vec<u8>,
-    /// As it is written.
+    /// As written.
     raw: Vec<u8>,
-    /// It is a pattern. ESLint 8 lints all that one matches, and of a directory what it has `files` for.
+    /// True if it's a pattern. ESLint 8 lints everything a pattern matches, but in a directory only what it has `files`
+    /// for.
     is_glob: bool,
 }
 
-/// ESLint's `GlobSearch`, with the directory.
+/// ESLint's `GlobSearch`, plus the directory.
 struct Search {
     base_path: Vec<u8>,
-    /// [`dotfiles_for`] the arguments.
+    /// [`dotfiles_for`] of the arguments.
     dotfiles: Dotfiles,
     patterns: Vec<Wanted>,
 }
 
-/// `dotfilesPattern` of ESLint 8: whether a name in `argument` starts with a dot, and is neither `.` nor `..`.
+/// ESLint 8's `dotfilesPattern`: checks whether a path segment in `argument` starts with a dot and is neither `.` nor
+/// `..`.
 fn dotfiles_for(argument: &[u8]) -> Dotfiles {
-    let is_one = |name: &[u8]| matches!(name, [b'.', next, ..] if !matches!(next, b'.' | b'\\'));
-    match strings::split(argument, b"/").any(is_one) {
+    let is_dotfile =
+        |name: &[u8]| matches!(name, [b'.', next, ..] if !matches!(next, b'.' | b'\\'));
+    match strings::split(argument, b"/").any(is_dotfile) {
         true => Dotfiles::Linted,
         false => Dotfiles::AsConfigured,
     }
 }
 
-/// A directory on the way from where a search starts to one that is listed.
-struct Way {
-    /// Its path without links.
+/// A directory on the path from a search's starting directory to a listed directory.
+struct Trail {
+    /// Its real path, with symlinks resolved.
     real: Vec<u8>,
-    /// The one that it was found in. `None`: the search starts here.
-    above: Option<Arc<Way>>,
+    /// The directory it was found in. `None` if the search starts here.
+    above: Option<Arc<Trail>>,
 }
 
-impl Way {
-    /// Whether the directory at `real`, a path without links, is on the way.
+impl Trail {
+    /// True if the directory at the real path `real` is on this path.
     fn has(&self, real: &[u8]) -> bool {
         std::iter::successors(Some(self), |it| it.above.as_deref()).any(|it| it.real == real)
     }
@@ -149,18 +158,18 @@ impl Way {
 /// A directory to list.
 struct Directory {
     path: Vec<u8>,
-    way: Arc<Way>,
-    /// From the directory that is searched. Empty for that one.
+    trail: Arc<Trail>,
+    /// Relative to the directory being searched. Empty for that directory.
     relative: Vec<u8>,
-    /// The configuration of the directory that it is in or, for the one that is searched, its own.
+    /// Its parent directory's configuration or, for the directory being searched, its own.
     inherited: Arc<Loaded>,
-    /// What `inherited` sees of its entries, if that is known.
+    /// `inherited`'s [`Seen`] for this directory, if it's already known.
     seen: Option<Seen>,
-    /// The ignore files above it or, for the one that is searched, also those in it. They are only
-    /// read where they count.
+    /// The ignore files in its parent directories and, for the directory being searched, also its own. They're only
+    /// read where they apply.
     ignores: Files,
-    /// `inherited` ignores it. It is only read for the configuration files of oxlint in it and below it, each of which is asked
-    /// alone about what it is nearest to.
+    /// True if `inherited` ignores it. It's then only read for the oxlint configuration files in and below it, each of
+    /// which is the only config consulted for the files it's nearest to.
     is_hidden: bool,
     /// [`Loader::detect_frameworks`] of the parent directory, or of the directory itself if it's the search root.
     frameworks: Frameworks,
@@ -177,7 +186,7 @@ fn no_files_found(pattern: &[u8]) -> Fatal {
     )
 }
 
-/// What `fs.statSync(path)` of Node throws.
+/// The error Node's `fs.statSync(path)` throws.
 fn cannot_follow(code: &str, label: &str, path: &[u8]) -> Fatal {
     let path = paths::to_native(path.to_vec());
     let parts = [
@@ -191,8 +200,8 @@ fn cannot_follow(code: &str, label: &str, path: &[u8]) -> Fatal {
     Fatal(parts.concat())
 }
 
-/// `statSafeSync` of ESLint 8: `None` where nothing is at `path`.
-fn thrown_by_eslint_8(error: &bun_sys::Error, path: &[u8]) -> Option<Fatal> {
+/// ESLint 8's `statSafeSync`: `None` if nothing exists at `path`.
+fn eslint_8_stat_error(error: &bun_sys::Error, path: &[u8]) -> Option<Fatal> {
     let (code, label) = error.uv_code_label()?;
     (error.get_errno() != bun_sys::E::ENOENT).then(|| cannot_follow(code, label, path))
 }
@@ -221,7 +230,7 @@ If you do want to lint these files, explicitly list one or more of the files fro
     Fatal(bun_core::strings::replace_owned(text, b"$", pattern))
 }
 
-/// ESLint's `globMatch`: whether any file at all matches.
+/// ESLint's `globMatch`: true if any file at all matches.
 fn matches_any_file(base_path: &[u8], matcher: &Matcher) -> bool {
     let mut pending = vec![(base_path.to_vec(), Vec::new())];
     while let Some((path, relative)) = pending.pop() {
@@ -243,31 +252,29 @@ fn matches_any_file(base_path: &[u8], matcher: &Matcher) -> bool {
     false
 }
 
-/// ESLint's `globSearch`. Adds the files to `found`. Returns the index of the first pattern that
-/// has matched no file with a configuration.
+/// ESLint's `globSearch`. Adds the files to `found`. Returns the index of the first pattern that didn't match any file
+/// with a configuration.
 fn search(
     loader: &Loader,
     pool: &Pool,
     search: &Search,
+    exclusions: &Exclusions,
     are_all_in_repositories: &(dyn Fn() -> bool + Sync),
     found: &mut Vec<Target>,
 ) -> Result<Option<usize>, Fatal> {
     let matchers: Vec<Matcher> = (search.patterns.iter())
         .map(|it| Matcher::new(&paths::relative(&search.base_path, &it.pattern)))
         .collect();
-    let takes_everything = (matchers.iter()).all(|it| matches!(it, Matcher::Everything));
+    let matches_everything = (matchers.iter()).all(|it| matches!(it, Matcher::Everything));
     let dotfiles = search.dotfiles;
     let is_matched: Vec<AtomicBool> = matchers.iter().map(|_| AtomicBool::new(false)).collect();
     let registry = loader.linter.registry();
-    let (mut all_found, mut failure) = (
-        Guarded::new(std::mem::take(found)),
-        Guarded::new(None::<Fatal>),
-    );
-    let mut level = Vec::new();
+    let mut all_found = Guarded::new(std::mem::take(found));
+    let mut first = None;
     if fs::kind(&search.base_path) == Some(fs::Kind::Directory) {
         let inherited = loader.for_directory(&search.base_path)?;
-        // From here on, a directory is only listed if it is not ignored.
-        // ESLint lists where it starts, whatever it is: the base path can be further down.
+        // From here on, a directory is only listed if it isn't ignored. ESLint always lists the starting directory,
+        // because the base path can be further down.
         let is_hidden = (inherited.config).is_directory_ignored(&search.base_path, dotfiles)
             && !inherited.config.is_outside(&search.base_path);
         let name = paths::basename(&search.base_path);
@@ -276,12 +283,12 @@ fn search(
                 loader.ignore_files_at(&search.base_path, &inherited, are_all_in_repositories)
         {
             let real = fs::real_path(&search.base_path);
-            if loader.notes_tsconfigs() {
+            if loader.collects_tsconfigs() {
                 (loader.searched_from.lock()).push(search.base_path.clone());
             }
-            level.push(Directory {
+            first = Some(Directory {
                 path: search.base_path.clone(),
-                way: Arc::new(Way {
+                trail: Arc::new(Trail {
                     real: real.unwrap_or_else(|| search.base_path.clone()),
                     above: None,
                 }),
@@ -294,206 +301,191 @@ fn search(
             });
         }
     }
-    while !level.is_empty() && failure.lock().is_none() {
-        let mut next = Guarded::new(Vec::new());
-        pool.for_each(level.len(), 1, &|index| {
-            let directory = &level[index];
-            let Some(mut listing) = fs::list(&directory.path) else {
-                return;
-            };
-            let entries = std::mem::take(&mut listing.entries);
-            if loader.notes_tsconfigs() {
-                // One that an ignore file names counts for TypeScript as any other. Who takes them knows whether the
-                // case of a name counts here.
-                let names = [&b"tsconfig.json"[..], b"jsconfig.json"];
-                let files = entries.iter().filter(|it| !it.is_directory);
-                for file in
-                    files.filter(|it| names.iter().any(|name| it.name.eq_ignore_ascii_case(name)))
-                {
-                    (loader.tsconfigs.lock()).push(paths::join(&directory.path, &file.name));
-                }
+    let visit = |directory: &Directory, await_turn: AwaitTurn<'_>| {
+        let Some(mut listing) = fs::list(&directory.path) else {
+            return Ok(Vec::new());
+        };
+        let entries = std::mem::take(&mut listing.entries);
+        if loader.collects_tsconfigs() {
+            // TypeScript reads one even if an ignore file excludes it. The consumer knows whether file names are
+            // case-sensitive here.
+            let names = [&b"tsconfig.json"[..], b"jsconfig.json"];
+            let files = entries.iter().filter(|it| !it.is_directory);
+            for file in
+                files.filter(|it| names.iter().any(|name| it.name.eq_ignore_ascii_case(name)))
+            {
+                await_turn();
+                (loader.tsconfigs.lock()).push(paths::join(&directory.path, &file.name));
             }
-            let own = match directory.relative.is_empty() {
-                true => Ok(Arc::clone(&directory.inherited)),
-                false => {
-                    let files = entries
-                        .iter()
-                        .filter(|it| !it.is_directory)
-                        .map(|it| &it.name[..]);
-                    loader.for_listed_directory(&directory.path, files, &directory.inherited)
-                }
-            };
-            let own = match own {
-                Ok(own) => own,
-                Err(error) => {
-                    failure.lock().get_or_insert(error);
-                    return;
-                }
-            };
-            // ESLint asks for the configuration of whatever is not a directory, whatever it is called.
-            let lacks_file = loader.lacks_file_of_eslint(&own);
-            if lacks_file && let Some(file) = entries.iter().find(|it| !it.is_directory) {
-                let path = paths::join(&directory.path, &file.name);
-                failure.lock().get_or_insert(config_file_missing(&path));
-                return;
-            }
-            let is_hidden = directory.is_hidden && Arc::ptr_eq(&own, &directory.inherited);
-            // The listing already tells us whether there's a package.json, so most directories inherit the answer.
-            let has_package = || entries.iter().any(|it| it.name == b"package.json");
-            let detects = !directory.relative.is_empty() && own.flavor == Flavor::BuiltIn;
-            let decides = detects && has_package();
-            let own_frameworks = decides.then(|| read_frameworks(&directory.path)).flatten();
-            let is_repository_root = detects
-                && entries
+        }
+        let own = match directory.relative.is_empty() {
+            true => Arc::clone(&directory.inherited),
+            false => {
+                let files = entries
                     .iter()
-                    .any(|it| matches!(&it.name[..], b".git" | b".jj"));
-            let frameworks =
-                inherit_frameworks(directory.frameworks, own_frameworks, is_repository_root);
-            let reads_ignore_files = loader.reads_ignore_files(&own);
-            let mut ignores = directory.ignores.clone();
-            if reads_ignore_files && !loader.reads_ignore_files(&directory.inherited) {
-                // They start to count here.
-                match loader.ignore_files_at(&directory.path, &own, are_all_in_repositories) {
-                    Some(own) => ignores = own,
-                    None => return,
-                }
-            } else if reads_ignore_files && !directory.relative.is_empty() {
-                let has = |name: &[u8]| entries.iter().any(|it| it.name == name);
-                ignores = ignores.and_in(&directory.path, loader.ignore_file_name(&own), has);
+                    .filter(|it| !it.is_directory)
+                    .map(|it| &it.name[..]);
+                let inherited = &directory.inherited;
+                loader.for_listed_directory(&directory.path, files, inherited, await_turn)?
             }
-            let (mut files, mut directories) = (Vec::new(), Vec::new());
-            let seen = match &directory.seen {
-                Some(seen) if Arc::ptr_eq(&own, &directory.inherited) => seen,
-                _ => &own.config.see(&directory.path),
-            };
-            let within = own.config.within(&directory.path, seen);
-            let mut within = within.with_frameworks(frameworks);
-            for mut entry in entries {
-                let path = paths::join(&directory.path, &entry.name);
-                let (mut real, mut is_loop) = (None, false);
-                // ESLint takes a link for a file, and sees what it is when it reads it. ESLint 8 and oxlint ask where it leads,
-                // and go there. As for the crate `ignore`, with which oxlint walks, a loop is a link to one of the directories
-                // on the way from where the search starts.
-                if entry.is_link && own.flavor != Flavor::Eslint {
-                    match fs::end_of_link(&path) {
-                        Ok(Some(fs::Kind::Directory)) => {
-                            let Some(end) = fs::real_path(&path) else {
-                                continue;
-                            };
-                            is_loop = directory.way.has(&end);
-                            if is_loop && own.flavor != Flavor::EslintRc {
-                                continue;
-                            }
-                            (real, entry.is_directory) = (Some(end), true);
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            // Whatever the link is called.
-                            if own.flavor == Flavor::EslintRc
-                                && let Some(thrown) = thrown_by_eslint_8(&error, &path)
-                            {
-                                failure.lock().get_or_insert(thrown);
-                                return;
-                            }
-                            // It leads nowhere, and is passed over.
+        };
+        // ESLint looks up the configuration for anything that isn't a directory, whatever its name.
+        let lacks_file = loader.lacks_eslint_config_file(&own);
+        if lacks_file && let Some(file) = entries.iter().find(|it| !it.is_directory) {
+            let path = paths::join(&directory.path, &file.name);
+            return Err(config_file_missing(&path));
+        }
+        let is_hidden = directory.is_hidden && Arc::ptr_eq(&own, &directory.inherited);
+        // The listing already tells us whether there's a package.json, so most directories inherit the answer.
+        let has_package = || entries.iter().any(|it| it.name == b"package.json");
+        let detects = !directory.relative.is_empty() && own.flavor == Flavor::BuiltIn;
+        let decides = detects && has_package();
+        let own_frameworks = decides.then(|| read_frameworks(&directory.path)).flatten();
+        let is_repository_root = detects
+            && entries
+                .iter()
+                .any(|it| matches!(&it.name[..], b".git" | b".jj"));
+        let frameworks =
+            inherit_frameworks(directory.frameworks, own_frameworks, is_repository_root);
+        let reads_ignore_files = loader.reads_ignore_files(&own);
+        let mut ignores = directory.ignores.clone();
+        if reads_ignore_files && !loader.reads_ignore_files(&directory.inherited) {
+            // Ignore files start to apply here.
+            match loader.ignore_files_at(&directory.path, &own, are_all_in_repositories) {
+                Some(own) => ignores = own,
+                None => return Ok(Vec::new()),
+            }
+        } else if reads_ignore_files && !directory.relative.is_empty() {
+            let has = |name: &[u8]| entries.iter().any(|it| it.name == name);
+            ignores = ignores.and_in(&directory.path, loader.ignore_file_name(&own), has);
+        }
+        let (mut files, mut directories) = (Vec::new(), Vec::new());
+        let seen = match &directory.seen {
+            Some(seen) if Arc::ptr_eq(&own, &directory.inherited) => seen,
+            _ => &own.config.see(&directory.path),
+        };
+        let within = own.config.within(&directory.path, seen);
+        let mut within = within.with_frameworks(frameworks);
+        for mut entry in entries {
+            let path = paths::join(&directory.path, &entry.name);
+            let (mut real, mut is_loop) = (None, false);
+            // ESLint treats a link as a file, and finds out what it is when it reads it. ESLint 8 and oxlint
+            // resolve the link and follow it. As in the `ignore` crate, which oxlint walks with, a loop is a link
+            // to one of the directories on the path from the search's starting directory.
+            if entry.is_link && own.flavor != Flavor::Eslint {
+                match fs::link_target_kind(&path) {
+                    Ok(Some(fs::Kind::Directory)) => {
+                        let Some(end) = fs::real_path(&path) else {
+                            continue;
+                        };
+                        is_loop = directory.trail.has(&end);
+                        if is_loop && own.flavor != Flavor::EslintRc {
                             continue;
                         }
+                        (real, entry.is_directory) = (Some(end), true);
                     }
-                }
-                if reads_ignore_files && ignores.is_ignored(&path, entry.is_directory) {
-                    continue;
-                }
-                let relative = match directory.relative.is_empty() {
-                    _ if !entry.is_directory && takes_everything => Vec::new(),
-                    true => entry.name.clone(),
-                    false => paths::join(&directory.relative, &entry.name),
-                };
-                if entry.is_directory {
-                    if !matchers.iter().any(|it| it.matches_partially(&relative)) {
-                        continue;
-                    }
-                    let cwd = &loader.environment().cwd[..];
-                    let is_hidden = is_hidden
-                        || within.is_directory_ignored(&path, dotfiles)
-                        || lacks_file && !paths::is_at_or_inside(cwd, &path);
-                    if !is_hidden || loader.looks_for_configurations_in(&own, &entry.name) {
-                        // ESLint 8 goes round until the system has had enough.
-                        if is_loop {
-                            let label = "too many symbolic links encountered";
-                            failure
-                                .lock()
-                                .get_or_insert(cannot_follow("ELOOP", label, &path));
-                            return;
+                    Ok(_) => {}
+                    Err(error) => {
+                        // ESLint 8 throws regardless of the link's name.
+                        if own.flavor == Flavor::EslintRc
+                            && let Some(thrown) = eslint_8_stat_error(&error, &path)
+                        {
+                            return Err(thrown);
                         }
-                        let real =
-                            real.unwrap_or_else(|| paths::join(&directory.way.real, &entry.name));
-                        directories.push(Directory {
-                            seen: Some(within.see_below(&path)),
-                            path,
-                            way: Arc::new(Way {
-                                real,
-                                above: Some(Arc::clone(&directory.way)),
-                            }),
-                            relative,
-                            inherited: Arc::clone(&own),
-                            ignores: ignores.clone(),
-                            is_hidden,
-                            frameworks,
-                        });
-                    }
-                    continue;
-                }
-                if is_hidden {
-                    continue;
-                }
-                // What the configuration says about a file in a directory, and about one that a pattern of ESLint 8 selects.
-                let (mut config, mut selected) = (None, None);
-                let wanted = matchers.iter().zip(&search.patterns).zip(&is_matched);
-                for ((matcher, wanted), is_matched) in wanted {
-                    let selects = wanted.is_glob && own.flavor == Flavor::EslintRc;
-                    let config = if selects { &mut selected } else { &mut config };
-                    // The rest only matters as long as it is not known to match something.
-                    if (config.is_some() && is_matched.load(Ordering::Relaxed))
-                        || !matcher.matches(&relative)
-                    {
+                        // A dangling link is skipped.
                         continue;
                     }
-                    let config = config
-                        .get_or_insert_with(|| within.get(registry, &path, dotfiles, selects));
-                    if matches!(config, FileConfig::Matched(_)) {
-                        is_matched.store(true, Ordering::Relaxed);
-                    }
                 }
-                if let Some(FileConfig::Matched(config)) = selected.or(config)
-                    && let Some(size) = listing.size_of(&entry.name)
-                {
-                    files.push(Target {
+            }
+            if reads_ignore_files && ignores.is_ignored(&path, entry.is_directory) {
+                continue;
+            }
+            if exclusions.matches(&loader.environment().cwd, &path) {
+                continue;
+            }
+            let relative = match directory.relative.is_empty() {
+                _ if !entry.is_directory && matches_everything => Vec::new(),
+                true => entry.name.clone(),
+                false => paths::join(&directory.relative, &entry.name),
+            };
+            if entry.is_directory {
+                if !matchers.iter().any(|it| it.matches_partially(&relative)) {
+                    continue;
+                }
+                let cwd = &loader.environment().cwd[..];
+                let is_hidden = is_hidden
+                    || within.is_directory_ignored(&path, dotfiles)
+                    || lacks_file && !paths::is_at_or_inside(cwd, &path);
+                if !is_hidden || loader.looks_for_configurations_in(&own, &entry.name) {
+                    // ESLint 8 keeps following the loop until the system returns ELOOP.
+                    if is_loop {
+                        let label = "too many symbolic links encountered";
+                        return Err(cannot_follow("ELOOP", label, &path));
+                    }
+                    let real =
+                        real.unwrap_or_else(|| paths::join(&directory.trail.real, &entry.name));
+                    directories.push(Directory {
+                        seen: Some(within.see_child(&path)),
                         path,
-                        size,
-                        loaded: Arc::clone(&own),
-                        status: Status::Matched(config),
+                        trail: Arc::new(Trail {
+                            real,
+                            above: Some(Arc::clone(&directory.trail)),
+                        }),
+                        relative,
+                        inherited: Arc::clone(&own),
+                        ignores: ignores.clone(),
+                        is_hidden,
+                        frameworks,
                     });
                 }
+                continue;
             }
-            if !files.is_empty() {
-                all_found.lock().append(&mut files);
+            if is_hidden {
+                continue;
             }
-            if !directories.is_empty() {
-                next.lock().append(&mut directories);
+            // The file's configuration as a file in a directory, and as a file selected by an ESLint 8 pattern.
+            let (mut config, mut selected) = (None, None);
+            let wanted = matchers.iter().zip(&search.patterns).zip(&is_matched);
+            for ((matcher, wanted), is_matched) in wanted {
+                let selects = wanted.is_glob && own.flavor == Flavor::EslintRc;
+                let config = if selects { &mut selected } else { &mut config };
+                // The rest only matters until the pattern is known to match something.
+                if (config.is_some() && is_matched.load(Ordering::Relaxed))
+                    || !matcher.matches(&relative)
+                {
+                    continue;
+                }
+                let config =
+                    config.get_or_insert_with(|| within.get(registry, &path, dotfiles, selects));
+                if matches!(config, FileConfig::Matched(_)) {
+                    is_matched.store(true, Ordering::Relaxed);
+                }
             }
-        });
-        level = std::mem::take(next.get_mut());
-    }
+            if let Some(FileConfig::Matched(config)) = selected.or(config)
+                && let Some(size) = listing.size_of(&entry.name)
+            {
+                files.push(Target {
+                    path,
+                    size,
+                    loaded: Arc::clone(&own),
+                    status: Status::Matched(config),
+                });
+            }
+        }
+        if !files.is_empty() {
+            all_found.lock().append(&mut files);
+        }
+        Ok(directories)
+    };
+    let walked = first.map_or(Ok(()), |first| walk(pool, first, &visit));
     *found = std::mem::take(all_found.get_mut());
-    match failure.get_mut().take() {
-        Some(error) => Err(error),
-        None => Ok(is_matched.iter().position(|it| !it.load(Ordering::Relaxed))),
-    }
+    walked?;
+    Ok(is_matched.iter().position(|it| !it.load(Ordering::Relaxed)))
 }
 
-/// What `new FileEnumerator({ extensions }).iterateFiles(patterns)` of ESLint 8 and 9 yields: from the working directory, by the
-/// configuration files of ESLint 8, whatever configures the run and whatever its command line says. Sorted by path. `Err`: the
-/// message of what it throws.
+/// Returns what ESLint 8 and 9's `new FileEnumerator({ extensions }).iterateFiles(patterns)` yields. It searches from
+/// the working directory using ESLint 8's configuration files, regardless of the run's own configuration and command
+/// line. Sorted by path. `Err` has the message of the error it throws.
 pub(crate) fn list_as_eslint_8(
     (linter, environment, js_plugins): (&Linter, &Environment, &Host),
     pool: &Pool,
@@ -504,13 +496,13 @@ pub(crate) fn list_as_eslint_8(
         ext: Some(extensions.iter().map(|it| it.to_vec()).collect()),
         ..Default::default()
     };
-    let loader = Loader::of_eslint_8(linter, &options, environment, js_plugins);
+    let loader = Loader::for_eslint_8(linter, &options, environment, js_plugins);
     let patterns: Vec<Vec<u8>> = patterns.iter().map(|it| it.to_vec()).collect();
     let mut targets = find_files(&loader, pool, &patterns, true).map_err(|error| error.0)?;
     bun_lint::utils::sort::sort_by(&mut targets, |a, b| a.path.cmp(&b.path));
     // `ConfigurationNotFoundError`
     let mut directories = targets.iter().map(|it| paths::dirname(&it.path));
-    let has_none = |it: &&[u8]| !paths::ancestors(it).any(crate::eslintrc::has_one);
+    let has_none = |it: &&[u8]| !paths::ancestors(it).any(crate::eslintrc::has_eslintrc_file);
     if let Some(directory) = directories.find(has_none) {
         return Err([b"No ESLint configuration found in ", directory, b"."].concat());
     }
@@ -528,8 +520,38 @@ pub(crate) fn list_as_eslint_8(
     Ok(listed.collect())
 }
 
-/// ESLint's `findFiles`. `patterns`: the arguments. The files are in no particular order, and
-/// each is there once.
+/// Splits the arguments in `patterns` into those that select files and those that exclude files. An argument excludes
+/// files if it starts with `!` and no file or directory has that name, as in `bun fmt`. ESLint rejects these arguments
+/// and oxlint ignores them. If every argument is an exclusion, oxfmt searches the working directory, so a run with an
+/// oxlint config does too.
+fn split_exclusions<'p>(
+    loader: &Loader,
+    patterns: &'p [Vec<u8>],
+) -> (Cow<'p, [Vec<u8>]>, Exclusions) {
+    let mut exclusions = Exclusions::default();
+    if !patterns.iter().any(|it| it.starts_with(b"!")) {
+        return (Cow::Borrowed(patterns), exclusions);
+    }
+    let cwd = &loader.environment().cwd;
+    let mut selecting = Vec::new();
+    for raw_pattern in patterns {
+        let pattern = paths::from_native(raw_pattern);
+        match pattern.strip_prefix(b"!") {
+            Some(rest) if fs::kind(&paths::resolve(cwd, &pattern)).is_none() => {
+                exclusions.push(rest)
+            }
+            _ => selecting.push(raw_pattern.clone()),
+        }
+    }
+    if selecting.is_empty()
+        && (loader.for_directory(cwd)).is_ok_and(|it| it.flavor == Flavor::Oxlint)
+    {
+        selecting.push(b".".to_vec());
+    }
+    (Cow::Owned(selecting), exclusions)
+}
+
+/// ESLint's `findFiles`. `patterns` is the list of arguments. The files are in no particular order, without duplicates.
 pub(crate) fn find_files(
     loader: &Loader,
     pool: &Pool,
@@ -537,6 +559,12 @@ pub(crate) fn find_files(
     error_on_unmatched_pattern: bool,
 ) -> Result<Vec<Target>, Fatal> {
     let cwd = &loader.environment().cwd;
+    let first = patterns.first();
+    let (patterns, exclusions) = split_exclusions(loader, patterns);
+    let patterns = &patterns[..];
+    if let (true, Some(first)) = (patterns.is_empty() && error_on_unmatched_pattern, first) {
+        return Err(no_files_found(first));
+    }
     let mut found = Vec::new();
     let mut searches = vec![Search {
         base_path: cwd.clone(),
@@ -548,7 +576,7 @@ pub(crate) fn find_files(
         loaded.is_ok_and(|it| it.flavor == Flavor::EslintRc)
     };
     let mut add = |base_path: Vec<u8>, wanted: Wanted| {
-        // It means nothing to other configurations: their arguments are searched for together.
+        // Other configurations ignore it, so their arguments are searched together.
         let dotfiles = match dotfiles_for(&wanted.raw) {
             Dotfiles::Linted if is_for_eslint_8(&base_path) => Dotfiles::Linted,
             _ => Dotfiles::AsConfigured,
@@ -566,7 +594,7 @@ pub(crate) fn find_files(
             });
         searches[at].patterns.push(wanted);
     };
-    // Before any configuration is looked for.
+    // This has to happen before any configuration lookup.
     for pattern in patterns {
         let path = paths::resolve(cwd, &paths::from_native(pattern));
         match fs::kind(&path) {
@@ -575,22 +603,25 @@ pub(crate) fn find_files(
             None => {}
         }
     }
-    let mut missing = None;
+    let (mut missing, mut excluded_argument) = (None, None);
     for pattern in patterns {
         let pattern = paths::from_native(pattern);
         let path = paths::resolve(cwd, &pattern);
-        let there = fs::kind_and_size(&path);
-        if there.is_none()
-            && let Err(error) = fs::end_of_link(&path)
-            && let Some(thrown) = thrown_by_eslint_8(&error, &path)
+        let existing = fs::kind_and_size(&path);
+        if existing.is_none()
+            && let Err(error) = fs::link_target_kind(&path)
+            && let Some(thrown) = eslint_8_stat_error(&error, &path)
             && is_for_eslint_8(paths::dirname(&path))
         {
             return Err(thrown);
         }
-        match there {
+        match existing {
+            Some((fs::Kind::File, _)) if exclusions.matches(cwd, &path) => {
+                excluded_argument.get_or_insert(pattern);
+            }
             Some((fs::Kind::File, size)) => {
                 let loaded = loader.for_directory(paths::dirname(&path))?;
-                if loader.lacks_file_of_eslint(&loaded) {
+                if loader.lacks_eslint_config_file(&loaded) {
                     return Err(config_file_missing(&path));
                 }
                 let status = match loader.ignores_named_file(&pattern, &path, &loaded) {
@@ -633,6 +664,11 @@ pub(crate) fn find_files(
     {
         return Err(no_files_found(&missing));
     }
+    if let Some(excluded_argument) = excluded_argument
+        && error_on_unmatched_pattern
+    {
+        return Err(all_files_ignored(&excluded_argument));
+    }
     let mut unmatched = None;
     let wanted = || searches.iter().filter(|it| !it.patterns.is_empty());
     let are_all_in_repositories = LazyLock::new(|| {
@@ -655,6 +691,7 @@ pub(crate) fn find_files(
             loader,
             pool,
             it,
+            &exclusions,
             &|| *are_all_in_repositories,
             &mut searched,
         )? {
@@ -673,7 +710,57 @@ pub(crate) fn find_files(
             false => no_files_found(&wanted.raw),
         });
     }
-    bun_lint::utils::sort::sort_by(&mut found, |a, b| a.path.cmp(&b.path));
+    pool.sort_by_path(&mut found, |it| &it.path);
     found.dedup_by(|a, b| a.path == b.path);
+    Ok(found)
+}
+
+/// Returns the `files` that [`find_files`] would find if they were on disk. `files` are absolute paths, each with the
+/// size of its text. `--staged` reads them from the index. A file is included if it's an argument, is inside a
+/// directory argument, or matches a pattern, and neither the config nor an ignore file excludes it.
+pub(crate) fn find_files_not_on_disk<'f>(
+    loader: &Loader,
+    patterns: &[Vec<u8>],
+    files: impl Iterator<Item = (&'f [u8], u64)>,
+) -> Result<Vec<Target>, Fatal> {
+    let cwd = &loader.environment().cwd;
+    let (patterns, exclusions) = split_exclusions(loader, patterns);
+    // A search doesn't enter an excluded directory.
+    let is_excluded = |file: &[u8]| paths::ancestors(file).any(|it| exclusions.matches(cwd, it));
+    let is_wanted = |file: &[u8]| {
+        !is_excluded(file)
+            && patterns.iter().any(|pattern| {
+                let pattern = paths::from_native(pattern);
+                let resolved = paths::resolve(cwd, &pattern);
+                if paths::is_at_or_inside(&resolved, file) {
+                    return true;
+                }
+                let base_path = paths::resolve(cwd, &bun_glob::scan::glob_parent(&pattern));
+                bun_glob::scan::is_glob(&pattern)
+                    && paths::inside(&base_path, file).is_some_and(|relative| {
+                        Matcher::new(&paths::relative(&base_path, &resolved)).matches(relative)
+                    })
+            })
+    };
+    let mut found = Vec::new();
+    for (file, size) in files.filter(|it| is_wanted(it.0)) {
+        let directory = paths::dirname(file);
+        let loaded = loader.for_directory(directory)?;
+        if loader.lacks_eslint_config_file(&loaded) {
+            return Err(config_file_missing(file));
+        }
+        let is_ignored = (loader.ignore_files_at(directory, &loaded, &|| true)).is_none_or(|it| {
+            it.is_ignored(file, false)
+                || paths::ancestors(directory).any(|above| it.is_ignored(above, true))
+        });
+        if !is_ignored && let FileConfig::Matched(config) = loader.config_of(&loaded, file) {
+            found.push(Target {
+                path: file.to_vec(),
+                size,
+                loaded,
+                status: Status::Matched(config),
+            });
+        }
+    }
     Ok(found)
 }

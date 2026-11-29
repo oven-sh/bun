@@ -1,16 +1,18 @@
-use bun_core::EncodedSlice;
-use bun_jsc::EncodedSliceJsc as _;
+use core::ffi::c_void;
+
+use bun_core::{CStrRef, EncodedSlice};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::{GCLevel, VirtualMachine};
 use bun_jsc::{self as jsc, JSType, JSValue, JsResult};
+use bun_jsc::{EncodedSliceJsc as _, StringJsc as _};
 
 pub(crate) fn gc_aggression_level(level: Option<f64>) -> i32 {
-    let vm = VirtualMachine::get().as_mut();
-    let previous = vm.aggressive_garbage_collection as i32;
+    let vm = VirtualMachine::get();
+    let previous = vm.aggressive_garbage_collection.get() as i32;
     match level.map(|level| level as i32) {
-        Some(1) => vm.aggressive_garbage_collection = GCLevel::Mild,
-        Some(2) => vm.aggressive_garbage_collection = GCLevel::Aggressive,
-        Some(0) => vm.aggressive_garbage_collection = GCLevel::None,
+        Some(1) => vm.aggressive_garbage_collection.set(GCLevel::Mild),
+        Some(2) => vm.aggressive_garbage_collection.set(GCLevel::Aggressive),
+        Some(0) => vm.aggressive_garbage_collection.set(GCLevel::None),
         _ => {}
     }
     previous
@@ -28,12 +30,8 @@ pub(crate) fn array_buffer_to_string<'a>(
 
     let array_buffer = jsc::ArrayBuffer::from_typed_array(global, buffer);
     match array_buffer.typed_array_type {
-        // The empty slice of a detached view is not aligned.
-        JSType::Uint16Array | JSType::Int16Array if !array_buffer.byte_slice().is_empty() => {
-            // Uint16Array/Int16Array storage is u16-aligned with even byte length;
-            // bytemuck checks both at runtime.
-            let utf16: &[u16] = bytemuck::cast_slice(array_buffer.byte_slice());
-            Ok(EncodedSlice::utf16(utf16).to_js(global))
+        JSType::Uint16Array | JSType::Int16Array => {
+            bun_core::String::clone_utf16_bytes(array_buffer.byte_slice()).into_js(global)
         }
         _ => Ok(EncodedSlice::latin1(array_buffer.slice()).to_js(global)),
     }
@@ -42,6 +40,8 @@ pub(crate) fn array_buffer_to_string<'a>(
 unsafe extern "C" {
     safe fn dump_zone_malloc_stats();
     safe fn Bun__memoryFootprint() -> usize;
+    /// Calls `out(line, arg)` with no lock held, and keeps neither argument.
+    safe fn mi_stats_print_out(out: extern "C" fn(CStrRef<'_>, *mut c_void), arg: *mut c_void);
 }
 
 /// Accurate per-process memory footprint in bytes.
@@ -75,13 +75,11 @@ pub(crate) fn set_jit_policy(cx: &mut JsScope<'_>, scale: f64) -> JsResult<()> {
 pub(crate) fn mimalloc_dump() {
     // Print the process-wide mimalloc stats to stderr via
     // `mi_stats_print_out` directly.
-    extern "C" fn dump(text: *const core::ffi::c_char, _arg: *mut core::ffi::c_void) {
-        // SAFETY: mimalloc passes a valid NUL-terminated string.
-        let text = unsafe { core::ffi::CStr::from_ptr(text) };
+    extern "C" fn dump(text: CStrRef<'_>, _arg: *mut c_void) {
+        let text = text.to_cstr();
         let _ = bun_core::Output::error_writer().write_all(text.to_bytes());
     }
-    // SAFETY: `dump` matches `mi_output_fun` and does not unwind.
-    unsafe { bun_alloc::mimalloc::mi_stats_print_out(Some(dump), core::ptr::null_mut()) };
+    mi_stats_print_out(dump, core::ptr::null_mut());
     bun_core::Output::flush();
     if bun_alloc::heap_breakdown::ENABLED {
         dump_zone_malloc_stats();

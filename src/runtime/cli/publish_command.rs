@@ -3,6 +3,7 @@ use std::io::Write as _;
 
 use crate::Error;
 use bun_alloc::AllocError;
+use bun_archive::tar;
 use bun_ast::{E, Expr, G};
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
@@ -12,12 +13,9 @@ use bun_http as http;
 use bun_install::package_manager::options::PublishTarget;
 use bun_install::package_manager::workspace_manifests;
 use bun_install::{self as install, Npm, PackageManager, Subcommand};
-use bun_libarchive::lib::{Archive, ArchiveIterator, IteratorResult as ArchiveIterResult};
 use bun_parsers::json as json_mod;
 use bun_paths as path;
-use bun_paths::resolve_path::{join_abs_string_buf_checked, normalize_buf_z_spill};
 use bun_sha_hmac as sha;
-use bun_simdutf_sys::simdutf;
 use bun_sys::dir_iterator as DirIterator;
 use bun_sys::{self, Fd, File, FileKind};
 use bun_url::URL;
@@ -51,7 +49,7 @@ impl PackageFiles<'_> {
         match self {
             PackageFiles::Folder { root, .. } => bun_sys::exists_at(*root, subpath),
             PackageFiles::Tarball(paths) => {
-                let subpath = strings::without_trailing_slash(subpath.as_bytes());
+                let subpath = path::without_trailing_sep(subpath.as_bytes());
                 let is_at_or_below = |path: &Vec<u8>| {
                     (path.strip_prefix(subpath))
                         .is_some_and(|below| below.is_empty() || below[0] == b'/')
@@ -62,7 +60,8 @@ impl PackageFiles<'_> {
     }
 }
 
-/// npm's `{README,README.*}` glob, case-insensitive; tar entry names are UTF-16 on Windows.
+/// Matches npm's `{README,README.*}` glob, case-insensitively. Tar entry names are UTF-16 on
+/// Windows.
 fn is_readme_filename<T: bun_core::NoUninit + Into<u32>>(name: &[T]) -> bool {
     const README: &[u8] = b"README";
     name.len() >= README.len()
@@ -70,20 +69,14 @@ fn is_readme_filename<T: bun_core::NoUninit + Into<u32>>(name: &[T]) -> bool {
         && (name.len() == README.len() || name[README.len()].into() == u32::from(b'.'))
 }
 
-fn archive_ok<T>(result: ArchiveIterResult<T>) -> T {
-    match result {
-        ArchiveIterResult::Result(value) => value,
-        ArchiveIterResult::Err { archive, message } => {
-            Output::err_generic(
-                "{}: {}",
-                (
-                    bstr::BStr::new(message),
-                    bstr::BStr::new(Archive::opaque_ref(archive).error_string()),
-                ),
-            );
-            Global::crash();
+fn archive_ok<T>(result: Result<T, tar::Error>, message: &str) -> Result<T, PackError> {
+    result.map_err(|err| {
+        if matches!(err, tar::Error::Alloc(_)) {
+            return PackError::OutOfMemory;
         }
-    }
+        Output::err_generic("{}: {}", (message, err));
+        Global::crash();
+    })
 }
 
 /// `E::String` erases the lifetime of its bytes, so these have to outlive the printing of the AST.
@@ -98,7 +91,7 @@ fn string_property(key: &'static [u8], value: &'static [u8]) -> G::Property {
 fn object_expr(properties: Vec<G::Property>) -> Expr {
     Expr::init(
         E::Object {
-            properties: G::PropertyList::move_from_list(properties),
+            properties: bun_alloc::AstAlloc::vec_from_iter(properties),
             ..Default::default()
         },
         bun_ast::Loc::EMPTY,
@@ -127,7 +120,8 @@ static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin {
     waits_for_enter: false,
 });
 
-/// What `bun publish` sends. The scripts are `None` for a tarball publish, which runs none.
+/// What `bun publish` sends. The scripts are `None` when publishing a tarball, which doesn't run
+/// any.
 pub(crate) struct Context {
     pub(crate) package_name: Box<[u8]>,
     pub(crate) package_version: Box<[u8]>,
@@ -146,15 +140,11 @@ impl Context {
         original_cwd: &[u8],
         tarball_path: &[u8],
     ) -> Result<Context, PackError> {
-        let mut abs_buf = bun_paths::path_buffer_pool::get();
-        let abs_tarball_path = join_abs_string_buf_checked::<path::platform::Auto>(
-            original_cwd,
-            &mut abs_buf,
-            &[tarball_path],
-        )
-        .ok_or_else(|| bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open));
+        let spelling = bun_sys::typed_spelling(original_cwd, tarball_path, path::from_portable);
+        let mut abs_tarball_path = path::Path::resolve(&[original_cwd, &spelling]);
+        abs_tarball_path.copy_trailing_sep_from(tarball_path);
 
-        let tarball_bytes = match abs_tarball_path.and_then(|p| File::read_from(Fd::cwd(), p)) {
+        let tarball_bytes = match File::read_from(Fd::cwd(), &abs_tarball_path) {
             Ok(b) => b,
             Err(e) => {
                 Output::err(
@@ -170,29 +160,32 @@ impl Context {
         let mut maybe_readme: Option<ReadmeInfo> = None;
         let mut files: Vec<Vec<u8>> = Vec::new();
 
-        let mut iter = archive_ok(ArchiveIterator::init(&tarball_bytes));
+        let mut reader = archive_ok(
+            bun_archive::open_memory(&tarball_bytes, tar::Dialect::Npm),
+            "failed to read tarball",
+        )?;
+        let mut os_path_buf: Vec<OSPathChar> = Vec::new();
 
         let mut unpacked_size: usize = 0;
         let mut total_files: usize = 0;
 
         Output::print(format_args!("\n"));
 
-        while let Some(next) = archive_ok(iter.next()) {
-            // SAFETY: `next.entry` is valid until the next `iter.next()` call.
-            let entry = unsafe { &*next.entry };
-            #[cfg(windows)]
-            let pathname: &[OSPathChar] = entry.pathname_w().as_slice();
-            #[cfg(not(windows))]
-            let pathname: &[OSPathChar] = entry.pathname().as_bytes();
+        while let Some(entry) = archive_ok(reader.next_entry(), "failed to read archive header")? {
+            let pathname: &[OSPathChar] = bun_archive::os_path(entry, &mut os_path_buf)
+                .map_err(|_| PackError::OutOfMemory)?;
+            let kind = entry.kind();
 
             let size = usize::try_from(entry.size().max(0)).expect("int cast");
 
             unpacked_size += size;
-            total_files += usize::from(next.kind == FileKind::File);
+            total_files += usize::from(kind == FileKind::File);
 
             // this is option `strip: 1` (npm expects a `package/` prefix for all paths)
-            let stripped = (pathname.iter().position(|&c| bun_paths::is_sep_any_t(c)))
-                .map(|slash| &pathname[slash + 1..]);
+            let stripped = (pathname
+                .iter()
+                .position(|&c| bun_paths::portable::is_sep(c)))
+            .map(|slash| &pathname[slash + 1..]);
             if stripped.is_some_and(|stripped| stripped.is_empty()) {
                 continue;
             }
@@ -212,32 +205,39 @@ impl Context {
             );
 
             let Some(filename) = stripped else { continue };
-            if next.kind != FileKind::File {
+            if kind != FileKind::File {
                 continue;
             }
             #[cfg(not(windows))]
             files.push(filename.to_vec());
             #[cfg(windows)]
             files.push(strings::to_utf8_alloc(filename));
-            if filename.iter().any(|&c| bun_paths::is_sep_any_t(c)) {
+            if filename.iter().any(|&c| bun_paths::portable::is_sep(c)) {
                 continue;
             }
 
             if maybe_package_json_contents.is_none()
                 && strings::eql_case_insensitive_t(filename, b"package.json")
             {
-                maybe_package_json_contents = Some(archive_ok(iter.read_entry_data(&next)?));
+                let mut contents = Vec::new();
+                archive_ok(
+                    reader.read_data(size, &mut contents),
+                    "failed to read archive data",
+                )?;
+                maybe_package_json_contents = Some(contents.into_boxed_slice());
             } else if maybe_readme.is_none() && is_readme_filename(filename) {
-                let contents = archive_ok(iter.read_entry_data(&next)?).into_vec();
                 #[cfg(not(windows))]
                 let filename: Vec<u8> = filename.to_vec();
                 #[cfg(windows)]
                 let filename: Vec<u8> = strings::to_utf8_alloc(filename);
+                let mut contents = Vec::new();
+                archive_ok(
+                    reader.read_data(size, &mut contents),
+                    "failed to read archive data",
+                )?;
                 maybe_readme = Some(ReadmeInfo { filename, contents });
             }
         }
-
-        archive_ok(iter.close());
 
         let Some(package_json_contents) = maybe_package_json_contents else {
             Output::err_generic(
@@ -255,9 +255,7 @@ impl Context {
                 Ok(j) => j,
                 Err(bun_parsers::Error::Alloc(_)) => return Err(PackError::OutOfMemory),
                 Err(_) => {
-                    let _ = manager
-                        .log_mut()
-                        .print(std::ptr::from_mut(Output::error_writer()));
+                    let _ = manager.log_mut().print(Output::error_writer());
                     Output::err_generic("failed to parse tarball package.json", ());
                     Global::crash();
                 }
@@ -336,7 +334,7 @@ impl Context {
         })
     }
 
-    /// `bun publish` without a tarball path: packs the package of `abs_package_json_path`.
+    /// For `bun publish` without a tarball path. Packs the package at `abs_package_json_path`.
     pub(crate) fn from_workspace(
         ctx: Command::Context<'_>,
         manager: &mut PackageManager,
@@ -405,6 +403,26 @@ impl PublishCommand {
 
         let cli = install::CommandLineArguments::parse(Subcommand::Publish)?;
 
+        // `bun --filter='*' publish` means "run every workspace's `publish` script", not "publish
+        // every workspace".
+        let mut args_before_publish =
+            (bun_core::argv().into_iter().skip(1)).take_while(|arg| *arg != b"publish");
+        if let Some(flag) = args_before_publish.find(|arg| {
+            matches!(*arg, b"-r" | b"--recursive" | b"--filter")
+                || arg.starts_with(b"--filter=")
+                || arg.starts_with(b"-F")
+        }) {
+            Output::err_generic(
+                "refusing to publish: {} must come after \"publish\"",
+                (bun_fmt::escape_control_chars(flag),),
+            );
+            bun_core::note!(
+                "use <b>bun publish {}<r>, or <b>bun run --filter='*' publish<r> to run \"publish\" scripts",
+                bun_fmt::escape_control_chars(flag)
+            );
+            Global::crash();
+        }
+
         let (manager, original_cwd) =
             match PackageManager::init(&mut *ctx, &cli, Subcommand::Publish) {
                 Ok(v) => v,
@@ -418,7 +436,6 @@ impl PublishCommand {
                     Global::crash();
                 }
             };
-        manager.refuse_unreadable_config(ctx, "publish");
 
         if cli.positionals.len() > 1 {
             if Self::is_workspace_publish(manager) {
@@ -445,8 +462,7 @@ impl PublishCommand {
             return Self::exec_workspaces(ctx, manager, &original_cwd);
         }
 
-        let abs_package_json_path =
-            bun_core::ZBox::from_bytes(manager.original_package_json_path.as_bytes());
+        let abs_package_json_path = manager.original_package_json_path.to_zbox();
         let context = Context::from_workspace(&mut *ctx, manager, &abs_package_json_path);
 
         if bun_core::handle_oom(Self::publish(manager, &context)) {
@@ -477,7 +493,8 @@ impl PublishCommand {
         Global::crash();
     }
 
-    /// `-r` / `--filter`: packs every selected workspace, then publishes them, dependencies first.
+    /// For `-r` and `--filter`. Packs every selected workspace, then publishes them, dependencies
+    /// first.
     fn exec_workspaces(
         ctx: Command::Context<'_>,
         manager: &mut PackageManager,
@@ -490,7 +507,8 @@ impl PublishCommand {
             workspace_manifests::selected_in_dependency_order(manager, original_cwd)
         {
             let abs_package_json_path = bun_core::ZBox::from_bytes(&abs_package_json_path);
-            // Copied out: the scripts `pack()` runs invalidate the cache this points into.
+            // Copied, because the scripts that `pack()` runs invalidate the cache that this points
+            // into.
             let root = pack::package_json_entry(manager, &abs_package_json_path).root;
             let string_field = |key: &[u8]| -> Box<[u8]> {
                 let value = root.get(key);
@@ -582,9 +600,8 @@ impl PublishCommand {
             return Ok(());
         }
 
-        let abs_workspace_path = path::string_paths::without_trailing_slash_windows_path(
-            strings::without_suffix_comptime(abs_package_json_path.as_bytes(), b"package.json"),
-        );
+        let abs_workspace_path =
+            path::without_trailing_sep(path::dirname_or_root(abs_package_json_path.as_bytes()));
         let script_env = manager.env_mut();
         // `pack()` left the last three describing the package it packed last.
         let variables: [(&[u8], &[u8]); 4] = [
@@ -649,7 +666,7 @@ impl PublishCommand {
             return false;
         };
 
-        let mut req = manager.registry_request(
+        let req = manager.registry_request(
             http::Method::GET,
             package_url,
             headers.entries,
@@ -657,7 +674,7 @@ impl PublishCommand {
             b"",
         );
 
-        let Ok(res) = manager.send_with_retries(&mut req, &mut response_buf) else {
+        let Ok(res) = manager.send_with_retries(req, &mut response_buf) else {
             return false;
         };
         Self::print_npm_notice(&res);
@@ -705,7 +722,7 @@ impl PublishCommand {
     }
 
     fn send_or_crash(
-        req: &mut http::AsyncHTTP<'_>,
+        req: Box<http::AsyncHTTP<'_>>,
         response_buf: &mut MutableString,
         failure: &str,
     ) -> Result<http::HTTPResponseMetadata, AllocError> {
@@ -722,7 +739,8 @@ impl PublishCommand {
         }
     }
 
-    /// `false`: `--tolerate-republish`, and the registry already had this `name@version`, so nothing was sent.
+    /// Returns false if `--tolerate-republish` is set and the registry already had this
+    /// `name@version`, so nothing was sent.
     fn publish(manager: &PackageManager, ctx: &Context) -> Result<bool, AllocError> {
         let registry = manager.scope_for_package_name(&ctx.package_name);
         let registry_url = registry.url.url();
@@ -775,14 +793,14 @@ impl PublishCommand {
         let mut response_buf = MutableString::init(1024)?;
         let publish_url = Self::package_url(registry, &ctx.package_name);
 
-        let mut req = manager.registry_request(
+        let req = manager.registry_request(
             http::Method::PUT,
             publish_url.clone(),
             publish_headers.entries,
             publish_headers.content.written_slice(),
             publish_req_body,
         );
-        let res = Self::send_or_crash(&mut req, &mut response_buf, "failed to publish package")?;
+        let res = Self::send_or_crash(req, &mut response_buf, "failed to publish package")?;
 
         if res.status_code() < 400 {
             return Ok(true);
@@ -816,7 +834,7 @@ impl PublishCommand {
 
         if !prompt_for_otp {
             Npm::response_error::<false>(
-                &req,
+                publish_url.href,
                 &res,
                 Some((&ctx.package_name, &ctx.package_version)),
                 &mut response_buf,
@@ -834,19 +852,18 @@ impl PublishCommand {
 
         response_buf.reset();
 
-        let mut otp_req = manager.registry_request(
+        let otp_req = manager.registry_request(
             http::Method::PUT,
-            publish_url,
+            publish_url.clone(),
             otp_headers.entries,
             otp_headers.content.written_slice(),
             publish_req_body,
         );
-        let otp_res =
-            Self::send_or_crash(&mut otp_req, &mut response_buf, "failed to publish package")?;
+        let otp_res = Self::send_or_crash(otp_req, &mut response_buf, "failed to publish package")?;
 
         if otp_res.status_code() >= 400 {
             Npm::response_error::<true>(
-                &otp_req,
+                publish_url.href,
                 &otp_res,
                 Some((&ctx.package_name, &ctx.package_version)),
                 &mut response_buf,
@@ -980,15 +997,14 @@ impl PublishCommand {
             loop {
                 response_buf.reset();
 
-                let mut req = manager.registry_request(
+                let req = manager.registry_request(
                     http::Method::GET,
                     done_url.clone(),
                     auth_headers.entries.clone()?,
                     auth_headers.content.written_slice(),
                     b"",
                 );
-                let res =
-                    Self::send_or_crash(&mut req, response_buf, "failed to send OTP request")?;
+                let res = Self::send_or_crash(req, response_buf, "failed to send OTP request")?;
 
                 match res.status_code() {
                     202 => {
@@ -1030,7 +1046,7 @@ impl PublishCommand {
                     }
                     _ => {
                         Npm::response_error::<false>(
-                            &req,
+                            done_url.href,
                             &res,
                             Some((&ctx.package_name, &ctx.package_version)),
                             response_buf,
@@ -1071,7 +1087,8 @@ impl PublishCommand {
 
         let version_without_build_tag = dependency::without_build_tag(package_version);
 
-        // `E::String` erases the lifetime of its bytes: `cli_dupe` keeps them alive through printing.
+        // `E::String` erases the lifetime of its bytes, so `cli_dupe` keeps them alive through
+        // printing.
         Expr::set_string(json, &bump, b"version", cli_dupe(version_without_build_tag))?;
 
         let integrity_fmt = cli_dupe(
@@ -1099,7 +1116,7 @@ impl PublishCommand {
         Expr::set_string(json, &bump, b"integrity", integrity_fmt)?;
         Expr::set_string(json, &bump, b"shasum", shasum_fmt)?;
 
-        // As `npm publish` does. A `readme` in package.json wins.
+        // Like `npm publish` does. A `readme` in package.json takes precedence.
         if let Some(r) = readme {
             if json.get(b"readme").is_none() {
                 Expr::set_string(json, &bump, b"readme", cli_dupe(&r.contents))?;
@@ -1155,17 +1172,16 @@ impl PublishCommand {
 
     /// The first README `readdir` returns, as `npm publish` picks it.
     pub(crate) fn find_workspace_readme(abs_workspace_path: &[u8]) -> Option<ReadmeInfo> {
-        let workspace_dir = bun_sys::open_dir_absolute(abs_workspace_path).ok()?;
-        let _close = bun_sys::CloseOnDrop::new(workspace_dir);
+        let workspace_dir = bun_sys::Dir::open(abs_workspace_path).ok()?;
 
-        let mut iter = DirIterator::iterate(workspace_dir);
+        let mut iter = DirIterator::iterate(workspace_dir.fd());
         while let Some(entry) = pack::next_dir_entry(&mut iter, b"") {
             let name = entry.name.slice_u8();
             // Symlinks are not packed, so a symlinked README is not the readme either.
             if entry.kind == bun_sys::EntryKind::File && is_readme_filename(name) {
                 return Some(ReadmeInfo {
                     filename: name.to_vec(),
-                    contents: bun_sys::File::read_from(workspace_dir, name).ok()?,
+                    contents: bun_sys::File::read_from(&workspace_dir, name).ok()?,
                 });
             }
         }
@@ -1178,10 +1194,8 @@ impl PublishCommand {
         key: &[u8],
         value: &[u8],
         files: &PackageFiles<'_>,
-        path_buf: &mut [u8],
-        path_spill: &mut Vec<u8>,
     ) {
-        let target = normalize_buf_z_spill::<path::platform::Posix>(path_buf, path_spill, value);
+        let target: &ZStr = &pack::path_in_package(value);
         if pack::is_package_root_or_outside(target.as_bytes()) {
             return;
         }
@@ -1200,20 +1214,13 @@ impl PublishCommand {
         package_name: &[u8],
         files: &PackageFiles<'_>,
     ) -> Result<(), AllocError> {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let mut path_spill: Vec<u8> = Vec::new();
         let use_directories_bin = pack::non_empty_bin(json).is_none();
         if let Some(bin_query) = json.as_property(b"bin") {
             let mut bin_props: Vec<G::Property> = Vec::new();
             match &bin_query.expr.data {
-                ExprData::EString(bin_str) => Self::push_bin(
-                    &mut bin_props,
-                    package_name,
-                    bin_str.string(bump)?,
-                    files,
-                    &mut *path_buf,
-                    &mut path_spill,
-                ),
+                ExprData::EString(bin_str) => {
+                    Self::push_bin(&mut bin_props, package_name, bin_str.string(bump)?, files);
+                }
                 ExprData::EObject(bin_obj) => {
                     for bin_prop in bin_obj.properties.slice() {
                         let Some(key) = (bin_prop.key.as_ref())
@@ -1222,16 +1229,7 @@ impl PublishCommand {
                         else {
                             continue;
                         };
-                        let key: Box<[u8]> = strings::without_prefix(
-                            normalize_buf_z_spill::<path::platform::Posix>(
-                                &mut *path_buf,
-                                &mut path_spill,
-                                key.string(bump)?,
-                            )
-                            .as_bytes(),
-                            b"./",
-                        )
-                        .into();
+                        let key = pack::path_in_package(key.string(bump)?);
                         if key.is_empty() {
                             continue;
                         }
@@ -1241,17 +1239,10 @@ impl PublishCommand {
                         else {
                             continue;
                         };
-                        Self::push_bin(
-                            &mut bin_props,
-                            &key,
-                            value.string(bump)?,
-                            files,
-                            &mut *path_buf,
-                            &mut path_spill,
-                        );
+                        Self::push_bin(&mut bin_props, &key, value.string(bump)?, files);
                     }
                 }
-                // Not empty either, so "directories" is not looked at.
+                // It isn't empty either, so "directories" isn't checked.
                 _ => return Ok(()),
             }
 
@@ -1274,15 +1265,9 @@ impl PublishCommand {
             return Ok(());
         };
         let mut bin_props: Vec<G::Property> = Vec::new();
-        let Some(bin_dir_subpath) = pack::bin_subpath(
-            bin_dir_str,
-            pack::BinType::Dir,
-            &mut *path_buf,
-            &mut path_spill,
-        ) else {
+        let Some(normalized_bin_dir) = pack::bin_subpath(bin_dir_str, pack::BinType::Dir) else {
             return Ok(());
         };
-        let normalized_bin_dir = bun_core::ZBox::from_bytes(bin_dir_subpath);
 
         let (workspace_root, abs_workspace_path) = match files {
             PackageFiles::Folder { root, abs_path } => (*root, *abs_path),
@@ -1292,7 +1277,7 @@ impl PublishCommand {
                         .is_some_and(|below| below.len() > 1 && below[0] == b'/')
                     {
                         bin_props.push(string_property(
-                            cli_dupe(bun_paths::basename_posix(path)),
+                            cli_dupe(bun_paths::basename(path)),
                             cli_dupe(path),
                         ));
                     }
@@ -1308,7 +1293,7 @@ impl PublishCommand {
             }
         };
 
-        // The rule pack has for it: what is not in the tarball is not listed either.
+        // The same rule as in pack: a file that isn't in the tarball isn't listed either.
         let not_packed = match pack::bin_kind_without_following_symlinks(
             abs_workspace_path,
             normalized_bin_dir.as_bytes(),
@@ -1332,7 +1317,7 @@ impl PublishCommand {
             bun_sys::O::DIRECTORY,
             0,
         ) {
-            Ok(fd) => fd,
+            Ok(fd) => bun_sys::Dir::from_fd(fd),
             Err(e) => {
                 Output::err(
                     e,
@@ -1343,45 +1328,35 @@ impl PublishCommand {
             }
         };
 
-        let mut dirs: Vec<(Fd, Box<[u8]>)> = vec![(bin_dir, normalized_bin_dir.as_bytes().into())];
+        let mut dirs: Vec<(bun_sys::Dir, Box<[u8]>)> =
+            vec![(bin_dir, normalized_bin_dir.as_bytes().into())];
 
         while let Some((dir, dir_subpath)) = dirs.pop() {
-            let _close = bun_sys::CloseOnDrop::new(dir);
-
-            let mut iter = DirIterator::iterate(dir);
+            let mut iter = DirIterator::iterate(dir.fd());
             while let Some(entry) = pack::next_dir_entry(&mut iter, &dir_subpath) {
-                let name = entry.name.slice_u8();
+                let name = entry.name.as_zstr();
                 let mut join: Vec<u8> = Vec::new();
                 let _ = write!(
                     &mut join,
-                    "{}{}{}\0",
+                    "{}{}{}",
                     bstr::BStr::new(&dir_subpath),
                     // only using posix separators
                     if dir_subpath.is_empty() { "" } else { "/" },
-                    bstr::BStr::new(strings::without_trailing_slash(name)),
+                    bstr::BStr::new(name.as_bytes()),
                 );
-                let join_len = join.len() - 1;
-                let interned: &'static [u8] = cli_dupe(&join);
-                let subpath = &interned[..join_len];
-                // SAFETY: name is the trailing segment of `interned`, NUL-terminated
-                let name = unsafe {
-                    ZStr::from_raw(interned.as_ptr().add(join_len - name.len()), name.len())
-                };
+                let subpath: &'static [u8] = cli_dupe(&join);
 
                 if matches!(name.as_bytes(), b"" | b"." | b"..") {
                     continue;
                 }
 
-                bin_props.push(string_property(
-                    cli_dupe(bun_paths::basename_posix(subpath)),
-                    subpath,
-                ));
+                bin_props.push(string_property(cli_dupe(name.as_bytes()), subpath));
 
                 if entry.kind == bun_sys::EntryKind::Directory {
-                    let Ok(subdir) = bun_sys::openat(dir, name, bun_sys::O::DIRECTORY, 0) else {
+                    let Ok(subdir) = bun_sys::openat(&dir, name, bun_sys::O::DIRECTORY, 0) else {
                         continue;
                     };
-                    dirs.push((subdir, subpath.into()));
+                    dirs.push((bun_sys::Dir::from_fd(subdir), subpath.into()));
                 }
             }
         }
@@ -1494,14 +1469,7 @@ impl PublishCommand {
             ),
         );
 
-        // SAFETY: `encode_raw` writes exactly `encoded_tarball_len` bytes into the reserved spare
-        // capacity; `fill_spare` commits exactly that count.
-        let count = unsafe {
-            bun_core::vec::fill_spare(&mut buf, encoded_tarball_len, |spare| {
-                let n = simdutf::base64::encode_raw(&ctx.tarball_bytes, spare.as_mut_ptr(), false);
-                (n, n)
-            })
-        };
+        let count = bun_base64::encode_append(&mut buf, &ctx.tarball_bytes);
         debug_assert!(count == encoded_tarball_len);
 
         let _ = write!(&mut buf, "\",\"length\":{}}}}}}}", ctx.tarball_bytes.len());

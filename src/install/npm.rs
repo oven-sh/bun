@@ -1,5 +1,6 @@
 use bun_collections::VecExt;
 use std::io::Write as _;
+use std::sync::LazyLock;
 
 use crate::Error;
 use crate::bun_json as JSON;
@@ -9,10 +10,10 @@ use bun_collections::{HashMap, IdentityContext, index_sort};
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_core::{MutableString, strings};
 use bun_dotenv::Loader as DotEnv;
-use bun_http::{self as http, AsyncHTTP, HeaderBuilder};
-use bun_picohttp as picohttp;
+use bun_http::{self as http, HeaderBuilder};
 use bun_semver::{self as Semver, ExternalString, SlicedString, String as SemverString};
-use bun_sys::{self, Fd, File};
+use bun_sys::{self, Fd, File, Tmpfile};
+use bun_threading::ThreadPool;
 use bun_url::{OwnedURL, URL};
 use bun_wyhash::Wyhash11;
 
@@ -20,7 +21,8 @@ use crate::bin::{self, Bin};
 use crate::bun_fs::FileSystem;
 use crate::external_slice::ExternalPackageNameHashList;
 use crate::integrity::Integrity;
-use crate::package_manager::directories;
+use crate::package_manager::THREAD_POOL;
+use crate::package_manager::directories::TemporaryDirectory;
 use crate::{
     Aligner, ExternalSlice, ExternalStringList, ExternalStringMap, PackageManager, PackageNameHash,
     VersionSlice, initialize_mini_store as initialize_store,
@@ -94,12 +96,12 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
 
     let mut response_buf = MutableString::init(1024)?;
     let url = URL::parse(&print_buf);
+    let href = url.href;
     let header_buf: &[u8] = headers.content.written_slice();
 
-    let mut req =
-        manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
+    let req = manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
 
-    let res = match manager.send_with_retries(&mut req, &mut response_buf) {
+    let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(res) => res,
         Err(bun_http::Error::Alloc(bun_alloc::AllocError)) => {
             return Err(WhoamiError::OutOfMemory);
@@ -112,7 +114,7 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
 
     if res.status_code() >= 400 {
         const OTP_RESPONSE: bool = false;
-        response_error::<OTP_RESPONSE>(&req, &res, None, &mut response_buf)?;
+        response_error::<OTP_RESPONSE>(href, &res, None, &mut response_buf)?;
     }
 
     if let Some(notice) = res.header_if_other_is_absent(b"npm-notice", b"x-local-cache") {
@@ -151,7 +153,7 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
 }
 
 pub fn response_error<const OTP_RESPONSE: bool>(
-    req: &AsyncHTTP,
+    url: &[u8],
     res: &bun_http::HTTPResponseMetadata,
     // `<name>@<version>`
     pkg_id: Option<(&[u8], &[u8])>,
@@ -184,7 +186,7 @@ pub fn response_error<const OTP_RESPONSE: bool>(
             ""
         },
         bun_fmt::escape_control_chars(res.status_text()),
-        bun_fmt::EscapeControlChars(bun_fmt::redacted_npm_url(req.url.href)),
+        bun_fmt::EscapeControlChars(bun_fmt::redacted_npm_url(url)),
     );
 
     if res.status_code() == 404
@@ -241,6 +243,7 @@ pub mod registry {
         pub(crate) auth: Box<[u8]>,
         pub url: OwnedURL,
         pub url_hash: u64,
+        pub(crate) folder_cache_key: FolderCacheKey,
         pub(crate) token: Box<[u8]>,
 
         // username and password combo, `user:pass`
@@ -253,6 +256,22 @@ pub mod registry {
         pub(crate) url_auth_key: Option<Box<[u8]>>,
     }
 
+    /// What a cached manifest records about the registry's URL.
+    #[derive(Clone, Copy)]
+    pub struct ManifestCacheKey {
+        pub(crate) url_hash: u64,
+        pub(crate) url_len: u64,
+    }
+
+    /// What the name of a cache folder records about the registry's URL.
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct FolderCacheKey {
+        pub(crate) hostname: &'static [u8],
+        pub(crate) href_hash: u64,
+        /// `https://host/`. With a port, a path or http, it's a different registry on that host.
+        pub(crate) is_host_only: bool,
+    }
+
     /// After `:` in yarn's shape (`/api/:_authToken=T`), after `/` in JFrog's (`/npm/_auth=<b64>`).
     const EMBEDDED_OPTIONS: [&[u8]; 4] = [b"_authToken=", b"_auth=", b"username=", b"_password="];
 
@@ -260,11 +279,13 @@ pub mod registry {
     struct EmbeddedAuth<'a> {
         /// In the order of `EMBEDDED_OPTIONS`.
         values: [Option<&'a [u8]>; 4],
-        /// The scan hit a token or an `_auth`, which ends it; nothing after it is read.
+        /// True if the scan found a token or an `_auth`. That ends the scan, and nothing after it
+        /// is read.
         terminal: bool,
     }
 
-    /// `(start, index in EMBEDDED_OPTIONS)`. Anchored on the whole marker: base64 values hold `/`.
+    /// Returns `(start, index in EMBEDDED_OPTIONS)`. Matches the whole marker, because base64
+    /// values can contain `/`.
     fn last_embedded_marker(pathname: &[u8]) -> Option<(usize, usize)> {
         (0..pathname.len())
             .rev()
@@ -276,7 +297,8 @@ pub mod registry {
             })
     }
 
-    /// A trailing `:<word>=` of no known option is a misspelt credential: stripped, never adopted.
+    /// A trailing `:<word>=` that isn't a known option is a misspelled credential. It's stripped
+    /// and never used.
     fn trailing_misspelt_marker(pathname: &[u8]) -> Option<usize> {
         let unslashed = pathname.strip_suffix(b"/").unwrap_or(pathname);
         let start = strings::last_index_of_char(unslashed, b'/')? + 1;
@@ -292,12 +314,13 @@ pub mod registry {
         shaped.then_some(start)
     }
 
-    /// Stripped whether or not adopted: left there, the secret ships in every request path.
+    /// The credentials are stripped whether or not they're used. If they stayed, the secret would
+    /// be sent in every request path.
     fn parse_embedded_auth<'a>(url: &mut URL<'a>) -> EmbeddedAuth<'a> {
         let mut out = EmbeddedAuth::default();
         let mut pathname: &'a [u8] = url.pathname;
 
-        // Right to left: the credentials are appended after the path.
+        // Scan from right to left, because the credentials are appended after the path.
         loop {
             let start = if let Some((start, option)) = last_embedded_marker(pathname) {
                 let value = &pathname[start + 1 + EMBEDDED_OPTIONS[option].len()..];
@@ -308,7 +331,7 @@ pub mod registry {
                     out.values[option] = Some(value);
                     out.terminal = option < 2;
                 }
-                // `/<name>=` leaves the slash that closes the path; `:<name>=` follows that slash.
+                // `/<name>=` keeps the slash that ends the path. `:<name>=` comes after that slash.
                 if pathname[start] == b'/' {
                     pathname = &pathname[..start + 1];
                     continue;
@@ -351,7 +374,8 @@ pub mod registry {
             bun_semver::semver_string::Builder::string_hash(str)
         }
 
-        /// The one place a credential leaves a `Scope`, so the one that refuses a non-http(s) URL.
+        /// This is the only place where a credential leaves a `Scope`, so it's where a URL that
+        /// isn't http(s) is refused.
         pub fn authorization_parts(&self, url: &URL) -> Option<(&'static [u8], &[u8])> {
             if !url.has_http_like_protocol() {
                 None
@@ -364,7 +388,7 @@ pub mod registry {
             }
         }
 
-        /// Raw bytes: a credential need not be UTF-8.
+        /// Returns raw bytes, because a credential doesn't have to be UTF-8.
         pub fn authorization(&self, url: &URL) -> Option<Vec<u8>> {
             self.authorization_parts(url)
                 .map(|(scheme, value)| [scheme, value].concat())
@@ -372,9 +396,24 @@ pub mod registry {
 
         /// Stores the WHATWG serialization (the base `bun_url::join` resolves against) so same-origin checks, concatenated tarball URLs and `url_hash` agree with the requests; credentials must already be split off.
         pub fn set_url(&mut self, href: Box<[u8]>) {
-            self.url = URL::from_string(&bun_core::String::borrow_utf8(&href))
+            self.url = URL::from_string(&bun_core::StringView::borrow_utf8(&href))
                 .unwrap_or_else(|_| OwnedURL::from_href(href));
             self.url_hash = Self::hash(strings::without_trailing_slash(self.url.href()));
+            let url = self.url.url();
+            self.folder_cache_key = FolderCacheKey {
+                hostname: bun_core::handle_oom(
+                    FileSystem::get().dirname_store().append(url.hostname),
+                ),
+                href_hash: Self::hash(url.href),
+                is_host_only: url.is_https() && url.port.is_empty() && url.pathname.len() <= 1,
+            };
+        }
+
+        pub fn manifest_cache_key(&self) -> ManifestCacheKey {
+            ManifestCacheKey {
+                url_hash: self.url_hash,
+                url_len: strings::without_trailing_slash(self.url.href()).len() as u64,
+            }
         }
 
         pub(crate) fn has_credentials(&self) -> bool {
@@ -409,7 +448,8 @@ pub mod registry {
             &name[1..]
         }
 
-        /// `env`: `None` for a registry that package data names: no variable is expanded into it.
+        /// `env` is `None` for a registry URL that comes from package data, so that no environment
+        /// variable is expanded into it.
         pub(crate) fn from_api(
             name: &[u8],
             registry: api::NpmRegistry,
@@ -431,7 +471,8 @@ pub mod registry {
             })
         }
 
-        /// The one builder of a `Scope`: checks the final bytes that go into `Authorization`.
+        /// The only function that builds a `Scope`. It checks the final bytes that go into
+        /// `Authorization`.
         fn build(
             name: &[u8],
             mut registry: api::NpmRegistry,
@@ -449,7 +490,8 @@ pub mod registry {
                 }
             }
 
-            // The config loaders split literal strings; an expanded $ENV_VAR is split here.
+            // The config loaders split literal strings. A URL that came from an expanded $ENV_VAR
+            // is split here.
             let from_url = api::NpmRegistry::from_url(&registry.url);
             registry.url = from_url.url;
             if !registry.has_credentials() {
@@ -465,7 +507,8 @@ pub mod registry {
                 ("username", &mut registry.username),
                 ("password", &mut registry.password),
             ] {
-                // Anything else after the `$` is no variable name: a password that starts so.
+                // Anything else after the `$` isn't a variable name, so it's a password that starts
+                // with `$`.
                 if field.len() < 2
                     || field[0] != b'$'
                     || !(field[1..].iter()).all(|c| c.is_ascii_alphanumeric() || *c == b'_')
@@ -522,12 +565,13 @@ pub mod registry {
                         }
                     }
 
-                    // Sent verbatim; the decode only derives `user` for `bun pm whoami`.
+                    // Sent verbatim. It's only decoded to get `user` for `bun pm whoami`.
                     if !registry.auth.is_empty() {
                         let mut decoded = vec![0u8; bun_base64::decode_len(&registry.auth)];
                         let result = bun_base64::decode(&mut decoded, &registry.auth);
                         decoded.truncate(result.count);
-                        // A blank username or password is a real pattern: no identity then.
+                        // A blank username or password is a real pattern. There's no identity to
+                        // report then.
                         if result.is_successful()
                             && strings::index_of_char_usize(&decoded, b':')
                                 .is_some_and(|colon| colon > 0 && colon + 1 < decoded.len())
@@ -578,11 +622,12 @@ pub mod registry {
     // Keys are pre-hashed (`Scope::hash`), so don't re-hash them.
     pub type Map = HashMap<u64, Scope, bun_collections::IdentityContext<u64>>;
 
-    /// One `.npmrc` credential key. It carries no scheme: it applies to `http` and `https` alike.
+    /// One credential key from `.npmrc`. It has no scheme, so it applies to both `http` and
+    /// `https`.
     pub(crate) struct UrlAuth {
         /// npm's config key, already normalized by `bun_ini` (`host/path/`).
         pub(crate) key: Box<[u8]>,
-        /// Only the credential fields are meaningful; `url` is empty.
+        /// Only the credential fields are set. `url` is empty.
         pub(crate) credentials: Scope,
     }
 
@@ -605,7 +650,8 @@ pub mod registry {
             }))
         }
 
-        /// npm's walk. `url` is a WHATWG serialisation: `Scope::url`, `normalize_tarball_url`.
+        /// Walks the path like npm does. `url` must be a WHATWG serialization, from `Scope::url` or
+        /// `normalize_tarball_url`.
         pub(crate) fn find_entry<'a>(list: &'a [UrlAuth], url: &URL) -> Option<&'a UrlAuth> {
             if list.is_empty() || !url.has_http_like_protocol() {
                 return None;
@@ -616,13 +662,14 @@ pub mod registry {
         }
     }
 
-    /// `dist.tarball` as npm's `new URL()` serialises it; `None` if one parse cannot settle it.
+    /// Returns `dist.tarball` as npm's `new URL()` serializes it, or `None` if parsing it once
+    /// doesn't give a stable result.
     pub fn normalize_tarball_url(raw: &[u8]) -> Option<Box<[u8]>> {
         // The parse would read bytes that are not UTF-8 as U+FFFD, which names another resource.
         if raw.iter().any(|&b| b <= 0x20 || b == 0x7f) || !strings::is_valid_utf8(raw) {
             return None;
         }
-        let href = URL::from_string(&bun_core::String::borrow_utf8(raw))
+        let href = URL::from_string(&bun_core::StringView::borrow_utf8(raw))
             .ok()?
             .into_href();
         if hides_dot_segment(query_free_path(&URL::parse(&href))) {
@@ -695,9 +742,9 @@ pub mod registry {
             && expiry > seconds_from_now(MAX_MANIFEST_AGE)
     }
 
-    pub(crate) fn manifest_expiry(headers: &picohttp::HeaderList) -> u32 {
+    pub(crate) fn manifest_expiry(response: &http::HTTPResponseMetadata) -> u32 {
         let mut max_age = u64::from(MAX_MANIFEST_AGE);
-        for directive in strings::split(headers.get(b"cache-control").unwrap_or(b""), b",") {
+        for directive in strings::split(response.header(b"cache-control").unwrap_or(b""), b",") {
             let directive = directive.trim_ascii();
             if strings::eql_case_insensitive_ascii(directive, b"no-cache", true)
                 || strings::eql_case_insensitive_ascii(directive, b"no-store", true)
@@ -712,16 +759,16 @@ pub mod registry {
     }
 
     pub(crate) fn get_package_metadata(
-        scope: &Scope,
-        response: picohttp::Response,
+        registry: ManifestCacheKey,
+        response: &bun_http::HTTPResponseMetadata,
         body: &[u8],
         log: &mut bun_ast::Log,
         package_name: &[u8],
         loaded_manifest: Option<PackageManifest>,
-        package_manager: &mut PackageManager,
+        temp_dir: Option<&'static TemporaryDirectory>,
         is_extended_manifest: bool,
     ) -> Result<PackageVersionResponse, Error> {
-        match response.status_code {
+        match response.status_code() {
             400 => return Err(crate::Error::BadRequest),
             429 => return Err(crate::Error::TooManyRequests),
             404 => return Ok(PackageVersionResponse::NotFound),
@@ -733,8 +780,8 @@ pub mod registry {
             _ => {}
         }
 
-        let newly_last_modified: &[u8] = response.headers.get(b"last-modified").unwrap_or(b"");
-        let mut new_etag: &[u8] = response.headers.get(b"etag").unwrap_or(b"");
+        let newly_last_modified: &[u8] = response.header(b"last-modified").unwrap_or(b"");
+        let mut new_etag: &[u8] = response.header(b"etag").unwrap_or(b"");
 
         let mut new_etag_buf = [0u8; 64];
 
@@ -744,25 +791,17 @@ pub mod registry {
         }
 
         if let Some(package) = PackageManifest::parse(
-            scope,
+            registry,
             log,
             body,
             package_name,
             newly_last_modified,
             new_etag,
-            manifest_expiry(&response.headers),
+            manifest_expiry(response),
             is_extended_manifest,
         )? {
-            // If the cache cannot be written, the manifest is still used. It is just not saved.
-            if package_manager.options.enable.manifest_cache()
-                && let Ok(temp_dir) = directories::try_get_temporary_directory(package_manager)
-            {
-                package_manifest::Serializer::save_async(
-                    &package,
-                    scope,
-                    temp_dir.handle.fd,
-                    package_manager.get_cache_directory(),
-                );
+            if let Some(temp_dir) = temp_dir {
+                package_manifest::Serializer::save_async(&package, registry, temp_dir);
             }
 
             return Ok(PackageVersionResponse::Fresh(package));
@@ -851,9 +890,11 @@ pub(crate) fn negatable_from_json_value<T: NegatableEnum>(value: &JSON::E::JsonV
     this.combine()
 }
 
-/// Only the registry's full document has `libc`. By name alone: macOS locks `libc` for Linux too.
+/// Only the registry's full document has `libc`. This goes by the name alone, because a lockfile
+/// written on macOS records `libc` for Linux too.
 pub(crate) fn name_suggests_libc(name: &[u8]) -> bool {
-    // Not `gnu`: it is also in `signup`, and comes after `linux` where it means glibc.
+    // `gnu` isn't checked, because it's also in `signup`, and where it means glibc it comes after
+    // `linux`.
     strings::contains(name, b"linux")
         || strings::contains(name, b"musl")
         || strings::contains(name, b"glibc")
@@ -869,12 +910,7 @@ pub struct PackageVersion {
     // Splitting this into it's own array ends up increasing the final size a little bit.
     pub(crate) integrity: Integrity,
 
-    // Explicit padding so this struct has no implicit (uninitialized) padding
-    // bytes — `Serializer::write_array` reinterprets the whole slice as `&[u8]`,
-    // and reading uninitialized padding as `u8` is UB. With explicit `[u8; N]`
-    // fields, `Default` zero-fills them and every byte of the struct is
-    // initialized. Layout (size=248, align=8) is unchanged; see the
-    // `offset_of!` asserts below and `padding_checker.rs` for the contract.
+    // Explicit, because `impl_no_uninit!` below rejects implicit padding.
     pub(crate) _padding_after_integrity: [u8; 3],
 
     /// "dependencies"` in [package.json](https://docs.npmjs.com/cli/v8/configuring-npm/package-json#dependencies)
@@ -922,7 +958,8 @@ pub struct PackageVersion {
     /// `"cpu"` field in package.json
     pub(crate) cpu: Architecture,
 
-    /// `"libc"` field in package.json; only in the full document, see `name_suggests_libc`.
+    /// The `"libc"` field in package.json. It's only in the full document. See
+    /// `name_suggests_libc`.
     pub(crate) libc: Libc,
 
     /// The `hasInstallScript` field of the registry API. It is derived from `scripts` when the
@@ -933,6 +970,8 @@ pub struct PackageVersion {
     /// Unix timestamp of publication (0 if the registry gives none, infinity if it is no date)
     pub(crate) publish_timestamp_ms: f64,
 }
+
+bun_core::impl_no_uninit!(PackageVersion);
 
 impl Default for PackageVersion {
     fn default() -> Self {
@@ -991,50 +1030,6 @@ const _: () = assert!(
      bump PackageManifest::Serializer::VERSION if intentional",
 );
 
-// Compile-time proof that the explicit `_padding_*` fields above leave no
-// implicit padding gaps in `PackageVersion` (so `&[PackageVersion] as &[u8]`
-// in `Serializer::write_array` reads only initialized bytes). Mirrors the
-// `NpmPackage` checks below and `padding_checker.rs`.
-const _: () = {
-    use core::mem::{offset_of, size_of};
-    // gap between `integrity` (size 65, align 1) and `dependencies` (align 4 → 68)
-    assert!(
-        offset_of!(PackageVersion, _padding_after_integrity)
-            == offset_of!(PackageVersion, integrity) + size_of::<Integrity>()
-    );
-    assert!(
-        offset_of!(PackageVersion, dependencies)
-            == offset_of!(PackageVersion, _padding_after_integrity) + 3
-    );
-    // gap between `non_optional_peer_dependencies_start` (u32, ends at 180) and `man_dir` (align 8 → 184)
-    assert!(
-        offset_of!(PackageVersion, _padding_before_man_dir)
-            == offset_of!(PackageVersion, non_optional_peer_dependencies_start) + size_of::<u32>()
-    );
-    assert!(
-        offset_of!(PackageVersion, man_dir)
-            == offset_of!(PackageVersion, _padding_before_man_dir) + 4
-    );
-    // `deprecated` (size 8, align 1) fills 216..224 between `tarball_url` and `unpacked_size`
-    assert!(
-        offset_of!(PackageVersion, deprecated)
-            == offset_of!(PackageVersion, tarball_url) + size_of::<ExternalString>()
-    );
-    assert!(
-        offset_of!(PackageVersion, unpacked_size)
-            == offset_of!(PackageVersion, deprecated) + size_of::<SemverString>()
-    );
-    // gap between `has_install_script` (ends at 238) and `publish_timestamp_ms` (align 8 → 240)
-    assert!(
-        offset_of!(PackageVersion, _padding_tail)
-            == offset_of!(PackageVersion, has_install_script) + size_of::<bool>()
-    );
-    assert!(
-        offset_of!(PackageVersion, publish_timestamp_ms)
-            == offset_of!(PackageVersion, _padding_tail) + 2
-    );
-};
-
 // ──────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -1047,12 +1042,7 @@ pub struct NpmPackage {
     /// "modified" in the JSON
     pub(crate) modified: SemverString,
     pub(crate) public_max_age: u32,
-    // Explicit padding so this struct has no implicit (uninitialized) padding
-    // bytes — `Serializer::write` reinterprets the whole struct as `&[u8]`,
-    // and reading uninitialized padding as `u8` is UB. With explicit `[u8; N]`
-    // fields, `Default` zero-fills them and every byte of the struct is
-    // initialized. Layout (size=120, align=8) is unchanged; see the
-    // `offset_of!` asserts below and `padding_checker.rs` for the contract.
+    // Explicit, because `impl_pod!` below rejects implicit padding.
     pub(crate) _padding_after_max_age: [u8; 4],
 
     pub(crate) name: ExternalString,
@@ -1064,30 +1054,18 @@ pub struct NpmPackage {
     pub(crate) versions_buf: VersionSlice,
     pub(crate) string_lists_buf: ExternalStringList,
 
-    // The full document was fetched: `publish_timestamp_ms` and `libc` are populated.
-    pub(crate) has_extended_manifest: bool,
+    // 1 if the full document was fetched, so `publish_timestamp_ms` and `libc` are populated. A `bool` could not be read from disk bytes.
+    pub(crate) has_extended_manifest: u8,
     pub(crate) _padding_tail: [u8; 7],
 }
 
-// Compile-time proof that the explicit `_padding_*` fields above leave no
-// implicit padding gaps in `NpmPackage` (so `&NpmPackage as &[u8]` reads only
-// initialized bytes). Mirrors the per-field-gap check documented in
-// `padding_checker.rs`.
-const _: () = {
-    use core::mem::{offset_of, size_of};
-    // gap between `public_max_age` (u32, ends at 28) and `name` (align 8 → 32)
-    assert!(
-        offset_of!(NpmPackage, _padding_after_max_age)
-            == offset_of!(NpmPackage, public_max_age) + size_of::<u32>()
-    );
-    assert!(offset_of!(NpmPackage, name) == offset_of!(NpmPackage, _padding_after_max_age) + 4);
-    // tail gap after `has_extended_manifest` (bool, at 112) → struct end (120)
-    assert!(
-        offset_of!(NpmPackage, _padding_tail)
-            == offset_of!(NpmPackage, has_extended_manifest) + size_of::<bool>()
-    );
-    assert!(offset_of!(NpmPackage, _padding_tail) + 7 == size_of::<NpmPackage>());
-};
+bun_core::impl_pod!(NpmPackage);
+
+impl NpmPackage {
+    pub(crate) fn has_extended_manifest(&self) -> bool {
+        self.has_extended_manifest != 0
+    }
+}
 
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -1111,9 +1089,9 @@ impl PackageManifest {
         self.pkg.name.slice(&self.string_buf)
     }
 
-    pub(crate) fn byte_length(&self, scope: &registry::Scope) -> usize {
+    pub(crate) fn byte_length(&self, registry: registry::ManifestCacheKey) -> usize {
         let mut counter = bun_io::DiscardingWriter::new();
-        match package_manifest::Serializer::write(self, scope, &mut counter) {
+        match package_manifest::Serializer::write(self, registry, &mut counter) {
             Ok(()) => counter.count,
             Err(_) => 0,
         }
@@ -1122,9 +1100,7 @@ impl PackageManifest {
 
 pub mod package_manifest {
     use super::*;
-    use bun_io::Write as _;
-
-    // bindings — see bun_install_jsc::npm_jsc::ManifestBindings (deleted *_jsc alias)
+    use bun_paths::Path;
 
     pub struct Serializer;
 
@@ -1151,15 +1127,12 @@ pub mod package_manifest {
     );
 
     impl Serializer {
-        pub(crate) fn write_array<W: bun_io::Write, T: Copy>(
+        pub(crate) fn write_array<W: bun_io::Write, T: bun_core::NoUninit>(
             writer: &mut W,
             array: &[T],
             pos: &mut u64,
         ) -> Result<(), Error> {
-            // SAFETY: T is Copy POD; sliceAsBytes equivalent
-            let bytes = unsafe {
-                bun_core::ffi::slice(array.as_ptr().cast::<u8>(), core::mem::size_of_val(array))
-            };
+            let bytes = bun_core::slice_as_bytes(array);
             if bytes.is_empty() {
                 writer.write_int_le::<u64>(0)?;
                 *pos += 8;
@@ -1175,7 +1148,7 @@ pub mod package_manifest {
             Ok(())
         }
 
-        fn read_array_bytes<'a, T: Copy>(
+        fn read_array_bytes<'a, T>(
             stream: &mut bun_io::FixedBufferStream<&'a [u8]>,
         ) -> Result<&'a [u8], Error> {
             let byte_len = stream.read_int_le::<u64>()?;
@@ -1193,40 +1166,24 @@ pub mod package_manifest {
             Ok(result_bytes)
         }
 
-        fn array_from_bytes<T: Copy>(result_bytes: &[u8]) -> &[T] {
-            if result_bytes.is_empty() {
-                return &[];
-            }
-            // SAFETY: alignment was advanced by Aligner::skip_amount; T is POD
-            unsafe {
-                bun_core::ffi::slice(
-                    result_bytes.as_ptr().cast::<T>(),
-                    result_bytes.len() / core::mem::size_of::<T>(),
-                )
-            }
-        }
-
-        pub fn read_array<'a, T: Copy>(
+        pub fn read_array<'a, T: bun_core::AnyBitPattern>(
             stream: &mut bun_io::FixedBufferStream<&'a [u8]>,
         ) -> Result<&'a [T], Error> {
-            Ok(Self::array_from_bytes::<T>(Self::read_array_bytes::<T>(
-                stream,
-            )?))
+            bun_core::try_cast_slice(Self::read_array_bytes::<T>(stream)?)
+                .ok_or(crate::Error::BufferTooSmall)
         }
 
         pub(crate) fn write<W: bun_io::Write>(
             this: &PackageManifest,
-            scope: &registry::Scope,
+            registry: registry::ManifestCacheKey,
             writer: &mut W,
         ) -> Result<(), Error> {
             let mut pos: u64 = 0;
             writer.write_all(Self::HEADER_BYTES.as_bytes())?;
             pos += Self::HEADER_BYTES.len() as u64;
 
-            writer.write_int_le::<u64>(scope.url_hash)?;
-            writer.write_int_le::<u64>(
-                strings::without_trailing_slash(scope.url.href()).len() as u64
-            )?;
+            writer.write_int_le::<u64>(registry.url_hash)?;
+            writer.write_int_le::<u64>(registry.url_len)?;
 
             pos += 128 / 8;
 
@@ -1234,19 +1191,7 @@ pub mod package_manifest {
             // if the layout changes.
             {
                 // "pkg"
-                // SAFETY: NpmPackage is `#[repr(C)]`, `Copy`, and has **no
-                // implicit padding** — the two layout gaps are filled by
-                // explicit `_padding_*: [u8; N]` fields (zero-initialized via
-                // `Default`), and the `const _ = { offset_of!… }` block at the
-                // struct definition statically asserts no gap remains. Every
-                // byte of `this.pkg` is therefore initialized, so viewing it
-                // as `&[u8]` is sound.
-                let bytes = unsafe {
-                    bun_core::ffi::slice(
-                        (&raw const this.pkg).cast::<u8>(),
-                        core::mem::size_of::<NpmPackage>(),
-                    )
-                };
+                let bytes = bun_core::bytes_of(&this.pkg);
                 pos += Aligner::write::<NpmPackage, W>(writer, pos)? as u64;
                 writer.write_all(bytes)?;
                 pos += bytes.len() as u64;
@@ -1264,15 +1209,14 @@ pub mod package_manifest {
 
         fn write_file(
             this: &PackageManifest,
-            scope: &registry::Scope,
+            registry: registry::ManifestCacheKey,
             tmp_path: &bun_core::ZStr,
-            tmpdir: Fd,
-            cache_dir: Fd,
+            temp_dir: &TemporaryDirectory,
             outpath: &bun_core::ZStr,
         ) -> Result<(), Error> {
             // 64 KB sounds like a lot but when you consider that this is only about 6 levels deep in the stack, it's not that much.
-            let mut buffer: Vec<u8> = Vec::with_capacity(this.byte_length(scope) + 64);
-            Serializer::write(this, scope, &mut buffer)?;
+            let mut buffer: Vec<u8> = Vec::with_capacity(this.byte_length(registry) + 64);
+            Serializer::write(this, registry, &mut buffer)?;
             // --- Perf Improvement #1 ----
             // Do not forget to buffer writes!
             //
@@ -1280,31 +1224,17 @@ pub mod package_manifest {
             // GetFinalPathnameByHandle is very expensive if called many times
             // We skip calling it when we are giving an absolute file path.
             // This needs many more call sites, doesn't have much impact on this location.
-            let mut realpath_buf = bun_paths::path_buffer_pool::get();
-            // SAFETY: `crate::package_manager::get()` returns the live
-            // singleton; `get_temporary_directory` only mutates its
-            // lazy-init state and is called from the install thread.
-            #[cfg(windows)]
-            let tmpdir_stub = unsafe { (*crate::package_manager::get()).get_temporary_directory() };
             #[cfg(windows)]
             let path_to_use_for_opening_file =
-                bun_paths::resolve_path::join_abs_string_buf_z::<bun_paths::platform::Auto>(
-                    &tmpdir_stub.path,
-                    &mut realpath_buf[..],
-                    &[tmp_path.as_bytes()],
-                );
+                bun_paths::Path::resolve(&[&temp_dir.path, tmp_path]);
             #[cfg(not(windows))]
             let path_to_use_for_opening_file = tmp_path;
+            let tmpdir = &temp_dir.handle;
             #[cfg(not(windows))]
-            let _ = &mut realpath_buf;
-            #[cfg(windows)]
-            let _ = cache_dir;
-
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let mut is_using_o_tmpfile = false;
+            let cache_dir = temp_dir.cache.handle.fd();
 
             #[allow(unused_labels)]
-            let file: File = 'brk: {
+            let tmp = 'brk: {
                 let flags = bun_sys::O::WRONLY;
                 #[cfg(unix)]
                 let mask = 0o664;
@@ -1341,68 +1271,43 @@ pub mod package_manifest {
                                 warn_once();
                             }
                         }
-                        bun_sys::Result::Ok(f) => {
-                            is_using_o_tmpfile = true;
-                            break 'brk f;
+                        bun_sys::Result::Ok(file) => {
+                            file.write_all(&buffer)?;
+                            if bun_sys::linkat_tmpfile(file.handle, cache_dir, outpath).is_ok() {
+                                return Ok(());
+                            }
+                            // Keep the entry in place the whole time: rename over it below.
+                            bun_sys::linkat_tmpfile(file.handle, tmpdir.fd(), tmp_path)?;
+                            break 'brk bun_sys::UnlinkOnDrop::new(tmpdir, tmp_path);
                         }
                     }
                 }
 
-                File::openat(
+                let tmp = Tmpfile::open(
                     tmpdir,
                     path_to_use_for_opening_file,
                     flags | bun_sys::O::CREAT | bun_sys::O::TRUNC,
                     mask,
-                )?
+                )?;
+                tmp.file.write_all(&buffer)?;
+                tmp.close()
             };
-
-            file.write_all(&buffer)?;
 
             #[cfg(windows)]
             {
-                let mut realpath2_buf = bun_paths::path_buffer_pool::get();
-                let cache_dir_abs = &PackageManager::get().cache_directory_path;
-                let cache_path_abs =
-                    bun_paths::resolve_path::join_abs_string_buf_z::<bun_paths::platform::Auto>(
-                        cache_dir_abs,
-                        &mut realpath2_buf[..],
-                        &[cache_dir_abs, outpath.as_bytes()],
-                    );
-                // The close error is discarded — the renameat immediately
-                // below surfaces a usable error if the temp file is in a
-                // bad state, and on POSIX the close cannot fail for a
-                // regular-file fd we just wrote.
-                let _ = file.close();
-                bun_sys::renameat(
-                    Fd::cwd(),
-                    path_to_use_for_opening_file,
-                    Fd::cwd(),
-                    cache_path_abs,
-                )?;
+                let cache_path_abs = &bun_paths::Path::resolve(&[&temp_dir.cache.path, outpath]);
+                tmp.rename_to(Fd::cwd(), cache_path_abs)?;
                 return Ok(());
-            }
-
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if is_using_o_tmpfile {
-                if bun_sys::linkat_tmpfile(file.handle, cache_dir, outpath).is_ok() {
-                    return Ok(());
-                }
-                // Keep the entry present throughout: rename over it below instead of unlinking it.
-                bun_sys::linkat_tmpfile(file.handle, tmpdir, tmp_path)?;
             }
 
             #[cfg(not(windows))]
             {
                 // Attempt #1. Rename the file.
-                let rc = bun_sys::renameat(tmpdir, tmp_path, cache_dir, outpath);
+                let rc = bun_sys::renameat(tmpdir, &tmp, cache_dir, outpath);
 
                 match &rc {
                     bun_sys::Result::Err(err) => {
                         // Fallback path: atomically swap from <tmp>/*.npm -> <cache>/*.npm, then unlink the temporary file.
-                        // If atomically swapping fails, then we should still unlink the temporary file as a courtesy.
-                        scopeguard::defer! {
-                            let _ = bun_sys::unlinkat(tmpdir, tmp_path);
-                        }
 
                         // On Darwin `Errno::EOPNOTSUPP` resolves to 102 while
                         // the kernel reports errno **45** (ENOTSUP), so match
@@ -1419,8 +1324,8 @@ pub mod package_manifest {
                         {
                             // Atomically swap the old file with the new file.
                             bun_sys::renameat2(
-                                tmpdir,
-                                tmp_path,
+                                tmpdir.fd(),
+                                &tmp,
                                 cache_dir,
                                 outpath,
                                 bun_sys::RenameMode::Exchange,
@@ -1430,7 +1335,9 @@ pub mod package_manifest {
                             return Ok(());
                         }
                     }
-                    bun_sys::Result::Ok(()) => {}
+                    bun_sys::Result::Ok(()) => {
+                        tmp.keep();
+                    }
                 }
 
                 rc?;
@@ -1443,130 +1350,82 @@ pub mod package_manifest {
         /// The next run, `--offline` above all, reads what this one fetched. A pool thread must not wait for its own pool.
         pub(crate) extern "C" fn finish_saves_at_exit() {
             if bun_crash_handler::cli_state::is_main_thread()
-                && PackageManager::get().thread_pool.has_workers()
+                && LazyLock::get(&THREAD_POOL).is_some_and(ThreadPool::has_workers)
             {
                 SAVES.wait();
             }
         }
 
-        /// No install waits for the file; the process does, in `finish_saves_at_exit`.
+        /// The install doesn't wait for the file to be written. The process does, in
+        /// `finish_saves_at_exit`.
         pub(crate) fn save_async(
             this: &PackageManifest,
-            scope: &registry::Scope,
-            tmpdir: Fd,
-            cache_dir: Fd,
+            registry: registry::ManifestCacheKey,
+            temp_dir: &'static TemporaryDirectory,
         ) {
-            use bun_threading::thread_pool::{
-                Batch as PoolBatch, Node as PoolNode, Task as PoolTask,
-            };
+            use bun_threading::thread_pool::{Batch as PoolBatch, Task as PoolTask};
+            use bun_threading::wait_group::{Pending, WaitGroup};
+            use bun_threading::work_pool::OwnedTask;
 
             struct SaveTask {
                 manifest: PackageManifest,
-                // Owned: the thread-pool task can outlive the caller's borrow
-                // of the Registry.Scope, so it owns a clone.
-                scope: registry::Scope,
-                tmpdir: Fd,
-                cache_dir: Fd,
+                registry: registry::ManifestCacheKey,
+                temp_dir: &'static TemporaryDirectory,
 
                 task: PoolTask,
+                _pending: Pending<&'static WaitGroup>,
             }
 
             bun_threading::intrusive_work_task!(SaveTask, task);
 
-            impl SaveTask {
-                fn new(init: SaveTask) -> Box<SaveTask> {
-                    Box::new(init)
-                }
-
-                // Safe-fn: only ever invoked by `ThreadPool` via the `callback`
-                // fn-pointer with the `*mut PoolTask` we registered below
-                // (`heap::into_raw(SaveTask { task: .. })`). The thread-pool
-                // contract — not the Rust caller — guarantees `task` is live
-                // and points at `SaveTask.task`, so the precondition is
-                // discharged locally (matches `HardLinkWindowsInstallTask::
-                // run_from_thread_pool` in PackageInstall.rs). Safe `fn`
-                // coerces to the `unsafe fn(*mut Task)` field type.
-                fn run(task: *mut PoolTask) {
-                    use bun_threading::IntrusiveWorkTask as _;
+            impl OwnedTask for SaveTask {
+                fn run(self: Box<Self>) {
                     let _tracer = bun_core::perf::trace("PackageManifest.Serializer.save");
 
-                    // SAFETY: thread-pool callback contract — `task` points to
-                    // `SaveTask.task`; allocated via `heap::into_raw` in `save_async`.
-                    let save_task = unsafe { bun_core::heap::take(SaveTask::from_task_ptr(task)) };
-
-                    if let Err(err) = Serializer::save(
-                        &save_task.manifest,
-                        &save_task.scope,
-                        save_task.tmpdir,
-                        save_task.cache_dir,
-                    ) {
+                    if let Err(err) = Serializer::save(&self.manifest, self.registry, self.temp_dir)
+                    {
                         if PackageManager::verbose_install() {
                             bun_core::warn!(
                                 "Error caching manifest for {}: {}",
-                                bstr::BStr::new(save_task.manifest.name()),
+                                bstr::BStr::new(self.manifest.name()),
                                 err.name(),
                             );
                             Output::flush();
                         }
                     }
-                    drop(save_task);
-                    SAVES.finish();
                 }
             }
 
-            SAVES.add_one();
-            let task = bun_core::heap::into_raw(SaveTask::new(SaveTask {
+            let batch = PoolBatch::from_owned(Box::new(SaveTask {
                 manifest: this.clone(),
-                scope: scope.clone(),
-                tmpdir,
-                cache_dir,
-                task: PoolTask {
-                    node: PoolNode::default(),
-                    callback: SaveTask::run,
-                },
+                registry,
+                temp_dir,
+                task: PoolTask::default(),
+                _pending: Pending::new(&SAVES),
             }));
-
-            // SAFETY: task is a valid Box-allocated SaveTask
-            let batch = PoolBatch::from(unsafe { core::ptr::addr_of_mut!((*task).task) });
-            PackageManager::get().thread_pool.schedule(batch);
+            THREAD_POOL.schedule(batch);
         }
 
-        fn manifest_file_name<'b>(
-            buf: &'b mut [u8],
-            file_id: u64,
-            scope: &registry::Scope,
-        ) -> Result<&'b bun_core::ZStr, Error> {
-            let file_id_hex_fmt = bun_fmt::hex_int_lower::<16>(file_id);
-            let mut stream = bun_io::FixedBufferStream::new_mut(buf);
-            if scope.url_hash == *registry::DEFAULT_URL_HASH {
-                write!(stream, "{}.npm", file_id_hex_fmt)?;
-            } else {
-                write!(
-                    stream,
-                    "{}-{}.npm",
-                    file_id_hex_fmt,
-                    bun_fmt::hex_int_lower::<16>(scope.url_hash),
-                )?;
+        fn manifest_file_name(file_id: u64, url_hash: u64) -> Path {
+            let mut name = Path::new();
+            write!(name, "{}", bun_fmt::hex_int_lower::<16>(file_id));
+            if url_hash != *registry::DEFAULT_URL_HASH {
+                write!(name, "-{}", bun_fmt::hex_int_lower::<16>(url_hash));
             }
-            stream.write_byte(0)?;
-            let len = stream.pos;
-            // We wrote `len` bytes ending in a NUL into `buf`.
-            Ok(bun_core::ZStr::from_buf_mut(buf, len - 1))
+            name.extend_from_slice(b".npm");
+            name
         }
 
         pub(crate) fn save(
             this: &PackageManifest,
-            scope: &registry::Scope,
-            tmpdir: Fd,
-            cache_dir: Fd,
+            registry: registry::ManifestCacheKey,
+            temp_dir: &TemporaryDirectory,
         ) -> Result<(), Error> {
             let file_id = Wyhash11::hash(0, this.name());
             let mut tmp_path_buf = [0u8; 64];
             let tmp_path = FileSystem::tmpname(b"npm", &mut tmp_path_buf, bun_core::fast_random())?;
-            let mut out_path_buf =
-                [0u8; ("18446744073709551615".len() * 2) + "_".len() + ".npm".len() + 1];
-            let out_path = Self::manifest_file_name(&mut out_path_buf, file_id, scope)?;
-            Self::write_file(this, scope, tmp_path, tmpdir, cache_dir, out_path)
+            let out_path = Self::manifest_file_name(file_id, registry.url_hash);
+            Self::write_file(this, registry, tmp_path, temp_dir, &out_path)
         }
 
         pub(crate) fn load_by_file_id(
@@ -1574,19 +1433,17 @@ pub mod package_manifest {
             cache_dir: Fd,
             name: &[u8],
             file_id: u64,
-        ) -> Result<Option<PackageManifest>, Error> {
-            let mut file_path_buf = [0u8; 512 + 64];
-            let file_name = Self::manifest_file_name(&mut file_path_buf, file_id, scope)?;
-            let Ok(cache_file) = File::openat(cache_dir, file_name, bun_sys::O::RDONLY, 0) else {
-                return Ok(None);
-            };
+        ) -> Option<PackageManifest> {
+            let file_name = Self::manifest_file_name(file_id, scope.url_hash);
+            let cache_file = bun_sys::openat(cache_dir, &file_name, bun_sys::O::RDONLY, 0);
+            let cache_file = File::from_fd(cache_file.ok()?);
 
             // A file that cannot be used is not deleted. Another version of bun may have written
             // it, and the next download of the manifest replaces it.
-            Ok(Self::load_by_file(scope, &cache_file)
+            Self::load_by_file(scope, &cache_file)
                 .ok()
                 .flatten()
-                .filter(|manifest| manifest.name() == name))
+                .filter(|manifest| manifest.name() == name)
         }
 
         pub fn load_by_file(
@@ -1624,13 +1481,14 @@ pub mod package_manifest {
             let mut pkg_stream = bun_io::FixedBufferStream::new(bytes);
             pkg_stream.pos = Self::HEADER_BYTES.len();
 
+            let key = scope.manifest_cache_key();
             let registry_hash = pkg_stream.read_int_le::<u64>()?;
-            if scope.url_hash != registry_hash {
+            if key.url_hash != registry_hash {
                 return Ok(None);
             }
 
             let registry_length = pkg_stream.read_int_le::<u64>()?;
-            if strings::without_trailing_slash(scope.url.href()).len() as u64 != registry_length {
+            if key.url_len != registry_length {
                 return Ok(None);
             }
 
@@ -1639,12 +1497,10 @@ pub mod package_manifest {
                 pkg_stream.pos = pkg_stream
                     .pos
                     .next_multiple_of(core::mem::align_of::<NpmPackage>());
-                let flag_at =
-                    pkg_stream.pos + core::mem::offset_of!(NpmPackage, has_extended_manifest);
-                if !matches!(bytes.get(flag_at).copied(), Some(0 | 1)) {
-                    return Ok(None);
+                match pkg_stream.read_struct::<NpmPackage>() {
+                    Ok(pkg) if pkg.has_extended_manifest <= 1 => pkg,
+                    _ => return Ok(None),
                 }
-                pkg_stream.read_struct::<NpmPackage>()?
             };
             let string_buf = Self::read_array::<u8>(&mut pkg_stream)?;
             let versions = Self::read_array::<Semver::Version>(&mut pkg_stream)?;
@@ -1682,7 +1538,13 @@ pub mod package_manifest {
                         return Ok(None);
                     }
                 }
-                Self::array_from_bytes::<PackageVersion>(raw_package_versions)
+                // SAFETY: the loop above checked the fields that do not take any bytes.
+                let (misaligned, package_versions, _) =
+                    unsafe { raw_package_versions.align_to::<PackageVersion>() };
+                if !misaligned.is_empty() {
+                    return Ok(None);
+                }
+                package_versions
             };
             let version_map = |map: &ExternVersionMap| {
                 map.keys.len == map.values.len
@@ -1724,8 +1586,9 @@ impl PackageManifest {
         external.slice(&self.string_buf)
     }
 
-    /// Whether every list of `version` points inside its array. This is checked right before
-    /// `Package::from_npm` reads the lists, so loading a manifest does not check unused versions.
+    /// Returns true if every list of `version` points inside its array. This is checked right
+    /// before `Package::from_npm` reads the lists, so loading a manifest doesn't check unused
+    /// versions.
     pub(crate) fn is_in_bounds(&self, version: &PackageVersion) -> bool {
         [
             &version.dependencies,
@@ -1775,7 +1638,8 @@ impl FindResult<'_> {
     }
 }
 
-/// pnpm's grammar: `name` exempts a package, `name@1.2.3 || 1.2.4` only those versions.
+/// Uses pnpm's grammar: `name` exempts a package, and `name@1.2.3 || 1.2.4` only exempts those
+/// versions.
 pub struct MinimumReleaseAgeExcludes(Vec<(&'static [u8], Option<Semver::Version>)>);
 
 impl MinimumReleaseAgeExcludes {
@@ -1857,7 +1721,7 @@ impl PackageManifest {
         self.pkg.prereleases.keys.get(&self.versions)
     }
 
-    /// Like `npm view`: an exact dist-tag name wins, else the best range match.
+    /// Like `npm view`: an exact dist-tag name wins, and otherwise the best match for the range.
     pub fn find_by_spec(&self, spec: &[u8]) -> Result<FindResult<'_>, Error> {
         use crate::dependency::{Tag, TagExt as _};
         let spec: &[u8] = if spec.is_empty() { b"latest" } else { spec };
@@ -1880,7 +1744,8 @@ impl PackageManifest {
                     spec
                 };
                 let query = Semver::query::parse(range, SlicedString::init(range, range))?;
-                // Only unknown words (e.g. `npm:x@1`): the lenient parser made a match-all group.
+                // The spec only has unknown words (e.g. `npm:x@1`), which the lenient parser turned
+                // into a group that matches everything.
                 if query.is_empty() {
                     return Err(Error::NoMatchingVersion);
                 }
@@ -1908,7 +1773,7 @@ impl PackageManifest {
         self.find_by_version(version)
     }
 
-    /// Whether every version of this package bypasses the minimum release age.
+    /// Returns true if every version of this package bypasses the minimum release age.
     pub(crate) fn should_exclude_from_age_filter(
         &self,
         exclusions: Option<&MinimumReleaseAgeExcludes>,
@@ -1971,7 +1836,8 @@ impl PackageManifest {
                     }
                     continue;
                 }
-                // Listed versions count as stable: no age gate; they replace an unstable fallback.
+                // Listed versions count as stable, so they skip the age gate and replace an
+                // unstable fallback.
                 if exclusions.is_some_and(|e| e.excludes_version(self.name(), version)) {
                     best_version = Some(FindResult { version, package });
                     break;
@@ -2053,8 +1919,8 @@ impl<'a> FindVersionResult<'a> {
     }
 }
 
-/// Whether the text of a range is npm's `*`, which `find_any_version` resolves. npm goes by the
-/// text: `x` and `>=0.0.0` are ranges like any other.
+/// Returns true if the text of a range is npm's `*`, which `find_any_version` resolves. npm goes by
+/// the text: `x` and `>=0.0.0` are ranges like any other.
 pub(crate) fn is_any_version_range(literal: &[u8]) -> bool {
     literal == b"*" || literal.ends_with(b"@*")
 }
@@ -2067,19 +1933,23 @@ impl PackageManifest {
         minimum_release_age_ms: Option<f64>,
         exclusions: Option<&MinimumReleaseAgeExcludes>,
     ) -> FindVersionResult<'_> {
+        use crate::dependency::Value;
         let literal = version.literal.slice(buf);
-        if version.tag == crate::dependency::Tag::Npm {
-            if is_any_version_range(literal) {
-                return self.find_any_version(minimum_release_age_ms, exclusions);
+        let dist_tag = match &version.value {
+            Value::Npm(npm) => {
+                return self.find_for_range(
+                    literal,
+                    &npm.version,
+                    buf,
+                    minimum_release_age_ms,
+                    exclusions,
+                );
             }
-            return self.find_best_version_with_filter(
-                &version.npm().version,
-                buf,
-                minimum_release_age_ms,
-                exclusions,
-            );
-        }
-        // Nobody wrote `latest` (`bun add pkg`): as npm, not followed onto a deprecated version.
+            Value::DistTag(dist_tag) => dist_tag,
+            _ => return FindVersionResult::Err(FindVersionError::NotFound),
+        };
+        // Nobody wrote `latest` explicitly (`bun add pkg`), so like npm, don't follow the tag to a
+        // deprecated version.
         if literal.is_empty()
             && (self.find_by_dist_tag(b"latest"))
                 .is_some_and(|latest| !latest.package.deprecated.is_empty())
@@ -2087,13 +1957,28 @@ impl PackageManifest {
             return self.find_any_version(minimum_release_age_ms, exclusions);
         }
         self.find_by_dist_tag_with_filter(
-            version.dist_tag().tag.slice(buf),
+            dist_tag.tag.slice(buf),
             minimum_release_age_ms,
             exclusions,
         )
     }
 
-    /// npm's `*`: `latest`, even a prerelease, unless it is deprecated; else the highest release.
+    pub(crate) fn find_for_range(
+        &self,
+        literal: &[u8],
+        range: &Semver::query::Group,
+        buf: &[u8],
+        minimum_release_age_ms: Option<f64>,
+        exclusions: Option<&MinimumReleaseAgeExcludes>,
+    ) -> FindVersionResult<'_> {
+        if is_any_version_range(literal) {
+            return self.find_any_version(minimum_release_age_ms, exclusions);
+        }
+        self.find_best_version_with_filter(range, buf, minimum_release_age_ms, exclusions)
+    }
+
+    /// Resolves npm's `*`: `latest`, even if it's a prerelease, unless it's deprecated. Otherwise
+    /// the highest release.
     pub(crate) fn find_any_version(
         &self,
         minimum_release_age_ms: Option<f64>,
@@ -2244,7 +2129,7 @@ impl PackageManifest {
             return (self.find_best_version(group, group_buf))
                 .map_or(NOT_FOUND, FindVersionResult::Found);
         };
-        debug_assert!(self.pkg.has_extended_manifest);
+        debug_assert!(self.pkg.has_extended_manifest());
 
         let left = group.head.head.range.left;
         let mut newest_filtered: Option<Semver::Version> = None;
@@ -2323,7 +2208,7 @@ impl PackageManifest {
             return self.find_by_version(exact);
         }
 
-        // As npm-pick-manifest: a deprecated version is picked only when every match is deprecated.
+        // Like npm-pick-manifest, only pick a deprecated version if every match is deprecated.
         if let Some(result) = self.find_by_dist_tag(b"latest") {
             if result.package.deprecated.is_empty()
                 && (group.is_empty()
@@ -2374,7 +2259,7 @@ const DEPENDENCY_GROUPS: [DependencyGroup; 3] = [
     DependencyGroup::PEER,
 ];
 
-/// npm accepts both spellings; `bundleDependencies` is the documented one.
+/// npm accepts both spellings. `bundleDependencies` is the documented one.
 fn bundled_dependencies_field(
     version_obj: Option<&JSON::E::ObjectJSON>,
 ) -> Option<&JSON::E::JsonValue> {
@@ -2392,7 +2277,8 @@ fn deprecation_message(version_obj: Option<&JSON::E::ObjectJSON>) -> Option<&[u8
     }
 }
 
-/// As npm: no time passes minimum-release-age (0), one that is not a date never does.
+/// Like npm: a version with no time passes minimum-release-age (0), and a time that isn't a date
+/// never does.
 fn publish_timestamp_ms(time: &JSON::E::JsonValue) -> f64 {
     use JSON::E::JsonValue;
     match time {
@@ -2407,7 +2293,7 @@ fn publish_timestamp_ms(time: &JSON::E::JsonValue) -> f64 {
 impl PackageManifest {
     /// This parses [Abbreviated metadata](https://github.com/npm/registry/blob/master/docs/responses/package-metadata.md#abbreviated-metadata-format)
     pub fn parse(
-        scope: &registry::Scope,
+        registry: registry::ManifestCacheKey,
         log: &mut bun_ast::Log,
         json_buffer: &[u8],
         expected_name: &[u8],
@@ -2416,10 +2302,6 @@ impl PackageManifest {
         public_max_age: u32,
         is_extended_manifest: bool,
     ) -> Result<Option<PackageManifest>, Error> {
-        // `bun_ast::Source::init_path_string` accepts borrowed `&[u8]` via
-        // `IntoStr`; the Source only lives for the duration of this function,
-        // so pass the caller's buffers through directly without manufacturing
-        // `'static` references here (PORTING.md §Forbidden lifetime extension).
         let source = bun_ast::Source::init_path_string(expected_name, json_buffer);
         initialize_store();
         // `initialize_mini_store` deliberately keeps the allocator pushed
@@ -2429,9 +2311,8 @@ impl PackageManifest {
         let parsed = match JSON::ParsedJson::parse_npm_manifest(&source, log) {
             Ok(j) => j,
             Err(_) => {
-                let mut cloned_log = bun_ast::Log::init();
-                log.clone_to_with_recycled(&mut cloned_log, true);
-                *log = cloned_log;
+                // It knows a source by its address, and `json_buffer` is about to be freed.
+                log.line_column_tracker = None;
                 return Ok(None);
             }
         };
@@ -2472,8 +2353,8 @@ impl PackageManifest {
                 // If this manifest is coming from the default registry, make sure it's the expected one. If it's not
                 // from the default registry we don't check because the registry might have a different name in the manifest.
                 // https://github.com/oven-sh/bun/issues/4925
-                if scope.url_hash == *registry::DEFAULT_URL_HASH
-                    && !strings::eql_long(expected_name, received_name, true)
+                if registry.url_hash == *registry::DEFAULT_URL_HASH
+                    && !strings::eql_long(expected_name, received_name)
                 {
                     bun_core::warn!(
                         "Package name mismatch. Expected <b>\"{}\"<r> but received <red>\"{}\"<r>",
@@ -2508,7 +2389,8 @@ impl PackageManifest {
             };
 
             let versions = versions_obj.get().properties();
-            // A package that deprecates many versions repeats one sentence: stored once per run.
+            // A package that deprecates many versions repeats the same sentence, so it's stored
+            // once per run of equal messages.
             let mut prev_deprecated: &[u8] = b"";
             for prop in versions {
                 let version_name = prop.key.slice();
@@ -3494,7 +3376,7 @@ impl PackageManifest {
         };
         result.bundled_deps_buf = bundled_deps_buf;
         result.pkg.public_max_age = public_max_age;
-        result.pkg.has_extended_manifest = is_extended_manifest;
+        result.pkg.has_extended_manifest = u8::from(is_extended_manifest);
 
         if let Some(buf) = string_builder.ptr.take() {
             let mut v = buf.into_vec();

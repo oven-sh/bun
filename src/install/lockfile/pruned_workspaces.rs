@@ -2,11 +2,18 @@ use bstr::BStr;
 use bun_semver::String;
 use bun_semver::string::Builder as StringBuilderNs;
 
-use crate::dependency::{Dependency, Tag as DependencyVersionTag, VersionExt as _};
+use crate::dependency::{self, Dependency, Tag as DependencyVersionTag, VersionExt as _};
 use crate::lockfile::DependencySlice;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile_real::{CatalogMap, Lockfile, bun_lock, join_top_level_dir};
-use crate::{PackageID, PackageManager, PackageNameHash, ResolutionTag};
+use crate::{PackageID, PackageManager, PackageNameHash, ResolutionTag, Subcommand};
+
+/// Returns true if a workspace that's in bun.lock but missing on disk should be kept. A regular
+/// install drops it. `--frozen-lockfile` keeps it, and so does `bun pm fetch`, so that a Docker
+/// layer with only the root package.json and bun.lock can download every workspace's dependencies.
+pub(crate) fn keeps_missing_workspaces(manager: &PackageManager) -> bool {
+    manager.options.enable.frozen_lockfile() || manager.subcommand == Subcommand::Pm
+}
 
 pub(crate) fn workspace_is_missing_on_disk(
     lockfile: &Lockfile,
@@ -15,16 +22,17 @@ pub(crate) fn workspace_is_missing_on_disk(
     let Some(workspace_path) = lockfile.workspace_paths.get(&workspace_name_hash).copied() else {
         return false;
     };
-    let Some(mut package_json_path) = join_top_level_dir(&[
+    let Some(package_json_path) = join_top_level_dir(&[
         workspace_path.slice(lockfile.buffers.string_bytes.as_slice()),
         b"package.json",
     ]) else {
         return true;
     };
-    !bun_sys::exists_z(package_json_path.slice_z())
+    !bun_sys::exists_z(&package_json_path)
 }
 
-/// Not for a local package's edge: that is an error (`exit_if_survivor_depends_on_missing`).
+/// Doesn't apply to a dependency of a local package. That's an error (see
+/// `exit_if_survivor_depends_on_missing`).
 pub(crate) fn skips_link_to_pruned_workspace(
     manager: &PackageManager,
     lockfile: &Lockfile,
@@ -36,7 +44,7 @@ pub(crate) fn skips_link_to_pruned_workspace(
     if pruned.is_empty() || !bun_lock::may_stay_unresolved(dep) {
         return false;
     }
-    let pkgs = lockfile.packages.slice();
+    let pkgs = &lockfile.packages;
     let resolutions = pkgs.items_resolution();
     // A registry package can share the name of a pruned workspace.
     resolutions[target as usize].tag == ResolutionTag::Workspace
@@ -67,10 +75,10 @@ pub(crate) fn exit_if_survivor_depends_on_missing(
     to_lockfile: &Lockfile,
     root: &Survivor,
     survivors: &[Survivor],
-    frozen: bool,
+    keeps_missing_workspaces: bool,
     silent: bool,
 ) {
-    let pkgs = from_lockfile.packages.slice();
+    let pkgs = &from_lockfile.packages;
     let names = pkgs.items_name();
     let name_hashes = pkgs.items_name_hash();
     let pkg_res = pkgs.items_resolution();
@@ -79,7 +87,7 @@ pub(crate) fn exit_if_survivor_depends_on_missing(
     let to_deps = to_lockfile.buffers.dependencies.as_slice();
 
     let missing_target = |dep: &Dependency, recorded: DependencySlice| -> Option<PackageID> {
-        if dep.version.tag == DependencyVersionTag::Workspace {
+        if dep.version.tag() == DependencyVersionTag::Workspace {
             if let Some(&id) = missing
                 .iter()
                 .find(|&&id| name_hashes[id as usize] == dep.name_hash)
@@ -87,8 +95,9 @@ pub(crate) fn exit_if_survivor_depends_on_missing(
                 return Some(id);
             }
         }
-        // A frozen install must not ask the registry for a workspace's name; a plain one resolves.
-        if !frozen {
+        // `--frozen-lockfile` and `bun pm fetch` must never look up a workspace's name in the
+        // registry. A regular install can.
+        if !keeps_missing_workspaces {
             return None;
         }
         let rows = recorded.begin() as usize..recorded.end() as usize;
@@ -222,8 +231,10 @@ fn catalog_entry_is_referenced(
     let buf = lockfile.buffers.string_bytes.as_slice();
     let hits = |dep: &Dependency| {
         dep.name_hash == name_hash
-            && dep.version.tag == DependencyVersionTag::Catalog
-            && CatalogMap::same_name(dep.version.catalog().slice(buf), group)
+            && matches!(
+                &dep.version.value,
+                dependency::Value::Catalog(name) if CatalogMap::same_name(name.slice(buf), group)
+            )
     };
 
     if lockfile.overrides.map.values().iter().any(&hits)
@@ -232,7 +243,7 @@ fn catalog_entry_is_referenced(
         return true;
     }
 
-    let pkgs = lockfile.packages.slice();
+    let pkgs = &lockfile.packages;
     let name_hashes = pkgs.items_name_hash();
     let pkg_res = pkgs.items_resolution();
     let dep_slices = pkgs.items_dependencies();

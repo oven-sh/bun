@@ -7,30 +7,13 @@ use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::EscapeControlChars;
 use bun_core::{Environment, Global, Output};
 use bun_core::{ZStr, strings};
-use bun_paths::{self as paths, AbsPath, AutoAbsPath, AutoRelPath};
+use bun_paths::{self as paths, OSPath, Path};
+use bun_ptr::IntrusivePtr;
 use bun_sys::{self as sys, Fd};
 use bun_threading::{UnboundedQueue, WaitGroup, thread_pool};
 
 use bun_sys::{FdDirExt as _, FdExt as _};
 
-use crate::bin_real;
-use crate::cache_publish::{RenameError, RenameRetry};
-use crate::lockfile::package;
-use crate::package_install::{
-    BUN_TAG, Method as InstallMethod, Staging, StagingLock, StagingPath, Summary as InstallSummary,
-    rename_staging_into_place,
-};
-use crate::package_manager_real::Command;
-use crate::postinstall_optimizer;
-use crate::postinstall_optimizer::PostinstallOptimizer;
-use crate::prune::LinkedNodeModules;
-use crate::resolution;
-use crate::{
-    self as install, Lockfile, PackageID, PackageManager, Resolution, TaskCallbackContext,
-    TruncatedPackageNameHash, bin, invalid_dependency_id,
-};
-// Bring `items_<field>()` column accessors into scope for
-// `MultiArrayList<Package>` / `Slice<Package>`.
 #[cfg(target_os = "macos")]
 use super::file_cloner::FileCloner;
 use super::file_copier::FileCopier;
@@ -38,26 +21,35 @@ use super::hardlinker::Hardlinker;
 use super::store::{self, Store};
 use super::store::{EntryColumns as _, NodeColumns as _};
 use super::symlinker::{self, Symlinker};
+use crate::bin_real;
 use crate::bun_fs;
+use crate::bun_progress::NodeId;
+use crate::cache_publish::{RenameError, RenameRetry};
+use crate::lockfile::package;
 use crate::lockfile_real::package::PackageColumns as _;
+use crate::package_install::{
+    BUN_TAG, Method as InstallMethod, Staging, StagingLock, StagingPath, Summary as InstallSummary,
+    rename_staging_into_place,
+};
 use crate::package_manager_real::directories;
 use crate::package_manager_real::package_manager_options::{Do, Enable};
+use crate::package_manager_real::{INBOX, THREAD_POOL};
+use crate::postinstall_optimizer;
+use crate::postinstall_optimizer::PostinstallOptimizer;
+use crate::prune::LinkedNodeModules;
+use crate::resolution;
+use crate::{
+    self as install, DependencyID, Lockfile, PackageID, PackageManager, Resolution,
+    TaskCallbackContext, TruncatedPackageNameHash, bin, invalid_dependency_id,
+};
 
 /// The enum lives at module level in `crate::resolution`.
 type ResolutionTag = resolution::Tag;
 
 type Bitset = DynamicBitSet;
-type ProgressNode = crate::bun_progress::Node;
 
 // ── Store id aliases ───────────────────────────────────────────────────────
 type StoreEntryId = store::entry::Id;
-
-// ── Path option presets ───────────────────────────────────────────────────
-use paths::path_options::{AssumeOk as _, Kind as PathKind, PathSeparators};
-type AutoPath = paths::Path<u8, { PathKind::ANY }, { PathSeparators::AUTO }>;
-type OsAutoAbsPath = AbsPath<paths::OSPathChar, { PathSeparators::AUTO }>;
-type OsAutoPath = paths::Path<paths::OSPathChar, { PathKind::ANY }, { PathSeparators::AUTO }>;
-type DefaultAbsPath = AbsPath<u8>;
 
 pub struct Installer<'a> {
     /// BACKREF, as `manager`.
@@ -65,7 +57,6 @@ pub struct Installer<'a> {
 
     pub(crate) summary: InstallSummary,
     pub(crate) installed: Bitset,
-    pub(crate) install_node: Option<&'a mut ProgressNode>,
     pub(crate) is_new_bun_modules: bool,
     /// Set when the project's root `node_modules` is a symlink.
     pub(crate) linked: Option<LinkedNodeModules>,
@@ -74,13 +65,13 @@ pub struct Installer<'a> {
 
     /// BACKREF, never null; not `&'a mut`: the tasks on the thread pool all read through it.
     pub(crate) manager: *mut PackageManager,
-    pub(crate) command_ctx: Command::Context<'a>,
 
     pub(crate) store: &'a Store,
 
-    pub(crate) task_queue: UnboundedQueue<Task>, // intrusive via .next
+    pub(crate) task_queue: UnboundedQueue<Returned>,
     pub(crate) tasks: Box<[Task]>,
-    /// The tasks on the thread pool: `start_task` adds one, `Task::task` counts itself out.
+    /// Counts the tasks on the thread pool. `start_task` adds one, and `Task::task` removes itself
+    /// when it's done.
     pub(crate) tasks_in_flight: &'a WaitGroup,
 
     /// An `InstallMethod`.
@@ -125,12 +116,7 @@ impl<'a> Installer<'a> {
     }
     #[inline]
     pub(crate) fn manager_mut(&self) -> &'a mut PackageManager {
-        // SAFETY: BACKREF — never null; disjoint from `*self`. Return is `'a`
-        // (not elided) so `start_task` can hold it across `&mut self.tasks[i]`
-        // — same field-disjoint shape the prior `&'a mut` field permitted.
-        // Caller must be on the main thread (only main mutates
-        // `PackageManager`; `Task::run` / `Task::callback` on the pool read
-        // via the raw field, never this accessor).
+        // SAFETY: BACKREF — never null; disjoint from `*self`. Main thread only.
         unsafe { &mut *self.manager }
     }
     #[inline]
@@ -150,7 +136,8 @@ impl<'a> Installer<'a> {
             .str(&self.lockfile().packages.items_name()[pkg_id as usize])
     }
 
-    /// Main thread, while the entry's task is not running: relaxed is enough.
+    /// Only called on the main thread while the entry's task isn't running, so relaxed ordering is
+    /// enough.
     pub(crate) fn set_step(&self, entry_id: StoreEntryId, step: Step) {
         self.store.entries.items_step()[entry_id.get() as usize]
             .store(step as u32, Ordering::Relaxed);
@@ -158,7 +145,6 @@ impl<'a> Installer<'a> {
 
     /// Called from main thread
     pub(crate) fn start_task(&mut self, entry_id: StoreEntryId) {
-        let manager = self.manager_mut();
         let task = &mut self.tasks[entry_id.get() as usize];
         debug_assert!(matches!(
             task.result,
@@ -172,9 +158,9 @@ impl<'a> Installer<'a> {
 
         task.result = Result::None;
         self.tasks_in_flight.add_one();
-        manager
-            .thread_pool
-            .schedule(thread_pool::Batch::from(&raw mut task.task.task));
+        // SAFETY: an entry starts once, then only after its last run left `task_queue`. `tasks` is not freed
+        // before `tasks_in_flight` is done.
+        THREAD_POOL.schedule(unsafe { thread_pool::Batch::from(&raw mut task.task.task) });
     }
 
     /// Called from main thread, for an existing project-local store entry.
@@ -208,27 +194,21 @@ impl<'a> Installer<'a> {
         let Ok(target) = sys::stat(target) else {
             return false;
         };
-        let lockfile = self.lockfile();
         let entry_dependencies = self.store.entries.items_dependencies();
         let dependents = &self.store.entries.items_parents()[entry_id.get() as usize];
         dependents.iter().any(|&dependent| {
             (entry_dependencies[dependent.get() as usize].slice().iter())
                 .filter(|dep| dep.entry_id == entry_id)
                 .any(|dep| {
-                    let mut link = AutoPath::init_top_level_dir();
-                    self.append_store_node_modules_path(&mut link, dependent);
-                    append_dependency_link_name(
-                        &mut link,
-                        lockfile.str(&lockfile.buffers.dependencies[dep.dep_id as usize].name),
-                        self.entry_store_node_modules_package_name(dependent),
-                    );
-                    sys::stat(link.slice_z())
+                    self.abs_dependency_link_path(dependent, dep.dep_id)
+                        .and_then(|link| sys::stat(&link))
                         .is_ok_and(|st| st.st_ino == target.st_ino && st.st_dev == target.st_dev)
                 })
         })
     }
 
-    /// The scripts an earlier install blocked run now, if `Step::RunPreinstall` finds it trusted.
+    /// Returns true if an earlier install blocked the entry's scripts and the package may be
+    /// trusted now. `Step::RunPreinstall` checks the trust and runs them.
     fn is_newly_trusted(&self, entry_id: StoreEntryId) -> bool {
         let store::Ids { dep_id, pkg_id } = self.store.ids(entry_id);
         if self
@@ -244,7 +224,7 @@ impl<'a> Installer<'a> {
         }
         let lockfile = self.lockfile();
         let dep = &lockfile.buffers.dependencies[dep_id as usize];
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let (name, name_hash) = pkgs.items_resolution()[pkg_id as usize].trusted_name(
             (dep.name, dep.name_hash),
             (
@@ -285,9 +265,10 @@ impl<'a> Installer<'a> {
         }
     }
 
-    /// Main thread, before the package's tasks start: they name a tarball's cache entry after it.
+    /// Called on the main thread before the package's tasks start, because they use the integrity
+    /// to name a tarball's cache entry.
     fn record_extracted_integrity(&mut self, pkg_id: PackageID, integrity: &install::Integrity) {
-        let pkgs = self.lockfile().packages.slice();
+        let pkgs = &self.lockfile().packages;
         assert!((pkg_id as usize) < pkgs.len());
         // SAFETY: in bounds; raw column pointer, so no `&mut Lockfile` is formed. Only this
         // package's tasks read its `integrity` and none has started; other tasks' `&[Meta]`
@@ -415,12 +396,10 @@ impl<'a> Installer<'a> {
         if let crate::patch_install::Callback::Apply(apply) = &mut patch_task.callback {
             if apply.logger.has_errors() {
                 let mut log = Log::init();
-                apply.logger.clone_to_with_recycled(&mut log, true);
+                apply.logger.append_to(&mut log);
                 return Err(TaskError::Patching(log));
             }
-            let _ = apply
-                .logger
-                .print(std::ptr::from_mut(Output::error_writer()));
+            let _ = apply.logger.print(Output::error_writer());
         }
         Ok(())
     }
@@ -449,7 +428,7 @@ impl<'a> Installer<'a> {
             }
             TaskError::Patching(patch_log) => {
                 Output::err_generic("failed to patch package: {}@{}", pkg);
-                let _ = patch_log.print(std::ptr::from_mut(Output::error_writer()));
+                let _ = patch_log.print(Output::error_writer());
             }
             TaskError::Binaries(err) => {
                 Output::err(*err, "failed to link binaries for package: {}@{}", pkg);
@@ -488,7 +467,8 @@ impl<'a> Installer<'a> {
                     "failed to run lifecycle scripts for package: {}@{}",
                     pkg,
                 );
-                // It is in place, which the next install would take for installed.
+                // The package is at its final path, so the next install would treat it as
+                // installed.
                 self.delete_store_copy(entry_id);
             }
         }
@@ -498,16 +478,16 @@ impl<'a> Installer<'a> {
         // doesn't leak in the cache (it would never be reused — the suffix is
         // random — but it's wasted disk).
         if self.entry_uses_global_store(entry_id) {
-            let mut staging = AutoAbsPath::init();
-            self.append_global_store_entry_path(&mut staging, entry_id, Which::Staging);
-            let _ = Fd::cwd().delete_tree(staging.slice());
+            let _ = self
+                .global_store_entry_path(entry_id, Which::Staging)
+                .and_then(|staging| Fd::cwd().delete_tree(&staging));
         } else if let Some(lock) = self.staging_lock.get()
             && pkg_res.can_enqueue_install_task()
         {
             // A staged link that failed only wrote to the staging directory.
-            let mut staging = AutoPath::init();
-            self.append_local_staging_path(&mut staging, entry_id, lock.mode);
-            let _ = Fd::cwd().delete_tree(staging.slice());
+            let _ = self
+                .local_staging_path(entry_id, lock.mode)
+                .and_then(|staging| Fd::cwd().delete_tree(&staging));
         }
 
         // Like the hoisted linker, exit without saving the lockfile when a patch does not apply.
@@ -523,7 +503,7 @@ impl<'a> Installer<'a> {
 
         self.summary.fail += 1;
 
-        self.manager_mut().decrement_pending_tasks();
+        INBOX.decrement_pending_tasks();
         self.resume_unblocked_tasks(entry_id);
     }
 
@@ -557,7 +537,8 @@ impl<'a> Installer<'a> {
         }
     }
 
-    /// Main thread. Members go on once only they are pending: their scripts find the whole install.
+    /// Called on the main thread. Resumes the workspaces once they're the only tasks left, so that
+    /// their scripts see the finished install.
     pub(crate) fn release_members(&mut self) {
         let pending = self.manager().pending_task_count() as usize;
         if self
@@ -581,9 +562,9 @@ impl<'a> Installer<'a> {
         let pkg_bins = self.lockfile().packages.items_bin();
 
         let mut members: Vec<PackageID> = Vec::new();
-        for (index, scripts) in store.entries.items_scripts().iter().enumerate() {
-            let entry_id = StoreEntryId::from(index as u32);
-            if scripts.get().is_some()
+        for task in &self.tasks {
+            let entry_id = task.entry_id;
+            if task.scripts.is_some()
                 && self.is_member(entry_id)
                 && pkg_bins[store.ids(entry_id).pkg_id as usize].tag != bin::Tag::None
                 && !self.left_out_entries.contains(&entry_id)
@@ -595,7 +576,8 @@ impl<'a> Installer<'a> {
             return;
         }
 
-        // By package: a `workspace:` dependency on a member can be an entry of its own.
+        // Compare by package, because a `workspace:` dependency on a workspace can have its own
+        // entry.
         let dependents: Vec<StoreEntryId> = (store.entries.items_dependencies().iter().enumerate())
             .filter(|(_, deps)| {
                 (deps.slice().iter()).any(|dep| members.contains(&store.ids(dep.entry_id).pkg_id))
@@ -606,7 +588,7 @@ impl<'a> Installer<'a> {
             // It depends on a workspace, so its `Which::Staging` is where it is.
             debug_assert!(!self.entry_uses_global_store(dependent));
             if let Err(err) = self.link_dependency_bins(dependent) {
-                self.manager_mut().increment_pending_tasks(1);
+                self.manager().increment_pending_tasks(1);
                 self.on_task_fail(dependent, &err);
             }
         }
@@ -649,11 +631,12 @@ impl<'a> Installer<'a> {
 
     /// Called from main thread
     pub(crate) fn on_task_complete(&mut self, entry_id: StoreEntryId, state: CompleteState) {
-        self.manager_mut().decrement_pending_tasks();
+        INBOX.decrement_pending_tasks();
         self.resume_unblocked_tasks(entry_id);
 
-        if let Some(node) = self.install_node.as_mut() {
-            node.complete_one();
+        let manager = self.manager();
+        if manager.options.log_level.show_progress() {
+            manager.progress.complete_one(NodeId::Install);
         }
 
         let store::Ids { dep_id, pkg_id } = self.store.ids(entry_id);
@@ -685,7 +668,7 @@ impl<'a> Installer<'a> {
         self.summary.success += (!is_duplicate) as u32;
         self.installed.set(pkg_id as usize);
 
-        // Once per package, like `success`: a package has one store entry per peer set.
+        // Count once per package, like `success`. A package has one store entry per set of peers.
         let blocked_scripts = self.tasks[entry_id.get() as usize].blocked_scripts;
         if blocked_scripts > 0 && !is_duplicate {
             *self
@@ -698,7 +681,7 @@ impl<'a> Installer<'a> {
 
     /// Called from main thread; dependents finish without the entry. Returns `delete_store_copy`.
     pub(crate) fn leave_out_entry(&mut self, entry_id: StoreEntryId) -> bool {
-        // deleted first so the resumed dependents do not link its binaries
+        // Delete it first, so that the dependents that resume don't link its binaries.
         let deleted = self.delete_store_copy(entry_id);
         self.left_out_entries.push(entry_id);
         self.store.entries.items_step()[entry_id.get() as usize]
@@ -722,7 +705,8 @@ impl<'a> Installer<'a> {
                 self.delete_local_store_package_in_place(entry_id);
             } else {
                 let staging = self.staging_lock.get_or_init(StagingLock::acquire).mode;
-                // No wait, since a running script holds its package open on Windows. Any error leaves nothing installed.
+                // Don't wait, because a running script keeps its package open on Windows. Whatever
+                // the error, nothing is left installed.
                 let _ = self.clear_local_store_package(entry_id, staging, false);
             }
         }
@@ -731,53 +715,53 @@ impl<'a> Installer<'a> {
 
     /// Deletes the `installed_marker` file first, because `delete_tree` can stop midway.
     fn delete_local_store_package_in_place(&self, entry_id: StoreEntryId) {
-        let mut path = AutoAbsPath::init_top_level_dir();
-        self.append_store_path(&mut path, entry_id);
-        let package_len = path.len();
-        if is_link(path.slice_z()) == Some(false)
+        let Ok(mut path) = self.abs_store_path(entry_id) else {
+            return;
+        };
+        if is_link(&path) == Some(false)
             && let Ok(patch_info) = self.package_patch_info(self.store.ids(entry_id).pkg_id)
         {
             let mut hash_buf = install::BuntagHashBuf::default();
             let tag = self.resolution(entry_id).tag;
-            let _ = path.append(installed_marker(tag, &patch_info, &mut hash_buf));
-            let _ = sys::unlink(path.slice_z());
-            path.set_length(package_len);
+            let marker = installed_marker(tag, &patch_info, &mut hash_buf);
+            let _ = sys::unlink(&path.push_scoped(marker));
         }
-        let _ = Fd::cwd().delete_tree(path.slice());
+        let _ = Fd::cwd().delete_tree(&path);
     }
 
     /// Of `<project>/node_modules/.bun`, which `install_isolated_packages` looked at.
     fn store_path_len() -> usize {
-        let mut store = AutoPath::init_top_level_dir();
-        let _ = store.append(b"node_modules/.bun");
+        let mut store = Path::from_top_level_dir();
+        store.push(b"node_modules/.bun");
         store.len()
     }
 
-    /// Before anything in the entry is written or deleted. `real_len`: the part already looked at.
+    /// Call before anything in the entry is written or deleted. `real_len` is the length of the
+    /// part that was already checked.
     fn remove_planted_links_in(&self, entry_id: StoreEntryId, real_len: usize) -> sys::Result<()> {
         if self.is_new_bun_modules {
             return Ok(());
         }
-        let mut bin = AutoPath::init_top_level_dir();
-        self.append_store_node_modules_path(&mut bin, entry_id);
+        let mut bin = self.abs_store_node_modules_path(entry_id)?;
         let node_modules_len = bin.len();
-        let _ = bin.append(b".bin");
-        crate::prune::remove_planted_links(bin.slice(), real_len)?;
+        bin.push(b".bin");
+        crate::prune::remove_planted_links(&bin, real_len)?;
 
-        let mut package = AutoPath::init_top_level_dir();
-        self.append_store_path(&mut package, entry_id);
+        let package = self.abs_store_path(entry_id)?;
         crate::prune::remove_planted_links(
-            // A cached package replaces what is at its path. A folder is linked into it.
+            // A cached package replaces whatever is at its path. A folder's files are linked into
+            // the existing directory.
             if self.resolution(entry_id).can_enqueue_install_task() {
                 package.dirname().unwrap_or_default()
             } else {
-                package.slice()
+                &package
             },
             node_modules_len,
         )
     }
 
-    /// Main thread. An entry left in place counts as installed: its scripts would never run.
+    /// Called on the main thread. An entry that stays at its final path counts as installed, so its
+    /// scripts would never run.
     pub(crate) fn discard_entries_with_unfinished_scripts(&mut self, failed: StoreEntryId) {
         // A task that still runs would put its entry in place after this has looked at it.
         self.tasks_in_flight.wait();
@@ -800,7 +784,8 @@ impl<'a> Installer<'a> {
         self.unlink_left_out_entries();
     }
 
-    /// Whether the scripts of a dependency's entry may run. Main and task threads.
+    /// Returns true if the scripts of a dependency's entry may run. Called on the main thread and
+    /// on task threads.
     fn is_trusted(&self, entry_id: StoreEntryId) -> bool {
         let store::Ids { dep_id, pkg_id } = self.store.ids(entry_id);
         if dep_id == invalid_dependency_id {
@@ -810,6 +795,7 @@ impl<'a> Installer<'a> {
         self.trusted_dependencies_from_update_requests
             .contains(&pkg_id)
             || lockfile.has_trusted_dependency(
+                &self.manager().options,
                 lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
                 self.pkg_name(entry_id),
                 self.resolution(entry_id),
@@ -828,9 +814,9 @@ impl<'a> Installer<'a> {
         let entries = &self.store.entries;
 
         let mut names: Vec<Box<[u8]>> = Vec::new();
-        for (scripts, node_id) in entries.items_scripts().iter().zip(entries.items_node_id()) {
+        for (task, node_id) in self.tasks.iter().zip(entries.items_node_id()) {
             let pkg_id = self.store.nodes.items_pkg_id()[node_id.get() as usize];
-            if scripts.get().is_none()
+            if task.scripts.is_none()
                 || !self
                     .trusted_dependencies_from_update_requests
                     .contains(&pkg_id)
@@ -915,7 +901,8 @@ pub enum Relink {
     Off,
     Pending,
     Unchanged,
-    /// Every install writes the link to a left out optional dependency, and takes it away again.
+    /// Only the link to a skipped optional dependency changed. Every install creates that link and
+    /// removes it again.
     ChangedOptional,
     Changed,
 }
@@ -953,20 +940,32 @@ pub struct Task {
 
     pub(crate) result: Result,
     pub(crate) relink: Relink,
-    /// A relink task goes on to the lifecycle script steps. See `Installer::is_newly_trusted`.
+    /// The relink task continues with the lifecycle script steps. See
+    /// `Installer::is_newly_trusted`.
     pub(crate) newly_trusted: bool,
     /// Set by `Step::RunPreinstall` on the task thread, read by `on_task_complete` like `relink`.
     pub(crate) blocked_scripts: u8,
+    /// Set by `Step::RunPreinstall`. The main thread reads it while the task isn't running.
+    pub(crate) scripts: Option<Box<package::scripts::List>>,
     /// The warnings that `lay_folder_links` returned. `Installer::warn_left_out_links` logs them.
     pub(crate) left_out_links: Vec<Box<[u8]>>,
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<Task>`.
-unsafe impl bun_threading::Linked for Task {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
+bun_core::intrusive_field!(Task, next: bun_threading::Link<Self>);
+
+/// From the pool thread that ran it.
+pub(crate) struct Returned(*mut Task);
+
+// SAFETY: an element of `Installer::tasks`, which is not started again before it has left the queue.
+unsafe impl IntrusivePtr for Returned {
+    type Target = Task;
+
+    fn into_raw(self) -> *mut Task {
+        self.0
+    }
+
+    unsafe fn from_raw(ptr: *mut Task) -> Self {
+        Self(ptr)
     }
 }
 
@@ -974,7 +973,7 @@ pub enum Result {
     None,
     Err(TaskError),
     Blocked,
-    /// Those of `store.entries.items_scripts()[entry_id]`, from its `first_index` on.
+    /// Those of `Task::scripts`, from its `first_index` on.
     RunScripts,
     Done,
 }
@@ -1083,13 +1082,13 @@ impl Task {
 
     /// Called from task thread
     fn run(&mut self) -> TaskResult<Result> {
-        // Many `Task`s on the thread pool share one `Installer`: only `&Installer` is formed.
+        // Many `Task`s on the thread pool share one `Installer`, so only form `&Installer`.
         let installer_ptr = self.installer;
         let installer = installer_ptr.get();
         let entry_id = self.entry_id;
         let pkg_id = installer.store.ids(entry_id).pkg_id;
         let pkg_res = installer.resolution(entry_id);
-        let pkgs = installer.lockfile().packages.slice();
+        let pkgs = &installer.lockfile().packages;
         let entries = &installer.store.entries;
         let entry_step = &entries.items_step()[entry_id.get() as usize];
 
@@ -1118,7 +1117,9 @@ impl Task {
                         symlinker::Strategy::ExpectMissing
                     };
 
-                    let changed = installer.symlink_dependencies(entry_id, strategy, made_entry)?;
+                    let changed = installer
+                        .symlink_dependencies(entry_id, strategy, made_entry)
+                        .map_err(TaskError::SymlinkDependencies)?;
 
                     if relinking {
                         self.relink = changed;
@@ -1137,7 +1138,8 @@ impl Task {
                     // preinstall scripts need to run before binaries can be linked. Block here if any dependencies
                     // of this entry are not finished. Do not count cycles towards blocking.
 
-                    // The main thread holds a member that can have scripts: `release_members`.
+                    // The main thread holds back a workspace that may have scripts. See
+                    // `release_members`.
                     let scripts = &pkgs.items_scripts()[pkg_id as usize];
                     let is_held = pkg_res.tag == ResolutionTag::Workspace
                         && installer.manager().options.do_.contains(Do::RUN_SCRIPTS)
@@ -1153,7 +1155,7 @@ impl Task {
                 }
 
                 Step::SymlinkDependencyBinaries => {
-                    // `Step::LinkPackage` did not run.
+                    // `Step::LinkPackage` was skipped, so this check hasn't run yet.
                     if self.relink != Relink::Off {
                         installer
                             .remove_planted_links_in(entry_id, Installer::store_path_len())
@@ -1173,14 +1175,18 @@ impl Task {
                 }
 
                 Step::Binaries => {
-                    // A tarball without a package name has neither a folder nor a command.
+                    // A tarball without a package name has no folder and no bin.
                     if pkgs.items_bin()[pkg_id as usize].tag != bin::Tag::None
                         && let Some(own_name) = installer
                             .entry_store_node_modules_package_name(entry_id)
                             .filter(|name| !name.is_empty())
                     {
                         installer
-                            .link_bins(&mut installer.bin_links(entry_id), pkg_id, own_name, false)
+                            .bin_links(entry_id)
+                            .map_err(crate::Error::from)
+                            .and_then(|mut links| {
+                                installer.link_bins(&mut links, pkg_id, own_name, false)
+                            })
                             .map_err(TaskError::Binaries)?;
                     }
                     installer
@@ -1189,13 +1195,7 @@ impl Task {
                 }
 
                 Step::RunPostInstallAndPrePostPrepare => {
-                    // Written, if at all, by this same Task in `Step::RunPreinstall`.
-                    if let Some(list) = entries.items_scripts()[entry_id.get() as usize].get() {
-                        // SAFETY: single-owner — the slot holds a `*mut List` boxed per entry, and
-                        // each Task is the unique consumer of its own `entry_id`. No other
-                        // `&`/`&mut` to this allocation is live.
-                        let list = unsafe { &mut *list };
-
+                    if let Some(list) = &mut self.scripts {
                         if list.first_index == 0 {
                             for (i, item) in list.items[1..].iter().enumerate() {
                                 if item.is_some() {
@@ -1206,7 +1206,8 @@ impl Task {
                         }
 
                         if list.first_index != 0 {
-                            // no work is left after these scripts: no return to the thread pool
+                            // There's nothing left to do after these scripts, so don't go back to
+                            // the thread pool.
                             return Ok(Result::RunScripts);
                         }
                     }
@@ -1232,7 +1233,7 @@ impl Task {
             return Ok(false);
         }
 
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_metas = pkgs.items_meta();
         let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id as usize];
         let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
@@ -1278,20 +1279,19 @@ impl Task {
             return Ok(false);
         }
 
-        let mut cwd = AutoAbsPath::init_top_level_dir();
-        installer.append_store_path(&mut cwd, self.entry_id);
+        let cwd = installer
+            .abs_store_path(self.entry_id)
+            .map_err(|err| TaskError::RunScripts(err.into()))?;
         let mut log = Log::init();
         let Some(list) = pkg_scripts
-            .get_list(&mut log, lockfile, &mut cwd, dep_name, pkg_res, is_trusted)
+            .get_list(&mut log, &cwd, dep_name, pkg_res, is_trusted)
             .map_err(TaskError::RunScripts)?
         else {
             return Ok(false);
         };
 
         let has_preinstall = list.first_index == 0;
-        // Only this Task writes the slot; nothing reads it until it returns `Result::RunScripts`.
-        installer.store.entries.items_scripts()[self.entry_id.get() as usize]
-            .set(Some(bun_core::heap::into_raw(Box::new(list))));
+        self.scripts = Some(Box::new(list));
         Ok(has_preinstall)
     }
 
@@ -1304,19 +1304,21 @@ impl Task {
     ) -> u8 {
         let (manager, lockfile) = (installer.manager(), installer.lockfile());
         let store::Ids { dep_id, pkg_id } = installer.store.ids(entry_id);
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         if !pkgs.items_meta()[pkg_id as usize].has_install_script() {
             return 0;
         }
         let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id as usize];
         let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
         let pkg_res = installer.resolution(entry_id);
-        let mut pkg_dir = AutoAbsPath::init_top_level_dir();
-        installer.append_real_store_path(&mut pkg_dir, entry_id, which);
 
         let mut log = Log::init();
-        // `true`: what would run, as the hoisted installer counts.
-        match pkg_scripts.get_list(&mut log, lockfile, &mut pkg_dir, dep_name, pkg_res, true) {
+        let list = installer
+            .abs_real_store_path(entry_id, which)
+            .map_err(crate::Error::from)
+            // `true` counts the scripts that would run, like the hoisted installer does.
+            .and_then(|dir| pkg_scripts.get_list(&mut log, &dir, dep_name, pkg_res, true));
+        match list {
             Ok(Some(list)) => {
                 if manager.options.log_level.is_verbose() {
                     bun_core::pretty_error!(
@@ -1352,10 +1354,9 @@ impl Task {
         // SAFETY: task points to Task.task field
         let this: &mut Task = unsafe { &mut *bun_core::from_field_ptr!(Task, task, task) };
 
-        // Many `Task`s on the thread pool share one `Installer`: never form `&mut Installer`.
+        // Many `Task`s on the thread pool share one `Installer`, so never form `&mut Installer`.
         let installer_ptr = this.installer;
         let installer = installer_ptr.get();
-        let manager_ptr: *mut PackageManager = installer.manager;
         let entry_step = &installer.store.entries.items_step()[this.entry_id.get() as usize];
 
         let result = this.run();
@@ -1377,10 +1378,8 @@ impl Task {
                 Result::Err(err)
             }
         };
-        installer.task_queue.push(core::ptr::NonNull::from(this));
-        // SAFETY: `manager_ptr` is the non-null BACKREF and outlives every `Task`. `wake_raw` never
-        // forms `&mut PackageManager`, so two threads finishing at once do not alias.
-        unsafe { PackageManager::wake_raw(manager_ptr) };
+        installer.task_queue.push(Returned(this));
+        INBOX.wake();
     }
 }
 
@@ -1426,7 +1425,7 @@ impl<'a> Installer<'a> {
         }
 
         let string_buf = lockfile.buffers.string_bytes.as_slice();
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_name = pkgs.items_name()[pkg_id as usize].slice(string_buf);
         let pkg_name_hash = pkgs.items_name_hash()[pkg_id as usize];
         let pkg_res = &pkgs.items_resolution()[pkg_id as usize];
@@ -1483,31 +1482,35 @@ impl<'a> Installer<'a> {
         Ok(PatchInfo::None)
     }
 
-    /// The entry's folder in the cache. Empty: a tarball whose integrity is not known yet.
-    pub(crate) fn cached_folder_name(
+    /// Returns the name of the entry's folder in the cache. It's empty for a tarball whose
+    /// integrity isn't known yet.
+    pub(crate) fn cached_folder_name<'b>(
         &self,
+        buf: &'b mut [u8],
         entry_id: StoreEntryId,
         patch_hash: Option<u64>,
-    ) -> &'static ZStr {
+    ) -> &'b ZStr {
         let manager = self.manager();
         let pkg_res = self.resolution(entry_id);
         match pkg_res.tag {
             ResolutionTag::Npm => directories::cached_npm_package_folder_name(
                 manager,
+                buf,
                 self.pkg_name(entry_id),
                 pkg_res.npm().version,
                 patch_hash,
             ),
             ResolutionTag::Git => {
-                directories::cached_git_folder_name(manager, pkg_res.git(), patch_hash)
+                directories::cached_git_folder_name(manager, buf, pkg_res.git(), patch_hash)
             }
             ResolutionTag::Github => {
-                directories::cached_github_folder_name(manager, pkg_res.github(), patch_hash)
+                directories::cached_github_folder_name(manager, buf, pkg_res.github(), patch_hash)
             }
             ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
                 let pkg_id = self.store.ids(entry_id).pkg_id;
                 directories::cached_tarball_folder_name(
                     manager,
+                    buf,
                     &self.lockfile().packages.items_meta()[pkg_id as usize].integrity,
                     pkg_res,
                     patch_hash,
@@ -1522,28 +1525,26 @@ impl<'a> Installer<'a> {
     fn link_folder(&self, entry_id: StoreEntryId) -> sys::Result<Vec<Box<[u8]>>> {
         let skip_dirnames: &[&paths::OSPathSlice] = &[bun_paths::os_path_literal!("node_modules")];
         let path: &[u8] = self.lockfile().str(self.resolution(entry_id).folder());
-        // the folder does not exist in the cache. xdev is per folder dependency
-        let folder_dir = sys::open_dir_for_iteration(Fd::cwd(), path)?;
-        let _folder_dir_guard = sys::CloseOnDrop::new(folder_dir);
+        // The folder isn't in the cache, so whether it's on another device is checked for each
+        // folder dependency.
+        let folder_dir = sys::Dir::open(path)?;
 
         self.remove_planted_links_in(entry_id, Self::store_path_len())?;
 
         // The hardlink and copy walks below only visit what the folder contains now. First remove
         // what it no longer has from the old copy, and any symlink that they would write through.
-        let mut copy = AutoPath::init();
-        self.append_store_path(&mut copy, entry_id);
-        if let (Ok(src), Ok(dest)) = (sys::Dir::open(path), sys::Dir::open(copy.slice())) {
+        let copy = self.store_path(entry_id)?;
+        if let (Ok(src), Ok(dest)) = (sys::Dir::open(path), sys::Dir::open(&copy)) {
             crate::prune::remove_entries_missing_from(&src, &dest);
         }
 
         let hardlinked = {
-            let mut src = OsAutoAbsPath::init_top_level_dir_long_path();
-            let _ = src.append_join(path);
-            let mut dest = OsAutoPath::init();
-            self.append_store_path(&mut dest, entry_id);
+            let top_level_dir = bun_fs::FileSystem::get().top_level_dir();
+            let src = long_os_path(&Path::resolve(&[top_level_dir, path]));
+            let dest = OSPath::from(&copy);
 
             let mut hardlinker =
-                bun_core::handle_oom(Hardlinker::init(folder_dir, src, dest, skip_dirnames));
+                bun_core::handle_oom(Hardlinker::init(folder_dir.fd(), src, dest, skip_dirnames));
             match hardlinker.link() {
                 Ok(()) => true,
                 Err(err) if needs_copy(&err) => false,
@@ -1551,8 +1552,8 @@ impl<'a> Installer<'a> {
                     print_link_error(
                         "hardlink package folder",
                         &err,
-                        &os_path(hardlinker.src.slice()),
-                        hardlinker.dest.slice(),
+                        &os_path(&hardlinker.src),
+                        &hardlinker.dest,
                     );
                     return Err(err);
                 }
@@ -1562,57 +1563,34 @@ impl<'a> Installer<'a> {
         if !hardlinked {
             // rewind the dir cursor the hardlink walk consumed (Windows restarts the scan itself)
             #[cfg(not(windows))]
-            sys::set_file_offset(folder_dir, 0)?;
+            sys::set_file_offset(folder_dir.fd(), 0)?;
 
-            #[cfg(windows)]
-            let mut src_path = OsAutoAbsPath::init();
             #[cfg(not(windows))]
-            let src_path = OsAutoAbsPath::init();
-
+            let src_path = OSPath::new();
             #[cfg(windows)]
-            {
-                // One borrow: a second `src_path.buf()` for the length would invalidate `ptr`.
-                let buf = src_path.buf();
-                let cap = buf.len();
-                let ptr = buf.as_mut_ptr();
-                // SAFETY: FFI — `folder_dir` is an open handle; `ptr`
-                // points into a writable WPathBuffer of `cap` elements.
-                let src_path_len = unsafe {
-                    bun_sys::windows::GetFinalPathNameByHandleW(
-                        folder_dir.native(),
-                        ptr,
-                        u32::try_from(cap).expect("int cast"),
-                        0,
-                    )
-                };
+            let src_path = {
+                let mut buf = paths::w_path_buffer_pool::get();
+                let len = bun_sys::windows::GetFinalPathNameByHandleW(
+                    folder_dir.fd().native(),
+                    &mut buf[..],
+                    0,
+                )
+                .map_err(|err| sys::Error::from_win32(err, sys::Tag::copyfile))?;
+                OSPath::from(&buf[..len])
+            };
 
-                if src_path_len == 0 {
-                    return Err(sys::Error::from_win32(
-                        sys::windows::Win32Error::get(),
-                        sys::Tag::copyfile,
-                    ));
-                }
-                if src_path_len as usize >= cap {
-                    return Err(sys::Error::from_code(
-                        sys::E::ENAMETOOLONG,
-                        sys::Tag::copyfile,
-                    ));
-                }
-
-                src_path.set_length(src_path_len as usize);
-            }
-
-            let mut dest = OsAutoPath::init();
-            self.append_store_path(&mut dest, entry_id);
-
-            let mut file_copier =
-                bun_core::handle_oom(FileCopier::init(folder_dir, src_path, dest, skip_dirnames));
+            let mut file_copier = bun_core::handle_oom(FileCopier::init(
+                folder_dir.fd(),
+                src_path,
+                OSPath::from(&copy),
+                skip_dirnames,
+            ));
             if let Err(err) = file_copier.copy() {
                 print_link_error(
                     "copy package",
                     &err,
-                    &os_path(file_copier.src_path.slice()),
-                    file_copier.dest_subpath.slice(),
+                    &os_path(&file_copier.src_path),
+                    &file_copier.dest_subpath,
                 );
                 return Err(err);
             }
@@ -1620,7 +1598,7 @@ impl<'a> Installer<'a> {
 
         let pkg_id = self.store.ids(entry_id).pkg_id;
         if self.lockfile().is_trusted_folder_package(pkg_id)
-            && let Ok(dest) = sys::Dir::open(copy.slice())
+            && let Ok(dest) = sys::Dir::open(&copy)
         {
             return Ok(crate::package_install::lay_folder_links(path, &dest));
         }
@@ -1637,26 +1615,24 @@ impl<'a> Installer<'a> {
     /// Task thread. True: the entry had no directory before.
     fn link_cached_package(&self, entry_id: StoreEntryId) -> TaskResult<bool> {
         let patch_info = self.package_patch_info(self.store.ids(entry_id).pkg_id)?;
-        let subpath = self.cached_folder_name(entry_id, patch_info.contents_hash());
-        #[cfg(target_os = "macos")]
-        let mut subpath = AutoRelPath::from(subpath).assume_ok();
-        #[cfg(not(target_os = "macos"))]
-        let subpath = AutoRelPath::from(subpath).assume_ok();
+        let subpath = {
+            let mut buf = paths::path_buffer_pool::get();
+            let name = self.cached_folder_name(&mut buf, entry_id, patch_info.contents_hash());
+            // `from_parts` writes native separators.
+            Path::from_parts(&[name])
+        };
 
-        // SAFETY: idempotent cache-dir initialization (once-init internally). The
-        // `&mut PackageManager` does not outlive this statement; no `&PackageManager` is live on
-        // this thread across it. Concurrent task threads may race the same once-init path — that
-        // is a data-level race the once-init guards, not an aliasing violation here because no
-        // long-lived `&mut PackageManager` exists.
-        let (cache_dir, cache_dir_path) =
-            directories::get_cache_directory_and_abs_path(unsafe { &mut *self.manager });
+        let cache = directories::cache_directory_if_open()
+            .expect("the install thread opened the cache directory");
+        let (cache_dir, cache_dir_path) = (cache.handle.fd(), cache.path.as_bytes());
 
         let uses_global_store = self.entry_uses_global_store(entry_id);
         let staging = if uses_global_store {
             // Clear any leftover staging directory from a crashed earlier run with the same suffix.
-            let mut staging = AutoAbsPath::init();
-            self.append_global_store_entry_path(&mut staging, entry_id, Which::Staging);
-            let _ = Fd::cwd().delete_tree(staging.slice());
+            let staging = self
+                .global_store_entry_path(entry_id, Which::Staging)
+                .map_err(TaskError::LinkPackage)?;
+            let _ = Fd::cwd().delete_tree(&staging);
             Staging::Off
         } else {
             self.staging_lock.get_or_init(StagingLock::acquire).mode
@@ -1665,14 +1641,15 @@ impl<'a> Installer<'a> {
         let mut link_in_place = false;
         let mut made_entry = false;
         loop {
-            // A `node_modules/.bun` this install created holds nothing of the entry yet.
+            // If this install created `node_modules/.bun`, nothing from this entry is in there yet.
             if !uses_global_store && (!self.is_new_bun_modules || link_in_place) {
                 // An entry that lost global-store eligibility is still a link into that store.
-                let mut local = AutoPath::init_top_level_dir();
-                self.append_local_store_entry_path(&mut local, entry_id);
-                let is_stale_link = is_link(local.slice_z());
+                let local = self
+                    .abs_local_store_entry_path(entry_id)
+                    .map_err(TaskError::LinkPackage)?;
+                let is_stale_link = is_link(&local);
                 if is_stale_link == Some(true)
-                    && let Err(err) = remove_link(local.slice_z())
+                    && let Err(err) = remove_link(&local)
                     && err.get_errno() != sys::Errno::ENOENT
                 {
                     // Do NOT proceed: the backend below would write *through* the live symlink.
@@ -1693,12 +1670,15 @@ impl<'a> Installer<'a> {
                 InstallMethod::from_u8(self.supported_backend.load(Ordering::Relaxed));
             let linked: sys::Result<()> = 'backend: loop {
                 // Rebuilt per iteration; this only re-runs once on an EXDEV/OPNOTSUPP retry.
-                let mut dest_subpath = OsAutoPath::init();
-                if uses_global_store || link_in_place {
-                    self.append_real_store_path(&mut dest_subpath, entry_id, Which::Staging);
+                let dest = if uses_global_store || link_in_place {
+                    self.real_store_path(entry_id, Which::Staging)
                 } else {
-                    self.append_local_staging_path(&mut dest_subpath, entry_id, staging);
-                }
+                    self.local_staging_path(entry_id, staging)
+                };
+                let dest_subpath = match dest {
+                    Ok(dest) => OSPath::from(&dest),
+                    Err(err) => break 'backend Err(err),
+                };
                 match backend {
                     InstallMethod::Clonefile => {
                         #[cfg(not(target_os = "macos"))]
@@ -1711,23 +1691,25 @@ impl<'a> Installer<'a> {
                             if self.manager().options.log_level.is_verbose() {
                                 bun_core::pretty_errorln!(
                                     "Cloning {} to {}",
-                                    os_path(subpath.slice_z()),
-                                    os_path(dest_subpath.slice_z()),
+                                    os_path(&subpath),
+                                    os_path(&dest_subpath),
                                 );
                                 Output::flush();
                             }
 
-                            let mut cloner = FileCloner {
+                            let cloner = FileCloner {
                                 cache_dir,
-                                cache_dir_subpath: &mut subpath,
-                                dest_subpath,
+                                cache_dir_subpath: &subpath,
+                                dest_subpath: &dest_subpath,
                             };
                             let Err(err) = cloner.clone() else {
                                 break 'backend Ok(());
                             };
                             backend = self.set_backend(match err.get_errno() {
                                 sys::Errno::EXDEV => InstallMethod::Copyfile,
-                                sys::Errno::EOPNOTSUPP => InstallMethod::Hardlink,
+                                sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => {
+                                    InstallMethod::Hardlink
+                                }
                                 _ => break 'backend Err(err),
                             });
                             continue 'backend;
@@ -1735,27 +1717,26 @@ impl<'a> Installer<'a> {
                     }
 
                     InstallMethod::Hardlink => {
-                        let dir = match sys::open_dir_for_iteration(cache_dir, subpath.slice()) {
-                            Ok(fd) => fd,
+                        let dir = match sys::Dir::borrow(&cache_dir).open_at(&subpath) {
+                            Ok(dir) => dir,
                             Err(err) => {
                                 if PackageManager::verbose_install() {
                                     bun_core::pretty_errorln!(
                                         "Failed to open cache directory for hardlink: {}",
-                                        bstr::BStr::new(subpath.slice()),
+                                        bstr::BStr::new(subpath.as_bytes()),
                                     );
                                     Output::flush();
                                 }
                                 return Err(TaskError::LinkPackage(err));
                             }
                         };
-                        let _dir_guard = sys::CloseOnDrop::new(dir);
 
-                        let mut src =
-                            OsAutoAbsPath::from_long_path(cache_dir_path.slice()).assume_ok();
-                        let _ = src.append_join(subpath.slice()); // OOM/capacity: fire-and-forget
-
-                        let mut hardlinker =
-                            bun_core::handle_oom(Hardlinker::init(dir, src, dest_subpath, &[]));
+                        let mut hardlinker = bun_core::handle_oom(Hardlinker::init(
+                            dir.fd(),
+                            long_os_path(&Path::join(&[cache_dir_path, &subpath])),
+                            dest_subpath,
+                            &[],
+                        ));
                         let Err(err) = hardlinker.link() else {
                             break 'backend Ok(());
                         };
@@ -1766,38 +1747,39 @@ impl<'a> Installer<'a> {
                         print_link_error(
                             "hardlink package",
                             &err,
-                            &bstr::BStr::new(subpath.slice()),
-                            hardlinker.dest.slice(),
+                            &bstr::BStr::new(subpath.as_bytes()),
+                            &hardlinker.dest,
                         );
                         break 'backend Err(err);
                     }
 
                     _ => {
-                        let dir = sys::open_dir_for_iteration(cache_dir, subpath.slice())
+                        let dir = sys::Dir::borrow(&cache_dir)
+                            .open_at(&subpath)
                             .inspect_err(|err| {
                                 print_link_error(
                                     "open cache directory for copyfile",
                                     err,
-                                    &bstr::BStr::new(subpath.slice()),
-                                    dest_subpath.slice(),
+                                    &bstr::BStr::new(subpath.as_bytes()),
+                                    &dest_subpath,
                                 );
                             })
                             .map_err(TaskError::LinkPackage)?;
-                        let _dir_guard = sys::CloseOnDrop::new(dir);
 
-                        let mut src = OsAutoAbsPath::from(cache_dir_path.slice()).assume_ok();
-                        let _ = src.append(subpath.slice()); // OOM/capacity: fire-and-forget
-
-                        let mut file_copier =
-                            bun_core::handle_oom(FileCopier::init(dir, src, dest_subpath, &[]));
+                        let mut file_copier = bun_core::handle_oom(FileCopier::init(
+                            dir.fd(),
+                            OSPath::from_parts(&[cache_dir_path, &subpath]),
+                            dest_subpath,
+                            &[],
+                        ));
                         let Err(err) = file_copier.copy() else {
                             break 'backend Ok(());
                         };
                         print_link_error(
                             "copy package",
                             &err,
-                            &bstr::BStr::new(subpath.slice()),
-                            file_copier.dest_subpath.slice(),
+                            &bstr::BStr::new(subpath.as_bytes()),
+                            &file_copier.dest_subpath,
                         );
                         break 'backend Err(err);
                     }
@@ -1809,12 +1791,12 @@ impl<'a> Installer<'a> {
                     && !link_in_place
                     && err.get_errno() == sys::Errno::ENAMETOOLONG
                 {
-                    // The staging name can be longer than the package's.
+                    // The staging name can be longer than the package's name.
                     link_in_place = true;
                     continue;
                 }
                 if link_in_place {
-                    // What is at the final path counts as installed.
+                    // Whatever is at the final path counts as installed.
                     self.delete_store_copy(entry_id);
                 }
                 return Err(TaskError::LinkPackage(err));
@@ -1831,7 +1813,7 @@ impl<'a> Installer<'a> {
         }
     }
 
-    /// `build_store` grants each name to one entry, so one thread writes each link.
+    /// `build_store` assigns each name to one entry, so only one thread writes each link.
     fn hidden_hoist_names(&self, entry_id: StoreEntryId) -> impl Iterator<Item = &'a [u8]> {
         let (store, lockfile) = (self.store, self.lockfile());
         (store.entries.items_hoisted()[entry_id.get() as usize])
@@ -1848,7 +1830,8 @@ impl<'a> Installer<'a> {
     pub(crate) fn link_to_hidden_node_modules(&self, entry_id: StoreEntryId) {
         for name in self.hidden_hoist_names(entry_id) {
             let (store, lockfile) = (self.store, self.lockfile());
-            Self::link_hidden_name(store, lockfile, entry_id, name, self.is_new_bun_modules);
+            let _ =
+                Self::link_hidden_name(store, lockfile, entry_id, name, self.is_new_bun_modules);
         }
     }
 
@@ -1859,50 +1842,43 @@ impl<'a> Installer<'a> {
         entry_id: StoreEntryId,
         name: &[u8],
         is_new_bun_modules: bool,
-    ) {
+    ) -> sys::Result<bool> {
         let pkg_id = store.ids(entry_id).pkg_id;
         let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
-        let mut hidden_hoisted_node_modules = AutoPath::init();
-        let _ = hidden_hoisted_node_modules.append(b"node_modules/.bun/node_modules");
-        // `install_isolated_packages` looked at it.
-        let mut real_len = hidden_hoisted_node_modules.len();
-        let _ = hidden_hoisted_node_modules.append(name); // OOM/capacity: fire-and-forget
-        if is_new_bun_modules {
-            real_len = hidden_hoisted_node_modules.len();
-        }
+        let pkg_name = bstr::BStr::new(pkg_name);
+        let store_path = store::entry::fmt_store_path(entry_id, store, lockfile);
 
-        let mut target = AutoRelPath::init();
+        let dest = Path::from_parts(&[HIDDEN_NODE_MODULES, name]);
 
-        let _ = target.append(b".."); // OOM/capacity: fire-and-forget
-        if strings::index_of_char(name, b'/').is_some() {
-            let _ = target.append(b".."); // OOM/capacity: fire-and-forget
-        }
-
-        // OOM/capacity: fire-and-forget
-        let _ = target.append_fmt(format_args!(
-            "{}/node_modules/{}",
-            store::entry::fmt_store_path(entry_id, store, lockfile),
-            bstr::BStr::new(pkg_name),
-        ));
+        let target = build_path(|path| {
+            path.push(b"..");
+            if strings::contains_char(name, b'/') {
+                path.push(b"..");
+            }
+            path.push_fmt(format_args!("{store_path}/node_modules/{pkg_name}"));
+        })?;
 
         #[cfg(windows)]
-        let mut full_target = AutoAbsPath::init_top_level_dir();
-        #[cfg(windows)]
-        let _ = full_target.append_fmt(format_args!(
-            "node_modules/.bun/{}/node_modules/{}",
-            store::entry::fmt_store_path(entry_id, store, lockfile),
-            bstr::BStr::new(pkg_name),
-        ));
+        let full_target = build_abs_path(|path| {
+            path.push_fmt(format_args!(
+                "node_modules/.bun/{store_path}/node_modules/{pkg_name}"
+            ))
+        })?;
 
         let mut symlinker = Symlinker {
-            dest: hidden_hoisted_node_modules.into_sep::<{ PathSeparators::ANY }>(),
-            target: target.into_sep::<{ PathSeparators::ANY }>(),
-            real_len,
+            dest: &dest,
+            target: &target,
+            // `install_isolated_packages` already removed planted links up to here.
+            real_len: if is_new_bun_modules {
+                dest.len()
+            } else {
+                HIDDEN_NODE_MODULES.len()
+            },
             node_modules_len: 0,
             is_behind_link: false,
             is_absolute: false,
             #[cfg(windows)]
-            fallback_junction_target: full_target.into_sep::<{ PathSeparators::ANY }>(),
+            fallback_junction_target: &full_target,
         };
 
         // symlinks won't exist if node_modules/.bun is new
@@ -1912,7 +1888,7 @@ impl<'a> Installer<'a> {
             symlinker::Strategy::ExpectExisting
         };
 
-        let _ = symlinker.ensure_symlink(link_strategy);
+        symlinker.ensure_symlink(link_strategy)
     }
 
     fn maybe_replace_node_modules_path(&self, pkg_id: PackageID) -> Option<StoreEntryId> {
@@ -1920,7 +1896,7 @@ impl<'a> Installer<'a> {
         if !manager.postinstall_optimizer.is_native_binlink_enabled() {
             return None;
         }
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_info = postinstall_optimizer::PkgInfo {
             name_hash: pkgs.items_name_hash()[pkg_id as usize],
             ..postinstall_optimizer::PkgInfo::default()
@@ -1949,18 +1925,17 @@ impl<'a> Installer<'a> {
         entry_id: StoreEntryId,
         strategy: symlinker::Strategy,
         made_entry: bool,
-    ) -> TaskResult<Relink> {
+    ) -> sys::Result<Relink> {
         match self.symlink_dependencies_behind(None, entry_id, strategy, made_entry) {
             // `ELOOP` means the workspace's `node_modules` is a symlink (see
             // `Symlinker::node_modules_len`). Try again with that symlink resolved.
-            Err(TaskError::SymlinkDependencies(err))
+            Err(err)
                 if err.get_errno() == sys::E::ELOOP
                     && self.resolution(entry_id).tag == ResolutionTag::Workspace =>
             {
-                let mut node_modules = AutoPath::init_top_level_dir();
-                self.append_store_node_modules_path(&mut node_modules, entry_id);
-                let Some(linked) = LinkedNodeModules::at(node_modules.slice_z()) else {
-                    return Err(TaskError::SymlinkDependencies(err));
+                let node_modules = self.abs_store_node_modules_path(entry_id)?;
+                let Some(linked) = LinkedNodeModules::at(&node_modules) else {
+                    return Err(err);
                 };
                 self.symlink_dependencies_behind(Some(&linked), entry_id, strategy, made_entry)
             }
@@ -1975,7 +1950,7 @@ impl<'a> Installer<'a> {
         entry_id: StoreEntryId,
         strategy: symlinker::Strategy,
         made_entry: bool,
-    ) -> TaskResult<Relink> {
+    ) -> sys::Result<Relink> {
         let lockfile = self.lockfile();
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
@@ -1986,11 +1961,13 @@ impl<'a> Installer<'a> {
         let entry_node_modules_name = self.entry_store_node_modules_package_name(entry_id);
         let uses_global_store = self.entry_uses_global_store(entry_id);
 
-        let mut dest = AutoPath::init_top_level_dir();
-        self.append_real_store_node_modules_path(&mut dest, entry_id, Which::Staging);
+        let resolve_linked_node_modules =
+            |path: &mut Path| (self.linked.iter().chain(own)).any(|linked| linked.resolve(path));
+
+        let mut dest = self.abs_real_store_node_modules_path(entry_id, Which::Staging)?;
         // A relative symlink is resolved from its real location, so `dest` needs its real path when
         // `node_modules` or the workspace's directory is itself a symlink.
-        let is_linked = (self.linked.iter().chain(own)).any(|linked| linked.resolve(&mut dest));
+        let is_linked = resolve_linked_node_modules(&mut dest);
         let linked_member = if !is_linked && pkg_res.tag == ResolutionTag::Workspace {
             let path = lockfile.str(pkg_res.workspace());
             lockfile.linked_members.get(path)
@@ -2000,8 +1977,7 @@ impl<'a> Installer<'a> {
         if cfg!(not(windows))
             && let Some(member) = linked_member
         {
-            dest = AutoPath::from(&*member.real_path).assume_ok();
-            dest.append(b"node_modules").assume_ok();
+            dest = Path::from_parts(&[&member.real_path, b"node_modules"]);
         }
         let base_len = dest.len();
         // The links go directly into the symlinked `node_modules` of the project or of a workspace.
@@ -2011,7 +1987,8 @@ impl<'a> Installer<'a> {
         // `LinkedNodeModules::resolve` explains why Windows needs absolute links here.
         let all_absolute = cfg!(windows) && (is_behind_link || linked_member.is_some());
 
-        // See `Symlinker::real_len`. A first install with `--filter` does not reset the members.
+        // See `Symlinker::real_len`. A first install with `--filter` doesn't clear the workspaces'
+        // `node_modules`.
         let all_real = made_entry
             || uses_global_store
             || (self.is_new_bun_modules
@@ -2028,39 +2005,35 @@ impl<'a> Installer<'a> {
         };
         let mut real_scope: &[u8] = b"";
 
-        // Gives `dest` back, with the `real_len` the symlinker ends with.
-        let link = |mut dest: AutoPath, mut to: AutoAbsPath, real_len: usize| {
+        // Returns whether a link was written, and the `real_len` that the symlinker ended with.
+        let link = |dest: &ZStr, mut to: Path, real_len: usize| -> sys::Result<(bool, usize)> {
             // True if the target is inside the same symlinked `node_modules` as the link, as when
             // one store entry links to another.
-            let stays_behind_link =
-                is_linked && (self.linked.iter().chain(own)).any(|linked| linked.resolve(&mut to));
-            let dest_len = dest.len();
-            dest.undo(1);
-            let target = dest.relative(&to);
-            dest.set_length(dest_len);
+            let stays_behind_link = is_linked && resolve_linked_node_modules(&mut to);
+            let target = check_len(Path::relative(
+                paths::dirname(dest).unwrap_or_default(),
+                &to,
+            ))?;
 
             let mut symlinker = Symlinker {
-                dest: dest.into_sep::<{ PathSeparators::ANY }>(),
-                target: target.into_sep::<{ PathSeparators::ANY }>(),
-                real_len: if all_real { dest_len } else { real_len },
+                dest,
+                target: &target,
+                real_len: if all_real { dest.len() } else { real_len },
                 node_modules_len,
                 is_behind_link,
                 is_absolute: all_absolute || (cfg!(windows) && is_linked && !stays_behind_link),
                 #[cfg(windows)]
-                fallback_junction_target: to.into_sep::<{ PathSeparators::ANY }>(),
+                fallback_junction_target: &to,
             };
-            let written = symlinker
-                .ensure_symlink(strategy)
-                .map_err(TaskError::SymlinkDependencies);
-            let dest = symlinker.dest.into_sep::<{ PathSeparators::AUTO }>();
-            (dest, symlinker.real_len, written)
+            let written = symlinker.ensure_symlink(strategy)?;
+            Ok((written, symlinker.real_len))
         };
 
         let mut changed = Relink::Unchanged;
         for dep in self.store.entries.items_dependencies()[entry_id.get() as usize].slice() {
             let dep_name = dependencies[dep.dep_id as usize].name.slice(string_buf);
 
-            dest.set_length(base_len);
+            dest.truncate(base_len);
             append_dependency_link_name(&mut dest, dep_name, entry_node_modules_name);
             if real_len > base_len
                 && !(dep_name.starts_with(real_scope)
@@ -2078,40 +2051,33 @@ impl<'a> Installer<'a> {
             // `build_store` only binds a nested folder to the packages containing it.
             debug_assert!(folder_is_inside_this_package || !dep_is_nested_folder);
 
-            let mut dep_store_path = AutoAbsPath::init_top_level_dir();
-            if folder_is_inside_this_package {
+            let dep_store_path = if folder_is_inside_this_package {
                 let Some(package_dir_name) = entry_node_modules_name else {
                     continue;
                 };
-                if !self
-                    .append_nested_folder_path(
-                        &mut dep_store_path,
-                        entry_id,
-                        package_dir_name,
-                        dep_res.folder().slice(string_buf),
-                    )
-                    .map_err(TaskError::SymlinkDependencies)?
-                {
+                let folder = dep_res.folder().slice(string_buf);
+                let Some(path) = self.nested_folder_path(entry_id, package_dir_name, folder)?
+                else {
                     continue;
-                }
+                };
+                path
             } else if dep_is_nested_folder {
                 continue;
             } else if uses_global_store {
                 debug_assert!(self.entry_uses_global_store(dep.entry_id));
-                self.append_real_store_path(&mut dep_store_path, dep.entry_id, Which::Final);
+                self.abs_real_store_path(dep.entry_id, Which::Final)?
             } else {
-                self.append_store_path(&mut dep_store_path, dep.entry_id);
-            }
+                self.abs_store_path(dep.entry_id)?
+            };
 
-            let (linked_dest, looked_len, written) = link(dest, dep_store_path, real_len);
-            dest = linked_dest;
+            let (written, looked_len) = link(&dest, dep_store_path, real_len)?;
             if !all_real && looked_len != real_len {
                 real_len = looked_len;
                 real_scope = dep_name
                     .get(..real_len.saturating_sub(base_len + 1))
                     .unwrap_or(b"");
             }
-            if written? {
+            if written {
                 let behavior = dependencies[dep.dep_id as usize].behavior;
                 if !(behavior.is_optional() || behavior.is_optional_peer()) {
                     changed = Relink::Changed;
@@ -2126,24 +2092,20 @@ impl<'a> Installer<'a> {
             let folder = pkg_res.folder().slice(string_buf);
             for bundled in lockfile.bundled_by_folder(folder) {
                 let dep_name = bundled.name.slice(string_buf);
-                let mut shipped = AutoAbsPath::init_top_level_dir();
-                if shipped.len() + folder.len() + dep_name.len() + "/node_modules//".len()
-                    >= paths::MAX_PATH_BYTES
-                {
+                let Ok(shipped) = build_abs_path(|path| {
+                    path.resolve_in_place(&[folder, b"node_modules"]);
+                    path.push(dep_name);
+                }) else {
                     continue;
-                }
-                shipped.append_join(folder).assume_ok();
-                shipped.append(b"node_modules").assume_ok();
-                shipped.append(dep_name).assume_ok();
-                if !sys::directory_exists_at(Fd::cwd(), shipped.slice_z()).unwrap_or(false) {
+                };
+                if !sys::directory_exists_at(Fd::cwd(), &shipped).unwrap_or(false) {
                     continue;
                 }
 
-                dest.set_length(base_len);
+                dest.truncate(base_len);
                 append_dependency_link_name(&mut dest, dep_name, entry_node_modules_name);
-                let (linked_dest, _, written) = link(dest, shipped, real_len.min(base_len));
-                dest = linked_dest;
-                if written? {
+                let (written, _) = link(&dest, shipped, real_len.min(base_len))?;
+                if written {
                     changed = Relink::Changed;
                 }
             }
@@ -2157,7 +2119,6 @@ impl<'a> Installer<'a> {
         if self.left_out_entries.is_empty() {
             return;
         }
-        let lockfile = self.lockfile();
 
         // Not `parents`: public hoisting adds root dependencies without recording a parent.
         for (entry_index, entry_deps) in self.store.entries.items_dependencies().iter().enumerate()
@@ -2170,28 +2131,20 @@ impl<'a> Installer<'a> {
                 {
                     continue;
                 }
-                let mut dest = AutoPath::init_top_level_dir();
-                self.append_real_store_node_modules_path(&mut dest, entry_id, Which::Final);
-                append_dependency_link_name(
-                    &mut dest,
-                    lockfile.str(&lockfile.buffers.dependencies[dep.dep_id as usize].name),
-                    self.entry_store_node_modules_package_name(entry_id),
-                );
-                if is_link(dest.slice_z()) == Some(true) {
-                    let _ = remove_link(dest.slice_z());
+                if let Ok(dest) = self.abs_dependency_link_path(entry_id, dep.dep_id)
+                    && is_link(&dest) == Some(true)
+                {
+                    let _ = remove_link(&dest);
                 }
             }
         }
 
         for &entry_id in &self.left_out_entries {
             for name in self.hidden_hoist_names(entry_id) {
-                let mut hidden = AutoPath::init();
-                let _ = hidden.append(b"node_modules/.bun/node_modules");
-                let real_len = hidden.len();
-                let _ = hidden.append(name);
+                let hidden = Path::from_parts(&[HIDDEN_NODE_MODULES, name]);
                 let scope = hidden.dirname().unwrap_or_default();
-                if crate::prune::remove_planted_links(scope, real_len).is_ok() {
-                    let _ = remove_link(hidden.slice_z());
+                if crate::prune::remove_planted_links(scope, HIDDEN_NODE_MODULES.len()).is_ok() {
+                    let _ = remove_link(&hidden);
                 }
             }
         }
@@ -2214,10 +2167,12 @@ impl<'a> Installer<'a> {
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
         let entry_deps = store.entries.items_dependencies();
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_bins = pkgs.items_bin();
 
-        let mut links = self.bin_links(parent_entry_id);
+        let mut links = self
+            .bin_links(parent_entry_id)
+            .map_err(|err| TaskError::Binaries(err.into()))?;
         let mut failed = Vec::new();
 
         // Public hoisting gives the root entry dependencies that the root package does not declare.
@@ -2230,6 +2185,13 @@ impl<'a> Installer<'a> {
         } else {
             Default::default()
         };
+        // Match by name, not by dependency id. A store entry keeps the id of whichever dependency
+        // reached it first, which may be another package's peer dependency.
+        let is_direct = |name_hash: u64| {
+            (parent_dependencies.get(dependencies).iter()).any(|own| {
+                own.name_hash == name_hash && bin_real::LinkOrder::declares(own.behavior)
+            })
+        };
 
         let mut deps_with_bins: Vec<_> = entry_deps[parent_entry_id.get() as usize]
             .slice()
@@ -2240,8 +2202,7 @@ impl<'a> Installer<'a> {
             let [a, b] = [a, b].map(|dep| {
                 let dependency = &dependencies[dep.dep_id as usize];
                 bin_real::LinkOrder::new(
-                    parent_dependencies.contains(dep.dep_id)
-                        && bin_real::LinkOrder::declares(dependency.behavior),
+                    is_direct(dependency.name_hash),
                     self.resolution(dep.entry_id).tag,
                     dependency.name.slice(string_buf),
                 )
@@ -2251,12 +2212,9 @@ impl<'a> Installer<'a> {
 
         // The `.bin` of a store entry: `remove_planted_links_in`.
         if !deps_with_bins.is_empty() && is_importer {
-            let path = &mut links.node_modules_path;
-            let node_modules_len = path.len();
-            let _ = path.append(b".bin");
-            let looked = crate::prune::remove_planted_link(&sys::Dir::cwd(), path.slice_z());
-            path.set_length(node_modules_len);
-            looked.map_err(|err| TaskError::Binaries(err.into()))?;
+            let bin = links.node_modules_path.push_scoped(b".bin");
+            crate::prune::remove_planted_link(&sys::Dir::cwd(), &bin)
+                .map_err(|err| TaskError::Binaries(err.into()))?;
         }
 
         for dep in deps_with_bins {
@@ -2280,23 +2238,21 @@ impl<'a> Installer<'a> {
         Err(TaskError::DependencyBinaries(failed.into_boxed_slice()))
     }
 
-    fn bin_links(&self, entry_id: StoreEntryId) -> BinLinks {
-        let mut node_modules_path = DefaultAbsPath::init_top_level_dir();
-        self.append_real_store_node_modules_path(&mut node_modules_path, entry_id, Which::Staging);
-        let is_linked = (self.linked.iter()).any(|linked| linked.resolve(&mut node_modules_path));
+    fn bin_links(&self, entry_id: StoreEntryId) -> sys::Result<BinLinks> {
+        let mut node_modules_path =
+            self.abs_real_store_node_modules_path(entry_id, Which::Staging)?;
+        let is_linked =
+            (self.linked.as_ref()).is_some_and(|linked| linked.resolve(&mut node_modules_path));
         let is_behind_link = match self.resolution(entry_id).tag {
             ResolutionTag::Root => Some(is_linked),
             ResolutionTag::Workspace => None,
             _ => Some(false),
         };
-        BinLinks {
+        Ok(BinLinks {
             node_modules_path,
             is_behind_link,
             seen: StringHashMap::default(),
-            abs_target_buf: paths::path_buffer_pool::get(),
-            abs_dest_buf: paths::path_buffer_pool::get(),
-            rel_buf: paths::path_buffer_pool::get(),
-        }
+        })
     }
 
     /// Links the bins of `pkg_id`, which is `package_name` in `links.node_modules_path`.
@@ -2308,34 +2264,29 @@ impl<'a> Installer<'a> {
         global: bool,
     ) -> crate::Result<()> {
         let lockfile = self.lockfile();
-        let package_name = strings::StringOrTinyString::init(package_name);
 
         let replacement = self
             .maybe_replace_node_modules_path(pkg_id)
-            .map(|entry_id| {
-                let mut path = DefaultAbsPath::init_top_level_dir();
-                self.append_real_store_node_modules_path(&mut path, entry_id, Which::Final);
+            .map(|entry_id| -> crate::Result<_> {
+                let mut path = self.abs_real_store_node_modules_path(entry_id, Which::Final)?;
                 if let Some(linked) = &self.linked {
                     linked.resolve(&mut path);
                 }
-                (
-                    path,
-                    strings::StringOrTinyString::init(self.pkg_name(entry_id)),
-                )
-            });
+                Ok((path, self.pkg_name(entry_id)))
+            })
+            .transpose()?;
         // A bin link to a replacement package points outside the workspace's `node_modules`. If
         // that directory is a symlink, the relative target has to start from its real path.
         if replacement.is_some() && links.is_behind_link != Some(false) {
-            if let Some(linked) = LinkedNodeModules::at(links.node_modules_path.slice_z()) {
+            if let Some(linked) = LinkedNodeModules::at(&links.node_modules_path) {
                 linked.resolve(&mut links.node_modules_path);
                 links.is_behind_link = Some(true);
             }
             links.is_behind_link.get_or_insert(false);
         }
-        // Aliases `node_modules_path` without a replacement: the Linker field is a raw pointer.
         let (target_node_modules_path, target_package_name) = match &replacement {
-            Some((path, name)) => (core::ptr::from_ref(path), *name),
-            None => (&raw const links.node_modules_path, package_name),
+            Some((path, name)) => (Some(path.as_bytes()), *name),
+            None => (None, package_name),
         };
         let mut bin_linker = bin_real::Linker {
             bin: lockfile.packages.items_bin()[pkg_id as usize],
@@ -2346,10 +2297,7 @@ impl<'a> Installer<'a> {
             extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
             seen: Some(&mut links.seen),
             target_node_modules_path,
-            node_modules_path: &mut links.node_modules_path,
-            abs_target_buf: &mut *links.abs_target_buf,
-            abs_dest_buf: &mut *links.abs_dest_buf,
-            rel_buf: &mut *links.rel_buf,
+            node_modules_path: &links.node_modules_path,
             is_behind_link: links.is_behind_link,
             err: None,
             skipped_due_to_missing_bin: false,
@@ -2360,7 +2308,7 @@ impl<'a> Installer<'a> {
         if replacement.is_some()
             && (bin_linker.skipped_due_to_missing_bin || bin_linker.err.is_some())
         {
-            bin_linker.target_node_modules_path = bin_linker.node_modules_path;
+            bin_linker.target_node_modules_path = None;
             bin_linker.target_package_name = package_name;
             bin_linker.err = None;
             bin_linker.skipped_due_to_missing_bin = false;
@@ -2368,8 +2316,8 @@ impl<'a> Installer<'a> {
             if self.manager().options.log_level.is_verbose() {
                 bun_core::pretty_errorln!(
                     "<d>[Bin Linker]<r> {} -> {} retrying without native bin link",
-                    bstr::BStr::new(package_name.slice()),
-                    bstr::BStr::new(target_package_name.slice()),
+                    bstr::BStr::new(package_name),
+                    bstr::BStr::new(target_package_name),
                 );
             }
 
@@ -2396,21 +2344,23 @@ impl<'a> Installer<'a> {
     /// (no trailing `/node_modules`). Pass `.staging` to get the per-process
     /// temp sibling that the build steps write into; the final `binaries`
     /// step renames staging → final.
-    pub(crate) fn append_global_store_entry_path(
+    pub(crate) fn global_store_entry_path(
         &self,
-        buf: &mut impl paths::PathLike,
         entry_id: StoreEntryId,
         which: Which,
-    ) {
+    ) -> sys::Result<Path> {
+        build_path(|path| self.set_global_store_entry_path(path, entry_id, which))
+    }
+
+    fn set_global_store_entry_path(&self, buf: &mut Path, entry_id: StoreEntryId, which: Which) {
         debug_assert!(self.entry_uses_global_store(entry_id));
-        buf.clear();
-        buf.append(self.global_store_path.as_ref().unwrap().as_bytes());
+        buf.set(self.global_store_path.as_ref().unwrap());
         match which {
-            Which::Final => buf.append_fmt(format_args!(
+            Which::Final => buf.push_fmt(format_args!(
                 "{}",
                 store::entry::fmt_global_store_path(entry_id, self.store, self.lockfile()),
             )),
-            Which::Staging => buf.append_fmt(format_args!(
+            Which::Staging => buf.push_fmt(format_args!(
                 "{}.tmp-{:x}",
                 store::entry::fmt_global_store_path(entry_id, self.store, self.lockfile()),
                 self.global_store_tmp_suffix,
@@ -2428,23 +2378,20 @@ impl<'a> Installer<'a> {
         if !self.entry_uses_global_store(entry_id) {
             return Ok(());
         }
-        let mut staging = AutoAbsPath::init();
-        self.append_global_store_entry_path(&mut staging, entry_id, Which::Staging);
-        let mut final_ = AutoAbsPath::init();
-        self.append_global_store_entry_path(&mut final_, entry_id, Which::Final);
+        let staging = self.global_store_entry_path(entry_id, Which::Staging)?;
+        let staging = sys::DeleteTreeOnDrop::new(Fd::cwd(), staging);
+        let final_ = self.global_store_entry_path(entry_id, Which::Final)?;
 
         let mut retry = RenameRetry::new();
-        let Err(err) = retry.rename(Fd::cwd(), staging.slice_z(), Fd::cwd(), final_.slice_z())
-        else {
+        let Err(err) = retry.rename(Fd::cwd(), &staging, Fd::cwd(), &final_) else {
+            staging.keep();
             return Ok(());
         };
-        if !is_rename_collision(&err.err, final_.slice_z()) {
-            let _ = Fd::cwd().delete_tree(staging.slice());
+        if !is_rename_collision(&err.err, &final_) {
             return Err(global_store_publish_error(err, &final_));
         }
         if !self.manager().options.enable.force_install() {
             // A concurrent install renamed first; its content-addressed bytes are as good as ours.
-            let _ = Fd::cwd().delete_tree(staging.slice());
             return Ok(());
         }
 
@@ -2455,57 +2402,44 @@ impl<'a> Installer<'a> {
         {
             let swapped = sys::renameat2(
                 Fd::cwd(),
-                staging.slice_z(),
+                &staging,
                 Fd::cwd(),
-                final_.slice_z(),
+                &final_,
                 sys::RenameMode::Exchange,
             );
             if swapped.is_ok() {
-                let _ = Fd::cwd().delete_tree(staging.slice());
                 return Ok(());
             }
         }
-        let mut old = AutoAbsPath::init();
-        let _ = old.append(self.global_store_path.as_ref().unwrap().as_bytes()); // OOM/capacity: fire-and-forget
-        let _ = old.append_fmt(format_args!(
-            "{}.old-{:x}",
-            store::entry::fmt_global_store_path(entry_id, self.store, self.lockfile()),
-            bun_core::fast_random(),
-        ));
-        if let Err(err) = retry.rename(Fd::cwd(), final_.slice_z(), Fd::cwd(), old.slice_z()) {
-            let _ = Fd::cwd().delete_tree(staging.slice());
+        let mut old = Path::from(&final_);
+        write!(old, ".old-{:x}", bun_core::fast_random());
+        if let Err(err) = retry.rename(Fd::cwd(), &final_, Fd::cwd(), &old) {
             return Err(global_store_publish_error(err, &final_));
         }
-        let Err(err) = retry.rename(Fd::cwd(), staging.slice_z(), Fd::cwd(), final_.slice_z())
-        else {
-            let _ = Fd::cwd().delete_tree(old.slice());
+        let _old = sys::DeleteTreeOnDrop::new(Fd::cwd(), old);
+        let Err(err) = retry.rename(Fd::cwd(), &staging, Fd::cwd(), &final_) else {
+            staging.keep();
             return Ok(());
         };
         // Another --force install raced us between swap-out and publish. Theirs is fresh too.
-        let _ = Fd::cwd().delete_tree(staging.slice());
-        let _ = Fd::cwd().delete_tree(old.slice());
-        if is_rename_collision(&err.err, final_.slice_z()) {
+        if is_rename_collision(&err.err, &final_) {
             return Ok(());
         }
         Err(global_store_publish_error(err, &final_))
     }
 
     /// The `StagingPath` next to a project-local entry's package directory.
-    /// `buf` must be relative to the project, like the package's path. An absolute staging path
+    /// It is relative to the project, like the package's path. An absolute staging path
     /// could exceed the path length limit when the package's relative path does not.
-    fn append_local_staging_path(
-        &self,
-        buf: &mut impl paths::PathLike,
-        entry_id: StoreEntryId,
-        mode: Staging,
-    ) {
+    fn local_staging_path(&self, entry_id: StoreEntryId, mode: Staging) -> sys::Result<Path> {
         debug_assert!(!self.entry_uses_global_store(entry_id) && mode != Staging::Off);
-        self.append_local_store_entry_path(buf, entry_id);
-        buf.append(b"node_modules");
-        buf.append_fmt(format_args!(
-            "{}",
-            StagingPath(self.pkg_name(entry_id), mode),
-        ));
+        build_path(|path| {
+            self.append_local_store_entry_path(path, entry_id);
+            path.push_fmt(format_args!(
+                "node_modules/{}",
+                StagingPath(self.pkg_name(entry_id), mode),
+            ));
+        })
     }
 
     /// Frees the final path, and the staging path of a dead install's rest. On an error, link in place.
@@ -2515,12 +2449,11 @@ impl<'a> Installer<'a> {
         mode: Staging,
         wait: bool,
     ) -> sys::Maybe<()> {
-        let mut final_ = AutoPath::init();
-        self.append_store_path(&mut final_, entry_id);
-        let mut staging = AutoPath::init();
-        self.append_local_staging_path(&mut staging, entry_id, mode);
+        let final_ = self.store_path(entry_id)?;
+        let staging = self.local_staging_path(entry_id, mode)?;
 
-        // A delete can be cut short, so an existing package leaves its final path in one step.
+        // A delete can be interrupted halfway, so rename the existing package away from its final
+        // path first.
         let is_refused = |moved: &core::result::Result<(), RenameError>| {
             moved
                 .as_ref()
@@ -2534,43 +2467,47 @@ impl<'a> Installer<'a> {
                 sys::renameat(Fd::cwd(), from, Fd::cwd(), to).map_err(RenameError::from)
             }
         };
-        let mut moved = rename(final_.slice_z(), staging.slice_z());
+        let mut moved = rename(&final_, &staging);
         if is_refused(&moved) {
-            let _ = Fd::cwd().delete_tree(staging.slice());
-            moved = rename(final_.slice_z(), staging.slice_z());
+            let _ = Fd::cwd().delete_tree(&staging);
+            moved = rename(&final_, &staging);
         }
         if is_refused(&moved) {
             self.delete_local_store_package_in_place(entry_id);
             return moved.map_err(|refused| refused.err);
         }
-        Fd::cwd().delete_tree(staging.slice())
+        Fd::cwd().delete_tree(&staging)
     }
 
-    /// The final path is what the next install's skip check looks at. False: link in place.
+    /// Moves the package to its final path, which is what the next install checks before skipping
+    /// it. Returns false if the caller should link in place instead.
     fn commit_local_store_package(&self, entry_id: StoreEntryId, mode: Staging) -> bool {
-        let mut staging = AutoPath::init();
-        self.append_local_staging_path(&mut staging, entry_id, mode);
-        let mut final_ = AutoPath::init();
-        self.append_store_path(&mut final_, entry_id);
+        let (Ok(staging), Ok(final_)) = (
+            self.local_staging_path(entry_id, mode),
+            self.store_path(entry_id),
+        ) else {
+            return false;
+        };
 
-        if rename_staging_into_place(Fd::cwd(), staging.slice_z(), final_.slice_z()).is_ok() {
+        let staging = sys::DeleteTreeOnDrop::new(Fd::cwd(), staging);
+        if rename_staging_into_place(Fd::cwd(), &staging, &final_).is_ok() {
+            staging.keep();
             return true;
         }
-        let _ = Fd::cwd().delete_tree(staging.slice());
         false
     }
 
     /// Project-local path `node_modules/.bun/<storepath>` (the symlink that
     /// points at the global virtual-store entry). Relative to top-level dir.
-    pub(crate) fn append_local_store_entry_path(
-        &self,
-        buf: &mut impl paths::PathLike,
-        entry_id: StoreEntryId,
-    ) {
-        buf.append_fmt(format_args!(
+    fn append_local_store_entry_path(&self, buf: &mut Path, entry_id: StoreEntryId) {
+        buf.push_fmt(format_args!(
             "node_modules/.bun/{}",
             store::entry::fmt_store_path(entry_id, self.store, self.lockfile()),
         ));
+    }
+
+    pub(crate) fn abs_local_store_entry_path(&self, entry_id: StoreEntryId) -> sys::Result<Path> {
+        build_abs_path(|path| self.append_local_store_entry_path(path, entry_id))
     }
 
     /// Create the project-level symlink `node_modules/.bun/<storepath>` →
@@ -2578,16 +2515,10 @@ impl<'a> Installer<'a> {
     /// filesystem write for a warm global-store hit. A link that is already correct costs one
     /// `readlink` and no write. Returns true if the project had nothing at that path before.
     pub(crate) fn link_project_to_global_store(&self, entry_id: StoreEntryId) -> sys::Result<bool> {
-        let mut dest = AutoPath::init_top_level_dir();
-        self.append_local_store_entry_path(&mut dest, entry_id);
+        let dest = self.abs_local_store_entry_path(entry_id)?;
+        // Absolute, because the project's root may itself be behind a symlink.
+        let target_abs = self.global_store_entry_path(entry_id, Which::Final)?;
 
-        let mut target_abs = AutoAbsPath::init();
-        self.append_global_store_entry_path(&mut target_abs, entry_id, Which::Final);
-
-        // Absolute target so the link is independent of where node_modules
-        // lives (project root may itself be behind a symlink). Symlinker's
-        // `target` field is RelPath-typed for the common in-tree case, so
-        // call sys.symlink/symlinkOrJunction directly here.
         fn do_symlink(d: &ZStr, t: &ZStr) -> sys::Result<()> {
             #[cfg(windows)]
             {
@@ -2606,35 +2537,33 @@ impl<'a> Installer<'a> {
         let mut current = paths::path_buffer_pool::get();
         loop {
             if !is_new {
-                match sys::readlink(dest.slice_z(), current.as_mut_slice()) {
+                match sys::readlink(&dest, current.as_mut_slice()) {
                     // Keep a link that is already correct, so the package stays loadable during the
                     // install. libuv reports a junction's target with a trailing slash.
                     Ok(len)
-                        if strings::without_trailing_slash(&current[..len])
-                            == target_abs.slice() =>
+                        if paths::without_trailing_sep(&current[..len])
+                            == target_abs.as_bytes() =>
                     {
                         return Ok(false);
                     }
                     // The link points to an entry with a different hash. Replace it atomically.
                     Ok(_) if cfg!(not(windows)) => {
-                        let mut tmp = AutoPath::init_top_level_dir();
-                        let _ = tmp.append_fmt(format_args!(
-                            "node_modules/.bun/{}",
-                            StagingPath(
-                                paths::basename(dest.slice()),
-                                Staging::Unlocked(self.global_store_tmp_suffix),
-                            ),
-                        ));
-                        do_symlink(tmp.slice_z(), target_abs.slice_z())?;
-                        let renamed =
-                            sys::renameat(Fd::cwd(), tmp.slice_z(), Fd::cwd(), dest.slice_z());
-                        if renamed.is_err() {
-                            let _ = sys::unlink(tmp.slice_z());
-                        }
-                        return renamed.map(|()| false);
+                        let tmp = build_abs_path(|path| {
+                            path.push_fmt(format_args!(
+                                "node_modules/.bun/{}",
+                                StagingPath(
+                                    dest.basename(),
+                                    Staging::Unlocked(self.global_store_tmp_suffix),
+                                ),
+                            ))
+                        })?;
+                        do_symlink(&tmp, &target_abs)?;
+                        return sys::UnlinkOnDrop::new(Fd::cwd(), tmp)
+                            .rename_to(Fd::cwd(), &dest)
+                            .map(|()| false);
                     }
                     Ok(_) => {
-                        if let Err(err) = remove_link(dest.slice_z())
+                        if let Err(err) = remove_link(&dest)
                             && err.get_errno() != sys::Errno::ENOENT
                         {
                             return Err(err);
@@ -2644,12 +2573,12 @@ impl<'a> Installer<'a> {
                         sys::Errno::ENOENT => is_new = true,
                         // `dest` is a real directory from an install without the global store.
                         // (`bun patch` detaches `node_modules/<pkg>`, not this path.)
-                        sys::Errno::EINVAL => Fd::cwd().delete_tree(dest.slice())?,
+                        sys::Errno::EINVAL => Fd::cwd().delete_tree(&dest)?,
                         _ => return Err(err),
                     },
                 }
             }
-            let Err(err) = do_symlink(dest.slice_z(), target_abs.slice_z()) else {
+            let Err(err) = do_symlink(&dest, &target_abs) else {
                 return Ok(is_new);
             };
             match err.get_errno() {
@@ -2659,127 +2588,152 @@ impl<'a> Installer<'a> {
                     if let Some(parent) = dest.dirname() {
                         let _ = Fd::cwd().make_path(parent);
                     }
-                    return do_symlink(dest.slice_z(), target_abs.slice_z()).map(|()| is_new);
+                    return do_symlink(&dest, &target_abs).map(|()| is_new);
                 }
                 _ => return Err(err),
             }
         }
     }
 
-    pub(crate) fn append_store_node_modules_path(
-        &self,
-        buf: &mut impl paths::PathLike,
-        entry_id: StoreEntryId,
-    ) {
+    fn append_store_node_modules_path(&self, buf: &mut Path, entry_id: StoreEntryId) {
         let pkg_res = self.resolution(entry_id);
         match pkg_res.tag {
             ResolutionTag::Root => {}
-            ResolutionTag::Workspace => buf.append(self.lockfile().str(pkg_res.workspace())),
+            ResolutionTag::Workspace => {
+                append_workspace_path(buf, self.lockfile().str(pkg_res.workspace()));
+            }
             _ => self.append_local_store_entry_path(buf, entry_id),
         }
-        buf.append(b"node_modules");
+        buf.push(b"node_modules");
     }
 
-    /// Like `appendStoreNodeModulesPath`, but resolves to the *physical*
+    fn abs_store_node_modules_path(&self, entry_id: StoreEntryId) -> sys::Result<Path> {
+        build_abs_path(|path| self.append_store_node_modules_path(path, entry_id))
+    }
+
+    /// Where the project-local `entry_id` links to its dependency.
+    fn abs_dependency_link_path(
+        &self,
+        entry_id: StoreEntryId,
+        dep_id: DependencyID,
+    ) -> sys::Result<Path> {
+        let lockfile = self.lockfile();
+        build_abs_path(|path| {
+            self.append_store_node_modules_path(path, entry_id);
+            append_dependency_link_name(
+                path,
+                lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
+                self.entry_store_node_modules_package_name(entry_id),
+            );
+        })
+    }
+
+    /// Like `append_store_node_modules_path`, but resolves to the *physical*
     /// location of the entry's `node_modules` directory: the global virtual
     /// store for global-eligible entries, or the project-local `.bun/` path
     /// otherwise. See `Which` for when to pass `.staging` vs `.final`.
-    pub(crate) fn append_real_store_node_modules_path(
+    fn append_real_store_node_modules_path(
         &self,
-        buf: &mut impl paths::PathLike,
+        buf: &mut Path,
         entry_id: StoreEntryId,
         which: Which,
     ) {
         if self.entry_uses_global_store(entry_id) {
-            self.append_global_store_entry_path(buf, entry_id, which);
-            buf.append(b"node_modules");
-            return;
+            self.set_global_store_entry_path(buf, entry_id, which);
+            return buf.push(b"node_modules");
         }
         self.append_store_node_modules_path(buf, entry_id);
     }
 
-    /// `appendStorePath` resolved to the entry's *physical* location. See
-    /// `Which` for when to pass `.staging` vs `.final`.
-    pub(crate) fn append_real_store_path(
+    fn abs_real_store_node_modules_path(
         &self,
-        buf: &mut impl paths::PathLike,
         entry_id: StoreEntryId,
         which: Which,
-    ) {
+    ) -> sys::Result<Path> {
+        build_abs_path(|path| self.append_real_store_node_modules_path(path, entry_id, which))
+    }
+
+    /// `append_store_path` resolved to the entry's *physical* location. See [`Which`].
+    fn append_real_store_path(&self, buf: &mut Path, entry_id: StoreEntryId, which: Which) {
         if self.entry_uses_global_store(entry_id) {
-            self.append_global_store_entry_path(buf, entry_id, which);
-            buf.append(b"node_modules");
-            buf.append(self.pkg_name(entry_id));
-            return;
+            self.set_global_store_entry_path(buf, entry_id, which);
+            buf.push(b"node_modules");
+            return buf.push(self.pkg_name(entry_id));
         }
         self.append_store_path(buf, entry_id);
     }
 
-    /// `check_link_entries` bounded the length. Normalized: a Windows junction resolves no `..`.
-    fn link_target_path<'b>(&self, target: &[u8], buf: &'b mut paths::PathBuffer) -> &'b [u8] {
-        let base: &[u8] = if crate::dependency::is_link_path(target) {
-            bun_fs::FileSystem::instance().top_level_dir()
-        } else {
-            &self.manager().global_link_dir_path
-        };
-        debug_assert!(!base.is_empty());
-        let len = paths::resolve_path::join_abs_string_buf::<paths::platform::Auto>(
-            base,
-            &mut buf[..],
-            &[target],
-        )
-        .len();
-        &buf[..len]
+    fn real_store_path(&self, entry_id: StoreEntryId, which: Which) -> sys::Result<Path> {
+        build_path(|path| self.append_real_store_path(path, entry_id, which))
     }
 
-    pub(crate) fn append_store_path(&self, buf: &mut impl paths::PathLike, entry_id: StoreEntryId) {
+    pub(crate) fn abs_real_store_path(
+        &self,
+        entry_id: StoreEntryId,
+        which: Which,
+    ) -> sys::Result<Path> {
+        build_abs_path(|path| self.append_real_store_path(path, entry_id, which))
+    }
+
+    fn store_path(&self, entry_id: StoreEntryId) -> sys::Result<Path> {
+        build_path(|path| self.append_store_path(path, entry_id))
+    }
+
+    pub(crate) fn abs_store_path(&self, entry_id: StoreEntryId) -> sys::Result<Path> {
+        build_abs_path(|path| self.append_store_path(path, entry_id))
+    }
+
+    fn append_store_path(&self, buf: &mut Path, entry_id: StoreEntryId) {
         let pkg_res = self.resolution(entry_id);
         match pkg_res.tag {
-            ResolutionTag::Workspace => buf.append(self.lockfile().str(pkg_res.workspace())),
+            ResolutionTag::Workspace => {
+                append_workspace_path(buf, self.lockfile().str(pkg_res.workspace()));
+            }
             ResolutionTag::Symlink => {
-                let mut join_buf = paths::path_buffer_pool::get();
-                buf.clear();
-                buf.append(
-                    self.link_target_path(self.lockfile().str(pkg_res.symlink()), &mut join_buf),
-                );
+                let target = self.lockfile().str(pkg_res.symlink());
+                let base: &[u8] = if crate::dependency::is_link_path(target) {
+                    bun_fs::FileSystem::get().top_level_dir()
+                } else {
+                    self.manager().global_link_dir_path
+                };
+                debug_assert!(!base.is_empty());
+                // Windows junctions do not resolve `..`.
+                buf.set(base);
+                buf.resolve_in_place(&[target]);
             }
             _ => {
                 // `None`: the root. `buf` is already top_level_dir.
-                if let Some(name) = self.entry_store_node_modules_package_name(entry_id) {
-                    self.append_local_store_entry_path(buf, entry_id);
-                    buf.append(b"node_modules");
-                    buf.append(name);
-                }
+                let Some(name) = self.entry_store_node_modules_package_name(entry_id) else {
+                    return;
+                };
+                self.append_local_store_entry_path(buf, entry_id);
+                buf.push(b"node_modules");
+                buf.push(name);
             }
         }
     }
 
-    /// `Ok(false)`: nothing to link (the path leaves the package, or no such directory).
-    fn append_nested_folder_path(
+    /// Returns `Ok(None)` if there's nothing to link, because the path leaves the package or the
+    /// directory doesn't exist.
+    fn nested_folder_path(
         &self,
-        buf: &mut AutoAbsPath,
         entry_id: StoreEntryId,
         package_dir_name: &[u8],
         folder: &[u8],
-    ) -> sys::Result<bool> {
+    ) -> sys::Result<Option<Path>> {
         if bin_real::bin_target_escapes_package_dir(folder) {
-            return Ok(false);
+            return Ok(None);
         }
 
-        self.append_real_store_node_modules_path(buf, entry_id, Which::Staging);
-        buf.append(package_dir_name).assume_ok();
-        // `folder` comes from a third-party manifest, so its length is unchecked.
-        if buf.len() + 1 + folder.len() >= paths::MAX_PATH_BYTES {
-            return Err(sys::Error::from_code(
-                sys::Errno::ENAMETOOLONG,
-                sys::Tag::fstatat,
-            ));
-        }
-        buf.append_join(folder).assume_ok();
+        let path = build_abs_path(|path| {
+            self.append_real_store_node_modules_path(path, entry_id, Which::Staging);
+            path.push(package_dir_name);
+            path.resolve_in_place(&[folder]);
+        })?;
 
-        match sys::directory_exists_at(Fd::cwd(), buf.slice_z()) {
-            Ok(is_dir) => Ok(is_dir),
-            Err(err) if err.get_errno() == sys::Errno::ENOTDIR => Ok(false),
+        match sys::directory_exists_at(Fd::cwd(), &path) {
+            Ok(is_dir) => Ok(is_dir.then_some(path)),
+            Err(err) if err.get_errno() == sys::Errno::ENOTDIR => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -2812,26 +2766,61 @@ pub enum Which {
     Staging,
 }
 
+const HIDDEN_NODE_MODULES: &[u8] = b"node_modules/.bun/node_modules";
+
+fn check_len(path: Path) -> sys::Result<Path> {
+    path.check_len()
+        .map_err(|_| sys::Error::from_code(sys::E::ENAMETOOLONG, sys::Tag::symlink))
+}
+
+/// Checks the length, because `is_link` reports a path that is too long as missing.
+fn build_path(append: impl FnOnce(&mut Path)) -> sys::Result<Path> {
+    let mut path = Path::new();
+    append(&mut path);
+    check_len(path)
+}
+
+/// [`build_path`], starting from the project's directory.
+fn build_abs_path(append: impl FnOnce(&mut Path)) -> sys::Result<Path> {
+    let mut path = Path::from_top_level_dir();
+    append(&mut path);
+    check_len(path)
+}
+
+fn long_os_path(path: &[u8]) -> OSPath {
+    let mut long_path = OSPath::from(path);
+    long_path.make_long_path();
+    long_path
+}
+
 struct BinLinks {
-    node_modules_path: DefaultAbsPath,
+    node_modules_path: Path,
     /// See `bin::Linker::is_behind_link`.
     is_behind_link: Option<bool>,
     seen: StringHashMap<()>,
-    abs_target_buf: paths::path_buffer_pool::Guard,
-    abs_dest_buf: paths::path_buffer_pool::Guard,
-    rel_buf: paths::path_buffer_pool::Guard,
+}
+
+/// `buf` is the project's directory. Appends the path of a workspace. On Windows, the path of a
+/// workspace outside the project is normalized, because the `..` in the path of a new link isn't
+/// resolved there. Elsewhere the kernel resolves it, also when the project is behind a symlink.
+fn append_workspace_path(buf: &mut Path, workspace_path: &[u8]) {
+    if cfg!(not(windows)) || !crate::bin::path_climbs_out(workspace_path) {
+        return buf.push(workspace_path);
+    }
+    *buf = Path::resolve(&[bun_fs::FileSystem::get().top_level_dir(), workspace_path]);
 }
 
 fn append_dependency_link_name(
-    dest: &mut AutoPath,
+    dest: &mut Path,
     dep_name: &[u8],
     entry_node_modules_name: Option<&[u8]>,
 ) {
-    let _ = dest.append(dep_name); // OOM/capacity: fire-and-forget
-    if entry_node_modules_name.is_some_and(|name| strings::eql_long(dep_name, name, true)) {
-        // same name as the entry itself: nest one node_modules deeper to avoid the collision
-        let _ = dest.append(b"node_modules"); // OOM/capacity: fire-and-forget
-        let _ = dest.append(dep_name); // OOM/capacity: fire-and-forget
+    dest.push(dep_name);
+    if entry_node_modules_name.is_some_and(|name| strings::eql_long(dep_name, name)) {
+        // It has the same name as the entry itself, so nest it one `node_modules` deeper to avoid
+        // the collision.
+        dest.push(b"node_modules");
+        dest.push(dep_name);
     }
 }
 
@@ -2852,7 +2841,8 @@ pub(crate) fn installed_marker<'b>(
     }
 }
 
-/// Whether `path` itself is a symlink, on Windows also a junction. `None`: nothing is there.
+/// Returns whether `path` itself is a symlink (or a junction on Windows), or `None` if nothing
+/// exists there.
 pub(crate) fn is_link(path: &ZStr) -> Option<bool> {
     #[cfg(windows)]
     {
@@ -2877,12 +2867,15 @@ pub(crate) fn remove_link(path: &ZStr) -> sys::Result<()> {
     sys::unlink(path)
 }
 
-/// EACCES/EPERM: FUSE (e.g. Android SDCARD) does not support hardlinks
+/// EACCES/EPERM: FUSE (e.g. Android SDCARD) does not support hardlinks. ENOTSUP: nor does exFAT.
+/// Only the link itself can say that. A `mkdir` or the walk of the package fails with the same
+/// errnos, and a copy does not avoid those.
 fn needs_copy(hardlink_err: &sys::Error) -> bool {
-    matches!(
-        hardlink_err.get_errno(),
-        sys::Errno::EXDEV | sys::Errno::EACCES | sys::Errno::EPERM
-    )
+    hardlink_err.syscall == sys::Tag::link
+        && matches!(
+            hardlink_err.get_errno(),
+            sys::Errno::EXDEV | sys::Errno::EACCES | sys::Errno::EPERM | sys::Errno::ENOTSUP
+        )
 }
 
 fn os_path(path: &[paths::OSPathChar]) -> bun_core::fmt::FormatOSPath<'_> {
@@ -2917,18 +2910,19 @@ fn print_link_error(
 fn is_rename_collision(err: &sys::Error, final_: &ZStr) -> bool {
     match err.get_errno() {
         sys::Errno::EEXIST | sys::Errno::ENOTEMPTY => true,
-        // Windows also says ERROR_ACCESS_DENIED when a scanner has one of the staged files open.
+        // Windows also returns ERROR_ACCESS_DENIED when a virus scanner has one of the staged files
+        // open.
         sys::Errno::EPERM | sys::Errno::EACCES => cfg!(windows) && sys::exists_z(final_),
         _ => false,
     }
 }
 
-/// The caller prints the errno alone, which does not say that bun waited.
-fn global_store_publish_error(err: RenameError, final_: &AutoAbsPath) -> sys::Error {
+/// The caller only prints the errno, which doesn't mention that Bun retried for a while.
+fn global_store_publish_error(err: RenameError, final_: &[u8]) -> sys::Error {
     if err.gave_up_after_ms.is_some() {
         bun_core::pretty_errorln!(
             "<r><red>error<r>: publishing {} to the global store failed: {}",
-            bstr::BStr::new(final_.slice()),
+            bstr::BStr::new(final_),
             err,
         );
         Output::flush();

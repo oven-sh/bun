@@ -1,5 +1,4 @@
 use core::cmp::Ordering;
-use std::io::Write as _;
 
 use bun_collections::DynamicBitSet;
 use bun_core::fmt::PathSep;
@@ -9,10 +8,11 @@ use bun_install::lockfile::{LoadResult, Lockfile, package::PackageColumns as _, 
 use bun_install::npm as Npm;
 use bun_install::package_manager_real::{
     CommandLineArguments, Subcommand, fetch_cache_directory_path, get_cache_directory,
-    package_json_write_back, package_manager_options::LogLevel, setup_global_dir,
+    node_can_import_from, package_json_write_back, package_manager_options::LogLevel,
+    setup_global_dir,
 };
 use bun_install::{DependencyID, PackageID, PackageManager, ResolutionTag, migration};
-use bun_paths::{self as Path, AutoAbsPath};
+use bun_paths::Path;
 use bun_resolver::fs as Fs;
 use bun_sys::{self, Dir, Fd, File};
 
@@ -38,28 +38,27 @@ struct NodeModulesFolder {
     dependencies: Box<[DependencyID]>,
 }
 
-/// `bun pm ls` lists what is on disk: the lockfile also has never-installed optionals and pruned entries.
+/// `bun pm ls` lists what's on disk. The lockfile also has optional dependencies that were never
+/// installed, and pruned entries.
 struct InstalledFilter {
-    path: AutoAbsPath,
-    top_len: usize,
+    top_level_dir: &'static [u8],
     store: BunStore,
 }
 
 impl InstalledFilter {
     /// `None` when there is no `node_modules`.
     fn init() -> Option<Self> {
-        let mut path = AutoAbsPath::init_top_level_dir();
-        let top_len = path.len();
-        let _ = path.append(b"node_modules");
-        let store = BunStore::init();
-        bun_sys::exists(path.slice()).then(|| Self {
-            path,
-            top_len,
-            store,
+        let top_level_dir = Fs::FileSystem::get().top_level_dir();
+        let node_modules = Path::from_parts(&[top_level_dir, b"node_modules"]);
+        bun_sys::exists_z(&node_modules).then(|| Self {
+            top_level_dir,
+            store: BunStore::init(),
         })
     }
 
-    /// `or_in_store`: an isolated install links only direct dependencies into a `node_modules`, so an entry of the (hoisted) tree may be in `node_modules/.bun` alone. A dependency of the root is one the root can load: it has to be linked.
+    /// `or_in_store`: an isolated install only links direct dependencies into a `node_modules`, so
+    /// an entry of the (hoisted) tree may only be in `node_modules/.bun`. A dependency of the root
+    /// has to be linked, because the root has to be able to load it.
     fn is_installed(
         &mut self,
         lockfile: &Lockfile,
@@ -71,20 +70,18 @@ impl InstalledFilter {
         if package_id >= lockfile.packages.len() {
             return false;
         }
-        let slice = lockfile.packages.slice();
-        let name = slice.items_name()[package_id];
-        let resolution = &slice.items_resolution()[package_id];
+        let name = lockfile.packages.items_name()[package_id];
+        let resolution = &lockfile.packages.items_resolution()[package_id];
         let buf = lockfile.buffers.string_bytes.as_slice();
         // Local sources live outside of node_modules.
         match resolution.tag {
             ResolutionTag::Root | ResolutionTag::Symlink => return true,
-            // A pruned checkout (`turbo prune`, a Docker layer) lacks some of the lockfile's workspaces.
+            // A pruned checkout (`turbo prune`, a Docker layer) is missing some of the lockfile's
+            // workspaces.
             ResolutionTag::Workspace => {
-                // `join` resolves a `..` in the workspace's path, which `append` does not. Windows
-                // treats a `..` that is left in an absolute path as a literal name.
-                let mut member = AutoAbsPath::init_top_level_dir();
-                let _ = member.join(&[resolution.workspace().slice(buf)]);
-                return bun_sys::exists(member.slice());
+                // Resolve `..`: Windows treats one that is left in an absolute path as a literal name.
+                let workspace = resolution.workspace().slice(buf);
+                return bun_sys::exists_z(&Path::resolve(&[self.top_level_dir, workspace]));
             }
             _ => {}
         }
@@ -92,14 +89,11 @@ impl InstalledFilter {
         let alias = lockfile.buffers.dependencies.as_slice()[dep_id as usize]
             .name
             .slice(buf);
-        self.path.set_length(self.top_len);
-        let _ = self.path.append(dir);
-        let _ = self.path.append(alias);
-        bun_sys::exists(self.path.slice())
+        bun_sys::exists_z(&Path::from_parts(&[self.top_level_dir, dir, alias]))
             || (or_in_store
                 && self
                     .store
-                    .lookup(&mut self.path, self.top_len, name, resolution, buf)
+                    .lookup(self.top_level_dir, name, resolution, buf)
                     .is_some())
     }
 }
@@ -127,7 +121,7 @@ pub(crate) struct PackageManagerCommand;
 
 impl PackageManagerCommand {
     pub(crate) fn handle_load_lockfile_errors_for(
-        load_lockfile: &LoadResult<'_>,
+        load_lockfile: &LoadResult,
         log_level: LogLevel,
         nothing_to: &str,
     ) {
@@ -173,9 +167,10 @@ impl PackageManagerCommand {
         Self::handle_load_lockfile_errors_for(&load_lockfile, LogLevel::Default, "hash");
 
         Output::flush();
-        Output::disable_buffering();
-        Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()))?;
-        Output::enable_buffering();
+        {
+            let _unbuffered = Output::disable_buffering_scope();
+            Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()))?;
+        }
         Global::exit(0);
     }
 
@@ -184,7 +179,7 @@ impl PackageManagerCommand {
         Global::crash();
     }
 
-    /// What `bun pm cache rm` must not delete, if `dir` (a real path) is or contains it.
+    /// Returns what `bun pm cache rm` must not delete, if `dir` (a real path) is or contains it.
     fn protected_in(dir: &[u8], bun_install: Option<&[u8]>, cwd: &[u8]) -> Option<&'static str> {
         let protected: [(&'static str, Option<&[u8]>); 5] = [
             ("the home directory", env_var::HOME.get_not_empty()),
@@ -195,14 +190,15 @@ impl PackageManagerCommand {
             ("$BUN_INSTALL", bun_install),
             (
                 "the project directory",
-                Some(Fs::FileSystem::get().top_level_dir),
+                Some(Fs::FileSystem::get().top_level_dir()),
             ),
             ("the current directory", Some(cwd)),
         ];
         let mut buf = bun_paths::path_buffer_pool::get();
         for (what, path) in protected {
             let Some(path) = path else { continue };
-            // Real paths on both sides: a symlink to `$HOME` has to compare as `$HOME`.
+            // Compare real paths on both sides, so that a symlink to `$HOME` compares equal to
+            // `$HOME`.
             let real: &[u8] = match Dir::open(path) {
                 Ok(opened) => match opened.get_fd_path(&mut buf) {
                     Ok(real) => &real[..],
@@ -210,10 +206,9 @@ impl PackageManagerCommand {
                 },
                 Err(_) => path,
             };
-            if !matches!(
-                Path::resolve_path::is_parent_or_equal(dir, real),
-                Path::resolve_path::ParentEqual::Unrelated
-            ) {
+            // Older versions read `\` as `/`, and installed there.
+            let [dir, real] = [dir, real].map(|path| strings::replace_char(path, b'\\', b'/'));
+            if bun_paths::is_parent_or_equal(&dir, &real) != bun_paths::ParentEqual::Unrelated {
                 return Some(what);
             }
         }
@@ -282,7 +277,8 @@ impl PackageManagerCommand {
         let mut subcommand: &[u8] = if is_direct_whoami {
             b"whoami"
         } else {
-            // Drops a leading "pm" from the field: the branches below index `positionals[1]` and up.
+            // Drops a leading "pm" from the field, because the branches below index
+            // `positionals[1]` and up.
             Self::get_subcommand(&mut pm.options.positionals)
         };
         let positionals: &'static [&'static [u8]] = pm.options.positionals;
@@ -297,7 +293,7 @@ impl PackageManagerCommand {
         }
 
         if strings::eql_comptime(subcommand, b"scan") {
-            ScanCommand::exec_with_manager(&mut *ctx, pm, &cwd)?;
+            ScanCommand::exec_with_manager(pm, &cwd)?;
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pack") {
             PackCommand::exec_with_manager(ctx, pm, &cwd)?;
@@ -333,10 +329,8 @@ impl PackageManagerCommand {
             PmViewCommand::view(pm, spec, fields, json_output)?;
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"bin") {
-            let output_path = Path::resolve_path::join_abs::<Path::platform::Auto>(
-                Fs::FileSystem::get().top_level_dir,
-                pm.options.bin_path.as_bytes(),
-            );
+            let output_path: &[u8] =
+                &Path::resolve(&[Fs::FileSystem::get().top_level_dir(), pm.options.bin_path]);
             bun_core::prettyln!("{}", bstr::BStr::new(output_path));
             if Output::stdout_descriptor_type() == Output::OutputStreamDescriptor::Terminal {
                 bun_core::prettyln!("\n");
@@ -346,11 +340,11 @@ impl PackageManagerCommand {
                 && Output::enable_ansi_colors_stderr()
                 && let Some(path) = env_var::PATH.get()
             {
-                let bin_dir = strings::without_trailing_slash(output_path);
+                let bin_dir = bun_paths::without_trailing_sep(output_path);
                 let in_path = path
                     .split(|b| *b == bun_paths::DELIMITER)
                     .filter(|s| !s.is_empty())
-                    .map(strings::without_trailing_slash)
+                    .map(bun_paths::without_trailing_sep)
                     .any(|entry| {
                         if cfg!(windows) {
                             strings::eql_case_insensitive_ascii(entry, bin_dir, true)
@@ -378,9 +372,8 @@ impl PackageManagerCommand {
             }
             if !print_string {
                 Output::flush();
-                Output::disable_buffering();
+                let _unbuffered = Output::disable_buffering_scope();
                 Output::writer().print(format_args!("{}", pm.lockfile.fmt_meta_hash()))?;
-                Output::enable_buffering();
             }
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"cache") {
@@ -411,9 +404,18 @@ impl PackageManagerCommand {
                 let dry_run = pm.options.dry_run;
 
                 // Not `pm.options`: a project's `.env`, bunfig.toml or `.npmrc` does not choose what is deleted.
+                // `~/.bunfig.toml` is honored because a project can't write to it. `~/.npmrc`
+                // isn't, because its `cache` setting is npm's cache, which Bun shouldn't delete.
                 let mut process_env = bun_dotenv::Loader::init();
                 process_env.load_process()?;
-                let cache_dir = match fetch_cache_directory_path(&mut process_env, cli.cache_dir) {
+                let user_cache_dir = match cli.cache_dir {
+                    Some(_) => None,
+                    None => (bun_bunfig::arguments::load_user_install_section().ok())
+                        .flatten()
+                        .and_then(|install| install.cache_directory),
+                };
+                let configured = cli.cache_dir.or(user_cache_dir.as_deref());
+                let cache_dir = match fetch_cache_directory_path(&mut process_env, configured) {
                     Ok(cache_dir) => cache_dir,
                     Err(err) => Self::crash_getting_cache_directory(err),
                 };
@@ -423,7 +425,8 @@ impl PackageManagerCommand {
                     Err(err) if err.get_errno() == bun_sys::E::ENOENT => None,
                     Err(err) => Self::crash_getting_cache_directory(err),
                 };
-                // The real path and whether it holds the global store; `None` when there is no directory.
+                // The real path, and whether it contains the global store. `None` if the directory
+                // doesn't exist.
                 let found: Option<(&[u8], bool)> = match &rm_dir {
                     Some(rm_dir) => {
                         let has_global_store =
@@ -439,11 +442,13 @@ impl PackageManagerCommand {
                 let (rm_path, has_global_store) =
                     found.unwrap_or((cache_dir.path.as_slice(), false));
                 let bun_install = process_env.get(b"BUN_INSTALL").map(|path| {
-                    bun_options_types::schema::api::BunInstall::resolve_path(b"", path)
+                    let path = bun_paths::portable::from_portable_rooted(path);
+                    bun_options_types::schema::api::BunInstall::resolve_path(b"", &path)
                 });
                 let protected = found
                     .and_then(|(real, _)| Self::protected_in(real, bun_install.as_deref(), &cwd));
-                // What bunx installed is inside the install cache: counted before it goes with it.
+                // The packages that bunx installed are inside the install cache, so count them
+                // before it's deleted.
                 let mut deleted: usize = match protected {
                     None if !prune => crate::cli::bunx_command::count_cached_packages(rm_path),
                     _ => 0,
@@ -459,7 +464,7 @@ impl PackageManagerCommand {
                         ),
                     );
                     bun_core::note!(
-                        "cache directory comes from <b>$BUN_INSTALL_CACHE_DIR<r>, <b>--cache-dir<r> or <b>$BUN_INSTALL<r>. point it at a directory used only for the bun install cache"
+                        "cache directory comes from <b>$BUN_INSTALL_CACHE_DIR<r>, <b>--cache-dir<r>, <b>~/.bunfig.toml<r> or <b>$BUN_INSTALL<r>. point it at a directory used only for the bun install cache"
                     );
                     had_err = true;
                 } else if prune {
@@ -493,6 +498,36 @@ impl PackageManagerCommand {
                         break 'bunx;
                     }
                     let tmp = Fs::RealFS::platform_temp_dir();
+                    let bunx_root_name = crate::cli::bunx_command::cache_root_name();
+                    let cache = (protected.is_none() && !cache_dir.is_cwd_fallback)
+                        .then_some(cache_dir.path.as_slice());
+                    for dir in cache.into_iter().chain([tmp]) {
+                        if node_can_import_from(dir) {
+                            continue;
+                        }
+                        let base = crate::cli::bunx_command::cache_base(dir);
+                        let root = Path::from_parts(&[&base, &bunx_root_name]);
+                        if bun_sys::lstat(&root).is_err() {
+                            continue;
+                        }
+                        let packages = crate::cli::bunx_command::count_cached_packages(&base);
+                        if dry_run {
+                            bun_core::prettyln!(
+                                "<r><d>dry run:<r> would delete {}",
+                                bun_fmt::escape_control_chars(&root),
+                            );
+                        } else if let Err(err) = Dir::cwd().delete_tree(&root) {
+                            Output::err(
+                                err,
+                                "Could not delete {s}",
+                                (bstr::BStr::new(root.as_bytes()),),
+                            );
+                            had_err = true;
+                            continue;
+                        }
+                        deleted += packages;
+                    }
+
                     let tmp_dir = match Dir::open(tmp) {
                         Ok(d) => d,
                         Err(err) => {
@@ -508,7 +543,6 @@ impl PackageManagerCommand {
                     let mut iter = bun_sys::iterate_dir(tmp_dir.fd());
 
                     // `.bunx-<uid>` for all packages, or (Windows, older versions) `bunx-<uid>-<package>`.
-                    let bunx_root_name = crate::cli::bunx_command::cache_root_name();
                     let prefix = [&bunx_root_name[1..], &b"-"[..]].concat();
                     loop {
                         let entry = match iter.next() {
@@ -534,10 +568,8 @@ impl PackageManagerCommand {
                             };
                             if dry_run {
                                 bun_core::prettyln!(
-                                    "<r><d>dry run:<r> would delete {}{}{}",
-                                    bstr::BStr::new(strings::without_trailing_slash(tmp)),
-                                    bun_paths::SEP_STR,
-                                    bun_fmt::escape_control_chars(name),
+                                    "<r><d>dry run:<r> would delete {}",
+                                    bun_fmt::escape_control_chars(&Path::from_parts(&[tmp, name])),
                                 );
                             } else if let Err(err) = tmp_dir.delete_tree(name) {
                                 Output::err(err, "Could not delete {s}", (bstr::BStr::new(name),));
@@ -560,7 +592,7 @@ impl PackageManagerCommand {
             }
 
             let mut dir = bun_paths::path_buffer_pool::get();
-            let fd = get_cache_directory(pm);
+            let fd = get_cache_directory(pm).handle.fd();
             let outpath = match bun_sys::get_fd_path(fd, &mut dir) {
                 Ok(p) => &p[..],
                 Err(err) => Self::crash_getting_cache_directory(err),
@@ -596,9 +628,7 @@ impl PackageManagerCommand {
             if global && matches!(load_lockfile, LoadResult::NotFound) {
                 Output::println(format_args!(
                     "{} node_modules{}",
-                    bstr::BStr::new(strings::without_trailing_slash(
-                        Fs::FileSystem::get().top_level_dir
-                    )),
+                    bstr::BStr::new(Fs::FileSystem::get().top_level_dir_without_trailing_slash()),
                     if all { "" } else { " (0 installed)" },
                 ));
                 Global::exit(0);
@@ -613,13 +643,16 @@ impl PackageManagerCommand {
             Output::disable_buffering();
             let lockfile: &Lockfile = &pm.lockfile;
 
-            let Some(mut installed) = InstalledFilter::init() else {
-                if log_level != LogLevel::Silent {
-                    Output::err_generic("node_modules not found, nothing to list", ());
-                    bun_core::note!("run 'bun install' first");
-                }
-                Global::exit(1);
-            };
+            // If there's no `node_modules`, list every dependency that the lockfile resolved.
+            let mut on_disk = InstalledFilter::init();
+            let mut is_installed =
+                |dir: &[u8], dep_id: DependencyID, or_in_store: bool| match on_disk.as_mut() {
+                    Some(on_disk) => on_disk.is_installed(lockfile, dir, dep_id, or_in_store),
+                    None => {
+                        (lockfile.buffers.resolutions[dep_id as usize] as usize)
+                            < lockfile.packages.len()
+                    }
+                };
 
             let resolutions = lockfile.buffers.resolutions.as_slice();
             // `--production` and `--omit` exclude a dependency group, along with every package that
@@ -639,7 +672,7 @@ impl PackageManagerCommand {
                 let name = lockfile.buffers.dependencies[dep_id as usize]
                     .name
                     .slice(lockfile.buffers.string_bytes.as_slice());
-                (!trusted_only || is_trusted(lockfile, dep_id))
+                (!trusted_only || is_trusted(pm, dep_id))
                     && (names.is_empty() || names.contains(&name))
             };
 
@@ -655,7 +688,7 @@ impl PackageManagerCommand {
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
                     wanted.is_set_allow_out_of_bound(resolutions[dep_id as usize] as usize, false)
-                        && installed.is_installed(lockfile, dir, dep_id, true)
+                        && is_installed(dir, dep_id, true)
                 });
                 installed_count += dependencies.len();
                 max_depth = max_depth.max(node_modules.depth + 1);
@@ -732,8 +765,7 @@ impl PackageManagerCommand {
                 });
 
                 sorted_dependencies.retain(|&dep_id| {
-                    installed.is_installed(lockfile, b"node_modules", dep_id, false)
-                        && selected(dep_id)
+                    is_installed(b"node_modules", dep_id, false) && selected(dep_id)
                 });
                 print_flat_list(lockfile, &sorted_dependencies);
                 !sorted_dependencies.is_empty()
@@ -763,9 +795,8 @@ impl PackageManagerCommand {
             }
             let log_level = pm.options.log_level;
             let pm_raw: *mut PackageManager = pm;
-            // SAFETY: the `Box<Lockfile>` pointee is a separate allocation, and
-            // `detect_and_load_other_lockfile` never reaches `manager.lockfile`.
-            let mut load_lockfile = unsafe {
+            // SAFETY: same split as `PackageManager::load_lockfile_from_cwd`, with the same FIXME.
+            let load_lockfile = unsafe {
                 let lockfile: *mut Lockfile = &raw mut *(*pm_raw).lockfile;
                 let log: *mut bun_ast::Log = (*pm_raw).log;
                 migration::detect_and_load_other_lockfile(
@@ -793,12 +824,7 @@ impl PackageManagerCommand {
                 Global::exit(0);
             }
             package_json_write_back::write_migrated(pm);
-            let lf: *mut Lockfile = &raw mut *load_lockfile.ok_mut().lockfile;
-            // SAFETY: `load_lockfile` is `Ok` (errors exited above), and `save_to_disk` reads only its
-            // scalar fields, never `ok.lockfile`, so `*lf` is the sole live view of the lockfile.
-            unsafe {
-                (*lf).save_to_disk(&load_lockfile, &(*pm_raw).options);
-            }
+            pm.lockfile.save_to_disk(&load_lockfile, &pm.options);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"version") {
             PmVersionCommand::exec(ctx, pm, positionals, &cwd)?;
@@ -895,16 +921,11 @@ fn print_node_modules_folder_structure(
         let package_name = lockfile.buffers.dependencies[dependency_id as usize]
             .name
             .slice(string_bytes);
-        let mut possible_path: Vec<u8> = Vec::new();
-        write!(
-            &mut possible_path,
-            "{}{}{}{}node_modules",
-            bstr::BStr::new(&directory.relative_path),
-            bun_paths::SEP_STR,
-            bstr::BStr::new(package_name),
-            bun_paths::SEP_STR,
-        )
-        .expect("unreachable");
+        // `@scope/name` keeps its `/` in the path of a tree.
+        let mut possible_path = Path::from(&directory.relative_path);
+        possible_path.push_trailing_sep();
+        possible_path.extend_from_slice(package_name);
+        possible_path.push(b"node_modules");
 
         if index + 1 == sorted_len {
             more_packages[depth] = false;
@@ -916,7 +937,7 @@ fn print_node_modules_folder_structure(
         let mut found_node_modules = false;
         while dir_index < directories.len() {
             // A node_modules is removed from the list before it is printed.
-            if strings::eql_long(&possible_path, &directories[dir_index].relative_path, true) {
+            if strings::eql_long(&possible_path, &directories[dir_index].relative_path) {
                 found_node_modules = true;
                 let next = directories.remove(dir_index);
 
@@ -1001,10 +1022,12 @@ fn print_selected_dependencies_flat(
 }
 
 /// `InstalledFilter` kept `dep_id`, so it resolves to a package of `lockfile`. The same holds for `print_flat_list`.
-fn is_trusted(lockfile: &Lockfile, dep_id: DependencyID) -> bool {
+fn is_trusted(pm: &PackageManager, dep_id: DependencyID) -> bool {
+    let lockfile: &Lockfile = &pm.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
     let package_id = lockfile.buffers.resolutions[dep_id as usize] as usize;
     lockfile.has_trusted_dependency(
+        &pm.options,
         lockfile.buffers.dependencies[dep_id as usize]
             .name
             .slice(buf),

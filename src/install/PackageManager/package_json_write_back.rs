@@ -2,8 +2,6 @@ use bun_collections::bit_set::Range as BitRange;
 use bun_collections::{DynamicBitSet, index_sort};
 use bun_core::{Global, Output};
 use bun_install_types::DependencyGroup;
-use bun_paths::path_buffer_pool;
-use bun_paths::resolve_path::{join_abs_string_buf, platform};
 
 use crate::bun_fs::FileSystem;
 use crate::dependency::DependencyExt as _;
@@ -11,15 +9,15 @@ use crate::lockfile::override_map::OverrideMap;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, Package};
 use crate::resolution::Tag as ResolutionTag;
-use crate::{Features, PackageID, PackageNameHash, invalid_package_id};
+use crate::{DependencyID, Features, PackageID, PackageNameHash, invalid_package_id};
 
 use super::add_catalog;
 use super::add_remove_with_filter::{
-    WorkspaceTarget, fetch_entry, fetch_entry_root, store_entry, write_target,
+    WorkspaceTarget, fetch_entry, fetch_entry_root, store_entry, workspace_package_json_path,
+    write_target,
 };
 use super::options::Do;
 use super::package_json_editor::{self as PackageJSONEditor, Declared, EditOptions};
-use super::update_package_json_and_install::print_package_json_into_cache_entry;
 use super::workspace_manifests::same_row;
 use super::workspace_package_json_cache::{GetJSONOptions, GetResult, WorkspacePackageJSONCache};
 use super::{PackageManager, Subcommand, UpdateRequest};
@@ -52,7 +50,7 @@ pub(crate) fn record(
     push(&mut manager.edited_package_jsons, target, received_requests);
 }
 
-/// A package.json whose cache entry a migration edited, and what is reported once it is written.
+/// A package.json whose cache entry a migration edited, and what to report once it's written.
 pub(crate) struct MigratedPackageJson {
     target: WorkspaceTarget,
     edits: Vec<&'static str>,
@@ -94,15 +92,18 @@ pub fn write_migrated(manager: &mut PackageManager) {
         return;
     }
     for file in &migrated {
+        let top_level_dir = FileSystem::get().top_level_dir();
+        let relative = bun_paths::Path::relative(top_level_dir, &file.target.package_json_path);
         bun_core::pretty_errorln!(
             "<d>{} in <r><green>{}<r>",
             file.edits.join(", "),
-            bstr::BStr::new(FileSystem::instance().relative_to(&file.target.package_json_path)),
+            bstr::BStr::new(relative.as_bytes()),
         );
     }
 }
 
-/// Phase 0, before the clean: `bun add ./folder` has a name now, and only one row may carry it.
+/// Phase 0, before the lockfile is cleaned. `bun add ./folder` knows the package's name now, and
+/// only one dependency can have that name.
 pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     if manager.subcommand != Subcommand::Add
         || manager.options.add_catalog.is_some()
@@ -144,7 +145,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                 continue;
             };
             let name = rows[positional].name.slice(buf);
-            // Not resolved, or a package.json without a name, which two unrelated packages share.
+            // It isn't resolved, or its package.json has no name, which two unrelated packages can
+            // have in common.
             if name.is_empty() || name == request.get_name() {
                 continue;
             }
@@ -208,7 +210,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
         }
     }
 
-    // Highest row first: a removal moves only the rows after it.
+    // Highest index first, because a removal only shifts the dependencies after it.
     index_sort::sort_slice_unstable_by(&mut dropped, |a, b| b.1.cmp(&a.1));
     let lockfile: &mut Lockfile = &mut manager.lockfile;
     for (workspace_id, row) in dropped {
@@ -286,7 +288,6 @@ fn edit_update_targets(
     edited: &mut Vec<EditedPackageJson>,
     exact: bool,
 ) -> crate::Result<()> {
-    let top_level = FileSystem::instance().top_level_dir();
     let mut selected: Vec<WorkspaceTarget> = Vec::new();
     {
         let lockfile: &Lockfile = &manager.lockfile;
@@ -294,7 +295,6 @@ fn edit_update_targets(
         let resolutions = lockfile.packages.items_resolution();
         let name_hashes = lockfile.packages.items_name_hash();
         let names = lockfile.packages.items_name();
-        let mut path_buf = path_buffer_pool::get();
         for pkg_id in 0..resolutions.len() {
             let res = resolutions[pkg_id];
             let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.tag {
@@ -312,12 +312,7 @@ fn edit_update_targets(
             selected.push(WorkspaceTarget {
                 name: Box::from(name),
                 name_hash,
-                package_json_path: join_abs_string_buf::<platform::Auto>(
-                    top_level,
-                    &mut path_buf.0,
-                    &[rel, b"package.json"],
-                )
-                .into(),
+                package_json_path: workspace_package_json_path(rel),
             });
         }
     }
@@ -424,7 +419,7 @@ fn target_package_ids(lockfile: &Lockfile, edited: &[EditedPackageJson]) -> Vec<
             .map_or(invalid_package_id, |id| id as PackageID)
     };
     (edited.iter())
-        .map(|e| e.target.name_hash.map_or(0, &id_of))
+        .map(|e| e.target.name_hash.map_or(0, id_of))
         .collect()
 }
 
@@ -457,9 +452,7 @@ fn sync_lockfile(
     let parsed = match parse_edited(manager, &mut scratch, edited) {
         Ok(parsed) => parsed,
         Err(err) => {
-            let _ = scratch
-                .log
-                .print(std::ptr::from_mut(Output::error_writer()));
+            let _ = scratch.log.print(Output::error_writer());
             return Err(err);
         }
     };
@@ -480,11 +473,12 @@ fn sync_lockfile(
             sbuf,
         )
     };
-    // Why a rule is gone: the members no longer agree on the literal its `$name` names.
+    // Explains why an override is gone: the workspaces no longer agree on the literal that its
+    // `$name` refers to.
     if overrides_changed && !manager.options.log_level.is_silent() {
-        let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+        let _ = log.print(Output::error_writer());
     }
-    let mut links = false;
+    let mut rewritten: Vec<DependencyID> = Vec::new();
     for (i, pkg) in &parsed {
         let target_id = target_ids[*i];
         if target_id == invalid_package_id {
@@ -500,7 +494,7 @@ fn sync_lockfile(
             let lbuf = manager.lockfile.buffers.string_bytes.as_slice();
             let row_deps = row.get(manager.lockfile.buffers.dependencies.as_slice());
             // Zero-length while every scratch dep so far matched the row at its own index.
-            let mut claimed = DynamicBitSet::default();
+            let mut claimed: DynamicBitSet = DynamicBitSet::default();
             let mut changed = Vec::new();
             for (si, s) in scratch_deps.iter().enumerate() {
                 let same_index = si < row_deps.len()
@@ -565,9 +559,7 @@ fn sync_lockfile(
             *lf.catalogs = scratch.catalogs.clone(known, sbuf, &mut builder)?;
         }
         builder.clamp();
-        for &(ti, _) in &changed {
-            links |= manager.lockfile.bind_workspace_link(row.off + ti as u32);
-        }
+        rewritten.extend(changed.iter().map(|&(ti, _)| row.off + ti as DependencyID));
     }
     // `steer_used_catalogs_to_latest` ran, also when the root is not edited.
     if manager.options.do_.contains(Do::UPDATE_TO_LATEST)
@@ -590,6 +582,12 @@ fn sync_lockfile(
         *lf.overrides = scratch.overrides.clone(known, sbuf, &mut builder)?;
         builder.clamp();
     }
+    // An override can decide a rewritten row, so the rows are bound once the overrides are synced.
+    let link_workspace_packages = manager.options.link_workspace_packages;
+    let mut links = false;
+    for row in rewritten {
+        links |= (manager.lockfile).bind_workspace_link(row, link_workspace_packages);
+    }
     Ok(Synced { links })
 }
 
@@ -609,10 +607,11 @@ fn unchanged_on_disk(manager: &mut PackageManager, target: &WorkspaceTarget) -> 
     if *on_disk.source.contents == *printed {
         return true;
     }
-    // Printed as it is, the file can differ from itself: that alone is nothing to write.
-    let root = on_disk.root;
-    print_package_json_into_cache_entry(on_disk, root);
-    *on_disk.source.contents == *printed
+    // Printing the file unchanged can already give different bytes. That alone isn't a reason to
+    // write it.
+    on_disk
+        .print(on_disk.root)
+        .is_ok_and(|reprinted| *reprinted == *printed)
 }
 
 /// Phase 2 (after bun.lock is saved): add `trustedDependencies` learned during the install and write every edited entry whose bytes differ from disk.

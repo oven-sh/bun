@@ -11,8 +11,6 @@ pub use crate::w;
 pub mod escape_reg_exp;
 #[path = "HashedString.rs"]
 pub mod hashed_string;
-#[path = "SmolStr.rs"]
-pub mod smol_str;
 #[path = "StringBuilder.rs"]
 pub mod string_builder;
 #[path = "StringJoiner.rs"]
@@ -47,8 +45,8 @@ pub use wtf::{WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
 // `String` — 6-variant tagged WTFString-or-EncodedSlice, 24 bytes on 64-bit.
 //
 // - `String`: OWNS one ref when WTF-backed. Not `Copy`. `Drop` = `deref()`,
-//   `Clone` = `ref()`; for the `EncodedSlice`/`Static`/`Empty`/`Dead`/
-//   `OutOfMemory` tags both are a tag compare and nothing else. Every +1
+//   `Clone` = `ref()`; for the `Static`/`Empty`/`Dead`/`OutOfMemory` tags
+//   both are a tag compare and nothing else. Every +1
 //   producer returns this —
 //   including `extern "C"` declarations: a by-value `String` in an FFI
 //   signature means ownership crosses (C++ `Bun::toStringRef` return, or a
@@ -111,6 +109,11 @@ unsafe extern "C" {
     // so `safe fn` discharges the link-time proof here.
     safe fn BunString__threadIsolatedCopy(this: &String) -> String;
     safe fn BunString__makeThreadShareable(this: &mut String);
+    safe fn BunString__createSubstringSharingImpl(
+        this: &String,
+        offset: usize,
+        length: usize,
+    ) -> String;
     fn BunString__createAtom(bytes: *const u8, len: usize) -> String;
     fn BunString__tryCreateAtom(bytes: *const u8, len: usize) -> String;
     fn BunString__createStaticExternal(bytes: *const u8, len: usize, isLatin1: bool) -> String;
@@ -135,7 +138,7 @@ unsafe extern "C" {
     fn BunString__createExternalGloballyAllocatedUTF16(bytes: *mut u16, len: usize) -> String;
 }
 
-/// `ctx` is the pointer passed into `create_external`; `buffer` is the
+/// `ctx` is the reference passed into `create_external`; `buffer` is the
 /// `[*]u8`/`[*]u16` storage; `len` is the character count.
 ///
 /// C++ signature (`BunString.cpp` `BunString__createExternal`):
@@ -143,7 +146,7 @@ unsafe extern "C" {
 /// `unsigned`. A `u32` here would truncate on 64-bit and (worse) shift the
 /// stack/register layout for the callee on Win64 where `size_t` ≠ `unsigned`.
 pub(crate) type ExternalStringImplFreeFunction<Ctx> =
-    extern "C" fn(ctx: Ctx, buffer: *mut core::ffi::c_void, len: usize);
+    extern "C" fn(ctx: &Ctx, buffer: *mut core::ffi::c_void, len: usize);
 
 impl String {
     pub const EMPTY: Self = Self {
@@ -170,8 +173,7 @@ impl String {
         self.tag
     }
 
-    /// Wrap `slice` under `tag`, erasing its lifetime: the caller keeps the
-    /// bytes alive for the `String`'s lifetime.
+    /// Wrap `slice` under `tag`, erasing its lifetime. Only for [`Self::static_`] and for [`StringView`] and [`StringOrView`], which keep the lifetime.
     #[inline(always)]
     fn wrap(tag: Tag, slice: EncodedSlice<'_>) -> Self {
         Self {
@@ -206,21 +208,6 @@ impl String {
         unsafe { &*self.value.wtf_string_impl }
     }
 
-    /// Borrow `s` (no copy, no refcount). Caller must keep `s` alive for the
-    /// String's lifetime.
-    #[inline]
-    pub fn borrow_utf8(s: &[u8]) -> Self {
-        Self::wrap(Tag::EncodedSlice, EncodedSlice::utf8(s))
-    }
-    #[inline]
-    pub fn borrow_utf16(s: &[u16]) -> Self {
-        Self::wrap(Tag::EncodedSlice, EncodedSlice::utf16(s))
-    }
-    #[inline]
-    pub fn ascii(s: &[u8]) -> Self {
-        Self::wrap(Tag::EncodedSlice, EncodedSlice::latin1(s))
-    }
-
     /// `'static` ASCII slice (no encoding tag, no scan); `to_utf8`/`into_utf8`
     /// borrow the bytes directly. Generic over `str`/`[u8]` so call sites may
     /// pass either `"lit"` or `b"lit"`.
@@ -228,6 +215,13 @@ impl String {
     pub fn static_<S: ?Sized + AsRef<[u8]>>(s: &'static S) -> Self {
         debug_assert!(s.as_ref().is_ascii());
         Self::wrap(Tag::StaticEncodedSlice, EncodedSlice::latin1(s.as_ref()))
+    }
+    /// `'static` UTF-8 of any content: ASCII is wrapped without copying, anything else is [`Self::clone_utf8`].
+    pub fn from_static_bytes(bytes: &'static [u8]) -> Self {
+        if !bytes.is_empty() && strings::is_all_ascii(bytes) {
+            return Self::create_static_external(bytes);
+        }
+        Self::clone_utf8(bytes)
     }
     /// `clone_utf8(other)`, unless `other` is byte-equal to `self`, in which
     /// case another ref to `self`.
@@ -260,13 +254,23 @@ impl String {
         if s.is_empty() {
             return Self::EMPTY;
         }
+        // A loop without an early exit is vectorized.
+        let is_ascii = |block: &[u16]| block.iter().fold(0, |all, &unit| all | unit) < 0x80;
         // SAFETY: s.as_ptr()/len describe a valid u16 slice.
         unsafe {
-            if strings::first_non_ascii16(s).is_none() {
+            if s.chunks(64).all(is_ascii) {
                 BunString__fromUTF16ToLatin1(s.as_ptr(), s.len())
             } else {
                 BunString__fromUTF16(s.as_ptr(), s.len())
             }
+        }
+    }
+    /// [`Self::clone_utf16`] of code units stored at any alignment. A trailing odd byte is dropped.
+    pub fn clone_utf16_bytes(bytes: &[u8]) -> Self {
+        let bytes = &bytes[..bytes.len() & !1];
+        match crate::try_cast_slice(bytes) {
+            Some(units) => Self::clone_utf16(units),
+            None => Self::clone_utf16(&crate::vec_from_bytes(bytes).expect("even length")),
         }
     }
     pub fn create_atom(s: &[u8]) -> Self {
@@ -296,67 +300,35 @@ impl String {
         }
         Self::clone_utf8(bytes)
     }
-    /// Wraps `bytes` in a `WTF::ExternalStringImpl` that calls
+    /// Wraps Latin-1 `bytes` in a `WTF::ExternalStringImpl` that calls
     /// `callback(ctx, buffer, len)` when the impl is destroyed.
     ///
     /// External strings are WTF strings whose bytes live elsewhere; `bytes` is
     /// borrowed (not copied). If `bytes.len() > max_length()`, `callback` is
     /// invoked immediately and a `dead` string is returned.
     ///
-    /// `Ctx` must be a pointer-sized type (raw pointer or `&T`); enforced by
-    /// the const-assert below to keep the C-ABI cast sound.
-    pub fn create_external<Ctx>(
+    /// SAFETY: the caller keeps `bytes` valid and unchanged until `callback` runs, and `ctx` valid until it returns.
+    pub unsafe fn create_external<Ctx>(
         bytes: &[u8],
-        is_latin1: bool,
-        ctx: Ctx,
+        ctx: &Ctx,
         callback: ExternalStringImplFreeFunction<Ctx>,
     ) -> Self {
         use core::ffi::c_void;
-        // `Ctx` must be a pointer-sized, pointer-aligned handle.
-        struct AssertPtrSized<C>(core::marker::PhantomData<C>);
-        impl<C> AssertPtrSized<C> {
-            const OK: () = {
-                assert!(core::mem::size_of::<C>() == core::mem::size_of::<*mut c_void>());
-                // The bit-reinterpret below reads `*mut c_void` out of a stack
-                // slot aligned for `Ctx`; rule out a `Ctx` like `[u8; 8]`
-                // (align 1) which would make that read under-aligned.
-                assert!(core::mem::align_of::<C>() >= core::mem::align_of::<*mut c_void>());
-            };
-        }
-        let () = AssertPtrSized::<Ctx>::OK;
         debug_assert!(!bytes.is_empty());
         if bytes.len() > Self::max_length() {
             callback(ctx, bytes.as_ptr().cast_mut().cast::<c_void>(), bytes.len());
             return Self::DEAD;
         }
-        // The const-assert above only checks size/alignment, so an owning
-        // pointer-sized `Ctx` (e.g.
-        // `Box<T>`) would otherwise be dropped here and later double-freed by
-        // the WTF finalizer. Ownership transfers to the external string;
-        // suppress the local drop.
-        let ctx = core::mem::ManuallyDrop::new(ctx);
-        // SAFETY: Ctx is pointer-sized and pointer-aligned (const-asserted
-        // above); read the bits as `*mut c_void`.
-        let ctx_erased: *mut c_void = unsafe {
-            core::ptr::from_ref::<Ctx>(&*ctx)
-                .cast::<*mut c_void>()
-                .read()
-        };
+        let ctx_erased = core::ptr::from_ref(ctx).cast_mut().cast::<c_void>();
         let cb_erased: Option<extern "C" fn(*mut c_void, *mut c_void, usize)> =
-            // SAFETY: same ABI; first param erased per the const-assert above.
+            // SAFETY: same ABI: `&Ctx` is a thin pointer, and C++ calls it with `ctx_erased`.
             Some(unsafe { crate::cast_fn_ptr::<
                 ExternalStringImplFreeFunction<Ctx>,
                 extern "C" fn(*mut c_void, *mut c_void, usize),
             >(callback) });
         // SAFETY: bytes describes a valid slice; len <= max_length checked.
         let s = unsafe {
-            BunString__createExternal(
-                bytes.as_ptr(),
-                bytes.len(),
-                is_latin1,
-                ctx_erased,
-                cb_erased,
-            )
+            BunString__createExternal(bytes.as_ptr(), bytes.len(), true, ctx_erased, cb_erased)
         };
         debug_assert!(s.tag != Tag::WTFStringImpl || s.as_wtf().ref_count() == 1);
         s
@@ -371,31 +343,30 @@ impl String {
             .min(WTF_STRING_MAX_LENGTH)
     }
 
-    /// Wraps `bytes` in a `WTF::ExternalStringImpl` that will **never** be
-    /// freed. Only use for dynamically-allocated data with process lifetime.
-    pub fn create_static_external(bytes: &[u8], is_latin1: bool) -> Self {
+    /// Wraps Latin-1 `bytes` in a `WTF::ExternalStringImpl` that will **never** be
+    /// freed.
+    pub fn create_static_external(bytes: &'static [u8]) -> Self {
         debug_assert!(!bytes.is_empty());
         // SAFETY: bytes describes a valid slice; C++ side stores ptr/len
         // without copying and never frees it.
-        unsafe { BunString__createStaticExternal(bytes.as_ptr(), bytes.len(), is_latin1) }
+        unsafe { BunString__createStaticExternal(bytes.as_ptr(), bytes.len(), true) }
     }
     /// [`Self::create_static_external`] for Latin-1 bytes whose `WTF::StringImpl::hash()` is already known, so the
     /// result is thread-shareable without reading the bytes.
-    pub fn create_static_external_latin1_with_hash(bytes: &[u8], hash: u32) -> Self {
+    pub fn create_static_external_latin1_with_hash(bytes: &'static [u8], hash: u32) -> Self {
         debug_assert!(!bytes.is_empty());
         // SAFETY: as above; `hash` is StringImpl::hash() of `bytes`.
         unsafe { BunString__createStaticExternalLatin1WithHash(bytes.as_ptr(), bytes.len(), hash) }
     }
-    /// UTF-16 form of [`Self::create_static_external`]: `units` must be
-    /// 2-byte aligned and live for the rest of the process.
-    pub fn create_static_external_utf16(units: &[u16]) -> Self {
+    /// UTF-16 form of [`Self::create_static_external`].
+    pub fn create_static_external_utf16(units: &'static [u16]) -> Self {
         debug_assert!(!units.is_empty());
         // SAFETY: the C++ side takes the length in code units and stores
         // ptr/len without copying or freeing.
         unsafe { BunString__createStaticExternal(units.as_ptr().cast::<u8>(), units.len(), false) }
     }
     /// [`Self::create_static_external_utf16`] for units whose `WTF::StringImpl::hash()` is already known.
-    pub fn create_static_external_utf16_with_hash(units: &[u16], hash: u32) -> Self {
+    pub fn create_static_external_utf16_with_hash(units: &'static [u16], hash: u32) -> Self {
         debug_assert!(!units.is_empty());
         // SAFETY: as above; `hash` is StringImpl::hash() of `units`.
         unsafe { BunString__createStaticExternalUTF16WithHash(units.as_ptr(), units.len(), hash) }
@@ -487,13 +458,17 @@ impl String {
     }
 
     /// UTF-8 `bytes` → external WTF-backed string: adopts the allocation as
-    /// Latin-1 when all-ASCII, otherwise adopts a UTF-16 transcode of it.
+    /// Latin-1 when all-ASCII, otherwise adopts a transcode of it.
     /// `DEAD` when longer than [`Self::max_length`], `OUT_OF_MEMORY` when the
     /// transcode could not allocate.
     pub fn from_owned_utf8(bytes: Vec<u8>) -> Self {
-        match strings::to_utf16_alloc(&bytes, false, false) {
-            Ok(None) => Self::create_external_globally_allocated_latin1(bytes),
-            Ok(Some(utf16)) => Self::create_external_globally_allocated_utf16(utf16),
+        use strings::DecodedUtf8;
+        match strings::decode_utf8_alloc(&bytes, false) {
+            Ok(DecodedUtf8::Ascii) => Self::create_external_globally_allocated_latin1(bytes),
+            Ok(DecodedUtf8::Latin1(latin1)) => {
+                Self::create_external_globally_allocated_latin1(latin1)
+            }
+            Ok(DecodedUtf8::Utf16(utf16)) => Self::create_external_globally_allocated_utf16(utf16),
             Err(_) => Self::utf16_transcode_failure(&bytes),
         }
     }
@@ -543,17 +518,9 @@ impl String {
             },
         }
     }
-    /// `WTF::RefPtr(ptr)` — wrap a raw `*mut WTFStringImplStruct` someone else
-    /// keeps alive, taking a **new** ref for the returned `String`.
-    #[inline]
-    pub fn retain_wtf_impl(wtf: WTFStringImpl) -> Self {
-        let s = Self::adopt_wtf_impl(wtf);
-        s.ref_();
-        s
-    }
     /// Extract the raw `*mut WTFStringImplStruct`
     /// from a WTF-backed string, transferring ownership of the +1 ref to the caller. Returns
-    /// null for non-WTF tags. Used by SQL data-cell paths that hand the impl pointer to C++.
+    /// null for non-WTF tags.
     #[inline]
     pub fn leak_wtf_impl(self) -> WTFStringImpl {
         let this = core::mem::ManuallyDrop::new(self);
@@ -563,6 +530,12 @@ impl String {
         } else {
             core::ptr::null_mut()
         }
+    }
+    /// The `WTF::StringImpl` of a WTF-backed string, with this string's ref on it.
+    pub fn into_wtf(self) -> Option<crate::WTFString> {
+        let wtf = self.leak_wtf_impl();
+        // SAFETY: non-null, and `leak_wtf_impl` has given up the ref.
+        (!wtf.is_null()).then(|| unsafe { crate::WTFString::adopt(wtf) })
     }
     /// An isolated copy of a WTF-backed impl (+1, `clone()` for other tags),
     /// for handing the value to one other thread; not for sharing one impl
@@ -752,6 +725,17 @@ impl String {
         }
     }
 
+    /// Owned slice of the code units `range`. It holds a ref on the storage of `self` unless a copy is smaller.
+    pub fn shared_substring(&self, range: core::ops::Range<usize>) -> String {
+        if range.len() == self.length() {
+            self.clone()
+        } else if self.tag == Tag::WTFStringImpl && !range.is_empty() {
+            BunString__createSubstringSharingImpl(self, range.start, range.len())
+        } else {
+            String::clone(&self.substring_with_len(range.start, range.end))
+        }
+    }
+
     /// UTF-8 bytes of `self`: borrowed when already UTF-8 (incl. 8-bit
     /// all-ASCII), otherwise a transcoded copy. Never takes a ref.
     #[inline]
@@ -845,13 +829,6 @@ impl String {
     #[inline]
     pub fn is_dead(&self) -> bool {
         matches!(self.tag, Tag::Dead | Tag::OutOfMemory)
-    }
-
-    /// Borrow `value` without copying or refcounting; tags UTF-8 if `value`
-    /// contains any non-ASCII byte.
-    #[inline]
-    pub fn from_bytes(value: &[u8]) -> Self {
-        Self::wrap(Tag::EncodedSlice, EncodedSlice::from_bytes(value))
     }
 
     /// Borrow as an `EncodedSlice` (any tag; no ref taken).
@@ -1056,9 +1033,12 @@ impl Drop for String {
     }
 }
 impl Clone for String {
-    /// +1 on the same `WTF::StringImpl` (bitwise for the non-WTF tags).
+    /// +1 on the same `WTF::StringImpl`; a copy of the bytes a [`StringView`] or [`StringOrView`] borrows.
     #[inline]
     fn clone(&self) -> Self {
+        if self.tag == Tag::EncodedSlice {
+            return self.encoded().to_owned_string();
+        }
         self.ref_();
         Self {
             tag: self.tag,
@@ -1108,6 +1088,11 @@ impl<'a> StringView<'a> {
     pub fn borrow_utf8(bytes: &'a [u8]) -> Self {
         Self::from_encoded(EncodedSlice::utf8(bytes))
     }
+    /// Borrow `bytes` as ASCII/Latin-1 (no copy, no scan).
+    #[inline]
+    pub fn ascii(bytes: &'a [u8]) -> Self {
+        Self::from_encoded(EncodedSlice::latin1(bytes))
+    }
     /// `'static` ASCII/Latin-1 literal (no scan).
     #[inline]
     pub fn static_<S: ?Sized + AsRef<[u8]>>(s: &'static S) -> StringView<'static> {
@@ -1122,6 +1107,12 @@ impl<'a> StringView<'a> {
             core::mem::ManuallyDrop::new(String::wrap(Tag::EncodedSlice, encoded)),
             core::marker::PhantomData,
         )
+    }
+    /// Lend `views` where an array of `String` is read, such as an FFI call.
+    #[inline]
+    pub fn as_strings<'s>(views: &'s [StringView<'a>]) -> &'s [String] {
+        // SAFETY: `StringView` is `repr(transparent)` over `ManuallyDrop<String>`, itself transparent over `String`, and `'s` cannot outlive `'a`.
+        unsafe { &*(core::ptr::from_ref(views) as *const [String]) }
     }
     /// UTF-8 bytes of the viewed storage; borrows for ASCII/UTF-8, allocates
     /// otherwise. Tied to `'a` (the owner), not to this view.
@@ -1141,6 +1132,42 @@ impl core::ops::Deref for StringView<'_> {
     }
 }
 impl core::fmt::Display for StringView<'_> {
+    #[inline]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&**self, f)
+    }
+}
+
+/// An owned [`String`], or `'a` bytes borrowed like a [`StringView`]. No `DerefMut`: taking the `String` out would lose `'a`.
+#[repr(transparent)]
+pub struct StringOrView<'a>(String, core::marker::PhantomData<&'a [u8]>);
+
+impl<'a> StringOrView<'a> {
+    pub const EMPTY: StringOrView<'static> = StringOrView(String::EMPTY, core::marker::PhantomData);
+
+    /// Borrow `bytes` (no copy); scans and tags UTF-8 if any byte is non-ASCII.
+    #[inline]
+    pub fn from_bytes(bytes: &'a [u8]) -> Self {
+        Self(
+            String::wrap(Tag::EncodedSlice, EncodedSlice::from_bytes(bytes)),
+            core::marker::PhantomData,
+        )
+    }
+}
+impl From<String> for StringOrView<'_> {
+    #[inline]
+    fn from(owned: String) -> Self {
+        Self(owned, core::marker::PhantomData)
+    }
+}
+impl core::ops::Deref for StringOrView<'_> {
+    type Target = String;
+    #[inline]
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+impl core::fmt::Display for StringOrView<'_> {
     #[inline]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&**self, f)
@@ -1316,19 +1343,13 @@ impl<'a> EncodedSlice<'a> {
         if self.is_16bit() {
             return crate::strings::element_length_utf16_into_utf8(self.utf16_slice());
         }
-        let s = self.slice();
-        // SAFETY: s describes a valid byte slice.
-        unsafe { bun_simdutf_sys::simdutf::simdutf__utf8_length_from_latin1(s.as_ptr(), s.len()) }
+        bun_simdutf_sys::simdutf::length::utf8::from::latin1(self.slice())
     }
 
     /// Number of bytes the UTF-16LE encoding of this string would occupy.
     pub(crate) fn utf16_byte_length(self) -> usize {
         if self.is_utf8() {
-            let s = self.slice();
-            // SAFETY: s describes a valid byte slice.
-            return unsafe {
-                bun_simdutf_sys::simdutf::simdutf__utf16_length_from_utf8(s.as_ptr(), s.len())
-            } * 2;
+            return crate::strings::element_length_utf8_into_utf16(self.slice()) * 2;
         }
         if self.is_16bit() {
             return self.len * 2;
@@ -1383,10 +1404,7 @@ impl<'a> EncodedSlice<'a> {
         if self.is_16bit() {
             return strings::eql_comptime_utf16(self.utf16_slice(), ascii);
         }
-        if self.len != ascii.len() {
-            return false;
-        }
-        strings::eql_comptime_ignore_len(self.slice(), ascii)
+        self.slice() == ascii
     }
 
     /// Encoding-aware ASCII prefix check.
@@ -1428,8 +1446,7 @@ impl<'a> EncodedSlice<'a> {
         if written >= buf.len() {
             return Err(crate::CrateError::NoSpaceLeft);
         }
-        buf[written] = 0;
-        Ok(ZStr::from_buf(&buf[..], written))
+        Ok(ZStr::nul_terminate(buf, written))
     }
 
     /// Re-wrap a sub-range of the underlying storage, preserving the
@@ -1476,6 +1493,17 @@ impl<'a> EncodedSlice<'a> {
     /// Allocate a fresh UTF-8 `Vec<u8>` regardless of the source encoding.
     pub fn to_owned_slice(self) -> Vec<u8> {
         self.to_utf8().into_vec()
+    }
+
+    /// Copies the bytes into a fresh `WTF::StringImpl`.
+    fn to_owned_string(self) -> String {
+        if self.is_16bit() {
+            String::clone_utf16(self.utf16_slice())
+        } else if self.is_utf8() {
+            String::clone_utf8(self.slice())
+        } else {
+            String::clone_latin1(self.slice())
+        }
     }
 }
 
@@ -1642,7 +1670,6 @@ pub use crate::StringPointer;
 
 pub use hashed_string::HashedString;
 pub use mutable_string::MutableString;
-pub use smol_str::SmolStr;
 pub use string_builder::StringBuilder;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1718,7 +1745,7 @@ pub mod lexer {
     }
 
     #[inline]
-    pub fn is_whitespace(codepoint: CodePoint) -> bool {
+    pub const fn is_whitespace(codepoint: CodePoint) -> bool {
         // ECMAScript `WhiteSpace`: TAB VT FF SP ZWNBSP + Unicode Zs.
         matches!(codepoint, 0x0009 | 0x000B | 0x000C | 0x0020 | 0xFEFF)
             || strings::is_unicode_space_separator(codepoint as u32)
@@ -2309,39 +2336,6 @@ pub use printer::quote_for_json;
 // ──────────────────────────────────────────────────────────────────────────
 
 pub use crate::ffi::slice_to_nul;
-
-/// Pure path-string helper used by the bundler chunk writer and `css::printer`.
-/// Returns `[prefix', suffix']` such that concatenating them produces a
-/// reasonably-normalized path (collapses `./` leading and avoids `//`).
-/// The two-element-array return shape lets bundler call-sites index it
-/// directly.
-pub fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) -> [&'a [u8]; 2] {
-    if prefix.is_empty() {
-        let suffix_no_slash = strings::remove_leading_dot_slash(suffix);
-        return [
-            if strings::has_prefix_comptime(suffix_no_slash, b"../") {
-                b""
-            } else {
-                b"./"
-            },
-            suffix_no_slash,
-        ];
-    }
-
-    // ["https://example.com/", "/out.js"]  => "https://example.com/out.js"
-    // ["/foo/", "/bar.js"]                 => "/foo/bar.js"
-    let win = crate::Environment::IS_WINDOWS;
-    if strings::ends_with_char(prefix, b'/') || (win && strings::ends_with_char(prefix, b'\\')) {
-        if strings::starts_with_char(suffix, b'/')
-            || (win && strings::starts_with_char(suffix, b'\\'))
-        {
-            return [prefix, &suffix[1..]];
-        }
-        // It gets really complicated if we try to deal with URLs more than this.
-    }
-
-    [prefix, strings::remove_leading_dot_slash(suffix)]
-}
 
 // Re-export `wtf::parse_double` at crate root (callers spell it `bun_core::parse_double`).
 pub use wtf::parse_double;

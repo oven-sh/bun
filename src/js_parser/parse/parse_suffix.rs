@@ -102,6 +102,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             let name = E::Str::new(p.lexer.identifier);
             let name_loc = p.lexer.loc();
             p.lexer.next()?;
+            if matches!(target.data, ExprData::EImportMeta(_)) {
+                p.did_parse_import_meta_property(name.slice());
+            }
 
             let loc = left.loc;
             *left = p.new_expr(
@@ -175,6 +178,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let target = *left;
                 *left = p.new_expr(
                     E::Call {
+                        kind: E::CallKind::of(&target),
                         target,
                         args: list_loc.list,
                         close_paren_loc: list_loc.loc,
@@ -205,6 +209,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let target = *left;
                 *left = p.new_expr(
                     E::Call {
+                        kind: E::CallKind::of(&target),
                         target,
                         args: list_loc.list,
                         close_paren_loc: list_loc.loc,
@@ -288,7 +293,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let tag = *left;
         *left = p.new_expr(
             E::Template {
-                tag: Some(tag),
+                tag: Some(E::TemplateTag::new(tag)),
                 head: E::TemplateContents::Raw(head),
                 parts: E::Template::empty_parts(),
             },
@@ -318,7 +323,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = left.loc;
         *left = p.new_expr(
             E::Template {
-                tag: Some(tag),
+                tag: Some(E::TemplateTag::new(tag)),
                 head: E::TemplateContents::Raw(head),
                 parts,
             },
@@ -389,6 +394,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let target = *left;
         *left = p.new_expr(
             E::Call {
+                kind: E::CallKind::of(&target),
                 target,
                 args: list_loc.list,
                 close_paren_loc: list_loc.loc,

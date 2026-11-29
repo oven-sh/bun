@@ -2,9 +2,19 @@ import { file, spawn, write } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { chmodSync, readFileSync, statSync } from "fs";
 import { copyFile, exists, open, rm, symlink, writeFile } from "fs/promises";
-import { bunExe, bunEnv as env, isLinux, isRoot, isWindows, runBunInstall, tempDir, textLockfile } from "harness";
+import {
+  bunExe,
+  bunEnv as env,
+  isLinux,
+  isRoot,
+  isWindows,
+  MAX_PATH_BYTES,
+  runBunInstall,
+  tempDir,
+  textLockfile,
+} from "harness";
 import { join } from "path";
-import { TestRegistry } from "registry";
+import { installEnv, TestRegistry, toml } from "registry";
 
 const registry = new TestRegistry();
 
@@ -14,6 +24,18 @@ beforeAll(async () => {
 
 afterAll(() => {
   registry.stop();
+});
+
+// On Windows the path buffer is longer than any argument.
+it.skipIf(isWindows)("a .lockb path longer than the path buffer prints 'lockfile not found'", async () => {
+  using dir = tempDir("lockb-long-path", {});
+  const name = Buffer.alloc(MAX_PATH_BYTES, "a").toString() + ".lockb";
+
+  expect(await run(String(dir), name)).toEqual({
+    stdout: "",
+    stderr: `lockfile not found: "${join(String(dir), name)}"\n`,
+    exitCode: 1,
+  });
 });
 
 it("should not print anything to stderr when running bun.lockb", async () => {
@@ -170,7 +192,7 @@ it("bun.lockb and bun.lockb --hash read only the lockfile", async () => {
 });
 
 // `git diff` with `textconv = bun` hands over a copy of the blob as `<tmp>/<random>_bun.lockb`.
-it("prints the file it is given, whatever its name and whatever lies next to it", async () => {
+it("prints the file it's given, regardless of its name and of the files next to it", async () => {
   const [v2, other] = await Promise.all(
     ["bun.lockb.v2", "unnamed-folder-dependency.lockb"].map(name =>
       file(join(import.meta.dir, "fixtures", name)).bytes(),
@@ -680,6 +702,103 @@ async function run(cwd: string, ...args: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+// Older versions wrote backslashes on Windows, and hashed them.
+it("the hash covers a backslash in the row of a folder until the file is saved", async () => {
+  const packageJson = (postinstall: string) =>
+    JSON.stringify({ name: "p", scripts: { postinstall }, dependencies: { library: "file:./vendor/library" } });
+  using dir = tempDir("lockb-backslash-row", {
+    "package.json": packageJson("echo one"),
+    "vendor/library/package.json": JSON.stringify({ name: "library", version: "1.0.0" }),
+    "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+  });
+  const cwd = String(dir);
+  expect(await run(cwd, "install")).toMatchObject({ exitCode: 0 });
+  const hashed = (await run(cwd, "pm", "hash-string")).stdout
+    .replace("vendor/library", "vendor\\library")
+    .replace("-- END HASH", "\n-- BEGIN SCRIPTS --\npostinstall: echo one\n\n-- END SCRIPTS --\n-- END HASH");
+  const lockb = readFileSync(join(cwd, "bun.lockb"));
+  lockb.write("vendor\\library", lockb.lastIndexOf("vendor/library"));
+  new Bun.CryptoHasher("sha512-256").update(hashed).digest().copy(lockb, 46);
+  await Promise.all([write(join(cwd, "bun.lockb"), lockb), rm(join(cwd, "node_modules"), { recursive: true })]);
+
+  expect(await run(cwd, "install", "--frozen-lockfile")).toMatchObject({ exitCode: 0 });
+  expect(await exists(join(cwd, "node_modules", "library", "package.json"))).toBe(true);
+  expect((await run(cwd, "pm", "hash-string")).stdout).toContain("vendor\\library");
+  expect((await run(cwd, "pm", "hash-print")).stdout).toStartWith(lockb.toString("hex", 46, 54).toUpperCase());
+
+  expect(await run(cwd, "install")).toMatchObject({ exitCode: 0 });
+  expect(readFileSync(join(cwd, "bun.lockb"))).toEqual(lockb);
+
+  await write(join(cwd, "package.json"), packageJson("echo two"));
+  expect(await run(cwd, "install", "--frozen-lockfile")).toMatchObject({
+    stderr: expect.stringContaining("lockfile is frozen"),
+    exitCode: 1,
+  });
+
+  expect(await run(cwd, "install")).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, "install", "--frozen-lockfile")).toMatchObject({ exitCode: 0 });
+});
+
+it("the hash leaves out a package that nothing depends on, beside a row with a backslash", async () => {
+  const dependencies = { library: "file:./vendor/library" };
+  using dir = tempDir("lockb-backslash-row-orphan", {
+    "package.json": JSON.stringify({ name: "p", dependencies: { ...dependencies, orphan: "file:./orphan" } }),
+    "vendor/library/package.json": JSON.stringify({ name: "library", version: "1.0.0" }),
+    "orphan/package.json": JSON.stringify({ name: "orphan", version: "1.0.0" }),
+    "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+  });
+  const cwd = String(dir);
+  expect(await run(cwd, "install")).toMatchObject({ exitCode: 0 });
+  const hashed = (await run(cwd, "pm", "hash-string")).stdout
+    .replace("vendor/library", "vendor\\library")
+    .replace("orphan@orphan\n", "");
+  const lockb = readFileSync(join(cwd, "bun.lockb"));
+  const { column, array } = layout(lockb);
+  for (const length of [column.dependencies + 4, column.resolutions + 4, array.trees.start + 16]) {
+    lockb.writeUInt32LE(1, length);
+  }
+  lockb.write("vendor\\library", lockb.lastIndexOf("vendor/library"));
+  new Bun.CryptoHasher("sha512-256").update(hashed).digest().copy(lockb, 46);
+  await Promise.all([
+    write(join(cwd, "bun.lockb"), lockb),
+    write(join(cwd, "package.json"), JSON.stringify({ name: "p", dependencies })),
+  ]);
+
+  expect(await run(cwd, "install", "--frozen-lockfile", "--lockfile-only")).toMatchObject({ exitCode: 0 });
+});
+
+it("install saves the row of a member that has a backslash", async () => {
+  using dir = tempDir("lockb-backslash-member", {
+    "package.json": JSON.stringify({ name: "p", workspaces: ["packages/*"] }),
+    "packages/library/package.json": JSON.stringify({ name: "library", version: "1.0.0" }),
+    "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+  });
+  const cwd = String(dir);
+  expect(await run(cwd, "install")).toMatchObject({ exitCode: 0 });
+  const hashed = (await run(cwd, "pm", "hash-string")).stdout.replace("packages/library", "packages\\library");
+  const lockb = readFileSync(join(cwd, "bun.lockb"));
+  lockb.write("packages\\library", lockb.lastIndexOf("packages/library"));
+  new Bun.CryptoHasher("sha512-256").update(hashed).digest().copy(lockb, 46);
+  await write(join(cwd, "bun.lockb"), lockb);
+
+  expect(await run(cwd, "install")).toMatchObject({ stderr: expect.stringContaining("Saved lockfile"), exitCode: 0 });
+  expect(await run(cwd, "install", "--frozen-lockfile")).toMatchObject({ exitCode: 0 });
+});
+
+it("the path of an override that has backslashes is stored once", async () => {
+  using dir = tempDir("lockb-backslash-override", {
+    "package.json": JSON.stringify({
+      name: "p",
+      dependencies: { library: "1.0.0" },
+      overrides: { library: "file:.\\vendor\\library" },
+    }),
+    "vendor/library/package.json": JSON.stringify({ name: "library", version: "1.0.0" }),
+    "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+  });
+  expect(await run(String(dir), "install")).toMatchObject({ exitCode: 0 });
+  expect(readFileSync(join(String(dir), "bun.lockb"), "latin1").split(".\\vendor\\library")).toHaveLength(2);
+});
+
 describe.concurrent("a binary lockfile is refused when", () => {
   // root -> depa, depb; depa -> depb
   const packageWith = (lockb: Buffer, { count, column }: Layout, dependencies: number) =>
@@ -925,7 +1044,7 @@ describe.concurrent("--frozen-lockfile after a migration, with a root postinstal
   };
 
   describe.each(Object.keys(foreign))("%s", name => {
-    it("bun pm migrate records what an install that migrates records", async () => {
+    it("bun pm migrate records the same things as an install that migrates", async () => {
       const results = [];
       for (const args of [
         ["pm", "migrate"],
@@ -980,7 +1099,7 @@ describe.concurrent.each(["isolated", "hoisted"] as const)(
   "bun.lockb drops a version that only a peer held once the peer moves (%s)",
   linker => {
     it.each([
-      // one-dep's no-deps@1.0.1 goes to the top of the tree, and it is in the range of the peer.
+      // one-dep's no-deps@1.0.1 is placed at the top of the tree, and it's in the peer's range.
       ["down to the version at the top of the tree", {}, { "one-dep": "1.0.0" }, "no-deps@1.1.0"],
       ["up to the highest version in its range", { "no-deps": "1.0.1" }, { top: "npm:no-deps@1.1.0" }, "no-deps@1.0.1"],
     ])("%s", async (_, before, after, dropped) => {
@@ -1042,6 +1161,115 @@ describe.concurrent("no command sees the version that a peer moved away from", (
 
     expect(await run(packageDir, "install")).toMatchObject({ exitCode: 0 });
     expect((await run(packageDir, "pm", "hash")).stdout).toBe(hash);
+  });
+});
+
+// Bun v1.4.2 wrote fixtures/bun.lockb.v1.4.2-peers: `bun install` with zz-10, zz-11 and pf, then `bun add od@1.0.0`.
+// zz-10's peer accepts zz-9@1.0.1 and zz-9@1.0.2. The file has both, and stores the peer on 1.0.1. pf's peer is stored
+// on nd@1.1.0, which is in no tree: od's nd@1.0.1 is at the top. The registry of the file was `http://localhost:1/`,
+// so the tarballs have to be in the cache, which an install in `fill` puts there.
+describe.concurrent("a bun.lockb that Bun 1.4 wrote", () => {
+  const graph: Record<string, Record<string, object>> = {
+    "zz-10": { "2.1.0": { peerDependencies: { "zz-9": "~1.0.1" } } },
+    "zz-11": { "3.1.0": { peerDependencies: { "zz-3": "^1.5.0" }, scripts: { postinstall: "exit 0" } } },
+    "zz-3": { "1.5.0": { dependencies: { "zz-9": "^1.0.2" } } },
+    "zz-9": { "1.0.1": {}, "1.0.2": {} },
+    pf: { "1.0.0": { peerDependencies: { nd: "^1.0.0" } } },
+    od: { "1.0.0": { dependencies: { nd: "1.0.1" } } },
+    nd: { "1.0.1": {}, "1.1.0": {} },
+  };
+  const lockb = readFileSync(join(import.meta.dir, "fixtures", "bun.lockb.v1.4.2-peers"));
+  const app = (dependencies: object) => JSON.stringify({ name: "app", version: "1.0.0", dependencies });
+  const everyVersion = Object.fromEntries(
+    Object.entries(graph).flatMap(([name, versions]) =>
+      Object.keys(versions).map(version => [`${name}-${version}`, `npm:${name}@${version}`]),
+    ),
+  );
+
+  async function serve() {
+    const tarballs = new Map<string, Uint8Array>();
+    for (const [name, versions] of Object.entries(graph)) {
+      for (const [version, manifest] of Object.entries(versions)) {
+        const files = { "package/package.json": JSON.stringify({ name, version, ...manifest }) };
+        tarballs.set(`/${name}/-/${name}-${version}.tgz`, await new Bun.Archive(files, { compress: "gzip" }).bytes());
+      }
+    }
+    return Bun.serve({
+      port: 0,
+      fetch(request) {
+        const { origin, pathname } = new URL(request.url);
+        const tarball = tarballs.get(pathname);
+        if (tarball) return new Response(tarball);
+        const name = pathname.slice(1);
+        if (!(name in graph)) return new Response("{}", { status: 404 });
+        const versions: Record<string, object> = {};
+        for (const [version, manifest] of Object.entries(graph[name])) {
+          const dist = { tarball: `${origin}/${name}/-/${name}-${version}.tgz` };
+          versions[version] = { name, version, ...manifest, hasInstallScript: "scripts" in manifest, dist };
+        }
+        return Response.json({ name, versions, "dist-tags": { latest: Object.keys(versions).at(-1) } });
+      },
+    });
+  }
+
+  // The tests run at the same time, so each project has a cache of its own, in `project`.
+  async function bun(cwd: string, args: string[], project = cwd) {
+    await using proc = spawn({
+      cmd: [bunExe(), ...args],
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: installEnv(project),
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ args, stderr, exitCode }).toEqual({ args, stderr: expect.not.stringContaining("error:"), exitCode: 0 });
+    return stdout + stderr;
+  }
+
+  function project(server: { url: URL }) {
+    const bunfig = toml({ install: { registry: server.url.href, linker: "hoisted" } });
+    return tempDir("lockb-from-bun-1.4", {
+      "bun.lockb": lockb,
+      "package.json": app({ od: "1.0.0", pf: "1.0.0", "zz-10": ">=0.0.2", "zz-11": "^3.1.0" }),
+      "bunfig.toml": bunfig,
+      fill: { "package.json": app(everyVersion), "bunfig.toml": bunfig },
+    });
+  }
+
+  // What the file stores for each range, as `bun bun.lockb` prints it.
+  const stored = async (cwd: string) =>
+    Object.fromEntries(
+      [...(await bun(cwd, ["bun.lockb"])).matchAll(/^"?(\S+@[^:"]+)"?:\n  version "([^"]+)"/gm)].flatMap(match =>
+        match[1].split(", ").map(range => [range, match[2]]),
+      ),
+    );
+
+  // `bun pm trust` lays out the install tree of the lockfile it loaded, and that can change what a peer resolves
+  // to. It then saved the lockfile with the change, and with the package that only the peer held still in it.
+  it("bun pm trust saves every dependency on the package that the file stores for it", async () => {
+    using server = await serve();
+    using dir = project(server);
+    const cwd = String(dir);
+
+    await bun(join(cwd, "fill"), ["install"], cwd);
+    await bun(cwd, ["install", "--frozen-lockfile"]);
+    expect(await bun(cwd, ["pm", "trust", "zz-11"])).toContain("1 script ran across 1 package");
+    expect(await file(join(cwd, "bun.lockb")).bytes()).not.toEqual(lockb);
+    // As in the fixture.
+    expect(await stored(cwd)).toEqual({
+      "nd@1.0.1": "1.0.1",
+      "nd@^1.0.0": "1.1.0",
+      "od@1.0.0": "1.0.0",
+      "pf@1.0.0": "1.0.0",
+      "zz-10@>=0.0.2": "2.1.0",
+      "zz-11@^3.1.0": "3.1.0",
+      "zz-3@^1.5.0": "1.5.0",
+      "zz-9@^1.0.2": "1.0.2",
+      "zz-9@~1.0.1": "1.0.1",
+    });
+
+    await rm(join(cwd, "node_modules"), { recursive: true, force: true });
+    await bun(cwd, ["install", "--frozen-lockfile"]);
   });
 });
 
@@ -1213,7 +1441,7 @@ const binShapeRows = [
 ];
 
 it("bun pm migrate stores every byte of each bin in bun.lockb", async () => {
-  // Nothing is fetched: no package has a dependency.
+  // Nothing is fetched, because no package has a dependency.
   const files = {
     "package.json": JSON.stringify({ name: "root", version: "1.0.0" }),
     "pnpm-lock.yaml": `lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n${binShapeImporters}`,

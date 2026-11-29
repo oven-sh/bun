@@ -22,7 +22,7 @@ pub use bun_install_types::resolver_hooks::Repository;
 /// The environment of every `git` process that `bun install` spawns.
 pub(crate) struct GitEnv {
     /// `KEY=VALUE\0` array for spawn.
-    pub(crate) envp: bun_dotenv::NullDelimitedEnvMap,
+    pub(crate) envp: bun_core::CStringList,
     /// `git` resolved on the env's `PATH`. `None` when git is not installed.
     pub(crate) git: Option<ZBox>,
     /// False for the provisional environment that only `CONFIG_QUERY` itself runs in.
@@ -71,25 +71,26 @@ impl GitEnv {
         }
 
         // The spawn does no `PATH` search; resolve `git` on the child's `PATH`.
-        let mut git_buf = bun_paths::path_buffer_pool::get();
-        let git = bun_which::which(&mut git_buf, map.get(b"PATH").unwrap_or(b""), b"", b"git")
-            .map(|git| ZBox::from_bytes(git.as_bytes()));
+        let git =
+            bun_which::which(map.get(b"PATH").unwrap_or(b""), b"", b"git").map(|git| git.to_zbox());
 
         GitEnv {
-            envp: bun_core::handle_oom(map.create_null_delimited_env_map()),
+            envp: map.to_envp(),
             git,
             is_settled: configured.is_some(),
         }
     }
 }
 
-/// The domain of a shorthand host: `gitlab.com` for the `gitlab` in `gitlab:user/repo`.
+/// Returns the domain of a shorthand host, e.g. `gitlab.com` for the `gitlab` in
+/// `gitlab:user/repo`.
 fn shorthand_domain(host: &[u8]) -> Option<&'static [u8]> {
     hosted_git_info::HostProvider::from_shortcut(host, false).map(|provider| provider.domain())
 }
 
-/// The `repo` to record in the lockfile for `host:path`: `ssh://host:path`, which is what reading
-/// bun.lock's `git+ssh://host:path` gives back. A shorthand (`gitlab:user/repo`) becomes a URL.
+/// Returns the `repo` to record in the lockfile for `host:path`. That's `ssh://host:path`, which is
+/// what reading `git+ssh://host:path` from bun.lock gives back. A shorthand (`gitlab:user/repo`)
+/// becomes a URL.
 pub(crate) fn locked_scp_like(repo: &[u8]) -> Option<Vec<u8>> {
     if !Dependency::is_scp_like_path(repo) {
         return None;
@@ -101,6 +102,9 @@ pub(crate) fn locked_scp_like(repo: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// The tag becomes part of a cache folder name that must fit in a path buffer.
+pub(crate) const MAX_RESOLVED_TAG_LEN: usize = 256;
+
 /// `resolved` is the `.bun-tag` value persisted to the lockfile (a commit SHA for
 /// `git`, or `<owner>-<repo>-<sha>` for `github`). It is concatenated into a cache
 /// directory name and passed to `git checkout`, so it must be a single safe path
@@ -108,7 +112,7 @@ pub(crate) fn locked_scp_like(repo: &[u8]) -> Option<Vec<u8>> {
 /// option.
 pub(crate) fn is_safe_resolved_tag(resolved: &[u8]) -> bool {
     !resolved.is_empty()
-        && resolved.len() <= 256
+        && resolved.len() <= MAX_RESOLVED_TAG_LEN
         && resolved[0] != b'-'
         && resolved != b"."
         && resolved != b".."
@@ -252,7 +256,7 @@ impl RepositoryExt for Repository {
 
         if let Some(path) = scp_like_path(url) {
             let host_end = strings::index_of_any(path, b":/").unwrap_or(path.len());
-            // A user that looks like an option stays behind `git@`.
+            // A user that looks like a command-line option is kept behind `git@`.
             let has_user = path[0] != b'-' && strings::contains_char(&path[..host_end], b'@');
             let prefix: &[u8] = if has_user { b"ssh://" } else { b"ssh://git@" };
             return Some(scp_like_to_url(prefix, path));

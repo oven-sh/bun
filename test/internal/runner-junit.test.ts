@@ -187,6 +187,11 @@ test.skipIf((process.platform !== "linux" && process.platform !== "darwin") || !
       "scripts/runner.node.ts",
       "scripts/agent.ts",
       "scripts/buildkite.ts",
+      "scripts/ci-cost-of-new-tests.ts",
+      "scripts/vendor-checkout.ts",
+      "test/aot/harness/killed-for-memory.ts",
+      "test/aot/harness/temporary-folders.ts",
+      "test/aot/harness/tests-that-start-tools-of-the-engine.ts",
       "test/docker/prestart-map.mjs",
     ])
       fixture[file] = await Bun.file(join(import.meta.dir, "../..", file)).text();

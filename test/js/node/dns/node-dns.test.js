@@ -1707,6 +1707,16 @@ describe("resolve record types", () => {
     }
   });
 
+  test.concurrent("a timer fires during a loop that makes a resolver for each call", async () => {
+    const script = `
+      let fired = false;
+      setTimeout(() => (fired = true));
+      for (let i = 0; i < 100_000 && !fired; i++) await new dns.promises.Resolver().resolve4("a..b").catch(() => {});
+      console.log(fired);
+    `;
+    expect(await bunRun(["-e", script])).toSpawn("true");
+  });
+
   test.concurrent("a callback runs in the async context of its call", async () => {
     const { socket, resolver: other } = await startFakeServer();
     try {
@@ -1745,6 +1755,283 @@ describe("resolve record types", () => {
     } finally {
       socket.close();
     }
+  });
+
+  test("a callback that the cache answers runs after the ticks and microtasks of its caller", async () => {
+    const { socket, resolver: other } = await startFakeServer();
+    try {
+      const resolver = new dns.Resolver();
+      resolver.setServers(other.getServers());
+      await new Promise(resolve => resolver.resolve4(NAME, resolve));
+      socket.removeAllListeners("message");
+      const log = [];
+      await new Promise(resolve => {
+        resolver.resolve4(NAME, () => resolve(log.push("callback")));
+        queueMicrotask(() => log.push("microtask"));
+        process.nextTick(() => log.push("tick"));
+      });
+      expect(log.indexOf("callback")).toBe(2);
+    } finally {
+      socket.close();
+    }
+  });
+
+  test.concurrent("Bun.dns has fulfilled its promise on return if it needs no I/O", async () => {
+    const script = `
+      const lookup = () => Bun.dns.lookup("127.0.0.1", { backend: "c-ares" });
+      console.log(...new Set(Array.from({ length: 100 }, lookup).map(Bun.peek.status)));
+      // A few of these give the event loop its turn.
+      for (let i = 0; i < 1100; i++) await lookup();
+      console.log(Bun.peek.status(lookup()));
+    `;
+    expect(await bunRun(["-e", script])).toSpawn("fulfilled\nfulfilled");
+  });
+
+  test("a callback finds the promise of Bun.dns settled that shares its answer", async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    dns.lookup("localhost", () => resolve(Bun.peek.status(shared)));
+    const shared = Bun.dns.lookup("localhost", { backend: "system" });
+    expect(await promise).toBe("fulfilled");
+  });
+
+  test("an error of Bun.dns that needs no I/O has the stack of what awaits it", async () => {
+    async function asks() {
+      await Bun.dns.resolve("a..b");
+    }
+    expect((await asks().catch(err => err)).stack).toStartWith(
+      "DNSException: queryA EBADNAME a..b\n    at async asks (",
+    );
+  });
+
+  // Bun.build() returns once the promise of setup() has settled.
+  const turnEventLoopUntil = `promise => Bun.build({
+    entrypoints: ["/a.js"],
+    files: { "/a.js": "" },
+    plugins: [{ name: "wait", setup: () => promise }],
+  })`;
+
+  describe.concurrent.each([
+    `dns.lookup("localhost", first), dns.lookup("localhost", second)`,
+    `resolver.resolve4("${NAME}", first), resolver.resolve4("${NAME}", second)`,
+    `resolver.resolve4("${NAME}", first), resolver.resolve6("${NAME}", second), resolver.cancel()`,
+  ])("after %s", calls => {
+    async function run(callbacks) {
+      const { socket, resolver } = await startFakeServer();
+      if (calls.endsWith("cancel()")) socket.removeAllListeners("message");
+      try {
+        const script = `
+          const resolver = new dns.Resolver();
+          resolver.setServers(${JSON.stringify(resolver.getServers())});
+          ${callbacks}
+          ${calls};
+        `;
+        return await bunRun(["-e", script]);
+      } finally {
+        socket.close();
+      }
+    }
+
+    test("each callback has its own async context, and its ticks run before its microtasks", async () => {
+      const result = await run(`
+        const [storage, log] = [new async_hooks.AsyncLocalStorage(), [[], []]];
+        const [first, second] = log.map((log, i) => () => {
+          log.push("call " + storage.getStore());
+          storage.enterWith(i);
+          queueMicrotask(() => log.push("microtask " + storage.getStore()));
+          process.nextTick(() => log.push("tick " + storage.getStore()));
+        });
+        process.on("exit", () => console.log(log.join("\\n")));
+      `);
+      expect(result).toSpawn("call undefined,tick 0,microtask 0\ncall undefined,tick 1,microtask 1");
+    });
+
+    test("the first callback can turn the event loop until the second has run", async () => {
+      const result = await run(`
+        const { promise, resolve: second } = Promise.withResolvers();
+        function first() {
+          (${turnEventLoopUntil})(promise);
+          console.log("returned");
+        }
+      `);
+      expect(result).toSpawn("returned");
+    });
+  });
+
+  test.concurrent("a timer fires during a loop of lookups whose steps turn the event loop", async () => {
+    const script = `
+      let fired = false;
+      setTimeout(() => (fired = true));
+      for (let i = 0; i < 1000 && !fired; i++) {
+        await dns.promises.resolve4("a..b").catch(() => {});
+        try {
+          (${turnEventLoopUntil})(Promise.resolve().then(() => Promise.reject()));
+        } catch {}
+      }
+      console.log(fired);
+    `;
+    expect(await bunRun(["-e", script])).toSpawn("true");
+  });
+
+  const turnEventLoopForever = JSON.stringify(`(${turnEventLoopUntil})(new Promise(() => {}))`);
+
+  test.concurrent("a callback that a timeout of node:vm ends does not keep the others from running", async () => {
+    const script = `
+      let timedOut = false;
+      dns.lookup("localhost", () => { while (!timedOut); });
+      dns.lookup("localhost", () => console.log("called", timedOut));
+      try {
+        vm.runInThisContext(${turnEventLoopForever}, { timeout: 100 });
+      } catch {
+        timedOut = true;
+      }
+    `;
+    expect(await bunRun(["-e", script])).toSpawn("called true");
+  });
+
+  test.concurrent.each([
+    ["ask()", "ETIMEOUT"],
+    ["ask(), ask()", "ETIMEOUT\nETIMEOUT"],
+    // No script runs between the timeout and the task that has the answers.
+    [`resolver.resolve4("a..b", block), ask(), ask(), resolver.cancel()`, "ECANCELLED\nECANCELLED"],
+    [
+      `resolver.resolve4("a..b", block), dns.lookupService("127.0.0.1", 22, () => console.log("named")), untilPosted()`,
+      "named",
+    ],
+  ])("callbacks run after a timeout of node:vm that was waiting for %s", async (calls, expected) => {
+    const { socket, resolver } = await startFakeServer();
+    socket.removeAllListeners("message");
+    try {
+      const script = `
+        import { getEventLoopStats } from "bun:internal-for-testing";
+        const [script, resolver] = [new vm.Script(${turnEventLoopForever}), new dns.Resolver({ timeout: 200, tries: 1 })];
+        const ask = () => resolver.resolve4("${NAME}", err => console.log(err.code));
+        const block = () => void Promise.resolve(100).then(Bun.sleepSync);
+        const untilPosted = () => { while (getEventLoopStats().concurrentTasksEmpty); };
+        resolver.setServers(${JSON.stringify(resolver.getServers())});
+        ${calls};
+        try {
+          script.runInThisContext({ timeout: 50 });
+        } catch {}
+      `;
+      expect(await bunRun(["-e", script])).toSpawn(expected);
+    } finally {
+      socket.close();
+    }
+  });
+
+  test.concurrent.each([
+    `lookup("localhost", callback)`,
+    `lookupService("127.0.0.1", 22, callback)`,
+    `resolve4("a..b", callback)`,
+  ])("the callback of %s is not in the async context of what turns the event loop", async call => {
+    const script = `
+      const [storage, { promise, resolve }] = [new async_hooks.AsyncLocalStorage(), Promise.withResolvers()];
+      const callback = () => resolve(console.log(storage.getStore()));
+      dns.${call};
+      storage.run("other", ${turnEventLoopUntil}, promise);
+    `;
+    expect(await bunRun(["-e", script])).toSpawn("undefined");
+  });
+
+  test.concurrent("the event loop does not wait for a query while its callback turns it", async () => {
+    const script = `
+      dns.resolve4("a..b", () => {
+        (${turnEventLoopUntil})(new Promise(setImmediate).then(() => {}));
+        console.log("returned");
+      });
+    `;
+    // That timer would end the wait.
+    expect(await bunRun(["-e", script], { BUN_GC_TIMER_DISABLE: "1" })).toSpawn("returned");
+  });
+
+  test.concurrent("the callback of lookupService() has its async context in a ShadowRealm", async () => {
+    const inRealm = `log => {
+      const storage = new (process.getBuiltinModule("async_hooks").AsyncLocalStorage)();
+      const callback = () => log(storage.getStore());
+      storage.run("store", () => process.getBuiltinModule("dns").lookupService("127.0.0.1", 22, callback));
+    }`;
+    const script = `new ShadowRealm().evaluate(${JSON.stringify(inRealm)})(it => console.log(it));`;
+    expect(await bunRun(["-e", script])).toSpawn("store");
+  });
+
+  test.concurrent.each([
+    [
+      "a loop of answers that need no I/O goes on",
+      `async function data() {
+        for (let i = 0; i < 500; i++) await dns.promises.resolve4("a..b").catch(() => {});
+        done(true);
+      }
+      queueMicrotask(fail);`,
+    ],
+    [
+      "an answer that needs no I/O does not wait for the loop to wake up, which takes a second,",
+      `function data() {
+        let reported;
+        queueMicrotask(() => (reported = performance.now()));
+        dns.resolve4("a..b", () => done(performance.now() - reported < 900));
+        fail();
+      }`,
+    ],
+  ])("%s under --watch after an uncaught error", async (_, source) => {
+    using dir = tempDir("dns-watch", {
+      "index.js": `
+        const dns = require("node:dns");
+        const done = result => (console.log(result), process.exit(0));
+        const fail = () => { throw new Error("uncaught"); };
+        const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data } });
+        Bun.connect({ hostname: "127.0.0.1", port, socket: { open: socket => socket.write("x"), data() {} } });
+        ${source}
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--watch", "--no-clear-screen", "index.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "ignore",
+    });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["true\n", 0]);
+  });
+
+  test.concurrent.each([
+    ["many at once", `let left = 100; for (let i = left; i--; ) dns.lookup("a..b", () => --left || done())`],
+    [
+      "one after many",
+      `for (let i = 0; i < 32; i++) await dns.promises.lookup("a..b").catch(() => {}); dns.lookup("a..b", done)`,
+    ],
+  ])("answers that need no I/O arrive before the last test's file ends: %s", async (_, source) => {
+    using dir = tempDir("dns-last-test", {
+      "a.test.js": `
+        const [dns, fs, { test }] = ["node:dns", "node:fs", "bun:test"].map(require);
+        const done = () => console.log("done");
+        test("a", async () => {
+          await fs.promises.stat(".");
+          ${source};
+        });
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "test"], env: bunEnv, cwd: String(dir), stderr: "ignore" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toContain("done");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("answers that need no I/O arrive in the REPL", async () => {
+    using home = tempDir("dns-repl", {});
+    const lines = [
+      `var dns = require("node:dns"), count = 0`,
+      `for (let i = 0; i < 100; i++) dns.resolve4("a..b", () => count++)`,
+      `(function next() { if (++count < 300) dns.resolve4("a..b", next) })()`,
+      `"answers: " + count`,
+    ];
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "repl"],
+      env: { ...bunEnv, TERM: "dumb", HOME: String(home), USERPROFILE: String(home) },
+      stdin: Buffer.from(lines.join("\n") + "\n"),
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toContain("answers: 300");
+    expect(exitCode).toBe(0);
   });
 
   // https://github.com/oven-sh/bun/issues/37377
@@ -2855,12 +3142,12 @@ it("argument validation errors name the argument", () => {
 });
 
 describe.concurrent.skipIf(!isLinux || !cc)("the threads of the system's resolver", () => {
-  async function runWithShim(source, script) {
-    using dir = tempDir("dns-threads", { "shim.c": source });
+  async function runWithShim(source, script, files = {}) {
+    using dir = tempDir("dns-threads", { "shim.c": source, ...files });
     const shim = path.join(String(dir), "shim.so");
     await Bun.$`${cc} -shared -fPIC -o ${shim} ${path.join(String(dir), "shim.c")} -ldl`.env(bunEnv).quiet();
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", script],
+      cmd: [bunExe(), ...(Array.isArray(script) ? script : ["-e", script])],
       env: {
         ...bunEnv,
         BUN_FEATURE_FLAG_NO_ORPHANS: "1",
@@ -2932,6 +3219,35 @@ describe.concurrent.skipIf(!isLinux || !cc)("the threads of the system's resolve
     );
     expect(result).toEqual({ stdout: "127.0.0.1\nENOTFOUND\n", stderr: "", exitCode: 0 });
   });
+
+  test.each(["--isolate", "--isolate=modules"])(
+    "answer the test file that is running, and not the one before it, under %s",
+    async isolate => {
+      const imports = `import { test } from "bun:test"; import dns from "node:dns"; import fs from "node:fs";`;
+      const { stdout, exitCode } = await runWithShim(
+        `${waitForRelease}
+          int getaddrinfo(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
+            return wait_for_release();
+          }
+        `,
+        ["test", isolate, "./a.test.js", "./b.test.js"],
+        {
+          "a.test.js": `${imports}
+            test("a", () => void dns.lookup("shared.test", () => console.log("a: called")));
+          `,
+          "b.test.js": `${imports}
+            test("b", async () => {
+              const called = new Promise(resolve => dns.lookup("shared.test", resolve));
+              fs.writeFileSync("release", "");
+              console.log("b:", (await called).code);
+            });
+          `,
+        },
+      );
+      expect(stdout.match(/^[ab]: .*/gm)).toEqual(["b: ENOTFOUND"]);
+      expect(exitCode).toBe(0);
+    },
+  );
 
   const refuseThreads = `
     #define _GNU_SOURCE

@@ -1,7 +1,7 @@
 //! Work that leaves the JS thread and comes back.
 //!
-//! A [`Job`] is created on the JS thread, does its heavy part on the
-//! [`WorkPool`], and completes on the JS thread again. It holds a
+//! A [`Job`] is created on the JS thread, does its heavy part on a thread
+//! pool, and completes on the JS thread again. It holds a
 //! [`Ticket`](crate::Ticket) for the whole trip, so its VM is guaranteed to be
 //! alive throughout and its completion is always delivered: `then` runs while
 //! the VM may still run script, and a completion that lands after the VM began

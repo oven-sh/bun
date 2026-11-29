@@ -1612,7 +1612,7 @@ impl<'a> Repl<'a> {
                         let exc = global.take_exception(err);
                         self.set_last_error(exc);
                         self.print_js_error(exc);
-                        vm.tick();
+                        vm.event_loop().tick_without_yielding();
                         return;
                     }
                 };
@@ -1642,7 +1642,7 @@ impl<'a> Repl<'a> {
         }
 
         // Tick the event loop to handle any pending work
-        vm.tick();
+        vm.event_loop().tick_without_yielding();
     }
 
     /// Evaluate a script from `bun repl -e/--eval` or `-p/--print` non-interactively.
@@ -1783,7 +1783,7 @@ impl<'a> Repl<'a> {
         }
 
         if let Some(vm) = self.vm {
-            vm.tick();
+            vm.event_loop().tick_without_yielding();
         }
     }
 
@@ -1845,7 +1845,7 @@ impl<'a> Repl<'a> {
                         let exc = global.take_exception(err);
                         self.set_last_error(exc);
                         self.print_js_error(exc);
-                        vm.tick();
+                        vm.event_loop().tick_without_yielding();
                         return;
                     }
                 };
@@ -1865,7 +1865,7 @@ impl<'a> Repl<'a> {
             self.set_last_error(exc);
             self.print_js_error(exc);
         }
-        vm.tick();
+        vm.event_loop().tick_without_yielding();
     }
 
     /// Format a JS value as a string suitable for clipboard.

@@ -326,18 +326,23 @@ struct Inflight {
 }
 
 impl Inflight {
-    fn complete(mut self) {
+    /// `Some`: for [`PendingQuery::complete_all`].
+    fn complete(mut self) -> Option<(PendingQuery, Outcome)> {
         let mut results = self.query.take_results();
         match self.request {
             Request::Jsc(pending) => {
                 bun_output::scoped_log!(DNSLookup, "completeDnsSd: {}", results.len());
-                pending.complete_native(&if results.is_empty() {
+                let result = if results.is_empty() {
                     Err(bun_dns::AddrInfoError::NOT_FOUND)
                 } else {
                     Ok(results)
-                });
+                };
+                Some((pending, Outcome::Native(result)))
             }
-            Request::Internal(request) => internal::dns_sd_complete(request, &mut results),
+            Request::Internal(request) => {
+                internal::dns_sd_complete(request, &mut results);
+                None
+            }
         }
     }
 }
@@ -568,10 +573,10 @@ impl SharedConnection {
             let Some(mut detached) = Self::take() else {
                 return;
             };
-            for inf in core::mem::take(&mut detached.inflight) {
-                Self::fail(inf);
-            }
-            return;
+            let inflight = core::mem::take(&mut detached.inflight);
+            let answers: Vec<_> = inflight.into_iter().filter_map(Self::fail).collect();
+            drop(detached);
+            return PendingQuery::complete_all(answers.into_iter());
         }
         let Some(mut this) = Self::current() else {
             return;
@@ -579,9 +584,7 @@ impl SharedConnection {
         let ready = this.take_ready(|q| q.is_ready());
         this.arm_early_out();
         drop(this);
-        for inf in ready {
-            Self::finish(inf);
-        }
+        Self::finish_all(ready);
     }
 
     /// Remove every in-flight query matching `pred` (dropping the keep-alive if none remain).
@@ -643,27 +646,31 @@ impl SharedConnection {
         });
         this.arm_early_out();
         drop(this);
-        for inf in ready {
-            Self::finish(inf);
-        }
+        Self::finish_all(ready);
     }
 
-    fn finish(mut inf: Inflight) {
+    fn finish_all(ready: Vec<Inflight>) {
+        let answers: Vec<_> = ready.into_iter().filter_map(Self::finish).collect();
+        PendingQuery::complete_all(answers.into_iter());
+    }
+
+    fn finish(mut inf: Inflight) -> Option<(PendingQuery, Outcome)> {
         inf.query.sd_refs = FamilyRefs::default();
         if inf.query.should_retry_unsuppressed()
             && let Some(mut this) = Self::current()
             && this.retry_unsuppressed(&mut inf.query)
         {
-            return this.track(inf.query, inf.request);
+            this.track(inf.query, inf.request);
+            return None;
         }
-        inf.complete();
+        inf.complete()
     }
 
     /// The connection is going away: drops partial results so the request rejects instead of resolving.
-    fn fail(mut inf: Inflight) {
+    fn fail(mut inf: Inflight) -> Option<(PendingQuery, Outcome)> {
         inf.query.sd_refs = FamilyRefs::default();
         inf.query.results.clear();
-        inf.complete();
+        inf.complete()
     }
 
     /// Reissue `q` without SuppressUnusable; `false` if it couldn't be reissued.
@@ -698,7 +705,7 @@ impl SharedConnection {
                     internal::run_on_work_pool(req);
                 }
                 // A dns.lookup() from this thread's script: only this VM waits on it.
-                Request::Jsc(_) => Self::fail(inf),
+                Request::Jsc(_) => PendingQuery::complete_all(Self::fail(inf).into_iter()),
             }
         }
     }

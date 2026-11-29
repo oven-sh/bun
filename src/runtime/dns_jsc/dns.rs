@@ -8,6 +8,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use bun_collections::{BoundedArray, IntegerBitSet};
@@ -120,7 +122,7 @@ pub(crate) mod lib_uv_backend {
                 let error = AddrInfoError::new(retcode);
                 return self
                     .query
-                    .complete_native(&error.map_or(Ok(Vec::new()), Err));
+                    .complete_native(error.map_or(Ok(Vec::new()), Err));
             }
             // SAFETY: libuv left a list from `uv__malloc`, which only `uv_freeaddrinfo` may free.
             let list = unsafe {
@@ -128,7 +130,7 @@ pub(crate) mod lib_uv_backend {
                 libuv::uv_freeaddrinfo(addrinfo.cast());
                 list
             };
-            self.query.complete_native(&Ok(list));
+            self.query.complete_native(Ok(list));
         }
     }
     impl bun_event_loop::BoxedTask for LibuvRequest {
@@ -176,9 +178,6 @@ pub(crate) mod lib_uv_backend {
             uv: bun_core::ffi::zeroed(),
             query: pending,
         }));
-        if let Some(slot) = slot {
-            this.pending_uv_requests[slot].set(request.cast());
-        }
         // SAFETY: `uv` is the first field of `request`, which lives until its task runs; libuv copies the rest.
         let rc = unsafe {
             libuv::uv_getaddrinfo(
@@ -194,11 +193,12 @@ pub(crate) mod lib_uv_backend {
         };
         if rc.int() < 0 {
             // SAFETY: libuv refused it before it queued any work (UV_EINVAL for a long name, UV_ENOMEM).
-            let mut request = unsafe { bun_core::heap::take(request) };
-            request.uv.retcode = rc;
-            // libuv has no request for the teardown to cancel.
-            request.query.detach();
-            this.vm().enqueue_task(jsc::Task::from_boxed(request));
+            let request = unsafe { bun_core::heap::take(request) };
+            let result = AddrInfoError::new(rc.int()).map_or(Ok(Vec::new()), Err);
+            let answer = request.query.answer(Outcome::Native(result));
+            ReadyLookups::new(answer.into_iter()).complete_after_call(this.vm());
+        } else if let Some(slot) = slot {
+            this.pending_uv_requests[slot].set(request.cast());
         }
     }
 }
@@ -356,7 +356,7 @@ mod lib_c {
         ) -> bun_jsc::JsResult<()> {
             bun_output::scoped_log!(DNSLookup, "then");
             let query = request.0.take().expect("query");
-            query.complete_native(&match this.backend {
+            query.complete_native(match this.backend {
                 LibcBackend::Success(list) => Ok(list),
                 LibcBackend::Err(status) => Err(status),
                 LibcBackend::Query(_) => unreachable!(),
@@ -415,7 +415,7 @@ struct ServiceLookup {
 
 impl bun_jsc::JobContext for ServiceLookup {
     type OffThread = Self;
-    type Js = NodeRequest;
+    type Js = (NodeRequest, bun_ptr::BackRef<JSGlobalObject>);
     fn pool() -> &'static ThreadPool {
         getnameinfo_pool()
     }
@@ -427,16 +427,18 @@ impl bun_jsc::JobContext for ServiceLookup {
         });
         Some(done)
     }
-    fn then(this: Self, request: NodeRequest, cx: &bun_jsc::JsThread<'_>) -> JsResult<()> {
-        let (global, number) = (cx.global(), JSValue::js_number_from_int32);
-        let utf8 = |bytes: &[u8]| bun_string_jsc::create_utf8_for_js(global, bytes);
-        let arguments = match this.result {
-            Ok(NameInfo { host, service }) => {
-                utf8(&host).and_then(|host| Ok([number(0), host, utf8(&service)?]))
-            }
-            Err(status) => Ok(NodeRequest::failed(number(status))),
+    fn then(this: Self, (request, global): Self::Js, cx: &bun_jsc::JsThread<'_>) -> JsResult<()> {
+        let lookup = DNSLookup {
+            global_this: global,
+            caller: Caller::Node(request, Order::Verbatim),
+            context: cx.context().id(),
         };
-        request.complete(global, cx.context().id(), arguments);
+        let answered = Answered {
+            kind: QueryKind::NameInfo,
+            name: Box::default(),
+            outcome: Outcome::Service(this.result),
+        };
+        ReadyLookups::new(core::iter::once((answered, lookup, Vec::new()))).complete();
         Ok(())
     }
 }
@@ -455,7 +457,7 @@ struct NodeRequest {
 
 impl NodeRequest {
     fn new(global: &JSGlobalObject, (wrap, req): (ReqWrap<'_>, JsLocal<'_>)) -> Self {
-        let oncomplete = wrap.oncomplete.to_js().with_async_context_if_needed(global);
+        let oncomplete = wrap.oncomplete.to_js().with_async_context(global);
         Self {
             req: Strong::create(req.to_js(), global),
             oncomplete: Strong::create(oncomplete, global),
@@ -494,7 +496,6 @@ enum Caller {
 struct DNSLookup {
     global_this: bun_ptr::BackRef<JSGlobalObject>, // JSC_BORROW (BACKREF — JSGlobalObject outlives the request)
     caller: Caller,
-    _keep_alive: JsKeepAlive,
     /// The context whose script asked: an answer for a stopped one settles nothing.
     context: bun_jsc::ContextId,
 }
@@ -506,7 +507,6 @@ impl DNSLookup {
         Self {
             global_this: bun_ptr::BackRef::new(global_this),
             caller,
-            _keep_alive: JsKeepAlive::active(),
             context: global_this.bun_vm().context_of_caller().id(),
         }
     }
@@ -527,7 +527,12 @@ impl DNSLookup {
     }
 
     /// Runs script. The caller's loop scope or task drains the microtasks.
-    fn complete(self, kind: QueryKind, name: &[u8], outcome: Outcome<'_>) {
+    fn complete(self, answered: &Answered) {
+        let &Answered {
+            kind,
+            ref name,
+            ref outcome,
+        } = answered;
         let global = self.global_this.get();
         match self.caller {
             Caller::Bun(promise) => {
@@ -543,15 +548,22 @@ impl DNSLookup {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Outcome<'a> {
-    Client(&'a Answer),
-    Native(&'a Result<GetAddrInfoResultList, AddrInfoError>),
+/// What the lookups of a query are completed with.
+struct Answered {
+    kind: QueryKind,
+    name: Box<[u8]>,
+    outcome: Outcome,
 }
 
-impl Outcome<'_> {
+enum Outcome {
+    Client(Answer),
+    Native(Result<GetAddrInfoResultList, AddrInfoError>),
+    Service(Result<NameInfo, c_int>),
+}
+
+impl Outcome {
     fn settle(
-        self,
+        &self,
         mut promise: JSPromiseStrong,
         kind: QueryKind,
         name: &[u8],
@@ -569,8 +581,9 @@ impl Outcome<'_> {
             (Self::Client(Err(Error::ENODATA | Error::EBADNAME)), QueryKind::HostClient) => {
                 (Error::ENOTFOUND, None)
             }
-            (Self::Client(&Err(error)), QueryKind::HostClient) => (error, None),
-            (Self::Client(&Err(error)), _) => (error, Some(name)),
+            (&Self::Client(Err(error)), QueryKind::HostClient) => (error, None),
+            (&Self::Client(Err(error)), _) => (error, Some(name)),
+            (Self::Service(_), _) => unreachable!("only node:dns has it"),
         };
         let error =
             answer_jsc::error_for_promise(error, kind.syscall(), hostname, promise.get(), global);
@@ -579,7 +592,7 @@ impl Outcome<'_> {
 
     /// For `oncomplete`.
     fn to_arguments(
-        self,
+        &self,
         kind: QueryKind,
         order: Order,
         ttl: bool,
@@ -601,11 +614,17 @@ impl Outcome<'_> {
                 JSValue::UNDEFINED,
             ],
             (Self::Native(Err(error)), _) => NodeRequest::failed(number(error.uv)),
+            (Self::Service(Ok(NameInfo { host, service })), _) => [
+                number(0),
+                bun_string_jsc::create_utf8_for_js(global, host)?,
+                bun_string_jsc::create_utf8_for_js(global, service)?,
+            ],
+            (&Self::Service(Err(status)), _) => NodeRequest::failed(number(status)),
             // `do_lookup` found the name invalid, and did not ask the system.
             (Self::Client(Err(_)), QueryKind::HostNative) => {
                 NodeRequest::failed(number(UV_EAI_NONAME))
             }
-            (Self::Client(&Err(error)), _) => {
+            (&Self::Client(Err(error)), _) => {
                 let code = bun::String::static_(answer_jsc::code_without_prefix(error));
                 NodeRequest::failed(code.to_js(global)?)
             }
@@ -620,6 +639,8 @@ pub(crate) struct Waiters {
     joined: Vec<DNSLookup>,
     /// Of the event loop, in which it was asked.
     turn: u64,
+    /// Until the answer is there: script that turns the loop would sleep in it with nothing to come.
+    _keep_alive: JsKeepAlive,
 }
 
 /// Selects one of the resolver's pending caches.
@@ -746,11 +767,19 @@ impl PendingQuery {
         lookup: DNSLookup,
     ) -> Option<Self> {
         let cache = &resolver.pending[kind];
-        let turn = resolver.vm().uws_loop().iteration_number();
-        let first_turn = match kind {
-            QueryKind::HostNative => 0,
+        let vm = resolver.vm();
+        let turn = vm.uws_loop().iteration_number();
+        let (hash, first_turn) = match kind {
+            // What a file that `bun test --isolate` has retired left on the pool completes nothing,
+            // and the program's is posted to a loop that does not turn while a macro waits. What
+            // libuv answers goes to the one that turns.
+            QueryKind::HostNative => {
+                let generation = u64::from(vm.test_isolation_generation.get());
+                let in_macro = !cfg!(windows) && vm.current_loop_kind() == jsc::LoopKind::Macro;
+                (hash ^ (generation << 1 | u64::from(in_macro)), 0)
+            }
             // The client joins later ones, and can ask again for them.
-            _ => turn,
+            _ => (hash, turn),
         };
         let first = cache.join(hash, name, first_turn, lookup).err()?;
         let waiters = Box::new(Waiters {
@@ -758,6 +787,7 @@ impl PendingQuery {
             first,
             joined: Vec::new(),
             turn,
+            _keep_alive: JsKeepAlive::active(),
         });
         Some(Self {
             resolver: resolver.clone(),
@@ -776,11 +806,20 @@ impl PendingQuery {
         }
     }
 
-    /// Removes the query from the pending cache: later lookups start a new one.
+    /// Removes the answered query from the pending cache: later lookups start a new one.
     fn detach(&mut self) {
         if let QueryWaiters::Slot(slot) = self.waiters {
             self.waiters = QueryWaiters::Owned(self.resolver.pending[self.kind].take(slot));
         }
+        if let QueryWaiters::Owned(waiters) = &mut self.waiters {
+            waiters._keep_alive = JsKeepAlive::default();
+        }
+    }
+
+    /// Of a detached query.
+    fn settles_only_a_promise(&self) -> bool {
+        matches!(&self.waiters, QueryWaiters::Owned(it)
+            if it.joined.is_empty() && matches!(it.first.caller, Caller::Bun(_)))
     }
 
     fn into_waiters(self) -> Box<Waiters> {
@@ -790,7 +829,8 @@ impl PendingQuery {
         }
     }
 
-    fn finish(self, outcome: Outcome<'_>) {
+    /// `None` if the VM is shutting down.
+    fn answer(self, outcome: Outcome) -> Option<(Answered, DNSLookup, Vec<DNSLookup>)> {
         let (kind, vm) = (self.kind, self.resolver.vm);
         let Waiters {
             name,
@@ -798,32 +838,109 @@ impl PendingQuery {
             joined,
             ..
         } = *self.into_waiters();
-        if vm.is_shutting_down() {
-            return;
-        }
-        for lookup in core::iter::once(first).chain(joined) {
-            lookup.complete(kind, &name, outcome);
+        let answered = Answered {
+            kind,
+            name,
+            outcome,
+        };
+        (!vm.is_shutting_down()).then_some((answered, first, joined))
+    }
+
+    /// Runs script. The caller's loop scope or task drains the microtasks.
+    fn complete_all(answers: impl ExactSizeIterator<Item = (Self, Outcome)>) {
+        let is_single = answers.len() == 1 && !is_timing_out(VirtualMachine::get());
+        let mut answers = answers.filter_map(|it| it.0.answer(it.1)).peekable();
+        match answers.next_if(|(_, _, joined)| is_single && joined.is_empty()) {
+            Some((answered, first, _)) => first.complete(&answered),
+            None if answers.peek().is_some() => ReadyLookups::new(answers).complete(),
+            None => {}
         }
     }
 
-    /// Set the resolver's timer first: script can turn the loop or close the client from here.
-    fn complete((query, answer): (Self, Answer)) {
-        query.finish(Outcome::Client(&answer));
+    fn of_client(answers: Answers<Self>) -> impl ExactSizeIterator<Item = (Self, Outcome)> {
+        answers.into_iter().map(|it| (it.0, Outcome::Client(it.1)))
     }
 
     /// The addresses or the error that the system's resolver answered with.
-    pub(crate) fn complete_native(self, result: &Result<GetAddrInfoResultList, AddrInfoError>) {
-        self.finish(Outcome::Native(result));
+    fn complete_native(self, result: Result<GetAddrInfoResultList, AddrInfoError>) {
+        Self::complete_all(core::iter::once((self, Outcome::Native(result))));
     }
 }
 
-/// Answers that were ready before the call from script returned. The queries are detached.
-pub(crate) struct DeferredAnswers(Answers<PendingQuery>);
+/// The timeout of a `node:vm` run that turns the loop ends whatever script is called next. The
+/// program goes on after that run.
+fn is_timing_out(vm: &VirtualMachine) -> bool {
+    vm.jsc_vm().is_terminating_script() && vm.script_allowed()
+}
+
+/// Lookups that were answered together. Whoever comes first completes them.
+pub(crate) struct ReadyLookups(JsCell<VecDeque<(DNSLookup, Rc<Answered>)>>);
+
+impl ReadyLookups {
+    fn new(answers: impl Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) -> Rc<Self> {
+        let mut ready = VecDeque::new();
+        for (answered, first, joined) in answers {
+            let answered = Rc::new(answered);
+            let lookups = core::iter::once(first).chain(joined);
+            ready.extend(lookups.map(|it| (it, Rc::clone(&answered))));
+        }
+        // A callback finds the promises settled.
+        (ready.make_contiguous()).sort_by_key(|it| matches!(it.0.caller, Caller::Node(..)));
+        Rc::new(Self(JsCell::new(ready)))
+    }
+
+    fn task(self: &Rc<Self>) -> Box<DeferredAnswers> {
+        Box::new(DeferredAnswers::Shared(Rc::clone(self)))
+    }
+
+    fn complete(self: Rc<Self>) {
+        let vm = VirtualMachine::get();
+        let mut has_task = false;
+        while !vm.is_shutting_down() && !self.0.get().is_empty() {
+            if is_timing_out(vm) {
+                return self.post(vm);
+            }
+            let (lookup, answered) = self.0.with_mut(VecDeque::pop_front).expect("not empty");
+            if !has_task && !self.0.get().is_empty() {
+                // The callback can turn the loop, and wait there for the others.
+                vm.enqueue_task(jsc::Task::from_boxed(self.task()));
+                has_task = true;
+            }
+            lookup.complete(&answered);
+        }
+    }
+
+    /// The loop checks for exceptions before it runs what was posted.
+    fn post(self: &Rc<Self>, vm: &VirtualMachine) {
+        drop((vm.handle()).post_without_waking(vm.current_loop_kind(), self.task()));
+    }
+
+    fn complete_after_call(self: Rc<Self>, vm: &VirtualMachine) {
+        if vm.current_loop_kind() == jsc::LoopKind::Macro {
+            // All that the regular loop takes from a macro's once the macro has returned.
+            self.post(vm);
+        }
+        (vm.event_loop()).enqueue_chained_task(jsc::Task::from_boxed(self.task()));
+    }
+}
+
+pub(crate) enum DeferredAnswers {
+    /// They were ready before the call from script returned. The queries are detached.
+    Early(Answers<PendingQuery>),
+    Shared(Rc<ReadyLookups>),
+}
 
 impl DeferredAnswers {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        self.0.into_iter().for_each(PendingQuery::complete);
+        if matches!(&*self, Self::Shared(ready) if ready.0.get().is_empty()) {
+            return;
+        }
+        VirtualMachine::get().event_loop().count_chained_task();
+        match *self {
+            Self::Early(answers) => PendingQuery::complete_all(PendingQuery::of_client(answers)),
+            Self::Shared(ready) => ready.complete(),
+        }
     }
 }
 
@@ -866,6 +983,7 @@ impl Resolver {
             SweepResult::Idle
         };
         self.abort_handle.leave();
+        self.update_timer();
         self.complete_later(client.map(Client::close).unwrap_or_default());
         result
     }
@@ -1809,8 +1927,8 @@ pub(crate) struct Resolver {
     pub(crate) timer_ref: Cell<Option<RefPtr<Resolver>>>,
 
     pending: enum_map::EnumMap<QueryKind, PendingCache>,
-    /// The last turn of the event loop that had [`DeferredAnswers`], and how many.
-    deferred: Cell<(u64, u32)>,
+    /// The last turn of the event loop in which a promise was settled inside the call, and how many were.
+    settled_in_call: Cell<(u64, u32)>,
     /// Indexed by the slot in `pending[QueryKind::HostNative]`.
     #[cfg(windows)]
     pending_uv_requests: [Cell<*mut libuv::uv_req_t>; PENDING_CACHE_SLOTS],
@@ -2010,7 +2128,7 @@ impl Resolver {
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DNSResolver),
             timer_ref: Cell::new(None),
             pending: Default::default(),
-            deferred: Cell::default(),
+            settled_in_call: Cell::default(),
             #[cfg(windows)]
             pending_uv_requests: [const { Cell::new(ptr::null_mut()) }; PENDING_CACHE_SLOTS],
             abort_handle: bun_jsc::AbortHandle::for_owner::<Resolver>(),
@@ -2046,39 +2164,50 @@ impl Resolver {
         send: impl FnOnce(&mut Client, PendingQuery) -> Answers<PendingQuery>,
     ) {
         if let Some(query) = PendingQuery::join_or_create(self, kind, hash, name, lookup) {
-            self.complete_later(self.with_client(|client| send(client, query)));
+            let answers = self.with_client(|client| send(client, query));
+            // What needs no I/O takes a turn of the loop too.
+            let now = || bun::timespec::now(bun::TimespecMockMode::ForceRealTime);
+            self.add_timer(self.next_check().unwrap_or_else(now));
+            self.complete_later(answers);
         }
     }
 
     /// For what is answered inside a call from script: from the cache or the hosts file, or with an error.
     fn complete_later(self: &RefPtr<Self>, mut answers: Answers<PendingQuery>) {
-        /// A callback can start the next one. Timers and I/O have their turn after these.
-        const MAX_PER_TURN: u32 = 32;
-
-        self.update_timer();
         if answers.is_empty() {
             return;
         }
         answers.iter_mut().for_each(|(query, _)| query.detach());
-        let turn = self.vm().uws_loop().iteration_number();
-        let (last_turn, count) = self.deferred.get();
-        let count = if last_turn == turn {
-            count.saturating_add(1)
-        } else {
-            1
-        };
-        self.deferred.set((turn, count));
-        let task = jsc::Task::from_boxed(Box::new(DeferredAnswers(answers)));
-        if count > MAX_PER_TURN {
-            self.vm().event_loop().enqueue_task_after_yield(task);
-        } else {
-            self.vm().enqueue_task(task);
+        // An error waits: it takes its stack from what awaits the promise.
+        if matches!(&answers[..], [(query, Ok(_))] if query.settles_only_a_promise())
+            && self.may_settle_in_call()
+        {
+            return PendingQuery::complete_all(PendingQuery::of_client(answers));
         }
+        let vm = self.vm();
+        if vm.current_loop_kind() == jsc::LoopKind::Macro {
+            let answers = PendingQuery::of_client(answers).filter_map(|it| it.0.answer(it.1));
+            return ReadyLookups::new(answers).complete_after_call(vm);
+        }
+        let task = jsc::Task::from_boxed(Box::new(DeferredAnswers::Early(answers)));
+        vm.event_loop().enqueue_chained_task(task);
+    }
+
+    /// What awaits the promise can ask again. Timers and I/O have their turn after so many.
+    fn may_settle_in_call(&self) -> bool {
+        const MAX_PER_TURN: u32 = 1024;
+
+        let turn = self.vm().uws_loop().iteration_number();
+        let (last_turn, count) = self.settled_in_call.get();
+        let count = if last_turn == turn { count } else { 0 };
+        self.settled_in_call.set((turn, count.saturating_add(1)));
+        count < MAX_PER_TURN
     }
 
     fn complete_now(self: &RefPtr<Self>, answers: Answers<PendingQuery>) {
+        // First: script can turn the loop or close the client.
         self.update_timer();
-        answers.into_iter().for_each(PendingQuery::complete);
+        PendingQuery::complete_all(PendingQuery::of_client(answers));
     }
 
     fn update_timer(self: &RefPtr<Self>) {
@@ -2434,7 +2563,10 @@ impl Resolver {
                 address,
                 result: Err(-bun_sys::UV_E::CANCELED),
             },
-            NodeRequest::new(global_this, req),
+            (
+                NodeRequest::new(global_this, req),
+                bun_ptr::BackRef::new(global_this),
+            ),
         );
         Ok(0)
     }
@@ -2615,7 +2747,9 @@ impl Resolver {
 
         let entries = Self::servers_from_js(cx.global(), servers.to_js());
         let entries = entries.inspect_err(|_| self.update_timer())?;
-        self.complete_later(self.with_client(|client| client.set_servers(&entries)));
+        let answers = self.with_client(|client| client.set_servers(&entries));
+        self.update_timer();
+        self.complete_later(answers);
         Ok(true)
     }
 
@@ -2640,7 +2774,9 @@ impl Resolver {
     }
 
     pub(crate) fn cancel(self: &RefPtr<Self>) {
-        self.complete_later(self.with_client(Client::cancel));
+        let answers = self.with_client(Client::cancel);
+        self.update_timer();
+        self.complete_later(answers);
     }
 
     pub(crate) fn global_lookup_service(

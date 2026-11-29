@@ -1521,6 +1521,20 @@ impl JSValue {
         AsyncContextFrame__withAsyncContextIfNeeded(global, self)
     }
 
+    /// As [`with_async_context_if_needed`](Self::with_async_context_if_needed), but none is a context
+    /// too: for a callback that may be called with no microtask checkpoint before or after it.
+    /// Only [`call`](Self::call) takes the result.
+    #[inline]
+    pub fn with_async_context(self, global: &JSGlobalObject) -> JSValue {
+        unsafe extern "C" {
+            safe fn AsyncContextFrame__withAsyncContext(
+                global: &JSGlobalObject,
+                callback: JSValue,
+            ) -> JSValue;
+        }
+        AsyncContextFrame__withAsyncContext(global, self)
+    }
+
     /// For a handler script sets on something long-lived whose events arrive from the event loop: it
     /// continues the `Bun.ModuleGraph` whose script set it, without the `AsyncLocalStorage` stores of
     /// that moment. Outside any graph, `self` unchanged.

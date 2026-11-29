@@ -3993,6 +3993,11 @@ impl TestCommand {
                     }
                 }
 
+                // They yielded in the tick that ended the last test.
+                if vm.event_loop().promote_chained_tasks() {
+                    vm.event_loop().tick();
+                }
+
                 // Under --aot a call of import() that asks for a mocked file waits in the run time for its text, by a task that would be lost here.
                 // `bun test` has a read under way in its place. A plain run holds no such call, so it does nothing here.
                 if bun_jsc::cpp::JSMock__hasHeldImports(global) {

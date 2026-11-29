@@ -160,6 +160,19 @@ test.concurrent("a query that is answered without asking a server takes a turn o
   expect(await bunRun(["-e", script])).toSpawn("beforeExit 1\n127.0.0.1\nbeforeExit 2\nENOSERVER\nbeforeExit 3");
 });
 
+test.concurrent.each([
+  `dns.resolve4("a..b", () => {})`,
+  `Bun.dns.lookup("127.0.0.1", { backend: "c-ares" }), dns.lookup("a..b", () => {})`,
+  `Array.from({ length: 1025 }, () => Bun.dns.lookup("127.0.0.1", { backend: "c-ares" }))`,
+])("an immediate that does not keep the process alive runs in the turn that %s takes", async call => {
+  const script = `
+    setImmediate(() => console.log("ran")).unref();
+    ${call};
+  `;
+  const results = await Promise.all([bunRun(["-e", script]), bunRun(["-e", `setTimeout(() => { ${script} });`])]);
+  for (const result of results) expect(result).toSpawn("ran");
+});
+
 describe("script does not run inside the resolver's client", () => {
   const script = (body: string) => `
     const dns = require("node:dns");

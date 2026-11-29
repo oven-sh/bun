@@ -490,6 +490,53 @@ export function stripAnsi(string: string): string {
   return string.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
 }
 
+/**
+ * Which lines of an output a preview of it keeps. A line is an element of `split("\n")`:
+ * an output that ends in a newline has an empty last line.
+ */
+interface LineWindow {
+  /** lines kept from the start */
+  head: number;
+  /** lines kept from the end */
+  tail: number;
+  /** an output that is at most this many lines longer than `head + tail` is kept whole */
+  slack: number;
+  /** the line that stands for the `omitted` lines between the two ends */
+  marker: (omitted: number) => string;
+}
+
+function windowLines(lines: string[], { head, tail, slack, marker }: LineWindow): string[] {
+  const omitted = lines.length - head - tail;
+  if (omitted <= slack) return lines;
+  return [...lines.slice(0, head), marker(omitted), ...lines.slice(lines.length - tail)];
+}
+
+const omittedLines = (omitted: number) => `\x1b[90m... omitted ${omitted} lines ...\x1b[0m`;
+
+const bunTestWindow: LineWindow = { head: 0, tail: 100, slack: 10, marker: omitted => `${omittedLines(omitted)}\n` };
+
+/** `bun run` prints the error that ends a file last, and `bun test` prints a failure where it happens. */
+const nodeTestWindow: LineWindow = { head: 50, tail: 100, slack: 10, marker: omittedLines };
+
+/** What the test runner shows of the lines that a `bun test` file printed. */
+export function previewOfBunTest(lines: string[]): string {
+  return windowLines(lines, bunTestWindow).join("\n");
+}
+
+/**
+ * What the test runner shows of the output of a file that its isNodeTest() names. The output
+ * of a file that passed stays whole: only `--results-json` shows it, and takes its end.
+ */
+export function previewOfNodeTest(stdout: string, ok: boolean): string {
+  return ok ? stdout : windowLines(stdout.split("\n"), nodeTestWindow).join("\n");
+}
+
+/** Puts what the test runner's spawnBun() reports of crashes after a preview, on a line of its own. */
+export function appendCrashes(preview: string, crashes: string | undefined): string {
+  if (!crashes) return preview;
+  return preview && !preview.endsWith("\n") ? `${preview}\n${crashes}` : preview + crashes;
+}
+
 function unescapeXml(string: string): string {
   return string
     .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))

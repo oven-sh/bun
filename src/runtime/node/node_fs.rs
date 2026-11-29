@@ -8743,6 +8743,9 @@ struct DeleteTreeStackItem {
     /// owner; this is just the raw fd for `Dir::borrow` at call sites.
     parent_dir: FD,
     iter: DirIterator::OwnedIterator,
+    has_missing_entry: bool,
+    /// A file system can keep listing an entry that it does not find.
+    had_missing_entry: bool,
 }
 
 pub(crate) fn zig_delete_tree(
@@ -8766,6 +8769,8 @@ pub(crate) fn zig_delete_tree(
         name: sub_path.to_zbox(),
         parent_dir: self_.fd,
         iter: DirIterator::iterate_owned(initial_iterable_dir),
+        has_missing_entry: false,
+        had_missing_entry: false,
     });
 
     'process_stack: while !stack.is_empty() {
@@ -8776,11 +8781,20 @@ pub(crate) fn zig_delete_tree(
             let entry = match stack[top_idx].iter.next() {
                 Ok(Some(e)) => e,
                 Ok(None) => break,
+                Err(err) if err.get_errno() == E::ENOENT => break,
                 Err(err) => return Err(dt_err(err.get_errno())),
             };
             let entry_name = entry.name.as_zstr();
             let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
-            'handle_entry: loop {
+            // Windows refuses to open a directory whose deletion is pending.
+            let is_deleted = || {
+                cfg!(windows)
+                    && matches!(
+                        dt_delete_dir(sys::Dir::borrow(&top_fd), entry_name),
+                        Ok(()) | Err(E::ENOENT)
+                    )
+            };
+            let is_missing = 'handle_entry: loop {
                 if treat_as_dir {
                     if has_room {
                         match dt_open_dir(sys::Dir::borrow(&top_fd), entry_name) {
@@ -8790,9 +8804,13 @@ pub(crate) fn zig_delete_tree(
                                     name,
                                     parent_dir: top_fd,
                                     iter: DirIterator::iterate_owned(iterable_dir),
+                                    has_missing_entry: false,
+                                    had_missing_entry: false,
                                 });
                                 continue 'process_stack;
                             }
+                            Err(E::ENOENT) => break 'handle_entry true,
+                            Err(E::EPERM) if is_deleted() => break 'handle_entry true,
                             Err(E::ENOTDIR) => {
                                 treat_as_dir = false;
                                 continue 'handle_entry;
@@ -8817,16 +8835,23 @@ pub(crate) fn zig_delete_tree(
                             Err(e) => return Err(dt_err(e)),
                         }
                     } else {
-                        zig_delete_tree_min_stack_size_with_kind_hint(
+                        match zig_delete_tree_min_stack_size_with_kind_hint(
                             sys::Dir::borrow(&top_fd),
                             entry_name,
                             entry.kind,
-                        )?;
-                        break 'handle_entry;
+                        ) {
+                            Ok(()) => break 'handle_entry false,
+                            Err(crate::Error::FileNotFound) => break 'handle_entry true,
+                            Err(crate::Error::PermissionDenied) if is_deleted() => {
+                                break 'handle_entry true;
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                 } else {
                     match dt_delete_file(sys::Dir::borrow(&top_fd), entry_name) {
-                        Ok(()) => break 'handle_entry,
+                        Ok(()) => break 'handle_entry false,
+                        Err(E::ENOENT) => break 'handle_entry true,
                         Err(E::EISDIR) => {
                             treat_as_dir = true;
                             continue 'handle_entry;
@@ -8857,7 +8882,8 @@ pub(crate) fn zig_delete_tree(
                         Err(e) => return Err(dt_err(e)),
                     }
                 }
-            }
+            };
+            stack[top_idx].has_missing_entry |= is_missing;
         }
 
         // On Windows, we can't delete until the dir's handle has been closed, so
@@ -8897,6 +8923,9 @@ pub(crate) fn zig_delete_tree(
         }
 
         if need_to_retry {
+            if top.has_missing_entry && top.had_missing_entry {
+                return Err(dt_err(E::ENOTEMPTY));
+            }
             // Since we closed the handle that the previous iterator used, we
             // need to re-open the dir and re-create the iterator.
             let mut treat_as_dir = true;
@@ -8939,6 +8968,8 @@ pub(crate) fn zig_delete_tree(
                 name: top.name,
                 parent_dir,
                 iter: DirIterator::iterate_owned(iterable_dir),
+                has_missing_entry: false,
+                had_missing_entry: top.has_missing_entry,
             });
             continue 'process_stack;
         }
@@ -8999,6 +9030,7 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                 let entry = match dir_it.next() {
                     Ok(Some(e)) => e,
                     Ok(None) => break 'dir_it,
+                    Err(err) if err.get_errno() == E::ENOENT => break 'dir_it,
                     Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
                 };
                 let entry_name = entry.name.as_zstr();

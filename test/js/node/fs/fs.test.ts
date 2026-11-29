@@ -3946,6 +3946,31 @@ describe("rm", () => {
     },
   );
 
+  it.each([
+    ["files", "", (path: string) => writeFileSync(path, ""), unlinkSync],
+    ["directories", "", mkdirSync, rmdirSync],
+    ["files 16 levels down", "a/".repeat(15), (path: string) => writeFileSync(path, ""), unlinkSync],
+    ["directories 16 levels down", "a/".repeat(15), mkdirSync, rmdirSync],
+  ])("removes the directory if %s in it vanish meanwhile", async (_, nested, create, remove) => {
+    using dir = tempDir("rm-vanishing", {});
+    const root = join(String(dir), "root");
+    const names = Array.from({ length: 30 }, (_, i) => join(root, nested, String(i).padStart(2, "0")));
+    for (const force of [true, false, true, false, true, false]) {
+      mkdirSync(join(root, nested), { recursive: true });
+      for (const name of names) create(name);
+      const removed = promises.rm(root, { recursive: true, force });
+      for (const name of names.toReversed()) {
+        try {
+          remove(name);
+        } catch {}
+      }
+      // Windows lists a directory until the handle that deleted it is closed.
+      const code = await removed.catch(error => error.code);
+      expect(existsSync(root)).toBe(isWindows && code === "ENOTEMPTY");
+      if (code !== "ENOTEMPTY") expect(code).toBeUndefined();
+    }
+  });
+
   it("removes a file", () => {
     const path = `${tmpdir()}/${Date.now()}.rm.txt`;
     writeFileSync(path, "File written successfully", "utf8");

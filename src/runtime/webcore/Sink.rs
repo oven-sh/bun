@@ -11,8 +11,9 @@ use crate::generated_bindgen::sink::{
 use crate::webcore::SinkHandle;
 use crate::webcore::fetch::FetchRequestBodySink;
 use crate::webcore::file_sink::FileSink;
+use crate::webcore::s3::multipart::NetworkSink;
 use crate::webcore::streams::{
-    self, HTTPResponseSink, HTTPSResponseSink, NetworkSink, Result::Temporary, SourceHandle,
+    self, HTTPResponseSink, HTTPSResponseSink, Result::Temporary, SourceHandle,
 };
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload, JsScope, JsWrapper};
 use bun_jsc::{
@@ -20,7 +21,7 @@ use bun_jsc::{
     SysErrorJsc as _,
 };
 use bun_ptr::{AliasableBox, BackRef};
-use bun_removable_features::removable_body_behind_value;
+use bun_removable_features::{removable_body, removable_body_behind_value};
 use bun_sys::{self as sys, Error as SysError};
 
 pub(crate) use crate::webcore::array_buffer_sink::ArrayBufferSink;
@@ -153,6 +154,8 @@ pub(crate) trait WrappedSink: JsSinkType {
     /// Keeps the sink alive. Dropped by `close()`, or inside a GC sweep.
     type Wrapped;
     fn as_non_null(wrapped: &Self::Wrapped) -> NonNull<Self>;
+    /// As [`enter`](JsSinkType::enter), from the handle that keeps the sink alive.
+    fn enter_wrapped(wrapped: &mut Self::Wrapped) -> Self::Entered<'_>;
 }
 
 /// A sink that a stream writes to through a [`ReadableSinkController`].
@@ -381,11 +384,10 @@ impl<T: WrappedSink> JSSink<T> {
     }
 
     pub(crate) fn close(&self, cx: &mut JsScope<'_>) -> JsResult<()> {
-        let Some(sink) = self.sink.take() else {
+        let Some(mut sink) = self.sink.take() else {
             return Ok(());
         };
-        // SAFETY: `sink` keeps it alive.
-        let ended = T::end(&mut unsafe { T::enter(T::as_non_null(&sink)) }, None);
+        let ended = T::end(&mut T::enter_wrapped(&mut sink), None);
         let result = pending_exception_or(cx.global(), ended);
         // Before `sink` drops: the subprocess clears `weak_file_sink_stdin_ptr`.
         self.notify_subprocess();
@@ -554,9 +556,7 @@ impl AnyControlledSink {
                 Self::HTTPSResponseSink(sink) => {
                     SinkHandle::HttpsResponse(BackRef::from_raw_mut(sink.as_ptr()))
                 }
-                Self::NetworkSink(sink) => {
-                    SinkHandle::S3Upload(BackRef::from_raw_mut(sink.as_ptr()))
-                }
+                Self::NetworkSink(sink) => SinkHandle::S3Upload(BackRef::from_raw(sink.as_ptr())),
                 Self::FetchRequestBodySink(sink) => {
                     SinkHandle::FetchRequestBody(BackRef::from_raw_mut(sink.as_ptr()))
                 }
@@ -934,7 +934,7 @@ impl ReadableSinkController {
         }
     }
 
-    /// `write` of bytes that are not in a JS object.
+    /// `write` for C++: the output of a codec, or the bytes of a JS view.
     pub(crate) fn write_bytes(&self, cx: &mut JsScope<'_>, bytes: &[u8]) -> JsResult<JSValue> {
         let Some(sink) = self.sink_or_throw(cx.global())? else {
             return Ok(JSValue::js_number(0.0));
@@ -943,7 +943,12 @@ impl ReadableSinkController {
             return Ok(JSValue::js_number(0.0));
         }
         // SAFETY: the controller is attached, so the sink is live.
-        let written = unsafe { sink.to_sink_handle() }.write(&Temporary(bytes));
+        let written = match unsafe { sink.to_sink_handle() } {
+            SinkHandle::HTMLRewriter(pipe) => {
+                removable_body!(HtmlRewriter, Abort, { pipe.write_copy(bytes) })
+            }
+            sink => sink.write(&Temporary(bytes)),
+        };
         Ok(written.to_js(&cx.js_thread()))
     }
 

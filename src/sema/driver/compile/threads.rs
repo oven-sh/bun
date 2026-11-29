@@ -67,7 +67,8 @@ pub unsafe extern "C" fn run_on_region_thread(
         run,
         argument,
     }));
-    region_pool().schedule(Batch::from(call.cast::<Task>()));
+    // SAFETY: the first field of the box above, which `call` takes back.
+    region_pool().schedule(unsafe { Batch::from(call.cast::<Task>()) });
 }
 
 pub fn wake_idle_region_threads() {
@@ -328,23 +329,20 @@ mod tests {
     }
 
     fn task_that_calls(run: impl FnOnce() + Send + 'static) -> Batch {
-        #[repr(C)]
         struct Call {
             task: Task,
             run: Box<dyn FnOnce() + Send>,
         }
-        unsafe fn call(task: *mut Task) {
-            // SAFETY: the first field of the `Call` allocated below, which is queued once.
-            let call = unsafe { bun_core::heap::take(task.cast::<Call>()) };
-            (call.run)();
+        bun_threading::intrusive_work_task!(Call, task);
+        impl bun_threading::work_pool::OwnedTask for Call {
+            fn run(self: Box<Self>) {
+                (self.run)();
+            }
         }
-        let task = Task {
-            node: Node::default(),
-            callback: call,
-        };
-        let run: Box<dyn FnOnce() + Send> = Box::new(run);
-        let call = bun_core::heap::into_raw(Box::new(Call { task, run }));
-        Batch::from(call.cast::<Task>())
+        Batch::from_owned(Box::new(Call {
+            task: Task::default(),
+            run: Box::new(run),
+        }))
     }
 
     fn wait_until(is_done: impl Fn() -> bool, what: &str) {
@@ -472,6 +470,35 @@ mod tests {
             "a task has no thread",
         );
         assert_eq!(pool.started_threads(), 6);
+    }
+
+    #[test]
+    fn every_task_of_a_region_gets_a_thread() {
+        set_up_output();
+        let pool = pool_without_spare_threads();
+        for round in 0..300 {
+            let count = 1 + round % 4;
+            let barrier = std::sync::Barrier::new(count);
+            pool.each(&barrier, |it, (), _| _ = it.wait(), &mut vec![(); count]);
+        }
+    }
+
+    #[test]
+    fn regions_of_several_callers_with_more_tasks_than_threads() {
+        set_up_output();
+        let (pool, done) = (pool_without_spare_threads(), AtomicUsize::new(0));
+        pool.limit_threads(3);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    for round in 0..270 {
+                        let add = |it: &&AtomicUsize, (), _| _ = it.fetch_add(1, Ordering::Relaxed);
+                        pool.each(&done, add, &mut vec![(); round % 9]);
+                    }
+                });
+            }
+        });
+        assert_eq!(done.into_inner(), 3 * 30 * 36);
     }
 
     #[test]

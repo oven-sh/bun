@@ -127,13 +127,6 @@ impl<const SIZE: usize> IntegerBitSet<SIZE> {
         Self { mask: 0 }
     }
 
-    /// Creates a bit set with all elements present.
-    pub const fn init_full() -> Self {
-        Self {
-            mask: Self::FULL_MASK,
-        }
-    }
-
     /// Returns true if the bit at the specified index
     /// is present in the set, false otherwise.
     pub fn is_set(self, index: usize) -> bool {
@@ -193,16 +186,6 @@ impl<const SIZE: usize> IntegerBitSet<SIZE> {
             return;
         }
         self.mask &= !Self::mask_bit(index);
-    }
-
-    /// Finds the index of the first set bit.
-    /// If no bits are set, returns null.
-    pub fn find_first_set(self) -> Option<usize> {
-        let mask = self.mask;
-        if mask == 0 {
-            return None;
-        }
-        Some(mask.trailing_zeros() as usize)
     }
 
     /// Iterates through the items in the set, according to the options.
@@ -691,11 +674,9 @@ pub struct DynamicBitSetList {
 
 impl DynamicBitSetList {
     pub fn init_empty(n: usize, bit_length: u32) -> Result<Self, AllocError> {
-        let buf = Box::try_new_zeroed_slice(num_masks_for(bit_length as usize) * n)
-            .map_err(|_| AllocError)?;
+        let buf = bun_core::vec::try_zeroed(num_masks_for(bit_length as usize) * n)?;
         Ok(Self {
-            // SAFETY: zero is a valid `usize`.
-            buf: unsafe { buf.assume_init() },
+            buf: buf.into_boxed_slice(),
             bit_length,
         })
     }

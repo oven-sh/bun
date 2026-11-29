@@ -9,12 +9,12 @@ use bun_jsc::{
     JsError, JsResult, JsThread, Strong, StrongCell,
 };
 
-use super::expect_core::expect_deferred::RunningEntry;
+use super::expect::expect_deferred::RunningEntry;
 use super::jest::Jest;
 use super::timers::fake_timers::{self, Stop};
 use crate::generated_bindgen::vi_wait as generated;
 use crate::jsc_hooks::timer_all;
-use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
+use crate::timer::{EventLoopTimer, EventLoopTimerTag};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Kind {
@@ -253,10 +253,10 @@ impl ViWait {
             return Ok(());
         }
         self.finish();
-        let Some(promise) = js::promise_get_cached(this_value).and_then(JSValue::as_promise) else {
+        let promise = js::promise_get_cached(this_value).unwrap_or_default();
+        let Some(promise) = promise.as_promise() else {
             return Ok(());
         };
-        let promise = JSPromise::opaque_mut(promise);
         match outcome {
             Ok(value) => promise.resolve(global, value),
             Err(error) => promise.reject(global, Ok(error)),
@@ -385,7 +385,6 @@ impl ViWait {
     }
 
     pub(crate) fn on_timer_fire(&self, now: &Timespec, vm: &VirtualMachine) -> JsResult<()> {
-        self.timer.state.set(EventLoopTimerState::FIRED);
         let Some(this_value) = self.root.get() else {
             return Ok(());
         };

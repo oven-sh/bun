@@ -3,13 +3,13 @@
 //! updating for DevServer, or serializing to a binary for use in production.
 
 use bun_alloc::ArenaVecExt as _;
-use bun_paths::strings;
+use bun_core::strings;
 use core::mem::size_of;
 
 use bun_alloc::{AllocError, Arena};
 use bun_collections::{ArrayHashMap, BoundedArray, StringArrayHashMap};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc, StrongOptional};
-use bun_paths as paths;
+use bun_paths::{self as paths, Path};
 use bun_resolver::{DirInfo, Resolver};
 
 use crate::bake::dev_server::route_bundle::IndexOptional as RouteBundleIndexOptional;
@@ -190,7 +190,7 @@ impl FrameworkRouter {
         // errdefer: Vec drops on error path automatically
 
         for (type_index, ty) in types.iter_mut().enumerate() {
-            ty.abs_root = strings::paths::without_trailing_slash_windows_path(&ty.abs_root).into();
+            ty.abs_root = paths::without_trailing_sep(&ty.abs_root).into();
             debug_assert!(paths::is_absolute(&ty.abs_root));
 
             routes.push(Route {
@@ -206,7 +206,7 @@ impl FrameworkRouter {
             });
         }
         Ok(FrameworkRouter {
-            root: strings::paths::without_trailing_slash_windows_path(root).into(),
+            root: paths::without_trailing_sep(root).into(),
             types,
             routes,
             dynamic_routes: DynamicRouteMap::default(),
@@ -579,7 +579,7 @@ impl FrameworkRouter {
             // re-insertion order is irrelevant.
             let mut zig_order: bun_collections::zig_hash_map::HashMap<
                 Box<[u8]>,
-                *mut bun_resolver::fs::Entry,
+                &bun_resolver::fs::Entry,
                 ZigStringHashContext,
             > = Default::default();
             {
@@ -593,13 +593,7 @@ impl FrameworkRouter {
                     }
                 }
             }
-            let mut it = zig_order.iter();
-            'outer: while let Some(entry) = it.next() {
-                let file_ptr: *mut bun_resolver::fs::Entry = *entry.1;
-                // SAFETY: EntryMap stores `*mut Entry` into the EntryStore singleton
-                // (process lifetime); the lazy-stat rewrite in `kind()` below is
-                // serialized on the per-entry `Entry.mutex`.
-                let file = unsafe { &*file_ptr };
+            'outer: for &file in zig_order.values() {
                 let base = file.base();
                 // Note: reshaped for borrowck — fetch type fields fresh each iteration.
                 match file.kind(&fs_ref.fs, false) {
@@ -615,9 +609,10 @@ impl FrameworkRouter {
                             }
                         }
 
-                        if let Some(child_info) =
-                            r.read_dir_info_ignore_error(fs_ref.abs(&[file.dir, file.base()]))
-                        {
+                        let child_info = file
+                            .build_abs_path()
+                            .and_then(|path| r.read_dir_info_ignore_error(&path));
+                        if let Some(child_info) = child_info {
                             self.scan_inner(t_index, r, &child_info, arena_state, ctx)?;
                         }
                     }
@@ -641,52 +636,21 @@ impl FrameworkRouter {
                         }
 
                         let t = &self.types[t_index.get() as usize];
-                        let abs_path = fs_ref.abs(&[file.dir, file.base()]);
+                        let Some(abs_path) = file.build_abs_path() else {
+                            continue 'outer;
+                        };
+                        let abs_path: &[u8] = &abs_path;
 
                         // Parse the pattern from the path relative to this type's root, which can be outside `self.root`.
-                        let mut rel_path_buf = bun_paths::path_buffer_pool::get();
-                        let rel_path_len = 1 + paths::resolve_path::relative_normalized_buf::<
-                            paths::platform::Auto,
-                            true,
-                        >(
-                            &mut rel_path_buf[1..], &t.abs_root, abs_path
-                        )
-                        .len();
-                        rel_path_buf[0] = b'/';
-                        paths::resolve_path::platform_to_posix_in_place(
-                            &mut rel_path_buf[0..rel_path_len],
-                        );
-                        let rel_path: &[u8] = &rel_path_buf[0..rel_path_len];
-
-                        // For a path outside `self.root`, each root segment becomes "../".
-                        // `DevServer::relative_path` uses the same bound.
-                        let in_root = abs_path.len() > self.root.len()
-                            && abs_path.starts_with(&self.root)
-                            && paths::is_sep_native(abs_path[self.root.len()]);
-                        let label_fits =
-                            in_root || abs_path.len() + self.root.len() * 2 < paths::MAX_PATH_BYTES;
-                        let mut full_rel_path_buf = bun_paths::path_buffer_pool::get();
-                        let full_rel_path: &[u8] = if label_fits {
-                            let len = paths::resolve_path::relative_normalized_buf::<
-                                paths::platform::Auto,
-                                true,
-                            >(
-                                &mut full_rel_path_buf[..], &self.root, abs_path
-                            )
-                            .len();
-                            paths::resolve_path::platform_to_posix_in_place(
-                                &mut full_rel_path_buf[0..len],
-                            );
-                            &full_rel_path_buf[0..len]
-                        } else {
-                            rel_path
-                        };
+                        let mut rel_path = Path::relative(&t.abs_root, abs_path).into_portable();
+                        rel_path.prepend(b"/");
+                        let rel_path: &[u8] = &rel_path;
+                        let full_rel_path: &[u8] =
+                            &Path::relative(&self.root, abs_path).into_portable();
 
                         let mut log = TinyLog::empty();
-                        // The arena is reset at the end of every arm via
-                        // `reset_retain_with_limit(8M)` — keep the `mi_heap`
-                        // warm between directory entries instead of paying
-                        // `mi_heap_destroy + mi_heap_new` per file.
+                        // Not `reset`, which pays `mi_heap_destroy + mi_heap_new` per file.
+                        arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                         let parse_result =
                             t.style
                                 .parse(rel_path, ext, &mut log, t.allow_layouts, arena_state);
@@ -710,13 +674,9 @@ impl FrameworkRouter {
                                     rel_path
                                 };
                                 ctx.on_router_syntax_error(label, log)?;
-                                arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                                 continue 'outer;
                             }
-                            Ok(None) => {
-                                arena_state.reset_retain_with_limit(8 * 1024 * 1024);
-                                continue 'outer;
-                            }
+                            Ok(None) => continue 'outer,
                             Ok(Some(p)) => p,
                         };
 
@@ -724,7 +684,6 @@ impl FrameworkRouter {
                             && t.ignore_underscores
                             && base.starts_with(b"_")
                         {
-                            arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                             continue 'outer;
                         }
 
@@ -745,7 +704,6 @@ impl FrameworkRouter {
                             log.cursor_at = 0;
                             log.cursor_len = u32::try_from(full_rel_path.len()).expect("int cast");
                             ctx.on_router_syntax_error(full_rel_path, log)?;
-                            arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                             continue 'outer;
                         }
 
@@ -765,7 +723,6 @@ impl FrameworkRouter {
                                     file_name.len(),
                                 );
                                 ctx.on_router_syntax_error(full_rel_path, log)?;
-                                arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                                 continue 'outer;
                             }
                         };
@@ -779,7 +736,7 @@ impl FrameworkRouter {
                                 t_index,
                                 InsertPattern::Dynamic(pattern),
                                 file_kind,
-                                fs_ref.abs(&[file.dir, file.base()]),
+                                abs_path,
                                 ctx,
                                 &mut out_colliding_file_id,
                             )
@@ -810,7 +767,7 @@ impl FrameworkRouter {
                                 t_index,
                                 InsertPattern::Static(pattern),
                                 file_kind,
-                                fs_ref.abs(&[file.dir, file.base()]),
+                                abs_path,
                                 ctx,
                                 &mut out_colliding_file_id,
                             )
@@ -827,8 +784,6 @@ impl FrameworkRouter {
                                 )?;
                             }
                         }
-
-                        arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                     }
                     bun_resolver::fs::EntryKind::Dangling => {}
                 }

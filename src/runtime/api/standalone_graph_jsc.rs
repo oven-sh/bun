@@ -14,7 +14,7 @@ use crate::webcore::blob::store::{Bytes, Data, Store};
 use bun_standalone_graph::{File, Graph, is_bun_standalone_file_path};
 
 /// The process-wide template of an embedded file's `Blob`: store, content
-/// type and a shared `name`. `global_this` is null; `file_blob` stamps it per VM.
+/// type and a shared `name`. `global_this` is `None`; `file_blob` stamps it per VM.
 fn template_blob(
     file: &'static File,
 ) -> NonNull<bun_standalone_graph::StandaloneModuleGraph::Blob> {
@@ -79,6 +79,6 @@ pub(crate) fn file_blob(file: &'static File, global: &JSGlobalObject) -> Blob {
     // SAFETY: `template_blob` returns the pointer from `Blob::new`, never
     // freed for the process lifetime; only read here.
     let blob = unsafe { template_blob(file).cast::<Blob>().as_ref() }.dupe_with_content_type(true);
-    blob.global_this.set(global);
+    blob.set_global_this(global);
     blob
 }

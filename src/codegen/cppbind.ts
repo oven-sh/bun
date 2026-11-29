@@ -528,7 +528,7 @@ function isGlobalObjectPtr(t: CppType): boolean {
 }
 
 // C++ named types that map to opaque ZST handles in `bun_jsc`
-// (`#[repr(C)] struct X { _p: UnsafeCell<[u8; 0]> }`). A `&X` covers zero
+// (`#[repr(C)] struct X { _p: UnsafeCell<[usize; 0]> }`). A `&X` covers zero
 // Rust-visible bytes, so passing it to C++ that mutates the underlying GC
 // cell never violates Stacked Borrows — these can always be lifted from
 // `*mut X` to `&X` in wrapper signatures, mirroring the existing
@@ -545,7 +545,6 @@ const rustOpaqueHandles = new Set([
   "JSC::Exception",
   "JSC::CallFrame",
   "JSC::CustomGetterSetter",
-  "JSC::SourceProvider",
   "WebCore::DOMURL",
 ]);
 

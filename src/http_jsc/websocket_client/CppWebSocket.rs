@@ -16,7 +16,7 @@ use bun_http1::Response;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ContextId, JSGlobalObject, JSValue, JsResult, VirtualMachineRef};
 use bun_ptr::RefPtr;
-use bun_uws_sys::Socket;
+use bun_uws_sys::UnownedSocket;
 
 use super::websocket_deflate;
 use super::{ErrorCode, InitialData, WebSocket, WebSocketProxyTunnel};
@@ -92,10 +92,11 @@ struct HandshakeResult {
 unsafe extern "C" {
     // `buffered_data` / `secure` / `tunnel` are opaque to C++ (forwarded back
     // into Rust untouched), so their Rust-only layouts are fine here.
+    /// C++ passes `socket` on to `init`, once.
     #[allow(improper_ctypes)]
     safe fn WebSocket__didConnect(
         websocket_context: &CppWebSocket,
-        socket: &mut Socket,
+        socket: UnownedSocket<'_>,
         buffered_data: Option<Box<InitialData>>,
         deflate_params: Option<&websocket_deflate::Params>,
         secure: Option<OwnedSslCtx>,
@@ -126,7 +127,7 @@ unsafe extern "C" {
     safe fn WebSocket__willSendRequest(
         websocket_context: &CppWebSocket,
         request: FfiSlice<'_>,
-        socket: *mut bun_uws_sys::us_socket_t,
+        socket: Option<&bun_uws_sys::us_socket_t>,
     );
     safe fn WebSocket__socketDidFail(
         websocket_context: &CppWebSocket,
@@ -263,9 +264,8 @@ impl CppWebSocket {
     pub(crate) fn will_send_request(
         &self,
         request: &[u8],
-        socket: Option<*mut bun_uws_sys::us_socket_t>,
+        socket: Option<&bun_uws_sys::us_socket_t>,
     ) {
-        let socket = socket.unwrap_or(core::ptr::null_mut());
         WebSocket__willSendRequest(self, request.into(), socket);
     }
 
@@ -455,7 +455,7 @@ impl CppWebSocket {
     /// `buffered_data` and `secure` are handed on to the connected client.
     pub(crate) fn did_connect<const SSL: bool>(
         &self,
-        socket: &mut Socket,
+        socket: UnownedSocket<'_>,
         buffered_data: Option<Box<InitialData>>,
         deflate_params: Option<&websocket_deflate::Params>,
         secure: Option<OwnedSslCtx>,

@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use std::rc::Rc;
 
 use crate::socket::{SSLConfig, SSLConfigFromJs};
 use crate::webcore::{AutoFlusher, HasAutoFlusher};
@@ -22,6 +21,7 @@ use super::protocol_jsc::{
     binary_key_error, reply_to_js, resp_value_to_js, results_to_js, valkey_error_to_js,
 };
 use super::valkey;
+use crate::dispatch::fold;
 use bun_jsc::url::Parsed;
 use bun_valkey::client::{
     Acked, Attempt, Awaited, Client, Close, Config, Event, Lost, Reason, Sent,
@@ -30,8 +30,6 @@ use bun_valkey::command::Reply;
 use bun_valkey::valkey_protocol::{RESPValue, RedisError};
 
 bun_output::define_scoped_log!(debug, RedisJS, visible);
-
-type Socket = uws::AnySocket;
 
 pub(crate) use crate::generated_bindgen::valkey::js_RedisClient as js;
 
@@ -196,9 +194,9 @@ impl JSValkeyClient {
 pub(crate) struct JSValkeyClient {
     /// Borrowed mutably for one method of its own at a time, and none of them can reach script.
     client: JsCell<Client<JSPromiseStrong>>,
-    socket: Cell<Socket>,
+    socket: uws::AnySocketCell,
     // TODO(markovejnovic): a connected client that nothing refers to stays alive until it is closed.
-    pub(crate) dial: SocketDial,
+    dial: SocketDial,
     address: valkey::Address,
     tls: valkey::TLS,
     auto_flusher: AutoFlusher,
@@ -326,7 +324,7 @@ impl JSValkeyClient {
         RefPtr::new(JSValkeyClient {
             ref_count: bun_ptr::RefCount::init(),
             client: JsCell::new(Client::new(config)),
-            socket: Cell::new(Socket::SocketTcp(uws::SocketTCP::detached())),
+            socket: Default::default(),
             dial: SocketDial::default(),
             address,
             tls,
@@ -721,24 +719,20 @@ impl JSValkeyClient {
 
     fn dial(self: &RefPtr<Self>, object: Object<'_>, attempt: Attempt) {
         self.update_poll_ref(object);
-        let hold = Rc::new(Hold::new(self, object));
+        let hold = RefPtr::new(Hold::new(self, object));
         let mut dial = Dial {
-            hold,
+            hold: hold.as_non_null(),
             attempt,
             failure: None,
         };
-        match self.open_socket() {
-            Ok(socket) => {
-                self.socket.set(socket);
-                self.dial.set(dial);
-                self.reset_connection_timeout();
-                return;
-            }
-            Err(failure) => dial.failure = failure,
-        }
+        let Err((hold, failure)) = self.open_socket(hold) else {
+            self.dial.set(dial);
+            return self.reset_connection_timeout();
+        };
+        dial.failure = failure;
         self.client.with_mut(Client::dial_failed);
         // A turn later: `onclose` may dial, and fail the same way.
-        let task = Box::new(ValkeyDeferredClose(dial));
+        let task = Box::new(ValkeyDeferredClose(hold, dial));
         self.vm
             .event_loop()
             .enqueue_task(jsc::Task::from_boxed(task));
@@ -748,26 +742,21 @@ impl JSValkeyClient {
         Strong::create(self.closed_error(message), &self.global_object)
     }
 
-    fn open_socket(self: &RefPtr<Self>) -> Result<Socket, Option<Strong>> {
+    fn open_socket(&self, hold: RefPtr<Hold>) -> Result<(), (RefPtr<Hold>, Option<Strong>)> {
         // What script of a disposed `Bun.ModuleGraph` starts does not start.
         if self.context_stopped() {
-            return Err(None);
+            return Err((hold, None));
         }
 
-        let is_tls = !matches!(self.tls, valkey::TLS::None);
         let vm = self.vm;
         let loop_ = vm.uws_loop();
         let context = vm.context_of(self.context);
         let groups = vm.client_socket_groups_in(context);
-        let group = if is_tls {
-            groups.valkey_group::<true>(loop_)
-        } else {
-            groups.valkey_group::<false>(loop_)
-        };
 
-        let ssl_ctx: Option<*mut uws::SslCtx> = match &self.tls {
+        let ssl_ctx: Option<&uws::SslCtx> = match &self.tls {
             valkey::TLS::None => None,
-            valkey::TLS::Enabled => Some(crate::jsc_hooks::default_client_ssl_ctx(vm)),
+            // SAFETY: the VM holds it, and no script runs before the connect.
+            valkey::TLS::Enabled => Some(unsafe { &*crate::jsc_hooks::default_client_ssl_ctx(vm) }),
             valkey::TLS::Custom(custom) => {
                 if self._secure.get().is_none() {
                     let mut err = uws::create_bun_socket_error_t::none;
@@ -778,27 +767,31 @@ impl JSValkeyClient {
                     let failure = self.dial_failure("Failed to create TLS context");
                     // Only the VM's termination fails a rejection, and that stays pending.
                     let _ = self.fail(failure.get());
-                    return Err(Some(failure));
+                    return Err((hold, Some(failure)));
                 };
-                Some(secure.as_ptr())
+                Some(secure)
             }
         };
 
-        let dialed = self.address.connect(self.as_ptr(), group, ssl_ctx, is_tls);
-        dialed.map_err(|_| {
-            let message = self.address.connect_error(bun_sys::last_error() as i32)?;
-            Some(self.dial_failure(&message))
+        let target = self.address.target();
+        let dialed = if ssl_ctx.is_some() {
+            (groups.valkey_group::<true>(loop_)).connect::<_, true>(ssl_ctx, target, 0, hold)
+        } else {
+            (groups.valkey_group::<false>(loop_)).connect::<_, false>(None, target, 0, hold)
+        };
+        dialed.map_err(|hold| {
+            let message = self.address.connect_error(bun_sys::last_error() as i32);
+            (hold, message.map(|message| self.dial_failure(&message)))
         })
     }
 
     /// The close event has run when this returns; `Err` when it left a termination pending.
     fn close_socket(&self, code: uws::CloseCode) -> JsResult<()> {
-        if self.socket.get().is_closed() {
+        let socket = self.socket.get();
+        if socket.is_closed() {
             return Ok(());
         }
-        let socket = self
-            .socket
-            .replace(Socket::SocketTcp(uws::SocketTCP::detached()));
+        self.socket.detach();
         socket.close(code);
         // A TLS fast shutdown parks behind ciphertext that a peer that stopped reading never takes.
         if code == uws::CloseCode::FastShutdown && !socket.is_closed() {
@@ -1145,21 +1138,58 @@ pub(crate) struct SocketHandler<const SSL: bool>;
 
 // Inherent associated types are unstable in Rust, so use a module-level alias
 // and refer to it as `SocketType<SSL>` inside the impl.
-type SocketType<const SSL: bool> = uws::NewSocketHandler<SSL>;
+type SocketType<'a, const SSL: bool> = uws::NewSocketHandler<'a, SSL>;
 
-impl<const SSL: bool> SocketHandler<SSL> {
-    fn socket(s: SocketType<SSL>) -> Socket {
-        // `NewSocketHandler<SSL>` only differs by const generic; the
-        // `socket` field is identical. Re-wrap the inner `InternalSocket` into
-        // the right `AnySocket` variant.
-        if SSL {
-            Socket::SocketTls(uws::SocketTLS { socket: s.socket })
-        } else {
-            Socket::SocketTcp(uws::SocketTCP { socket: s.socket })
-        }
+// SAFETY: the kinds of a Valkey client, and one field of `client`, which is set once. `on_open` only configures the socket and writes to it.
+unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for Hold {
+    const KIND: uws::SocketKind = if SSL {
+        uws::SocketKind::ValkeyTls
+    } else {
+        uws::SocketKind::Valkey
+    };
+    // No `on_end`: half-open sockets are not allowed, so the close event follows.
+    const HAS_ON_END: bool = false;
+    const HAS_ON_TIMEOUT: bool = false;
+    const HAS_ON_LONG_TIMEOUT: bool = false;
+
+    type Handle = uws::AnySocket<'static>;
+    fn socket(&self) -> &uws::AnySocketCell {
+        &self.client.socket
     }
 
-    pub(crate) fn on_open(this: &JSValkeyClient, socket: SocketType<SSL>) {
+    fn dispatch_open(self: &RefPtr<Self>, s: uws::SocketWithOwner<Self, SSL>) {
+        let client: &JSValkeyClient = &self.client;
+        s.attach();
+        SocketHandler::on_open(client, s.socket());
+    }
+    fn on_data(self: RefPtr<Self>, s: SocketType<SSL>, data: &[u8]) {
+        SocketHandler::on_data(&self, s, data);
+    }
+    fn on_writable(self: RefPtr<Self>, s: SocketType<SSL>) {
+        SocketHandler::on_writable(&self, s);
+    }
+    fn on_close(self: RefPtr<Self>, _: SocketType<SSL>, _: i32) {
+        if let Some(dial) = self.client.dial.take() {
+            fold(SocketHandler::<SSL>::on_close(&self, dial));
+        }
+    }
+    fn on_connect_error(self: RefPtr<Self>, s: SocketType<SSL>, code: i32) {
+        if let Some(dial) = self.client.dial.take() {
+            fold(SocketHandler::on_connect_error(&self, dial, s, code));
+        }
+    }
+    fn on_handshake(
+        self: RefPtr<Self>,
+        s: SocketType<SSL>,
+        ok: i32,
+        err: uws::us_bun_verify_error_t,
+    ) {
+        fold(SocketHandler::on_handshake(&self, s, ok, err));
+    }
+}
+
+impl<const SSL: bool> SocketHandler<SSL> {
+    fn on_open(this: &JSValkeyClient, socket: SocketType<SSL>) {
         if SSL {
             if this.tls.reject_unauthorized(this.vm) {
                 socket.set_inline_reject();
@@ -1174,7 +1204,6 @@ impl<const SSL: bool> SocketHandler<SSL> {
                 ssl.set_servername(&bun_core::ZBox::from_bytes(sni));
             }
         }
-        this.socket.set(Self::socket(socket));
         if !SSL {
             this.start();
         }
@@ -1182,13 +1211,12 @@ impl<const SSL: bool> SocketHandler<SSL> {
 
     /// `on_handshake`'s name check, asked inside the handshake.
     pub(crate) fn server_identity(
-        this: &JSValkeyClient,
+        hold: &Hold,
         ssl: &mut boringssl::c::SSL,
     ) -> boringssl::ServerIdentity {
+        let this = &hold.client;
         let rejects = this.tls.reject_unauthorized(this.vm)
-            && (this.dial.hold()).is_none_or(|hold| {
-                js::check_server_identity_get_cached(hold.object().to_js()).is_none()
-            });
+            && js::check_server_identity_get_cached(hold.object().to_js()).is_none();
         let hostname = rejects.then(|| Self::configured_hostname(this));
         boringssl::server_identity(ssl, hostname)
     }
@@ -1218,7 +1246,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
         Self::fail_handshake(this, err)
     }
 
-    pub(crate) fn on_handshake(
+    fn on_handshake(
         hold: &Hold,
         socket: SocketType<SSL>,
         success: i32,
@@ -1315,7 +1343,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
         };
         let verdict = server_identity::check(&this.global_object, callback, ssl, hostname);
         // It closed this socket, and may have dialed the next.
-        if !(this.dial.hold()).is_some_and(|current| core::ptr::eq(Rc::as_ptr(&current), hold)) {
+        if this.dial.hold() != Some(hold.into()) {
             return Ok(());
         }
         match verdict {
@@ -1339,20 +1367,18 @@ impl<const SSL: bool> SocketHandler<SSL> {
         this.fail(err_value)
     }
 
-    pub(crate) fn on_close(dial: Dial) -> JsResult<()> {
+    fn on_close(hold: &Hold, dial: Dial) -> JsResult<()> {
         debug!("Socket closed.");
-        let this = &dial.hold.client;
-        this.socket
-            .set(Socket::SocketTcp(uws::SocketTCP::detached()));
-        this.on_lost(dial.hold.object(), dial.attempt, dial.failure.as_ref())
+        (hold.client).on_lost(hold.object(), dial.attempt, dial.failure.as_ref())
     }
 
-    pub(crate) fn on_connect_error(
+    fn on_connect_error(
+        hold: &Hold,
         mut dial: Dial,
         socket: SocketType<SSL>,
         code: i32,
     ) -> JsResult<()> {
-        let this = &dial.hold.client;
+        let this = &hold.client;
         let message = match socket.dns_error() {
             0 => this.address.connect_error(code),
             code => this.address.lookup_error(code),
@@ -1360,20 +1386,20 @@ impl<const SSL: bool> SocketHandler<SSL> {
         if let Some(message) = message {
             dial.failure = Some(this.dial_failure(&message));
         }
-        Self::on_close(dial)
+        Self::on_close(hold, dial)
     }
 
-    pub(crate) fn on_data(hold: &Hold, socket: SocketType<SSL>, data: &[u8]) {
-        let this = &hold.client;
+    fn on_data(hold: &Hold, socket: SocketType<SSL>, data: &[u8]) {
+        let (this, object) = (&hold.client, hold.object());
         debug_assert!(*this.socket.get().socket() == socket.socket);
-        this.read(hold.object(), data);
+        this.read(object, data);
         if this.get_connected() {
             this.reset_connection_timeout();
         }
-        this.update_poll_ref(hold.object());
+        this.update_poll_ref(object);
     }
 
-    pub(crate) fn on_writable(hold: &Hold, socket: SocketType<SSL>) {
+    fn on_writable(hold: &Hold, socket: SocketType<SSL>) {
         let this = &hold.client;
         debug_assert!(*this.socket.get().socket() == socket.socket);
         this.send_next_command();
@@ -1491,20 +1517,16 @@ impl Options {
 }
 
 /// The close event of a dial that gave no socket.
-pub(crate) struct ValkeyDeferredClose(Dial);
+pub(crate) struct ValkeyDeferredClose(RefPtr<Hold>, Dial);
 
 impl ValkeyDeferredClose {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        let dial = self.0;
-        let this = &dial.hold.client;
+        let Self(hold, dial) = *self;
+        let this = &hold.client;
         // (A socket's close event arrives inside the client's context; so does this one.)
         let _context = this.vm.enter_context(this.context);
-        crate::dispatch::fold(this.on_lost(
-            dial.hold.object(),
-            dial.attempt,
-            dial.failure.as_ref(),
-        ));
+        fold(this.on_lost(hold.object(), dial.attempt, dial.failure.as_ref()));
     }
 }
 
@@ -1512,7 +1534,7 @@ impl bun_event_loop::BoxedTask for ValkeyDeferredClose {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ValkeyDeferredClose;
     /// The VM is going away: `on_lost` would run `onclose`.
     fn release_unrun(self: Box<Self>) {
-        self.0.hold.client.poll_ref.disable();
+        self.0.client.poll_ref.disable();
     }
     /// `run` enters the client's, stopped or not.
     fn context(&self) -> bun_event_loop::ContextId {

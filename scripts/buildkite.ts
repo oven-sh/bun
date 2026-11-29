@@ -537,6 +537,27 @@ export function appendCrashes(preview: string, crashes: string | undefined): str
   return preview && !preview.endsWith("\n") ? `${preview}\n${crashes}` : preview + crashes;
 }
 
+/**
+ * The most that one annotation holds of a preview. `buildkite-agent annotate` takes no body
+ * over 1 MiB, and the summary line of the annotation needs room too.
+ */
+export const maxPreviewBytes = 1024 * 1024 - 64 * 1024;
+
+/**
+ * The end of `text` in at most `bytes` bytes of UTF-8, after a line that says how many bytes
+ * it leaves out. All of `text` if it fits.
+ */
+export function endThatFits(text: string, bytes: number): string {
+  if (Buffer.byteLength(text) <= bytes) return text;
+  const all = Buffer.from(text);
+  const marker = (omitted: number) => `\x1b[90m... omitted ${omitted} bytes ...\x1b[0m\n`;
+  // The marker of a smaller count is not longer.
+  let start = all.length - bytes + marker(all.length).length;
+  // A character stays whole.
+  while ((all[start]! & 0xc0) === 0x80) start++;
+  return marker(start) + all.toString("utf8", start);
+}
+
 function unescapeXml(string: string): string {
   return string
     .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))

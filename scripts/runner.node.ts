@@ -59,6 +59,7 @@ import {
 } from "./agent.ts";
 import {
   appendCrashes,
+  endThatFits,
   escapeCodeBlock,
   escapeHtml,
   getBranch,
@@ -73,6 +74,7 @@ import {
   isCI,
   isGithubAction,
   markBuildkiteStepReported,
+  maxPreviewBytes,
   parseJunitFileSuites,
   previewOfBunTest,
   previewOfNodeTest,
@@ -3816,7 +3818,7 @@ function formatTestToMarkdown(
     } else {
       markdown += "</summary>\n\n";
       if (isBuildkite) {
-        const preview = escapeCodeBlock(stdout);
+        const preview = endThatFits(escapeCodeBlock(stdout), maxPreviewBytes);
         markdown += `\`\`\`terminal\n${preview}\n\`\`\`\n`;
       } else {
         const preview = escapeHtml(stripAnsi(stdout));

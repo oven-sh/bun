@@ -7,7 +7,14 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
-import { appendCrashes, parseJunitFileSuites, previewOfBunTest, previewOfNodeTest } from "../../scripts/buildkite.ts";
+import {
+  appendCrashes,
+  endThatFits,
+  maxPreviewBytes,
+  parseJunitFileSuites,
+  previewOfBunTest,
+  previewOfNodeTest,
+} from "../../scripts/buildkite.ts";
 
 const parse = (xml: string) => Object.fromEntries(parseJunitFileSuites(xml));
 
@@ -210,6 +217,26 @@ describe("the preview of a test file's output", () => {
       afterALineWithoutEnd: `a\n....\n${crashes}`,
       afterNoOutput: crashes,
       withoutCrashes: "a\n....",
+    });
+  });
+
+  test("endThatFits keeps the end of a preview that is too long for an annotation", () => {
+    // buildkite-agent takes no annotation over 1 MiB: the runner would have no annotation for the file.
+    const omittedBytes = (count: number) => `\x1b[90m... omitted ${count} bytes ...\x1b[0m\n`;
+    const text = `the first line\n${Buffer.alloc(200, "x")}\nerror: the last line\n`;
+    const longLine = `${Buffer.alloc(2 * 1024 * 1024, "x")}\nerror: the last line\n`;
+    const fitted = endThatFits(longLine, maxPreviewBytes);
+    expect({
+      whatFits: endThatFits(text, 237),
+      cut: endThatFits(text, 100),
+      // Its first byte would be the second byte of a character.
+      cutAtACharacter: endThatFits(Buffer.alloc(200, "é").toString(), 100),
+      ofTheRunner: { bytes: Buffer.byteLength(fitted), start: fitted.slice(0, 39), end: fitted.slice(-22) },
+    }).toEqual({
+      whatFits: text,
+      cut: `${omittedBytes(172)}${Buffer.alloc(43, "x")}\nerror: the last line\n`,
+      cutAtACharacter: `${omittedBytes(136)}${Buffer.alloc(64, "é")}`,
+      ofTheRunner: { bytes: maxPreviewBytes, start: omittedBytes(1114173), end: "\nerror: the last line\n" },
     });
   });
 });

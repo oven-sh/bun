@@ -4258,12 +4258,10 @@ impl OwnCopy {
             for member in &self.members {
                 let _ = bun_sys::unlinkat(&dir, member.as_zstr());
             }
-            let mut parent_buf = bun_paths::path_buffer_pool::get();
             for member in &self.members {
                 let mut parent = bun_paths::dirname(member.as_bytes());
                 while let Some(path) = parent {
-                    let path_z = bun_paths::resolve_path::z(path, &mut parent_buf);
-                    if bun_sys::rmdirat(&dir, path_z).is_err() {
+                    if bun_sys::rmdirat(&dir, &bun_paths::Path::from(path)).is_err() {
                         break;
                     }
                     parent = bun_paths::dirname(path);
@@ -4328,12 +4326,8 @@ impl MirrorDir<'_> {
         let Some(rel) = native_libs::mirror_relative_path(file.name, &mut rel_buf[..]) else {
             return false;
         };
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let path = bun_paths::resolve_path::join_string_buf_z::<bun_paths::platform::Auto>(
-            &mut path_buf[..],
-            &[self.name.as_bytes(), rel],
-        );
-        bun_sys::lstatat(self.tmpdir, path).is_ok_and(|st| {
+        let path = bun_paths::Path::join(&[self.name.as_bytes(), rel]);
+        bun_sys::lstatat(self.tmpdir, &path).is_ok_and(|st| {
             let size_ok = st.st_size as usize == file.contents.len();
             #[cfg(unix)]
             let ours = st.st_uid == self.owner && bun_sys::S::ISREG(st.st_mode as u32);
@@ -4366,14 +4360,17 @@ impl MirrorDir<'_> {
     /// `{tmpdir}/{name}/{rel}` into `out_buf`, leaving room for the NUL that
     /// `FFI::open` writes at `out_buf[len]`.
     fn path_of(&self, rel: &[u8], out_buf: &mut [u8]) -> Option<usize> {
-        let len =
-            bun_paths::resolve_path::join_abs_string_buf_checked::<bun_paths::platform::Auto>(
-                Fs::RealFS::tmpdir_path(),
-                out_buf,
-                &[self.name.as_bytes(), rel],
-            )?
-            .len();
-        (len + 1 < out_buf.len()).then_some(len)
+        let path = bun_paths::Path::resolve(&[
+            bun_core::top_level_dir(),
+            Fs::RealFS::tmpdir_path(),
+            self.name.as_bytes(),
+            rel,
+        ]);
+        let len = path.as_bytes().len();
+        (len + 1 < out_buf.len()).then(|| {
+            out_buf[..len].copy_from_slice(path.as_bytes());
+            len
+        })
     }
 }
 
@@ -4411,8 +4408,7 @@ impl<'a> MirrorSet<'a> {
         let Ok(tmp_name) = Fs::FileSystem::tmpname(b"tmp", &mut tmp_buf[..], self.hash) else {
             return false;
         };
-        let mut name_buf = bun_paths::path_buffer_pool::get();
-        let name = bun_paths::resolve_path::z(bun_paths::basename(rel), &mut name_buf);
+        let name = bun_paths::Path::from(bun_paths::basename(rel));
         let flags = bun_sys::O::WRONLY
             | bun_sys::O::CREAT
             | bun_sys::O::EXCL
@@ -4421,7 +4417,7 @@ impl<'a> MirrorSet<'a> {
         let written = bun_sys::File::openat(parent, tmp_name.as_bytes(), flags, 0o600)
             .and_then(|f| f.write_all(file.contents.as_bytes()))
             .is_ok();
-        if written && bun_sys::renameat(parent, tmp_name, parent, name).is_ok() {
+        if written && bun_sys::renameat(parent, tmp_name, parent, &name).is_ok() {
             return true;
         }
         let _ = bun_sys::unlinkat(parent, tmp_name);

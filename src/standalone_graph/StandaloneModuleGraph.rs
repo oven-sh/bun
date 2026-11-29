@@ -1804,9 +1804,8 @@ fn collect_native_library_set<'a>(
             continue;
         }
         let real_path = (!src_path.is_empty()).then(|| {
-            let mut z_buf = bun_paths::path_buffer_pool::get();
             let mut real_buf = bun_paths::path_buffer_pool::get();
-            Syscall::realpath(path::resolve_path::z(src_path, &mut z_buf), &mut real_buf)
+            Syscall::realpath(&bun_paths::Path::from(src_path), &mut real_buf)
                 .ok()
                 .map(<[u8]>::to_vec)
         });

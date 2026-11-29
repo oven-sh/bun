@@ -1415,13 +1415,8 @@ pub(crate) fn collect_compile_assets(
         }
         let mut dir_buf = bun_paths::path_buffer_pool::get();
         let dir_path = bun_sys::get_fd_path(dir, &mut dir_buf).ok()?;
-        let mut abs_buf = bun_paths::path_buffer_pool::get();
-        let abs = bun_paths::resolve_path::join_abs_string_buf::<bun_paths::platform::Auto>(
-            dir_path,
-            &mut abs_buf[..],
-            &[name],
-        );
-        Some(Box::from(abs))
+        let abs = bun_paths::Path::resolve(&[&*dir_path, name]);
+        Some(Box::from(abs.as_bytes()))
     };
     let mut push = |out: &mut Vec<options::OutputFile>,
                     asset: &[u8],
@@ -1540,7 +1535,7 @@ pub(crate) fn collect_compile_assets(
             let src_path = bun_standalone_graph::native_libs::is_shared_library_name(base)
                 .then(|| {
                     let mut real_buf = bun_paths::path_buffer_pool::get();
-                    bun_sys::realpath(asset_z, &mut real_buf)
+                    bun_sys::realpath(&bun_paths::Path::from(asset_trimmed), &mut real_buf)
                         .ok()
                         .map(Box::from)
                 })

@@ -1,10 +1,19 @@
 // The row of a loop is read in front of it off a field, and the loop calls a small function with a loop of its own over a field of the same or of another name.
 const first = JSON.parse('{"rows":[[1,2,3],[4,5,6]],"names":["a","bb"]}');
 const second = JSON.parse('{"rows":[[10,20,30],[40,50,60]],"names":["c","ddd"]}');
-function lengthsOfNames(h) { let t = 0; for (let j = 0; j < h.rows.length; j++) t += h.names[j].length; return t; }
-function sumOfRow(h, k) { let t = 0; for (let j = 0; j < h.rows[k].length; j++) t += h.rows[k][j]; return t; }
+function lengthsOfNames(h) {
+  let t = 0;
+  for (let j = 0; j < h.rows.length; j++) t += h.names[j].length;
+  return t;
+}
+function sumOfRow(h, k) {
+  let t = 0;
+  for (let j = 0; j < h.rows[k].length; j++) t += h.rows[k][j];
+  return t;
+}
 function behindManyValues(g, o, n) {
-  let s = 0, q = 0;
+  let s = 0,
+    q = 0;
   q += n * 1 + 0;
   q ^= n * 2 + 1;
   q ^= n * 3 + 2;

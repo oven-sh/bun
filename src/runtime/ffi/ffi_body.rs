@@ -668,7 +668,6 @@ impl CompileC {
 
         #[cfg(target_os = "macos")]
         {
-            let mut pathbuf = bun_paths::path_buffer_pool::get();
             'add_system_include_dir: {
                 let dirs_to_try: [&[u8]; 2] = [
                     env_var::SDKROOT.get().unwrap_or(b""),
@@ -678,23 +677,16 @@ impl CompileC {
                 ];
 
                 for sdkroot in dirs_to_try {
-                    if !sdkroot.is_empty() {
-                        let include_dir = path::resolve_path::join_abs_string_buf_z::<
-                            path::platform::Auto,
-                        >(
-                            sdkroot, pathbuf.as_mut_slice(), &[b"usr", b"include"]
-                        );
-                        if state.add_sys_include_path(include_dir).is_err() {
+                    // It can be the name of an SDK.
+                    if path::is_absolute(sdkroot) {
+                        let include_dir = path::Path::resolve(&[sdkroot, b"usr/include"]);
+                        if state.add_sys_include_path(&include_dir).is_err() {
                             global_this.throw(format_args!("TinyCC failed to add sysinclude path"));
                             return Err(crate::Error::JSError);
                         }
 
-                        let lib_dir = path::resolve_path::join_abs_string_buf_z::<
-                            path::platform::Auto,
-                        >(
-                            sdkroot, pathbuf.as_mut_slice(), &[b"usr", b"lib"]
-                        );
-                        if state.add_library_path(lib_dir).is_err() {
+                        let lib_dir = path::Path::resolve(&[sdkroot, b"usr/lib"]);
+                        if state.add_library_path(&lib_dir).is_err() {
                             global_this.throw(format_args!("TinyCC failed to add library path"));
                             return Err(crate::Error::JSError);
                         }
@@ -1035,10 +1027,11 @@ impl FFI {
             ));
         }
 
-        // SAFETY: already checked that symbols_object is an object
-        if let Some(val) = generate_symbols(global_this, &mut compile_c.symbols.map, unsafe {
-            &*symbols_object.get_object().unwrap()
-        })? {
+        if let Some(val) = generate_symbols(
+            global_this,
+            &mut compile_c.symbols.map,
+            symbols_object.get_object().unwrap(),
+        )? {
             return Err(global_this.throw_value(val));
         }
 
@@ -1394,8 +1387,6 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object` keeps it alive.
-        let obj = unsafe { &*obj };
         if let Some(val) = generate_symbols(global, &mut symbols, obj)? {
             // an error while validating symbols
             // keys/arg_types freed by Drop
@@ -1502,24 +1493,29 @@ impl FFI {
             return Ok(invalid_options_arg(global));
         };
 
-        let mut filepath_buf = bun_paths::path_buffer_pool::get();
+        let extracted;
         let name: &[u8] = 'brk: {
+            let ext: &[u8] = match () {
+                // Android shared libraries are `.so` (ELF, same as Linux/FreeBSD).
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+                () => b"so",
+                #[cfg(target_os = "macos")]
+                () => b"dylib",
+                #[cfg(windows)]
+                () => b"dll",
+                // No arm for other targets (e.g. wasm) — the match fails to
+                // compile there.
+            };
             // Extract a bunfs-embedded shared
             // library (added via `import lib from "./lib.so" with { type:
             // "file" }` and shipped through `bun build --compile`) to a real
-            // on-disk path, returning it; libc `dlopen(2)` can't see the
-            // bunfs virtual FS. The helper lives in `crate::jsc_hooks` — same
-            // crate, so a direct call.
+            // on-disk temp file, returning the tmpfile path; libc `dlopen(2)`
+            // can't see the bunfs virtual FS. The helper lives in
+            // `crate::jsc_hooks` — same crate, so a direct call.
             let _ = vm;
-            if let Some(len) = crate::jsc_hooks::resolve_embedded_file_to_buf(
-                name_slice,
-                &mut filepath_buf[..],
-            ) {
-                // NUL-terminate in place so `DynLib::open` can pass the slice
-                // to libc without copying. `resolve_*_to_buf` leaves room for
-                // the terminator, so `filepath_buf[len]` is in bounds.
-                filepath_buf[len] = 0;
-                break 'brk &filepath_buf[0..len];
+            if let Some(path) = crate::jsc_hooks::resolve_embedded_file(name_slice, ext) {
+                extracted = path;
+                break 'brk &extracted;
             }
 
             break 'brk name_slice;
@@ -1530,8 +1526,7 @@ impl FFI {
         }
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object_value` keeps it alive.
-        if let Some(val) = generate_symbols(global, &mut symbols, unsafe { &*object })? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1548,12 +1543,10 @@ impl FFI {
                 Ok(d) => break 'brk d,
                 Err(_) => {
                     // if that fails, try resolving the filepath relative to the current working directory
-                    let mut backup_buf = bun_paths::path_buffer_pool::get();
-                    let backup_name =
-                        Fs::FileSystem::get().abs_buf_checked(&[name], &mut backup_buf[..]);
-                    match backup_name.map(open) {
-                        Some(Ok(d)) => break 'brk d,
-                        Some(Err(_)) | None => {
+                    let cwd = Fs::FileSystem::get().top_level_dir();
+                    match open(&bun_resolver::resolve_keeping_sep(&[cwd, name])) {
+                        Ok(d) => break 'brk d,
+                        Err(_) => {
                             // Then, if that fails, report an error with the library name and system error
                             let dlerror_msg = get_dl_error();
 
@@ -1587,8 +1580,6 @@ impl FFI {
         let this_value = FFI::default().into_js_wrapper(global);
         let js_object = this_value.to_js();
         let _js_object_guard = js_object.protected();
-        // SAFETY: the struct is stored inline in the wrapper, which `this_value` keeps alive.
-        let lib = unsafe { this_value.payload_ptr().as_ref() };
 
         for function in symbols.values_mut() {
             let function_name = ZBox::from_bytes(function.base_name.as_bytes());
@@ -1636,6 +1627,7 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
+        let lib = this_value.payload_guard();
         lib.dylib.set(Some(dylib));
         lib.functions.set(symbols);
         js::symbols_value_set_cached(js_object, global, obj);
@@ -1658,8 +1650,7 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object_value` keeps it alive.
-        if let Some(val) = generate_symbols(global, &mut symbols, unsafe { &*object })? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1674,8 +1665,6 @@ impl FFI {
         let this_value = FFI::default().into_js_wrapper(global);
         let js_object = this_value.to_js();
         let _js_object_guard = js_object.protected();
-        // SAFETY: the struct is stored inline in the wrapper, which `this_value` keeps alive.
-        let lib = unsafe { this_value.payload_ptr().as_ref() };
 
         for function in symbols.values_mut() {
             let function_name = ZBox::from_bytes(function.base_name.as_bytes());
@@ -1712,7 +1701,7 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
-        lib.functions.set(symbols);
+        this_value.payload_guard().functions.set(symbols);
         js::symbols_value_set_cached(js_object, global, obj);
         Ok(js_object)
     }
@@ -2551,31 +2540,31 @@ impl CompilerRT {
         let offsets = Bun__FFI__offsets();
         state.define_symbols(&[
             (
-                "Bun_FFI_PointerOffsetToArgumentsList",
+                zstr!("Bun_FFI_PointerOffsetToArgumentsList"),
                 bun_jsc::sizes::BUN_FFI_POINTER_OFFSET_TO_ARGUMENTS_LIST as i64,
             ),
             (
-                "Bun_FFI_PointerOffsetToArgumentCountIncludingThis",
+                zstr!("Bun_FFI_PointerOffsetToArgumentCountIncludingThis"),
                 offsets.call_frame_argument_count_including_this_slot as i64,
             ),
             (
-                "JSArrayBufferView__offsetOfLength",
+                zstr!("JSArrayBufferView__offsetOfLength"),
                 offsets.js_array_buffer_view_offset_of_length as i64,
             ),
             (
-                "JSArrayBufferView__offsetOfVector",
+                zstr!("JSArrayBufferView__offsetOfVector"),
                 offsets.js_array_buffer_view_offset_of_vector as i64,
             ),
             (
-                "JSCell__offsetOfType",
+                zstr!("JSCell__offsetOfType"),
                 offsets.js_cell_offset_of_type as i64,
             ),
             (
-                "JSTypeArrayBufferViewMin",
+                zstr!("JSTypeArrayBufferViewMin"),
                 jsc::JSType::MIN_TYPED_ARRAY.0 as i64,
             ),
             (
-                "JSTypeArrayBufferViewMax",
+                zstr!("JSTypeArrayBufferViewMax"),
                 jsc::JSType::MAX_TYPED_ARRAY.0 as i64,
             ),
         ]);

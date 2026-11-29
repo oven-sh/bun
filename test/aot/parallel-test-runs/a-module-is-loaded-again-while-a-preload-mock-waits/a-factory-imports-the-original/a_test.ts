@@ -12,7 +12,10 @@ test("imports the mock", async () => {
 test("loads the original behind a reset", async () => {
   jest.resetModules();
   await say("mocked", async () => {
-    await mock.module("./middle", async () => ({ ...(await vi.importActual<object>("./middle")), middle: () => "own" }));
+    await mock.module("./middle", async () => ({
+      ...(await vi.importActual<object>("./middle")),
+      middle: () => "own",
+    }));
     return 1;
   });
   await say("middle", async () => (await import("./middle")).middle("text"));

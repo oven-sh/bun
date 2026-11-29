@@ -1,4 +1,4 @@
-import { jest, mock, test, vi } from "bun:test";
+import { jest, mock, test } from "bun:test";
 async function say(name: string, get: () => unknown) {
   try {
     console.log(name, await get());

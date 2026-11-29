@@ -75,7 +75,8 @@ pub struct Installer<'a> {
     /// when it's done.
     pub(crate) tasks_in_flight: &'a WaitGroup,
 
-    /// The entries that `Step::LinkPackage` has rid of planted links.
+    /// The entries that `Step::LinkPackage` has rid of planted links. Relaxed: besides the task of
+    /// an entry, only the main thread reads it, and not while that task runs.
     pub(crate) checked: Box<[AtomicBool]>,
 
     /// An `InstallMethod`.

@@ -3,48 +3,46 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 
 describe("hosted-git-info boundary conditions", () => {
-  test.each([{ description: "git with pound", dependency: "https://github.com/#" }])(
-    "handle $description",
-    async ({ description: _, dependency }) => {
-      using dir = tempDir("hosted-git-info-empty", {
-        "package.json": JSON.stringify({
-          name: "test",
-          dependencies: {
-            dependency,
-          },
-        }),
-      });
+  async function install(files: Record<string, string>, env: Record<string, string> = {}) {
+    using dir = tempDir("hosted-git-info-boundary", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "install"],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache"), ...env },
+      stderr: "pipe",
+      stdout: "ignore",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    return { stderr, exitCode };
+  }
 
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "install"],
-        cwd: String(dir),
-        env: bunEnv,
-        stderr: "pipe",
-        stdout: "pipe",
-      });
+  // A `#` directly after `github.com/` made the parser subtract from index 0: https://github.com/oven-sh/bun/pull/24561
+  // bun downloads this URL as a tarball, as written. Only a proxy can keep that request away from github.com.
+  test.concurrent("handle git with pound", async () => {
+    const requests: string[] = [];
+    await using proxy = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request) {
+        requests.push(`${request.method} ${request.url}`);
+        return new Response(null, { status: 404 });
+      },
+    });
+    const url = `http://127.0.0.1:${proxy.port}`;
 
-      const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const { stderr, exitCode } = await install(
+      { "package.json": JSON.stringify({ name: "test", dependencies: { dependency: "https://github.com/#" } }) },
+      { http_proxy: url, HTTP_PROXY: url, https_proxy: url, HTTPS_PROXY: url, no_proxy: "", NO_PROXY: "" },
+    );
 
-      expect(stderr).not.toContain("panic");
-    },
-  );
+    expect(stderr).toContain("error: ProxyConnectFailed (404) downloading tarball dependency@https://github.com/#");
+    expect(requests).toEqual(["CONNECT github.com:443"]);
+    expect(exitCode).toBe(1);
+  });
 
   // A shortcut with nothing after the colon parses to an empty user, project and committish.
   // The expected output is what a release build prints for these specs.
   describe("shortcut with nothing after the colon", () => {
-    async function install(files: Record<string, string>, env: Record<string, string> = {}) {
-      using dir = tempDir("hosted-git-info-empty-shortcut", files);
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "install"],
-        cwd: String(dir),
-        env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache"), ...env },
-        stderr: "pipe",
-        stdout: "ignore",
-      });
-      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-      return { stderr, exitCode };
-    }
-
     // No package has one of these names, so the overrides apply to nothing and the install is empty.
     test.concurrent("override values of all five providers", async () => {
       const { stderr, exitCode } = await install({

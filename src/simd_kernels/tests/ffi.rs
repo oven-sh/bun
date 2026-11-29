@@ -1,8 +1,10 @@
 //! What C++ calls, and the functions next to it, against plain loops on each target that the CPU has.
+#![feature(core_io_borrowed_buf)]
 
 use bun_simd::target::{Target, reset_cpu, set_cpu};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::io::BorrowedBuf;
 
 const ROUNDS: usize = if cfg!(miri) { 2 } else { 2000 };
 const LONGEST: usize = if cfg!(miri) { 90 } else { 700 };
@@ -375,9 +377,24 @@ fn check_utf16(text: &[u16]) {
             .copied()
             .eq(narrow)
     );
-    let mut to = vec![7; text.len()];
-    bun_simd_kernels::copy_u16_to_u8(text, &mut to);
-    assert!(to.iter().copied().eq(text.iter().map(|&c| c as u8)));
+    check_low_bytes(text, text.len() % 3);
+}
+
+fn check_low_bytes(text: &[u16], before: usize) {
+    let low: Vec<u8> = text.iter().map(|&c| c as u8).collect();
+    let mut room = Box::new_uninit_slice(text.len());
+    let mut to = BorrowedBuf::from(&mut *room);
+    bun_simd_kernels::copy_u16_to_u8(text, to.unfilled());
+    assert_eq!(to.filled(), low);
+
+    // A byte that is left out stays wrong.
+    let wrong: Vec<u8> = low.iter().map(|&it| !it).collect();
+    let mut room = [&vec![0; before], &wrong, &[7; 64][..]].concat();
+    let mut to = BorrowedBuf::from(&mut *room);
+    to.unfilled().append(&vec![1; before]);
+    bun_simd_kernels::copy_u16_to_u8(text, to.unfilled());
+    assert_eq!(to.len(), before + text.len());
+    assert_eq!(room, [&vec![1; before], &low, &[7; 64][..]].concat());
 }
 
 fn check_hex(bytes: &[u8], spoiled: usize) {
@@ -868,6 +885,22 @@ fn check_swaps_across_pages() {
     }
 }
 
+fn check_low_bytes_across_pages() {
+    let text: Vec<u16> = (0..130).map(|at| 0x180 + at * 0x100 + at % 0x70).collect();
+    let mut data = vec![7; 3 * 4096];
+    let page = 4096 + data.as_ptr().addr().wrapping_neg() % 4096;
+    for len in 0..text.len() {
+        let low: Vec<u8> = text[..len].iter().map(|&c| c as u8).collect();
+        for end in page - 9..page + 73 {
+            let near = &mut data[end - len - 64..end + 64];
+            let mut to = BorrowedBuf::from(&mut near[64..][..len]);
+            bun_simd_kernels::copy_u16_to_u8(&text[..len], to.unfilled());
+            assert_eq!(near, [&[7; 64][..], &low, &[7; 64]].concat());
+            near.fill(7);
+        }
+    }
+}
+
 /// Nothing panics, and the results are in range.
 fn check_race(random: &mut Random) {
     let atomic = |text: Box<[u8]>| -> Vec<AtomicU8> { text.iter().map(|&it| it.into()).collect() };
@@ -932,6 +965,7 @@ fn on_each_target() {
         if !cfg!(miri) {
             check_edges();
             check_swaps_across_pages();
+            check_low_bytes_across_pages();
             check_one_unit();
             check_sequences(&mut random);
         }
@@ -977,6 +1011,11 @@ fn on_each_target() {
             if round % 10 == 0 {
                 check_race(&mut random);
             }
+        }
+        for len in 0..if cfg!(miri) { 50 } else { 300 } {
+            let text: Vec<u16> = (0..=len).map(|_| random.below(1 << 16) as u16).collect();
+            check_low_bytes(&text[1..], random.below(64));
+            check_low_bytes(&vec![u16::MAX; len], 1);
         }
         for at in (0..if cfg!(miri) { 0 } else { 1500 }).step_by(7) {
             let mut far = vec![b'a'; 1500 + at % 64];

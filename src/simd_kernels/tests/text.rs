@@ -1,8 +1,10 @@
 //! The searches, paths, scanners and packed words against plain loops, on each target that the CPU has.
+#![feature(core_io_borrowed_buf)]
 
 use bun_simd::target::{Target, reset_cpu, set_cpu};
 use bun_simd_kernels::*;
 use core::mem::MaybeUninit;
+use std::io::BorrowedBuf;
 
 const LONGEST: usize = if cfg!(miri) { 170 } else { 600 };
 const STEP: usize = if cfg!(miri) { 83 } else { 1 };
@@ -284,7 +286,12 @@ fn check_refusals() {
     panics(|| _ = pack_words(&[[0; 4]; 2], &mut [0; 2], &mut [0; 31]));
     panics(|| _ = unpack_words(&[0; 2], &[0; 32], &mut [[MaybeUninit::new(0); 4]; 1]));
     panics(|| encode_hex_lower(&[0; 40], &mut [0; 79]));
-    panics(|| copy_u16_to_u8(&[0; 40], &mut [0; 39]));
+    panics(|| {
+        let mut room = [0; 40];
+        let mut to = BorrowedBuf::from(&mut room[..]);
+        to.unfilled().append(&[0]);
+        copy_u16_to_u8(&[0; 40], to.unfilled());
+    });
     panics(|| fill_with_skip_mask([1; 4], &mut [0; 39], &[0; 40], false));
     #[cfg(debug_assertions)]
     panics(|| {

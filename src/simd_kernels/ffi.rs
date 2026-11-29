@@ -8,7 +8,7 @@ use core::{mem::MaybeUninit, slice, sync::atomic::AtomicU8};
 
 /// # Safety
 /// `len` values at `ptr` are initialized and aligned, and only change if `T` allows that.
-/// If it does, `ptr` doesn't come from a shared reference to a type that doesn't.
+/// If the result is stored to, `ptr` doesn't come from a shared reference to a type that doesn't.
 #[inline(always)]
 pub(super) unsafe fn values<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     if len == 0 {
@@ -153,7 +153,7 @@ macro_rules! substrings {
             needle: *const u8,
             needle_len: usize,
         ) -> usize {
-            // SAFETY: as many units of a buffer, as atomic bytes.
+            // SAFETY: as many units of a buffer or a string, as atomic bytes. Searches do not store.
             let (haystack, needle) = unsafe {
                 (values(haystack.cast(), haystack_len), values(needle.cast(), needle_len))
             };

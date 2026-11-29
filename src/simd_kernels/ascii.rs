@@ -3,6 +3,7 @@
 use super::near::first_near;
 use bun_simd::prelude::*;
 use core::mem::MaybeUninit;
+use std::io::BorrowedCursor;
 
 /// ESC, the C1 introducers, and C1 ST.
 #[simd]
@@ -169,7 +170,7 @@ fn copy_ascii(from: &[u8], to: &mut [u8]) -> usize {
 }
 
 #[kernel]
-fn truncate(input: &[u16], output: &mut [u8]) {
+fn truncate(input: &[u16], output: &mut [MaybeUninit<u8>]) {
     let output = &mut output[..input.len()];
     let n = u8xN::LANES;
     if input.len() < n / 2 {
@@ -193,9 +194,19 @@ pub fn copy_ascii_prefix(from: &[u8], to: &mut [u8]) -> usize {
     copy_ascii(from, to)
 }
 
-/// The lower byte of each unit. Panics if `to` is too short.
-pub fn copy_u16_to_u8(from: &[u16], to: &mut [u8]) {
+/// Keeps the kernel in this crate.
+fn truncate_any(from: &[u16], to: &mut [MaybeUninit<u8>]) {
     if !from.is_empty() {
         truncate(from, to)
     }
+}
+
+/// Appends the lower byte of each unit. Panics if `to` is too short.
+#[inline(always)]
+#[allow(unsafe_code)]
+pub fn copy_u16_to_u8(from: &[u16], mut to: BorrowedCursor<'_, u8>) {
+    // SAFETY: the kernel stores nothing but lanes.
+    truncate_any(from, unsafe { to.as_mut() });
+    // SAFETY: it has stored a lane for each unit from the start on, or panicked.
+    unsafe { to.advance(from.len()) };
 }

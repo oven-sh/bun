@@ -1,5 +1,6 @@
 //! Vector kernels for text, which many crates and C++ call. Those of a codec are in its crate.
 #![cfg_attr(any(target_os = "linux", target_os = "android"), feature(linkage))]
+#![feature(core_io_borrowed_buf)]
 #![deny(unsafe_code)]
 
 // Bytes, paths and scanners.

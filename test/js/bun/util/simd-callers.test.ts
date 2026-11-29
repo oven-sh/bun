@@ -467,7 +467,11 @@ describe.each([
 it("latin1 of 16-bit strings", () => {
   for (const n of LENGTHS) {
     const from = bytes(n);
-    expect(Buffer.from(String.fromCharCode(...[...from].map(it => it * 257)), "latin1")).toEqual(from);
+    const text = String.fromCharCode(...[...from].map(it => it * 257));
+    expect(Buffer.from(text, "latin1")).toEqual(from);
+    const into = Buffer.alloc(n + 65, 7);
+    expect(into.write(text, 1, "latin1")).toBe(n);
+    expect(into).toEqual(Buffer.concat([Buffer.of(7), from, Buffer.alloc(64, 7)]));
   }
 });
 

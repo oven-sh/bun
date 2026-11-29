@@ -426,6 +426,8 @@ impl Inner {
     }
 
     fn read_inline(self: &Rc<Self>, available: usize, max_len: usize) {
+        // The rest fits in the pipe, so a blocked writer goes on while this chunk is processed.
+        let max_len = max_len.min(LARGE_READ_SIZE.max(available.saturating_sub(LARGE_READ_SIZE)));
         let mut buffer = self.state.acquire_buffer_with_hint(available, max_len);
         let result = named_pipe::read(self.handle.raw(), &mut buffer, max_len);
         let had_unread_data = self.has_unread_data.replace(buffer.len() < available);

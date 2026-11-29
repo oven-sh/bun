@@ -146,8 +146,7 @@ impl Drop for FileSink {
     fn drop(&mut self) {
         LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
         self.release_pipe_with(ReadableSinkController::detach_dropped_sink);
-        if let Some(global) = self.js_global() {
-            let vm = global.bun_vm();
+        if let Some(vm) = self.js_vm() {
             AutoFlusher::unregister_deferred_microtask_with_type::<Self>(self, vm);
         }
     }
@@ -443,11 +442,10 @@ impl FileSink {
     }
 
     fn settle_stream_done(&self) {
-        let Some(promise) = self.pipe.get().take_done() else {
+        let promise = self.pipe.get().take_done();
+        let Some(promise) = promise.as_promise() else {
             return;
         };
-        // SAFETY: `take_done` returned a live `JSPromise` cell; the stack keeps it alive for this call.
-        let promise = unsafe { &mut *promise };
         let _keep = bun_jsc::EnsureStillAlive(promise.to_js());
         let Some(global) = self.js_global() else {
             return;
@@ -692,13 +690,8 @@ impl FileSink {
     #[inline]
     fn js_global(&self) -> Option<&JSGlobalObject> {
         let p = self.event_loop_handle.global_object();
-        if p.is_null() {
-            return None;
-        }
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST handle — safe
-        // `*mut → &` via `opaque_deref` (non-null checked above; the global
-        // is owned by the VM and outlives this sink).
-        Some(bun_opaque::opaque_deref(p.cast::<JSGlobalObject>()))
+        // SAFETY: null, or the loop's copy of the VM's global: live until teardown or an isolation swap.
+        unsafe { p.cast::<JSGlobalObject>().as_ref() }
     }
 
     /// `EventLoopHandle::bun_vm()` returns an erased `*mut ()`; recover the

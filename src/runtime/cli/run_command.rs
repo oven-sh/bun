@@ -1495,8 +1495,6 @@ impl Run<'_> {
         match loaded {
             None => {}
             Some(Ok(promise)) => {
-                // SAFETY: `promise` is a live GC cell returned by the module loader.
-                let promise = unsafe { &mut *promise };
                 if promise.status() == PromiseStatus::Rejected {
                     let result = promise.result(vm.jsc_vm());
                     // A CJS entry runs synchronously in Node, so its top-level

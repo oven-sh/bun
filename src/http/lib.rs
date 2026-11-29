@@ -640,7 +640,7 @@ trait SocketTimeout {
 // The heavy `impl HTTPClient` (socket dispatch / state machine) remains
 // gated below until the missing
 // `bun_uws::NewSocketHandler` methods (`ext`/`timeout`/`raw_write`/`flush`/
-// `shutdown`/`connect_group`/…) land.
+// `shutdown`/…) land.
 
 use bun_url::URL;
 pub use bun_url::strip_ipv6_brackets;
@@ -847,7 +847,7 @@ pub(crate) fn http_thread() -> &'static mut HTTPThread {
 // TODO: this needs to be freed when Worker Threads are implemented
 // HTTP-thread-only; `RacyCell` is the alias-safe static cell.
 pub(crate) static SOCKET_ASYNC_HTTP_ABORT_TRACKER: bun_core::RacyCell<
-    Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocket>>,
+    Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocketCell>>,
 > = bun_core::RacyCell::new(None);
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1100,7 +1100,7 @@ pub fn configure_http_client_with_alpn(
 // ── EntryList column accessors ──────────────────────────────────────────
 use bun_http_types::ETag::HeaderEntryColumns;
 
-impl<const SSL: bool> SocketTimeout for HttpSocket<SSL> {
+impl<const SSL: bool> SocketTimeout for HttpSocket<'_, SSL> {
     fn set_timeout(&self, seconds: c_uint) {
         // See `HTTPContext::take_request`.
         debug_assert!(!matches!(self.socket, uws::InternalSocket::Connecting(_)));
@@ -1115,7 +1115,7 @@ impl<const SSL: bool> SocketTimeout for HttpSocket<SSL> {
 /// `*mut` API imposed, now centralized here so 5 call sites drop their
 /// `unsafe` block).
 #[inline]
-fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocket> {
+fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocketCell> {
     // SAFETY: same single-thread invariant as http_thread(). Every call site
     // is a per-statement reborrow (audited in r3); no two `&mut` overlap.
     unsafe { (*SOCKET_ASYNC_HTTP_ABORT_TRACKER.get()).get_or_insert_with(ArrayHashMap::new) }
@@ -1136,7 +1136,7 @@ fn unregister_abort_tracker_for_socket(socket: uws::InternalSocket) {
     let tracker = abort_tracker();
     let mut i = 0usize;
     while i < tracker.count() {
-        if *tracker.values()[i].socket() == socket {
+        if *tracker.values()[i].get().socket() == socket {
             let _ = tracker.swap_remove_at(i);
         } else {
             i += 1;
@@ -1684,12 +1684,9 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) {
         if self.signals.aborted.is_some() {
-            let any = if IS_SSL {
-                uws::AnySocket::SocketTls(uws::SocketTLS::from_any(socket.socket))
-            } else {
-                uws::AnySocket::SocketTcp(uws::SocketTCP::from_any(socket.socket))
-            };
-            // SAFETY: HTTP-thread only; per-statement reborrow.
+            // SAFETY: `on_open` replaces a connecting socket. The request leaves the tracker with
+            // its socket; `unregister_abort_tracker_for_socket` is the backstop.
+            let any = unsafe { uws::AnySocketCell::new(socket) };
             let _ = abort_tracker().put(self.async_http_id, any);
         }
     }
@@ -1964,7 +1961,9 @@ impl<'a> HTTPClient<'a> {
                 // unified here, so rebuild from the InternalSocket.
                 let tls_socket = uws::SocketTLS::from_any(socket.socket);
                 let ctx = self.get_ssl_ctx::<true>();
-                let session = h2::ClientSession::create(ctx, tls_socket, self);
+                // SAFETY: only the registry or the pool stores the session, and lets go of it when the socket closes.
+                let cell = unsafe { uws::SocketCell::new(tls_socket) };
+                let session = h2::ClientSession::create(ctx, cell, self);
                 GenHttpContext::<true>::tag_as_h2(tls_socket, session.as_ptr());
                 self.resolve_pending_h2(PendingH2Resolution::H2(&session));
                 Self::ssl_ctx_mut(ctx).register_h2(session);

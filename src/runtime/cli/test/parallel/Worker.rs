@@ -15,6 +15,8 @@ use bun_io::{BufferedReader, IoEvent, Owner, PollTag};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_spawn::RusageFields as _;
 
+use bun_uws_sys::thunk::ExtSlot;
+
 use super::channel::Channel;
 use super::frame::{self, Frame};
 
@@ -169,7 +171,9 @@ impl Worker {
                     .map_err(|_| crate::Error::PipeStartFailed)?;
             }
         }
-        if !ipc_pipe.is_some_and(|end| this.ipc.adopt_exclusive(coord.vm, end)) {
+        // SAFETY: the workers are a slice that does not move, and a new channel closes its socket when it drops.
+        let channel = unsafe { ExtSlot::new(&this.ipc) };
+        if !ipc_pipe.is_some_and(|end| Channel::adopt_exclusive(channel, coord.vm, end)) {
             return Err(crate::Error::ChannelAdoptFailed);
         }
 

@@ -239,13 +239,6 @@ impl From<bun_sys::Error> for Error {
     }
 }
 
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
-    }
-}
-
 impl From<bun_uws::ssl_wrapper::InitError> for Error {
     #[inline]
     fn from(e: bun_uws::ssl_wrapper::InitError) -> Self {

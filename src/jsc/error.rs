@@ -52,8 +52,6 @@ pub enum Error {
     MissingDebugInfo,
     #[error("EndOfFile")]
     EndOfFile,
-    #[error("FailedToOpenSocket")]
-    FailedToOpenSocket,
     #[error(transparent)]
     Sys(#[from] bun_errno::SystemErrno),
     #[error(transparent)]
@@ -110,7 +108,6 @@ impl Error {
             Self::ThreadSpawnFailed => "ThreadSpawnFailed",
             Self::MissingDebugInfo => "MissingDebugInfo",
             Self::EndOfFile => "EndOfFile",
-            Self::FailedToOpenSocket => "FailedToOpenSocket",
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),
@@ -144,13 +141,6 @@ impl From<bun_sys::Error> for Error {
     #[inline]
     fn from(e: bun_sys::Error) -> Self {
         Self::Sys(e.into())
-    }
-}
-
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
     }
 }
 

@@ -15,6 +15,8 @@ use bun_resolver::fs::FileSystem;
 use bun_sys::Fd;
 use bun_test_schedule::{Schedule, Steal, TestFile};
 
+use bun_uws_sys::thunk::ExtSlot;
+
 use super::aggregate;
 use super::channel::Channel;
 use super::coordinator::{Coordinator, abort_handler};
@@ -536,10 +538,10 @@ impl RunningFile {
 fn run_files(
     reporter: &'static CommandLineReporter,
     vm: &VirtualMachine,
-    link: &CoordinatorLink,
+    link: &'static CoordinatorLink,
 ) -> u32 {
     let end = bun_sys::File::from_fd(Fd::from_crt(3));
-    if !link.channel.adopt(vm, end) {
+    if !Channel::adopt(ExtSlot::from(&link.channel), vm, end) {
         bun_core::pretty_errorln!("<red>error<r>: test worker failed to adopt IPC fd");
         Global::exit(1);
     }

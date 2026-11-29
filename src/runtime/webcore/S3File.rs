@@ -453,7 +453,7 @@ pub(crate) fn get_presign_url_from(
     };
     // `Blob.global_this` is the JSGlobalObject the blob was created with; live for VM lifetime.
     bun_string_jsc::create_utf8_for_js(
-        this.global_this().expect("Blob.global_this set"),
+        &this.global_this().expect("Blob.global_this set"),
         &result.url,
     )
 }

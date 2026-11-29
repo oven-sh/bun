@@ -111,7 +111,7 @@ __attribute__((always_inline)) void us_socket_timeout(struct us_socket_t *s, uns
 }
 
 void us_connecting_socket_timeout(struct us_connecting_socket_t *c, unsigned int seconds) {
-    if (seconds) {
+    if (seconds && c->group) {
         c->timeout = ((unsigned int)c->group->timestamp + ((seconds + 3) >> 2)) % 240;
     } else {
         c->timeout = 255;
@@ -127,7 +127,7 @@ __attribute__((always_inline)) void us_socket_long_timeout(struct us_socket_t *s
 }
 
 void us_connecting_socket_long_timeout(struct us_connecting_socket_t *c, unsigned int minutes) {
-    if (minutes) {
+    if (minutes && c->group) {
         c->long_timeout = ((unsigned int)c->group->long_timestamp + minutes) % 240;
     } else {
         c->long_timeout = 255;

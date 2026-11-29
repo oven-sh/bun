@@ -530,12 +530,12 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
 }
 
 /// `loadPreloads()` — runs `--preload` scripts. Returns the first rejected
-/// preload promise if any, else null.
+/// preload promise if any.
 ///
 /// Error mapping: resolver `Failure` returns the resolver error,
 /// `NotFound` returns `error.ModuleNotFound`,
 /// `JSModuleLoader.import` throwing returns a rejected promise.
-fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPromise> {
+fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternalPromise>> {
     // ── is_in_preload guard ─────────────────────────────────────────────
     let global = vm.global();
     vm.is_in_preload.set(true);
@@ -631,25 +631,20 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPro
             unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
             bun_core::StringView::from_bytes(path_text)
         };
-        // Note: use `import_ptr` (not `import`) so the `*mut` we store in
-        // `pending_internal_promise` keeps the FFI's mutable provenance instead
-        // of being laundered through `&JSInternalPromise -> *const -> *mut`
-        // (UB to write through under Stacked Borrows).
-        let promise: *mut JSInternalPromise = match JSModuleLoader::import_ptr(global, &module_name)
-        {
-            Ok(p) => p.as_ptr(),
+        let promise = match JSModuleLoader::import(global, &module_name) {
+            Ok(p) => p,
             // Report a preload that fails to resolve the same way as one that fails to load.
             Err(err) => {
                 let rejected =
                     JSInternalPromise::rejected_promise_with_caught_exception(global, err)?;
                 // The caller reports the error, so don't also report it as an unhandled rejection.
                 rejected.set_handled();
-                return Ok(ptr::from_mut(rejected));
+                return Ok(Some(rejected));
             }
         };
 
         vm.set_pending_internal_promise(Some(promise));
-        let _protected = JSValue::from_cell(promise).protected();
+        let _protected = promise.to_js().protected();
 
         // ── wait ────────────────────────────────────────────────────────
         if crate::test_runner::jest::Jest::runner().is_some() {
@@ -658,20 +653,19 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPro
                 bun_core::fmt::format_json_string_latin1(preload_slice),
             ));
             if let Some(rejected) = never_loads {
-                return Ok(rejected);
+                return Ok(Some(rejected));
             }
         } else {
-            let _ = vm.wait_for_promise(AnyPromise::Internal(promise));
+            let _ = vm.wait_for_promise(AnyPromise(promise));
         }
 
-        // SAFETY: `promise` is a live (still-protected) JSC heap cell.
-        if unsafe { &*promise }.status() == PromiseStatus::Rejected {
-            return Ok(promise);
+        if promise.status() == PromiseStatus::Rejected {
+            return Ok(Some(promise));
         }
         // A stop was requested (worker terminate()/exit) while it loaded: the
         // caller checks the same and shuts down; load nothing more.
         if !vm.script_allowed() {
-            return Ok(core::ptr::null_mut());
+            return Ok(None);
         }
         // `_protected` drops here → unprotect.
     }
@@ -699,7 +693,7 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPro
         }
     }
 
-    Ok(ptr::null_mut())
+    Ok(None)
 }
 
 /// `ensureDebugger(block_until_connected)` — no-op when no debugger.
@@ -909,7 +903,7 @@ fn print_exception(
 
     let global = vm_ref.global();
 
-    if let Some(exception) = value.as_exception(vm_ref.jsc_vm.get()) {
+    if let Some(exception) = value.as_exception(vm_ref.jsc_vm()) {
         // SAFETY: `as_exception` returned a live `*mut Exception` owned by the
         // JSC heap; we only read through it for the duration of this call.
         let exception = unsafe { &*exception };
@@ -1342,7 +1336,7 @@ fn stop_active_handles(vm: &VirtualMachine, reason: bun_jsc::StopReason) -> Swee
 /// Returns `next_test_id` advanced past every ID assigned (the caller writes
 /// it back into `TestReporterAgent::next_test_id`).
 fn retroactively_report_discovered_tests(
-    agent: &mut bun_jsc::debugger::TestReporterHandle,
+    agent: &bun_jsc::debugger::TestReporterHandle,
     next_test_id: i32,
 ) -> i32 {
     use crate::test_runner::bun_test::{Phase, ScopeId, TestScheduleEntry, clone_active_strong};

@@ -656,8 +656,6 @@ impl Cmd {
 
         match redirect {
             ast::Redirect::JsBuf(val) => {
-                // Safe accessor — single `unsafe` deref lives in
-                // `Interpreter::global_this_ref`.
                 let global = interp
                     .global_this_ref()
                     .expect("JS values not allowed in this context");

@@ -2611,6 +2611,77 @@ it("upgradeTLS() throws when an option getter re-enters upgradeTLS on the same s
   expect(exitCode).toBe(0);
 });
 
+describe.concurrent("upgradeTLS() pair", () => {
+  async function run(script: string) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const { once } = require("node:events");
+          const { TLSSocket } = require("node:tls");
+
+          const hostname = "127.0.0.1";
+          const quiet = { data() {}, error() {}, close() {}, connectError() {} };
+          const echo = Bun.listen({
+            hostname,
+            port: 0,
+            tls: ${JSON.stringify(tls)},
+            socket: { ...quiet, data: (socket, data) => void socket.write(data) },
+          });
+          const upgrade = (socket, handlers) =>
+            socket.upgradeTLS({ tls: { rejectUnauthorized: false }, socket: { ...quiet, ...handlers } });
+
+          async function establishedPair(handlers) {
+            const handshake = Promise.withResolvers();
+            const plain = await Bun.connect({ hostname, port: echo.port, socket: quiet });
+            const pair = upgrade(plain, { ...handlers, handshake: handshake.resolve });
+            await handshake.promise;
+            return pair;
+          }
+          async function connectWithHandle(handle) {
+            const socket = new TLSSocket();
+            socket._handle = handle;
+            socket.connect({ host: hostname, port: echo.port, rejectUnauthorized: false });
+            await once(socket, "secureConnect");
+          }
+          const print = socket => console.log(socket.readyState, socket.remotePort === echo.port, socket.write("x"));
+
+          ${script}
+          process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it("node:tls connect() with the TLS half as its handle detaches the raw half", async () => {
+    expect(
+      await run(`
+        const [raw, secure] = await establishedPair();
+        await connectWithHandle(secure);
+        print(raw);
+      `),
+    ).toEqual({ stdout: "-1 false -1\n", stderr: "", exitCode: 0 });
+  });
+
+  it("node:tls connect() with the raw half as its handle leaves the TLS half connected", async () => {
+    expect(
+      await run(`
+        const echoed = Promise.withResolvers();
+        const [raw, secure] = await establishedPair({ data: (_, data) => echoed.resolve(String(data)) });
+        await connectWithHandle(raw);
+        print(secure);
+        if (secure.readyState === 1) console.log(await echoed.promise);
+      `),
+    ).toEqual({ stdout: "1 true 1\nx\n", stderr: "", exitCode: 0 });
+  });
+});
+
 it("node:net connect() reusing a server-accepted handle keeps the listener's handlers working", async () => {
   // A Bun.listen()-accepted socket wrapper does not own its handlers — they
   // live inside the listener. Reusing such a wrapper as the handle for an

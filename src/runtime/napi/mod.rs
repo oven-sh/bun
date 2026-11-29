@@ -19,7 +19,7 @@ mod uv_windows;
 
 // ─── compiling free items ────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `struct napi_env__` from napi.h
     pub(crate) struct NapiEnv;
 }

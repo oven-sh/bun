@@ -1,7 +1,7 @@
 import { heapStats, jscDescribe } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir } from "harness";
-import { existsSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
 import { builtinModules, isBuiltin } from "node:module";
 import { totalmem } from "node:os";
 import path from "node:path";
@@ -2689,7 +2689,7 @@ describe.concurrent("a database that is open at exit", () => {
       "a read-only database and a writable bun:sqlite Database",
       [readOnly, `new (require("bun:sqlite").Database)("exit.db")`],
     ],
-  ])("the last process with %s leaves no WAL", async (_, [first, second]) => {
+  ])("the last process with %s checkpoints the WAL", async (_, [first, second]) => {
     using dir = tempDir("node-sqlite-exit-last", {});
     const file = path.join(String(dir), "exit.db");
     {
@@ -2714,7 +2714,10 @@ describe.concurrent("a database that is open at exit", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1,1 true\n", stderr: expect.any(String), exitCode: 0 });
     expect(existsSync(file + "-wal") ? statSync(file + "-wal").size : 0).toBe(0);
-    using verify = new DatabaseSync(file, { readOnly: true });
+    // A copy of the database file, without the WAL, has the row.
+    const alone = path.join(String(dir), "alone.db");
+    copyFileSync(file, alone);
+    using verify = new DatabaseSync(alone);
     expect(verify.prepare("SELECT x FROM t").all()).toEqual([{ x: 1 }]);
   });
 

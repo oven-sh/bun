@@ -3,7 +3,17 @@ import * as internalForTesting from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { constants, Database, SQLiteError } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
+import {
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "fs";
 import {
   bunEnv,
   bunExe,
@@ -3587,7 +3597,7 @@ describe.concurrent("a connection that is open at exit", () => {
   it.each([
     ["a writable and then a read-only", [false, true]],
     ["a read-only and then a writable", [true, false]],
-  ])("the last process with %s Database leaves no WAL", async (_, readonly) => {
+  ])("the last process with %s Database checkpoints the WAL", async (_, readonly) => {
     using dir = tempDir("sqlite-exit-last", {});
     const file = path.join(String(dir), "x.sqlite");
     {
@@ -3613,9 +3623,13 @@ describe.concurrent("a connection that is open at exit", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1,1 true\n", stderr: "", exitCode: 0 });
-    expect(existsSync(file + "-wal") ? statSync(file + "-wal").size : 0).toBe(0);
-    using db = new Database(file, { readonly: true });
+    // A copy of the database file, without the WAL, has the row.
+    const alone = path.join(String(dir), "alone.sqlite");
+    copyFileSync(file, alone);
+    using db = new Database(alone);
     expect(db.query("SELECT * FROM t").all()).toEqual([{ a: 1 }]);
+    // The system SQLite of macOS keeps the WAL file after the last close, and does not always empty it.
+    if (!isMacOS) expect(existsSync(file + "-wal") ? statSync(file + "-wal").size : 0).toBe(0);
   });
 
   // Without a WAL, the commit of a write that is under way needs every reader out of the file. The exit does not

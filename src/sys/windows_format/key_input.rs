@@ -104,12 +104,6 @@ pub struct Utf16Decoder {
 }
 
 impl Utf16Decoder {
-    pub const fn new() -> Self {
-        Self {
-            high_surrogate: None,
-        }
-    }
-
     pub fn push(&mut self, unit: u16, out: &mut Vec<u8>) {
         let pending_surrogate = self.high_surrogate.take();
         let is_high_surrogate = bun_core::strings::u16_is_lead(unit);
@@ -172,7 +166,7 @@ mod tests {
     }
 
     fn translate_all(records: &[InputRecord]) -> Vec<u8> {
-        let mut decoder = Utf16Decoder::new();
+        let mut decoder = Utf16Decoder::default();
         let mut out = Vec::new();
         for record in records {
             translate(record, &mut decoder, &mut out);

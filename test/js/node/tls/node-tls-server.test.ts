@@ -729,6 +729,25 @@ it("destroying the socket from inside SNICallback or ALPNCallback does not crash
   expect(true).toBe(true);
 });
 
+it("a handle terminated inside ALPNCallback does not dial until it has closed", async () => {
+  const failed = Promise.withResolvers<NodeJS.ErrnoException>();
+  await using server = tls.createServer({
+    ...COMMON_CERT,
+    ALPNCallback(this: any, { protocols }: { protocols: string[] }) {
+      this.on("error", failed.resolve);
+      this._handle.terminate();
+      this.connect(options);
+      return protocols[0];
+    },
+  });
+  server.on("tlsClientError", () => {});
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const options = { port: (server.address() as AddressInfo).port, host: "127.0.0.1", rejectUnauthorized: false };
+  const client = tls.connect({ ...options, ALPNProtocols: ["x/1"] }).on("error", () => {});
+  expect((await failed.promise).code).toBe("EISCONN");
+  client.destroy();
+});
+
 describe.each(["TLSv1.3", "TLSv1.2"])("an ALPNCallback over a Duplex can drop its connection (%s)", maxVersion => {
   it.concurrent.each([
     ["emit", 'server.emit("connection", duplex)'],

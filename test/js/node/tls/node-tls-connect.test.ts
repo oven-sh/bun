@@ -3093,6 +3093,33 @@ it("delivers 'session' even when the data handler destroys the socket immediatel
   await once(server, "close");
 });
 
+it("connect() from a 'session' listener drops the other tickets of the connection it leaves", async () => {
+  await using first = tls.createServer({ ...COMMON_CERT_ }, socket => socket.on("error", () => {}).write("first"));
+  await using second = tls.createServer({ ...COMMON_CERT_ }, socket => socket.on("error", () => {}).write("second"));
+  const [from, to] = await Promise.all(
+    [first, second].map(async server => {
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      return { port: (server.address() as AddressInfo).port, host: "127.0.0.1", rejectUnauthorized: false };
+    }),
+  );
+
+  const events: string[] = [];
+  const client = tlsConnect(from);
+  client.on("secureConnect", () => events.push("secureConnect"));
+  client.on("session", () => events.push("session"));
+  client.once("session", () => client.connect(to));
+  const [data] = await once(client, "data");
+  client.destroy();
+  expect([...events, String(data)]).toEqual([
+    "secureConnect",
+    "session",
+    "secureConnect",
+    "session",
+    "session",
+    "second",
+  ]);
+});
+
 describe.each(["TLSv1.2", "TLSv1.3"] as const)("%s: getSession() / getTLSTicket()", version => {
   // BoringSSL never folds a TLS 1.3 NewSessionTicket into the SSL's own
   // established_session; it only hands the ticket-bearing session to the

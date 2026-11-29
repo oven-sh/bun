@@ -9,6 +9,7 @@
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
+#include <wtf/Scope.h>
 #include <wtf/text/WTFString.h>
 #include <bun-uws/src/App.h>
 
@@ -716,11 +717,12 @@ static void onAdoptedWebSocketClosed(void* handle, us_socket_t* socket)
     Bun__NodeHTTPSocket__forgetWebSocket(handle, SSL, reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket)->hasFullyDrained() && !us_socket_ssl_spill_dropped(socket));
     auto* globalObject = Bun__NodeHTTPSocket__globalObject(handle, SSL);
     auto* context = globalObject->scriptExecutionContext();
+    auto closeSilently = makeScopeExit([handle] { Bun__NodeHTTPSocket__onClose(handle, SSL, 0, false); });
     if (!context || globalObject->isShuttingDown()) {
-        Bun__NodeHTTPSocket__onClose(handle, SSL, 0, false);
         return;
     }
-    context->postTask([handle](ScriptExecutionContext& context) {
+    context->postTask([handle, ifUnrun = WTF::move(closeSilently)](ScriptExecutionContext& context) mutable {
+        ifUnrun.release();
         auto* globalObject = defaultGlobalObject(context.globalObject());
         Bun__NodeHTTPSocket__onClose(handle, SSL, 0, globalObject->scriptExecutionStatus(globalObject, globalObject) == ScriptExecutionStatus::Running);
     });

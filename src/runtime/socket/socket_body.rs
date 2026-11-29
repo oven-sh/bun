@@ -1474,9 +1474,10 @@ impl<const SSL: bool> NewSocket<SSL> {
 
     /// The established `us_socket_t` whose ext slot is this socket's, so that it can move to another group.
     pub(crate) fn own_connected_socket(&self) -> Option<&uws::us_socket_t> {
-        match self.socket.get().socket {
+        let socket = self.socket.get();
+        match socket.socket {
             uws::InternalSocket::Connected(s)
-                if !self.flags.get().contains(Flags::HELD_BY_SERVER) =>
+                if socket.is_established() && !self.flags.get().contains(Flags::HELD_BY_SERVER) =>
             {
                 Some(s)
             }
@@ -2931,6 +2932,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let closing = self.closing.get();
         self.closing.detach();
         closing.close(code);
+        self.keep_if_still_closing(closing);
     }
 
     pub(crate) fn shutdown(&self, _: &mut JsScope<'_>, half_close: bool) {

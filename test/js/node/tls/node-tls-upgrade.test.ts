@@ -460,6 +460,22 @@ test("connect({ socket }) from the 'connectionAttempt' event of an earlier conne
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false -1\n", stderr: "", exitCode: 0 });
 });
 
+test("upgradeTLS() refuses a socket that is still connecting", async () => {
+  await using server = net.createServer(accepted => accepted.end());
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const socket = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  try {
+    await once(socket, "connectionAttempt");
+    const handle: Bun.Socket = (socket as any)._handle;
+    expect(() => handle.upgradeTLS({ tls: true, socket: { data() {} } })).toThrow(
+      "upgradeTLS requires an established socket",
+    );
+    await once(socket, "connect");
+  } finally {
+    socket.destroy();
+  }
+});
+
 test("connect({ socket }) from the 'connectionAttempt' event of a connect() that fails closes the wrapped socket", async () => {
   const server = tls.createServer(certs).on("tlsClientError", () => {});
   const refuses = net.createServer();

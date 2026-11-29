@@ -3,7 +3,7 @@ import { spawn } from "bun";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import crypto from "crypto";
 import { EventEmitter, once } from "events";
-import { bunEnv, bunExe, tls as serverIdentity, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, tls as serverIdentity, tempDir } from "harness";
 import { createServer, request } from "http";
 import https from "https";
 import { HttpsProxyAgent } from "https-proxy-agent";
@@ -1453,6 +1453,48 @@ describe("handleUpgrade on a node:http upgrade socket", () => {
       "server.handleUpgrade() was called more than once with the same socket, possibly due to a misconfiguration",
     );
     expect(connections).toHaveLength(1);
+  });
+
+  it.skipIf(!isASAN)("frees the socket when its Worker exits right after terminate()", async () => {
+    using dir = tempDir("ws-worker-exit", {
+      "index.mjs": `
+        import { once } from "events";
+        import http from "http";
+        import { Worker, isMainThread, parentPort } from "worker_threads";
+        import { WebSocketServer } from "ws";
+        if (isMainThread) {
+          const worker = new Worker(import.meta.filename);
+          const [port] = await once(worker, "message");
+          const client = new WebSocket("ws://127.0.0.1:" + port);
+          client.onopen = () => client.send("x");
+          console.log(...(await once(worker, "exit")));
+        } else {
+          const server = http.createServer();
+          new WebSocketServer({ server }).on("connection", ws => {
+            ws.on("message", () => {
+              ws.terminate();
+              process.exit(7);
+            });
+          });
+          await once(server.listen(0, "127.0.0.1"), "listening");
+          parentPort.postMessage(server.address().port);
+        }
+      `,
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), "index.mjs"],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: `print_suppressions=0:suppressions=${path.join(import.meta.dir, "../../../leaksan.supp")}`,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "7\n", stderr: "", exitCode: 0 });
   });
 });
 

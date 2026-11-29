@@ -210,7 +210,7 @@ impl HTTPClient<'_> {
     #[inline]
     pub(crate) fn trace_head(&mut self, request: &Request<'_>) {
         if let Some(tracing) = &mut self.tracing {
-            tracing.head = text_of_head(request, self.flags.protocol);
+            tracing.head = text_of_head(request, self.flags.protocol, self.url.is_https());
         }
     }
 
@@ -334,7 +334,7 @@ fn endpoints_of<const IS_SSL: bool>(socket: HTTPSocket<IS_SSL>) -> Arc<Endpoints
 
 /// Without the empty line, and without what only a proxy is to read.
 #[cold]
-fn text_of_head(request: &Request<'_>, protocol: Protocol) -> Vec<u8> {
+fn text_of_head(request: &Request<'_>, protocol: Protocol, is_https: bool) -> Vec<u8> {
     let is_http1 = protocol == Protocol::Http1_1;
     let (method, path) = (request.method, request.path);
     let start: &[&[u8]] = if is_http1 {
@@ -343,7 +343,9 @@ fn text_of_head(request: &Request<'_>, protocol: Protocol) -> Vec<u8> {
         &[
             b":method: ",
             method,
-            b"\r\n:scheme: https\r\n:path: ",
+            b"\r\n:scheme: ",
+            if is_https { b"https" } else { b"http" },
+            b"\r\n:path: ",
             path,
             b"\r\n",
         ]

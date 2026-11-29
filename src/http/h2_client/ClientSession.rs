@@ -78,6 +78,8 @@ pub struct ClientSession {
     pub(crate) hostname: Box<[u8]>,
     pub(crate) port: u16,
     transport: Transport,
+    /// One of its requests turned keep-alive off.
+    closes_when_idle: bool,
     pub(crate) ssl_config: Option<ssl_config::SharedPtr>,
     pub(crate) did_have_handshaking_error: bool,
     /// How the TLS peer was authenticated; carried into the keepalive pool and
@@ -317,6 +319,7 @@ impl ClientSession {
             hostname: Box::<[u8]>::from(hostname),
             port,
             transport,
+            closes_when_idle: false,
             ssl_config: client.tls_props.clone(),
             did_have_handshaking_error: client.flags.did_have_handshaking_error,
             verification: client.socket_verification(),
@@ -449,6 +452,8 @@ impl ClientSession {
     /// confuse the next request.
     pub(crate) fn can_pool(&self) -> bool {
         self.streams.count() == 0
+            && self.settings_received
+            && !self.closes_when_idle
             && !self.goaway_received
             && !self.encoder_poisoned
             && self.fatal_error.is_none()
@@ -530,10 +535,13 @@ impl ClientSession {
         // cursor stays valid across event-loop ticks.
         if let Err(e) = client.compress_body_for_send(false) {
             self.remove_stream(stream);
+            // A cleartext server sends nothing before the preface.
+            let _ = self.flush();
             return client.fail(e);
         }
         let mut buffer = RequestBuffer::default();
         let request = client.build_request(&mut buffer);
+        self.closes_when_idle |= client.flags.disable_keepalive;
         if let Err(err) = encode::write_request(self, &mut client, stream_ref, &request) {
             // encodeHeader pushes into the HPACK encoder's dynamic table per
             // call, so a mid-encode failure leaves entries the server will
@@ -1191,6 +1199,11 @@ impl ClientSession {
         if client.state.response_stage != HTTPStage::Body {
             stream.client = Some(client);
             return;
+        }
+
+        if (stream.length_before_trailers).is_some_and(|it| stream.data_bytes_received > it as u64)
+        {
+            return client.fail(crate::Error::HTTP2ContentLengthMismatch);
         }
 
         if !stream.body_buffer.is_empty() {

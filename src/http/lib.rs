@@ -1861,7 +1861,7 @@ impl<'a> HTTPClient<'a> {
         // The h2 session transmits from `attach()` without consulting the
         // `is_waiting_for_cert_check` park gate, so requests with a JS
         // `checkServerIdentity` callback stay on HTTP/1.1.
-        if self.signals.get(signals::Field::CertErrors) {
+        if self.url.is_https() && self.signals.get(signals::Field::CertErrors) {
             return false;
         }
         if self.flags.forced_protocol == Some(Protocol::Http1_1) {
@@ -2610,7 +2610,8 @@ impl InFlightRequest {
         // `can_offer_h2` refuses to advertise h2 when a JS `checkServerIdentity`
         // callback is set, so `protocol: "http2"` + callback would handshake and
         // then fail in `first_call` anyway. Fail up front instead.
-        if self.flags.forced_protocol == Some(Protocol::Http2)
+        if IS_SSL
+            && self.flags.forced_protocol == Some(Protocol::Http2)
             && self.signals.get(signals::Field::CertErrors)
         {
             return self.fail(crate::Error::HTTP2Unsupported);

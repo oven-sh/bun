@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, nodeExe, tempDir, tls } from "harness";
+import diagnostics_channel from "node:diagnostics_channel";
 import { once } from "node:events";
 import http2 from "node:http2";
 import https from "node:https";
+import net from "node:net";
 import { join } from "node:path";
 import nodetls from "node:tls";
 import zlib from "node:zlib";
@@ -1061,6 +1063,47 @@ describe.concurrent("fetch() over HTTP/2 (BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CL
   });
 
   describe("raw frame server", () => {
+    const withTrailers = {
+      protocol: "http2",
+      headers: { te: "trailers" },
+      tls: { rejectUnauthorized: false },
+    } as const;
+    const start = (id: number) => [frame(1, 4, id, hpackStatus(200)), frame(0, 0, id, Buffer.from("hi"))];
+    const trailers = (id: number, name: string) => frame(1, 5, id, hpackLit(name, "1"));
+
+    test.each([
+      ["more trailers", (id: number) => [trailers(id, "a"), trailers(id, "b")], "HTTP2ProtocolError"],
+      ["RST_STREAM(CANCEL)", (id: number) => [trailers(id, "a"), frame(3, 0, id, u32be(8))], "hi"],
+      [
+        "RST_STREAM(NO_ERROR), where they are malformed",
+        (id: number) => [trailers(id, "A"), frame(3, 0, id, u32be(0))],
+        "HTTP2ProtocolError",
+      ],
+    ])("trailers in one read with %s", async (_, end, expected) => {
+      await withRawH2Server(
+        (conn, id) => conn.socket.write(Buffer.concat([...start(id), ...end(id)])),
+        async url => {
+          using session = new Bun.FetchSession();
+          const text = session.fetch(url, withTrailers).then(response => response.text());
+          expect(await text.catch(error => error.code)).toBe(expected);
+        },
+      );
+    });
+
+    test.each(["0", "1"])("te: trailers does not let a body go past content-length: %s", async length => {
+      await withRawH2Server(
+        (conn, id) => {
+          conn.headers(id, Buffer.concat([hpackStatus(200), hpackLit("content-length", length)]));
+          conn.data(id, "hi");
+        },
+        async url => {
+          using session = new Bun.FetchSession();
+          const first = session.fetch(url, withTrailers).then(response => response.body!.getReader().read());
+          expect(await first.catch(error => error.code)).toBe("HTTP2ContentLengthMismatch");
+        },
+      );
+    });
+
     test("REFUSED_STREAM is transparently retried on the same connection", async () => {
       let attempts = 0;
       await withRawH2Server(
@@ -2570,14 +2613,14 @@ describe.concurrent("fetch() over HTTP/2 (BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CL
 
   describe('protocol: "http2" on a plain http:// URL', () => {
     async function listen(target: number | string) {
-      const seen = { sessions: 0 };
+      const seen = { sessions: 0, closed: Promise.withResolvers<void>() };
       const server = http2.createServer(async (req, res) => {
         let length = 0;
         for await (const chunk of req) length += chunk.length;
         if (req.url === "/redirect") return void res.writeHead(307, { location: "/" }).end();
         res.end(`${req.httpVersion} ${req.scheme} ${length}`);
       });
-      server.on("session", () => seen.sessions++);
+      server.on("session", it => (seen.sessions++, it.once("close", seen.closed.resolve)));
       await once(server.listen(target), "listening");
       const session = new Bun.FetchSession();
       return {
@@ -2639,6 +2682,52 @@ describe.concurrent("fetch() over HTTP/2 (BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CL
         const error = await fetch(server.url, { protocol: "http2", ...init }).catch(error => error);
         expect(error.code).toBe("HTTP2Unsupported");
       }
+    });
+
+    test("a connection that never sent SETTINGS is not kept for the next request", async () => {
+      const wedged = Promise.withResolvers<void>();
+      let accepted = 0;
+      await using front = net.createServer(socket => {
+        socket.on("error", () => {});
+        if (accepted++ === 0) return void socket.once("data", () => wedged.resolve());
+        socket.pipe(net.connect(+new URL(it.url).port, "127.0.0.1")).pipe(socket);
+      });
+      using it = await listen(0);
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const url = `http://127.0.0.1:${(front.address() as net.AddressInfo).port}/`;
+      const controller = new AbortController();
+      const aborted = it.text(url, { signal: controller.signal }).catch(error => error.name);
+      await wedged.promise;
+      controller.abort();
+      expect(await aborted).toBe("AbortError");
+      expect(await it.text(url)).toBe("2.0 http 0");
+    });
+
+    test.each([{ keepalive: false }, { headers: { connection: "close" } }])(
+      "%j closes the connection after the response",
+      async init => {
+        using it = await listen(0);
+        expect(await it.text(it.url, init)).toBe("2.0 http 0");
+        await it.seen.closed.promise;
+      },
+    );
+
+    test("tls.checkServerIdentity has no part in it", async () => {
+      using it = await listen(0);
+      expect(await it.text(it.url, { tls: { checkServerIdentity: () => new Error("called") } })).toBe("2.0 http 0");
+    });
+
+    test("tells diagnostics_channel the scheme", async () => {
+      using it = await listen(0);
+      const heads: string[] = [];
+      const record = ({ headers }: any) => headers.includes(new URL(it.url).host) && heads.push(headers);
+      diagnostics_channel.subscribe("undici:client:sendHeaders", record);
+      try {
+        await it.text(it.url);
+      } finally {
+        diagnostics_channel.unsubscribe("undici:client:sendHeaders", record);
+      }
+      expect(heads.map(head => head.split("\r\n")[1])).toEqual([":scheme: http"]);
     });
 
     test("every request that waits for one connection fails with it", async () => {

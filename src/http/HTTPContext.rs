@@ -907,17 +907,16 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 // a poll: `Handler::on_data` terminates, `Handler::on_end`
                 // closes. HTTP/2 idle frames are healthy, so `on_idle_data`
                 // keeps deciding for those.
-                if socket.h2_session.is_none() {
-                    match http_socket.queued_input() {
-                        uws::QueuedInput::None => {}
-                        uws::QueuedInput::Eof => {
-                            Self::close_socket(http_socket);
-                            continue;
-                        }
-                        uws::QueuedInput::Data | uws::QueuedInput::Error => {
-                            Self::terminate_socket(http_socket);
-                            continue;
-                        }
+                match http_socket.queued_input() {
+                    uws::QueuedInput::None => {}
+                    uws::QueuedInput::Data if socket.h2_session.is_some() => {}
+                    uws::QueuedInput::Eof => {
+                        Self::close_socket(http_socket);
+                        continue;
+                    }
+                    uws::QueuedInput::Data | uws::QueuedInput::Error => {
+                        Self::terminate_socket(http_socket);
+                        continue;
                     }
                 }
 

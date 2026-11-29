@@ -360,6 +360,11 @@ fn dispatch_frame(
                 session.fatal_error = Some(crate::Error::HTTP2HeaderListTooLarge);
                 return;
             }
+            if stream.remote_closed() {
+                stream
+                    .fatal_error
+                    .get_or_insert(crate::Error::HTTP2ProtocolError);
+            }
             stream.header_block.clear();
             stream.header_block.extend_from_slice(fragment);
             stream.headers_end_stream = flags & wire::HeadersFrameFlags::END_STREAM as u8 != 0;
@@ -491,31 +496,21 @@ fn dispatch_frame(
             let had_response = stream.remote_closed();
             stream.rst_done = true;
             stream.state = StreamState::Closed;
-            let code: u32 = wire::u32_from_bytes(&payload[0..4]);
-            // RFC 9113 §8.1: RST_STREAM(NO_ERROR) is the server's "stop
-            // uploading, I've already sent the full response" signal —
-            // valid only if END_STREAM had already arrived. Otherwise the
-            // body is truncated and must surface as an error.
-            stream.fatal_error = match code {
-                x if x == wire::ErrorCode::NO_ERROR.0 => {
-                    if had_response {
-                        None
-                    } else {
-                        Some(crate::Error::HTTP2StreamReset)
-                    }
-                }
-                x if x == wire::ErrorCode::REFUSED_STREAM.0 => {
-                    Some(crate::Error::HTTP2RefusedStream)
-                }
-                x if x == wire::ErrorCode::CANCEL.0 => Some(crate::Error::HTTP2Cancel),
+            // RFC 9113 §8.1: after END_STREAM it only says "stop uploading". Before it, the body is truncated.
+            if had_response {
+                return;
+            }
+            stream.fatal_error = Some(match wire::u32_from_bytes(&payload[0..4]) {
+                x if x == wire::ErrorCode::REFUSED_STREAM.0 => crate::Error::HTTP2RefusedStream,
+                x if x == wire::ErrorCode::CANCEL.0 => crate::Error::HTTP2Cancel,
                 x if x == wire::ErrorCode::ENHANCE_YOUR_CALM.0 => {
-                    Some(crate::Error::HTTP2EnhanceYourCalm)
+                    crate::Error::HTTP2EnhanceYourCalm
                 }
                 x if x == wire::ErrorCode::INADEQUATE_SECURITY.0 => {
-                    Some(crate::Error::HTTP2InadequateSecurity)
+                    crate::Error::HTTP2InadequateSecurity
                 }
-                _ => Some(crate::Error::HTTP2StreamReset),
-            };
+                _ => crate::Error::HTTP2StreamReset,
+            });
         }
         FT_GOAWAY => {
             if stream_id != 0 {

@@ -260,7 +260,7 @@ impl RuntimeTranspilerStore {
         module_loader: JSValue,
     ) -> *mut c_void {
         let path_text = Box::<[u8]>::from(path.text);
-        let promise: *mut JSInternalPromise = JSInternalPromise::create(global_object);
+        let promise = JSInternalPromise::create(global_object);
 
         // Build the job by value and `get_init` it into the hive — the `Box`
         // alloc, `JSInternalPromise::create`, and `StrongOptional::create`
@@ -285,7 +285,7 @@ impl RuntimeTranspilerStore {
                 tag: ResolvedSourceTag::of_code_in(package_json),
                 test_file_imports_vitest: vm.transpiler.get().options.test_file_imports_vitest,
                 aot_package_config,
-                promise: StrongOptional::create(JSValue::from_cell(promise), global_object),
+                promise: StrongOptional::create(promise.to_js(), global_object),
                 module_loader: if module_loader.is_empty() {
                     StrongOptional::empty()
                 } else {
@@ -315,7 +315,7 @@ impl RuntimeTranspilerStore {
         self.jobs_scheduled.update(|n| n + 1);
         // SAFETY: a new slot, which stays until `put`. The VM waits for the ticket before it frees the store.
         unsafe { Unique::from_raw(job) }.schedule(vm);
-        promise.cast::<c_void>()
+        promise.as_mut_ptr().cast::<c_void>()
     }
 }
 

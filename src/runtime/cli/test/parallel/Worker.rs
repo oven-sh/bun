@@ -21,6 +21,9 @@ use bun_jsc as jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_spawn::RusageFields as _;
 
+#[cfg(unix)]
+use bun_uws_sys::thunk::ExtSlot;
+
 use super::channel::Channel;
 use super::frame::{self, Frame};
 
@@ -168,8 +171,8 @@ impl Worker {
             }
             let first = extra_pipes.into_iter().next();
             if let Some(pipe) = first.and_then(bun_spawn::ExtraPipe::into_owned) {
-                // adopt() mutates the loop's socket context via interior mutability on the C side.
-                if !this.ipc.adopt(coord.vm, pipe) {
+                // SAFETY: the workers are a slice that does not move, and a new channel closes its socket when it drops.
+                if !Channel::adopt(unsafe { ExtSlot::new(&this.ipc) }, coord.vm, pipe) {
                     return Err(crate::Error::ChannelAdoptFailed);
                 }
             } else {

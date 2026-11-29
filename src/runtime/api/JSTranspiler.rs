@@ -776,7 +776,7 @@ impl TransformTask {
         }
     }
 
-    fn then(&mut self, promise: &mut JSPromise, global: &JSGlobalObject) -> JsResult<()> {
+    fn then(&mut self, promise: &JSPromise, global: &JSGlobalObject) -> JsResult<()> {
         // The job drops this `TransformTask` (running its `Drop`: transpiler
         // deref etc.) right after `then` returns.
         if self.log.has_any() || self.err.is_some() {
@@ -806,7 +806,7 @@ impl TransformTask {
         self.finish(promise, global)
     }
 
-    fn finish(&mut self, promise: &mut JSPromise, global: &JSGlobalObject) -> JsResult<()> {
+    fn finish(&mut self, promise: &JSPromise, global: &JSGlobalObject) -> JsResult<()> {
         promise.settle(
             global,
             core::mem::take(&mut self.output_code).into_js(global),

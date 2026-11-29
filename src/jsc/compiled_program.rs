@@ -65,7 +65,7 @@ unsafe extern "C" {
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes) -> bool,
     );
     fn Bun__AOT__forEachCountedFile(
-        vm: *mut crate::VM,
+        vm: &crate::VM,
         context: *mut core::ffi::c_void,
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, *const u64, usize),
     );
@@ -512,7 +512,7 @@ pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut dyn FnMut(&
     }
     let context = (&raw mut each).cast::<core::ffi::c_void>();
     // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachCountedFile(global.vm_ptr(), context, call) };
+    unsafe { Bun__AOT__forEachCountedFile(global.vm(), context, call) };
 }
 
 /// `path` names JavaScript, TypeScript, WebAssembly or a native addon that is not compiled into the executable.

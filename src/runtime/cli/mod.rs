@@ -146,6 +146,8 @@ pub(crate) mod audit_command;
 pub(crate) mod check_command;
 #[path = "dedupe_command.rs"]
 pub(crate) mod dedupe_command;
+#[path = "dev_engines.rs"]
+pub(crate) mod dev_engines;
 #[path = "filter_arg.rs"]
 pub(crate) mod filter_arg;
 #[path = "filter_run.rs"]
@@ -1267,6 +1269,14 @@ pub(crate) mod command {
         // Bare `bun` help is served by the empty-positionals fallthrough.
         let ctx = init(tag, log)?;
         ctx.args.target = Some(bun_options_types::schema::api::Target::Bun);
+        let shows_help = tag == Tag::AutoCommand
+            && ctx.positionals.is_empty()
+            && ctx.runtime_options.eval.script.is_empty()
+            && !ctx.runtime_options.interactive
+            && !ctx.runtime_options.check;
+        if !shows_help {
+            super::dev_engines::check_cwd();
+        }
 
         // Scripts have no entry point to start from: the project is checked, as by `bun check`.
         let runs_several =
@@ -1381,6 +1391,7 @@ pub(crate) mod command {
     #[inline(never)]
     fn exec_run_as_node(log: &mut bun_ast::Log) -> CmdResult {
         let ctx = init(Tag::RunAsNodeCommand, log)?;
+        super::dev_engines::check_cwd();
         run_command::RunCommand::exec_as_if_node(ctx)
     }
 
@@ -1402,6 +1413,7 @@ pub(crate) mod command {
     fn exec_repl(log: &mut bun_ast::Log) -> CmdResult {
         // Inits with RunCommand (repl reuses run params).
         let ctx = init(Tag::RunCommand, log)?;
+        super::dev_engines::check_cwd();
         super::repl_command::ReplCommand::exec(ctx)
     }
 
@@ -1409,6 +1421,7 @@ pub(crate) mod command {
     #[inline(never)]
     fn exec_build(log: &mut bun_ast::Log) -> CmdResult {
         let ctx = init(Tag::BuildCommand, log)?;
+        super::dev_engines::check_cwd();
         super::build_command::BuildCommand::exec(ctx, None)?;
         Ok(())
     }
@@ -1417,6 +1430,7 @@ pub(crate) mod command {
     #[inline(never)]
     fn exec_compile(log: &mut bun_ast::Log) -> CmdResult {
         let ctx = init(Tag::CompileCommand, log)?;
+        super::dev_engines::check_cwd();
         super::compile_command::CompileCommand::exec_command(ctx)?;
         Ok(())
     }
@@ -1478,6 +1492,7 @@ pub(crate) mod command {
         let ctx = init(Tag::LintCommand, log)?;
         let argv = argv_zslice();
         print_help_if_asked_before(b"lint", Tag::LintCommand);
+        super::dev_engines::check_cwd();
         let knows = super::lint_command::LintCommand::has_flag;
         super::lint_command::LintCommand::exec(ctx, &with_own_flags_before(&argv, b"lint", knows))
     }
@@ -1489,6 +1504,7 @@ pub(crate) mod command {
         let ctx = init(Tag::FormatCommand, log)?;
         let argv = argv_zslice();
         print_help_if_asked_before(b"fmt", Tag::FormatCommand);
+        super::dev_engines::check_cwd();
         let knows = super::format_command::FormatCommand::has_flag;
         super::format_command::FormatCommand::exec(
             ctx,
@@ -1508,6 +1524,7 @@ pub(crate) mod command {
     fn exec_exec(log: &mut bun_ast::Log) -> CmdResult {
         let ctx = init(Tag::ExecCommand, log)?;
         if ctx.positionals.len() > 1 {
+            super::dev_engines::check_cwd();
             super::exec_command::ExecCommand::exec(ctx)?;
         } else {
             tag_print_help(Tag::ExecCommand, true);
@@ -1555,8 +1572,15 @@ pub(crate) mod command {
         exec_remove             => (RemoveCommand,         super::remove_command::RemoveCommand::exec),
         exec_link               => (LinkCommand,           super::link_command::LinkCommand::exec),
         exec_unlink             => (UnlinkCommand,         super::unlink_command::UnlinkCommand::exec),
-        exec_test               => (TestCommand,           super::test_command::TestCommand::exec),
         exec_upgrade            => (UpgradeCommand,        super::upgrade_command::UpgradeCommand::exec),
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_test(log: &mut bun_ast::Log) -> CmdResult {
+        let ctx = init(Tag::TestCommand, log)?;
+        super::dev_engines::check_cwd();
+        super::test_command::TestCommand::exec(ctx)
     }
 
     // ─── helper fns hoisted from `Command.start` (kept out of `start` to keep

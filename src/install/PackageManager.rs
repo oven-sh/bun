@@ -2097,6 +2097,37 @@ pub fn project_directory(cwd: &[u8]) -> Option<&[u8]> {
     .map(|(project, _)| project)
 }
 
+/// The package.json that npm reads `devEngines` from (`loadLocalPrefix` in `@npmcli/config`): that of
+/// the nearest directory at or above `cwd` that has a package.json or a `node_modules` folder, or of
+/// the workspace root it belongs to. `None` when that directory has no package.json.
+pub fn dev_engines_package_json(cwd: &[u8]) -> Option<Path> {
+    initialize_store();
+    let cwd = without_trailing_sep(cwd);
+    let mut path = Path::new();
+    let mut next = Some(cwd);
+    let prefix = loop {
+        let dir = next?;
+        path.set(dir);
+        path.push(b"package.json");
+        if bun_sys::exists(&path) {
+            break dir;
+        }
+        path.set(dir);
+        path.push(b"node_modules");
+        if bun_sys::exists(&path) {
+            return None;
+        }
+        next = directory_above(dir);
+    };
+    let mut walk = PackageJsonWalk::new(prefix);
+    walk.next(bun_sys::O::RDONLY);
+    let root = match find_workspace_root(&mut walk, prefix, &mut bun_ast::Log::init(), None, None) {
+        Ok(Some((root, _, _))) => root,
+        _ => prefix,
+    };
+    Some(Path::from_parts(&[root, b"package.json"]))
+}
+
 /// Returns `&'static mut PackageManager` — the process-singleton (held in
 /// `holder::RAW_PTR`) is leaked for the process lifetime and `init()` is called
 /// exactly once on the single CLI dispatch thread. Every

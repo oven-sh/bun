@@ -1,5 +1,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
+#[cfg(not(windows))]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(windows))]
 use bun_core::BoundedArray;
@@ -76,6 +78,10 @@ pub(crate) struct FSWatcher {
     /// What the next task delivers. Under the lock of `PathWatcherManager`.
     #[cfg(not(windows))]
     pending_events: JsCell<Events>,
+    /// Set when the watcher thread forwards a path event, cleared when a batch starts on the JS
+    /// thread: true while the listener has not been given the last forwarded event.
+    #[cfg(not(windows))]
+    tail_undelivered: AtomicBool,
 
     /// Armed until `detach()`: the watcher closes with the context that started it.
     abort_handle: bun_jsc::AbortHandle,
@@ -142,6 +148,9 @@ type Events = BoundedArray<Event, 8>;
 impl FSWatchTaskPosix {
     /// JS thread: deliver each batched event to the listener.
     pub(crate) fn run(&mut self) -> JsResult<()> {
+        // Before the first listener call: a record the watcher thread reads from here on is
+        // for a write the listener may not see, so it must not fold into this batch.
+        self.ctx.tail_undelivered.store(false, Ordering::SeqCst);
         for event in self.events.as_slice() {
             let emitted = match event {
                 Event::Rename(file_path) => self.ctx.emit::<{ EventType::Rename }>(file_path),
@@ -171,6 +180,21 @@ impl FSWatchTaskPosix {
 
 #[cfg(not(windows))]
 impl FSWatcher {
+    /// Watcher thread, for `ChangeEvent::should_emit`.
+    pub(super) fn is_tail_undelivered(ctx: *mut c_void) -> bool {
+        Self::from_ctx(&Some(ctx))
+            .tail_undelivered
+            .load(Ordering::SeqCst)
+    }
+
+    /// Watcher thread, for `ChangeEvent::should_emit`. The batch that holds the event is posted
+    /// after this store, so the clear in `FSWatchTaskPosix::run` never precedes it.
+    pub(super) fn set_tail_undelivered(ctx: *mut c_void) {
+        Self::from_ctx(&Some(ctx))
+            .tail_undelivered
+            .store(true, Ordering::SeqCst);
+    }
+
     fn append_event(self: &RefPtr<Self>, event: Event) {
         if self.pending_events.get().len() == 8 {
             self.enqueue_events();
@@ -888,6 +912,8 @@ impl FSWatcher {
             loop_kind: vm_ref.current_loop_kind(),
             #[cfg(not(windows))]
             pending_events: JsCell::new(Events::new()),
+            #[cfg(not(windows))]
+            tail_undelivered: AtomicBool::new(false),
             mutex: Mutex::default(),
             signal: JsCell::new(args.signal),
             persistent: Cell::new(args.persistent),

@@ -357,6 +357,110 @@ describe("fs.watch", () => {
     });
   }, 10000);
 
+  describe("events for one file that follow each other closely", () => {
+    // Watches `dir` and reports the file name of each event once the watcher is live. macOS can
+    // return a watcher before it reports anything, so this writes until one event comes and then
+    // waits for a marker it writes after that: events come in order, so none of the warm-up
+    // follows the marker.
+    async function watchLive(dir: string, onEvent: (filename: string | null) => void) {
+      let live = false;
+      const sawAny = Promise.withResolvers<void>();
+      const sawMarker = Promise.withResolvers<void>();
+      const watcher = fs.watch(dir, (_event, filename) => {
+        if (live) return onEvent(filename);
+        sawAny.resolve();
+        if (filename === "marker") {
+          live = true;
+          sawMarker.resolve();
+        }
+      });
+      const interval = repeat(() => fs.appendFileSync(path.join(dir, "warm"), "x"));
+      try {
+        await sawAny.promise;
+      } finally {
+        clearInterval(interval);
+      }
+      fs.appendFileSync(path.join(dir, "marker"), "x");
+      await sawMarker.promise;
+      return watcher;
+    }
+
+    const files = { "t.jsonl": "", "sentinel": "", "warm": "", "marker": "" };
+
+    // The Windows backend (win_watcher.rs) still drops an event that repeats the previous one
+    // within 1 ms.
+    test.todoIf(isWindows)("a write made after the listener got the previous event gets its own event", async () => {
+      using dir = tempDir("fs-watch-after-delivery", files);
+      const file = path.join(String(dir), "t.jsonl");
+      const sentinel = path.join(String(dir), "sentinel");
+
+      // Each of the first `steps` events for the file makes the listener append to it again, and
+      // then to the sentinel. The sentinel's event always comes, after the file's if that one
+      // comes, so it tells whether the chain goes on.
+      const steps = 3;
+      const names: (string | null)[] = [];
+      let changes = 0;
+      let sentinels = 0;
+      const done = Promise.withResolvers<void>();
+      const watcher = await watchLive(String(dir), filename => {
+        names.push(filename);
+        if (filename === "t.jsonl") {
+          if (++changes <= steps) {
+            fs.appendFileSync(file, `step ${changes}\n`);
+            fs.appendFileSync(sentinel, "x");
+          }
+        } else if (filename === "sentinel") {
+          if (++sentinels === Math.min(changes, steps)) done.resolve();
+        }
+      });
+      try {
+        fs.appendFileSync(file, "first\n");
+        await done.promise;
+      } finally {
+        watcher.close();
+      }
+
+      expect(names).toEqual([
+        "t.jsonl",
+        "t.jsonl",
+        "sentinel",
+        "t.jsonl",
+        "sentinel",
+        "t.jsonl",
+        "sentinel",
+      ]);
+    });
+
+    // inotify queues a record for each write as it happens and merges it into an identical
+    // record that nobody read yet, so node gives one event here. FSEvents holds the later
+    // records back for its latency, past the end of the block.
+    test.skipIf(!isLinux)("writes made before the listener can run give one event", async () => {
+      using dir = tempDir("fs-watch-before-delivery", files);
+      const file = path.join(String(dir), "t.jsonl");
+      const sentinel = path.join(String(dir), "sentinel");
+
+      const names: (string | null)[] = [];
+      const done = Promise.withResolvers<void>();
+      const watcher = await watchLive(String(dir), filename => {
+        names.push(filename);
+        if (filename === "sentinel") done.resolve();
+      });
+      try {
+        fs.appendFileSync(file, "a\n");
+        // Longer than any clock-based rule for duplicates would wait.
+        const start = performance.now();
+        while (performance.now() - start < 5) {}
+        fs.appendFileSync(file, "b\n");
+        fs.appendFileSync(sentinel, "x");
+        await done.promise;
+      } finally {
+        watcher.close();
+      }
+
+      expect(names).toEqual(["t.jsonl", "sentinel"]);
+    });
+  });
+
   test.skipIf(isWindows)("a backslash is part of the file name", async () => {
     using dir = tempDir("watch-backslash", { "a\\b": "real", "a/b": "decoy" });
     const real = path.join(String(dir), "a\\b");

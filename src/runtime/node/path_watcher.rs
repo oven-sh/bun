@@ -164,8 +164,7 @@ pub(crate) struct PathWatcher {
     #[cfg(target_os = "macos")]
     pub(super) is_fifo: bool,
 
-    /// JS `FSWatcher` contexts sharing this OS watch. Each gets its own ChangeEvent
-    /// for per-handler duplicate suppression (same as `win_watcher.rs`).
+    /// JS `FSWatcher` contexts sharing this OS watch, each with the last event forwarded to it.
     handlers: ArrayHashMap<*mut c_void, ChangeEvent>,
 
     /// The inotify wds or kqueue fds: one for a file or directory, many for a recursive watch.
@@ -180,13 +179,12 @@ unsafe impl Send for PathWatcher {}
 /// What a handler holds until it detaches.
 pub(crate) struct Handle(WatcherId);
 
-/// Per-handler duplicate suppression.
+/// The last path event `emit` forwarded to one handler.
 ///
-/// Suppresses only exact duplicates: same path hash *and* same event type
-/// within a 1ms window. Distinct files changed in the same millisecond must
-/// each emit — node delivers both (see test/js/node/test/parallel
-/// fs-watch tests that write two files back-to-back). Kept identical to
-/// `win_watcher.rs` so POSIX and Windows agree on which bursts are coalesced.
+/// A record folds into that event only while the handler's listener has not been given it: same
+/// path hash, same event type, and [`FSWatcher::is_tail_undelivered`]. This is the kernel's rule
+/// for an unread inotify record, carried across the hop to the JS thread. No clock: a write made
+/// after the listener ran always gets its own event, as in node. `win_watcher.rs` has its own rule.
 ///
 /// Fields are `Cell` so `should_emit` takes `&self` — the emit paths then only
 /// ever need shared access to a `PathWatcher`.
@@ -194,23 +192,20 @@ pub(crate) struct Handle(WatcherId);
 pub(crate) struct ChangeEvent {
     hash: Cell<u64>,
     event_type: Cell<WatchEventKind>,
-    timestamp: Cell<i64>,
 }
 
 impl ChangeEvent {
-    fn should_emit(&self, hash: u64, timestamp: i64, event_type: WatchEventKind) -> bool {
-        let time_diff = timestamp - self.timestamp.get();
-        if self.timestamp.get() == 0
-            || time_diff > 1
-            || self.event_type.get() != event_type
-            || self.hash.get() != hash
+    fn should_emit(&self, handler: *mut c_void, hash: u64, event_type: WatchEventKind) -> bool {
+        if self.hash.get() == hash
+            && self.event_type.get() == event_type
+            && FSWatcher::is_tail_undelivered(handler)
         {
-            self.timestamp.set(timestamp);
-            self.event_type.set(event_type);
-            self.hash.set(hash);
-            return true;
+            return false;
         }
-        false
+        self.hash.set(hash);
+        self.event_type.set(event_type);
+        FSWatcher::set_tail_undelivered(handler);
+        true
     }
 }
 
@@ -222,10 +217,9 @@ impl PathWatcher {
     /// `&self`: per-handler state is `Cell`-based, so the emit paths never
     /// need an exclusive `PathWatcher` borrow.
     pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
-        let timestamp = bun_core::time::milli_timestamp();
         let h = hash(rel_path);
         for (&ctx, ev) in self.handlers.iter() {
-            if ev.should_emit(h, timestamp, event_type) {
+            if ev.should_emit(ctx, h, event_type) {
                 (FSWatcher::ON_PATH_UPDATE)(
                     Some(ctx),
                     event_type.to_event(rel_path.into()),
@@ -236,8 +230,8 @@ impl PathWatcher {
     }
 
     /// Like [`emit`](Self::emit), but without per-handler duplicate suppression.
-    /// The `IN_IGNORED` retiring a deleted inode's wd lands in the same
-    /// millisecond as its `IN_DELETE_SELF`, with the same path and type, so
+    /// The `IN_IGNORED` retiring a deleted inode's wd comes right after its
+    /// `IN_DELETE_SELF`, with the same path and type, so
     /// `should_emit` would fold the two into one; node (libuv) delivers both.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
@@ -918,8 +912,8 @@ impl Linux {
                         // for every discovered entry, like node's recursive watcher
                         // does when it scans a newly added folder
                         // (lib/internal/fs/recursive_watch.js). An entry created after
-                        // the watch attached may emit twice; per-handler ChangeEvent
-                        // coalescing absorbs back-to-back duplicates.
+                        // the watch attached may emit twice; `should_emit` absorbs the
+                        // duplicate unless the listener was already given the first one.
                         walk_subtree::<false>(
                             child_abs,
                             &rel_owned,

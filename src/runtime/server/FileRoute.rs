@@ -172,7 +172,7 @@ impl FileRoute {
 
                 let blob = body_value.use_();
 
-                blob.global_this.set(std::ptr::from_ref(global));
+                blob.set_global_this(global);
                 debug_assert!(
                     !blob.is_heap_allocated(),
                     "expected blob not to be heap-allocated"
@@ -192,7 +192,7 @@ impl FileRoute {
         if let Some(blob) = argument.as_class_ref::<Blob>() {
             if blob.needs_to_read_file() {
                 let b = blob.dupe();
-                b.global_this.set(std::ptr::from_ref(global));
+                b.set_global_this(global);
                 debug_assert!(
                     !b.is_heap_allocated(),
                     "expected blob not to be heap-allocated"

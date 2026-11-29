@@ -195,8 +195,7 @@ impl StaticRoute {
                             }
                         }
                         let blob = body_value.use_();
-                        blob.global_this
-                            .set(std::ptr::from_ref::<JSGlobalObject>(global_this));
+                        blob.set_global_this(global_this);
                         debug_assert!(
                             !blob.is_heap_allocated(),
                             "expected blob not to be heap-allocated",

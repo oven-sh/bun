@@ -1,6 +1,6 @@
 use bun_jsc::bindgen::{JsHeap, JsLocal};
 use bun_jsc::js_promise::Status;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsResult};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_removable_features::{removable_body_behind_value, removable_definition};
 use bun_telemetry::{Instrument, Record, SpanKind};
 
@@ -16,7 +16,7 @@ use crate::span::{Span, global_of};
 #[inline]
 pub(crate) fn end_with_value(global: &JSGlobalObject, span: JSValue, result: JSValue) {
     let native = Span::of(&span);
-    if let Some(promise) = result.as_promise().map(JSPromise::opaque_mut) {
+    if let Some(promise) = result.as_promise() {
         match promise.status() {
             Status::Pending if native.is_recording() => {
                 let (resolved, rejected) = (Bun__Telemetry__onResolve, Bun__Telemetry__onReject);

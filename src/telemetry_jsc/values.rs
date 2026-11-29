@@ -30,7 +30,7 @@ fn non_string_scalar(value: JSValue) -> Option<Value<'static>> {
         return Some(Value::Bool(value.as_boolean()));
     }
     if value.is_big_int() && value.is_big_int_in_int64_range(i64::MIN, i64::MAX) {
-        return JSBigInt::from_js(value).map(|n| Value::Int(n.to_int64()));
+        return JSBigInt::from_js(&value).map(|n| Value::Int(n.to_int64()));
     }
     None
 }

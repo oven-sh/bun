@@ -2128,8 +2128,7 @@ where
         let mut effective_result = assignment_result;
         if effective_result.is_empty_or_undefined_or_null() {
             if let Some(flush) = response_stream.pending_flush() {
-                // S008: `JSPromise` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-                effective_result = jsc::JSPromise::opaque_ref(flush).to_js();
+                effective_result = flush;
             }
         }
 
@@ -2169,8 +2168,7 @@ where
                         let body_value = this.response_mut().unwrap().get_body_value();
                         *body_value = Body::Value::Locked(Body::PendingValue {
                             readable: readable_stream::Strong::init(*stream, global_this),
-                            global: std::ptr::from_ref(global_this),
-                            ..Default::default()
+                            ..Body::PendingValue::new(global_this)
                         });
                         let cell = this.create_promise_cell(global_this);
                         effective_result.then_with_value(
@@ -2715,8 +2713,7 @@ where
                     debug_assert!(self.server.get().is_some());
                     let global_this = self.server().global_this();
                     let cell = self.create_promise_cell(global_this);
-                    // S008: `JSPromise` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-                    jsc::JSPromise::opaque_ref(flush).to_js().then_with_value(
+                    flush.then_with_value(
                         global_this,
                         cell,
                         Self::ON_RESOLVE_STREAM,

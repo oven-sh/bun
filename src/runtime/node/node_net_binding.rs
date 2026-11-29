@@ -52,7 +52,7 @@ pub(crate) fn new_detached_socket(cx: &mut JsScope<'_>, is_ssl: bool) -> JSValue
     // specified; the rest take their struct defaults.
     fn make<const SSL: bool>(global: &JSGlobalObject) -> JSValue {
         let socket = bun_ptr::RefPtr::new(NewSocket::<SSL> {
-            socket: Cell::new(uws::NewSocketHandler::<SSL>::DETACHED),
+            socket: Default::default(),
             ref_count: bun_ptr::RefCount::init(),
             protos: JsCell::new(None),
             handlers: JsCell::new(None),
@@ -70,7 +70,7 @@ pub(crate) fn new_detached_socket(cx: &mut JsScope<'_>, is_ssl: bool) -> JSValue
             buffered_data_for_node_net: Default::default(),
             bytes_written: Cell::new(0),
             native_callback: JsCell::new(NativeCallbacks::None),
-            twin: Cell::new(None),
+            twin: uws::SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
             connect_span: Default::default(),
             latest_session: JsCell::new(None),
@@ -93,6 +93,8 @@ pub(crate) fn do_connect<'a>(
 ) -> JsResult<JSValue> {
     let (maybe_tcp, maybe_tls) = match socket {
         SocketHandle::Tcp(socket) => (Some(socket), None),
+        // The raw half of an `upgradeTLS` pair has no socket of its own to replace.
+        SocketHandle::Tls(s) if s.flags.get().contains(SocketFlags::BYPASS_TLS) => (None, None),
         SocketHandle::Tls(socket) => (None, Some(socket)),
         SocketHandle::Ignored(_) => (None, None),
     };

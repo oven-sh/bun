@@ -16,7 +16,7 @@ use bun_http::{
 use bun_jsc::bindgen::{JsHeap, JsLocal};
 use bun_jsc::js_promise::Status;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsResult, Strong, VmHandle, bun_string_jsc};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, VmHandle, bun_string_jsc};
 use bun_telemetry::MonoInstant;
 use bun_telemetry::processor::{
     self, Backoff, ExportAttempt, ExportPayload, ExportResult, Exporter, OwnerKey,
@@ -735,7 +735,7 @@ impl JsExporter {
             Ok(result) if result.is_undefined() && function.call_may_have_been_dropped(global) => {
                 return Ok(Delivery::Settled(ExportResult::Abandoned));
             }
-            Ok(result) => match result.as_promise().map(JSPromise::opaque_mut) {
+            Ok(result) => match result.as_promise() {
                 Some(promise) if promise.status() == Status::Pending => {
                     return Ok(Delivery::Pending(result));
                 }

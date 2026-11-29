@@ -104,8 +104,7 @@ impl<F: ReadFileToJs> ReadFileCompletion for NewReadFileHandler<F> {
                 }
                 // The `#[track_caller]` `to_js_host_call` inside `AnyPromise::wrap`
                 // provides the source-location/exception-scope behaviour.
-                AnyPromise::Normal(promise)
-                    .wrap(global_this, move |g| F::from_owned(&blob, g, bytes))?;
+                AnyPromise(promise).wrap(global_this, move |g| F::from_owned(&blob, g, bytes))?;
             }
             Err(err) => {
                 let val = err.to_error_instance_with_async_stack(global_this, promise);

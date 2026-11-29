@@ -27,7 +27,7 @@ use core::cell::{Cell, OnceCell};
 use bun_io::StreamBuffer;
 use bun_ptr::{CellExt, JsCell, RefPtr, RefPtrCellExt as _};
 use bun_uws::ssl_wrapper::{self, SslWrapper};
-use bun_uws::{NewSocketHandler, us_bun_verify_error_t};
+use bun_uws::{SocketCell, us_bun_verify_error_t};
 
 use crate::websocket_client::{CloseMode, ErrorCode};
 
@@ -136,7 +136,7 @@ pub struct WebSocketProxyTunnel {
     /// SSL wrapper for TLS inside tunnel; set once in `start()`.
     wrapper: OnceCell<SslWrapper>,
     /// The proxy connection, until the upgrade client that owns it lets go.
-    socket: Cell<SocketUnion>,
+    socket: SocketCell<false>,
     /// Write buffer for encrypted data (maintains TLS record ordering)
     write_buffer: JsCell<StreamBuffer>,
     /// Hostname for SNI (Server Name Indication)
@@ -145,29 +145,19 @@ pub struct WebSocketProxyTunnel {
     renegotiation_ended: Cell<bool>,
 }
 
-use bun_uws::MaybeAnySocket as SocketUnion;
-
 impl WebSocketProxyTunnel {
     /// Initialize a new proxy tunnel with all required parameters
-    pub(crate) fn init<const SSL: bool>(
+    pub(crate) fn init(
         upgrade_client: UpgradeClientRef,
-        socket: NewSocketHandler<SSL>,
+        socket: SocketCell<false>,
         sni_hostname: &[u8],
     ) -> RefPtr<WebSocketProxyTunnel> {
-        // `assume_ssl`/`assume_tcp` rebuild the handler around the same
-        // `InternalSocket`.
-        let socket = if SSL {
-            SocketUnion::Ssl(socket.assume_ssl())
-        } else {
-            SocketUnion::Tcp(socket.assume_tcp())
-        };
-
         RefPtr::new(WebSocketProxyTunnel {
             ref_count: Cell::new(1),
             upgrade_client: Cell::new(Some(upgrade_client)),
             connected_websocket: Cell::new(None),
             wrapper: OnceCell::new(),
-            socket: Cell::new(socket),
+            socket,
             write_buffer: JsCell::new(StreamBuffer::default()),
             sni_hostname: Some(Box::<[u8]>::from(bun_http::strip_ipv6_brackets(
                 sni_hostname,
@@ -402,7 +392,7 @@ impl WebSocketProxyTunnel {
     /// do not re-enter the upgrade client's terminate/clearData path.
     pub(crate) fn detach_upgrade_client(&self) {
         self.upgrade_client.set(None);
-        self.socket.set(SocketUnion::None);
+        self.socket.detach();
     }
 
     /// Called when the socket becomes writable - flush buffered encrypted data
@@ -488,23 +478,15 @@ impl WebSocketProxyTunnel {
     /// False once the proxy connection is closed. After that, `write` still accepts data but
     /// never sends it.
     pub(crate) fn has_socket(&self) -> bool {
-        !matches!(self.socket.get(), SocketUnion::None)
+        !self.socket.get().is_detached()
     }
 
     pub(crate) fn remote_address(&self) -> Option<core::net::SocketAddr> {
-        match self.socket.get() {
-            SocketUnion::Tcp(s) => s.remote_endpoint(),
-            SocketUnion::Ssl(s) => s.remote_endpoint(),
-            SocketUnion::None => None,
-        }
+        self.socket.get().remote_endpoint()
     }
 
-    pub(crate) fn us_socket(&self) -> Option<*mut bun_uws_sys::us_socket_t> {
-        match self.socket.get() {
-            SocketUnion::Tcp(s) => s.socket.get(),
-            SocketUnion::Ssl(s) => s.socket.get(),
-            SocketUnion::None => None,
-        }
+    pub(crate) fn us_socket(&self) -> Option<&bun_uws_sys::us_socket_t> {
+        self.socket.get().socket.get()
     }
 
     /// Check if the tunnel has backpressure
@@ -517,38 +499,24 @@ impl WebSocketProxyTunnel {
     }
 
     pub(crate) fn pause_stream(&self) -> bool {
-        match self.socket.get() {
-            SocketUnion::Tcp(s) => s.pause_stream(),
-            SocketUnion::Ssl(s) => s.pause_stream(),
-            SocketUnion::None => false,
-        }
+        self.has_socket() && self.socket.get().pause_stream()
     }
 
     /// Closes the socket if it cannot register the poll again.
     pub(crate) fn resume_stream(self: RefPtr<Self>) -> bool {
-        match self.socket.get() {
-            SocketUnion::Tcp(s) => s.resume_stream(),
-            SocketUnion::Ssl(s) => s.resume_stream(),
-            SocketUnion::None => false,
-        }
+        self.has_socket() && self.socket.get().resume_stream()
     }
 
     /// The upgrade client's `handle_timeout` closes the proxy connection.
     pub(crate) fn set_timeout(&self, seconds: core::ffi::c_uint) {
-        match self.socket.get() {
-            SocketUnion::Tcp(s) => s.set_timeout(seconds),
-            SocketUnion::Ssl(s) => s.set_timeout(seconds),
-            SocketUnion::None => {}
-        }
+        self.socket.get().set_timeout(seconds)
     }
 
     /// Runs the upgrade client's `handle_close`, which drops its ref on the tunnel.
     pub(crate) fn close_socket(self: RefPtr<Self>, mode: CloseMode) {
-        match self.socket.replace(SocketUnion::None) {
-            SocketUnion::Tcp(s) => mode.close(s),
-            SocketUnion::Ssl(s) => mode.close(s),
-            SocketUnion::None => {}
-        }
+        let socket = self.socket.get();
+        self.socket.detach();
+        mode.close(socket);
     }
 }
 

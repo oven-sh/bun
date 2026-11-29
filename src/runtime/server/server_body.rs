@@ -1318,12 +1318,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         self.vm.get()
     }
 
-    /// Shared `&JSGlobalObject` accessor (struct stores it as `*const`).
     #[inline(always)]
     fn global(&self) -> GlobalRef {
-        // `global_this` is set in `init()`; non-null and valid for the
-        // server's lifetime (LIFETIMES.tsv: STATIC).
-        GlobalRef::from(bun_opaque::opaque_deref(self.global_this))
+        self.global_this
     }
 
     /// `&mut` accessor for the live uws App. Only call from paths where the
@@ -2109,8 +2106,7 @@ where
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(p) = bun_opaque::opaque_deref_mut(listener).get_local_port() {
+            if let Some(p) = listener.get_local_port() {
                 return Some(p);
             }
         }
@@ -2146,12 +2142,10 @@ where
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            let listener = bun_opaque::opaque_deref_mut(listener);
             port = listener.get_local_port().unwrap_or(port);
 
             let mut buf = [0u8; 64];
-            let Some(address_bytes) = listener.socket().local_address(&mut buf) else {
+            let Ok(address_bytes) = listener.get_local_address(&mut buf) else {
                 return Ok(JSValue::NULL);
             };
             let addr = match SocketAddress::init(address_bytes, port) {
@@ -2201,11 +2195,7 @@ where
         };
         if let Some(listener) = self.listener() {
             let mut buf = [0u8; 1024];
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(addr) = bun_opaque::opaque_deref_mut(listener)
-                .socket()
-                .remote_address(&mut buf[..1024])
-            {
+            if let Some(addr) = listener.remote_address(&mut buf[..1024]) {
                 if !addr.is_empty() {
                     return bun_string_jsc::create_utf8_for_js(global, addr);
                 }
@@ -2368,8 +2358,7 @@ where
         } else {
             Bun__ServerRouteList__callRoute
         };
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST — safe deref.
-        let global = bun_opaque::opaque_deref(server.global_this);
+        let global = server.global_this();
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
                 let _active = Ctx::span(&ctx).enter_route(global, user_route.route.path.as_bytes());
@@ -2601,7 +2590,6 @@ where
                 if let Some(body) = ctx.request_body_mut() {
                     *body = BodyValue::Locked(crate::webcore::body::PendingValue {
                         task: Some(ctx_slot.cast::<c_void>()),
-                        global: self.global_this,
                         on_start_buffering: Some(Ctx::on_start_buffering_callback),
                         on_start_streaming: Some(Ctx::on_start_streaming_request_body_callback),
                         on_readable_stream_available: Some(
@@ -2610,7 +2598,7 @@ where
                         producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
                             AnyRequestContext::init(ctx_slot.as_ptr()),
                         ),
-                        ..Default::default()
+                        ..crate::webcore::body::PendingValue::new(self.global_this())
                     });
                 }
                 ctx.set_is_waiting_for_request_body(true);
@@ -2649,8 +2637,7 @@ where
             .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         let _entered = server.vm().enter_event_loop_scope_without_checkpoint();
         let server_request_list = Self::js_route_list_get_cached(server_js).unwrap();
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST — safe deref.
-        let global = bun_opaque::opaque_deref(server.global_this);
+        let global = server.global_this();
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, |request, js_request| {
                 let _active = ctx.span.enter_route(global, this.route.path.as_bytes());
@@ -2862,7 +2849,7 @@ where
 
     pub(crate) fn on_client_error_callback(
         &self,
-        socket: &mut uws::Socket,
+        socket: &uws::Socket,
         error_code: u8,
         raw_packet: &[u8],
     ) -> JsResult<()> {
@@ -2879,7 +2866,7 @@ where
             let node_socket = jsc::from_js_host_call(&global, || {
                 Bun__getOrCreateNodeHTTPServerSocket(
                     is_ssl,
-                    std::ptr::from_mut(socket).cast::<c_void>(),
+                    socket.as_mut_ptr().cast::<c_void>(),
                     &global,
                 )
             })?;
@@ -2966,7 +2953,7 @@ fn server_set_on_client_error(
                     extern "C" fn thunk(
                         user_data: *mut c_void,
                         _ssl: c_int,
-                        socket: *mut uws_sys::us_socket_t,
+                        socket: &uws_sys::us_socket_t,
                         error_code: u8,
                         raw_packet: *mut u8,
                         raw_packet_len: c_int,
@@ -2982,12 +2969,9 @@ fn server_set_on_client_error(
                         } else {
                             &[]
                         };
-                        // S008: `us_socket_t` is an `opaque_ffi!` ZST — safe deref.
-                        crate::dispatch::fold(this.on_client_error_callback(
-                            bun_opaque::opaque_deref_mut(socket),
-                            error_code,
-                            packet,
-                        ));
+                        crate::dispatch::fold(
+                            this.on_client_error_callback(socket, error_code, packet),
+                        );
                     }
                     // S008: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
                     bun_opaque::opaque_deref_mut(app)

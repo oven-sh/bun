@@ -4964,11 +4964,14 @@ JSC::JSPromise* evaluateCompiledOriginalBeforeFactory(Zig::GlobalObject* globalO
         return underWay;
     String key = dependencyKeyOfModuleMock(globalObject, mock);
     RETURN_IF_EXCEPTION(scope, nullptr);
+    // A synchronous fetch makes a CommonJS module of a .cjs file without exports, and import() an ES module.
+    String path = JSC::AOT::moduleFilePath(module);
+    bool isFetchedSynchronously = !JSC::AOT::isESModule(module) || !(path.endsWith(".cjs"_s) || path.endsWith(".cts"_s));
     JSC::VM::SynchronousModuleQueue queue;
     queue.prev = vm.m_synchronousModuleQueue;
-    vm.m_synchronousModuleQueue = &queue;
+    vm.m_synchronousModuleQueue = isFetchedSynchronously ? &queue : nullptr;
     JSC::JSPromise* evaluation = importModuleKey(globalObject, key);
-    if (!scope.exception())
+    if (isFetchedSynchronously && !scope.exception())
         JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
     vm.m_synchronousModuleQueue = queue.prev;
     RETURN_IF_EXCEPTION(scope, nullptr);

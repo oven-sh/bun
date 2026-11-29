@@ -1,14 +1,19 @@
+use core::mem::take;
 use std::io::Write;
 
 use bun_collections::StringHashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_sort_by_number::{SortByNumber, number_of_pair};
 
+use crate::hints::Hints;
 use crate::inline_map::InlineMap;
 use crate::positions::Positions;
 
 /// The count of a counter that has no place in the code that ran, and of a line without code.
 pub(crate) const UNKNOWN: u64 = u64::MAX;
+
+/// In place of where the code starts, for a line that is ignored. lcov needs the line of a branch.
+const ONLY_FOR_LCOV: u32 = u32::MAX - 1;
 
 /// Reports are merged by the numbers that Istanbul gives, so what it lacks comes last.
 #[derive(Clone, Copy)]
@@ -54,6 +59,8 @@ pub(crate) struct Function {
     pub(crate) order: u64,
     pub(crate) name: Vec<u8>,
     pub(crate) declaration: (u32, u32),
+    pub(crate) is_generated: bool,
+    /// The count is `UNKNOWN` if it is on a line that is ignored.
     pub(crate) body: Counted,
 }
 
@@ -63,8 +70,8 @@ pub(crate) struct Branch {
     pub(crate) order: u64,
     pub(crate) kind: &'static str,
     pub(crate) decision: (u32, u32),
-    /// 0 if the line that it starts on is not ignored.
-    pub(crate) count_of_ignored_line: u64,
+    /// After the parentheses that a logical expression starts with.
+    pub(crate) first_operand: u32,
     /// One that is not written is empty. A branch without arms still takes up a number.
     pub(crate) arms: Arms,
 }
@@ -72,7 +79,7 @@ pub(crate) struct Branch {
 pub(crate) struct Report<'a> {
     pub(crate) positions: Positions<'a>,
     /// Until it is finished, the offsets are in the code that has the map.
-    map: Option<&'a InlineMap>,
+    pub(crate) map: Option<&'a InlineMap>,
     /// The count, and where the code starts.
     lines: Vec<(u64, u32)>,
     /// The line, the offset and the count of what is not `Token::Code`.
@@ -157,6 +164,7 @@ fn move_to_file<T>(
     all: &mut Vec<T>,
     counted: fn(&mut T) -> &mut Counted,
     mut range_in_file: impl FnMut(&mut T) -> Option<(u32, u32)>,
+    is_generated: fn(&T) -> bool,
     are_alike: fn(&T, &T) -> bool,
 ) {
     let mut found: Vec<_> = (all.drain(..))
@@ -164,11 +172,12 @@ fn move_to_file<T>(
         .collect();
     found.sort_by_u32(|it| it.1.start);
     found.sort_by_u64(|it| number_of_pair(it.0.0, it.0.1));
-    found.dedup_by(|inner, outer| {
-        (inner.0 == outer.0 && inner.1.start < outer.1.end)
-            .then(|| outer.1 = inner.1)
-            .is_some()
-    });
+    let is_in = |inner: &(_, Counted, T), outer: &(_, Counted, T)| {
+        inner.0 == outer.0 && inner.1.start < outer.1.end
+    };
+    found.dedup_by(|it, outer| outer.1.count == UNKNOWN && is_generated(&it.2) && is_in(it, outer));
+    found.retain(|it| it.1.count != UNKNOWN);
+    found.dedup_by(|it, outer| is_in(it, outer).then(|| outer.1 = it.1).is_some());
     found.dedup_by(|copy, it| {
         (copy.0 == it.0 && are_alike(&copy.2, &it.2))
             .then(|| it.1.add(copy.1))
@@ -225,6 +234,7 @@ impl<'a> Report<'a> {
             &mut self.statements,
             |it| &mut it.1,
             |it| range(it.1.range()),
+            |_| false,
             |_, _| true,
         );
         move_to_file(
@@ -235,11 +245,13 @@ impl<'a> Report<'a> {
                 it.declaration = range(it.declaration).unwrap_or(whole);
                 range(it.body.range()).or(Some(whole))
             },
+            |it| it.is_generated,
             |a, b| a.declaration == b.declaration,
         );
         self.branches.retain_mut(|it| {
             let (start, end) = it.decision;
-            let later_arms = it.arms.iter().map(|it| it.start).filter(|&it| it > start);
+            let later_arms = it.arms.iter().map(|it| it.start);
+            let later_arms = later_arms.filter(|&arm| arm > it.first_operand);
             let test = (start, later_arms.min().unwrap_or(end));
             let Some(whole) = map
                 .range(test, end)
@@ -269,7 +281,26 @@ impl<'a> Report<'a> {
         }
     }
 
-    pub(crate) fn finish(&mut self) {
+    fn leave_out_lines(&mut self, hints: &Hints) {
+        (self.statements).retain(|it| !hints.ignores_line_at(it.1.start));
+        (self.functions).retain(|it| it.body.count != UNKNOWN);
+        for it in &mut self.branches {
+            // It does not start with its code.
+            let mut is_first_of_if = matches!(it.kind, "if" | "else");
+            (it.arms).retain(|it| take(&mut is_first_of_if) || !hints.ignores_line_at(it.start));
+            if !it.arms.is_empty() && hints.ignores_line_at(it.decision.0) {
+                self.lines[self.positions.line_of(it.decision.0)].1 = ONLY_FOR_LCOV;
+            }
+        }
+        for (line, (count, start)) in self.lines.iter_mut().enumerate() {
+            if *start != ONLY_FOR_LCOV && hints.ignores_line_at(self.positions.start_of_line(line))
+            {
+                *count = UNKNOWN;
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, hints: &Hints) {
         if let Some(map) = self.map.take() {
             self.move_to_file(map);
         }
@@ -289,9 +320,11 @@ impl<'a> Report<'a> {
         for index in 0..self.branches.len() {
             let branch = &self.branches[index];
             if let Some(most) = branch.arms.iter().map(|it| it.count).max() {
-                let most = most.max(branch.count_of_ignored_line);
                 self.count_line_at(branch.decision.0, most, Token::Code);
             }
+        }
+        if hints.ignores_lines() {
+            self.leave_out_lines(hints);
         }
         self.statements.sort_by_u64(|it| it.0);
         self.functions.sort_by_u64(|it| it.order);
@@ -308,6 +341,10 @@ impl<'a> Report<'a> {
 
     /// The lines with code, from 1, and their counts.
     pub(crate) fn lines(&self) -> impl Iterator<Item = (usize, u64)> {
+        (self.lines_for_lcov()).filter(|it| self.lines[it.0 - 1].1 != ONLY_FOR_LCOV)
+    }
+
+    pub(crate) fn lines_for_lcov(&self) -> impl Iterator<Item = (usize, u64)> {
         (1..)
             .zip(self.lines.iter().map(|it| it.0))
             .filter(|it| it.1 != UNKNOWN)

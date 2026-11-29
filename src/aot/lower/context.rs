@@ -54,6 +54,7 @@ use crate::ir::{DeclaredType, ModuleId, PropertyKey, PropertyKeyId, StringId, We
 use crate::known_helpers::KnownHelpers;
 use crate::load::contents::FixedBuiltins;
 use crate::load::hoisted_mocks::shown_name_of_namespace;
+use crate::load::sources::parsed_source;
 use crate::load::test_runner_names::written_name_of_local;
 use crate::load::{self, Sources};
 use crate::modules::{CommonJsExports, KnownMemberValues, KnownObjects, ModuleGraph, ModuleRef};
@@ -359,7 +360,15 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
                 bun_paths::to_native(inputs.sources.diagnostic_path(file)),
                 inputs.sources.loader(file),
             );
-            CountedPlaces::find(hir, &compiled.analysis.decisions, &path, loader)
+            let source = parsed_source(queries.files(), file);
+            let is_rewritten = source.is_some_and(|it| it.has_compiled_components);
+            CountedPlaces::find(
+                hir,
+                &compiled.analysis.decisions,
+                &path,
+                loader,
+                is_rewritten,
+            )
         });
         let simplified_expressions = match shared {
             Some(shared) => Arc::clone(&shared.simplified_expressions),

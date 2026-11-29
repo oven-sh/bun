@@ -58,7 +58,7 @@ bun test --coverage --changed=main
 
 ## What Counts as Covered
 
-Bun measures the code as you wrote it. Types, `import` statements, `export { … }` lists and code that the transpiler generates are not part of the report.
+Bun measures the code as you wrote it. Types, `import` statements, `export { … }` lists and code that the transpiler generates are not part of the report. Code that the [React Compiler](/test/configuration#react-compiler) removes, moves or caches can be missing or have another count.
 
 | Metric     | Covered when                    |
 | ---------- | ------------------------------- |
@@ -306,11 +306,13 @@ if (process.platform === "linux") setup();
 | `c8 ignore next 3`, `v8 ignore next 3`, `node:coverage ignore next 3` | The next 3 lines                                             |
 | `ignore if`                                                           | The first branch of the next `if`                            |
 | `ignore else`                                                         | The second branch of the next `if`                           |
-| `ignore start` … `ignore stop` or `ignore end`                        | The lines in between                                         |
-| `node:coverage disable` … `node:coverage enable`                      | The lines in between                                         |
+| `ignore start` … `ignore stop` or `ignore end`                        | Both lines and the lines in between                          |
+| `node:coverage disable` … `node:coverage enable`                      | Both lines and the lines in between                          |
 | `ignore file`                                                         | The file                                                     |
 
-`if`, `else`, `start`, `stop`, `end` and `file` work after `istanbul`, `v8` and `c8`. After code on the same line, `c8 ignore next` leaves out that line.
+`if`, `else`, `start`, `stop`, `end` and `file` work after `istanbul`, `v8` and `c8`. After code on the same line, `c8 ignore next` leaves out that line. `node:coverage enable` ends the lines of a `next 3` early. So do `stop` and `end`, if both comments are for `c8` or `v8`.
+
+A branch on a later line than its condition still counts if only the condition is left out. If `lcov.info` lists the branch on a line that is left out, it has that line too, as `genhtml` needs it.
 
 ## Sourcemaps
 
@@ -318,7 +320,7 @@ Bun reports positions in your source files. If a test loads the output of `bun b
 
 Bun reports the bundle itself if these files are not where the source map says, or if they are in your project and `coverageInclude` matches only the bundle.
 
-If a [plugin](/runtime/plugins) compiles a file, Bun measures the code that `onLoad` returns, and goes by the ignore comments in that code. To get positions in the file, end the code with an inline source map of that file. Lines of the code without a mapping are not in the report.
+If a [plugin](/runtime/plugins) compiles a file, Bun measures the code that `onLoad` returns, and goes by the ignore comments in that code. To get positions in the file, end the code with an inline source map of that file. Lines of the code without a mapping are not in the report. Comments that leave out lines are then read from `sourcesContent`, or from the file if the map has none or fits the file better. They leave out what is mapped to these lines. If Bun can't parse the file, any such text after `/*`, `//`, `#` or `<!--` is a comment.
 
 ```ts title="preload.ts" icon="/icons/typescript.svg"
 import { plugin } from "bun";
@@ -335,7 +337,7 @@ plugin({
 });
 ```
 
-Don't edit code after its source map is written. If that moves the code, the report is wrong.
+Don't edit code after its source map is written. If that moves the code, the report is wrong. Bun warns and doesn't use the map of a plugin if it points to a line that the file or `sourcesContent` doesn't have.
 
 To report the code that runs instead, which is the output of the transpiler or the bundle itself, set `coverageIgnoreSourcemaps` to `true`. You rarely want this outside of debugging.
 

@@ -5,6 +5,9 @@ use bun_sema::check::spans::compute_ecma_line_starts;
 
 const BLOCK: usize = 64;
 
+/// A source map can have any number of mappings to one long word or run of spaces.
+const MOST_BYTES_SKIPPED: usize = 1024;
+
 /// Lines and columns as source maps and Babel count them.
 pub(crate) struct Positions<'a> {
     text: &'a [u8],
@@ -21,6 +24,11 @@ fn units_from(byte: u8) -> u32 {
 
 fn count_units(text: &[u8]) -> u32 {
     text.iter().map(|&it| units_from(it)).sum()
+}
+
+pub(crate) fn skip(text: &[u8], start: u32, is_skipped: fn(u8) -> bool) -> u32 {
+    let rest = text[start as usize..].iter().take(MOST_BYTES_SKIPPED);
+    start + rest.take_while(|&&it| is_skipped(it)).count() as u32
 }
 
 impl<'a> Positions<'a> {
@@ -97,8 +105,15 @@ impl<'a> Positions<'a> {
     /// esbuild maps the space before a token. Vue counts columns on past the end of a line.
     pub(crate) fn token_at(&self, (line, column): (usize, u32)) -> u32 {
         let units = self.units_before(self.start_of_line(line));
-        let rest = (self.text).get(self.offset_after(units.saturating_add(column)) as usize..);
-        (self.text.len() - strings::trim_left(rest.unwrap_or_default(), b" \t").len()) as u32
+        let start = (self.offset_after(units.saturating_add(column))).min(self.text.len() as u32);
+        skip(self.text, start, |it| matches!(it, b' ' | b'\t'))
+    }
+
+    /// From the token there. `None` if the line is too short.
+    pub(crate) fn rest_of_line(&self, at: (usize, u32)) -> Option<&'a [u8]> {
+        let Range { start, end } = self.line(at.0);
+        let rest = self.text.get(self.token_at(at) as usize..end as usize);
+        rest.filter(|_| at.1 <= self.units_before(end) - self.units_before(start))
     }
 
     /// Both from 0.

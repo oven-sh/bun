@@ -1844,7 +1844,7 @@ describe.concurrent("what is counted", () => {
     const programs = mapValues(pragma ? javascript : corpus, text =>
       text
         .replace(/^"use strict";.*/, "")
-        .replace(/(?<=^}\);? .*)«1»$/gm, "«0»")
+        .replace(/(?<=^}?\);? .*)«1»$/gm, "«0»")
         .replace(/^(?=.)/gm, "/*é汉🎉*/ ")
         .replaceAll("\n", newline),
     );
@@ -2151,7 +2151,22 @@ describe.concurrent("what is counted", () => {
         Component({ items: [null, { shown: true }], title: "some" });
         «0»«1»if (!globalThis.isCompiled) throw new Error("It is not compiled");
       `,
+      "branches/rewritten.tsx": `
+        import * as React from "react";
+        function Component({ item }) {
+          const members = [«1»item || «0»React.none, «1»item && «1»React["none"], «1»React.none«0»?.a ?? «1»item];
+          const title = item ? «1»void 0 : «0»(React).none!;
+          let assigned = [(item).a«0»?.b, item«1»?.["a"]];
+          Object(«1»item || («0»assigned = 1), («1»assigned = item) || «0»item, «1»item || «0»React.none());
+          Object(<p title={(() => ({ data: true ? «1»1 : /* v8 ignore next */ 2 }))()} />);
+          return <p title={title}>{members}{assigned}{«1»React.none ?? «1»item}</p>;
+        }
+        globalThis.isCompiled = false;
+        Component({ item: 1 });
+        «0»«1»if (!globalThis.isCompiled) throw new Error("It is not compiled");
+      `,
       "statements/inlined.jsx": `
+        import * as React from "react";
         import { useMemo } from "react";
         function Component({ item }) {
           const first = «1»useMemo(() => «1»[item], [item]);
@@ -2160,6 +2175,11 @@ describe.concurrent("what is counted", () => {
           «1»return <p>{named.map(() => { «2»<br />; })}{named.map(() => { «2»<br />; «2»return item; })}</p>;
         }
         «1»Component({});
+        function Operands({ item }) {
+          const moved = «1»useMemo(() => { const none = «1»React.none; «1»return item ? none.a() : []; }, [item]);
+          «1»return <p title={useMemo(() => «1»"b", [])}>{moved}</p>;
+        }
+        «1»Operands({});
         const useList = «1»item => «1»useMemo(() => «1»[item], [item]);
         «1»useList();
         const Memoized = «1»() => «2»<br />;
@@ -2169,11 +2189,13 @@ describe.concurrent("what is counted", () => {
     };
     const others = {
       "node_modules/react/package.json": `{ "name": "react", "version": "19.0.0" }`,
-      "node_modules/react/index.js": `export const useMemo = null;`,
+      "node_modules/react/index.js": `export const useMemo = null, none = null;`,
       "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => ({});`,
       "node_modules/react/compiler-runtime.js": `
-        globalThis.isCompiled = true;
-        export const c = size => globalThis.cache ?? Array(size).fill(Symbol.for("react.memo_cache_sentinel"));`,
+        export function c(size) {
+          globalThis.isCompiled = true;
+          return globalThis.cache ?? Array(size).fill(Symbol.for("react.memo_cache_sentinel"));
+        }`,
       "a.test.ts": imports(programs),
     };
     return check(programs, others, { flags: ["--react-compiler"] });
@@ -2466,6 +2488,21 @@ export const never = (v: number) => (v ? 1 : 2);
     expect(exitCode).toBe(0);
   });
 
+  test("an ignored line on which a branch starts is in lcov, but does not count", async () => {
+    using dir = tempDir("cov-ignored-branch", {
+      "bunfig.toml": bunfig(`coverageReporter = ["text", "lcov"]`, "coverageThreshold = { lines = -1 }"),
+      "lib.js": `export const never = (a = 1) =>\n  /* c8 ignore next */\n  a && a ? a : a ||\n  a ? a : a;`,
+      "a.test.ts": `import "./lib.js";`,
+    });
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
+    expect(rowsOf(stderr)[1]).toBe("lib.js|0.00|50.00|100.00|0.00|4");
+    expect(readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf8").replaceAll("\n", " ")).toBe(
+      "TN: SF:lib.js FN:1,never FNF:1 FNH:0 FNDA:0,never DA:1,1 DA:3,0 DA:4,0 LF:2 LH:1 " +
+        "BRDA:1,0,0,0 BRDA:3,3,0,0 BRDA:3,3,1,0 BRDA:3,4,0,0 BRF:4 BRH:0 end_of_record ",
+    );
+    expect(exitCode).toBe(0);
+  });
+
   // genhtml refuses the file otherwise.
   test("lcov has a line for each branch and function, which ran if that did", async () => {
     using dir = tempDir("cov-lcov-lines", {
@@ -2485,7 +2522,9 @@ export const never = (v: number) => (v ? 1 : 2);
         export
         function
         split() {}
-        split();`,
+        split();
+        function
+        ignored() {} /* c8 ignore next */`,
       "a.test.ts": ["lines.js", ...Object.keys({ ...branches, ...functions })].map(it => `import "./${it}";`).join(""),
     });
     const { exitCode } = await bun(String(dir), ["test", "--coverage-reporter=lcov"]);
@@ -3610,6 +3649,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       ["it is about no file", url([], ";AAEA")],
       ["the file is too short", url(["a.svelte"], "AAKA;AAHA", [file + file])],
       ["its own text is too short", url(["a.svelte"], ";AAEA", [""])],
+      ["though the file fits", url(["a.svelte"], ";AAEA", [""]), "\n\nObject"],
       ["it has no mappings", "data:application/json,{}"],
       ["it cannot be decoded", url(["a.svelte"], "!")],
       ["it is not JSON", "data:application/json,{"],
@@ -3665,6 +3705,8 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
         ["to the space before it", "Map;", "AAEA", "3:2-3:5 1"],
         ["to another word", "Set;", "AACE", "2:2-2:5 1"],
         ["to no word", "Set;", "AAAA", "1:0-1:3 1"],
+        ["to a word that is not read to its end", "Set;", "AAAA", "1:0-1:1024 1", Buffer.alloc(1100, "a") + ""],
+        ["to spaces that are not", "Set;", "AAAA", "1:1024-1:1101 1", Buffer.alloc(1100, " ") + "a"],
         ["further on in the line", "Set; Object(Set);", "YACE", "2:2-2:5 1"],
         ["before it and in it", "/**/ Object(Set);", "AACE,YAAI", "2:6-2:9 1"],
         ["at a parenthesis and after it", "(Set);", "AACE,CAAI", "2:2-2:9 1"],
@@ -3715,11 +3757,115 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       [
         ["without a mapping", "Object(Set\n? 1\n: 2);", "AACM", "2:6-2:9,2:6-2:9"],
         ["not written", "if (Set) Set;", "AACM", "2:6-2:9,undefined:undefined-undefined:undefined"],
+        ["in new parentheses", "(Map) || Set;", "CACE,QAAI", "2:2-2:5,2:6-2:9"],
+        ["in more of them", "((Map) || Set) || Set;", "EACE,QAAI,QACN", "2:2-2:5,2:6-2:9,3:2-3:5"],
       ],
       it => it.branchMap[0].locations,
     );
     return check([text, ...lines, ...statements, ...functions, ...branches, ...arms]);
   });
+
+  const [next, three, toThree] = ["/* c8 ignore next */", "Set;\nMap;\nDate;", "AACA;AACA;AACA"];
+
+  test("gives the lines that the comments in the file leave out", () => {
+    const lines = mapped(
+      [
+        ["the tool drops the comment", three, toThree, "3,1 4,1"],
+        ["it moves it", `${next} Set;\nMap;`, "qBACA;AACA", "3,1"],
+        ["it breaks the line", `${next}\nif (!Set)\nMap;`, ";AACA;AAAC", ""],
+        ["it adds one", `${next}\nSet;`, ";AAEA", "3,1"],
+        ["a statement without a mapping at its start", "Object(Set);", "OACA", ""],
+        ["one without any", "/**/ Object();", "AACA", ""],
+        ["in what is text in JSX", three, toThree, "4,1", `<a>\n${next}\n3\n</a>`],
+        ["up to the end of the line", three, toThree, "3,1 4,1", "// c8 ignore next\r2\r3\r4 */"],
+        ["of two lines", three, toThree, "4,1", "/* c8 ignore next\n*/\n3\n4"],
+        ["in another comment", three, toThree, "4,1", "<!-- /* v8 ignore start */ -->\n2\n# /* v8 ignore stop */\n4"],
+        ["of other languages", three, toThree, "4,1", "<!-- v8 ignore start -->\n2\n### v8 ignore stop ###\n4"],
+        ["without spaces", three, toThree, "4,1", "#c8 ignore start\n2\n<!--c8 ignore stop-->\n4"],
+        ["with the text on the next line", three, toThree, "4,1", "###*\nc8 ignore next ###\n3\n4"],
+        ["with the end there", three, toThree, "4,1", "### c8 ignore next\n###\n3\n4"],
+        ["without an end", three, toThree, "3,1 4,1", "### c8 ignore next\n2\n3\n4"],
+        ["that only starts like a block", three, toThree, "3,1 4,1", "//* c8 ignore next\n2\n3\n4 */"],
+        ["like that in CoffeeScript", three, toThree, "3,1 4,1", "#### c8 ignore next\n2\n3\n4 ###"],
+        ["like that in HTML", three, toThree, "4,1", "<!-- c8 ignore next\n-->\n3\n4"],
+        ["before code", three, toThree, "2,1 4,1", "1\n<!-- node:coverage ignore next --> 2\n3\n4"],
+        ["alone", three, toThree, "4,1", "1\r\n\t<!-- node:coverage ignore next --> \r\n3\r\n4"],
+        ["alone after a hash", three, toThree, "4,1", "1\n# node:coverage ignore next\n3\n4"],
+        ["of none", three, toThree, "2,1 3,1 4,1", "-- c8 ignore start\n* c8 ignore start\n/ c8 ignore start\n4"],
+        ["a branch after a mapping", "Object(!Set ? Map : Date);", "AACA,cACA", "2,1 3,0"],
+        ["the parenthesis after an element", "Object(Map);", "AACA,UACA", "", `${next}\n<a />\n)`],
+        ["after one that follows the same text", "Set;Object(Map);", "AACA,WAAK,GACL", "", `${next}\nSet;<a />\n)`],
+        ["after one that counts", "Object(Map);", "AACA,UACA", "2,1 3,1", `1\n<a />\n)\n${next}`],
+        ["that of a call", "Object(Map);", "AACA,UACA", "3,1", `${next}\nObject(\n)`],
+        ["code that is mapped to the comment", three, "AAAA;AACA;AACA", "3,1", "// node:coverage ignore next\n2\n3"],
+        ["after what looks like one", three, toThree, "3,1", `1\n"a//b" ${next}\n"a/*"\n4 ${next}`],
+        ["that does not end", three, toThree, "2,1 3,1 4,1", "/* c8 ignore next\n2\n3\n4/"],
+      ],
+      undefined,
+      `${next}\none\ntwo\nthree`,
+    );
+    const letters = "AACA,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,";
+    const others = mapped(
+      [
+        ["a function that is listed on the line", "Object(() => Set);", "AACA,aACA", ""],
+        ["with a mapping after its head", "Object(a =>\n1);", "UACA", ""],
+        ["one that only has its keyword there", "function a() {}", "AACA,SACA", "", `${next}\nfunction\na`],
+        ["with a mapping for each letter", "function a() {}", letters + "EACP", "", `${next}\nfunction\na`],
+        ["of which only the start is from the file", "function a() {}", "AACA,SACA", "0", `${next}\nfor\na`],
+        ["only the end", "function a() {}", letters + "EACP", "0", `${next}\njunction\na`],
+        ["only its name", "Object(function a() {});", "OAEA,SADA,IACA", ""],
+        ["one that is all of the body of another", "(a =>\nb => 1)();", "AAEA;AADA", "1"],
+        ["the other", "(a =>\nb => 1)();", "AACA;AACA", "0", `${next}\na\nb`],
+        ["with what the tool has put around its code", "(a =>\nb => c => 1)();", "AACA;AACA", ""],
+        ["but not around other code", "(a =>\nb => 1)();", "AACA;AACA,KAAC", "0"],
+        ["or after it", "(a =>\n1)(b => 1);", "AACA;AACA", "0"],
+        ["or in a dependency", "(a =>\nb => 1)();", "AAEA;ACFA,EDGA", "", `b\n${next}\n3\n4`],
+        ["only its body", "Object(function a() {});", "OAEA,SAAA,IADA", "0"],
+        ["only the parenthesis before it", "Object((a) => a);", "MACC,EACA", "0", `${next}\na(\n(a) => a`],
+        ["bodies without a mapping at their start", "if (Set)\n{ Map; } else\n{ Date; }", "AAEA;EADA;EAAA", ""],
+        ["one after a mapping", "if (Set\n&& Map) {}", "AAEA;GADA", "3 0,3 1"],
+        ["one before a mapping", "if (Set)\n{} else Map;", "AAEA;QADA", "3 1"],
+        ["bodies without any", "if (Set)\nMap;\nelse\nDate;", "AACA", ""],
+        ["those of another line", "if (Set)\nMap;\nelse\nDate;", "AAEA", "3 1,0"],
+        ["a mapping only after the else", "if (!Set) Map; else if (Set) Date;", "wBACA", ""],
+        ["arms without any", "Object(Set\n? 1\n: 2);", "OACA", ""],
+        ["arms after a mapping", "Object(Set ? 1 : 2);", "OACA,IACA", "2 1,0"],
+        ["new parentheses", "(Map.name) || Set;", "AACA,CAAA,IACA,QACA", "2 0", `${next}\nMap\n3\n4`],
+        ["no first operand", "[(/* v8 ignore next */ Map) || Set];", "AAAA,+BAEA", "1 0"],
+      ],
+      ({ b, branchMap, f }) => [...Object.values(f), ...Object.keys(b).map(it => `${branchMap[it].line} ${b[it]}`)],
+      `${next}\none\ntwo\nthree`,
+    );
+    const texts = [
+      ["the text in the map", "4", "4", "4,1"],
+      ["the file if it has more words of the code", "4", "  Date", "3,1 4,1"],
+      ["with a mapping to the end of a line", "4", "Date", "3,1 4,1", "AACA;AACA;AACA,IAAI"],
+      ["or of the last one", "4", "Date", "3,1 4,1", "AACA;AACA;AACA,IACC"],
+      ["or code in a column that the text lacks", "Date", "words;", "3,1 4,1", "AACA;AACA;AACA,IAAK"],
+      ["in one of two", "4", "  Date,", "3,1 4,1", "AACA;AACA;AACE,IAAI"],
+      ["but has on the next line", "4\nDate", "4 Date", "3,1 4,1", "AACA;AACA;AACE"],
+      ["at a place that earlier code is mapped to", "4", "Date", "3,1 4,1", "AAGA;AADA;AACA"],
+      ["but not the code right before", "4", "Date", "4,1", "AAEA;AACA;AAAA"],
+      ["or such a column against two words", "Date Map", "words, no;", "4,1", "AAEA;AACK;AAAL,IAAS"],
+      ["or other text in such a column", "Date", "words,", "4,1", "AACA;AACA;AACA,IAAK"],
+      ["or if a line is too short", "44444", "Date", "4,1", "AACA;AACA;AACA,IAAK"],
+      ["in both", "4", "  Date", "5,1", "AACA;AACA;AACE,IAAO"],
+      ["or the last one is", "4", "Date", "4,1", "AACA;AACA;AACA,IACE"],
+      ["or as many", "Date", "Date", "4,1"],
+      ["or fewer", "Date", "4", "4,1"],
+      ["or a longer one", "4", "Dates", "4,1"],
+      ["or a shorter one", "4", "Dat", "4,1"],
+      ["or what is no word", "44", "4;", "4,1", "AACA;AACA;IACC"],
+      ["or if the mapping is to a dependency", "4", "Date", "", "AACA;AACA;ACCA"],
+    ].map(([name, inMap, inFile, expected, mappings = toThree]) => {
+      const map = url(["", "node_modules"], mappings, [`1\n${next}\n3\n${inMap}\n5`]);
+      return { name, code: three, url: map, text: `${next}\n2\n3\n${inFile}\né`, expected };
+    });
+    return check([...lines, ...others, ...texts]);
+  });
+
+  test("does so if the file has a syntax error", () =>
+    check(mapped([["a", three, toThree, "4,1", `<a>\n${next}\n3\n</b>`]]), `[loader]\n".svelte" = "js"`));
 });
 
 test.concurrent.each<[string, string[], number]>([

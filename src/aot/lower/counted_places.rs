@@ -39,6 +39,30 @@ fn as_link(hir: &hir::File<'_>, e: ExprId) -> Option<(ExprId, Chain)> {
     }
 }
 
+/// What the React Compiler gets in place of `a.b` or `void 0` has the `loc` of the second part.
+fn find_arms_by_second_part(hir: &hir::File<'_>) -> FxHashMap<u32, u32> {
+    let arms = hir.exprs.iter().filter_map(|it| match it.kind {
+        ExprKind::Cond { branches, .. } => {
+            Some([hir.branches(branches).yes, hir.branches(branches).no])
+        }
+        ExprKind::Binary {
+            op: BinOp::And | BinOp::Or | BinOp::Nullish,
+            left,
+            right,
+        } => Some([left, right]),
+        _ => None,
+    });
+    let arms = arms.flatten().map(|it| hir.skip_type_assertions(it));
+    let parts = arms.filter_map(|e| match hir[e].kind {
+        ExprKind::Dot { obj, .. } => Some((hir.name_pos(e), hir[obj].pos)),
+        ExprKind::Unary { operand, .. } if let ExprKind::Number(_) = hir[operand].kind => {
+            Some((hir[operand].pos, hir[e].pos))
+        }
+        _ => None,
+    });
+    parts.filter(|it| it.1 < it.0).collect()
+}
+
 /// An operator that is folded may not be lowered. The way that it goes is counted with the code around it.
 struct FoldedOperators<'a, 's> {
     hir: &'a hir::File<'s>,
@@ -70,6 +94,19 @@ impl FoldedOperators<'_, '_> {
             .then_some(operator)
     }
 
+    /// The React Compiler inlines functions, and gets only the operand of an operator that the parser folds.
+    fn find_data_with(&self, value: ExprId) -> Option<ExprId> {
+        let hir = self.hir;
+        match hir.data(hir.parent(hir.parent(hir.child(value)))) {
+            NodeData::Expr(object) if self.decisions.is_data_literal(object) => Some(object),
+            _ => None,
+        }
+    }
+
+    fn find_folded_around(&self, e: ExprId) -> Option<ExprId> {
+        (self.find_operator_of(e)).or_else(|| self.find_data_with(e))
+    }
+
     /// The base of the `?.` that decides whether `part` of `link` is evaluated.
     fn find_optional_base(&self, mut link: ExprId, part: Node) -> Option<ExprId> {
         let hir = self.hir;
@@ -98,7 +135,8 @@ impl FoldedOperators<'_, '_> {
                     if let Some(base) = self.find_optional_base(e, part) {
                         return Some(Target::Chain(base));
                     }
-                    if self.counted_expressions.contains(&e) && self.find_operator_of(e).is_none() {
+                    if self.counted_expressions.contains(&e) && self.find_folded_around(e).is_none()
+                    {
                         return Some(Target::Expression(e));
                     }
                 }
@@ -116,7 +154,7 @@ impl FoldedOperators<'_, '_> {
             Target::FirstOperandOf(operator) if self.is_folded(operator) => {
                 self.find_code_around(operator)
             }
-            Target::Expression(e) if let Some(operator) = self.find_operator_of(e) => {
+            Target::Expression(e) if let Some(operator) = self.find_folded_around(e) => {
                 (self.find_code_around(operator)).filter(|_| !self.decisions.is_dead_expr(e))
             }
             _ => Some(target),
@@ -130,11 +168,26 @@ impl CountedPlaces {
         decisions: &Decisions<'s>,
         path: &[u8],
         loader: Loader,
+        has_compiled_components: bool,
     ) -> CountedPlaces {
         let mut placement = Placement::new(find_anchors(loader, &hir.text).unwrap_or_default());
         let is_replaced = |e| !matches!(decisions.decision(e), Decision::Unknown);
+        let arms = has_compiled_components.then(|| find_arms_by_second_part(hir));
         mark_nodes(hir, &is_replaced, &mut |role, loc, target| {
             placement.mark(role, loc, target);
+            let Some(arms) = &arms else {
+                return;
+            };
+            // What it wrote may not have the `loc` of what it starts with.
+            let written = match target {
+                Target::Expression(e) => e,
+                Target::FirstOperandOf(e) if let ExprKind::Binary { left, .. } = hir[e].kind => {
+                    left
+                }
+                _ => return,
+            };
+            placement.mark(role, hir[written].pos, target);
+            placement.mark(role, *arms.get(&loc).unwrap_or(&loc), target);
         });
         let placed = placement.finish();
         let counted_expressions = placed.places.iter().filter_map(|it| match it.0 {

@@ -523,6 +523,63 @@ function lines(v) {
     ? «1»v
     /* c8 ignore next */
     : v;
+  /* c8 ignore next */
+  v
+    ? «1»v : «0»v;
+  /* c8 ignore next */
+  (!v ?? v) ||
+    («1»!v && «0»v);
+  /* c8 ignore next */
+  «1»if (v)
+    v;
+  /* c8 ignore next */
+  if (v) v; «0»else
+    v;
+  /* c8 ignore next */
+  switch (v) {
+    «0»case 0: «1»case 1:
+  }
+  /* c8 ignore next */
+  v ||=
+    «0»v;
+  /* c8 ignore next */
+  const [w =
+    «0»v] = [v];
+  /* c8 ignore next */ v ? v : v;
+  v ? v : v;
+  v ? v : v; /* c8 ignore start */
+  v ? v : v; /* c8 ignore stop */
+  v ? v : v; /* c8 ignore stop */
+  /* c8 ignore start */
+  /* c8 ignore next 2 */
+  /* c8 ignore stop */
+  /* node:coverage ignore next 2 */ v ? «1»v : «0»v;
+  v ? v : v; /* node:coverage enable */
+  «1»v ||
+    «0»/-/ /* node:coverage ignore next */
+  ;
+  «1»v ||
+    /* node:coverage ignore next */ «0»/-/
+  ;
+  [] ? «1»[] : «0»[]; /* node:coverage ignore next 2 */
+  /* c8 ignore stop */
+  v ? v : v;
+  /* node:coverage ignore next 4 */
+  /* node:coverage ignore next */
+  /* c8 ignore next */
+  /* c8 ignore stop */
+  v ? v : v;
+  /* c8 ignore next 4 */
+  /* node:coverage ignore next 2 */
+  /* c8 ignore stop */
+  v ? v : v;
+  v ? «1»v : «0»v;
+  /* c8 ignore next 2 */
+  /* istanbul ignore stop */
+  v ? v : v;
+  /* c8 ignore next 2 */
+  /* node:coverage enable */
+  v ? «1»v : «0»"/* c8 ignore next */";
   /* v8 ignore start */
   v ? v : v;
 }
@@ -726,6 +783,14 @@ export default function () «default 0»{}
   "function-hints.js": `
 /* c8 ignore next */
 function onLine() {}
+function head( /* c8 ignore next */
+) {}
+function /* c8 ignore next */
+  keyword() {}
+function
+  name() {} /* c8 ignore next */
+function notHead(
+  a) «notHead 0»{} /* c8 ignore next */
 export /* istanbul ignore next */ function afterExport() {}
 export /* istanbul ignore next */ class AfterExport { method() {} }
 function body() /* istanbul ignore next */ «body 0»{}
@@ -785,6 +850,7 @@ try {«1»
   }
   let last;«0»
 } catch {}«1»
+<any>"/* c8 ignore next */";«1»
 `,
   "lines.js": `
 "use strict";«1»
@@ -844,6 +910,15 @@ if (!Object({«1»
 /* c8 ignore next */
 Object()«1»
   || 1;«0»
+/* c8 ignore next */
+i ||=«1»
+  1;«0»
+/* c8 ignore next 2 */
+Object()
+  || 1;
+/* c8 ignore next */
+Object(«1»
+) || 1;«1»
 Object || [«1»
 ], Object;«1»
 [i =«1»
@@ -875,6 +950,7 @@ Object<«1»
 <p>«1»
   text«1»
   <b />«1»
+  /* c8 ignore next */«1»
 </p>;«1»
 `,
 };

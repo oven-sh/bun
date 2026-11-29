@@ -53,7 +53,7 @@ pub(crate) fn write_lcov(out: &mut Vec<u8>, name: &[u8], report: &Report<'_>, su
         put!(out, "\nFNDA:", it.body.count, ",");
         out.extend_from_slice(&it.name);
     }
-    for (line, count) in report.lines() {
+    for (line, count) in report.lines_for_lcov() {
         put!(out, "\nDA:", line, ",", count);
     }
     put!(out, "\nLF:", summary.lines.total);

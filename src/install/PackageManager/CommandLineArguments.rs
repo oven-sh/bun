@@ -809,7 +809,7 @@ const PRUNE_HELP_PARAMS: &[ParamType] = &[
 pub struct CommandLineArguments {
     pub cache_dir: Option<&'static [u8]>,
     pub lockfile: &'static [u8],
-    pub(crate) global: bool,
+    pub global: bool,
     pub(crate) config: Option<&'static [u8]>,
     pub(crate) network_concurrency: Option<u16>,
     pub(crate) backend: Option<package_install::Method>,

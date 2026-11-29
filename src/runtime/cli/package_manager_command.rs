@@ -236,6 +236,7 @@ impl PackageManagerCommand {
             .is_some_and(|arg| strings::eql_comptime(arg.as_bytes(), b"whoami"));
 
         let cli = CommandLineArguments::parse(Subcommand::Pm)?;
+        crate::cli::dev_engines::check_unless_global(&cli);
         let licenses_flags = LicensesFlags {
             dev_only: cli.dev_only,
             long: cli.long,

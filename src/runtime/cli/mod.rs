@@ -1904,6 +1904,7 @@ To create a project with the official Next.js scaffolding tool, run
 
         let cli = CommandLineArguments::parse(PmSubcommand::Info)?;
         let ctx = init(Tag::InfoCommand, log)?;
+        super::dev_engines::check_unless_global(&cli);
         let (pm, _) = PackageManager::init(ctx, &cli, Subcommand::Info)?;
 
         // `["info", "<spec>", "<field>"...]`

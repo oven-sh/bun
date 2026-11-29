@@ -19,6 +19,7 @@ pub(crate) fn update_package_json_and_install_catch_error(
 
 fn update_package_json_and_install(ctx: Context, subcommand: Subcommand) -> Result<(), Error> {
     let mut cli = CommandLineArguments::parse(subcommand)?;
+    crate::cli::dev_engines::check_unless_global(&cli);
 
     if cli.analyze {
         return analyze_dependencies_and_install(ctx, &mut cli, b"add", &mut |ctx, cli| {

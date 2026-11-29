@@ -233,6 +233,13 @@ fn message(failure: &Failure, with_header: bool) -> String {
     lines.join("\n")
 }
 
+/// [`check_cwd`] for a package manager command, which does not use the project in global mode.
+pub(crate) fn check_unless_global(cli: &bun_install::package_manager_real::CommandLineArguments) {
+    if !cli.global {
+        check_cwd();
+    }
+}
+
 /// [`check_project`] for the current working directory.
 pub(crate) fn check_cwd() {
     let mut buf = bun_paths::path_buffer_pool::get();

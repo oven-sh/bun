@@ -234,6 +234,7 @@ Explain why a package is installed
 
     pub(crate) fn exec(ctx: command::Context) -> Result<(), crate::Error> {
         let cli = CommandLineArguments::parse(Subcommand::Why)?;
+        crate::cli::dev_engines::check_unless_global(&cli);
         let positionals = match cli.positionals {
             [b"why", rest @ ..] => rest,
             all => all,

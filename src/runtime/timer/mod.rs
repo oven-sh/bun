@@ -7,7 +7,7 @@ use bun_io::heap::HeapNode as _;
 use bun_jsc::JsCell;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, LazyCell, UnsafeCell};
 use std::rc::Rc;
 
 pub(crate) use bun_event_loop::EventLoopTimer::{
@@ -465,7 +465,6 @@ impl All {
             *spec = Timespec { sec: 0, nsec: 0 };
             #[cfg(windows)]
             if let Some(next) = self.timers.first_deadline()
-                && !self.is_due_when_idle()
                 && !next.greater(
                     now_out.get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime)),
                 )
@@ -510,7 +509,7 @@ impl All {
         } else {
             *spec = Timespec { sec: 0, nsec: 0 };
             #[cfg(windows)]
-            if !self.is_due_when_idle() {
+            if !next.greater(&now) {
                 vm.event_loop().usockets_loop().port().note_overdue_timer();
             }
         }
@@ -537,31 +536,50 @@ impl All {
 
     /// Pop the next due timer. `now` is filled lazily on first call so we
     /// don't pay for `clock_gettime` when the heap is empty.
-    fn next(&self, has_set_now: &mut bool, now: &mut Timespec) -> Option<*mut EventLoopTimer> {
+    fn next(
+        &self,
+        has_set_now: &mut bool,
+        now: &mut Timespec,
+        is_due_early: impl Fn(&EventLoopTimer) -> bool,
+    ) -> Option<*mut EventLoopTimer> {
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
         if !*has_set_now {
             // Real clock: this heap is the opt-out-of-fake-timers set.
             *now = Timespec::now(TimespecMockMode::ForceRealTime);
             *has_set_now = true;
-            // What this drain's callbacks set is due later than this, so it waits for the next turn of the event loop.
-            if first.is_due_when_idle.get() && first.next.get().greater(now) {
-                *now = first.next.get();
-            }
         }
-        if first.next.get().greater(now) {
+        if first.next.get().greater(now) && !is_due_early(first) {
             return None;
         }
         self.timers.delete_min()
     }
 
-    pub(crate) fn drain_timers(&self, vm: &VirtualMachine) {
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch.get()
+    }
+
+    /// `polled_epoch` is `epoch()` before the poll.
+    pub(crate) fn drain_timers(&self, vm: &VirtualMachine, polled_epoch: u32) {
         let mut wtf_now: Option<Timespec> = None;
         let _ = self.drain_due_wtf_timers(&mut wtf_now, vm);
 
         let mut now = Timespec { sec: 0, nsec: 0 };
         let mut has_set_now = false;
-        while let Some(t) = self.next(&mut has_set_now, &mut now) {
+        let epoch = self.epoch();
+        // Read once, so that what the first of them queues does not hold back the others.
+        let last_early_epoch = LazyCell::new(|| {
+            if self.fake_timers.is_waiting_for_turn() {
+                return Some(epoch);
+            }
+            vm.event_loop().is_idle().then_some(polled_epoch)
+        });
+        let is_due_early = |timer: &EventLoopTimer| {
+            timer.is_due_when_idle.get()
+                && last_early_epoch
+                    .is_some_and(|last| last.wrapping_sub(timer.epoch.get()) < u32::MAX / 2)
+        };
+        while let Some(t) = self.next(&mut has_set_now, &mut now, is_due_early) {
             // SAFETY: `t` was just popped from the intrusive heap and is live.
             let fired = unsafe { crate::dispatch::fire_timer(t, &now, vm) };
             if fold_timer(vm, fired).is_err() {

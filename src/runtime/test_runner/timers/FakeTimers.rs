@@ -1096,6 +1096,11 @@ impl FakeTimers {
         promise_value
     }
 
+    /// A step runs after this turn of the real event loop, however busy the turn is.
+    pub(crate) fn is_waiting_for_turn(&self) -> bool {
+        self.auto_step_posted.get() || self.is_auto_step_paused()
+    }
+
     /// `None` if `useRealTimers()` already settled the drive.
     fn with_drive<R>(&self, id: u32, f: impl FnOnce(&mut AsyncDrive) -> R) -> Option<R> {
         self.drives.with_taken(|drives| AsyncDrive::find(drives, id).map(f))

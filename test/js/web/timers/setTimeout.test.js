@@ -1,7 +1,7 @@
 import { spawnSync } from "bun";
 import { timerInternals } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -1025,6 +1025,72 @@ describe("a delay of 0", () => {
     );
     port1.close();
     expect(seen).toEqual(["message", "immediate", "timer"]);
+  });
+
+  describe.each(["an immediate", "a socket callback"])("set in %s", origin => {
+    const rounds = 20;
+
+    // `run` gets a function that says whether 1 ms has passed. From then on the timer is due like any other.
+    async function repeat(run) {
+      let onData;
+      using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: () => onData() } });
+      using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+      const enter = origin === "an immediate" ? setImmediate : callback => ((onData = callback), client.write("x"));
+      const orders = [];
+      for (let i = 0; i < rounds; i++) {
+        const order = await new Promise(resolve =>
+          enter(() => {
+            const start = performance.now();
+            resolve(run(() => performance.now() - start >= 0.9));
+          }),
+        );
+        if (order) orders.push(order);
+      }
+      return orders;
+    }
+
+    it.each(["an immediate", "a message"])("does not run early while %s is queued", async queued => {
+      const { port1, port2 } = new MessageChannel();
+      using _ = { [Symbol.dispose]: () => port1.close() };
+      const enqueue =
+        queued === "an immediate" ? setImmediate : callback => ((port1.onmessage = callback), port2.postMessage(0));
+      const orders = await repeat(async isDue => {
+        let ran = false;
+        const other = new Promise(resolve => enqueue(() => resolve((ran = true))));
+        const timer = new Promise(resolve => setTimeout(() => resolve(!ran && !isDue() && "timer first"), 0));
+        return (await Promise.all([timer, other]))[0];
+      });
+      expect(orders).toEqual([]);
+    });
+
+    // In these two, a timer of the runtime that is due within the same millisecond holds it back now and then.
+    it("runs with the timers that were set with it", async () => {
+      const orders = await repeat(async isDue => {
+        const { promise: immediate, resolve: onImmediate } = Promise.withResolvers();
+        let ran = false;
+        let wasDue;
+        setTimeout(() => {
+          wasDue = isDue();
+          setImmediate(() => onImmediate((ran = true)));
+        }, 0);
+        const timer = new Promise(resolve => setTimeout(() => resolve(ran && !wasDue && "immediate first"), 0));
+        return (await Promise.all([timer, immediate]))[0];
+      });
+      expect(orders.length).toBeLessThan(rounds / 2);
+    });
+
+    it("runs in the turn that an async step of the fake timers waits for", async () => {
+      const orders = await repeat(async () => {
+        let ran = false;
+        vi.useFakeTimers({ toFake: ["Date"] });
+        using _ = { [Symbol.dispose]: () => vi.useRealTimers() };
+        setImmediate(() => setImmediate(() => {}));
+        setTimeout(() => (ran = true), 0);
+        await vi.advanceTimersByTimeAsync(0);
+        return !ran && "step first";
+      });
+      expect(orders.length).toBeLessThan(rounds / 2);
+    });
   });
 
   it("keeps its place among the timers, as in Node", async () => {

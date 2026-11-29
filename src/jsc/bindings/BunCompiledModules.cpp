@@ -1391,6 +1391,13 @@ static std::optional<AOT::ModuleID> evaluatedProgramFile(Zig::GlobalObject* glob
     if (!reloadsFilesFromDisk())
         return std::nullopt;
     auto module = compiledModuleForPath(key);
+    // A mock that ended has taken the entry of the test file out, and `bun test` finds none in the registry either.
+    if (module && AOT::isTestFileOutOfRequireCache(globalObject, *module)) [[unlikely]] {
+        auto identifier = Identifier::fromString(getVM(globalObject), key);
+        if (auto* entry = testFileModuleLoader(globalObject)->registryEntry(identifier); entry && entry->record() && AOT::isCompiledModuleRecord(entry->record()))
+            testFileModuleLoader(globalObject)->removeEntry(identifier);
+        return std::nullopt;
+    }
     // `bun test` evicts a file that imported a mock together with the mock, and reloads it when a graph reaches it.
     // A mock that was loaded since then is under the key.
     if (!module || !AOT::hasRequireCacheEntry(globalObject, *module) || (AOT::wasReleasedByLoader(globalObject, *module) && !AOT::hasActiveMock(globalObject, *module)) || AOT::hasPendingMock(globalObject, *module) || AOT::wasActiveMockEntryRemoved(globalObject, *module))

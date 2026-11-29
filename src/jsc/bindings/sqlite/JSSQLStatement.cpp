@@ -245,10 +245,7 @@ VersionSqlite3::~VersionSqlite3()
 // Called from the exiting VM's teardown once script is forbidden and its child workers are
 // joined: closes the connections that VM opened and never touches another VM's entries.
 // Not inlined: the link cuts the Sqlite feature at this call, and link-time optimization would copy the body into the caller's guard.
-//
-// No checkpoint here: SQLite runs one inside the close of the last connection on a file. One from any other connection
-// restarts the WAL under the connections that stay open. A read-only connection cannot checkpoint, so the caller closes
-// those first (`readOnly`), which leaves a writable one as the last.
+// No checkpoint: from a connection that is not the last on its file, one restarts the WAL under those that stay open.
 extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSGlobalObject* globalObject, bool readOnly)
 {
     for (auto* record : WebCore::clientData(globalObject->vm())->sqliteDatabases()) {

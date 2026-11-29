@@ -733,7 +733,6 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
         // the same use-after-free a busy close() refuses. Leave it alone.
         if (db->isBusy())
             continue;
-        // The read-only connections close first, as in Bun__closeAllSQLiteDatabasesForTermination.
         sqlite3* handle = db->connection();
         if (!handle || (sqlite3_db_readonly(handle, "main") == 1) != readOnly)
             continue;

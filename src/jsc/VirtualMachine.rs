@@ -2212,15 +2212,13 @@ impl VirtualMachine {
         exit_code
     }
 
-    /// Close the sqlite connections *this* VM opened, while it is alive and no
-    /// user script will touch them again. SQLite checkpoints the WAL inside the
-    /// close only when that connection is the last one on the file, and a
-    /// read-only connection cannot checkpoint: those of both modules close
-    /// first, so that a writable one is the last. Never another VM's: a worker
-    /// still running when the main thread exits without joining it owns live
-    /// objects on another thread; its WAL is recovered on next open, as after
-    /// any abrupt exit (and as in Node).
+    /// Close the sqlite connections *this* VM opened, while it is
+    /// alive and no user script will touch them again. Never another VM's: a
+    /// worker still running when the main thread exits without joining it owns
+    /// live objects on another thread; its WAL is recovered on next open, as
+    /// after any abrupt exit (and as in Node).
     fn close_sqlite_databases_for_exit(&self) {
+        // SQLite checkpoints in the last close on a file, and a read-only connection cannot.
         for read_only in [true, false] {
             bun_removable_features::call_removable!(
                 Sqlite,

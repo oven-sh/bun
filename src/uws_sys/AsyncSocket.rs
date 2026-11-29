@@ -134,18 +134,19 @@ pub(crate) enum Appended {
 bun_opaque::opaque_ffi! { pub(crate) struct AsyncSocket; }
 
 impl AsyncSocket {
-    pub(crate) fn raw<'a>(&self) -> &'a mut us_socket_t {
-        us_socket_t::opaque_mut(self.as_mut_ptr().cast())
+    pub(crate) fn raw(&self) -> &us_socket_t {
+        // SAFETY: the handle is its socket.
+        unsafe { &*self.as_mut_ptr().cast() }
     }
 
     pub(crate) fn data(&self) -> &SocketData {
         // SAFETY: written by the open event. No tick under a handler frees a socket that its caller uses again.
-        unsafe { &*self.raw().ext_ptr().cast() }
+        unsafe { &*self.raw().ext_ptr() }
     }
 
     pub(crate) fn loop_data<'a>(&self) -> &'a LoopData {
         // SAFETY: apps are on the loop of their thread, which outlives its sockets.
-        unsafe { LoopData::of(self.raw().group().loop_.get()) }
+        unsafe { LoopData::of(self.raw().group_loop()) }
     }
 
     fn cork_slot<'a>(&self) -> Option<&'a CorkSlot> {

@@ -189,27 +189,28 @@ impl Connection {
 }
 
 impl uws_res {
-    pub fn of<'a>(socket: *mut us_socket_t) -> &'a Self {
-        Self::opaque_ref(socket.cast())
+    /// SAFETY: an `App` has accepted `socket`.
+    pub unsafe fn of(socket: &us_socket_t) -> &Self {
+        Self::opaque_ref(socket.as_mut_ptr().cast())
     }
 
     pub(crate) fn socket(&self) -> &AsyncSocket {
         AsyncSocket::opaque_ref(self.as_mut_ptr().cast())
     }
 
-    fn raw<'a>(&self) -> &'a mut us_socket_t {
+    pub(crate) fn raw(&self) -> &us_socket_t {
         self.socket().raw()
     }
 
     fn connection(&self) -> &Connection {
         // SAFETY: as in `AsyncSocket::data`.
-        unsafe { &*self.raw().ext_ptr().cast() }
+        unsafe { &*self.raw().ext_ptr() }
     }
 
     fn context<'a>(&self) -> &'a Context {
         assert!(!self.connection().is_vacated.get());
         // SAFETY: it is still in the group of one, which its server drops in a task or at exit, once no connection or request is left.
-        unsafe { &*self.raw().group().owner() }
+        unsafe { &*self.raw().group_owner() }
     }
 
     fn is_being_read(&self) -> bool {

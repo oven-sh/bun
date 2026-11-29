@@ -2,10 +2,10 @@
 
 use core::ffi::c_void;
 
+use crate::WebSocketUpgradeContext;
 use crate::http1::{OnData, OnWritable};
 use crate::thunk;
 use crate::thunk::OpaqueHandle;
-use crate::{WebSocketUpgradeContext, us_socket_t};
 use bun_core::{BoundedArray, Fd};
 use bun_ptr::{AnyRefCounted, RefPtr};
 use bun_websocket::deflate::Params;
@@ -428,7 +428,7 @@ impl AnyResponse {
     pub fn force_close(self) {
         match self {
             AnyResponse::SSL(_) | AnyResponse::TCP(_) => {
-                us_socket_t::opaque_mut(self.as_ptr().cast()).close(crate::CloseCode::failure);
+                (uws_res::opaque_ref(self.as_ptr().cast()).raw()).close(crate::CloseCode::failure);
             }
             AnyResponse::H3(ptr) => H3Response::as_handle(ptr).force_close(),
             AnyResponse::H2(ptr) => H2Response::as_handle(ptr).force_close(),

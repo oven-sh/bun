@@ -427,6 +427,38 @@ test.each(["socket.unref();", "socket.ref(); tlsSocket.unref();"])(
   },
 );
 
+test("connect({ socket }) from the 'connectionAttempt' event of an earlier connect() detaches the wrapped socket", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { once } = require("events"), net = require("net"), tls = require("tls");
+        const server = tls.createServer(${JSON.stringify(certs)}, socket => socket.on("error", () => {}));
+        server.on("tlsClientError", () => {});
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const { port } = server.address();
+
+        const socket = net.connect(port, "127.0.0.1");
+        await once(socket, "connect");
+        const tlsSocket = new tls.TLSSocket();
+        tlsSocket.once("connectionAttempt", () => tlsSocket.connect({ socket, rejectUnauthorized: false }));
+        tlsSocket.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+        await once(tlsSocket, "secureConnect");
+
+        socket.setNoDelay(true);
+        console.log(socket.destroyed, socket._handle.readyState);
+        process.exit(0);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false -1\n", stderr: "", exitCode: 0 });
+});
+
 test("_parent is the wrapped net.Socket", async () => {
   const server = net.createServer(socket => socket.on("error", () => {}));
   await once(server.listen(0, "127.0.0.1"), "listening");

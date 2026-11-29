@@ -16,12 +16,12 @@ const MIN_RECEIVED_PER_SECOND: u32 = 16 * 1024;
 /// Next to those of `RequestError`.
 const INVALID_EOF: u8 = 8;
 
-pub(crate) static TCP: VTable = vtable::<false, false>();
-pub(crate) static TLS: VTable = vtable::<true, false>();
-pub(crate) static NODE_TCP: VTable = vtable::<false, true>();
-pub(crate) static NODE_TLS: VTable = vtable::<true, true>();
+pub(crate) static TCP: VTable<uws_res> = vtable::<false, false>();
+pub(crate) static TLS: VTable<uws_res> = vtable::<true, false>();
+pub(crate) static NODE_TCP: VTable<uws_res> = vtable::<false, true>();
+pub(crate) static NODE_TLS: VTable<uws_res> = vtable::<true, true>();
 
-const fn vtable<const SSL: bool, const IS_NODE: bool>() -> VTable {
+const fn vtable<const SSL: bool, const IS_NODE: bool>() -> VTable<uws_res> {
     VTable {
         on_open: Some(on_open::<IS_NODE>),
         on_data: Some(on_data::<IS_NODE>),
@@ -38,16 +38,16 @@ const fn vtable<const SSL: bool, const IS_NODE: bool>() -> VTable {
 }
 
 extern "C" fn on_open<const IS_NODE: bool>(
-    socket: *mut us_socket_t,
+    res: &uws_res,
     _: c_int,
     _: *mut u8,
     _: c_int,
 ) -> *mut us_socket_t {
-    let res = uws_res::of(socket);
+    let socket = res.raw().as_mut_ptr();
     let max_head_len = BUN_DEFAULT_MAX_HTTP_HEADER_SIZE.load(Ordering::Relaxed);
     let connection = Connection::new(IS_NODE, max_head_len);
     // SAFETY: the listener was given its size.
-    unsafe { core::ptr::write(res.raw().ext_ptr().cast(), connection) };
+    unsafe { core::ptr::write(res.raw().ext_ptr(), connection) };
     res.reset_timeout();
     if IS_NODE {
         res.connection().http().request_start_ms.set(node::now_ms());
@@ -64,12 +64,11 @@ extern "C" fn on_open<const IS_NODE: bool>(
 }
 
 extern "C" fn on_handshake(
-    socket: *mut us_socket_t,
+    res: &uws_res,
     success: c_int,
     error: us_bun_verify_error_t,
     _: *mut c_void,
 ) {
-    let res = uws_res::of(socket);
     // A second one reports that the session failed, and the close follows.
     if res.is_closed() || res.connection().http().handshake.get() != Handshake::Pending {
         return;
@@ -100,11 +99,11 @@ extern "C" fn on_handshake(
 }
 
 extern "C" fn on_close<const IS_NODE: bool>(
-    socket: *mut us_socket_t,
+    res: &uws_res,
     code: c_int,
     _: *mut c_void,
 ) -> *mut us_socket_t {
-    let res = uws_res::of(socket);
+    let socket = res.raw().as_mut_ptr();
     let connection = res.connection();
     res.socket().uncork_without_sending();
 
@@ -140,11 +139,11 @@ extern "C" fn on_close<const IS_NODE: bool>(
 }
 
 extern "C" fn on_data<const IS_NODE: bool>(
-    socket: *mut us_socket_t,
+    res: &uws_res,
     data: *mut u8,
     len: c_int,
 ) -> *mut us_socket_t {
-    let res = uws_res::of(socket);
+    let socket = res.raw().as_mut_ptr();
     let (connection, context) = (res.connection(), res.context());
     // SAFETY: the loop lends what it read for the call.
     let mut data = unsafe { core::slice::from_raw_parts_mut(data, len as usize) };
@@ -201,7 +200,7 @@ extern "C" fn on_data<const IS_NODE: bool>(
         && !res.is_closed()
         && !res.raw().is_shutdown()
     {
-        web_socket::read(socket, &mut data[consumed..]);
+        web_socket::read(res.raw(), &mut data[consumed..]);
     }
     socket
 }
@@ -226,8 +225,8 @@ impl<const IS_NODE: bool> request::Connection for Reader<'_, IS_NODE> {
     }
 }
 
-extern "C" fn on_writable<const IS_NODE: bool>(socket: *mut us_socket_t) -> *mut us_socket_t {
-    let res = uws_res::of(socket);
+extern "C" fn on_writable<const IS_NODE: bool>(res: &uws_res) -> *mut us_socket_t {
+    let socket = res.raw().as_mut_ptr();
     let connection = res.connection();
     let has_received_fin = || connection.has(State::HTTP_NODE_RECEIVED_FIN);
 
@@ -288,8 +287,8 @@ extern "C" fn on_writable<const IS_NODE: bool>(socket: *mut us_socket_t) -> *mut
     socket
 }
 
-extern "C" fn on_end(socket: *mut us_socket_t) -> *mut us_socket_t {
-    let res = uws_res::of(socket);
+extern "C" fn on_end(res: &uws_res) -> *mut us_socket_t {
+    let socket = res.raw().as_mut_ptr();
     // A body that is still being produced is aborted.
     let has_more_to_send = match res.has_responded() {
         true => !res.has_fully_drained(),
@@ -299,8 +298,8 @@ extern "C" fn on_end(socket: *mut us_socket_t) -> *mut us_socket_t {
     socket
 }
 
-extern "C" fn on_node_end(socket: *mut us_socket_t) -> *mut us_socket_t {
-    let res = uws_res::of(socket);
+extern "C" fn on_node_end(res: &uws_res) -> *mut us_socket_t {
+    let socket = res.raw().as_mut_ptr();
     let (connection, context) = (res.connection(), res.context());
     if connection.is_tunnel() || connection.has(State::HTTP_NODE_TUNNEL_AFTER_BODY) {
         node::on_tunnel_data(res, b"", true);
@@ -345,8 +344,8 @@ extern "C" fn on_node_end(socket: *mut us_socket_t) -> *mut us_socket_t {
     socket
 }
 
-extern "C" fn on_timeout(socket: *mut us_socket_t) -> *mut us_socket_t {
-    let res = uws_res::of(socket);
+extern "C" fn on_timeout(res: &uws_res) -> *mut us_socket_t {
+    let socket = res.raw().as_mut_ptr();
     if let Some(on_timeout) = res.connection().on_timeout.get() {
         on_timeout(res, res.connection().user_data.get());
     }

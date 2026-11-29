@@ -2080,8 +2080,7 @@ where
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(p) = bun_opaque::opaque_deref_mut(listener).get_local_port() {
+            if let Some(p) = listener.get_local_port() {
                 return Some(p);
             }
         }
@@ -2117,12 +2116,10 @@ where
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            let listener = bun_opaque::opaque_deref_mut(listener);
             port = listener.get_local_port().unwrap_or(port);
 
             let mut buf = [0u8; 64];
-            let Some(address_bytes) = listener.socket().local_address(&mut buf) else {
+            let Ok(address_bytes) = listener.get_local_address(&mut buf) else {
                 return Ok(JSValue::NULL);
             };
             let addr = match SocketAddress::init(address_bytes, port) {
@@ -2172,11 +2169,7 @@ where
         };
         if let Some(listener) = self.listener() {
             let mut buf = [0u8; 1024];
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(addr) = bun_opaque::opaque_deref_mut(listener)
-                .socket()
-                .remote_address(&mut buf[..1024])
-            {
+            if let Some(addr) = listener.remote_address(&mut buf[..1024]) {
                 if !addr.is_empty() {
                     return bun_string_jsc::create_utf8_for_js(global, addr);
                 }
@@ -2801,7 +2794,7 @@ where
 
     pub(crate) fn on_client_error_callback(
         &self,
-        socket: &mut uws::Socket,
+        socket: &uws::Socket,
         error_code: u8,
         raw_packet: &[u8],
     ) -> JsResult<()> {
@@ -2843,7 +2836,7 @@ where
     /// its handshake completed). Hands the JSNodeHTTPServerSocket to the JS
     /// `onConnection` callback so `node:http` can emit 'connection' before any
     /// request bytes arrive.
-    pub(crate) fn on_connection_callback(&self, socket: &mut uws::Socket) -> JsResult<()> {
+    pub(crate) fn on_connection_callback(&self, socket: &uws::Socket) -> JsResult<()> {
         if self.js_value_for_dispatch().is_none() {
             return Ok(());
         }
@@ -2898,7 +2891,7 @@ fn server_set_on_client_error(
                     this.on_clienterror.set(on_clienterror);
                     fn thunk(
                         user_data: *mut c_void,
-                        socket: &mut uws_sys::us_socket_t,
+                        socket: &uws_sys::us_socket_t,
                         error_code: u8,
                         raw_packet: &[u8],
                     ) {
@@ -2953,7 +2946,7 @@ fn server_set_on_connection(
                         <$T>::js_gc_on_connection_set,
                     );
                     this.on_connection.set(on_connection);
-                    fn thunk(user_data: *mut c_void, socket: &mut uws_sys::us_socket_t) {
+                    fn thunk(user_data: *mut c_void, socket: &uws_sys::us_socket_t) {
                         // SAFETY: user_data is the `*mut Self` registered below. Shared — the callback re-enters JS.
                         let this = unsafe { &*user_data.cast::<$T>() };
                         crate::dispatch::fold(this.on_connection_callback(socket));
@@ -3121,7 +3114,7 @@ unsafe extern "C" {
     // if the connection has not produced a parsed request yet.
     safe fn Bun__getOrCreateNodeHTTPServerSocket(
         is_ssl: bool,
-        socket: &mut uws::Socket,
+        socket: &uws::Socket,
         global: &JSGlobalObject,
     ) -> JSValue;
 

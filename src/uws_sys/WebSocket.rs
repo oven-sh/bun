@@ -257,7 +257,8 @@ impl WebSockets {
                 app: BackRef::new(self),
             });
             let owner = Rc::as_ptr(&context).cast_mut().cast();
-            context.group.init(Loop::get(), Some(&VTABLE), owner);
+            // SAFETY: `contexts` holds it for as long as the app has sockets.
+            unsafe { context.group.init(Loop::get(), Some(&VTABLE), owner) };
             contexts.push(context);
             contexts.len() - 1
         });
@@ -339,11 +340,11 @@ impl WebSockets {
                 break;
             };
             // A close handler can close the others.
-            let sockets: Vec<_> = context.group.sockets().map(AnyWebSocket).collect();
+            let sockets = context.group.sockets();
             context.loop_data.keeping_closed_sockets(|| {
-                for ws in sockets {
-                    if !ws.socket().is_closed() {
-                        ws.end(1001, b"Server closed");
+                for socket in sockets {
+                    if !socket.is_closed() {
+                        AnyWebSocket(socket.as_mut_ptr()).end(1001, b"Server closed");
                     }
                 }
             });
@@ -439,7 +440,7 @@ impl uws_res {
     ) {
         assert!(self.can_upgrade());
         let state = State::new(user_data, deflate_params, ctx.behavior.get().compression);
-        let ws = AnyWebSocket(self.socket().raw());
+        let ws = AnyWebSocket(self.raw().as_mut_ptr());
         let kind = if self.is_ssl() {
             SocketKind::UwsWsTls
         } else {
@@ -449,7 +450,8 @@ impl uws_res {
         // SAFETY: there is room, and `VTABLE` finds it written.
         unsafe {
             ws.state_ptr().write(state);
-            ws.socket().move_to(&ctx.group, kind);
+            let group = ctx.group.initialized().expect("by `WebSockets::context`");
+            ws.socket().move_to(group, kind);
         }
         node::on_upgraded(ws.writer());
         ws.set_timeout(ctx.timeouts.get().idle);
@@ -539,8 +541,9 @@ impl AnyWebSocket {
         self.0
     }
 
-    fn socket<'a>(self) -> &'a mut us_socket_t {
-        us_socket_t::opaque_mut(self.0)
+    fn socket<'a>(self) -> &'a us_socket_t {
+        // SAFETY: as in `state`. The reference covers no bytes.
+        unsafe { &*self.0 }
     }
 
     fn writer<'a>(self) -> &'a AsyncSocket {
@@ -548,7 +551,9 @@ impl AnyWebSocket {
     }
 
     fn state_ptr(self) -> *mut State {
-        self.socket().ext_ptr().wrapping_add(VACATED_OFFSET).cast()
+        (self.socket().ext_ptr::<u8>())
+            .wrapping_add(VACATED_OFFSET)
+            .cast()
     }
 
     fn state<'a>(self) -> &'a State {
@@ -558,7 +563,7 @@ impl AnyWebSocket {
 
     fn context<'a>(self) -> &'a WebSocketUpgradeContext {
         // SAFETY: the owner of its group, which lasts as long as the app.
-        unsafe { &*self.socket().group().owner() }
+        unsafe { &*self.socket().group_owner() }
     }
 
     fn behavior(self) -> WebSocketBehavior {
@@ -1024,15 +1029,16 @@ static VTABLE: VTable = VTable {
     on_handshake: None,
 };
 
-extern "C" fn on_data(socket: *mut us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
+extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
     // SAFETY: the loop lends what it read for the call.
     read(socket, unsafe {
         core::slice::from_raw_parts_mut(data, len as usize)
     });
-    socket
+    socket.as_mut_ptr()
 }
 
-pub(crate) fn read(socket: *mut us_socket_t, data: &mut [u8]) {
+pub(crate) fn read(socket: &us_socket_t, data: &mut [u8]) {
+    let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     let state = ws.state();
     match state.phase.get() {
@@ -1063,7 +1069,7 @@ fn read_before_unread_frames(ws: AnyWebSocket, data: &mut [u8]) {
     let (control_frames, rest) = data.split_at_mut(control_frames_len(data));
     let failure = (rest.first()).map(|byte| Failure::Interleaved(Opcode::from_raw(byte & 0xf)));
     ws.state().phase.set(Phase::Open);
-    read(ws.0, control_frames);
+    read(ws.socket(), control_frames);
     if !ws.has_stopped_reading() {
         ws.state().phase.set(Phase::OpenWithUnreadFrames);
         if let Some(failure) = failure {
@@ -1072,7 +1078,8 @@ fn read_before_unread_frames(ws: AnyWebSocket, data: &mut [u8]) {
     }
 }
 
-extern "C" fn on_writable(socket: *mut us_socket_t) -> *mut us_socket_t {
+extern "C" fn on_writable(socket: &us_socket_t) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     if ws.socket().is_shutdown() {
         return socket;
@@ -1101,11 +1108,8 @@ extern "C" fn on_writable(socket: *mut us_socket_t) -> *mut us_socket_t {
     socket
 }
 
-extern "C" fn on_close(
-    socket: *mut us_socket_t,
-    _: c_int,
-    reason: *mut c_void,
-) -> *mut us_socket_t {
+extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     let state = ws.state();
     ws.writer().uncork_without_sending();
@@ -1127,7 +1131,8 @@ extern "C" fn on_close(
     socket
 }
 
-extern "C" fn on_timeout(socket: *mut us_socket_t) -> *mut us_socket_t {
+extern "C" fn on_timeout(socket: &us_socket_t) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     let state = ws.state();
     if ws.behavior().send_pings_automatically
@@ -1145,7 +1150,8 @@ extern "C" fn on_timeout(socket: *mut us_socket_t) -> *mut us_socket_t {
     socket
 }
 
-pub(crate) extern "C" fn on_end(socket: *mut us_socket_t) -> *mut us_socket_t {
+pub(crate) extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     ws.writer().uncork_without_sending();
     ws.socket().close(CloseCode::normal);

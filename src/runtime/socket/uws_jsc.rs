@@ -97,11 +97,11 @@ pub(crate) use bun_jsc::system_error::verify_error_to_js;
 
 // ── us_socket_buffered_js_write (C-exported, called from JSNodeHTTPServerSocket.cpp) ──
 /// # Safety
-/// `socket` and `buffer` must be valid, non-null pointers for the duration of the call
-/// (guaranteed by the C++ caller `JSNodeHTTPServerSocket.cpp`).
+/// `buffer` must be a valid, non-null pointer for the duration of the call
+/// (guaranteed by the C++ caller `JSNodeHTTPServerSocket.cpp`). An `App` has accepted `socket`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn us_socket_buffered_js_write(
-    socket: *mut us_socket_t,
+    socket: &us_socket_t,
     ended: bool,
     // uWS still holds response bytes: write through its buffer. The caller defers a shutdown (`shutdownAfterResponseDrains`).
     hold: bool,
@@ -112,11 +112,11 @@ unsafe extern "C" fn us_socket_buffered_js_write(
     data: JSValue,
     encoding: JSValue,
 ) -> JSValue {
-    // NOTE: `socket`/`buffer` are kept as raw `*mut` for the function lifetime and only
+    // NOTE: `buffer` is kept as raw `*mut` for the function lifetime and only
     // dereferenced to `&mut` at each point of use. The JS calls below
     // (`from_js_with_encoding_value_allow_request_response`, `throw_*`) can re-enter
     // `JSNodeHTTPServerSocket.write` on the same socket, which would alias a long-lived
-    // `&mut *socket` / `&mut *buffer` under Stacked Borrows, so raw pointers with
+    // `&mut *buffer` under Stacked Borrows, so raw pointers with
     // no uniqueness assertion are used throughout.
 
     // Convert `data`/`encoding` BEFORE materializing the stream buffer into an owning
@@ -169,12 +169,9 @@ unsafe extern "C" fn us_socket_buffered_js_write(
     // exit path without a scopeguard borrow conflict.
     let result: JSValue = 'body: {
         let data_slice = node_buffer.slice();
-        // `us_socket_t` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref.
-        // No JS executes between here and `JSValue::TRUE/FALSE` below, so the
-        // single `&mut` does not alias the re-entrant write path documented at
-        // the top of this fn (raw `socket` is still kept for that reason).
-        let socket_ref = us_socket_t::opaque_mut(socket);
-        let write_behind_response = |bytes: &[u8]| uws_res::of(socket).write_behind_response(bytes);
+        // SAFETY: the caller's.
+        let res = unsafe { uws_res::of(socket) };
+        let write_behind_response = |bytes: &[u8]| res.write_behind_response(bytes);
         if hold {
             // What an earlier write still owes goes first.
             let owed = stream_buffer.slice().len();
@@ -187,7 +184,7 @@ unsafe extern "C" fn us_socket_buffered_js_write(
         if stream_buffer.is_not_empty() {
             let to_flush = stream_buffer.slice();
             let to_flush_len = to_flush.len();
-            let written: u32 = u32::try_from(socket_ref.write(to_flush).max(0)).unwrap();
+            let written: u32 = u32::try_from(socket.write(to_flush).max(0)).unwrap();
             stream_buffer.wrote(written as usize);
             total_written = total_written.saturating_add(written as usize);
             if (written as usize) < to_flush_len {
@@ -199,7 +196,7 @@ unsafe extern "C" fn us_socket_buffered_js_write(
         }
 
         if !data_slice.is_empty() {
-            let written: u32 = u32::try_from(socket_ref.write(data_slice).max(0)).unwrap();
+            let written: u32 = u32::try_from(socket.write(data_slice).max(0)).unwrap();
             total_written = total_written.saturating_add(written as usize);
             if (written as usize) < data_slice.len() {
                 let rest = &data_slice[written as usize..];
@@ -213,7 +210,7 @@ unsafe extern "C" fn us_socket_buffered_js_write(
             }
         }
         if ended {
-            socket_ref.shutdown();
+            socket.shutdown();
         }
         JSValue::TRUE
     };

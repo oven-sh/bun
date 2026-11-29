@@ -313,11 +313,6 @@ impl OwnedSslCtx {
     pub fn as_ptr(&self) -> *mut SSL_CTX {
         self.0.as_ptr()
     }
-
-    /// Transfers the reference back out; the caller must free it.
-    pub fn into_raw(self) -> *mut SSL_CTX {
-        core::mem::ManuallyDrop::new(self).0.as_ptr()
-    }
 }
 
 impl Clone for OwnedSslCtx {
@@ -327,38 +322,14 @@ impl Clone for OwnedSslCtx {
     }
 }
 
-/// An owner of one reference, released on drop. `Option<$name>` is a nullable `$handle *`.
-macro_rules! owned_handle {
-    ($($name:ident($handle:ident) => $free:ident;)+) => {$(
-        #[doc = concat!("Owns one `", stringify!($handle), "` reference.")]
-        #[repr(transparent)]
-        pub struct $name(core::ptr::NonNull<$handle>);
-
-        impl core::ops::Deref for $name {
-            type Target = $handle;
-            fn deref(&self) -> &$handle {
-                // SAFETY: the reference that we own keeps it alive.
-                unsafe { self.0.as_ref() }
-            }
-        }
-
-        impl Drop for $name {
-            fn drop(&mut self) {
-                // SAFETY: we own exactly one reference, released once.
-                unsafe { $free(self.0.as_ptr()) }
-            }
-        }
-    )+};
-}
-
-owned_handle! {
-    OwnedSsl(SSL) => SSL_free;
-    OwnedSslCtx(SSL_CTX) => SSL_CTX_free;
-    OwnedSslSession(SSL_SESSION) => SSL_SESSION_free;
-    OwnedX509(X509) => X509_free;
-    OwnedX509Crl(X509_CRL) => X509_CRL_free;
-    OwnedX509Store(X509_STORE) => X509_STORE_free;
-    OwnedEvpPkey(EVP_PKEY) => EVP_PKEY_free;
+bun_opaque::owned_handle! {
+    pub OwnedSsl(SSL) => SSL_free;
+    pub OwnedSslCtx(SSL_CTX) => SSL_CTX_free;
+    pub OwnedSslSession(SSL_SESSION) => SSL_SESSION_free;
+    pub OwnedX509(X509) => X509_free;
+    pub OwnedX509Crl(X509_CRL) => X509_CRL_free;
+    pub OwnedX509Store(X509_STORE) => X509_STORE_free;
+    pub OwnedEvpPkey(EVP_PKEY) => EVP_PKEY_free;
 }
 
 impl OwnedSsl {
@@ -1178,7 +1149,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn SSL_CTX_set_keylog_callback(
         ctx: *mut SSL_CTX,
-        cb: Option<unsafe extern "C" fn(ssl: *const SSL, line: *const c_char)>,
+        cb: Option<unsafe extern "C" fn(ssl: *const SSL, line: CStrRef<'_>)>,
     );
     pub fn SSL_CTX_set_early_data_enabled(ctx: *mut SSL_CTX, enabled: c_int);
     pub fn SSL_get_SSL_CTX(ssl: *const SSL) -> *mut SSL_CTX;

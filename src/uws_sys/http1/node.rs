@@ -26,7 +26,7 @@ unsafe extern "C" {
         len: c_int,
         is_last: bool,
     );
-    safe fn Bun__NodeHTTPServerSocket__onUpgraded(this: NonNull<c_void>, socket: &mut us_socket_t);
+    safe fn Bun__NodeHTTPServerSocket__onUpgraded(this: NonNull<c_void>, socket: &us_socket_t);
     safe fn Bun__NodeHTTPServerSocket__onReadParsed(this: NonNull<c_void>);
     safe fn Bun__NodeHTTPServerSocket__tunnelReadsPaused(this: NonNull<c_void>) -> bool;
 }

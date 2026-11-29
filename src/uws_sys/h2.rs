@@ -156,7 +156,9 @@ impl Response {
     pub(crate) fn prepare_for_sendfile(&mut self) {}
     pub(crate) fn mark_needs_more(&mut self) {}
     pub(crate) fn get_remote_socket_info(&mut self) -> Option<SocketAddress> {
-        uws_res::of(self.stream().socket()?.0).get_remote_socket_info()
+        let socket = self.stream().socket()?.get();
+        // SAFETY: from `adopt`.
+        unsafe { uws_res::of(socket) }.get_remote_socket_info()
     }
     pub(crate) fn force_close(&mut self) {
         self.stream().abort()
@@ -255,12 +257,15 @@ bun_opaque::opaque_ffi! { pub struct App; }
 struct Socket(*mut us_socket_t);
 
 impl Socket {
-    fn get<'a>(self) -> &'a mut us_socket_t {
-        us_socket_t::opaque_mut(self.0)
+    fn get<'a>(self) -> &'a us_socket_t {
+        // SAFETY: the connection forgets it in the close event.
+        unsafe { &*self.0 }
     }
 
     fn data_ptr(self) -> *mut SocketData {
-        self.get().ext_ptr().wrapping_add(VACATED_OFFSET).cast()
+        (self.get().ext_ptr::<u8>())
+            .wrapping_add(VACATED_OFFSET)
+            .cast()
     }
 
     fn connection(self) -> ManuallyDrop<Rc<Connection>> {
@@ -348,14 +353,14 @@ impl Context {
             group: SocketGroup::default(),
             server: Server::new(host, idle_timeout_s),
         });
-        (context.group).init(Loop::get(), Some(&VTABLE), ptr::null_mut());
+        // SAFETY: the parent holds it, and counts its sockets.
+        unsafe { (context.group).init(Loop::get(), Some(&VTABLE), ptr::null_mut()) };
         context
     }
 
     fn connections(&self) -> impl Iterator<Item = Rc<Connection>> {
-        self.group
-            .sockets()
-            .map(|socket| Rc::clone(&Socket(socket).connection()))
+        (self.group.sockets().into_iter())
+            .map(|socket| Rc::clone(&Socket(socket.as_mut_ptr()).connection()))
     }
 }
 
@@ -364,10 +369,11 @@ impl Http2App for Context {
         if !res.can_upgrade() {
             return;
         }
-        let (parent, socket) = (res.vacate_for_http2(), Socket(res.socket().raw()));
+        let (parent, socket) = (res.vacate_for_http2(), Socket(res.raw().as_mut_ptr()));
         // SAFETY: there is room, and no event comes before the write. The move resets the timeout.
         unsafe {
-            socket.get().move_to(&self.group, SocketKind::Dynamic);
+            let group = self.group.initialized().expect("by `new`");
+            socket.get().move_to(group, SocketKind::Dynamic);
             let connection = Connection::new(Rc::clone(&self.server), socket, preface_len);
             socket.data_ptr().write(SocketData {
                 connection: Rc::into_raw(connection),
@@ -405,7 +411,8 @@ static VTABLE: VTable = VTable {
     on_handshake: None,
 };
 
-extern "C" fn on_data(socket: *mut us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
+extern "C" fn on_data(socket: &us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     if !Socket(socket).get().is_shutdown() {
         // SAFETY: the loop lends what it read for the call.
         (Socket(socket).connection()).on_data(unsafe { slice(data, len as usize) });
@@ -413,24 +420,28 @@ extern "C" fn on_data(socket: *mut us_socket_t, data: *mut u8, len: c_int) -> *m
     socket
 }
 
-extern "C" fn on_writable(socket: *mut us_socket_t) -> *mut us_socket_t {
+extern "C" fn on_writable(socket: &us_socket_t) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     Socket(socket).connection().on_writable();
     socket
 }
 
-extern "C" fn on_close(socket: *mut us_socket_t, _: c_int, _: *mut c_void) -> *mut us_socket_t {
+extern "C" fn on_close(socket: &us_socket_t, _: c_int, _: *mut c_void) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     ManuallyDrop::into_inner(Socket(socket).connection()).on_close();
     // SAFETY: from `adopt`.
     unsafe { &(*Socket(socket).data_ptr()).parent }.report(ConnectionChange::Gone);
     socket
 }
 
-extern "C" fn on_timeout(socket: *mut us_socket_t) -> *mut us_socket_t {
+extern "C" fn on_timeout(socket: &us_socket_t) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     Socket(socket).connection().on_timeout();
     socket
 }
 
-extern "C" fn on_end(socket: *mut us_socket_t) -> *mut us_socket_t {
+extern "C" fn on_end(socket: &us_socket_t) -> *mut us_socket_t {
+    let socket = socket.as_mut_ptr();
     Rc::clone(&Socket(socket).connection()).on_end();
     socket
 }

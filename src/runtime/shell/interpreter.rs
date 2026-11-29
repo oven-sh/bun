@@ -284,9 +284,8 @@ pub(crate) struct Interpreter {
 
     pub(crate) async_commands_executing: Cell<u32>,
 
-    // JSC_BORROW: always borrowed, never owned. Stored raw because the struct
-    // is heap-allocated and outlives any single &JSGlobalObject borrow scope.
-    pub global_this: Cell<*mut crate::jsc::JSGlobalObject>,
+    /// `None` on the mini event loop.
+    global_this: Option<crate::jsc::GlobalRef>,
 
     pub(crate) flags: Cell<InterpreterFlags>,
     pub(crate) exit_code: Cell<Option<ExitCode>>,
@@ -534,7 +533,7 @@ impl Interpreter {
             keep_alive: bun_io::JsKeepAlive::default(),
             context: Cell::new(None),
             async_commands_executing: Cell::new(0),
-            global_this: Cell::new(core::ptr::null_mut()),
+            global_this: None,
             flags: Cell::new(InterpreterFlags::default()),
             // Starts at `None` so `async_cmd_done` only finishes once
             // `on_root_child_done` has recorded the real exit code.
@@ -1034,21 +1033,9 @@ impl Interpreter {
         self.estimated_size_for_gc
     }
 
-    /// Safe accessor for the set-once `global_this: Cell<*mut JSGlobalObject>`
-    /// backref. `None` on the mini-event-loop path (never set); `Some` once
-    /// `create_shell_interpreter` populates it. Single `unsafe` deref site —
-    /// callers (`throw`, `finish_internal`) read through this instead of
-    /// open-coding the raw `&*self.global_this.get()` deref.
     #[inline]
     pub(crate) fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
-        let g = self.global_this.get();
-        if g.is_null() {
-            return None;
-        }
-        // `JSGlobalObject` is an `opaque_ffi!` ZST — `opaque_ref` is the safe
-        // deref. `global_this` is set exactly once by `create_shell_interpreter`
-        // from a live `&JSGlobalObject`; the global is process-lifetime.
-        Some(crate::jsc::JSGlobalObject::opaque_ref(g))
+        self.global_this.as_deref()
     }
 
     /// The `idx`th JS object interpolated into the script.
@@ -1179,7 +1166,7 @@ impl Interpreter {
                 } else if let Some(resolve) = js::resolve_get_cached(this_jsvalue) {
                     let loop_ = self.event_loop;
                     // `global_this` is `Some` on the `EventLoopHandle::Js` path
-                    // (set by `create_shell_interpreter`); see `global_this_ref`.
+                    // (set by `create_shell_interpreter`).
                     let global_this = self
                         .global_this_ref()
                         .expect("global_this set on Js event-loop path");
@@ -2317,9 +2304,7 @@ pub(crate) fn create_shell_interpreter<'a>(
     };
 
     interpreter.update_flags(|f| f.set_quiet(quiet));
-    interpreter
-        .global_this
-        .set(std::ptr::from_ref::<crate::jsc::JSGlobalObject>(global).cast_mut());
+    interpreter.global_this = Some(global.into());
     interpreter.estimated_size_for_gc = interpreter.memory_cost();
 
     let this_value = interpreter.into_js(&cx.heap);

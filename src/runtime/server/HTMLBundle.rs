@@ -452,8 +452,7 @@ impl Route {
                     bun_output::scoped_log!(debug, "onComplete: success");
                 }
                 // Find the HTML entry point and create static routes
-                // S008: `JSGlobalObject` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-                let global_this = bun_opaque::opaque_deref(server.global_this());
+                let global_this = server.global_this();
                 let output_files = &mut bundle.output_files;
 
                 if server.config().is_development() {

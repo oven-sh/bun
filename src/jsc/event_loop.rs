@@ -89,8 +89,8 @@ pub struct EventLoop {
     /// Set only on Bun.spawnSync's isolated loop: how other threads reach *this*
     /// loop's queue (the VM's handle names only the VM's own two loops).
     pub(crate) isolated_poster: OnceCell<std::sync::Arc<crate::vm_handle::IsolatedPoster>>,
-    // BACKREF — `*JSGlobalObject` owned by the VM; outlives this EventLoop.
-    pub(crate) global: Cell<Option<NonNull<JSGlobalObject>>>,
+    // BACKREF — see `global_ref`.
+    global: Cell<Option<NonNull<JSGlobalObject>>>,
     // BACKREF — owning `*VirtualMachine` (EventLoop is a value field of it).
     virtual_machine: NonNull<VirtualMachine>,
     // see `hold_forever_poll`
@@ -171,6 +171,11 @@ impl EventLoop {
             uws_loop: Cell::new(Some(uws_loop)),
             ..Self::new(NonNull::from(vm))
         }
+    }
+
+    /// `vm`, whose loop this is, may have another global object by now.
+    pub(crate) fn copy_global_from(&self, vm: &VirtualMachine) {
+        self.global.set(NonNull::new(vm.global.get()));
     }
 
     /// For the crates that cannot name this type.
@@ -1235,13 +1240,9 @@ impl EventLoop {
     }
     #[inline(always)]
     pub fn global_ref(&self) -> &'static JSGlobalObject {
-        // `self.global` is always assigned `vm.global` at every write site
-        // (`VirtualMachine::init`/`init_bake`, `enable_macro_mode`,
-        // `swap_global_for_test_isolation`, `SpawnSyncEventLoop`), so
-        // read it directly instead of the vm→global dependent-load chain.
+        // A copy of `vm.global`, which saves the vm→global dependent-load chain.
         // SAFETY: set before the loop is handed out or given a task (`VirtualMachine::init`,
-        // `enable_macro_mode`, `EventLoop::with_uws_loop`); the JSGlobalObject is
-        // GC-rooted and outlives the EventLoop.
+        // `enable_macro_mode`, `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
         unsafe { self.global.get().unwrap_unchecked().as_ref() }
     }
 }

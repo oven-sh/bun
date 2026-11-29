@@ -287,16 +287,12 @@ fn load_macro(
     let loaded_result =
         vm.load_macro_entry_point(input_specifier, function_name, specifier, hash)?;
 
-    // SAFETY: `loaded_result` is a live heap-allocated `JSInternalPromise`
-    // returned by `loadAndEvaluateModule`.
-    let unwrapped =
-        unsafe { (*loaded_result).unwrap(vm.jsc_vm(), jsc::PromiseUnwrapMode::LeaveUnhandled) };
+    let unwrapped = loaded_result.unwrap(vm.jsc_vm(), jsc::PromiseUnwrapMode::LeaveUnhandled);
     if let jsc::PromiseResult::Rejected(result) = unwrapped {
         vm.run_with_api_lock(|| {
-            // SAFETY: `vm.global` is the live per-thread global; `loaded_result`
-            // is a live promise cell.
-            let (global, promise) = unsafe { (&*vm.global.get(), (*loaded_result).to_js()) };
-            vm.unhandled_rejection(global, result, promise);
+            // SAFETY: `vm.global` is the live per-thread global.
+            let global = unsafe { &*vm.global.get() };
+            vm.unhandled_rejection(global, result, loaded_result.to_js());
         });
         return Err(crate::Error::MacroLoadError);
     }
@@ -605,14 +601,10 @@ impl<'a> Run<'a> {
                 );
                 *_entry.value_ptr = expr;
 
-                // SAFETY: tag ensures `value` is an object.
                 let obj = value.get_object().expect("unreachable");
-                // SAFETY: `obj` is a live JSC heap cell; `'a` is bounded by the
-                // surrounding stack frame.
-                let obj_ref = unsafe { &*obj };
                 let object_iter = JSPropertyIterator::init(
                     self.global,
-                    obj_ref,
+                    obj,
                     JSPropertyIteratorOptions::new(false, true),
                 )?;
                 // `object_iter` dropped at scope exit (was `defer object_iter.deinit()`)
@@ -705,11 +697,7 @@ impl<'a> Run<'a> {
                 if rejected
                     || promise_result.is_error()
                     || promise_result.is_aggregate_error(self.global)
-                    // `JSGlobalObject::vm()` returns `&VM`;
-                    // `is_exception` takes `*mut VM` (FFI passthrough). The
-                    // C++ side never writes through it.
-                    || promise_result
-                        .is_exception(std::ptr::from_ref::<jsc::VM>(self.global.vm()).cast_mut())
+                    || promise_result.is_exception(self.global.vm())
                 {
                     vm.unhandled_rejection(self.global, promise_result, promise.as_value());
                     return Err(MacroError::MacroFailed);

@@ -15,7 +15,7 @@ use bun_ptr::{AliasableBox, RefPtr};
 use super::stream::{State as StreamState, Stream};
 use super::{dispatch, encode};
 use crate::h2_frame_parser as wire;
-use crate::http_context::{HTTPSocket, PeerVerification};
+use crate::http_context::PeerVerification;
 use crate::http_request_body::HTTPRequestBody;
 use crate::http_thread::WriteMessageType;
 use crate::internal_state::{HTTPStage, TransportEnd};
@@ -26,9 +26,6 @@ use crate::{
     HTTPClient, HTTPVerboseLevel, HeaderResult, InFlightRequest, NewHTTPContext, Protocol,
     RequestBuffer,
 };
-
-/// HTTP/2 only ever runs over TLS in this client (ALPN "h2").
-pub type Socket<'a> = HTTPSocket<'a, true>;
 
 const LOCAL_INITIAL_WINDOW_SIZE: u32 = super::LOCAL_INITIAL_WINDOW_SIZE;
 
@@ -51,6 +48,7 @@ pub struct ClientSession {
 
     pub(crate) encoder: bun_hpack::Encoder,
     pub(crate) decoder: bun_hpack::Decoder,
+    /// HTTP/2 only ever runs over TLS in this client (ALPN "h2").
     pub(crate) socket: bun_uws::SocketCell<true>,
     pub(crate) ctx: *mut NewHTTPContext<true>, // BACKREF: context outlives and registers this session
 

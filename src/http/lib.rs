@@ -665,7 +665,7 @@ impl HTTPClientResultCallback {
 // The heavy `impl HTTPClient` (socket dispatch / state machine) remains
 // gated below until the missing
 // `bun_uws::NewSocketHandler` methods (`ext`/`timeout`/`raw_write`/`flush`/
-// `shutdown`/`connect_group`/…) land.
+// `shutdown`/…) land.
 
 use bun_url::URL;
 pub use bun_url::strip_ipv6_brackets;
@@ -742,13 +742,12 @@ impl ProxySettings {
 }
 
 /// What owns a started request between two events. `HTTPThread` routes other threads' messages by it.
-#[derive(Copy, Clone)]
 pub(crate) enum Carrier {
     /// In `HttpThread::held`: the response has arrived, and its body waits for the consumer or the next decode pass. Or a redirect waits for the headers of its hop.
     None,
     /// HTTP/1.1, from the dial on. Also the first request of an HTTP/2 connection until ALPN answers.
-    Tcp(http_context::HTTPSocket<false>),
-    Tls(http_context::HTTPSocket<true>),
+    Tcp(bun_uws::SocketCell<false>),
+    Tls(bun_uws::SocketCell<true>),
     /// In the `waiters` of a `PendingConnect` of this context, until another request's handshake tells whether the origin speaks HTTP/2.
     H2Connect(*mut HttpsContext),
     /// In the session's `pending_attach`.
@@ -1554,8 +1553,8 @@ impl<'a> HTTPClient<'a> {
 impl Carrier {
     pub(crate) fn abort(self, async_http_id: u64) {
         match self {
-            Self::Tcp(socket) => HTTPContext::enter_carried(socket, |c| c.close_and_abort(socket)),
-            Self::Tls(socket) => HTTPContext::enter_carried(socket, |c| c.close_and_abort(socket)),
+            Self::Tcp(socket) => HTTPContext::enter_carried(&socket, |c, s| c.close_and_abort(s)),
+            Self::Tls(socket) => HTTPContext::enter_carried(&socket, |c, s| c.close_and_abort(s)),
             Self::H2Connect(ctx) => HTTPClient::ssl_ctx_mut(ctx)
                 .take_pending_h2_waiter(async_http_id)
                 .fail(crate::Error::Aborted),
@@ -1570,10 +1569,10 @@ impl Carrier {
     pub(crate) fn request_stream_message(self, message: http_thread::WriteMessageType) {
         match self {
             Self::Tcp(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.on_request_stream_message(message, socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.on_request_stream_message(message, s))
             }
             Self::Tls(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.on_request_stream_message(message, socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.on_request_stream_message(message, s))
             }
             Self::H2(stream) => h2::ClientSession::stream_request_body(stream, message),
             Self::H3(stream) => h3::ClientSession::stream_request_body(stream, message),
@@ -1584,8 +1583,8 @@ impl Carrier {
     /// See [`HTTPClient::send_held_body`].
     pub(crate) fn receive_resumed(self, async_http_id: u64) {
         match self {
-            Self::Tcp(socket) => HTTPContext::enter_carried(socket, |c| c.resume_receive(socket)),
-            Self::Tls(socket) => HTTPContext::enter_carried(socket, |c| c.resume_receive(socket)),
+            Self::Tcp(socket) => HTTPContext::enter_carried(&socket, |c, s| c.resume_receive(s)),
+            Self::Tls(socket) => HTTPContext::enter_carried(&socket, |c, s| c.resume_receive(s)),
             Self::H2(stream) => h2::ClientSession::resume_receive(stream),
             Self::H3(stream) => h3::ClientSession::resume_receive(stream),
             Self::None => InFlightRequest::take_held(async_http_id).resume_held(),
@@ -1597,10 +1596,10 @@ impl Carrier {
     pub(crate) fn cert_check_passed(self) {
         match self {
             Self::Tcp(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.resume_after_cert_check(socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s))
             }
             Self::Tls(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.resume_after_cert_check(socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s))
             }
             _ => {}
         }
@@ -1738,10 +1737,18 @@ impl<'a> HTTPClient<'a> {
     }
 
     pub(crate) fn set_socket<const IS_SSL: bool>(&mut self, socket: HttpSocket<IS_SSL>) {
-        self.carrier = if IS_SSL {
-            Carrier::Tls(uws::SocketTLS::from_any(socket.socket))
-        } else {
-            Carrier::Tcp(uws::SocketTCP::from_any(socket.socket))
+        // SAFETY: `on_open` replaces a connecting socket. The carrier is read between two events, and the event in
+        // which the request leaves its socket replaces the carrier or finishes the request.
+        self.carrier = unsafe {
+            if IS_SSL {
+                Carrier::Tls(uws::SocketCell::new(uws::SocketTLS::from_any(
+                    socket.socket,
+                )))
+            } else {
+                Carrier::Tcp(uws::SocketCell::new(uws::SocketTCP::from_any(
+                    socket.socket,
+                )))
+            }
         };
     }
 
@@ -2014,7 +2021,9 @@ impl<'a> HTTPClient<'a> {
                 // unified here, so rebuild from the InternalSocket.
                 let tls_socket = uws::SocketTLS::from_any(socket.socket);
                 let ctx = self.get_ssl_ctx::<true>();
-                let session = h2::ClientSession::create(ctx, tls_socket, self);
+                // SAFETY: only the registry or the pool stores the session, and lets go of it when the socket closes.
+                let cell = unsafe { uws::SocketCell::new(tls_socket) };
+                let session = h2::ClientSession::create(ctx, cell, self);
                 Self::ssl_ctx_mut(ctx).register_h2(session.clone());
                 GenHttpContext::<true>::tag_as_h2(tls_socket, session.as_ptr());
                 self.resolve_pending_h2(PendingH2Resolution::H2(&session));

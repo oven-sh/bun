@@ -140,7 +140,7 @@ macro_rules! members {
 /// The members of a native socket object that only use the connection's TLS state. `tlsHandle` in socket_body.bind.ts lists them.
 pub(crate) trait TlsHandle {
     /// Detached if the connection has closed or has no TLS. Ask again after anything that can run JS.
-    fn tls_socket(&self) -> uws::SocketTLS;
+    fn tls_socket(&self) -> uws::SocketTLS<'_>;
 
     members! {
         fn get_servername(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue>;
@@ -171,7 +171,7 @@ pub(crate) trait TlsHandle {
 struct Members<'a>(&'a dyn TlsHandle);
 
 impl Members<'_> {
-    fn tls_socket(&self) -> uws::SocketTLS {
+    fn tls_socket(&self) -> uws::SocketTLS<'_> {
         self.0.tls_socket()
     }
 
@@ -857,11 +857,11 @@ fn current_session(ssl: &boringssl::SSL) -> *mut boringssl::SSL_SESSION {
 }
 
 impl<const SSL: bool> TlsHandle for NewSocket<SSL> {
-    fn tls_socket(&self) -> uws::SocketTLS {
+    fn tls_socket(&self) -> uws::SocketTLS<'_> {
         if SSL {
             uws::SocketTLS::from_any(self.socket.get().socket)
         } else {
-            uws::SocketTLS::DETACHED
+            uws::SocketTLS::default()
         }
     }
 }

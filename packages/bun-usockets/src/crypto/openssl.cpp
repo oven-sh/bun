@@ -3495,16 +3495,14 @@ void us_listen_socket_add_server_name(struct us_listen_socket_t *ls,
 
 void us_listen_socket_set_default_ssl_ctx(struct us_listen_socket_t *ls,
                                           SSL_CTX *ctx) {
-  if (ls->ssl_ctx == ctx) return;
+  if (!ls->ssl_ctx || ls->ssl_ctx == ctx) return;
   SSL_CTX_up_ref(ctx);
   /* Carry over the listener-level callbacks registered on the old default. */
   struct us_server_names_t *names = ls->server_names;
   if (names && names->tree) {
     SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
   }
-  if (ls->ssl_ctx) {
-    us_internal_ssl_ctx_unref(ls->ssl_ctx);
-  }
+  us_internal_ssl_ctx_unref(ls->ssl_ctx);
   ls->ssl_ctx = ctx;
 }
 

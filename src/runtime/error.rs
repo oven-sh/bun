@@ -24,8 +24,6 @@ pub enum Error {
     SyntaxError,
     #[error("JSError")]
     JSError,
-    #[error("FailedToOpenSocket")]
-    FailedToOpenSocket,
     #[error("InvalidPath")]
     InvalidPath,
     #[error("failed to parse multipart data")]
@@ -241,13 +239,6 @@ impl From<bun_sys::Error> for Error {
     }
 }
 
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
-    }
-}
-
 impl From<bun_archive::Error> for Error {
     fn from(e: bun_archive::Error) -> Self {
         match e {
@@ -323,7 +314,6 @@ impl Error {
             Self::SnapshotInConcurrentGroup => "SnapshotInConcurrentGroup",
             Self::SyntaxError => "SyntaxError",
             Self::JSError => "JSError",
-            Self::FailedToOpenSocket => "FailedToOpenSocket",
             Self::InvalidPath => "InvalidPath",
             Self::FailedToParseMultipartData => "failed to parse multipart data",
             Self::BoundaryIsTooLong => "boundary is too long",

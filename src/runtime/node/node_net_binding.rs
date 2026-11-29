@@ -27,6 +27,8 @@ pub(crate) fn do_connect<'a>(
 ) -> JsResult<JSValue> {
     let (maybe_tcp, maybe_tls) = match socket {
         SocketHandle::Tcp(socket) => (Some(socket), None),
+        // The raw half of an `upgradeTLS` pair has no socket of its own to replace.
+        SocketHandle::Tls(s) if s.flags.get().contains(SocketFlags::BYPASS_TLS) => (None, None),
         SocketHandle::Tls(socket) => (None, Some(socket)),
         SocketHandle::Ignored(_) => (None, None),
     };

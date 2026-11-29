@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 83b3da1d0878c907dc87c9df29a6a7f004b768d002107fce9b9944a55a4fbc73.
+// Written against that file with the SHA-256 f04ac1836582d16789c69b854e3cc451528d547ada056b6faf36818bcb5a93d3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3362,7 +3362,7 @@ function internalConnect(
   $debug("connect: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
   // A listener may destroy() the socket. Connecting now would open a handle with no owner.
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   if (addressType === 6 || addressType === 4) {
     if (self.blockList?.check(address, `ipv${addressType}`)) {
@@ -3452,7 +3452,7 @@ function internalConnectMultiple(context: ConnectMultipleContext, canceled?: boo
 
   $debug("connect/multiple: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   // const req = new TCPConnectWrap();
   const req: ConnectReq = {};

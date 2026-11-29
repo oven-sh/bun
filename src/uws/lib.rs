@@ -9,14 +9,9 @@ use bun_core::{CStrRef, ZStr};
 // Thin re-exports from uws_sys / runtime
 // ──────────────────────────────────────────────────────────────────────────
 // FFI types (`us_bun_verify_error_t`, `Opcode`, `SendStatus`, `SocketKind`,
-// `SocketGroup`, `ConnectResult`, listen-flag constants) are re-exported from
+// `SocketGroup`, `ConnectTarget`, listen-flag constants) are re-exported from
 // `bun_uws_sys` so this crate and `_sys` name the SAME `#[repr(C)]` types —
 // callers no longer shim-convert between two layout-identical structs.
-//
-// Safe raw-pointer wrappers (`NewSocketHandler`/`SocketTCP`/`SocketTLS`,
-// `InternalSocket`, `AnySocket`, `ConnectError`, `CloseKind`, owned
-// `SocketAddress`) stay defined here; `bun_uws_sys::socket` has lifetime-
-// bearing variants of the same names that are not yet reconciled.
 
 #[cfg(windows)]
 pub use bun_uws_sys::Timer;
@@ -32,12 +27,12 @@ pub use bun_uws_sys::{
 /// hook, so no `catch_unwind` wrapper is emitted.
 pub use bun_jsc_macros::uws_callback;
 pub use bun_uws_sys::response::State;
-pub use bun_uws_sys::{h2 as H2, h3 as H3, quic, socket_transfer, udp, vtable};
+pub use bun_uws_sys::{h2 as H2, h3 as H3, quic, socket_group, socket_transfer, udp, vtable};
 pub type Socket = us_socket_t;
 
 /// Bare BoringSSL `SSL_CTX`. `SSL_CTX_up_ref`/`SSL_CTX_free` is the refcount;
 /// policy (verify mode, reneg limits) is encoded on the SSL_CTX itself via
-/// `us_ssl_ctx_from_options`, so there's no wrapper struct. `Option<*mut SslCtx>`
+/// `us_ssl_ctx_from_options`, so there's no wrapper struct. `Option<&SslCtx>`
 /// is what listen/connect/adopt take.
 pub type SslCtx = bun_boringssl::c::SSL_CTX;
 
@@ -1277,7 +1272,7 @@ pub mod ssl_wrapper {
 // loop_data.h) and `struct us_loop_t` (epoll_kqueue.h / libuv.h). Re-exported
 // from bun_uws_sys so `bun_uws::Loop` and `bun_uws_sys::Loop` are the same
 // type (bun_io's EventLoopCtxVTable is typed against the uws_sys version).
-pub use bun_uws_sys::loop_::{LoopHandler, us_wakeup_loop};
+pub use bun_uws_sys::loop_::{LoopHandler, us_internal_free_closed_sockets, us_wakeup_loop};
 pub use bun_uws_sys::{InternalLoopData, Loop, NOW_NS_UNKNOWN, ThreadLoop};
 
 /// Extension methods on the re-exported `bun_uws_sys::InternalLoopData` for the
@@ -1305,7 +1300,10 @@ impl InternalLoopDataExt for InternalLoopData {
 // definition forced callers (e.g. `socket_body.rs` start_tls) to
 // `.cast::<bun_uws_sys::SocketGroup>()` between two layout-identical types.
 
-pub use bun_uws_sys::{ConnectResult, SocketGroup};
+pub use bun_uws_sys::{
+    AnySocketCell, ConnectTarget, InitializedGroup, ListenTarget, SocketCell, SocketGroup,
+    SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SocketContext::BunSocketContextOptions
@@ -1327,16 +1325,12 @@ pub use SocketContext as socket_context;
 pub type us_bun_socket_context_options_t<'a> = SocketContext::BunSocketContextOptions<'a>;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SocketKind (a.k.a. DispatchKind) / CloseKind
+// SocketKind / CloseKind
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Re-exported from `bun_uws_sys` so dispatch tables in both crates agree on
 /// one `#[repr(u8)]` enum.
 pub use bun_uws_sys::SocketKind;
-
-/// Alias used by some callers (`websocket_client`, `sql_jsc`) that named
-/// the dispatch tag `DispatchKind`. Same enum.
-pub type DispatchKind = SocketKind;
 
 pub use bun_uws_sys::CloseCode;
 pub use bun_uws_sys::QueuedInput;
@@ -1353,45 +1347,9 @@ pub type CloseKind = CloseCode;
 // here again; an earlier "thin placeholder" that grew full bodies has been
 // deleted.
 pub use bun_uws_sys::socket::{
-    AnySocket, ConnectError, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
-    Transport, TransportHandle,
+    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS, Transport,
+    TransportHandle,
 };
-
-/// Runtime-tagged TCP/TLS socket with a `None` arm for the "no active socket"
-/// state. Used by `WebSocketProxyTunnel`, whose socket may be either transport and
-/// may be detached. Distinct from [`AnySocket`] which has no `None` variant.
-#[derive(Clone, Copy)]
-pub enum MaybeAnySocket {
-    Tcp(SocketTCP),
-    Ssl(SocketTLS),
-    None,
-}
-
-impl MaybeAnySocket {
-    /// Convert a const-generic `NewSocketHandler<IS_SSL>` to the runtime-tagged
-    /// enum. `NewSocketHandler<true>` and `<false>` are layout-identical
-    /// (`#[derive(Copy)]` over a single `InternalSocket` field); only the const
-    /// generic differs.
-    #[inline]
-    pub fn from_generic<const IS_SSL: bool>(socket: NewSocketHandler<IS_SSL>) -> Self {
-        // `assume_ssl`/`assume_tcp` are safe field moves with a matching
-        // `debug_assert!(SSL)` — the const generic only gates `get_native_handle`.
-        if IS_SSL {
-            MaybeAnySocket::Ssl(socket.assume_ssl())
-        } else {
-            MaybeAnySocket::Tcp(socket.assume_tcp())
-        }
-    }
-
-    #[inline]
-    pub fn write(&self, data: &[u8]) -> i32 {
-        match self {
-            MaybeAnySocket::Tcp(s) => s.write(data),
-            MaybeAnySocket::Ssl(s) => s.write(data),
-            MaybeAnySocket::None => 0,
-        }
-    }
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AnyRequest / AnyResponse

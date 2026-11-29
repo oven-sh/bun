@@ -29,8 +29,7 @@ pub enum SocketKind {
     // ── Bun.connect / Bun.listen ───────────────────────────────────────────
     BunSocketTcp,
     BunSocketTls,
-    /// Server-accepted socket; ext is the `*Listener` so onCreate can attach
-    /// a fresh `NewSocket` before re-stamping to `BunSocket{Tcp,Tls}`.
+    /// Server-accepted socket, until its open event re-stamps it to `BunSocket{Tcp,Tls}`.
     BunListenerTcp,
     BunListenerTls,
 

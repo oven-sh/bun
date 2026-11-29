@@ -1,31 +1,45 @@
 //! Compile-time `us_socket_vtable_t` generator. Given a Rust handler type and
 //! the ext payload type, emits a single static-const `VTable` whose entries are
-//! `extern "C"` trampolines that recover the typed ext from the raw socket and
+//! `extern "C"` trampolines that take the socket with its ext typed and
 //! forward.
 //!
 //! This replaces `NewSocketHandler.configure`/`unsafeConfigure`/`wrapTLS`,
 //! which did the same trampoline dance per-call at runtime via
 //! `us_socket_context_on_*`. One handler type → one vtable in `.rodata`.
 //!
-//! Handler shape (any subset; missing methods → vtable entry left null):
-//!   type Ext = MySocket;                // what `us_socket_ext` holds
-//!   fn on_open(ext, *us_socket_t, is_client: bool, ip: &[u8])
-//!   fn on_data(ext, *us_socket_t, data: &[u8])
-//!   fn on_writable(ext, *us_socket_t)
-//!   fn on_close(ext, *us_socket_t, code: i32, reason: Option<*mut c_void>)
-//!
-//!   fn on_timeout(ext, *us_socket_t)
-//!   fn on_end(ext, *us_socket_t)
-//!   fn on_fd(ext, *us_socket_t, fd: c_int)
-//!   fn on_connect_error(ext, *us_socket_t, code: i32)
-//!   fn on_connecting_error(*ConnectingSocket, code: i32)
-//!   fn on_handshake(ext, *us_socket_t, ok: bool, err: us_bun_verify_error_t)
+//! A handler has any subset of the methods; missing methods → vtable entry left null.
 
 use core::ffi::{c_int, c_void};
+use core::marker::PhantomData;
 
 use crate::socket_group::VTable;
 use crate::thunk;
 use crate::{ConnectingSocket, us_bun_verify_error_t, us_socket_t};
+
+/// A socket whose ext holds an `E`. Only an event lends one.
+#[repr(transparent)]
+pub struct SocketWithExt<E, S = us_socket_t>(S, PhantomData<E>);
+
+impl<E, S> core::ops::Deref for SocketWithExt<E, S> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        &self.0
+    }
+}
+
+impl<E> SocketWithExt<E> {
+    pub fn ext(&self) -> &E {
+        // SAFETY: the type's invariant.
+        unsafe { &*self.0.ext_ptr() }
+    }
+}
+
+impl<E> SocketWithExt<E, ConnectingSocket> {
+    pub(crate) fn ext(&self) -> &E {
+        // SAFETY: the type's invariant.
+        unsafe { &*self.0.ext_ptr() }
+    }
+}
 
 // Handlers implement this trait and set the `HAS_ON_*` associated consts for
 // each method they actually provide. Default impls are `unreachable!()` and
@@ -45,44 +59,34 @@ pub trait Handler: 'static {
     const HAS_ON_CONNECTING_ERROR: bool = false;
     const HAS_ON_HANDSHAKE: bool = false;
 
-    fn on_open(_ext: &mut Self::Ext, _s: *mut us_socket_t, _is_client: bool, _ip: &[u8]) {
+    fn on_open(_s: &SocketWithExt<Self::Ext>) {
         unreachable!()
     }
-    fn on_data(_ext: &mut Self::Ext, _s: *mut us_socket_t, _data: &[u8]) {
+    fn on_data(_s: &SocketWithExt<Self::Ext>, _data: &[u8]) {
         unreachable!()
     }
-    fn on_fd(_ext: &mut Self::Ext, _s: *mut us_socket_t, _fd: c_int) {
+    fn on_fd(_s: &SocketWithExt<Self::Ext>, _fd: c_int) {
         unreachable!()
     }
-    fn on_writable(_ext: &mut Self::Ext, _s: *mut us_socket_t) {
+    fn on_writable(_s: &SocketWithExt<Self::Ext>) {
         unreachable!()
     }
-    fn on_close(
-        _ext: &mut Self::Ext,
-        _s: *mut us_socket_t,
-        _code: i32,
-        _reason: Option<*mut c_void>,
-    ) {
+    fn on_close(_s: &SocketWithExt<Self::Ext>, _code: i32) {
         unreachable!()
     }
-    fn on_timeout(_ext: &mut Self::Ext, _s: *mut us_socket_t) {
+    fn on_timeout(_s: &SocketWithExt<Self::Ext>) {
         unreachable!()
     }
-    fn on_end(_ext: &mut Self::Ext, _s: *mut us_socket_t) {
+    fn on_end(_s: &SocketWithExt<Self::Ext>) {
         unreachable!()
     }
-    fn on_connect_error(_ext: &mut Self::Ext, _s: *mut us_socket_t, _code: i32) {
+    fn on_connect_error(_s: &SocketWithExt<Self::Ext>, _code: i32) {
         unreachable!()
     }
-    fn on_connecting_error(_cs: *mut ConnectingSocket, _code: i32) {
+    fn on_connecting_error(_cs: &SocketWithExt<Self::Ext, ConnectingSocket>, _code: i32) {
         unreachable!()
     }
-    fn on_handshake(
-        _ext: &mut Self::Ext,
-        _s: *mut us_socket_t,
-        _ok: bool,
-        _err: us_bun_verify_error_t,
-    ) {
+    fn on_handshake(_s: &SocketWithExt<Self::Ext>, _ok: bool, _err: us_bun_verify_error_t) {
         unreachable!()
     }
 }
@@ -90,13 +94,15 @@ pub trait Handler: 'static {
 /// Produce a `&'static VTable` for `H`. The result is a const address into
 /// `.rodata`; safe to store in any number of `SocketGroup`s.
 pub fn make<H: Handler>() -> &'static VTable {
-    &Make::<H>::VT
+    let typed: &'static _ = &Make::<H>::VT;
+    // SAFETY: only the pointee types of the `unsafe fn` entries differ.
+    unsafe { &*core::ptr::from_ref(typed).cast() }
 }
 
-struct Make<H>(core::marker::PhantomData<H>);
+struct Make<H>(PhantomData<H>);
 
 impl<H: Handler> Make<H> {
-    const VT: VTable = VTable {
+    const VT: VTable<SocketWithExt<H::Ext>, SocketWithExt<H::Ext, ConnectingSocket>> = VTable {
         on_open: if H::HAS_ON_OPEN {
             Some(Trampolines::<H>::on_open)
         } else {
@@ -152,88 +158,78 @@ impl<H: Handler> Make<H> {
 
 /// The trampolines themselves, exposed so `dispatch.rs` can direct-call them
 /// per-kind without going through the vtable pointer at all.
-struct Trampolines<H>(core::marker::PhantomData<H>);
+struct Trampolines<H>(PhantomData<H>);
 
 impl<H: Handler> Trampolines<H> {
-    #[inline(always)]
-    fn ext(s: *mut us_socket_t) -> &'static mut H::Ext {
-        // S008: `us_socket_t` is an `opaque_ffi!` ZST — `opaque_mut` is the
-        // safe const-asserted ZST deref accessor. ext storage was sized for
-        // `H::Ext` at context creation; lifetime is bounded by the trampoline
-        // call (we lie with 'static because the borrow never escapes the
-        // handler call).
-        us_socket_t::opaque_mut(s).ext::<H::Ext>()
-    }
-
     extern "C" fn on_open(
-        s: *mut us_socket_t,
-        is_client: c_int,
-        ip: *mut u8,
-        ip_len: c_int,
+        s: &SocketWithExt<H::Ext>,
+        _is_client: c_int,
+        _ip: *mut u8,
+        _ip_len: c_int,
     ) -> *mut us_socket_t {
-        // SAFETY: usockets guarantees `ip[0..ip_len]` is valid when non-null.
-        let ip_slice: &[u8] =
-            unsafe { thunk::c_slice(ip, usize::try_from(ip_len).expect("int cast")) };
-        H::on_open(Self::ext(s), s, is_client != 0, ip_slice);
-        s
+        H::on_open(s);
+        s.as_mut_ptr()
     }
 
-    extern "C" fn on_data(s: *mut us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t {
+    extern "C" fn on_data(
+        s: &SocketWithExt<H::Ext>,
+        data: *mut u8,
+        len: c_int,
+    ) -> *mut us_socket_t {
         // SAFETY: usockets guarantees `data[0..len]` is valid.
         let data_slice = unsafe { thunk::c_slice(data, usize::try_from(len).expect("int cast")) };
-        H::on_data(Self::ext(s), s, data_slice);
-        s
+        H::on_data(s, data_slice);
+        s.as_mut_ptr()
     }
 
-    extern "C" fn on_fd(s: *mut us_socket_t, fd: c_int) -> *mut us_socket_t {
-        H::on_fd(Self::ext(s), s, fd);
-        s
+    extern "C" fn on_fd(s: &SocketWithExt<H::Ext>, fd: c_int) -> *mut us_socket_t {
+        H::on_fd(s, fd);
+        s.as_mut_ptr()
     }
 
-    extern "C" fn on_writable(s: *mut us_socket_t) -> *mut us_socket_t {
-        H::on_writable(Self::ext(s), s);
-        s
+    extern "C" fn on_writable(s: &SocketWithExt<H::Ext>) -> *mut us_socket_t {
+        H::on_writable(s);
+        s.as_mut_ptr()
     }
 
     extern "C" fn on_close(
-        s: *mut us_socket_t,
+        s: &SocketWithExt<H::Ext>,
         code: c_int,
-        reason: *mut c_void,
+        _reason: *mut c_void,
     ) -> *mut us_socket_t {
-        let reason = if reason.is_null() { None } else { Some(reason) };
-        H::on_close(Self::ext(s), s, code, reason);
-        s
+        H::on_close(s, code);
+        s.as_mut_ptr()
     }
 
-    extern "C" fn on_timeout(s: *mut us_socket_t) -> *mut us_socket_t {
-        H::on_timeout(Self::ext(s), s);
-        s
+    extern "C" fn on_timeout(s: &SocketWithExt<H::Ext>) -> *mut us_socket_t {
+        H::on_timeout(s);
+        s.as_mut_ptr()
     }
 
-    extern "C" fn on_end(s: *mut us_socket_t) -> *mut us_socket_t {
-        H::on_end(Self::ext(s), s);
-        s
+    extern "C" fn on_end(s: &SocketWithExt<H::Ext>) -> *mut us_socket_t {
+        H::on_end(s);
+        s.as_mut_ptr()
     }
 
-    extern "C" fn on_connect_error(s: *mut us_socket_t, code: c_int) -> *mut us_socket_t {
-        H::on_connect_error(Self::ext(s), s, code);
-        s
+    extern "C" fn on_connect_error(s: &SocketWithExt<H::Ext>, code: c_int) -> *mut us_socket_t {
+        H::on_connect_error(s, code);
+        s.as_mut_ptr()
     }
 
     extern "C" fn on_connecting_error(
-        cs: *mut ConnectingSocket,
+        cs: &SocketWithExt<H::Ext, ConnectingSocket>,
         code: c_int,
     ) -> *mut ConnectingSocket {
         H::on_connecting_error(cs, code);
-        cs
+        cs.as_mut_ptr()
     }
 
     extern "C" fn on_handshake(
-        s: *mut us_socket_t,
+        s: &SocketWithExt<H::Ext>,
         ok: c_int,
         err: us_bun_verify_error_t,
         _user: *mut c_void,
     ) {
-        H::on_handshake(Self::ext(s), s, ok != 0, err);
+        H::on_handshake(s, ok != 0, err);
     }
 }

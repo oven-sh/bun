@@ -2935,7 +2935,7 @@ function internalConnect(self, options, address, port?, addressType?, localAddre
   $debug("connect: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
   // A listener may destroy() the socket. Connecting now would open a handle with no owner.
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   if (addressType === 6 || addressType === 4) {
     if (self.blockList?.check(address, `ipv${addressType}`)) {
@@ -3025,7 +3025,7 @@ function internalConnectMultiple(context, canceled?) {
 
   $debug("connect/multiple: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   // const req = new TCPConnectWrap();
   const req: ConnectReq = {};

@@ -96,8 +96,9 @@ impl<const SSL: bool> Response<SSL> {
     }
 
     #[inline]
-    pub(crate) fn downcast_socket(&mut self) -> *mut us_socket_t {
-        std::ptr::from_mut::<Self>(self).cast::<us_socket_t>()
+    pub(crate) fn downcast_socket(&self) -> &us_socket_t {
+        // SAFETY: the handle of an HTTP/1 response is its socket.
+        unsafe { &*std::ptr::from_ref::<Self>(self).cast() }
     }
 
     pub fn end(&mut self, data: &[u8], close_connection: bool) {
@@ -156,15 +157,13 @@ impl<const SSL: bool> Response<SSL> {
 
     /// Valid after the close callback: uSockets frees a closed socket only when the outermost tick ends.
     pub(crate) fn is_closed(&self) -> bool {
-        // Same view as `downcast_socket`: the response handle is the socket.
-        us_socket_t::opaque_ref(std::ptr::from_ref::<Self>(self).cast::<us_socket_t>()).is_closed()
+        self.downcast_socket().is_closed()
     }
 
     /// False if the socket is closed or already sent its FIN / close_notify. `upgrade()` returns
     /// false for those.
     pub(crate) fn can_upgrade(&self) -> bool {
-        let socket =
-            us_socket_t::opaque_ref(std::ptr::from_ref::<Self>(self).cast::<us_socket_t>());
+        let socket = self.downcast_socket();
         !socket.is_closed() && !socket.is_shutdown()
     }
 
@@ -300,7 +299,7 @@ impl<const SSL: bool> Response<SSL> {
     }
 
     pub(crate) fn suspend_timeout(&mut self) {
-        us_socket_t::opaque_mut(self.downcast_socket()).set_timeout(0);
+        self.downcast_socket().set_timeout(0);
     }
 
     pub(crate) fn get_buffered_amount(&mut self) -> u64 {
@@ -892,12 +891,13 @@ impl AnyResponse {
     pub fn force_close(self) {
         match self {
             AnyResponse::SSL(ptr) => {
-                // S008: `us_socket_t` is an `opaque_ffi!` ZST — safe deref.
-                us_socket_t::opaque_mut(TLSResponse::as_handle(ptr).downcast_socket())
+                TLSResponse::as_handle(ptr)
+                    .downcast_socket()
                     .close(crate::us_socket::CloseCode::failure);
             }
             AnyResponse::TCP(ptr) => {
-                us_socket_t::opaque_mut(TCPResponse::as_handle(ptr).downcast_socket())
+                TCPResponse::as_handle(ptr)
+                    .downcast_socket()
                     .close(crate::us_socket::CloseCode::failure);
             }
             AnyResponse::H3(ptr) => H3Response::as_handle(ptr).force_close(),

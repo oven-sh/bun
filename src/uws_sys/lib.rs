@@ -7,6 +7,7 @@
     // wrapper is `unsafe fn` or not.
     clippy::not_unsafe_ptr_arg_deref
 )]
+#![feature(arbitrary_self_types)]
 #![warn(unused_must_use)]
 //! Low-level FFI bindings for uSockets / uWebSockets as used by Bun.
 //!
@@ -150,7 +151,7 @@ pub use bun_core::Timespec;
 /// openssl.cpp's functions that need only an `SSL*`: what the TLS engine over a `us_socket_t` and `SSLWrapper` share.
 pub mod ssl {
     use super::{SslCtx, us_bun_verify_error_t};
-    use bun_boringssl_sys::{OwnedSsl, SSL, SSL_SESSION};
+    use bun_boringssl_sys::{OwnedSsl, OwnedSslCtx, SSL, SSL_SESSION};
     use core::ffi::{c_char, c_int, c_uint, c_void};
     unsafe extern "C" {
         /// `SSL_new` and the setup of a client or a server. Never null.
@@ -189,8 +190,8 @@ pub mod ssl {
         pub safe fn us_ssl_latest_session(ssl: &SSL) -> *mut SSL_SESSION;
         /// Asks `us_dispatch_server_name` for the context of this SSL's server name.
         pub safe fn us_ssl_on_server_name(ssl: &SSL);
-        /// Takes the reference `ctx` carries. 1 if the handshake waited for this answer: drive it again.
-        pub fn us_ssl_sni_resolve(ssl: &SSL, ctx: *mut SslCtx, error: c_int) -> c_int;
+        /// 1 if the handshake waited for this answer: drive it again.
+        pub safe fn us_ssl_sni_resolve(ssl: &SSL, ctx: Option<OwnedSslCtx>, error: c_int) -> c_int;
         /// How many bytes may wait behind the ClientHello of a suspended handshake.
         pub safe fn us_ssl_sni_held_max() -> c_uint;
         /// 1 while an asynchronous SNICallback has the handshake suspended.
@@ -273,6 +274,8 @@ pub mod socket_context;
 pub mod socket_group;
 #[path = "SocketKind.rs"]
 pub mod socket_kind;
+#[path = "SocketOwner.rs"]
+mod socket_owner;
 #[path = "thunk.rs"]
 pub mod thunk;
 // libuv only — use `bun_event_loop::EventLoopTimer` elsewhere.
@@ -353,8 +356,8 @@ pub mod fault_inject {
     }
 }
 pub use socket::{
-    AnySocket, ConnectError, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
-    Transport, TransportHandle,
+    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS, Transport,
+    TransportHandle,
 };
 
 // ───────────────────────────── re-exports ────────────────────────────────────
@@ -374,12 +377,14 @@ pub use request::{AnyRequest, Request};
 pub use response::c::uws_res;
 pub use response::{AnyResponse, SocketAddress};
 pub use socket_context::BunSocketContextOptions;
-pub use socket_group::ConnectResult;
-pub use socket_group::SocketGroup;
+pub use socket_group::{ConnectTarget, InitializedGroup, ListenTarget, SocketGroup};
+pub use socket_owner::{
+    AnySocketCell, SocketCell, SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
+    register_vtable,
+};
 pub use us_socket::{CloseCode, QueuedInput, UsIoVec, us_socket_t};
 pub use web_socket::{AnyWebSocket, WebSocketBehavior, WebSocketUpgradeContext};
 
 /// Legacy aliases for `App<SSL>` / `Response<SSL>`.
 pub type NewApp<const SSL: bool> = app::App<SSL>;
 pub type NewAppResponse<const SSL: bool> = response::Response<SSL>;
-pub type Socket = us_socket::us_socket_t;

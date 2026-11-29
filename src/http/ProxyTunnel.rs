@@ -44,15 +44,15 @@ pub(crate) struct TunnelClosed;
 
 /// The outer socket, for code that only writes to it: the call is the same with and without TLS.
 #[derive(Clone, Copy)]
-pub(crate) struct OuterSocket(uws::InternalSocket);
+pub(crate) struct OuterSocket<'a>(uws::InternalSocket<'a>);
 
-impl<const IS_SSL: bool> From<HTTPSocket<IS_SSL>> for OuterSocket {
-    fn from(socket: HTTPSocket<IS_SSL>) -> Self {
+impl<'a, const IS_SSL: bool> From<HTTPSocket<'a, IS_SSL>> for OuterSocket<'a> {
+    fn from(socket: HTTPSocket<'a, IS_SSL>) -> Self {
         Self(socket.socket)
     }
 }
 
-impl OuterSocket {
+impl OuterSocket<'_> {
     fn write(self, data: &[u8]) -> usize {
         usize::try_from(uws::SocketTCP::from_any(self.0).write(data)).expect("int cast")
     }
@@ -61,7 +61,7 @@ impl OuterSocket {
 /// The handler for a call that feeds the wrapper.
 struct ClientHandler<'a, 'c, const IS_SSL: bool> {
     client: &'a mut HTTPClient<'c>,
-    socket: HTTPSocket<IS_SSL>,
+    socket: HTTPSocket<'a, IS_SSL>,
     wrapper: &'a SSLWrapper,
     next_step: ControlFlow<NextStep>,
 }
@@ -287,12 +287,12 @@ impl<const IS_SSL: bool> SSLWrapperHandler for ClientHandler<'_, '_, IS_SSL> {
 }
 
 /// The handler for a call that does not feed the wrapper, which can then only seal records or fail.
-struct EncryptHandler {
-    socket: OuterSocket,
+struct EncryptHandler<'a> {
+    socket: OuterSocket<'a>,
     result: Result<(), TunnelClosed>,
 }
 
-impl SSLWrapperHandler for EncryptHandler {
+impl SSLWrapperHandler for EncryptHandler<'_> {
     fn on_open(&mut self) {
         unreachable!();
     }

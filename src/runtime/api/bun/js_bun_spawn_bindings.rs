@@ -1218,7 +1218,6 @@ fn spawn_maybe_sync(
             subprocess.ipc_data.set(Some(IPC::SendQueue::new(
                 ipc_mode,
                 subprocess_ipc_owner(subprocess_ptr),
-                IPC::SocketUnion::Uninitialized,
             )));
         }
     }
@@ -1307,43 +1306,18 @@ fn spawn_maybe_sync(
         )
     });
 
-    // Note: Option (rather than an uninitialized value) since `IPC::Socket`
-    // is a tagged union (zeroed enum is UB) and it is only read on the
-    // assigned path.
-    #[cfg(unix)]
-    let mut posix_ipc_info: Option<IPC::Socket> = None;
     #[cfg(unix)]
     let mut posix_ipc_err: Option<sys::Error> = None;
     #[cfg(unix)]
-    if !is_sync {
-        if let Some(mode) = maybe_ipc_mode {
-            let loop_ = jsc_vm.uws_loop();
-            let raw_socket = jsc_vm.rare_data().spawn_ipc_group(loop_).from_fd(
-                bun_uws::SocketKind::SpawnIpc,
-                None,
-                core::mem::size_of::<*mut IPC::SendQueue>() as core::ffi::c_int,
-                posix_ipc_fd.native(),
-                0,
-                true,
-            );
-            if raw_socket.is_null() {
-                let syscall = if cfg!(any(target_os = "linux", target_os = "android")) {
-                    sys::Tag::epoll_ctl
-                } else {
-                    sys::Tag::kevent
-                };
-                posix_ipc_err = Some(sys::Error::from_code_int(sys::last_errno(), syscall));
+    if !is_sync && let Some(mode) = maybe_ipc_mode {
+        let owner = subprocess_ipc_owner(subprocess_ptr);
+        match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
+            Ok(queue) => subprocess.ipc_data.set(Some(queue)),
+            Err(err) => {
+                posix_ipc_err = Some(err);
                 subprocess.stdio_pipes.with_mut(|v| {
                     v[usize::try_from(ipc_channel).expect("int cast")] = ExtraPipe::Unavailable;
                 });
-            } else {
-                let socket = raw_socket;
-                subprocess.ipc_data.set(Some(IPC::SendQueue::new(
-                    mode,
-                    subprocess_ipc_owner(subprocess_ptr),
-                    IPC::SocketUnion::Uninitialized,
-                )));
-                posix_ipc_info = Some(IPC::Socket::from(socket));
             }
         }
     }
@@ -1363,14 +1337,6 @@ fn spawn_maybe_sync(
     if let Some(ipc_data) = subprocess.ipc() {
         #[cfg(unix)]
         {
-            if let Some(posix_ipc_info) = posix_ipc_info {
-                if let Some(ctx) = posix_ipc_info.ext::<*mut IPC::SendQueue>() {
-                    // SAFETY: `ctx` is the live ext-slot pointer returned by uSockets;
-                    // it stays valid for the socket's lifetime.
-                    unsafe { *ctx = ipc_data.as_ctx_ptr() };
-                    ipc_data.socket.set(IPC::SocketUnion::Open(posix_ipc_info));
-                }
-            }
             // uws owns the fd now (owns_fd=1).
             subprocess.stdio_pipes.with_mut(|v| {
                 let slot = &mut v[usize::try_from(ipc_channel).expect("int cast")];

@@ -33,8 +33,12 @@ use bun_ptr::{AliasableBox, RefPtr};
 use bun_sys::windows::libuv as uv;
 use bun_sys::{self, Fd, ReturnCodeExt as _, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
-use bun_uws::{self as uws, Transport, us_bun_verify_error_t};
+use bun_uws::{
+    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport,
+    us_bun_verify_error_t,
+};
 
+use crate::dispatch::fold;
 use crate::socket::{NewSocket, TCPSocket, TLSSocket};
 use crate::timer::{EventLoopTimer, EventLoopTimerTag};
 
@@ -53,7 +57,7 @@ pub(crate) struct WindowsNamedPipe {
     pub(super) self_ref: Cell<Option<RefPtr<Self>>>,
     handle: uws::TransportHandle,
     /// `on_close` and `fail_connect` hand it to the socket's last event.
-    socket: JsCell<Option<OwnedSocket>>,
+    socket: OwnedSocket,
     global_this: GlobalRef,
     is_open: Cell<bool>,
     /// In no uSockets group, so the context that opened it closes it through this when it stops.
@@ -98,10 +102,9 @@ enum Target<'a> {
 }
 
 /// A ref on the socket this pipe is the transport of.
-#[derive(Clone)]
 pub(crate) enum OwnedSocket {
-    Tls(RefPtr<TLSSocket>),
-    Tcp(RefPtr<TCPSocket>),
+    Tls(SocketOwnerRef<TLSSocket, true>),
+    Tcp(SocketOwnerRef<TCPSocket, false>),
 }
 
 impl OwnedSocket {
@@ -110,29 +113,26 @@ impl OwnedSocket {
         // SAFETY: the same ref. `NewSocket<true>` is `TLSSocket` and `NewSocket<false>` is `TCPSocket`.
         unsafe {
             if SSL {
-                Self::Tls(RefPtr::from_raw(socket.cast()))
+                Self::Tls(SocketOwnerRef::new(Some(RefPtr::from_raw(socket.cast()))))
             } else {
-                Self::Tcp(RefPtr::from_raw(socket.cast()))
+                Self::Tcp(SocketOwnerRef::new(Some(RefPtr::from_raw(socket.cast()))))
             }
         }
     }
 }
 
-/// Runs `$body`, written over `NewSocket<$ssl>`, for the socket in `$socket`, and folds what its handlers left pending.
+/// Runs `$body`, which is generic over `NewSocket<SSL>`, with `$pipe` and its socket as `$s`.
 macro_rules! match_socket {
-    ($socket:expr, |$s:ident: NewSocket<$ssl:ident>| $body:expr) => {
-        match $socket {
-            Some(OwnedSocket::Tls($s)) => {
-                const $ssl: bool = true;
-                let _ = $ssl;
-                crate::dispatch::fold($body)
+    ($pipe:expr, |$s:ident| $body:expr) => {
+        match &$pipe.socket {
+            OwnedSocket::Tls(owner) => {
+                let $s = $pipe.with_owner(owner);
+                $body
             }
-            Some(OwnedSocket::Tcp($s)) => {
-                const $ssl: bool = false;
-                let _ = $ssl;
-                crate::dispatch::fold($body)
+            OwnedSocket::Tcp(owner) => {
+                let $s = $pipe.with_owner(owner);
+                $body
             }
-            None => {}
         }
     };
 }
@@ -220,9 +220,13 @@ impl WindowsNamedPipe {
         event_loop.enqueue_task(bun_jsc::Task::new::<Self>(this));
     }
 
-    /// `self` as the handle its socket holds.
-    fn handle<const SSL: bool>(&self) -> uws::NewSocketHandler<SSL> {
-        uws::NewSocketHandler::from_transport(&raw const self.handle)
+    /// `owner` is the one in `self.socket`.
+    fn with_owner<'a, const SSL: bool>(
+        &'a self,
+        owner: &'a SocketOwnerRef<NewSocket<SSL>, SSL>,
+    ) -> SocketWithOwner<'a, NewSocket<SSL>, SSL> {
+        // SAFETY: `owner` drops with `self`.
+        unsafe { SocketWithOwner::new(owner, uws::NewSocketHandler::from_transport(&self.handle)) }
     }
 
     pub(crate) fn on_writer_io(&self, event: IoEvent) {
@@ -231,9 +235,7 @@ impl WindowsNamedPipe {
     }
 
     fn dispatch_writable(&self) {
-        match_socket!(self.socket.get().clone(), |s: NewSocket<SSL>| {
-            s.on_writable(self.handle::<SSL>())
-        });
+        match_socket!(self, |s| NewSocket::dispatch_writable(s));
     }
 
     fn on_read(&self, nread: usize) {
@@ -267,8 +269,8 @@ impl WindowsNamedPipe {
         let _keep_alive = self.keep_alive();
         if err == bun_sys::E::EOF {
             // we received FIN but we dont allow half-closed connections right now
-            match_socket!(self.socket.get().clone(), |s: NewSocket<SSL>| {
-                s.on_end(self.handle::<SSL>())
+            match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
+                fold(owner.on_end());
             });
             self.writer.close(self);
             return;
@@ -280,24 +282,20 @@ impl WindowsNamedPipe {
     /// `connectError` is the last event of a socket whose connect failed, so this pipe forgets the socket: neither `on_close`, which still fires on the asynchronous failure path, nor `Drop` touches it again.
     fn fail_connect(&self, errno: SystemErrno) {
         // Cleared before `connectError` runs JS, which may connect the same socket again through a new pipe.
-        match_socket!(self.socket.take(), |s: NewSocket<SSL>| {
-            NewSocket::handle_connect_error(s, errno, 0)
+        match_socket!(self, |s| if let Some(owner) = s.owner().take() {
+            fold(owner.handle_connect_error(errno, 0));
         });
     }
 
     fn on_open(&self) {
         bun_output::scoped_log!(WindowsNamedPipe, "onOpen");
         self.is_open.set(true);
-        match_socket!(self.socket.get().clone(), |s: NewSocket<SSL>| {
-            s.on_open(self.handle::<SSL>())
-        });
+        match_socket!(self, |s| NewSocket::on_transport_open(&s));
     }
 
     fn on_data(&self, decoded_data: &[u8]) {
         bun_output::scoped_log!(WindowsNamedPipe, "onData ({})", decoded_data.len());
-        match_socket!(self.socket.get().clone(), |s: NewSocket<SSL>| {
-            s.on_data(self.handle::<SSL>(), decoded_data)
-        });
+        match_socket!(self, |s| NewSocket::dispatch_data(s, decoded_data));
     }
 }
 
@@ -323,8 +321,8 @@ impl ssl_wrapper::Handler for &WindowsNamedPipe {
         bun_output::scoped_log!(WindowsNamedPipe, "onHandshake");
         let _keep_alive = self.keep_alive();
 
-        match_socket!(self.socket.get().clone(), |s: NewSocket<SSL>| {
-            s.on_handshake(self.handle::<SSL>(), handshake_success as i32, ssl_error)
+        match_socket!(self, |s| {
+            NewSocket::dispatch_handshake(s, handshake_success as i32, ssl_error)
         });
         // Retry writes parked during the handshake; a TLS 1.2 client's completion sends nothing.
         if handshake_success && !self.is_shutdown() {
@@ -375,8 +373,8 @@ impl WindowsNamedPipe {
             return;
         }
 
-        match_socket!(self.socket.get().clone(), |s: NewSocket<SSL>| {
-            s.on_timeout(self.handle::<SSL>())
+        match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
+            fold(owner.on_timeout());
         });
     }
 
@@ -387,7 +385,7 @@ impl WindowsNamedPipe {
             ref_count: Cell::new(1),
             self_ref: Cell::new(None),
             handle: Default::default(),
-            socket: JsCell::new(Some(socket)),
+            socket,
             vm: global_this.bun_vm(),
             global_this,
             is_open: Cell::new(false),
@@ -427,10 +425,7 @@ impl WindowsNamedPipe {
         socket: OwnedSocket,
     ) -> Result<(), SystemErrno> {
         let pipe = Self::create(cx, socket);
-        match_socket!(pipe.socket.get(), |s: NewSocket<SSL>| {
-            s.socket.set(pipe.handle::<SSL>());
-            Ok(())
-        });
+        match_socket!(pipe, |s| s.attach());
         let started = match target {
             Target::Fd(fd) => pipe.open(fd, ssl_ctx),
             Target::Path(path) => pipe.connect_path(path, ssl_ctx),
@@ -438,10 +433,7 @@ impl WindowsNamedPipe {
         if started.is_ok() {
             return Ok(());
         }
-        match_socket!(pipe.socket.take(), |s: NewSocket<SSL>| {
-            s.socket.set(uws::NewSocketHandler::<SSL>::DETACHED);
-            Ok(())
-        });
+        match_socket!(pipe, |s| s.owner().set(None));
         pipe.self_ref.set(None);
         Err(SystemErrno::ENOENT)
     }
@@ -856,8 +848,8 @@ impl WriteHandler for WindowsNamedPipe {
         bun_output::scoped_log!(WindowsNamedPipe, "onError");
         let _keep_alive = self.keep_alive();
         if self.is_open.get() {
-            match_socket!(self.socket.get().clone(), |s: NewSocket<SSL>| {
-                s.handle_error(err.to_js(&self.global_this))
+            match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
+                fold(owner.handle_error(err.to_js(&self.global_this)));
             });
         } else {
             self.fail_connect(SystemErrno::from_raw(err.errno));
@@ -870,8 +862,8 @@ impl WriteHandler for WindowsNamedPipe {
         self.pipe.set(None);
         if !self.flags.get().is_closed() {
             self.update_flags(|f| f.set(Flags::IS_CLOSED, true)); // only call onClose once
-            match_socket!(self.socket.take(), |s: NewSocket<SSL>| {
-                NewSocket::on_close(s, self.handle::<SSL>(), 0, None)
+            match_socket!(self, |s| if let Some(owner) = s.owner().take() {
+                fold(owner.on_close(s.socket(), 0));
             });
             self.release_resources();
             self.self_ref.set(None);

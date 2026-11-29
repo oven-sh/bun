@@ -208,7 +208,7 @@ pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     /// Held from `listen()` until the server is drained: uWS and in-flight requests hold raw pointers to it.
     open_ref: Cell<Option<bun_ptr::RefPtr<Self>>>,
     app: JsCell<Option<uws_sys::app::OwnedApp<SSL>>>,
-    listener: JsCell<Option<uws_sys::app::OwnedListenSocket<SSL>>>,
+    listener: JsCell<Option<uws_sys::OwnedListenSocket>>,
     h3_app: JsCell<Option<uws_sys::h3::OwnedApp<SSL>>>,
     /// Attached to `app` when `config.http2`; serves connections that
     /// negotiate "h2" (ALPN) or open with the cleartext preface.
@@ -494,10 +494,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             server_config::Address::Tcp { port, hostname } => {
                 let mut port = *port;
                 if let Some(listener) = self.listener() {
-                    // S012: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-                    port = bun_opaque::opaque_deref_mut(listener)
-                        .get_local_port()
-                        .unwrap_or(port);
+                    port = listener.get_local_port().unwrap_or(port);
                 } else if Self::HAS_H3 {
                     if let Some(h3l) = self.h3_listener.get() {
                         // S012: `h3::ListenSocket` is an `opaque_ffi!` ZST — safe deref.
@@ -1111,10 +1108,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let was_listening = listener.is_some();
         if let Some(listener) = listener {
             if !SSL {
-                let fd = bun_opaque::opaque_deref_mut(listener.as_ptr())
-                    .socket()
-                    .fd();
-                self.vm().remove_listening_socket_for_watch_mode(fd);
+                (self.vm()).remove_listening_socket_for_watch_mode(listener.fd());
             }
             match &self.config.get().address {
                 // The socket file of an inherited descriptor belongs to the process that bound it.
@@ -1241,25 +1235,22 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     pub(crate) fn on_listen(
         &self,
-        listened: Result<uws_sys::app::OwnedListenSocket<SSL>, uws_sys::app::ListenError>,
+        listened: Result<uws_sys::OwnedListenSocket, uws_sys::app::ListenError>,
     ) {
         let listener = match listened {
             Ok(listener) => listener,
             Err(failure) => return self.on_listen_failed(failure),
         };
-        let socket = listener.as_ptr();
-        self.listener.set(Some(listener));
         // `None` for a unix socket.
-        if let Some(port) = bun_opaque::opaque_deref_mut(socket).get_local_port() {
+        if let Some(port) = listener.get_local_port() {
             self.base_url_string_for_joining
                 .set(self.config.get().base_url_string_for_joining(Some(port)));
         }
         self.vm().event_loop_handle.set(Some(bun_io::Loop::get()));
         if !SSL {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            let fd = bun_opaque::opaque_deref_mut(socket).socket().fd();
-            self.vm().add_listening_socket_for_watch_mode(fd);
+            self.vm().add_listening_socket_for_watch_mode(listener.fd());
         }
+        self.listener.set(Some(listener));
     }
 
     #[cold]
@@ -1303,8 +1294,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         self.app.get().as_ref().map(|app| app.as_ptr())
     }
 
-    pub(crate) fn listener(&self) -> Option<*mut uws_sys::app::ListenSocket<SSL>> {
-        self.listener.get().as_ref().map(|socket| socket.as_ptr())
+    pub(crate) fn listener(&self) -> Option<&uws_sys::ListenSocket> {
+        self.listener.get().as_deref()
     }
 
     pub(crate) fn h2_app(&self) -> Option<*mut uws_sys::h2::App> {
@@ -2087,11 +2078,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         if let Some(h3_app) = this_ref.h3_app() {
                             // Same UDP port as the TCP listener so Alt-Svc works.
                             let h3_port: u16 = match this_ref.listener() {
-                                // SAFETY: ls is a live uws ListenSocket FFI handle
-                                // (just set by on_listen).
-                                Some(ls) => bun_opaque::opaque_deref_mut(ls)
-                                    .get_local_port()
-                                    .unwrap_or(port),
+                                Some(ls) => ls.get_local_port().unwrap_or(port),
                                 None => port,
                             };
                             // S008: `h3::App` is an `opaque_ffi!` ZST — safe deref.

@@ -19,7 +19,7 @@ use bun_ptr::{AliasableBox, RefPtr};
 
 use super::stream::Stream;
 use super::{dispatch, encode};
-use crate::http_context::{HTTPSocket, PeerVerification};
+use crate::http_context::PeerVerification;
 use crate::http_request_body::HTTPRequestBody;
 use crate::http_thread::WriteMessageType;
 use crate::internal_state::HTTPStage;
@@ -30,9 +30,6 @@ use crate::{
     Carrier, HTTPClient, HTTPVerboseLevel, InFlightRequest, NewHTTPContext, Protocol,
     RequestBuffer, Response, StreamProgress,
 };
-
-/// HTTP/2 only ever runs over TLS in this client (ALPN "h2").
-pub type Socket = HTTPSocket<true>;
 
 const LOCAL_INITIAL_WINDOW_SIZE: u32 = super::LOCAL_INITIAL_WINDOW_SIZE;
 
@@ -55,7 +52,8 @@ pub struct ClientSession {
 
     pub(crate) encoder: bun_hpack::Encoder,
     pub(crate) decoder: bun_hpack::Decoder,
-    pub(crate) socket: Socket,
+    /// HTTP/2 only ever runs over TLS in this client (ALPN "h2").
+    pub(crate) socket: bun_uws::SocketCell<true>,
     pub(crate) ctx: *mut NewHTTPContext<true>, // BACKREF: context outlives and registers this session
 
     /// Pool key. Owned copy so the session can outlive the originating client.
@@ -293,7 +291,7 @@ impl ClientSession {
     /// For a socket whose ALPN just selected h2: `register_h2`, `tag_as_h2` and [`Self::attach_leader`] follow.
     pub(crate) fn create(
         ctx: *mut NewHTTPContext<true>,
-        socket: Socket,
+        socket: bun_uws::SocketCell<true>,
         client: &HTTPClient,
     ) -> RefPtr<Self> {
         let this = RefPtr::new(ClientSession {
@@ -519,7 +517,7 @@ impl ClientSession {
             HTTPStage::Body
         };
         client.state.response_stage = HTTPStage::Headers;
-        client.trace_socket(self.socket, &mut self.endpoints);
+        client.trace_socket(self.socket.get(), &mut self.endpoints);
         client.trace_request_stage();
         stream_ref.client = Some(client);
 
@@ -606,7 +604,7 @@ impl ClientSession {
                 self.ping_cap_armed = true;
             }
         }
-        self.socket.set_timeout(want);
+        self.socket.get().set_timeout(want);
     }
 
     /// False while every response waits for its reader or its decoder.
@@ -684,7 +682,7 @@ impl ClientSession {
         let len = pending.len();
         let mut total: usize = 0;
         while total < len {
-            let wrote = self.socket.write(&pending.slice()[total..]);
+            let wrote = self.socket.get().write(&pending.slice()[total..]);
             if wrote < 0 {
                 return Err(crate::Error::WriteFailed);
             }
@@ -864,20 +862,19 @@ impl ClientSession {
 
     fn fail_all(&mut self, err: Error) {
         self.fatal_error = Some(self.fatal_error.unwrap_or(err));
-        let sock = self.socket;
         // RFC 9113 §5.4.1: an endpoint that encounters a connection error
         // SHOULD first send GOAWAY. Best-effort only; the socket may already
         // be dead.
-        if !sock.is_closed_or_has_error() {
+        if !self.socket.get().is_closed_or_has_error() {
             let mut goaway = [0u8; 8];
             goaway[0..4].copy_from_slice(&0u32.to_be_bytes());
             goaway[4..8].copy_from_slice(&dispatch::error_code_for(err).0.to_be_bytes());
             self.write_frame(FrameType::GoAway, 0, 0, &goaway);
             let _ = self.flush();
         }
-        NewHTTPContext::<true>::mark_socket_as_dead(sock);
+        NewHTTPContext::<true>::mark_socket_as_dead(self.socket.get());
         self.fail_streams(err);
-        sock.close(bun_uws::CloseKind::Failure);
+        self.socket.get().close(bun_uws::CloseKind::Failure);
     }
 
     /// One request was aborted; its siblings continue. See [`Self::probe_liveness`].
@@ -948,7 +945,7 @@ impl ClientSession {
         if registry_ref.is_none() {
             return;
         }
-        if self.can_pool() && !self.socket.is_closed_or_has_error() {
+        if self.can_pool() && !self.socket.get().is_closed_or_has_error() {
             // Pool stores the live *ClientSession so a later fetch can resume
             // the multiplexed connection; the registry's ref moves to it.
             // ctx back-ref is valid for the session's lifetime. Unlike
@@ -961,7 +958,7 @@ impl ClientSession {
             // from the backref is sound — route through the centralised
             // [`HTTPClient::ssl_ctx_mut`] accessor (same set-once invariant).
             HTTPClient::ssl_ctx_mut(self.ctx).release_socket(
-                self.socket,
+                self.socket.get(),
                 self.did_have_handshaking_error,
                 self.verification,
                 &self.hostname,
@@ -977,7 +974,7 @@ impl ClientSession {
                 None,
             );
         } else {
-            NewHTTPContext::<true>::close_socket(self.socket);
+            NewHTTPContext::<true>::close_socket(self.socket.get());
         }
     }
 

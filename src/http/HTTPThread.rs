@@ -476,8 +476,10 @@ impl HttpThread {
     /// `None` unless the request has started and its last result hasn't gone out.
     fn carrier_of(&self, async_http_id: u64) -> Option<Carrier> {
         let http = *self.in_flight.get(&async_http_id)?;
+        const { assert!(!core::mem::needs_drop::<Carrier>()) };
         // SAFETY: live until `finish` takes it out of `in_flight`, and not borrowed between two events.
-        Some(unsafe { (*http.as_ptr()).client.carrier })
+        // The caller drops the copy within this tick.
+        Some(unsafe { (&raw const (*http.as_ptr()).client.carrier).read() })
     }
 
     fn drain_queued_shutdowns(&mut self) {
@@ -806,9 +808,10 @@ fn evict_oldest_ssl_context() {
 fn assert_request_sockets_alive(thread: &HttpThread) {
     if cfg!(debug_assertions) {
         for &id in thread.in_flight.keys() {
-            let socket = match thread.carrier_of(id) {
-                Some(Carrier::Tcp(socket)) => socket.socket,
-                Some(Carrier::Tls(socket)) => socket.socket,
+            let carrier = thread.carrier_of(id);
+            let socket = match &carrier {
+                Some(Carrier::Tcp(socket)) => socket.get().socket,
+                Some(Carrier::Tls(socket)) => socket.get().socket,
                 _ => continue,
             };
             if let Some(usocket) = socket.get() {

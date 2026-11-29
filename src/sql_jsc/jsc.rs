@@ -219,12 +219,12 @@ pub(crate) trait VirtualMachineSqlExt {
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
     /// See [`Self::postgres_socket_group`].
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
 }
 impl VirtualMachineSqlExt for VirtualMachine {
     #[inline]
@@ -239,7 +239,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .postgres_group::<SSL>(loop_)
@@ -248,7 +248,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .mysql_group::<SSL>(loop_)

@@ -1,5 +1,4 @@
 use core::ffi::{c_char, c_int, c_void};
-use core::marker::{PhantomData, PhantomPinned};
 use core::ptr::NonNull;
 use std::rc::Rc;
 
@@ -10,8 +9,8 @@ use bun_http_types::Method::Method;
 use crate::response::Response;
 use crate::web_socket::{WebSocketHandler, WebSocketUpgradeServer, WebSockets, on_upgrade};
 use crate::{
-    AnyRequest, AnyResponse, ListenSocket as UwsListenSocket, Request, SslCtx, WebSocketBehavior,
-    thunk, us_socket_t, uws_res,
+    AnyRequest, AnyResponse, OwnedListenSocket, Request, SslCtx, WebSocketBehavior, thunk,
+    us_socket_t, uws_res,
 };
 use bun_ptr::{AnyRefCounted, RefPtr};
 
@@ -274,7 +273,7 @@ impl<const SSL: bool> App<SSL> {
 
     pub fn on_client_error(
         &mut self,
-        handler: extern "C" fn(*mut c_void, c_int, *mut us_socket_t, u8, *mut u8, c_int),
+        handler: extern "C" fn(*mut c_void, c_int, &us_socket_t, u8, *mut u8, c_int),
         user_data: *mut c_void,
     ) {
         // Callers receive the raw C args and slice raw_packet manually.
@@ -284,7 +283,7 @@ impl<const SSL: bool> App<SSL> {
     pub fn listen_with_config(
         &mut self,
         config: c::uws_app_listen_config_t,
-    ) -> Result<OwnedListenSocket<SSL>, ListenError> {
+    ) -> Result<OwnedListenSocket, ListenError> {
         let mut failure = ListenError::default();
         // SAFETY: self is a valid app; config.host (if non-null) is NUL-terminated and outlives the call.
         let socket = unsafe {
@@ -298,16 +297,14 @@ impl<const SSL: bool> App<SSL> {
                 &raw mut failure.dns_error,
             )
         };
-        NonNull::new(socket.cast())
-            .map(|socket| OwnedListenSocket(crate::OwnedListenSocket(socket)))
-            .ok_or(failure)
+        socket.ok_or(failure)
     }
 
     pub fn listen_on_unix_socket(
         &mut self,
         domain_name: &ZStr,
         flags: i32,
-    ) -> Result<OwnedListenSocket<SSL>, ListenError> {
+    ) -> Result<OwnedListenSocket, ListenError> {
         let mut failure = ListenError::default();
         // SAFETY: self is a valid app; domain_name is NUL-terminated.
         let socket = unsafe {
@@ -320,9 +317,7 @@ impl<const SSL: bool> App<SSL> {
                 &raw mut failure.error,
             )
         };
-        NonNull::new(socket.cast())
-            .map(|socket| OwnedListenSocket(crate::OwnedListenSocket(socket)))
-            .ok_or(failure)
+        socket.ok_or(failure)
     }
 
     /// Listens on a descriptor the caller already bound. On failure the caller keeps `fd`.
@@ -330,7 +325,7 @@ impl<const SSL: bool> App<SSL> {
         &mut self,
         fd: crate::LIBUS_SOCKET_DESCRIPTOR,
         options: c_int,
-    ) -> Result<OwnedListenSocket<SSL>, ListenError> {
+    ) -> Result<OwnedListenSocket, ListenError> {
         let mut failure = ListenError::default();
         let socket = c::uws_app_listen_fd(
             Self::SSL_FLAG,
@@ -339,9 +334,7 @@ impl<const SSL: bool> App<SSL> {
             options,
             &mut failure.error,
         );
-        NonNull::new(socket.cast())
-            .map(|socket| OwnedListenSocket(crate::OwnedListenSocket(socket)))
-            .ok_or(failure)
+        socket.ok_or(failure)
     }
 
     /// With `own_client_auth`, a connection that names `hostname_pattern` adds `ctx`'s verify mode to the app's.
@@ -429,37 +422,6 @@ pub struct ListenError {
     pub dns_error: c_int,
 }
 
-/// Opaque listen socket handle, parameterized by SSL to match `App<SSL>`.
-#[repr(C)]
-pub struct ListenSocket<const SSL: bool> {
-    _p: core::cell::UnsafeCell<[u8; 0]>,
-    _m: PhantomData<(*mut u8, PhantomPinned)>,
-}
-
-/// Drop it before [`App::close`], which closes the socket too.
-pub struct OwnedListenSocket<const SSL: bool>(crate::OwnedListenSocket);
-
-impl<const SSL: bool> OwnedListenSocket<SSL> {
-    pub fn as_ptr(&self) -> *mut ListenSocket<SSL> {
-        self.0.as_ptr().cast()
-    }
-}
-
-impl<const SSL: bool> ListenSocket<SSL> {
-    #[inline]
-    pub fn get_local_port(&mut self) -> Option<u16> {
-        // S008: opaque ZST cast as above.
-        bun_opaque::opaque_deref_mut(std::ptr::from_mut::<Self>(self).cast::<UwsListenSocket>())
-            .get_local_port()
-    }
-
-    pub fn socket(&mut self) -> crate::socket::NewSocketHandler<SSL> {
-        // SAFETY: ListenSocket<SSL> is layout-identical to us_socket_t on the C side
-        // (a listen socket IS a us_socket_t).
-        crate::socket::NewSocketHandler::<SSL>::from(std::ptr::from_mut::<Self>(self).cast())
-    }
-}
-
 bun_opaque::opaque_ffi! { pub struct uws_app_s; }
 pub(crate) type uws_app_t = uws_app_s;
 
@@ -488,7 +450,7 @@ pub mod c {
         pub(crate) safe fn uws_app_set_on_clienterror(
             ssl: c_int,
             app: &mut uws_app_s,
-            handler: extern "C" fn(*mut c_void, c_int, *mut us_socket_t, u8, *mut u8, c_int),
+            handler: extern "C" fn(*mut c_void, c_int, &us_socket_t, u8, *mut u8, c_int),
             user_data: *mut c_void,
         );
         // safe: C++ up-refs `ssl_ctx` before it stores the pointer, and only hands `web_sockets` back. Never null.
@@ -607,7 +569,7 @@ pub mod c {
             options: i32,
             error: *mut c_int,
             dns_error: *mut c_int,
-        ) -> *mut UwsListenSocket;
+        ) -> Option<OwnedListenSocket>;
         pub(crate) fn uws_app_ws(
             ssl: i32,
             app: &mut uws_app_s,
@@ -638,7 +600,7 @@ pub mod c {
             pathlen: usize,
             flags: i32,
             error: *mut c_int,
-        ) -> *mut UwsListenSocket;
+        ) -> Option<OwnedListenSocket>;
 
         pub(crate) safe fn uws_app_listen_fd(
             ssl_flag: c_int,
@@ -646,7 +608,7 @@ pub mod c {
             fd: crate::LIBUS_SOCKET_DESCRIPTOR,
             options: c_int,
             error: &mut c_int,
-        ) -> *mut UwsListenSocket;
+        ) -> Option<OwnedListenSocket>;
 
         pub(crate) safe fn uws_app_clear_routes(ssl_flag: c_int, app: &mut uws_app_t);
     }

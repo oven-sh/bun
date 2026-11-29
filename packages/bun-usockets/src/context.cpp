@@ -85,8 +85,7 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
     }
 
     /* A close handler can tick the loop (waitForPromise). Bump tick_depth so
-     * that nested tick doesn't free the sockets closed here while this loop and
-     * Listener.stop still read them. */
+     * that nested tick doesn't free the sockets closed here while this loop still reads them. */
     loop->data.tick_depth++;
 
     if (also_listeners) {

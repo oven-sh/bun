@@ -2,24 +2,28 @@
 //! every readable/writable/close/etc; we switch on `s->kind` and direct-call
 //! the right Rust handler with the ext already typed. C++ kinds (uWS) and
 //! `.dynamic` go through `s->group->vtable`.
-//!
-//! This file is the ONLY place that knows the kind→handler mapping. Adding a
-//! kind to `SocketKind` forces a compile error here until every event has an
-//! arm — no silent fallthrough.
 
 use core::ffi::{c_int, c_void};
 
-use bun_ptr::RefPtrCellExt as _;
-use bun_uws::NewSocketHandler;
+use bun_http::http_context;
+use bun_http_jsc::websocket_client::WebSocket;
+use bun_http_jsc::websocket_client::websocket_upgrade_client::NewHttpUpgradeClient;
+use bun_sql_jsc::mysql::js_my_sql_connection::JSMySQLConnection;
+use bun_sql_jsc::postgres::PostgresSQLConnection;
+use bun_uws::{NewSocketHandler, SocketOwner, SocketOwnerRef};
 // `SocketKind` / `us_bun_verify_error_t` must come from `bun_uws_sys` — that's
 // what `us_socket_t::kind()` and the `VTable` callback signatures use. The
 // `bun_uws` crate defines its own (distinct) mirrors of both; mixing them is a
 // type error.
 use bun_uws_sys::socket_group::VTable;
-use bun_uws_sys::{ConnectingSocket, SocketKind, us_bun_verify_error_t, us_socket_t, vtable};
+use bun_uws_sys::vtable::SocketWithExt;
+use bun_uws_sys::{
+    ConnectingSocket, SocketKind, register_vtable, us_bun_verify_error_t, us_socket_t, vtable,
+};
 
-use super::NativeRef;
 use super::uws_handlers as handlers;
+use super::{TCPSocket, TLSSocket};
+use crate::valkey_jsc::{hold::Hold, js_valkey};
 
 /// kind → vtable. Rust kinds get a monomorphized `Trampolines<H>` vtable
 /// (so the call is *still* indirect by one pointer, but the table itself is
@@ -45,14 +49,12 @@ static TABLES: std::sync::LazyLock<[Option<&'static VTable>; SOCKET_KIND_COUNT]>
 
         // Bun.connect / Bun.listen
         removable_body!(Sockets, ReturnDefault, {
-            t[SocketKind::BunSocketTcp as usize] =
-                Some(vtable::make::<handlers::BunSocket<false>>());
+            register_vtable::<TCPSocket, false>(&mut t);
             t[SocketKind::BunListenerTcp as usize] =
                 Some(vtable::make::<handlers::BunListener<false>>());
         });
         removable_body!(TlsSockets, ReturnDefault, {
-            t[SocketKind::BunSocketTls as usize] =
-                Some(vtable::make::<handlers::BunSocket<true>>());
+            register_vtable::<TLSSocket, true>(&mut t);
             t[SocketKind::BunListenerTls as usize] =
                 Some(vtable::make::<handlers::BunListener<true>>());
         });
@@ -60,31 +62,29 @@ static TABLES: std::sync::LazyLock<[Option<&'static VTable>; SOCKET_KIND_COUNT]>
         // HTTP client thread
         removable_body!(HttpClient, ReturnDefault, {
             t[SocketKind::HttpClient as usize] =
-                Some(vtable::make::<handlers::HTTPClient<false>>());
+                Some(vtable::make::<http_context::Handler<false>>());
             t[SocketKind::HttpClientTls as usize] =
-                Some(vtable::make::<handlers::HTTPClient<true>>());
+                Some(vtable::make::<http_context::Handler<true>>());
         });
 
         // WebSocket client
         removable_body!(WebSocket, ReturnDefault, {
-            t[SocketKind::WsClientUpgrade as usize] =
-                Some(vtable::make::<handlers::WSUpgrade<false>>());
-            t[SocketKind::WsClientUpgradeTls as usize] =
-                Some(vtable::make::<handlers::WSUpgrade<true>>());
-            t[SocketKind::WsClient as usize] = Some(vtable::make::<handlers::WSClient<false>>());
-            t[SocketKind::WsClientTls as usize] = Some(vtable::make::<handlers::WSClient<true>>());
+            register_vtable::<NewHttpUpgradeClient<false>, false>(&mut t);
+            register_vtable::<NewHttpUpgradeClient<true>, true>(&mut t);
+            register_vtable::<WebSocket<false>, false>(&mut t);
+            register_vtable::<WebSocket<true>, true>(&mut t);
         });
 
         // SQL drivers
         removable_body!(Sql, ReturnDefault, {
-            t[SocketKind::Postgres as usize] = Some(vtable::make::<handlers::Postgres<false>>());
-            t[SocketKind::PostgresTls as usize] = Some(vtable::make::<handlers::Postgres<true>>());
-            t[SocketKind::Mysql as usize] = Some(vtable::make::<handlers::MySQL<false>>());
-            t[SocketKind::MysqlTls as usize] = Some(vtable::make::<handlers::MySQL<true>>());
+            register_vtable::<PostgresSQLConnection, false>(&mut t);
+            register_vtable::<PostgresSQLConnection, true>(&mut t);
+            register_vtable::<JSMySQLConnection, false>(&mut t);
+            register_vtable::<JSMySQLConnection, true>(&mut t);
         });
         removable_body!(Valkey, ReturnDefault, {
-            t[SocketKind::Valkey as usize] = Some(vtable::make::<handlers::Valkey<false>>());
-            t[SocketKind::ValkeyTls as usize] = Some(vtable::make::<handlers::Valkey<true>>());
+            register_vtable::<Hold, false>(&mut t);
+            register_vtable::<Hold, true>(&mut t);
         });
 
         // IPC
@@ -99,10 +99,7 @@ static TABLES: std::sync::LazyLock<[Option<&'static VTable>; SOCKET_KIND_COUNT]>
     });
 
 #[inline]
-fn vt(s: *mut us_socket_t) -> &'static VTable {
-    // `us_socket_t` is an `opaque_ffi!` ZST — `opaque_mut` is the safe deref
-    // (loop.c only dispatches live, non-null sockets).
-    let s = us_socket_t::opaque_mut(s);
+fn vt(s: &us_socket_t) -> &'static VTable {
     let kind = s.kind();
     match kind {
         SocketKind::Invalid => {
@@ -114,16 +111,13 @@ fn vt(s: *mut us_socket_t) -> &'static VTable {
         | SocketKind::UwsHttp
         | SocketKind::UwsHttpTls
         | SocketKind::UwsWs
-        | SocketKind::UwsWsTls => s.raw_group().vtable.get().expect("group vtable"),
+        | SocketKind::UwsWsTls => s.group_vtable().expect("group vtable"),
         _ => TABLES[kind as usize].expect("kind vtable"),
     }
 }
 
 #[inline]
-fn vtc(c: *mut ConnectingSocket) -> &'static VTable {
-    // `ConnectingSocket` is an `opaque_ffi!` ZST — `opaque_mut` is the safe
-    // deref (loop.c only dispatches live, non-null connecting sockets).
-    let c = ConnectingSocket::opaque_mut(c);
+fn vtc(c: &ConnectingSocket) -> &'static VTable {
     let kind = c.kind();
     match kind {
         SocketKind::Invalid => {
@@ -135,7 +129,7 @@ fn vtc(c: *mut ConnectingSocket) -> &'static VTable {
         | SocketKind::UwsWs
         | SocketKind::UwsWsTls => {
             // SAFETY: raw_group() is non-null for any socket with a valid kind.
-            unsafe { (*c.raw_group()).vtable.get().expect("group vtable") }
+            unsafe { (*c.raw_group()).vtable().expect("group vtable") }
         }
         _ => TABLES[kind as usize].expect("kind vtable"),
     }
@@ -147,15 +141,14 @@ fn vtc(c: *mut ConnectingSocket) -> &'static VTable {
 /// ABI doesn't pass us (e.g. handshake's trailing null userdata).
 macro_rules! us_dispatch_shims {
     ($(
-        fn $name:ident($recv:ident: *mut $Recv:ty $(, $a:ident: $t:ty)* $(,)?) -> $ret:ty
+        fn $name:ident($recv:ident: &$Recv:ty $(, $a:ident: $t:ty)* $(,)?) -> $ret:ty
             = $lookup:ident.$field:ident($($call:expr),* $(,)?) or $default:expr;
     )*) => {$(
         /// # Safety
-        /// `loop.c` must pass a live, non-null socket pointer (and any data/len
-        /// buffer must be valid for the duration of the call).
+        /// Only uSockets and uWS call this, for an event that has happened, with a valid data/len buffer.
         #[unsafe(no_mangle)]
         #[allow(clippy::unused_unit)]
-        pub(crate) unsafe extern "C" fn $name($recv: *mut $Recv $(, $a: $t)*) -> $ret {
+        pub(crate) unsafe extern "C" fn $name($recv: &$Recv $(, $a: $t)*) -> $ret {
             match $lookup($recv).$field {
                 Some(f) => {
                     // SAFETY: `f` is the vtable callback for this socket kind; loop.c
@@ -170,25 +163,25 @@ macro_rules! us_dispatch_shims {
 }
 
 us_dispatch_shims! {
-    fn us_dispatch_open(s: *mut us_socket_t, is_client: c_int, ip: *mut u8, ip_len: c_int) -> *mut us_socket_t
-        = vt.on_open(s, is_client, ip, ip_len) or s;
-    fn us_dispatch_data(s: *mut us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t
-        = vt.on_data(s, data, len) or s;
-    fn us_dispatch_fd(s: *mut us_socket_t, fd: c_int) -> *mut us_socket_t
-        = vt.on_fd(s, fd) or s;
-    fn us_dispatch_writable(s: *mut us_socket_t) -> *mut us_socket_t
-        = vt.on_writable(s) or s;
-    fn us_dispatch_close(s: *mut us_socket_t, code: c_int, reason: *mut c_void) -> *mut us_socket_t
-        = vt.on_close(s, code, reason) or s;
-    fn us_dispatch_timeout(s: *mut us_socket_t) -> *mut us_socket_t
-        = vt.on_timeout(s) or s;
-    fn us_dispatch_end(s: *mut us_socket_t) -> *mut us_socket_t
-        = vt.on_end(s) or s;
-    fn us_dispatch_connect_error(s: *mut us_socket_t, code: c_int) -> *mut us_socket_t
-        = vt.on_connect_error(s, code) or s;
-    fn us_dispatch_connecting_error(c: *mut ConnectingSocket, code: c_int) -> *mut ConnectingSocket
-        = vtc.on_connecting_error(c, code) or c;
-    fn us_dispatch_handshake(s: *mut us_socket_t, ok: c_int, err: us_bun_verify_error_t) -> ()
+    fn us_dispatch_open(s: &us_socket_t, is_client: c_int, ip: *mut u8, ip_len: c_int) -> *mut us_socket_t
+        = vt.on_open(s, is_client, ip, ip_len) or s.as_mut_ptr();
+    fn us_dispatch_data(s: &us_socket_t, data: *mut u8, len: c_int) -> *mut us_socket_t
+        = vt.on_data(s, data, len) or s.as_mut_ptr();
+    fn us_dispatch_fd(s: &us_socket_t, fd: c_int) -> *mut us_socket_t
+        = vt.on_fd(s, fd) or s.as_mut_ptr();
+    fn us_dispatch_writable(s: &us_socket_t) -> *mut us_socket_t
+        = vt.on_writable(s) or s.as_mut_ptr();
+    fn us_dispatch_close(s: &us_socket_t, code: c_int, reason: *mut c_void) -> *mut us_socket_t
+        = vt.on_close(s, code, reason) or s.as_mut_ptr();
+    fn us_dispatch_timeout(s: &us_socket_t) -> *mut us_socket_t
+        = vt.on_timeout(s) or s.as_mut_ptr();
+    fn us_dispatch_end(s: &us_socket_t) -> *mut us_socket_t
+        = vt.on_end(s) or s.as_mut_ptr();
+    fn us_dispatch_connect_error(s: &us_socket_t, code: c_int) -> *mut us_socket_t
+        = vt.on_connect_error(s, code) or s.as_mut_ptr();
+    fn us_dispatch_connecting_error(c: &ConnectingSocket, code: c_int) -> *mut ConnectingSocket
+        = vtc.on_connecting_error(c, code) or c.as_mut_ptr();
+    fn us_dispatch_handshake(s: &us_socket_t, ok: c_int, err: us_bun_verify_error_t) -> ()
         = vt.on_handshake(s, ok, err, core::ptr::null_mut()) or ();
 }
 
@@ -197,30 +190,26 @@ us_dispatch_shims! {
 /// `ssl_raw_tap` bit, so this isn't part of the per-kind vtable.
 ///
 /// # Safety
-/// `loop.c` must pass a live, non-null `s` whose ext slot holds a valid
-/// `*mut TLSSocket`, and `data` must point to `len` readable bytes.
+/// `data` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn us_dispatch_ssl_raw_tap(
-    s: *mut us_socket_t,
+    s: &SocketWithExt<SocketOwnerRef<TLSSocket, true>>,
     data: *mut u8,
     len: c_int,
 ) -> *mut us_socket_t {
-    debug_assert!(us_socket_t::opaque_mut(s).kind() == SocketKind::BunSocketTls);
-    // `bun.jsc.API.NewSocket(true)` → the runtime-local `socket::NewSocket<true>`.
-    // The ext slot of an open `BunSocketTls` holds its `TLSSocket`.
-    let twin = NativeRef::<true>::of(s).owner_ref().unwrap().twin.cloned();
-    if let Some(raw) = twin {
-        // A negative length from the C side means there is nothing to deliver;
-        // never panic across the `extern "C"` boundary.
-        let Ok(len) = usize::try_from(len) else {
-            return s;
-        };
-        // SAFETY: `data` points to `len` readable bytes from the TLS BIO; loop.c
-        // guarantees the buffer outlives this call.
-        let slice = unsafe { core::slice::from_raw_parts(data, len) };
-        crate::dispatch::fold(raw.on_data(NewSocketHandler::<true>::from(s), slice));
+    debug_assert!(s.kind() == SocketKind::BunSocketTls);
+    // A negative length from the C side means there is nothing to deliver;
+    // never panic across the `extern "C"` boundary.
+    let Ok(len) = usize::try_from(len) else {
+        return s.as_mut_ptr();
+    };
+    // SAFETY: `data` points to `len` readable bytes from the TLS BIO; loop.c
+    // guarantees the buffer outlives this call.
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    if let Some(consumer) = TLSSocket::twin_consumer(s, slice) {
+        crate::dispatch::fold(consumer.on_data(slice));
     }
-    s
+    s.as_mut_ptr()
 }
 
 /// A session or a keylog line that BoringSSL delivered inside `SSL_read` / `SSL_do_handshake`, for either TLS engine. Returns 0 once the socket has closed.
@@ -234,7 +223,6 @@ pub(crate) unsafe extern "C" fn us_dispatch_tls_event(
     data: *const u8,
     len: core::ffi::c_uint,
 ) -> c_int {
-    type TLSSocket = super::NewSocket<true>;
     // SAFETY: fn contract. The handler can close the socket, which drops the connection's ref.
     let tls = unsafe { bun_ptr::RefPtr::init_ref(bun_socket.cast::<TLSSocket>()) };
     // SAFETY: fn contract.
@@ -254,42 +242,39 @@ pub(crate) extern "C" fn us_dispatch_bun_socket_identity(
     ssl: &mut bun_boringssl_sys::SSL,
 ) -> c_int {
     // SAFETY: openssl.cpp passes the live `TLSSocket` whose `on_open` called `us_ssl_set_bun_socket`.
-    let tls = unsafe { &*bun_socket.cast::<super::NewSocket<true>>() };
+    let tls = unsafe { &*bun_socket.cast::<TLSSocket>() };
     tls.server_identity(ssl) as c_int
 }
 
 /// The name check of the verify step, routed to the owner of the socket in the handshake: a `US_IDENTITY_*` verdict.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn us_dispatch_server_identity(
-    s: *mut us_socket_t,
+    s: &us_socket_t,
     ssl: &mut bun_boringssl_sys::SSL,
 ) -> c_int {
     use bun_boringssl::ServerIdentity::Unchecked;
-    use bun_uws_sys::thunk::ExtSlot;
-    let s_ref = us_socket_t::opaque_mut(s);
-    let verdict = match s_ref.kind() {
-        SocketKind::HttpClientTls => {
-            bun_http::http_context::Handler::<true>::server_identity(NewSocketHandler::from(s), ssl)
-        }
-        SocketKind::WsClientUpgradeTls => s_ref
-            .ext::<ExtSlot<handlers::WSUpgradeClient<true>>>()
-            .owner_ref()
-            .map_or(Unchecked, |client| client.server_identity(ssl)),
-        SocketKind::PostgresTls => s_ref
-            .ext::<ExtSlot<bun_sql_jsc::postgres::PostgresSQLConnection>>()
-            .owner_ref()
-            .map_or(Unchecked, |connection| connection.server_identity(ssl)),
-        SocketKind::MysqlTls => s_ref
-            .ext::<ExtSlot<bun_sql_jsc::mysql::js_my_sql_connection::JSMySQLConnection>>()
-            .owner_ref()
-            .map_or(Unchecked, |connection| connection.server_identity(ssl)),
-        SocketKind::ValkeyTls => s_ref
-            .ext::<ExtSlot<crate::valkey_jsc::js_valkey::JSValkeyClient>>()
-            .owner_ref()
-            .map_or(Unchecked, |client| {
-                crate::valkey_jsc::js_valkey::SocketHandler::<true>::server_identity(client, ssl)
-            }),
-        _ => Unchecked,
+    let socket = NewSocketHandler::from(s);
+    macro_rules! ask_owner {
+        ($($Owner:ty => $check:path,)*) => {
+            match s.kind() {
+                // SAFETY: the kind of that handler.
+                SocketKind::HttpClientTls => unsafe {
+                    http_context::Handler::<true>::server_identity(socket, ssl)
+                },
+                $(<$Owner as SocketOwner<true>>::KIND => socket
+                    .ext::<SocketOwnerRef<$Owner, true>>()
+                    // SAFETY: the kind says what the ext holds. A name check runs no script and closes nothing.
+                    .and_then(|ext| unsafe { (*ext).with_owner(|owner| $check(owner, ssl)) })
+                    .unwrap_or(Unchecked),)*
+                _ => Unchecked,
+            }
+        };
+    }
+    let verdict = ask_owner! {
+        NewHttpUpgradeClient<true> => NewHttpUpgradeClient::server_identity,
+        PostgresSQLConnection => PostgresSQLConnection::server_identity,
+        JSMySQLConnection => JSMySQLConnection::server_identity,
+        Hold => js_valkey::SocketHandler::<true>::server_identity,
     };
     verdict as c_int
 }

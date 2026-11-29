@@ -2,11 +2,13 @@
 
 use core::cell::Cell;
 
+#[cfg(not(windows))]
+use bun_jsc::JsCell;
+use bun_jsc::JsResult;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JsCell, JsResult};
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_sys::{self as sys, Fd, FdExt as _};
-use bun_uws::{SocketTCP, Transport};
+use bun_uws::{SocketOwnerRef, SocketTCP, SocketWithOwner, Transport};
 
 use super::TCPSocket;
 use crate::dispatch::fold;
@@ -16,7 +18,7 @@ pub(crate) struct FdPipe {
     handle: bun_uws::TransportHandle,
     fd: Fd,
     /// `None` once closed.
-    socket: JsCell<Option<RefPtr<TCPSocket>>>,
+    socket: SocketOwnerRef<TCPSocket, false>,
     is_shutdown: Cell<bool>,
     rejected_send_error: Cell<i32>,
     /// `None` once it is in the queue, as the task that closes and frees `self`.
@@ -43,7 +45,7 @@ impl FdPipe {
         let owner = AliasableBox::new(Self {
             handle: Default::default(),
             fd,
-            socket: JsCell::new(Some(socket.clone())),
+            socket: SocketOwnerRef::new(Some(socket.clone())),
             is_shutdown: Cell::new(false),
             rejected_send_error: Cell::new(0),
             owner: Cell::new(None),
@@ -55,12 +57,13 @@ impl FdPipe {
         // SAFETY: just allocated, and freed only by the task that `close` queues.
         let pipe = unsafe { &*this };
         pipe.owner.set(Some(owner));
-        // SAFETY: fully initialised and heap-pinned; dropping the handle disarms it.
-        unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
-        pipe.handle.set(this);
-        let handle = SocketTCP::from_transport(&raw const pipe.handle);
-        socket.socket.set(handle);
-        socket.on_open(handle)
+        // SAFETY: fully initialised and heap-pinned. Dropping it disarms `abort_handle` and detaches `socket`.
+        unsafe {
+            bun_jsc::AbortHandle::arm_owner(this, context);
+            pipe.handle.set(this);
+            SocketWithOwner::new(&pipe.socket, SocketTCP::from_transport(&pipe.handle)).attach();
+        }
+        socket.on_open()
     }
 
     /// Returns true if `on_poll` will report that the descriptor takes bytes again.
@@ -90,8 +93,8 @@ impl FdPipe {
 
     #[cfg(not(windows))]
     pub(crate) fn on_poll(&self) {
-        if let Some(socket) = self.socket.get().clone() {
-            fold(socket.on_writable(SocketTCP::from_transport(&raw const self.handle)));
+        if let Some(socket) = self.socket.cloned() {
+            fold(socket.on_writable());
         }
     }
 
@@ -112,7 +115,7 @@ impl FdPipe {
 
 impl Transport for FdPipe {
     fn is_closed(&self) -> bool {
-        self.socket.get().is_none()
+        self.socket.is_none()
     }
 
     fn is_shutdown(&self) -> bool {
@@ -154,13 +157,8 @@ impl Transport for FdPipe {
         // Leaves stdin, stdout and stderr open. The program may have closed the descriptor itself.
         let _ = self.fd.close_allowing_bad_file_descriptor(None);
         self.enqueue();
-        let handle = SocketTCP::from_transport(&raw const self.handle);
-        fold(TCPSocket::on_close(
-            socket,
-            handle,
-            self.rejected_send_error.get(),
-            None,
-        ));
+        let handle = SocketTCP::from_transport(&self.handle);
+        fold(socket.on_close(handle, self.rejected_send_error.get()));
     }
 
     fn pause_stream(&self) -> bool {

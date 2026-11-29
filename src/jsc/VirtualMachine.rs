@@ -1532,7 +1532,7 @@ impl VirtualMachine {
     #[inline(never)]
     fn init_rare_data(&self) -> &RareData {
         self.rare_data.get_or_init(|| {
-            let rd = Box::new(RareData::default());
+            let rd = Box::new(RareData::new());
             // Lets LSAN trace `RareData → group.head_sockets → us_socket_t`.
             bun_core::asan::register_root_region(
                 core::ptr::from_ref::<RareData>(&*rd).cast(),
@@ -1666,8 +1666,7 @@ impl VirtualMachine {
     fn has_handles(&self, timers_hold_loop_ref: bool, refs: u32) -> bool {
         let rare = self.rare_data.get();
         // A `--parallel` worker's IPC group only ever holds the socket to its coordinator.
-        let has_coordinator =
-            rare.is_some_and(|rare| !rare.test_parallel_ipc_group.head_sockets.get().is_null());
+        let has_coordinator = rare.is_some_and(|rare| rare.test_parallel_ipc_group.has_sockets());
         // e.g. `process.stdout` on a pipe with nothing left to write.
         let disarmed = rare
             .and_then(|rare| rare.file_polls.get())
@@ -2383,7 +2382,8 @@ impl VirtualMachine {
         }
         // Finalizers just closed the sockets only they owned; `us_socket_close`
         // queues onto `loop->data.closed_head`, normally freed on the next tick.
-        self.uws_loop().drain_closed_sockets();
+        // SAFETY: teardown holds no socket, and does not return to an event that called `process.exit()`.
+        unsafe { uws::us_internal_free_closed_sockets(self.uws_loop()) };
         // Nothing schedules a WTFTimer any more: the timer heap's loop handles
         // can go (Windows uv_timer/uv_idle), before the loop close unlinks them.
         if let Some(hooks) = hooks {
@@ -5524,11 +5524,12 @@ impl VirtualMachine {
         data.iterator.set(data.head());
         while let Some(group) = NonNull::new(data.iterator.get()) {
             let group = group.as_ptr();
-            // SAFETY: `group` is a live `us_socket_group_t` linked in the loop.
+            // SAFETY: `group` is a live `us_socket_group_t` linked in the loop. The caller's
+            // `stop_context_handles` stops whoever listens in it.
             unsafe {
-                data.iterator.set((*group).next.get());
+                data.iterator.set((*group).next());
                 if !self.is_test_runner_socket_group(group) {
-                    (*group).close_all();
+                    uws::socket_group::us_socket_group_close_all(group);
                 }
             }
         }
@@ -5542,7 +5543,7 @@ impl VirtualMachine {
                 return true;
             }
             // SAFETY: `group` is a live `us_socket_group_t` linked in the loop.
-            maybe_group = unsafe { (*group.as_ptr()).next.get() };
+            maybe_group = unsafe { (*group.as_ptr()).next() };
         }
         false
     }

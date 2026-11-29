@@ -68,7 +68,7 @@ pub trait OwnedTask: IntrusiveWorkTask + Send + 'static {
 /// `task: Task` field. Expands to [`bun_core::intrusive_field!`].
 ///
 /// ```ignore
-/// intrusive_work_task!(ReadFile, task);
+/// intrusive_work_task!(UninstallTask, task);
 /// intrusive_work_task!([Ctx] CryptoJob<Ctx>, task);
 /// ```
 #[macro_export]
@@ -125,7 +125,7 @@ impl Batch {
         let raw = Box::into_raw(task);
         // SAFETY: `raw` is a live heap allocation, which the batch now owns. The `Task` is
         // projected from the raw pointer, so that it covers the whole allocation.
-        Batch::from(unsafe { T::field_of(raw) })
+        unsafe { Batch::from(T::field_of(raw)) }
     }
 }
 
@@ -145,8 +145,10 @@ impl WorkPool {
         POOL.get_or_init(create)
     }
 
-    pub fn schedule(task: *mut Task) {
-        Self::get().schedule(Batch::from(task));
+    /// SAFETY: as [`Batch::from`].
+    pub unsafe fn schedule(task: *mut Task) {
+        // SAFETY: fn contract.
+        Self::get().schedule(unsafe { Batch::from(task) });
     }
 
     /// Schedule a heap-allocated task by value. The pool takes ownership of
@@ -174,26 +176,20 @@ impl WorkPool {
             function: fn(C),
         }
 
-        unsafe fn callback<C>(task: *mut Task) {
-            // SAFETY: `task` points to the `task` field of a `TaskType<C>` allocated below
-            // via Box::into_raw; recover the parent pointer, run the user fn, then free.
-            unsafe {
-                let this_task = bun_core::from_field_ptr!(TaskType<C>, task, task);
-                let this_task = Box::from_raw(this_task);
-                (this_task.function)(this_task.context);
+        intrusive_work_task!([C] TaskType<C>, task);
+        impl<C: Send + 'static> OwnedTask for TaskType<C> {
+            fn run(self: Box<Self>) {
+                (self.function)(self.context);
             }
         }
 
-        let task_ = Box::into_raw(Box::new(TaskType::<C> {
-            task: Task {
-                node: crate::thread_pool::Node::default(),
-                callback: callback::<C>,
-            },
+        // `schedule_new` calls `get()` between the two stores to `task.callback`, so both would stay.
+        let batch = Batch::from_owned(Box::new(TaskType {
+            task: Task::default(),
             context,
             function,
         }));
-        // SAFETY: task_ is a valid Box-allocated TaskType<C>; .task is its first field.
-        Self::schedule(unsafe { &raw mut (*task_).task });
+        Self::get().schedule(batch);
         Ok(())
     }
 }

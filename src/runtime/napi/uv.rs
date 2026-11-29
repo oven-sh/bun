@@ -39,6 +39,8 @@ use bun_ptr::{AliasableBox, CellExt};
 use bun_sys::UV_E;
 use bun_threading::Guarded;
 use bun_threading::work_pool::FilePool;
+#[cfg(windows)]
+use bun_threading::work_pool::Task as WorkPoolTask;
 
 use crate::jsc_hooks::{RuntimeState, runtime_state, try_runtime_state};
 use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
@@ -167,6 +169,10 @@ pub(crate) struct UvLoop {
     /// True while a pass is on the stack. A nested event loop run skips the pass.
     in_pass: Cell<bool>,
     has_skipped_pass: Cell<bool>,
+    /// The [`UvWorkJob`]s of this thread.
+    work_count: Cell<u32>,
+    /// libuv calls `async_cb` and `after_work_cb` from its poll, so the check handles run right after them.
+    is_check_due: Cell<bool>,
     /// Handles taken from [`UvLoopShared::closing`].
     closing_batch: Cell<Vec<Closing>>,
     idles: WatcherList,
@@ -182,6 +188,8 @@ const _: () = assert!(core::mem::offset_of!(UvLoop, iocp) == 56);
 struct UvLoopShared {
     handle: VmHandle,
     dispatch_state: AtomicU8,
+    /// Even. The next send gets the number after it.
+    send_order: AtomicI32,
     /// A stack, as in libuv.
     closing: Guarded<Vec<Closing>>,
 }
@@ -378,11 +386,14 @@ impl UvLoop {
             shared: UvLoopShared {
                 handle,
                 dispatch_state: AtomicU8::new(DispatchState::Idle as u8),
+                send_order: AtomicI32::new(0),
                 closing: Guarded::default(),
             },
             asyncs: HandleList::new(),
             in_pass: Cell::new(false),
             has_skipped_pass: Cell::new(false),
+            work_count: Cell::new(0),
+            is_check_due: Cell::new(false),
             closing_batch: Cell::default(),
             idles: WatcherList::new(),
             prepares: WatcherList::new(),
@@ -391,17 +402,18 @@ impl UvLoop {
     }
 
     /// Runs the idle handles, then the prepare handles. `auto_tick` calls this before
-    /// it polls. Returns true if an idle handle is started, so the poll must not block.
+    /// it polls. Returns true if the poll must not block.
     pub(crate) fn before_poll(&self, vm: &VirtualMachine) -> bool {
+        let is_check_due = self.is_check_due.take() && !self.checks.is_empty();
         if self.idles.is_empty() && self.prepares.is_empty() {
-            return false;
+            return is_check_due;
         }
         if !vm.script_allowed() {
             return false;
         }
         self.idles.walk(vm);
         self.prepares.walk(vm);
-        !self.idles.is_empty()
+        is_check_due || !self.idles.is_empty()
     }
 
     /// Runs the check handles. `auto_tick` calls this after it polls.
@@ -463,8 +475,8 @@ impl UvLoop {
         self.shared
             .dispatch_state
             .store(DispatchState::Idle as u8, Ordering::SeqCst);
-        // Don't run callbacks once the VM is stopping. Threadsafe functions do the same.
-        if vm.script_allowed() {
+        // A stopping VM runs callbacks only while it waits for a `work_cb`, which may wait for them.
+        if vm.script_allowed() || (self.work_count.get() > 0 && completes_work_at_exit(vm)) {
             self.run_pass(vm.global());
         }
         self.in_pass.set(false);
@@ -476,11 +488,27 @@ impl UvLoop {
     /// Calls `async_cb` for every handle that was sent, like libuv's `uv__async_io`.
     fn run_pass(&self, global: &JSGlobalObject) {
         self.asyncs.begin_walk();
+        let send_order = self.shared.send_order.load(Ordering::SeqCst);
+        let age = |async_: &AsyncFields| match async_.pending.load(Ordering::SeqCst) {
+            0 => i32::MIN,
+            pending => send_order.wrapping_sub(pending),
+        };
+        // On Windows libuv calls back in the order of the sends.
+        if cfg!(windows) {
+            self.asyncs.update(|_, walking| {
+                // SAFETY: a listed handle is live.
+                walking.sort_by_cached_key(|&async_| age(&unsafe { HandleRef::new(async_) }.body));
+            });
+        }
         // SAFETY: nothing ticks the event loop before the callback, which gets the handle.
         while let Some(async_) = unsafe { self.asyncs.walk_next() } {
+            if cfg!(windows) && age(&async_.body) < 0 {
+                continue;
+            }
             if async_.body.pending.swap(0, Ordering::SeqCst) == 0 {
                 continue;
             }
+            self.is_check_due.set(true);
             // Pairs with the fence in `uv_async_send`.
             fence(Ordering::SeqCst);
             bun_output::scoped_log!(uv, "uv_async_t {:?}: async_cb", async_.ptr);
@@ -506,13 +534,8 @@ impl Taskable for UvLoop {
     const TAG: TaskTag = task_tag::UvLoopDispatch;
     /// The task is for the loop of the VM that gets it.
     type Payload = ();
-    /// Drops the pending sends like a closed libuv loop does.
     fn release_unrun((): ()) {
-        runtime_state()
-            .uv_loop
-            .shared
-            .dispatch_state
-            .store(DispatchState::Idle as u8, Ordering::SeqCst);
+        runtime_state().uv_loop.dispatch(VirtualMachine::get());
     }
     /// The task covers every addon's handles, so it isn't tied to one context.
     fn context((): &()) -> ContextId {
@@ -732,7 +755,7 @@ pub(crate) struct AsyncFields {
     /// Number of senders past their first `pending` check, like libuv's busy counter.
     /// `uv_close` waits for it to reach 0.
     busy: AtomicI32,
-    /// A send sets it, the dispatch pass clears it, and `uv_close` sets it permanently.
+    /// A send sets it to its number, the dispatch pass clears it, and `uv_close` sets it permanently.
     pending: AtomicI32,
 }
 
@@ -811,9 +834,11 @@ pub(crate) unsafe extern "C" fn uv_async_send(handle: *mut UvAsync) -> c_int {
         return 0;
     }
     let _ = busy.fetch_add(1, Ordering::SeqCst);
-    if pending.swap(1, Ordering::SeqCst) == 0 {
-        // SAFETY: fn contract.
-        unsafe { &(*loop_.as_ptr()).shared }.schedule_dispatch();
+    // SAFETY: fn contract.
+    let shared = unsafe { &(*loop_.as_ptr()).shared };
+    let order = shared.send_order.fetch_add(2, Ordering::SeqCst) | 1;
+    if (pending.compare_exchange(0, order, Ordering::SeqCst, Ordering::SeqCst)).is_ok() {
+        shared.schedule_dispatch();
     }
     let _ = busy.fetch_sub(1, Ordering::SeqCst);
     0
@@ -1345,6 +1370,9 @@ pub(crate) struct WorkFields {
     after_work_cb: Option<UvAfterWorkCb>,
     /// A [`WorkState`]. The pool thread and `uv_cancel` race to change it from `Queued`.
     state: AtomicU32,
+    /// Null if a thread without a VM queued the request.
+    #[cfg(windows)]
+    task: *mut WorkPoolTask,
 }
 
 const _: () = assert!(core::mem::offset_of!(UvWork, fields.body.loop_) == layout::REQ_SIZE);
@@ -1352,6 +1380,11 @@ const _: () = assert!(core::mem::offset_of!(UvWork, fields.body.work_cb) == layo
 const _: () =
     assert!(core::mem::offset_of!(UvWork, fields.body.after_work_cb) == layout::REQ_SIZE + 16);
 const _: () = assert!(core::mem::size_of::<UvWork>() <= layout::WORK_SIZE);
+
+/// Otherwise a stopping VM does not call `after_work_cb`, and the addon's request leaks.
+fn completes_work_at_exit(vm: &VirtualMachine) -> bool {
+    cfg!(windows) && vm.worker_ref().is_some()
+}
 
 /// The request that `uv_queue_work` queued, which the addon keeps alive until `after_work_cb` has run.
 pub(crate) struct WorkRef(NonNull<UvWork>);
@@ -1383,13 +1416,15 @@ impl WorkRef {
     }
 
     fn complete(self, global: &JSGlobalObject) -> JsResult<()> {
-        let status = if self.work().state.load(Ordering::SeqCst) == WorkState::Cancelled as u32 {
+        let state = (self.work().state).swap(WorkState::Running as u32, Ordering::SeqCst);
+        let status = if state == WorkState::Cancelled as u32 {
             UV_ECANCELED
         } else {
             0
         };
         let (after_work_cb, req) = (self.work().after_work_cb, self.0.as_ptr());
         bun_output::scoped_log!(uv, "uv_work_t {:?}: after_work_cb({})", req, status);
+        runtime_state().uv_loop.is_check_due.set(true);
         // The callback usually frees the request.
         if let Some(after_work_cb) = after_work_cb {
             let _handles = CallbackScope::open(global);
@@ -1400,6 +1435,14 @@ impl WorkRef {
             return Err(JsError::Thrown);
         }
         Ok(())
+    }
+
+    fn release(self) {
+        let vm = VirtualMachine::get();
+        if completes_work_at_exit(vm) {
+            // `Err` is left pending for the release dispatcher's fold.
+            let _ = self.complete(vm.global());
+        }
     }
 
     /// For a thread without a VM, which cannot make a [`Job`].
@@ -1420,9 +1463,9 @@ impl WorkRef {
 impl Taskable for WorkRef {
     const TAG: TaskTag = task_tag::UvWorkDone;
     type Payload = Self;
-    /// Calls nothing, like [`UvWorkJob`].
-    fn release_unrun(_: Self) {
+    fn release_unrun(req: Self) {
         VirtualMachine::get().event_loop().unref_keep_alive();
+        req.release();
     }
     /// Not tied to one context, like [`UvLoop`]'s task.
     fn context(_: &Self) -> ContextId {
@@ -1434,6 +1477,7 @@ impl WorkRef {
     pub(crate) fn run_done(self, vm: &VirtualMachine) -> JsResult<()> {
         vm.event_loop().unref_keep_alive();
         if !vm.script_allowed() {
+            self.release();
             return Ok(());
         }
         self.complete(vm.global())
@@ -1441,10 +1485,6 @@ impl WorkRef {
 }
 
 /// Runs one `uv_queue_work` request as a [`Job`].
-///
-/// A stopping VM releases the job without calling `after_work_cb`, so the addon's
-/// request leaks. Calling it isn't safe then. `work_cb` may never have run, and addons
-/// that never call `uv_cancel` ignore the status. The V8 API would also still enter JS.
 struct UvWorkJob;
 
 impl OwnedJob for UvWorkJob {
@@ -1453,6 +1493,8 @@ impl OwnedJob for UvWorkJob {
     type Shared = ();
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = cfg!(windows);
+    /// Addons that never call `uv_cancel` ignore the status that `after_work_cb` gets.
+    const SHOULD_RUN_DURING_TEARDOWN: bool = cfg!(windows);
     /// `work_cb` can block, and addons rely on the order and on `UV_THREADPOOL_SIZE`.
     const IS_FILE_IO: bool = true;
 
@@ -1466,7 +1508,13 @@ impl OwnedJob for UvWorkJob {
     }
 
     fn then(req: WorkRef, _: (), cx: &JsThread<'_>) -> JsResult<()> {
+        runtime_state().uv_loop.work_count.update(|count| count - 1);
         req.complete(cx.global())
+    }
+
+    fn release(req: WorkRef, _: ()) {
+        runtime_state().uv_loop.work_count.update(|count| count - 1);
+        req.release();
     }
 }
 
@@ -1507,6 +1555,8 @@ pub(crate) unsafe extern "C" fn uv_queue_work(
             work_cb,
             after_work_cb,
             state: AtomicU32::new(WorkState::Queued as u32),
+            #[cfg(windows)]
+            task: core::ptr::null_mut(),
         },
     };
     // SAFETY: fn contract.
@@ -1515,7 +1565,14 @@ pub(crate) unsafe extern "C" fn uv_queue_work(
         // SAFETY: fn contract.
         return WorkRef(req).schedule_for(unsafe { &(*loop_.as_ptr()).shared.handle });
     };
-    Job::<UvWorkJob>::schedule(&vm.global().js_thread_of_caller(), WorkRef(req), ());
+    runtime_state().uv_loop.work_count.update(|count| count + 1);
+    let job = Job::<UvWorkJob>::create(&vm.global().js_thread_of_caller(), WorkRef(req), (), ());
+    // SAFETY: fn contract. No other thread has the request yet.
+    #[cfg(windows)]
+    unsafe {
+        (*req.as_ptr()).fields.body.task = job.task();
+    }
+    job.schedule();
     0
 }
 
@@ -1537,14 +1594,21 @@ pub(crate) unsafe extern "C" fn uv_cancel(req: *mut UvReq) -> c_int {
         return UV_EINVAL;
     }
     // SAFETY: `type` says this is a `UvWork`.
-    let state = unsafe { &(*req.cast::<UvWork>()).fields.body.state };
-    match state.compare_exchange(
+    let work = unsafe { &(*req.cast::<UvWork>()).fields.body };
+    #[cfg(windows)]
+    let task = work.task;
+    match work.state.compare_exchange(
         WorkState::Queued as u32,
         WorkState::Cancelled as u32,
         Ordering::SeqCst,
         Ordering::SeqCst,
     ) {
-        Ok(_) => 0,
+        Ok(_) => {
+            #[cfg(windows)]
+            FilePool::get().run_if_queued(task);
+            0
+        }
+        Err(state) if state == WorkState::Cancelled as u32 => 0,
         Err(_) => UV_EBUSY,
     }
 }

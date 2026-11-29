@@ -551,6 +551,48 @@ describe("uv stubs", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.each([
+    ["async_cb", true],
+    ["after_work_cb", false],
+  ])("uv_check_t runs after %s without another event", async (_, usesAsync) => {
+    const { stdout, stderr, exitCode } = await runInChild(`addon.testCheckAfterCallback(${usesAsync});`, {
+      BUN_GC_TIMER_DISABLE: "1",
+    });
+    expect(stderr).toBe("");
+    expect(stdout).toBe("check\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.skipIf(!isWindows)("after_work_cb of cancelled work does not wait for a thread", async () => {
+    const { stdout, stderr, exitCode } = await runInChild(
+      `addon.queueBlockingWorks();
+       console.log(JSON.stringify(addon.queueReleasingWork(true)));`,
+      { UV_THREADPOOL_SIZE: "2" },
+    );
+    expect(stderr).toBe("");
+    expect(stdout).toBe(`[0,0]\nafter ${UV_ECANCELED}\n`);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.skipIf(!isWindows).each([
+    [
+      "is queued",
+      `addon.queueBlockingWorks(); addon.queueReleasingWork(false); process.on("exit", addon.releaseBlockingWorks);`,
+      "work\nafter 0\n",
+    ],
+    ["waits for an async callback", `addon.queueBlockingWorks(); addon.sendReleasingAsync();`, "async\n"],
+  ])("a Worker that exits completes work that %s", async (_, setup, expected) => {
+    const script = `const addon = require(${JSON.stringify(addonPath)}); ${setup} process.exit();`;
+    const { stdout, stderr, exitCode } = await runInChild(
+      `const { Worker } = require("node:worker_threads");
+       new Worker(${JSON.stringify(script)}, { eval: true }).on("exit", () => console.log("exit"));`,
+      { UV_THREADPOOL_SIZE: "2" },
+    );
+    expect(stderr).toBe("");
+    expect(stdout).toBe(expected + "exit\n");
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent.skipIf(!isWindows)(
     "blocked uv_queue_work callbacks do not hold up other background tasks",
     async () => {
@@ -622,6 +664,11 @@ describe("uv stubs", () => {
       "uv_close in close_cb",
       "addon.testCloseInCloseCb()",
       isWindows ? "second\nthird\nfirst\n" : "second\nfirst\nthird\n",
+    ],
+    [
+      "uv_async_send on three handles",
+      "addon.testAsyncOrder()",
+      isWindows ? "async 2\nasync 1\nasync 0\n" : "async 0\nasync 1\nasync 2\n",
     ],
     [
       "uv_async_send in work_cb while another async callback runs",
@@ -866,6 +913,13 @@ describe("uv stubs", () => {
     expect(lines(events).sort()).toEqual(
       [...lines(oneShotTimerEvents), ...lines(repeatingTimerEvents), "js timer"].sort(),
     );
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a uv_timer_t without a timeout does not wait for the next millisecond", async () => {
+    const { stdout, stderr, exitCode } = await runInChild(`addon.testTimerChain(report);`);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("chain 10 0\nclose timer 1 0\n");
     expect(exitCode).toBe(0);
   });
 

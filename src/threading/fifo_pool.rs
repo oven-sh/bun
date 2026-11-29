@@ -67,6 +67,18 @@ impl FifoPool {
         }
     }
 
+    /// Runs `task` on the calling thread if no thread has taken it yet.
+    pub fn run_if_queued(&self, task: *mut Task) {
+        let mut state = self.state.lock();
+        let index = state.tasks.iter().position(|queued| queued.0 == task);
+        let Some(QueuedTask(queued)) = index.and_then(|index| state.tasks.remove(index)) else {
+            return;
+        };
+        drop(state);
+        // SAFETY: as in `run`.
+        unsafe { ((*queued).callback)(queued) };
+    }
+
     /// If spawning fails, tasks wait for the existing threads.
     fn add_threads(&'static self) {
         loop {

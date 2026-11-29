@@ -1142,6 +1142,129 @@ static napi_value release_blocking_works(napi_env env,
   return NULL;
 }
 
+static uv_work_t releasing_work;
+
+static void releasing_work_cb(uv_work_t *req) {
+  (void)req;
+  printf("work\n");
+  fflush(stdout);
+}
+
+static void releasing_after_work_cb(uv_work_t *req, int status) {
+  (void)req;
+  printf("after %d\n", status);
+  fflush(stdout);
+  atomic_store(&works_released, true);
+}
+
+// queueReleasingWork(cancel) returns the results of two uv_cancel calls.
+static napi_value queue_releasing_work(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  bool cancel;
+  get_args(env, info, args, 1);
+  napi_get_value_bool(env, args[0], &cancel);
+  uv_queue_work(get_loop(env, false), &releasing_work, releasing_work_cb,
+                releasing_after_work_cb);
+  if (!cancel)
+    return NULL;
+  int32_t results[2];
+  results[0] = uv_cancel((uv_req_t *)&releasing_work);
+  results[1] = uv_cancel((uv_req_t *)&releasing_work);
+  return make_int32_array(env, results, 2);
+}
+
+static uv_async_t releasing_async;
+
+static void releasing_async_cb(uv_async_t *handle) {
+  printf("async\n");
+  fflush(stdout);
+  uv_close((uv_handle_t *)handle, NULL);
+  atomic_store(&works_released, true);
+}
+
+static napi_value send_releasing_async(napi_env env, napi_callback_info info) {
+  uv_async_init(get_loop(env, false), &releasing_async, releasing_async_cb);
+  uv_async_send(&releasing_async);
+  return NULL;
+}
+
+static uv_async_t ordered_asyncs[3];
+
+static void ordered_async_cb(uv_async_t *handle) {
+  printf("async %d\n", (int)(handle - ordered_asyncs));
+  fflush(stdout);
+  uv_unref((uv_handle_t *)handle);
+}
+
+static napi_value test_async_order(napi_env env, napi_callback_info info) {
+  for (int i = 0; i < 3; i++)
+    uv_async_init(get_loop(env, false), &ordered_asyncs[i], ordered_async_cb);
+  for (int i = 2; i >= 0; i--)
+    uv_async_send(&ordered_asyncs[i]);
+  return NULL;
+}
+
+static uv_async_t checked_async;
+static uv_check_t checked_check;
+static uv_timer_t checked_timer;
+static uv_work_t checked_work;
+static bool checked_callback_ran;
+
+static void checked_async_cb(uv_async_t *handle) { checked_callback_ran = true; }
+
+static void checked_work_cb(uv_work_t *req) {
+  // Until after the engine's startup timer, which would wake the event loop.
+  usleep(200 * 1000);
+}
+
+static void *checked_thread(void *arg) {
+  checked_work_cb(NULL);
+  uv_async_send(&checked_async);
+  return NULL;
+}
+
+static void checked_after_work_cb(uv_work_t *req, int status) {
+  checked_callback_ran = true;
+}
+
+static void checked_timer_cb(uv_timer_t *handle) {
+  printf("timer\n");
+  fflush(stdout);
+}
+
+static void checked_check_cb(uv_check_t *handle) {
+  if (!checked_callback_ran)
+    return;
+  printf("check\n");
+  fflush(stdout);
+  uv_check_stop(handle);
+  uv_timer_stop(&checked_timer);
+  uv_unref((uv_handle_t *)&checked_async);
+}
+
+// testCheckAfterCallback(usesAsync): only the check handle ends the process.
+static napi_value test_check_after_callback(napi_env env,
+                                            napi_callback_info info) {
+  napi_value args[1];
+  bool uses_async;
+  get_args(env, info, args, 1);
+  napi_get_value_bool(env, args[0], &uses_async);
+  uv_loop_t *loop = get_loop(env, false);
+  uv_async_init(loop, &checked_async, checked_async_cb);
+  uv_check_init(loop, &checked_check);
+  uv_check_start(&checked_check, checked_check_cb);
+  uv_timer_init(loop, &checked_timer);
+  uv_timer_start(&checked_timer, checked_timer_cb, 60 * 1000, 0);
+  if (uses_async) {
+    pthread_t thread;
+    pthread_create(&thread, NULL, checked_thread, NULL);
+    pthread_detach(thread);
+  } else {
+    uv_queue_work(loop, &checked_work, checked_work_cb, checked_after_work_cb);
+  }
+  return NULL;
+}
+
 static void overlapping_work_cb(uv_work_t *req) {
   (void)req;
   if (atomic_fetch_add(&works_running, 1) > 0) {
@@ -1783,6 +1906,33 @@ static napi_value test_timer_restart(napi_env env, napi_callback_info info) {
   return timer_state(env, test);
 }
 
+static uint64_t timer_chain_previous;
+static int timer_chain_short_gaps;
+
+static void timer_chain_cb(uv_timer_t *handle) {
+  struct timer_test *test = handle->data;
+  uint64_t now = uv_hrtime();
+  timer_chain_short_gaps += now - timer_chain_previous < 500 * 1000;
+  timer_chain_previous = now;
+  if (++test->fires < 200 && timer_chain_short_gaps < 10) {
+    uv_timer_start(handle, timer_chain_cb, 0, 0);
+    return;
+  }
+  report(&test->reporter, "chain", timer_chain_short_gaps, 0);
+  uv_close((uv_handle_t *)handle, timer_test_close_cb);
+}
+
+// testTimerChain(callback) restarts a timer without a timeout from its own
+// callback until ten calls came within half a millisecond of the one before.
+static napi_value test_timer_chain(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  get_args(env, info, args, 1);
+  struct timer_test *test = init_timer(env, args[0]);
+  if (test != NULL)
+    uv_timer_start(&test->handle, timer_chain_cb, 0, 0);
+  return NULL;
+}
+
 // testTimerClosedBeforeItFires(callback) starts a one-hour timer and closes it
 // immediately. The only event is `close timer 1 0`, and the process exits.
 // Returns the state right after uv_close.
@@ -1868,6 +2018,9 @@ napi_value Init(napi_env env, napi_value exports) {
   napi_create_function(env, NULL, 0, test_timer_restart, NULL, &fn);
   napi_set_named_property(env, exports, "testTimerRestart", fn);
 
+  napi_create_function(env, NULL, 0, test_timer_chain, NULL, &fn);
+  napi_set_named_property(env, exports, "testTimerChain", fn);
+
   napi_create_function(env, NULL, 0, test_timer_closed_before_it_fires, NULL,
                        &fn);
   napi_set_named_property(env, exports, "testTimerClosedBeforeItFires", fn);
@@ -1944,6 +2097,18 @@ napi_value Init(napi_env env, napi_value exports) {
 
   napi_create_function(env, NULL, 0, test_cancel_work, NULL, &fn);
   napi_set_named_property(env, exports, "testCancelWork", fn);
+
+  napi_create_function(env, NULL, 0, queue_releasing_work, NULL, &fn);
+  napi_set_named_property(env, exports, "queueReleasingWork", fn);
+
+  napi_create_function(env, NULL, 0, send_releasing_async, NULL, &fn);
+  napi_set_named_property(env, exports, "sendReleasingAsync", fn);
+
+  napi_create_function(env, NULL, 0, test_async_order, NULL, &fn);
+  napi_set_named_property(env, exports, "testAsyncOrder", fn);
+
+  napi_create_function(env, NULL, 0, test_check_after_callback, NULL, &fn);
+  napi_set_named_property(env, exports, "testCheckAfterCallback", fn);
 
   napi_create_function(env, NULL, 0, queue_blocking_works, NULL, &fn);
   napi_set_named_property(env, exports, "queueBlockingWorks", fn);

@@ -238,6 +238,8 @@ pub trait OwnedJob: Sized + 'static {
     fn resume(job: Running<Self>, with: Self::Resume);
     /// As [`JobContext::then`].
     fn then(off: Self::OffThread, js: Self::Js, cx: &JsThread<'_>) -> JsResult<()>;
+    /// JS thread, in place of [`then`](Self::then) for a job that is released.
+    fn release(_: Self::OffThread, _: Self::Js) {}
 }
 
 mod sealed {
@@ -458,9 +460,10 @@ impl<C: OwnedJob> Job<C> {
                 // SAFETY: (this and the entry below) the erased dispatchers are
                 // only reached through this header, so `p` is this `Job<C>`.
                 complete: |p, cx| unsafe { Self::complete(p.cast::<Self>(), cx) },
-                // SAFETY: as above.
-                release_unrun: |p| unsafe {
-                    drop(Self::take(p.cast::<Self>(), VirtualMachine::get()))
+                release_unrun: |p| {
+                    // SAFETY: as above.
+                    let (off, js) = unsafe { Self::take(p.cast::<Self>(), VirtualMachine::get()) };
+                    C::release(off, js);
                 },
                 // SAFETY: linked ⇒ live, and no thread borrows `shared` mutably.
                 cancel: |p, reason| unsafe {
@@ -567,6 +570,12 @@ impl UnscheduledJob {
             }
             WorkPool::schedule(self.task);
         }
+    }
+
+    /// For [`FifoPool::run_if_queued`].
+    #[cfg(windows)]
+    pub fn task(&self) -> *mut WorkPoolTask {
+        self.task
     }
 
     /// See [`FifoPool::schedule_continuation`].

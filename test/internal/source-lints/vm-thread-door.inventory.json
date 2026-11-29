@@ -125,7 +125,7 @@
     ]
   },
   "src/runtime/napi/uv.rs": {
-    "FifoPool": 1,
+    "FifoPool": 2,
     "unsafe impl Send": [
       "WorkRef"
     ]

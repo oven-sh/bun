@@ -516,13 +516,6 @@ impl SocketAddress {
         self._addr.as_sin6().map(|s| s.flowinfo)
     }
 
-    pub(crate) fn socklen(&self) -> inet::socklen_t {
-        match self._addr.family() {
-            AF::INET => mem::size_of::<inet::sockaddr_in>() as inet::socklen_t,
-            AF::INET6 => mem::size_of::<inet::sockaddr_in6>() as inet::socklen_t,
-        }
-    }
-
     pub(crate) fn to_json(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         // `jsc.JSObject.create` requires a `PojoFields` impl, so use a local
         // struct.
@@ -863,8 +856,4 @@ pub(crate) mod inet {
     pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
     pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
     pub(crate) use bun_sys::posix::AF::{INET as AF_INET, INET6 as AF_INET6};
-    #[cfg(windows)]
-    pub(crate) use bun_sys::windows::ws2_32::socklen_t;
-    #[cfg(not(windows))]
-    pub(crate) use libc::socklen_t;
 }

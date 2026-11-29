@@ -10,6 +10,7 @@ use bun_core::{Timespec, TimespecMockMode};
 
 use crate::spin::AdaptiveSpin;
 use crate::thread_pool::{Task, exit_spawn_failed};
+use crate::work_pool::{FnTask, task_from_owned};
 use crate::{Condition, Guarded};
 
 struct QueuedTask(*mut Task);
@@ -105,7 +106,8 @@ impl FifoPool {
         }
     }
 
-    pub fn schedule(&'static self, task: *mut Task) {
+    /// SAFETY: as [`Batch::from`](crate::thread_pool::Batch::from).
+    pub unsafe fn schedule(&'static self, task: *mut Task) {
         let mut state = self.state.lock();
         state.tasks.push_back(QueuedTask(task));
         if state.is_spinning && state.tasks.len() == 1 {
@@ -163,16 +165,19 @@ impl FifoPool {
     }
 
     /// Queues `task` when the current task returns, so that no other thread has to be woken for it.
-    pub fn schedule_continuation(&'static self, task: *mut Task) {
+    /// SAFETY: as [`schedule`](Self::schedule).
+    pub unsafe fn schedule_continuation(&'static self, task: *mut Task) {
         if self.has_current_thread() && CONTINUATION.get().is_null() {
             CONTINUATION.set(task);
         } else {
-            self.schedule(task);
+            // SAFETY: fn contract.
+            unsafe { self.schedule(task) };
         }
     }
 
     pub fn go(&'static self, job: impl FnOnce() + Send + 'static) {
-        self.schedule(crate::work_pool::task_from_fn(job));
+        // SAFETY: nothing else reaches the task of a box that was given up.
+        unsafe { self.schedule(task_from_owned(FnTask::boxed(job))) };
     }
 
     fn run(&self) {

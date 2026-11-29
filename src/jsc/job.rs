@@ -559,18 +559,22 @@ unsafe impl Send for UnscheduledJob {}
 impl UnscheduledJob {
     #[inline]
     pub fn schedule(self) {
-        #[cfg(windows)]
-        if let Some(pool) = self.pool {
-            return pool.schedule(self.task);
+        // SAFETY: `task` belongs to a live job, and consuming `self` makes this its only run.
+        unsafe {
+            #[cfg(windows)]
+            if let Some(pool) = self.pool {
+                return pool.schedule(self.task);
+            }
+            WorkPool::schedule(self.task);
         }
-        WorkPool::schedule(self.task);
     }
 
     /// See [`FifoPool::schedule_continuation`].
     #[cfg(windows)]
     pub fn schedule_as_continuation(self) {
         match self.pool {
-            Some(pool) => pool.schedule_continuation(self.task),
+            // SAFETY: as in `schedule`.
+            Some(pool) => unsafe { pool.schedule_continuation(self.task) },
             None => self.schedule(),
         }
     }
@@ -672,7 +676,7 @@ impl<S, R> Suspended<S, R> {
     #[inline]
     pub fn resume(self) {
         // SAFETY: the pool is done with the task of a job that it has called, and owns the job now.
-        WorkPool::schedule(unsafe { &raw mut (*self.job.hand_on()).task });
+        unsafe { WorkPool::schedule(&raw mut (*self.job.hand_on()).task) };
     }
 }
 

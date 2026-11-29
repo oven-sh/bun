@@ -120,7 +120,7 @@ macro_rules! owned_task {
     };
 }
 
-fn task_from_owned<T: OwnedTask>(mut task: Box<T>) -> *mut Task {
+pub(crate) fn task_from_owned<T: OwnedTask>(mut task: Box<T>) -> *mut Task {
     task.task_mut().callback = T::__callback;
     let raw = Box::into_raw(task);
     // SAFETY: `raw` is a live heap allocation, which the task now owns. The `Task` is
@@ -131,11 +131,12 @@ fn task_from_owned<T: OwnedTask>(mut task: Box<T>) -> *mut Task {
 impl Batch {
     /// [`OwnedTask::run`] gets the `Box` back on a thread of the pool that schedules the batch.
     pub fn from_owned<T: OwnedTask>(task: Box<T>) -> Batch {
-        Batch::from(task_from_owned(task))
+        // SAFETY: nothing else reaches the task of a box that was given up.
+        unsafe { Batch::from(task_from_owned(task)) }
     }
 }
 
-struct FnTask<F> {
+pub(crate) struct FnTask<F> {
     task: Task,
     job: F,
 }
@@ -148,9 +149,11 @@ impl<F: FnOnce() + Send + 'static> OwnedTask for FnTask<F> {
     }
 }
 
-pub(crate) fn task_from_fn(job: impl FnOnce() + Send + 'static) -> *mut Task {
-    let task = Task::default();
-    task_from_owned(Box::new(FnTask { task, job }))
+impl<F> FnTask<F> {
+    pub(crate) fn boxed(job: F) -> Box<Self> {
+        let task = Task::default();
+        Box::new(FnTask { task, job })
+    }
 }
 
 static POOL: OnceLock<ThreadPool> = OnceLock::new();
@@ -198,7 +201,7 @@ impl FilePool {
         #[cfg(windows)]
         Self::get().go(job);
         #[cfg(not(windows))]
-        WorkPool::schedule(task_from_fn(job));
+        WorkPool::schedule_owned(FnTask::boxed(job));
     }
 }
 
@@ -219,8 +222,10 @@ impl WorkPool {
         POOL.get_or_init(create)
     }
 
-    pub fn schedule(task: *mut Task) {
-        Self::get().schedule(Batch::from(task));
+    /// SAFETY: as [`Batch::from`].
+    pub unsafe fn schedule(task: *mut Task) {
+        // SAFETY: fn contract.
+        Self::get().schedule(unsafe { Batch::from(task) });
     }
 
     /// Schedule a heap-allocated task by value. The pool takes ownership of
@@ -239,7 +244,9 @@ impl WorkPool {
     }
 
     pub fn go<C: Send + 'static>(context: C, function: fn(C)) -> Result<(), bun_alloc::AllocError> {
-        Self::schedule(task_from_fn(move || function(context)));
+        // `schedule_owned` calls `get()` between the two stores to `task.callback`, so both would stay.
+        let batch = Batch::from_owned(FnTask::boxed(move || function(context)));
+        Self::get().schedule(batch);
         Ok(())
     }
 }

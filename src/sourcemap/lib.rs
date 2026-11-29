@@ -327,7 +327,7 @@ impl core::fmt::Display for DebugIDFormatter {
 // when we want to lookup this data, we will then resolve it to a ParsedSourceMap if it does.
 //
 // This is used for files that were pre-bundled with `bun build --target=bun --sourcemap`
-bun_opaque::opaque_ffi! { pub struct SourceProviderMap; }
+bun_opaque::opaque_handle! { pub struct SourceProviderMap; }
 
 unsafe extern "C" {
     // `SourceProviderMap` is an UnsafeCell-backed opaque ZST (Rust holds zero

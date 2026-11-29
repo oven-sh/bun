@@ -1,5 +1,4 @@
 use core::ffi::{c_char, c_int, c_void};
-use core::marker::{PhantomData, PhantomPinned};
 use core::ptr::NonNull;
 use std::rc::Rc;
 
@@ -269,7 +268,7 @@ impl<const SSL: bool> App<SSL> {
 
     pub fn on_client_error(
         &mut self,
-        handler: extern "C" fn(*mut c_void, c_int, *mut us_socket_t, u8, *mut u8, c_int),
+        handler: extern "C" fn(*mut c_void, c_int, &us_socket_t, u8, *mut u8, c_int),
         user_data: *mut c_void,
     ) {
         // Callers receive the raw C args and slice raw_packet manually.
@@ -400,41 +399,6 @@ impl<const SSL: bool> App<SSL> {
     // directly.
 }
 
-/// Opaque listen socket handle, parameterized by SSL to match `App<SSL>`.
-#[repr(C)]
-pub struct ListenSocket<const SSL: bool> {
-    _p: core::cell::UnsafeCell<[u8; 0]>,
-    _m: PhantomData<(*mut u8, PhantomPinned)>,
-}
-
-pub struct OwnedListenSocket<const SSL: bool>(crate::OwnedListenSocket);
-
-impl<const SSL: bool> OwnedListenSocket<SSL> {
-    /// SAFETY: `socket` is from an app's listen callback, and this drops before the loop frees it.
-    pub unsafe fn from_raw(socket: *mut UwsListenSocket) -> Option<Self> {
-        NonNull::new(socket).map(|socket| Self(crate::OwnedListenSocket(socket)))
-    }
-
-    pub fn as_ptr(&self) -> *mut ListenSocket<SSL> {
-        self.0.as_ptr().cast()
-    }
-}
-
-impl<const SSL: bool> ListenSocket<SSL> {
-    #[inline]
-    pub fn get_local_port(&mut self) -> Option<u16> {
-        // S008: opaque ZST cast as above.
-        bun_opaque::opaque_deref_mut(std::ptr::from_mut::<Self>(self).cast::<UwsListenSocket>())
-            .get_local_port()
-    }
-
-    pub fn socket(&mut self) -> crate::socket::NewSocketHandler<SSL> {
-        // SAFETY: ListenSocket<SSL> is layout-identical to us_socket_t on the C side
-        // (a listen socket IS a us_socket_t).
-        crate::socket::NewSocketHandler::<SSL>::from(std::ptr::from_mut::<Self>(self).cast())
-    }
-}
-
 #[derive(strum::IntoStaticStr, Debug)]
 pub enum AddServerNameError {
     FailedToAddServerName,
@@ -470,7 +434,7 @@ pub mod c {
         pub(crate) safe fn uws_app_set_on_clienterror(
             ssl: c_int,
             app: &mut uws_app_s,
-            handler: extern "C" fn(*mut c_void, c_int, *mut us_socket_t, u8, *mut u8, c_int),
+            handler: extern "C" fn(*mut c_void, c_int, &us_socket_t, u8, *mut u8, c_int),
             user_data: *mut c_void,
         );
         pub(crate) fn uws_create_app(

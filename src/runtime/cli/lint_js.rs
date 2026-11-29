@@ -117,14 +117,6 @@ impl Drop for CallGuard<'_> {
 }
 
 unsafe extern "C" {
-    fn Bun__REPL__evaluate(
-        global: *const JSGlobalObject,
-        source: *const u8,
-        source_len: usize,
-        filename: *const u8,
-        filename_len: usize,
-        exception: *mut JSValue,
-    ) -> JSValue;
     /// src/jsc/bindings/LintNodes.cpp
     safe fn Bun__Lint__nodeFunctions(global: &JSGlobalObject) -> JSValue;
     /// src/jsc/bindings/LintHost.cpp. Drops every span that native code holds.
@@ -230,18 +222,7 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
     source.extend_from_slice(b"\n})");
     let name = b"bun-lint-plugins.js";
     let mut exception = JSValue::UNDEFINED;
-    // SAFETY: `global` belongs to this thread's VM, whose lock is held, and the slices and `exception` outlive the
-    // call.
-    let program = unsafe {
-        Bun__REPL__evaluate(
-            global,
-            source.as_ptr(),
-            source.len(),
-            name.as_ptr(),
-            name.len(),
-            &raw mut exception,
-        )
-    };
+    let program = jsc::cpp::Bun__REPL__evaluate(global, &source, name, &mut exception);
     if !exception.is_undefined() {
         return Err(message_of(global, exception));
     }
@@ -327,9 +308,10 @@ impl Vm for ThreadVm {
             let _call_guard = CallGuard(state, global);
             let _scope = vm.enter_event_loop_scope();
             let kind = JSValue::js_number_from_int32(kind as i32);
-            let mut returned = (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
+            let result = (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
                 .map_err(|error| message_of(global, global.take_exception(error)))?;
-            if let Some(promise) = returned.as_any_promise() {
+            let mut returned = result;
+            if let Some(promise) = result.as_any_promise() {
                 // Like `wait_for_promise`, but gives up on a promise that nothing can settle anymore. Node.js exits in
                 // that case.
                 while promise.status() == jsc::js_promise::Status::Pending {

@@ -76,17 +76,6 @@ unsafe extern "C" {
         len: usize,
         out: &mut *mut u8,
     ) -> JSValue;
-    fn Bun__createUint8ArrayForCopy(
-        global: *const JSGlobalObject,
-        ptr: *const c_void,
-        len: usize,
-        buffer: bool,
-    ) -> JSValue;
-    fn Bun__createArrayBufferForCopy(
-        global: *const JSGlobalObject,
-        ptr: *const c_void,
-        len: usize,
-    ) -> JSValue;
     fn JSArrayBuffer__fromDefaultAllocator(
         global: *const JSGlobalObject,
         ptr: *mut u8,
@@ -119,11 +108,11 @@ unsafe extern "C" {
         len: usize,
     ) -> JSValue;
     fn JSC__ArrayBuffer__asBunArrayBuffer(self_: &JSCArrayBuffer, out: *mut ArrayBuffer);
-    // safe: `JSCArrayBuffer` is an `opaque_ffi!` ZST handle (`!Freeze` via
+    // safe: `JSCArrayBuffer` is an `opaque_handle!` ZST handle (`!Freeze` via
     // `UnsafeCell`); `&` is ABI-identical to a non-null `*mut` and the C++
     // `RefCounted<ArrayBuffer>` count mutation is interior to the opaque cell.
     safe fn JSC__ArrayBuffer__ref(self_: &JSCArrayBuffer);
-    safe fn JSC__ArrayBuffer__deref(self_: &JSCArrayBuffer);
+    fn JSC__ArrayBuffer__deref(self_: *mut JSCArrayBuffer);
     // safe: by-value `JSValue`; no-op for non-buffer values.
     safe fn JSC__JSValue__unpinArrayBuffer(v: JSValue);
     // safe: by-value `JSValue`; false for non-buffer values.
@@ -271,36 +260,20 @@ impl ArrayBuffer {
     pub fn create<const KIND: JSType>(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         crate::mark_binding!();
         match KIND {
-            // SAFETY: FFI — `global` is a live opaque ZST handle (coerces to *const); bytes
-            // ptr/len come from a live slice, copied by callee.
-            JSType::Uint8Array => crate::host_fn::from_js_host_call(global, || unsafe {
-                Bun__createUint8ArrayForCopy(global, bytes.as_ptr().cast(), bytes.len(), false)
-            }),
-            // SAFETY: FFI — `global` is a live opaque ZST handle (coerces to *const); bytes
-            // ptr/len come from a live slice, copied by callee.
-            JSType::ArrayBuffer => crate::host_fn::from_js_host_call(global, || unsafe {
-                Bun__createArrayBufferForCopy(global, bytes.as_ptr().cast(), bytes.len())
-            }),
+            JSType::Uint8Array => crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false),
+            JSType::ArrayBuffer => crate::cpp::Bun__createArrayBufferForCopy(global, bytes),
             _ => panic!("ArrayBuffer::create: KIND not implemented"),
         }
     }
 
     pub fn create_buffer(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         crate::mark_binding!();
-        // SAFETY: FFI — `global` is a live opaque ZST handle (coerces to *const); bytes ptr/len
-        // come from a live slice, copied by callee.
-        crate::host_fn::from_js_host_call(global, || unsafe {
-            Bun__createUint8ArrayForCopy(global, bytes.as_ptr().cast(), bytes.len(), true)
-        })
+        crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, true)
     }
 
     pub fn create_uint8_array(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         crate::mark_binding!();
-        // SAFETY: FFI — `global` is a live opaque ZST handle (coerces to *const); bytes ptr/len
-        // come from a live slice, copied by callee.
-        crate::host_fn::from_js_host_call(global, || unsafe {
-            Bun__createUint8ArrayForCopy(global, bytes.as_ptr().cast(), bytes.len(), false)
-        })
+        crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false)
     }
 
     pub fn alloc<'a, const KIND: JSType>(
@@ -1022,7 +995,7 @@ pub unsafe fn make_typed_array_with_bytes_no_copy(
 // JSCArrayBuffer (opaque, corresponds to JSC::ArrayBuffer)
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Corresponds to `JSC::ArrayBuffer`.
     pub struct JSCArrayBuffer;
 }
@@ -1031,12 +1004,12 @@ bun_opaque::opaque_ffi! {
 // `RefCounted<ArrayBuffer>` count; the pointee remains alive while count > 0.
 unsafe impl bun_ptr::ExternalSharedDescriptor for JSCArrayBuffer {
     unsafe fn ext_ref(this: *mut Self) {
-        // `opaque_ref` is the centralised ZST-handle non-null deref proof;
-        // trait contract guarantees `this` is a valid `JSC::ArrayBuffer*`.
-        JSC__ArrayBuffer__ref(JSCArrayBuffer::opaque_ref(this))
+        // SAFETY: trait contract.
+        JSC__ArrayBuffer__ref(unsafe { &*this })
     }
     unsafe fn ext_deref(this: *mut Self) {
-        JSC__ArrayBuffer__deref(JSCArrayBuffer::opaque_ref(this))
+        // SAFETY: trait contract.
+        unsafe { JSC__ArrayBuffer__deref(this) }
     }
 }
 

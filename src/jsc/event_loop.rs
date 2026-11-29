@@ -27,7 +27,6 @@ use crate::{self as jsc, JSGlobalObject, JSValue, JsResult};
 // Re-exports (thin re-exports of sibling/neighbor modules — do NOT inline
 // bodies). Kept so downstream `bun_jsc::event_loop::Foo` paths resolve.
 // ──────────────────────────────────────────────────────────────────────────
-pub use bun_event_loop::AnyTaskWithExtraContext;
 pub use bun_event_loop::ConcurrentTask::{
     self, ConcurrentTask as ConcurrentTaskItem, Queue as ConcurrentQueue,
 };
@@ -90,8 +89,8 @@ pub struct EventLoop {
     /// Set only on Bun.spawnSync's isolated loop: how other threads reach *this*
     /// loop's queue (the VM's handle names only the VM's own two loops).
     pub(crate) isolated_poster: OnceCell<std::sync::Arc<crate::vm_handle::IsolatedPoster>>,
-    // BACKREF — `*JSGlobalObject` owned by the VM; outlives this EventLoop.
-    pub(crate) global: Cell<Option<NonNull<JSGlobalObject>>>,
+    // BACKREF — see `global_ref`.
+    global: Cell<Option<NonNull<JSGlobalObject>>>,
     // BACKREF — owning `*VirtualMachine` (EventLoop is a value field of it).
     virtual_machine: NonNull<VirtualMachine>,
     // see `hold_forever_poll`
@@ -166,6 +165,11 @@ impl EventLoop {
             uws_loop: Cell::new(Some(uws_loop)),
             ..Self::new(NonNull::from(vm))
         }
+    }
+
+    /// `vm`, whose loop this is, may have another global object by now.
+    pub(crate) fn copy_global_from(&self, vm: &VirtualMachine) {
+        self.global.set(NonNull::new(vm.global.get()));
     }
 
     /// For the crates that cannot name this type.
@@ -245,9 +249,9 @@ pub enum TopLevelWaitError {
 
 // ──────────────────────────────────────────────────────────────────────────
 // §Dispatch hot-path — `tick_queue_with_count` is the per-tick dispatch over
-// `Task { tag, ptr }`. Per PORTING.md, the *high tier owns the match loop*:
+// `Task { tag, payload }`. Per PORTING.md, the *high tier owns the match loop*:
 // `bun_runtime` registers the real dispatcher at init; this crate only stores
-// `(tag, ptr)` and the hook. The dispatch match lives in
+// `(tag, payload)` and the hook. The dispatch match lives in
 // `bun_runtime::dispatch::run_tasks` (every arm names a `bun_runtime` type).
 // ──────────────────────────────────────────────────────────────────────────
 // The hook receives the specific `EventLoop` to drain (which may be the
@@ -663,7 +667,7 @@ impl EventLoop {
         }
 
         let concurrent = self.concurrent_tasks.pop_batch();
-        let count = concurrent.count;
+        let count = concurrent.len();
         if count == 0 {
             return tasks.readable_length() - start_count;
         }
@@ -771,9 +775,8 @@ impl EventLoop {
     }
 
     /// Any thread.
-    pub(crate) fn post(&self, task: NonNull<ConcurrentTaskItem>) {
-        // SAFETY: the task is the caller's until it is pushed.
-        match unsafe { task.as_ref() }.task.tag().is_plugin_request() {
+    pub(crate) fn post(&self, task: ConcurrentTask::OwnedConcurrentTask) {
+        match task.tag().is_plugin_request() {
             true => self.concurrent_plugin_requests.push(task),
             false => self.concurrent_tasks.push(task),
         }
@@ -940,21 +943,9 @@ impl EventLoop {
         }
     }
 
-    /// Move a batch that other threads posted into `tasks`, freeing the heap carriers.
-    fn take_concurrent_tasks(
-        tasks: &mut Queue,
-        batch: bun_threading::unbounded_queue::Batch<ConcurrentTaskItem>,
-    ) {
-        let mut iter = batch.iterator();
-        loop {
-            let node = iter.next();
-            if node.is_null() {
-                break;
-            }
-            // SAFETY: `node` is non-null and owned by the popped batch; the
-            // iterator advanced past it before returning.
-            let task =
-                unsafe { ConcurrentTask::ConcurrentTask::into_task(NonNull::new_unchecked(node)) };
+    /// Move a batch that other threads posted into `tasks`.
+    fn take_concurrent_tasks(tasks: &mut Queue, batch: impl Iterator<Item = Task>) {
+        for task in batch {
             let _ = tasks.write_item(task);
         }
     }
@@ -1242,13 +1233,9 @@ impl EventLoop {
     }
     #[inline(always)]
     pub fn global_ref(&self) -> &'static JSGlobalObject {
-        // `self.global` is always assigned `vm.global` at every write site
-        // (`VirtualMachine::init`/`init_bake`, `enable_macro_mode`,
-        // `swap_global_for_test_isolation`, `SpawnSyncEventLoop`), so
-        // read it directly instead of the vm→global dependent-load chain.
+        // A copy of `vm.global`, which saves the vm→global dependent-load chain.
         // SAFETY: set before the loop is handed out or given a task (`VirtualMachine::init`,
-        // `enable_macro_mode`, `EventLoop::with_uws_loop`); the JSGlobalObject is
-        // GC-rooted and outlives the EventLoop.
+        // `enable_macro_mode`, `EventLoop::with_uws_loop`); live until teardown or an isolation swap.
         unsafe { self.global.get().unwrap_unchecked().as_ref() }
     }
 }

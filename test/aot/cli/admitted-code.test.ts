@@ -5,6 +5,7 @@
 import { expect } from "bun:test";
 import { rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { tmpdir } from "os";
 import { join } from "path";
 import { built, spawned, withoutDebugInformation } from "../harness/commands";
 import { afterAll } from "../harness/default-timeout";
@@ -245,9 +246,10 @@ describe.concurrent.each(["with-inspector", "with-inspector-without-function-sou
   test("listens where BUN_INSPECT says, tells BUN_INSPECT_NOTIFY, and waits for a client", async () => {
     const { promise: isListening, resolve } = Promise.withResolvers<void>();
     using notified = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: () => resolve(), data() {} } });
-    const reserved = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-    const url = `ws://127.0.0.1:${reserved.port}/own`;
-    await reserved.stop(true);
+    const reserved = isWindows ? Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() }) : undefined;
+    const socket = join(tmpdir(), `${Math.random().toString(36).slice(2, 12)}.sock`);
+    const url = reserved ? `ws://127.0.0.1:${reserved.port}/own` : `ws+unix://${socket}`;
+    await reserved?.stop(true);
     const program = started(name, {
       BUN_INSPECT: url + "?wait=1",
       BUN_INSPECT_NOTIFY: `tcp://127.0.0.1:${notified.port}`,
@@ -262,6 +264,7 @@ describe.concurrent.each(["with-inspector", "with-inspector-without-function-sou
       client.close();
     };
     const { stdout, exitCode } = await program;
+    rmSync(socket, { force: true });
     expect({ answer, stdout, exitCode }).toEqual({ answer: '{"result":{},"id":1}', stdout: alone.stdout, exitCode: 0 });
   });
 });

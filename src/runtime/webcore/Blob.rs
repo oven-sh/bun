@@ -640,18 +640,22 @@ impl BlobExt for Blob {
         // string entry 8, plus 3 for the closing boundary.
         context.joiner.reserve(form_data.count() * 13 + 3);
 
+        #[allow(improper_ctypes)] // `FormDataContext` is opaque to C++; passed as `void*`
         unsafe extern "C" {
-            fn DOMFormData__forEach(this: &jsc::DOMFormData, ctx: *mut c_void, cb: *const c_void);
+            fn DOMFormData__forEach<'a>(
+                this: &'a jsc::DOMFormData,
+                ctx: &mut FormDataContext<'a>,
+                cb: extern "C" fn(
+                    &mut FormDataContext<'a>,
+                    &EncodedSlice<'a>,
+                    &EncodedSlice<'a>,
+                    Option<&'a Blob>,
+                ),
+            );
         }
-        // SAFETY: C++ calls `on_entry` by its signature and with `context`, one call at a time, and keeps neither.
-        // The strings and blobs are those of `form_data`, and no script runs that could change it before `joiner.done()`.
-        unsafe {
-            DOMFormData__forEach(
-                form_data,
-                (&raw mut context).cast(),
-                FormDataContext::on_entry as *const c_void,
-            )
-        };
+        // SAFETY: the strings and blobs are those of `form_data`, and no script runs that could change it before
+        // `joiner.done()`.
+        unsafe { DOMFormData__forEach(form_data, &mut context, FormDataContext::on_entry) };
         if context.failed {
             // Drop the joiner (Drop runs StringJoiner::deinit) so every
             // heap-owned slice already pushed — escaped names, non-ASCII

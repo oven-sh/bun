@@ -6267,6 +6267,13 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     mock->hasOriginalOfItsOwn = isOverPatchOfPreloadModule || (previous && previous->hasOriginalOfItsOwn);
 #endif
     bool remainsOriginal = wasLoadedByImportActual || isInNodeModules(specifier) || (isDoMock && loadedByTestFile == globalObject->onLoadPlugins.testFile);
+#if ENABLE(AOT)
+    // A load that waits for a factory has fetched what it imports. Nothing is loaded for a data file until it is asked for.
+    if (isDoMock && !wasMocked && loaded.compiledModule && (remainsOriginal || (!loadedByTestFile && JSC::AOT::isDataFile(*loaded.compiledModule)))) {
+        for (const String& importer : JSC::AOT::importersInLoadsThatWaitForFactories(globalObject, *loaded.compiledModule))
+            globalObject->onLoadPlugins.compiledImportersLinkedBeforeMocks.append({ specifier, importer });
+    }
+#endif
     bool keepsLoadedModule = mock->isOfVitest() && Bun::isBunTest && !mock->isFromPreload && !isBuiltinModuleKey(specifier) && (!loadedByTestFile || remainsOriginal || isDoMock);
     // In Vitest a module that has yet to run imports it after this call, and gets the mock. Here it is linked already, so only a patch reaches it.
     if (keepsLoadedModule && loaded.esmNamespace && hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))

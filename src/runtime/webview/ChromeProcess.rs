@@ -18,7 +18,7 @@
 //! and the write path can share it.
 //! Windows (no inheritable sockets): two uv_pipe()s driven here instead, see [`PipeEvent`] and `Bun__Chrome__writePipe`.
 
-use core::ffi::{CStr, c_char};
+use core::ffi::CStr;
 #[cfg(windows)]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -32,13 +32,12 @@ use bun_jsc::virtual_machine::VirtualMachine;
 #[cfg(windows)]
 use bun_libuv_sys::{UvHandle as _, UvStream as _};
 use bun_output::{declare_scope, scoped_log};
-use bun_paths::{self, path_buffer_pool, platform, resolve_path};
+use bun_paths::{self, Path};
 use bun_ptr::{AliasableBox, CellExt as _};
 #[cfg(unix)]
 use bun_spawn::SpawnResultExt as _;
 use bun_spawn::{
-    self, EventLoopHandle, Process, ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions,
-    Status, Stdio,
+    self, EventLoopHandle, ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions, Status, Stdio,
 };
 #[cfg(windows)]
 use bun_sys::ReturnCodeExt as _;
@@ -137,14 +136,12 @@ extern "C" fn Bun__Chrome__retire() {
 /// Returns the parent's socketpair fd (POSIX, owned by usockets from then on), 0 (Windows), or -1 on failure.
 ///
 /// # Safety
-/// `user_data_dir` and `path` must each be null or point to a valid
-/// NUL-terminated string. `extra_argv` must be null or point to
-/// `extra_argv_len` valid NUL-terminated string pointers.
+/// `extra_argv` must be null or point to `extra_argv_len` valid NUL-terminated string pointers.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__Chrome__ensure(
     global: &JSGlobalObject,
-    user_data_dir: *const c_char,   // ?[*:0]const u8
-    path: *const c_char,            // ?[*:0]const u8
+    user_data_dir: Option<CStrRef<'_>>,
+    path: Option<CStrRef<'_>>,
     extra_argv: *const CStrRef<'_>, // ?[*]const [*:0]const u8
     extra_argv_len: u32,
     stdout_inherit: bool,
@@ -162,22 +159,10 @@ unsafe extern "C" fn Bun__Chrome__ensure(
             unsafe { core::slice::from_raw_parts(extra_argv, extra_argv_len as usize) }
         };
         let vm = global.bun_vm();
-        let user_data_dir = if user_data_dir.is_null() {
-            None
-        } else {
-            // SAFETY: caller passes a valid NUL-terminated string when non-null; null is handled above.
-            Some(unsafe { bun_core::ffi::cstr(user_data_dir) })
-        };
-        let path = if path.is_null() {
-            None
-        } else {
-            // SAFETY: caller passes a valid NUL-terminated string when non-null; null is handled above.
-            Some(unsafe { bun_core::ffi::cstr(path) })
-        };
         match spawn(
             vm,
-            user_data_dir,
-            path,
+            user_data_dir.map(CStrRef::to_cstr),
+            path.map(CStrRef::to_cstr),
             extra,
             stdout_inherit,
             stderr_inherit,
@@ -257,8 +242,6 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
         return Some(ZBox::from_bytes(p));
     }
 
-    let mut buf = path_buffer_pool::get();
-
     // $PATH first — `brew install chromium`, distro packages, manual symlinks
     // all land here. Same precedence as `which` at a shell prompt.
     let path = env_var::PATH.get().unwrap_or(b"");
@@ -275,7 +258,7 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
     #[cfg(windows)]
     let names: &[&[u8]] = &[b"chrome", b"chromium", b"brave", b"msedge"];
     for n in names {
-        if let Some(found) = which(&mut buf, path, b"", n) {
+        if let Some(found) = which(path, b"", n) {
             return Some(ZBox::from_bytes(&found[..]));
         }
     }
@@ -299,17 +282,14 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
         // or drag-to-home-folder) land in the latter.
         let home = env_var::HOME.get().unwrap_or(b"");
         for b in bundles {
-            let sys_parts: [&[u8]; 2] = [b"/Applications", b];
-            let sys = resolve_path::join_string_buf_z::<platform::Auto>(&mut buf[..], &sys_parts);
-            if is_browser_binary(sys) {
-                return Some(ZBox::from_bytes(&sys[..]));
+            let sys = Path::join(&[b"/Applications", b]).to_zbox();
+            if is_browser_binary(&sys) {
+                return Some(sys);
             }
             if !home.is_empty() {
-                let user_parts: [&[u8]; 3] = [home, b"Applications", b];
-                let user =
-                    resolve_path::join_string_buf_z::<platform::Auto>(&mut buf[..], &user_parts);
-                if is_browser_binary(user) {
-                    return Some(ZBox::from_bytes(&user[..]));
+                let user = Path::join(&[home, b"Applications", b]).to_zbox();
+                if is_browser_binary(&user) {
+                    return Some(user);
                 }
             }
         }
@@ -354,11 +334,9 @@ fn find_chrome(explicit_path: Option<&CStr>) -> Option<ZBox> {
                 if root.is_empty() {
                     continue;
                 }
-                let parts: [&[u8]; 2] = [root, rel];
-                let candidate =
-                    resolve_path::join_string_buf_z::<platform::Auto>(&mut buf[..], &parts);
-                if is_browser_binary(candidate) {
-                    return Some(ZBox::from_bytes(&candidate[..]));
+                let candidate = Path::join(&[root, rel]).to_zbox();
+                if is_browser_binary(&candidate) {
+                    return Some(candidate);
                 }
             }
         }
@@ -387,9 +365,7 @@ fn find_playwright_shell() -> Option<ZBox> {
     #[cfg(not(any(windows, target_os = "macos")))]
     let (root, cache_subpath): (&[u8], &[u8]) = (env_var::HOME.get()?, b".cache/ms-playwright");
 
-    let mut dir_buf = path_buffer_pool::get();
-    let parts: [&[u8]; 2] = [root, cache_subpath];
-    let cache_dir = resolve_path::join_string_buf_z::<platform::Auto>(&mut dir_buf[..], &parts);
+    let cache_dir = Path::join(&[root, cache_subpath]);
 
     let dir = File::from_fd(bun_sys::open_dir_absolute(&cache_dir[..]).ok()?);
 
@@ -461,11 +437,9 @@ fn find_playwright_shell() -> Option<ZBox> {
     let subdir_cft: &[u8] = &subdir_cft_owned;
 
     let cache_dir: &[u8] = &cache_dir[..];
-    let mut bin_buf = path_buffer_pool::get();
-    let bin_parts: [&[u8]; 3] = [cache_dir, &best_name[..best_len], subdir_cft];
-    let bin = resolve_path::join_string_buf_z::<platform::Auto>(&mut bin_buf[..], &bin_parts);
-    if is_browser_binary(bin) {
-        return Some(ZBox::from_bytes(&bin[..]));
+    let bin = Path::join(&[cache_dir, &best_name[..best_len], subdir_cft]).to_zbox();
+    if is_browser_binary(&bin) {
+        return Some(bin);
     }
 
     // Fall back to the non-cft linux arm64 layout.
@@ -479,9 +453,9 @@ fn find_playwright_shell() -> Option<ZBox> {
             &best_name[..best_len],
             b"chrome-linux/headless_shell",
         ];
-        let bin2 = resolve_path::join_string_buf_z::<platform::Auto>(&mut bin_buf[..], &bin_parts2);
-        if is_browser_binary(bin2) {
-            return Some(ZBox::from_bytes(&bin2[..]));
+        let bin2 = Path::join(&bin_parts2).to_zbox();
+        if is_browser_binary(&bin2) {
+            return Some(bin2);
         }
     }
     None
@@ -533,11 +507,8 @@ fn spawn(
                 &mut name_buf,
                 bun_core::fast_random(),
             )?;
-            let mut dir_buf = path_buffer_pool::get();
-            let dir_parts: [&[u8]; 2] = [bun_resolver::fs::RealFS::tmpdir_path(), name.as_bytes()];
-            let dir =
-                resolve_path::join_string_buf_z::<platform::Auto>(&mut dir_buf[..], &dir_parts);
-            bun_sys::mkdir(dir, 0o700)?;
+            let dir = Path::join(&[bun_resolver::fs::RealFS::tmpdir_path(), name.as_bytes()]);
+            bun_sys::mkdir(&dir, 0o700)?;
             let mut v = Vec::with_capacity(16 + dir.len());
             v.extend_from_slice(b"--user-data-dir=");
             v.extend_from_slice(&dir[..]);
@@ -664,7 +635,7 @@ impl Endpoints {
         let process = &chrome.process;
         // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
         let handler = unsafe { ProcessExit::new(ProcessExitKind::ChromeProcess, chrome.as_ptr()) };
-        Process::set_exit_handler(process, handler);
+        process.set_exit_handler(handler);
         if let Err(e) = process.watch() {
             scoped_log!(Chrome, "watch failed: {}", e);
             return Err(crate::Error::WatchFailed);
@@ -720,8 +691,7 @@ impl Endpoints {
     }
 
     fn wrap(event_loop: EventLoopHandle, file: File) -> bun_sys::Result<uv::Owned<uv::Pipe>> {
-        let mut pipe = bun_io::Source::open_pipe(event_loop.uv_loop(), file.fd())?;
-        let _ = file.into_raw(); // pipe owns it now
+        let mut pipe = bun_io::Source::open_pipe(event_loop.uv_loop(), file.into())?;
         // Pending commands keep the loop alive (Transport::updateKeepAlive), not
         // the pipes.
         pipe.unref();
@@ -773,7 +743,7 @@ impl Endpoints {
 
         // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
         let handler = unsafe { ProcessExit::new(ProcessExitKind::ChromeProcess, self_ptr) };
-        Process::set_exit_handler(process, handler);
+        process.set_exit_handler(handler);
         process.disable_keeping_event_loop_alive();
         PID.store(process.pid, Ordering::Relaxed);
         unreaped().with_taken(|unreaped| unreaped.push(chrome));
@@ -884,8 +854,7 @@ struct WriteReq {
 
 #[cfg(windows)]
 impl WriteReq {
-    /// Safety: `pipe` is the live command pipe of the Chrome with `generation`.
-    unsafe fn submit(pipe: *mut uv::Pipe, chunk: &[u8], generation: u32) -> bool {
+    fn submit(pipe: &mut uv::Owned<uv::Pipe>, chunk: &[u8], generation: u32) -> bool {
         let mut req = Box::new(WriteReq {
             req: bun_core::ffi::zeroed::<uv::uv_write_t>(),
             buf: uv::uv_buf_t::init(b""), // re-init below, once `bytes` has stopped moving
@@ -895,11 +864,11 @@ impl WriteReq {
         req.buf = uv::uv_buf_t::init(&req.bytes);
         let owned = bun_ptr::AliasableBox::from(req);
         let req = owned.as_ptr();
-        // SAFETY: caller contract; `req` stays put until `on_write` reclaims it.
+        // SAFETY: `req` stays put until `on_write` reclaims it, and `uv::Owned` frees an open pipe only once libuv has closed it.
         let rc = unsafe {
             (*req)
                 .req
-                .write(pipe.cast(), &(*req).buf, req, WriteReq::on_write)
+                .write(pipe.as_stream(), &(*req).buf, req, WriteReq::on_write)
         };
         if let Some(err) = rc.to_error(bun_sys::Tag::write) {
             scoped_log!(Chrome, "uv_write failed: {}", err);
@@ -929,15 +898,15 @@ unsafe extern "C" fn Bun__Chrome__writePipe(data: *const u8, len: usize) {
     // SAFETY: caller contract.
     let bytes = unsafe { bun_core::ffi::slice(data, len) };
     unreaped().with_taken(|unreaped| {
-        let Some(chrome) = unreaped.last().filter(|chrome| !chrome.retired) else {
+        let Some(chrome) = unreaped.last_mut().filter(|chrome| !chrome.retired) else {
             return; // Chrome already exited; the Exited event is on its way to C++
         };
-        let pipe = (chrome.pipes.cmd.as_ref()).expect("closed when it is retired");
+        let generation = chrome.generation;
+        let pipe = (chrome.pipes.cmd.as_mut()).expect("closed when it is retired");
         scoped_log!(Chrome, "write {} bytes", len);
         for chunk in bytes.chunks(u32::MAX as usize) {
-            // SAFETY: `pipe` belongs to `chrome`.
-            if !unsafe { WriteReq::submit(pipe.as_ptr(), chunk, chrome.generation) } {
-                PipeEvent::Closed.post(chrome.generation);
+            if !WriteReq::submit(pipe, chunk, generation) {
+                PipeEvent::Closed.post(generation);
                 return;
             }
         }
@@ -976,6 +945,9 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
     let root = getenv_z(zstr!("LOCALAPPDATA"))?;
     #[cfg(not(windows))]
     let root = getenv_z(zstr!("HOME"))?;
+    if !bun_paths::is_absolute(root) {
+        return None;
+    }
 
     #[cfg(target_os = "macos")]
     let candidates: &[&[u8]] = &[
@@ -1013,11 +985,9 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
     )))]
     let candidates: &[&[u8]] = &[];
 
-    let mut path_buf = path_buffer_pool::get();
     for rel in candidates {
-        let path =
-            resolve_path::join_abs_string_buf_z::<platform::Auto>(root, &mut path_buf[..], &[rel]);
-        let contents: Vec<u8> = match bun_sys::File::read_from(Fd::cwd(), path) {
+        let path = Path::resolve(&[root, rel]);
+        let contents: Vec<u8> = match bun_sys::File::read_from(Fd::cwd(), &path) {
             Err(_) => continue, // ENOENT or EACCES — try next
             Ok(c) => c,
         };

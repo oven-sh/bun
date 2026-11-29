@@ -144,19 +144,19 @@ function ptrify(ty: string): { cTy: string; deref: (n: string) => string; extraL
   if (/^&[^\[]*\[/.test(ty) || /^&\s*str\b/.test(ty)) {
     throw new Error(`slice/str param \`${ty}\` is not FFI-safe; use \`&[T]\` (const) or (ptr, len)`);
   }
+  const refPtr = /^(?:(?:::)?bun_ptr::)?RefPtr\s*<\s*(.+)\s*>$/.exec(ty);
+  if (!refPtr && /\bRefPtr\b/.test(ty)) throw new Error(`\`${ty}\`: take a plain \`RefPtr<T>\` by value`);
   // `&mut T` / `&T` — keep as a reference in the thunk signature. `&T` and
   // `*const T` (resp. `&mut T`/`*mut T`) are ABI-identical for `extern "C"`
   // when the C++ caller guarantees non-null (it does), so the thunk param can
   // be the safe reference type directly and the body needs no `unsafe` deref.
   if (/^&/.test(ty)) return { cTy: ty, deref: n => n };
-  // `ThisPtr<T>` — C++ hands us the intrusively-refcounted `T*` it holds a
-  // ref on; wrap it once here so the impl never sees a raw pointer.
-  const thisPtr = /^(?:(?:::)?bun_ptr::)?ThisPtr\s*<\s*(.+)\s*>$/.exec(ty);
-  if (thisPtr) {
+  // `RefPtr<T>` — the call may release the ref that C++ holds on the `T*`, so the impl gets one of its own.
+  if (refPtr) {
     return {
-      cTy: `*mut ${thisPtr[1].trim()}`,
+      cTy: `*mut ${refPtr[1].trim()}`,
       deref: n =>
-        `{\n        // SAFETY: C++ caller holds a ref on \`${n}\` for the duration of the call.\n        unsafe { ::bun_ptr::ThisPtr::new(${n}) }\n    }`,
+        `{\n        // SAFETY: the C++ caller holds a ref on \`${n}\`.\n        unsafe { ::bun_ptr::RefPtr::init_ref(${n}) }\n    }`,
     };
   }
   // Already a raw pointer / scalar / `Option<…>` / `JSValue` — pass through.
@@ -316,7 +316,7 @@ for (const { dir, crate } of scanRoots) {
       // Type tokens are copied verbatim into the thunk; `crate::` in a
       // bun_jsc-sourced impl would resolve as `bun_runtime::` in the
       // generated module. Rewrite to the source crate's name so
-      // `*mut crate::cpp_task::CppTask` etc. round-trip.
+      // `crate::cpp_task::CppTask` etc. round-trip.
       const srcCrate = fm ? fm.crate : crate;
       const cratePrefix = srcCrate !== "bun_runtime" ? `${srcCrate}::` : "crate::";
       const rewriteTy = (t: string) => t.replace(/\bcrate::/g, cratePrefix);
@@ -360,11 +360,11 @@ const externTotal = Object.values(externBlocks).reduce((a, b) => a + b, 0);
 /// elsewhere) — same expansion as `#[bun_jsc::host_call]` /
 /// `bun_jsc::jsc_host_abi!`. Rust forbids macros in ABI position, so we emit
 /// both arms verbatim; the inactive one is compiled out.
-function emitNoMangle(abi: Export["abi"], symbol: string, sig: string, ret: string, body: string): string {
+function emitNoMangle({ abi, symbol, isUnsafe }: Export, sig: string, ret: string, body: string): string {
   const item = (abiStr: string, cfg: string) =>
     `${cfg}#[allow(dead_code, unreachable_pub, unused)]
 #[unsafe(no_mangle)]
-pub extern "${abiStr}" fn ${symbol}(${sig}) -> ${ret} {
+pub ${isUnsafe ? "unsafe " : ""}extern "${abiStr}" fn ${symbol}(${sig}) -> ${ret} {
 ${body}
 }`;
   if (abi === "jsc") {
@@ -400,7 +400,7 @@ function emitThunk(e: Export): string {
         : `    host_fn::host_fn_lazy_passthrough(g, ${impl})`;
       return `
 // ${loc}
-${emitNoMangle(e.abi, e.symbol, "g: &JSGlobalObject", "JSValue", body)}`;
+${emitNoMangle(e, "g: &JSGlobalObject", "JSValue", body)}`;
     }
     case "rust": {
       // `extern "Rust"` link-time hook: forward the safe signature verbatim
@@ -459,7 +459,7 @@ pub extern "Rust" fn ${e.symbol}(${sig}) -> ${e.ret} {
       const body = retIsJsResult && globalParam ? `host_fn::to_js_host_call(${globalParam.name}, || ${inner})` : inner;
       return `
 // ${loc}
-${emitNoMangle(e.abi, e.symbol, sig, cRet, `${binds}    ${body}`)}`;
+${emitNoMangle(e, sig, cRet, `${binds}    ${body}`)}`;
     }
   }
 }

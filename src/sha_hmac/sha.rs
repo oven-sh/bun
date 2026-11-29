@@ -1,4 +1,5 @@
 use core::ffi::{c_int, c_void};
+use core::mem::MaybeUninit;
 use core::ptr;
 
 use bun_boringssl as boringssl;
@@ -30,7 +31,7 @@ const SHA512_DIGEST_LENGTH: usize = 64;
 const SHA512_256_DIGEST_LENGTH: usize = 32;
 
 /// Generates a hasher type parameterised by a context
-/// type and four FFI functions. Stable Rust cannot
+/// type and three FFI functions. Stable Rust cannot
 /// take function items as const-generic parameters, and the call sites are pure
 /// token-pasting of BoringSSL symbol names, so this is expressed as a
 /// `macro_rules!` type-generator.
@@ -41,14 +42,13 @@ macro_rules! new_hasher {
         $name:ident,
         $digest_size:expr,
         $ctx:ty,
-        $full:path,
         $init:path,
         $update:path,
         $final_:path
     ) => {
         #[repr(C)]
         pub struct $name {
-            hasher: $ctx,
+            hasher: MaybeUninit<$ctx>,
         }
 
         impl $name {
@@ -57,35 +57,35 @@ macro_rules! new_hasher {
             pub fn init() -> Self {
                 boringssl::load();
                 let mut this = Self {
-                    hasher: bun_core::ffi::zeroed(),
+                    hasher: MaybeUninit::uninit(),
                 };
-                // SAFETY: `this.hasher` is a writable, properly sized `$ctx`;
-                // BoringSSL *_Init only writes to it and does not read prior contents.
-                let rc: c_int = unsafe { $init(&mut this.hasher) };
+                let rc: c_int = $init(&mut this.hasher);
                 debug_assert!(rc == 1);
                 this
             }
 
             pub fn hash(bytes: &[u8], out: &mut [u8; $digest_size]) {
-                // SAFETY: `out` is exactly DIGEST bytes; BoringSSL one-shot hashers
-                // accept (ptr, len, out) and never read past `len`.
-                unsafe {
-                    let _ = $full(bytes.as_ptr(), bytes.len(), out.as_mut_ptr());
-                }
+                let mut this = Self::init();
+                this.update(bytes);
+                this.r#final(out);
             }
 
             pub fn update(&mut self, data: &[u8]) {
                 // SAFETY: `self.hasher` was initialised in `init()`; BoringSSL
                 // *_Update reads exactly `len` bytes from `data`.
                 let rc: c_int = unsafe {
-                    $update(&mut self.hasher, data.as_ptr().cast::<c_void>(), data.len())
+                    $update(
+                        self.hasher.as_mut_ptr(),
+                        data.as_ptr().cast::<c_void>(),
+                        data.len(),
+                    )
                 };
                 debug_assert!(rc == 1);
             }
 
             pub fn r#final(&mut self, out: &mut [u8; $digest_size]) {
-                // SAFETY: `out` is exactly DIGEST bytes; *_Final writes that many.
-                let rc: c_int = unsafe { $final_(out.as_mut_ptr(), &mut self.hasher) };
+                // SAFETY: `init()` wrote `self.hasher`; *_Final writes DIGEST bytes, the size of `out`.
+                let rc: c_int = unsafe { $final_(out.as_mut_ptr(), self.hasher.as_mut_ptr()) };
                 debug_assert!(rc == 1);
             }
         }
@@ -258,7 +258,6 @@ pub mod hashers {
         SHA1,
         SHA1_DIGEST_LENGTH,
         boringssl_sys::SHA_CTX,
-        boringssl_sys::SHA1,
         boringssl_sys::SHA1_Init,
         boringssl_sys::SHA1_Update,
         boringssl_sys::SHA1_Final
@@ -268,7 +267,6 @@ pub mod hashers {
         SHA256,
         SHA256_DIGEST_LENGTH,
         boringssl_sys::SHA256_CTX,
-        boringssl_sys::SHA256,
         boringssl_sys::SHA256_Init,
         boringssl_sys::SHA256_Update,
         boringssl_sys::SHA256_Final

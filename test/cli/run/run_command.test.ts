@@ -458,6 +458,192 @@ describe.concurrent("devEngines", () => {
     expect(exitCode).toBe(0);
   });
 
+  describe.concurrent("every command that reads or writes the project checks", () => {
+    for (const command of [
+      ["index.js"],
+      ["run", "index.js"],
+      ["test", "./index.test.js"],
+      ["build", "./index.js", "--outdir", "out"],
+    ]) {
+      test(`bun ${command.join(" ")}`, async () => {
+        using dir = tempDir("run-dev-engines-file", {
+          "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+          "index.js": "console.log('ran')",
+          "index.test.js": "import { test } from 'bun:test'; test('t', () => console.log('ran'));",
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...command],
+          cwd: String(dir),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stdout).toBe("");
+        expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
+        expect(existsSync(join(String(dir), "out"))).toBe(false);
+        expect(exitCode).toBe(1);
+      });
+    }
+
+    test("bun repl, which reads the .env and bunfig.toml of the cwd", async () => {
+      using dir = tempDir("run-dev-engines-repl", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "repl"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdin: new Blob(["console.log('ran')\n"]),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).not.toContain("ran");
+      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
+      expect(exitCode).toBe(1);
+    });
+
+    test("bun create, which reads the templates of the cwd", async () => {
+      using dir = tempDir("run-dev-engines-create", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+        "template/package.json": JSON.stringify({ name: "template" }),
+        "template/index.js": "",
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "create", "./template", "out", "--no-install", "--no-git"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
+      expect(existsSync(join(String(dir), "out"))).toBe(false);
+      expect(exitCode).toBe(1);
+    });
+
+    test("bun x, when the bin comes from the node_modules of the project", async () => {
+      using dir = tempDir("run-dev-engines-x-local", {
+        "package.json": JSON.stringify({
+          name: "foo",
+          devEngines: { packageManager: { name: "npm" } },
+          dependencies: { dep: "1.0.0" },
+        }),
+        "node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", bin: { dep: "bin.js" } }),
+        "node_modules/dep/bin.js": "#!/usr/bin/env node\nconsole.log('ran')",
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "x", "dep"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).toBe("");
+      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
+      expect(exitCode).toBe(1);
+    });
+    test("bun exec, which loads the .env of the cwd", async () => {
+      using dir = tempDir("run-dev-engines-exec", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "exec", "echo ran"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).toBe("");
+      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  describe.concurrent("a command that does not touch the project does not check", () => {
+    test.skipIf(isWindows)("bun x, when the bin comes from $PATH", async () => {
+      using dir = tempDir("run-dev-engines-x-path", {
+        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+        "elsewhere/only-on-path": "#!/bin/sh\necho ran\n",
+      });
+      chmodSync(join(String(dir), "elsewhere", "only-on-path"), 0o755);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "x", "only-on-path"],
+        cwd: String(dir),
+        env: { ...bunEnv, PATH: `${join(String(dir), "elsewhere")}${delimiter}${bunEnv.PATH}` },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).toBe("ran\n");
+      expect(stderr).not.toContain("devEngines");
+      expect(exitCode).toBe(0);
+    });
+
+  });
+
+  describe.concurrent("in a workspace", () => {
+    async function runIn(rootDevEngines: unknown, memberDevEngines: unknown, command: string[], cwd: string) {
+      using dir = tempDir("run-dev-engines-workspace", {
+        "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"], devEngines: rootDevEngines }),
+        "packages/a/package.json": JSON.stringify({
+          name: "a",
+          devEngines: memberDevEngines,
+          scripts: { hello: "echo a ran" },
+        }),
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...command],
+        cwd: join(String(dir), cwd),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr: stderr.replaceAll("\r\n", "\n").trim(), exitCode };
+    }
+
+    test("a script of a member checks the devEngines of the root", async () => {
+      const { stdout, stderr, exitCode } = await runIn(
+        { packageManager: { name: "npm" } },
+        { packageManager: { name: "bun" } },
+        ["run", "hello"],
+        "packages/a",
+      );
+      expect(stdout).toBe("");
+      expect(stderr).toBe(npmFailure("error"));
+      expect(exitCode).toBe(1);
+    });
+
+    test("the devEngines of a member is not checked", async () => {
+      const { stdout, stderr, exitCode } = await runIn(
+        undefined,
+        { packageManager: { name: "npm" } },
+        ["run", "hello"],
+        "packages/a",
+      );
+      expect(stdout).toBe("a ran\n");
+      expect(stderr).not.toContain("devEngines");
+      expect(exitCode).toBe(0);
+    });
+
+    for (const command of [
+      ["run", "--filter", "a", "hello"],
+      ["--filter", "*", "hello"],
+      ["run", "--workspaces", "hello"],
+    ]) {
+      test(`bun ${command.join(" ")} from the root checks the devEngines of the root`, async () => {
+        const { stdout, stderr, exitCode } = await runIn({ packageManager: { name: "npm" } }, undefined, command, "");
+        expect(stdout).not.toContain("a ran");
+        expect(stderr).toBe(npmFailure("error"));
+        expect(exitCode).toBe(1);
+      });
+    }
+  });
+
   test("a directory without a package.json checks the one above it", async () => {
     const { stdout, stderr, exitCode } = await runScript({ packageManager: { name: "npm" } }, ["run", "hello"], "plain");
     expect(stdout).toBe("");

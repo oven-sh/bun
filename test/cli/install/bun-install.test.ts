@@ -17839,7 +17839,12 @@ describe.concurrent("devEngines", () => {
 
   async function bunWith(devEngines: unknown, command: string[] = ["install"], files: Record<string, string> = {}) {
     using dir = tempDir("dev-engines", {
-      "package.json": JSON.stringify({ name: "foo", version: "0.0.1", devEngines, dependencies: { dep: "file:./dep" } }),
+      "package.json": JSON.stringify({
+        name: "foo",
+        version: "0.0.1",
+        devEngines,
+        dependencies: { dep: "file:./dep" },
+      }),
       "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
       ...files,
     });
@@ -17920,7 +17925,11 @@ describe.concurrent("devEngines", () => {
     it("compares a version that is not a range as a string", () =>
       expectFails(
         { packageManager: { name: "bun", version: "latest" } },
-        failure("error", "packageManager", `Invalid version "latest" does not match "${bunVersion}" for "packageManager"`),
+        failure(
+          "error",
+          "packageManager",
+          `Invalid version "latest" does not match "${bunVersion}" for "packageManager"`,
+        ),
       ));
 
     for (const name of ["npm", "pnpm", "yarn", "Bun", "bun "]) {
@@ -17993,9 +18002,11 @@ describe.concurrent("devEngines", () => {
       expectFails(
         { libc: { name: other } },
         failure("error", "libc", `Invalid name "${other}" does not match "${libcFamily}" for "libc"`),
-      ));
+      ),
+    );
     it.skipIf(isLinux)("cannot be determined outside Linux, whatever onFail says", () =>
-      expectFails({ libc: { name: "glibc", onFail: "ignore" } }, `error: Unable to determine "name" for "libc"`));
+      expectFails({ libc: { name: "glibc", onFail: "ignore" } }, `error: Unable to determine "name" for "libc"`),
+    );
   });
 
   describe.concurrent("onFail", () => {
@@ -18005,7 +18016,8 @@ describe.concurrent("devEngines", () => {
     it("defaults to error", () => expectFails(npm(), failure("error", "packageManager", npmDetail)));
     it("error stops the command", () => expectFails(npm("error"), failure("error", "packageManager", npmDetail)));
     it("download is error", () => expectFails(npm("download"), failure("error", "packageManager", npmDetail)));
-    it("warn prints a warning and continues", () => expectWarns(npm("warn"), failure("warn", "packageManager", npmDetail)));
+    it("warn prints a warning and continues", () =>
+      expectWarns(npm("warn"), failure("warn", "packageManager", npmDetail)));
     it("ignore prints nothing and continues", () => expectPasses(npm("ignore")));
     it("does not affect a key that passes", () => expectPasses({ packageManager: { name: "bun", onFail: "error" } }));
 
@@ -18049,7 +18061,10 @@ describe.concurrent("devEngines", () => {
 
   describe.concurrent("an array of entries", () => {
     it("passes if any entry matches", () =>
-      expectPasses({ packageManager: [{ name: "npm" }, { name: "bun" }], runtime: [{ name: "deno" }, { name: "node" }] }));
+      expectPasses({
+        packageManager: [{ name: "npm" }, { name: "bun" }],
+        runtime: [{ name: "deno" }, { name: "node" }],
+      }));
     it("passes if a later entry matches the version", () =>
       expectPasses({
         packageManager: [
@@ -18088,7 +18103,12 @@ describe.concurrent("devEngines", () => {
           `Invalid name "pnpm" does not match "bun" for "packageManager"`,
         ),
       );
-      await expectPasses({ packageManager: [{ name: "npm", onFail: "error" }, { name: "pnpm", onFail: "ignore" }] });
+      await expectPasses({
+        packageManager: [
+          { name: "npm", onFail: "error" },
+          { name: "pnpm", onFail: "ignore" },
+        ],
+      });
     });
   });
 
@@ -18146,21 +18166,22 @@ describe.concurrent("devEngines", () => {
       `Invalid name "npm" does not match "bun" for "packageManager"`,
     );
 
-    it.each([
-      [["install"]],
-      [["i"]],
-      [["add", "file:./other"]],
-      [["remove", "dep"]],
-      [["update"]],
-    ])("bun %j checks before it changes anything", async command => {
-      const { stderr, exitCode, installed, packageJsonChanged } = await bunWith({ packageManager: { name: "npm" } }, command, {
-        "other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
-      });
-      expect(stderr).toBe(npmFailure);
-      expect(installed).toBe(false);
-      expect(packageJsonChanged).toBe(false);
-      expect(exitCode).toBe(1);
-    });
+    it.each([[["install"]], [["i"]], [["add", "file:./other"]], [["remove", "dep"]], [["update"]]])(
+      "bun %j checks before it changes anything",
+      async command => {
+        const { stderr, exitCode, installed, packageJsonChanged } = await bunWith(
+          { packageManager: { name: "npm" } },
+          command,
+          {
+            "other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
+          },
+        );
+        expect(stderr).toBe(npmFailure);
+        expect(installed).toBe(false);
+        expect(packageJsonChanged).toBe(false);
+        expect(exitCode).toBe(1);
+      },
+    );
 
     it("checks before it reads the lockfile", async () => {
       const { stderr, exitCode, installed } = await bunWith({ packageManager: { name: "npm" } }, ["install"], {
@@ -18255,9 +18276,7 @@ describe.concurrent("devEngines", () => {
       });
       afterAll(() => registry.stop(true));
 
-      it.each([[["--version"]], [["--help"]]])(
-        "bun %j",
-        async command => {
+      it.each([[["--version"]], [["--help"]]])("bun %j", async command => {
         using dir = tempDir("dev-engines-meta-command", {
           "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
         });
@@ -18270,8 +18289,7 @@ describe.concurrent("devEngines", () => {
         });
         const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
         expect(stderr).not.toContain("devEngines");
-        },
-      );
+      });
     });
 
     describe.concurrent("in a workspace", () => {
@@ -18304,7 +18322,11 @@ describe.concurrent("devEngines", () => {
       });
 
       it("the devEngines of a member is not checked from the root", async () => {
-        const { stderr, exitCode } = await installIn({ packageManager: { name: "bun" } }, { packageManager: { name: "npm" } }, "");
+        const { stderr, exitCode } = await installIn(
+          { packageManager: { name: "bun" } },
+          { packageManager: { name: "npm" } },
+          "",
+        );
         expect(stderr).not.toContain("devEngines");
         expect(exitCode).toBe(0);
       });

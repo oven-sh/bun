@@ -11,6 +11,7 @@ use crate::Error;
 use bun_collections::{ArrayHashMap, VecExt};
 use bun_core::strings;
 use bun_ptr::{AliasableBox, RefPtr};
+use bun_uws::{AnySocket, SocketCell};
 
 use super::stream::{State as StreamState, Stream};
 use super::{dispatch, encode};
@@ -28,19 +29,24 @@ use crate::{
 };
 
 /// The socket, and a BACKREF to its context, which outlives and registers the session.
-#[derive(Clone, Copy)]
 enum Connection {
     /// ALPN selected "h2".
-    Tls(HTTPSocket<true>, *mut NewHTTPContext<true>),
+    Tls(SocketCell<true>, *mut NewHTTPContext<true>),
     /// Prior knowledge (RFC 9113 §3.3).
-    Cleartext(HTTPSocket<false>, *mut NewHTTPContext<false>),
+    Cleartext(SocketCell<false>, *mut NewHTTPContext<false>),
 }
 
 macro_rules! on_connection {
     ($session:expr, |$socket:pat_param, $ctx:pat_param| $body:expr) => {
         match $session.connection {
-            Connection::Tls($socket, $ctx) => $body,
-            Connection::Cleartext($socket, $ctx) => $body,
+            Connection::Tls(ref cell, ctx) => {
+                let ($socket, $ctx) = (cell.get(), ctx);
+                $body
+            }
+            Connection::Cleartext(ref cell, ctx) => {
+                let ($socket, $ctx) = (cell.get(), ctx);
+                $body
+            }
         }
     };
 }
@@ -279,14 +285,19 @@ impl ClientSession {
     }
 
     /// For a socket that starts to speak h2: `tag_as_h2`, `register_h2` and [`Self::attach_leader`] follow.
-    pub(crate) fn create<const SSL: bool>(
+    ///
+    /// SAFETY: `socket` is open and freed after the session drops. `ctx` is its context and outlives both.
+    pub(crate) unsafe fn create<const SSL: bool>(
         ctx: *mut NewHTTPContext<SSL>,
         socket: HTTPSocket<SSL>,
         client: &HTTPClient,
     ) -> RefPtr<Self> {
-        let connection = match SSL {
-            true => Connection::Tls(socket.assume_ssl(), ctx.cast()),
-            false => Connection::Cleartext(socket.assume_tcp(), ctx.cast()),
+        // SAFETY: fn contract.
+        let connection = unsafe {
+            match AnySocket::from(socket) {
+                AnySocket::SocketTls(s) => Connection::Tls(SocketCell::new(s), ctx.cast()),
+                AnySocket::SocketTcp(s) => Connection::Cleartext(SocketCell::new(s), ctx.cast()),
+            }
         };
         Self::new(connection, client)
     }
@@ -966,6 +977,10 @@ impl ClientSession {
         on_connection!(self, |socket, _| socket.close(bun_uws::CloseKind::Failure));
     }
 
+    pub(crate) fn socket(&self) -> bun_uws::InternalSocket<'_> {
+        on_connection!(self, |socket, _| socket.socket)
+    }
+
     fn is_socket_lost(&self) -> bool {
         on_connection!(self, |socket, _| socket.is_closed_or_has_error())
     }
@@ -1044,7 +1059,7 @@ impl ClientSession {
         // second caller can't close the socket or give up the ref twice.
         // SAFETY: ctx back-ref is valid for the session's lifetime. This path
         // is reachable re-entrantly via HTTPContext::connect() → adopt() while
-        // connect() still holds `&mut HTTPContext<true>`, so we MUST NOT
+        // connect() still holds `&mut HTTPContext`, so we MUST NOT
         // materialise a second `&mut NewHTTPContext` from the backref —
         // unregister_h2_raw operates via raw-ptr place projection instead.
         let registry_ref =

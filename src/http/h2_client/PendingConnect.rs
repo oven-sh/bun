@@ -27,13 +27,18 @@ pub struct PendingConnect {
 }
 
 impl PendingConnect {
-    /// `client.pending_h2` borrows the result, which the context's `pending_h2_connects` has to own.
-    pub(crate) fn led_by(
+    /// `client.pending_h2` borrows the entry that this adds to a context's `pending_h2_connects`.
+    #[expect(clippy::vec_box)]
+    pub(crate) fn lead(
+        list: &mut Vec<Box<Self>>,
         client: &mut InFlightRequest,
         hostname: &[u8],
         port: u16,
         transport: Transport,
-    ) -> Box<Self> {
+    ) {
+        if !client.can_offer_h2() {
+            return;
+        }
         let ssl_config = SSLConfig::raw_ptr(client.tls_props.as_ref());
         let mut this = Box::new(Self {
             hostname: Box::<[u8]>::from(hostname),
@@ -45,7 +50,7 @@ impl PendingConnect {
             waiters: Vec::new(),
         });
         client.pending_h2 = Some(NonNull::from(&mut *this));
-        this
+        list.push(this);
     }
 
     pub(crate) fn abort_waiter(list: &mut [Box<Self>], async_http_id: u32) -> bool {

@@ -361,12 +361,6 @@ impl From<bun_zstd::ZstdError> for Error {
     }
 }
 
-impl From<bun_uws::ConnectError> for Error {
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Error::FailedToOpenSocket
-    }
-}
-
 impl From<bun_http1::Error> for Error {
     fn from(e: bun_http1::Error) -> Self {
         match e {

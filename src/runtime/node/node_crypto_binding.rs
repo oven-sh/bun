@@ -194,14 +194,8 @@ impl JobContext for RandomFillJob {
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         match this {
             RandomFillJob::Scratch { scratch, size, .. } => {
-                let size = *size;
-                // SAFETY: `rand_bytes` only writes, and fills every byte of the slice it is given.
-                unsafe {
-                    bun_core::vec::fill_spare(scratch, 0, |spare| {
-                        boringssl::rand_bytes(&mut spare[..size]);
-                        (size, ())
-                    })
-                }
+                bun_core::vec::append_with(scratch, *size, boringssl::c::rand_bytes_buf);
+                assert!(scratch.len() == *size);
             }
             RandomFillJob::InPlace { bytes } => {
                 // SAFETY: `bytes` is the ArrayBuffer `value` keeps alive;
@@ -800,16 +794,11 @@ impl JobContext for ScryptJob {
         if let Some(err) = this.err {
             let exception = if err != 0 {
                 let mut buf = [0u8; 256];
-                // SAFETY: buf is a valid writable buffer of the given length.
-                unsafe {
-                    boringssl::c::ERR_error_string_n(err, buf.as_mut_ptr().cast(), buf.len())
-                };
-                // SAFETY: ERR_error_string_n always NUL-terminates within `buf`.
-                let msg = unsafe { bun_core::ffi::cstr(buf.as_ptr().cast()) };
+                let msg = boringssl::c::error_string(err, &mut buf);
                 global
                     .err(
                         ErrorCode::CRYPTO_OPERATION_FAILED,
-                        format_args!("Scrypt failed: {}", bstr::BStr::new(msg.to_bytes())),
+                        format_args!("Scrypt failed: {}", bstr::BStr::new(msg)),
                     )
                     .to_js()
             } else {

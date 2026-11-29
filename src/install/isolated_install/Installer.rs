@@ -8,6 +8,7 @@ use bun_core::fmt::EscapeControlChars;
 use bun_core::{Environment, Global, Output};
 use bun_core::{ZStr, strings};
 use bun_paths::{self as paths, OSPath, Path};
+use bun_ptr::IntrusivePtr;
 use bun_sys::{self as sys, Fd};
 use bun_threading::{UnboundedQueue, WaitGroup, thread_pool};
 
@@ -67,7 +68,7 @@ pub struct Installer<'a> {
 
     pub(crate) store: &'a Store,
 
-    pub(crate) task_queue: UnboundedQueue<Task>, // intrusive via .next
+    pub(crate) task_queue: UnboundedQueue<Returned>,
     pub(crate) tasks: Box<[Task]>,
     /// Counts the tasks on the thread pool. `start_task` adds one, and `Task::task` removes itself
     /// when it's done.
@@ -157,7 +158,9 @@ impl<'a> Installer<'a> {
 
         task.result = Result::None;
         self.tasks_in_flight.add_one();
-        THREAD_POOL.schedule(thread_pool::Batch::from(&raw mut task.task.task));
+        // SAFETY: an entry starts once, then only after its last run left `task_queue`. `tasks` is not freed
+        // before `tasks_in_flight` is done.
+        THREAD_POOL.schedule(unsafe { thread_pool::Batch::from(&raw mut task.task.task) });
     }
 
     /// Called from main thread, for an existing project-local store entry.
@@ -948,12 +951,21 @@ pub struct Task {
     pub(crate) left_out_links: Vec<Box<[u8]>>,
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<Task>`.
-unsafe impl bun_threading::Linked for Task {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
+bun_core::intrusive_field!(Task, next: bun_threading::Link<Self>);
+
+/// From the pool thread that ran it.
+pub(crate) struct Returned(*mut Task);
+
+// SAFETY: an element of `Installer::tasks`, which is not started again before it has left the queue.
+unsafe impl IntrusivePtr for Returned {
+    type Target = Task;
+
+    fn into_raw(self) -> *mut Task {
+        self.0
+    }
+
+    unsafe fn from_raw(ptr: *mut Task) -> Self {
+        Self(ptr)
     }
 }
 
@@ -1366,7 +1378,7 @@ impl Task {
                 Result::Err(err)
             }
         };
-        installer.task_queue.push(core::ptr::NonNull::from(this));
+        installer.task_queue.push(Returned(this));
         INBOX.wake();
     }
 }
@@ -1695,7 +1707,9 @@ impl<'a> Installer<'a> {
                             };
                             backend = self.set_backend(match err.get_errno() {
                                 sys::Errno::EXDEV => InstallMethod::Copyfile,
-                                sys::Errno::EOPNOTSUPP => InstallMethod::Hardlink,
+                                sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => {
+                                    InstallMethod::Hardlink
+                                }
                                 _ => break 'backend Err(err),
                             });
                             continue 'backend;
@@ -2853,14 +2867,14 @@ pub(crate) fn remove_link(path: &ZStr) -> sys::Result<()> {
     sys::unlink(path)
 }
 
-/// EACCES/EPERM: FUSE (e.g. Android SDCARD) does not support hardlinks.
+/// EACCES/EPERM: FUSE (e.g. Android SDCARD) does not support hardlinks. ENOTSUP: nor does exFAT.
 /// Only the link itself can say that. A `mkdir` or the walk of the package fails with the same
 /// errnos, and a copy does not avoid those.
 fn needs_copy(hardlink_err: &sys::Error) -> bool {
     hardlink_err.syscall == sys::Tag::link
         && matches!(
             hardlink_err.get_errno(),
-            sys::Errno::EXDEV | sys::Errno::EACCES | sys::Errno::EPERM
+            sys::Errno::EXDEV | sys::Errno::EACCES | sys::Errno::EPERM | sys::Errno::ENOTSUP
         )
 }
 

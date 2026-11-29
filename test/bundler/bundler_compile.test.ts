@@ -517,9 +517,13 @@ describe("bundler", () => {
         import js from "./mod.js" with { type: "file" };
         import ts from "./typed.ts" with { type: "file" };
         import pkg from "./package.json" with { type: "file" };
+        import first from "./first.json" with { type: "file" };
         import { readFileSync } from "node:fs";
         if (readFileSync(json, "utf8") !== '{"a":1,"b":[2,3]}') throw new Error("readFileSync: " + readFileSync(json, "utf8"));
+        // import() reaches this path before any require() of it, so the loader dispatch is not borrowed from require state.
+        const importFirst = (await import(first)).default;
         const out = {
+          importFirst,
           require: require(json),
           import: (await import(json)).default,
           toml: require(toml),
@@ -531,6 +535,7 @@ describe("bundler", () => {
         console.log(JSON.stringify(out));
       `,
       "/data.json": '{"a":1,"b":[2,3]}',
+      "/first.json": '{"c":3}',
       "/config.toml": "name = 'bun'\n[nested]\nx = 1\n",
       "/note.txt": "plain text",
       "/mod.js": "module.exports = { value: 1 + 1 };",
@@ -539,6 +544,7 @@ describe("bundler", () => {
     },
     run: {
       stdout: JSON.stringify({
+        importFirst: { c: 3 },
         require: { a: 1, b: [2, 3] },
         import: { a: 1, b: [2, 3] },
         toml: { name: "bun", nested: { x: 1 } },

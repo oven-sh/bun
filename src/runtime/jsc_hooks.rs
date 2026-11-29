@@ -3314,7 +3314,7 @@ fn get_loader_and_virtual_source<'a>(
                 .find_at_source_path(path.text)
                 .or_else(|| graph.find_asset_under_root(path.text))
                 // An embedded file the builtin-module probe declined (it serves only JS chunks): its bytes come from the graph, never from the disk.
-                .or_else(|| graph.find_ref(path.text))
+                .or_else(|| graph.find_library(path.text))
         })
     {
         // An executable compiled in place serves an embedded file that is no longer on disk, on every load of the module.

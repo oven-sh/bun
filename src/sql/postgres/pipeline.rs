@@ -312,6 +312,12 @@ impl<R, E, C> Pipeline<R, E, C> {
         self.written != 0
     }
 
+    /// The server has a request that its ReadyForQuery has not ended.
+    pub fn awaits_reply(&self) -> bool {
+        let head = self.queue.front();
+        head.is_some_and(|head| !matches!(head.stage, Stage::Queued))
+    }
+
     /// Also while a request that user code has seen rejected can still change it.
     pub fn in_transaction(&self) -> bool {
         self.transaction_status != b'I' || self.head().is_ok_and(Entry::is_rejected)

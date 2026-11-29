@@ -220,13 +220,13 @@ impl PostgresSQLConnection {
         }
     }
 
-    /// Without a Terminate the server counts an abandoned session. Only an idle session can take one:
-    /// behind a request or unsent bytes it would be a frame the server never reaches, or half of one.
+    /// Without a Terminate the server counts an abandoned session. Only a session that the server has
+    /// nothing to answer on can take one: behind a request or unsent bytes the server never reaches it.
     fn terminate(&self) {
         let socket = self.socket.get();
         if self.is_ready()
             && matches!(self.writer.get(), Writer::Idle)
-            && !self.pipeline.get().is_busy()
+            && !self.pipeline.get().awaits_reply()
             && self.write_buffer.get().is_empty()
             && !self.flags.get().contains(ConnectionFlags::HAS_BACKPRESSURE)
             && !socket.is_closed()

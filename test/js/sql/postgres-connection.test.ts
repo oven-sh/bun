@@ -1186,6 +1186,29 @@ describe.concurrent("Terminate", () => {
     expect(await result).toMatchObject({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
   });
 
+  // Until the server closes the connection of a CancelRequest, the session writes no query: the request could stop it.
+  test.each([
+    ["nothing", false],
+    ["a query that is not written", true],
+  ])("is written while a CancelRequest is on its way, with %s behind it", async (_, queued) => {
+    await using server = await cancelServer({ second: "stays open" });
+    await using sql = new SQL(server.url, { max: 1 });
+    const query = sql`select pg_sleep(10)`.execute();
+    const result = settled(query);
+    await server.batch(1);
+    query.cancel();
+    await server.request();
+    server.reply(pgErrorResponse(canceled), pgReadyForQuery());
+    expect(await result).toEqual(canceledError);
+
+    const behind = queued ? settled(sql`select 'behind'`.execute()) : undefined;
+    await server.fence();
+    await sql.close({ timeout: 0 });
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDBESX");
+    if (behind) expect(await behind).toMatchObject({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+  });
+
   test.each<[string, (server: Awaited<ReturnType<typeof cancelServer>>) => void]>([
     ["hangs up", server => void server.sockets[0].end()],
     ["sends a FATAL error", server => server.reply(pgErrorResponse(adminShutdown))],

@@ -12,6 +12,7 @@ use core::ptr;
 
 use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
 
+use crate::abort_signal::WebCore__AbortSignal__addListener;
 use crate::virtual_machine::SweepResult;
 use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, VirtualMachineRef};
 
@@ -128,8 +129,8 @@ impl Drop for ScriptTimer {
     }
 }
 
-impl Default for ScriptExecutionContext {
-    fn default() -> Self {
+impl ScriptExecutionContext {
+    fn new() -> Self {
         Self {
             id: JsCell::new(ContextId::default()),
             head: JsCell::new(ptr::null_mut()),
@@ -141,9 +142,7 @@ impl Default for ScriptExecutionContext {
             timers: JsCell::new(Default::default()),
         }
     }
-}
 
-impl ScriptExecutionContext {
     #[inline]
     pub fn id(&self) -> ContextId {
         *self.id.get()
@@ -153,7 +152,7 @@ impl ScriptExecutionContext {
     /// Its identifier is the first global's ([`bind`](Self::bind)), which does not change: the
     /// globals `bun test --isolate` makes inherit it.
     pub(crate) fn root() -> Self {
-        Self::default()
+        Self::new()
     }
 
     /// Once, when the VM's first global has been made.
@@ -163,14 +162,14 @@ impl ScriptExecutionContext {
 
     /// `VirtualMachine::dead_context`: stopped from the start.
     pub(crate) fn dead() -> Self {
-        let context = Self::default();
+        let context = Self::new();
         context.id.set(ContextId::DEAD);
         context.stopped.set(true);
         context
     }
 
     pub(crate) fn for_graph(id: ContextId, dom_context: *mut core::ffi::c_void) -> Self {
-        let context = Self::default();
+        let context = Self::new();
         context.id.set(id);
         context.dom_context.set(dom_context);
         context
@@ -267,7 +266,7 @@ impl ScriptExecutionContext {
 
     /// The groups client sockets opened by a graph context's script join.
     pub(crate) fn socket_groups(&self) -> &crate::rare_data::SocketGroups {
-        self.socket_groups.get_or_init(Default::default)
+        (self.socket_groups).get_or_init(|| Box::new(crate::rare_data::SocketGroups::new()))
     }
 
     /// # Safety
@@ -426,15 +425,15 @@ impl AbortHandle {
         handle.unfollow();
         let raw = signal.get();
         handle.signal.set(Some(signal));
-        // `AbortSignal` is an `opaque_ffi!` handle; the ref just stored keeps it live.
-        let signal = AbortSignal::opaque_ref(raw);
-        signal.add_listener(this.cast(), Self::signal_fired);
+        // SAFETY: the ref just stored keeps `raw` live, and C++ does not touch it after a callback that dropped the ref.
+        // The listener is removed (`unfollow`) before the handle moves or drops.
+        unsafe { WebCore__AbortSignal__addListener(raw, this.cast(), Self::signal_fired) };
     }
 
-    extern "C" fn signal_fired(this: *mut core::ffi::c_void, reason: JSValue) {
+    /// SAFETY: `this` is a handle as [`follow`](Self::follow) takes it.
+    unsafe extern "C" fn signal_fired(this: *mut core::ffi::c_void, reason: JSValue) {
         let this = this.cast::<AbortHandle>();
-        // SAFETY: registered in `follow` with the handle's address; the
-        // listener is removed (`unfollow`) before the handle moves or drops.
+        // SAFETY: fn contract.
         unsafe { ((*this).on_abort)(this, AbortCause::Signal(reason)) }
     }
 

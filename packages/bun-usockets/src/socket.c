@@ -111,7 +111,7 @@ __attribute__((always_inline)) void us_socket_timeout(struct us_socket_t *s, uns
 }
 
 void us_connecting_socket_timeout(struct us_connecting_socket_t *c, unsigned int seconds) {
-    if (seconds) {
+    if (seconds && c->group) {
         c->timeout = ((unsigned int)c->group->timestamp + ((seconds + 3) >> 2)) % 240;
     } else {
         c->timeout = 255;
@@ -127,7 +127,7 @@ __attribute__((always_inline)) void us_socket_long_timeout(struct us_socket_t *s
 }
 
 void us_connecting_socket_long_timeout(struct us_connecting_socket_t *c, unsigned int minutes) {
-    if (minutes) {
+    if (minutes && c->group) {
         c->long_timeout = ((unsigned int)c->group->long_timestamp + minutes) % 240;
     } else {
         c->long_timeout = 255;
@@ -740,7 +740,13 @@ int us_socket_ipc_write_fd(struct us_socket_t *s, const char *data, int length, 
     int sent = bsd_sendmsg(us_poll_fd(&s->p), &msg, 0);
 
     if (sent < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+        int is_full = errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS;
+#ifdef __APPLE__
+        /* The descriptor has to fit in the socket's buffer in one piece. If the reader is behind and it does not, macOS
+           says EMSGSIZE where Linux says EAGAIN. On Linux EMSGSIZE never passes, so a retry there would not end. */
+        is_full = is_full || errno == EMSGSIZE;
+#endif
+        if (is_full) {
             s->flags.last_write_failed = 1;
             us_poll_change(&s->p, s->group->loop, LIBUS_SOCKET_READABLE | LIBUS_SOCKET_WRITABLE);
             return 0;
@@ -822,7 +828,6 @@ unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, const 
 {
     // This function is manual inlining + modification of
     //      us_socket_remote_address
-    //      AsyncSocket::getRemoteAddress
     // To get { ip, port, is_ipv6 } for Bun.serve().requestIP()
     struct bsd_addr_t addr;
     if (bsd_remote_addr(us_poll_fd(&s->p), &addr)) {

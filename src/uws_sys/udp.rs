@@ -1,8 +1,10 @@
 use core::ffi::{c_char, c_int, c_uint, c_ushort, c_void};
+use core::ops::Range;
+use core::ptr::NonNull;
 
 use bun_core::ZStr;
 
-use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop};
+use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop, thunk};
 // `sockaddr_storage` is not in `libc` on Windows; route through the leaf
 // ws2_32 shim there. Both definitions are 128-byte 8-aligned POD.
 #[cfg(windows)]
@@ -15,10 +17,30 @@ bun_opaque::opaque_ffi! {
     pub struct Socket;
 }
 
+/// Closed on drop, which runs its close callback.
+pub struct OwnedSocket(NonNull<Socket>);
+
+impl OwnedSocket {
+    pub fn as_ptr(&self) -> *mut Socket {
+        self.0.as_ptr()
+    }
+
+    /// For the close callback: the loop closes a socket that has failed.
+    pub fn into_raw(self) -> *mut Socket {
+        core::mem::ManuallyDrop::new(self).as_ptr()
+    }
+}
+
+impl Drop for OwnedSocket {
+    fn drop(&mut self) {
+        us_udp_socket_close(Socket::opaque_mut(self.as_ptr()))
+    }
+}
+
 impl Socket {
-    pub fn create(
+    pub fn create<H: Fn(*mut Socket, Packets<'_>) + Copy + 'static>(
         loop_: &'static Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
+        _data_cb: H,
         drain_cb: extern "C" fn(*mut Socket),
         close_cb: extern "C" fn(*mut Socket),
         recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
@@ -27,13 +49,13 @@ impl Socket {
         options: c_int,
         err: Option<&mut c_int>,
         user_data: *mut c_void,
-    ) -> *mut Socket {
+    ) -> Option<OwnedSocket> {
         // SAFETY: thin wrapper over us_create_udp_socket; all pointer args are
         // forwarded as-is from the caller, who upholds uSockets' contract.
-        unsafe {
+        let socket = unsafe {
             us_create_udp_socket(
                 loop_,
-                data_cb,
+                on_data::<H>,
                 drain_cb,
                 close_cb,
                 recv_error_cb,
@@ -46,14 +68,15 @@ impl Socket {
                 },
                 user_data,
             )
-        }
+        };
+        NonNull::new(socket).map(OwnedSocket)
     }
 
     /// Adopts an already created (and usually bound) UDP socket descriptor
     /// instead of creating a new one. See `us_create_udp_socket_from_fd`.
-    pub fn create_from_fd(
+    pub fn create_from_fd<H: Fn(*mut Socket, Packets<'_>) + Copy + 'static>(
         loop_: &'static Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
+        _data_cb: H,
         drain_cb: extern "C" fn(*mut Socket),
         close_cb: extern "C" fn(*mut Socket),
         recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
@@ -61,7 +84,7 @@ impl Socket {
         shared: bool,
         err: Option<&mut c_int>,
         user_data: *mut c_void,
-    ) -> *mut Socket {
+    ) -> Option<OwnedSocket> {
         #[cfg(not(windows))]
         let fd_native: LIBUS_SOCKET_DESCRIPTOR = fd;
         #[cfg(windows)]
@@ -69,10 +92,10 @@ impl Socket {
         // SAFETY: thin wrapper over us_create_udp_socket_from_fd; all pointer
         // args are forwarded as-is from the caller, who upholds uSockets'
         // contract.
-        unsafe {
+        let socket = unsafe {
             us_create_udp_socket_from_fd(
                 loop_,
-                data_cb,
+                on_data::<H>,
                 drain_cb,
                 close_cb,
                 recv_error_cb,
@@ -81,7 +104,8 @@ impl Socket {
                 err.map_or(core::ptr::null_mut(), core::ptr::from_mut),
                 user_data,
             )
-        }
+        };
+        NonNull::new(socket).map(OwnedSocket)
     }
 
     pub fn send(
@@ -120,10 +144,6 @@ impl Socket {
     pub fn remote_ip(&mut self, buf: *mut u8, length: &mut i32) {
         // SAFETY: buf must point to at least *length bytes; thin FFI passthrough.
         unsafe { us_udp_socket_remote_ip(self, buf, length) }
-    }
-
-    pub fn close(&mut self) {
-        us_udp_socket_close(self)
     }
 
     pub fn connect(&mut self, hostname: &ZStr, port: c_uint) -> c_int {
@@ -200,7 +220,7 @@ impl Socket {
 unsafe extern "C" {
     fn us_create_udp_socket(
         loop_: &Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
+        data_cb: extern "C" fn(*mut Socket, &PacketBuffer, c_int),
         drain_cb: extern "C" fn(*mut Socket),
         close_cb: extern "C" fn(*mut Socket),
         recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
@@ -234,7 +254,7 @@ unsafe extern "C" {
     safe fn us_udp_socket_fd(socket: &mut Socket) -> LIBUS_SOCKET_DESCRIPTOR;
     fn us_create_udp_socket_from_fd(
         loop_: &Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
+        data_cb: extern "C" fn(*mut Socket, &PacketBuffer, c_int),
         drain_cb: extern "C" fn(*mut Socket),
         close_cb: extern "C" fn(*mut Socket),
         recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
@@ -299,44 +319,67 @@ pub mod raw {
 
 bun_opaque::opaque_ffi! {
     /// Opaque uSockets UDP packet buffer (`us_udp_packet_buffer_t`).
-    pub struct PacketBuffer;
+    struct PacketBuffer;
 }
 
-impl PacketBuffer {
-    pub fn get_peer(&mut self, index: c_int) -> &mut sockaddr_storage {
-        // SAFETY: uSockets guarantees a non-null, properly-aligned peer pointer for
-        // indices < packet count. The returned storage lives inside the C-owned packet
-        // buffer, which is exclusively loaned to the data callback for its duration; no
-        // other Rust or C path holds a reference to it. The reborrow of `&mut self`
-        // ties the returned lifetime to this handle, so the borrow checker prevents
-        // obtaining a second overlapping `&mut` via `get_peer`/`get_payload`.
-        unsafe { &mut *us_udp_packet_buffer_peer(self, index) }
+extern "C" fn on_data<H: Fn(*mut Socket, Packets<'_>) + Copy + 'static>(
+    socket: *mut Socket,
+    buf: &PacketBuffer,
+    count: c_int,
+) {
+    let indices = 0..count;
+    thunk::zst::<H>()(socket, Packets { buf, indices });
+}
+
+/// The packets of one read, lent to the data callback.
+pub struct Packets<'a> {
+    buf: &'a PacketBuffer,
+    indices: Range<c_int>,
+}
+
+impl<'a> Iterator for Packets<'a> {
+    type Item = Packet<'a>;
+
+    fn next(&mut self) -> Option<Packet<'a>> {
+        let buf = self.buf;
+        self.indices.next().map(|index| Packet { buf, index })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Packet<'a> {
+    buf: &'a PacketBuffer,
+    index: c_int,
+}
+
+impl<'a> Packet<'a> {
+    /// On Windows the bytes past the address are uninitialized: the storage must not be copied.
+    pub fn peer(self) -> &'a sockaddr_storage {
+        // SAFETY: `index` is below the count that came with `buf`. The address is a part of `buf`,
+        // which only the frame that calls `on_data` has.
+        unsafe { &*us_udp_packet_buffer_peer(self.buf, self.index) }
     }
 
-    pub fn get_payload(&mut self, index: c_int) -> &mut [u8] {
-        // SAFETY: for `index < packet_count`, uSockets returns a non-null
-        // pointer to `len` initialized bytes inside the C-owned packet buffer,
-        // exclusively loaned to the data callback for its duration. The
-        // returned borrow is tied to `&mut self`, so the borrow checker
-        // prevents overlapping `&mut` via `get_peer`/`get_payload`.
+    /// In the loop's receive buffer, which the next read on the loop refills.
+    pub fn payload(self) -> &'a [u8] {
+        // SAFETY: `index` is below the count that came with `buf`, so the read wrote `len` bytes there.
+        // Only convention keeps a nested tick or `read_now` from writing under the borrow.
         unsafe {
-            let payload = us_udp_packet_buffer_payload(self, index);
-            let len = us_udp_packet_buffer_payload_length(self, index);
-            core::slice::from_raw_parts_mut(payload, usize::try_from(len).expect("int cast"))
+            let payload = us_udp_packet_buffer_payload(self.buf, self.index);
+            let len = us_udp_packet_buffer_payload_length(self.buf, self.index);
+            core::slice::from_raw_parts(payload, usize::try_from(len).expect("int cast"))
         }
     }
 
-    pub fn get_truncated(&mut self, index: c_int) -> bool {
-        us_udp_packet_buffer_truncated(self, index) != 0
+    pub fn is_truncated(self) -> bool {
+        // SAFETY: `index` is below the count that came with `buf`.
+        unsafe { us_udp_packet_buffer_truncated(self.buf, self.index) != 0 }
     }
 }
 
 unsafe extern "C" {
-    safe fn us_udp_packet_buffer_peer(
-        buf: &mut PacketBuffer,
-        index: c_int,
-    ) -> *mut sockaddr_storage;
-    safe fn us_udp_packet_buffer_payload(buf: &mut PacketBuffer, index: c_int) -> *mut u8;
-    safe fn us_udp_packet_buffer_payload_length(buf: &mut PacketBuffer, index: c_int) -> c_int;
-    safe fn us_udp_packet_buffer_truncated(buf: &mut PacketBuffer, index: c_int) -> c_int;
+    fn us_udp_packet_buffer_peer(buf: &PacketBuffer, index: c_int) -> *const sockaddr_storage;
+    fn us_udp_packet_buffer_payload(buf: &PacketBuffer, index: c_int) -> *const u8;
+    fn us_udp_packet_buffer_payload_length(buf: &PacketBuffer, index: c_int) -> c_int;
+    fn us_udp_packet_buffer_truncated(buf: &PacketBuffer, index: c_int) -> c_int;
 }

@@ -12,11 +12,10 @@ use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
 };
 
-use bun_lsquic_sys as lsquic;
+use bun_lsquic_sys::{self as lsquic, PathAddr};
 
 use super::callbacks;
 use super::endpoint::{Engine, MS_PER_SEC, QuicEndpoint, alloc_exposed_array_buffer};
-use super::ffi::lsquic_callback;
 use super::now_ns;
 use super::tls;
 
@@ -98,87 +97,30 @@ const IDX_STATS_SESSION_PKT_LOST: usize = 30;
 const IDX_STATS_SESSION_BYTES_RECV: usize = 31;
 const IDX_STATS_SESSION_PING_RECV: usize = 33;
 
-/// `sizeof(struct sockaddr_in)` / `sizeof(struct sockaddr_in6)` — the
-/// StoredAddr backing size and the family-dependent valid prefix.
-pub(super) const SOCKADDR_IN_LEN: usize = 16;
-pub(super) const SOCKADDR_IN6_LEN: usize = 28;
-
-/// A copied sockaddr — the bytes are an in-place `sockaddr_in[6]` so the same
-/// pointer works for both lsquic (`struct sockaddr*`) and the uSockets UDP
-/// send. Both read `sockaddr_in6`'s 2- and 4-byte fields through that pointer,
-/// so the buffer must carry sockaddr alignment, not `[u8; N]`'s align-1.
-#[repr(C, align(8))]
-#[derive(Copy, Clone)]
-pub(crate) struct StoredAddr {
-    bytes: [u8; SOCKADDR_IN6_LEN],
-    len: u8,
-}
-
-impl Default for StoredAddr {
-    fn default() -> Self {
-        Self {
-            bytes: [0; SOCKADDR_IN6_LEN],
-            len: 0,
+impl From<&crate::socket::socket_address::sockaddr> for PathAddr {
+    fn from(addr: &crate::socket::socket_address::sockaddr) -> Self {
+        match (addr.as_sin(), addr.as_sin6()) {
+            (Some(&sin), _) => sin.into(),
+            (_, Some(&sin6)) => sin6.into(),
+            _ => Self::default(),
         }
     }
 }
 
-impl StoredAddr {
-    pub(super) fn from_raw(ptr: *const u8, len: usize) -> Self {
-        let mut out = Self::default();
-        let n = len.min(out.bytes.len());
-        if !ptr.is_null() && n > 0 {
-            // SAFETY: caller guarantees `ptr[..len]` is a live sockaddr.
-            unsafe { core::ptr::copy_nonoverlapping(ptr, out.bytes.as_mut_ptr(), n) };
-            out.len = n as u8;
-        }
-        out
-    }
-    pub(super) fn from_socket_address(addr: &crate::socket::SocketAddress) -> Self {
-        Self::from_raw(
-            core::ptr::from_ref(&addr._addr).cast::<u8>(),
-            addr.socklen() as usize,
-        )
-    }
-    pub(super) fn as_ptr(&self) -> *const u8 {
-        self.bytes.as_ptr()
-    }
-    pub(super) fn decode(&self) -> Option<(u16, u16, &[u8])> {
-        use crate::socket::socket_address::inet;
-        if self.len == 0 {
-            return None;
-        }
-        // Platform-aware family read: BSD-style sockaddr stores `sa_len` in
-        // byte 0 and `sa_family` (u8) in byte 1; Linux/Windows store
-        // `sa_family` as a u16 at byte 0.
-        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "ios"))]
-        let family = self.bytes[1] as u16;
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "ios")))]
-        let family = u16::from_ne_bytes([self.bytes[0], self.bytes[1]]);
-        let port = u16::from_be_bytes([self.bytes[2], self.bytes[3]]);
-        if family == inet::AF_INET as u16 && self.len as usize >= SOCKADDR_IN_LEN {
-            Some((family, port, &self.bytes[4..8]))
-        } else if family == inet::AF_INET6 as u16 && self.len as usize >= SOCKADDR_IN6_LEN {
-            Some((family, port, &self.bytes[8..24]))
-        } else {
-            None
-        }
-    }
-    pub(super) fn to_js_socket_address(&self, global: &JSGlobalObject) -> JSValue {
-        use crate::socket::SocketAddress;
-        use crate::socket::socket_address::inet;
-        let Some((family, port, addr)) = self.decode() else {
-            return JSValue::UNDEFINED;
-        };
-        let socket_address = if family == inet::AF_INET as u16 {
-            SocketAddress::init_ipv4([addr[0], addr[1], addr[2], addr[3]], port)
-        } else {
-            let mut ip = [0u8; 16];
-            ip.copy_from_slice(addr);
-            SocketAddress::init_ipv6(ip, port, 0, 0)
-        };
-        socket_address.to_js(global)
-    }
+pub(super) fn to_js_socket_address(addr: &PathAddr, global: &JSGlobalObject) -> JSValue {
+    use crate::socket::SocketAddress;
+    use crate::socket::socket_address::inet;
+    let Some((family, port, addr)) = addr.decode() else {
+        return JSValue::UNDEFINED;
+    };
+    let socket_address = if family == inet::AF_INET as u16 {
+        SocketAddress::init_ipv4([addr[0], addr[1], addr[2], addr[3]], port)
+    } else {
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(addr);
+        SocketAddress::init_ipv6(ip, port, 0, 0)
+    };
+    socket_address.to_js(global)
 }
 
 /// Mirrors Node's `Session::State` (`SESSION_STATE` in session.cc). The
@@ -263,8 +205,7 @@ pub(super) struct HskSnapshot {
 
 pub(super) struct DeferredAbort {
     /// The raw lsquic stream — alive until the conn dies (entries are
-    /// cleared first) and only ever passed back to lsquic, never
-    /// dereferenced here.
+    /// cleared first) and only ever passed back to lsquic.
     ls: *mut lsquic::lsquic_stream,
     reset: Option<u64>,
     stop: Option<u64>,
@@ -346,10 +287,10 @@ pub(super) enum SessionEvent {
     PathValidation {
         validated: bool,
         preferred: bool,
-        new_local: StoredAddr,
-        new_remote: StoredAddr,
-        old_local: StoredAddr,
-        old_remote: StoredAddr,
+        new_local: PathAddr,
+        new_remote: PathAddr,
+        old_local: PathAddr,
+        old_remote: PathAddr,
     },
 }
 
@@ -368,8 +309,8 @@ pub(crate) struct QuicSession {
     endpoint_js: JsCell<Option<Strong>>,
     /// `None` for a version negotiation probe, which never handshakes.
     engine: Option<Rc<Engine>>,
-    local_addr: Cell<StoredAddr>,
-    pub(super) remote_addr: Cell<StoredAddr>,
+    local_addr: Cell<PathAddr>,
+    pub(super) remote_addr: Cell<PathAddr>,
     /// Borrowed views into JSC-owned ArrayBuffers (see endpoint.rs `state`).
     state: Cell<*mut SessionState>,
     stats: Cell<*mut u64>,
@@ -429,8 +370,8 @@ impl QuicSession {
             endpoint: Cell::new(null_mut()),
             endpoint_js: JsCell::new(None),
             engine,
-            local_addr: Cell::new(StoredAddr::default()),
-            remote_addr: Cell::new(StoredAddr::default()),
+            local_addr: Cell::new(PathAddr::default()),
+            remote_addr: Cell::new(PathAddr::default()),
             state: Cell::new(null_mut()),
             stats: Cell::new(null_mut()),
             events: JsCell::new(Vec::new()),
@@ -580,14 +521,9 @@ impl QuicSession {
         }
     }
 
-    /// `addrs` is the `(local, peer)` pair of a live conn.
-    pub(super) fn cache_sockaddrs(&self, addrs: Option<(*const c_void, *const c_void)>) {
-        if let Some((local, peer)) = addrs {
-            self.local_addr
-                .set(StoredAddr::from_raw(local.cast(), SOCKADDR_IN6_LEN));
-            self.remote_addr
-                .set(StoredAddr::from_raw(peer.cast(), SOCKADDR_IN6_LEN));
-        }
+    pub(super) fn cache_sockaddrs(&self, (local, peer): (PathAddr, PathAddr)) {
+        self.local_addr.set(local);
+        self.remote_addr.set(peer);
     }
 
     fn state_mut(&self) -> *mut SessionState {
@@ -719,9 +655,7 @@ impl QuicSession {
         for e in entries {
             // SAFETY: entries are cleared before the conn (and thus its
             // streams) is freed, so `ls` is a live lsquic stream.
-            let Some(s) = (unsafe { lsquic::Stream::from_raw(e.ls) }) else {
-                continue;
-            };
+            let s = unsafe { lsquic::Stream::from_ref(&*e.ls) };
             if e.marker != marker {
                 // Node parity — the queued frames are dropped.
                 s.shutdown_internal();
@@ -900,7 +834,7 @@ impl QuicSession {
         }
     }
 
-    pub(super) fn process_events(&self, global: &JSGlobalObject) {
+    pub(super) fn process_events(&self, global: &JSGlobalObject, mut defer_closes: bool) {
         self.refresh_conn_stats();
         // Every callback below can run user JS that destroys this session
         // (dropping the wrapper Strong) and can trigger GC, so hold a Strong
@@ -910,7 +844,6 @@ impl QuicSession {
         // node leaves a microtask window between a session's lifecycle events
         // and its close; the loop driver can batch a whole exchange into one
         // pass, so a Closed behind other dispatch is deferred one turn.
-        let mut dispatched_js = false;
         loop {
             let Some(event) = self.events.with_mut(|e| {
                 if e.is_empty() {
@@ -921,18 +854,14 @@ impl QuicSession {
             }) else {
                 break;
             };
-            let endpoint = self.endpoint.get();
-            // SAFETY: teardown clears `endpoint` before the endpoint can die.
-            let defer_closes = !endpoint.is_null() && unsafe { (*endpoint).defer_closes.get() };
-            if (dispatched_js || defer_closes)
-                && matches!(event, SessionEvent::Closed | SessionEvent::GoawayReceived)
+            if defer_closes && matches!(event, SessionEvent::Closed | SessionEvent::GoawayReceived)
             {
                 self.events.with_mut(|e| e.insert(0, event));
                 self.schedule_process();
                 break;
             }
             if !matches!(event, SessionEvent::PeerClose { .. } | SessionEvent::Closed) {
-                dispatched_js = true;
+                defer_closes = true;
             }
             if self.destroyed.get() {
                 break;
@@ -1068,7 +997,7 @@ impl QuicSession {
                     global,
                     "onSessionNewToken",
                     self.handle(),
-                    &[buf, self.remote_addr.get().to_js_socket_address(global)],
+                    &[buf, to_js_socket_address(&self.remote_addr.get(), global)],
                 );
             }
             SessionEvent::Keylog(line) => {
@@ -1303,8 +1232,8 @@ impl QuicSession {
                 // migrated to the preferred address.
                 let (old_local_js, old_remote_js, preferred_js) = if self.is_server() {
                     (
-                        old_local.to_js_socket_address(global),
-                        old_remote.to_js_socket_address(global),
+                        to_js_socket_address(&old_local, global),
+                        to_js_socket_address(&old_remote, global),
                         JSValue::UNDEFINED,
                     )
                 } else {
@@ -1320,8 +1249,8 @@ impl QuicSession {
                     self.handle(),
                     &[
                         result_js,
-                        new_local.to_js_socket_address(global),
-                        new_remote.to_js_socket_address(global),
+                        to_js_socket_address(&new_local, global),
+                        to_js_socket_address(&new_remote, global),
                         old_local_js,
                         old_remote_js,
                         preferred_js,
@@ -1643,17 +1572,18 @@ impl QuicSession {
         // Each `teardown` can run user JS that destroys a later entry and
         // lets GC free it mid-loop; the taken Vec is not a GC root, so
         // root every wrapper up front.
-        let _roots: Vec<Strong> = streams
-            .iter()
-            .map(|&(_, qs)| {
+        let rooted: Vec<_> = streams
+            .into_iter()
+            .map(|(_, qs)| {
                 // SAFETY: entries are live here -- a stream is only downgraded
                 // after `remove_stream` drops it from `self.streams`.
-                Strong::create(unsafe { (*qs).handle() }, _global)
+                // The reference is kept next to the root that holds the stream from here on.
+                let qs = unsafe { &*qs };
+                (Strong::create(qs.handle(), _global), qs)
             })
             .collect();
-        for (_, qs) in streams {
-            // SAFETY: rooted by `_roots` above; teardown is idempotent.
-            unsafe { (*qs).teardown(_global) };
+        for (_, qs) in &rooted {
+            qs.teardown(_global);
         }
         self.pending_local_bidi.with_mut(VecDeque::clear);
         self.pending_local_uni.with_mut(VecDeque::clear);
@@ -1681,10 +1611,10 @@ impl QuicSession {
     }
 
     pub(crate) fn get_remote_address(&self, cx: &mut JsScope<'_>) -> JSValue {
-        self.remote_addr.get().to_js_socket_address(cx.global())
+        to_js_socket_address(&self.remote_addr.get(), cx.global())
     }
     pub(crate) fn get_local_address(&self, cx: &mut JsScope<'_>) -> JSValue {
-        self.local_addr.get().to_js_socket_address(cx.global())
+        to_js_socket_address(&self.local_addr.get(), cx.global())
     }
     fn parse_close_options(
         &self,
@@ -2197,20 +2127,16 @@ impl QuicSession {
     }
 
     /// Replaces `on_conn_closed` after `QuicEndpoint::detach_for_finalize`.
-    pub(super) unsafe extern "C" fn on_closed_detached(ctx: *mut c_void) {
-        // SAFETY: `Drop` nulls the lsquic ctx, so a non-null ctx is live.
+    /// SAFETY: as `on_conn_closed`.
+    pub(super) unsafe extern "C" fn on_closed_detached(&self) {
         // `endpoint` and `streams` may be freed, so only touch `conn`.
-        if let Some(session) = unsafe { super::ffi::ctx_ref::<QuicSession>(ctx) } {
-            session.conn.set(None);
-        }
+        self.conn.set(None);
     }
 
     /// Replaces `on_mini_conn_failed` after `QuicEndpoint::detach_for_finalize`.
-    pub(super) unsafe extern "C" fn on_mini_conn_failed_detached(ctx: *mut c_void, _code: u64) {
-        // SAFETY: as in `on_closed_detached`.
-        if let Some(session) = unsafe { super::ffi::ctx_ref::<QuicSession>(ctx) } {
-            session.mini_conn.set(None);
-        }
+    /// SAFETY: as `on_mini_conn_failed`.
+    pub(super) unsafe extern "C" fn on_mini_conn_failed_detached(&self, _code: u64) {
+        self.mini_conn.set(None);
     }
 }
 
@@ -2226,40 +2152,47 @@ impl Drop for QuicSession {
     }
 }
 
-lsquic_callback! {
-    pub(super) fn on_new_mini_conn(
-        endpoint: &QuicEndpoint,
-        c: *mut lsquic::lsquic_conn,
-    ) -> *mut c_void = null_mut(); {
-        // SAFETY: `c` is the mini conn lsquic just created.
-        let Some(conn) = (unsafe { lsquic::MiniConn::from_raw(c) }) else {
-            return null_mut();
-        };
-        endpoint.on_new_mini_conn(conn).cast()
-    }
+/// SAFETY: `c` is a mini conn. lsquic makes the result its ctx, and promotes `c` or calls `on_mini_conn_failed` before it frees it.
+pub(super) unsafe extern "C" fn on_new_mini_conn(
+    endpoint: Option<&QuicEndpoint>,
+    c: &lsquic::lsquic_conn,
+) -> *mut QuicSession {
+    let Some(endpoint) = endpoint else {
+        return null_mut();
+    };
+    // SAFETY: the copy a session keeps is cleared before lsquic frees the conn
+    // (`bind_conn`, `on_mini_conn_failed`, `on_mini_conn_failed_detached`, `teardown`).
+    endpoint.on_new_mini_conn(unsafe { lsquic::MiniConn::from_ref(c) })
+}
 
-    pub(super) fn on_new_conn(
-        endpoint: &QuicEndpoint,
-        c: *mut lsquic::lsquic_conn,
-    ) -> *mut c_void = null_mut(); {
-        // SAFETY: `c` is the live conn lsquic just created. The copy a session keeps is cleared
-        // before lsquic frees the conn (`on_conn_closed`, `on_closed_detached`, `teardown`).
-        let Some(conn) = (unsafe { lsquic::Conn::from_raw(c) }) else {
-            return null_mut();
-        };
-        endpoint.on_new_conn(conn).cast()
-    }
+/// SAFETY: `c` is a full conn. lsquic makes the result its ctx, and calls `on_conn_closed` before it frees `c`.
+pub(super) unsafe extern "C" fn on_new_conn(
+    endpoint: Option<&QuicEndpoint>,
+    c: &lsquic::lsquic_conn,
+) -> *mut QuicSession {
+    let Some(endpoint) = endpoint else {
+        return null_mut();
+    };
+    // SAFETY: `c` is the full conn lsquic just created. The copy a session keeps is cleared
+    // before lsquic frees the conn (`on_conn_closed`, `on_closed_detached`, `teardown`).
+    let conn = unsafe { lsquic::Conn::from_ref(c) };
+    let ctx = lsquic::lsquic_conn_get_ctx(c).cast::<QuicSession>();
+    // SAFETY: the ctx of a conn is null or its session.
+    endpoint.on_new_conn(conn, unsafe { ctx.as_ref() });
+    ctx
+}
 
-    /// lsquic frees the mini conn after this returns.
-    pub(super) fn on_mini_conn_failed(session: &QuicSession, error_code: u64) {
+impl QuicSession {
+    /// SAFETY: lsquic has taken the ctx off the mini conn, which it frees after this returns.
+    pub(super) unsafe extern "C" fn on_mini_conn_failed(&self, error_code: u64) {
         /// CRYPTO_ERROR base (RFC 9001 §4.8) + TLS no_application_protocol(120).
         const CRYPTO_ERROR_NO_APPLICATION_PROTOCOL: u64 = 0x0100 + 120;
         /// Set if the peer sent CONNECTION_CLOSE. The low bits are its code (connection-close-pns.patch).
         const PEER_CLOSE_BIT: u64 = 1 << 63;
-        debug_assert!(session.mini_conn.get().is_some());
-        session.mini_conn.set(None);
-        if !session.announced.get() {
-            session.discard();
+        debug_assert!(self.mini_conn.get().is_some());
+        self.mini_conn.set(None);
+        if !self.announced.get() {
+            self.discard();
             return;
         }
         let (code, reason): (u64, &[u8]) = if error_code & PEER_CLOSE_BIT != 0 {
@@ -2273,33 +2206,33 @@ lsquic_callback! {
         } else {
             (error_code, b"handshake failed")
         };
-        session.push_event(SessionEvent::PeerClose {
+        self.push_event(SessionEvent::PeerClose {
             app_error: false,
             code,
             reason: reason.to_vec(),
         });
-        session.push_event(SessionEvent::Closed);
-        session.schedule_process();
+        self.push_event(SessionEvent::Closed);
+        self.schedule_process();
     }
 
-    pub(super) fn on_goaway_received(session: &QuicSession) {
-        session.push_event(SessionEvent::GoawayReceived);
+    pub(super) extern "C" fn on_goaway_received(&self) {
+        self.push_event(SessionEvent::GoawayReceived);
     }
 
-    pub(super) fn on_hsk_confirmed(session: &QuicSession) {
-        session.push_event(SessionEvent::HandshakeConfirmed);
+    pub(super) extern "C" fn on_hsk_confirmed(&self) {
+        self.push_event(SessionEvent::HandshakeConfirmed);
     }
 
-    pub(super) fn on_hsk_done(session: &QuicSession, status: c_int) {
+    pub(super) extern "C" fn on_hsk_done(&self, status: c_int) {
         let ok = status == lsquic::LSQ_HSK_OK || status == lsquic::LSQ_HSK_RESUMED_OK;
-        let Some(conn) = session.conn().filter(|_| ok) else {
-            session.push_event(SessionEvent::HandshakeDone { ok: false });
+        let Some(conn) = self.conn().filter(|_| ok) else {
+            self.push_event(SessionEvent::HandshakeDone { ok: false });
             return;
         };
-        session.note_handshake_ok(conn);
-        if session.peer_verification_refused() {
-            session.peer_cert_rejected.set(true);
-            session.self_close.with_mut(|s| {
+        self.note_handshake_ok(conn);
+        if self.peer_verification_refused() {
+            self.peer_cert_rejected.set(true);
+            self.self_close.with_mut(|s| {
                 *s = Some((
                     false,
                     CRYPTO_ERROR_BAD_CERTIFICATE,
@@ -2342,21 +2275,23 @@ fn map_conn_status(
     }
 }
 
-lsquic_callback! {
-    pub(super) fn on_conn_closed(session: &QuicSession) {
+impl QuicSession {
+    /// SAFETY: lsquic is closing the conn, and does not use its ctx afterwards.
+    pub(super) unsafe extern "C" fn on_conn_closed(&self) {
         // The conn's streams die with it — pending deferred aborts hold raw
         // lsquic stream pointers that are about to be freed.
-        session.deferred_aborts.with_mut(Vec::clear);
-        if let Some(conn) = session.conn() {
-            session.final_conn_status.set(Some(conn.status()));
+        self.deferred_aborts.with_mut(Vec::clear);
+        if let Some(conn) = self.conn() {
+            self.final_conn_status.set(Some(conn.status()));
         }
-        session.push_event(SessionEvent::Closed);
+        self.push_event(SessionEvent::Closed);
         // The lsquic_conn is freed immediately after this callback returns.
-        session.conn.set(None);
+        self.conn.set(None);
     }
 
-    pub(super) fn on_conncloseframe(
-        session: &QuicSession,
+    /// SAFETY: `reason` is null or points to `reason_len` bytes.
+    pub(super) unsafe extern "C" fn on_conncloseframe(
+        &self,
         app_error: c_int,
         code: u64,
         reason: *const c_char,
@@ -2371,85 +2306,84 @@ lsquic_callback! {
                 core::slice::from_raw_parts(reason.cast::<u8>(), reason_len as usize).to_vec()
             }
         };
-        session.push_event(SessionEvent::PeerClose {
+        self.push_event(SessionEvent::PeerClose {
             app_error: app_error == 1,
             code,
             reason,
         });
     }
-}
 
-lsquic_callback! {
-    pub(super) fn on_new_token(session: &QuicSession, t: *const u8, n: usize) {
+    /// SAFETY: `t` is null or points to `n` bytes.
+    pub(super) unsafe extern "C" fn on_new_token(&self, t: *const u8, n: usize) {
         if t.is_null() || n == 0 {
             return;
         }
         // SAFETY: lsquic guarantees `t[..n]` is valid for this callback.
         let token = unsafe { core::slice::from_raw_parts(t, n).to_vec() };
-        session.push_event(SessionEvent::NewToken(token));
+        self.push_event(SessionEvent::NewToken(token));
     }
 
-    pub(super) fn on_sess_resume(session: &QuicSession, b: *const u8, n: usize) {
+    /// SAFETY: `b` is null or points to `n` bytes.
+    pub(super) unsafe extern "C" fn on_sess_resume(&self, b: *const u8, n: usize) {
         if b.is_null() || n == 0 {
             return;
         }
         // SAFETY: lsquic guarantees `b[..n]` is valid for this callback.
         let blob = unsafe { core::slice::from_raw_parts(b, n).to_vec() };
-        session.push_event(SessionEvent::SessionResume(blob));
+        self.push_event(SessionEvent::SessionResume(blob));
     }
-}
 
-lsquic_callback! {
-    pub(super) fn on_dg_write(session: &QuicSession, buf: *mut c_void, sz: usize) -> isize = -1; {
+    /// SAFETY: `buf` is null or has room for `sz` bytes.
+    pub(super) unsafe extern "C" fn on_dg_write(&self, buf: *mut c_void, sz: usize) -> isize {
         // -1 means "nothing written"; lsquic treats any value >= 0 as a
         // datagram it should frame, so 0 emits an empty DATAGRAM frame.
         if buf.is_null() {
             return -1;
         }
-        let Some((id, len)) = session
+        let Some((id, len)) = self
             .datagram_queue
             .get()
             .front()
             .map(|(id, p)| (*id, p.len()))
         else {
-            if let Some(c) = session.conn() {
+            if let Some(c) = self.conn() {
                 c.want_datagram_write(false);
             }
             return -1;
         };
         if len > sz {
-            let max = session.with_state(|s| s.max_datagram_size) as usize;
+            let max = self.with_state(|s| s.max_datagram_size) as usize;
             if max == 0 || len > max {
-                session.datagram_queue.with_mut(VecDeque::pop_front);
-                session.push_event(SessionEvent::DatagramStatus {
+                self.datagram_queue.with_mut(VecDeque::pop_front);
+                self.push_event(SessionEvent::DatagramStatus {
                     first_id: id,
                     count: 1,
                     status: DatagramStatus::Abandoned,
                 });
-                if let Some(c) = session.conn() {
-                    c.want_datagram_write(!session.datagram_queue.get().is_empty());
+                if let Some(c) = self.conn() {
+                    c.want_datagram_write(!self.datagram_queue.get().is_empty());
                 }
             }
             return -1;
         }
-        let Some((id, payload)) = session.datagram_queue.with_mut(VecDeque::pop_front) else {
+        let Some((id, payload)) = self.datagram_queue.with_mut(VecDeque::pop_front) else {
             return -1;
         };
         // SAFETY: lsquic guarantees `buf[..sz]` is writable for this callback.
         unsafe {
             core::ptr::copy_nonoverlapping(payload.as_ptr(), buf.cast::<u8>(), payload.len())
         };
-        session.add_stat(IDX_STATS_SESSION_DATAGRAMS_SENT, 1);
-        if let Some(c) = session.conn() {
+        self.add_stat(IDX_STATS_SESSION_DATAGRAMS_SENT, 1);
+        if let Some(c) = self.conn() {
             c.set_datagram_id(id);
-            if !session.datagram_queue.get().is_empty() {
+            if !self.datagram_queue.get().is_empty() {
                 c.want_datagram_write(true);
             }
         }
         payload.len() as isize
     }
 
-    pub(super) fn on_datagram_status(session: &QuicSession, id: u64, status: c_int) {
+    pub(super) extern "C" fn on_datagram_status(&self, id: u64, status: c_int) {
         let status = match status {
             lsquic::LSQ_DG_ACKED => DatagramStatus::Acknowledged,
             lsquic::LSQ_DG_LOST => DatagramStatus::Lost,
@@ -2461,7 +2395,7 @@ lsquic_callback! {
             }
         };
         // Fold a run of consecutive ids with the same status into one event.
-        session.events.with_mut(|events| match events.last_mut() {
+        self.events.with_mut(|events| match events.last_mut() {
             Some(SessionEvent::DatagramStatus {
                 first_id,
                 count,
@@ -2475,57 +2409,60 @@ lsquic_callback! {
         });
     }
 
-    pub(super) fn on_early_data_failed(session: &QuicSession) {
+    pub(super) extern "C" fn on_early_data_failed(&self) {
         // Front of the queue: lsquic resets the early streams before this
         // callback, so their clean closes are already queued and would settle
         // `closed` before the rejection node delivers could land.
-        session.events.with_mut(|e| e.insert(0, SessionEvent::EarlyDataFailed));
-        session.schedule_process();
+        self.events
+            .with_mut(|e| e.insert(0, SessionEvent::EarlyDataFailed));
+        self.schedule_process();
     }
 
-    pub(super) fn on_origin(session: &QuicSession, chunk: *const u8, len: usize, fin: c_int) {
+    /// SAFETY: `chunk` is null or points to `len` bytes.
+    pub(super) unsafe extern "C" fn on_origin(&self, chunk: *const u8, len: usize, fin: c_int) {
         if !chunk.is_null() && len > 0 {
             // SAFETY: `chunk[..len]` is live for the duration of this callback.
             let bytes = unsafe { core::slice::from_raw_parts(chunk, len) };
-            session.origin_buf.with_mut(|b| {
+            self.origin_buf.with_mut(|b| {
                 let room = MAX_ORIGIN_BYTES.saturating_sub(b.len());
                 b.extend_from_slice(&bytes[..bytes.len().min(room)]);
             });
         }
         if fin != 0 {
-            let payload = session.origin_buf.with_mut(core::mem::take);
-            session.push_event(SessionEvent::Origin(payload));
+            let payload = self.origin_buf.with_mut(core::mem::take);
+            self.push_event(SessionEvent::Origin(payload));
         }
     }
 
-    pub(super) fn on_path_switch(
-        session: &QuicSession,
+    pub(super) extern "C" fn on_path_switch(
+        &self,
         validated: c_int,
         is_preferred: c_int,
-        new_local: *const lsquic::sockaddr,
-        new_peer: *const lsquic::sockaddr,
-        old_local: *const lsquic::sockaddr,
-        old_peer: *const lsquic::sockaddr,
+        new_local: &PathAddr,
+        new_peer: &PathAddr,
+        old_local: &PathAddr,
+        old_peer: &PathAddr,
     ) {
-        session.push_event(SessionEvent::PathValidation {
+        self.push_event(SessionEvent::PathValidation {
             validated: validated != 0,
             preferred: is_preferred != 0,
-            new_local: super::endpoint::stored_addr_from_sockaddr(new_local),
-            new_remote: super::endpoint::stored_addr_from_sockaddr(new_peer),
-            old_local: super::endpoint::stored_addr_from_sockaddr(old_local),
-            old_remote: super::endpoint::stored_addr_from_sockaddr(old_peer),
+            new_local: *new_local,
+            new_remote: *new_peer,
+            old_local: *old_local,
+            old_remote: *old_peer,
         });
     }
 
-    pub(super) fn on_datagram(session: &QuicSession, buf: *const c_void, sz: usize) {
+    /// SAFETY: `buf` is null or points to `sz` bytes.
+    pub(super) unsafe extern "C" fn on_datagram(&self, buf: *const c_void, sz: usize) {
         if buf.is_null() {
             return;
         }
         // SAFETY: `buf[..sz]` is valid for this callback (lsquic owns the
         // packet buffer).
         let payload = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), sz).to_vec() };
-        let early = session.conn().is_some_and(|c| c.datagram_early());
-        session.push_event(SessionEvent::Datagram { payload, early });
+        let early = self.conn().is_some_and(|c| c.datagram_early());
+        self.push_event(SessionEvent::Datagram { payload, early });
     }
 }
 

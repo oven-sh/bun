@@ -84,6 +84,40 @@ test.each(["connect", "listen"])("%s() reads each transport parameter once, and 
   expect(Object.keys(reads)).toContain("disableActiveMigration");
 });
 
+test.concurrent.each([
+  ["connect", "close"],
+  ["connect", "destroy"],
+  ["listen", "close"],
+  ["listen", "destroy"],
+])("%s() rejects if reading its certificates calls endpoint.%s()", async (side, method) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--no-warnings",
+      "-e",
+      `${prelude}
+      const endpoint = new QuicEndpoint();
+      let reads = 0;
+      // The first read is the validation in JS.
+      const certs = Object.defineProperty([], 0, { get: () => (++reads === 2 && endpoint.${method}(), cert) });
+      const started = ${JSON.stringify(side)} === "connect"
+        ? connect("127.0.0.1:9", { endpoint, alpn: "quic-test", ca: certs })
+        : listen(() => {}, { endpoint, alpn: ["quic-test"], sni: { "*": { keys: [key], certs } } });
+      console.log(await started.then(() => "started", error => error.code), reads);
+      await endpoint.closed;
+      console.log("closed");`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "ERR_QUIC_ENDPOINT_CLOSED 2\nclosed\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 describe("sessions that share an endpoint", () => {
   test("can be HTTP/3 and raw QUIC", async () => {
     const onsession = (session: any) => session.closed.catch(() => {});

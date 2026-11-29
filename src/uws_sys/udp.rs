@@ -8,9 +8,9 @@ use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop, thunk};
 // `sockaddr_storage` is not in `libc` on Windows; route through the leaf
 // ws2_32 shim there. Both definitions are 128-byte 8-aligned POD.
 #[cfg(windows)]
-use bun_windows_sys::ws2_32::sockaddr_storage;
+pub use bun_windows_sys::ws2_32::sockaddr_storage;
 #[cfg(not(windows))]
-use libc::sockaddr_storage;
+pub use libc::sockaddr_storage;
 
 bun_opaque::opaque_ffi! {
     /// Opaque uSockets UDP socket handle (`us_udp_socket_t`).

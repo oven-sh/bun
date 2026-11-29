@@ -252,24 +252,19 @@ fn client_session_id_context(
 /// Returns the session of the lsquic conn that owns `ssl`, which must be live.
 unsafe fn session_of<'a>(ssl: *const ssl::SSL) -> Option<&'a super::session::QuicSession> {
     // SAFETY: lsquic keeps the SSL -> conn link for as long as the SSL lives.
-    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl.cast()) };
-    if conn.is_null() {
-        return None;
-    }
-    // SAFETY: `conn` is live, and its ctx is its session or null (`ctx_ref`).
-    unsafe { super::ffi::ctx_ref(bun_lsquic_sys::lsquic_conn_get_ctx(conn)) }
+    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl.cast()) }?;
+    let ctx = bun_lsquic_sys::lsquic_conn_get_ctx(conn);
+    // SAFETY: the ctx of a conn is null or its session (`NqVtable`).
+    unsafe { ctx.cast::<super::session::QuicSession>().as_ref() }
 }
 
-unsafe extern "C" fn keylog_cb(ssl: *const ssl::SSL, line: *const core::ffi::c_char) {
-    if line.is_null() {
-        return;
-    }
+/// SAFETY: one of our engines is driving the handshake of `ssl`.
+unsafe extern "C" fn keylog_cb(ssl: *const ssl::SSL, line: bun_core::CStrRef<'_>) {
     // SAFETY: BoringSSL passes the SSL of the handshake that made the line.
     let Some(session) = (unsafe { session_of(ssl) }) else {
         return;
     };
-    // SAFETY: BoringSSL passes a NUL-terminated line that is valid for this callback.
-    let bytes = unsafe { core::ffi::CStr::from_ptr(line).to_bytes().to_vec() };
+    let bytes = line.to_cstr().to_bytes().to_vec();
     session.push_event(super::session::SessionEvent::Keylog(bytes));
 }
 

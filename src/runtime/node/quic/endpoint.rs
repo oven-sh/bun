@@ -12,17 +12,17 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{
     self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
 };
-use bun_lsquic_sys as lsquic;
+use bun_lsquic_sys::{self as lsquic, PathAddr};
 use bun_uws as uws;
 use bun_uws::quic::PassPoint;
 
+use crate::socket::socket_address::sockaddr;
 use crate::socket::udp_socket::get_us_error;
 
 use super::callbacks;
-use super::ffi::{ctx_ref, lsquic_callback};
 use super::now_ns;
-use super::session::{self, QuicSession, SOCKADDR_IN_LEN, SOCKADDR_IN6_LEN, StoredAddr};
-use super::stream;
+use super::session::{self, QuicSession};
+use super::stream::{self, QuicStream};
 use super::tls::{TlsConfig, TlsContext};
 
 bun_core::declare_scope!(quic, hidden);
@@ -110,33 +110,6 @@ pub(super) const MS_PER_SEC: u64 = 1_000;
 const CC_ALGO_CUBIC: c_uint = 1;
 const CC_ALGO_BBR: c_uint = 2;
 
-/// Copy a sockaddr sized by its family (sockaddr_in = 16, sockaddr_in6 = 28)
-/// so an AF_INET address never over-reads past its allocation.
-pub(super) fn stored_addr_from_sockaddr(ptr: *const c_void) -> StoredAddr {
-    use crate::socket::socket_address::inet;
-    if ptr.is_null() {
-        return StoredAddr::default();
-    }
-    // SAFETY: caller passes a live sockaddr; the family field is within the
-    // smallest sockaddr variant on every supported platform.
-    let family = unsafe {
-        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "ios"))]
-        {
-            *ptr.cast::<u8>().add(1) as u16
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "ios")))]
-        {
-            u16::from_ne_bytes([*ptr.cast::<u8>(), *ptr.cast::<u8>().add(1)])
-        }
-    };
-    let len = if family == inet::AF_INET6 as u16 {
-        SOCKADDR_IN6_LEN
-    } else {
-        SOCKADDR_IN_LEN
-    };
-    StoredAddr::from_raw(ptr.cast(), len)
-}
-
 struct BindConfig {
     host: Vec<u8>,
     port: u16,
@@ -186,7 +159,7 @@ pub(crate) struct QuicEndpoint {
     vtable_ptr: *const lsquic::NqVtable,
     /// The vtable storage itself; `vtable_ptr` and `ea_stream_if_ctx` point
     /// into this box, so it must outlive both engines.
-    vtable: JsCell<Option<Box<lsquic::NqVtable>>>,
+    vtable: JsCell<Option<Box<lsquic::NqVtable<QuicEndpoint, QuicSession, QuicStream>>>>,
     /// Borrowed views into JSC-owned ArrayBuffers (the wrapper owns both the
     /// ArrayBuffer and this struct, so the pointers are valid for our life).
     state: *mut EndpointState,
@@ -199,7 +172,7 @@ pub(crate) struct QuicEndpoint {
     /// Null unless bound. The `peer_ctx` of this endpoint's connections.
     udp: Cell<*mut uws::quic::Udp>,
     bind_config: JsCell<BindConfig>,
-    local_addr: Cell<StoredAddr>,
+    local_addr: Cell<PathAddr>,
     poll_ref: KeepAlive,
     pub(crate) this_value: JsCell<JsRef>,
 
@@ -231,7 +204,7 @@ pub(crate) struct QuicEndpoint {
     pending_endpoint_close: Cell<bool>,
     /// Set while the pass runs from the microtask drain: session Closed events
     /// are requeued for the next loop point instead of dispatching mid-chain.
-    pub(super) defer_closes: Cell<bool>,
+    defer_closes: Cell<bool>,
     /// Native-entry depth, node's Session::SendPendingDataScope. Non-zero means
     /// a native callback (on_data, the timer) is on the stack and owns the
     /// flush when it unwinds -- JS it dispatches (onSessionNew and friends) must
@@ -387,6 +360,11 @@ fn destination_cid(payload: &[u8]) -> Option<&[u8]> {
         .filter(|cid| !cid.is_empty() && cid.len() <= MAX_CID_LEN)
 }
 
+fn sockaddr_of(storage: &uws::udp::sockaddr_storage) -> &sockaddr {
+    // SAFETY: a `sockaddr_storage` is large and aligned enough for every address family.
+    unsafe { &*core::ptr::from_ref(storage).cast() }
+}
+
 fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
     let udp = uws::udp::Socket::opaque_mut(socket)
         .user()
@@ -428,10 +406,7 @@ fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
         }
         this.add_stat(IDX_STATS_PACKETS_RECEIVED, 1);
         this.add_stat(IDX_STATS_BYTES_RECEIVED, payload.len() as u64);
-        // SAFETY: `peer` is the live sockaddr for this packet.
-        let peer_sa = unsafe {
-            &*core::ptr::from_ref(peer).cast::<crate::socket::socket_address::sockaddr>()
-        };
+        let peer_sa = sockaddr_of(peer);
         if this.peer_blocked(peer_sa) {
             continue;
         }
@@ -520,12 +495,15 @@ fn match_sni<'a>(entries: &'a [(Vec<u8>, TlsContext)], host: &[u8]) -> Option<&'
         .map(|(_, ctx)| ctx)
 }
 
-lsquic_callback! {
-    fn lookup_cert(
-        this: &QuicEndpoint,
+impl QuicEndpoint {
+    extern "C" fn lookup_cert(
+        this: Option<&Self>,
         _local: *const c_void,
         sni: Option<bun_core::CStrRef<'_>>,
-    ) -> *mut lsquic::SSL_CTX = null_mut(); {
+    ) -> *mut lsquic::SSL_CTX {
+        let Some(this) = this else {
+            return null_mut();
+        };
         if let Some(sni) = sni {
             let host = sni.to_cstr().to_bytes();
             let entries = this.sni_contexts.get();
@@ -577,8 +555,8 @@ pub(super) fn read_u64_option(
 
 /// lsquic's settings belong to an engine and Node's options to a session, so sessions share an engine only if their settings are equal.
 pub(super) struct Engine {
-    /// Owned by the endpoint's driver. Live while the endpoint's `engines` has this.
-    raw: *mut lsquic::lsquic_engine,
+    /// Owned by the endpoint's driver. Empty once the endpoint's `engines` doesn't have this.
+    raw: lsquic::EngineCell,
     pub(super) is_server: bool,
     /// lsquic frames this engine's streams as HTTP/3.
     pub(super) is_http: bool,
@@ -652,7 +630,7 @@ fn apply_transport_params(
             let Some(addr) = addr_js.as_class_ref::<crate::socket::SocketAddress>() else {
                 continue;
             };
-            let stored = session::StoredAddr::from_socket_address(&addr);
+            let stored = PathAddr::from(&addr._addr);
             let Some((_family, port, ip)) = stored.decode() else {
                 continue;
             };
@@ -757,7 +735,7 @@ impl QuicEndpoint {
                 .filter(|v| !v.is_empty_or_undefined_or_null())
             {
                 if let Some(addr) = addr_js.as_class_ref::<crate::socket::SocketAddress>() {
-                    let stored = StoredAddr::from_socket_address(&addr);
+                    let stored = PathAddr::from(&addr._addr);
                     if let Some((_, port, ip)) = stored.decode() {
                         use core::fmt::Write;
                         let mut host = String::new();
@@ -831,7 +809,7 @@ impl QuicEndpoint {
             driver: Cell::new(null_mut()),
             udp: Cell::new(null_mut()),
             bind_config: JsCell::new(bind_config),
-            local_addr: Cell::new(StoredAddr::default()),
+            local_addr: Cell::new(PathAddr::default()),
             poll_ref: KeepAlive::init(),
             this_value: JsCell::new(JsRef::empty()),
             engines: JsCell::new(Vec::new()),
@@ -863,33 +841,33 @@ impl QuicEndpoint {
         let global = cx.global();
 
         let vt = Box::new(lsquic::NqVtable {
-            owner: raw.cast(),
+            owner: raw,
             on_new_conn: session::on_new_conn,
-            on_hsk_done: session::on_hsk_done,
-            on_hsk_confirmed: session::on_hsk_confirmed,
-            on_goaway_received: session::on_goaway_received,
-            on_conn_closed: session::on_conn_closed,
-            on_conncloseframe: session::on_conncloseframe,
-            on_new_token: session::on_new_token,
-            on_sess_resume: session::on_sess_resume,
+            on_hsk_done: QuicSession::on_hsk_done,
+            on_hsk_confirmed: QuicSession::on_hsk_confirmed,
+            on_goaway_received: QuicSession::on_goaway_received,
+            on_conn_closed: QuicSession::on_conn_closed,
+            on_conncloseframe: QuicSession::on_conncloseframe,
+            on_new_token: QuicSession::on_new_token,
+            on_sess_resume: QuicSession::on_sess_resume,
             on_new_stream: stream::on_new_stream,
             on_stream_read: stream::on_stream_read,
-            on_stream_write: stream::on_stream_write,
-            on_stream_close: stream::on_stream_close,
-            on_stream_reset: stream::on_stream_reset,
-            on_dg_write: session::on_dg_write,
-            on_datagram: session::on_datagram,
-            on_datagram_status: session::on_datagram_status,
-            on_early_data_failed: session::on_early_data_failed,
-            on_path_switch: session::on_path_switch,
-            on_origin: session::on_origin,
-            lookup_cert,
+            on_stream_write: QuicStream::on_stream_write,
+            on_stream_close: QuicStream::on_stream_close,
+            on_stream_reset: QuicStream::on_stream_reset,
+            on_dg_write: QuicSession::on_dg_write,
+            on_datagram: QuicSession::on_datagram,
+            on_datagram_status: QuicSession::on_datagram_status,
+            on_early_data_failed: QuicSession::on_early_data_failed,
+            on_path_switch: QuicSession::on_path_switch,
+            on_origin: QuicSession::on_origin,
+            lookup_cert: Self::lookup_cert,
             on_new_mini_conn: session::on_new_mini_conn,
-            on_mini_conn_failed: session::on_mini_conn_failed,
+            on_mini_conn_failed: QuicSession::on_mini_conn_failed,
         });
         // SAFETY: `raw` was just created and nothing else has the wrapper.
         unsafe {
-            (*raw).vtable_ptr = &raw const *vt;
+            (*raw).vtable_ptr = (&raw const *vt).cast();
             (*raw).vtable.set(Some(vt));
         }
 
@@ -939,32 +917,30 @@ impl QuicEndpoint {
     }
     /// Returns true if `peer`'s IP address has `maxConnectionsPerHost` server sessions. Like Node, it ignores the port.
     /// Anyone can forge the address of a handshake's first packet, so only a finished handshake counts.
-    fn host_is_at_limit(&self, peer: Option<&StoredAddr>) -> bool {
+    fn host_is_at_limit(&self, peer: &PathAddr) -> bool {
         let max = self.with_state(|s| s.max_connections_per_host) as usize;
         max > 0
-            && peer
-                .and_then(StoredAddr::decode)
-                .is_none_or(|(family, _, ip)| {
-                    self.sessions
-                        .get()
-                        .iter()
-                        // SAFETY: a registered session is live on the JS thread, see `live_session`.
-                        .map(|&session| unsafe { &*session })
-                        .filter(|session| {
-                            session.is_server()
-                                && session.conn.get().is_some()
-                                && session
-                                    .remote_addr
-                                    .get()
-                                    .decode()
-                                    .is_some_and(|(f, _, addr)| f == family && addr == ip)
-                        })
-                        .count()
-                        >= max
-                })
+            && peer.decode().is_none_or(|(family, _, ip)| {
+                self.sessions
+                    .get()
+                    .iter()
+                    // SAFETY: a registered session is live on the JS thread, see `live_session`.
+                    .map(|&session| unsafe { &*session })
+                    .filter(|session| {
+                        session.is_server()
+                            && session.conn.get().is_some()
+                            && session
+                                .remote_addr
+                                .get()
+                                .decode()
+                                .is_some_and(|(f, _, addr)| f == family && addr == ip)
+                    })
+                    .count()
+                    >= max
+            })
     }
     /// Returns true if `busy` or a connection limit refuses a new server session from `peer`.
-    fn refuses_new_session(&self, peer: Option<&StoredAddr>) -> bool {
+    fn refuses_new_session(&self, peer: &PathAddr) -> bool {
         let (busy, max_total) = self.with_state(|s| (s.busy, s.max_connections_total));
         busy != 0
             || (max_total > 0 && self.sessions.get().len() >= max_total as usize)
@@ -1041,7 +1017,8 @@ impl QuicEndpoint {
                 self.stats.add(IDX_STATS_BYTES_SENT),
             )
         };
-        self.local_addr.set(stored_addr_from_sockaddr(udp.local()));
+        self.local_addr
+            .set(PathAddr::from(sockaddr_of(&udp.local())));
         self.with_state(|s| {
             s.bound = 1;
             s.receiving = 1;
@@ -1096,17 +1073,7 @@ impl QuicEndpoint {
         }
         bun_boringssl_sys::ERR_clear_error();
         self.driver().process();
-        if let Some(server_engine) = self.server_engine() {
-            let (mut sent, mut limited) = (0u64, 0u64);
-            // SAFETY: engine is live while the endpoint is; out-params are
-            // stack slots.
-            unsafe {
-                lsquic::lsquic_engine_sreset_stats(
-                    server_engine.raw,
-                    core::ptr::from_mut(&mut sent),
-                    core::ptr::from_mut(&mut limited),
-                )
-            };
+        if let Some((sent, limited)) = self.server_engine().and_then(|e| e.raw.sreset_stats()) {
             self.write_stat(IDX_STATS_STATELESS_RESET_COUNT, sent);
             self.write_stat(IDX_STATS_STATELESS_RESET_RATE_LIMITED, limited);
         }
@@ -1143,7 +1110,7 @@ impl QuicEndpoint {
             let Some(session) = self.live_session(session) else {
                 continue;
             };
-            session.process_events(global);
+            session.process_events(global, self.defer_closes.get());
             session.maybe_finish_deferred_close();
         }
         self.sweep_verneg_probes();
@@ -1169,8 +1136,7 @@ impl QuicEndpoint {
         self.engines
             .get()
             .iter()
-            // SAFETY: an engine in `engines` is live.
-            .map(|engine| unsafe { lsquic::lsquic_engine_conn_count(engine.raw) })
+            .map(|engine| engine.raw.conn_count())
             .sum()
     }
 
@@ -1181,10 +1147,7 @@ impl QuicEndpoint {
         if self.engines.get().len() <= IDLE_ENGINES_KEPT {
             return;
         }
-        let idle = |engine: &Rc<Engine>| {
-            // SAFETY: an engine in `engines` is live.
-            !engine.is_server && unsafe { lsquic::lsquic_engine_conn_count(engine.raw) } == 0
-        };
+        let idle = |engine: &Rc<Engine>| !engine.is_server && engine.raw.conn_count() == 0;
         let idle_count = self.engines.get().iter().filter(|e| idle(e)).count();
         let mut excess = idle_count.saturating_sub(IDLE_ENGINES_KEPT);
         let driver = self.driver();
@@ -1195,7 +1158,7 @@ impl QuicEndpoint {
                 }
                 excess -= 1;
                 // SAFETY: `process` never runs under lsquic, and only `engines` hands out `raw`.
-                unsafe { driver.remove_engine(engine.raw.cast()) };
+                unsafe { driver.remove_engine(engine.raw.take().cast()) };
                 false
             });
         });
@@ -1207,10 +1170,8 @@ impl QuicEndpoint {
 
     /// Returns the engine that has a connection with this ID.
     fn engine_with_cid(&self, cid: &[u8]) -> Option<*mut lsquic::lsquic_engine> {
-        self.engines.get().iter().map(|e| e.raw).find(|&engine| {
-            // SAFETY: an engine in `engines` is live.
-            unsafe { lsquic::lsquic_engine_cid_in_use(engine, cid.as_ptr(), cid.len()) != 0 }
-        })
+        let mut engines = self.engines.get().iter();
+        engines.find(|e| e.raw.cid_in_use(cid)).map(|e| e.raw.get())
     }
 
     /// Hands a datagram that arrived at `local` to `engine`, or to every engine if no engine has its connection ID.
@@ -1218,7 +1179,7 @@ impl QuicEndpoint {
         &self,
         engine: Option<*mut lsquic::lsquic_engine>,
         payload: &[u8],
-        local: &StoredAddr,
+        local: &PathAddr,
         peer: *const c_void,
     ) {
         let packet_in = |raw: *mut lsquic::lsquic_engine| {
@@ -1240,7 +1201,7 @@ impl QuicEndpoint {
         }
         // By index: `on_new_mini_conn` reads the listen options, and a getter there can add an engine.
         let mut i = 0;
-        while let Some(raw) = self.engines.get().get(i).map(|e| e.raw) {
+        while let Some(raw) = self.engines.get().get(i).map(|e| e.raw.get()) {
             packet_in(raw);
             i += 1;
         }
@@ -1322,11 +1283,9 @@ impl QuicEndpoint {
         }
         // SAFETY: as in `on_data`.
         let global = unsafe { &*global_ptr };
-        let peer = conn
-            .sockaddrs()
-            .map(|(_, peer)| stored_addr_from_sockaddr(peer));
+        let (_, peer) = conn.sockaddrs();
         // As Node.js does: https://github.com/nodejs/node/blob/v26.3.0/src/quic/endpoint.cc#L1503
-        if self.refuses_new_session(peer.as_ref()) {
+        if self.refuses_new_session(&peer) {
             self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
             return Self::refuse_mini_conn(conn);
         }
@@ -1360,11 +1319,8 @@ impl QuicEndpoint {
     }
 
     /// Binds a promoted server conn to its mini conn's session, or drops the conn if that session was destroyed.
-    pub(super) fn on_new_conn(&self, new_conn: lsquic::Conn) -> *mut QuicSession {
-        // SAFETY: `new_conn` is the live conn lsquic just created.
-        let ctx = unsafe { lsquic::lsquic_conn_get_ctx(new_conn.raw()) };
-        // SAFETY: `ctx_ref` documents the shim's context-pointer contract.
-        let Some(session) = (unsafe { ctx_ref::<QuicSession>(ctx) }) else {
+    pub(super) fn on_new_conn(&self, new_conn: lsquic::Conn, session: Option<&QuicSession>) {
+        let Some(session) = session else {
             if self.closing.get() {
                 // A code-0 close wouldn't make the client of a closing endpoint reject.
                 new_conn.abort_error(false, QUIC_TRANSPORT_CONNECTION_REFUSED, c"");
@@ -1372,12 +1328,12 @@ impl QuicEndpoint {
                 // Node's dead server goes silent: no CONNECTION_CLOSE.
                 new_conn.abort_silent();
             }
-            return null_mut();
+            return;
         };
         // `connect()` binds a client conn itself.
         if session.is_server() {
             // The host's other handshakes can have finished since this one started.
-            let refused = self.host_is_at_limit(Some(&session.remote_addr.get()));
+            let refused = self.host_is_at_limit(&session.remote_addr.get());
             session.bind_conn(new_conn);
             if refused {
                 self.add_stat(IDX_STATS_SERVER_BUSY_COUNT, 1);
@@ -1387,7 +1343,6 @@ impl QuicEndpoint {
                 session.note_handshake_ok(new_conn);
             }
         }
-        ctx.cast()
     }
 
     fn send_scope(&self) -> SendScope<'_> {
@@ -1476,14 +1431,17 @@ impl QuicEndpoint {
                 settings.max_h3_header_bytes(v.min(u32::MAX as u64) as u32);
             }
         }
+        // The arrays in the options are the caller's, so reading them can run script.
+        self.check_open(global)?;
         let same = |e: &&Rc<Engine>| {
             e.is_server == is_server && e.is_http == is_http && e.settings == settings
         };
         if let Some(engine) = self.engines.get().iter().find(same) {
             return Ok(Rc::clone(engine));
         }
-        // SAFETY: `vtable` outlives the engines (held in this struct);
-        // `settings` is copied by lsquic before this returns.
+        // SAFETY: `vtable` (held in this struct) and its `owner`, this endpoint, outlive the engines;
+        // `settings` is copied by lsquic before this returns. A session or stream is rooted until
+        // its `teardown`, or a stream's close callback. `teardown` and `Drop` clear the ctx.
         let raw = unsafe {
             lsquic::us_nq_engine_new(
                 self.driver().as_mut_ptr().cast(),
@@ -1493,11 +1451,12 @@ impl QuicEndpoint {
                 settings.as_ptr(),
             )
         };
-        if raw.is_null() {
+        let Some(raw) = raw else {
             return Err(global.throw(format_args!("failed to create QUIC engine")));
-        }
+        };
         let engine = Rc::new(Engine {
-            raw,
+            // SAFETY: `free_idle_engines` and `release_native` take it before the driver destroys it.
+            raw: unsafe { lsquic::EngineCell::new(raw) },
             is_server,
             is_http,
             settings,
@@ -1510,7 +1469,9 @@ impl QuicEndpoint {
         if self.closed.replace(true) {
             return false;
         }
-        self.engines.with_mut(Vec::clear);
+        for engine in self.engines.with_mut(core::mem::take) {
+            engine.raw.take();
+        }
         self.udp.set(null_mut());
         if !self.driver.get().is_null() {
             self.driver().close();
@@ -1582,13 +1543,7 @@ impl QuicEndpoint {
         self.free_driver();
     }
 
-    pub(crate) fn listen(
-        &self,
-        this_value: JsWrapper<'_, Self>,
-        cx: &mut JsScope<'_>,
-        options: JsLocal<'_>,
-    ) -> JsResult<()> {
-        let global = cx.global();
+    fn check_open(&self, global: &JSGlobalObject) -> JsResult<()> {
         if self.closed.get() || self.closing.get() {
             return Err(global
                 .err(
@@ -1597,6 +1552,17 @@ impl QuicEndpoint {
                 )
                 .throw());
         }
+        Ok(())
+    }
+
+    pub(crate) fn listen(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        options: JsLocal<'_>,
+    ) -> JsResult<()> {
+        let global = cx.global();
+        self.check_open(global)?;
         if !self.ensure_bound(global, this_value)? {
             return Ok(());
         }
@@ -1663,20 +1629,13 @@ impl QuicEndpoint {
         session_ticket: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        if self.closed.get() || self.closing.get() {
-            return Err(global
-                .err(
-                    jsc::ErrorCode::QUIC_ENDPOINT_CLOSED,
-                    format_args!("Endpoint is closed"),
-                )
-                .throw());
-        }
+        self.check_open(global)?;
         if !self.ensure_bound(global, this_value)? {
             return Ok(JSValue::UNDEFINED);
         }
         let options = options.to_js();
         let session_ticket = session_ticket.to_js();
-        let remote = StoredAddr::from_socket_address(address);
+        let remote = PathAddr::from(&address._addr);
         if let Some(version) = read_u64_option(global, options, "version")?
             .map(|v| v as u32)
             .filter(|v| *v != QUIC_VERSION_1 && *v != QUIC_VERSION_2)
@@ -1721,29 +1680,28 @@ impl QuicEndpoint {
         // schedule_process from inside it cannot re-enter the engine.
         let send_scope = self.send_scope();
         // `options.token` isn't replayed: lsquic breaks the token and zero-rtt tests with it. That costs the Retry RTT it would have saved.
-        // SAFETY: the engine is live and remote/tls/sni are valid for this call. `session` is
+        // SAFETY: no script ran since `engine_for`, and remote/tls/sni are valid for this call. `session` is
         // the conn-ctx, at its final address in its wrapper. lsquic returns a live conn or null.
         // The session's copy is cleared in `on_conn_closed`. The local copy is used after
         // `apply_options`, which reads own data properties of an object that quic.ts builds, so no
         // script runs there.
         let conn = unsafe {
             let conn = uws::quic::Udp::opaque_ref(self.udp.get()).connect(
-                engine.raw.cast(),
+                engine.raw.get().cast(),
                 remote.as_ptr().cast(),
                 tls.raw(),
                 session_ptr.cast(),
                 config.servername.as_ptr().cast(),
                 &resume_blob,
             );
-            lsquic::Conn::from_raw(conn.cast())
+            let conn = conn.cast::<lsquic::lsquic_conn>().as_ref();
+            conn.map(|conn| lsquic::Conn::from_ref(conn))
         };
         drop(send_scope);
         let Some(conn) = conn else {
             session.teardown(global);
             return Ok(JSValue::UNDEFINED);
         };
-        // SAFETY: `conn` is live.
-        unsafe { lsquic::lsquic_conn_set_ctx(conn.raw(), session_ptr.cast()) };
         session.conn.set(Some(conn));
         session.cache_sockaddrs(conn.sockaddrs());
         // `conn` is set above, so teardown clears its ctx and no late callback reaches the session.
@@ -1767,7 +1725,7 @@ impl QuicEndpoint {
         &self,
         global: &JSGlobalObject,
         this_value: JSValue,
-        remote: StoredAddr,
+        remote: PathAddr,
         version: u32,
         min_version: u32,
     ) -> JsResult<JSValue> {
@@ -1884,7 +1842,7 @@ impl QuicEndpoint {
     }
 
     pub(crate) fn address(&self, cx: &mut JsScope<'_>) -> JSValue {
-        self.local_addr.get().to_js_socket_address(cx.global())
+        session::to_js_socket_address(&self.local_addr.get(), cx.global())
     }
     pub(crate) fn mark_busy(&self, busy: bool) {
         // SAFETY: state buffer is live.
@@ -1964,7 +1922,7 @@ impl QuicEndpoint {
         self.vtable.with_mut(|vt| {
             if let Some(vt) = vt.as_mut() {
                 vt.owner = null_mut();
-                vt.on_stream_close = stream::QuicStream::on_close_detached;
+                vt.on_stream_close = QuicStream::on_close_detached;
                 vt.on_conn_closed = QuicSession::on_closed_detached;
                 vt.on_mini_conn_failed = QuicSession::on_mini_conn_failed_detached;
             }

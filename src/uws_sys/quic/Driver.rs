@@ -49,7 +49,7 @@ unsafe extern "C" {
     ) -> *mut Udp;
     safe fn us_quic_udp_owner(udp: &Udp) -> *mut c_void;
     safe fn us_quic_udp_socket(udp: &Udp) -> *mut udp::Socket;
-    safe fn us_quic_udp_local(udp: &Udp) -> *const c_void;
+    safe fn us_quic_udp_local(udp: &Udp) -> &udp::sockaddr_storage;
     fn us_quic_udp_count_sent(udp: *mut Udp, packets: *mut u64, bytes: *mut u64);
     fn us_quic_udp_connect(
         udp: *mut Udp,
@@ -153,8 +153,8 @@ impl Udp {
     }
 
     /// The bound `sockaddr`, which is the `sa_local` of every `lsquic_engine_packet_in` call for this socket.
-    pub fn local(&self) -> *const c_void {
-        us_quic_udp_local(self)
+    pub fn local(&self) -> udp::sockaddr_storage {
+        *us_quic_udp_local(self)
     }
 
     /// Adds every datagram this socket sends to the two counters, which must stay valid until `Driver::close`.

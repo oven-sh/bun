@@ -25,7 +25,7 @@ use bun_core::{String as BunString, StringView};
 // sound under Stacked Borrows. Rust never reads or writes these bytes
 // directly; all access is via FFI.
 // ──────────────────────────────────────────────────────────────────────────────
-bun_opaque::opaque_ffi! { pub struct JSGlobalObject; }
+bun_opaque::opaque_handle! { pub struct JSGlobalObject; }
 
 /// VM-lifetime handle to a `JSGlobalObject`, stored as a raw pointer.
 ///
@@ -988,15 +988,6 @@ impl JSGlobalObject {
     }
 
     pub fn vm(&self) -> &VM {
-        // JSC guarantees the VM outlives the global object; `VM` is an opaque
-        // ZST handle so the deref is the centralised `opaque_ref` proof.
-        VM::opaque_ref(JSC__JSGlobalObject__vm(self))
-    }
-
-    /// Raw `*mut JSC::VM` for FFI predicates that take a VM pointer
-    /// (e.g. [`JSValue::as_exception`]). C++ does not write through it.
-    #[inline]
-    pub fn vm_ptr(&self) -> *mut VM {
         JSC__JSGlobalObject__vm(self)
     }
 
@@ -1224,7 +1215,7 @@ impl JSGlobalObject {
     /// Throw an error from within the Bun runtime.
     ///
     /// The set of errors accepted by `err()` is defined in `ErrorCode.ts`.
-    pub fn err<'a>(&'a self, code: JscError, args: Arguments<'a>) -> ErrorBuilder<'a, Self> {
+    pub fn err<'a>(&'a self, code: JscError, args: Arguments<'a>) -> ErrorBuilder<'a> {
         ErrorBuilder {
             global: self,
             code,
@@ -1265,7 +1256,7 @@ pub use crate::{IntegerRange, ValidateObjectOpts};
 /// `bun.webcore.ScriptExecutionContext.Identifier` (ported here, not in
 /// `bun_runtime`, because `JSGlobalObject::script_execution_context_identifier`
 /// must return it without a forward dep). `bun_runtime::webcore` re-exports
-/// this and layers `global_object()` / `bun_vm()` accessors on top.
+/// this.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct ScriptExecutionContextIdentifier(pub u32);
@@ -1500,7 +1491,7 @@ unsafe extern "C" {
     safe fn ZigGlobalObject__makeNapiEnvForFFI(this: &JSGlobalObject) -> *mut c_void;
 
     safe fn JSC__JSGlobalObject__bunVM(this: &JSGlobalObject) -> *mut c_void;
-    safe fn JSC__JSGlobalObject__vm(this: &JSGlobalObject) -> *mut VM;
+    safe fn JSC__JSGlobalObject__vm(this: &JSGlobalObject) -> &VM;
     safe fn JSC__JSGlobalObject__deleteModuleRegistryEntry(
         this: &JSGlobalObject,
         name_: &EncodedSlice,
@@ -1520,22 +1511,13 @@ unsafe extern "C" {
 }
 
 impl ScriptExecutionContextIdentifier {
-    /// Returns `None` if the context referred to by `self` no longer exists.
-    pub(crate) fn global_object(self) -> Option<GlobalRef> {
-        // FFI call returns a valid pointer or null; the JSGlobalObject is owned
-        // by the VM and outlives any ScriptExecutionContext id pointing at it.
-        // `JSGlobalObject` is an opaque ZST handle so the deref is the
-        // centralised `opaque_ref` proof.
-        let p = ScriptExecutionContextIdentifier__getGlobalObject(self.0);
-        (!p.is_null()).then(|| GlobalRef::from(JSGlobalObject::opaque_ref(p)))
-    }
-
+    /// Whether the context referred to by `self` still exists.
     pub fn valid(self) -> bool {
-        self.global_object().is_some()
+        !ScriptExecutionContextIdentifier__getGlobalObject(self.0).is_null()
     }
 }
 
 unsafe extern "C" {
-    // safe: by-value `u32` in, raw nullable pointer out (caller checks before deref).
+    // safe: by-value `u32` in, raw nullable pointer out.
     safe fn ScriptExecutionContextIdentifier__getGlobalObject(id: u32) -> *mut JSGlobalObject;
 }

@@ -1923,7 +1923,7 @@ impl BlobExt for Blob {
         let blob = Blob::default();
         blob.size.set(len as SizeType);
         blob.store.set(store);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob.charset
             .set(strings::AsciiStatus::from_bool(Some(is_all_ascii)));
         blob
@@ -1946,7 +1946,7 @@ impl BlobExt for Blob {
             blob.content_type
                 .set(BlobContentType::from_mime(&bun_http_types::MimeType::TEXT));
         }
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -3211,7 +3211,7 @@ struct URLSearchParamsConverter {
 }
 
 impl URLSearchParamsConverter {
-    fn convert(&mut self, str: EncodedSlice) {
+    extern "C" fn convert(&mut self, str: &EncodedSlice) {
         self.buf = str.to_owned_slice();
     }
 }
@@ -5264,7 +5264,7 @@ impl Any {
             }
             streams::BufferActionTag::Blob => {
                 let result = self.to_blob(cx.global());
-                result.global_this.set(cx.global());
+                result.set_global_this(cx.global());
                 Ok(result.into_js(cx.global()))
             }
             streams::BufferActionTag::ArrayBuffer => {

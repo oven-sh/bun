@@ -323,7 +323,7 @@ impl Writable {
     /// same way.
     pub(crate) fn fulfill_promise(
         result: Writable,
-        promise: &mut JSPromise,
+        promise: &JSPromise,
         cx: &bun_jsc::JsThread<'_>,
     ) {
         let settled = match result {
@@ -585,8 +585,10 @@ impl PipeCell {
     }
 
     /// The promise the sink's owner or source awaits, until it is taken to be settled.
-    pub(crate) fn done(&self) -> Option<*mut JSPromise> {
-        js::pipe_done(self.0.get()?).as_promise()
+    pub(crate) fn done(&self) -> Option<JSValue> {
+        js::pipe_done(self.0.get()?)
+            .as_promise()
+            .map(JSPromise::to_js)
     }
 
     pub(crate) fn set_done(&self, done: JSValue) {
@@ -596,8 +598,9 @@ impl PipeCell {
         }
     }
 
-    pub(crate) fn take_done(&self) -> Option<*mut JSPromise> {
-        js::take_pipe_done(self.0.get()?).as_promise()
+    /// Empty if there is none.
+    pub(crate) fn take_done(&self) -> JSValue {
+        self.0.get().map(js::take_pipe_done).unwrap_or_default()
     }
 
     pub(crate) fn set_error(&self, error: JSValue) {
@@ -1439,8 +1442,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             if self.end_len == 0 && !self.is_done() && !self.readable_slice().is_empty() {
                 let _ = self.send_readable(0);
             }
-            // S008: `JSPromise` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-            return bun_sys::Result::Ok(JSPromise::opaque_ref(prom).to_js());
+            return bun_sys::Result::Ok(prom);
         }
 
         if self.is_done() {
@@ -1815,18 +1817,19 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     }
 
     /// The unsettled `flush(true)` / `end()` promise, held by the controller cell.
-    pub(crate) fn pending_flush(&self) -> Option<*mut JSPromise> {
+    pub(crate) fn pending_flush(&self) -> Option<JSValue> {
         self.pipe.done()
     }
 
-    pub(crate) fn take_pending_flush(&mut self) -> Option<*mut JSPromise> {
+    /// Empty if there is none.
+    pub(crate) fn take_pending_flush(&mut self) -> JSValue {
         self.pipe.take_done()
     }
 
     fn park_pending_flush(&mut self, global_this: &JSGlobalObject) -> JSValue {
         // end() while a flush(true) waits on the same drain: one promise settles both.
         if let Some(parked) = self.pending_flush() {
-            return JSPromise::opaque_ref(parked).to_js();
+            return parked;
         }
         let promise = JSPromise::create(global_this).to_js();
         self.global_this = BackRef::new(global_this);
@@ -1841,12 +1844,12 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // Settle any `write()` → `Pending` promise first so a parked JS writer
         // wakes on every drain/teardown path that reaches here.
         self.pending.run();
-        if let Some(prom) = self.take_pending_flush() {
+        if let Some(prom) = self.take_pending_flush().as_promise() {
             bun_core::scoped_log!(HTTPServerWritableLog, "flushPromise()");
 
             let global_this = self.global_this.get();
-            let _keep = ::bun_jsc::EnsureStillAlive(JSPromise::opaque_ref(prom).to_js());
-            let result = JSPromise::opaque_mut(prom).resolve(
+            let _keep = ::bun_jsc::EnsureStillAlive(prom.to_js());
+            let result = prom.resolve(
                 global_this,
                 JSValue::js_number(self.wrote.saturating_sub(self.wrote_at_start_of_flush) as f64),
             );
@@ -1930,7 +1933,7 @@ pub(crate) type HTTPResponseSink = HTTPServerWritable<false>;
 // ──────────────────────────────────────────────────────────────────────────
 //
 // Every variant carries the *same* payload, so the idiomatic shape is `{tag, payload}`.
-// No caller pattern-matches on the variant — they only read `.tag()` or forward to the
+// No caller pattern-matches on the variant — they only forward to the
 // promise.
 
 pub(crate) struct BufferAction {
@@ -1959,18 +1962,14 @@ impl BufferAction {
         }
     }
 
-    pub(crate) const fn tag(&self) -> BufferActionTag {
-        self.tag
-    }
-
     /// Settle the buffered `text()`/`json()`/`bytes()`/`blob()` promise.
     /// Terminal like the other settle primitives (`Pending::run`).
     pub(crate) fn fulfill(&mut self, global: &JSGlobalObject, blob: &mut AnyBlob) {
         let entered = global.bun_vm().enter_context(self.context);
         let settled = blob.wrap(
-            jsc::AnyPromise::Normal(self.swap()),
+            jsc::AnyPromise(self.promise.swap()),
             &global.js_thread(entered.context()),
-            self.tag(),
+            self.tag,
         );
         crate::dispatch::fold(settled);
     }
@@ -1978,17 +1977,12 @@ impl BufferAction {
     /// Terminal like [`fulfill`](Self::fulfill).
     pub(crate) fn reject(&mut self, global: &JSGlobalObject, err: &StreamError) {
         let _context = global.bun_vm().enter_context(self.context);
-        // S008: `JSPromise` is an `opaque_ffi!` ZST — safe `*mut → &mut` deref.
-        let settled = JSPromise::opaque_mut(self.swap()).reject(global, Ok(err.to_js(global)));
+        let settled = self.promise.swap().reject(global, Ok(err.to_js(global)));
         crate::dispatch::fold(settled);
     }
 
     pub(crate) fn value(&self) -> JSValue {
         self.promise.value()
-    }
-
-    pub(crate) fn swap(&mut self) -> *mut JSPromise {
-        std::ptr::from_mut(self.promise.swap())
     }
 }
 

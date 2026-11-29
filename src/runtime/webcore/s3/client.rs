@@ -855,7 +855,7 @@ pub(crate) fn readable_stream(
     let global_static = GlobalRef::from(cx.global());
 
     let reader = RefPtr::new(crate::webcore::byte_stream::Source {
-        global_this: Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
+        global_this: Cell::new(Some(global_static)),
         ..Default::default()
     });
     let reader = crate::webcore::byte_stream::Source::wrap(reader, cx);

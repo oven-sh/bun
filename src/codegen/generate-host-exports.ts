@@ -360,11 +360,11 @@ const externTotal = Object.values(externBlocks).reduce((a, b) => a + b, 0);
 /// elsewhere) — same expansion as `#[bun_jsc::host_call]` /
 /// `bun_jsc::jsc_host_abi!`. Rust forbids macros in ABI position, so we emit
 /// both arms verbatim; the inactive one is compiled out.
-function emitNoMangle(abi: Export["abi"], symbol: string, sig: string, ret: string, body: string): string {
+function emitNoMangle({ abi, symbol, isUnsafe }: Export, sig: string, ret: string, body: string): string {
   const item = (abiStr: string, cfg: string) =>
     `${cfg}#[allow(dead_code, unreachable_pub, unused)]
 #[unsafe(no_mangle)]
-pub extern "${abiStr}" fn ${symbol}(${sig}) -> ${ret} {
+pub ${isUnsafe ? "unsafe " : ""}extern "${abiStr}" fn ${symbol}(${sig}) -> ${ret} {
 ${body}
 }`;
   if (abi === "jsc") {
@@ -400,7 +400,7 @@ function emitThunk(e: Export): string {
         : `    host_fn::host_fn_lazy_passthrough(g, ${impl})`;
       return `
 // ${loc}
-${emitNoMangle(e.abi, e.symbol, "g: &JSGlobalObject", "JSValue", body)}`;
+${emitNoMangle(e, "g: &JSGlobalObject", "JSValue", body)}`;
     }
     case "rust": {
       // `extern "Rust"` link-time hook: forward the safe signature verbatim
@@ -459,7 +459,7 @@ pub extern "Rust" fn ${e.symbol}(${sig}) -> ${e.ret} {
       const body = retIsJsResult && globalParam ? `host_fn::to_js_host_call(${globalParam.name}, || ${inner})` : inner;
       return `
 // ${loc}
-${emitNoMangle(e.abi, e.symbol, sig, cRet, `${binds}    ${body}`)}`;
+${emitNoMangle(e, sig, cRet, `${binds}    ${body}`)}`;
     }
   }
 }

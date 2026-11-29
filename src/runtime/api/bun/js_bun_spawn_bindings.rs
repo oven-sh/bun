@@ -567,12 +567,7 @@ fn spawn_maybe_sync(
                         .throw_invalid_arguments(format_args!("env must be an object")));
                 };
 
-                // `JSObject` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-                // centralised non-null-ZST deref proof.
-                let (object, lines) = (
-                    JSObject::opaque_ref(object),
-                    env_override.insert(Vec::new()),
-                );
+                let lines = env_override.insert(Vec::new());
                 path = append_envp_from_js(cx.global(), object, lines)?;
             }
 
@@ -1561,21 +1556,12 @@ fn spawn_maybe_sync(
         // Specifying both `timeout: number` and `AbortSignal.timeout` chooses the soonest one.
         // This does mean if an AbortSignal times out it will throw
         if let Some(signal) = subprocess.abort_signal_ref() {
-            if let Some(abort_signal_timeout) = signal.get_timeout() {
-                // A fake-heap deadline is on the mocked clock, which cannot
-                // advance while this call blocks; only a real-heap one is
-                // comparable with `now`.
-                if abort_signal_timeout.event_loop_timer.state.get()
-                    == crate::timer::EventLoopTimerState::ACTIVE
-                    && abort_signal_timeout.event_loop_timer.clock.get()
-                        == crate::timer::Clock::Real
+            // The mocked clock cannot advance while this call blocks.
+            if let Some(next_ts) = signal.real_timeout() {
+                if user_timespec.eql(&Timespec::EPOCH)
+                    || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
                 {
-                    let next_ts = abort_signal_timeout.event_loop_timer.next.get();
-                    if user_timespec.eql(&Timespec::EPOCH)
-                        || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
-                    {
-                        user_timespec = next_ts;
-                    }
+                    user_timespec = next_ts;
                 }
             }
         }

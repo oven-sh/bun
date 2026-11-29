@@ -964,12 +964,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         super::AnyServer::from(std::ptr::from_ref::<Self>(self))
     }
 
-    /// Shared `&JSGlobalObject` accessor (struct stores it as `*const`).
     #[inline(always)]
     fn global(&self) -> GlobalRef {
-        // `global_this` is set in `init()`; non-null and valid for the
-        // server's lifetime (LIFETIMES.tsv: STATIC).
-        GlobalRef::from(bun_opaque::opaque_deref(self.global_this))
+        self.global_this
     }
 
     /// `&mut` accessor for the live uws App. Only call from paths where the
@@ -2295,7 +2292,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 unsafe {
                     *body_value = BodyValue::Locked(crate::webcore::body::PendingValue {
                         task: Some(ctx_ptr.cast::<c_void>()),
-                        global: std::ptr::from_ref(global),
                         on_start_buffering: Some(
                             ServerRequestContext::<SSL, DEBUG, MUX>::on_start_buffering_callback,
                         ),
@@ -2308,7 +2304,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
                             AnyRequestContext::init(ctx_ptr.as_ptr()),
                         ),
-                        ..Default::default()
+                        ..crate::webcore::body::PendingValue::new(global)
                     });
                 }
                 ctx.flags.set_is_waiting_for_request_body(true);

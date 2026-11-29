@@ -524,7 +524,7 @@ impl ReadableStream {
         let stream = match &store.data {
             webcore::blob::store::Data::Bytes(_) => {
                 let reader = RefPtr::new(NewSource {
-                    global_this: Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
+                    global_this: Cell::new(Some(cx.global().into())),
                     context: ByteBlobLoader::new(blob, recommended_chunk_size),
                     ..Default::default()
                 });
@@ -532,7 +532,7 @@ impl ReadableStream {
             }
             webcore::blob::store::Data::File(_) => {
                 let reader = RefPtr::new(NewSource {
-                    global_this: Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
+                    global_this: Cell::new(Some(cx.global().into())),
                     context: FileReader {
                         event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                             cx.vm().event_loop_ptr(),
@@ -576,7 +576,7 @@ impl ReadableStream {
         buffered_reader: &bun_io::BufferedReader,
     ) -> JsResult<JSValue> {
         let source = RefPtr::new(NewSource {
-            global_this: Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
+            global_this: Cell::new(Some(cx.global().into())),
             context: FileReader {
                 event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                     cx.vm().event_loop_ptr(),
@@ -608,7 +608,7 @@ impl ReadableStream {
         err: syscall::Error,
     ) -> JsResult<JSValue> {
         let source = RefPtr::new(NewSource {
-            global_this: Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
+            global_this: Cell::new(Some(cx.global().into())),
             context: FileReader {
                 event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                     cx.vm().event_loop_ptr(),
@@ -826,10 +826,8 @@ pub struct NewSource<C: SourceContext> {
     /// Upstream producer to notify on cancel/drain/consumer-attach. Replaces
     /// the per-signal fn-ptr + ctx-ptr pairs with one typed handle.
     pub producer: Cell<streams::SourceHandle>,
-    // JSC_BORROW: process-lifetime VM global. Reassigned in
-    // `start()` from a fresh `&JSGlobalObject`; `BackRef` gives a safe `Deref`
-    // projection without propagating a lifetime parameter into FFI codegen.
-    pub global_this: Cell<Option<bun_ptr::BackRef<JSGlobalObject>>>,
+    /// Reassigned in `start()`.
+    pub global_this: Cell<Option<jsc::GlobalRef>>,
     /// Back-reference to the owning `JS{Blob,Bytes,File}InternalReadableStreamSource`
     /// wrapper. Starts `Weak` (set in [`Self::to_readable_stream`]), is
     /// [`JsRef::upgrade`]d to `Strong` in [`Self::increment_count`] while a
@@ -984,7 +982,7 @@ impl<C: SourceContext> NewSource<C> {
     /// producer. `JSValue::UNDEFINED` clears; no-op without a JS wrapper.
     pub fn set_owner(&self, value: JSValue) {
         if let Some(this) = self.this_jsvalue.try_get() {
-            C::js_owner_set_cached(this, self.global_this(), value);
+            C::js_owner_set_cached(this, &self.global_this(), value);
         }
     }
 
@@ -992,22 +990,15 @@ impl<C: SourceContext> NewSource<C> {
     /// this source pipes into (its `sink` backref).
     pub fn set_sink_owner(&self, value: JSValue) {
         if let Some(this) = self.this_jsvalue.try_get() {
-            C::js_sink_owner_set_cached(this, self.global_this(), value);
+            C::js_sink_owner_set_cached(this, &self.global_this(), value);
         }
     }
 
-    /// Safe `&JSGlobalObject` accessor for the JSC_BORROW `global_this`
-    /// back-pointer. `global_this` is stored from a live `&JSGlobalObject` at
-    /// construction (or reassigned in `start()` from a fresh live one); the
-    /// VM-owned global outlives every `NewSource` it owns.
     #[inline]
-    pub fn global_this(&self) -> &JSGlobalObject {
-        JSGlobalObject::opaque_ref(
-            self.global_this
-                .get()
-                .expect("NewSource.global_this used before init")
-                .as_const_ptr(),
-        )
+    pub fn global_this(&self) -> jsc::GlobalRef {
+        self.global_this
+            .get()
+            .expect("NewSource.global_this used before init")
     }
 
     /// Inverse of the `*mut Self as *mut C` cast [`ReadableStream::from_js`]
@@ -1055,7 +1046,7 @@ impl<C: SourceContext> NewSource<C> {
         if !adapter.is_cell() {
             return;
         }
-        let global_this = self.global_this();
+        let global_this = &*self.global_this();
         C::js_close_adapter_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
         Bun__NativeStreamSourceAdapter__onClose(global_this, adapter);
     }
@@ -1068,7 +1059,7 @@ impl<C: SourceContext> NewSource<C> {
         let Some(this_jsvalue) = self.this_jsvalue.try_get() else {
             return;
         };
-        let global_this = self.global_this();
+        let global_this = &*self.global_this();
         let reason = err.map_or(JSValue::ZERO, |err| err.to_js(global_this));
         crate::dispatch::fold(bun_jsc::cpp::Bun__NativeStreamSource__endLockedStream(
             this_jsvalue,
@@ -1206,8 +1197,7 @@ impl<C: SourceContext> NewSource<C> {
     pub fn start(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global_this = cx.global();
-        self.global_this
-            .set(Some(bun_ptr::BackRef::new(global_this)));
+        self.global_this.set(Some(global_this.into()));
         self.reader_context.set(Some(cx.context().id()));
         match self.context.on_start() {
             streams::Start::Empty => Ok(JSValue::js_number(0.0)),

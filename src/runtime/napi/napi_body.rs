@@ -101,7 +101,7 @@ bun_output::declare_scope!(napi, visible);
 // NapiEnv
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `struct napi_env__` from napi.h
     ///
     /// Opaque C++ object. `!Freeze` so that `&NapiEnv` does not assert
@@ -291,7 +291,7 @@ type napi_ref = *mut Ref;
 // NapiHandleScope
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque C++ handle-scope object (see [`NapiEnv`] for rationale).
     pub struct NapiHandleScope;
 }
@@ -1733,7 +1733,7 @@ extern "C" fn napi_create_promise(
 fn conclude_deferred(
     env: &NapiEnv,
     deferred: Option<AddonBox<Deferred>>,
-    settle: impl FnOnce(&mut jsc::JSPromise, &JSGlobalObject) -> JsResult<()>,
+    settle: impl FnOnce(&jsc::JSPromise, &JSGlobalObject) -> JsResult<()>,
 ) -> napi_status {
     let Some(deferred) = deferred else {
         return env.invalid_arg();

@@ -108,11 +108,11 @@ unsafe extern "C" {
         len: usize,
     ) -> JSValue;
     fn JSC__ArrayBuffer__asBunArrayBuffer(self_: &JSCArrayBuffer, out: *mut ArrayBuffer);
-    // safe: `JSCArrayBuffer` is an `opaque_ffi!` ZST handle (`!Freeze` via
+    // safe: `JSCArrayBuffer` is an `opaque_handle!` ZST handle (`!Freeze` via
     // `UnsafeCell`); `&` is ABI-identical to a non-null `*mut` and the C++
     // `RefCounted<ArrayBuffer>` count mutation is interior to the opaque cell.
     safe fn JSC__ArrayBuffer__ref(self_: &JSCArrayBuffer);
-    safe fn JSC__ArrayBuffer__deref(self_: &JSCArrayBuffer);
+    fn JSC__ArrayBuffer__deref(self_: *mut JSCArrayBuffer);
     // safe: by-value `JSValue`; no-op for non-buffer values.
     safe fn JSC__JSValue__unpinArrayBuffer(v: JSValue);
     // safe: by-value `JSValue`; false for non-buffer values.
@@ -995,7 +995,7 @@ pub unsafe fn make_typed_array_with_bytes_no_copy(
 // JSCArrayBuffer (opaque, corresponds to JSC::ArrayBuffer)
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Corresponds to `JSC::ArrayBuffer`.
     pub struct JSCArrayBuffer;
 }
@@ -1004,12 +1004,12 @@ bun_opaque::opaque_ffi! {
 // `RefCounted<ArrayBuffer>` count; the pointee remains alive while count > 0.
 unsafe impl bun_ptr::ExternalSharedDescriptor for JSCArrayBuffer {
     unsafe fn ext_ref(this: *mut Self) {
-        // `opaque_ref` is the centralised ZST-handle non-null deref proof;
-        // trait contract guarantees `this` is a valid `JSC::ArrayBuffer*`.
-        JSC__ArrayBuffer__ref(JSCArrayBuffer::opaque_ref(this))
+        // SAFETY: trait contract.
+        JSC__ArrayBuffer__ref(unsafe { &*this })
     }
     unsafe fn ext_deref(this: *mut Self) {
-        JSC__ArrayBuffer__deref(JSCArrayBuffer::opaque_ref(this))
+        // SAFETY: trait contract.
+        unsafe { JSC__ArrayBuffer__deref(this) }
     }
 }
 

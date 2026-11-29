@@ -190,8 +190,7 @@ impl StaticRoute {
                             }
                         }
                         let blob = body_value.use_();
-                        blob.global_this
-                            .set(std::ptr::from_ref::<JSGlobalObject>(global_this));
+                        blob.set_global_this(global_this);
                         debug_assert!(
                             !blob.is_heap_allocated(),
                             "expected blob not to be heap-allocated",
@@ -235,8 +234,7 @@ impl StaticRoute {
             && !blob.is_s3()
         {
             let blob = blob.dupe();
-            blob.global_this
-                .set(std::ptr::from_ref::<JSGlobalObject>(global_this));
+            blob.set_global_this(global_this);
             return Ok(Some(Self::init_from_any_blob_with_headers(
                 global_this,
                 AnyBlob::Blob(blob),

@@ -41,9 +41,10 @@ fn is_handler(value: JSValue) -> bool {
 
 impl<'a> Object<'a> {
     /// `None` until the first `subscribe()`.
-    fn subscription_callback_map(self) -> Option<&'a mut JSMap> {
-        let map = JSMap::from_js(js::subscription_callback_map_get_cached(self.to_js())?)?;
-        Some(JSMap::opaque_mut(map.as_ptr()))
+    fn subscription_callback_map(self) -> Option<&'a JSMap> {
+        let map = js::subscription_callback_map_get_cached(self.to_js())?;
+        // SAFETY: the object is alive for `'a`, holds the map and never replaces it.
+        Some(unsafe { bun_ptr::detach_lifetime_ref(JSMap::from_js(&map)?) })
     }
 
     fn subscription_count(self) -> u32 {
@@ -56,9 +57,8 @@ impl<'a> Object<'a> {
             || js::onclose_get_cached(this).is_some_and(is_handler)
     }
 
-    fn take_connection_promise(self, global: &JSGlobalObject) -> Option<&'a mut JSPromise> {
-        let promise = js::connection_promise_take_cached(self.to_js(), global)?;
-        promise.as_promise().map(JSPromise::opaque_mut)
+    fn take_connection_promise(self, global: &JSGlobalObject) -> JSValue {
+        js::connection_promise_take_cached(self.to_js(), global).unwrap_or_default()
     }
 
     pub(crate) fn clear_receive_handlers(
@@ -983,7 +983,7 @@ impl JSValkeyClient {
                 let exception = global_object.take_exception(err);
                 let error = exception.to_error().unwrap_or(exception);
                 self.connection_promise_returns_client.set(false);
-                let rejected = match object.take_connection_promise(global_object) {
+                let rejected = match object.take_connection_promise(global_object).as_promise() {
                     Some(promise) => promise.reject(global_object, Ok(error)),
                     None => Ok(()),
                 };
@@ -997,7 +997,7 @@ impl JSValkeyClient {
             global_object.queue_microtask(on_connect, &[this_value, hello]);
         }
 
-        if let Some(promise) = object.take_connection_promise(global_object) {
+        if let Some(promise) = object.take_connection_promise(global_object).as_promise() {
             let returns_client = self.connection_promise_returns_client.replace(false);
             promise.resolve(
                 global_object,
@@ -1096,7 +1096,7 @@ impl JSValkeyClient {
 
         let _exit = self.vm.enter_event_loop_scope();
 
-        if let Some(promise) = object.take_connection_promise(global_object) {
+        if let Some(promise) = object.take_connection_promise(global_object).as_promise() {
             promise.reject(global_object, Ok(error))?;
         }
         if let Some(on_close) = js::onclose_get_cached(this_value).filter(|&it| is_handler(it)) {

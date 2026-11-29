@@ -9,7 +9,7 @@ use core::mem::ManuallyDrop;
 
 use crate as jsc;
 use crate::virtual_machine::VirtualMachine;
-use crate::{EventType, JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, StringJsc as _};
+use crate::{EventType, JSGlobalObject, JSValue, JsCell, JsResult, StringJsc as _};
 use bun_collections::HashMap;
 use bun_core::io::WriterStorage;
 use bun_core::output::Destination;
@@ -3934,14 +3934,15 @@ pub mod formatter {
                 failed: false,
                 estimated_line_length: &mut self.estimated_line_length,
             };
-            // `JSCell` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-            // centralised non-null deref proof (tag only produced for cells).
-            let cell = jsc::JSCell::opaque_ref(value.to_cell().expect("GetterSetter is a cell"));
             let (has_getter, has_setter) = if CUSTOM {
-                let gs = cell.get_custom_getter_setter();
+                let gs = value
+                    .as_custom_getter_setter()
+                    .expect("Tag::CustomGetterSetter is a CustomGetterSetter");
                 (!gs.is_getter_null(), !gs.is_setter_null())
             } else {
-                let gs = cell.get_getter_setter();
+                let gs = value
+                    .as_getter_setter()
+                    .expect("Tag::GetterSetter is a GetterSetter");
                 (!gs.is_getter_null(), !gs.is_setter_null())
             };
             if has_getter && has_setter {
@@ -3988,9 +3989,7 @@ pub mod formatter {
             writer.write_all(b"Promise { ");
             writer.write_all(pfmt!("<r><cyan>", C).as_bytes());
 
-            // `JSPromise` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-            // centralised non-null deref proof (Tag::Promise ⇒ value is a cell).
-            let promise: &JSPromise = JSPromise::opaque_ref(value.encoded() as *const JSPromise);
+            let promise = value.as_promise().expect("Tag::Promise is a promise");
             match promise.status() {
                 jsc::js_promise::Status::Pending => writer.write_all(b"<pending>"),
                 jsc::js_promise::Status::Fulfilled => writer.write_all(b"<resolved>"),

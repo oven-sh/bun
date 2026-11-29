@@ -39,6 +39,16 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// Skips the signals that libc keeps for itself, as glibc does since 2.34. Async-signal-safe.
+pub fn raise(sig: c_int) {
+    #[cfg(any(target_env = "gnu", target_os = "android"))]
+    if (32..libc::SIGRTMIN()).contains(&sig) {
+        return;
+    }
+    // SAFETY: any process can send the others, so whoever installed a handler expects them at any time.
+    unsafe { libc::raise(sig) };
+}
+
 /// For the calling thread. Async-signal-safe.
 pub fn unblock(sig: c_int) {
     let mut set: sigset_t = crate::ffi::zeroed();

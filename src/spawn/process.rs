@@ -2258,7 +2258,7 @@ mod spawn_process_body {
                 Self::ttou_blocked(self.prev);
                 // SIGTSTP is not in `Bun__registerSignalsForForwarding`'s set, so
                 // default disposition (stop) applies and we suspend right here.
-                let _ = Global::libc_raise(libc::SIGTSTP);
+                bun_core::signal::raise(libc::SIGTSTP);
                 // — resumed by the shell's SIGCONT —
                 if tcgetpgrp(0) == getpgrp() {
                     Self::ttou_blocked(self.script_pgid);

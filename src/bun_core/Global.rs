@@ -672,8 +672,9 @@ unsafe extern "C" {
     #[cfg(windows)]
     #[link_name = "abort"]
     safe fn libc_abort() -> !;
+    #[cfg(windows)]
     #[link_name = "raise"]
-    pub safe fn libc_raise(sig: c_int) -> c_int;
+    safe fn libc_raise(sig: c_int) -> c_int;
     #[cfg(unix)]
     #[link_name = "exit"]
     safe fn libc_exit(code: c_int) -> !;
@@ -778,8 +779,7 @@ pub fn raise_default_action(sig: c_int) -> ! {
     // raise() only makes a blocked signal pending, and `sig` is blocked inside its own handler.
     crate::signal::unblock(sig);
 
-    // kill self; `raise` has no preconditions (see the `safe fn` decl above).
-    let _ = libc_raise(sig);
+    crate::signal::raise(sig);
     _exit(128 + sig)
 }
 

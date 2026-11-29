@@ -1496,8 +1496,11 @@ mod safe_libc {
         pub(crate) safe fn tcsetattr(fd: c_int, action: c_int, t: &libc::termios) -> c_int;
         pub(crate) safe fn tcgetattr(fd: c_int, t: &mut libc::termios) -> c_int;
         pub safe fn getrusage(who: c_int, usage: &mut libc::rusage) -> c_int;
-        pub safe fn getrlimit(resource: c_int, rlim: &mut libc::rlimit) -> c_int;
-        pub safe fn setrlimit(resource: c_int, rlim: &libc::rlimit) -> c_int;
+        pub(crate) safe fn getrlimit(resource: c_int, rlim: &mut libc::rlimit) -> c_int;
+        pub(crate) safe fn setrlimit(
+            resource: crate::posix::RlimitResource,
+            rlim: &libc::rlimit,
+        ) -> c_int;
         pub(crate) safe fn futimens(fd: c_int, times: Option<&[libc::timespec; 2]>) -> c_int;
         pub(crate) safe fn utimensat(
             dir: c_int,
@@ -4448,7 +4451,7 @@ pub mod c {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     pub use super::safe_libc::posix_fadvise;
     #[cfg(unix)]
-    pub use super::safe_libc::{fchmod, getrlimit, getrusage, setrlimit};
+    pub use super::safe_libc::{fchmod, getrusage};
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     use core::ffi::c_int;
     #[cfg(target_os = "macos")]
@@ -7260,8 +7263,12 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
+        /// FreeBSD changes the protection of the pages between the old limit and the new one.
+        #[cfg(not(target_os = "freebsd"))]
         STACK = libc::RLIMIT_STACK as _,
         CORE = libc::RLIMIT_CORE as _,
+        CPU = libc::RLIMIT_CPU as _,
+        FSIZE = libc::RLIMIT_FSIZE as _,
     }
     #[cfg(unix)]
     pub fn getrlimit(res: RlimitResource) -> core::result::Result<Rlimit, super::Error> {
@@ -7284,7 +7291,7 @@ pub mod posix {
             rlim_cur: lim.cur as _,
             rlim_max: lim.max as _,
         };
-        let rc = crate::safe_libc::setrlimit(res as c_int, &r);
+        let rc = crate::safe_libc::setrlimit(res, &r);
         if rc < 0 {
             return Err(super::err_with(super::Tag::setrlimit));
         }

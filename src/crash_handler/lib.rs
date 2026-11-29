@@ -1267,13 +1267,8 @@ mod draft {
         use bun_core::{err_generic, pretty_error};
 
         #[cfg(unix)]
-        fn getrlimit_nofile() -> Option<libc::rlimit> {
-            let mut lim: libc::rlimit = bun_core::ffi::zeroed();
-            if bun_sys::c::getrlimit(libc::RLIMIT_NOFILE as _, &mut lim) == 0 {
-                Some(lim)
-            } else {
-                None
-            }
+        fn getrlimit_nofile() -> Option<bun_sys::posix::Rlimit> {
+            bun_sys::posix::getrlimit(bun_sys::posix::RlimitResource::NOFILE).ok()
         }
 
         let name: &[u8] = err.name();
@@ -1294,7 +1289,7 @@ mod draft {
         } else if name == b"SystemFdQuotaExceeded" {
             #[cfg(unix)]
             {
-                let limit = getrlimit_nofile().map(|l| l.rlim_cur);
+                let limit = getrlimit_nofile().map(|l| l.cur);
                 #[cfg(target_os = "macos")]
                 {
                     pretty_error!(
@@ -1337,7 +1332,7 @@ mod draft {
         } else if name == b"ProcessFdQuotaExceeded" {
             #[cfg(unix)]
             {
-                let limit = getrlimit_nofile().map(|l| l.rlim_cur);
+                let limit = getrlimit_nofile().map(|l| l.cur);
                 #[cfg(target_os = "macos")]
                 {
                     pretty_error!(
@@ -1383,10 +1378,10 @@ mod draft {
             {
                 let limit = getrlimit_nofile().unwrap_or(bun_core::ffi::zeroed());
 
-                if limit.rlim_cur > 0 && limit.rlim_cur < (8192 * 2) {
+                if limit.cur > 0 && limit.cur < (8192 * 2) {
                     pretty_error!(
                         "\n<r><red>error<r>: An unknown error occurred, possibly due to low max file descriptors <d>(<red>Unexpected<r><d>)<r>\n\n<d>Current limit: {}<r>\n\nTo fix this, try running:\n\n  <cyan>ulimit -n 2147483646<r>\n",
-                        limit.rlim_cur,
+                        limit.cur,
                     );
 
                     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3082,7 +3077,7 @@ mod draft {
             bun_core::signal::unblock(sig);
 
             // With SIG_DFL installed and the signal unblocked this terminates the process.
-            Global::libc_raise(sig);
+            bun_core::signal::raise(sig);
             // If we somehow get here, fall through to a guaranteed-fatal trap.
             core::intrinsics::abort_immediate();
         }
@@ -3287,13 +3282,9 @@ mod draft {
     pub fn suppress_core_dumps_if_necessary() {
         #[cfg(unix)]
         {
-            let mut existing_limit: libc::rlimit = bun_core::ffi::zeroed();
-            if bun_sys::c::getrlimit(libc::RLIMIT_CORE as _, &mut existing_limit) != 0 {
-                return;
-            }
-            if existing_limit.rlim_cur > 0 || existing_limit.rlim_cur == libc::RLIM_INFINITY {
-                existing_limit.rlim_cur = 0;
-                bun_sys::c::setrlimit(libc::RLIMIT_CORE as _, &existing_limit);
+            use bun_sys::posix::{Rlimit, RlimitResource::CORE, getrlimit, setrlimit};
+            if let Ok(limit @ Rlimit { cur: 1.., .. }) = getrlimit(CORE) {
+                let _ = setrlimit(CORE, Rlimit { cur: 0, ..limit });
             }
         }
     }

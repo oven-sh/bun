@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bun_core::{Global, Output, ZBox, zstr};
 use bun_options_types::aot_options::Preload;
+use bun_sys::posix::{Rlimit, RlimitResource, getrlimit, setrlimit};
 use bun_sys::{Fd, File};
 
 use super::compile_command::{CompileProduct, compile_from_context, print_log};
@@ -388,15 +389,12 @@ fn add_prefix(path: &[u8], prefix: &[u8]) -> Box<[u8]> {
 
 /// The threads that compile in other builds of Bun have this much.
 fn grow_stack_to(bytes: u32) {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    bun_sys::c::getrlimit(libc::RLIMIT_STACK as _, &mut limit);
-    let bytes = libc::rlim_t::from(bytes);
-    if limit.rlim_cur < bytes {
-        limit.rlim_cur = bytes.min(limit.rlim_max);
-        bun_sys::c::setrlimit(libc::RLIMIT_STACK as _, &limit);
+    let bytes = u64::from(bytes);
+    if let Ok(mut limit) = getrlimit(RlimitResource::STACK)
+        && limit.cur < bytes
+    {
+        limit.cur = bytes.min(limit.max);
+        let _ = setrlimit(RlimitResource::STACK, limit);
     }
 }
 
@@ -420,12 +418,12 @@ fn limit_cpu_time(seconds: u32) {
         tv_nsec: 0,
     };
     bun_core::ffi::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut used);
-    let used_seconds = libc::rlim_t::try_from(used.tv_sec).unwrap_or(0);
-    let limit = libc::rlimit {
-        rlim_cur: used_seconds + 1 + libc::rlim_t::from(seconds),
-        rlim_max: libc::RLIM_INFINITY,
+    let used_seconds = u64::try_from(used.tv_sec).unwrap_or(0);
+    let limit = Rlimit {
+        cur: used_seconds + 1 + u64::from(seconds),
+        max: libc::RLIM_INFINITY,
     };
-    bun_sys::c::setrlimit(libc::RLIMIT_CPU as _, &limit);
+    let _ = setrlimit(RlimitResource::CPU, limit);
 }
 
 fn resident_bytes() -> u64 {

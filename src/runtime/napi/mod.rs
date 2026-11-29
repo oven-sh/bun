@@ -8,14 +8,17 @@
 #[path = "napi_body.rs"]
 pub(crate) mod napi_body;
 pub(crate) use napi_body::{
-    NapiFinalizerTask, ThreadSafeFunction, fix_dead_code_elimination, napi_async_work,
+    FinishedAsyncWork, NapiFinalizerTask, ThreadSafeFunction, TsfnRefRequest,
+    fix_dead_code_elimination,
 };
 
 pub(crate) mod libc_check;
+#[cfg(unix)]
+pub(crate) mod uv_posix;
 
 // ─── compiling free items ────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `struct napi_env__` from napi.h
     pub(crate) struct NapiEnv;
 }

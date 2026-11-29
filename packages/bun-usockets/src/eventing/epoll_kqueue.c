@@ -40,8 +40,6 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 /* Pointer tags are used to indicate a Bun pointer versus a uSockets pointer */
 #define UNSET_BITS_49_UNTIL_64 0x0000FFFFFFFFFFFF
 #define CLEAR_POINTER_TAG(p) ((void *) ((uintptr_t) (p) & UNSET_BITS_49_UNTIL_64))
-#define LIKELY(cond) __builtin_expect((_Bool)(cond), 1)
-#define UNLIKELY(cond) __builtin_expect((_Bool)(cond), 0)
 
 #ifdef LIBUS_USE_EPOLL
 #define GET_READY_POLL(loop, index) (struct us_poll_t *) loop->ready_polls[index].data.ptr
@@ -67,7 +65,7 @@ struct us_poll_t *us_create_poll(struct us_loop_t *loop, int fallthrough, unsign
     if (!fallthrough) {
         loop->num_polls++;
     }
-    return CLEAR_POINTER_TAG(us_malloc(sizeof(struct us_poll_t) + ext_size));
+    return CLEAR_POINTER_TAG(us_xmalloc(sizeof(struct us_poll_t) + ext_size));
 }
 
 /* Todo: this one should be us_internal_poll_free */
@@ -220,7 +218,7 @@ static int bun_kevent64_wait(int kqfd, struct kevent64_s *eventlist, int nevents
 
 /* Loop */
 struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(struct us_loop_t *loop), void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop), unsigned int ext_size) {
-    struct us_loop_t *loop = (struct us_loop_t *) us_calloc(1, sizeof(struct us_loop_t) + ext_size);
+    struct us_loop_t *loop = (struct us_loop_t *) us_xcalloc(1, sizeof(struct us_loop_t) + ext_size);
     loop->num_polls = 0;
     /* These could be accessed if we close a poll before starting the loop */
     loop->num_ready_polls = 0;
@@ -373,16 +371,18 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
                 /* Write side dead without our own shutdown() (peer reset /
                  * connect refused), or a read-filter EV_EOF carrying the
                  * socket error in fflags: both are epoll's EPOLLERR. */
+                struct us_socket_t *s = (struct us_socket_t *) poll;
                 if (bits.send_eof && !bits.send_eof_err && !bits.eof_err && type == POLL_TYPE_SOCKET &&
-                    ((struct us_socket_t *) poll)->flags.is_paused &&
-                    !(((struct us_socket_t *) poll)->hangup_closes_unsent && ((struct us_socket_t *) poll)->flags.last_write_failed)) {
-                    /* fflags==0 with reads paused is AF_UNIX's graceful peer
-                     * close (TCP only gets SS_CANTSENDMORE from RST, which
-                     * carries the error): the receive buffer survives, so
-                     * defer like epoll's EPOLLHUP - resume() delivers the
-                     * tail + end instead of an error close discarding it.
-                     * Not when a hangup_closes_unsent socket has bytes unsent. */
-                    eof = 1;
+                    !(s->flags.last_write_failed && (s->hangup_closes_unsent || !s->flags.is_paused))) {
+                    /* No socket error. With the read side down too this is an AF_UNIX
+                     * peer's close, epoll's EPOLLHUP: the unread tail, then end. Alone
+                     * it says nothing about reads, and the read filter reports their end.
+                     * A stuck write keeps the error path, which reads before it closes.
+                     * A paused socket is exempt from that unless hangup_closes_unsent.
+                     * One parked in the low-priority queue reads its tail when it leaves. */
+                    if (s->read_eof || (eof && s->flags.low_prio_state != 1)) {
+                        eof = LIBUS_POLL_HANGUP;
+                    }
                 } else {
                     error = 1;
                 }
@@ -663,7 +663,7 @@ struct us_poll_t *us_poll_resize(struct us_poll_t *p, struct us_loop_t *loop, un
     unsigned int new_size = sizeof(struct us_poll_t) + ext_size;
     if(new_size <= old_size) return p;
 
-    struct us_poll_t *new_p = us_calloc(1, new_size);
+    struct us_poll_t *new_p = us_xcalloc(1, new_size);
     memcpy(new_p, p, old_size);
 
     /* Increment poll count for the new poll - the old poll will be freed separately
@@ -786,6 +786,10 @@ void us_poll_stop(struct us_poll_t *p, struct us_loop_t *loop) {
     us_internal_loop_update_pending_ready_polls(loop, p, 0, old_events, new_events);
 }
 
+void us_internal_poll_close_fd(struct us_poll_t *p) {
+    bsd_close_socket(us_poll_fd(p));
+}
+
 size_t us_internal_accept_poll_event(struct us_poll_t *p) {
 #ifdef LIBUS_USE_EPOLL
     int fd = us_poll_fd(p);
@@ -871,7 +875,7 @@ void us_internal_async_wakeup(struct us_internal_async *a) {
 #define MACHPORT_BUF_LEN 1024
 
 struct us_internal_async *us_internal_create_async(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
-    struct us_internal_callback_t *cb = us_calloc(1, sizeof(struct us_internal_callback_t) + ext_size);
+    struct us_internal_callback_t *cb = us_xcalloc(1, sizeof(struct us_internal_callback_t) + ext_size);
     cb->loop = loop;
     cb->cb_expects_the_loop = 1;
     cb->leave_poll_ready = 0;
@@ -884,7 +888,7 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop, int f
         loop->num_polls++;
     }
 
-    cb->machport_buf = us_malloc(MACHPORT_BUF_LEN);
+    cb->machport_buf = us_xmalloc(MACHPORT_BUF_LEN);
     mach_port_t self = mach_task_self();
     kern_return_t kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &cb->port);
 
@@ -1010,7 +1014,7 @@ void us_internal_async_wakeup(struct us_internal_async *a) {
 #else
 /* FreeBSD: kqueue async wakeup via EVFILT_USER + NOTE_TRIGGER. */
 struct us_internal_async *us_internal_create_async(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
-    struct us_internal_callback_t *cb = us_calloc(1, sizeof(struct us_internal_callback_t) + ext_size);
+    struct us_internal_callback_t *cb = us_xcalloc(1, sizeof(struct us_internal_callback_t) + ext_size);
     cb->loop = loop;
     cb->cb_expects_the_loop = 1;
     cb->leave_poll_ready = 0;

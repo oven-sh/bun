@@ -2,7 +2,6 @@
 #include "JSNodeHTTPServerSocketPrototype.h"
 #include "AsyncContextFrame.h"
 #include "ZigGlobalObject.h"
-#include "ZigGeneratedClasses.h"
 #include "DOMIsoSubspaces.h"
 #include "ScriptExecutionContext.h"
 #include "helpers.h"
@@ -48,7 +47,7 @@ static void callStoredCallback(Zig::GlobalObject* globalObject, JSObject* callba
 const JSC::ClassInfo JSNodeHTTPServerSocket::s_info = { "NodeHTTPServerSocket"_s, &Base::s_info, nullptr, nullptr,
     CREATE_METHOD_TABLE(JSNodeHTTPServerSocket) };
 
-JSNodeHTTPServerSocket* JSNodeHTTPServerSocket::create(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, WebCore::JSNodeHTTPResponse* response)
+JSNodeHTTPServerSocket* JSNodeHTTPServerSocket::create(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, JSNodeHTTPResponse* response)
 {
     if (socket && us_socket_is_closed(socket)) {
         // dont attach closed socket because the callback will never be called
@@ -60,7 +59,7 @@ JSNodeHTTPServerSocket* JSNodeHTTPServerSocket::create(JSC::VM& vm, JSC::Structu
     return object;
 }
 
-JSNodeHTTPServerSocket* JSNodeHTTPServerSocket::create(JSC::VM& vm, Zig::GlobalObject* globalObject, us_socket_t* socket, bool is_ssl, WebCore::JSNodeHTTPResponse* response)
+JSNodeHTTPServerSocket* JSNodeHTTPServerSocket::create(JSC::VM& vm, Zig::GlobalObject* globalObject, us_socket_t* socket, bool is_ssl, JSNodeHTTPResponse* response)
 {
     auto* structure = globalObject->m_JSNodeHTTPServerSocketStructure.getInitializedOnMainThread(globalObject);
     return create(vm, structure, socket, is_ssl, response);
@@ -70,7 +69,7 @@ template<bool SSL>
 void JSNodeHTTPServerSocket::clearSocketData(bool upgraded, us_socket_t* socket)
 {
     if (upgraded) {
-        auto* webSocket = (uWS::WebSocketData*)us_socket_ext(socket);
+        auto* webSocket = (uWS::UpgradedSocketData*)us_socket_ext(socket);
         webSocket->socketData = nullptr;
     } else {
         auto* httpResponseData = (uWS::HttpResponseData<SSL>*)us_socket_ext(socket);
@@ -143,9 +142,10 @@ static void upgradeToTunnelModeImpl(us_socket_t* socket, bool afterBody)
     onNodeHttpReadsResumable<SSL>(socket);
 }
 
-void JSNodeHTTPServerSocket::upgradeToTunnelMode(bool afterBody, WebCore::JSNodeHTTPResponse* response)
+void JSNodeHTTPServerSocket::upgradeToTunnelMode(bool afterBody, JSNodeHTTPResponse* response)
 {
-    if (!socket || us_socket_is_closed(socket)) {
+    /* Once a WebSocket adopts the connection, its ext block is no longer an HttpResponseData. */
+    if (!socket || upgraded || us_socket_is_closed(socket)) {
         return;
     }
     /* Like Node's http server connections (allowHalfOpen: true): the peer
@@ -162,8 +162,8 @@ void JSNodeHTTPServerSocket::upgradeToTunnelMode(bool afterBody, WebCore::JSNode
     }
     /* The exchange leaves HTTP here: let the response release the server's
      * pending-request accounting (see Flags::TUNNELED in NodeHTTPResponse.rs). */
-    if (response != nullptr && response->m_ctx != nullptr) {
-        Bun__NodeHTTPResponse_markTunneled(response->m_ctx);
+    if (response != nullptr) {
+        Bun__NodeHTTPResponse_markTunneled(response->wrapped());
     }
 }
 
@@ -232,78 +232,6 @@ void JSNodeHTTPServerSocket::releaseTunnelReadsForUpgrade()
 }
 
 template<bool SSL>
-static std::string* requestTrailersFor(us_socket_t* socket)
-{
-    /* A JSNodeHTTPServerSocket only exists for node:http compat connections,
-     * whose ext block is the derived NodeHttpResponseData (HttpContext::onOpen). */
-    auto* httpResponseData = (uWS::NodeHttpResponseData<SSL>*)us_socket_ext(socket);
-    return &httpResponseData->nodeHttpRequestTrailers;
-}
-
-/* Move the connection's captured trailer section out, returning its (ptr, length)
- * through a thread-local buffer that stays valid until the next call on this
- * thread. Called by NodeHTTPResponse at the request's body fin, still inside the
- * parser, so a pipelined request cannot overwrite or inherit another's trailers. */
-extern "C" size_t Bun__NodeHTTP__takeRequestTrailerBytes(bool is_ssl, us_socket_t* socket, const char** out)
-{
-    *out = nullptr;
-    if (!socket || us_socket_is_closed(socket)) {
-        return 0;
-    }
-    std::string* trailers = is_ssl ? requestTrailersFor<true>(socket) : requestTrailersFor<false>(socket);
-    if (trailers->empty()) {
-        return 0;
-    }
-    static thread_local std::string taken;
-    taken = std::move(*trailers);
-    trailers->clear();
-    *out = taken.data();
-    return taken.size();
-}
-
-/* Parse a raw trailer section into a flat [name, value, ...] JSArray, or
- * jsUndefined() when it contains no fields. */
-extern "C" JSC::EncodedJSValue Bun__NodeHTTP__parseRequestTrailers(JSC::JSGlobalObject* globalObject, const char* data, size_t length, bool useInsecureHTTPParser)
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    /* parseTrailerFields post-pads the section in place, so it needs an owned copy. */
-    std::string section(data, length);
-
-    /* Parse with the same field-line primitives the request-header parser uses
-     * (uWS::HttpParser::consumeFieldName / tryConsumeFieldValue / OWS-trim). */
-    std::pair<std::string_view, std::string_view> fields[uWS::HttpParser::MAX_TRAILER_FIELDS];
-    unsigned count = uWS::HttpParser::parseTrailerFields(section, fields, useInsecureHTTPParser);
-    if (count == 0) {
-        return JSC::JSValue::encode(JSC::jsUndefined());
-    }
-
-    JSC::JSArray* array = JSC::constructEmptyArray(globalObject, nullptr, count * 2);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    unsigned index = 0;
-    for (unsigned i = 0; i < count; i++) {
-        // HTTP/1.1 obs-text bytes (0x80-0xFF) are valid header content (RFC 9110 §5.5); preserve
-        // them 1:1 as Latin-1 like Node's req.rawTrailers (OneByteString) and like NodeHTTP.cpp's
-        // rawHeaders construction. UTF-8 decoding would corrupt them to U+FFFD.
-        std::span<Latin1Character> nameData;
-        auto nameString = WTF::String::createUninitialized(fields[i].first.size(), nameData);
-        if (!fields[i].first.empty())
-            memcpy(nameData.data(), fields[i].first.data(), fields[i].first.size());
-        array->putDirectIndex(globalObject, index++, JSC::jsString(vm, nameString));
-        RETURN_IF_EXCEPTION(scope, {});
-        std::span<Latin1Character> valueData;
-        auto valueString = WTF::String::createUninitialized(fields[i].second.size(), valueData);
-        if (!fields[i].second.empty())
-            memcpy(valueData.data(), fields[i].second.data(), fields[i].second.size());
-        array->putDirectIndex(globalObject, index++, JSC::jsString(vm, valueString));
-        RETURN_IF_EXCEPTION(scope, {});
-    }
-    return JSC::JSValue::encode(array);
-}
-
-template<bool SSL>
 static std::string& responseTrailersFor(us_socket_t* socket)
 {
     /* node:http compat connections always carry the derived ext block. */
@@ -313,7 +241,8 @@ static std::string& responseTrailersFor(us_socket_t* socket)
 
 void JSNodeHTTPServerSocket::setResponseTrailers(WTF::StringView trailers)
 {
-    if (!socket || us_socket_is_closed(socket) || trailers.isEmpty()) {
+    /* Once a WebSocket adopts the connection, its ext block is no longer an HttpResponseData. */
+    if (!socket || upgraded || us_socket_is_closed(socket) || trailers.isEmpty()) {
         return;
     }
     // Node writes trailers with encoding 'latin1' (lib/_http_outgoing.js);
@@ -350,11 +279,13 @@ static bool deferShutdownUntilResponseDrains(us_socket_t* socket, bool destroySo
     /* The end() of a finished response whose request body is still being parsed: Node parses the whole read before destroySoon(). */
     bool bodyStillParsing = destroySoon && reinterpret_cast<uWS::HttpResponse<SSL>*>(socket)->isDeliveringBodyAfterResponse();
     auto* asyncSocket = reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket);
+    auto* httpResponseData = reinterpret_cast<uWS::HttpResponseData<SSL>*>(us_socket_ext(socket));
     if (!bodyStillParsing && asyncSocket->getBufferedAmount() == 0) {
+        /* No response bytes to wait for: the caller ends the write side. */
+        httpResponseData->state |= uWS::HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED;
         return false;
     }
     /* uWS shuts down after the parse and the flush. HttpContext dispatches nothing behind a complete response that closes the connection. */
-    auto* httpResponseData = reinterpret_cast<uWS::HttpResponseData<SSL>*>(us_socket_ext(socket));
     httpResponseData->state |= uWS::HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
     if (destroySoon) {
         /* And closes it there, even if the response never ends. */
@@ -472,7 +403,7 @@ bool JSNodeHTTPServerSocket::isRequestTimedOut(uint64_t headersTimeoutMs, uint64
 bool JSNodeHTTPServerSocket::isAuthorized() const
 {
     // is secure means that tls was established successfully
-    if (!is_ssl || !socket)
+    if (!is_ssl || upgraded || !socket)
         return false;
 
     // Check if the handshake callback has fired. If so, use the isAuthorized flag
@@ -544,7 +475,7 @@ JSNodeHTTPServerSocket::~JSNodeHTTPServerSocket()
     us_socket_free_stream_buffer(&streamBuffer);
 }
 
-JSNodeHTTPServerSocket::JSNodeHTTPServerSocket(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, WebCore::JSNodeHTTPResponse* response)
+JSNodeHTTPServerSocket::JSNodeHTTPServerSocket(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, JSNodeHTTPResponse* response)
     : JSC::JSDestructibleObject(vm, structure)
     , socket(socket)
     , is_ssl(is_ssl)
@@ -563,10 +494,10 @@ void JSNodeHTTPServerSocket::detach()
     this->strongThis.clear();
 }
 
-void JSNodeHTTPServerSocket::appendPipelinedResponse(JSC::VM& vm, WebCore::JSNodeHTTPResponse* response)
+void JSNodeHTTPServerSocket::appendPipelinedResponse(JSC::VM& vm, JSNodeHTTPResponse* response)
 {
     Locker locker { m_pipelinedResponsesLock };
-    m_pipelinedResponses.append(JSC::WriteBarrier<WebCore::JSNodeHTTPResponse> {});
+    m_pipelinedResponses.append(JSC::WriteBarrier<JSNodeHTTPResponse> {});
     m_pipelinedResponses.last().set(vm, this, response);
 }
 
@@ -679,7 +610,7 @@ static void startPipelinedResponseImpl(us_socket_t* socket, bool isAncient, bool
     }
 }
 
-bool JSNodeHTTPServerSocket::startPipelinedResponse(JSC::VM& vm, WebCore::JSNodeHTTPResponse* response, bool isAncient, bool connectionClose)
+bool JSNodeHTTPServerSocket::startPipelinedResponse(JSC::VM& vm, JSNodeHTTPResponse* response, bool isAncient, bool connectionClose)
 {
     if (!socket || upgraded || us_socket_is_closed(socket)) {
         return false;
@@ -691,7 +622,7 @@ bool JSNodeHTTPServerSocket::startPipelinedResponse(JSC::VM& vm, WebCore::JSNode
         wasQueued = m_pipelinedResponses.removeFirstMatching([&](auto& entry) { return entry.get() == response; });
     }
     // Only a response that this connection queued can get it.
-    if (!wasQueued || response->m_ctx == nullptr) {
+    if (!wasQueued) {
         return false;
     }
 
@@ -702,7 +633,7 @@ bool JSNodeHTTPServerSocket::startPipelinedResponse(JSC::VM& vm, WebCore::JSNode
     } else {
         startPipelinedResponseImpl<false>(socket, isAncient, connectionClose);
     }
-    Bun__NodeHTTPResponse_grantConnection(response->m_ctx);
+    Bun__NodeHTTPResponse_grantConnection(response->wrapped());
     return true;
 }
 
@@ -723,8 +654,8 @@ void JSNodeHTTPServerSocket::stopHTTPParsing()
 // list so a re-entrant close cannot deliver the notification twice.
 static void notifyResponsesOnClose(JSNodeHTTPServerSocket* socket)
 {
-    if (auto* res = socket->currentResponse(); res != nullptr && res->m_ctx != nullptr) {
-        Bun__NodeHTTPResponse_onClose(res->m_ctx, JSValue::encode(res));
+    if (auto* res = socket->currentResponse()) {
+        Bun__NodeHTTPResponse_onClose(res->wrapped(), JSValue::encode(res));
     }
     // Root every queued response across the onClose calls below: clearing
     // m_pipelinedResponses removes the only GC-visited slot, and a Vector that
@@ -732,7 +663,7 @@ static void notifyResponsesOnClose(JSNodeHTTPServerSocket* socket)
     // stack scan does not see it. The raw-pointer list is iterated; the
     // MarkedArgumentBuffer is purely for GC visibility.
     JSC::MarkedArgumentBuffer roots;
-    WTF::Vector<WebCore::JSNodeHTTPResponse*, 2> pipelined;
+    WTF::Vector<JSNodeHTTPResponse*, 2> pipelined;
     {
         Locker locker { socket->m_pipelinedResponsesLock };
         for (auto& entry : socket->m_pipelinedResponses) {
@@ -744,9 +675,7 @@ static void notifyResponsesOnClose(JSNodeHTTPServerSocket* socket)
         socket->m_pipelinedResponses.clear();
     }
     for (auto* res : pipelined) {
-        if (res->m_ctx != nullptr) {
-            Bun__NodeHTTPResponse_onClose(res->m_ctx, JSValue::encode(res));
-        }
+        Bun__NodeHTTPResponse_onClose(res->wrapped(), JSValue::encode(res));
     }
 }
 
@@ -757,10 +686,10 @@ void JSNodeHTTPServerSocket::onUpgraded(us_socket_t* adopted)
     releaseTunnelReadsForUpgrade();
 
     // The HTTP connection is gone for the responses that did not upgrade it. They stay queued: the close still tells them.
-    if (auto* res = currentResponse(); res != nullptr && res->m_ctx != nullptr) {
-        Bun__NodeHTTPResponse_takeBackConnection(res->m_ctx, JSValue::encode(res), true);
+    if (auto* res = currentResponse()) {
+        Bun__NodeHTTPResponse_takeBackConnection(res->wrapped(), JSValue::encode(res), true);
     }
-    WTF::Vector<WebCore::JSNodeHTTPResponse*, 2> pipelined;
+    WTF::Vector<JSNodeHTTPResponse*, 2> pipelined;
     {
         Locker locker { m_pipelinedResponsesLock };
         for (auto& entry : m_pipelinedResponses) {
@@ -770,9 +699,7 @@ void JSNodeHTTPServerSocket::onUpgraded(us_socket_t* adopted)
         }
     }
     for (auto* res : pipelined) {
-        if (res->m_ctx != nullptr) {
-            Bun__NodeHTTPResponse_takeBackConnection(res->m_ctx, JSValue::encode(res), true);
-        }
+        Bun__NodeHTTPResponse_takeBackConnection(res->wrapped(), JSValue::encode(res), true);
     }
 }
 
@@ -782,14 +709,14 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
     this->socket = nullptr;
     this->closeReadError = readError;
     this->peer_ended = peerEnded;
-    if (auto* res = currentResponse(); res != nullptr && res->m_ctx != nullptr) {
-        Bun__NodeHTTPResponse_setClosed(res->m_ctx);
+    if (auto* res = currentResponse()) {
+        Bun__NodeHTTPResponse_setClosed(res->wrapped());
     }
     {
         Locker locker { m_pipelinedResponsesLock };
         for (auto& entry : m_pipelinedResponses) {
-            if (auto* res = entry.get(); res != nullptr && res->m_ctx != nullptr) {
-                Bun__NodeHTTPResponse_setClosed(res->m_ctx);
+            if (auto* res = entry.get()) {
+                Bun__NodeHTTPResponse_setClosed(res->wrapped());
             }
         }
     }
@@ -847,8 +774,8 @@ void JSNodeHTTPServerSocket::flushResponseBytesAhead()
     if (upgraded || isClosed()) {
         return;
     }
-    if (auto* res = currentResponse(); res != nullptr && res->m_ctx != nullptr) {
-        Bun__NodeHTTPResponse_spillPendingWrite(res->m_ctx);
+    if (auto* res = currentResponse()) {
+        Bun__NodeHTTPResponse_spillPendingWrite(res->wrapped());
     }
     if (is_ssl) {
         reinterpret_cast<uWS::AsyncSocket<true>*>(socket)->uncork();
@@ -872,11 +799,8 @@ template<bool SSL>
 static bool writeBehindResponse(us_socket_t* socket, const char* data, size_t length)
 {
     auto* asyncSocket = reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket);
-    while (length > 0) {
-        const int chunk = static_cast<int>(std::min(length, static_cast<size_t>(INT_MAX)));
-        asyncSocket->write(data, chunk);
-        data += chunk;
-        length -= chunk;
+    if (length > 0) {
+        asyncSocket->write(data, length);
     }
     return asyncSocket->getBufferedAmount() > 0;
 }
@@ -967,26 +891,22 @@ void JSNodeHTTPServerSocket::onData(const char* data, int length, bool last)
     if (scriptExecutionContext) {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
         JSC::JSUint8Array* buffer = WebCore::createBuffer(globalObject, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(data), length));
-        auto chunk = JSC::JSValue(buffer);
         if (auto* exception = scope.exception()) {
             (void)scope.tryClearException();
             globalObject->reportUncaughtExceptionAtEventLoop(globalObject, exception);
             RETURN_IF_EXCEPTION(scope, );
             return;
         }
-        gcProtect(chunk);
         // JS gets the chunk in a task, so its readStop() comes after the read loop: bound what the loop queues.
         queuedTunnelBytes += length;
         if (queuedTunnelBytes >= LIBUS_RECV_BUFFER_LENGTH && !tunnelReadsQueuedFull) {
             tunnelReadsQueuedFull = true;
             applyTunnelReads();
         }
-        scriptExecutionContext->postTask([self = this, chunk = chunk, last = last, length = static_cast<size_t>(length)](ScriptExecutionContext& context) {
+        scriptExecutionContext->postTask([self = this, chunk = JSC::Strong<JSC::JSUint8Array>(globalObject->vm(), buffer), last = last, length = static_cast<size_t>(length)](ScriptExecutionContext& context) {
             auto* globalObject = defaultGlobalObject(context.globalObject());
             auto* thisObject = self;
             auto* callbackObject = thisObject->functionToCallOnData.get();
-            EnsureStillAliveScope ensureChunkStillAlive(chunk);
-            gcUnprotect(chunk);
             // After the callback: a readStop() from it keeps the reads paused, with no resume in between.
             auto delivered = WTF::makeScopeExit([&] {
                 thisObject->didDeliverQueuedTunnelBytes(length);
@@ -999,7 +919,7 @@ void JSNodeHTTPServerSocket::onData(const char* data, int length, bool last)
             }
 
             MarkedArgumentBuffer args;
-            args.append(chunk);
+            args.append(chunk.get());
             args.append(JSC::jsBoolean(last));
             EnsureStillAliveScope ensureStillAlive(self);
 
@@ -1053,7 +973,7 @@ static JSNodeHTTPServerSocket* getNodeHTTPServerSocket(us_socket_t* socket)
 }
 
 template<bool SSL>
-static WebCore::JSNodeHTTPResponse* getNodeHTTPResponse(us_socket_t* socket)
+static JSNodeHTTPResponse* getNodeHTTPResponse(us_socket_t* socket)
 {
     auto* serverSocket = getNodeHTTPServerSocket<SSL>(socket);
     if (!serverSocket) {
@@ -1087,8 +1007,8 @@ extern "C" void Bun__NodeHTTP__onReadParsed(int ssl, us_socket_t* socket)
     if (!serverSocket) {
         return;
     }
-    if (auto* res = serverSocket->currentResponse(); res != nullptr && res->m_ctx != nullptr) {
-        Bun__NodeHTTPResponse_onReadParsed(res->m_ctx);
+    if (auto* res = serverSocket->currentResponse()) {
+        Bun__NodeHTTPResponse_onReadParsed(res->wrapped());
     }
 }
 
@@ -1098,6 +1018,11 @@ extern "C" void Bun__NodeHTTP__onReadParsed(int ssl, us_socket_t* socket)
 extern "C" JSC::EncodedJSValue Bun__getOrCreateNodeHTTPServerSocket(bool isSSL, us_socket_t* us_socket, Zig::GlobalObject* globalObject)
 {
     auto& vm = globalObject->vm();
+
+    // `bun --hot` can give a node:http server the listener of a Bun.serve server. Its sockets have no node:http block.
+    if (isSSL ? !uWS::HttpContext<true>::fromSocket(us_socket)->isNodeHttp() : !uWS::HttpContext<false>::fromSocket(us_socket)->isNodeHttp()) {
+        return JSValue::encode(JSC::jsNull());
+    }
 
     if (isSSL) {
         uWS::HttpResponse<true>* response = reinterpret_cast<uWS::HttpResponse<true>*>(us_socket);

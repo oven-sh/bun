@@ -2,7 +2,10 @@
 //! decided on the canonical form (so `1 + 1` vs `2`, quote style or a reformat is not a change, and a branch that
 //! became dead is), what is shown is the author's text (comments, types, JSX and names intact).
 
-use crate::cli::pm_diff_normalize::Normalized;
+use std::collections::BTreeSet;
+
+use crate::cli::pm_diff_command::Threads;
+use crate::cli::pm_diff_normalize::{Normalized, same_program};
 use bun_text_diff as text_diff;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +24,9 @@ pub(crate) struct Op<'a> {
     pub text: &'a [u8],
     /// An unchanged line whose canonical form nevertheless changed (it moved into or out of dead code).
     pub affected: bool,
+    /// A line of closing brackets directly below the `+` lines that it was added with. It is shown
+    /// as an unchanged line, but it is not part of the old side.
+    pub came_along: bool,
 }
 
 pub(crate) struct Projection<'a> {
@@ -29,10 +35,34 @@ pub(crate) struct Projection<'a> {
     pub hidden: usize,
 }
 
+impl Projection<'_> {
+    /// Checks all folded lines at once: the old side that the diff shows, which is `old` with the
+    /// folded lines in `new`'s text, has to be the same program as `old`.
+    pub(crate) fn holds(&self, path: &[u8], old: &[u8], new: &[u8], same_key: bool) -> bool {
+        let mut shown = Vec::with_capacity(old.len());
+        let mut removed = Vec::new();
+        let on_old_side =
+            (self.ops.iter()).filter(|op| op.kind != Operation::Insert && !op.came_along);
+        for (line, op) in on_old_side.enumerate() {
+            if op.kind == Operation::Delete {
+                removed.push(line as u32);
+            }
+            shown.extend_from_slice(op.text);
+            shown.push(b'\n');
+        }
+        if shown == new {
+            return same_key;
+        }
+        shown == old || same_program(path, old, &shown, &removed)
+    }
+}
+
 /// A plain line diff as `Op`s — the skeleton every view starts from.
 pub(crate) fn line_ops<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<Op<'a>> {
     let hunks = text_diff::diff_lines(old, new);
-    let mut ops = Vec::with_capacity(old.len().min(new.len()) / 32 + 8);
+    let lines = |text: &[u8]| bun_core::strings::count_char(text, b'\n') + 1;
+    let inserted: usize = hunks.iter().map(|h| lines(&new[h.b_lo..h.b_hi])).sum();
+    let mut ops = Vec::with_capacity(lines(old) + inserted);
     // A line is numbered by the position it occupies on each side; a side that did not advance keeps its last.
     let (mut o, mut n) = (0usize, 0usize);
     let mut oa = 0usize;
@@ -51,6 +81,7 @@ pub(crate) fn line_ops<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<Op<'a>> {
                 new_no: n,
                 text: line,
                 affected: false,
+                came_along: false,
             });
         }
         for line in super::pm_diff_command::Lines(&old[h.a_lo..h.a_hi]) {
@@ -61,6 +92,7 @@ pub(crate) fn line_ops<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<Op<'a>> {
                 new_no: n,
                 text: line,
                 affected: false,
+                came_along: false,
             });
         }
         for line in super::pm_diff_command::Lines(&new[h.b_lo..h.b_hi]) {
@@ -71,6 +103,7 @@ pub(crate) fn line_ops<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<Op<'a>> {
                 new_no: n,
                 text: line,
                 affected: false,
+                came_along: false,
             });
         }
         oa = h.a_hi;
@@ -78,18 +111,27 @@ pub(crate) fn line_ops<'a>(old: &'a [u8], new: &'a [u8]) -> Vec<Op<'a>> {
     ops
 }
 
-struct Side<'a> {
-    /// Per original line (0-based): the printed lines it produced.
-    images: Vec<Vec<u32>>,
-    /// Per original line: the original columns that carry a mapping (token starts that survived).
-    cols: Vec<Vec<u32>>,
-    /// Per printed line: did the key diff mark it changed.
-    key_changed: Vec<bool>,
-    _text: &'a [u8],
+/// What the key says about the printed lines that an original line produced.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Image {
+    None,
+    Equal,
+    /// At least one of them changed.
+    Changed,
 }
 
-impl<'a> Side<'a> {
-    fn new(original: &'a [u8], norm: &Normalized, mut key_changed: Vec<bool>) -> Side<'a> {
+struct Side {
+    /// Per original line (0-based).
+    images: Vec<Image>,
+    /// The original lines and columns that carry a mapping (token starts that survived), sorted.
+    mapped: Vec<(u32, u32)>,
+    /// Per original line and one more: where its part of `mapped` starts.
+    first_mapped: Vec<u32>,
+}
+
+impl Side {
+    /// `key_changed` says per printed line whether the key diff marked it changed.
+    fn new(original: &[u8], norm: &Normalized, mut key_changed: Vec<bool>) -> Side {
         // Comments the printer kept (`/*!`, `@license`) are judged by the text skeleton, not the key: a changed
         // banner must not mark the statement mapped next to it.
         for (g, line) in super::pm_diff_command::Lines(&norm.text).enumerate() {
@@ -104,49 +146,45 @@ impl<'a> Side<'a> {
             }
         }
         let lines = bun_core::strings::count_char(original, b'\n') + 1;
-        let mut images = vec![Vec::new(); lines];
-        let mut cols = vec![Vec::new(); lines];
+        let mut images = vec![Image::None; lines];
         for m in &norm.map {
-            let l = m.orig_line as usize;
-            if l < lines {
-                if images[l].last() != Some(&m.gen_line) {
-                    images[l].push(m.gen_line);
-                }
-                cols[l].push(m.orig_col);
+            if let Some(image) = images.get_mut(m.orig_line as usize) {
+                *image = (*image).max(match key_changed.get(m.gen_line as usize) {
+                    Some(false) => Image::Equal,
+                    _ => Image::Changed,
+                });
             }
         }
-        for c in &mut cols {
-            c.sort_unstable();
-            c.dedup();
-        }
-        for i in &mut images {
-            i.sort_unstable();
-            i.dedup();
-        }
+        let mut mapped: Vec<_> = (norm.map.iter())
+            .map(|m| (m.orig_line, m.orig_col))
+            .collect();
+        mapped.sort_unstable();
+        let mut at = 0;
+        let first_mapped = (0..=lines as u32).map(|line| {
+            at += mapped[at..].iter().take_while(|it| it.0 < line).count();
+            at as u32
+        });
         Side {
+            first_mapped: first_mapped.collect(),
             images,
-            cols,
-            key_changed,
-            _text: original,
+            mapped,
         }
     }
     /// The line produced canonical output and none of it changed.
     fn keyed_equal(&self, line0: usize) -> bool {
-        self.images.get(line0).is_some_and(|im| {
-            !im.is_empty()
-                && im
-                    .iter()
-                    .all(|&g| !self.key_changed.get(g as usize).copied().unwrap_or(true))
-        })
+        self.images.get(line0) == Some(&Image::Equal)
     }
     fn no_image(&self, line0: usize) -> bool {
-        self.images.get(line0).is_none_or(Vec::is_empty)
+        self.images.get(line0).is_none_or(|&it| it == Image::None)
     }
     /// Some surviving token starts inside `[lo, hi)` on that line: the differing text is code the key vouched for.
     fn mapped_within(&self, line0: usize, lo: usize, hi: usize) -> bool {
-        self.cols
-            .get(line0)
-            .is_some_and(|c| c.iter().any(|&col| (lo..hi).contains(&(col as usize))))
+        let Some(&[from, to]) = self.first_mapped.get(line0..line0 + 2) else {
+            return false;
+        };
+        let on_line = &self.mapped[from as usize..to as usize];
+        let first = on_line.partition_point(|it| (it.1 as usize) < lo);
+        on_line.get(first).is_some_and(|it| (it.1 as usize) < hi)
     }
 }
 
@@ -220,16 +258,22 @@ fn span(a: &[u8], b: &[u8]) -> (usize, usize) {
     (lo, a.len() - suffix)
 }
 
+/// Also returns the plain line diff, with nothing folded away.
 pub(crate) fn project<'a>(
     old: &'a [u8],
     new: &'a [u8],
     key_old: &Normalized,
     key_new: &Normalized,
-) -> Projection<'a> {
-    let (kco, kcn) = changed_lines(&key_old.text, &key_new.text);
-    let so = Side::new(old, key_old, kco);
-    let sn = Side::new(new, key_new, kcn);
-    let raw = line_ops(old, new);
+    threads: Threads,
+) -> (Projection<'a>, Vec<Op<'a>>) {
+    let (raw, (so, sn)) = threads.join(
+        old.len() + new.len(),
+        || line_ops(old, new),
+        || {
+            let (kco, kcn) = changed_lines(&key_old.text, &key_new.text);
+            (Side::new(old, key_old, kco), Side::new(new, key_new, kcn))
+        },
+    );
     let mut ops: Vec<Op<'a>> = Vec::with_capacity(raw.len());
     let mut hidden = 0usize;
     let mut i = 0;
@@ -260,17 +304,17 @@ pub(crate) fn project<'a>(
             .collect();
         // A line may fold away when the key vouches for it, it is only punctuation, or (having no image at all —
         // a directive, a lone comment) it loosely equals an image-less line on the other side.
-        let unseen_old: Vec<Vec<u8>> = dels
+        let unseen_old: BTreeSet<Vec<u8>> = dels
             .iter()
             .filter(|d| so.no_image(d.old_no - 1) && !trivial(d.text))
             .map(|d| loose(d.text))
             .collect();
-        let unseen_new: Vec<Vec<u8>> = ins
+        let unseen_new: BTreeSet<Vec<u8>> = ins
             .iter()
             .filter(|n| sn.no_image(n.new_no - 1) && !trivial(n.text))
             .map(|n| loose(n.text))
             .collect();
-        let ok = |side: &Side, line0: usize, text: &[u8], others: &[Vec<u8>]| {
+        let ok = |side: &Side, line0: usize, text: &[u8], others: &BTreeSet<Vec<u8>>| {
             if side.no_image(line0) {
                 trivial(text) || others.contains(&loose(text))
             } else {
@@ -325,40 +369,65 @@ pub(crate) fn project<'a>(
                 (ws(a.text, alo, ahi) || aside.mapped_within(al, alo, ahi))
                     && (ws(b.text, blo, bhi) || bside.mapped_within(bl, blo, bhi))
             };
-            for d in &dels {
+            let fold_old = |d: &Op| {
                 let dl = d.old_no - 1;
-                let fold = ok(&so, dl, d.text, &unseen_new)
+                ok(&so, dl, d.text, &unseen_new)
                     && (so.no_image(dl)
                         || ins.is_empty()
                         || ins.iter().any(|n| {
                             !sn.no_image(n.new_no - 1)
                                 && code_only(d, &so, dl, n, &sn, n.new_no - 1)
-                        }));
-                if fold {
-                    hidden += usize::from(!trivial(d.text));
-                } else {
-                    ops.push(*d);
-                }
-            }
-            for n in &ins {
+                        }))
+            };
+            let fold_new = |n: &Op| {
                 let nl = n.new_no - 1;
-                let fold = ok(&sn, nl, n.text, &unseen_old)
+                ok(&sn, nl, n.text, &unseen_old)
                     && (sn.no_image(nl)
                         || dels.is_empty()
                         || dels.iter().any(|d| {
                             !so.no_image(d.old_no - 1)
                                 && code_only(n, &sn, nl, d, &so, d.old_no - 1)
-                        }));
-                if fold {
+                        }))
+            };
+            // If the run starts with folded lines on both sides, the new side's folded lines are
+            // shown as unchanged lines in place of the old side's, before the first `-` line.
+            let lead = match dels.first() {
+                Some(d) if fold_old(d) => ins.iter().take_while(|n| fold_new(n)).count(),
+                _ => 0,
+            };
+            let (head, rest) = ins.split_at(lead);
+            ops.extend(head.iter().map(|n| Op {
+                kind: Operation::Equal,
+                ..*n
+            }));
+            // Closing brackets are removed or added together with the lines directly above them.
+            let closes = |text: &[u8]| {
+                trivial(text) && bun_core::strings::index_of_any(text, b"(){}[]").is_some()
+            };
+            let mut after_removed = false;
+            for d in &dels {
+                after_removed = !fold_old(d) || (after_removed && closes(d.text));
+                if after_removed {
+                    ops.push(*d);
+                } else {
+                    hidden += usize::from(!trivial(d.text));
+                }
+            }
+            let mut after_added = false;
+            for n in rest {
+                if fold_new(n) {
+                    after_added = after_added && closes(n.text);
                     ops.push(Op {
                         kind: Operation::Equal,
+                        came_along: after_added,
                         ..*n
                     });
                 } else {
+                    after_added = true;
                     ops.push(*n);
                 }
             }
         }
     }
-    Projection { ops, hidden }
+    (Projection { ops, hidden }, raw)
 }

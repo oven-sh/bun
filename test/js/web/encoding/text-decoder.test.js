@@ -6,9 +6,13 @@ import {
   isASAN,
   normalizeBunSnapshot,
   rss,
+  runWithError,
   tempDir,
   withoutAggressiveGC,
 } from "harness";
+import { promises, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const getByteLength = str => {
   // returns the byte length of an utf8 string
@@ -328,6 +332,11 @@ describe("TextDecoder", () => {
     }).not.toThrow();
   });
 
+  it("has the lengths of the IDL", () => {
+    expect(TextDecoder.length).toBe(0);
+    expect(TextDecoder.prototype.decode.length).toBe(0);
+  });
+
   // https://webidl.spec.whatwg.org/#es-dictionary step 1:
   // "If Type(V) is not Undefined, Null or Object, then throw a TypeError."
   describe("options WebIDL dictionary conversion", () => {
@@ -362,6 +371,18 @@ describe("TextDecoder", () => {
 
     it.each([5, "x", true, 0n])("constructor rejects primitive options: %p", opt => {
       expect(() => new TextDecoder("utf-8", opt)).toThrow(
+        expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }),
+      );
+    });
+
+    it("shows a lone surrogate in refused options as it is", () => {
+      const message = `The "options" argument must be of type object. Received type string ('a\ud800')`;
+      expect(runWithError(() => new TextDecoder("utf-8", "a\ud800"))?.message).toBe(message);
+      expect(runWithError(() => new TextDecoder().decode(new Uint8Array(), "a\ud800"))?.message).toBe(message);
+    });
+
+    it("refuses options before it looks up the label", () => {
+      expect(() => new TextDecoder("nope", 1)).toThrow(
         expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }),
       );
     });
@@ -807,6 +828,90 @@ it("should not crash with a getter that throws", () => {
   ).toThrowErrorMatchingInlineSnapshot(`"stream get error"`);
 });
 
+it.concurrent("throws for more characters than a string can hold, and decodes the same chunk once it can", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
+      const limit = 1024 * 1024;
+      const ascii = new Uint8Array(limit + 1).fill(97);
+      const notAscii = ascii.with(0, 0xe9);
+      const afterBOM = new Uint8Array(limit + 4).fill(97);
+      afterBOM.set([0xef, 0xbb, 0xbf]);
+      // A BOM, one unit more than the limit, and half of a unit.
+      const utf16 = new Uint8Array(2 + 2 * (limit + 1) + 1);
+      utf16.set([0xff, 0xfe]);
+      for (let i = 2; i < utf16.length; i += 2) utf16[i] = 97;
+      // One character more than the limit, and half of a character.
+      const eucKr = new Uint8Array(limit + 2).fill(97).with(limit + 1, 0xb0);
+      const outcome = fn => {
+        try {
+          const text = fn();
+          return { length: text.length, first: text.charCodeAt(0) };
+        } catch (e) {
+          return e.code;
+        }
+      };
+      const whole = new TextDecoder();
+      const split = new TextDecoder();
+      split.decode(afterBOM.subarray(0, 2), { stream: true });
+      const flushed = new TextDecoder();
+      flushed.decode(afterBOM.subarray(0, 2), { stream: true });
+      const units = new TextDecoder("utf-16le");
+      const legacy = new TextDecoder("euc-kr");
+
+      const previousLimit = setSyntheticAllocationLimitForTesting(limit);
+      const results = {
+        "utf-8": outcome(() => new TextDecoder().decode(ascii)),
+        "utf-8, stream": outcome(() => new TextDecoder().decode(ascii, { stream: true })),
+        "latin1": outcome(() => new TextDecoder("latin1").decode(ascii)),
+        "latin1, not ASCII": outcome(() => new TextDecoder("latin1").decode(notAscii)),
+        "at the limit": outcome(() => new TextDecoder().decode(ascii.subarray(1))),
+        "after a BOM": outcome(() => whole.decode(afterBOM, { stream: true })),
+        "after a BOM in two chunks": outcome(() => split.decode(afterBOM.subarray(2), { stream: true })),
+        "after a BOM in two chunks, flushed": outcome(() => flushed.decode(afterBOM.subarray(2))),
+        "utf-16le": outcome(() => units.decode(utf16, { stream: true })),
+        "euc-kr": outcome(() => legacy.decode(eucKr, { stream: true })),
+      };
+      setSyntheticAllocationLimitForTesting(previousLimit);
+      results["after a BOM, again"] = outcome(() => whole.decode(afterBOM, { stream: true }));
+      results["after a BOM in two chunks, again"] = outcome(() => split.decode(afterBOM.subarray(2), { stream: true }));
+      // A flush ends the stream though it throws: nothing of that stream is in front of this one, whose BOM is its own.
+      results["after a flush that threw"] = outcome(() => flushed.decode(afterBOM));
+      results["utf-16le, again"] = outcome(() => units.decode(utf16, { stream: true }));
+      // This decoder has read the chunk and cannot go back: the stream goes on behind it.
+      results["euc-kr, the next chunk"] = legacy.decode(new Uint8Array([0xa1]), { stream: true });
+      console.log(JSON.stringify(results));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const limit = 1024 * 1024;
+  expect(JSON.parse(stdout.trim() || JSON.stringify({ stderr }))).toEqual({
+    "utf-8": "ERR_STRING_TOO_LONG",
+    "utf-8, stream": "ERR_STRING_TOO_LONG",
+    "latin1": "ERR_STRING_TOO_LONG",
+    "latin1, not ASCII": "ERR_STRING_TOO_LONG",
+    "at the limit": { length: limit, first: 97 },
+    "after a BOM": "ERR_STRING_TOO_LONG",
+    "after a BOM in two chunks": "ERR_STRING_TOO_LONG",
+    "after a BOM in two chunks, flushed": "ERR_STRING_TOO_LONG",
+    "utf-16le": "ERR_STRING_TOO_LONG",
+    "euc-kr": "ERR_STRING_TOO_LONG",
+    "after a BOM, again": { length: limit + 1, first: 97 },
+    "after a BOM in two chunks, again": { length: limit + 1, first: 97 },
+    "after a flush that threw": { length: limit + 1, first: 97 },
+    "utf-16le, again": { length: limit + 1, first: 97 },
+    "euc-kr, the next chunk": "\uac00",
+  });
+  expect(exitCode).toBe(0);
+});
+
 it("reads the input after the options.stream getter runs", () => {
   // The Encoding spec processes options before pushing a copy of the input to
   // the I/O queue, and Node.js matches that: a `stream` getter that detaches
@@ -961,3 +1066,75 @@ it.each(["utf-16le", "utf-16be"])(
   },
   30_000,
 ); // 3072 decodes + repeated Bun.gc(true) take ~4s under ASAN.
+
+describe("UTF-8 without a code point above U+00FF becomes an 8-bit string", () => {
+  const decoders = {
+    "TextDecoder": bytes => new TextDecoder().decode(bytes),
+    "Buffer#toString": bytes => Buffer.from(bytes).toString(),
+    "StringDecoder": bytes => new StringDecoder("utf8").end(bytes),
+    "Blob#text": bytes => new Blob([bytes]).text(),
+    "Response#text": bytes => new Response(bytes).text(),
+    "fs.readFileSync": (bytes, file) => readFileSync(file, "utf8"),
+    "fs.promises.readFile": (bytes, file) => promises.readFile(file, "utf8"),
+    "Bun.file#text": (bytes, file) => Bun.file(file).text(),
+  };
+  const all = String.fromCharCode(...Array.from({ length: 256 }, (_, i) => i));
+  // Past the 256 KB that readFile reads before it asks for the size.
+  const long = Buffer.alloc(300_000, "a").toString();
+  const utf8 = text => new TextEncoder().encode(text);
+  const inputs = [
+    ["é", utf8("é"), true],
+    [all, utf8(all), true],
+    [long + all, utf8(long + all), true],
+    ["ÿĀ", utf8("ÿĀ"), false],
+    ["é" + long + "—", utf8("é" + long + "—"), false],
+    ["é�", [0xc3, 0xa9, 0xc3], false],
+    ["é�a", [0xc3, 0xa9, 0xc3, 0x61], false],
+    ["é�", [0xc3, 0xa9, 0xa9], false],
+    ["��", [0xc0, 0x80], false],
+    ["��", [0xc1, 0xbf], false],
+  ];
+
+  it.each(Object.keys(decoders))("%s", async name => {
+    using dir = tempDir("utf8-to-latin1", {});
+    const file = join(String(dir), "text");
+    for (const [expected, bytes, is8Bit] of inputs) {
+      writeFileSync(file, Uint8Array.from(bytes));
+      const text = await decoders[name](Uint8Array.from(bytes), file);
+      if (is8Bit) expect(text).toBeLatin1String();
+      expect(text).toBe(expected);
+    }
+  });
+
+  // simdutf converts in blocks of 64 bytes, into a buffer without a byte to spare.
+  it("an invalid byte at any place is replaced", () => {
+    for (const unit of ["é", "aé", "aaaaaaaé"]) {
+      for (let count = 0; count * unit.length < 200; count++) {
+        for (const tail of ["", unit, unit.repeat(40)]) {
+          for (const invalid of [0xa9, 0xc1]) {
+            const bytes = Buffer.concat([utf8(unit.repeat(count)), Uint8Array.of(invalid), utf8(tail)]);
+            expect(bytes.toString()).toBe(unit.repeat(count) + "\ufffd" + tail);
+          }
+        }
+      }
+    }
+  });
+
+  it("across chunks, and behind a BOM", async () => {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    expect(decoder.decode(Uint8Array.of(0xc3), { stream: true })).toBe("");
+    const first = decoder.decode(Uint8Array.of(0xa9, 0xc3), { stream: true });
+    expect(first).toBeLatin1String();
+    expect(first).toBe("é");
+    const rest = decoder.decode(Uint8Array.of(0xa8, 0x61));
+    expect(rest).toBeLatin1String();
+    expect(rest).toBe("èa");
+    expect(() => decoder.decode(Uint8Array.of(0xc3, 0xa9, 0xc3))).toThrow(TypeError);
+
+    const withBOM = Uint8Array.of(0xef, 0xbb, 0xbf, 0xc3, 0xa9, 0x61);
+    for (const text of [new TextDecoder().decode(withBOM), await new Response(withBOM).text()]) {
+      expect(text).toBeLatin1String();
+      expect(text).toBe("éa");
+    }
+  });
+});

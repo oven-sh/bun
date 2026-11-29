@@ -232,6 +232,7 @@ describe.concurrent("npm ws on node:http upgrade sockets", () => {
     "delivers the 101 and an immediate callback write on a %s socket",
     async (_name, reuse, warmupRequests) => {
       let connection!: import("ws").WebSocket;
+      let bytesWrittenBeforeSend = 0;
       const message = Promise.withResolvers<Buffer>();
       const fixture = await openWebSocketWithAgent({
         ServerClass: NpmWebSocketServer,
@@ -242,6 +243,7 @@ describe.concurrent("npm ws on node:http upgrade sockets", () => {
         },
         onConnection(ws) {
           connection = ws;
+          bytesWrittenBeforeSend = (ws as WsWebSocket & { _socket: Socket })._socket.bytesWritten;
           ws.send("ready");
         },
       });
@@ -249,6 +251,7 @@ describe.concurrent("npm ws on node:http upgrade sockets", () => {
         expect(connection).toBe(fixture.accepted.ws);
         expect(fixture.accepted.head).toEqual(Buffer.alloc(0));
         expect((await message.promise).toString()).toBe("ready");
+        expect((fixture.accepted.socket as Socket).bytesWritten - bytesWrittenBeforeSend).toBe(7);
       } finally {
         await closeWebSocketFixture(fixture);
       }
@@ -440,6 +443,130 @@ describe.concurrent("npm ws on node:http upgrade sockets", () => {
       expect((await message.promise).toString()).toBe("native");
     } finally {
       await closeWebSocketFixture(fixture);
+    }
+  });
+});
+
+describe.concurrent("node:http socket behind a WebSocketServer connection", () => {
+  const endOfHead = Buffer.from("\r\n\r\n");
+  function upgradeRequest(path: string) {
+    return `GET ${path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`;
+  }
+
+  test.each([
+    ["ws", WebSocketServer],
+    ["npm ws", NpmWebSocketServer],
+  ] as const)("bytesWritten includes the 101 response sent by %s", async (_name, ServerClass) => {
+    const server = http.createServer();
+    const wss = new ServerClass({ noServer: true });
+    const accepted = Promise.withResolvers<Socket>();
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, () => accepted.resolve(socket as Socket));
+    });
+    const reader = new SocketReader(connect(await listen(server), "127.0.0.1"));
+    try {
+      reader.socket.write(upgradeRequest("/"));
+      const head = await reader.readThrough(endOfHead);
+      const socket = await accepted.promise;
+      expect(socket.writable).toBe(true);
+      expect(socket.bytesWritten).toBeGreaterThanOrEqual(head.length);
+    } finally {
+      reader.close();
+      await closeWebSocketServer(wss);
+      server.close();
+    }
+  });
+  test("destroy() inside the handleUpgrade() callback closes the connection and emits 'close'", async () => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    const socketClosed = Promise.withResolvers<void>();
+    const wsClosed = Promise.withResolvers<number>();
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, ws => {
+        ws.on("close", code => wsClosed.resolve(code));
+        socket.on("close", () => socketClosed.resolve());
+        socket.destroy();
+      });
+    });
+    const client = connect(await listen(server), "127.0.0.1");
+    try {
+      client.on("error", () => {});
+      client.resume();
+      const clientClosed = once(client, "close");
+      client.write(upgradeRequest("/"));
+      await Promise.all([socketClosed.promise, clientClosed]);
+      expect(await wsClosed.promise).toBe(1006);
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  test("setTimeout(0) after the upgrade clears the timeout", async () => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    const timeouts: string[] = [];
+    const control = Promise.withResolvers<void>();
+    server.on("upgrade", (req, duplex, head) => {
+      const socket = duplex as Socket;
+      socket.setTimeout(20, () => {
+        timeouts.push(req.url!);
+        control.resolve();
+      });
+      // "/raw" is the control. It connects later and keeps its timer, so a leftover "/ws" timer would fire first.
+      if (req.url === "/raw") return void socket.write("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+      wss.handleUpgrade(req, socket, head, () => socket.setTimeout(0));
+    });
+    const port = await listen(server);
+    const readers: SocketReader[] = [];
+    try {
+      for (const path of ["/ws", "/raw"]) {
+        const reader = new SocketReader(connect(port, "127.0.0.1"));
+        readers.push(reader);
+        reader.socket.write(upgradeRequest(path));
+        await reader.readThrough(endOfHead);
+      }
+      await control.promise;
+      expect(timeouts).toEqual(["/raw"]);
+    } finally {
+      for (const reader of readers) reader.close();
+      await closeWebSocketServer(wss);
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  // Bun.serve drops a send() beyond backpressureLimit (16 MiB by default). npm ws has no such limit.
+  test("a 24 MiB burst of send() calls delivers each message once, in order", async () => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ server });
+    const count = 24;
+    const size = 1024 * 1024;
+    let callbacks = 0;
+    wss.on("connection", ws => {
+      for (let i = 0; i < count; i++) ws.send(Buffer.alloc(size, i), () => callbacks++);
+      ws.send("end");
+    });
+    const client = new WebSocket(`ws://127.0.0.1:${await listen(server)}`);
+    try {
+      client.binaryType = "arraybuffer";
+      const received: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        client.onmessage = event => {
+          if (typeof event.data === "string") resolve();
+          else received.push(`${new Uint8Array(event.data)[0]}:${event.data.byteLength}`);
+        };
+        client.onclose = () => reject(new Error(`closed after ${received.length} messages`));
+      });
+      expect({ received, callbacks }).toEqual({
+        received: Array.from({ length: count }, (_, i) => `${i}:${size}`),
+        callbacks: count,
+      });
+    } finally {
+      client.onclose = null;
+      client.close();
+      await closeWebSocketServer(wss);
+      server.close();
     }
   });
 });
@@ -973,5 +1100,254 @@ describe.concurrent("the request stream when ws upgrades before the declared bod
       events: ["connection", "data:" + sent, "end", "close"],
       complete: true,
     });
+  });
+});
+
+// A handshake response over 16 KB is written immediately instead of being batched with the first frames.
+// Over TLS, a write that the kernel rejects closes the socket, so it can no longer be upgraded to a WebSocket.
+test.concurrent.each([
+  ["upgrade", ""],
+  ["upgrade", "x"],
+  ["request", ""],
+  ["request", "x"],
+])("keeps serving after a client resets its TLS connection while a long 101 is written, %s %j", async (event, body) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const https = require("node:https");
+        const net = require("node:net");
+        const tls = require("node:tls");
+        const { WebSocket, WebSocketServer } = require("ws");
+
+        let socketToReset;
+        const server = https.createServer({ cert: process.env.TLS_CERT, key: process.env.TLS_KEY });
+        const wss = new WebSocketServer({ noServer: true });
+        server.on("${event}", req => wss.handleUpgrade(req, req.socket, Buffer.alloc(0), ws => wss.emit("connection", ws)));
+        wss.on("headers", headers => {
+          if (!socketToReset) return;
+          socketToReset.resetAndDestroy();
+          socketToReset = undefined;
+          headers.push("X-Long: " + Buffer.alloc(20000, "a"));
+        });
+        wss.on("connection", ws => {
+          ws.on("error", () => {});
+          ws.on("message", message => ws.send("echo:" + message));
+        });
+        server.listen(0, "127.0.0.1", () => {
+          const { port } = server.address();
+          socketToReset = net.connect({ port, host: "127.0.0.1" });
+          const client = tls.connect({ socket: socketToReset, rejectUnauthorized: false });
+          client.on("error", () => {});
+          socketToReset.on("error", () => {});
+          socketToReset.on("close", () => {
+            const ws = new WebSocket("wss://127.0.0.1:" + port, { rejectUnauthorized: false });
+            ws.on("open", () => ws.send("still serving"));
+            ws.on("message", message => {
+              console.log(String(message));
+              ws.terminate();
+              server.close();
+            });
+          });
+          client.write(
+            "GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n" +
+              "Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n" +
+              "Content-Length: ${body.length}\\r\\n\\r\\n${body}",
+          );
+        });
+      `,
+    ],
+    env: { ...bunEnv, TLS_CERT: options.cert, TLS_KEY: options.key },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "echo:still serving\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
+// The request outlives its connection and its server. The upgrade used to read the freed server, which ASAN catches.
+test.concurrent.each(["another stream", "its own destroyed socket, patched to look open"])(
+  "handleUpgrade() with a request from a closed server and %s",
+  async stream => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const http = require("node:http");
+          const net = require("node:net");
+          const { once } = require("node:events");
+          const { Duplex } = require("node:stream");
+          const { WebSocketServer } = require("ws");
+
+          async function requestFromClosedServer() {
+            const server = http.createServer();
+            const upgrade = once(server, "upgrade");
+            await once(server.listen(0, "127.0.0.1"), "listening");
+            const client = net.connect(server.address().port, "127.0.0.1");
+            client.write(
+              "GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n" +
+                "Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n",
+            );
+            const [request, socket] = await upgrade;
+            socket.destroy();
+            await once(client, "close");
+            await new Promise(resolve => server.close(resolve));
+            return request;
+          }
+
+          const request = await requestFromClosedServer();
+          for (let i = 0; i < 10; i++) {
+            Bun.gc(true);
+            await new Promise(resolve => setImmediate(resolve));
+          }
+
+          let socket = new Duplex({ read() {}, write(chunk, encoding, callback) { callback(); } });
+          if (process.argv[1] !== "another stream") {
+            socket = Object.defineProperties(request.socket, { readable: { value: true }, writable: { value: true } });
+          }
+          socket.on("error", () => {});
+          new WebSocketServer({ noServer: true }).handleUpgrade(request, socket, Buffer.alloc(0), () => {});
+          console.log("returned");
+          process.exit(0);
+        `,
+        stream,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "returned\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  },
+);
+
+describe.concurrent.each(["http", "https"])("handleUpgrade() from a callback of the %s connection", protocol => {
+  const upgradeRequest = (fields: string) =>
+    "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+    `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n${fields}\r\n`;
+
+  const RESPONSE_HEAD = 129;
+  const FRAME_HEAD = 10;
+
+  async function open(serverOptions: http.ServerOptions = {}) {
+    const server =
+      protocol === "https" ? https.createServer({ ...options, ...serverOptions }) : http.createServer(serverOptions);
+    const wss = new WebSocketServer({ noServer: true });
+    const address = { port: await listen(server), host: "127.0.0.1", allowHalfOpen: true };
+    const client = protocol === "https" ? tls.connect({ ...address, rejectUnauthorized: false }) : connect(address);
+    const switched = Promise.withResolvers<void>();
+    const firstEvent = Promise.withResolvers<string>();
+    let tail = "";
+    let received = 0;
+    client.on("error", () => {});
+    client.on("data", chunk => {
+      received += chunk.length;
+      tail = (tail + chunk.subarray(-256).toString("latin1")).slice(-256);
+      if (tail.includes("101 Switching Protocols")) switched.resolve();
+    });
+    return {
+      server,
+      client,
+      switched: switched.promise,
+      firstEvent: firstEvent.promise,
+      received: () => received,
+      upgrade(req: http.IncomingMessage, onOpen?: (ws: WsWebSocket) => void) {
+        wss.handleUpgrade(req, req.socket, Buffer.alloc(0), ws => {
+          ws.on("message", message => firstEvent.resolve("message " + message));
+          ws.on("close", code => firstEvent.resolve("close " + code));
+          onOpen?.(ws);
+        });
+      },
+      [Symbol.dispose]() {
+        client.destroy();
+        for (const ws of wss.clients) ws.terminate();
+        server.close();
+      },
+    };
+  }
+
+  test.each(["Upgrade", "Upgrade, close"])("once the response ahead has drained, with Connection: %s", async value => {
+    using c = await open();
+    c.server.on("request", (req, res) => {
+      if (req.url === "/ahead") res.end(Buffer.alloc(16 * 1024 * 1024, "a"));
+      else if (res.socket) c.upgrade(req);
+      else res.once("socket", () => process.nextTick(c.upgrade, req));
+    });
+    c.client.write("GET /ahead HTTP/1.1\r\nHost: localhost\r\n\r\n" + upgradeRequest(`Connection: ${value}\r\n`));
+    await Promise.race([c.switched, c.firstEvent]);
+    c.client.write(maskedTextFrame("hi"));
+    expect(await c.firstEvent).toBe("message hi");
+  });
+
+  test("once the response ahead has drained, after the FIN", async () => {
+    using c = await open();
+    c.server.on("request", (req, res) => {
+      if (req.url === "/ahead") res.write(Buffer.alloc(16 * 1024 * 1024, "a"), () => res.end());
+      else if (res.socket) c.upgrade(req);
+      else res.once("socket", () => process.nextTick(c.upgrade, req));
+    });
+    c.client.write("GET /ahead HTTP/1.1\r\nHost: localhost\r\n\r\n" + upgradeRequest("Connection: Upgrade\r\n"));
+    await once(c.client.end(), "close");
+    expect(await c.firstEvent).toBe("close 1006");
+  });
+
+  // TLS has a second end, the FIN behind the close_notify.
+  test.skipIf(protocol === "https")("a long message is sent after the FIN", async () => {
+    using c = await open();
+    c.client.write(upgradeRequest("Connection: Upgrade\r\n") + "GET /next HT");
+    const [req] = await once(c.server, "request");
+    c.server.on("clientError", () =>
+      c.upgrade(req, ws => ws.send(Buffer.alloc(16 * 1024 * 1024, "m"), () => req.socket.end())),
+    );
+    await once(c.client.end(), "close");
+    expect(c.received()).toBe(RESPONSE_HEAD + FRAME_HEAD + 16 * 1024 * 1024);
+  });
+
+  test("destroySoon() after the FIN keeps what is no longer buffered", async () => {
+    using c = await open();
+    c.client.write(upgradeRequest("Connection: Upgrade\r\n") + "GET /next HT");
+    const [req] = await once(c.server, "request");
+    let sent = 0;
+    c.server.on("clientError", () =>
+      c.upgrade(req, ws => {
+        ws.send(Buffer.alloc(16 * 1024 * 1024, "m"));
+        sent = FRAME_HEAD + 16 * 1024 * 1024 - ws.bufferedAmount;
+        req.socket.destroySoon();
+      }),
+    );
+    await once(c.client.end(), "close");
+    expect(c.received()).toBeGreaterThanOrEqual(RESPONSE_HEAD + sent);
+  });
+
+  test("'clientError' for bytes behind a request that closes the connection", async () => {
+    using c = await open();
+    c.client.write(upgradeRequest("Connection: Upgrade, close\r\n"));
+    const [req] = await once(c.server, "request");
+    c.server.on("clientError", () => c.upgrade(req));
+    c.client.write("more");
+    await Promise.race([c.switched, c.firstEvent]);
+    c.client.write(maskedTextFrame("hi"));
+    expect(await c.firstEvent).toBe("message hi");
+  });
+
+  test("'clientError' for a FIN in the middle of the next head", async () => {
+    using c = await open();
+    c.client.write(upgradeRequest("Connection: Upgrade\r\n") + "GET /next HT");
+    const [req] = await once(c.server, "request");
+    c.server.on("clientError", () => c.upgrade(req));
+    await once(c.client.end(), "close");
+    expect(await c.firstEvent).toBe("close 1006");
+  });
+
+  test("'end' of a body that the FIN completes", async () => {
+    using c = await open({ insecureHTTPParser: true });
+    c.server.on("request", req => req.on("data", () => c.client.end()).on("end", () => c.upgrade(req)));
+    c.client.write(upgradeRequest("Transfer-Encoding: foo\r\n") + "body");
+    await once(c.client, "close");
+    expect(await c.firstEvent).toBe("close 1006");
   });
 });

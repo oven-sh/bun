@@ -62,7 +62,7 @@ fn write(out: &mut Vec<u8>, rule: &Deprecated) {
     out.extend_from_slice(&[b"{\"ruleId\":\"", id, b"\",", rest, b"}"].concat());
 }
 
-/// `JSON.stringify(result.usedDeprecatedRules)` for a file that has `config`.
+/// `JSON.stringify(result.usedDeprecatedRules)` for a file that uses `config`.
 pub(crate) fn write_used(out: &mut Vec<u8>, config: Option<&ResolvedConfig>) {
     out.push(b'[');
     let start = out.len();
@@ -82,7 +82,7 @@ pub(crate) fn write_used(out: &mut Vec<u8>, config: Option<&ResolvedConfig>) {
             }
             Entry::Js(rule) if rule.severity != Severity::Off => {
                 let rule = &*rule.configured.rule;
-                let deprecated = rule.deprecated.as_deref().into_iter();
+                let deprecated = rule.about().deprecated.as_deref().into_iter();
                 deprecated.for_each(|it| write_js(out, rule, it));
             }
             Entry::Formatting(rule) if rule.severity != Severity::Off => write(out, rule.rule),

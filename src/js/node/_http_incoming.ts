@@ -12,6 +12,7 @@ const {
   eofInProgress,
   kHandle,
   kHandoffResponse,
+  kHeaderSource,
   noBodySymbol,
   emitErrorNextTickIfErrorListenerNT,
   NodeHTTPBodyReadState,
@@ -32,10 +33,9 @@ const kHeaders = Symbol("kHeaders");
 const kReqShouldKeepAlive = Symbol("kReqShouldKeepAlive");
 const kHeadersDistinct = Symbol("kHeadersDistinct");
 const kHeadersCount = Symbol("kHeadersCount");
-// Lazy req.rawHeaders: cache slot + the native handle the bytes live on
+// Cache slot for the lazy req.rawHeaders. The bytes live on kHeaderSource
 // (never cleared - unlike kHandle - so post-_destroy access still works).
 const kRawHeaders = Symbol("kRawHeaders");
-const kHeaderSource = Symbol("kHeaderSource");
 const kTrailers = Symbol("kTrailers");
 const kTrailersDistinct = Symbol("kTrailersDistinct");
 const kTrailersCount = Symbol("kTrailersCount");
@@ -68,7 +68,7 @@ function IncomingMessage(socket) {
   this[kHeaders] = null;
   this[kReqShouldKeepAlive] = undefined;
   this[kRawHeaders] = null;
-  this[kHeaderSource] = null;
+  this[kHeaderSource] = undefined;
   this[kHeadersCount] = 0;
   this[kTrailers] = null;
   this[kTrailersCount] = 0;
@@ -96,7 +96,7 @@ function IncomingMessage(socket) {
     Readable.$call(this, arguments[7] ? { highWaterMark: arguments[7].readableHighWaterMark } : undefined);
   } else {
     // Node.js-style construction from a net.Socket (used by the HTTP client
-    // and anything driving the llhttp parser through node:_http_common).
+    // and anything driving the parser through node:_http_common).
     let streamOptions;
 
     if (socket) {
@@ -165,7 +165,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "aborted", {
 });
 
 // Materializes on first read from the bytes captured on the native handle
-// (takeRawHeaders). Assignment (the llhttp client path, or user code)
+// (takeRawHeaders). Assignment (the client path, or user code)
 // short-circuits materialization through the setter.
 function getRawHeaders(this: any) {
   let raw = this[kRawHeaders];

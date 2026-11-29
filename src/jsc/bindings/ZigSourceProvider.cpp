@@ -4,7 +4,6 @@
 
 #include "ZigSourceProvider.h"
 #include "MimallocWTFMalloc.h"
-#include "BunAnalyzeTranspiledModule.h"
 
 #include "ZigGlobalObject.h"
 #include "wtf/Assertions.h"
@@ -17,6 +16,25 @@
 #include <mimalloc.h>
 #include <JavaScriptCore/CodeCache.h>
 #include "BunBuiltinNames.h"
+
+RefPtr<JSC::CachedBytecode> ResolvedSourceBytecode::take()
+{
+    static_assert(offsetof(ResolvedSourceBytecode, m_owned) == 16 && offsetof(ResolvedSourceBytecode, m_persistent) == 17 && offsetof(ResolvedSourceBytecode, m_entryOffset) == 20, "Bytecode layout is mirrored in src/jsc/ResolvedSource.rs");
+    if (!m_bytes)
+        return nullptr;
+    // No destructor for borrowed bytes, so that JSC treats them as outliving the CachedBytecode only when `m_persistent` says so.
+    JSC::CachePayload::Destructor destructor = nullptr;
+    if (m_owned) {
+        destructor = [](const void* ptr) {
+            ResolvedSource__freeBytecode(static_cast<uint8_t*>(const_cast<void*>(ptr)));
+        };
+    }
+    Ref<JSC::CachedBytecode> bytecode = JSC::CachedBytecode::create(std::span<uint8_t>(std::exchange(m_bytes, nullptr), m_size), WTF::move(destructor), {});
+    if (m_persistent)
+        bytecode->setPayloadIsPersistent();
+    bytecode->setEntryOffset(m_entryOffset);
+    return bytecode;
+}
 
 namespace Zig {
 
@@ -41,7 +59,7 @@ SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin)
     return SourceOrigin(WTF::URL::fileURLWithFileSystemPath(sourceURL));
 }
 
-extern "C" void ByteRangeMapping__generate(const BunString* sourceURL, const BunString* code, int sourceID);
+extern "C" void ByteRangeMapping__generate(const BunString* sourceURL, const BunString* code, int sourceID, bool alreadyBundled);
 extern "C" void ByteRangeMapping__addSourceID(const BunString* sourceURL, const BunString* code, int sourceID);
 
 void addCodeCoverageSourceID(JSC::VM& vm, JSC::SourceProvider& provider)
@@ -92,19 +110,7 @@ Ref<SourceProvider> SourceProvider::create(
 
     const auto getProvider = [&]() -> Ref<SourceProvider> {
         auto origin = getSourceOrigin();
-        if (resolvedSource.bytecode_cache != nullptr) {
-            // Not owned: borrowed from the standalone module graph / compile cache. No destructor then, so that JSC treats
-            // the bytes as outliving the CachedBytecode only when `bytecode_cache_persistent` says so (CachePayload::isOwnedOrPersistent).
-            JSC::CachePayload::Destructor destructor = nullptr;
-            if (resolvedSource.bytecode_cache_owned) {
-                destructor = [](const void* ptr) {
-                    ResolvedSource__freeBytecode(static_cast<uint8_t*>(const_cast<void*>(ptr)));
-                };
-            }
-            Ref<JSC::CachedBytecode> bytecode = JSC::CachedBytecode::create(std::span<uint8_t>(std::exchange(resolvedSource.bytecode_cache, nullptr), resolvedSource.bytecode_cache_size), WTF::move(destructor), {});
-            if (resolvedSource.bytecode_cache_persistent)
-                bytecode->setPayloadIsPersistent();
-            bytecode->setEntryOffset(resolvedSource.bytecode_cache_entry_offset);
+        if (auto bytecode = resolvedSource.bytecode_cache.take()) {
             auto provider = adoptRef(*new SourceProvider(
                 globalObject->bunVM(),
                 resolvedSource,
@@ -134,7 +140,7 @@ Ref<SourceProvider> SourceProvider::create(
         BunString providerURL = Bun::toString(provider->sourceURL());
         WTF::String providerSourceString = provider->source().toStringWithoutCopying();
         BunString providerSource = Bun::toString(providerSourceString);
-        ByteRangeMapping__generate(&providerURL, &providerSource, provider->asID());
+        ByteRangeMapping__generate(&providerURL, &providerSource, provider->asID(), provider->m_alreadyBundled);
     }
 
     if (provider->m_alreadyBundled) {
@@ -155,9 +161,6 @@ SourceProvider::~SourceProvider()
     if (m_alreadyBundled) {
         BunString str = Bun::toString(sourceURL());
         Bun__removeSourceProviderSourceMap(m_bunVM, this, &str);
-    }
-    if (m_moduleInfo) {
-        zig__ModuleInfoDeserialized__deinit(m_moduleInfo);
     }
 }
 
@@ -267,15 +270,16 @@ static bool generateCachedByteCodeFromSourceCode(const BunString* sourceProvider
     JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, sourceCode, key);
     if (!unlinkedCodeBlock)
         return false;
+    if (!externalStrings && Bun::hasStringTooLongForBytecodeCache(vm, sourceCode))
+        return false;
 
     RefPtr<JSC::CachedBytecode> cachedBytecode = JSC::encodeCodeBlock(vm, key, unlinkedCodeBlock, externalStrings, JSC::BytecodeCacheUpdatable::No);
     if (!cachedBytecode)
         return false;
 
-    cachedBytecode->ref();
-    *cachedBytecodePtr = cachedBytecode.get();
     *outputByteCode = cachedBytecode->span().data();
     *outputByteCodeSize = cachedBytecode->span().size();
+    *cachedBytecodePtr = cachedBytecode.leakRef();
 
     return true;
 }
@@ -411,6 +415,22 @@ extern "C" BunString ZigSourceProvider__getSourceSlice(SourceProvider* provider)
 }; // namespace Zig
 
 namespace Bun {
+
+bool hasStringTooLongForBytecodeCache(JSC::VM& vm, const JSC::SourceCode& source)
+{
+    constexpr unsigned limit = 1u << 27;
+    if (static_cast<unsigned>(source.length()) < limit)
+        return false;
+    auto& provider = *source.provider();
+    if (provider.sourceURLDirective().length() >= limit || provider.sourceMappingURLDirective().length() >= limit)
+        return true;
+    // Every other string in the unlinked code is a parser identifier, so it's in the atom table.
+    for (auto& atom : vm.atomStringTable()->table()) {
+        if (atom->length() >= limit)
+            return true;
+    }
+    return false;
+}
 
 // bun:internal-for-testing: whether the source of a function knows where its lines start. Before anything asked for a
 // position in it, that means they came with its code: from the parse, or out of the bytecode.

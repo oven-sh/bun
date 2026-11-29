@@ -36,6 +36,7 @@ const {
   startPerf,
   stopPerf,
   isStoppedModuleGraphRunning,
+  builtinChannel,
 } = require("internal/shared");
 import type { Socket, SocketHandler, SocketListener } from "bun";
 import type { Server as NetServer, Socket as NetSocket, ServerOpts } from "node:net";
@@ -205,10 +206,16 @@ function uv() {
 }
 const isWindows = process.platform === "win32";
 
-const getDefaultAutoSelectFamily = $rust("node_net_binding.rs", "getDefaultAutoSelectFamily");
-const setDefaultAutoSelectFamily = $rust("node_net_binding.rs", "setDefaultAutoSelectFamily");
-const getDefaultAutoSelectFamilyAttemptTimeout = $rust("node_net_binding.rs", "getDefaultAutoSelectFamilyAttemptTimeout"); // prettier-ignore
-const setDefaultAutoSelectFamilyAttemptTimeout = $rust("node_net_binding.rs", "setDefaultAutoSelectFamilyAttemptTimeout"); // prettier-ignore
+const getDefaultAutoSelectFamily = $bindgen("node_net_binding.bind.ts", "getDefaultAutoSelectFamily");
+const setDefaultAutoSelectFamily = $bindgen("node_net_binding.bind.ts", "setDefaultAutoSelectFamily");
+const getDefaultAutoSelectFamilyAttemptTimeout = $bindgen(
+  "node_net_binding.bind.ts",
+  "getDefaultAutoSelectFamilyAttemptTimeout",
+);
+const setDefaultAutoSelectFamilyAttemptTimeout = $bindgen(
+  "node_net_binding.bind.ts",
+  "setDefaultAutoSelectFamilyAttemptTimeout",
+);
 
 /**
  * `--tls-keylog=<file>`: every TLS socket appends its NSS key-log lines here,
@@ -260,24 +267,20 @@ function appendTlsKeylog(path: string, line: Buffer) {
 }
 let BlockList, SocketAddress;
 function lazyBlockList() {
-  return (BlockList ??= $rust("node_net_binding.rs", "BlockList"));
+  return (BlockList ??= $bindgen("BlockList.bind.ts", "BlockList"));
 }
-const newDetachedSocket = $newRustFunction("node_net_binding.rs", "newDetachedSocket", 1);
-const doConnect = $newRustFunction("node_net_binding.rs", "doConnect", 2);
+const newDetachedSocket = $bindgen("node_net_binding.bind.ts", "newDetachedSocket");
+const doConnect = $bindgen("node_net_binding.bind.ts", "doConnect");
 
-const addServerName = $newRustFunction("Listener.rs", "jsAddServerName", 3);
-const upgradeDuplexToTLS = $newRustFunction("runtime/socket/socket.rs", "jsUpgradeDuplexToTLS", 2);
+const addServerName = $bindgen("Listener.bind.ts", "addServerName");
+const upgradeDuplexToTLS = $bindgen("socket_body.bind.ts", "upgradeDuplexToTLS");
 // tls.connect({ socket }) upgrade: hostname policy stays with this JS layer.
-const upgradeTLSDeferred = $newRustFunction("runtime/socket/socket.rs", "jsUpgradeTLSDeferred", 2);
-const checkServerIdentityInHandshake = $newRustFunction(
-  "runtime/socket/socket.rs",
-  "jsCheckServerIdentityInHandshake",
-  2,
-);
+const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred");
+const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
-const releaseHeldFlight = $newRustFunction("runtime/socket/socket.rs", "jsReleaseHeldFlight", 1);
-const isNamedPipeSocket = $newRustFunction("runtime/socket/socket.rs", "jsIsNamedPipeSocket", 1);
-const getBufferedAmount = $newRustFunction("runtime/socket/socket.rs", "jsGetBufferedAmount", 1);
+const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
+const isNamedPipeSocket = $bindgen("socket_body.bind.ts", "isNamedPipeSocket");
+const getBufferedAmount = $bindgen("socket_body.bind.ts", "getBufferedAmount");
 
 const bunTlsSymbol = Symbol.for("::buntls::");
 const bunSocketServerOptions = Symbol.for("::bunnetserveroptions::");
@@ -296,6 +299,13 @@ const kNativeSecureContextCtor = Symbol.for("::buntlsnativesecurecontextctor::")
 const kReinitializeHandle = Symbol("kReinitializeHandle");
 
 const kRealListen = Symbol("kRealListen");
+
+const clientSocketChannel = builtinChannel("net.client.socket");
+const serverSocketChannel = builtinChannel("net.server.socket");
+const listenStartChannel = builtinChannel("tracing:net.server.listen:asyncStart");
+const listenEndChannel = builtinChannel("tracing:net.server.listen:asyncEnd");
+const listenErrorChannel = builtinChannel("tracing:net.server.listen:error");
+
 const kSetNoDelay = Symbol("kSetNoDelay");
 const kSetTOS = Symbol("kSetTOS");
 const kSetKeepAlive = Symbol("kSetKeepAlive");
@@ -350,6 +360,7 @@ const kOnreadPendingEnd = Symbol("kOnreadPendingEnd");
 const kOnreadReadRequested = Symbol("kOnreadReadRequested");
 const kOnreadEmptyTail = Buffer.alloc(0);
 const kwriteCallback = Symbol("writeCallback");
+const kLastWriteQueueSize = Symbol("lastWriteQueueSize");
 const kRejectedWrite = Symbol("kRejectedWrite");
 const kSocketClass = Symbol("kSocketClass");
 
@@ -416,6 +427,14 @@ function failWriteWith(self, er, callback) {
       self.destroy();
     }
   }
+}
+// No drain comes from a handle that has closed. Node cancels the write that waits for one after 'error' and before 'close'.
+function cancelPendingWriteNT(self) {
+  const callback = self[kwriteCallback];
+  if (!callback || !self[kclosed]) return;
+  self._pendingData = self[kwriteCallback] = null;
+  const reason = self.encrypted ? "Canceled because of SSL destruction" : undefined;
+  callback(new ErrnoException(uv().UV_ECANCELED, "write", reason));
 }
 // Node's errnoException(status, 'write') for the negative errno $write returns.
 function writeErrnoException(negErrno) {
@@ -836,6 +855,8 @@ const SocketHandlers = {
         if (!holdRejectedWrite(self, socket, res, callback)) failWrite(self, res, callback);
       } else if (res) {
         self._pendingData = self[kwriteCallback] = null;
+        self._unrefTimer();
+        self[kLastWriteQueueSize] = 0;
         unrefAfterDrain(self, socket);
         callback(null);
       } else {
@@ -1643,6 +1664,7 @@ function onconnection(err, clientHandle) {
   } catch (e) {
     reportError(e);
   }
+  if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: _socket });
   if (!pauseOnConnect && !isTLS) {
     _socket.read(0);
   }
@@ -1696,6 +1718,8 @@ const SocketHandlers2 = {
       } else if (res) {
         self[kBytesWritten] = socket.bytesWritten;
         self._pendingData = self[kwriteCallback] = null;
+        self._unrefTimer();
+        self[kLastWriteQueueSize] = 0;
         unrefAfterDrain(self, socket);
         callback(null);
       } else {
@@ -2003,6 +2027,7 @@ function Socket(options?): void {
   this._port = undefined;
   this[bunTLSConnectOptions] = null;
   this.timeout = 0;
+  this[kLastWriteQueueSize] = 0;
   // node initializes the timer slot to null so it is observable before setTimeout() is called.
   // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L401
   this[kTimeout] = null;
@@ -2203,17 +2228,16 @@ Socket.prototype.address = function address() {
 };
 
 Socket.prototype._onTimeout = function () {
-  // if there is pending data, write is in progress
-  // so we suppress the timeout
-  if (this._pendingData) {
-    return;
-  }
-
   const handle = this._handle;
-  // if there is a handle, and it has pending data,
-  // we suppress the timeout because a write is in progress
-  if (handle && getBufferedAmount(handle) > 0) {
-    return;
+  if (handle) {
+    // As in Node, a write that moved since the last look puts the timeout off. Its first look is at the size of the write, this one at 0.
+    // https://github.com/nodejs/node/blob/v26.12.1/lib/net.js#L872-L887
+    const writeQueueSize = getBufferedAmount(handle);
+    if (writeQueueSize !== this[kLastWriteQueueSize]) {
+      this[kLastWriteQueueSize] = writeQueueSize;
+      this._unrefTimer();
+      return;
+    }
   }
   this.emit("timeout");
 };
@@ -2299,6 +2323,10 @@ Socket.prototype.connect = function connect(...args) {
     let connection = this[ksocket];
     let upgradeDuplex = false;
     let { port, host, path, socket, rejectUnauthorized, checkServerIdentity, session, fd, pauseOnConnect } = options;
+    // Node takes over a descriptor or another socket without connect().
+    if (clientSocketChannel.hasSubscribers && fd == null && !socket && !connection) {
+      clientSocketChannel.publish({ socket: this });
+    }
     // A session over a transport the caller handed in has no connection of its own to dial again.
     if (!socket && this[kupgraded] && !this.destroyed) {
       const ex = new ExceptionWithHostPort(uv().UV_EISCONN, "connect", path || host || "localhost", port);
@@ -2543,9 +2571,11 @@ Socket.prototype._destroy = function _destroy(err, callback) {
     }
     callback(err);
     closeOwedRaw(this, upgraded);
+    if (this[kwriteCallback]) process.nextTick(cancelPendingWriteNT, this);
   } else {
     callback(err);
     closeOwedRaw(this, upgraded);
+    if (this[kwriteCallback]) process.nextTick(cancelPendingWriteNT, this);
     const transport = transportToDestroy(this);
     if (transport !== undefined) abortTransport(transport);
     if (transport instanceof Socket) transport.once("close", emitCloseNT.bind(null, this, err ? true : false));
@@ -3055,6 +3085,7 @@ Socket.prototype._write = function _write(chunk, encoding, callback) {
     return false;
   }
   this._unrefTimer();
+  this[kLastWriteQueueSize] = 0;
   if (this.secureConnecting) this[kPreHandshakeWrite] = true;
   if (socket.readyState < 0) {
     // The handle's native socket was already closed (e.g. handle.close() was
@@ -3878,180 +3909,155 @@ Server.prototype.getConnections = function getConnections(callback) {
 };
 
 Server.prototype.listen = function listen(port, hostname, onListen) {
-  const argsLength = arguments.length;
-  if (typeof port === "string") {
-    const numPort = Number(port);
-    if (!Number.isNaN(numPort)) port = numPort;
-  }
-  let backlog;
-  let path;
-  let exclusive = false;
-  let reusePort = false;
-  let ipv6Only = false;
-  let readableAll = false;
-  let writableAll = false;
-  let fd;
-  //port is actually path
-  if (typeof port === "string") {
-    if (Number.isSafeInteger(hostname)) {
-      if (hostname > 0) {
-        //hostname is backlog
-        backlog = hostname;
-      }
-    } else if (typeof hostname === "function") {
-      //hostname is callback
-      onListen = hostname;
-    }
-
-    path = port;
-    hostname = undefined;
-    port = undefined;
-  } else {
-    if (typeof hostname === "number") {
-      backlog = hostname;
-      hostname = undefined;
-    } else if (typeof hostname === "function") {
-      onListen = hostname;
-      hostname = undefined;
-    } else if (typeof hostname === "string" && typeof onListen === "number") {
-      backlog = onListen;
-      onListen = argsLength > 3 ? arguments[3] : undefined;
-    }
-
-    if (typeof port === "function") {
-      onListen = port;
-      port = 0;
-    } else if (port !== null && typeof port === "object") {
-      const options = port;
-      addServerAbortSignalOption(this, options);
-
-      hostname = options.host;
-      exclusive = options.exclusive;
-      path = options.path;
-      port = options.port;
-      ipv6Only = options.ipv6Only;
-      // NOTE: options.allowHalfOpen for a server is consumed by the Server
-      // constructor (it shapes accepted sockets' Duplex behavior); the native
-      // listen always uses allowHalfOpen: true.
-      reusePort = options.reusePort;
-      backlog = options.backlog;
-      // For a unix-socket listen, readableAll/writableAll chmod the socket file
-      // in kRealListen; threaded through as locals (not stashed on the instance).
-      readableAll = options.readableAll;
-      writableAll = options.writableAll;
-
-      const optionsFd = options.fd;
-      if (typeof optionsFd === "number" && optionsFd >= 0) {
-        fd = optionsFd;
-        port = 0;
-      }
-
-      const isLinux = process.platform === "linux" || process.platform === "android";
-
-      // Match Node's listen() option normalization + validation.
-      // https://github.com/nodejs/node/blob/614050b657e9757c1097aa85f92f2cb51149dc0d/lib/net.js#L2145
-      if ((port === undefined && "port" in options) || port === null) {
-        port = 0;
-      }
-
-      if (typeof port === "number" || typeof port === "string") {
-        // validatePort coerces "0" -> 0 and throws ERR_SOCKET_BAD_PORT for
-        // out-of-range/non-numeric values; a valid port takes precedence over path.
-        validatePort(port, "options.port");
-        port = +port | 0;
-        // A valid port takes precedence over `path` (Node listens on TCP when both are given).
-        path = undefined;
-      } else if (isPipeName(path)) {
-        const isAbstractPath = path.startsWith("\0");
-        if (isLinux && isAbstractPath && (options.writableAll || options.readableAll)) {
-          const message = `The argument 'options' can not set readableAll or writableAll to true when path is abstract unix socket. Received ${JSON.stringify(options)}`;
-
-          const error = new TypeError(message);
-          error.code = "ERR_INVALID_ARG_VALUE";
-          throw error;
-        }
-
-        hostname = path;
-        port = undefined;
-      } else if (!("port" in options) && !("path" in options)) {
-        let message = 'The argument \'options\' must have the property "port" or "path"';
-        try {
-          message = `${message}. Received ${JSON.stringify(options)}`;
-        } catch {}
-
-        const error = new TypeError(message);
-        error.code = "ERR_INVALID_ARG_VALUE";
-        throw error;
-      } else {
-        let message = "The argument 'options' is invalid";
-        try {
-          message = `${message}. Received ${JSON.stringify(options)}`;
-        } catch {}
-
-        const error = new TypeError(message);
-        error.code = "ERR_INVALID_ARG_VALUE";
-        throw error;
-      }
-
-      // port <number>
-      // host <string>
-      // path <string> Will be ignored if port is specified. See Identifying paths for IPC connections.
-      // backlog <number> Common parameter of server.listen() functions.
-      // exclusive <boolean> Default: false
-      // readableAll <boolean> For IPC servers makes the pipe readable for all users. Default: false.
-      // writableAll <boolean> For IPC servers makes the pipe writable for all users. Default: false.
-      // ipv6Only <boolean> For TCP servers, setting ipv6Only to true will disable dual-stack support, i.e., binding to host :: won't make 0.0.0.0 be bound. Default: false.
-      // signal <AbortSignal> An AbortSignal that may be used to close a listening server.
-
-      if (typeof options.callback === "function") onListen = options?.callback;
-    } else if (port === undefined || port === null) {
-      port = 0;
-    } else if (typeof port === "number" || typeof port === "string") {
-      // Positional port: validatePort coerces and throws ERR_SOCKET_BAD_PORT for
-      // out-of-range/non-numeric values, matching Node's normalizeArgs + validatePort.
-      validatePort(port, "options.port");
-      port = +port | 0;
-    } else {
-      let message = "The argument 'options' is invalid";
-      try {
-        message = `${message}. Received ${JSON.stringify(port)}`;
-      } catch {}
-      const error = new TypeError(message);
-      error.code = "ERR_INVALID_ARG_VALUE";
-      throw error;
-    }
-    if (reusePort === true) {
-      exclusive = true;
-    }
-    var clusterHost: string | null | undefined = typeof hostname === "string" && hostname.length > 0 ? hostname : null;
-    hostname = hostname || "::";
-  }
-
-  if (typeof port === "number" && (port < 0 || port >= 65536)) {
-    throw $ERR_SOCKET_BAD_PORT(`options.port should be >= 0 and < 65536. Received type number: (${port})`);
-  }
-
   if (this._handle) {
     throw $ERR_SERVER_ALREADY_LISTEN();
   }
 
+  let backlog;
+  if (typeof hostname === "number") {
+    backlog = hostname;
+  } else if (typeof hostname === "function") {
+    onListen = hostname;
+  } else if (typeof onListen === "number") {
+    backlog = onListen;
+    onListen = arguments[3];
+  }
+
+  let options;
+  const hasNoAddress = arguments.length === 0 || typeof port === "function";
+  if (hasNoAddress) {
+    onListen = port;
+    // Node publishes the callback as the port.
+    options = {};
+  } else if (port !== null && typeof port === "object") {
+    options = port;
+  } else if (isPipeName(port)) {
+    options = { path: port };
+  } else {
+    options = typeof hostname === "string" ? { port, host: hostname } : { port };
+  }
+
+  // A subscriber can change the options.
+  if (listenStartChannel.hasSubscribers) listenStartChannel.publish({ server: this, options });
+  if (options !== port) options = { __proto__: null, ...options };
+  if (hasNoAddress) options.port ??= 0;
+
+  try {
+    listenWithOptions(this, options, backlog, onListen);
+  } catch (error) {
+    // Node publishes nothing for what listen() throws.
+    publishListenError(this, error);
+    throw error;
+  }
+  return this;
+};
+
+function listenWithOptions(server, options, backlog, onListen) {
+  addServerAbortSignalOption(server, options);
+
+  let hostname = options.host;
+  let exclusive = options.exclusive;
+  let path = options.path;
+  let port = options.port;
+  const ipv6Only = options.ipv6Only;
+  // NOTE: options.allowHalfOpen for a server is consumed by the Server
+  // constructor (it shapes accepted sockets' Duplex behavior); the native
+  // listen always uses allowHalfOpen: true.
+  const reusePort = options.reusePort;
+  backlog = options.backlog || backlog;
+  // For a unix-socket listen, readableAll/writableAll chmod the socket file
+  // in kRealListen; threaded through as locals (not stashed on the instance).
+  const readableAll = options.readableAll;
+  const writableAll = options.writableAll;
+
+  let fd;
+  const optionsFd = options.fd;
+  if (typeof optionsFd === "number" && optionsFd >= 0) {
+    fd = optionsFd;
+    port = 0;
+  }
+
+  const isLinux = process.platform === "linux" || process.platform === "android";
+
+  // Match Node's listen() option normalization + validation.
+  // https://github.com/nodejs/node/blob/614050b657e9757c1097aa85f92f2cb51149dc0d/lib/net.js#L2145
+  if ((port === undefined && "port" in options) || port === null) {
+    port = 0;
+  }
+
+  if (typeof port === "number" || typeof port === "string") {
+    // validatePort coerces "0" -> 0 and throws ERR_SOCKET_BAD_PORT for
+    // out-of-range/non-numeric values; a valid port takes precedence over path.
+    validatePort(port, "options.port");
+    port = +port | 0;
+    // A valid port takes precedence over `path` (Node listens on TCP when both are given).
+    path = undefined;
+  } else if (isPipeName(path)) {
+    const isAbstractPath = path.startsWith("\0");
+    if (isLinux && isAbstractPath && (options.writableAll || options.readableAll)) {
+      const message = `The argument 'options' can not set readableAll or writableAll to true when path is abstract unix socket. Received ${JSON.stringify(options)}`;
+
+      const error = new TypeError(message);
+      error.code = "ERR_INVALID_ARG_VALUE";
+      throw error;
+    }
+
+    hostname = path;
+    port = undefined;
+  } else if (!("port" in options) && !("path" in options)) {
+    let message = 'The argument \'options\' must have the property "port" or "path"';
+    try {
+      message = `${message}. Received ${JSON.stringify(options)}`;
+    } catch {}
+
+    const error = new TypeError(message);
+    error.code = "ERR_INVALID_ARG_VALUE";
+    throw error;
+  } else {
+    let message = "The argument 'options' is invalid";
+    try {
+      message = `${message}. Received ${JSON.stringify(options)}`;
+    } catch {}
+
+    const error = new TypeError(message);
+    error.code = "ERR_INVALID_ARG_VALUE";
+    throw error;
+  }
+
+  // port <number>
+  // host <string>
+  // path <string> Will be ignored if port is specified. See Identifying paths for IPC connections.
+  // backlog <number> Common parameter of server.listen() functions.
+  // exclusive <boolean> Default: false
+  // readableAll <boolean> For IPC servers makes the pipe readable for all users. Default: false.
+  // writableAll <boolean> For IPC servers makes the pipe writable for all users. Default: false.
+  // ipv6Only <boolean> For TCP servers, setting ipv6Only to true will disable dual-stack support, i.e., binding to host :: won't make 0.0.0.0 be bound. Default: false.
+  // signal <AbortSignal> An AbortSignal that may be used to close a listening server.
+
+  if (typeof options.callback === "function") onListen = options?.callback;
+  if (reusePort === true) {
+    exclusive = true;
+  }
+  const clusterHost: string | null = typeof hostname === "string" && hostname.length > 0 ? hostname : null;
+  hostname = hostname || "::";
+
   if (onListen != null) {
-    this.once("listening", onListen);
+    server.once("listening", onListen);
   }
 
   try {
     var tls: any = undefined;
     var TLSSocketClass = undefined;
-    const bunTLS = this[bunTlsSymbol];
-    const options = this[bunSocketServerOptions];
+    const bunTLS = server[bunTlsSymbol];
+    const serverOptions = server[bunSocketServerOptions];
     let contexts: Map<string, any> | null = null;
     if (typeof bunTLS === "function") {
-      [tls, TLSSocketClass] = bunTLS.$call(this, port, hostname, false);
-      options.servername = tls.serverName;
-      options[kSocketClass] = TLSSocketClass;
+      [tls, TLSSocketClass] = bunTLS.$call(server, port, hostname, false);
+      serverOptions.servername = tls.serverName;
+      serverOptions[kSocketClass] = TLSSocketClass;
       contexts = tls.contexts;
     } else {
-      options[kSocketClass] = Socket;
+      serverOptions[kSocketClass] = Socket;
     }
 
     const flags = (ipv6Only === true ? 1 : 0) | (reusePort === true ? 2 : 0);
@@ -4071,7 +4077,7 @@ Server.prototype.listen = function listen(port, hostname, onListen) {
     }
 
     listenInCluster(
-      this,
+      server,
       queryAddress,
       queryPort,
       queryAddressType,
@@ -4092,14 +4098,24 @@ Server.prototype.listen = function listen(port, hostname, onListen) {
     );
   } catch (err) {
     const isUnix = path != null;
-    process.nextTick(
-      emitErrorNextTick,
-      this,
-      formatListenError(err, isUnix ? path : hostname, isUnix ? undefined : port),
-    );
+    failToListen(server, formatListenError(err, isUnix ? path : hostname, isUnix ? undefined : port));
   }
-  return this;
-};
+}
+
+function publishListenError(server, error) {
+  if (listenErrorChannel.hasSubscribers) listenErrorChannel.publish({ server, error });
+}
+
+function failToListen(server, error) {
+  publishListenError(server, error);
+  process.nextTick(emitErrorNextTick, server, error);
+}
+
+function announceListening(server) {
+  if (listenEndChannel.hasSubscribers) listenEndChannel.publish({ server });
+  // A tick, not a timer, so a close() from 'listening' runs before the loop accepts anything (as in Node).
+  process.nextTick(emitListeningNextTick, server);
+}
 
 Server.prototype[kRealListen] = function (
   path,
@@ -4202,9 +4218,6 @@ Server.prototype[kRealListen] = function (
 
   // Unref the handle if the server was unref'ed prior to listening
   if (this._unref) this.unref();
-
-  // A tick, not a timer, so a close() from 'listening' runs before the loop accepts anything (as in Node).
-  process.nextTick(emitListeningNextTick, this);
 };
 
 Server.prototype[EventEmitter.captureRejectionSymbol] = function (err, event, sock) {
@@ -4275,7 +4288,8 @@ function listenInCluster(
     require("node:dns").lookup(address, (err, ip, family) => {
       if (lookupListeningId !== server[kClusterListeningId]) return;
       if (err) {
-        // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L2268-L2269
+        // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L2268-L2269, which publishes nothing.
+        publishListenError(server, err);
         server.emit("error", err);
         return;
       }
@@ -4318,6 +4332,7 @@ function listenInCluster(
       onListen,
       fd,
     );
+    announceListening(server);
     return;
   }
 
@@ -4344,6 +4359,8 @@ function listenInCluster(
     if (err) {
       const ex = new ExceptionWithHostPort(err, "bind", address, port);
       if (typeof _reply?.bunHint === "string") ex.message += `\n  note: ${_reply.bunHint}`;
+      // Node publishes nothing.
+      publishListenError(server, ex);
       server.emit("error", ex);
       return;
     }
@@ -4379,8 +4396,10 @@ function listenInCluster(
         server[kClusterUnixPath] = undefined;
         handle[kClusterOwner] = null;
         handle.close();
-        process.nextTick(emitErrorNextTick, server, err);
+        failToListen(server, err);
+        return;
       }
+      announceListening(server);
       return;
     }
     server[kClusterFauxListen](handle, backlog, path);
@@ -4403,7 +4422,7 @@ Server.prototype[kClusterFauxListen] = function (handle, backlog, path) {
   handle[kClusterOwner] = this;
   handle.listen(backlog || 511);
   if (this._unref) this.unref();
-  process.nextTick(emitListeningNextTick, this);
+  announceListening(this);
 };
 
 function onClusterConnection(err, clientHandle) {
@@ -4445,7 +4464,11 @@ function onClusterConnection(err, clientHandle) {
   socket.server = self;
   socket._server = self;
   self._connections++;
-  self.emit("connection", socket);
+  try {
+    self.emit("connection", socket);
+  } finally {
+    if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket });
+  }
 }
 
 function createServer(options, connectionListener) {
@@ -4511,18 +4534,24 @@ function closeSocketHandle(self, handle, isException, isCleanupPending = false) 
   // The owner of a wrapped socket destroyed it: the TLS socket goes first, so the close of their fd is nothing to report.
   handle[kAdoptedTLSRaw]?.destroy();
   handle.close(onSocketHandleClosed);
-  setImmediate(() => {
-    $debug("emit close", isCleanupPending);
-    self.emit("close", isException);
-    if (isCleanupPending) {
-      // self._handle may have been detached or replaced since.
-      handle.onread = noop;
-      if (self._handle === handle) {
-        self._handle = null;
-        self._sockname = null;
-      }
-    }
-  });
+  // Arguments instead of a closure, so no scope keeps the closed handle alive.
+  if (isCleanupPending) setImmediate(emitCloseAndDetachHandle, self, isException, handle);
+  else setImmediate(emitClose, self, isException);
+}
+
+function emitClose(self, isException) {
+  $debug("emit close");
+  self.emit("close", isException);
+}
+
+function emitCloseAndDetachHandle(self, isException, handle) {
+  emitClose(self, isException);
+  // self._handle may have been detached or replaced since.
+  handle.onread = noop;
+  if (self._handle === handle) {
+    self._handle = null;
+    self._sockname = null;
+  }
 }
 
 // Reformat a native listen error to Node's "listen <CODE>: <description> <addr>"
@@ -4623,7 +4652,7 @@ const netExports = {
     Object.defineProperty(netExports, "BlockList", { value, writable: true, enumerable: true, configurable: true });
   },
   get SocketAddress() {
-    return (SocketAddress ??= $rust("node_net_binding.rs", "SocketAddress"));
+    return (SocketAddress ??= $bindgen("SocketAddress.bind.ts", "SocketAddress"));
   },
   set SocketAddress(value) {
     Object.defineProperty(netExports, "SocketAddress", { value, writable: true, enumerable: true, configurable: true });

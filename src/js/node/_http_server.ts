@@ -26,6 +26,7 @@ const {
   stopPerf,
   kInternalSendOptions,
   isStoppedModuleGraphRunning,
+  builtinChannel,
 } = require("internal/shared");
 const kServerResponseStatistics = Symbol("ServerResponseStatistics");
 
@@ -37,14 +38,17 @@ const {
   kHandle,
   kOnReadParsed,
   kHandoffResponse,
+  kHasQueuedReads,
   kRealListen,
   tlsSymbol,
   optionsSymbol,
   headerStateSymbol,
   NodeHTTPHeaderState,
   kPendingCallbacks,
+  kRememberPeer,
   kRequest,
   kCloseCallback,
+  kClosedWithUnsentData,
   NodeHTTPResponseFlags,
   callCloseCallback,
   emitCloseNT,
@@ -106,8 +110,8 @@ function traceServerRequestEnd() {
   traceEvents.emitEvent("e", kHttpTraceCat, "http.server.request");
 }
 
-const getBunServerAllClosedPromise = $newRustFunction("node_http_binding.rs", "getBunServerAllClosedPromise", 1);
-const getBunServerOpenCount = $newRustFunction("node_http_binding.rs", "getBunServerOpenCount", 1);
+const getBunServerAllClosedPromise = $bindgen("node_http_binding.bind.ts", "getBunServerAllClosedPromise");
+const getBunServerOpenCount = $bindgen("node_http_binding.bind.ts", "getBunServerOpenCount");
 
 const kServerResponse = Symbol("ServerResponse");
 const kChunkedEncoding = Symbol("kChunkedEncoding");
@@ -263,6 +267,27 @@ function emitListeningNextTick(self, hostname, port) {
   if (!self[serverSymbol] || isStoppedModuleGraphRunning()) return;
   // Node passes no arguments. The extra ones are a Bun extension.
   self.emit("listening", null, hostname, port);
+}
+
+const onRequestStartChannel = builtinChannel("http.server.request.start");
+const onResponseCreatedChannel = builtinChannel("http.server.response.created");
+const onResponseFinishChannel = builtinChannel("http.server.response.finish");
+// In Node, http.Server is a net.Server, which publishes these.
+const serverSocketChannel = builtinChannel("net.server.socket");
+const listenStartChannel = builtinChannel("tracing:net.server.listen:asyncStart");
+const listenEndChannel = builtinChannel("tracing:net.server.listen:asyncEnd");
+const listenErrorChannel = builtinChannel("tracing:net.server.listen:error");
+
+function emitConnection(server, socket) {
+  try {
+    server.emit("connection", socket);
+  } finally {
+    if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket });
+  }
+}
+
+function publishListenError(server, error) {
+  if (listenErrorChannel.hasSubscribers) listenErrorChannel.publish({ server, error });
 }
 
 function emitListenErrorNextTick(self, err) {
@@ -624,29 +649,40 @@ Server.prototype.listen = function () {
   // This logic must align with:
   // - https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/net.js#L274-L307
   const argc = arguments.length;
-  if (argc > 0) {
-    const arg0 = arguments[0];
-    if (($isObject(arg0) || $isCallable(arg0)) && arg0 !== null) {
-      // (options[...][, cb])
-      addServerAbortSignalOption(this, arg0);
-      port = arg0.port;
-      host = arg0.host;
-      socketPath = arg0.path;
+  const arg0 = arguments[0];
+  let options;
+  if (argc === 0 || $isCallable(arg0)) {
+    // ([cb]). Node publishes the callback as the port.
+    options = {};
+  } else if ($isObject(arg0)) {
+    // (options[...][, cb])
+    options = arg0;
+  } else if (typeof arg0 === "string" && !(Number(arg0) >= 0)) {
+    // (path[...][, cb])
+    options = { path: arg0 };
+  } else {
+    // ([port][, host][...][, cb])
+    const arg1 = arguments[1];
+    options = typeof arg1 === "string" ? { port: arg0, host: arg1 } : { port: arg0 };
+  }
 
-      const otherTLS = arg0.tls;
-      if (otherTLS && $isObject(otherTLS)) {
-        tls = normalizeServerTls({ __proto__: null, ...otherTLS });
-      }
-    } else if (typeof arg0 === "string" && !(Number(arg0) >= 0)) {
-      // (path[...][, cb])
-      socketPath = arg0;
-    } else {
-      // ([port][, host][...][, cb])
-      port = arg0;
-      if (argc > 1 && typeof arguments[1] === "string") {
-        host = arguments[1];
-      }
+  // A subscriber can change the options.
+  if (listenStartChannel.hasSubscribers) listenStartChannel.publish({ server, options });
+  if (options !== arg0) options = { __proto__: null, ...options };
+
+  try {
+    addServerAbortSignalOption(this, options);
+    port = options.port;
+    host = options.host;
+    socketPath = options.path;
+
+    const otherTLS = options.tls;
+    if (otherTLS && $isObject(otherTLS)) {
+      tls = normalizeServerTls({ __proto__: null, ...otherTLS });
     }
+  } catch (error) {
+    publishListenError(server, error);
+    throw error;
   }
 
   // Bun defaults to port 3000.
@@ -698,6 +734,7 @@ Server.prototype.listen = function () {
 
     server[kRealListen](tls, port, host, socketPath, true);
   } catch (err) {
+    publishListenError(server, err);
     process.nextTick(emitListenErrorNextTick, server, err);
   }
 
@@ -726,34 +763,13 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
       hostname: host,
       unix: socketPath,
       reusePort,
-      // Bindings to be used for WS Server
-      websocket: {
-        open(ws) {
-          ws.data.open(ws);
-        },
-        message(ws, message) {
-          ws.data.message(ws, message);
-        },
-        close(ws, code, reason) {
-          ws.data.close(ws, code, reason);
-        },
-        drain(ws) {
-          ws.data.drain(ws);
-        },
-        ping(ws, data) {
-          ws.data.ping(ws, data);
-        },
-        pong(ws, data) {
-          ws.data.pong(ws, data);
-        },
-      },
       maxRequestBodySize: Number.MAX_SAFE_INTEGER,
 
       onNodeHTTPRequest(
         bunServer,
         url: string,
         method: string,
-        // Native dispatch bitfield (kDispatch* in NodeHTTP.cpp): presence and
+        // Native dispatch bitfield (Dispatch in NodeHTTPResponse.rs): presence and
         // token bits for the headers the dispatcher consults, so no header
         // object or array is materialized unless user code reads them.
         dispatchBits: number,
@@ -772,7 +788,7 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
 
         if (isPipelinedDispatch) {
           // The native handle holds this request's turn until its response exists, also when a throw prevents that.
-          (socket[kPipelinedResponses] ??= []).push(handle);
+          holdPipelinedTurn(socket, handle);
           // For a throw before the kick below. drainMicrotasks() further down runs this one when nothing throws.
           kickPipelineIfIdle(server, socket);
         }
@@ -840,6 +856,7 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
             detachSocketListenersForHandoff(socket);
             // Pass the pipelined data (head buffer) if any was received with the CONNECT request
             const head = connectHead ? connectHead : kEmptyBuffer;
+            socket.bytesRead += head.length;
             // Node.js's parserOnIncoming: req.upgrade is true for CONNECT
             // regardless of shouldUpgradeCallback.
             http_req.upgrade = true;
@@ -868,6 +885,93 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
           return;
         }
         socket[kEnableStreaming](false);
+
+        handle.onabort = socket[kBoundOnAbort] ??= onServerRequestEvent.bind(socket);
+        // Like Node's connectionListener -> parserOnBody: body bytes flow into
+        // the IncomingMessage as they arrive, and the push callback readStop()s
+        // the socket (which emits 'pause' on it) once the buffer fills.
+        if (hasBody) {
+          handle.ondata = onDataIncomingMessage.bind(http_req);
+        }
+        // In front of what is published: it ends the async context that a subscriber enters.
+        drainMicrotasks();
+        // A pipelined dispatch can arrive after the previous response finished and detached
+        // (bytes still flushing keep it pending), leaving nothing in flight to advance the
+        // queue. Kick the pipeline once this dispatch settles.
+        if (isPipelined) kickPipelineIfIdle(server, socket);
+
+        if (isSocketNew) {
+          emitConnection(server, socket);
+        }
+
+        // Target of the socket 'timeout' handler until this request's response detaches.
+        socket[kRequest] = http_req;
+        // Node.js (llhttp) only flags a request as an upgrade when it carries
+        // both an Upgrade header and a Connection header with the "upgrade"
+        // token; the server then consults shouldUpgradeCallback (default: an
+        // 'upgrade' listener is installed) and otherwise dispatches the
+        // request normally.
+        // Pipelined requests never upgrade, because a queued native response can't.
+        let is_upgrade = false;
+        if (
+          !isPipelined &&
+          (dispatchBits & DISPATCH_HAS_UPGRADE) !== 0 &&
+          (dispatchBits & DISPATCH_CONN_UPGRADE) !== 0
+        ) {
+          // Like Node.js, shouldUpgradeCallback sees req.upgrade === true.
+          http_req.upgrade = true;
+          is_upgrade = !!server.shouldUpgradeCallback(http_req);
+        }
+        // Like Node.js's parserOnIncoming: req.upgrade is true inside the
+        // 'upgrade' listener and false for a declined upgrade that falls
+        // through to 'request'.
+        http_req.upgrade = is_upgrade;
+        if (is_upgrade) {
+          // Hand the raw socket over to the 'upgrade' listener, like Node.js.
+          // Without a body the message is already complete: bytes that arrived
+          // after the request head become the upgradeHead and the connection
+          // switches into CONNECT-style tunnel mode immediately. With a body
+          // (Node 26 semantics) the body keeps being parsed and delivered
+          // through req; the connection only switches to tunnel mode once the
+          // message completes, so the upgradeHead is empty and everything after
+          // the end of the message reaches the socket as raw data.
+          socketHandle.upgradeToTunnel(hasBody, handle);
+          socket[kHandoffResponse] = handle;
+          socket[kEnableStreaming](true);
+          detachSocketListenersForHandoff(socket);
+          // Node frees the parser before emitting 'upgrade' (socket.parser === null there).
+          releaseServerParserShim(socket, http_req);
+          if (hasBody) {
+            socket[kUpgradeIncoming] = http_req;
+            http_req.once("end", clearUpgradeIncoming.bind(undefined, socket));
+          } else {
+            http_req.complete = true;
+          }
+          const upgradeHead = !hasBody && connectHead ? connectHead : kEmptyBuffer;
+          socket.bytesRead += upgradeHead.length;
+          let upgradeHandled;
+          try {
+            upgradeHandled = server.emit("upgrade", http_req, socket, upgradeHead);
+          } catch (err) {
+            // A throwing 'upgrade' listener surfaces as an uncaught
+            // exception, like Node.js (the emit happens outside any JS try
+            // frame there).
+            process.nextTick(rethrowUncaught, err);
+            upgradeHandled = true;
+          }
+          if (!upgradeHandled) {
+            // shouldUpgradeCallback accepted the upgrade but no 'upgrade'
+            // listener is installed: Node.js destroys the socket.
+            socket.destroy();
+            return;
+          }
+          // Like CONNECT: the connection is detached from the HTTP request
+          // machinery; hold the native callback open until the raw socket
+          // closes.
+          const upgradePromise = $newPromise();
+          socket.once("close", resolveHandoffPromise.bind(undefined, upgradePromise));
+          return upgradePromise;
+        }
 
         // The builtin ServerResponse consumes its options synchronously, so a
         // reusable scratch object avoids one allocation per request. User
@@ -908,6 +1012,24 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
         if (!http_req[kReqShouldKeepAlive]) {
           http_res[kMustCloseConnection] = true;
         }
+        if (isPipelined) {
+          // A previous response on this connection has not finished yet: like
+          // Node.js, this response is queued (res.socket === null) and its
+          // writes are buffered until the in-flight response finishes and the
+          // pipeline assigns it the socket (advanceResponsePipeline).
+          queuePipelinedResponse(socket, http_res, !!isAncientHTTP);
+          // Node's parserOnIncoming stops reading the connection once the bytes
+          // queued on responses that do not own the socket yet reach the
+          // socket's high water mark, so pipelined requests cannot flood it.
+          if (!socket._paused && (socket[kOutgoingData] ?? 0) >= socket.writableHighWaterMark) {
+            pausePipelineReads(socket);
+          }
+        }
+
+        if (onRequestStartChannel.hasSubscribers) {
+          onRequestStartChannel.publish({ request: http_req, response: http_res, socket, server });
+        }
+
         // One plain on() listener (once() allocates a wrapper, a second listener
         // deoptimizes every 'finish' emit), registered before the 'request' event
         // like Node's resOnFinish so res.on-replacing middleware cannot swallow it.
@@ -928,62 +1050,10 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
           http_res.once("finish", stopServerResponsePerf);
         }
 
-        handle.onabort = socket[kBoundOnAbort] ??= onServerRequestEvent.bind(socket);
-        // Like Node's connectionListener -> parserOnBody: body bytes flow into
-        // the IncomingMessage as they arrive, and the push callback readStop()s
-        // the socket (which emits 'pause' on it) once the buffer fills.
-        if (hasBody) {
-          handle.ondata = onDataIncomingMessage.bind(http_req);
-        }
-        drainMicrotasks();
-
         let pendingPromise: Promise<void> | undefined;
         let didFinish = false;
 
-        if (isSocketNew) {
-          server.emit("connection", socket);
-        }
-
-        // Target of the socket 'timeout' handler until this request's response detaches.
-        socket[kRequest] = http_req;
-        // Node.js (llhttp) only flags a request as an upgrade when it carries
-        // both an Upgrade header and a Connection header with the "upgrade"
-        // token; the server then consults shouldUpgradeCallback (default: an
-        // 'upgrade' listener is installed) and otherwise dispatches the
-        // request normally.
-        // Not when pipelined: the builtin ws answers through the socket's current response, the one in flight.
-        let is_upgrade = false;
-        if (
-          !isPipelined &&
-          (dispatchBits & DISPATCH_HAS_UPGRADE) !== 0 &&
-          (dispatchBits & DISPATCH_CONN_UPGRADE) !== 0
-        ) {
-          // Like Node.js, shouldUpgradeCallback sees req.upgrade === true.
-          http_req.upgrade = true;
-          is_upgrade = !!server.shouldUpgradeCallback(http_req);
-        }
-        // Like Node.js's parserOnIncoming: req.upgrade is true inside the
-        // 'upgrade' listener and false for a declined upgrade that falls
-        // through to 'request'.
-        http_req.upgrade = is_upgrade;
-        if (isPipelined) {
-          // A previous response on this connection has not finished yet: like
-          // Node.js, this response is queued (res.socket === null) and its
-          // writes are buffered until the in-flight response finishes and the
-          // pipeline assigns it the socket (advanceResponsePipeline).
-          socket[kPipelinedResponses]?.pop(); // the turn that the native handle held
-          queuePipelinedResponse(socket, http_res, !!isAncientHTTP);
-          // A pipelined dispatch can arrive after the previous response finished and detached
-          // (bytes still flushing keep it pending), leaving nothing in flight to advance the
-          // queue. Kick the pipeline once this dispatch settles.
-          kickPipelineIfIdle(server, socket);
-          // Node's parserOnIncoming stops reading the connection once the bytes
-          // queued on responses that do not own the socket yet reach the
-          // socket's high water mark, so pipelined requests cannot flood it.
-          if (!socket._paused && (socket[kOutgoingData] ?? 0) >= socket.writableHighWaterMark) {
-            pausePipelineReads(socket);
-          }
-        } else if (!is_upgrade) {
+        if (!isPipelined) {
           // Node.js's connectionListener registers socketOnClose, which frees
           // the parser - even a manually emitted 'close' stops parsing of any
           // pipelined requests still in the buffer.
@@ -1008,14 +1078,13 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
         }
         // Node traces every parsed request before Expect/limit routing
         // (parserOnIncoming); upgrades never reach that path.
-        if (!is_upgrade) traceServerRequestStart(http_res);
+        traceServerRequestStart(http_res);
 
         // Like Node.js: with the optimizeEmptyRequests server option,
         // requests without body headers skip the Readable life cycle (no
         // 'data'/'end'/'close' events) and arrive pre-dumped.
         if (
           server[kOptimizeEmptyRequests] &&
-          !is_upgrade &&
           (dispatchBits & (DISPATCH_HAS_CONTENT_LENGTH | DISPATCH_HAS_TRANSFER_ENCODING)) === 0
         ) {
           http_req._dumpAndCloseReadable();
@@ -1026,24 +1095,21 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
         let reachedRequestsLimit = false;
         // Node's parserOnIncoming counts requests and routes Expect for HTTP/1.1 only.
         const isHttp11 = http_req.httpVersionMajor === 1 && http_req.httpVersionMinor === 1;
-        if (!is_upgrade) {
-          const maxRequestsPerSocket = server.maxRequestsPerSocket;
-          if (
-            server.requireHostHeader &&
-            (dispatchBits & DISPATCH_HAS_HOST) === 0 &&
-            http_req.httpVersionMajor === 1 &&
-            http_req.httpVersionMinor >= 1
-          ) {
-            // The native parser skips its Host check for Upgrade requests; one dispatched normally still needs it.
-            rejectMissingHost = true;
-          } else if (isHttp11 && typeof maxRequestsPerSocket === "number" && maxRequestsPerSocket > 0) {
-            const requestCount = (socket._requestCount || 0) + 1;
-            socket._requestCount = requestCount;
-            http_res._maxRequestsPerSocket = maxRequestsPerSocket;
-            // <= like Node: the response that uses up the limit, and every 503 after it, advertises Connection: close.
-            http_res.maxRequestsOnConnectionReached = maxRequestsPerSocket <= requestCount;
-            reachedRequestsLimit = maxRequestsPerSocket < requestCount;
-          }
+        const maxRequestsPerSocket = server.maxRequestsPerSocket;
+        if (
+          server.requireHostHeader &&
+          (dispatchBits & DISPATCH_HAS_HOST) === 0 &&
+          http_req.httpVersionMajor === 1 &&
+          http_req.httpVersionMinor >= 1
+        ) {
+          rejectMissingHost = true;
+        } else if (isHttp11 && typeof maxRequestsPerSocket === "number" && maxRequestsPerSocket > 0) {
+          const requestCount = (socket._requestCount || 0) + 1;
+          socket._requestCount = requestCount;
+          http_res._maxRequestsPerSocket = maxRequestsPerSocket;
+          // <= like Node: the response that uses up the limit, and every 503 after it, advertises Connection: close.
+          http_res.maxRequestsOnConnectionReached = maxRequestsPerSocket <= requestCount;
+          reachedRequestsLimit = maxRequestsPerSocket < requestCount;
         }
 
         if (reachedRequestsLimit) {
@@ -1057,50 +1123,6 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
           } else {
             socket.destroy();
           }
-        } else if (is_upgrade) {
-          // Hand the raw socket over to the 'upgrade' listener, like Node.js.
-          // Without a body the message is already complete: bytes that arrived
-          // after the request head become the upgradeHead and the connection
-          // switches into CONNECT-style tunnel mode immediately. With a body
-          // (Node 26 semantics) the body keeps being parsed and delivered
-          // through req; the connection only switches to tunnel mode once the
-          // message completes, so the upgradeHead is empty and everything after
-          // the end of the message reaches the socket as raw data.
-          socketHandle.upgradeToTunnel(hasBody, handle);
-          socket[kHandoffResponse] = handle;
-          socket[kEnableStreaming](true);
-          detachSocketListenersForHandoff(socket);
-          // Node frees the parser before emitting 'upgrade' (socket.parser === null there).
-          releaseServerParserShim(socket, http_req);
-          if (hasBody) {
-            socket[kUpgradeIncoming] = http_req;
-            http_req.once("end", clearUpgradeIncoming.bind(undefined, socket));
-          } else {
-            http_req.complete = true;
-          }
-          const upgradeHead = !hasBody && connectHead ? connectHead : kEmptyBuffer;
-          let upgradeHandled;
-          try {
-            upgradeHandled = server.emit("upgrade", http_req, socket, upgradeHead);
-          } catch (err) {
-            // A throwing 'upgrade' listener surfaces as an uncaught
-            // exception, like Node.js (the emit happens outside any JS try
-            // frame there).
-            process.nextTick(rethrowUncaught, err);
-            upgradeHandled = true;
-          }
-          if (!upgradeHandled) {
-            // shouldUpgradeCallback accepted the upgrade but no 'upgrade'
-            // listener is installed: Node.js destroys the socket.
-            socket.destroy();
-            return;
-          }
-          // Like CONNECT: the connection is detached from the HTTP request
-          // machinery; hold the native callback open until the raw socket
-          // closes.
-          const upgradePromise = $newPromise();
-          socket.once("close", resolveHandoffPromise.bind(undefined, upgradePromise));
-          return upgradePromise;
         } else if (rejectMissingHost) {
           http_res.writeHead(400, { Connection: "close" });
           http_res.end();
@@ -1142,7 +1164,7 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
           // Set in time only because end() defers the 'finish' emit to a
           // process.nextTick (see ServerResponse.prototype.end) and nothing
           // between the 'request' emit and here drains the tick queue.
-          http_res[kDispatcherDetached] = true;
+          http_res[kDetachedFrom] = socket;
           http_res.detachSocket(socket);
           if (socket[kPipelinedResponses] !== undefined) {
             advanceResponsePipeline(server, socket);
@@ -1170,6 +1192,8 @@ Server.prototype[kRealListen] = function (tls, port, host, socketPath, reusePort
       this[serverSymbol]?.unref?.();
     }
 
+    if (listenEndChannel.hasSubscribers) listenEndChannel.publish({ server });
+
     // A tick, not a timer, as in node: a timer never fires on its own under jest.useFakeTimers().
     process.nextTick(emitListeningNextTick, this, this[serverSymbol]?.hostname, this[serverSymbol]?.port);
   }
@@ -1182,7 +1206,7 @@ function applyServerCustomOptions(server: Server) {
   if (!handle) return;
   setServerCustomOptions(
     handle,
-    server.requireHostHeader,
+    false, // requireHostHeader: the dispatcher answers, through a ServerResponse
     true,
     serverLenientFlags(server),
     typeof server.maxHeaderSize !== "undefined" ? server.maxHeaderSize : getMaxHTTPHeaderSize(),
@@ -1213,7 +1237,7 @@ function httpAllowHalfOpenSet(this: Server, value) {
   const next = !!value;
   if (previous === next) return;
   const handle = this[serverSymbol];
-  if (handle) setServerAppFlags(handle, this.requireHostHeader, true, serverLenientFlags(this), next);
+  if (handle) setServerAppFlags(handle, false, true, serverLenientFlags(this), next);
 }
 
 // Node.js keeps httpAllowHalfOpen as an own enumerable property of the server.
@@ -1309,7 +1333,7 @@ function onServerConnection(this: Server, listenerGeneration, socketHandle) {
   // Node's connectionListener attaches the HTTPParser (socket.parser) before
   // emitting 'connection'; expose the shim here so listeners see it populated.
   socket.parser = createServerParserShim(socket);
-  this.emit("connection", socket);
+  emitConnection(this, socket);
   if (isTLS && socketHandle.secureEstablished) {
     this.emit("secureConnection", socket);
   }
@@ -1340,7 +1364,7 @@ function onServerRequestEvent(this: NodeHTTPServerSocket, event: NodeHTTPRespons
     }
   }
 }
-// uWS::HttpParserError
+// RequestError in src/http1/request/error.rs
 enum HttpParserError {
   HTTP_PARSER_ERROR_NONE = 0,
   HTTP_PARSER_ERROR_INVALID_CHUNKED_ENCODING = 1,
@@ -1360,6 +1384,7 @@ enum HttpParserError {
   HTTP_PARSER_ERROR_TRAILER_FIELDS_TOO_LARGE = 15,
   HTTP_PARSER_ERROR_CHUNK_TERMINATOR_EXPECTED = 16,
   HTTP_PARSER_ERROR_TRAILER_CONTENT_LENGTH = 17,
+  HTTP_PARSER_ERROR_INVALID_URL = 18,
 }
 // Native callback fired when the HTTP parser rejects incoming bytes. Builds
 // the same error object Node's parser produces and routes it through
@@ -1383,12 +1408,7 @@ function onServerClientError(
   const nodeSocket = existingDuplex ?? new (getNodeHTTPServerSocket())(self, socket, ssl, listenerGeneration);
   if (!existingDuplex) {
     nodeSocket.parser = createServerParserShim(nodeSocket);
-    self.emit("connection", nodeSocket);
-  }
-
-  if (errorCode === HttpParserError.HTTP_PARSER_ERROR_MISSING_HOST_HEADER) {
-    replyMissingHostHeader(nodeSocket);
-    return;
+    emitConnection(self, nodeSocket);
   }
 
   let err;
@@ -1442,6 +1462,9 @@ function onServerClientError(
     case HttpParserError.HTTP_PARSER_ERROR_CHUNK_TERMINATOR_EXPECTED:
       err = $HPE_STRICT("Parse Error: Expected LF after chunk data");
       break;
+    case HttpParserError.HTTP_PARSER_ERROR_INVALID_URL:
+      err = $HPE_INVALID_URL("Parse Error: Invalid characters in url");
+      break;
     default:
       err = $HPE_INTERNAL("Parse Error");
       break;
@@ -1450,18 +1473,12 @@ function onServerClientError(
   socketOnError.$call(nodeSocket, err);
 }
 
-// Node answers an HTTP/1.1 request with no Host header from parserOnIncoming
-// (res.writeHead(400, ['Connection', 'close']); res.end()), so no parse error
-// reaches socketOnError and 'clientError' never fires for it.
-function replyMissingHostHeader(socket) {
-  if (!socket.writable) return;
-  socket.write(
-    `HTTP/1.1 400 Bad Request\r\nConnection: close\r\nDate: ${new Date().toUTCString()}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n`,
-  );
-  socket.destroySoon();
-}
-
+// Snapshot of bytesWritten, taken when the socket releases its native handle.
 const kBytesWritten = Symbol("kBytesWritten");
+// Raw socket.write() bytes plus the bytes the current response wrote (its body, or a WebSocket's 101).
+function handleBytesWritten(handle) {
+  return handle.bytesWritten + (handle.response?.getBytesWritten() ?? 0);
+}
 const kEnableStreaming = Symbol("kEnableStreaming");
 // Upgrade request whose body is still being parsed: reading the raw socket also
 // resumes this request, like Node.js's UpgradeStream._read, so an unread body
@@ -1533,9 +1550,9 @@ const kPipelinedQueuedState = Symbol("kPipelinedQueuedState");
 const kOutgoingData = Symbol("kOutgoingData");
 const kReplayingPipelinedOps = Symbol("kReplayingPipelinedOps");
 const kStopParsingOnCloseListener = Symbol("kStopParsingOnCloseListener");
-// Set when the dispatcher already detached a synchronously-finished response,
+// The socket the dispatcher already detached a synchronously-finished response from,
 // so the 'finish' listener does not detach/advance the pipeline a second time.
-const kDispatcherDetached = Symbol("kDispatcherDetached");
+const kDetachedFrom = Symbol("kDetachedFrom");
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_server.js (socketOnError)
 const badRequestResponse = Buffer.from(`HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n`, "latin1");
@@ -1675,6 +1692,7 @@ function getNodeHTTPServerSocket() {
     [kBoundOnAbort] = null;
     [kKeepAliveIdleStart] = undefined;
     [kBytesWritten] = 0;
+    [kClosedWithUnsentData] = undefined;
     [kHandle];
     [kUpgradeIncoming]: import("node:http").IncomingMessage | undefined = undefined;
     [kOnReadParsed] = undefined;
@@ -1690,6 +1708,7 @@ function getNodeHTTPServerSocket() {
     #pendingCallback = null;
     #pendingAbortMessage;
     #closeHandled = false;
+    #peer;
     #closingHandle;
     #resetSupported;
     #closeError: Error | undefined = undefined;
@@ -1697,6 +1716,7 @@ function getNodeHTTPServerSocket() {
     declare resetAndClosing: boolean;
     declare _writableState: { emitClose: boolean; decodeStrings: boolean };
     declare _readableState: { emitClose: boolean };
+    declare writableBuffer: { chunk: Buffer }[];
     constructor(server: Server, handle, encrypted, listenerGeneration) {
       // allowHalfOpen: node's connectionListener sockets never auto-end the
       // writable side on the peer's FIN (CONNECT/Upgrade tunnels stay writable);
@@ -1738,12 +1758,28 @@ function getNodeHTTPServerSocket() {
 
     get bytesWritten() {
       const handle = this[kHandle];
-      return handle
-        ? (handle.response?.getBytesWritten?.() ?? handle.bytesWritten ?? this[kBytesWritten] ?? 0)
-        : (this[kBytesWritten] ?? 0);
+      let bytes = handle ? handleBytesWritten(handle) : this[kBytesWritten];
+      // Like net.Socket, include writes still queued in the Writable.
+      const queued = this.writableBuffer;
+      for (let i = 0; i < queued.length; i++) bytes += queued[i].chunk.length;
+      return bytes;
     }
     set bytesWritten(value) {
       this[kBytesWritten] = value;
+    }
+
+    // Called when an 'upgrade' or 'connect' listener, or `ws` from a 'request' listener, takes the connection over. Its
+    // 'close' listeners run after the handle is gone and still ask who the peer was, and the handle can't answer once the
+    // connection has closed.
+    [kRememberPeer]() {
+      const handle = this[kHandle];
+      if (!handle) return;
+      this.#peer = {
+        remoteAddress: handle.remoteAddress,
+        servername: handle.servername,
+        peerCertVerified: handle.peerCertVerified,
+        authorizationError: handle.authorizationError,
+      };
     }
 
     [kEnableStreaming](enable: boolean) {
@@ -1759,6 +1795,7 @@ function getNodeHTTPServerSocket() {
         if (enable) {
           handle.ondata = this.#onData.bind(this);
           handle.ondrain = this.#onDrain.bind(this);
+          this[kRememberPeer]();
         } else {
           handle.ondata = undefined;
           handle.ondrain = undefined;
@@ -1766,8 +1803,6 @@ function getNodeHTTPServerSocket() {
       }
     }
     #onDrain() {
-      const handle = this[kHandle];
-      this[kBytesWritten] = handle ? (handle.response?.getBytesWritten?.() ?? handle.bytesWritten ?? 0) : 0;
       const callback = this.#pendingCallback;
       if (callback) {
         this.#pendingCallback = null;
@@ -1777,9 +1812,12 @@ function getNodeHTTPServerSocket() {
     }
     #onData(chunk, last) {
       this._unrefTimer();
-      // A full buffer stops the reads: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/stream_base_commons.js#L191-L198
-      if (chunk && this.push(chunk) === false && !last) {
-        this[kHandle]?.readStop();
+      if (chunk) {
+        this.bytesRead += chunk.length;
+        // A full buffer stops the reads: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/stream_base_commons.js#L191-L198
+        if (this.push(chunk) === false && !last) {
+          this[kHandle]?.readStop();
+        }
       }
       if (last) {
         const handle = this[kHandle];
@@ -1804,6 +1842,7 @@ function getNodeHTTPServerSocket() {
       }
     }
     #closeHandle(handle, callback, err?: Error) {
+      this[kBytesWritten] = handleBytesWritten(handle);
       this[kHandle] = undefined;
       // Capture the in-flight response before detachSocket() can clear it: a
       // synchronous res.destroy() inside the request handler runs detachSocket()
@@ -1830,6 +1869,8 @@ function getNodeHTTPServerSocket() {
       releaseServerParserShim(this);
       this[kHandle] = null;
       if (closedHandle) {
+        this[kBytesWritten] = handleBytesWritten(closedHandle);
+        this[kClosedWithUnsentData] = closedHandle.closedWithUnsentData;
         // Peer FIN: 'end' before 'close', like Node's net.Socket. read(0) emits it when nothing reads the socket.
         if (closedHandle.peerEnded) {
           this.push(null);
@@ -1967,7 +2008,7 @@ function getNodeHTTPServerSocket() {
     }
 
     address() {
-      return this[kHandle]?.remoteAddress || null;
+      return (this[kHandle] ?? this.#peer)?.remoteAddress || null;
     }
 
     get bufferSize() {
@@ -2082,7 +2123,7 @@ function getNodeHTTPServerSocket() {
     // client sent none (matches Node's server-side TLSSocket.servername).
     get servername() {
       if (!this.encrypted) return undefined;
-      const name = this[kHandle]?.servername;
+      const name = (this[kHandle] ?? this.#peer)?.servername;
       return typeof name === "string" && name.length > 0 ? name : false;
     }
 
@@ -2092,13 +2133,13 @@ function getNodeHTTPServerSocket() {
     get authorized() {
       if (!this.encrypted) return undefined;
       if (!this.server?.[tlsSymbol]?.requestCert) return false;
-      return this[kHandle]?.peerCertVerified === true;
+      return (this[kHandle] ?? this.#peer)?.peerCertVerified === true;
     }
 
     get authorizationError() {
       if (!this.encrypted) return undefined;
       if (!this.server?.[tlsSymbol]?.requestCert) return null;
-      return this[kHandle]?.authorizationError ?? null;
+      return (this[kHandle] ?? this.#peer)?.authorizationError ?? null;
     }
 
     ref() {
@@ -2246,6 +2287,10 @@ function getNodeHTTPServerSocket() {
     get [kInternalSocketData]() {
       return this[kHandle]?.response;
     }
+
+    get [kHasQueuedReads]() {
+      return this[kHandle]?.hasQueuedTunnelReads === true;
+    }
   } as unknown as typeof import("node:net").Socket;
   Object.defineProperty(NodeHTTPServerSocket, "name", { value: "Socket" });
   return NodeHTTPServerSocket;
@@ -2278,12 +2323,17 @@ function hasInvalidTrailer(response) {
   return outHeaders !== null && outHeaders["trailer"] !== undefined;
 }
 
-function _writeHead(statusCode, reason, obj, response) {
+function validateStatusCode(statusCode) {
   const originalStatusCode = statusCode;
   statusCode |= 0;
   if (statusCode < 100 || statusCode > 999) {
     throw $ERR_HTTP_INVALID_STATUS_CODE(require("internal/util/inspect").format("%s", originalStatusCode));
   }
+  return statusCode;
+}
+
+function _writeHead(statusCode, reason, obj, response) {
+  statusCode = validateStatusCode(statusCode);
 
   if (typeof reason === "string") {
     // writeHead(statusCode, reasonPhrase[, headers])
@@ -2401,8 +2451,25 @@ function ServerResponse(req, options): void {
   this.statusCode = 200;
   this.statusMessage = undefined;
   this.chunkedEncoding = false;
+
+  if (onResponseCreatedChannel.hasSubscribers) publishResponseCreated(req, this);
 }
 $toClass(ServerResponse, "ServerResponse", OutgoingMessage);
+
+function publishResponseCreated(request, response) {
+  const handle = response[kHandle];
+  if (handle) {
+    // A subscriber may write to a response whose turn has not come.
+    const socket = request.socket;
+    if (socket && lastPipelinedResponse(socket) === handle) {
+      bufferWritesUntilTurn(socket, response, request.httpVersionMajor < 1 || request.httpVersionMinor < 1);
+    }
+  }
+  onResponseCreatedChannel.publish({ request, response });
+}
+
+// A response whose own statusCode was deleted sends 200, as in Node.js.
+ServerResponse.prototype.statusCode = 200;
 
 // ServerResponse stores its outgoing headers the same way Node.js does (the
 // kOutHeaders map inherited from OutgoingMessage). Right before the headers
@@ -2471,7 +2538,7 @@ function renderNativeHeaders(res) {
     if (headersMap !== null && headersMap !== undefined) {
       for (const key in headersMap) {
         const entry = headersMap[key];
-        const name = entry[0];
+        const name = String(entry[0]);
         const value = entry[1];
         if (key === "date") hasDate = true;
         else if (key === "connection") {
@@ -2495,7 +2562,7 @@ function renderNativeHeaders(res) {
             valueLength >= 2 &&
             (key === "cookie" || (res[kUniqueHeaders] != null && res[kUniqueHeaders].$has(key)))
           ) {
-            flat.push(name, value.join("; "));
+            flat.push(name, String(value.join("; ")));
           } else {
             for (let i = 0; i < valueLength; i++) {
               flat.push(name, String(value[i]));
@@ -2657,26 +2724,38 @@ function stopServerResponsePerf(this: any) {
   }
 }
 
+function publishResponseFinish(response, socket, isDetached) {
+  // Node detaches the socket after it publishes.
+  if (isDetached) response.socket = socket;
+  try {
+    onResponseFinishChannel.publish({ request: response.req, response, socket, server: socket?.server });
+  } finally {
+    if (isDetached) response.socket = null;
+  }
+}
+
 // Node.js's resOnFinish as one shared listener: connection handling (close or
 // arm keep-alive) runs first because onResponseFinishHandleSocket's guards
 // read pre-detach state, then detach the socket and advance the pipeline.
 function emitResponseFinish() {
   const req = this.req;
+  // req.socket is nulled by the stream destroyer (pipeline/compose cleanup);
+  // the response's own socket (set by assignSocket, cleared only by
+  // detachSocket) still references the connection then.
+  const detachedFrom = this[kDetachedFrom];
+  const socket = detachedFrom ?? this.req?.socket ?? this.socket;
+  if (onResponseFinishChannel.hasSubscribers) publishResponseFinish(this, socket, detachedFrom !== undefined);
   // Node's resOnFinish: dump a body that nobody consumed or resumed.
   if (req && !req._consuming && !req._readableState?.resumeScheduled) {
     req._dump();
   }
-  // req.socket is nulled by the stream destroyer (pipeline/compose cleanup);
-  // the response's own socket (set by assignSocket, cleared only by
-  // detachSocket) still references the connection then.
-  const socket = this.req?.socket ?? this.socket;
   // Node's clearIncoming: a request that ended before its response did. Any other one is cleared at its EOF.
   const parser = socket?.parser;
   if (parser != null && parser.incoming === req && req.readableEnded) parser.incoming = null;
   onResponseFinishHandleSocket(socket?.server, socket, this);
   // The dispatcher detached a synchronously-finished response itself;
   // advancing the pipeline again here would skip a queued response.
-  if (this[kDispatcherDetached]) return;
+  if (detachedFrom !== undefined) return;
   if (socket != null) this.detachSocket(socket);
   advanceResponsePipeline(socket?.server, socket);
 }
@@ -2820,12 +2899,22 @@ function advancePipelineIfIdleNT(server, socket) {
   }
 }
 
+function holdPipelinedTurn(socket, handle) {
+  (socket[kPipelinedResponses] ??= []).push(handle);
+}
+
 // Like the dispatcher's pipelined branch and Node.js's parserOnIncoming
 // outgoing queue: park the response behind the connection's in-flight one.
 // Its write()/end() buffer (kPipelinedQueuedState) until
 // advanceResponsePipeline assigns it the socket and replays them.
 function queuePipelinedResponse(socket, res, isAncient) {
-  res[kPipelinedQueuedState] = {
+  bufferWritesUntilTurn(socket, res, isAncient);
+  socket[kPipelinedResponses]?.pop(); // the turn that the handle held
+  (socket[kPipelinedResponses] ??= []).push(res);
+}
+
+function bufferWritesUntilTurn(socket, res, isAncient) {
+  res[kPipelinedQueuedState] ??= {
     ops: [],
     bytes: 0,
     headerBytes: 0,
@@ -2834,7 +2923,6 @@ function queuePipelinedResponse(socket, res, isAncient) {
     isAncient,
     socket,
   };
-  (socket[kPipelinedResponses] ??= []).push(res);
 }
 
 // Like Node.js's socketOnEnd: the response that gets `_last` after the client's FIN is the last one in the queue.
@@ -3083,7 +3171,7 @@ function accountQueuedHeaderBytes(res, queued) {
 function bufferPipelinedWrite(res, queued, chunk, encoding, callback) {
   callWriteHeadIfObservable(res, res[headerStateSymbol]);
   if (res[headerStateSymbol] === NodeHTTPHeaderState.none) {
-    updateHasBody(res, res.statusCode);
+    updateHasBody(res, (res.statusCode = validateStatusCode(res.statusCode)));
   }
   accountQueuedHeaderBytes(res, queued);
   if (!res._hasBody) {
@@ -3114,7 +3202,7 @@ function bufferPipelinedWrite(res, queued, chunk, encoding, callback) {
 function bufferPipelinedEnd(res, queued, chunk, encoding, callback) {
   callWriteHeadIfObservable(res, res[headerStateSymbol], true);
   if (res[headerStateSymbol] === NodeHTTPHeaderState.none) {
-    updateHasBody(res, res.statusCode);
+    updateHasBody(res, (res.statusCode = validateStatusCode(res.statusCode)));
   }
   accountQueuedHeaderBytes(res, queued);
   if (chunk && !res._hasBody) {
@@ -3141,7 +3229,7 @@ const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 
 // Native dispatch bitfield: presence/token bits for the request headers the
 // dispatcher consults, computed in one native pass over the raw headers
-// (kDispatch* in src/jsc/bindings/NodeHTTP.cpp - keep in sync). This is what
+// (Dispatch in src/runtime/server/NodeHTTPResponse.rs - keep in sync). This is what
 // lets the framework never materialize req.headers/req.rawHeaders unless
 // user code reads them.
 const DISPATCH_CONN_CLOSE = 1 << 0;
@@ -3486,8 +3574,9 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
     callback = undefined;
   }
 
-  // Node's write_() drops the chunk of a destroyed response, and end() goes on: https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js#L951-L964
-  if (chunk && this.destroyed && !this.finished) chunk = undefined;
+  // Node's write_() drops the chunk of a destroyed response before _implicitHeader(), and end() goes on: https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js#L951-L964
+  const droppedChunk = !!chunk && this.destroyed && !this.finished;
+  if (droppedChunk) chunk = undefined;
 
   if (hasServerResponseFinished(this, chunk, callback, true)) {
     return this;
@@ -3513,7 +3602,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
     // the header state without deriving _hasBody and a later body write to
     // a 204/304 would reach the wire chunk-framed with no terminator.
     // updateHasBody only ever clears _hasBody, so this is idempotent.
-    updateHasBody(this, this.statusCode);
+    updateHasBody(this, (this.statusCode = validateStatusCode(this.statusCode)));
   }
   if (chunk && !this._hasBody) {
     if (this[kRejectNonStandardBodyWrites]) {
@@ -3541,12 +3630,16 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
   }
 
   const headerState = this[headerStateSymbol];
-  callWriteHeadIfObservable(this, headerState, true);
+  if (!droppedChunk) callWriteHeadIfObservable(this, headerState, true);
 
   const flags = handle.flags;
   if (!!(flags & NodeHTTPResponseFlags.closed_or_completed)) {
     // Socket already gone: like Node, 'prefinish' fires but 'finish' never does, and the close of the socket aborts the request.
-    this._header = " ";
+    // Node's _implicitHeader() ran unless the chunk was dropped above, so the head counts as sent like on the normal path below.
+    if (!droppedChunk || headerState !== NodeHTTPHeaderState.none) {
+      this[headerStateSymbol] = NodeHTTPHeaderState.sent;
+      this._header = " ";
+    }
     this.finished = true;
     process.nextTick(markResponseEndedNT, this);
     this.emit("prefinish");
@@ -3575,7 +3668,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
       } catch (e) {
         releaseRenderedHeaders(renderedHeaders);
         // Mirror the old two-call flow's headersSent semantics: errors from
-        // the write-head phase (the batch's upfront gate, status validation,
+        // the write-head phase (the batch's upfront gate, argument validation,
         // headers-already-sent) leave the state unset; anything after that
         // point threw with headers already on the wire, exactly like
         // handle.end throwing after handle.writeHead succeeded.
@@ -3584,6 +3677,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
           code !== "ERR_STREAM_ALREADY_FINISHED" &&
           code !== "ERR_HTTP_HEADERS_SENT" &&
           code !== "ERR_INVALID_CHAR" &&
+          code !== "ERR_INVALID_ARG_TYPE" &&
           !(e instanceof RangeError)
         ) {
           this[headerStateSymbol] = sentState;
@@ -3627,7 +3721,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
   return this;
 };
 
-// 'finish' waits a tick: the dispatcher sets kDispatcherDetached after a sync handler returns, and 'finish' reads it.
+// 'finish' waits a tick: the dispatcher sets kDetachedFrom after a sync handler returns, and 'finish' reads it.
 function queueResponseFinished(res, callback) {
   res._callPendingCallbacks();
   process.nextTick(emitResponseFinished, res, callback);
@@ -3723,7 +3817,7 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
     // the header state without deriving _hasBody and a later body write to
     // a 204/304 would reach the wire chunk-framed with no terminator.
     // updateHasBody only ever clears _hasBody, so this is idempotent.
-    updateHasBody(this, this.statusCode);
+    updateHasBody(this, (this.statusCode = validateStatusCode(this.statusCode)));
   }
   if (chunk && !this._hasBody) {
     if (this[kRejectNonStandardBodyWrites]) {
@@ -4290,6 +4384,7 @@ function storeHTTPOptions(options) {
 
 // Share the pipelining machinery with internal/http1_server_fallback through
 // internal/http instead of the user-visible module exports.
+http1ServerPipeline.holdPipelinedTurn = holdPipelinedTurn;
 http1ServerPipeline.queuePipelinedResponse = queuePipelinedResponse;
 http1ServerPipeline.advanceResponsePipeline = advanceResponsePipeline;
 http1ServerPipeline.abortQueuedPipelinedResponses = abortQueuedPipelinedResponses;

@@ -3,11 +3,13 @@ use core::ptr::NonNull;
 
 use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JSValue, JsResult, VM, host_fn};
+use bun_core::ffi::FfiSlice;
 use bun_core::{EncodedSlice, String as BunString, StringPointer};
+use bun_http_types::ETag::{HeaderEntryColumns as _, Headers};
 use bun_uws::ResponseKind;
 
 bun_opaque::opaque_ffi! {
-    /// Opaque C++ `WebCore::FetchHeaders` handle (ref-counted on the C++ side; see `deref`).
+    /// Opaque C++ `WebCore::FetchHeaders` handle (ref-counted on the C++ side; see `HeadersRef`).
     pub struct FetchHeaders;
 }
 
@@ -25,31 +27,30 @@ unsafe extern "C" {
     safe fn WebCore__FetchHeaders__cloneThis(
         arg0: &FetchHeaders,
         arg1: &JSGlobalObject,
-    ) -> *mut FetchHeaders;
+    ) -> Option<HeadersRef>;
     fn WebCore__FetchHeaders__copyTo(
-        arg0: *mut FetchHeaders,
+        arg0: &FetchHeaders,
         arg1: *mut StringPointer,
         arg2: *mut StringPointer,
-        arg3: *mut u8,
+        arg3: u32,
+        arg4: *mut u8,
+        arg5: u32,
     );
-    safe fn WebCore__FetchHeaders__count(arg0: &FetchHeaders, arg1: &mut u32, arg2: &mut u32);
-    safe fn WebCore__FetchHeaders__createEmpty() -> *mut FetchHeaders;
-    // safe: `arg0`/`arg1` are opaque handles to C++-owned request structs
-    // (PicoHeaders / uWS HttpRequest); never dereferenced as Rust data — same
-    // round-trip contract as `Zig__GlobalObject__resetModuleRegistryMap`.
-    safe fn WebCore__FetchHeaders__createFromPicoHeaders_(arg0: *const c_void)
-    -> *mut FetchHeaders;
-    safe fn WebCore__FetchHeaders__createFromUWS(arg1: *mut c_void) -> *mut FetchHeaders;
-    fn WebCore__FetchHeaders__createValueNotJS(
-        arg0: *const JSGlobalObject,
-        arg1: *mut StringPointer,
-        arg2: *mut StringPointer,
-        arg3: *const EncodedSlice,
-        arg4: u32,
-    ) -> *mut FetchHeaders;
-    // safe: `FetchHeaders` is an `opaque_ffi!` ZST handle; `&mut` is ABI-identical
-    // to a non-null `*mut` and the C++ refcount decrement is interior to the cell.
-    safe fn WebCore__FetchHeaders__deref(arg0: &mut FetchHeaders);
+    safe fn WebCore__FetchHeaders__count(
+        arg0: &FetchHeaders,
+        arg1: &mut u32,
+        arg2: &mut u32,
+    ) -> bool;
+    safe fn WebCore__FetchHeaders__createEmpty() -> HeadersRef;
+    // safe: C++ asserts that `names` and `values` pair up and lie within `buf`.
+    safe fn WebCore__FetchHeaders__createFromHeaders(
+        names: FfiSlice<'_, StringPointer>,
+        values: FfiSlice<'_, StringPointer>,
+        buf: FfiSlice<'_>,
+    ) -> HeadersRef;
+    // safe: `arg1` is an opaque handle to a C++-owned uWS HttpRequest, never dereferenced here.
+    safe fn WebCore__FetchHeaders__createFromUWS(arg1: *mut c_void) -> HeadersRef;
+    fn WebCore__FetchHeaders__deref(arg0: NonNull<FetchHeaders>);
     safe fn WebCore__FetchHeaders__fastGet_(arg0: &FetchHeaders, arg1: u8, arg2: &mut EncodedSlice);
     safe fn WebCore__FetchHeaders__fastHas_(arg0: &FetchHeaders, arg1: u8) -> bool;
     safe fn WebCore__FetchHeaders__fastRemove_(arg0: &FetchHeaders, arg1: u8);
@@ -69,12 +70,17 @@ unsafe extern "C" {
         kind: ResponseKind,
         arg2: *mut c_void,
     );
-    safe fn WebCore__FetchHeaders__createFromH3(arg0: *mut c_void) -> *mut FetchHeaders;
+    safe fn WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(
+        arg0: &mut FetchHeaders,
+        ssl: bool,
+        arg1: *mut c_void,
+    );
+    safe fn WebCore__FetchHeaders__createFromH3(arg0: *mut c_void) -> HeadersRef;
 
     safe fn WebCore__FetchHeaders__createFromJS(
         arg0: &JSGlobalObject,
         arg1: JSValue,
-    ) -> *mut FetchHeaders;
+    ) -> Option<HeadersRef>;
 
     safe fn WebCore__FetchHeaders__put(
         this: &FetchHeaders,
@@ -84,17 +90,39 @@ unsafe extern "C" {
     );
 }
 
-#[repr(C)]
-struct PicoHeaders {
-    ptr: *const c_void,
-    len: usize,
+/// Owns one ref on a `WebCore::FetchHeaders`. Not `Clone`: `clone_this()` makes a deep copy.
+#[repr(transparent)]
+pub struct HeadersRef(NonNull<FetchHeaders>);
+
+impl core::ops::Deref for HeadersRef {
+    type Target = FetchHeaders;
+    #[inline]
+    fn deref(&self) -> &FetchHeaders {
+        FetchHeaders::opaque_ref(self.as_ptr())
+    }
 }
 
-// The 4 forwarding wrappers below pass *mut StringPointer/*mut u8 straight to
-// C++ without dereferencing; clippy::not_unsafe_ptr_arg_deref is a false
-// positive on opaque-token forwarding through an unsafe extern call.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-impl FetchHeaders {
+impl core::ops::DerefMut for HeadersRef {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut FetchHeaders {
+        FetchHeaders::opaque_mut(self.as_ptr())
+    }
+}
+
+impl Drop for HeadersRef {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: releases the ref that `self` owns.
+        unsafe { WebCore__FetchHeaders__deref(self.0) }
+    }
+}
+
+impl HeadersRef {
+    #[inline]
+    pub fn as_ptr(&self) -> *mut FetchHeaders {
+        self.0.as_ptr()
+    }
+
     /// Construct a `Headers` object from a JSValue.
     ///
     /// This can be:
@@ -104,15 +132,34 @@ impl FetchHeaders {
     /// Throws an exception if invalid.
     ///
     /// If empty, returns null.
-    pub fn create_from_js(
-        global: &JSGlobalObject,
-        value: JSValue,
-    ) -> JsResult<Option<NonNull<FetchHeaders>>> {
+    pub fn create_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Self>> {
         host_fn::from_js_host_call_generic(global, || {
-            NonNull::new(WebCore__FetchHeaders__createFromJS(global, value))
+            WebCore__FetchHeaders__createFromJS(global, value)
         })
     }
 
+    pub fn create_from_uws(uws_request: *mut c_void) -> Self {
+        WebCore__FetchHeaders__createFromUWS(uws_request)
+    }
+
+    pub fn create_from_h3(h3_request: *mut c_void) -> Self {
+        WebCore__FetchHeaders__createFromH3(h3_request)
+    }
+
+    pub fn create_empty() -> Self {
+        WebCore__FetchHeaders__createEmpty()
+    }
+
+    pub fn create_from_headers(headers: &Headers) -> Self {
+        WebCore__FetchHeaders__createFromHeaders(
+            headers.entries.items_name().into(),
+            headers.entries.items_value().into(),
+            headers.buf.as_slice().into(),
+        )
+    }
+}
+
+impl FetchHeaders {
     pub fn put_default(
         &mut self,
         name_: HTTPHeaderName,
@@ -126,54 +173,17 @@ impl FetchHeaders {
         self.put(name_, value, global)
     }
 
-    /// `fill` validates every name/value pair and throws on an invalid one.
-    pub fn create(
-        global: &JSGlobalObject,
-        names: *mut StringPointer,
-        values: *mut StringPointer,
-        buf: &EncodedSlice,
-        count_: u32,
-    ) -> JsResult<NonNull<FetchHeaders>> {
-        // SAFETY: forwarding caller-provided buffers to C++; `global` is an opaque ZST handle
-        // passed by address only.
-        crate::call_null_is_throw(global, || unsafe {
-            WebCore__FetchHeaders__createValueNotJS(global, names, values, buf, count_)
-        })
-    }
-
     pub fn is_empty(&mut self) -> bool {
         WebCore__FetchHeaders__isEmpty(self)
-    }
-
-    pub fn create_from_uws(uws_request: *mut c_void) -> NonNull<FetchHeaders> {
-        NonNull::new(WebCore__FetchHeaders__createFromUWS(uws_request))
-            .expect("WebCore__FetchHeaders__createFromUWS returned null")
-    }
-
-    pub fn create_from_h3(h3_request: *mut c_void) -> NonNull<FetchHeaders> {
-        NonNull::new(WebCore__FetchHeaders__createFromH3(h3_request))
-            .expect("WebCore__FetchHeaders__createFromH3 returned null")
     }
 
     pub fn to_uws_response(&mut self, kind: ResponseKind, uws_response: *mut c_void) {
         WebCore__FetchHeaders__toUWSResponse(self, kind, uws_response)
     }
 
-    pub fn create_empty() -> NonNull<FetchHeaders> {
-        NonNull::new(WebCore__FetchHeaders__createEmpty())
-            .expect("WebCore__FetchHeaders__createEmpty returned null")
-    }
-
-    pub fn create_from_pico_headers<T>(pico_headers_list: &[T]) -> NonNull<FetchHeaders> {
-        let out = PicoHeaders {
-            ptr: pico_headers_list.as_ptr().cast::<c_void>(),
-            len: pico_headers_list.len(),
-        };
-        // `out` lives across the call; C++ copies the headers synchronously.
-        NonNull::new(WebCore__FetchHeaders__createFromPicoHeaders_(
-            std::ptr::from_ref(&out).cast::<c_void>(),
-        ))
-        .expect("WebCore__FetchHeaders__createFromPicoHeaders_ returned null")
+    /// For the 101 response of an HTTP/1 WebSocket upgrade. Skips headers that `upgrade()` writes.
+    pub fn to_uws_response_for_websocket_upgrade(&mut self, ssl: bool, uws_response: *mut c_void) {
+        WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(self, ssl, uws_response)
     }
 
     /// `value`'s tag carries its encoding, and a `WTFStringImpl`-tagged value
@@ -225,7 +235,7 @@ impl FetchHeaders {
         Some(str)
     }
 
-    pub fn fast_has_(&mut self, name_: u8) -> bool {
+    pub fn fast_has_(&self, name_: u8) -> bool {
         WebCore__FetchHeaders__fastHas_(self, name_)
     }
 
@@ -256,26 +266,40 @@ impl FetchHeaders {
         WebCore__FetchHeaders__toJS(self, global_this)
     }
 
-    pub fn count(&mut self, names: &mut u32, buf_len: &mut u32) {
-        WebCore__FetchHeaders__count(self, names, buf_len)
+    /// Returns the header count and the total size of all names and values in bytes, or `None` if
+    /// the size exceeds `u32::MAX`.
+    pub fn count(&self) -> Option<(u32, u32)> {
+        let (mut names, mut buf_len) = (0, 0);
+        WebCore__FetchHeaders__count(self, &mut names, &mut buf_len).then_some((names, buf_len))
     }
 
-    pub fn clone_this(
-        &mut self,
-        global: &JSGlobalObject,
-    ) -> JsResult<Option<NonNull<FetchHeaders>>> {
+    pub fn clone_this(&self, global: &JSGlobalObject) -> JsResult<Option<HeadersRef>> {
         host_fn::from_js_host_call_generic(global, || {
-            NonNull::new(WebCore__FetchHeaders__cloneThis(self, global))
+            WebCore__FetchHeaders__cloneThis(self, global)
         })
     }
 
-    pub fn deref(&mut self) {
-        WebCore__FetchHeaders__deref(self)
-    }
-
-    pub fn copy_to(&mut self, names: *mut StringPointer, values: *mut StringPointer, buf: *mut u8) {
-        // SAFETY: caller guarantees names/values/buf are sized per a prior `count()` call
-        unsafe { WebCore__FetchHeaders__copyTo(self, names, values, buf) }
+    /// Aborts if `names`, `values` or `buf` is smaller than what `count()` reported.
+    pub fn copy_to(
+        &self,
+        names: &mut [StringPointer],
+        values: &mut [StringPointer],
+        buf: &mut [u8],
+    ) {
+        // Clamping a longer slice is fine because C++ writes at most `u32::MAX` entries or bytes.
+        let columns = u32::try_from(names.len().min(values.len())).unwrap_or(u32::MAX);
+        let buf_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: C++ asserts that it writes at most `columns` entries and `buf_len` bytes.
+        unsafe {
+            WebCore__FetchHeaders__copyTo(
+                self,
+                names.as_mut_ptr(),
+                values.as_mut_ptr(),
+                columns,
+                buf.as_mut_ptr(),
+                buf_len,
+            )
+        }
     }
 }
 

@@ -18,6 +18,7 @@ import {
   isPosix,
   isWindows,
   libcPathForDlopen,
+  MAX_PATH_BYTES,
   runFixtureMaxRSS,
   tempDir,
   tls,
@@ -192,7 +193,7 @@ it("should call cancel() on ReadableStream when the Request is aborted", async (
       const request = fetch(server.url, { signal });
       await onIncomingRequest.promise;
       controller.abort();
-      expect(async () => await request).toThrow();
+      await expect(async () => await request).toThrow();
       // Delay for one run of the event loop.
       await Bun.sleep(1);
 
@@ -495,6 +496,61 @@ it("logs the invalid-response diagnostic when a synchronous fetch handler return
   expect(stderr).toContain("received '42'");
 });
 
+it("passes the error to error() when inspecting a non-Response return value throws", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      import { inspect } from "node:util";
+      const events = [];
+      const throwsOnInspect = message => ({ [inspect.custom]() { throw new Error(message); } });
+      process.on("uncaughtException", err => events.push("uncaughtException: " + err.message));
+      async function hit(label, firstResult) {
+        let calls = 0;
+        await using server = Bun.serve({
+          port: 0,
+          development: false,
+          routes: { "/:id": req => (calls++ === 0 ? firstResult(req) : new Response("ok")) },
+          error: err => new Response("error(): " + err.message, { status: 500 }),
+        });
+        for (let i = 0; i < 2; i++) {
+          const res = await fetch(new URL("/1", server.url));
+          events.push(label + ": " + res.status + " " + (await res.text()));
+        }
+      }
+      await hit("sync", () => throwsOnInspect("sync inspect"));
+      await hit("pending promise", async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        return throwsOnInspect("pending promise inspect");
+      });
+      await hit("request", req => {
+        req.params.nested = throwsOnInspect("request inspect");
+        return req;
+      });
+      console.log(JSON.stringify(events));
+    `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stderr.match(/^error: Expected a Response object.*$/gm) ?? stderr).toEqual(
+    new Array(3).fill("error: Expected a Response object"),
+  );
+  expect(stdout.trim()).toBe(
+    JSON.stringify(
+      ["sync", "pending promise", "request"].flatMap(label => [
+        `${label}: 500 error(): ${label} inspect`,
+        `${label}: 200 ok`,
+      ]),
+    ),
+  );
+  expect(exitCode).toBe(0);
+});
+
 it("request.signal works in trivial case", async () => {
   var aborty = new AbortController();
   var signaler = Promise.withResolvers();
@@ -561,6 +617,33 @@ it("should work for a file", async () => {
       expect(await response.text()).toBe(textToExpect);
     },
   );
+});
+
+it("keeps serving from a Worker after a request for a file that doesn't exist", async () => {
+  using dir = tempDir("serve-worker-missing-file", {
+    "a.txt": "hello",
+    "server.mjs": `
+      import { join } from "node:path";
+      import { parentPort } from "node:worker_threads";
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: req => new Response(Bun.file(join(import.meta.dirname, new URL(req.url).pathname))),
+      });
+      parentPort.postMessage(server.port);
+    `,
+  });
+  const worker = new Worker(join(String(dir), "server.mjs"));
+  const errors: unknown[] = [];
+  worker.on("error", error => errors.push(error.code));
+  try {
+    const [port] = await once(worker, "message");
+    const get = (path: string) => fetch(`http://127.0.0.1:${port}${path}`).then(res => res.status);
+    const statuses = [await get("/missing.txt"), await get("/a.txt").catch(error => error.code)];
+    expect({ statuses, errors }).toEqual({ statuses: [500, 200], errors: [] });
+  } finally {
+    await worker.terminate();
+  }
 });
 
 it("request.url should log successfully", async () => {
@@ -2938,7 +3021,7 @@ it("should support promise returned from error", async () => {
   {
     const resp = await fetch(new URL("async-fulfilled", url));
     expect(resp.status).toBe(200);
-    expect(resp.text()).resolves.toBe("Async fulfilled");
+    await expect(resp.text()).resolves.toBe("Async fulfilled");
   }
 
   {
@@ -2949,7 +3032,7 @@ it("should support promise returned from error", async () => {
   {
     const resp = await fetch(new URL("async-pending", url));
     expect(resp.status).toBe(200);
-    expect(resp.text()).resolves.toBe("Async pending");
+    await expect(resp.text()).resolves.toBe("Async pending");
   }
 
   {
@@ -3075,7 +3158,7 @@ it.concurrent("should work with dispose keyword", async () => {
     url = server.url;
     expect((await fetch(url)).status).toBe(200);
   }
-  expect(fetch(url)).rejects.toThrow();
+  await expect(fetch(url)).rejects.toThrow();
 });
 
 // Fixture serves a >1 MB file (the sendfile threshold). Each iteration reads
@@ -3380,9 +3463,9 @@ it.concurrent(
       const res = await fetch(new URL(pathname, server.url.origin));
       expect(res.status).toBe(200);
       if (success) {
-        expect(res.text()).resolves.toBe("Hello, World!");
+        await expect(res.text()).resolves.toBe("Hello, World!");
       } else {
-        expect(res.text()).rejects.toThrow(/The socket connection was closed unexpectedly./);
+        await expect(res.text()).rejects.toThrow(/The socket connection was closed unexpectedly./);
       }
     }
     await Promise.all([testTimeout("/ok", true), testTimeout("/timeout", false)]);
@@ -3478,7 +3561,7 @@ it.concurrent(
     expect(server.timeout).toBeFunction();
     const res = await fetch(new URL("/long-timeout", server.url.origin));
     expect(res.status).toBe(200);
-    expect(res.text()).resolves.toBe("Hello, World!");
+    await expect(res.text()).resolves.toBe("Hello, World!");
   },
   20_000,
 );
@@ -3783,7 +3866,7 @@ it("development error log prints the request pathname verbatim", async () => {
   expect(exitCode).toBe(0);
 });
 
-// The HTTP parser shares HttpParser.h between Bun.serve and node:http. When a request
+// Bun.serve and node:http share the HTTP parser. When a request
 // handler tears the connection down from inside the request-body data callback, the
 // parser must stop consuming the rest of the TCP segment instead of routing a request
 // that was pipelined behind the body onto the already-closed socket.
@@ -5593,6 +5676,47 @@ describe("requests pipelined in one read", () => {
   });
 });
 
+it("survives a handler that import()s a request path longer than the path buffer", async () => {
+  // Joined to the routes directory, this is longer than the path buffer but shorter than the specifier length that
+  // import() rejects up front. A request line is too short to overflow a Windows path buffer.
+  const pathLength = isWindows ? 4090 : MAX_PATH_BYTES - 6;
+  using dir = tempDir("serve-import-request-path", {
+    "routes/hello.js": `export default "hello";`,
+    "server.js": `
+      import { join } from "node:path";
+      const ROOT = join(import.meta.dir, "routes");
+      using server = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          try {
+            const route = await import(join(ROOT, new URL(req.url).pathname));
+            return new Response(route.default);
+          } catch {
+            return new Response("no such route", { status: 404 });
+          }
+        },
+      });
+      const long = await fetch(new URL("/" + Buffer.alloc(${pathLength}, "a").toString(), server.url));
+      const good = await fetch(new URL("/hello.js", server.url));
+      console.log(JSON.stringify({ long: long.status, good: [good.status, await good.text()] }));
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "server.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ long: 404, good: [200, "hello"] }),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // node:http reads "close" from Proxy-Connection too, like llhttp. That is not a Bun.serve default.
 it("Proxy-Connection: close does not end a Bun.serve connection", async () => {
   using server = serve({ port: 0, fetch: req => new Response(new URL(req.url).pathname) });
@@ -5609,3 +5733,76 @@ it("Proxy-Connection: close does not end a Bun.serve connection", async () => {
     socket.destroy();
   }
 });
+
+it.each([
+  ["in mixed case that reaches a handler has its name", "Post", /^HTTP\/1\.1 200 .*\r\n\r\nPOST$/s],
+  ["with a byte above 0x7f is a bad request", "P\u00d6ST", /^HTTP\/1\.1 400 Bad Request\r\n/],
+])("a method %s", async (_, method, expected) => {
+  const handler = (req: Request) => new Response(req.method);
+  // With two names for one parameter, the router has a route left for a method it does not know.
+  using server = serve({ port: 0, fetch: handler, routes: { "/u/:id": handler, "/u/:name": handler } });
+  const socket = connect(server.port!, "127.0.0.1");
+  try {
+    let received = "";
+    socket.on("data", chunk => (received += chunk));
+    socket.write(`${method} / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
+    await once(socket, "close");
+    expect(received).toMatch(expected);
+  } finally {
+    socket.destroy();
+  }
+});
+
+it.concurrent.each(["before", "inside", "after"])(
+  "a handler upgrades its socket %s a request that runs under it",
+  async when => {
+    const script = `
+      import { connect } from "node:net";
+      const seen = { upgraded: false, body: "", message: "" };
+      const built = Promise.withResolvers();
+      let outer;
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(req, server) {
+          if (req.method === "POST") {
+            if ("${when}" === "inside") seen.upgraded = server.upgrade(outer);
+            return req.text().then(body => new Response(body));
+          }
+          if (!req.headers.has("upgrade")) return new Response("ready");
+          outer = req;
+          if ("${when}" === "before") seen.upgraded = server.upgrade(req);
+          // It runs the event loop until an async setup() settles.
+          const setup = async () => {
+            seen.body = await (await fetch(server.url, { method: "POST", body: "body" })).text();
+          };
+          built.resolve(Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup }] }));
+          if ("${when}" === "after") seen.upgraded = server.upgrade(req);
+        },
+        websocket: {
+          message(ws, message) {
+            seen.message = message;
+            ws.terminate();
+          },
+        },
+      });
+      const socket = connect(server.port, "127.0.0.1");
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        console.log(JSON.stringify(seen));
+        process.exit(0);
+      });
+      // The head takes two reads, so the parser has a buffer to put back.
+      socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\nGET / HTTP/1.1\\r\\nHost: x\\r\\nUpgrade: websocket\\r\\n");
+      socket.once("data", async () => {
+        socket.write("Connection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n");
+        await built.promise;
+        socket.write(Buffer.from([0x81, 0x82, 0, 0, 0, 0, 0x68, 0x69]));
+      });
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe(JSON.stringify({ upgraded: true, body: "body", message: "hi" }));
+    expect(exitCode).toBe(0);
+  },
+);

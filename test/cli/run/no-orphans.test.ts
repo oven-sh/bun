@@ -1,6 +1,6 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMusl, isWindows, tempDir, type DirectoryTree } from "harness";
+import { bunEnv, bunExe, isLinux, isMusl, isRoot, isWindows, tempDir, type DirectoryTree } from "harness";
 import { chmodSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -219,7 +219,7 @@ test.concurrent.skipIf(!isPosix)(
 // Same as above but the grandchild is spawned with uid/gid. The credential
 // change clears the pdeathsig the spawn armed (prctl(2)), so this proves it
 // gets re-armed after setgid/setuid. Needs root to setuid.
-test.concurrent.skipIf(!isPosix || process.getuid?.() !== 0)(
+test.concurrent.skipIf(!isPosix || !isRoot)(
   "BUN_FEATURE_FLAG_NO_ORPHANS=1: a non-Bun grandchild spawned with uid/gid is reaped",
   async () => {
     const { sh, bunPid, grandchildPid } = await spawnTree("1", "child-nonbun-uid.js");
@@ -725,9 +725,11 @@ test.concurrent.skipIf(!isLinux)(
       // the PTY's foreground pgroup (bun's stat field 8 = tpgid = scriptPid),
       // proving `JobControl.give()` ran with `isatty(0) && tcgetpgrp(0)>0`.
       expect(readFileSync(`/proc/${scriptPid}/stat`, "utf8")).toMatch(new RegExp(`\\) . ${runPid} ${scriptPid} `));
-      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(
-        new RegExp(`\\) . \\d+ ${runPid} ${runPid} \\d+ ${scriptPid} `),
-      );
+      // The script can write its ids before the spawn returns, and `give()` runs behind it.
+      const inForeground = new RegExp(`\\) . \\d+ ${runPid} ${runPid} \\d+ ${scriptPid} `);
+      const deadline = Date.now() + 4000;
+      while (!inForeground.test(readFileSync(`/proc/${runPid}/stat`, "utf8")) && Date.now() < deadline) await sleep(10);
+      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(inForeground);
 
       // Ctrl-Z: SIGTSTP to the script's pgroup (what the line discipline would
       // send to the foreground pgroup on ^Z). bun's WUNTRACED wait observes the
@@ -748,6 +750,8 @@ test.concurrent.skipIf(!isLinux)(
         // only ever observe 'S'. The post-condition is what matters.
         await waitState(scriptPid, st => st === "T" || st === "t", 200);
         const resumed = await waitState(scriptPid, st => st === "S" || st === "R", 3000);
+        // bun still runs for a moment behind the SIGCONT.
+        await waitState(runPid, st => st === "S", 3000);
         expect({
           round: i,
           resumed,
@@ -762,9 +766,7 @@ test.concurrent.skipIf(!isLinux)(
       }
 
       // Foreground pgroup is back on the script after each dance round.
-      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(
-        new RegExp(`\\) . \\d+ ${runPid} ${runPid} \\d+ ${scriptPid} `),
-      );
+      expect(readFileSync(`/proc/${runPid}/stat`, "utf8")).toMatch(inForeground);
     } finally {
       if (runPid > 0) reap(runPid);
       if (scriptPid > 0) reap(-scriptPid, scriptPid);

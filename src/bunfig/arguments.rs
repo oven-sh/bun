@@ -9,11 +9,11 @@ use bun_core::ZStr;
 use bun_core::{self, Global, Output, env_var};
 use bun_options_types::command_tag::{ALWAYS_LOADS_CONFIG, Tag as CommandTag};
 use bun_options_types::context::Context;
-use bun_paths::PathBuffer;
-use bun_paths::resolve_path::{self, platform};
+use bun_options_types::schema::api;
+use bun_paths::{ParentEqual, Path, is_parent_or_equal};
 use bun_standalone_graph::StandaloneModuleGraph::StandaloneModuleGraph;
 
-use crate::bunfig::Bunfig;
+use crate::bunfig::{Bunfig, Counts};
 
 /// Reads what a bunfig has for `bun lint` or `bun fmt`, which know their flags. It is called with the whole file.
 /// `Err`: what is wrong, and where.
@@ -30,30 +30,18 @@ fn exit_code_of_failure(cmd: CommandTag) -> u32 {
 
 // ─── bunfig loading ──────────────────────────────────────────────────────────
 
-/// `None` when `dir/path` does not fit: nothing could be opened at such a path anyway.
-fn join_config_path<'buf>(
-    dir: &[u8],
-    path: &[u8],
-    buf: &'buf mut PathBuffer,
-) -> Option<&'buf ZStr> {
-    let max_len = buf.len() - 1;
-    let len = resolve_path::join_abs_string_buf_checked::<platform::Auto>(
-        dir,
-        &mut buf[..max_len],
-        &[path],
-    )?
-    .len();
-    buf[len] = 0;
-    Some(ZStr::from_buf(&buf[..], len))
+/// The XDG specification says to ignore `$XDG_CONFIG_HOME` when it is empty or a relative path.
+fn get_home_config_path() -> Option<Path> {
+    let config_home = (env_var::XDG_CONFIG_HOME.get())
+        .map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
+    let dir = [config_home.as_deref(), env_var::HOME.get()]
+        .into_iter()
+        .flatten()
+        .find(|dir| bun_paths::is_fully_qualified(dir))?;
+    Some(Path::resolve(&[dir, b".bunfig.toml"]))
 }
 
-fn get_home_config_path(buf: &mut PathBuffer) -> Option<&ZStr> {
-    let dir = env_var::XDG_CONFIG_HOME
-        .get()
-        .or_else(|| env_var::HOME.get())?;
-    join_config_path(dir, b".bunfig.toml", buf)
-}
-
+/// Like npm, skips a config file that was found automatically but can't be read.
 fn unreadable_config(
     cmd: CommandTag,
     auto_loaded: bool,
@@ -71,17 +59,46 @@ fn unreadable_config(
     Global::exit(exit_code_of_failure(cmd));
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ConfigFile {
+    /// `$XDG_CONFIG_HOME/.bunfig.toml` or `$HOME/.bunfig.toml`
+    User,
+    /// `./bunfig.toml`
+    Project,
+    /// `--config`
+    Named,
+}
+
+struct RestoreLogLevel {
+    log: *mut bun_ast::Log,
+    level: bun_ast::Level,
+}
+
+impl Drop for RestoreLogLevel {
+    fn drop(&mut self) {
+        // SAFETY: see `load_bunfig`; runs on the same thread.
+        unsafe { (*self.log).level = self.level };
+    }
+}
+
 fn load_bunfig(
     cmd: CommandTag,
-    auto_loaded: bool,
+    file: ConfigFile,
     config_path: &ZStr,
     ctx: Context<'_>,
     tool: Option<&mut ToolReader<'_>>,
+    counts: Counts,
 ) -> Result<(), crate::Error> {
+    let auto_loaded = file != ConfigFile::Named;
+    // Set this even if the read fails. Otherwise the later stages of `bun run` that check the flag
+    // would try to load the file again and print the warning twice.
+    ctx.debug.loaded_bunfig = true;
     let source =
         match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
             Ok(s) => s,
-            Err(err) => return unreadable_config(cmd, auto_loaded, &err, config_path.as_bytes()),
+            Err(err) => {
+                return unreadable_config(cmd, auto_loaded, &err, config_path.as_bytes());
+            }
         };
 
     bun_ast::stmt::data::Store::create();
@@ -99,25 +116,77 @@ fn load_bunfig(
     let original_level = unsafe { (*log_ptr).level };
     // SAFETY: see above.
     unsafe { (*log_ptr).level = bun_ast::Level::Warn };
-    let _guard = scopeguard::guard(original_level, move |lvl| {
-        // SAFETY: same as above; runs on the same thread.
-        unsafe { (*log_ptr).level = lvl };
-    });
-    ctx.debug.loaded_bunfig = true;
-    Bunfig::parse(cmd, &source, ctx, tool)
+    let _restore = RestoreLogLevel {
+        log: log_ptr,
+        level: original_level,
+    };
+    Bunfig::parse(cmd, &source, file == ConfigFile::Project, ctx, tool, counts)
 }
 
-fn load_global_bunfig(cmd: CommandTag, ctx: Context<'_>) -> Result<(), crate::Error> {
-    if ctx.has_loaded_global_config {
-        return Ok(());
+/// The user's own file, once.
+pub fn load_global_bunfig(cmd: CommandTag, ctx: Context<'_>) {
+    if !cmd.read_global_config() || ctx.has_loaded_global_config {
+        return;
     }
     ctx.has_loaded_global_config = true;
 
-    let mut config_buf = bun_paths::path_buffer_pool::get();
-    if let Some(path) = get_home_config_path(&mut config_buf) {
-        load_bunfig(cmd, true, path, ctx, None)?;
+    if let Some(path) = get_home_config_path() {
+        if let Err(err) = load_bunfig(cmd, ConfigFile::User, &path, ctx, None, Counts::Everything) {
+            report_bunfig_load_failure(cmd, ctx.log, err);
+        }
     }
-    Ok(())
+}
+
+/// Whether `[install.security] scanner` is set in the user's global `.bunfig.toml` or in any
+/// `bunfig.toml` from `dir` up to `root`. `Err` holds the path of a config file that doesn't parse.
+pub fn has_security_scanner(dir: &[u8], root: &[u8]) -> Result<bool, Box<[u8]>> {
+    if let Some(path) = get_home_config_path()
+        && file_has_security_scanner(&path)?
+    {
+        return Ok(true);
+    }
+    for dir in bun_paths::ancestors(dir) {
+        if file_has_security_scanner(&Path::resolve(&[dir, b"bunfig.toml"]))? {
+            return Ok(true);
+        }
+        // Stop at `root`. If `dir` is outside `root`, only `dir` itself is read, not its parents.
+        if is_parent_or_equal(root, dir) != ParentEqual::Parent {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+fn file_has_security_scanner(config_path: &ZStr) -> Result<bool, Box<[u8]>> {
+    let path = config_path.as_bytes();
+    match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
+        Ok(source) => Bunfig::has_security_scanner(&source).map_err(|_| path.into()),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Reads the `[install]` section of the `bunfig.toml` in `dir`, the way `bun install` run in `dir`
+/// would. `Err` holds the path of the file if it doesn't parse.
+pub fn load_install_section(dir: &[u8]) -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
+    read_install_section(&Path::resolve(&[dir, b"bunfig.toml"]))
+}
+
+/// Like [`load_install_section`], but reads the user's global `.bunfig.toml`.
+pub fn load_user_install_section() -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
+    match get_home_config_path() {
+        Some(config_path) => read_install_section(&config_path),
+        None => Ok(None),
+    }
+}
+
+fn read_install_section(config_path: &ZStr) -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
+    let path = config_path.as_bytes();
+    let source =
+        match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
+            Ok(source) => source,
+            Err(_) => return Ok(None),
+        };
+    Bunfig::parse_install_section(&source).map_err(|_| path.into())
 }
 
 pub fn load_config_path(
@@ -136,30 +205,27 @@ fn load_config_path_for_tool(
     ctx: Context<'_>,
     tool: Option<&mut ToolReader<'_>>,
 ) -> Result<(), crate::Error> {
-    // `cmd.read_global_config()` is evaluated at runtime (see
-    // the note on `Parser::parse` in src/bunfig/bunfig.rs);
-    // `Tag::read_global_config` is a const-ish
-    // lookup so the dead arm is still a single branch.
-    if cmd.read_global_config() {
-        if let Err(err) = load_global_bunfig(cmd, ctx) {
-            if auto_loaded {
-                return Ok(());
-            }
-
-            bun_core::pretty_errorln!(
-                "{}\nreading global config \"{}\"",
-                err,
-                BStr::new(config_path.as_bytes()),
-            );
-            Global::exit(1);
-        }
-    }
-
-    load_bunfig(cmd, auto_loaded, config_path, ctx, tool)
+    let file = if auto_loaded {
+        ConfigFile::Project
+    } else {
+        ConfigFile::Named
+    };
+    load_bunfig(cmd, file, config_path, ctx, tool, Counts::Everything)
 }
 
 #[cold]
 fn report_bunfig_load_failure(cmd: CommandTag, log: *mut bun_ast::Log, err: crate::Error) -> ! {
+    report_bunfig_load_failure_as(cmd, log, err, None)
+}
+
+/// `shown`: what the file is called, if that is not its name.
+#[cold]
+fn report_bunfig_load_failure_as(
+    cmd: CommandTag,
+    log: *mut bun_ast::Log,
+    err: crate::Error,
+    shown: Option<&[u8]>,
+) -> ! {
     // SAFETY: process-global Log; see `load_bunfig` note.
     let log = unsafe { &mut *log };
     let is_of_tool = matches!(cmd, CommandTag::LintCommand | CommandTag::FormatCommand);
@@ -167,9 +233,11 @@ fn report_bunfig_load_failure(cmd: CommandTag, log: *mut bun_ast::Log, err: crat
         // `bun lint` and `bun fmt` print relative paths everywhere else, so do that here too.
         let locations = log.msgs.iter_mut().filter(|_| is_of_tool);
         for location in locations.filter_map(|it| it.data.location.as_mut()) {
-            location.file = bun_paths::basename(&location.file[..]).to_vec().into();
+            location.file = (shown.unwrap_or_else(|| bun_paths::basename(&location.file[..])))
+                .to_vec()
+                .into();
         }
-        let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+        let _ = log.print(Output::error_writer());
         if is_of_tool {
             Global::exit(exit_code_of_failure(cmd));
         }
@@ -206,18 +274,7 @@ pub fn load_config_for_tool(
         }
     }
 
-    let mut config_buf = bun_paths::path_buffer_pool::get();
-    if cmd.read_global_config() {
-        if !ctx.has_loaded_global_config {
-            ctx.has_loaded_global_config = true;
-
-            if let Some(path) = get_home_config_path(&mut config_buf) {
-                if let Err(err) = load_config_path(cmd, true, path, ctx) {
-                    report_bunfig_load_failure(cmd, ctx.log, err);
-                }
-            }
-        }
-    }
+    load_global_bunfig(cmd, ctx);
 
     let mut config_path_: &[u8] = user_config_path_.unwrap_or(b"");
 
@@ -249,12 +306,8 @@ pub fn load_config_for_tool(
     if config_path_.is_empty() {
         return Ok(());
     }
-    let config_path: Option<&ZStr> = if config_path_[0] == b'/' {
-        if config_path_.len() < config_buf.len() {
-            Some(resolve_path::z(config_path_, &mut config_buf))
-        } else {
-            None
-        }
+    let config_path = if config_path_[0] == b'/' {
+        Path::from(config_path_)
     } else {
         if ctx.args.absolute_working_dir.is_none() {
             let mut secondbuf = bun_paths::path_buffer_pool::get();
@@ -265,13 +318,15 @@ pub fn load_config_for_tool(
             ctx.args.absolute_working_dir = Some(Box::<[u8]>::from(&secondbuf[..cwd_len]));
         }
 
-        join_config_path(
-            ctx.args.absolute_working_dir.as_deref().unwrap(),
-            config_path_,
-            &mut config_buf,
-        )
+        let cwd = ctx.args.absolute_working_dir.as_deref().unwrap();
+        let mut config_path = Path::resolve(&[
+            cwd,
+            &bun_sys::typed_spelling(cwd, config_path_, bun_paths::from_portable),
+        ]);
+        config_path.copy_trailing_sep_from(config_path_);
+        config_path
     };
-    let Some(config_path) = config_path else {
+    let Ok(config_path) = config_path.check_len() else {
         return unreadable_config(
             cmd,
             auto_loaded,
@@ -281,10 +336,81 @@ pub fn load_config_for_tool(
         );
     };
 
-    if let Err(err) = load_config_path_for_tool(cmd, auto_loaded, config_path, ctx, tool) {
+    if !auto_loaded {
+        ctx.test_options.config_file = Some(config_path.as_bytes().into());
+    }
+    if let Err(err) = load_config_path_for_tool(cmd, auto_loaded, &config_path, ctx, tool) {
         report_bunfig_load_failure(cmd, ctx.log, err);
     }
     Ok(())
+}
+
+/// Whether `bun lint` or `bun fmt` goes on to the bunfig.toml of the directory above.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Above {
+    /// It has all that it looks for.
+    Unwanted,
+    /// A file there that cannot be used ends the process.
+    Needed,
+    /// It has its own section and looks for one that it can do without. A file there that cannot be used ends the search: it
+    /// can be that of another project.
+    Optional,
+}
+
+/// For `bun lint` and `bun fmt`, which have not found all that is for them in the working directory: has `tool` read the
+/// bunfig.toml of each directory above it, from the nearest, for as long as it wants the next. It is called with the file and
+/// its path from the working directory. Nothing else in these files counts.
+pub fn load_config_above_for_tool(
+    cmd: CommandTag,
+    ctx: Context<'_>,
+    mut above: Above,
+    tool: &mut dyn FnMut(&bun_ast::Expr, &[u8]) -> Result<Above, (bun_ast::Loc, Vec<u8>)>,
+) -> Option<()> {
+    let cwd = ctx.args.absolute_working_dir.clone()?;
+    let mut shown = b"bunfig.toml".to_vec();
+    let mut below = Path::resolve(&[&cwd, &shown]);
+    loop {
+        shown.splice(0..0, *b"../");
+        let path = Path::resolve(&[&cwd, &shown]);
+        // The root is its own parent.
+        if path.as_bytes() == below.as_bytes() {
+            return None;
+        }
+        let is_optional = above == Above::Optional;
+        let read: &mut ToolReader<'_> = &mut |file| {
+            above = tool(file, &shown)?;
+            Ok(())
+        };
+        // SAFETY: process-global Log; see `load_bunfig` note.
+        let said = unsafe { &*ctx.log }.msgs.len();
+        let counts = Counts::OnlyForTheTool;
+        if let Err(err) = load_bunfig(
+            cmd,
+            ConfigFile::Project,
+            &path,
+            &mut *ctx,
+            Some(read),
+            counts,
+        ) {
+            if !is_optional {
+                report_bunfig_load_failure_as(cmd, ctx.log, err, Some(&shown));
+            }
+            // SAFETY: as above.
+            let log = unsafe { &mut *ctx.log };
+            for it in log.msgs.drain(said..) {
+                match it.kind {
+                    bun_ast::Kind::Err => log.errors -= 1,
+                    bun_ast::Kind::Warn => log.warnings -= 1,
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        if above == Above::Unwanted {
+            return Some(());
+        }
+        below = path;
+    }
 }
 
 pub fn load_config_with_cmd_args(

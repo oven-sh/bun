@@ -60,8 +60,6 @@ test/js/bun/shell/leak.test.ts  # 1 of 80 builds; ubuntu
 test/js/bun/spawn/spawn-maxbuf.test.ts  # 2 of 80 builds; windows, debian
 test/js/bun/spawn/spawn-stdin-readable-stream.test.ts  # 1 of 80 builds; debian
 test/js/bun/spawn/spawnsync-isolated-event-loop.test.ts  # 39 of 80 builds; spawnSync under GC pressure with a worker and a server keeps the main loop balanced and...
-test/js/bun/test/parallel/test-docker-build-alpine.ts  # 1 of 80 builds; ubuntu
-test/js/bun/test/parallel/test-docker-build-distroless.ts  # 2 of 80 builds; debian, ubuntu; timeout
 test/js/bun/test/parallel/test-http-client-should-be-able-to-send-array-of-[key-value]-as-headers.ts  # 1 of 80 builds; mac; timeout
 test/js/bun/test/parallel/test-integration-rspack.ts  # 1 of 80 builds; ubuntu, debian; timeout
 test/js/bun/util/filesink.test.ts  # 1 of 80 builds; highWaterMark -> "(rope) abcdefghijklmnopqrstuvwxyz😋 Get Emoji: All Emojis to ✂️ C...

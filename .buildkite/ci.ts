@@ -892,6 +892,9 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // source-tree lints and build-script unit tests that never touch the built
     // binary; run in .github/workflows/source-lints.yml instead
     args.push("--exclude=internal/source-lints");
+    // `docker build` of the images in dockerhub/, which download a release of bun
+    // and never run the built binary; run in .github/workflows/dockerhub.yml instead
+    args.push("--exclude=js/bun/test/parallel/test-docker-build");
   }
 
   const depends: string[] = [];

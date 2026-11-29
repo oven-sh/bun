@@ -573,27 +573,6 @@ describe.concurrent("devEngines", () => {
       expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
       expect(exitCode).toBe(1);
     });
-    test("bun getcompletes, which lists the scripts of the project", async () => {
-      using dir = tempDir("run-dev-engines-getcompletes", {
-        "package.json": JSON.stringify({
-          name: "foo",
-          devEngines: { packageManager: { name: "npm" } },
-          scripts: { hello: "echo ran" },
-        }),
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "getcompletes", "s"],
-        cwd: String(dir),
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(stdout).toBe("");
-      expect(stderr.replaceAll("\r\n", "\n").trim()).toBe(npmFailure("error"));
-      expect(exitCode).toBe(1);
-    });
-
     test("bun exec, which loads the .env of the cwd", async () => {
       using dir = tempDir("run-dev-engines-exec", {
         "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
@@ -613,22 +592,31 @@ describe.concurrent("devEngines", () => {
   });
 
   describe.concurrent("a command that does not touch the project does not check", () => {
-    test("bun getcompletes a, which lists package names built into Bun", async () => {
-      using dir = tempDir("run-dev-engines-getcompletes-add", {
-        "package.json": JSON.stringify({ name: "foo", devEngines: { packageManager: { name: "npm" } } }),
+    for (const [command, listed] of [
+      [["getcompletes", "s"], "hello"],
+      [["getcompletes", "a", "re"], "re2"],
+    ] as const) {
+      test(`bun ${command.join(" ")}, which only lists what you could run`, async () => {
+        using dir = tempDir("run-dev-engines-getcompletes", {
+          "package.json": JSON.stringify({
+            name: "foo",
+            devEngines: { packageManager: { name: "npm" } },
+            scripts: { hello: "echo ran" },
+          }),
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...command],
+          cwd: String(dir),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stdout).toContain(listed);
+        expect(stderr).not.toContain("devEngines");
+        expect(exitCode).toBe(0);
       });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "getcompletes", "a", "re"],
-        cwd: String(dir),
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(stdout).toContain("re2");
-      expect(stderr).not.toContain("devEngines");
-      expect(exitCode).toBe(0);
-    });
+    }
 
     test.skipIf(isWindows)("bun x, when the bin comes from $PATH", async () => {
       using dir = tempDir("run-dev-engines-x-path", {

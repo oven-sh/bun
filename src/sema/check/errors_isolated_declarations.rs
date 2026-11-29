@@ -14,7 +14,7 @@ use super::enclosing_declaration::Enclosing;
 use super::sink::held;
 use super::*;
 use crate::bind::{Decl, MemberOwner, Parent, PatParent};
-use crate::util::SharedSort;
+use crate::util::{FxHashSet, SharedSort, is_listed};
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -1588,20 +1588,26 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Satisfies { expr, .. } => hir.data(hir.node(expr)),
                 ExprKind::NonNull(x) | ExprKind::AsConst(x) => hir.data(hir.node(x)),
                 ExprKind::Object(_) => return true,
+                // There is no literal in `of`, so the type's arguments aren't read. To resolve them can report
+                // TS2589.
+                ExprKind::Ident(_) | ExprKind::This => return false,
                 _ => break,
             };
         }
-        self.iso_has_type_of_literal_in(file, of, ty, &mut SmallVec::new())
+        let (mut seen, mut listed) = (SmallVec::new(), FxHashSet::default());
+        self.iso_has_type_of_literal_in(file, of, ty, &mut seen, &mut listed)
     }
 
-    /// True if `ty` is identified by the type of an object literal in `of`. `seen` has the references on the way to
-    /// `ty`, whose type arguments can refer back to them.
+    /// True if `ty` is identified by the type of an object literal in `of`. `seen` has every reference whose type
+    /// arguments this query has read, and `listed` is for `is_listed`. A reference is only read once: the answer for
+    /// it doesn't depend on how it was reached.
     fn iso_has_type_of_literal_in(
         &mut self,
         file: FileId,
         of: Node,
         ty: TypeId,
-        seen: &mut SmallVec<[TypeId; 8]>,
+        seen: &mut SmallVec<[TypeId; 16]>,
+        listed: &mut FxHashSet<TypeId>,
     ) -> bool {
         let (literal_file, literal) = match *self.data(ty) {
             TypeData::Anon {
@@ -1615,19 +1621,17 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => return false,
             },
             TypeData::Ref { .. } | TypeData::Tuple { .. } => {
-                if seen.contains(&ty) {
+                if is_listed(seen, listed, ty) {
                     return false;
                 }
                 seen.push(ty);
                 let arguments = self.type_arguments(ty);
                 // Two unions are compared by `compareTypesIdentical`, but not inside another type.
-                let found = arguments.iter().any(|&argument| {
-                    let members = self.parts(argument).to_vec();
-                    (members.iter())
-                        .any(|&member| self.iso_has_type_of_literal_in(file, of, member, seen))
+                return arguments.iter().any(|&argument| {
+                    (self.parts(argument).iter()).any(|&member| {
+                        self.iso_has_type_of_literal_in(file, of, member, seen, listed)
+                    })
                 });
-                seen.pop();
-                return found;
             }
             _ => return false,
         };

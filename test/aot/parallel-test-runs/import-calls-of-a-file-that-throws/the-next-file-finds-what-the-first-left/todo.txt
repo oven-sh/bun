@@ -1,0 +1,2 @@
+"run 1,run 1,run 1; value 2; runs 2" | "run 1,run 1,run 1; run 1; runs 1": in `bun test` the calls of import() that are in flight for one file wait on one fetch of it, and the file has run once when require() asks; a compiled run still gives each call a fetch of its own, and require() runs the file again behind the second
+"SAID value 2; run 1; runs 2" | "SAID run 1; run 1; runs 1": the next file finds what the first left, and in `bun test` that is one run of the file

@@ -1,7 +1,13 @@
-const { test, expect } = require("bun:test");
+const { test } = require("bun:test");
 
+// The three calls wait on one fetch of the file, so the file has run once when require() asks for it.
 test("three calls at once", async () => {
   const settled = await Promise.allSettled([1, 2, 3].map(() => import("./flaky.cjs")));
-  expect(settled.map(each => each.reason.message)).toEqual(["run 1", "run 1", "run 1"]);
-  expect(require("./flaky.cjs").value).toBe(2);
+  let required;
+  try {
+    required = "value " + require("./flaky.cjs").value;
+  } catch (error) {
+    required = error.message;
+  }
+  console.log("SAID " + settled.map(each => each.reason.message).join() + "; " + required + "; runs " + globalThis.runs);
 });

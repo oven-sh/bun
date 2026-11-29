@@ -610,20 +610,10 @@ extern "C" void Bun__onFulfillAsyncModule(
     auto* specifierValue = Bun::toJS(globalObject, *specifier);
     RETURN_IF_EXCEPTION(scope, );
 
-    // The new C++ module loader does not create a registry entry until *after*
-    // this fetch promise resolves (provideFetch runs inside the
-    // ModuleLoadTopSettled microtask). Two concurrent dynamic imports of the
-    // same key therefore each get their own embedder fetch promise, and the
-    // loser of that race must still resolve so its loadModule chain can reach
-    // the (idempotent) provideFetch and reuse the already-loaded record.
-    // The old #6946/#12910 short-circuit was for the JS loader's *shared*
-    // entry.fetch promise; under the new loader returning here would strand
-    // the loser's promise pending forever.
-    //
-    // FIXME(module-loader): the loser still re-transpiled the file. The right
-    // fix is for JSModuleLoader::loadModule to ensureRegistered() *before*
-    // calling fetch so concurrent importers share the entry's fetchPromise
-    // instead of each round-tripping through the embedder.
+    // JSModuleLoader keeps the fetch that an import() started until this settles it, and the import() calls of the
+    // module that come meanwhile wait on this promise (JSModuleLoader::fetchForTopLevelLoad()). A require() or a static
+    // import does not wait: it fetches for itself, and may have registered the module by now. The import() calls still
+    // wait on this promise, so settle it all the same.
 
     if (res->result.value.isCommonJSModule) {
         auto created = Bun::createCommonJSModule(globalObject, graph, specifierValue, res->result.value);

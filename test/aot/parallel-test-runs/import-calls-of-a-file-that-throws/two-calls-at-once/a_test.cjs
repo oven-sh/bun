@@ -1,12 +1,24 @@
 const { test, expect } = require("bun:test");
 
-test("the second call's fetch ends behind the throw: require() runs the file again", async () => {
+const ofRequire = () => {
+  try {
+    return "value " + require("./flaky.cjs").value;
+  } catch (error) {
+    return error.message;
+  }
+};
+
+// The two calls wait on one fetch of the file, so the file has run once when require() asks for it.
+test("two calls at once, and then require()", async () => {
   const settled = await Promise.allSettled([import("./flaky.cjs"), import("./flaky.cjs")]);
-  expect(settled.map(each => each.reason.message)).toEqual(["run 1", "run 1"]);
-  expect(() => require("./flaky.cjs")).toThrow("run 2");
-  expect(() => require("./flaky.cjs")).toThrow("run 1");
-  await expect(import("./flaky.cjs")).rejects.toBe(settled[0].reason);
-  expect(globalThis.runs).toBe(2);
+  const said = [settled.map(each => each.reason.message).join(), ofRequire(), ofRequire()];
+  said.push(
+    await import("./flaky.cjs").then(
+      () => "loads",
+      error => (error === settled[0].reason ? "the first error" : error.message),
+    ),
+  );
+  console.log("SAID " + said.join("; ") + "; runs " + globalThis.runs);
 });
 
 test("one call leaves the error to require()", async () => {

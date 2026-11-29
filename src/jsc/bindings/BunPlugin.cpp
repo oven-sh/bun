@@ -4120,6 +4120,8 @@ static constexpr uint64_t endedMockCallBit = 1ull << 63;
 
 __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier, ModulesToEvict& evict, [[maybe_unused]] JSModuleMock* laterMock = nullptr)
 {
+    // The next import() of the module gets what the fetch hook gives without this mock, not what an import() fetched under it.
+    Bun::testFileModuleLoader(globalObject)->forgetFetchOfImportCall(JSC::Identifier::fromString(JSC::getVM(globalObject), specifier));
 #if ENABLE(AOT)
     globalObject->onLoadPlugins.compiledImportersLinkedBeforeMocks.removeAllMatching([&](const auto& linked) { return linked.mocked == specifier; });
     auto& givenOriginal = globalObject->onLoadPlugins.compiledModulesGivenOriginal;
@@ -7284,6 +7286,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue resetModules(JSC::JSGlobalOb
     ModulesToEvict evict;
     evict.all = true;
     evict.exceptPackages = !callFactoriesAgain;
+    // The registry has no entry to evict for a module that an import() is fetching, and the next import() of it loads it again all the same.
+    Bun::testFileModuleLoader(globalObject)->forgetFetchesOfImportCalls();
 #if ENABLE(AOT)
     if (auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get()) {
         JSC::JSMap* requireMap = Bun::testFileRequireMap(globalObject);
@@ -7623,6 +7627,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     plugins.loadRoots.clear();
     plugins.loadRootsDuringFactories.clear();
     plugins.loadRootFetches.clear();
+    // An import() that the file left in flight is not one for the next file's import() of the module to wait on.
+    Bun::testFileModuleLoader(globalObject)->forgetFetchesOfImportCalls();
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     while (!plugins.runningModuleMocks.isEmpty()) {
@@ -8945,9 +8951,16 @@ void evictModulesThatHaveLoaded(Zig::GlobalObject* globalObject)
 
 void evictModuleThatNothingFetches(Zig::GlobalObject* globalObject, const JSC::Identifier& key)
 {
-    auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(key);
-    if (entry && Zig::isNeverFetched(entry)) [[unlikely]]
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    auto* entry = loader->registryEntry(key);
+    if (entry && Zig::isNeverFetched(entry)) [[unlikely]] {
         Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { key.string() });
+        return;
+    }
+    // A mock decides for each import() of its module whether to call the factory or to wait on the call that is under way.
+    // So each import() reaches the fetch hook, and none waits on the fetch that another started.
+    if (Zig::registeredModuleMock(globalObject, key.string()) || globalObject->onLoadPlugins.moduleMocksBeingLoaded.contains(key.string())) [[unlikely]]
+        loader->forgetFetchOfImportCall(key);
 }
 
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)

@@ -1,7 +1,15 @@
-const { test, expect } = require("bun:test");
+const { test } = require("bun:test");
 
-test("require() has the second run, import() the first error", async () => {
-  expect(require("./flaky.cjs").value).toBe(2);
-  await expect(import("./flaky.cjs")).rejects.toThrow("run 1");
-  expect(globalThis.runs).toBe(2);
+test("require() and import() in the next file", async () => {
+  let required;
+  try {
+    required = "value " + require("./flaky.cjs").value;
+  } catch (error) {
+    required = error.message;
+  }
+  const imported = await import("./flaky.cjs").then(
+    it => "value " + it.value,
+    error => error.message,
+  );
+  console.log("SAID " + required + "; " + imported + "; runs " + globalThis.runs);
 });

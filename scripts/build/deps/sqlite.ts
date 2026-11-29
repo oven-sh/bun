@@ -32,6 +32,10 @@ export const sqlite: Dependency = {
     defines: {
       SQLITE_ENABLE_COLUMN_METADATA: true,
       SQLITE_MAX_VARIABLE_NUMBER: 250000,
+      // Ceiling for `PRAGMA mmap_size`. The amalgamation's fallback is
+      // 0x7fff0000, which maps only the first 2 GiB of a larger file.
+      // SQLITE_DEFAULT_MMAP_SIZE stays 0, so mmap I/O remains opt-in.
+      SQLITE_MAX_MMAP_SIZE: 0x10000000000, // 1 TiB
       SQLITE_ENABLE_RTREE: 1,
       SQLITE_ENABLE_FTS3: 1,
       SQLITE_ENABLE_FTS3_PARENTHESIS: 1,

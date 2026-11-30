@@ -417,7 +417,7 @@ template<bool kPrefetches> static HWY_INLINE void Exchange(uint64_t* HWY_RESTRIC
 static HWY_NOINLINE void BrotliMeasureSlowly(const uint8_t* here, const uint8_t* ring, size_t size, size_t there, uint32_t& forth, uint32_t& back)
 {
     if (there < kSpan || there + kSpan > size) {
-        for (forth = back = 0; back < std::min(there, kSpan) && there <= size && here[~size_t { back }] == ring[there - back - 1];)
+        for (forth = back = 0; back < std::min(there, kSpan) && there <= size && here[~ptrdiff_t { back }] == ring[there - back - 1];)
             back++;
     }
     size_t length = forth;

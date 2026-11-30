@@ -40,6 +40,7 @@
 #include <JavaScriptCore/SymbolTableInlines.h>
 #include <JavaScriptCore/SyntheticModuleRecord.h>
 #include <wtf/SetForScope.h>
+#include <wtf/SmallSet.h>
 #include <wtf/text/StringToIntegerConversion.h>
 #include <wtf/text/WTFString.h>
 
@@ -6192,13 +6193,16 @@ static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC
     if (!module)
         return std::nullopt;
     BunPlugin::OnLoad::BodyMock recorded { file, module->index(), static_cast<uint8_t>(function), false, false, {}, {}, {}, false };
+    WTF::SmallSet<uint32_t, WTF::DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> importersSeen;
     JSC::AOT::forEachEvaluatingModuleOnStack(vm, callframe, [&](JSC::AOT::ModuleID body) {
-        if (body == *module)
+        if (body == *module) {
             recorded.isFromOwnBody = true;
-        else if (recorded.importers.contains(body.index()) || recorded.importersByCall.contains(body.index()))
+            return;
+        }
+        if (!importersSeen.add(body.index()).isNewEntry)
             return;
         // A body that is on the stack below the file's own body has required the file, so it is the parent of the file's module object.
-        else if (recorded.isFromOwnBody || JSC::AOT::importsStatically(globalObject, body, *module))
+        if (recorded.isFromOwnBody || JSC::AOT::importsStatically(globalObject, body, *module))
             recorded.importers.append(body.index());
         else
             recorded.importersByCall.append(body.index());
@@ -6206,7 +6210,7 @@ static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC
     if (!recorded.isFromOwnBody && recorded.importers.isEmpty() && recorded.importersByCall.isEmpty())
         return std::nullopt;
     for (uint32_t other : plugins.modulesWithBodyMocks.keys()) {
-        if (other != recorded.module && !recorded.importers.contains(other) && !recorded.importersByCall.contains(other) && JSC::AOT::isBeingEvaluated(globalObject, JSC::AOT::ModuleID(other)))
+        if (other != recorded.module && !importersSeen.contains(other) && JSC::AOT::isBeingEvaluated(globalObject, JSC::AOT::ModuleID(other)))
             recorded.importersByCall.append(other);
     }
     for (size_t index = 0; index < std::min<size_t>(callframe->argumentCount(), 2); ++index)

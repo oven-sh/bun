@@ -220,8 +220,7 @@ impl PostgresSQLConnection {
         }
     }
 
-    /// Without a Terminate the server counts an abandoned session. Only a session that the server has
-    /// nothing to answer on can take one: behind a request or unsent bytes the server never reaches it.
+    /// Without a Terminate the server counts an abandoned session.
     fn terminate(&self) {
         let socket = self.socket.get();
         if self.is_ready()

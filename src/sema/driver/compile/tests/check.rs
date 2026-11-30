@@ -1170,6 +1170,39 @@ fn a_project_that_writes_no_check_is_told_of_early_errors_alone() {
 }
 
 #[test]
+fn sources_told_of_syntax_errors_alone_are_counted() {
+    let no_check = (
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "strict": true, "noLib": true, "types": [], "noCheck": true } }"#,
+    );
+    let main = (
+        "main.ts",
+        "import \"./broken\";\nimport \"./wrong\";\nimport \"./script.js\";\n",
+    );
+    let broken = (
+        "broken.ts",
+        "const weight: number = \"three\";\nexport const unfinished = ;\n",
+    );
+    let finished = ("broken.ts", "export const weight: number = \"three\";\n");
+    let wrong = ("wrong.ts", "export const part: string = 1;\n");
+    let script = ("script.js", "export const unfinished = ;\n");
+    let rows: [(&[(&str, &str)], &[u32], u32); 3] = [
+        (&[main, broken, wrong, script], &[2322], 1),
+        (&[main, finished, wrong, script], &[2322, 2322], 0),
+        (&[main, broken, wrong, script, no_check], &[], 0),
+    ];
+    for (files, type_errors, counted) in rows {
+        with_look_for_type_errors(files, &["./main.ts"], |program| {
+            let build = check_only(program);
+            let mut codes = build.codes();
+            codes.retain(|&code| code == 2322);
+            assert_eq!(codes, type_errors);
+            assert_eq!(build.program.files_with_syntax_errors, counted);
+        });
+    }
+}
+
+#[test]
 fn what_is_an_error_only_in_a_module_stops_nothing_in_a_script_of_the_project() {
     let reports_unused = (
         "tsconfig.json",

@@ -3,7 +3,7 @@ use super::runtime_reach::{
     Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode,
     find_reached_runtime_code, find_uses_of_kept_code,
 };
-use super::{BoundBuild, Build, LoadedBuild, LoadedProject};
+use super::{BoundBuild, Build, LoadedBuild, LoadedProject, TypeCheck};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
     DiagnosticBuffer, Diagnostics, InternalError, describe_first_fold_error, syntax_errors_of,
@@ -578,6 +578,11 @@ impl Build<'_> {
         self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete);
         let in_parallel = self.parallel_runner();
         report::count_files(&mut self.statistics, view, roles, &in_parallel);
+        if project == ProjectId::Application {
+            self.type_check = TypeCheck::Ran {
+                files_with_syntax_errors: checked.files_with_syntax_errors,
+            };
+        }
         if self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked {
             let program = loaded.project(project).loaded;
             let compiled_files = program.files().compiled_files().iter();

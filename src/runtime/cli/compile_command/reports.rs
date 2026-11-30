@@ -1,6 +1,7 @@
 use core::ops::RangeInclusive;
 use core::time::Duration;
 
+use bun_aot::compile::TypeCheck;
 use bun_aot::report::{self, ReportEntry, ReportInput};
 use bun_aot::statistics::{Stage, StatisticId, Statistics};
 use bun_bundler::aot::{AotBuild, MetafileOutput, write_metafile};
@@ -11,7 +12,7 @@ use bun_sys::Fd;
 use bun_trim::UsedFeatures;
 
 use super::trimming::Trimming;
-use super::{CompileFailure, CompileOutcome};
+use super::{CheckedFiles, CompileFailure, CompileOutcome};
 
 /// The checker runs while the program is lowered, so the two share one time.
 const CHECK_STAGES: RangeInclusive<Stage> = Stage::BindModules..=Stage::Lower;
@@ -72,12 +73,9 @@ pub(super) fn collect_reports(
         report_messages,
         trim_log_lines: Vec::new(),
         executable: None,
-        module_count: count_modules(&build.statistics),
+        checked_files: count_checked_files(&build.statistics, build.type_check),
         line_count: build.statistics.get(StatisticId::SourceLines),
         untyped_file_count: build.statistics.get(StatisticId::SourceFilesDemoted),
-        unverified_dependency_file_count: build
-            .statistics
-            .get(StatisticId::DependencyFilesNotVerified),
         names_added_to_builtins: build.names_added_to_builtins.clone(),
         compiler_called_at,
         load_time: Duration::from_nanos(build.statistics.get(Stage::Load.time())),
@@ -167,12 +165,16 @@ pub(super) fn write_file(directory: Fd, path: &[u8], bytes: &[u8]) -> Result<(),
     })
 }
 
-pub(super) fn count_modules(statistics: &Statistics) -> u32 {
+pub(super) fn count_checked_files(statistics: &Statistics, type_check: TypeCheck) -> CheckedFiles {
     let count = MODULE_STATISTICS
         .into_iter()
         .map(|id| statistics.get(id))
         .fold(0, u64::saturating_add);
-    u32::try_from(count).unwrap_or(u32::MAX)
+    CheckedFiles {
+        module_count: u32::try_from(count).unwrap_or(u32::MAX),
+        unverified_dependency_file_count: statistics.get(StatisticId::DependencyFilesNotVerified),
+        type_check,
+    }
 }
 
 fn compute_check_time(statistics: &Statistics) -> Duration {

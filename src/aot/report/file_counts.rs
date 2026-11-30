@@ -1,7 +1,7 @@
 use bun_core::strings::count_char;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::program::{FileId, FileRole};
-use bun_sema_driver::RoleDecision;
+use bun_sema_driver::{LoadedProgram, RoleDecision};
 
 use crate::diagnostics::ProgramView;
 use crate::ir::parallel::{InParallel, for_each_mut};
@@ -17,6 +17,21 @@ fn statistic_of(origin: FileOrigin, role: FileRole, is_data: bool) -> StatisticI
         (_, FileRole::Checked, false) => StatisticId::SourceFilesChecked,
         (_, FileRole::Inferred, false) => StatisticId::SourceFilesInferred,
     }
+}
+
+/// The files that `count_files` counts as checked, inferred or data, for a build that stops before the roles are
+/// decided.
+pub(crate) fn count_module_files(loaded: &LoadedProgram<'_>) -> u32 {
+    let files = loaded.files();
+    let compiled = files.compiled_files().iter();
+    let modules = compiled.filter(|&&file| {
+        let of_no_module = [
+            StatisticId::SourceFilesTypesOnly,
+            StatisticId::SourceFilesRuntime,
+        ];
+        !of_no_module.contains(&statistic_of(loaded.origin(file), files.role(file), false))
+    });
+    u32::try_from(modules.count()).unwrap_or(u32::MAX)
 }
 
 fn count_lines(text: &[u8]) -> u64 {

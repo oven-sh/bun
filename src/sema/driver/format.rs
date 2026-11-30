@@ -716,6 +716,18 @@ pub fn write_slowest_files(out: &mut Vec<u8>, report: &Report, style: &Style) {
 }
 
 /// Warnings, notes, the error count, then a per-file error count for every file.
+/// The line above the last one, where errors kept the check from the types of `files_not_checked` files.
+pub fn write_stopped_note(out: &mut Vec<u8>, files_not_checked: usize, color: bool) {
+    if files_not_checked > 0 {
+        pretty!(
+            out,
+            color,
+            "<blue>note<r><d>:<r> Stopped before type checking {}. Fix the errors above to see the rest.\n",
+            plural(files_not_checked, b"file", b"files")
+        );
+    }
+}
+
 pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
     let in_files =
         (report.diagnostics.iter()).filter(|d| d.category == Category::Error && !d.path.is_empty());
@@ -794,14 +806,7 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
             "<blue>note<r><d>:<r> tsconfig.json has no files of its own. Checked the projects it references, like <cyan>tsc -b<r>.\n"
         );
     }
-    if report.files_not_checked > 0 {
-        pretty!(
-            out,
-            style.color,
-            "<blue>note<r><d>:<r> Stopped before type checking {}. Fix the errors above to see the rest.\n",
-            plural(report.files_not_checked, b"file", b"files")
-        );
-    }
+    write_stopped_note(out, report.files_not_checked, style.color);
     let errors = report.error_count();
     let took = bun_core::output::Elapsed {
         colors: style.color,

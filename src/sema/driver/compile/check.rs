@@ -10,7 +10,7 @@ use bun_sema::program::{FileId, FileRole, Files};
 use bun_sema::resolve::Host;
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub fn check_and_lower<'s, T: Send>(
     loaded: &LoadedProgram<'s>,
@@ -55,6 +55,7 @@ pub fn check_whole_files<'s>(
         to_check,
         &FileWork {
             requested: &|_| Requested::All,
+            note_asked_for_less: None,
             after_file: None,
             after_commit: &|_| {},
             frees_tree: &|_| false,
@@ -65,6 +66,17 @@ pub fn check_whole_files<'s>(
             left_out_bodies: request.left_out_bodies,
         },
     )
+}
+
+/// Why a file is not asked for its type errors. Where nothing withholds them, the origin of the file decides:
+/// `requested_diagnostics`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Withheld {
+    LeftOut,
+    /// `Options::keeps_type_errors_to_itself`
+    OwnOptions,
+    ExcludedByProject,
+    SyntaxErrors,
 }
 
 type LowerFile<'a, 's, T> =
@@ -95,13 +107,27 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let is_left_out = |file: FileId| is_left_out(request, file);
     let is_checker_renewed = AtomicBool::new(false);
     let checks_dependency_sources = request.code.checks_dependency_sources;
-    let requested = |file: FileId| {
+    let withheld = |file: FileId| {
         if is_left_out(file) {
-            return Requested::Types;
+            Some(Withheld::LeftOut)
+        } else if files.module_options(file).keeps_type_errors_to_itself {
+            Some(Withheld::OwnOptions)
+        } else if loaded.is_excluded_by_project(file) {
+            Some(Withheld::ExcludedByProject)
+        } else if files.hir(file).syntax_errors().next().is_some() {
+            Some(Withheld::SyntaxErrors)
+        } else {
+            None
         }
-        let is_asked_otherwise = !files.module_options(file).keeps_type_errors_to_itself
-            && !loaded.is_excluded_by_project(file)
-            && files.hir(file).syntax_errors().next().is_none();
+    };
+    let requested = |file: FileId| {
+        let is_asked_otherwise = match withheld(file) {
+            Some(Withheld::LeftOut) => return Requested::Types,
+            Some(Withheld::OwnOptions | Withheld::ExcludedByProject | Withheld::SyntaxErrors) => {
+                false
+            }
+            None => true,
+        };
         let origin = loaded.origin(file);
         match checks_dependency_sources
             && is_asked_otherwise
@@ -125,8 +151,16 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
         .filter(|&file| files.module(file).is_read_by_every_task)
         .collect();
     let passes_left = AtomicUsize::new(usize::MAX);
+    let files_with_syntax_errors = AtomicU32::new(0);
     let work = FileWork {
         requested: &requested,
+        note_asked_for_less: Some(&|file| {
+            let is_checked_source = loaded.origin(file) == FileOrigin::ProgramSource
+                && roles.role(file) == FileRole::Checked;
+            if is_checked_source && withheld(file) == Some(Withheld::SyntaxErrors) {
+                files_with_syntax_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
         after_file: Some(&|checker, file, parts| {
             if let Some(slot) = slots[file.idx()]
                 && let Some(product) = lower(checker, file, parts)
@@ -232,6 +266,7 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
             .program_origins()
             .apply_effects_to_check(diagnostics, checks_dependency_sources),
         incomplete,
+        files_with_syntax_errors: files_with_syntax_errors.into_inner(),
         #[cfg(test)]
         rounds: report.rounds,
     }

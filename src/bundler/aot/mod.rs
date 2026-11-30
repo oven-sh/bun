@@ -20,6 +20,7 @@ pub mod testing;
 use crate::bundle_v2::{BundleV2, FileMap, JSBundlerPlugin, dispatch};
 use crate::{EventLoop, OutputFile, Transpiler};
 use bun_aot::BuildFailed;
+use bun_aot::compile::TypeCheck;
 use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetImageForm};
 use bun_aot::module_list::ModuleList;
 use bun_aot::report::SourceTexts;
@@ -105,6 +106,7 @@ pub struct AotBuild {
     pub path_aliases: Vec<PathAlias>,
     pub texts: SourceTexts,
     pub statistics: Statistics,
+    pub type_check: TypeCheck,
     /// For a build that writes a metafile.
     pub modules: Option<ModuleList>,
 }
@@ -113,6 +115,7 @@ pub struct AotBuildFailure {
     pub stage: Option<Stage>,
     pub is_internal_error: bool,
     pub statistics: Statistics,
+    pub type_check: TypeCheck,
 }
 
 pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailure> {
@@ -158,6 +161,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             stage: None,
             is_internal_error: false,
             statistics: Statistics::default(),
+            type_check: TypeCheck::default(),
         });
     };
     transpiler.options.root_dir = Box::from(&options.paths.root_directory[..]);
@@ -314,10 +318,12 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             stage,
             is_internal_error,
             statistics,
+            type_check,
         }) => Err(AotBuildFailure {
             stage: Some(stage),
             is_internal_error,
             statistics,
+            type_check,
         }),
     }
 }

@@ -439,6 +439,7 @@ mod tests {
             stage: Stage::LinkAndEmit,
             is_internal_error,
             statistics,
+            type_check: Default::default(),
             compilation: None,
         }
     }

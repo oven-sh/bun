@@ -95,6 +95,7 @@ pub(crate) fn finish_build(
     let Compilation {
         engine,
         summary,
+        type_check,
         starts_workers_from_unseen_code,
         names_of_worker_files: _,
         names_followed: _,
@@ -134,6 +135,7 @@ pub(crate) fn finish_build(
         path_aliases: Vec::new(),
         texts,
         statistics,
+        type_check,
         modules,
     }
 }

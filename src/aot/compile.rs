@@ -26,13 +26,17 @@ mod summary;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod type_check;
 
 #[cfg(test)]
 pub(crate) use self::lower_stage::collect_file_inputs;
 #[cfg(test)]
 pub use self::paths::{EntryPointPaths, FolderPaths, FollowedName};
+#[cfg(test)]
+pub use self::type_check::TypeCheck;
 #[cfg(not(test))]
-pub use bun_aot_interface::compile::{EntryPointPaths, FolderPaths, FollowedName};
+pub use bun_aot_interface::compile::{EntryPointPaths, FolderPaths, FollowedName, TypeCheck};
 
 use self::load_stage::AssetReads;
 use self::module_list::ListedModules;
@@ -98,6 +102,7 @@ pub struct LinkedProgram {
 pub struct Compilation {
     pub engine: EngineResult,
     pub summary: ProgramSummary,
+    pub type_check: TypeCheck,
     #[cfg(not(test))]
     pub(crate) started_workers: StartedWorkers,
     #[cfg(not(test))]
@@ -134,6 +139,7 @@ pub struct BuildFailed {
     pub stage: Stage,
     pub is_internal_error: bool,
     pub statistics: Statistics,
+    pub type_check: TypeCheck,
     pub compilation: Option<Box<Compilation>>,
 }
 
@@ -143,6 +149,7 @@ impl fmt::Debug for BuildFailed {
             .debug_struct("BuildFailed")
             .field("stage", &self.stage)
             .field("is_internal_error", &self.is_internal_error)
+            .field("type_check", &self.type_check)
             .field("has_compilation", &self.compilation.is_some())
             .finish_non_exhaustive()
     }
@@ -159,6 +166,7 @@ pub(crate) struct Build<'a> {
     pub(crate) diagnostics: Diagnostics,
     clock: StageClock,
     statistics: Statistics,
+    type_check: TypeCheck,
     retired_sessions: Vec<Session>,
     leftovers: Vec<Leftovers>,
     paths_of_modules_without_bodies: Vec<(usize, Vec<u8>)>,
@@ -400,7 +408,8 @@ pub fn compile(
                 stage: Stage::Any,
                 message: rejected.sentence,
             });
-            return Err(fail(Stage::Any, diagnostics, Statistics::default(), log));
+            let (statistics, type_check) = (Statistics::default(), TypeCheck::default());
+            return Err(fail(Stage::Any, diagnostics, statistics, type_check, log));
         }
     };
     let caches = ThreadCaches::default();
@@ -439,9 +448,11 @@ pub fn compile(
     #[cfg(not(test))]
     let holds_source_paths = output.holds_source_paths;
     let (_, summary) = output.into_parts(statistics.clone(), Some(&engine));
+    let type_check = build.type_check;
     let compilation = Compilation {
         engine,
         summary,
+        type_check,
         #[cfg(not(test))]
         started_workers,
         #[cfg(not(test))]
@@ -455,6 +466,7 @@ pub fn compile(
             stage: Stage::Any,
             is_internal_error,
             statistics,
+            type_check,
             compilation: Some(Box::new(compilation)),
         }),
     }
@@ -464,6 +476,7 @@ fn fail(
     stage: Stage,
     diagnostics: Diagnostics,
     statistics: Statistics,
+    type_check: TypeCheck,
     log: &mut Log,
 ) -> BuildFailed {
     let is_internal_error = diagnostics.has_internal_errors();
@@ -472,6 +485,7 @@ fn fail(
         stage,
         is_internal_error,
         statistics,
+        type_check,
         compilation: None,
     }
 }
@@ -500,6 +514,7 @@ impl<'a> Build<'a> {
             diagnostics: Diagnostics::new(),
             clock: StageClock::new(),
             statistics: Statistics::default(),
+            type_check: TypeCheck::default(),
             retired_sessions: Vec::new(),
             leftovers: Vec::new(),
             paths_of_modules_without_bodies: Vec::new(),
@@ -850,7 +865,10 @@ impl<'a> Build<'a> {
                 self.diagnostics.write_to(log);
                 Ok((value, self.statistics))
             }
-            Err(stage) => Err(fail(stage, self.diagnostics, self.statistics, log)),
+            Err(stage) => {
+                let (statistics, type_check) = (self.statistics, self.type_check);
+                Err(fail(stage, self.diagnostics, statistics, type_check, log))
+            }
         }
     }
 }

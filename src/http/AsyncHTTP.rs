@@ -51,16 +51,11 @@ struct OriginalClientState<'a> {
     unix_socket_path: &'a [u8],
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue(AsyncHTTP, .next)`.
-// Only implemented for the lifetime-erased form — the queue is heterogeneous
-// over borrow scopes and `next` is always stored as `Link<AsyncHTTP<'static>>`.
-unsafe impl bun_threading::Linked for AsyncHTTP<'static> {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(AsyncHTTP<'static>, next: bun_threading::Link<Self>);
+
+// SAFETY: what belongs to the HTTP thread is `None` outside an attempt, `signals` point to atomics, and
+// callbacks are registered for that thread.
+unsafe impl Send for AsyncHTTP<'static> {}
 
 pub(crate) static ACTIVE_REQUESTS_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static MAX_SIMULTANEOUS_REQUESTS: AtomicUsize = AtomicUsize::new(256);
@@ -179,6 +174,7 @@ fn make_client<'a>(
         compressed_request_body: Vec::new(),
         compressed_body_len: 0,
         pool: crate::PoolOptions::default(),
+        tracing: None,
     }
 }
 
@@ -608,6 +604,12 @@ impl InFlightRequest {
         self.custom_ssl_ctx = None;
 
         let was_active = !core::mem::replace(&mut self.state.flags.left_transport, true);
+        if was_active {
+            self.trace_request_stage();
+            if self.state.fail.is_none() {
+                self.trace(|_| crate::request_trace::Event::ResponseEnd);
+            }
+        }
         if self.state.fail.is_none() && self.state.has_pending_compressed() {
             if was_active {
                 self.release_request_body();
@@ -645,7 +647,7 @@ impl InFlightRequest {
         self.compressed_request_body = Vec::new();
     }
 
-    fn hold(self) {
+    pub(crate) fn hold(self) {
         let held_bodies = &mut crate::http_thread().held_bodies;
         bun_core::handle_oom(held_bodies.put_no_clobber(self.async_http_id, self));
     }
@@ -657,6 +659,9 @@ impl InFlightRequest {
 
     /// For a request from [`Self::take_held`].
     pub(crate) fn resume_held(mut self) {
+        if self.state.flags.is_waiting_for_headers {
+            return self.resume_redirect();
+        }
         match self.pump_held_body() {
             Ok(true) => self.finish(),
             Ok(false) => self.hold(),

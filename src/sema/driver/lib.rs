@@ -37,8 +37,9 @@ use bun_sema::hir::{self, FileKind};
 use bun_sema::json::Json;
 use bun_sema::messages;
 use bun_sema::program::{
-    COMPARE_PATHS_CASE_SENSITIVE, FileId, Files, GlobalName, Run,
-    declaration_emit_output_file_path, has_libraries, own_emit_output_file_path,
+    AfterBuild, COMPARE_PATHS_CASE_SENSITIVE, FileId, Files, GlobalName, Run,
+    declaration_emit_output_file_path, find_automatic_types, find_libraries, has_libraries,
+    own_emit_output_file_path,
 };
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
@@ -54,7 +55,7 @@ use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema::verify::verify_project_references;
 use bun_threading::Guarded;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -131,18 +132,19 @@ impl ThreadCaches {
 /// The allocator retains a thread's free pages for that thread, and only that thread can release them. Each thread of
 /// `pool` does so when it's next idle, like the bundler's `ThreadPool::drop`.
 fn release_free_pages_of(pool: &bun_threading::ThreadPool) {
-    use bun_threading::thread_pool::{Node, Task};
-    unsafe fn release(task: *mut Task) {
-        // SAFETY: `task` was allocated below and queued once.
-        drop(unsafe { bun_core::heap::take(task) });
-        bun_core::Global::mimalloc_cleanup(true);
+    use bun_threading::work_pool::{Batch, OwnedTask, Task};
+    #[derive(Default)]
+    struct Release {
+        task: Task,
     }
-    pool.push_idle_task_to_each_thread(|| {
-        bun_core::heap::into_raw(Box::new(Task {
-            node: Node::default(),
-            callback: release,
-        }))
-    });
+    bun_threading::intrusive_work_task!(Release, task);
+    impl OwnedTask for Release {
+        fn run(self: Box<Self>) {
+            drop(self);
+            bun_core::Global::mimalloc_cleanup(true);
+        }
+    }
+    pool.push_idle_task_to_each_thread(|| Batch::from_owned(Box::<Release>::default()));
 }
 
 /// The buffers of the parser and the binder
@@ -665,16 +667,17 @@ impl JoinableRegion {
     /// # Safety
     /// `region` is valid: the caller started the region, or `state` counts it.
     unsafe fn ask_idle_threads(self: &Arc<JoinableRegion>) {
-        use bun_threading::thread_pool::{Batch, Node, Task};
+        use bun_threading::thread_pool::{Batch, Task};
         #[repr(C)]
         struct Helper {
             task: Task,
             region: Arc<JoinableRegion>,
         }
-        unsafe fn help(task: *mut Task) {
-            // SAFETY: the first field of a `Helper` allocated below, which is queued once.
-            let helper = unsafe { bun_core::heap::take(task.cast::<Helper>()) };
-            helper.region.help();
+        bun_threading::intrusive_work_task!(Helper, task);
+        impl bun_threading::OwnedTask for Helper {
+            fn run(self: Box<Self>) {
+                self.region.help();
+            }
         }
         if self.helpers_left.load(Ordering::Relaxed) == 0 {
             return;
@@ -697,13 +700,10 @@ impl JoinableRegion {
         }
         let mut batch = Batch::default();
         for _ in 0..helpers {
-            let task = Task {
-                node: Node::default(),
-                callback: help,
-            };
-            let region = Arc::clone(self);
-            let helper = bun_core::heap::into_raw(Box::new(Helper { task, region }));
-            batch.push(Batch::from(helper.cast::<Task>()));
+            batch.push(Batch::from_owned(Box::new(Helper {
+                task: Task::default(),
+                region: Arc::clone(self),
+            })));
         }
         pool.schedule_all_at_once(batch);
     }
@@ -1586,10 +1586,6 @@ pub struct Report {
     /// `Options::writes_declaration_files`: each source file that a declaration file is emitted for, and the emitted
     /// text.
     pub declaration_files: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The files that `unwanted` of `check_named_files` has left out, by `tspath.Path`.
-    pub left_out: Vec<Vec<u8>>,
-    /// A type depends on the order of the check, so without `left_out` the `declaration_files` may be wrong.
-    pub needs_files_left_out: bool,
     pub load_time: Duration,
     pub check_time: Duration,
     /// `PlanOptions::times_files`: how long each checked file took, in no order. What one file is the first to ask about another
@@ -2712,7 +2708,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
 /// The scope of the files that a check is limited to.
 #[derive(Clone, Copy, PartialEq)]
 enum Extent {
-    /// They're in the project, or get added to it. The projects it references are built in full, or as far as they're read (`Output::pending`).
+    /// They're in the project, or get added to it. The projects it references are built in full.
     Project,
     /// They're in the project or in the projects it references, directly or indirectly, as files or configuration
     /// files. Among these projects, one without such a file is skipped unless a project with such a file references it,
@@ -2993,6 +2989,7 @@ fn check_project_of(
             target.checked_elsewhere,
             target.run,
             target.room_slot,
+            request.plan_options.reports_only_requested_paths,
         )
     } else {
         // All target its files were passed, so the whole project is checked, including files that nothing imports.
@@ -3011,7 +3008,6 @@ fn check_project_of(
             started,
             named,
             (is_elsewhere.as_ref()).map(|it| it as &dyn Fn(&[u8]) -> bool),
-            None,
             None,
             target.run,
             target.room_slot,
@@ -3237,19 +3233,8 @@ struct Emitted {
     /// The directories that contain the files, and all their ancestors, each with the projects that emitted into it.
     directories: ShardedMap<Vec<u8>, Guarded<Vec<usize>>>,
     has_files: AtomicBool,
-    /// By project: the number of projects built before it. `usize::MAX` if it isn't built. The lock of `Builds` orders
-    /// the accesses that `WithOutputs::sees` answers with true.
+    /// By project: the number of projects built before it. `usize::MAX` if it isn't built.
     built_after: Vec<AtomicUsize>,
-    /// By project: `Output::pending`.
-    pending: Vec<OnceLock<Arc<FxHashSet<Vec<u8>>>>>,
-}
-
-/// What a project leaves for the projects after it. Paths are `tspath.Path`s.
-#[derive(Clone, Default)]
-struct Output {
-    files: Vec<(Vec<u8>, Arc<Vec<u8>>)>,
-    /// The declaration files that a full build may emit and that no program has asked for yet.
-    pending: Arc<FxHashSet<Vec<u8>>>,
 }
 
 impl Emitted {
@@ -3261,25 +3246,20 @@ impl Emitted {
             built_after: (0..projects)
                 .map(|_| AtomicUsize::new(usize::MAX))
                 .collect(),
-            pending: (0..projects).map(|_| OnceLock::new()).collect(),
         }
     }
 
     /// Call once per project, before it counts as built.
-    fn add(&self, project: usize, Output { files, pending }: Output) {
+    fn add(&self, project: usize, files: Vec<(Vec<u8>, Arc<Vec<u8>>)>) {
         if !files.is_empty() {
             self.has_files.store(true, Ordering::Relaxed);
         }
         let mut directories: FxHashSet<Vec<u8>> = FxHashSet::default();
-        // The resolver only asks for a pending file if it finds the directory.
-        for path in files.iter().map(|it| &it.0).chain(pending.iter()) {
-            let mut directory = parent_directory(path);
+        for (path, text) in files {
+            let mut directory = parent_directory(&path);
             while directory.len() > 1 && directories.insert(directory.to_vec()) {
                 directory = parent_directory(directory);
             }
-        }
-        let _ = self.pending[project].set(pending);
-        for (path, text) in files {
             let per_project = self.files.insert_ref(path, Guarded::default());
             per_project.lock().push((project, text));
         }
@@ -3304,8 +3284,6 @@ struct WithOutputs<'h> {
     first_origin: usize,
     /// The earlier projects that it can't see and whose output it has requested. The answers it got are wrong.
     awaited: Guarded<Vec<usize>>,
-    /// The `Output::pending` files that it has requested, each with its project. The answers it got are wrong.
-    demanded: Guarded<FxHashSet<(usize, Vec<u8>)>>,
     /// `Host::take_unreadable`, for this project only. Others are read through `disk` at the same time.
     unreadable: Guarded<Vec<Vec<u8>>>,
     /// Number of projects being built now. The thread that builds this one loads and checks it, so it has a worker's
@@ -3358,14 +3336,7 @@ impl WithOutputs<'_> {
     fn file(&self, name: &[u8]) -> Option<(usize, Arc<Vec<u8>>)> {
         let mut buffer = path_buffer_pool::get();
         let path = to_path_in(name, self.disk.is_case_sensitive(), &mut buffer[..]);
-        let expected_from = self.expected.files.get(&*path);
-        self.wait_for(expected_from);
-        for &project in expected_from.into_iter().flatten() {
-            let pending = self.emitted.pending[project].get();
-            if self.sees(project) && pending.is_some_and(|it| it.contains(&*path)) {
-                self.demanded.lock().insert((project, path.to_vec()));
-            }
-        }
+        self.wait_for(self.expected.files.get(&*path));
         let per_project = self.emitted.files.get_ref(&*path)?.lock();
         let seen = per_project.iter().filter(|it| self.sees(it.0));
         seen.max_by_key(|it| it.0).cloned()
@@ -3537,6 +3508,7 @@ impl Drop for Dropped<'_> {
 /// files of its own, `tsc` checks nothing, so here all projects are reported (`Report::follows_references`).
 /// `named`: see `check_named_files` and `Extent`.
 /// `checked_elsewhere`: see `ProjectToCheck`.
+/// `may_infer_from_sources`: `root` may read the sources of the projects it references, which are then not built.
 fn check_with_references(
     host: &host::Disk,
     root: config::Project,
@@ -3547,6 +3519,7 @@ fn check_with_references(
     checked_elsewhere: Option<&FxHashSet<&[u8]>>,
     run: Option<&Run<'_>>,
     room_slot: Option<&RoomSlot<'_>>,
+    may_infer_from_sources: bool,
 ) -> Report {
     // Declared before any program's session, so it's dropped after them.
     let build_session = Dropped {
@@ -3586,10 +3559,10 @@ fn check_with_references(
         not_found,
         ..
     } = graph;
-    let reads_sources = request.plan_options.reads_sources_of_references && !request.build;
+    let always_reads_sources = request.plan_options.reads_sources_of_references && !request.build;
     // `buildOrClean`: "Circularity errors prevent any project from being built". A program that reads the sources of
     // what it references doesn't wait for a build, like that of `tsc -p`, which doesn't look for cycles.
-    if !errors.is_empty() && !reads_sources {
+    if !errors.is_empty() && !always_reads_sources {
         report.diagnostics.append(&mut errors);
         report.load_time = started.elapsed();
         return report;
@@ -3600,6 +3573,16 @@ fn check_with_references(
     };
     let root_index =
         (index_of.get(&*to_path(&root_config_path, is_case_sensitive))).and_then(|it| *it);
+    // The types in the sources are computed where a named file needs them, while a build checks every file.
+    let infers_from_sources = may_infer_from_sources
+        && !reports_references
+        && root_index.is_some_and(|root| {
+            let projects = projects.iter().map(|it| &it.project);
+            let (program, others) = (projects.clone().nth(root), projects.enumerate());
+            let others = others.filter(|it| it.0 != root).map(|it| it.1);
+            program.is_some_and(|it| sources_stand_for_outputs(host, request, &it.options, others))
+        });
+    let reads_sources = always_reads_sources || infers_from_sources;
     let about_references: Vec<Vec<ConfigError>> = (projects.iter())
         .map(|p| {
             (verify_project_references(&p.project, &resolved).chunk_by(|a, b| a.0 == b.0))
@@ -3733,20 +3716,14 @@ fn check_with_references(
         true => name,
         false => to_path(&name, false).into_owned(),
     };
-    // The path of each declaration file that the roots of a project may emit, with the path of the root.
-    let declaration_files_of = |index: usize| {
-        let sources = roots[index].iter().zip(&root_paths[index]);
-        let sources = sources.filter(move |(source, _)| {
-            writes_declaration_files(index) && output_declaration_file_name(source, None).is_some()
-        });
-        sources.map(move |(source, path)| (path_of(declaration_file_path(index, source)), path))
-    };
     let mut expected = Expected::default();
     for (index, sources) in roots.iter().enumerate().filter(|_| !reads_sources) {
-        for (output, _) in declaration_files_of(index) {
-            expected.add(output, index);
-        }
         for source in sources {
+            if writes_declaration_files(index)
+                && output_declaration_file_name(source, None).is_some()
+            {
+                expected.add(path_of(declaration_file_path(index, source)), index);
+            }
             if let Some(output) = js_file_path(index, source) {
                 expected.add(path_of(output), index);
             }
@@ -3789,67 +3766,7 @@ fn check_with_references(
         .zip(about_references)
         .map(|(referenced, about)| (referenced.project, about))
         .collect();
-    // A project that isn't reported only checks the sources of the declaration files that other programs read. The
-    // builds run in rounds: a program that asks for a pending file ends once it's loaded, and the next round emits the
-    // file. So `root` is loaded twice, which only pays if there are enough other files.
-    const MAX_ROOT_FILES_PER_OTHER_FILE: usize = 2;
-    let roots_of_root = root_index.map_or(0, |it| roots[it].len());
-    // What is emitted under `noEmitOnError` depends on the errors of every file.
-    let may_leave_files_out = |&index: &usize| {
-        let options = &options_of_projects[index];
-        Some(index) != root_index && (!options.no_emit_on_error || options.no_emit)
-    };
-    let others = (0..count).filter(may_leave_files_out);
-    let roots_of_others: usize = others.map(|it| roots[it].len()).sum();
-    let emits_on_demand = request.plan_options.reports_only_requested_paths
-        && !reports_references
-        && !reads_sources
-        // The trace tells which directories exist.
-        && !options_of_projects.iter().any(|it| it.trace_resolution)
-        && roots_of_root <= roots_of_others * MAX_ROOT_FILES_PER_OTHER_FILE;
-    let is_on_demand = |index: usize| emits_on_demand && may_leave_files_out(&index);
-    /// Every project emits all of its files, which ends a long chain of requests.
-    const LAST_ROUND: usize = 3;
-    // By project: the paths of the declaration files that are asked for.
-    let mut wanted: Vec<FxHashSet<Vec<u8>>> = vec![FxHashSet::default(); count];
-    let demanded: Guarded<FxHashSet<(usize, Vec<u8>)>> = Guarded::default();
-    // By project: `Report::needs_files_left_out`. The lock of `Builds` orders the accesses.
-    let needs_every_file: Vec<AtomicBool> = (0..count).map(|_| AtomicBool::new(false)).collect();
-    let times_of_unreported: Guarded<Vec<(Vec<u8>, Duration)>> = Guarded::default();
-    // By project: `None` until it's built from the final text of everything it reads.
-    let settled: Vec<Guarded<Option<Output>>> = (0..count).map(|_| Guarded::new(None)).collect();
-    let js_files_of = |index: usize| {
-        let no_text = Arc::new(Vec::new());
-        let outputs = roots[index].iter().filter_map(move |source| {
-            let output = js_file_path(index, source)?;
-            let text = match output.ends_with(b".json") {
-                true => Arc::new(host.read(source).unwrap_or_default().into_owned()),
-                false => Arc::clone(&no_text),
-            };
-            Some((path_of(output), text))
-        });
-        outputs.collect::<Vec<_>>()
-    };
-    let has_nothing_to_compute = |index: usize| {
-        is_on_demand(index)
-            && !(writes_declaration_files(index) && options_of_projects[index].emits_declarations)
-    };
-    // Nothing is asked of it yet, so no project waits for it.
-    let is_postponed_at_once = |round: &Round<'_>, index: usize| {
-        round.number == 0
-            && is_on_demand(index)
-            && !has_nothing_to_compute(index)
-            && !roots[index].is_empty()
-    };
-    let all_pending = |index: usize| Output {
-        files: js_files_of(index),
-        pending: Arc::new(declaration_files_of(index).map(|it| it.0).collect()),
-    };
-    struct Round<'a> {
-        number: usize,
-        emitted: Emitted,
-        wanted: &'a [FxHashSet<Vec<u8>>],
-    }
+    let emitted = Emitted::new(count);
     // Each program occupies memory for every declaration file it reaches, however few files the project lists. A
     // program that reads the sources of what it references has all of those files too.
     let max_concurrent = if reads_sources { 4usize } else { 16 };
@@ -3857,40 +3774,17 @@ fn check_with_references(
         .clamp(1, host.threads().max(1))
         .min(count.max(1));
     let built_now = (!reads_sources).then(|| AtomicUsize::new(0));
+    let needs_build = AtomicBool::new(false);
     // `built_before`: the number of projects built so far. `is_last`: every other project is already built. Returns
     // `Err` with the projects that have to be built first, besides the ones it references.
-    let build = |round: &Round<'_>,
-                 index: usize,
+    let build = |index: usize,
                  built_before: usize,
                  is_last: bool|
      -> Result<Option<Report>, Vec<usize>> {
-        let (emitted, wanted) = (&round.emitted, &round.wanted[index]);
-        let settle = |output: Output| {
-            if emits_on_demand {
-                *settled[index].lock() = Some(output.clone());
-            }
-            emitted.add(index, output);
-        };
-        let postpone = || {
-            if !is_postponed_at_once(round, index) {
-                emitted.add(index, all_pending(index));
-            }
-            Ok(None)
-        };
-        let earlier = settled[index].lock().take();
-        let is_enough = |it: &Output| match round.number < LAST_ROUND {
-            true => it.pending.is_disjoint(wanted),
-            false => it.pending.is_empty(),
-        };
-        if let Some(earlier) = earlier.filter(is_enough) {
-            settle(earlier);
-            return Ok(None);
-        }
         let (mut project, mut about_references) = inputs[index].clone();
         if project.files.is_empty() && project.has_references {
             // `upToDateStatusTypeSolution`: there's no program. `buildProject` reports each of
             // `GetConfigFileParsingDiagnostics` as it comes.
-            settle(Output::default());
             let errors = project.errors.iter().filter(|e| !e.is_about_options);
             let mut last = None;
             let diagnostics: Vec<Diagnostic> = errors
@@ -3904,14 +3798,6 @@ fn check_with_references(
             }));
         }
         if is_excluded[index] {
-            settle(Output::default());
-            return Ok(None);
-        }
-        if has_nothing_to_compute(index) {
-            settle(Output {
-                files: js_files_of(index),
-                pending: Arc::default(),
-            });
             return Ok(None);
         }
         project.errors.append(&mut about_references);
@@ -3930,24 +3816,16 @@ fn check_with_references(
         }
         let host = WithOutputs {
             disk: host,
-            emitted,
+            emitted: &emitted,
             expected: &expected,
             index,
             built_before,
             first_origin,
             awaited: Guarded::new(Vec::new()),
-            demanded: Guarded::default(),
             unreadable: Guarded::new(Vec::new()),
             built_now: built_now.as_ref(),
             is_last_program: is_last && ends_the_process,
         };
-        // Nothing is asked of it yet, or what it reads isn't final. It's only loaded, to learn what it asks for.
-        let is_early = emits_on_demand
-            && (is_postponed_at_once(round, index)
-                || (0..index).any(|it| host.sees(it) && settled[it].lock().is_none()));
-        if is_early && (referenced.is_empty() || round.number + 1 == LAST_ROUND) {
-            return postpone();
-        }
         project.options.referenced_options = referenced
             .iter()
             .map(|&i| options_of_projects[i].clone())
@@ -3961,6 +3839,20 @@ fn check_with_references(
             let outputs = referenced.iter().filter_map(|&i| outputs[i].clone());
             project.options.referenced_outputs = outputs.collect();
         }
+        if infers_from_sources {
+            let options = &mut project.options;
+            let beside_sources = referenced.iter().filter(|&&i| outputs[i].is_none());
+            let beside_sources =
+                beside_sources.map(|&i| parent_directory(&inputs[i].0.config_path));
+            (options.referenced_outputs)
+                .extend(beside_sources.map(|it| (it.to_vec(), it.to_vec())));
+            for it in &mut options.referenced_options {
+                it.referenced_outputs
+                    .clone_from(&options.referenced_outputs);
+                let conditions = request.conditions.iter().map(|it| it.to_vec());
+                it.custom_conditions.extend(conditions);
+            }
+        }
         let own: FxHashSet<&[u8]> = root_paths[index].iter().map(Vec::as_slice).collect();
         let is_owned_elsewhere = |path: &[u8]| {
             let mut per_project = project_files.sources.get(path).into_iter().flatten();
@@ -3969,6 +3861,19 @@ fn check_with_references(
                     || checked_elsewhere
                         .is_some_and(|checked_elsewhere| checked_elsewhere.contains(path)))
         };
+        if infers_from_sources {
+            let mut seen = own.clone();
+            let theirs = (referenced.iter()).flat_map(|&i| roots[i].iter().zip(&root_paths[i]));
+            let theirs = theirs.filter(|(_, path)| seen.insert(path.as_slice()));
+            let mut theirs: Vec<Vec<u8>> = theirs.map(|it| it.0.clone()).collect();
+            let options = project.options.for_parsing();
+            let unseen = find_files_others_cannot_see(&host, &theirs, options, &|_| false);
+            theirs.retain(|it| !unseen.contains(it) && host.is_file(it));
+            project.options.own_roots.get_or_insert(project.files.len());
+            project.options.first_root_for_references = Some(project.files.len());
+            project.files.extend(theirs);
+            project.options.files.clone_from(&project.files);
+        }
         let is_root = is_same_path(&project.config_path, &root_config_path, is_case_sensitive);
         project.options.is_build = reports_references || !is_root;
         project.options.build_info_file_name = project.get_build_info_file_name();
@@ -3983,16 +3888,10 @@ fn check_with_references(
             }
             _ => None,
         };
-        let is_postponed = || is_early || !host.demanded.lock().is_empty();
-        let mut unwanted: FxHashSet<&[u8]> = FxHashSet::default();
-        if is_on_demand(index)
-            && !is_early
-            && round.number < LAST_ROUND
-            && !needs_every_file[index].load(Ordering::Relaxed)
-        {
-            let others = declaration_files_of(index).filter(|it| !wanted.contains(&it.0));
-            unwanted.extend(others.map(|it| it.1.as_slice()));
-        }
+        let is_outdated = |files: &Files<'_>| {
+            needs_build.fetch_or(files.differs_after_build, Ordering::Relaxed);
+            files.differs_after_build || !host.awaited.lock().is_empty()
+        };
         let check = |run: Option<&Run<'_>>, room_slot: Option<&RoomSlot<'_>>| {
             check_named_files(
                 &host,
@@ -4002,8 +3901,7 @@ fn check_with_references(
                 Instant::now(),
                 named,
                 Some(&is_owned_elsewhere),
-                Some(&|| !host.awaited.lock().is_empty() || is_postponed()),
-                Some(&unwanted).filter(|it| !it.is_empty()),
+                Some(&is_outdated),
                 run,
                 room_slot,
             )
@@ -4019,34 +3917,25 @@ fn check_with_references(
             awaited.dedup();
             return Err(awaited);
         }
-        if is_postponed() {
-            demanded.lock().extend(host.demanded.lock().drain());
-            return postpone();
-        }
-        if request.plan_options.reports_only_requested_paths && !reports_references && !is_root {
-            (times_of_unreported.lock()).append(&mut checked.times_of_files);
-        }
-        if checked.needs_files_left_out {
-            needs_every_file[index].store(true, Ordering::Relaxed);
-            return Err(Vec::new());
-        }
-        let mut output = Output::default();
         // `HandleNoEmitOnError`
         if !(no_emit_on_error && !checked.diagnostics.is_empty()) && !reads_sources {
+            let mut files = Vec::new();
             for (source, emitted_text) in std::mem::take(&mut checked.declaration_files) {
                 let path = declaration_file_path(index, &source);
-                output.files.push((path_of(path), Arc::new(emitted_text)));
+                files.push((path_of(path), Arc::new(emitted_text)));
             }
-            output.files.extend(js_files_of(index));
+            let no_text = Arc::new(Vec::new());
+            for source in &roots[index] {
+                if let Some(output) = js_file_path(index, source) {
+                    let text = match output.ends_with(b".json") {
+                        true => Arc::new(host.disk.read(source).unwrap_or_default().into_owned()),
+                        false => Arc::clone(&no_text),
+                    };
+                    files.push((path_of(output), text));
+                }
+            }
+            emitted.add(index, files);
         }
-        if !checked.left_out.is_empty() {
-            let left_out: FxHashSet<&Vec<u8>> = checked.left_out.iter().collect();
-            let pending = declaration_files_of(index).filter(|it| left_out.contains(it.1));
-            output.pending = Arc::new(pending.map(|it| it.0).collect());
-            // `a.ts` and `a.tsx` both emit `a.d.ts`.
-            output.files.retain(|it| !output.pending.contains(&it.0));
-        }
-        settle(output);
         Ok(Some(checked))
     };
     // `buildOrClean`: a project is built as soon as the projects it references are.
@@ -4058,139 +3947,124 @@ fn check_with_references(
         waits_for: Vec<usize>,
         /// By project: the projects that wait for it.
         waiting: Vec<Vec<usize>>,
-        /// Number of projects built, plus one for all that are `is_postponed_at_once`.
+        /// Number of projects built.
         built: usize,
         /// Number of projects being built.
         running: usize,
         /// Number of projects that are neither built nor being built.
         left: usize,
     }
-    let reports: Vec<Guarded<Option<Report>>> = (0..count).map(|_| Guarded::new(None)).collect();
-    let build_all = |round: &Round<'_>| {
-        let emitted = &round.emitted;
-        // A chain of references is otherwise in memory one project at a time. A program that is only loaded takes about
-        // a third of the memory of one that is checked.
-        const MAX_LOADED_AT_ONCE: usize = 3;
-        let max_concurrent = match emits_on_demand && round.number == 0 {
-            true => max_concurrent.min(MAX_LOADED_AT_ONCE),
-            false => max_concurrent,
-        };
-        let (mut waiting, mut waits_for) = (vec![Vec::new(); count], vec![0; count]);
-        for (index, first) in up_stream.iter().enumerate() {
-            if is_postponed_at_once(round, index) {
-                emitted.add(index, all_pending(index));
-                emitted.built_after[index].store(0, Ordering::Relaxed);
-            }
-            for &it in first.iter().filter(|&&it| !is_postponed_at_once(round, it)) {
-                waiting[it].push(index);
-                waits_for[index] += 1;
-            }
+    let mut waiting = vec![Vec::new(); count];
+    for (index, first) in up_stream.iter().enumerate() {
+        for &it in first {
+            waiting[it].push(index);
         }
-        let builds = Guarded::new(Builds {
-            ready: (0..count).filter(|&it| waits_for[it] == 0).collect(),
-            waits_for,
-            waiting,
-            built: 1,
-            running: 0,
-            left: count,
-        });
-        // Projects that a thread is about to start count too.
-        let update_built_now = |state: &Builds| {
-            if let Some(built_now) = &built_now {
-                let projects = (state.running + state.ready.len()).min(max_concurrent);
-                built_now.store(projects, Ordering::Relaxed);
-            }
-        };
-        update_built_now(&builds.lock());
-        let project_built = bun_threading::Condvar::new();
-        let build_ready_projects = || {
-            let mut state = builds.lock();
-            loop {
-                // The first in build order.
-                let Some(index) = state.ready.pop_first() else {
-                    if state.left == 0 {
-                        return;
-                    }
-                    project_built.wait_guarded(&mut state);
-                    continue;
-                };
-                state.left -= 1;
-                state.running += 1;
-                let built_before = state.built;
-                let is_last = state.left == 0 && state.running == 1;
-                drop(state);
-                let has_scripts_elsewhere = |it: &Guarded<Option<Report>>| {
-                    (it.lock().as_ref()).is_some_and(|it| !it.scripts_elsewhere.is_empty())
-                };
-                let is_last = is_last && !reports.iter().any(has_scripts_elsewhere);
-                let built = build(round, index, built_before, is_last);
-                state = builds.lock();
-                let now = &mut *state;
-                now.running -= 1;
-                match built {
-                    Ok(report) => {
-                        if report.is_some() {
-                            *reports[index].lock() = report;
-                        }
-                        emitted.built_after[index].fetch_min(now.built, Ordering::Relaxed);
-                        now.built += 1;
-                        for it in std::mem::take(&mut now.waiting[index]) {
-                            now.waits_for[it] -= 1;
-                            if now.waits_for[it] == 0 {
-                                now.ready.insert(it);
-                            }
-                        }
-                    }
-                    Err(awaited) => {
-                        now.left += 1;
-                        let is_built = |it: usize| {
-                            emitted.built_after[it].load(Ordering::Relaxed) != usize::MAX
-                        };
-                        for it in awaited.into_iter().filter(|&it| !is_built(it)) {
-                            now.waiting[it].push(index);
-                            now.waits_for[index] += 1;
-                        }
-                        if now.waits_for[index] == 0 {
-                            now.ready.insert(index);
+    }
+    let builds = Guarded::new(Builds {
+        ready: (0..count).filter(|&it| up_stream[it].is_empty()).collect(),
+        waits_for: up_stream.iter().map(Vec::len).collect(),
+        waiting,
+        built: 0,
+        running: 0,
+        left: count,
+    });
+    // Projects that a thread is about to start count too.
+    let update_built_now = |state: &Builds| {
+        if let Some(built_now) = &built_now {
+            let projects = (state.running + state.ready.len()).min(max_concurrent);
+            built_now.store(projects, Ordering::Relaxed);
+        }
+    };
+    update_built_now(&builds.lock());
+    let project_built = bun_threading::Condvar::new();
+    let reports: Vec<Guarded<Option<Report>>> = (0..count).map(|_| Guarded::new(None)).collect();
+    let build_ready_projects = || {
+        let mut state = builds.lock();
+        loop {
+            // The first in build order.
+            let Some(index) = state.ready.pop_first() else {
+                if state.left == 0 {
+                    return;
+                }
+                project_built.wait_guarded(&mut state);
+                continue;
+            };
+            state.left -= 1;
+            state.running += 1;
+            let built_before = state.built;
+            let is_last = state.left == 0 && state.running == 1;
+            drop(state);
+            let has_scripts_elsewhere = |it: &Guarded<Option<Report>>| {
+                (it.lock().as_ref()).is_some_and(|it| !it.scripts_elsewhere.is_empty())
+            };
+            let is_last = is_last && !reports.iter().any(has_scripts_elsewhere);
+            let built = build(index, built_before, is_last);
+            state = builds.lock();
+            let now = &mut *state;
+            now.running -= 1;
+            match built {
+                Ok(report) => {
+                    *reports[index].lock() = report;
+                    emitted.built_after[index].store(now.built, Ordering::Relaxed);
+                    now.built += 1;
+                    for it in std::mem::take(&mut now.waiting[index]) {
+                        now.waits_for[it] -= 1;
+                        if now.waits_for[it] == 0 {
+                            now.ready.insert(it);
                         }
                     }
                 }
-                update_built_now(&state);
-                project_built.notify_all();
+                Err(awaited) => {
+                    now.left += 1;
+                    let is_built =
+                        |it: usize| emitted.built_after[it].load(Ordering::Relaxed) != usize::MAX;
+                    for it in awaited.into_iter().filter(|&it| !is_built(it)) {
+                        now.waiting[it].push(index);
+                        now.waits_for[index] += 1;
+                    }
+                    if now.waits_for[index] == 0 {
+                        now.ready.insert(index);
+                    }
+                }
             }
-        };
-        // A thread that loads and checks what it builds needs a worker's stack. The calling thread only has the stack it
-        // was given, so in that case it just waits.
-        std::thread::scope(|scope| {
-            let mut started = 0;
-            for _ in usize::from(built_now.is_none())..max_concurrent {
-                // If the thread can't be spawned, the others build its share.
-                let builder = std::thread::Builder::new()
-                    .stack_size(WORKER_STACK_SIZE as usize)
-                    .spawn_scoped(scope, || {
-                        // Same as a pool thread does when it starts, because the parsers check the stack.
-                        bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Check"));
-                        build_ready_projects();
-                    });
-                started += usize::from(builder.is_ok());
-            }
-            if built_now.is_none() || started == 0 {
-                build_ready_projects();
-            }
-        });
+            update_built_now(&state);
+            project_built.notify_all();
+        }
     };
-    for number in 0..=LAST_ROUND {
-        build_all(&Round {
-            number,
-            emitted: Emitted::new(count),
-            wanted: &wanted,
-        });
-        if !emits_on_demand || settled.iter().all(|it| it.lock().is_some()) {
-            break;
+    // A thread that loads and checks what it builds needs a worker's stack. The calling thread only has the stack it
+    // was given, so in that case it just waits.
+    std::thread::scope(|scope| {
+        let mut started = 0;
+        for _ in usize::from(built_now.is_none())..max_concurrent {
+            // If the thread can't be spawned, the others build its share.
+            let builder = std::thread::Builder::new()
+                .stack_size(WORKER_STACK_SIZE as usize)
+                .spawn_scoped(scope, || {
+                    // Same as a pool thread does when it starts, because the parsers check the stack.
+                    bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Check"));
+                    build_ready_projects();
+                });
+            started += usize::from(builder.is_ok());
         }
-        for (project, path) in demanded.lock().drain() {
-            wanted[project].insert(path);
+        if built_now.is_none() || started == 0 {
+            build_ready_projects();
         }
+    });
+    if needs_build.into_inner()
+        && let Some(root) = root_index
+    {
+        return check_with_references(
+            host,
+            inputs[root].0.clone(),
+            request,
+            report,
+            started,
+            named,
+            checked_elsewhere,
+            run,
+            room_slot,
+            false,
+        );
     }
     // `BuildTask.report`: project by project, in build order. What two projects report about a file that both include
     // appears twice.
@@ -4216,13 +4090,75 @@ fn check_with_references(
             report.projects_checked += usize::from(reports_references);
         }
     }
-    (report.times_of_files).append(&mut times_of_unreported.lock());
     report.follows_references = follows_references && named.is_none();
     report.load_time = started.elapsed().saturating_sub(report.check_time);
     if ends_the_process && report.scripts_elsewhere.is_empty() {
         build_session.before_the_process_ends.set(Some(host));
     }
     report
+}
+
+/// True if a program with the options `program` infers for the sources of `referenced` the types that their declaration
+/// files would have. The options for resolving imports are those of a file's own project anyway.
+fn sources_stand_for_outputs<'a>(
+    host: &dyn Host,
+    request: &Request,
+    program: &Options,
+    referenced: impl Iterator<Item = &'a config::Project>,
+) -> bool {
+    let flags = |it: &Options| {
+        [
+            it.strict_null_checks,
+            it.strict_function_types,
+            it.strict_bind_call_apply,
+            it.strict_builtin_iterator_return,
+            it.exact_optional_property_types,
+            it.no_unchecked_indexed_access,
+            it.no_implicit_any,
+            it.no_implicit_this,
+            it.use_unknown_in_catch_variables,
+            it.forbids_synthetic_default_imports,
+            it.lib_replacement,
+            it.resolves_like_node,
+        ]
+    };
+    let has_same_jsx = |it: &Options| {
+        program.jsx == it.jsx
+            && program.jsx_import_source == it.jsx_import_source
+            && program.jsx_factory == it.jsx_factory
+            && program.react_namespace == it.react_namespace
+    };
+    let directory = directory_of_libraries(request);
+    let (libraries, types) = (OnceCell::new(), OnceCell::new());
+    let mut included: Vec<&[Vec<u8>]> = vec![&program.libs];
+    referenced.filter(|it| !it.files.is_empty()).all(|it| {
+        let (files, it) = (&it.files, &it.options);
+        let is_read = |file: &Vec<u8>| {
+            !is_javascript(file)
+                && !file.ends_with(b".json")
+                && (!file.ends_with(b".tsx") || has_same_jsx(it))
+        };
+        let has_libraries = included.contains(&&it.libs[..])
+            || find_libraries(host, it, &directory)
+                .is_subset(libraries.get_or_init(|| find_libraries(host, program, &directory)));
+        included.push(&it.libs);
+        has_libraries
+            && flags(program) == flags(it)
+            && program.module_detection == it.module_detection
+            && !(it.no_lib || it.no_emit || it.no_emit_on_error || it.strips_internal_declarations)
+            && files.iter().all(is_read)
+            && (find_automatic_types(host, it).iter()).all(|it| {
+                it.is_some()
+                    && (types.get_or_init(|| find_automatic_types(host, program))).contains(it)
+            })
+    })
+}
+
+fn directory_of_libraries(request: &Request) -> Vec<u8> {
+    match request.libs {
+        Libs::Bundled(_) => host::BUNDLED_LIBS.to_vec(),
+        Libs::Directory(dir) => host::from_native(dir),
+    }
 }
 
 /// For what `tsc` has no command for: files that are passed as paths or found in a page, and that are checked in
@@ -4404,7 +4340,7 @@ pub fn check_project(
     started: Instant,
 ) -> Report {
     check_named_files(
-        host, project, request, report, started, None, None, None, None, None, None,
+        host, project, request, report, started, None, None, None, None, None,
     )
 }
 
@@ -4789,10 +4725,7 @@ fn check_named_files(
     named: Option<&[Vec<u8>]>,
     is_owned_elsewhere: Option<&dyn Fn(&[u8]) -> bool>,
     // Called once the program is loaded. True if it shouldn't be checked.
-    is_outdated: Option<&dyn Fn() -> bool>,
-    // The roots that are only checked if another source leads to them, because its declaration file may. Only
-    // `Report::declaration_files` is read. They're loaded, because any file can change the emitted text.
-    unwanted: Option<&FxHashSet<&[u8]>>,
+    is_outdated: Option<&dyn Fn(&Files<'_>) -> bool>,
     run: Option<&Run<'_>>,
     in_room: Option<&RoomSlot<'_>>,
 ) -> Report {
@@ -4850,10 +4783,7 @@ fn check_named_files(
         .filter(|error| error.is_about_options)
         .map(config_diagnostic)
         .collect();
-    project.options.lib_dir = match request.libs {
-        Libs::Bundled(_) => host::BUNDLED_LIBS.to_vec(),
-        Libs::Directory(dir) => host::from_native(dir),
-    };
+    project.options.lib_dir = directory_of_libraries(request);
     if request.plan_options.prefers_project_typescript_libs && !config_path.is_empty() {
         let installed = installed_typescript(host, &config_path);
         // By its real path, because a workspace's packages link to the same one.
@@ -4962,7 +4892,7 @@ fn check_named_files(
         &files_are_found,
     );
     host.loaded();
-    if is_outdated.is_some_and(|is_outdated| is_outdated()) {
+    if is_outdated.is_some_and(|is_outdated| is_outdated(&files)) {
         dropped.before_the_process_ends.set(None);
         return report;
     }
@@ -5100,7 +5030,8 @@ fn check_named_files(
         let cwd = host::from_native(request.cwd);
         let is_missing = |path: &[u8]| {
             is_among(named, &to_path(path, host.is_case_sensitive()))
-                && !program.files.by_path.contains(path)
+                && (program.files.by_path.get(path))
+                    .is_none_or(|it| program.files.after_build(it) == AfterBuild::Absent)
         };
         let paths = request.paths.iter();
         let paths = paths.map(|it| host::file_from_argument(host, &cwd, it));
@@ -5117,26 +5048,16 @@ fn check_named_files(
         let path = |f: FileId| program.files.modules[f.idx()].path.text;
         to_check.retain(|&f| !is_owned_elsewhere(path(f)));
     }
-    let mut first_left_out = None;
-    if let Some(unwanted) = unwanted {
-        let module = |file: FileId| &program.files.modules[file.idx()];
-        let wanted = to_check.iter().copied().filter(|&file| {
-            matches!(module(file).facts.kind, FileKind::Ts | FileKind::Tsx)
-                && !module(file).is_from_external_library
-                && !unwanted.contains(module(file).path.text)
-        });
-        let is_needed = program.files.reached_from(wanted.collect());
-        for file in to_check.extract_if(.., |file| !is_needed[file.idx()]) {
-            let rank = program.files.rank_of_file(file);
-            first_left_out = Some(rank.min(first_left_out.unwrap_or(rank)));
-            report.left_out.push(module(file).path.text.to_vec());
-        }
-    }
+    to_check.retain(|&file| program.files.after_build(file) != AfterBuild::Absent);
     let mut with_include_problems = Vec::new();
     if let Some(is_reached) = &is_reached {
         if request.plan_options.reports_only_requested_paths {
             with_include_problems = program.files.files_with_include_problems();
-            let is_left_out = |file: &FileId| !is_reached[file.idx()] && to_check.contains(file);
+            let is_left_out = |file: &FileId| {
+                !is_reached[file.idx()]
+                    && to_check.contains(file)
+                    && program.files.after_build(*file) == AfterBuild::Present
+            };
             with_include_problems.retain(is_left_out);
         }
         to_check.retain(|file| is_reached[file.idx()]);
@@ -5163,7 +5084,6 @@ fn check_named_files(
         explains_files,
         explain_files: &explain_files,
         lists_files_only,
-        first_left_out,
         about_options,
         always_reported,
         checking,
@@ -5189,8 +5109,6 @@ struct LoadedFiles<'a, 's> {
     explains_files: bool,
     explain_files: &'a dyn Fn(bool) -> Vec<Vec<u8>>,
     lists_files_only: bool,
-    /// `rank_of_file` of the first of `Report::left_out`.
-    first_left_out: Option<u32>,
     about_options: Vec<Diagnostic>,
     always_reported: usize,
     checking: Instant,
@@ -5213,7 +5131,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         explains_files,
         explain_files,
         lists_files_only,
-        first_left_out,
         mut about_options,
         always_reported,
         checking,
@@ -5400,8 +5317,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             times_of_files.lock().push((file, took));
         }
     };
-    // Read after the threads have joined.
-    let needs_files_left_out = AtomicBool::new(false);
     // Checks files outside the queue. Whatever the checker stores is dropped with it.
     let check_chunk = |files: &[FileId], expected: Requested| {
         let mut checker = new_checker(expected, None);
@@ -5418,9 +5333,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             if checker.take_ran_out_of_stack() {
                 incomplete.push(file);
             }
-        }
-        if first_left_out.is_some() && checker.closed_cycle_count() != 0 {
-            needs_files_left_out.store(true, Ordering::Relaxed);
         }
         deepest_stack.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
         queries.fetch_add(checker.work as usize, Ordering::Relaxed);
@@ -5505,10 +5417,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     // Which files are final, and the length of the final prefix in program order. The task that checks the next file
     // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_first_in_order`.
     let final_files = Guarded::new((vec![false; to_check.len()], 0usize));
-    // A file that is left out never becomes final.
-    let follows_file_left_out = |index: usize| {
-        first_left_out.is_some_and(|first| first < program.files.rank_of_file(to_check[index]))
-    };
     // Number of files that are final.
     let files_done = AtomicUsize::new(0);
     /// The driver's record of a file's last check.
@@ -5888,8 +5796,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let final_files = final_files.lock();
                     let (is_checked, next) = &*final_files;
                     checker.set_first_in_order(
-                        (*next..index).all(|before| is_checked[before])
-                            && !follows_file_left_out(index),
+                        (*next..index).all(|before| is_checked[before]),
                         is_first_in_component(index, &final_files),
                     );
                 }
@@ -6158,7 +6065,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let next = final_files.lock().1;
             let (mut lost, mut visits) = (lost.lock(), visits.lock());
             let at = lost.iter().position(|&file| file == next)?;
-            if !visits[next].can_recheck_early || follows_file_left_out(next) {
+            if !visits[next].can_recheck_early {
                 return None;
             }
             visits[next].rechecks += 1;
@@ -6386,9 +6293,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         session.set_readers_are_tasks(file_work.is_some());
         run_tasks(0, &all, expected, false);
         let mut again = std::mem::take(&mut *lost.lock());
-        if !again.is_empty() && first_left_out.is_some() {
-            needs_files_left_out.store(true, Ordering::Relaxed);
-        } else if !again.is_empty() {
+        if !again.is_empty() {
             again.shared_sort_unstable();
             run_tasks(1, &again, expected, true);
         }
@@ -6576,7 +6481,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let path_of = |file: FileId| program.files.module(file).file_name().to_vec();
     report.times_of_files = times.map(|(file, time)| (path_of(file), time)).collect();
     report.declaration_files = std::mem::take(&mut *declaration_files.lock());
-    report.needs_files_left_out = needs_files_left_out.into_inner();
     if let Some(room_slot) = in_room {
         room_slot.record_final_size(session.allocated_bytes());
     }

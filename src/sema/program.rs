@@ -20,6 +20,7 @@ mod retire;
 
 pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
+pub use self::code_imports::may_name_type_at_run_time;
 pub use self::code_load::CompileInputs;
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
@@ -742,6 +743,10 @@ pub struct Files<'s> {
     merged_exports: ArenaHashMap<'s, Sym, SymbolMap<'s>>,
     /// `symbol.Members` of a transient symbol.
     merged_members: ArenaHashMap<'s, Sym, SymbolMap<'s>>,
+    /// By file. Empty without `Options::first_root_for_references`.
+    after_build: &'s [AfterBuild],
+    /// A declaration that the program may not have after a build changes the meaning of another.
+    pub differs_after_build: bool,
     /// The files that declare one of `rejected_merges`. Filled by `link`.
     files_with_rejected_merges: ArenaHashSet<'s, FileId>,
     /// `symbol.Parent` of a transient symbol, where `mergeSymbolTable` has set it to a symbol of
@@ -3719,6 +3724,31 @@ pub fn has_libraries(host: &dyn Host, options: &Options, directory: &[u8]) -> bo
     files.all(|file| host.is_file(&file))
 }
 
+/// The libraries that `Options::libs` stand for, with the ones they refer to. Those that only list others are left out.
+pub fn find_libraries(host: &dyn Host, options: &Options, directory: &[u8]) -> FxHashSet<Vec<u8>> {
+    let mut found = FxHashSet::default();
+    let mut pending = options.libs.clone();
+    while let Some(lib) = pending.pop() {
+        let lib = lib_file_stem(&lib);
+        if found.insert(lib.to_vec()) {
+            pending.extend(libs_referenced_by(host, &lib_file_in(directory, lib)));
+        }
+    }
+    found.retain(|lib| !lib.is_empty() && lib != b"es6" && !lib.ends_with(b".full"));
+    found
+}
+
+/// What the entries of `compilerOptions.types` resolve to.
+pub fn find_automatic_types(host: &dyn Host, options: &Options) -> Vec<Option<Vec<u8>>> {
+    let resolving = Session::new();
+    let resolver = Resolver::new(&resolving, host, options);
+    let from = inside(&options.base_dir, INFERRED_TYPES_CONTAINING_FILE);
+    (automatic_type_directives(host, &resolver, options).iter())
+        .map(|name| resolver.resolve_type_reference_and_id(name, &from, ResolutionMode::None, None))
+        .map(|found| Some(found?.0))
+        .collect()
+}
+
 /// `GetLibFileName`: the `N` of the `lib.N.d.ts` that contains the library `lib`, a result of
 /// `lib_name`.
 fn lib_file_stem(lib: &[u8]) -> &[u8] {
@@ -5348,6 +5378,17 @@ fn implied_format_reason(
     }
 }
 
+/// Whether the program would have a file if it read the declaration files of the referenced projects.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AfterBuild {
+    Present,
+    /// By its declaration file.
+    Replaced,
+    /// A source refers to it, which its declaration file may not.
+    Unknown,
+    Absent,
+}
+
 /// `sourceFileMayBeEmitted`
 pub(crate) fn source_file_may_be_emitted(
     options: &Options,
@@ -5489,8 +5530,11 @@ fn output_path_errors(
         let mut pending: Vec<FileId> = own.filter_map(|it| by_path.get(it)).collect();
         let mut is_reached = vec![false; modules.len()];
         while let Some(file) = pending.pop() {
-            if !std::mem::replace(&mut is_reached[file.idx()], true) {
-                pending.extend(modules[file.idx()].edges);
+            let module = &modules[file.idx()];
+            if !std::mem::replace(&mut is_reached[file.idx()], true)
+                && !options.is_source_of_referenced_project(module.file_name())
+            {
+                pending.extend(module.edges);
             }
         }
         is_reached
@@ -7223,6 +7267,8 @@ impl<'s> Files<'s> {
             merged_members: map_in(arena),
             rejected_merges: ArenaVec::new_in(arena),
             augmentations_of_non_modules: ArenaVec::new_in(arena),
+            after_build: &[],
+            differs_after_build: false,
             files_with_rejected_merges: set_in(arena),
             circular_at_merge: ArenaVec::new_in(arena),
             resolved_at_merge: ArenaVec::new_in(arena),
@@ -7306,6 +7352,34 @@ impl<'s> Files<'s> {
         if let Some(at) = declaring.iter().position(|&file| Some(file) == of_compiler) {
             let libs_end = declaring.partition_point(|file| summaries[file.idx()].is_lib);
             declaring[libs_end..=at].rotate_right(1);
+        }
+        if let Some(first) = options.first_root_for_references {
+            let roots = starts[libs_end..roots_end].iter().zip(&root_of_start);
+            let own = roots.filter(|it| (*it.1 as usize) < first).map(|it| it.0);
+            let others = starts[..libs_end].iter().chain(&starts[roots_end..]);
+            let own: Vec<FileId> = own.chain(others).copied().collect();
+            let after_build = arena.alloc_slice_fill_copy(files.modules.len(), AfterBuild::Absent);
+            for reached in [AfterBuild::Unknown, AfterBuild::Present] {
+                let mut pending = own.clone();
+                while let Some(file) = pending.pop() {
+                    if after_build[file.idx()] <= reached {
+                        continue;
+                    }
+                    let module = files.module(file);
+                    let is_replaced = reached == AfterBuild::Present
+                        && module.facts.kind != FileKind::Declaration
+                        && options.is_source_of_referenced_project(module.file_name());
+                    after_build[file.idx()] = match is_replaced {
+                        true => AfterBuild::Replaced,
+                        false => reached,
+                    };
+                    if !is_replaced {
+                        pending.extend(summaries[file.idx()].edges.iter());
+                    }
+                }
+            }
+            files.after_build = after_build;
+            declaring.shared_sort_by_key(|&file| files.rank_after_build(file));
         }
         // A declaration that every file can see can refer to anything its file imports, so every file can reach those
         // files too.
@@ -8496,8 +8570,12 @@ impl<'s> Files<'s> {
         self.make_global_this_symbol();
         // `initializeChecker`: file by file, the declarations of scripts and the names under which
         // modules are globally visible; then the global augmentations of modules.
-        let passes =
-            (declaring.iter().map(|&id| (id, false))).chain(declaring.iter().map(|&id| (id, true)));
+        let ranks: Vec<&[FileId]> = declaring
+            .chunk_by(|&a, &b| self.rank_after_build(a) == self.rank_after_build(b))
+            .collect();
+        let passes = ranks.into_iter().flat_map(|files| {
+            (files.iter().map(|&id| (id, false))).chain(files.iter().map(|&id| (id, true)))
+        });
         for (id, augmentations) in passes {
             if Some(id) == last_resort {
                 continue;
@@ -9237,6 +9315,8 @@ impl<'s> Files<'s> {
 
     /// The two branches of `mergeSymbol` that report.
     fn reject_merge(&mut self, target: Sym, source: Sym) {
+        self.differs_after_build |=
+            self.after_build(source.file) >= AfterBuild::Unknown && target.file != source.file;
         let rejected_merge = RejectedMerge {
             target,
             source,
@@ -9246,6 +9326,39 @@ impl<'s> Files<'s> {
             source_parts: slice_in(&self.parts(source), self.arena),
         };
         self.rejected_merges.push(rejected_merge);
+    }
+
+    pub fn after_build(&self, file: FileId) -> AfterBuild {
+        let known = self.after_build.get(file.idx()).copied();
+        known.unwrap_or(AfterBuild::Present)
+    }
+
+    /// Declarations are merged in this order, so the file of a symbol is one of those that are most likely there.
+    fn rank_after_build(&self, file: FileId) -> AfterBuild {
+        self.after_build(file).max(AfterBuild::Replaced)
+    }
+
+    /// True if `file` doesn't see `symbol`, a global or an ambient module.
+    fn is_hidden_from(&self, file: FileId, symbol: Sym) -> bool {
+        self.after_build(symbol.file) == AfterBuild::Absent
+            && self.after_build(file) == AfterBuild::Present
+    }
+
+    /// See `differs_after_build`. Many packages add a member to an interface of TypeScript's libraries, as in
+    /// `Symbol.observable`, which only makes more code valid.
+    fn merge_differs_after_build(&self, target: Sym, source: Sym) -> bool {
+        let (there, added) = (self.after_build(target.file), self.after_build(source.file));
+        if added < AfterBuild::Unknown || target.file == source.file {
+            return false;
+        }
+        let has_a_type = SymFlags::VARIABLE
+            | SymFlags::FUNCTION
+            | SymFlags::METHOD
+            | SymFlags::PROPERTY
+            | SymFlags::ACCESSOR;
+        let adds_to_library = self.module(target.file).is_lib && !self.module(source.file).is_lib;
+        there < added && !adds_to_library
+            || (self.flags(target) & self.flags(source)).intersects(has_a_type)
     }
 
     /// True if `file` declares one of `rejected_merges`. There may be thousands of those, and every file queries this.
@@ -9273,6 +9386,7 @@ impl<'s> Files<'s> {
         if source == target || self.get_merged_symbol(source) == target {
             return target;
         }
+        self.differs_after_build |= self.merge_differs_after_build(target, source);
         let (target_flags, source_flags) = (self.flags(target), self.flags(source));
         let is_alias = self.is_non_local_alias(target);
         // "Assignment declarations are allowed to merge with variables, no matter what other flags they have."
@@ -10191,6 +10305,7 @@ impl<'s> Files<'s> {
             scope = s.parent;
         }
         let table_entry = self.globals.get(name).copied();
+        let table_entry = table_entry.filter(|&it| !self.is_hidden_from(file, it));
         if !is_looked_up(table_entry) {
             return Ok(None);
         }
@@ -10391,6 +10506,7 @@ impl<'s> Files<'s> {
         let resolved = importer.imports.get(&(spec, mode));
         if let Some(ambient) = self.try_find_ambient_module(spec)
             && (resolved.is_none() || !self.is_of_last_resort(ambient.file))
+            && !self.is_hidden_from(file, ambient)
         {
             return Some(ambient);
         }
@@ -10398,7 +10514,7 @@ impl<'s> Files<'s> {
             if self.ambient_patterns.is_empty() {
                 return None;
             }
-            let pattern = self.best_ambient_pattern(spec)?;
+            let pattern = self.best_ambient_pattern(file, spec)?;
             let augmented = self.pattern_augmentations.get(&spec).copied();
             Some(self.canonical(augmented.unwrap_or(pattern)))
         };
@@ -10421,21 +10537,22 @@ impl<'s> Files<'s> {
 
     /// `FindBestPatternMatch` over `c.patternAmbientModules`: the longest prefix wins, and on a tie the earliest
     /// pattern.
-    fn best_ambient_pattern(&self, spec: Atom) -> Option<Sym> {
+    fn best_ambient_pattern(&self, file: FileId, spec: Atom) -> Option<Sym> {
         let all = 0..self.ambient_patterns.len() as u32;
         let Some((ending_with_the_star, by_end)) = self.ambient_patterns_by_end.split_last() else {
-            return self.best_ambient_pattern_among(spec, all);
+            return self.best_ambient_pattern_among(file, spec, all);
         };
         let end = self.atoms.bytes(spec).last();
         let same_ending = end.map_or(&[][..], |&end| by_end[usize::from(end)]);
         let candidates = same_ending.iter().chain(*ending_with_the_star).copied();
-        self.best_ambient_pattern_among(spec, candidates)
+        self.best_ambient_pattern_among(file, spec, candidates)
     }
 
     /// `best_ambient_pattern`, when only the patterns at `candidates` can match. These are indexes into
     /// `ambient_patterns`, in any order.
     fn best_ambient_pattern_among(
         &self,
+        file: FileId,
         spec: Atom,
         candidates: impl Iterator<Item = u32>,
     ) -> Option<Sym> {
@@ -10443,11 +10560,12 @@ impl<'s> Files<'s> {
         // (prefix length, index in `ambient_patterns`)
         let mut best: Option<(usize, u32)> = None;
         for at in candidates {
-            let (prefix, suffix, _) = self.ambient_patterns[at as usize];
+            let (prefix, suffix, symbol) = self.ambient_patterns[at as usize];
             if best.is_none_or(|b| prefix.len() > b.0 || prefix.len() == b.0 && at < b.1)
                 && text.len() >= prefix.len() + suffix.len()
                 && text.starts_with(prefix)
                 && text.ends_with(suffix)
+                && !self.is_hidden_from(file, symbol)
             {
                 best = Some((prefix.len(), at));
             }

@@ -788,6 +788,9 @@ pub struct Options {
     /// and the files only they bring in, aren't the project's sources: nothing is emitted for them, so `rootDir` and
     /// `composite` don't apply to them. `None`: all of them belong to it.
     pub own_roots: Option<usize>,
+    /// The sources of the referenced projects stand for their declaration files. The root files from this index on are
+    /// only there for those sources, which use their globals.
+    pub first_root_for_references: Option<usize>,
     /// Root files that nothing outside them can see unless it names them. They keep their numbers and are read when a file
     /// names them.
     pub roots_read_when_named: FxHashSet<Vec<u8>>,
@@ -3806,6 +3809,9 @@ impl<'h> Resolver<'h> {
                 continue;
             }
             let relative = get_relative_path_from_directory(output_dir, path, is_case_sensitive);
+            if strings::contains(&relative, b"node_modules/") {
+                continue;
+            }
             let extension = known_extension(&relative);
             let sources: &[&[u8]] = match extension {
                 b".d.ts" => &[b".ts", b".tsx"],

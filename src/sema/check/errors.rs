@@ -13,7 +13,7 @@ use super::explain::{Explained, NOWHERE};
 use super::sink::{MAX_SERIALIZATION_LEVEL, NO_DIRECTIVE, held};
 use super::*;
 use crate::bind::{ClassOwner, Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, ScopeKind};
-use crate::program::SymbolTable;
+use crate::program::{AfterBuild, SymbolTable};
 use crate::util::{PositionSet, SharedSort};
 use bun_core::current_work;
 use bun_core::strings;
@@ -2490,6 +2490,8 @@ impl Files<'_> {
                         )
                         .map(|word| (word.as_bytes(), SpellingSuggestion::Word(word)));
                     let globals = files.globals.iter().copied();
+                    let globals =
+                        globals.filter(|it| files.after_build(it.1.file) != AfterBuild::Absent);
                     let suggestion = get_spelling_suggestion_for_name(
                         files,
                         text,

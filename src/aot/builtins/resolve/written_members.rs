@@ -19,7 +19,7 @@ use bun_sema::hir::{
     BinOp, CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, MemberKind, NodeData,
     PatId, PatKind, PropKey, PropKind, StmtKind,
 };
-use bun_sema::import_sites::{ImportSiteKind, find_values_of_parameter};
+use bun_sema::import_sites::{ImportSiteKind, find_values_passed_for};
 use bun_sema::util::{FxHashSet, SharedSort};
 use smallvec::{SmallVec, smallvec};
 use std::sync::OnceLock;
@@ -53,6 +53,21 @@ enum WrittenKey {
 }
 
 type WrittenKeys = SmallVec<[WrittenKey; 2]>;
+
+#[derive(Copy, Clone)]
+enum PlaceOfKeys {
+    Key(ExprId),
+    /// An object that is written out, whose own keys are asked for.
+    Object(ExprId),
+}
+
+#[derive(Default)]
+struct WalkOverKeys {
+    pending: SmallVec<[PlaceOfKeys; 4]>,
+    asked: FxHashSet<ExprId>,
+    objects_seen: FxHashSet<ExprId>,
+    keys: WrittenKeys,
+}
 
 struct NamesOfWriters {
     spy_on: BuiltinName,
@@ -637,6 +652,8 @@ impl Resolver<'_, '_> {
     fn is_mock_of_another_object(&self, mock: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut mock = hir.skip_type_assertions(mock);
+        // Twice as far each time, the variable at which the walk looks whether it came back.
+        let (mut marked, mut followed, mut next_mark) = (None, 0, 8);
         loop {
             match hir[mock].kind {
                 ExprKind::Call(call) => {
@@ -671,8 +688,15 @@ impl Resolver<'_, '_> {
                                 && bound.binding_stability(name) == BindingStability::Stable =>
                         {
                             let initializer = hir.skip_type_assertions(hir[declaration].init);
-                            if matches!(hir[initializer].kind, ExprKind::Ident(_)) {
+                            if marked == Some(name)
+                                || matches!(hir[initializer].kind, ExprKind::Ident(_))
+                            {
                                 return false;
+                            }
+                            followed += 1;
+                            if followed == next_mark {
+                                marked = Some(name);
+                                next_mark *= 2;
                             }
                             mock = initializer;
                         }
@@ -821,7 +845,14 @@ impl Resolver<'_, '_> {
     }
 
     fn find_written_keys(&self, key: ExprId) -> Option<WrittenKeys> {
-        self.find_written_keys_once(key, &mut SmallVec::new())
+        let mut walk = WalkOverKeys::default();
+        walk.pending.push(PlaceOfKeys::Key(key));
+        while let Some(place) = walk.pending.pop() {
+            if !self.step_to_keys(place, &mut walk) {
+                return None;
+            }
+        }
+        Some(walk.keys)
     }
 
     /// The names that an operand of a call spells, where every value that it may have is written in the program.
@@ -834,14 +865,20 @@ impl Resolver<'_, '_> {
         names.collect()
     }
 
-    fn find_written_keys_once(
-        &self,
-        key: ExprId,
-        asked: &mut SmallVec<[ExprId; 4]>,
-    ) -> Option<WrittenKeys> {
+    /// Returns whether `place` is known to write no other keys than it adds, with what it leaves to walk over.
+    fn step_to_keys(&self, place: PlaceOfKeys, walk: &mut WalkOverKeys) -> bool {
+        match place {
+            PlaceOfKeys::Key(key) => self.step_to_key(key, walk),
+            PlaceOfKeys::Object(object) => self.step_to_keys_of_object(object, walk),
+        }
+    }
+
+    fn step_to_key(&self, key: ExprId, walk: &mut WalkOverKeys) -> bool {
         let input = self.input;
         if let Some((_, symbol)) = self.symbol_that_key_is(key) {
-            return Some(smallvec![WrittenKey::Symbol(table::name_of_symbol(symbol))]);
+            walk.keys
+                .push(WrittenKey::Symbol(table::name_of_symbol(symbol)));
+            return true;
         }
         let written = key;
         let key = input.hir.skip_type_assertions(key);
@@ -861,36 +898,40 @@ impl Resolver<'_, '_> {
         if !passes_every_assertion(input.hir, written, None)
             || !passing.all(|value| passes_every_assertion(input.hir, written, value))
         {
-            return None;
+            return false;
         }
         if values.is_empty() {
-            let mut keys = WrittenKeys::new();
-            if asked.contains(&key) {
-                return Some(keys);
+            if !walk.asked.insert(key) {
+                return true;
             }
-            asked.push(key);
-            let passed = find_values_of_parameter(input.hir, input.bound, input.decisions, key);
+            let passed =
+                find_values_passed_for(input.hir, input.bound, input.decisions, key, &|name| {
+                    self.places_that_write(name)
+                });
             if let Some(passed) = passed {
-                for value in passed {
-                    keys.extend(self.find_written_keys_once(value, asked)?);
-                }
-                return Some(keys);
+                let passed = passed.into_iter().map(PlaceOfKeys::Key);
+                walk.pending.extend(passed);
+                return true;
             }
-            let object = self.find_object_whose_keys_are_walked(key)?;
-            return (self.push_keys_of_written_object(object, asked, &mut keys)).then_some(keys);
+            return match self.find_object_whose_keys_are_walked(key) {
+                Some(object) => {
+                    walk.pending.push(PlaceOfKeys::Object(object));
+                    true
+                }
+                None => false,
+            };
         }
-        let mut keys = WrittenKeys::new();
         for &value in values {
             match value {
-                Constant::String(text) => keys.push(WrittenKey::Text(text)),
+                Constant::String(text) => walk.keys.push(WrittenKey::Text(text)),
                 Constant::Number(_)
                 | Constant::Undefined
                 | Constant::Null
                 | Constant::Boolean(_)
-                | Constant::BigInt(_) => return None,
+                | Constant::BigInt(_) => return false,
             }
         }
-        Some(keys)
+        true
     }
 
     fn find_declaration_behind(&self, name: ExprId) -> (Option<FnId>, Option<ClassId>) {
@@ -919,16 +960,16 @@ impl Resolver<'_, '_> {
         }
     }
 
-    fn push_values_returned_by(&self, function: FnId, values: &mut SmallVec<[ExprId; 4]>) {
+    fn push_values_returned_by(&self, function: FnId, values: &mut SmallVec<[PlaceOfKeys; 4]>) {
         let hir = self.input.hir;
         match hir[function].body {
-            FnBody::Expr(value) => values.push(value),
+            FnBody::Expr(value) => values.push(PlaceOfKeys::Object(value)),
             FnBody::Block(statements) => {
                 for statement in hir.ids(statements) {
                     if let StmtKind::Return(value) = hir[statement].kind
                         && value.is_some()
                     {
-                        values.push(value);
+                        values.push(PlaceOfKeys::Object(value));
                     }
                 }
             }
@@ -936,86 +977,71 @@ impl Resolver<'_, '_> {
         }
     }
 
-    fn push_keys_of_written_object(
-        &self,
-        object: ExprId,
-        asked: &mut SmallVec<[ExprId; 4]>,
-        keys: &mut WrittenKeys,
-    ) -> bool {
+    fn step_to_keys_of_object(&self, object: ExprId, walk: &mut WalkOverKeys) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        let mut knows_all = true;
-        let mut seen: SmallVec<[ExprId; 4]> = SmallVec::new();
-        let mut pending: SmallVec<[ExprId; 4]> = smallvec![object];
-        while let Some(object) = pending.pop() {
-            let object = hir.skip_type_assertions(object);
-            if seen.contains(&object) {
-                continue;
-            }
-            seen.push(object);
-            match hir[object].kind {
-                ExprKind::Object(properties) => {
-                    for property in properties.iter() {
-                        let property = &hir[property];
-                        match property.key {
-                            PropKey::Name(name) => keys.push(WrittenKey::Text(name)),
-                            PropKey::Computed(key) => {
-                                match self.find_written_keys_once(key, asked) {
-                                    Some(computed) => keys.extend(computed),
-                                    None => knows_all = false,
-                                }
-                            }
-                            PropKey::None if property.kind == PropKind::Spread => {
-                                pending.push(property.value);
-                            }
-                            PropKey::None | PropKey::Private(_) => {}
-                        }
-                    }
-                }
-                ExprKind::Ident(_) => {
-                    knows_all = false;
-                    if let Binding::Symbol(symbol) = bound.binding(object)
-                        && self.is_stable(symbol)
-                        && let BindingInitializer::Expression(initializer) =
-                            bound.binding_initializer(hir, symbol)
-                    {
-                        pending.push(initializer);
-                    }
-                }
-                ExprKind::Call(call) => match self.find_function_run_by(hir[call].callee) {
-                    Some(BuiltinId::ObjectGetOwnPropertyDescriptors) => {
-                        pending.extend(hir.ids(hir[call].args).next());
-                    }
-                    Some(function) if hands_first_operand_on(function) => {
-                        pending.extend(hir.ids(hir[call].args).next());
-                    }
-                    Some(_) => knows_all = false,
-                    None => {
-                        knows_all = false;
-                        if let (Some(function), _) = self.find_declaration_behind(hir[call].callee)
-                        {
-                            self.push_values_returned_by(function, &mut pending);
-                        }
-                    }
-                },
-                ExprKind::New(call) => {
-                    knows_all = false;
-                    if let (_, Some(class)) = self.find_declaration_behind(hir[call].callee) {
-                        let members = hir[class].members.iter().map(|it| hir[it]);
-                        keys.extend(members.filter_map(|it| match it.key {
-                            PropKey::Name(name)
-                                if it.kind == MemberKind::Property
-                                    && !it.flags.contains(Flags::STATIC) =>
-                            {
-                                Some(WrittenKey::Text(name))
-                            }
-                            _ => None,
-                        }));
-                    }
-                }
-                _ => knows_all = false,
-            }
+        let object = hir.skip_type_assertions(object);
+        if !walk.objects_seen.insert(object) {
+            return true;
         }
-        knows_all
+        match hir[object].kind {
+            ExprKind::Object(properties) => {
+                for property in properties.iter() {
+                    let property = &hir[property];
+                    match property.key {
+                        PropKey::Name(name) => walk.keys.push(WrittenKey::Text(name)),
+                        PropKey::Computed(key) => walk.pending.push(PlaceOfKeys::Key(key)),
+                        PropKey::None if property.kind == PropKind::Spread => {
+                            walk.pending.push(PlaceOfKeys::Object(property.value));
+                        }
+                        PropKey::None | PropKey::Private(_) => {}
+                    }
+                }
+                true
+            }
+            ExprKind::Ident(_) => {
+                if let Binding::Symbol(symbol) = bound.binding(object)
+                    && self.is_stable(symbol)
+                    && let BindingInitializer::Expression(initializer) =
+                        bound.binding_initializer(hir, symbol)
+                {
+                    walk.pending.push(PlaceOfKeys::Object(initializer));
+                }
+                false
+            }
+            ExprKind::Call(call) => match self.find_function_run_by(hir[call].callee) {
+                Some(function)
+                    if function == BuiltinId::ObjectGetOwnPropertyDescriptors
+                        || hands_first_operand_on(function) =>
+                {
+                    let first = hir.ids(hir[call].args).next();
+                    walk.pending.extend(first.map(PlaceOfKeys::Object));
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    if let (Some(function), _) = self.find_declaration_behind(hir[call].callee) {
+                        self.push_values_returned_by(function, &mut walk.pending);
+                    }
+                    false
+                }
+            },
+            ExprKind::New(call) => {
+                if let (_, Some(class)) = self.find_declaration_behind(hir[call].callee) {
+                    let members = hir[class].members.iter().map(|it| hir[it]);
+                    walk.keys.extend(members.filter_map(|it| match it.key {
+                        PropKey::Name(name)
+                            if it.kind == MemberKind::Property
+                                && !it.flags.contains(Flags::STATIC) =>
+                        {
+                            Some(WrittenKey::Text(name))
+                        }
+                        _ => None,
+                    }));
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     fn note_written_key(
@@ -1063,8 +1089,13 @@ impl Resolver<'_, '_> {
     }
 
     fn note_keys_of_operand(&self, holders: &[BuiltinId], source: ExprId, found: &mut WritesFound) {
-        let mut keys = WrittenKeys::new();
-        let knows_all = self.push_keys_of_written_object(source, &mut SmallVec::new(), &mut keys);
+        let mut walk = WalkOverKeys::default();
+        walk.pending.push(PlaceOfKeys::Object(source));
+        let mut knows_all = true;
+        while let Some(place) = walk.pending.pop() {
+            knows_all &= self.step_to_keys(place, &mut walk);
+        }
+        let keys = walk.keys;
         for &holder in holders {
             for &key in &keys {
                 self.note_written_key(holder, key, WriteRuns::Always, found);

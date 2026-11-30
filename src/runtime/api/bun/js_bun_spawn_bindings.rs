@@ -1,7 +1,6 @@
 use core::cell::Cell;
 use core::ffi::c_char;
 use core::ptr::NonNull;
-use std::io::Write as _;
 
 use crate::ipc as IPC;
 #[cfg(not(windows))]
@@ -26,7 +25,7 @@ use bun_sys::{self as sys, SignalCode};
 use crate::api::bun_process::ExtraPipe;
 #[cfg(not(windows))]
 use crate::api::bun_process::SpawnResultExt as _;
-use crate::api::bun_process::{self as spawn, Process, Rusage, SpawnOptions};
+use crate::api::bun_process::{self as spawn, Rusage, SpawnOptions};
 // User-facing JS `Stdio` enum (extract/as_spawn_option/is_piped).
 use crate::api::bun_spawn::stdio::{self, Stdio};
 use crate::api::bun_subprocess::subprocess_pipe_reader::PipeReader;
@@ -219,7 +218,7 @@ fn get_argv(
                 .throw());
         }
 
-        let owned = arg.to_owned_slice_z();
+        let owned = ZBox::from_bytes(arg.to_utf8().slice());
         if is_batch_file && bun_which::batch_arg_has_cmd_metachars(owned.as_bytes()) {
             return Err(global_this
                 .err(
@@ -311,15 +310,18 @@ struct ReportUnwatchedExit(bun_ptr::BackRef<SubprocessT<'static>>);
 
 impl Drop for ReportUnwatchedExit {
     fn drop(&mut self) {
-        let process = self.0.process.this_ptr();
+        let process = &self.0.process;
+        let mut rusage = bun_core::ffi::zeroed::<Rusage>();
         if let Some(status) = process.status() {
             // process has already exited, we called wait4(), but we did not call onProcessExit()
-            Process::on_exit(process, status.clone(), &bun_core::ffi::zeroed::<Rusage>());
+            process.on_exit(status.clone()).dispatch(&rusage);
         } else {
             // It has exited and only wait4() is left to call, or it is running: then it is tried once more to watch
             // it, and failing that it is ended and reaped.
             // https://cs.github.com/libuv/libuv/blob/b00d1bd225b602570baee82a6152eaa823a84fa6/src/unix/process.c#L1007
-            Process::wait(process, false);
+            if let Some(exit) = process.wait(false, &mut rusage) {
+                exit.dispatch(&rusage);
+            }
         }
     }
 }
@@ -564,12 +566,7 @@ fn spawn_maybe_sync(
                         .throw_invalid_arguments(format_args!("env must be an object")));
                 };
 
-                // `JSObject` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-                // centralised non-null-ZST deref proof.
-                let (object, lines) = (
-                    JSObject::opaque_ref(object),
-                    env_override.insert(Vec::new()),
-                );
+                let lines = env_override.insert(Vec::new());
                 path = append_envp_from_js(cx.global(), object, lines)?;
             }
 
@@ -1159,7 +1156,7 @@ fn spawn_maybe_sync(
         // tear down unstarted `PipeReader`s (whose `deinit()` asserts
         // `isDone()`).
         stdin: JsCell::new(Writable::Ignore),
-        stdin_sink_ref: JsCell::new(None),
+        stdin_sink_ref: Cell::new(None),
         stdout: JsCell::new(Readable::Ignore),
         stderr: JsCell::new(Readable::Ignore),
         ref_count: bun_ptr::RefCount::init(),
@@ -1192,10 +1189,9 @@ fn spawn_maybe_sync(
         exited_due_to_maxbuf: Cell::new(None),
     });
     let subprocess_ptr = subprocess_ref.as_ptr();
-    // SAFETY: `subprocess_ref`, and then the wrapper that takes it, outlive this borrow.
-    let subprocess = unsafe { &*subprocess_ptr };
+    let subprocess = &*subprocess_ref;
     #[cfg(windows)]
-    SubprocessT::record_stdio_pipe_ownership(subprocess_ptr);
+    subprocess_ref.record_stdio_pipe_ownership();
     let subprocess_nn = subprocess_ref.as_non_null();
 
     // Address-dependent fields, filled now that `subprocess` has a stable address.
@@ -1216,7 +1212,6 @@ fn spawn_maybe_sync(
             subprocess.ipc_data.set(Some(IPC::SendQueue::new(
                 ipc_mode,
                 subprocess_ipc_owner(subprocess_ptr),
-                IPC::SocketUnion::Uninitialized,
             )));
         }
     }
@@ -1248,10 +1243,9 @@ fn spawn_maybe_sync(
             drop((spawned_stdout, spawned_stderr));
             subprocess.finalize_streams();
             #[cfg(unix)]
-            let _ = Process::kill_and_reap(
-                subprocess.process.this_ptr(),
-                &mut bun_core::ffi::zeroed::<Rusage>(),
-            );
+            let _ = subprocess
+                .process
+                .kill_and_reap(&mut bun_core::ffi::zeroed::<Rusage>());
             #[cfg(windows)]
             let _ = subprocess.try_kill(SignalCode::SIGKILL);
             return Err(err);
@@ -1296,9 +1290,7 @@ fn spawn_maybe_sync(
     }
     // existing_terminal: don't close slave_fd - user manages lifecycle and can reuse
 
-    subprocess
-        .process
-        .set_exit_handler(subprocess_ref.this_ptr());
+    subprocess.process.set_exit_owner(&subprocess_ref);
 
     promise_for_stream.ensure_still_alive();
     subprocess.update_flags(|f| {
@@ -1308,57 +1300,27 @@ fn spawn_maybe_sync(
         )
     });
 
-    // Note: Option (rather than an uninitialized value) since `IPC::Socket`
-    // is a tagged union (zeroed enum is UB) and it is only read on the
-    // assigned path.
     #[cfg(unix)]
-    let mut posix_ipc_info: Option<IPC::Socket> = None;
-    #[cfg(unix)]
-    if !is_sync {
-        if let Some(mode) = maybe_ipc_mode {
-            let loop_ = jsc_vm.uws_loop();
-            let raw_socket = jsc_vm.rare_data().spawn_ipc_group(loop_).from_fd(
-                bun_uws::SocketKind::SpawnIpc,
-                None,
-                core::mem::size_of::<*mut IPC::SendQueue>() as core::ffi::c_int,
-                posix_ipc_fd.native(),
-                0,
-                true,
-            );
-            if !raw_socket.is_null() {
-                let socket = raw_socket;
-                subprocess.ipc_data.set(Some(IPC::SendQueue::new(
-                    mode,
-                    subprocess_ipc_owner(subprocess_ptr),
-                    IPC::SocketUnion::Uninitialized,
-                )));
-                posix_ipc_info = Some(IPC::Socket::from(socket));
-            }
-        }
+    if !is_sync && let Some(mode) = maybe_ipc_mode {
+        let owner = subprocess_ipc_owner(subprocess_ptr);
+        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
     }
 
-    let (out, _sync_wrapper) = if is_sync {
-        (JSValue::ZERO, Some(SyncWrapper(subprocess_ref)))
+    let (sync_wrapper, wrapper);
+    let (out, subprocess) = if is_sync {
+        sync_wrapper = SyncWrapper(subprocess_ref);
+        (JSValue::ZERO, &*sync_wrapper.0)
     } else {
-        let wrapper = Subprocess::js::wrap(subprocess_ref, cx.global());
+        wrapper = Subprocess::js::wrap(subprocess_ref, cx.global());
         wrapper.set_js_ref_weak();
-        let out = wrapper.to_js();
         // Immediately upgrade to strong if there's pending activity to prevent premature GC
-        subprocess.update_has_pending_activity();
-        (out, None)
+        wrapper.update_has_pending_activity();
+        (wrapper.to_js(), &*wrapper)
     };
 
     if let Some(ipc_data) = subprocess.ipc() {
         #[cfg(unix)]
         {
-            if let Some(posix_ipc_info) = posix_ipc_info {
-                if let Some(ctx) = posix_ipc_info.ext::<*mut IPC::SendQueue>() {
-                    // SAFETY: `ctx` is the live ext-slot pointer returned by uSockets;
-                    // it stays valid for the socket's lifetime.
-                    unsafe { *ctx = ipc_data.as_ctx_ptr() };
-                    ipc_data.socket.set(IPC::SocketUnion::Open(posix_ipc_info));
-                }
-            }
             // uws owns the fd now (owns_fd=1).
             subprocess.stdio_pipes.with_mut(|v| {
                 let slot = &mut v[usize::try_from(ipc_channel).expect("int cast")];
@@ -1443,7 +1405,7 @@ fn spawn_maybe_sync(
             Subprocess::js::terminal_set_cached(out, cx.global(), terminal_js_value);
         }
 
-        match Process::watch(subprocess.process.this_ptr()) {
+        match subprocess.process.watch() {
             sys::Result::Ok(()) => {}
             sys::Result::Err(_) => {
                 send_exit_notification = true;
@@ -1459,9 +1421,9 @@ fn spawn_maybe_sync(
     // the writer's start() throws below, on_process_exit drains started readers.
     let pipes = [&subprocess.stdout, &subprocess.stderr].map(|out| out.get().pipe());
     for pipe in pipes.iter().flatten() {
-        PipeReader::start(pipe, !is_sync && lazy);
+        pipe.start(!is_sync && lazy);
         if is_sync || !lazy {
-            PipeReader::read_all(pipe);
+            pipe.read_all();
         }
     }
 
@@ -1523,36 +1485,37 @@ fn spawn_maybe_sync(
         return Ok(out);
     };
 
-    let process = subprocess.process.this_ptr();
+    let process = &subprocess.process;
+    let mut rusage = bun_core::ffi::zeroed::<Rusage>();
     if can_block_entire_thread_to_reduce_cpu_usage_in_fast_path {
         jsc_vm
             .counters
             .mark(jsc::counters::Field::SpawnSyncBlocking);
         let debug_timer = Output::DebugTimer::start();
-        Process::wait(process, true);
+        if let Some(exit) = process.wait(true, &mut rusage) {
+            exit.dispatch(&rusage);
+        }
         bun_output::scoped_log!(Subprocess, "spawnSync fast path took {}", debug_timer);
 
         // watchOrReap will handle the already exited case for us.
     }
 
-    if let Err(err) = Process::watch_or_reap(process) {
-        Process::on_exit(
-            process,
-            bun_spawn::Status::Err(err.clone()),
-            &bun_core::ffi::zeroed::<Rusage>(),
-        );
-        setup_err.get_or_insert(err);
+    match process.watch_or_reap(&mut rusage) {
+        Ok(None) => {}
+        Ok(Some(exit)) => exit.dispatch(&rusage),
+        Err(err) => {
+            let status = bun_spawn::Status::Err(err.clone());
+            process.on_exit(status).dispatch(&bun_core::ffi::zeroed());
+            setup_err.get_or_insert(err);
+        }
     }
 
     if let Some(err) = &setup_err {
         // Not `kill_signal`, which the child may ignore: nothing else bounds the wait.
         if subprocess.try_kill(SignalCode::SIGKILL).is_err() {
             // Nor can anything end it: give it up, as `Process::kill_and_reap` does.
-            Process::on_exit(
-                process,
-                bun_spawn::Status::Err(err.clone()),
-                &bun_core::ffi::zeroed::<Rusage>(),
-            );
+            let status = bun_spawn::Status::Err(err.clone());
+            process.on_exit(status).dispatch(&bun_core::ffi::zeroed());
         }
         subprocess.close_readable_pipes();
     }
@@ -1578,21 +1541,12 @@ fn spawn_maybe_sync(
         // Specifying both `timeout: number` and `AbortSignal.timeout` chooses the soonest one.
         // This does mean if an AbortSignal times out it will throw
         if let Some(signal) = subprocess.abort_signal_ref() {
-            if let Some(abort_signal_timeout) = signal.get_timeout() {
-                // A fake-heap deadline is on the mocked clock, which cannot
-                // advance while this call blocks; only a real-heap one is
-                // comparable with `now`.
-                if abort_signal_timeout.event_loop_timer.state.get()
-                    == crate::timer::EventLoopTimerState::ACTIVE
-                    && abort_signal_timeout.event_loop_timer.clock.get()
-                        == crate::timer::Clock::Real
+            // The mocked clock cannot advance while this call blocks.
+            if let Some(next_ts) = signal.real_timeout() {
+                if user_timespec.eql(&Timespec::EPOCH)
+                    || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
                 {
-                    let next_ts = abort_signal_timeout.event_loop_timer.next.get();
-                    if user_timespec.eql(&Timespec::EPOCH)
-                        || next_ts.order(&user_timespec) == core::cmp::Ordering::Less
-                    {
-                        user_timespec = next_ts;
-                    }
+                    user_timespec = next_ts;
                 }
             }
         }
@@ -1826,50 +1780,47 @@ fn append_envp_from_js<'a>(
 
         let value_bunstr = value.to_bun_string(global_this)?;
 
-        // Check for null bytes in env key and value (security: prevent null byte injection)
-        if key.index_of_ascii_char(0).is_some() {
-            return Err(global_this
-                .err(
-                    jsc::ErrorCode::INVALID_ARG_VALUE,
-                    format_args!(
-                        "The property 'options.env['{}']' must be a string without null bytes. Received \"{}\"",
-                        key,
-                        key
-                    ),
-                )
-                .throw());
-        }
-        if value_bunstr.index_of_ascii_char(0).is_some() {
-            return Err(global_this
-                .err(
-                    jsc::ErrorCode::INVALID_ARG_VALUE,
-                    format_args!(
-                        "The property 'options.env['{}']' must be a string without null bytes. Received \"{}\"",
-                        key,
-                        value_bunstr
-                    ),
-                )
-                .throw());
-        }
-
-        // PERF: per-entry allocation — profile if it shows up on a hot path.
         let line: ZBox = {
-            let mut buf: Vec<u8> = Vec::new();
-            write!(&mut buf, "{}={}", key, value_bunstr).map_err(|_| JsError::OutOfMemory)?;
+            let (key, value) = (key.to_utf8(), value_bunstr.to_utf8());
+            let (key, value) = (key.slice(), value.slice());
+            let mut buf = Vec::with_capacity(key.len() + b"=".len() + value.len() + b"\0".len());
+            buf.extend_from_slice(key);
+            buf.push(b'=');
+            buf.extend_from_slice(value);
             ZBox::from_vec(buf)
         };
+        let line_bytes = line.as_bytes();
+
+        // Check for null bytes in env key and value (security: prevent null byte injection)
+        if strings::index_of_char_usize(line_bytes, 0).is_some() {
+            let received = if key.index_of_ascii_char(0).is_some() {
+                &*key
+            } else {
+                &value_bunstr
+            };
+            return Err(global_this
+                .err(
+                    jsc::ErrorCode::INVALID_ARG_VALUE,
+                    format_args!(
+                        "The property 'options.env['{}']' must be a string without null bytes. Received \"{}\"",
+                        key,
+                        received
+                    ),
+                )
+                .throw());
+        }
 
         // Windows environment variable names are case-insensitive: an env
         // object carrying `Path` (the usual casing there) must still drive
         // the executable lookup, like libuv's spawn does.
-        let line_bytes = line.as_bytes();
-        let key_end = strings::index_of_char_usize(line_bytes, b'=').unwrap_or(line_bytes.len());
-        let is_path_key = if cfg!(windows) {
-            strings::eql_case_insensitive_ascii(&line_bytes[..key_end], b"PATH", true)
+        let is_path_line = if cfg!(windows) {
+            line_bytes
+                .get(..b"PATH=".len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"PATH="))
         } else {
-            &line_bytes[..key_end] == b"PATH"
+            line_bytes.starts_with(b"PATH=")
         };
-        if is_path_key && key_end < line_bytes.len() {
+        if is_path_line {
             path_line = Some(lines.len());
         }
 

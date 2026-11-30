@@ -579,7 +579,7 @@ impl FrameworkRouter {
             // re-insertion order is irrelevant.
             let mut zig_order: bun_collections::zig_hash_map::HashMap<
                 Box<[u8]>,
-                *mut bun_resolver::fs::Entry,
+                &bun_resolver::fs::Entry,
                 ZigStringHashContext,
             > = Default::default();
             {
@@ -593,13 +593,7 @@ impl FrameworkRouter {
                     }
                 }
             }
-            let mut it = zig_order.iter();
-            'outer: while let Some(entry) = it.next() {
-                let file_ptr: *mut bun_resolver::fs::Entry = *entry.1;
-                // SAFETY: EntryMap stores `*mut Entry` into the EntryStore singleton
-                // (process lifetime); the lazy-stat rewrite in `kind()` below is
-                // serialized on the per-entry `Entry.mutex`.
-                let file = unsafe { &*file_ptr };
+            'outer: for &file in zig_order.values() {
                 let base = file.base();
                 // Note: reshaped for borrowck — fetch type fields fresh each iteration.
                 match file.kind(&fs_ref.fs, false) {
@@ -655,10 +649,8 @@ impl FrameworkRouter {
                             &Path::relative(&self.root, abs_path).into_portable();
 
                         let mut log = TinyLog::empty();
-                        // The arena is reset at the end of every arm via
-                        // `reset_retain_with_limit(8M)` — keep the `mi_heap`
-                        // warm between directory entries instead of paying
-                        // `mi_heap_destroy + mi_heap_new` per file.
+                        // Not `reset`, which pays `mi_heap_destroy + mi_heap_new` per file.
+                        arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                         let parse_result =
                             t.style
                                 .parse(rel_path, ext, &mut log, t.allow_layouts, arena_state);
@@ -682,13 +674,9 @@ impl FrameworkRouter {
                                     rel_path
                                 };
                                 ctx.on_router_syntax_error(label, log)?;
-                                arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                                 continue 'outer;
                             }
-                            Ok(None) => {
-                                arena_state.reset_retain_with_limit(8 * 1024 * 1024);
-                                continue 'outer;
-                            }
+                            Ok(None) => continue 'outer,
                             Ok(Some(p)) => p,
                         };
 
@@ -696,7 +684,6 @@ impl FrameworkRouter {
                             && t.ignore_underscores
                             && base.starts_with(b"_")
                         {
-                            arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                             continue 'outer;
                         }
 
@@ -717,7 +704,6 @@ impl FrameworkRouter {
                             log.cursor_at = 0;
                             log.cursor_len = u32::try_from(full_rel_path.len()).expect("int cast");
                             ctx.on_router_syntax_error(full_rel_path, log)?;
-                            arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                             continue 'outer;
                         }
 
@@ -737,7 +723,6 @@ impl FrameworkRouter {
                                     file_name.len(),
                                 );
                                 ctx.on_router_syntax_error(full_rel_path, log)?;
-                                arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                                 continue 'outer;
                             }
                         };
@@ -799,8 +784,6 @@ impl FrameworkRouter {
                                 )?;
                             }
                         }
-
-                        arena_state.reset_retain_with_limit(8 * 1024 * 1024);
                     }
                     bun_resolver::fs::EntryKind::Dangling => {}
                 }

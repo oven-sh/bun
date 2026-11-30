@@ -11,9 +11,9 @@ use bun_semver::String as SemverString;
 #[cfg(not(windows))]
 use bun_sys::OpenDirOptions;
 use bun_sys::{self as sys, Dir, EntryKind, Fd, walker_skippable};
-#[cfg(windows)]
-use bun_threading::WaitGroup;
 use bun_threading::thread_pool::Batch;
+#[cfg(windows)]
+use bun_threading::wait_group::{Pending, WaitGroup};
 use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
 use crate::package_installer::NodeModulesFolder;
@@ -665,7 +665,9 @@ fn lay_link(
             sys::File::open(&real, sys::O::RDONLY | sys::O::CLOEXEC, 0)
                 .and_then(|from| {
                     let to = dest.create_file_z(name, Default::default())?;
-                    let _ = sys::fchmod(to.handle(), target.st_mode as sys::Mode);
+                    if cfg!(not(windows)) {
+                        let _ = sys::fchmod(to.handle(), target.st_mode as sys::Mode);
+                    }
                     sys::copy_file(from.handle(), to.handle())
                 })
                 .map_err(|_| "failed to copy target")
@@ -678,37 +680,6 @@ fn lay_link(
 // (takes `Fd`/`&ZStr`, returns `Maybe<()>`). The wrapper preserves the errno
 // via `Error::get_errno()` for the per-errno branching below.
 
-// ───────────────────────────── NewTaskQueue ─────────────────────────────
-
-#[cfg(windows)]
-pub(crate) struct NewTaskQueue<TaskType> {
-    /// One-shot, first-write-wins handoff of the failed task from a worker
-    /// thread to the consumer that called `wait()`. A `Mutex<Option<Box<_>>>`
-    /// makes ownership explicit (vs. the original `AtomicPtr`, which forced
-    /// every reader to remember `Box::from_raw` and risked leaks/double-free).
-    pub(crate) errored_task: bun_threading::Guarded<Option<Box<TaskType>>>,
-    pub(crate) wait_group: WaitGroup,
-}
-
-#[cfg(windows)]
-impl<TaskType> NewTaskQueue<TaskType> {
-    pub(crate) fn complete_one(&self) {
-        self.wait_group.finish();
-    }
-
-    pub(crate) fn push(&self, task: Box<TaskType>)
-    where
-        TaskType: OwnedTask,
-    {
-        self.wait_group.add_one();
-        THREAD_POOL.schedule(Batch::from_owned(task));
-    }
-
-    pub(crate) fn wait(&self) {
-        self.wait_group.wait();
-    }
-}
-
 // ───────────────────────────── HardLinkWindowsInstallTask ─────────────────────────────
 
 #[cfg(windows)]
@@ -720,7 +691,7 @@ struct HardLinkWindowsInstallTask {
     bytes: Box<[u16]>,
     src_len: usize,
     task: WorkPoolTask,
-    err: Option<crate::Error>,
+    _pending: Pending<&'static WaitGroup>,
 }
 
 #[cfg(windows)]
@@ -729,34 +700,49 @@ bun_threading::intrusive_work_task!(HardLinkWindowsInstallTask, task);
 #[cfg(windows)]
 impl OwnedTask for HardLinkWindowsInstallTask {
     fn run(mut self: Box<Self>) {
-        match self.link() {
-            Some(err) => {
-                self.err = Some(err);
-                // Only the first error is kept.
-                HARDLINK_QUEUE.errored_task.lock().get_or_insert(self);
-            }
-            None => drop(self),
+        if let Some(err) = self.link() {
+            FIRST_HARDLINK_ERROR.lock().get_or_insert(err);
         }
-        HARDLINK_QUEUE.complete_one();
     }
 }
 
 #[cfg(windows)]
-type HardLinkQueue = NewTaskQueue<HardLinkWindowsInstallTask>;
+static HARDLINK_TASKS: WaitGroup = WaitGroup::init();
 
 #[cfg(windows)]
-static HARDLINK_QUEUE: HardLinkQueue = HardLinkQueue {
-    errored_task: bun_threading::Guarded::new(None),
-    wait_group: WaitGroup::init(),
-};
+static FIRST_HARDLINK_ERROR: bun_threading::Guarded<Option<crate::Error>> =
+    bun_threading::Guarded::new(None);
+
+/// One at a time: Windows has no `LinkBatch`. Dropping it waits for the tasks that were pushed.
+#[cfg(windows)]
+struct HardLinkQueue;
+
+#[cfg(windows)]
+impl HardLinkQueue {
+    fn new() -> Self {
+        *FIRST_HARDLINK_ERROR.lock() = None;
+        Self
+    }
+
+    fn push(&self, task: Box<HardLinkWindowsInstallTask>) {
+        THREAD_POOL.schedule(Batch::from_owned(task));
+    }
+
+    fn finish(self) -> crate::Result<()> {
+        drop(self);
+        FIRST_HARDLINK_ERROR.lock().take().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HardLinkQueue {
+    fn drop(&mut self) {
+        HARDLINK_TASKS.wait();
+    }
+}
 
 #[cfg(windows)]
 impl HardLinkWindowsInstallTask {
-    fn reset_queue() -> &'static HardLinkQueue {
-        *HARDLINK_QUEUE.errored_task.lock() = None;
-        &HARDLINK_QUEUE
-    }
-
     fn init(src: &[path::OSPathChar], dest: &[path::OSPathChar]) -> Box<Self> {
         let allocation_size = src.len() + 1 + dest.len() + 1;
 
@@ -771,7 +757,7 @@ impl HardLinkWindowsInstallTask {
             bytes: combined,
             src_len: src.len(),
             task: WorkPoolTask::default(),
-            err: None,
+            _pending: Pending::new(&HARDLINK_TASKS),
         })
     }
 
@@ -886,7 +872,7 @@ impl LinkBatch {
         // Move the old package aside right before linking, so it's only missing for as long as
         // linking takes.
         let tree_dir = Dir::borrow(&job.tree_dir);
-        let old = if job.skip_delete {
+        let _old = if job.skip_delete {
             None
         } else {
             move_aside(tree_dir, &job.destination_dir_subpath, job.random)
@@ -904,9 +890,6 @@ impl LinkBatch {
             job.resolution_tag,
             None,
         );
-        if let Some(old) = old {
-            let _ = tree_dir.delete_tree(old.as_bytes());
-        }
         let _ = job.result.set(result);
     }
 
@@ -1282,7 +1265,7 @@ impl PackageFiles<'_> {
                             // `from_raw`'s release-mode transmute on an unexpected value.
                             Err(e) => match e.get_errno() {
                                 sys::Errno::EXDEV => return Err(crate::Error::NotSupported), // not same file system
-                                sys::Errno::EOPNOTSUPP => {
+                                sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => {
                                     return Err(crate::Error::NotSupported);
                                 }
                                 sys::Errno::ENOENT => {
@@ -1335,7 +1318,7 @@ impl PackageFiles<'_> {
             Ok(()) => Ok(InstallResult::Success),
             Err(e) => match e.get_errno() {
                 sys::Errno::EXDEV => Err(crate::Error::NotSupported), // not same file system
-                sys::Errno::EOPNOTSUPP => Err(crate::Error::NotSupported),
+                sys::Errno::ENOTSUP | sys::Errno::EOPNOTSUPP => Err(crate::Error::NotSupported),
                 sys::Errno::ENOENT => Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)),
                 // We first try to delete the directory
                 // But, this can happen if this package contains a node_modules folder
@@ -1553,24 +1536,9 @@ impl PackageFiles<'_> {
             let destination_dir = &state.subdir;
             let walker = &mut state.walker;
             #[cfg(windows)]
-            let queue = HardLinkWindowsInstallTask::reset_queue();
-            // Workers are already running the tasks that were pushed, so remember any loop error
-            // and always reach `queue.wait()`.
-            #[cfg(windows)]
-            let mut loop_err: Option<crate::Error> = None;
+            let queue = HardLinkQueue::new();
 
-            loop {
-                let entry = match walker.next() {
-                    Ok(Some(e)) => e,
-                    Ok(None) => break,
-                    #[cfg(not(windows))]
-                    Err(e) => return Err(e.into()),
-                    #[cfg(windows)]
-                    Err(e) => {
-                        loop_err = Some(e.into());
-                        break;
-                    }
-                };
+            while let Some(entry) = walker.next()? {
                 #[cfg(unix)]
                 {
                     match entry.kind {
@@ -1581,9 +1549,10 @@ impl PackageFiles<'_> {
                             // EACCES/EPERM: FUSE (e.g. Android SDCARD) does not support hardlinks
                             fn map_linkat_err(err: sys::Error) -> crate::Error {
                                 match err.get_errno() {
-                                    sys::E::EXDEV | sys::E::EACCES | sys::E::EPERM => {
-                                        crate::Error::NotSameFileSystem
-                                    }
+                                    sys::E::EXDEV
+                                    | sys::E::EACCES
+                                    | sys::E::EPERM
+                                    | sys::E::ENOTSUP => crate::Error::NotSameFileSystem,
                                     _ => err.into(),
                                 }
                             }
@@ -1626,20 +1595,7 @@ impl PackageFiles<'_> {
             }
 
             #[cfg(windows)]
-            {
-                queue.wait();
-
-                if let Some(err) = loop_err {
-                    return Err(err);
-                }
-
-                // No tasks are running after `wait()`, so `.take()` is uncontended.
-                if let Some(task) = queue.errored_task.lock().take() {
-                    if let Some(err) = task.err {
-                        return Err(err);
-                    }
-                }
-            }
+            queue.finish()?;
 
             Ok(())
         }
@@ -1727,11 +1683,11 @@ pub(crate) const MOVED_ASIDE_PREFIX: &str = ".old-";
 
 /// Renames `subpath`, if it exists, to a name in `destination_dir` that's derived from `random`.
 /// Can run on any thread.
-pub(crate) fn move_aside(
-    destination_dir: &Dir,
+pub(crate) fn move_aside<'a>(
+    destination_dir: &'a Dir,
     subpath: &ZStr,
     random: u64,
-) -> Option<bun_core::ZBox> {
+) -> Option<sys::DeleteTreeOnDrop<bun_core::ZBox, &'a Dir>> {
     let old = bun_core::ZBox::from_vec(
         format!(
             "{MOVED_ASIDE_PREFIX}{}",
@@ -1740,7 +1696,7 @@ pub(crate) fn move_aside(
         .into_bytes(),
     );
     match sys::renameat(destination_dir.fd(), subpath, destination_dir.fd(), &old) {
-        Ok(()) => Some(old),
+        Ok(()) => Some(sys::DeleteTreeOnDrop::new(destination_dir, old)),
         // overlayfs can't rename a directory from a lower layer. Delete it instead, so the new
         // files don't mix with the old ones.
         Err(err) if err.get_errno() == sys::E::EXDEV => {
@@ -1767,14 +1723,13 @@ impl<'a> PackageInstall<'a> {
         let pool = &*THREAD_POOL;
         pool.warm(1);
         if !pool.has_workers() {
-            let _ = destination_dir.delete_tree(temp_path.as_bytes());
             return;
         }
         // Deleting a large tree takes a while. Now that it has a random name, another thread can
         // delete it.
         let top_level_dir = bun_fs::FileSystem::get().top_level_dir();
         let absolute_path =
-            path::Path::resolve(&[top_level_dir, &self.node_modules.path, &temp_path]);
+            path::Path::resolve(&[top_level_dir, &self.node_modules.path, &temp_path.keep()]);
         let task = Box::new(UninstallTask {
             absolute_path: absolute_path.as_bytes().into(),
             task: WorkPoolTask::default(),
@@ -2104,19 +2059,19 @@ impl PackageFiles<'_> {
             )
             && Self::make_staging_dir(destination_dir, staging, method_, skip_delete).is_ok()
         {
+            let staging = sys::DeleteTreeOnDrop::new(destination_dir, staging);
             let staged = PackageFiles {
-                destination_dir_subpath: staging,
+                destination_dir_subpath: &staging,
                 ..*self
             }
             .install_into(destination_dir, method_, resolution_tag, owner);
             if let failure @ InstallResult::Failure(_) = staged {
-                let _ = destination_dir.delete_tree(staging.as_bytes());
                 return failure;
             }
-            if rename_staging_into_place(destination_dir.fd(), staging, dest).is_ok() {
+            if rename_staging_into_place(destination_dir.fd(), &staging, dest).is_ok() {
+                staging.keep();
                 return InstallResult::Success;
             }
-            let _ = destination_dir.delete_tree(staging.as_bytes());
         }
         // No staging (`Staging::Off`, `dest` is occupied, the rename is refused): link in place.
         self.install_into(destination_dir, method_, resolution_tag, owner)

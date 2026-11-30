@@ -1409,11 +1409,11 @@ impl<'a> PackageInstaller<'a> {
     pub(crate) fn install_enqueued_packages_after_extraction(
         &mut self,
         task_id: task::Id,
-        dependency_id: DependencyID,
+        subject: task::Subject,
         data: &ExtractData,
         log_level: Options::LogLevel,
     ) {
-        let package_id = self.lockfile().buffers.resolutions.as_slice()[dependency_id as usize];
+        let package_id = subject.package(self.lockfile());
         let name = self.names[package_id as usize];
 
         // If a newly computed integrity hash is available (e.g. for a GitHub
@@ -1480,7 +1480,7 @@ impl<'a> PackageInstaller<'a> {
                 "Ran callback to install enqueued packages, but there was no task associated with it. {}:{} (dependency_id: {})",
                 bun_core::fmt::quote(name.slice(self.lockfile().buffers.string_bytes.as_slice())),
                 bun_core::fmt::quote(&data.url),
-                dependency_id,
+                subject.dependency(),
             ));
         }
     }

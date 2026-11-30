@@ -14,7 +14,8 @@ use crate::npm;
 use crate::package_manager::INBOX;
 use crate::package_manager::directories::TemporaryDirectory;
 use crate::{
-    DependencyID, ExtractData, ExtractTarball, NetworkTask, PackageManager, PatchTask, Resolution,
+    DependencyID, ExtractData, ExtractTarball, Lockfile, NetworkTask, PackageID, PackageManager,
+    PatchTask, Resolution,
 };
 
 pub struct Task {
@@ -417,9 +418,38 @@ pub(crate) struct GitCommitRequest {
     pub(crate) committish: StringOrTinyString,
 }
 
+/// What a fetch is for.
+#[derive(Clone, Copy)]
+pub enum Subject {
+    /// A URL, a file or a repository. What arrives becomes the package of the dependency.
+    Dependency(DependencyID),
+    /// A package that the lockfile has, and one dependency that reaches it.
+    Package {
+        id: PackageID,
+        reached_by: DependencyID,
+    },
+}
+
+impl Subject {
+    pub(crate) fn dependency(self) -> DependencyID {
+        match self {
+            Subject::Dependency(id) | Subject::Package { reached_by: id, .. } => id,
+        }
+    }
+
+    /// What the dependency resolves to now. For a peer in the isolated linker, not always `id`.
+    pub(crate) fn package(self, lockfile: &Lockfile) -> PackageID {
+        lockfile.buffers.resolutions[self.dependency() as usize]
+    }
+
+    pub(crate) fn stays_unpinned(self, manager: &PackageManager) -> bool {
+        matches!(self, Subject::Package { .. }) && !manager.pins_tarballs()
+    }
+}
+
 pub(crate) struct GitCheckoutRequest {
     pub(crate) repo_dir: Fd,
-    pub(crate) dependency_id: DependencyID,
+    pub(crate) subject: Subject,
     pub(crate) name: StringOrTinyString,
     pub(crate) url: StringOrTinyString,
     pub(crate) resolved: StringOrTinyString,

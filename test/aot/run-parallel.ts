@@ -106,6 +106,11 @@
 //                                      build holds at its peak may rise by 200 bytes for each byte that the program grows by (the dearest takes 70), and 32 MB.
 //                                      The peak is the largest resident set that the kernel counted for the build. It holds what is mapped from files too, which is the same
 //                                      at all three sizes. What a watcher sees in looks 50 ms apart differs from one run to the next by more than the 32 MB leave room for.
+//                                      It is read of one more build of each size. That build is started below a process that holds little: of a child the kernel tells no
+//                                      less than the process that started it has ever held, and the driver has held more than many a build holds. And it hands what it
+//                                      frees back to the system at once (MIMALLOC_PURGE_DELAY=0): Bun's allocator keeps freed pages for 100 ms, so the peak hung on
+//                                      whether a unit takes longer than that to compile. Without it one program read 186 to 200 MB in a hundred builds on one machine,
+//                                      and with it 172 MB in each.
 //   // Room of the peak: 62 MB: <why>  in place of the 32 MB, for a writer whose short lines each copy much code in line: its peak rises in line with its size and by more than its
 //                                      text says. The why names the cause and the numbers that were read.
 //                                      WHERE INSTRUCTIONS ARE COUNTED what the build takes must grow as the size does: (t3 - t2) / (t2 - t1) is at most 1.5 times (s3 - s2) / (s2 - s1).
@@ -119,7 +124,8 @@
 //
 // Prints a line of JSON when it takes a file ({ file, state: "compiling" }) and one when the file is through
 // ({ file, state: "pass", compileMs, runMs, plainMs, buildMB, runMB, plainMB }, { file, state: "fail", stage, message, expected, actual } or { file, state: "skip", message }).
-// One such line a file, when every way to build it is through. `ways` says how each went.
+// One such line a file, when every way to build it is through. `ways` says how each went. Of a program that says `// Grows:` and passes, `measured` says what was read at the
+// three sizes, and for a build the most that it may hold at the last: how far it is from its bound.
 //
 // Every build and every run has a time limit. What passes it is ended with everything it started, and the program fails alone.
 // What a signal ends is judged at once, by that signal: nothing writes a core dump, and nothing that it leaves behind is waited for.
@@ -779,11 +785,14 @@ function settle(program: Program, verdict: Record<string, unknown>) {
     });
   }
   hasFailed ||= failed;
+  // Only the first build is judged of how it grows, and a build behind it may have ended in front of it.
+  const grown = all.find(({ measured }) => measured !== undefined);
   say({
     ...(all.find(({ died }) => died) ??
       all.find(({ state, way }) => state === "fail" && way === "compiled") ??
       all.find(({ state }) => state === "fail") ?? {
         ...all.find(({ state }) => state !== "todo"),
+        ...(grown && { growth: grown.growth, measured: grown.measured }),
         compileMs: sum("compileMs"),
         runMs: sum("runMs"),
         plainMs: sum("plainMs"),
@@ -1097,6 +1106,8 @@ async function measureGrowth(
 const roomOfPeakMB = 32;
 const bytesOfPeakForAByteOfProgram = 200;
 const mostThatGrowsAsProgram = 1.5;
+// The build whose peak is read hands what it frees back to the system at once. Bun's allocator keeps freed pages for 100 ms, and the kernel counts them as held until then.
+const environmentOfMeasuredBuilds = { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" };
 const parserOfJavaScript = new Bun.Transpiler({ loader: "js" });
 /** A written program is named as its text reads: a type error stops the build of TypeScript alone. */
 function isJavaScript(text: string) {
@@ -1151,7 +1162,17 @@ async function measureGrowthOfBuild(
       const plain = await withSlot(() => start([process.execPath, entry], folder, env));
       if (compiled.output.stdout !== plain.output.stdout || compiled.output.exitCode !== plain.output.exitCode)
         return { message: `its program of the size ${size} does not print as plain Bun does`, output: compiled.output };
-      peaks.push(build.mostResidentMB || build.peakMB);
+      // Of `build` the kernel tells no less than this driver ever held, and counts what the allocator has not handed back yet. Nothing tells on Windows.
+      let held: number | undefined = 0;
+      if (!isWindows) {
+        const alone = await withSlot(() =>
+          startBelowSmallProcess(cmd, folder, environmentOfMeasuredBuilds, timeLimit(cmd, 8)),
+        );
+        held = mostResidentTold(alone.output, build.output);
+        if (held === undefined)
+          return { message: `nothing told what a build of its program of the size ${size} held`, output: alone.output };
+      }
+      peaks.push(held);
       bytes.push(written.output.stdout.length);
       if (!countsInstructions) {
         if (!opensCounterOfItsOwn()) continue;
@@ -1175,15 +1196,14 @@ async function measureGrowthOfBuild(
   }
   const said = `at the sizes ${sizes.join(" | ")}, ${passes} copies`;
   const mayHold = peaks[0] + room + (bytesOfPeakForAByteOfProgram * (bytes[2] - bytes[0])) / 2 ** 20;
+  const measured = `${peaks.join(" | ")} MB ${said}, and at most ${Math.round(mayHold)} MB at the last`;
   if (peaks[2] > mayHold)
-    return {
-      message: `what the build holds at its peak grows faster than its program: ${peaks.join(" | ")} MB ${said}, and at most ${Math.round(mayHold)} MB at the last`,
-    };
-  if (taken.length !== sizes.length) return {};
+    return { message: `what the build holds at its peak grows faster than its program: ${measured}` };
+  if (taken.length !== sizes.length) return { measured };
   const asTheSizes = (sizes[2] ** power - sizes[1] ** power) / (sizes[1] ** power - sizes[0] ** power);
   const grows = (taken[2] - taken[1]) / Math.max(taken[1] - taken[0], Number.MIN_VALUE) / asTheSizes;
   const rounded = Math.round(grows * 100) / 100;
-  if (grows <= mostThatGrowsAsProgram) return { growth: rounded };
+  if (grows <= mostThatGrowsAsProgram) return { growth: rounded, measured };
   return {
     growth: rounded,
     message:
@@ -1193,14 +1213,14 @@ async function measureGrowthOfBuild(
 }
 
 /**
- * A run below a process that holds little and prints how the run ended and what it held at most. Linux counts for a child what the process that
+ * A run or a build below a process that holds little and prints how it ended and what it held at most. Linux counts for a child what the process that
  * starts it holds, until the child runs its program: a driver that held 334 MB was told so of /bin/true.
  */
-const startBelowSmallProcess: typeof start = (cmd, cwd, env) => {
+const startBelowSmallProcess: typeof start = (cmd, cwd, env, seconds) => {
   const script = `const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, stdio: ["ignore", "ignore", "ignore"] });
     await child.exited;
     console.log(child.exitCode + " " + child.resourceUsage().maxRSS);`;
-  return start([process.execPath, "-e", script], cwd, env);
+  return start([process.execPath, "-e", script], cwd, env, seconds);
 };
 
 /** What the small process told, where it ended by itself and its run ended as `run` did. */

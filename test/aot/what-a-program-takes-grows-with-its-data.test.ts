@@ -2,7 +2,7 @@
 // `// Grows: the build, linear`: the program writes programs, and what their builds take must grow as they do.
 // Both are counted, under --instructions or by a counter of the driver's own. Where nothing is counted a program still runs at each size, and its line says what the clock read.
 // The programs of parallel/what-grows-with-its-data and parallel/what-a-build-takes-grows-with-its-program say those lines. Here the driver itself is held:
-// it passes what is linear, it fails what is a square where it counts, and it passes over no line that it cannot read.
+// it passes what is linear, it fails what is a square where it counts, it passes over no line that it cannot read, and what it reads of a build is what that build held.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, tempDir } from "harness";
 import { basename, join } from "node:path";
@@ -109,6 +109,78 @@ test("what a program takes may grow as its data grows, and no faster", async () 
   if (isJudged) expect(lines.find(({ file }) => basename(file) === "linear.js").growth).toBeWithin(2, 6.01);
   else if (!isASAN) expect(lines.find(({ file }) => basename(file) === "a-square.js").measured).toContain("not judged");
 }, 240_000);
+
+// The peak of a build is read of that build alone, and of what it still holds. Linux counts for a child what the process that starts it held at its most, and Bun's
+// allocator keeps freed pages for as long as MIMALLOC_PURGE_DELAY says, 100 ms where nothing says. Read of a build that the driver starts, the peaks of this writer
+// were 419 | 419 | 419 MB behind a driver that had held 384 MB, and 107 | 117 | 199 MB where freed pages are kept for a second against 98 | 112 | 172 MB where they
+// are handed back at once. Each of its generators is one large unit for the back end, and what one unit frees is still counted while the next is compiled.
+const headOfLargeUnits =
+  "// Sizes: 25 100 400\n// Passes: 4\n// Grows: the build, linear\n// Room of the peak: 400 MB: the peak is read here and not judged\n";
+const writerOfLargeUnits = `const size = Number(process.env.SIZE ?? 2), copies = Number(process.env.PASSES ?? 1);
+const out = [];
+for (let copy = 0; copy < copies; copy++) {
+  out.push("function* steps" + copy + "(list) {", "  let sum = 0;");
+  for (let at = 0; at < size; at++)
+    out.push("  for (const x" + at + " of list) { const o" + at + " = list[(x" + at + ".i + " + at + ") % list.length]; yield sum; sum += o" + at + ".i; }");
+  out.push("  return sum;", "}");
+}
+out.push("function run(steps) { const made = steps(JSON.parse('[{\\"i\\":1},{\\"i\\":2},{\\"i\\":3}]')); globalThis.held = made; for (;;) { const step = made.next(); if (step.done) return step.value; } }");
+out.push("let told = 0;");
+for (let copy = 0; copy < copies; copy++) out.push("told = (told + run(steps" + copy + ")) | 0;");
+out.push("console.log(told);");
+console.log(out.join("\\n"));
+`;
+
+test.skipIf(isASAN || !isLinux)(
+  "the peak of a build is read of the build alone, whatever the driver held and however long freed pages are kept",
+  async () => {
+    using dir = tempDir("the-peak-of-a-build-is-read-of-the-build-alone", {
+      "tsconfig.json": "{}",
+      "a-writer-of-large-units.js": headOfLargeUnits + writerOfLargeUnits,
+      "holds-much.js": "Buffer.alloc(384 * 2 ** 20, 1);\n",
+    });
+    const root = String(dir);
+    /** The three peaks that the driver reads, in MB, and how it judges the writer. `inFront`: flags of the Bun that runs the driver. */
+    const read = async (env: Record<string, string>, ...inFront: string[]) => {
+      const { stdout } = await run(
+        [
+          bunExe(),
+          ...inFront,
+          join(import.meta.dir, "run-parallel.ts"),
+          `--root=${root}`,
+          "--jobs=4",
+          "--no-erased",
+          join(root, "a-writer-of-large-units.js"),
+        ],
+        root,
+        { ...bunEnv, ...env },
+      );
+      const [{ state, stage, message, measured }] = stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(line => JSON.parse(line))
+        .filter(({ state }) => state !== "compiling");
+      const peaks = /^(\d+) \| (\d+) \| (\d+) MB /
+        .exec(measured ?? "")
+        ?.slice(1)
+        .map(Number);
+      return { verdict: state === "pass" ? "pass" : `${stage}: ${message}`, peaks: peaks ?? [] };
+    };
+    const [behindMuch, atOnce] = await Promise.all([
+      read({ MIMALLOC_PURGE_DELAY: "1000" }, "--preload", join(root, "holds-much.js")),
+      read({ MIMALLOC_PURGE_DELAY: "0" }),
+    ]);
+    expect({ behindMuch: behindMuch.verdict, atOnce: atOnce.verdict }).toEqual({ behindMuch: "pass", atOnce: "pass" });
+    // Two builds of one program differ by a megabyte or two, and under a busy machine the small ones by some more.
+    const differs = (peak: number, size: number) => Math.abs(peak - atOnce.peaks[size]) > 16;
+    expect(
+      behindMuch.peaks.map((peak, size) =>
+        differs(peak, size) ? `${peak} MB, not ${atOnce.peaks[size]} MB` : "the same",
+      ),
+    ).toEqual(["the same", "the same", "the same"]);
+  },
+  240_000,
+);
 
 // Where the processor's counters may be read. In a container they often may not.
 const counts =

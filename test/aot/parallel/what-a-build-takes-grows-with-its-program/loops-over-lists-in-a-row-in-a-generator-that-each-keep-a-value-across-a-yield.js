@@ -5,7 +5,8 @@
 // Passes: 4
 // Grows: the build, linear
 // Room of the peak: 65 MB: the peak rises in line with the size, by what the back end holds for one large unit: 343 bytes a machine operation where it held 275: 94 | 105 | 155 MB where it
-//   was 98 | 101 | 139 MB. The most that was read: 103 | 124 | 180 MB (Ubuntu 25.04, aarch64), and a tenth above.
+//   was 98 | 101 | 139 MB. The most that was read: 103 | 124 | 180 MB (Ubuntu 25.04, aarch64), and a tenth above. Since then a loop makes 378 machine operations where it made 265,
+//   and the build alone reads 98 | 112 | 172 MB (x64): a tenth above that is 61 MB.
 const size = Number(process.env.SIZE ?? 2),
   copies = Number(process.env.PASSES ?? 1);
 const out = [];

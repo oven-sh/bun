@@ -978,7 +978,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   };
   type AotDriverLine =
     | { file: string; state: "compiling" }
-    | { file: string; state: "pass"; compileMs: number; runMs: number; plainMs: number }
+    | { file: string; state: "pass"; compileMs: number; runMs: number; plainMs: number; measured?: string }
     | {
         file: string;
         state: "fail";
@@ -1733,7 +1733,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         return;
       }
       if (verdict.state === "pass") {
-        const timing = `(compile ${verdict.compileMs} ms, run ${verdict.runMs} ms)`;
+        // Of a program that is judged of how it grows: what was read, so that the log shows how far it is from its bound.
+        const measured = verdict.measured ? `; ${verdict.measured}` : "";
+        const timing = `(compile ${verdict.compileMs} ms, run ${verdict.runMs} ms${measured})`;
         console.log(
           `${getAnsi("gray")}[${++i}/${total}]${getAnsi("reset")} ${title} ${getAnsi("gray")}${timing}${getAnsi("reset")}`,
         );

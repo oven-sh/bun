@@ -2,14 +2,18 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const dest = require.resolve("./leak-fixture-small-ast.js");
 // An import takes about 0.3 ms on the x64-asan CI agents: 100,000 imports are half of the test's 60 s there, and all
-// of it on an agent twice as slow. The test runs this file without ASAN's quarantine (with it the reading is 200 MB).
-// The reading is then 32 MB from 20,000 imports on, and 72 MB when each of 40,000 imports leaks 768 bytes.
+// of it on an agent twice as slow. So bun-asan runs 40,000. The first 15,000 also bring 29 MB of the bun-asan file
+// itself into RSS (code that runs for the first time), so the baseline is taken after 20,000.
 const isASAN = process.execPath.includes("bun-asan");
-const count = isASAN ? 40000 : 100000;
+const warmup = isASAN ? 20000 : 5;
+const count = isASAN ? 20000 : 100000;
+// The test turns ASAN's quarantine off. The reading is then 0 to 2 MB, and 14 MB when each import leaks 512 bytes.
+// A run by hand keeps the quarantine, and the reading is then 85 MB.
+const quarantine = isASAN && !process.env.ASAN_OPTIONS?.includes("quarantine_size_mb=0");
 const rss = process.memoryUsage.rss;
 
 if (typeof Bun !== "undefined") Bun.gc(true);
-for (let i = 0; i < 5; i++) {
+for (let i = 0; i < warmup; i++) {
   delete require.cache[dest];
   await import(dest);
 }
@@ -40,7 +44,7 @@ setTimeout(() => {
   // {
   //   leaked: "38 MB",
   // }
-  if (diff >= (isASAN ? 64 : 100)) {
+  if (diff >= (quarantine ? 500 : isASAN ? 10 : 100)) {
     console.log("\n--fail--\n");
     process.exit(1);
   } else {

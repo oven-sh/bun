@@ -1,15 +1,5 @@
 # List of tests for which we do NOT set validateExceptionChecks=1 when running in ASAN CI
 
-# List of tests that potentially throw inside of reifyStaticProperties
-test/bake/dev/production.test.ts
-test/integration/vite-build/vite-build.test.ts
-test/js/bun/test/parallel/test-integration-rspack.ts
-test/js/bun/util/BunObject.test.ts
-test/js/bun/util/fuzzy-wuzzy.test.ts
-test/js/node/module/node-module-module.test.js
-test/js/node/test/parallel/test-vm-module-referrer-realm.mjs
-test/js/third_party/astro/astro-post.test.js
-
 # hit a debug assert
 test/bundler/bundler_compile.test.ts
 

@@ -33,21 +33,21 @@ use bun_sema::check::errors::Checked;
 use bun_sema::check::explain::Explained;
 use bun_sema::check::{Checker, Program, Requested, compute_ecma_line_starts};
 use bun_sema::config::{self, ConfigError};
-use bun_sema::hir::{self, FileKind};
+use bun_sema::hir::{self, FileKind, ReferenceKind, ResolutionMode};
 use bun_sema::json::Json;
 use bun_sema::messages;
 use bun_sema::program::{
-    AfterBuild, COMPARE_PATHS_CASE_SENSITIVE, FileId, Files, GlobalName, Run,
+    COMPARE_PATHS_CASE_SENSITIVE, FileId, Files, GlobalName, Run,
     declaration_emit_output_file_path, find_automatic_types, find_libraries, has_libraries,
     own_emit_output_file_path,
 };
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
     AOT_CONDITION, Host, ModuleDetection, Options, ParseOptions, ProjectFile, ProjectFiles,
-    ancestors, contains_path, displayed_path, get_relative_path_from_directory, inside,
+    Resolver, ancestors, contains_path, displayed_path, get_relative_path_from_directory, inside,
     is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path, join,
-    output_declaration_file_name, parent_directory, run_with_current_helpers, to_path, to_path_in,
-    typescript_path,
+    lib_name, output_declaration_file_name, parent_directory, run_with_current_helpers, to_path,
+    to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -55,7 +55,7 @@ use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema::verify::verify_project_references;
 use bun_threading::Guarded;
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -2989,7 +2989,6 @@ fn check_project_of(
             target.checked_elsewhere,
             target.run,
             target.room_slot,
-            request.plan_options.reports_only_requested_paths,
         )
     } else {
         // All target its files were passed, so the whole project is checked, including files that nothing imports.
@@ -3508,7 +3507,6 @@ impl Drop for Dropped<'_> {
 /// files of its own, `tsc` checks nothing, so here all projects are reported (`Report::follows_references`).
 /// `named`: see `check_named_files` and `Extent`.
 /// `checked_elsewhere`: see `ProjectToCheck`.
-/// `may_infer_from_sources`: `root` may read the sources of the projects it references, which are then not built.
 fn check_with_references(
     host: &host::Disk,
     root: config::Project,
@@ -3519,7 +3517,6 @@ fn check_with_references(
     checked_elsewhere: Option<&FxHashSet<&[u8]>>,
     run: Option<&Run<'_>>,
     room_slot: Option<&RoomSlot<'_>>,
-    may_infer_from_sources: bool,
 ) -> Report {
     // Declared before any program's session, so it's dropped after them.
     let build_session = Dropped {
@@ -3559,10 +3556,10 @@ fn check_with_references(
         not_found,
         ..
     } = graph;
-    let always_reads_sources = request.plan_options.reads_sources_of_references && !request.build;
+    let mut reads_sources = request.plan_options.reads_sources_of_references && !request.build;
     // `buildOrClean`: "Circularity errors prevent any project from being built". A program that reads the sources of
     // what it references doesn't wait for a build, like that of `tsc -p`, which doesn't look for cycles.
-    if !errors.is_empty() && !always_reads_sources {
+    if !errors.is_empty() && !reads_sources {
         report.diagnostics.append(&mut errors);
         report.load_time = started.elapsed();
         return report;
@@ -3573,16 +3570,6 @@ fn check_with_references(
     };
     let root_index =
         (index_of.get(&*to_path(&root_config_path, is_case_sensitive))).and_then(|it| *it);
-    // The types in the sources are computed where a named file needs them, while a build checks every file.
-    let infers_from_sources = may_infer_from_sources
-        && !reports_references
-        && root_index.is_some_and(|root| {
-            let projects = projects.iter().map(|it| &it.project);
-            let (program, others) = (projects.clone().nth(root), projects.enumerate());
-            let others = others.filter(|it| it.0 != root).map(|it| it.1);
-            program.is_some_and(|it| sources_stand_for_outputs(host, request, &it.options, others))
-        });
-    let reads_sources = always_reads_sources || infers_from_sources;
     let about_references: Vec<Vec<ConfigError>> = (projects.iter())
         .map(|p| {
             (verify_project_references(&p.project, &resolved).chunk_by(|a, b| a.0 == b.0))
@@ -3617,16 +3604,6 @@ fn check_with_references(
             Some((output_dir.clone(), root_dir.to_vec()))
         })
         .collect();
-    // In that case there's one program, `root`'s, and it reads what's on disk. Otherwise one program reads what another
-    // emits, and several run at the same time.
-    let is_single_program = reads_sources && !reports_references;
-    // Nothing waits for output that's never emitted.
-    let up_stream: Vec<Vec<usize>> = (projects.iter())
-        .map(|p| match reads_sources {
-            true => Vec::new(),
-            false => p.up_stream.clone(),
-        })
-        .collect();
     // `ResolvedProjectReferencePaths`: what a project's program is built from. It includes a reference that closes a
     // cycle.
     let references: Vec<Vec<usize>> = (projects.iter())
@@ -3636,6 +3613,38 @@ fn check_with_references(
             names
                 .filter_map(|name| *index_of.get(&*to_path(&name, is_case_sensitive))?)
                 .collect()
+        })
+        .collect();
+    // By project: it isn't built, because `root` reads its sources. Their types are computed where a named file needs
+    // them, while a build checks every file.
+    let mut is_inferred = vec![false; projects.len()];
+    if request.plan_options.reports_only_requested_paths
+        && !(reports_references || reads_sources)
+        && let Some(root) = root_index
+    {
+        let mut reader = SourceReader::new(host, request, &projects[root].project);
+        is_inferred.fill(true);
+        for index in (0..projects.len()).rev().filter(|&it| it != root) {
+            if is_inferred[index] && !reader.infers_output_of(&projects[index].project) {
+                let mut pending = vec![index];
+                while let Some(built) = pending.pop() {
+                    if std::mem::replace(&mut is_inferred[built], false) {
+                        pending.extend(&references[built]);
+                    }
+                }
+            }
+        }
+        reads_sources = is_inferred.iter().all(|&it| it);
+        is_inferred[root] = false;
+    }
+    // In that case there's one program, `root`'s, and it reads what's on disk. Otherwise one program reads what another
+    // emits, and several run at the same time.
+    let is_single_program = reads_sources && !reports_references;
+    // Nothing waits for output that's never emitted.
+    let up_stream: Vec<Vec<usize>> = (projects.iter())
+        .map(|p| match reads_sources {
+            true => Vec::new(),
+            false => p.up_stream.clone(),
         })
         .collect();
     let options_of_projects: Vec<Options> =
@@ -3658,14 +3667,15 @@ fn check_with_references(
     let mut is_excluded: Vec<bool> = (has_named.iter().enumerate())
         // A project that's only read is read from its sources, by the program that reads it.
         .map(|(index, has)| {
-            !has || reads_sources && !reports_references && Some(index) != root_index
+            !has || is_inferred[index]
+                || reads_sources && !reports_references && Some(index) != root_index
         })
         .collect();
     let mut pending: Vec<usize> = (0..count)
         .filter(|&index| has_named[index] && !reads_sources)
         .collect();
     while let Some(index) = pending.pop() {
-        let referenced = references[index].iter();
+        let referenced = references[index].iter().filter(|&&it| !is_inferred[it]);
         pending.extend(referenced.filter(|&&it| std::mem::replace(&mut is_excluded[it], false)));
     }
     // Same as in `build` below.
@@ -3717,7 +3727,8 @@ fn check_with_references(
         false => to_path(&name, false).into_owned(),
     };
     let mut expected = Expected::default();
-    for (index, sources) in roots.iter().enumerate().filter(|_| !reads_sources) {
+    let has_output = |index: usize| !reads_sources && !is_inferred[index];
+    for (index, sources) in roots.iter().enumerate().filter(|it| has_output(it.0)) {
         for source in sources {
             if writes_declaration_files(index)
                 && output_declaration_file_name(source, None).is_some()
@@ -3744,9 +3755,9 @@ fn check_with_references(
     let mut project_files = ProjectFiles::default();
     for index in (0..count).filter(|&index| is_reached[index]) {
         for (source, path) in roots[index].iter().zip(&root_paths[index]) {
-            let output_dts = match reads_sources {
-                true => None,
-                false => output_declaration_file_name(source, output_of(index)),
+            let output_dts = match has_output(index) {
+                true => output_declaration_file_name(source, output_of(index)),
+                false => None,
             };
             if let Some(output_dts) = &output_dts {
                 let output_path = to_path(output_dts, is_case_sensitive).into_owned();
@@ -3774,7 +3785,6 @@ fn check_with_references(
         .clamp(1, host.threads().max(1))
         .min(count.max(1));
     let built_now = (!reads_sources).then(|| AtomicUsize::new(0));
-    let needs_build = AtomicBool::new(false);
     // `built_before`: the number of projects built so far. `is_last`: every other project is already built. Returns
     // `Err` with the projects that have to be built first, besides the ones it references.
     let build = |index: usize,
@@ -3824,7 +3834,7 @@ fn check_with_references(
             awaited: Guarded::new(Vec::new()),
             unreadable: Guarded::new(Vec::new()),
             built_now: built_now.as_ref(),
-            is_last_program: is_last && ends_the_process,
+            is_last_program: (is_last || is_single_program) && ends_the_process,
         };
         project.options.referenced_options = referenced
             .iter()
@@ -3839,14 +3849,19 @@ fn check_with_references(
             let outputs = referenced.iter().filter_map(|&i| outputs[i].clone());
             project.options.referenced_outputs = outputs.collect();
         }
-        if infers_from_sources {
+        if referenced.iter().any(|&i| is_inferred[i]) {
+            let beside_sources = |i: usize| {
+                let directory = parent_directory(&inputs[i].0.config_path);
+                (directory.to_vec(), directory.to_vec())
+            };
+            let inferred = referenced.iter().filter(|&&i| is_inferred[i]);
+            let inferred =
+                inferred.map(|&i| outputs[i].clone().unwrap_or_else(|| beside_sources(i)));
             let options = &mut project.options;
-            let beside_sources = referenced.iter().filter(|&&i| outputs[i].is_none());
-            let beside_sources =
-                beside_sources.map(|&i| parent_directory(&inputs[i].0.config_path));
-            (options.referenced_outputs)
-                .extend(beside_sources.map(|it| (it.to_vec(), it.to_vec())));
-            for it in &mut options.referenced_options {
+            options.referenced_outputs = inferred.collect();
+            options.own_roots.get_or_insert(project.files.len());
+            let theirs = options.referenced_options.iter_mut().zip(&referenced);
+            for (it, _) in theirs.filter(|it| is_inferred[*it.1]) {
                 it.referenced_outputs
                     .clone_from(&options.referenced_outputs);
                 let conditions = request.conditions.iter().map(|it| it.to_vec());
@@ -3861,19 +3876,6 @@ fn check_with_references(
                     || checked_elsewhere
                         .is_some_and(|checked_elsewhere| checked_elsewhere.contains(path)))
         };
-        if infers_from_sources {
-            let mut seen = own.clone();
-            let theirs = (referenced.iter()).flat_map(|&i| roots[i].iter().zip(&root_paths[i]));
-            let theirs = theirs.filter(|(_, path)| seen.insert(path.as_slice()));
-            let mut theirs: Vec<Vec<u8>> = theirs.map(|it| it.0.clone()).collect();
-            let options = project.options.for_parsing();
-            let unseen = find_files_others_cannot_see(&host, &theirs, options, &|_| false);
-            theirs.retain(|it| !unseen.contains(it) && host.is_file(it));
-            project.options.own_roots.get_or_insert(project.files.len());
-            project.options.first_root_for_references = Some(project.files.len());
-            project.files.extend(theirs);
-            project.options.files.clone_from(&project.files);
-        }
         let is_root = is_same_path(&project.config_path, &root_config_path, is_case_sensitive);
         project.options.is_build = reports_references || !is_root;
         project.options.build_info_file_name = project.get_build_info_file_name();
@@ -3888,10 +3890,6 @@ fn check_with_references(
             }
             _ => None,
         };
-        let is_outdated = |files: &Files<'_>| {
-            needs_build.fetch_or(files.differs_after_build, Ordering::Relaxed);
-            files.differs_after_build || !host.awaited.lock().is_empty()
-        };
         let check = |run: Option<&Run<'_>>, room_slot: Option<&RoomSlot<'_>>| {
             check_named_files(
                 &host,
@@ -3901,7 +3899,7 @@ fn check_with_references(
                 Instant::now(),
                 named,
                 Some(&is_owned_elsewhere),
-                Some(&is_outdated),
+                Some(&|| !host.awaited.lock().is_empty()),
                 run,
                 room_slot,
             )
@@ -4050,22 +4048,6 @@ fn check_with_references(
             build_ready_projects();
         }
     });
-    if needs_build.into_inner()
-        && let Some(root) = root_index
-    {
-        return check_with_references(
-            host,
-            inputs[root].0.clone(),
-            request,
-            report,
-            started,
-            named,
-            checked_elsewhere,
-            run,
-            room_slot,
-            false,
-        );
-    }
     // `BuildTask.report`: project by project, in build order. What two projects report about a file that both include
     // appears twice.
     let mut not_found = not_found.into_iter().peekable();
@@ -4098,60 +4080,176 @@ fn check_with_references(
     report
 }
 
-/// True if a program with the options `program` infers for the sources of `referenced` the types that their declaration
-/// files would have. The options for resolving imports are those of a file's own project anyway.
-fn sources_stand_for_outputs<'a>(
-    host: &dyn Host,
-    request: &Request,
-    program: &Options,
-    referenced: impl Iterator<Item = &'a config::Project>,
-) -> bool {
-    let flags = |it: &Options| {
-        [
-            it.strict_null_checks,
-            it.strict_function_types,
-            it.strict_bind_call_apply,
-            it.strict_builtin_iterator_return,
-            it.exact_optional_property_types,
-            it.no_unchecked_indexed_access,
-            it.no_implicit_any,
-            it.no_implicit_this,
-            it.use_unknown_in_catch_variables,
-            it.forbids_synthetic_default_imports,
-            it.lib_replacement,
-            it.resolves_like_node,
-        ]
-    };
-    let has_same_jsx = |it: &Options| {
-        program.jsx == it.jsx
-            && program.jsx_import_source == it.jsx_import_source
-            && program.jsx_factory == it.jsx_factory
-            && program.react_namespace == it.react_namespace
-    };
-    let directory = directory_of_libraries(request);
-    let (libraries, types) = (OnceCell::new(), OnceCell::new());
-    let mut included: Vec<&[Vec<u8>]> = vec![&program.libs];
-    referenced.filter(|it| !it.files.is_empty()).all(|it| {
-        let (files, it) = (&it.files, &it.options);
+/// What makes up the global scope of a program, as far as it shows without loading the program.
+struct GlobalScope {
+    libs: Vec<Vec<u8>>,
+    /// What `types`, reference directives and imports for side effects lead to.
+    files: FxHashSet<Vec<u8>>,
+    /// A file declares a global or a module, or names types that aren't found.
+    has_more: bool,
+}
+
+impl GlobalScope {
+    fn find(host: &dyn Host, options: &Options, files: &[&Vec<u8>]) -> GlobalScope {
+        let resolving = Session::new();
+        let resolver = Resolver::new(&resolving, host, options);
+        let automatic = find_automatic_types(host, &resolver);
+        let scope = Guarded::new(GlobalScope {
+            libs: options.libs.clone(),
+            has_more: automatic.contains(&None),
+            files: automatic.into_iter().flatten().collect(),
+        });
+        let options = options.for_parsing();
+        host.parallel(files.len(), &|at| {
+            let file = &files[at][..];
+            let Some(text) = host.read(file) else {
+                return;
+            };
+            for_each_side_effect_import(&text, &|name| {
+                if let Some(found) =
+                    resolver.resolve_module_name(name, file, ResolutionMode::Import)
+                    && !is_javascript(found.file_name)
+                    && let Some(text) = host.read(found.file_name)
+                    && skip_trivia(&text).trim_ascii_end() != b"export {};"
+                {
+                    scope.lock().files.insert(found.file_name.to_vec());
+                }
+            });
+            if strings::contains(&text, b"<reference ") {
+                let session = Session::new();
+                let atoms = Interner::new_in(&session);
+                let hir = host.parse(session.arena(), file, &text, &atoms, options);
+                for &(kind, name, _, mode) in hir.references.iter() {
+                    let name = atoms.bytes(name);
+                    let found = match kind {
+                        ReferenceKind::Lib => {
+                            scope.lock().libs.push(lib_name(name));
+                            continue;
+                        }
+                        ReferenceKind::Path => Some(path_from_folder(parent_directory(file), name)),
+                        ReferenceKind::Types => resolver
+                            .resolve_type_reference_and_id(name, file, mode, None)
+                            .map(|it| it.0),
+                    };
+                    let mut scope = scope.lock();
+                    scope.has_more |= found.is_none();
+                    scope.files.extend(found);
+                }
+            }
+            let is_declaration = is_declaration_file_name(file);
+            if declares_global_or_module(&text)
+                || is_declaration && strings::contains(&text, b"as namespace")
+                || (is_declaration || options.module_detection != ModuleDetection::Force)
+                    && !skip_trivia(&text).is_empty()
+                    && is_script(host, file, &text, options)
+            {
+                scope.lock().has_more = true;
+            }
+        });
+        let mut scope = scope;
+        let scope = scope.get_mut();
+        scope.libs.shared_sort_unstable();
+        scope.libs.dedup();
+        GlobalScope {
+            libs: std::mem::take(&mut scope.libs),
+            files: std::mem::take(&mut scope.files),
+            has_more: scope.has_more,
+        }
+    }
+}
+
+/// A project that may read the sources of the projects it references.
+struct SourceReader<'a> {
+    host: &'a dyn Host,
+    options: &'a Options,
+    scope: GlobalScope,
+    directory_of_libraries: Vec<u8>,
+    libraries: Option<FxHashSet<Vec<u8>>>,
+    includes_libs: FxHashMap<Vec<Vec<u8>>, bool>,
+}
+
+impl<'a> SourceReader<'a> {
+    fn new(host: &'a dyn Host, request: &Request, project: &'a config::Project) -> Self {
+        let files = project.files.iter();
+        let declarations: Vec<&Vec<u8>> = files.filter(|it| is_declaration_file_name(it)).collect();
+        let mut scope = GlobalScope::find(host, &project.options, &declarations);
+        scope.files.extend(project.files.iter().cloned());
+        SourceReader {
+            host,
+            options: &project.options,
+            directory_of_libraries: directory_of_libraries(request),
+            libraries: None,
+            includes_libs: FxHashMap::from_iter([(scope.libs.clone(), true)]),
+            scope,
+        }
+    }
+
+    /// True if the types that this project infers for the sources of `referenced` are those of its declaration files.
+    /// The options for resolving imports are those of a file's own project anyway.
+    fn infers_output_of(&mut self, referenced: &config::Project) -> bool {
+        let flags = |it: &Options| {
+            [
+                it.strict_null_checks,
+                it.strict_function_types,
+                it.strict_bind_call_apply,
+                it.strict_builtin_iterator_return,
+                it.exact_optional_property_types,
+                it.no_unchecked_indexed_access,
+                it.no_implicit_any,
+                it.no_implicit_this,
+                it.use_unknown_in_catch_variables,
+                it.forbids_synthetic_default_imports,
+                it.lib_replacement,
+                it.resolves_like_node,
+                it.no_resolve,
+            ]
+        };
+        let (own, it) = (self.options, &referenced.options);
+        let has_same_jsx = own.jsx == it.jsx
+            && own.jsx_import_source == it.jsx_import_source
+            && own.jsx_factory == it.jsx_factory
+            && own.react_namespace == it.react_namespace;
         let is_read = |file: &Vec<u8>| {
             !is_javascript(file)
                 && !file.ends_with(b".json")
-                && (!file.ends_with(b".tsx") || has_same_jsx(it))
+                && (!file.ends_with(b".tsx") || has_same_jsx)
         };
-        let has_libraries = included.contains(&&it.libs[..])
-            || find_libraries(host, it, &directory)
-                .is_subset(libraries.get_or_init(|| find_libraries(host, program, &directory)));
-        included.push(&it.libs);
-        has_libraries
-            && flags(program) == flags(it)
-            && program.module_detection == it.module_detection
-            && !(it.no_lib || it.no_emit || it.no_emit_on_error || it.strips_internal_declarations)
-            && files.iter().all(is_read)
-            && (find_automatic_types(host, it).iter()).all(|it| {
-                it.is_some()
-                    && (types.get_or_init(|| find_automatic_types(host, program))).contains(it)
-            })
-    })
+        if referenced.files.is_empty() {
+            return true;
+        }
+        let imports = |it: &Options| {
+            [
+                it.resolve_json_module,
+                it.allow_arbitrary_extensions,
+                it.allow_js,
+            ]
+        };
+        let imports_more = (imports(own).iter().zip(imports(it))).any(|(own, it)| it && !own);
+        if flags(own) != flags(it)
+            || imports_more
+            || own.max_node_module_js_depth != it.max_node_module_js_depth
+            || own.module_detection != it.module_detection
+            || it.no_lib
+            || it.no_emit
+            || it.no_emit_on_error
+            || it.strips_internal_declarations
+            || !referenced.files.iter().all(is_read)
+        {
+            return false;
+        }
+        let files = referenced.files.iter();
+        let files: Vec<&Vec<u8>> = files.filter(|it| !self.scope.files.contains(*it)).collect();
+        let theirs = GlobalScope::find(self.host, it, &files);
+        let is_included = |file: &Vec<u8>| self.scope.files.contains(file) || files.contains(&file);
+        if theirs.has_more || !theirs.files.iter().all(is_included) {
+            return false;
+        }
+        let find = |libs: &[Vec<u8>]| find_libraries(self.host, libs, &self.directory_of_libraries);
+        let includes = self.includes_libs.entry(theirs.libs);
+        *includes.or_insert_with_key(|libs| {
+            find(libs).is_subset(self.libraries.get_or_insert_with(|| find(&self.scope.libs)))
+        })
+    }
 }
 
 fn directory_of_libraries(request: &Request) -> Vec<u8> {
@@ -4397,12 +4495,16 @@ fn text_may_declare_a_global(
     options: ParseOptions,
     imports: &dyn Fn(&[u8]),
 ) -> bool {
-    let has = |word: &[u8]| strings::contains(text, word);
     // `/// <reference lib="webworker" />`
-    if has(b"<reference ") {
+    if strings::contains(text, b"<reference ") || declares_global_or_module(text) {
         return true;
     }
-    // `declare global`, and `declare module "x"`, which in a module adds to the module x.
+    for_each_side_effect_import(text, imports);
+    options.module_detection != ModuleDetection::Force && is_script(host, path, text, options)
+}
+
+/// `declare global`, and `declare module "x"`, which in a module adds to the module x.
+fn declares_global_or_module(text: &[u8]) -> bool {
     for word in [&b"global"[..], b"module"] {
         let mut from = 0;
         while let Some(found) = strings::index_of(&text[from..], word) {
@@ -4412,6 +4514,11 @@ fn text_may_declare_a_global(
             from += found + word.len();
         }
     }
+    false
+}
+
+/// Calls `imports` with the name of each package in an `import "name"`.
+fn for_each_side_effect_import(text: &[u8], imports: &dyn Fn(&[u8])) {
     let mut from = 0;
     while let Some(found) = strings::index_of(&text[from..], b"import") {
         from += found + b"import".len();
@@ -4422,7 +4529,6 @@ fn text_may_declare_a_global(
             imports(&name[..end]);
         }
     }
-    options.module_detection != ModuleDetection::Force && is_script(host, path, text, options)
 }
 
 /// True if neither an `import` nor an `export` makes the file a module, nor a `require` if it's JavaScript.
@@ -4725,7 +4831,7 @@ fn check_named_files(
     named: Option<&[Vec<u8>]>,
     is_owned_elsewhere: Option<&dyn Fn(&[u8]) -> bool>,
     // Called once the program is loaded. True if it shouldn't be checked.
-    is_outdated: Option<&dyn Fn(&Files<'_>) -> bool>,
+    is_outdated: Option<&dyn Fn() -> bool>,
     run: Option<&Run<'_>>,
     in_room: Option<&RoomSlot<'_>>,
 ) -> Report {
@@ -4892,8 +4998,7 @@ fn check_named_files(
         &files_are_found,
     );
     host.loaded();
-    if is_outdated.is_some_and(|is_outdated| is_outdated(&files)) {
-        dropped.before_the_process_ends.set(None);
+    if is_outdated.is_some_and(|is_outdated| is_outdated()) {
         return report;
     }
     if request.plan_options.only_globals {
@@ -5030,8 +5135,7 @@ fn check_named_files(
         let cwd = host::from_native(request.cwd);
         let is_missing = |path: &[u8]| {
             is_among(named, &to_path(path, host.is_case_sensitive()))
-                && (program.files.by_path.get(path))
-                    .is_none_or(|it| program.files.after_build(it) == AfterBuild::Absent)
+                && !program.files.by_path.contains(path)
         };
         let paths = request.paths.iter();
         let paths = paths.map(|it| host::file_from_argument(host, &cwd, it));
@@ -5048,16 +5152,11 @@ fn check_named_files(
         let path = |f: FileId| program.files.modules[f.idx()].path.text;
         to_check.retain(|&f| !is_owned_elsewhere(path(f)));
     }
-    to_check.retain(|&file| program.files.after_build(file) != AfterBuild::Absent);
     let mut with_include_problems = Vec::new();
     if let Some(is_reached) = &is_reached {
         if request.plan_options.reports_only_requested_paths {
             with_include_problems = program.files.files_with_include_problems();
-            let is_left_out = |file: &FileId| {
-                !is_reached[file.idx()]
-                    && to_check.contains(file)
-                    && program.files.after_build(*file) == AfterBuild::Present
-            };
+            let is_left_out = |file: &FileId| !is_reached[file.idx()] && to_check.contains(file);
             with_include_problems.retain(is_left_out);
         }
         to_check.retain(|file| is_reached[file.idx()]);

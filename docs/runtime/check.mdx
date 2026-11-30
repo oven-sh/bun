@@ -251,19 +251,19 @@ bun check --no-follow-imports src/index.ts src/server.ts
 bun check -p tsconfig.json --no-follow-imports @changed-files.txt
 ```
 
-Projects in `references` are not built. Like your editor, Bun reads their sources instead of the `.d.ts` files a build would write, so the errors can differ from those of a plain `bun check`:
+Like your editor, Bun reads the sources of the projects in `references` instead of the `.d.ts` files a build would write. The errors can differ from those of a plain `bun check`:
 
 - A type can be more exact in a source. For example, `private` members keep their types.
-- A type that names a global of the referenced project is not `any`.
 - A file whose `.d.ts` cannot be written is not an error, and a `const enum` is not ambient.
-- The sources see the global declarations of the named files' project, and `globalThis.name` finds those of the referenced project.
-- The named files see the members that a referenced project adds to a built-in interface, such as `Window`, and the globals of everything an imported source imports.
+- The sources see the global declarations of the named files' project.
+- The globals of a package count if an imported source imports that package, and do not count if only another file of the referenced project does.
 
-Bun still builds the referenced projects in these cases:
+Bun still checks a referenced project in full, with the projects it references, if it has any of these:
 
-- One of them has other strictness, JSX, or module options than the named files' project, or a `lib` or `types` entry that project lacks.
-- One of them has JavaScript or JSON files, `stripInternal`, `noEmitOnError`, `noEmit`, or `noLib`.
-- One of them redeclares or adds to another global or module that the named files' project also sees, such as `setTimeout`, `NodeJS.ProcessEnv`, or `"*.svg"`.
+- Its own global declarations, `declare module` blocks, or scripts.
+- A `lib` or `types` entry, a `/// <reference>`, or an `import "package"` with globals that the named files' project lacks.
+- Other strictness, JSX, or module options than the named files' project, or `resolveJsonModule`, `allowArbitraryExtensions`, or `allowJs` where that project has them off.
+- JavaScript or JSON files, `stripInternal`, `noEmitOnError`, `noEmit`, or `noLib`.
 
 With `--no-follow-imports`, each path must be a file, and the project must include it or import it. If the nearest `tsconfig.json` has only `references`, a referenced project must include it. Anything else is an error, and so is an empty list of files. Errors in `tsconfig.json` and errors about the program, such as a missing global type or a `/// <reference>` to a file that doesn't exist, are always reported.
 

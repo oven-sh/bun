@@ -360,11 +360,14 @@ describe.concurrent("--no-follow-imports with references", () => {
   const unused = "export const unused: string = 1;\n";
 
   async function run(files: Record<string, string>, named = ["app/src/a.ts"], links: Record<string, string> = {}) {
+    // No declaration file can be emitted for a probe, so only a build reports its import.
+    const probed = ["base", "lib"].filter(it => `${it}/tsconfig.json` in files);
     using dir = tempDir("check-no-follow-imports-references", {
       "app/tsconfig.json": project(["lib"]),
-      // No declaration file can be emitted for this, so only a build reports the import.
-      "lib/src/probe.ts": "export const probe = class { private hidden = 1 };\n",
-      "app/src/probe.ts": `export * from "../../lib/src/probe";\n`,
+      "app/src/probe.ts": probed.map(it => `export * as ${it} from "../../${it}/src/probe";\n`).join(""),
+      ...Object.fromEntries(
+        probed.map(it => [`${it}/src/probe.ts`, "export const probe = class { private a = 1 };\n"]),
+      ),
       ...files,
     });
     for (const [link, target] of Object.entries(links)) {
@@ -383,7 +386,7 @@ describe.concurrent("--no-follow-imports with references", () => {
       const lines = (stdout + stderr).replaceAll("\\", "/").split(/\r?\n/);
       return {
         errors: lines.filter(it => it.includes("error TS") && !it.startsWith("app/src/probe.ts")),
-        builds: lines.some(it => it.startsWith("app/src/probe.ts(1,15): error TS6305: ")),
+        built: probed.filter((_, at) => lines.some(it => it.startsWith(`app/src/probe.ts(${at + 1},`))),
         exitCode,
       };
     };
@@ -393,7 +396,7 @@ describe.concurrent("--no-follow-imports with references", () => {
     ]);
     return {
       errors: some.errors,
-      builds: some.builds,
+      built: some.built,
       whole: whole.errors,
       exitCodes: [some.exitCode, whole.exitCode],
     };
@@ -502,72 +505,6 @@ describe.concurrent("--no-follow-imports with references", () => {
       [isShown("9")],
     ],
     [
-      "a global of a declaration file",
-      { ...usesGlobal, "lib/src/env.d.ts": "declare const fromGlobal: 10;\n" },
-      [isShown("10")],
-    ],
-    [
-      "a global of a script, and what that imports",
-      {
-        ...usesGlobal,
-        "lib/src/global.ts": `declare const fromGlobal: import("./far").Far;\n`,
-        "lib/src/far.ts": "export interface Far { far: 1 }\n",
-      },
-      [isShown("Far")],
-    ],
-    [
-      "a global of a module that nothing imports",
-      { ...usesGlobal, "lib/src/adds.ts": "export {};\ndeclare global { const fromGlobal: 11 }\n" },
-      [isShown("11")],
-    ],
-    [
-      "a global of a package that another file imports",
-      {
-        ...usesGlobal,
-        "lib/src/other.ts": `import "dep";\n`,
-        "lib/node_modules/dep/package.json": linked("dep", "./index.d.ts"),
-        "lib/node_modules/dep/index.d.ts": "export {};\ndeclare global { const fromGlobal: 12 }\n",
-      },
-      [isShown("12")],
-    ],
-    [
-      "an ambient module",
-      {
-        "lib/src/used.ts": `import a from "virtual";\nimport b from "./x.svg";\nexport const value = [a, b] as const;\n`,
-        "lib/src/env.d.ts": `
-          declare module "virtual" { const a: 13; export default a; }
-          declare module "*.svg" { const b: 14; export default b; }
-        `,
-      },
-      [isShown("readonly [13, 14]")],
-    ],
-    [
-      "a global that an imported file adds",
-      {
-        "app/src/a.ts": `import "../../lib/src/adds";\nexport const shown: never = added;\n`,
-        "lib/src/adds.ts": "export {};\ndeclare global { var added: 15 }\n",
-      },
-      [isShown("15")],
-    ],
-    [
-      "a global that only the reference has",
-      { "app/src/a.ts": "export const own = fromGlobal;\n", "lib/src/env.d.ts": "declare const fromGlobal: 1;\n" },
-      [isNotFound(2304)],
-    ],
-    [
-      "a global type that only the reference has",
-      { "app/src/a.ts": "export type Own = Theirs;\n", "lib/src/env.d.ts": "interface Theirs {}\n" },
-      [isNotFound(2304)],
-    ],
-    [
-      "ambient modules that only the reference has",
-      {
-        "app/src/a.ts": `export * as a from "virtual"; export * as b from "./x.svg";\n`,
-        "lib/src/env.d.ts": `declare module "virtual" {}\ndeclare module "*.svg" {}\n`,
-      },
-      [isNotFound(2307), isNotFound(2307)],
-    ],
-    [
       "fewer libraries",
       { "lib/tsconfig.json": project([], { lib: ["es2020"] }), "lib/src/used.ts": "export const value = 16;\n" },
       [isShown("16")],
@@ -583,29 +520,6 @@ describe.concurrent("--no-follow-imports with references", () => {
       [isShown("17")],
     ],
     [
-      "a global whose name is like one that only the reference has",
-      { "app/src/a.ts": "export const own = fromGlobl;\n", "lib/src/env.d.ts": "declare const fromGlobal: 1;\n" },
-      [isNotFound(2304)],
-    ],
-    [
-      "an ambient module with the name of a package that a package imports",
-      {
-        "app/src/a.ts": shows("dep"),
-        "lib/src/env.d.ts": `declare module "inner" { export const value: 0; }\n`,
-        ...installed("node_modules/dep", `export { value } from "inner";\n`),
-        ...installed("node_modules/inner", "export declare const value: 18;\n"),
-      },
-      [isShown("18")],
-    ],
-    [
-      "a member of a built-in interface",
-      {
-        "lib/src/used.ts": "export const value = Symbol.added;\n",
-        "lib/src/env.d.ts": "interface SymbolConstructor { added: 19 }\n",
-      },
-      [isShown("19")],
-    ],
-    [
       "a root file that does not exist",
       {
         "lib/tsconfig.json": project([], {}, { files: ["src/missing.d.ts"] }),
@@ -614,19 +528,63 @@ describe.concurrent("--no-follow-imports with references", () => {
       [isShown("20")],
     ],
     [
-      "a package with a missing reference",
+      "the same types through directives",
       {
-        "app/tsconfig.json": project(["lib"], { skipLibCheck: false }),
-        "lib/src/used.ts": `import { dep } from "dep";\nexport const value = dep;\n`,
-        "lib/src/other.ts": `import "other";\n`,
-        ...installed("lib/node_modules/dep", `/// <reference types="none" />\nexport declare const dep: 21;\n`),
-        ...installed("lib/node_modules/other", `/// <reference types="none" />\nexport {};\n`),
+        ...usesGlobal,
+        ...installed("node_modules/@types/env", "declare const fromGlobal: 18;\n"),
+        "app/src/env.d.ts": `/// <reference types="env" />\n`,
+        "lib/src/env.d.ts": `/// <reference types="env" />\n`,
+      },
+      [isShown("18")],
+    ],
+    [
+      "the same import for side effects",
+      {
+        ...usesGlobal,
+        ...installed("node_modules/reset", "export {};\ndeclare global { const fromGlobal: 19 }\n"),
+        "app/src/reset.d.ts": `import "reset";\n`,
+        "lib/src/reset.d.ts": `import "reset";\n`,
+      },
+      [isShown("19")],
+    ],
+    [
+      "an import for side effects that declares nothing",
+      {
+        ...installed("node_modules/setup", "export {};\n"),
+        "lib/src/other.ts": `import "setup";\nimport "setup/style.css";\n`,
+        "lib/src/used.ts": "export const value = 21;\n",
       },
       [isShown("21")],
     ],
+    [
+      "a declaration file that both include",
+      {
+        ...usesGlobal,
+        "app/tsconfig.json": project(["lib"], {}, { include: ["src", "../shared.d.ts"] }),
+        "lib/tsconfig.json": project([], {}, { include: ["src", "../shared.d.ts"] }),
+        "shared.d.ts": "declare const fromGlobal: 22;\n",
+      },
+      [isShown("22")],
+    ],
+    [
+      "a declaration file that is a module",
+      {
+        "lib/src/types.d.ts": "export type Value = 23;\n",
+        "lib/src/used.ts": `import type { Value } from "./types";\nexport const value = [23 as Value][0];\n`,
+      },
+      [isShown("23")],
+    ],
+    [
+      "a JSON file that is not a root",
+      {
+        "lib/package.json": `{ "version": "1" }`,
+        "lib/src/used.ts": `import json from "../package.json";\nexport const value = json.version;\n`,
+      },
+      [isShown("string")],
+    ],
   ])("reads the sources: %s", async (_, files, errors, links = {}) => {
     const result = await run({ ...defaults, ...files }, undefined, links);
-    expect(result).toEqual({ errors, whole: result.errors, builds: false, exitCodes: [1, 1] });
+    expect(result).toEqual({ errors, whole: result.errors, built: [], exitCodes: [1, 1] });
   });
 
   test.each<[string, Record<string, string>, unknown[]]>([
@@ -702,96 +660,6 @@ describe.concurrent("--no-follow-imports with references", () => {
       { "lib/tsconfig.json": project([], { noEmitOnError: true }), "lib/src/used.ts": "export const value = 1;\n" },
       [isNotFound(6305), isShown("any")],
     ],
-    ...["const fromGlobal: T", "let fromGlobal: T", "var fromGlobal: T"].map(
-      (it): [string, Record<string, string>, unknown[]] => [
-        `a global that both declare: ${it}`,
-        {
-          ...usesGlobal,
-          "app/src/a.ts": `${shows("../../lib/src/used")}export const own: "app" = fromGlobal;\n`,
-          "app/src/env.d.ts": `declare ${it.replace("T", '"app"')};\n`,
-          "lib/src/env.d.ts": `declare ${it.replace("T", '"lib"')};\n`,
-        },
-        [isShown('"lib"')],
-      ],
-    ),
-    [
-      "a function and a method that both declare",
-      {
-        "app/src/a.ts": `${shows("../../lib/src/used")}export const own: "app"[] = [call(), ({} as Both).call()];\n`,
-        "app/src/env.d.ts": `declare function call(): "app";\ninterface Both { call(): "app" }\n`,
-        "lib/src/used.ts": "export const value = call();\n",
-        "lib/src/env.d.ts": `declare function call(): "lib";\ninterface Both { call(): "lib" }\n`,
-      },
-      [isShown('"lib"')],
-    ],
-    [
-      "an interface that both declare",
-      {
-        "app/src/a.ts": "const env: Env = { a: 1 };\nexport const shown: never = env;\n",
-        "app/src/env.d.ts": "interface Env { a: 1 }\n",
-        "lib/src/env.d.ts": "interface Env { b: 2 }\n",
-      },
-      [isShown("Env")],
-    ],
-    [
-      "an ambient module that both declare",
-      {
-        "app/src/env.d.ts": `declare module "*.svg" { const a: "app"; export default a; }\n`,
-        "lib/src/env.d.ts": `declare module "*.svg" { const a: "lib"; export default a; }\n`,
-        "lib/src/used.ts": `import a from "./x.svg";\nexport const value = a;\n`,
-      },
-      [isShown('"lib"')],
-    ],
-    [
-      "a global that two references declare",
-      {
-        ...usesGlobal,
-        "app/tsconfig.json": project(["base", "lib"]),
-        "base/tsconfig.json": project([]),
-        "base/src/env.d.ts": "declare const fromGlobal: 1;\n",
-        "lib/src/env.d.ts": "declare const fromGlobal: 2;\n",
-      },
-      [isShown("2")],
-    ],
-    [
-      "a global behind a reference directive that the declaration file drops",
-      {
-        "app/src/a.ts": `${shows("../../lib/src/used")}declare global { const fromGlobal: 1 }\n`,
-        "lib/src/used.ts": `/// <reference path="./env.d.ts" />\nexport const value = fromGlobal;\n`,
-        "lib/src/env.d.ts": "declare const fromGlobal: 2;\n",
-      },
-      [isShown("2")],
-    ],
-    ...["used", "other"].map((importer): [string, Record<string, string>, unknown[]] => [
-      `an overload from a package that ${importer}.ts imports`,
-      {
-        "app/src/a.ts": `import "../../lib/src/used";\nexport const shown: never = parseInt("1");\n`,
-        "lib/src/used.ts": "export {};\n",
-        [`lib/src/${importer}.ts`]: `import { dep } from "dep";\nexport function use() { dep; }\n`,
-        ...installed(
-          "lib/node_modules/dep",
-          "export declare const dep: 1;\ndeclare global { function parseInt(text: string): 0 }\n",
-        ),
-      },
-      [isShown("number")],
-    ]),
-    [
-      "an augmentation of a package",
-      {
-        "app/src/a.ts": `import type { Options } from "dep";\nexport const shown: never = {} satisfies Options;\n`,
-        "lib/src/adds.ts": `import "dep";\ndeclare module "dep" { interface Options { required: 1 } }\n`,
-        ...installed("node_modules/dep", "export interface Options {}\n"),
-      },
-      [isShown("{}")],
-    ],
-    [
-      "a library that a directive adds",
-      {
-        "app/src/a.ts": "export const own = [1].toSorted();\n",
-        "lib/src/env.d.ts": `/// <reference lib="es2023" />\n`,
-      },
-      [isNotFound(2550)],
-    ],
     [
       "another moduleDetection",
       {
@@ -800,14 +668,284 @@ describe.concurrent("--no-follow-imports with references", () => {
       },
       [isShown("5")],
     ],
+    [
+      "a global of a declaration file",
+      { ...usesGlobal, "lib/src/env.d.ts": "declare const fromGlobal: 10;\n" },
+      [isShown("10")],
+    ],
+    [
+      "a global of a script, and what that imports",
+      {
+        ...usesGlobal,
+        "lib/src/global.ts": `declare const fromGlobal: import("./far").Far;\n`,
+        "lib/src/far.ts": "export interface Far { far: 1 }\n",
+      },
+      [isShown("Far")],
+    ],
+    [
+      "a global of a module that nothing imports",
+      { ...usesGlobal, "lib/src/adds.ts": "export {};\ndeclare global { const fromGlobal: 11 }\n" },
+      [isShown("11")],
+    ],
+    [
+      "an ambient module",
+      {
+        "lib/src/used.ts": `import a from "virtual";\nimport b from "./x.svg";\nexport const value = [a, b] as const;\n`,
+        "lib/src/env.d.ts": `
+          declare module "virtual" { const a: 13; export default a; }
+          declare module "*.svg" { const b: 14; export default b; }
+        `,
+      },
+      [isShown("readonly [13, 14]")],
+    ],
+    [
+      "a global that an imported file adds",
+      {
+        "app/src/a.ts": `import "../../lib/src/adds";\nexport const shown: never = added;\n`,
+        "lib/src/adds.ts": "export {};\ndeclare global { var added: 15 }\n",
+      },
+      [isShown("15")],
+    ],
+    [
+      "a member of a built-in interface",
+      {
+        "lib/src/used.ts": "export const value = Symbol.added;\n",
+        "lib/src/env.d.ts": "interface SymbolConstructor { added: 19 }\n",
+      },
+      [isShown("19")],
+    ],
+    [
+      "a global behind a reference directive that the declaration file drops",
+      {
+        "app/src/a.ts": `${shows("../../lib/src/used")}declare global { const fromGlobal: 23 }\n`,
+        "lib/src/used.ts": `/// <reference path="./env.d.ts" />\nexport const value = fromGlobal;\n`,
+        "lib/src/env.d.ts": "declare const fromGlobal: 23;\n",
+      },
+      [isShown("23")],
+    ],
+    [
+      "a type alias that both declare",
+      {
+        "app/src/a.ts": `import { take } from "../../lib/src/used";\nexport const shown: never = take({ a: 1 });\n`,
+        "app/src/env.d.ts": "type Env = { a: 1 };\n",
+        "lib/src/env.d.ts": "type Env = { b: 2 };\n",
+        "lib/src/used.ts": "export function take(env: Env): 25 { return 25; }\n",
+      },
+      [isShown("25")],
+    ],
+    [
+      "members added to an interface of the project",
+      {
+        "app/src/a.ts": `${shows("../../lib/src/used")}export const env: Env = { a: 1 };\nexport class Own implements Env { a = 1 as const }\n`,
+        "app/src/env.d.ts": "interface Env { a: 1 }\n",
+        "lib/src/env.d.ts": "interface Env { b: 26; c(): 27 }\ndeclare const theirs: Env;\n",
+        "lib/src/used.ts": "export const value = [theirs.b, theirs.c()] as const;\n",
+      },
+      [isShown("readonly [26, 27]")],
+    ],
+    [
+      "a member added to an interface of a package",
+      {
+        "app/src/a.ts": `${shows("../../lib/src/used")}export const options: import("dep").Options = { own: 1 };\n`,
+        "lib/src/adds.ts": `import "dep";\ndeclare module "dep" { interface Options { required: 28 } }\n`,
+        "lib/src/used.ts": `import { options } from "dep";\nexport const value = options.required;\n`,
+        ...installed(
+          "node_modules/dep",
+          "export interface Options { own: 1 }\nexport declare const options: Options;\n",
+        ),
+      },
+      [isShown("28")],
+    ],
+    [
+      "a global that both declare",
+      {
+        ...usesGlobal,
+        "app/src/env.d.ts": `declare const fromGlobal: "app";\n`,
+        "lib/src/env.d.ts": `declare const fromGlobal: "lib";\n`,
+      },
+      [isShown('"lib"')],
+    ],
+    [
+      "types that a directive adds",
+      {
+        ...usesGlobal,
+        ...installed("node_modules/@types/env", "declare const fromGlobal: 30;\n"),
+        "lib/src/env.d.ts": `/// <reference types="env" />\n`,
+      },
+      [isShown("30")],
+    ],
+    [
+      "a library that a directive adds",
+      {
+        "lib/src/env.d.ts": `/// <reference lib="es2023" />\n`,
+        "lib/src/used.ts": "export const value = [1].toSorted();\n",
+      },
+      [isShown("number[]")],
+    ],
+    [
+      "a file that a directive adds",
+      {
+        ...usesGlobal,
+        "lib/src/env.d.ts": `/// <reference path="../../shared.d.ts" />\n`,
+        "shared.d.ts": "declare const fromGlobal: 31;\n",
+      },
+      [isShown("31")],
+    ],
+    [
+      "an import for side effects",
+      {
+        ...installed(
+          "node_modules/reset",
+          "interface Array<T> { filter(test: BooleanConstructor): NonNullable<T>[] }\n",
+        ),
+        "lib/src/reset.d.ts": `import "reset";\n`,
+        "lib/src/used.ts": "export const value = [1, null].filter(Boolean);\n",
+      },
+      [isShown("number[]")],
+    ],
+    [
+      "a name for a module in the global scope",
+      {
+        "lib/src/umd.d.ts": "export type Value = 32;\nexport as namespace Umd;\n",
+        "lib/src/used.ts": "export const value = [32 as Umd.Value][0];\n",
+      },
+      [isShown("32")],
+    ],
+    [
+      "resolveJsonModule",
+      {
+        ...installed("lib/node_modules/dep", "export {};\n"),
+        "app/tsconfig.json": project(["lib"], { resolveJsonModule: false }),
+        "lib/tsconfig.json": project([], { resolveJsonModule: true }),
+        "lib/node_modules/dep/data.json": `{ "version": "1" }`,
+        "lib/src/used.ts": `import data from "dep/data.json";\nexport const value = data.version;\n`,
+      },
+      [isShown("string")],
+    ],
+    [
+      "allowArbitraryExtensions",
+      {
+        "lib/tsconfig.json": project([], { allowArbitraryExtensions: true }),
+        "lib/src/style.d.css.ts": "export declare const value: 33;\n",
+        "lib/src/used.ts": `import { value as own } from "./style.css";\nexport const value = own;\n`,
+      },
+      [isShown("33")],
+    ],
   ])("builds the references: %s", async (_, files, errors) => {
     const result = await run({ ...defaults, ...files });
     expect(result).toEqual({
       errors,
       whole: result.errors,
-      builds: true,
+      built: ["lib"],
       exitCodes: [1, 1],
     });
+  });
+
+  const base = {
+    "base/src/one.ts": "export const base = fromBase;\n",
+    "base/src/env.d.ts": "declare const fromBase: 1;\n",
+  };
+  test.each<[string, Record<string, string>, string, string[], Record<string, string>?]>([
+    [
+      "one of two references",
+      {
+        ...base,
+        "app/tsconfig.json": project(["base", "lib"]),
+        "app/src/a.ts": `import { base } from "../../base/src/one"; import { value } from "../../lib/src/used";\nexport const shown: never = { base, value };\n`,
+        "base/tsconfig.json": project([]),
+        "lib/src/used.ts": "export const value = 2 as const;\n",
+      },
+      "{ base: 1; value: 2; }",
+      ["base"],
+    ],
+    [
+      "the reference of a project whose sources are read",
+      {
+        ...base,
+        "base/tsconfig.json": project([]),
+        "lib/tsconfig.json": project(["base"]),
+        "lib/src/used.ts": `import { base } from "../../base/src/one";\nexport const value = base;\n`,
+      },
+      "1",
+      ["base"],
+    ],
+    [
+      "the same through linked packages",
+      {
+        ...base,
+        "app/src/a.ts": shows("lib"),
+        "base/tsconfig.json": project([]),
+        "base/package.json": linked("base", "./out/one.d.ts"),
+        "lib/tsconfig.json": project(["base"]),
+        "lib/package.json": linked("lib", "./out/used.d.ts"),
+        "lib/src/used.ts": `import { base } from "base";\nexport const value = base;\n`,
+      },
+      "1",
+      ["base"],
+      { "app/node_modules/lib": "lib", "lib/node_modules/base": "base" },
+    ],
+    [
+      "what a built project references",
+      {
+        "base/tsconfig.json": project([]),
+        "base/src/one.ts": "export const base = 3;\n",
+        "lib/tsconfig.json": project(["base"], { strict: false }),
+        "lib/src/used.ts": `import { base } from "../../base/src/one";\nexport const value = base;\n`,
+      },
+      "3",
+      ["base", "lib"],
+    ],
+    [
+      "projects that reference each other",
+      {
+        ...base,
+        "base/tsconfig.json": project(["lib"]),
+        "lib/tsconfig.json": project([], {}, { references: [{ path: "../base", circular: true }] }),
+        "lib/src/used.ts": "export const value = 4;\n",
+      },
+      "4",
+      ["base", "lib"],
+    ],
+  ])("builds %s", async (_, files, type, built, links = {}) => {
+    const result = await run({ ...defaults, ...files }, undefined, links);
+    expect(result).toEqual({ errors: [isShown(type)], whole: result.errors, built, exitCodes: [1, 1] });
+  });
+
+  test.each<[string, Record<string, string>, unknown[], unknown[]]>([
+    [
+      "a global of a package that only another file imports a name from",
+      {
+        ...usesGlobal,
+        "lib/src/other.ts": `export { dep } from "dep";\n`,
+        ...installed("lib/node_modules/dep", "export declare const dep: 1;\ndeclare global { const fromGlobal: 1 }\n"),
+      },
+      [isShown("any")],
+      [isShown("1")],
+    ],
+    [
+      "an overload from a package that only the source imports",
+      {
+        "app/src/a.ts": `import "../../lib/src/used";\nexport const shown: never = parseInt("1");\n`,
+        "lib/src/used.ts": `import { dep } from "dep";\nexport function use() { dep; }\n`,
+        ...installed(
+          "lib/node_modules/dep",
+          "export declare const dep: 1;\ndeclare global { function parseInt(text: string): 0 }\n",
+        ),
+      },
+      [isShown("0")],
+      [isShown("number")],
+    ],
+    [
+      "a private member",
+      {
+        "app/src/a.ts": `import { Box } from "../../lib/src/used";\nexport const box: Box<string> = new Box<number>();\n`,
+        "lib/src/used.ts": "export class Box<T> { private value!: T }\n",
+      },
+      [expect.stringContaining("app/src/a.ts(2,14): error TS2322: ")],
+      [],
+    ],
+  ])("differs from a build: %s", async (_, files, errors, whole) => {
+    expect(await run({ ...defaults, ...files })).toEqual({ errors, whole, built: [], exitCodes: [1, 1] });
   });
 
   test("a file of a reference is checked in its own project", async () => {
@@ -822,21 +960,8 @@ describe.concurrent("--no-follow-imports with references", () => {
     });
   });
 
-  test("a file that only a reference includes is not in the project", async () => {
-    const { errors, exitCodes } = await run(
-      {
-        ...defaults,
-        "app/tsconfig.json": project(["lib"], { skipLibCheck: false }),
-        "lib/src/env.d.ts": `/// <reference path="../../shared.d.ts" />\n`,
-        "shared.d.ts": "declare const shared: Missing;\n",
-      },
-      ["-p", "app", "shared.d.ts"],
-    );
-    expect({ errors, exitCode: exitCodes[0] }).toEqual({ errors: [], exitCode: 1 });
-  });
-
   test("files of a project and of its reference are named together", async () => {
-    const { errors, builds, exitCodes } = await run(
+    const { errors, built, exitCodes } = await run(
       {
         "app/src/a.ts": shows("../../lib/src/used"),
         "lib/tsconfig.json": project([]),
@@ -846,9 +971,9 @@ describe.concurrent("--no-follow-imports with references", () => {
       },
       ["app/src/a.ts", "lib/src/named.ts"],
     );
-    expect({ errors, builds, exitCodes }).toEqual({
+    expect({ errors, built, exitCodes }).toEqual({
       errors: [isShown("1"), "lib/src/named.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'."],
-      builds: false,
+      built: [],
       exitCodes: [1, 1],
     });
   });

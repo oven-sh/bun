@@ -366,7 +366,6 @@ pub(super) fn lenient_options(program: &Options, package_directory: &[u8]) -> Op
         referenced_options: Vec::new(),
         project_files: None,
         own_roots: None,
-        first_root_for_references: None,
         ..program.clone()
     }
 }

@@ -7407,7 +7407,7 @@ static std::optional<JSC::AOT::ModuleID> commonJSFileOfPreloadSetAside(Zig::Glob
         return std::nullopt;
     auto file = Bun::compiledModuleForPath(specifier);
     bool isSetAside = file && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && (JSC::AOT::hasIntactOriginal(globalObject, *file) || (mock->isOfVitest() && !mock->isFromPreload && JSC::AOT::isPatchedByMock(globalObject, *file))) && !JSC::AOT::isEvicted(globalObject, *file);
-    return isSetAside && (JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload || (isSettled && mock->isOfVitest() && JSC::AOT::wasRunByPreloadHook(globalObject, *file))) ? file : std::nullopt;
+    return isSetAside && (JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload || (isSettled && mock->isOfVitest() && JSC::AOT::wasRunByPreloadHook(globalObject, *file) && !JSC::AOT::didTestFileAskForMockFirst(globalObject, *file))) ? file : std::nullopt;
 }
 #endif
 

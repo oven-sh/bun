@@ -3,7 +3,7 @@
 use bstr::BStr;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys::SystemErrno;
-use bun_uws::{self as uws, AnySocket, SocketGroup, SocketKind, SslCtx};
+use bun_uws as uws;
 
 /// Valkey protocol types (standalone, TLS, Unix socket)
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -136,54 +136,12 @@ impl Address {
         Some(format!("getaddrinfo {code} {}", BStr::new(host)))
     }
 
-    /// Open a TCP/TLS/Unix socket via
-    /// `uws::Socket{TLS,TCP}::connect_*_group`.
-    ///
-    /// `Owner` is the userdata pointer stashed in the socket ext (the
-    /// `JSValkeyClient` parent in practice — that's what `SocketHandler<SSL>`
-    /// pulls back out on event dispatch). Generic so the caller controls the
-    /// stored type; this fn only forwards it opaquely to `connect_*_group`.
-    pub(crate) fn connect<Owner>(
-        &self,
-        owner: *mut Owner,
-        group: &SocketGroup,
-        ssl_ctx: Option<*mut SslCtx>,
-        is_tls: bool,
-    ) -> Result<AnySocket, crate::Error> {
-        if is_tls {
-            let kind = SocketKind::ValkeyTls;
-            let sock = match self {
-                Address::Unix(path) => {
-                    uws::SocketTLS::connect_unix_group(group, kind, ssl_ctx, path, owner, false)?
-                }
-                Address::Host { host, port, .. } => uws::SocketTLS::connect_group(
-                    group,
-                    kind,
-                    ssl_ctx,
-                    host,
-                    i32::from(*port),
-                    owner,
-                    false,
-                )?,
-            };
-            Ok(AnySocket::SocketTls(sock))
-        } else {
-            let kind = SocketKind::Valkey;
-            let sock = match self {
-                Address::Unix(path) => {
-                    uws::SocketTCP::connect_unix_group(group, kind, ssl_ctx, path, owner, false)?
-                }
-                Address::Host { host, port, .. } => uws::SocketTCP::connect_group(
-                    group,
-                    kind,
-                    ssl_ctx,
-                    host,
-                    i32::from(*port),
-                    owner,
-                    false,
-                )?,
-            };
-            Ok(AnySocket::SocketTcp(sock))
+    pub(crate) fn target(&self) -> uws::ConnectTarget<'_> {
+        match self {
+            Address::Unix(path) => uws::ConnectTarget::Unix(path),
+            Address::Host { host, port, .. } => {
+                uws::ConnectTarget::Host(host, i32::from(*port), None)
+            }
         }
     }
 }

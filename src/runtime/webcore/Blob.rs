@@ -6,6 +6,7 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
+#[cfg(unix)]
 use core::ptr::NonNull;
 
 use bun_jsc::JsCell;
@@ -50,25 +51,9 @@ pub(crate) mod read_file;
 #[path = "blob/write_file.rs"]
 pub(crate) mod write_file;
 
-/// Deallocator for `ArrayBuffer`s backed by a `Blob::Store` ref. Passed as a C
-/// callback to `ArrayBuffer::to_js_with_context`; the `ctx` is a raw `Store*`
-/// produced by `RefPtr<Store>::into_raw()`.
-///
-/// Defined here (rather than in `bun_jsc`) because `Store` is a `bun_runtime`
-/// type and the `bun_jsc` copy is a forward-dep placeholder.
-///
-/// Body wraps its only privileged op (`Store::deref`) locally; a safe
-/// `extern "C" fn` coerces to the `JSTypedArrayBytesDeallocator` pointer
-/// expected by `to_js_with_context`.
-pub(crate) extern "C" fn blob_store_array_buffer_deallocator(
-    _bytes: *mut c_void,
-    ctx: *mut c_void,
-) {
-    if let Some(store) = NonNull::new(ctx.cast::<Store>()) {
-        // SAFETY: `ctx` is a `*mut Store` previously yielded by `RefPtr<Store>::into_raw`
-        // (one outstanding strong ref). `Store::deref` consumes that ref.
-        unsafe { Store::deref(store) };
-    }
+/// Deallocator for `ArrayBuffer`s backed by a `Blob::Store` ref.
+extern "C" fn blob_store_array_buffer_deallocator(_bytes: *mut c_void, store: RefPtr<Store>) {
+    drop(store);
 }
 
 /// WHATWG File API §3.1: a Blob/File `type` is only used when every character
@@ -1936,7 +1921,7 @@ impl BlobExt for Blob {
         let blob = Blob::default();
         blob.size.set(len as SizeType);
         blob.store.set(store);
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob.charset
             .set(strings::AsciiStatus::from_bool(Some(is_all_ascii)));
         blob
@@ -1959,7 +1944,7 @@ impl BlobExt for Blob {
             blob.content_type
                 .set(BlobContentType::from_mime(&bun_http_types::MimeType::TEXT));
         }
-        blob.global_this.set(global_this);
+        blob.set_global_this(global_this);
         blob
     }
 
@@ -2082,6 +2067,12 @@ impl BlobExt for Blob {
         // SAFETY: fn contract.
         match decode_text::<true>(self, global, unsafe { &*raw_bytes })? {
             Text::Decoded(value) => Ok(value),
+            Text::Latin1(external) => {
+                if LIFETIME == Lifetime::Transfer {
+                    self.detach();
+                }
+                bun_string_jsc::owned_latin1_into_js(global, external)
+            }
             Text::Utf16(external) => {
                 if LIFETIME == Lifetime::Transfer {
                     self.detach();
@@ -2094,15 +2085,8 @@ impl BlobExt for Blob {
                     Lifetime::Transfer => self.take_store(),
                 };
                 let store = store.expect("infallible: store present");
-                // SAFETY: `into_raw` hands the store's +1 ref to JSC; `Store::external`
-                // is the matching finalizer that consumes `ctx` and the buffer.
-                unsafe {
-                    EncodedSlice::latin1(buf).external(
-                        global,
-                        store.into_raw().cast::<c_void>(),
-                        Store::external,
-                    )
-                }
+                // SAFETY: `buf` is a part of `raw_bytes`, which are the bytes of `store` (fn contract).
+                unsafe { EncodedSlice::latin1(buf).external(global, store) }
             }
         }
     }
@@ -2258,11 +2242,17 @@ impl BlobExt for Blob {
                 let store = self.take_store().expect("transfer with null store");
                 // SAFETY: nothing borrows the bytes. After `take()` the store ref is moved
                 // out of `self`, so JSC becomes the sole owner via the deallocator.
+                // A `RefPtr` is a thin pointer.
                 unsafe {
                     jsc::ArrayBuffer::from_bytes(&mut *buf, TYPED_ARRAY_VIEW).to_js_with_context(
                         global,
                         store.into_raw().cast::<c_void>(),
-                        Some(blob_store_array_buffer_deallocator),
+                        Some(bun_ptr::cast_fn_ptr::<
+                            extern "C" fn(*mut c_void, RefPtr<Store>),
+                            unsafe extern "C" fn(*mut c_void, *mut c_void),
+                        >(
+                            blob_store_array_buffer_deallocator
+                        )),
                     )
                 }
             }
@@ -3243,7 +3233,7 @@ struct URLSearchParamsConverter {
 }
 
 impl URLSearchParamsConverter {
-    fn convert(&mut self, str: EncodedSlice) {
+    extern "C" fn convert(&mut self, str: &EncodedSlice) {
         self.buf = str.to_owned_slice();
     }
 }
@@ -5041,6 +5031,7 @@ fn could_be_all_ascii(blob: &Blob) -> Option<bool> {
 
 enum Text<'a> {
     Decoded(JSValue),
+    Latin1(Vec<u8>),
     Utf16(Vec<u16>),
     /// Without its BOM.
     Ascii(&'a [u8]),
@@ -5063,12 +5054,16 @@ fn decode_text<'a, const IN_STORE: bool>(
     if could_be_all_ascii(blob) == Some(true) {
         return Ok(Text::Ascii(buf));
     }
-    let converted = strings::to_utf16_alloc(buf, false, false)
-        .map_err(|_| bun_string_jsc::throw_utf16_transcode_failure(global, buf))?;
+    let text = match strings::decode_utf8_alloc(buf, false) {
+        Ok(strings::DecodedUtf8::Ascii) => Text::Ascii(buf),
+        Ok(strings::DecodedUtf8::Latin1(latin1)) => Text::Latin1(latin1),
+        Ok(strings::DecodedUtf8::Utf16(utf16)) => Text::Utf16(utf16),
+        Err(_) => return Err(bun_string_jsc::throw_utf16_transcode_failure(global, buf)),
+    };
     if IN_STORE {
-        blob.set_is_ascii_flag(converted.is_none());
+        blob.set_is_ascii_flag(matches!(text, Text::Ascii(_)));
     }
-    Ok(converted.map_or(Text::Ascii(buf), Text::Utf16))
+    Ok(text)
 }
 
 // Marker types for static fn dispatch through do_read_file/do_read_from_s3.
@@ -5082,6 +5077,10 @@ impl read_file::ReadFileToJs for ToStringWithBytesFn {
     fn from_owned(b: &Blob, g: &JSGlobalObject, by: Box<[u8]>) -> JsResult<JSValue> {
         match decode_text::<false>(b, g, &by)? {
             Text::Decoded(value) => Ok(value),
+            Text::Latin1(external) => {
+                drop(by);
+                bun_string_jsc::owned_latin1_into_js(g, external)
+            }
             Text::Utf16(external) => {
                 drop(by);
                 bun_string_jsc::owned_utf16_into_js(g, external)
@@ -5283,7 +5282,7 @@ impl Any {
             }
             streams::BufferActionTag::Blob => {
                 let result = self.to_blob(cx.global());
-                result.global_this.set(cx.global());
+                result.set_global_this(cx.global());
                 Ok(result.into_js(cx.global()))
             }
             streams::BufferActionTag::ArrayBuffer => {
@@ -5544,9 +5543,14 @@ impl Internal {
         if bom_len == 0 {
             return bun_string_jsc::owned_utf8_into_js(global_this, bytes);
         }
-        match strings::to_utf16_alloc(&bytes[bom_len..], false, false) {
-            Ok(Some(utf16)) => bun_string_jsc::owned_utf16_into_js(global_this, utf16),
-            Ok(None) => {
+        match strings::decode_utf8_alloc(&bytes[bom_len..], false) {
+            Ok(strings::DecodedUtf8::Latin1(latin1)) => {
+                bun_string_jsc::owned_latin1_into_js(global_this, latin1)
+            }
+            Ok(strings::DecodedUtf8::Utf16(utf16)) => {
+                bun_string_jsc::owned_utf16_into_js(global_this, utf16)
+            }
+            Ok(strings::DecodedUtf8::Ascii) => {
                 bytes.drain(..bom_len);
                 bun_string_jsc::owned_latin1_into_js(global_this, bytes)
             }

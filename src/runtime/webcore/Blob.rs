@@ -4709,7 +4709,19 @@ fn is_held_at_source_path(path: &PathOrFileDescriptor<'static>) -> bool {
 
 /// A file blob's path is about to be written or removed, for the test input recorder: what the
 /// file looked at there is observed now. The effect is returned, to apply when the call succeeded.
+#[inline(always)]
 fn note_file_write(
+    global_this: &JSGlobalObject,
+    store: &Store,
+) -> Option<bun_jsc::test_input_recorder::OwnWrites> {
+    if !bun_jsc::test_input_recorder::enabled() {
+        return None;
+    }
+    note_file_write_slow(global_this, store)
+}
+
+#[cold]
+fn note_file_write_slow(
     global_this: &JSGlobalObject,
     store: &Store,
 ) -> Option<bun_jsc::test_input_recorder::OwnWrites> {

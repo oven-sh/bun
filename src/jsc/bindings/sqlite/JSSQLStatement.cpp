@@ -38,6 +38,7 @@
 #include "wtf/SIMDUTF.h"
 #include <JavaScriptCore/ObjectPrototype.h>
 #include "BunBuiltinNames.h"
+#include "TestInputRecorder.h"
 #include "sqlite3_error_codes.h"
 #include "wtf/FastBitVector.h"
 #include "wtf/Vector.h"
@@ -115,8 +116,6 @@ using Bun::SqlitePtr;
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
 // is SQLITE_MISUSE after init). extern "C" for the cross-TU forward-declare.
-extern "C" void Bun__TestInputRecorder__mark(void* bunVM, const char* name);
-
 extern "C" void Bun__initializeSQLite()
 {
     static std::once_flag onceFlag;
@@ -1628,7 +1627,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
     }
 
     // An in-memory database reads nothing.
-    if (!(path.length() == 8 && !memcmp(path.legacyCStringPointer(), ":memory:", 8)))
+    if (Bun::TestInputRecorder::enabled() && !(path.length() == 8 && !memcmp(path.legacyCStringPointer(), ":memory:", 8))) [[unlikely]]
         Bun__TestInputRecorder__mark(defaultGlobalObject(lexicalGlobalObject)->bunVM(), "sqlite");
     SqlitePtr<sqlite3> db;
     int statusCode = sqlite3_open_v2(path.legacyCStringPointer(), outPtr(db), openFlags, nullptr);

@@ -321,7 +321,9 @@ impl Snapshots {
         self.write_snapshot_file()?;
 
         let path: &[u8] = &snapshot_file_path(test_file);
-        if let Some(vm) = VirtualMachine::get_or_null() {
+        if bun_jsc::test_input_recorder::enabled()
+            && let Some(vm) = VirtualMachine::get_or_null()
+        {
             bun_jsc::test_input_recorder::own_read(
                 vm,
                 bun_jsc::test_own_reads::Look::Content,
@@ -619,7 +621,9 @@ impl Snapshots {
             return FileOutcome::IsSnapshotFile;
         }
 
-        if let Some(vm) = VirtualMachine::get_or_null() {
+        if bun_jsc::test_input_recorder::enabled()
+            && let Some(vm) = VirtualMachine::get_or_null()
+        {
             bun_jsc::test_input_recorder::own_read(
                 vm,
                 bun_jsc::test_own_reads::Look::Content,
@@ -1194,13 +1198,18 @@ impl Snapshots {
 
 /// For the test input recorder: the runner is about to write the snapshot file at `path`. What the
 /// test file looked at there is observed now; [`own_wrote`] applies the write once it succeeded.
+#[inline(always)]
 fn own_write(path: &[u8]) -> Option<bun_jsc::test_input_recorder::OwnWrites> {
+    if !bun_jsc::test_input_recorder::enabled() {
+        return None;
+    }
     let vm = VirtualMachine::get_or_null()?;
     let mut own = bun_jsc::test_input_recorder::OwnWrites::new(vm)?;
     own.write(vm, path, bun_jsc::test_input_recorder::Wrote::File);
     Some(own)
 }
 
+#[inline]
 fn own_wrote(own: Option<bun_jsc::test_input_recorder::OwnWrites>) {
     if let (Some(own), Some(vm)) = (own, VirtualMachine::get_or_null()) {
         bun_jsc::test_input_recorder::own_wrote(vm, own, None);

@@ -318,7 +318,20 @@ impl Archive {
 
     /// For the test input recorder: what the file looked at at `path` is observed now, and the
     /// effect of the write or extract waits for its promise.
+    #[inline(always)]
     fn own_write(
+        cx: &mut JsScope<'_>,
+        path: JsLocal<'_>,
+        wrote: bun_jsc::test_input_recorder::Wrote,
+    ) -> JsResult<Option<bun_jsc::test_input_recorder::OwnWrites>> {
+        if !bun_jsc::test_input_recorder::enabled() {
+            return Ok(None);
+        }
+        Self::own_write_slow(cx, path, wrote)
+    }
+
+    #[cold]
+    fn own_write_slow(
         cx: &mut JsScope<'_>,
         path: JsLocal<'_>,
         wrote: bun_jsc::test_input_recorder::Wrote,
@@ -340,6 +353,7 @@ impl Archive {
         Ok(Some(own))
     }
 
+    #[inline]
     fn own_wrote(
         cx: &mut JsScope<'_>,
         own: Option<bun_jsc::test_input_recorder::OwnWrites>,

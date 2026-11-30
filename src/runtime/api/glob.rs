@@ -394,7 +394,8 @@ impl Glob {
             ));
         }
         let walker = init_walker::<walk::SyscallAccessor>(self.pattern.slice(), &match_opts)?;
-        if let Some(vm) = bun_jsc::virtual_machine::VirtualMachine::get_or_null()
+        if bun_jsc::test_input_recorder::enabled()
+            && let Some(vm) = bun_jsc::virtual_machine::VirtualMachine::get_or_null()
             && bun_jsc::test_input_recorder::is_recording(vm)
         {
             use bun_jsc::test_own_reads::{GlobOptions, Look, glob_extra};

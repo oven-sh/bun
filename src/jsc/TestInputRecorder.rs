@@ -176,7 +176,16 @@ fn install_root(top: &[u8]) -> Option<&[u8]> {
 
 /// When recording, the number of the current file (0 between files): asked on the JS thread when an async
 /// transpile is scheduled, and handed back to [`did_hash_source`] when it completes.
+#[inline(always)]
 pub fn recording_token(vm: &VirtualMachine) -> Option<u32> {
+    if !enabled() {
+        return None;
+    }
+    recording_token_slow(vm)
+}
+
+#[cold]
+fn recording_token_slow(vm: &VirtualMachine) -> Option<u32> {
     let state = recorder_of(vm)?.state.borrow();
     Some(if state.file.is_some() {
         state.file_number
@@ -217,7 +226,22 @@ struct Question {
 }
 
 /// At the start of `VirtualMachine::resolve_maybe_needs_trailing_slash`.
+#[inline(always)]
 pub fn will_resolve<'a>(
+    global: &'a JSGlobalObject,
+    specifier: &BunString,
+    source: &BunString,
+    mode: ResolveMode,
+    importer_is_file: bool,
+) -> PendingResolve<'a> {
+    if !enabled() {
+        return PendingResolve { recording: None };
+    }
+    will_resolve_slow(global, specifier, source, mode, importer_is_file)
+}
+
+#[cold]
+fn will_resolve_slow<'a>(
     global: &'a JSGlobalObject,
     specifier: &BunString,
     source: &BunString,
@@ -271,6 +295,7 @@ fn kind_of(mode: ResolveMode) -> &'static str {
 
 impl PendingResolve<'_> {
     /// Passes `resolved` through.
+    #[inline(always)]
     pub fn did_resolve(
         mut self,
         resolved: Result<BunString, JSValue>,
@@ -279,6 +304,16 @@ impl PendingResolve<'_> {
         let Some((recorder, question)) = self.recording.take() else {
             return resolved;
         };
+        Self::did_resolve_slow(recorder, question, resolved, by_plugin)
+    }
+
+    #[cold]
+    fn did_resolve_slow(
+        recorder: &TestInputRecorder,
+        question: Question,
+        resolved: Result<BunString, JSValue>,
+        by_plugin: bool,
+    ) -> Result<BunString, JSValue> {
         let mut state = recorder.state.borrow_mut();
         let found = state.open.pop().flatten();
         let answer = resolved.as_ref().ok().map(|it| it.to_utf8());
@@ -296,7 +331,17 @@ impl Drop for PendingResolve<'_> {
     /// A resolution that ended without [`PendingResolve::did_resolve`] threw (a plugin's
     /// `onResolve`, or a termination): its question has no answer to check, so the record is not
     /// reusable. An import that finds nothing is an answer, not this.
+    #[inline(always)]
     fn drop(&mut self) {
+        if self.recording.is_some() {
+            self.drop_slow();
+        }
+    }
+}
+
+impl PendingResolve<'_> {
+    #[cold]
+    fn drop_slow(&mut self) {
         if let Some((recorder, _)) = self.recording.take() {
             let mut state = recorder.state.borrow_mut();
             state.open.pop();
@@ -308,7 +353,15 @@ impl Drop for PendingResolve<'_> {
 }
 
 /// In `VirtualMachine::_resolve`, with the resolver's answer to the innermost resolution.
+#[inline(always)]
 pub fn did_find(vm: &VirtualMachine, result: &ResolverResult<'_>) {
+    if enabled() {
+        did_find_slow(vm, result);
+    }
+}
+
+#[cold]
+fn did_find_slow(vm: &VirtualMachine, result: &ResolverResult<'_>) {
     let Some(recorder) = recorder_of(vm) else {
         return;
     };
@@ -321,7 +374,21 @@ pub fn did_find(vm: &VirtualMachine, result: &ResolverResult<'_>) {
 
 /// A resolution made by calling the resolver itself: a preload, or the test file named on the
 /// command line.
+#[inline(always)]
 pub fn did_resolve_directly(
+    vm: &VirtualMachine,
+    kind: &'static str,
+    specifier: &[u8],
+    dir: &[u8],
+    result: &ResolverResult<'_>,
+) {
+    if enabled() {
+        did_resolve_directly_slow(vm, kind, specifier, dir, result);
+    }
+}
+
+#[cold]
+fn did_resolve_directly_slow(
     vm: &VirtualMachine,
     kind: &'static str,
     specifier: &[u8],
@@ -349,7 +416,21 @@ pub fn did_resolve_directly(
 }
 
 /// Where the transpiler has read a module's source: `contents` are the bytes it transpiles.
+#[inline(always)]
 pub fn did_read_source(
+    vm: &VirtualMachine,
+    path: &[u8],
+    loader: Loader,
+    contents: &[u8],
+    is_virtual: bool,
+) {
+    if enabled() {
+        did_read_source_slow(vm, path, loader, contents, is_virtual);
+    }
+}
+
+#[cold]
+fn did_read_source_slow(
     vm: &VirtualMachine,
     path: &[u8],
     loader: Loader,
@@ -401,11 +482,18 @@ pub fn did_hash_source(
     }
 }
 
-/// Whether a VM of this process records: read by `IsolatedModuleCache::lookup`, so a cache hit
-/// calls into the recorder only then.
+/// Whether a VM of this process records: set by [`enable`] and never cleared. Every hook loads it
+/// in place before it calls, builds a string or looks at its VM, in C++ too
+/// (`TestInputRecorder.h`), so a process that records nothing pays one load per hook. True says
+/// only that some VM may record: which one is still asked of the VM.
 #[unsafe(no_mangle)]
 pub static Bun__TestInputRecorder__enabled: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub fn enabled() -> bool {
+    Bun__TestInputRecorder__enabled.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// `IsolatedModuleCache::lookup` found a provider for `key`.
 #[unsafe(no_mangle)]
@@ -439,7 +527,15 @@ fn module_file(key: &[u8]) -> &[u8] {
 
 /// The current file did something whose effect a record can't replay, such as spawning a process:
 /// its record names it and is not reused.
+#[inline(always)]
 pub fn mark(vm: &VirtualMachine, name: &[u8]) {
+    if enabled() {
+        mark_slow(vm, name);
+    }
+}
+
+#[cold]
+fn mark_slow(vm: &VirtualMachine, name: &[u8]) {
     let Some(recorder) = recorder_of(vm) else {
         return;
     };
@@ -459,12 +555,21 @@ pub fn is_recording(vm: &VirtualMachine) -> bool {
 /// the way `look` says. Called on the JS thread when the call is made, also for async calls, so the
 /// file that started the work is the one credited; a look while no file is current makes the next
 /// record not reusable.
+#[inline(always)]
 pub fn own_read(vm: &VirtualMachine, look: Look, path: &[u8]) {
     own_read_with(vm, look, path, b"");
 }
 
 /// [`own_read`] with what else the look needs, such as a glob's pattern.
+#[inline(always)]
 pub fn own_read_with(vm: &VirtualMachine, look: Look, path: &[u8], extra: &[u8]) {
+    if enabled() {
+        own_read_with_slow(vm, look, path, extra);
+    }
+}
+
+#[cold]
+fn own_read_with_slow(vm: &VirtualMachine, look: Look, path: &[u8], extra: &[u8]) {
     let Some(recorder) = recorder_of(vm) else {
         return;
     };
@@ -513,7 +618,16 @@ enum OwnEffect {
 
 impl OwnWrites {
     /// `None` when not recording.
+    #[inline(always)]
     pub fn new(vm: &VirtualMachine) -> Option<OwnWrites> {
+        if !enabled() {
+            return None;
+        }
+        Self::new_slow(vm)
+    }
+
+    #[cold]
+    fn new_slow(vm: &VirtualMachine) -> Option<OwnWrites> {
         let state = recorder_of(vm)?.state.borrow();
         let in_flight = state
             .file
@@ -677,8 +791,11 @@ fn joined_now(path: &[u8]) -> Vec<u8> {
 }
 
 /// [`mark`] on the VM of this thread, for code that has none at hand.
+#[inline(always)]
 pub fn mark_current(name: &[u8]) {
-    if let Some(vm) = VirtualMachine::get_or_null() {
+    if enabled()
+        && let Some(vm) = VirtualMachine::get_or_null()
+    {
         mark(vm, name);
     }
 }
@@ -809,7 +926,23 @@ pub struct FileRecording<'a> {
 }
 
 /// At the start of `TestCommand::run`, before the test file is resolved.
+#[inline(always)]
 pub fn will_run_file<'a>(
+    vm: &'a VirtualMachine,
+    file_name: &[u8],
+    counts: &Counts,
+) -> FileRecording<'a> {
+    if !enabled() {
+        return FileRecording {
+            vm,
+            recording: None,
+        };
+    }
+    will_run_file_slow(vm, file_name, counts)
+}
+
+#[cold]
+fn will_run_file_slow<'a>(
     vm: &'a VirtualMachine,
     file_name: &[u8],
     counts: &Counts,
@@ -835,6 +968,7 @@ pub fn will_run_file<'a>(
 
 impl FileRecording<'_> {
     /// After the file's last test and hook, with the counts as they are now.
+    #[inline]
     pub fn did_run_file(mut self, file_path: &[u8], counts: &Counts) {
         if let Some((recorder, _, before)) = self.recording.take() {
             recorder.write_record(self.vm, file_path, Some((&before, counts)));
@@ -844,6 +978,7 @@ impl FileRecording<'_> {
 
 impl Drop for FileRecording<'_> {
     /// `TestCommand::run` returned early with an error: the record says so and has no outcome.
+    #[inline]
     fn drop(&mut self) {
         if let Some((recorder, file_name, _)) = self.recording.take() {
             recorder.write_record(self.vm, &file_name, None);

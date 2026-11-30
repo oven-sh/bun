@@ -26,7 +26,20 @@ use bun_jsc::test_input_recorder::OwnWrites;
 /// operation runs or is scheduled: looks are noted then, and what the call writes is returned, to be
 /// applied with `own_wrote` once it succeeded. Calls on a file descriptor are covered by the `open`
 /// that made it.
+#[inline(always)]
 fn note_own<A: FsArgument + 'static>(
+    vm: &VirtualMachine,
+    function: NodeFSFunctionEnum,
+    args: &A,
+) -> Option<bun_jsc::test_input_recorder::OwnWrites> {
+    if !bun_jsc::test_input_recorder::enabled() {
+        return None;
+    }
+    note_own_slow(vm, function, args)
+}
+
+#[cold]
+fn note_own_slow<A: FsArgument + 'static>(
     vm: &VirtualMachine,
     function: NodeFSFunctionEnum,
     args: &A,
@@ -643,7 +656,16 @@ impl Binding {
 /// `fs.cp`: what is below the source, and the destination, for the test input recorder. A copy
 /// into a directory that is there and is not the file's product merges into it, so what was there
 /// stays an input; otherwise everything at the destination is the file's product.
+#[inline(always)]
 fn note_cp(vm: &VirtualMachine, args: &args::Cp<'static>) -> Option<OwnWrites> {
+    if !bun_jsc::test_input_recorder::enabled() {
+        return None;
+    }
+    note_cp_slow(vm, args)
+}
+
+#[cold]
+fn note_cp_slow(vm: &VirtualMachine, args: &args::Cp<'static>) -> Option<OwnWrites> {
     use bun_jsc::test_input_recorder as recorder;
     use bun_jsc::test_own_reads::Look;
     let mut own = OwnWrites::new(vm)?;

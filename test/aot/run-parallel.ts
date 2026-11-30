@@ -1157,14 +1157,7 @@ async function measureGrowthOfBuild(
     let remove = () => {};
     try {
       const cmd = command(entry, outfile);
-      const build = await withSlot(() =>
-        start(
-          countsInstructions ? ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd] : cmd,
-          folder,
-          countsInstructions ? environmentOfCountedBuilds : environmentOfBuilds,
-          timeLimit(cmd, 8),
-        ),
-      );
+      const build = await withSlot(() => start(cmd, folder, environmentOfBuilds, timeLimit(cmd, 8)));
       remove = noteExecutable(outfile);
       if (build.output.overLimit || build.output.exitCode !== 0)
         return {
@@ -1187,12 +1180,22 @@ async function measureGrowthOfBuild(
         taken.push(again.instructions / 1e6);
         continue;
       }
+      // What `perf` counts is one more build too, so that the peak above is read of the same build whoever counts.
+      const again = await withSlot(() =>
+        start(
+          ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd],
+          folder,
+          environmentOfCountedBuilds,
+          timeLimit(cmd, 8),
+        ),
+      );
       const text = await Bun.file(counted)
         .text()
         .catch(() => "");
       rmSync(counted, { force: true });
       const [, instructions] = /^(\d+),,instructions/m.exec(text) ?? [];
-      if (instructions === undefined) return { message: "nothing was counted", output: build.output };
+      if (again.output.exitCode !== 0 || instructions === undefined)
+        return { message: "nothing was counted", output: build.output };
       taken.push(Number(instructions) / 1e6);
     } finally {
       remove();

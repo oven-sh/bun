@@ -8557,6 +8557,32 @@ export {};
       ),
     }),
   },
+  {
+    // The number is declared in the body of a loop and tested behind its assignments. Each reference of it walked back through all earlier assignments, as in "compound assignments after consecutive branches".
+    name: "compound assignments after consecutive branches, to a number that the body of a loop declares and tests behind them",
+    counted: "assignments, two each",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function count(from: { [name: string]: string | number | undefined }): number {\n  let all = 0;\n  for (let round = 0; round < 2; round++) {\n    let found = 0;\n` +
+        lines(size, index => `    const v${index} = from.k${index};\n    if (typeof v${index} === "string") found += 1;\n    else if (typeof v${index} === "number") found += 1;`) +
+        `    if (found > 1) all += found;\n  }\n  return all;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
+    }),
+  },
+  {
+    // Each read of the parameter walked back through all earlier assertions, none of which is about it: 800 of these took 1.1 G instructions.
+    name: "reads of a parameter behind assertions about other names",
+    counted: "assertions",
+    size: 400,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `function must(value: unknown): asserts value {\n  if (value === null) throw new Error("none");\n}\nfunction count(from: { [name: string]: string | number | undefined }, base: number): number {\n  let seen = 0;\n` +
+        lines(size, index => `  const v${index} = from.k${index};\n  must(v${index});\n  seen = base;`) +
+        `  return seen;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, 1));\n`,
+    }),
+  },
 ];
 
 if (import.meta.main) {

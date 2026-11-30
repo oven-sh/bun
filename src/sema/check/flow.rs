@@ -200,6 +200,15 @@ pub(super) struct FlowMemo {
     /// `asserted`. So zeros mean not computed, and the list of a large file needs no memory where nobody asks. An
     /// entry whose call has been settled since is stale and gets recomputed.
     calls_before: [Vec<(u32, u64)>; 2],
+    /// The subjects that the bits of `CallsBefore::asserted` in `calls_before` stand for, as in `NodeSubjects::named`.
+    asserted: FxHashSet<(u32, u32)>,
+    /// An assertion had more subjects than `NodeSubjects::named` holds.
+    asserted_has_more: bool,
+    /// `calls_before_within` has given up at `MOST_JOINS_IN_PROGRESS`.
+    calls_before_got_deep: bool,
+    /// For a test: `is_never_narrowed` answers false, so every reference is walked.
+    #[cfg(any(test, feature = "test_support"))]
+    walks_every_reference: bool,
     /// While the checker reads types alone. For a function, or for the file outside of them: the position of the first
     /// reference whose walk went too deep. A check of the file has the analysis off for the rest of that body. A question
     /// begins with it on, so each reference behind that one would walk as deep again.
@@ -377,6 +386,55 @@ pub(super) struct NarrowingIndex {
     max_antecedent: Vec<u32>,
     /// The subjects of each test, indexed by the test's flow node.
     tests: Vec<TestSubjects>,
+    /// Indexed by flow node: the start node of its function, or the first node that no set of `subjects_before`
+    /// reaches it from.
+    start_of: Vec<u32>,
+    /// By a subject, as in `NodeSubjects::named`, and the start node of a function: the lowest node of the function
+    /// that is about the subject, and the lowest one that isn't the target of an assignment expression. A subject
+    /// with the root 0 stands for every subject: the node has more of them than `NodeSubjects::named` holds.
+    named: FxHashMap<(u32, u32, u32), [u32; 2]>,
+}
+
+/// The set of `SubjectsBefore` that a reference is compared with.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SubjectScope {
+    InFunction,
+    WithOuterFunctions,
+    WithoutAssignments,
+}
+
+impl NarrowingIndex {
+    /// A bit of a `SubjectSet` may be that of another subject. Returns false if that is the case for the subject and
+    /// the set of `flow` that `scope` selects. A set only has the subjects of nodes that aren't higher than its own,
+    /// in its function and, but for `in_function`, in those around it, up to where each is evaluated.
+    fn may_name_before(
+        &self,
+        nodes: &[Flow],
+        flow: FlowId,
+        scope: SubjectScope,
+        (root, first): (u32, u32),
+    ) -> bool {
+        let column = usize::from(scope == SubjectScope::WithoutAssignments);
+        let mut at = flow.0;
+        loop {
+            let start = self.start_of[at as usize];
+            let is_named = |subject: (u32, u32)| {
+                let lowest = self.named.get(&(subject.0, subject.1, start));
+                lowest.is_some_and(|lowest| lowest[column] <= at)
+            };
+            if is_named((root, first)) || is_named((0, 0)) {
+                return true;
+            }
+            at = match nodes[start as usize] {
+                Flow::Start { outer, .. } | Flow::StartInvoked { outer, .. }
+                    if scope != SubjectScope::InFunction && outer.is_some() && outer.0 < start =>
+                {
+                    outer.0
+                }
+                _ => return false,
+            };
+        }
+    }
 }
 
 /// Indexes of one file that its checkers share.
@@ -673,6 +731,20 @@ impl FlowMemo {
     #[inline]
     fn note_calls_before(&mut self, flow: FlowId, paths: Paths, found: CallsBefore) {
         self.calls_before[paths as usize][flow.idx()] = (!found.unsettled, found.asserted.0);
+    }
+
+    /// Call for what goes into a `CallsBefore::asserted`.
+    fn note_asserted_subjects(&mut self, about: &NodeSubjects) {
+        self.asserted_has_more |= about.has_more;
+        for &(root, first) in about.named() {
+            self.asserted.insert((root, first));
+            self.asserted.insert((root, SubjectSet::ANY_PROPERTY));
+        }
+    }
+
+    /// False if a bit of a `CallsBefore::asserted` is that of another subject than this one.
+    fn may_be_asserted(&self, subject: (u32, u32)) -> bool {
+        self.asserted_has_more || self.asserted.contains(&subject)
     }
 
     /// True if the loop label `flow` is inside a `finally` block. A walk that passes it then leaves
@@ -1192,11 +1264,6 @@ impl SubjectSet {
     }
 
     #[inline]
-    fn intersects(self, other: SubjectSet) -> bool {
-        self.0 & other.0 != 0
-    }
-
-    #[inline]
     fn extend(&mut self, other: SubjectSet) {
         self.0 |= other.0;
     }
@@ -1220,12 +1287,50 @@ struct NodeSubjects {
     subjects: SubjectSet,
     /// `add_union` was called.
     has_union: bool,
+    /// The subjects that `subjects` got its bits for, as `add` was given them, unless `has_more`.
+    named: [(u32, u32); NodeSubjects::NAMED],
+    named_len: u8,
+    /// `add` was given more subjects than `named` holds.
+    has_more: bool,
+}
+
+impl NodeSubjects {
+    const NAMED: usize = 6;
+
+    #[inline]
+    fn named(&self) -> &[(u32, u32)] {
+        &self.named[..usize::from(self.named_len)]
+    }
+
+    fn name(&mut self, root: u32, first: u32) {
+        if self.named().contains(&(root, first)) {
+            return;
+        }
+        match self.named.get_mut(usize::from(self.named_len)) {
+            Some(free) => {
+                *free = (root, first);
+                self.named_len += 1;
+            }
+            None => self.has_more = true,
+        }
+    }
+
+    /// Adds the subjects of `other`.
+    fn extend(&mut self, other: &NodeSubjects) {
+        self.subjects.extend(other.subjects);
+        self.has_more |= other.has_more;
+        for &(root, first) in other.named() {
+            self.name(root, first);
+        }
+    }
 }
 
 impl NarrowingSubjects for NodeSubjects {
+    /// The only place where a subject gets a bit, so `named` has every subject that `subjects` has.
     fn add(&mut self, root: u32, first: u32) {
         self.subjects.0 |=
             SubjectSet::bit(root, first) | SubjectSet::bit(root, SubjectSet::ANY_PROPERTY);
+        self.name(root, first);
     }
 
     fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
@@ -1285,6 +1390,10 @@ impl CallsBefore {
         asserted: SubjectSet(0),
     };
 }
+
+/// How many calls of `Checker::calls_before_within` for a join may be in progress. Each takes some 600 bytes of the
+/// native stack, so a task has room for several times as many.
+const MOST_JOINS_IN_PROGRESS: usize = 1024;
 
 /// Collects `FlowRuns::assignments` for one node.
 struct AssignmentSubjects<'a> {
@@ -6443,6 +6552,8 @@ impl<'p, 's> Checker<'p, 's> {
         for calls in &mut memo.calls_before {
             fill_with_zeros(calls, nodes);
         }
+        memo.asserted.clear();
+        memo.asserted_has_more = false;
         memo.narrowing = narrowing;
     }
 
@@ -6467,6 +6578,9 @@ impl<'p, 's> Checker<'p, 's> {
         let mut highest = refilled(&mut memo.max_antecedent, nodes, 0u32);
         let mut finally_blocks = emptied(&mut memo.finally_blocks);
         let mut finally_block_ends = emptied(&mut memo.finally_block_ends);
+        let mut starts = refilled(&mut memo.start_of, nodes, 0u32);
+        let mut named = std::mem::take(&mut memo.named);
+        named.clear();
         let mut noted_switches: FxHashMap<StmtId, NodeSubjects> = FxHashMap::default();
         let mut longest = 0;
         for (i, &node) in bound.flow.iter().enumerate() {
@@ -6502,6 +6616,8 @@ impl<'p, 's> Checker<'p, 's> {
             let (mut high, mut length) = (i as u32, 1);
             let is_start = matches!(node, Flow::Start { .. } | Flow::StartInvoked { .. });
             let mut before_node = SubjectsBefore::default();
+            // `start_of`, and whether `in_function` gets the subjects of another function's nodes.
+            let (mut start, mut joins_functions) = (None, false);
             for &before in before {
                 if before.is_none() {
                     continue;
@@ -6513,6 +6629,10 @@ impl<'p, 's> Checker<'p, 's> {
                 high = high.max(before.0).max(highest[before.idx()]);
                 // The back edge of a loop has a higher number.
                 if before.idx() < i {
+                    if !is_start {
+                        let of_before = starts[before.idx()];
+                        joins_functions |= *start.get_or_insert(of_before) != of_before;
+                    }
                     let before = subjects[before.idx()];
                     (before_node.with_outer_functions).extend(before.with_outer_functions);
                     (before_node.without_assignments).extend(before.without_assignments);
@@ -6522,6 +6642,8 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 length = length.max(lengths[before.idx()] + invocations);
             }
+            let start = start.unwrap_or(i as u32);
+            starts[i] = start;
             (highest[i], lengths[i]) = (high, length);
             longest = longest.max(length);
             match node {
@@ -6551,7 +6673,7 @@ impl<'p, 's> Checker<'p, 's> {
                             }
                             *about
                         });
-                        about.subjects.extend(of_switch.subjects);
+                        about.extend(&of_switch);
                         // `narrowTypeBySwitchOnTrue` returns the union of its clauses' results.
                         if matches!(hir[expr].kind, ExprKind::True) && {
                             let (from, to) = entered_clauses(hir, cases, from);
@@ -6585,15 +6707,33 @@ impl<'p, 's> Checker<'p, 's> {
             before_node.in_function.extend(about.subjects);
             (before_node.with_outer_functions).extend(about.subjects);
             let mut tested = about.subjects;
-            if let Flow::Assign {
-                target: FlowTarget::Expr(_),
-                ..
-            } = node
-            {
+            let is_assignment = matches!(
+                node,
+                Flow::Assign {
+                    target: FlowTarget::Expr(_),
+                    ..
+                }
+            );
+            if is_assignment {
                 tested.0 &= SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS;
             }
             before_node.without_assignments.extend(tested);
             subjects[i] = before_node;
+            // Nodes come in ascending order, so the first one stays.
+            let mut name = |root: u32, first: u32, is_tested: bool| {
+                let lowest = named.entry((root, first, start)).or_insert([u32::MAX; 2]);
+                lowest[0] = lowest[0].min(i as u32);
+                if is_tested {
+                    lowest[1] = lowest[1].min(i as u32);
+                }
+            };
+            if about.has_more || joins_functions {
+                name(0, 0, true);
+            }
+            for &(root, first) in about.named() {
+                name(root, first, !is_assignment);
+                name(root, SubjectSet::ANY_PROPERTY, !is_assignment);
+            }
         }
         finally_block_ends.sort_unstable();
         finally_block_ends.dedup();
@@ -6604,6 +6744,8 @@ impl<'p, 's> Checker<'p, 's> {
             finally_block_ends,
             max_antecedent: highest,
             tests,
+            start_of: starts,
+            named,
         }
     }
 
@@ -6613,29 +6755,28 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         call: ExprId,
         predicate: Predicate,
-    ) -> SubjectSet {
+    ) -> NodeSubjects {
+        let mut about = NodeSubjects::default();
         let ExprKind::Call(c) = self.hir(file)[call].kind else {
-            return SubjectSet::default();
+            return about;
         };
         let Some(subject) = self.get_type_predicate_argument(file, predicate, c) else {
-            return SubjectSet::default();
+            return about;
         };
         let trees = self.trees(file);
-        let about = &mut NodeSubjects::default();
         match predicate.ty {
-            Some(_) => self.note_chain(trees, subject, true, TestSubjects::NO_PROPERTY, about),
+            Some(_) => self.note_chain(trees, subject, true, TestSubjects::NO_PROPERTY, &mut about),
             // After `assert(false)` every reference has a `never` type.
             None if predicate.param.is_some() && self.is_false_expression(file, subject) => {
                 about.has_union = true;
             }
-            None if predicate.param.is_some() => self.note_asserted(trees, subject, about),
+            None if predicate.param.is_some() => self.note_asserted(trees, subject, &mut about),
             None => {}
         }
         if about.has_union {
-            SubjectSet::EVERYTHING
-        } else {
-            about.subjects
+            about.subjects = SubjectSet::EVERYTHING;
         }
+        about
     }
 
     /// Not in tsgo. Looks for a node at which a walk back from `flow` evaluates something, given
@@ -6645,6 +6786,50 @@ impl<'p, 's> Checker<'p, 's> {
     /// there's no such node, `NEVER_RETURNS` if there's none and every path ends at a call that
     /// never returns, and `u32::MAX` if it isn't known.
     fn calls_before(&mut self, file: FileId, flow: FlowId, paths: Paths) -> CallsBefore {
+        let found = self.calls_before_within(file, flow, paths, 0);
+        if !std::mem::take(&mut self.flow_memo.calls_before_got_deep) {
+            return found;
+        }
+        cold_path();
+        // It calls itself at every join, and the way back to a node that it knows has too many. The joins of one way
+        // back are asked first, the farthest first, so that each call is a few joins from what the one before left.
+        let bound = self.bound(file);
+        let mut joins: Vec<FlowId> = Vec::new();
+        let mut at = flow;
+        loop {
+            let known = self.flow_memo.known_calls_before(at, paths);
+            if self.flow_memo.is_up_to_date(file, known.unsettled) {
+                break;
+            }
+            let node = bound.flow[at.idx()];
+            if matches!(node, Flow::Label { .. }) {
+                joins.push(at);
+            }
+            let mut before = node.antecedents(&bound.flow_edges).iter();
+            at = match before.find(|before| before.is_some() && before.0 < at.0) {
+                Some(&before) => before,
+                None => break,
+            };
+        }
+        let mut found = CallsBefore::UNKNOWN;
+        let nearest = std::iter::once(&flow);
+        for &at in (joins.iter().rev().step_by(MOST_JOINS_IN_PROGRESS / 2)).chain(nearest) {
+            found = self.calls_before_within(file, at, paths, 0);
+            if std::mem::take(&mut self.flow_memo.calls_before_got_deep) {
+                break;
+            }
+        }
+        found
+    }
+
+    /// `joins`: how many calls of this function for a join are in progress.
+    fn calls_before_within(
+        &mut self,
+        file: FileId,
+        flow: FlowId,
+        paths: Paths,
+        joins: usize,
+    ) -> CallsBefore {
         let bound = self.bound(file);
         let at_node = |unsettled: u32| CallsBefore {
             unsettled,
@@ -6677,8 +6862,9 @@ impl<'p, 's> Checker<'p, 's> {
                         match self.sig_predicate(sig) {
                             Some(predicate) if predicate.asserts => {
                                 let asserted = self.subjects_of_assertion(file, call, predicate);
+                                self.flow_memo.note_asserted_subjects(&asserted);
                                 if let Some(passed) = passed.last_mut() {
-                                    passed.1 = asserted;
+                                    passed.1 = asserted.subjects;
                                 }
                             }
                             _ if self.sig_return(sig).is_never() => break at_node(NEVER_RETURNS),
@@ -6711,6 +6897,10 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 },
                 Flow::Label { start, len } => {
+                    if joins == MOST_JOINS_IN_PROGRESS {
+                        self.flow_memo.calls_before_got_deep = true;
+                        return CallsBefore::UNKNOWN;
+                    }
                     if self.is_stack_low() {
                         return CallsBefore::UNKNOWN;
                     }
@@ -6726,7 +6916,7 @@ impl<'p, 's> Checker<'p, 's> {
                             bypass = Some(before);
                             continue;
                         }
-                        let on_edge = self.calls_before(file, edge, paths);
+                        let on_edge = self.calls_before_within(file, edge, paths, joins + 1);
                         joined.asserted.extend(on_edge.asserted);
                         match on_edge.unsettled {
                             u32::MAX => return on_edge,
@@ -6743,7 +6933,7 @@ impl<'p, 's> Checker<'p, 's> {
                         Some(_) if !is_reached => joined.unsettled = at.0,
                         None if !is_reached => joined.unsettled = NEVER_RETURNS,
                         Some(before) if paths == Paths::ToDeclaration => {
-                            let on_edge = self.calls_before(file, before, paths);
+                            let on_edge = self.calls_before_within(file, before, paths, joins + 1);
                             joined.asserted.extend(on_edge.asserted);
                             match on_edge.unsettled {
                                 u32::MAX => return on_edge,
@@ -6800,6 +6990,10 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
+        #[cfg(any(test, feature = "test_support"))]
+        if self.flow_memo.walks_every_reference {
+            return false;
+        }
         if self.flow_memo.narrowing_index_file != Some(file) {
             cold_path();
             self.index_narrowing_subjects(file);
@@ -6813,31 +7007,42 @@ impl<'p, 's> Checker<'p, 's> {
         // Nothing matches `f()["a"]` or `a[i]`. An assignment to `a` ends the walk for `a[i]`.
         let matches_nothing =
             |step: &Step| step.name.get() == AccessedName::None && step.variable == Root::Other;
-        let about = SubjectSet(match path.first() {
-            _ if key == 0 => SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS,
-            _ if path.last().is_some_and(matches_nothing) => {
-                SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS | SubjectSet::bit(key, 0)
-            }
+        // The bits of the subjects that the reference can be, and the first property of each of those subjects.
+        let (about, firsts) = match path.first() {
+            _ if key == 0 => (SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS, [0; 2]),
+            _ if path.last().is_some_and(matches_nothing) => (
+                SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS | SubjectSet::bit(key, 0),
+                [0; 2],
+            ),
             // A test of `x.kind` narrows `x` only if it's a union.
-            None if self.is_union(declared) => {
-                SubjectSet::KEY | SubjectSet::bit(key, SubjectSet::ANY_PROPERTY)
-            }
-            None => {
+            None if self.is_union(declared) => (
+                SubjectSet::KEY | SubjectSet::bit(key, SubjectSet::ANY_PROPERTY),
+                [SubjectSet::ANY_PROPERTY; 2],
+            ),
+            None => (
                 SubjectSet::KEY
                     | SubjectSet::bit(key, TestSubjects::NO_PROPERTY)
-                    | SubjectSet::bit(key, 0)
-            }
+                    | SubjectSet::bit(key, 0),
+                [TestSubjects::NO_PROPERTY, 0],
+            ),
             Some(first) => {
                 let first = match first.name.get() {
                     AccessedName::Some(name) => name.0.wrapping_add(1),
                     AccessedName::None | AccessedName::Unresolved(_) => 0,
                 };
-                SubjectSet::KEY
-                    | SubjectSet::KEY_FOR_ACCESS
-                    | SubjectSet::bit(key, first)
-                    | SubjectSet::bit(key, 0)
+                (
+                    SubjectSet::KEY
+                        | SubjectSet::KEY_FOR_ACCESS
+                        | SubjectSet::bit(key, first)
+                        | SubjectSet::bit(key, 0),
+                    [first, 0],
+                )
             }
-        });
+        };
+        let about = SubjectSet(about);
+        // A bit of a set that is also that of a key is the key's. Another one may be that of another subject.
+        let keys = SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS;
+        let is_hit = |hit: u64, first: &u32| hit & SubjectSet::bit(key, *first) != 0;
         // `getTypeAtFlowAssignment` returns any declared type but a union as it is, and `x += 1` the base of a type
         // that is the declared one.
         let primitives = tf::NUMBER | tf::STRING | tf::BIGINT;
@@ -6846,15 +7051,29 @@ impl<'p, 's> Checker<'p, 's> {
             && self.flags(declared) & primitives != 0;
         // Only the walk for an access expression ends at the start of its function.
         let before = memo.narrowing.subjects_before[flow.idx()];
-        let before = if is_assigned_primitive {
-            before.without_assignments
+        let (before, scope) = if is_assigned_primitive {
+            (before.without_assignments, SubjectScope::WithoutAssignments)
         } else if !path.is_empty() && !bound.is_in_type_query(e) {
-            before.in_function
+            (before.in_function, SubjectScope::InFunction)
         } else {
-            before.with_outer_functions
+            (
+                before.with_outer_functions,
+                SubjectScope::WithOuterFunctions,
+            )
         };
-        if before.intersects(about) {
-            return false;
+        let hit = before.0 & about.0;
+        if hit != 0 {
+            let index = &memo.narrowing;
+            let is_named = |first: &u32| {
+                is_hit(hit, first) && index.may_name_before(&bound.flow, flow, scope, (key, *first))
+            };
+            // While types are read alone, a walk may get too deep, and that ends the analysis of its body. A name
+            // or an access that is walked for another subject's bit can be that walk, so there it stays walked.
+            // The walk of an assigned number or string goes through every assignment: it is asked in any case.
+            let is_exact = scope == SubjectScope::WithoutAssignments || !self.reads_types_alone;
+            if hit & keys != 0 || !is_exact || firsts.iter().any(is_named) {
+                return false;
+            }
         }
         // The walk ends at the declaration of the name, where `isReachableFlowNode` continues.
         let mut ends_at_declaration = false;
@@ -6938,7 +7157,13 @@ impl<'p, 's> Checker<'p, 's> {
             true => known,
             false => self.calls_before(file, flow, paths),
         };
-        matches!(calls.unsettled, 0 | NEVER_RETURNS) && !calls.asserted.intersects(about)
+        if !matches!(calls.unsettled, 0 | NEVER_RETURNS) {
+            return false;
+        }
+        let hit = calls.asserted.0 & about.0;
+        let memo = &self.flow_memo;
+        let is_asserted = |first: &u32| is_hit(hit, first) && memo.may_be_asserted((key, *first));
+        hit == 0 || hit & keys == 0 && !firsts.iter().any(is_asserted)
     }
 
     /// The `checkIdentifier` loop that moves `flowContainer` out of the functions that close over

@@ -36,6 +36,7 @@ mod evaluated_text;
 mod exposure;
 mod folding;
 mod imports;
+mod long_sources;
 mod module_cache;
 mod module_objects;
 mod module_values;

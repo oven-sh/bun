@@ -1,5 +1,5 @@
 use super::mention_use::MentionUse;
-use super::mentions::{keeps_what_is_laid_over_it, mentioned_id};
+use super::mentions::{STEPS_CLIMBED_WITHOUT_NOTES, keeps_what_is_laid_over_it, mentioned_id};
 use super::module_cache::{is_module_cache, name_of_module_cache};
 use super::resolver::{ExprState, ResolvedValue, Resolver};
 use super::{
@@ -15,6 +15,7 @@ use bun_sema::hir::{
     StmtKind, UnOp,
 };
 use bun_sema::import_sites::{OwnRequire, answers_with_require, find_own_require, is_made_require};
+use core::ops::Range;
 use smallvec::{SmallVec, smallvec};
 
 const HOLDER_ESCAPED: (ModuleObjectOwner, ModuleObjectUse) = (
@@ -133,7 +134,12 @@ impl Resolver<'_, '_> {
     pub(super) fn is_only_tested(&self, e: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let parent = match bound.parent_of_expr(node) {
                 Parent::Expr(parent) => parent,
                 Parent::Stmt(statement) => return is_test_or_dropped(hir, node, statement),
@@ -269,6 +275,23 @@ impl Resolver<'_, '_> {
         }
     }
 
+    fn names_this_within(&self, range: &Range<u32>) -> bool {
+        let hir = self.input.hir;
+        let places = self.places_of_this.get_or_init(|| {
+            let names_this = |it: &&hir::Expr| matches!(it.kind, ExprKind::This | ExprKind::Super);
+            let mut places: Vec<u32> = hir
+                .exprs
+                .iter()
+                .filter(names_this)
+                .map(|it| it.pos)
+                .collect();
+            places.sort_unstable();
+            places
+        });
+        let first = places.partition_point(|&place| place < range.start);
+        places.get(first).is_some_and(|&place| place < range.end)
+    }
+
     fn is_given_exports_by_descriptor(&self, e: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let operand = self.outermost_assertion_of(e);
@@ -319,12 +342,7 @@ impl Resolver<'_, '_> {
             }
         });
         let written_at = hir[user].pos..hir[user].end;
-        names_exports
-            && is_written_out
-            && !(0..hir.exprs.len() as u32).map(ExprId).any(|it| {
-                matches!(hir[it].kind, ExprKind::This | ExprKind::Super)
-                    && written_at.contains(&hir[it].pos)
-            })
+        names_exports && is_written_out && !self.names_this_within(&written_at)
     }
 
     fn find_use_of_object(&self, e: ExprId, owner: ModuleObjectOwner) -> Option<ModuleObjectUse> {

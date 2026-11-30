@@ -6,7 +6,7 @@ use bun_core::vec::BorrowedBuf;
 use bun_options_types::Format;
 use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle to JSC cached bytecode (a C++ `RefPtr<CachedBytecode>` payload).
     pub struct CachedBytecode;
 }
@@ -164,10 +164,7 @@ unsafe extern "C" {
         external_strings: Option<NonNull<EncoderStringTable>>,
     ) -> bool;
 
-    // safe: `CachedBytecode` is an `opaque_ffi!` ZST handle (`!Freeze` via
-    // `UnsafeCell`); `&mut` is ABI-identical to a non-null `*mut` and the C++
-    // refcount decrement is interior to the cell.
-    safe fn CachedBytecode__deref(this: &mut CachedBytecode);
+    fn CachedBytecode__deref(this: NonNull<CachedBytecode>);
 
     /// InternalModuleRegistry.cpp: bytecode for internal JS module `id`, as the registry will consume it.
     fn Bun__generateInternalModuleBytecode(
@@ -236,7 +233,8 @@ impl core::ops::Deref for Generated {
 
 impl Drop for Generated {
     fn drop(&mut self) {
-        CachedBytecode__deref(CachedBytecode::opaque_mut(self.handle.as_ptr()));
+        // SAFETY: every caller of `new` lets C++ fill in `handle`, a ref that is released once, here.
+        unsafe { CachedBytecode__deref(self.handle) };
     }
 }
 

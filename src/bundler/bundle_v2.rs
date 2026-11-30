@@ -795,7 +795,7 @@ pub mod bv2_impl {
             // JSC-aware methods (`add_plugin`, `global_object`, …) are
             // added by `bun_runtime` via the `PluginJscExt` extension trait so
             // this crate stays free of `JSValue` / `JSGlobalObject`.
-            bun_opaque::opaque_ffi! { pub struct Plugin; }
+            bun_opaque::opaque_handle! { pub struct Plugin; }
             unsafe extern "C" {
                 // The three `safe fn`s below take only references, boxes and by-value
                 // scalars: every pointer the C++ side reads is guaranteed valid by

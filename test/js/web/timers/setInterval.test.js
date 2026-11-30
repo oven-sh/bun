@@ -211,7 +211,7 @@ describe.concurrent.skipIf(!isWindows)("I/O while an interval overruns", () => {
     ["awaited calls", `await fs.promises.stat("in")`],
     [
       "chunks of a file stream",
-      `if ((await (reader ??= Bun.file("in").stream().getReader()).read()).done) reader = undefined`,
+      `if ((await (reader ??= fs.createReadStream("in").iterator()).next()).done) reader = undefined`,
     ],
   ])("several %s fit between two callbacks", async (_, step) => {
     const script = `

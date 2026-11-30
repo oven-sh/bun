@@ -1,8 +1,8 @@
 import { $ } from "bun";
-import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { isLinux, isPosix, isRoot, isWindows, tempDir, tempDirWithFiles } from "harness";
-import { chmodSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { createTestBuilder } from "../util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
@@ -11,22 +11,12 @@ const fileExists = async (path: string): Promise<boolean> =>
 
 $.nothrow();
 
-beforeAll(() => {
-  setDefaultTimeout(1000 * 60 * 5);
-});
-
 test.skipIf(!isWindows)("a file below a device path is not a directory", async () => {
   using dir = tempDir("ls-device-path", { "a.txt": "" });
   const file = `\\\\.\\${dir}\\a.txt`;
   expect(await $`ls ${file}`.text()).toBe(`${file}\n`);
   expect((await $`cd ${file}`.quiet()).stderr.toString()).toBe(`cd: not a directory: ${file}\n`);
 });
-
-const BUN = process.argv0;
-const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
-
-let node_modules_tempdir: string;
-let nodeModulesSetup: Promise<string[]>;
 
 let tempdir: string;
 let allFiles: string[] = [];
@@ -52,26 +42,7 @@ const sortedLsOutput = (s: string) =>
 
 describe.concurrent("bunshell ls", () => {
   beforeAll(async () => {
-    node_modules_tempdir = tempDirWithFiles("ls-node_modules", {});
     tempdir = tempDirWithFiles("ls", {});
-    // Kick off the expensive `bun install` without awaiting so the other 26 tests
-    // (which don't depend on it) can run concurrently while it completes.
-    nodeModulesSetup = $`echo ${packagejson()} > package.json; ${BUN} install &> ${DEV_NULL}`
-      .quiet()
-      .throws(true)
-      .cwd(node_modules_tempdir)
-      .then(() =>
-        isPosix
-          ? Bun.$`ls -RA .`
-              .quiet()
-              .throws(true)
-              .cwd(node_modules_tempdir)
-              .text()
-              .then(s => sortedLsOutput(s))
-          : [],
-      );
-    // Avoid an unhandled rejection if install fails before the node_modules test awaits it.
-    nodeModulesSetup.catch(() => {});
     await $`touch a b c; mkdir foo; touch foo/a foo/b foo/c`.quiet().throws(true).cwd(tempdir);
 
     allFiles = ["./foo:", "a", "a", "b", "b", "c", "c", "foo"];
@@ -79,10 +50,13 @@ describe.concurrent("bunshell ls", () => {
 
   describe("recursive", () => {
     test.if(isPosix)("node_modules", async () => {
-      const allNodeModuleFiles = await nodeModulesSetup;
-      const s = await Bun.$`ls -RA .`.quiet().throws(true).cwd(node_modules_tempdir).text();
-      const lines = sortedLsOutput(s);
-      expect(lines).toEqual(allNodeModuleFiles);
+      using dir = tempDir("ls-node_modules", {});
+      const allNodeModuleFiles = makeNodeModules(String(dir));
+      // The pool tasks of `ls -R` finish in a different order on each run. Each run has to print every line once.
+      for (let run = 0; run < 2; run++) {
+        const s = await Bun.$`ls -RA .`.quiet().throws(true).cwd(String(dir)).text();
+        expect(sortedLsOutput(s)).toEqual(allNodeModuleFiles);
+      }
     });
 
     test("basic", async () => {
@@ -502,28 +476,38 @@ describe.concurrent("bunshell ls", () => {
   });
 });
 
-function packagejson() {
-  return `{
-  "name": "dummy",
-  "dependencies": {
-    "@biomejs/biome": "^1.5.3",
-    "@vscode/debugadapter": "^1.61.0",
-    "esbuild": "^0.17.15",
-    "eslint": "^8.20.0",
-    "eslint-config-prettier": "^8.5.0",
-    "mitata": "^0.1.3",
-    "peechy": "0.4.34",
-    "prettier": "3.2.2",
-    "react": "next",
-    "react-dom": "next",
-    "source-map-js": "^1.0.2",
-    "typescript": "^5.0.2"
-  },
-  "devDependencies": {
-    "@types/react": "^18.0.25",
-    "@typescript-eslint/eslint-plugin": "^5.31.0",
-    "@typescript-eslint/parser": "^5.31.0"
-  },
-  "version": "0.0.0"
-}`;
+// Makes a tree like an installed node_modules folder: 164 packages, 504 folders (a pool task of `ls -R` each),
+// 4118 files and 13 links, 8 levels deep. Returns the sorted lines that `ls -RA .` prints for it.
+function makeNodeModules(root: string): string[] {
+  const lines: string[] = [];
+  const add = (path: string) => {
+    lines.push(basename(path));
+    return join(root, path);
+  };
+  const folder = (path: string, files: string[] = []) => {
+    mkdirSync(add(path));
+    lines.push(`./${path}:`);
+    for (const name of files) writeFileSync(add(`${path}/${name}`), "");
+  };
+  const numbered = (count: number, name: string) => Array.from({ length: count }, (_, i) => `${name}-${i}.js`);
+  const addPackage = (path: string, nested = 0) => {
+    folder(path, ["package.json", "index.js", "README.md", "LICENSE", ".npmignore"]);
+    folder(`${path}/lib`, numbered(12, "module"));
+    folder(`${path}/dist`, numbered(6, "chunk"));
+    if (nested > 0) {
+      folder(`${path}/node_modules`);
+      addPackage(`${path}/node_modules/dependency`, nested - 1);
+    }
+  };
+
+  for (const name of ["package.json", "bun.lock"]) writeFileSync(add(name), "");
+  folder("node_modules");
+  folder("node_modules/.bin");
+  folder("node_modules/@scope");
+  for (let i = 0; i < 140; i++) addPackage(`node_modules/package-${i}`, i < 4 ? 2 : 0);
+  for (let i = 0; i < 16; i++) addPackage(`node_modules/@scope/package-${i}`);
+  for (let i = 0; i < 13; i++) symlinkSync(`../package-${i}/index.js`, add(`node_modules/.bin/package-${i}`));
+  // More entries than one read of the folder returns.
+  folder("node_modules/package-0/lib/rules", numbered(344, "rule"));
+  return lines.sort();
 }

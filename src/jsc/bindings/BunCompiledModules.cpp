@@ -863,14 +863,20 @@ static bool isReadAsCodeByRequire(Zig::GlobalObject* globalObject, AOT::ModuleID
 }
 
 // The library requires computed names. The build resolved this one, so ask the engine directly.
+static JSCommonJSModule* boundModuleOf(JSValue require);
+
 JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject* globalObject, const String& key, const String& from)
 {
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
     auto module = findModuleForPath(key);
     auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get();
     if (!module || (virtualModules && virtualModules->contains(key)) || rejectsRequester(globalObject, *module, AOT::LoadKind::Require))
         return {};
     auto requirer = AOT::evaluatedBy(globalObject, *module) == AOT::LoadedBy::Nobody ? findModuleForPath(from) : std::nullopt;
-    return AOT::requireModule(globalObject, *module, requirer, AOT::ReadsExports::Yes, true);
+    JSObject* require = requirer ? JSCommonJSModule::createBoundRequireFunction(vm, globalObject, from, testFileModuleGraph(globalObject)) : nullptr;
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, AOT::requireModule(globalObject, *module, requirer, AOT::ReadsExports::Yes, require ? boundModuleOf(require) : nullptr));
 }
 
 JSC_DECLARE_HOST_FUNCTION(jsLoaderJS);

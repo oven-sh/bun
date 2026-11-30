@@ -1505,8 +1505,6 @@ impl Run<'_> {
         match loaded {
             None => {}
             Some(Ok(promise)) => {
-                // SAFETY: `promise` is a live GC cell returned by the module loader.
-                let promise = unsafe { &mut *promise };
                 if promise.status() == PromiseStatus::Rejected {
                     let result = promise.result(vm.jsc_vm());
                     // A CJS entry runs synchronously in Node, so its top-level
@@ -3319,11 +3317,7 @@ impl RunCommand {
                             .fs
                             .entries_mutex
                             .lock_guard();
-                        let mut iter = entries.data.iter();
-                        while let Some(entry) = iter.next() {
-                            // SAFETY: `EntryMap` stores non-null `*mut Entry` values owned by
-                            // the resolver dir-cache for the process lifetime.
-                            let value = unsafe { &**entry.1 };
+                        for &value in entries.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
                                 == bun_resolver::fs::EntryKind::File
                             {
@@ -3360,12 +3354,7 @@ impl RunCommand {
                         .fs
                         .entries_mutex
                         .lock_guard();
-                    let mut iter = entries.data.iter();
-
-                    while let Some(entry) = iter.next() {
-                        // SAFETY: `EntryMap` stores non-null `*mut Entry` values owned by the
-                        // resolver dir-cache for the process lifetime.
-                        let value = unsafe { &**entry.1 };
+                    for &value in entries.data.values() {
                         let name = value.base();
                         if name[0] != b'.'
                             && this_transpiler

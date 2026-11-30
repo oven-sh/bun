@@ -165,9 +165,8 @@ pub(crate) fn do_send(
             match listener.listener.get() {
                 crate::socket::listener::ListenerType::Uws(socket_uws) => {
                     // may need to handle ssl case
-                    let listen_socket = bun_opaque::opaque_deref_mut(socket_uws.as_ptr());
-                    listen_socket.set_shared();
-                    let fd = listen_socket.get_socket().get_fd();
+                    socket_uws.set_shared();
+                    let fd = socket_uws.fd();
                     #[cfg(not(windows))]
                     match Handle::init_dup(fd, handle, false) {
                         Ok(h) => zig_handle = Some(h),
@@ -468,39 +467,20 @@ pub(crate) fn get_ipc_instance(
 
     #[cfg(not(windows))]
     let data = {
-        let loop_ = vm.uws_loop();
-        let group = vm.rare_data().spawn_ipc_group(loop_);
-
-        let data = SendQueue::new(
-            mode,
-            Some(IPC::SendQueueOwner::Instance),
-            IPC::SocketUnion::Uninitialized,
-        );
-
-        let Some(socket) = IPC::Socket::from_fd::<SendQueue>(
-            group,
-            bun_uws::SocketKind::SpawnIpc,
-            fd,
-            data.as_ptr(),
-            true,
-        ) else {
+        let Some(data) = SendQueue::open(mode, Some(IPC::SendQueueOwner::Instance), vm, fd) else {
             bun_core::warn!("Unable to start IPC socket");
             return None;
         };
-        socket.set_timeout(0);
-
-        data.socket.set(IPC::SocketUnion::Open(socket));
+        if let Some(socket) = data.get_socket() {
+            socket.set_timeout(0);
+        }
 
         data
     };
 
     #[cfg(windows)]
     let data = {
-        let data = SendQueue::new(
-            mode,
-            Some(IPC::SendQueueOwner::Instance),
-            IPC::SocketUnion::Uninitialized,
-        );
+        let data = SendQueue::new(mode, Some(IPC::SendQueueOwner::Instance));
         let send_queue: *mut SendQueue = data.as_ptr();
 
         // `windows_configure_client` STORES the `*mut SendQueue` in

@@ -744,6 +744,7 @@ const LINT: Table = Table {
         b"print-config",
         b"doctor",
         b"upgrade",
+        b"allow-dirty",
         b"rules",
         b"explain",
         b"list-files",

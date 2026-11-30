@@ -290,27 +290,29 @@ For other systems, pick a report format with `--format`: `json`, `junit`, `check
 
 ## Upgrade Bun
 
-`--upgrade` finds code that a new version of Bun breaks. It runs the rules below and nothing else: it doesn't read your ESLint or oxlint config, the rules in `bunfig.toml`, `eslint-disable` comments or suppressions, and it doesn't run your `lint` script. It skips the files that `.gitignore` and `bunfig.toml` ignore, and names the ones that don't parse.
+`--upgrade` rewrites code that a new version of Bun breaks, and lists what it can't fix. It runs the rules below and nothing else: it doesn't read your ESLint or oxlint config, the rules in `bunfig.toml`, `eslint-disable` comments or suppressions, and it doesn't run your `lint` script. It skips the files that `.gitignore` and `bunfig.toml` ignore, and names the ones that don't parse.
 
 ```bash terminal icon="terminal"
-bun lint --upgrade        # see what breaks
-bun lint --upgrade --fix  # fix what can be fixed
+bun lint --upgrade           # rewrite the files
+bun lint --upgrade --no-fix  # only list what breaks
 ```
 
-| Rule                                                                         | Finds                                                      | Since | `--fix` |
-| ---------------------------------------------------------------------------- | ---------------------------------------------------------- | ----- | ------- |
-| [`await-async-expect`](/lint/rules/bun/await-async-expect)                   | `.resolves`, `.rejects`, async `toThrow()` without `await` | 1.5   | Yes     |
-| [`no-vitest-done-callback`](/lint/rules/bun/no-vitest-done-callback)         | `done` in files that import from `vitest`                  | 1.5   | Yes     |
-| [`no-mock-returned-from-hook`](/lint/rules/bun/no-mock-returned-from-hook)   | `beforeEach(() => send.mockClear())`                       | 1.5   | Yes     |
-| [`no-unhoisted-mock-variables`](/lint/rules/bun/no-unhoisted-mock-variables) | Variables in a `vi.mock()` factory                         | 1.5   | Yes     |
-| [`prefer-string-containing`](/lint/rules/bun/prefer-string-containing)       | `expect.stringMatching("total (net)")`                     | 1.5   | Yes     |
-| [`no-renamed-env-vars`](/lint/rules/bun/no-renamed-env-vars)                 | `BUN_JSC_useSharedArrayBuffer`                             | 1.5   | Yes     |
-| [`no-legacy-fetch-error-codes`](/lint/rules/bun/no-legacy-fetch-error-codes) | `error.code === "ConnectionRefused"`                       | 1.4.3 | Yes     |
-| [`tls-require-request-cert`](/lint/rules/bun/tls-require-request-cert)       | `ca` without `requestCert` on a server                     | 1.4.4 |         |
-| [`ws-require-error-listener`](/lint/rules/bun/ws-require-error-listener)     | `ws` sockets without an `error` listener                   | 1.4.4 |         |
-| [`websocket-close-code`](/lint/rules/bun/websocket-close-code)               | Checks for close code `1000`                               | 1.4.4 |         |
-| [`sql-require-array-type`](/lint/rules/bun/sql-require-array-type)           | `sql.array()` without a type                               | 1.4.4 |         |
-| [`fetch-require-servername`](/lint/rules/bun/fetch-require-servername)       | A `Host` header on an HTTPS `fetch()`                      | 1.4.1 |         |
+In a git repository, it writes nothing if the working directory has uncommitted changes, or if a file it would rewrite isn't tracked. Commit first, so that `git diff` shows only what it did, or pass `--allow-dirty`. Without a repository there's no such check.
+
+| Rule                                                                         | Finds                                                      | Since | Fixes |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------- | ----- | ----- |
+| [`await-async-expect`](/lint/rules/bun/await-async-expect)                   | `.resolves`, `.rejects`, async `toThrow()` without `await` | 1.5   | Yes   |
+| [`no-vitest-done-callback`](/lint/rules/bun/no-vitest-done-callback)         | `done` in files that import from `vitest`                  | 1.5   | Yes   |
+| [`no-mock-returned-from-hook`](/lint/rules/bun/no-mock-returned-from-hook)   | `beforeEach(() => send.mockClear())`                       | 1.5   | Yes   |
+| [`no-unhoisted-mock-variables`](/lint/rules/bun/no-unhoisted-mock-variables) | Variables in a `vi.mock()` factory                         | 1.5   | Yes   |
+| [`prefer-string-containing`](/lint/rules/bun/prefer-string-containing)       | `expect.stringMatching("total (net)")`                     | 1.5   | Yes   |
+| [`no-renamed-env-vars`](/lint/rules/bun/no-renamed-env-vars)                 | `BUN_JSC_useSharedArrayBuffer`                             | 1.5   | Yes   |
+| [`no-legacy-fetch-error-codes`](/lint/rules/bun/no-legacy-fetch-error-codes) | `error.code === "ConnectionRefused"`                       | 1.4.3 | Yes   |
+| [`tls-require-request-cert`](/lint/rules/bun/tls-require-request-cert)       | `ca` without `requestCert` on a server                     | 1.4.4 |       |
+| [`ws-require-error-listener`](/lint/rules/bun/ws-require-error-listener)     | `ws` sockets without an `error` listener                   | 1.4.4 |       |
+| [`websocket-close-code`](/lint/rules/bun/websocket-close-code)               | Checks for close code `1000`                               | 1.4.4 |       |
+| [`sql-require-array-type`](/lint/rules/bun/sql-require-array-type)           | `sql.array()` without a type                               | 1.4.4 |       |
+| [`fetch-require-servername`](/lint/rules/bun/fetch-require-servername)       | A `Host` header on an HTTPS `fetch()`                      | 1.4.1 |       |
 
 The last four are warnings, because the code they find can be fine. To skip a rule, pass `--rule 'bun/websocket-close-code: off'`.
 

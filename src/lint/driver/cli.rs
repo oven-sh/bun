@@ -35,7 +35,10 @@ const RULES: &[Param] = &[
         "--doctor                        Show which rules run natively and which packages you can remove"
     ),
     clap::param!(
-        "--upgrade                       Find code that breaks in this version of Bun, without reading your config"
+        "--upgrade                       Rewrite code that breaks in this version of Bun. <b>--no-fix<r> only lists it"
+    ),
+    clap::param!(
+        "--allow-dirty                   Let <b>--upgrade<r> rewrite files although git has uncommitted changes"
     ),
     clap::param!(
         "--allow-unsupported             Warn instead of failing when the config has a rule or file that is not supported"
@@ -535,6 +538,9 @@ pub struct Options {
     pub doctor: bool,
     /// Run the rules for Bun's own breaking changes, and nothing that the project configures.
     pub upgrade: bool,
+    pub allow_dirty: bool,
+    /// `--no-fix`
+    pub declines_fix: bool,
     pub suppress_all: bool,
     pub suppress_rule: Option<Vec<Vec<u8>>>,
     pub suppressions_location: Option<Vec<u8>>,
@@ -655,6 +661,8 @@ impl Default for Options {
             print_config: None,
             doctor: false,
             upgrade: false,
+            allow_dirty: false,
+            declines_fix: false,
             suppress_all: false,
             suppress_rule: None,
             suppressions_location: None,
@@ -836,7 +844,7 @@ impl Options {
             b"global" => self.global.extend(list(text)),
             b"parser-options" => object(name, text, &mut self.parser_options)?,
             b"ext" => self.ext.get_or_insert_default().extend(list(text)),
-            b"fix" => (self.fix, self.fix_safely) = (is_on, is_on),
+            b"fix" => (self.fix, self.fix_safely, self.declines_fix) = (is_on, is_on, !is_on),
             b"fix-dry-run" => self.fix_dry_run = is_on,
             b"fix-type" => {
                 for item in list(text) {
@@ -888,6 +896,7 @@ impl Options {
             b"print-config" => self.print_config = owned(),
             b"doctor" => self.doctor = is_on,
             b"upgrade" => self.upgrade = is_on,
+            b"allow-dirty" => self.allow_dirty = is_on,
             b"type-aware" => self.type_aware = Some(is_on),
             b"infer-globals" => self.infer_globals = Some(is_on),
             b"tsconfig" | b"project" => self.tsconfig = owned(),
@@ -1362,6 +1371,11 @@ impl Options {
                 Ok(())
             }
         })?;
+        if options.upgrade && options.declines_fix {
+            options.fix = false;
+        } else if options.upgrade && !options.fix_dry_run && !options.stdin {
+            (options.fix, options.fix_safely) = (true, true);
+        }
         Ok(options)
     }
 }

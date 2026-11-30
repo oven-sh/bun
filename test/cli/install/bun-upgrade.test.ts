@@ -419,7 +419,7 @@ it.concurrent.skipIf(isWindows)("points to bun lint --upgrade after an upgrade t
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   expect(stderr).toContain(
-    `...bun-v9.9.9\n\nFind code in your project that breaks in this version:\n\n    bun lint --upgrade\n`,
+    `...bun-v9.9.9\n\nRun this in your project to fix the code that breaks in this version:\n\n    bun lint --upgrade\n`,
   );
   expect(exitCode).toBe(0);
 });

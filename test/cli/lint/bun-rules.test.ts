@@ -3048,7 +3048,12 @@ describe.concurrent("--upgrade", () => {
       { "eslint-suppressions.json": JSON.stringify({ "src/a.test.ts": { "bun/await-async-expect": { count: 5 } } }) },
     ],
   ])("runs its own rules with %s", async (_, files) => {
-    const { stdout, stderr, exitCode } = await lint({ ...files, "src/a.test.ts": broken }, ["--upgrade", "-f", "json"]);
+    const { stdout, stderr, exitCode } = await lint({ ...files, "src/a.test.ts": broken }, [
+      "--upgrade",
+      "--no-fix",
+      "-f",
+      "json",
+    ]);
     expect(reported(stdout, "a.test.ts")).toEqual(found);
     expect(stderr).not.toContain("note");
     expect(exitCode).toBe(1);
@@ -3057,7 +3062,7 @@ describe.concurrent("--upgrade", () => {
   test("turns on a rule for each breaking change, and --rule turns one off", async () => {
     const [all, fewer] = await Promise.all([
       lint({}, ["--upgrade", "--print-config", "a.ts"]),
-      lint({ "a.test.ts": broken }, ["--upgrade", "--rule", "bun/await-async-expect: off"]),
+      lint({ "a.test.ts": broken }, ["--upgrade", "--no-fix", "--rule", "bun/await-async-expect: off"]),
     ]);
     expect(JSON.parse(all.stdout).rules).toEqual({
       "bun/await-async-expect": [2],
@@ -3085,7 +3090,7 @@ describe.concurrent("--upgrade", () => {
       "node_modules/b/a.test.ts": broken,
       "src/a.test.ts": broken,
     };
-    const { stdout } = await lint(files, ["--upgrade", "-f", "json"]);
+    const { stdout } = await lint(files, ["--upgrade", "--no-fix", "-f", "json"]);
     expect(reported(stdout, "a.test.ts")).toEqual(found);
   });
 
@@ -3104,7 +3109,7 @@ describe.concurrent("--upgrade", () => {
         "tsconfig.json": "{}",
         "a.ts": `env.BUN_JSC_useSharedArrayBuffer = "0";\nerror.code === "ConnectionRefused";\nerror.code === 1000;`,
       };
-      const { stdout } = await lint(files, ["--upgrade", "-f", "json", ...args]);
+      const { stdout } = await lint(files, ["--upgrade", "--no-fix", "-f", "json", ...args]);
       expect(reported(stdout, "a.ts")).toEqual(["1 bun/no-renamed-env-vars", "2 bun/no-legacy-fetch-error-codes"]);
     },
   );
@@ -3143,7 +3148,7 @@ describe.concurrent("--upgrade", () => {
     },
   );
 
-  test("--fix makes the same tests pass and fail as before Bun 1.5", async () => {
+  test("makes the same tests pass and fail as before Bun 1.5", async () => {
     const later = `const later = value => new Promise(resolve => setImmediate(resolve, value));\n`;
     using dir = tempDir("bun-rules", {
       "dependency.js": `export const value = 1;`,
@@ -3201,7 +3206,7 @@ describe.concurrent("--upgrade", () => {
       const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       return { results: [...new Set(stderr.match(/^\((pass|fail)\) \w+: [\w()]+/gm))].toSorted(), exitCode };
     };
-    expect((await run("lint", "--upgrade", "--fix")).exitCode).toBe(0);
+    expect((await run("lint", "--upgrade", "--allow-dirty")).exitCode).toBe(0);
     expect((await run("test")).results).toEqual([
       "(fail) fails: done",
       "(fail) fails: done(error)",

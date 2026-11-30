@@ -89,7 +89,11 @@ bun lint [flags] [files, directories, or globs]
 </ParamField>
 
 <ParamField path="--upgrade" type="boolean">
-  Find code that breaks in this version of Bun, without reading your config
+  Rewrite code that breaks in this version of Bun. `--no-fix` only lists it
+</ParamField>
+
+<ParamField path="--allow-dirty" type="boolean">
+  Let `--upgrade` rewrite files although git has uncommitted changes
 </ParamField>
 
 <ParamField path="--print-config" type="string">

@@ -1,9 +1,9 @@
 //! `--staged` and `--changed` for `bun lint` and `bun fmt`. Both get their list of files from git. `--staged` also
-//! reads a file's text from git if the index and the disk differ.
+//! reads a file's text from git if the index and the disk differ. `bun lint --upgrade` asks for uncommitted changes.
 //!
 //! Git runs in the working directory and inherits this process's environment. In a hook, that environment tells git
 //! where the index is. These calls start no program that `git diff --name-only` wouldn't start itself: no pager, no
-//! external diff, no textconv, no submodule scan, no fetch.
+//! external diff, no textconv, no submodule scan (except for `--upgrade`), no fetch.
 
 use crate::args::{UsageError, error};
 use crate::embedded::Framework;
@@ -479,6 +479,125 @@ impl<'e> Files<'e> {
                 &finished,
             )),
         }
+    }
+}
+
+/// For `--upgrade`, before it writes `files` (absolute paths). Fails if git couldn't undo that, or if the result would
+/// be mixed with other changes in the working directory. `Ok(false)` if there's no repository.
+#[optimize(size)]
+pub(crate) fn require_clean(environment: &Environment, files: &[Vec<u8>]) -> Result<bool, Fatal> {
+    let fail = |why: &[u8]| {
+        let remedy = b"\n  Use --allow-dirty to rewrite the files anyway, or --no-fix to only list the problems.";
+        Fatal([why, remedy].concat())
+    };
+    let git = |args: &[&[u8]]| {
+        let args = [&[&b"--no-optional-locks"[..]], args].concat();
+        (environment.run_git)(&Command {
+            args: &args,
+            input: b"",
+            cwd: &environment.cwd,
+        })
+    };
+    let read = |args: &[&[u8]]| match git(args) {
+        Ok(finished) if finished.is_ok => Ok(finished.stdout),
+        Ok(finished) => Err(fail(
+            &with_git_stderr("--upgrade cannot read the git repository", &finished).0,
+        )),
+        Err(NotRun::NotFound) => Err(fail(b"Cannot find git in PATH")),
+        Err(NotRun::Failed(why)) => Err(fail(&[&b"Cannot run git\n  "[..], &why].concat())),
+    };
+    let real = |path: &[u8]| fs::real_path(path).unwrap_or_else(|| path.to_vec());
+    let cwd = real(&environment.cwd);
+    let list = |title: &str, mut found: Vec<Vec<u8>>| {
+        const NAMED: usize = 10;
+        bun_lint::utils::sort::sort_unstable(&mut found);
+        let mut text = Vec::new();
+        for (at, path) in found.iter().take(NAMED).enumerate() {
+            text.extend_from_slice(if at == 0 { title.as_bytes() } else { b"" });
+            text.extend_from_slice(b"\n    ");
+            text.extend_from_slice(&paths::relative_escaped(&cwd, path));
+        }
+        if found.len() > NAMED {
+            text.extend_from_slice(format!("\n    and {} more", found.len() - NAMED).as_bytes());
+        }
+        text
+    };
+    let has_git = |it: &[u8]| fs::link_kind_and_size(&paths::join(it, b".git")).is_some();
+    let files: Vec<Vec<u8>> = files.iter().map(|it| real(it)).collect();
+
+    let is_in_repository = match git(&[b"rev-parse", b"--git-dir"]) {
+        // It fails in another user's repository too, and names this setting in every language.
+        Ok(finished) => finished.is_ok || strings::contains(&finished.stderr, b"safe.directory"),
+        Err(_) => paths::ancestors(&cwd).any(has_git),
+    };
+    if !is_in_repository {
+        // Git isn't started in there, because a repository's config can name programs to run.
+        let is_in_another = |file: &Vec<u8>| {
+            paths::ancestors(paths::dirname(file))
+                .take_while(|it| !paths::is_at_or_inside(it, &cwd))
+                .any(has_git)
+        };
+        let title = "--upgrade has to run in the git repository of these files, to look for uncommitted changes.";
+        let text = list(title, files.into_iter().filter(is_in_another).collect());
+        return if text.is_empty() {
+            Ok(false)
+        } else {
+            Err(fail(&text))
+        };
+    }
+
+    let up = read(&[b"rev-parse", b"--show-cdup"])?;
+    let top = paths::resolve(&cwd, &paths::from_native(up.trim_ascii_end()));
+    let status = read(&[
+        b"status",
+        b"--porcelain",
+        b"-z",
+        b"--no-renames",
+        b"--untracked-files=no",
+        b"--ignore-submodules=untracked",
+    ])?;
+    let tracked = read(&[
+        b"ls-files",
+        b"-v",
+        b"-z",
+        b"--full-name",
+        b"--recurse-submodules",
+        b"--",
+        b":/",
+    ])?;
+    // The index can spell a name in another case than the disk does.
+    let key = |path: &[u8]| match cfg!(any(windows, target_os = "macos")) {
+        true => path.to_ascii_lowercase(),
+        false => path.to_vec(),
+    };
+    // Two status letters, a space and the path, which is a directory for a submodule.
+    let uncommitted: Vec<Vec<u8>> = strings::split(&status, b"\0")
+        .filter_map(|it| Some(paths::join(&top, it.get(3..)?)))
+        .filter(|changed| {
+            paths::inside(&cwd, changed).is_some()
+                || (files.iter()).any(|it| paths::is_at_or_inside(&key(changed), &key(it)))
+        })
+        .collect();
+    // Another tag than `H` is for a file whose changes git doesn't look at (`--skip-worktree`, `--assume-unchanged`), or
+    // that has a conflict.
+    let watched: FxHashSet<Vec<u8>> = strings::split(&tracked, b"\0")
+        .filter_map(|it| Some(key(&paths::join(&top, it.strip_prefix(b"H ")?))))
+        .collect();
+    let unwatched = files.into_iter().filter(|it| !watched.contains(&key(it)));
+    let texts = [
+        list(
+            "--upgrade rewrites files, and git has uncommitted changes. Commit or stash them first.",
+            uncommitted,
+        ),
+        list(
+            "--upgrade would rewrite files that git doesn't track here, so it couldn't restore them.",
+            unwatched.collect(),
+        ),
+    ];
+    let texts: Vec<Vec<u8>> = texts.into_iter().filter(|it| !it.is_empty()).collect();
+    match texts.is_empty() {
+        true => Ok(true),
+        false => Err(fail(&texts.join(&b"\n  "[..]))),
     }
 }
 

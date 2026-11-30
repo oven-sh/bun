@@ -1236,7 +1236,7 @@ impl UpgradeCommand {
                 };
                 if minor(&version_name) > minor(Global::package_json_version.as_bytes()) {
                     bun_core::pretty_errorln!(
-                        "\nFind code in your project that breaks in this version:\n\n    <cyan>bun lint --upgrade<r>\n"
+                        "\nRun this in your project to fix the code that breaks in this version:\n\n    <cyan>bun lint --upgrade<r>\n"
                     );
                 }
             }

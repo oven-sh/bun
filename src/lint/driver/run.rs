@@ -645,6 +645,14 @@ impl Run<'_> {
                 || options.prune_suppressions)
         {
             b"The --upgrade option doesn't use a config or suppressions, so it cannot be used with the options for them."
+        } else if options.upgrade
+            && options.fix
+            && !options.allow_dirty
+            && options.only == Some(git::Only::Staged)
+        {
+            b"The --upgrade option doesn't rewrite uncommitted files, so with --staged it requires --allow-dirty or --no-fix."
+        } else if options.allow_dirty && !options.upgrade {
+            b"The --allow-dirty option requires --upgrade."
         } else if options.suppress_all && options.suppress_rule.is_some() {
             b"The --suppress-all option and the --suppress-rule option cannot be used together."
         } else if options.suppress_all && options.prune_suppressions {
@@ -1625,6 +1633,23 @@ impl Run<'_> {
         if options.fix {
             let portable = |it: &FileResult| paths::from_native(&it.path);
             let changed: Vec<&FileResult> = results.iter().filter(|it| it.is_fixed).collect();
+            if options.upgrade && !options.allow_dirty && !changed.is_empty() {
+                let files: Vec<Vec<u8>> = changed.iter().map(|it| portable(it)).collect();
+                let has_package = |it| fs::is_file(&paths::join(it, b"package.json"));
+                match git::require_clean(environment, &files) {
+                    Err(Fatal(error)) => return self.fail(&error),
+                    // `bun upgrade` suggests the command wherever it runs, like in the home directory.
+                    Ok(false)
+                        if options.patterns.is_empty()
+                            && !paths::ancestors(&environment.cwd).any(has_package) =>
+                    {
+                        return self.fail(
+                            b"--upgrade rewrites files, and there's no package.json or git repository here.\n  Run it in your project, or name the files: bun lint --upgrade .",
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
             let (mut failures, mut written_paths) =
                 (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
             let fixes_written = AtomicU64::new(0);

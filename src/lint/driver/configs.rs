@@ -239,7 +239,7 @@ const BUILT_IN: &[u8] = br#"[
 /// The config of `--upgrade`: the files of [`BUILT_IN`], parsed the same way, with the rules for Bun's breaking changes.
 /// A warning is for code that can be fine as it is.
 const UPGRADE: &[u8] = br#"[
-    { "ignores": ["**/.git/", "**/*.min.js", "**/*.d.{ts,mts,cts}"] },
+    { "ignores": ["**/.git/", "**/.bun/", "**/*.min.js", "**/*.d.{ts,mts,cts}"] },
     { "files": ["**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}"] },
     {
         "languageOptions": { "$env": { "node": true }, "parserOptions": { "ecmaFeatures": { "jsx": true } } },

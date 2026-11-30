@@ -28,6 +28,7 @@
 #include "JavaScriptCore/GetterSetter.h"
 #include "JavaScriptCore/GlobalObjectMethodTable.h"
 #include "JavaScriptCore/Heap.h"
+#include "JavaScriptCore/HelperThreadPool.h"
 #include "JavaScriptCore/MarkedBlockCage.h"
 #include "JavaScriptCore/DeferGCInlines.h"
 #include "JavaScriptCore/Identifier.h"
@@ -356,6 +357,10 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
     return !strncmp(entry, "BUN_JSC_", 8) && !isOptionThatCompiledCodeTakesFromEnvironment(entry + 8);
 }
 #endif
+
+// Upstream's pool of helper threads counts the VMs that run JavaScript in one word that every thread writes at each entry
+// into a VM and at each exit, and an exit takes the pool's lock. Bun's JavaScriptCore has that compiled out.
+static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "an entry into a VM writes what every other thread writes");
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {

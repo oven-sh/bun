@@ -857,8 +857,12 @@ _ZN3bun9N_AVX3_DLL14ZstdWriteCodesEPKhmPKtPhmPm  [AVX, AVX2, AVX512BW, AVX512DQ,
 
 # ----------------------------------------------------------------------------
 # Bun Brotli (src/brotli).
-# Gate: with_bmi2! (src/highway/lib.rs) via is_x86_feature_detected!("bmi2"). (4 symbols)
+# Gate: with_bmi2! (src/highway/lib.rs) via is_x86_feature_detected!("bmi2"). (8 symbols)
 # ----------------------------------------------------------------------------
+_RNvNvNtNt<rust-hash>10bun_brotli7decoder8commands18read_many_literals4bmi2       [BMI2]
+_RNvNvNtNt<rust-hash>10bun_brotli7decoder8commands20run_fast_in_contexts4bmi2     [BMI2]
+_RNvNvNtNt<rust-hash>10bun_brotli7decoder8commands20run_fast_in_one_tree4bmi2     [BMI2]
+_RNvNvNtNt<rust-hash>10bun_brotli7decoder11prefix_code19read_symbol_lengths4bmi2  [BMI2]
 _RNvNvNtNt<rust-hash>10bun_brotli7encoder10bit_stream13write_indexed4bmi2         [BMI2]
 _RNvNvNtNt<rust-hash>10bun_brotli7encoder10bit_stream14write_literals4bmi2        [BMI2]
 _RNvNvNtNt<rust-hash>10bun_brotli7encoder8fragment11write_items4bmi2              [BMI2]
@@ -979,32 +983,10 @@ _ZN3bun7deflate6N_AVX2L9TakeFirstILb1EEEmRKNS0_5BatchENS1_5ReachEmmRNS0_7Scratch
 
 
 # ----------------------------------------------------------------------------
-# Bun DEFLATE decoder (src/jsc/bindings/highway_inflate.cpp).
-# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (8 symbols)
+# What with_avx2() (src/highway/lib.rs) runs.
+# Gate: is_x86_feature_detected! in its only caller. (1 symbol)
 # ----------------------------------------------------------------------------
-_ZN3bun6N_AVX2L11InflateSeekEPKjmPKtPt                                          [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L12InflateBuildEPKNS_12InflateListsILm288EEEPKNS1_ILm32EEEjjPjS8_  [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L12InflateGuessEPKjjPKNS_12InflateUsualEPKhPmPhS8_                [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L12InflateWriteEPKNS_14InflateSegmentEPNS_12InflateSheetE         [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L13InflateLookUpEPKjjPNS_12InflateLanesEPjm                       [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L15InflateLiteralsEPKjmPPh                                        [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L18InflateIsSupportedEv                                           [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L7PublishEPKjjPjmss                                               [AVX, AVX2, BMI1, BMI2, LZCNT]
-
-
-# ----------------------------------------------------------------------------
-# Bun decoders (src/highway/{brotli_decoder,inflate,unzstd}) and what with_avx2() runs.
-# Gate: is_x86_feature_detected! in their only callers. (9 symbols)
-# ----------------------------------------------------------------------------
-_RINvMNtNt<rust-hash>11bun_highway6unzstd8literalsNtB3_12HuffmanTable11decode_some<generic-args>  [BMI1, BMI2]
-_RINvMNtNt<rust-hash>11bun_highway6unzstd8literalsNtB3_12HuffmanTable8decode_8<generic-args>  [BMI1, BMI2]
-_RINvNt<rust-hash>11bun_highway7inflate4avx2<generic-args>                      [AVX, AVX2, BMI1, BMI2, LZCNT]
-_RINvNtNtNt<rust-hash>11bun_highway6unzstd9sequences6kernel7overlap<generic-args>  [AVX, AVX2, BMI1, BMI2]
 _RINvNv<rust-hash>11bun_highway9with_avx24avx2<generic-args>                    [AVX, AVX2, BMI1, BMI2, LZCNT]
-_RNvMs9_Nt<rust-hash>11bun_highway14brotli_decoderNtB5_11SymbolLists12read_lengths  [AVX, BMI1, BMI2]
-_RNvNt<rust-hash>11bun_highway14brotli_decoder5enter                            [AVX, AVX2, BMI1, BMI2]
-_RNvNtNt<rust-hash>11bun_highway6unzstd8checksum9with_avx2                      [AVX, AVX2]
-_RNvNvNtNtNt<rust-hash>11bun_highway6unzstd9sequences6kernel3run9with_avx2      [AVX, AVX2, BMI1, BMI2]
 
 
 # ----------------------------------------------------------------------------

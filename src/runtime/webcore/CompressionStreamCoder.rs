@@ -232,10 +232,9 @@ impl CompressionStreamCoder {
     fn swap_memory(&mut self, spare: &mut SpareCodecMemory) {
         match &mut self.backend {
             Backend::BrotliEncode(encoder) => encoder.swap_memory(&mut spare.brotli_encoder),
-            Backend::BrotliDecode(decoder) => decoder.swap_tables(&mut spare.brotli_decoder),
             Backend::ZstdEncode(encoder) => encoder.swap_memory(&mut spare.zstd_encoder),
             Backend::ZstdDecode(decoder) => decoder.swap_tables(&mut spare.zstd_decoder),
-            Backend::Deflate(_) | Backend::Inflate(_) => {}
+            Backend::Deflate(_) | Backend::Inflate(_) | Backend::BrotliDecode(_) => {}
         }
     }
 
@@ -410,7 +409,8 @@ impl CompressionStreamCoder {
                             consumed: input.len() - remaining.len(),
                         });
                     }
-                    match decoder.decompress_appending(&mut remaining, out, cap) {
+                    match append_step(out, cap, |spare| decoder.decompress(&mut remaining, spare))?
+                    {
                         Ok(bun_brotli::DecodeStatus::Finished) => {
                             self.ended = true;
                             if !remaining.is_empty() {
@@ -554,7 +554,10 @@ pub(crate) extern "C" fn CompressionStreamCoder__create(
     let level = (has_level && !decompress).then_some(level);
     let mut coder =
         CompressionStreamCoder::new(format, decompress, high_water_mark.max(1), level).ok()?;
-    if !matches!(coder.backend, Backend::Deflate(_) | Backend::Inflate(_)) {
+    if !matches!(
+        coder.backend,
+        Backend::Deflate(_) | Backend::Inflate(_) | Backend::BrotliDecode(_)
+    ) {
         coder.loan = SpareCodecMemory::lend(|spare| coder.swap_memory(spare));
     }
     Some(coder)

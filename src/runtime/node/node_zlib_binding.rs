@@ -99,16 +99,14 @@ pub(crate) fn crc32(data: &[u8], value: u32) -> u32 {
 /// Backing-stream surface used by [`CompressionStreamImpl`] (zlib / brotli / zstd
 /// `Context` types).
 pub(crate) trait CompressionContext: Send + 'static {
-    const SWAPS_MEMORY: bool = true;
     fn set_flush(&mut self, flush: i32);
     fn flush_value_is_valid(flush: u32) -> bool;
     fn do_work(&mut self, input: &[u8], out: BorrowedCursor<'_, u8>);
     fn reset(&mut self, dropped: Unseen) -> Result<(), Error>;
     /// `[avail_out, avail_in]`, the order `_writeState` holds them in, or why `do_work` failed.
     fn write_result(&self) -> Result<[usize; 2], Error>;
-    fn can_do_all_work(&self, _in_len: usize) -> bool {
-        true
-    }
+    fn swaps_memory(&self) -> bool;
+    fn can_do_all_work(&self, in_len: usize) -> bool;
     /// What `input` claims to be decoded to, or 0.
     fn announced_len(&self, _input: &[u8]) -> usize {
         0
@@ -146,7 +144,6 @@ pub(crate) struct Unseen {
 /// What the codecs of a VM pass on to each other. Setting it up takes long compared to a short stream.
 #[derive(Default)]
 pub(crate) struct SpareCodecMemory {
-    pub(crate) brotli_decoder: bun_brotli::SpareTables,
     pub(crate) brotli_encoder: bun_brotli::SpareMemory,
     pub(crate) zstd_decoder: bun_zstd::SpareTables,
     pub(crate) zstd_encoder: bun_zstd::Spare,
@@ -170,7 +167,7 @@ impl SpareCodecMemory {
                 ..Self::default()
             };
         });
-        bun_zlib::inflate::free_spare_memory();
+        bun_zlib::free_spare_memory();
     }
 
     pub(crate) fn lend(take: impl FnOnce(&mut Self)) -> Option<Loan> {
@@ -341,7 +338,7 @@ impl<C: CompressionContext> Stream<C> {
     /// Returns whether it had not.
     fn begin(&mut self) -> bool {
         let is_first = !core::mem::replace(&mut self.has_begun, true);
-        if is_first && C::SWAPS_MEMORY {
+        if is_first && self.context.swaps_memory() {
             self.loan = SpareCodecMemory::lend(|spare| self.context.swap_memory(spare));
             self.is_set_up = self.loan.is_some();
         }
@@ -367,19 +364,9 @@ impl<C: CompressionContext> Stream<C> {
         (self.context.quick_input_len())
             .is_some_and(|len| self.unflushed.saturating_add(in_len) <= len)
             && match self.context.is_encoder() {
-                true => !C::SWAPS_MEMORY || self.is_set_up,
+                true => !self.context.swaps_memory() || self.is_set_up,
                 false => self.unbroken + out_len <= QUICK_OUTPUT_LEN,
             }
-    }
-
-    /// The first write, in case it is a whole stream whose output fits.
-    fn try_whole_stream(&mut self, flush: u32, input: &[u8], out_len: usize) {
-        let mut out = Vec::new();
-        if let Some(Ok(avail_in)) = self.context.do_all_work(input, &mut out, out_len) {
-            let (read, result) = (input.len() - avail_in, Ok([out_len - out.len(), avail_in]));
-            self.ahead.flush = flush;
-            self.ahead.writes.push_back(DoneWrite { out, read, result });
-        }
     }
 
     fn count(
@@ -949,14 +936,9 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         Self::pending_input_set_cached(this_value.to_js(), global_this, in_js);
         Self::pending_output_set_cached(this_value.to_js(), global_this, out_js);
 
-        let is_first = stream.begin();
-        let mut is_short = stream.is_short(in_len, out_len);
-        if is_short && stream.context.fills_window_first() && in_len + stream.unbroken != 0 {
-            is_short = false;
-            if let (true, PendingInput::Pinned(input)) = (is_first, &buffers.input) {
-                stream.try_whole_stream(flush, input.byte_slice(), out_len);
-            }
-        }
+        stream.begin();
+        let is_short = stream.is_short(in_len, out_len)
+            && (!stream.context.fills_window_first() || in_len + stream.unbroken == 0);
         let is_done = !stream.ahead.writes.is_empty();
         let thread = global_this.js_thread(global_this.bun_vm().root_context());
         let write = PendingWrite {

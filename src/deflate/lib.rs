@@ -1,4 +1,4 @@
-//! What `bun_zlib` compresses and decompresses blocks with. Parts are derived from libdeflate 1.26 (LICENSE.md).
+//! What `bun_zlib` compresses blocks with. Parts are derived from libdeflate 1.26 (LICENSE.md).
 #![forbid(unsafe_code)]
 // Streams come from anywhere and a panic aborts the process.
 #![deny(
@@ -31,26 +31,15 @@ pub mod encoder;
 mod error;
 pub mod format;
 pub mod gzip;
-pub mod lanes;
 
 pub use error::{Error, Result};
 
-/// What this thread keeps for the next stream that it decompresses or compresses, less than 500 KiB.
+/// What this thread keeps for the next stream that it compresses, up to 288 KiB.
 pub fn free_spare_memory() {
-    lanes::free_spare();
     encoder::Scratch::free_spare();
 }
 
 /// The `N` items from `at` on.
-#[inline(always)]
-fn chunk_at<T, const N: usize>(items: &[T], at: usize) -> Option<&[T; N]> {
-    // Written out, so that it takes one comparison, with a loop invariant.
-    if at > items.len().checked_sub(N)? {
-        return None;
-    }
-    items.get(at..).and_then(<[T]>::first_chunk)
-}
-
 #[inline(always)]
 fn chunk_at_mut<T, const N: usize>(items: &mut [T], at: usize) -> Option<&mut [T; N]> {
     if at > items.len().checked_sub(N)? {

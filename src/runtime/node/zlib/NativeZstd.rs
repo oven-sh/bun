@@ -412,6 +412,10 @@ mod _impl {
     }
 
     impl CompressionContext for Context {
+        fn swaps_memory(&self) -> bool {
+            true
+        }
+
         fn can_do_all_work(&self, in_len: usize) -> bool {
             match &self.state {
                 Some(State::Compress(it)) => {
@@ -419,30 +423,22 @@ mod _impl {
                     in_len <= self.long_input_len()
                         && it.pledged_src_size.is_none_or(|it| it == in_len as u64)
                 }
-                _ => true,
+                _ => false,
             }
-        }
-
-        fn announced_len(&self, input: &[u8]) -> usize {
-            bun_zstd::declared_len(input).unwrap_or(0) as usize
         }
 
         fn do_all_work(
             &mut self,
             input: &[u8],
             out: &mut Vec<u8>,
-            max: usize,
+            _: usize,
         ) -> Option<Result<usize, Error>> {
             match self.state.as_mut()? {
                 State::Compress(state) => {
                     let result = state.encoder.compress_whole(input, out);
                     Some(result.map(|()| 0).map_err(codec_error))
                 }
-                State::Decompress(state) => {
-                    let result = state.decoder.decompress_whole(input, out, max);
-                    state.reset();
-                    result.map(|()| Ok(0))
-                }
+                State::Decompress(_) => None,
             }
         }
 

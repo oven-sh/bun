@@ -12,10 +12,7 @@ mod inflate_through_window;
 #[path = "inflate.rs"]
 mod inflate_to_vec;
 mod kernels;
-mod lane_kernels;
 mod plain;
 mod refusals;
 mod samples;
 mod writer;
-
-use refusals::uncounted;

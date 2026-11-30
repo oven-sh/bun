@@ -1,14 +1,11 @@
 // Direct `extern "C"` re-exports of the Google Highway SIMD C++ helpers.
 // Per crate map: `bun.highway.*` → `bun_highway::*` (same C++ backing).
-#![feature(allocator_ext, core_io_borrowed_buf, fn_align, hint_prefetch)]
+#![feature(core_io_borrowed_buf, fn_align, hint_prefetch)]
 
 pub mod brotli;
-pub mod brotli_decoder;
 pub mod brotli_quick;
 pub mod checksums;
 pub mod deflate;
-pub mod inflate;
-pub mod unzstd;
 pub mod webp;
 pub mod zlib;
 pub mod zstd;

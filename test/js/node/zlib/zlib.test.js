@@ -625,12 +625,16 @@ describe.each([
   }
 
   it("take a whole buffer at once", async () => {
-    const writes = await countWrites(async () => {
-      expect(zlib[`${decompress}Sync`](zlib[`${compress}Sync`](long, fast), { chunkSize })).toEqual(long);
-      const compressed = await util.promisify(zlib[compress])(long, fast);
-      expect(await util.promisify(zlib[decompress])(compressed, { chunkSize })).toEqual(long);
+    let compressed;
+    const encoderWrites = await countWrites(async () => {
+      compressed = [zlib[`${compress}Sync`](long, fast), await util.promisify(zlib[compress])(long, fast)];
     });
-    expect(writes).toEqual([0, 0]);
+    const decoderWrites = await countWrites(async () => {
+      expect(zlib[`${decompress}Sync`](compressed[0], { chunkSize })).toEqual(long);
+      expect(await util.promisify(zlib[decompress])(compressed[1], { chunkSize })).toEqual(long);
+    });
+    expect(encoderWrites).toEqual([0, 0]);
+    expect(decoderWrites.every(count => count === 0)).toBe(!/brotli|zstd/.test(decompress));
   });
 
   // With `info` it takes a stream.
@@ -1942,7 +1946,7 @@ it("does not do long work for short input in write()", async () => {
   };
   const chunkSize = 1024;
   expect({
-    short: await isDoneAtOnce(() => zlib.createBrotliDecompress({ chunkSize }), 0, zlib.brotliCompressSync("short")),
+    short: await isDoneAtOnce(() => zlib.createGunzip({ chunkSize }), 0, zlib.gzipSync("short")),
     bomb: await isDoneAtOnce(() => zlib.createBrotliDecompress({ chunkSize }), 0, bomb),
     brotli: await isDoneAtOnce(() => zlib.createBrotliCompress({ chunkSize, dictionary: text }), 2, Buffer.from("a")),
     zstd: await isDoneAtOnce(() => zlib.createZstdCompress({ chunkSize, dictionary: text }), 2, Buffer.alloc(0)),

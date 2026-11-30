@@ -93,6 +93,7 @@ pub struct Inflater {
     container: Container,
     window_bits: u8,
     verifies_adler32: bool,
+    ends_with_flush: bool,
     state: State,
     held: HeldBits,
     is_last_block: bool,
@@ -189,6 +190,7 @@ impl Inflater {
             container,
             window_bits: MAX_WINDOW_BITS,
             verifies_adler32: true,
+            ends_with_flush: false,
             state: State::Header,
             held: HeldBits::default(),
             is_last_block: false,
@@ -239,6 +241,11 @@ impl Inflater {
     /// The trailer of a zlib stream still has to be there. To be called before anything is inflated.
     pub fn ignore_adler32(&mut self) {
         self.verifies_adler32 = false;
+    }
+
+    /// Input that ends where the length of a stored block would start ends the stream (RFC 7692 7.2.1).
+    pub fn end_with_flush(&mut self) {
+        self.ends_with_flush = true;
     }
 
     /// For another stream.
@@ -692,7 +699,12 @@ impl Inflater {
             STORED => {
                 let padded = TYPE_END + (bits.count - TYPE_END) % 8;
                 if !bits.has(padded + 32) {
-                    return Ok(None);
+                    if !self.ends_with_flush || bits.count != padded {
+                        return Ok(None);
+                    }
+                    bits.skip(padded);
+                    self.is_last_block = true;
+                    return Ok(Some(State::BlockBoundary));
                 }
                 bits.skip(padded);
                 let (len, complement) = (bits.buffer as u16, (bits.buffer >> 16) as u16);

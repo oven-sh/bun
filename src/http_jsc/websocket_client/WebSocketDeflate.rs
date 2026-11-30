@@ -55,12 +55,17 @@ impl PerMessageDeflate {
             ..Default::default()
         };
 
+        let mut inflater = handle_oom(Inflater::with_window_bits(
+            inflate::Container::Raw,
+            decompress_window_bits,
+        ));
+        if theirs.1 {
+            inflater.end_with_flush();
+        }
+
         Box::new(Self {
             deflater: handle_oom(Deflater::new(deflate::Container::Raw, options)),
-            inflater: handle_oom(Inflater::with_window_bits(
-                inflate::Container::Raw,
-                decompress_window_bits,
-            )),
+            inflater,
             compress_no_context_takeover: ours.1,
             decompress_no_context_takeover: theirs.1,
         })

@@ -145,8 +145,10 @@ pub struct Decompressor {
 impl Decompressor {
     /// For any number of connections: its window fits what any smaller one produced.
     pub fn shared() -> Self {
+        let mut inflater = Box::new(Inflater::new(inflate::Container::Raw));
+        inflater.end_with_flush();
         Self {
-            inflater: Box::new(Inflater::new(inflate::Container::Raw)),
+            inflater,
             no_context_takeover: true,
         }
     }

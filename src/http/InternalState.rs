@@ -2,6 +2,7 @@ use crate::Error;
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_http1::{ChunkedDecoder, ResponseParser};
+use bun_zlib::inflate;
 
 use crate::{
     CertificateInfo, Decompressor, Encoding, HTTPRequestBody, HTTPResponseMetadata,
@@ -12,6 +13,8 @@ bun_core::define_scoped_log!(log, HTTPInternalState, hidden);
 
 /// Bounds the allocation that an untrusted gzip trailer can ask for.
 pub(crate) const EXACT_SIZE_INFLATE_MAX: usize = 32 * 1024 * 1024;
+/// So much of a body that arrived whole is inflated in one pass, however it is read.
+pub(crate) const WHOLE_INFLATE_BUDGET: usize = 512 * 1024;
 
 /// ISIZE, the last 4 bytes of a gzip stream: the decoded size of its last member, modulo 4 GB.
 fn gzip_trailer_size(buffer: &[u8]) -> Option<usize> {
@@ -223,11 +226,15 @@ impl<'a> InternalState<'a> {
         self.flags.decompress_output_pending
     }
 
+    pub(crate) fn has_whole_body_to_inflate(&self) -> bool {
+        matches!(self.encoding, Encoding::Gzip | Encoding::Deflate)
+            && matches!(self.decompressor, Decompressor::None)
+            && self.is_done()
+    }
+
     /// What the trailer says, if `body` is all of a gzip body and that much may be allocated on its word.
     fn whole_gzip_len(&self, body: &[u8]) -> Option<usize> {
-        let is_whole = self.encoding == Encoding::Gzip
-            && matches!(self.decompressor, Decompressor::None)
-            && self.is_done();
+        let is_whole = self.encoding == Encoding::Gzip && self.has_whole_body_to_inflate();
         gzip_trailer_size(body).filter(|&len| is_whole && len < EXACT_SIZE_INFLATE_MAX)
     }
 
@@ -236,7 +243,7 @@ impl<'a> InternalState<'a> {
         !self.flags.is_redirect_pending
             && self
                 .whole_gzip_len(&self.compressed_body.list)
-                .is_some_and(|len| len >= crate::signals::BODY_HIGH_WATER_MARK)
+                .is_some_and(|len| len >= WHOLE_INFLATE_BUDGET)
     }
 
     /// True when a socket close completes the body rather
@@ -280,15 +287,11 @@ impl<'a> InternalState<'a> {
 
         log!("Decompressing {} bytes\n", buffer.len());
         let mut consumed = buffer.len();
-        let claimed = self
-            .whole_gzip_len(buffer)
-            .filter(|&len| is_final_chunk && len < max_output);
-        // A trailer can lie.
-        let is_reserved = claimed.is_some_and(|len| {
-            let capacity = len + bun_zlib::inflate::SPARE_CAPACITY;
-            self.decoded_body.list.try_reserve_exact(capacity).is_ok()
-        });
-        if self.decoded_body.list.capacity() == 0 {
+        let is_whole = is_final_chunk && self.has_whole_body_to_inflate();
+        if is_whole {
+            let is_trusted = (self.whole_gzip_len(buffer)).is_some_and(|len| len < max_output);
+            inflate::reserve_for(buffer, is_trusted, &mut self.decoded_body.list, max_output)?;
+        } else if self.decoded_body.list.capacity() == 0 {
             let min = ((buffer.len() as f64) * 1.5)
                 .ceil()
                 .min(1024.0 * 1024.0 * 2.0);
@@ -323,8 +326,10 @@ impl<'a> InternalState<'a> {
         {
             return Err(Error::ConnectionClosed);
         }
-        if is_reserved && claimed > Some(self.decoded_body.list.len()) {
-            self.decoded_body.list.shrink_to_fit();
+        // A trailer can lie, and the consumer may keep the allocation.
+        if is_whole {
+            let list = &mut self.decoded_body.list;
+            list.shrink_to(list.len() + list.len() / 4 + inflate::SPARE_CAPACITY);
         }
 
         Ok(consumed)

@@ -3680,6 +3680,8 @@ impl<'a> HTTPClient<'a> {
             if self.signals.wants_whole_body() {
                 budget = internal_state::EXACT_SIZE_INFLATE_MAX;
             }
+        } else if is_final_chunk && self.state.has_whole_body_to_inflate() {
+            budget = internal_state::WHOLE_INFLATE_BUDGET;
         }
         for _ in 0..WHOLE_BODY_PASSES_PER_TURN {
             let max_output = self.state.decoded_body.list.len() + budget;

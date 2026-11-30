@@ -790,6 +790,35 @@ fn stored_block_that_neither_is_there_nor_fits() {
     refuses(Raw, &[1, 9, 0, !9, 0xFF, 1, 2, 3], 8);
 }
 
+#[test]
+fn streams_that_end_with_a_flush() {
+    let inflate = |mut input: &[u8]| {
+        let (mut inflater, mut out) = (Inflater::new(Raw), Vec::new());
+        inflater.end_with_flush();
+        let status = inflater.inflate_to_vec(&mut input, &mut out, usize::MAX);
+        assert!(input.is_empty());
+        (status.unwrap(), out)
+    };
+    for count in 0..8 {
+        let mut stream = sample();
+        stream.fixed(false).literals(&[200; 8][..count]).end();
+        for is_final in [false, true] {
+            let bytes = &stream.clone().start(is_final, 0).bytes.clone();
+            assert!(inflate(bytes) == (Status::StreamEnd, stream.data.clone()));
+            refuses(Raw, bytes, stream.data.len());
+            for more in 1..4 {
+                let longer = [bytes, &[0, 0, 0xFF][..more]].concat();
+                assert_eq!(inflate(&longer).0, Status::NeedsInput);
+            }
+        }
+        if stream.bit_count.wrapping_neg() % 8 < 3 {
+            assert_eq!(inflate(&stream.bytes).0, Status::NeedsInput);
+        }
+    }
+    assert_eq!(inflate(&[0]), (Status::StreamEnd, vec![]));
+    assert_eq!(inflate(&[]).0, Status::NeedsInput);
+}
+
 fn gzip(flags: u8, field_len: usize, stream: &Stream) -> Vec<u8> {
     let mut file = vec![0x1F, 0x8B, 8, flags, 1, 2, 3, 4, 5, 6];
     if flags & 4 != 0 {

@@ -143,9 +143,7 @@ static bool severalEntriesResumedAsyncFunctions(JSC::VM& vm)
     return false;
 }
 
-// V8 looks for the caller argument on the stack only when it is a JSFunction. A bound function, a function that a
-// ShadowRealm wraps, a Proxy and a value that is not callable are none, so every frame is kept:
-// https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/builtins/builtins-error.cc#L41
+// Only a JSFunction selects a frame, as in V8: https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/builtins/builtins-error.cc#L41
 static JSC::JSObject* functionToFindOnStack(JSC::JSValue caller)
 {
     if (!caller.isCallable() || caller.inherits<JSC::JSBoundFunction>() || caller.inherits<JSC::JSRemoteFunction>() || caller.inherits<JSC::ProxyObject>())

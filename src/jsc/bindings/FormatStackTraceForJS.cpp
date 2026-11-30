@@ -885,8 +885,7 @@ NEVER_INLINE static bool isStackTraceLimitNaN(JSC::JSGlobalObject* globalObject)
     return limit.isNumber() && std::isnan(limit.asNumber());
 }
 
-// With an Error.stackTraceLimit that is no number, V8 installs its `stack` accessor and records nothing, so `stack` reads as undefined:
-// https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/isolate.cc#L1836-L1843
+// V8 records nothing for an Error.stackTraceLimit that is no number, so `stack` reads as undefined: https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/isolate.cc#L1836-L1843
 NEVER_INLINE static void storeStackWithoutCapture(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* target)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -918,16 +917,12 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     JSC::JSValue caller = callFrame->argument(1);
 
     if (errorObject->type() == JSC::GlobalProxyType) [[unlikely]] {
-        // For a contextified node:vm global, Node puts V8's `stack` accessor on the sandbox object, where it reads as undefined:
-        // https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/src/node_contextify.cc#L706-L712
-        // A define here would show the string on the sandbox object, so nothing is captured.
+        // A define on a contextified global lands on the sandbox object, where Node's `stack` reads as undefined: https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/src/node_contextify.cc#L706-L712
         auto* vmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(uncheckedDowncast<JSC::JSGlobalProxy>(errorObject)->target());
         if (vmGlobalObject && vmGlobalObject->contextifiedObject())
             return JSC::JSValue::encode(JSC::jsUndefined());
 
-        // V8 refuses these two targets before it captures a frame:
-        // https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/messages.cc#L1224-L1238
-        // It does so for every object. Here only a global proxy is checked: the putDirect() that other targets get refuses nothing.
+        // V8 refuses these two targets before it captures a frame: https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/messages.cc#L1224-L1238
         bool isExtensible = errorObject->isExtensible(lexicalGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
         if (!isExtensible)
@@ -942,8 +937,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     std::optional<unsigned> limit = lexicalGlobalObject->stackTraceLimit();
     size_t stackTraceLimit = limit.value_or(0);
     if (!stackTraceLimit) {
-        // A Zig::GlobalObject takes the default for a limit of 0 and for one that is no number.
-        // A node:vm context does what V8 does: 0 records no frame, and a limit that is no number records no stack.
+        // A Zig::GlobalObject takes the default. A node:vm context records no frame, and no stack for a limit that is no number, as V8 does.
         if (lexicalGlobalObject->inherits<Zig::GlobalObject>())
             stackTraceLimit = DEFAULT_ERROR_STACK_TRACE_LIMIT;
         else if (!limit && !isStackTraceLimitNaN(lexicalGlobalObject)) {

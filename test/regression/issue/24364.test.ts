@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { bunEnv, tempDirWithBunTypes } from "harness";
+import { readFileSync, symlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { tsc } from "../../cli/check/differential";
 
-test("react-tailwind template passes tsc --noEmit", async () => {
+// Nothing comes from npm: an install fails while npm lists a new version and does not serve its tarball yet.
+// `tsc` is the TypeScript 7 of test/package.json, a native executable. Not every platform has one.
+test.skipIf(!tsc)("react-tailwind template passes tsc --noEmit", async () => {
   // Read template files from source
   // `src/cli` is a committed symlink → `runtime/cli`; Windows git agents
   // (no SeCreateSymbolicLinkPrivilege / core.symlinks=false) write a
@@ -13,36 +16,41 @@ test("react-tailwind template passes tsc --noEmit", async () => {
   const buildTs = readFileSync(join(templateDir, "build.ts"), "utf8");
   const tsconfigJson = readFileSync(join(templateDir, "tsconfig.json"), "utf8");
 
-  // Create temp directory with template files
-  using dir = tempDir("issue-24364", {
+  using dir = tempDirWithBunTypes("issue-24364", {
     "build.ts": buildTs,
     "tsconfig.json": tsconfigJson,
-  });
+    // What bun-plugin-tailwind 0.1.2 publishes for TypeScript.
+    "node_modules/bun-plugin-tailwind/package.json": JSON.stringify({
+      name: "bun-plugin-tailwind",
+      version: "0.1.2",
+      type: "module",
+      types: "./index.d.mts",
+      exports: { ".": { types: "./index.d.mts" } },
+    }),
+    "node_modules/bun-plugin-tailwind/index.d.mts": `import { BunPlugin } from 'bun';
 
-  // Install typescript and bun types
-  await using install = Bun.spawn({
-    cmd: [bunExe(), "add", "-d", "typescript", "@types/bun", "@types/react", "bun-plugin-tailwind"],
+declare const isWindows: boolean;
+declare const plugin: BunPlugin;
+
+export { plugin as default, isWindows };
+`,
+  });
+  // tsconfig.json lists "react" in `types`. build.ts uses no React type, so the @types/react of test/ serves.
+  symlinkSync(
+    dirname(require.resolve("@types/react/package.json")),
+    join(String(dir), "node_modules", "@types", "react"),
+    "junction",
+  );
+
+  await using proc = Bun.spawn({
+    cmd: [tsc!, "--noEmit"],
     cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });
 
-  const [, , installExitCode] = await Promise.all([install.stdout.text(), install.stderr.text(), install.exited]);
-  expect(installExitCode).toBe(0);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  // Run tsc --noEmit (use bunExe() x for cross-platform compatibility)
-  await using tsc = Bun.spawn({
-    cmd: [bunExe(), "x", "tsc", "--noEmit"],
-    cwd: String(dir),
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-
-  const [stdout, stderr, exitCode] = await Promise.all([tsc.stdout.text(), tsc.stderr.text(), tsc.exited]);
-
-  expect(stderr).toBe("");
-  expect(stdout).toBe("");
-  expect(exitCode).toBe(0);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
 });

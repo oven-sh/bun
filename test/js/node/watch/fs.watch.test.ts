@@ -642,6 +642,45 @@ describe("fs.watch", () => {
 
       expect(names).toEqual(["a", "b"]);
     });
+
+    test.each(["utf8", "buffer"] as const)(
+      "fs.promises.watch does not queue a 'change' that repeats the newest event in its queue (%s)",
+      async encoding => {
+        using dir = tempDir("fs-promises-watch-repeat", { "t": "", "u": "" });
+        const p = (name: string) => path.join(String(dir), name);
+        const iterator = fs.promises.watch(String(dir), { encoding })[Symbol.asyncIterator]();
+        try {
+          // The listener of the iterator gets each event before the next write.
+          for (const name of ["t", "t", "u"]) {
+            fs.appendFileSync(p(name), "x");
+            await order.delivered();
+          }
+          const given = [await iterator.next(), await iterator.next()];
+          expect(given.map(result => String(result.value?.filename))).toEqual(["t", "u"]);
+        } finally {
+          await iterator.return?.();
+        }
+      },
+    );
+
+    test("fs.promises.watch queues both 'rename' of a removed file", async () => {
+      using dir = tempDir("fs-promises-watch-unlink", { "t": "" });
+      const file = path.join(String(dir), "t");
+      const iterator = fs.promises.watch(file)[Symbol.asyncIterator]();
+      try {
+        // unlink(2) gives IN_ATTRIB for the link count, IN_DELETE_SELF and IN_IGNORED.
+        fs.unlinkSync(file);
+        await order.delivered();
+        const given = [await iterator.next(), await iterator.next(), await iterator.next()];
+        expect(given.map(result => `${result.value?.eventType} ${result.value?.filename}`)).toEqual([
+          "change t",
+          "rename t",
+          "rename t",
+        ]);
+      } finally {
+        await iterator.return?.();
+      }
+    });
   });
 
   test.skipIf(isWindows)("a backslash is part of the file name", async () => {

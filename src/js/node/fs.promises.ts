@@ -89,9 +89,27 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     };
   }
 
+  // The name of the newest event in `queue` when that event is a 'change' with a name. While it is
+  // in the queue the iterator has not given it out, so a second one says nothing new. Only such a
+  // 'change': the watcher sends a 'rename' twice for a removed file, and a null name, on purpose.
+  let queuedChange: string | Buffer | undefined;
   const watcher = fs.watch(filename, options || {}, (eventType, filename) => {
     if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
       return;
+    }
+    if (eventType === "change" && filename != null) {
+      if (queue.isNotEmpty() && queuedChange !== undefined) {
+        if (
+          typeof filename === "string"
+            ? filename === queuedChange
+            : typeof queuedChange !== "string" && filename.equals(queuedChange)
+        ) {
+          return;
+        }
+      }
+      queuedChange = filename;
+    } else {
+      queuedChange = undefined;
     }
     queue.push({ __proto__: null, eventType, filename });
     if (nextEventResolve) {

@@ -54,12 +54,19 @@ impl Id {
         self.0
     }
 
-    pub(crate) fn for_npm_package(package_name: &[u8], package_version: semver::Version) -> Id {
+    pub(crate) fn for_npm_package(package_name: &[u8], version: semver::Version) -> Id {
         let mut hasher = Wyhash11::init(0);
         hasher.update(b"npm-package:");
         hasher.update(package_name);
         hasher.update(b"@");
-        hasher.update(bun_core::bytes_of(&package_version));
+        // Not the bytes of `version`: the offset of a long tag moves when the lockfile is cleaned.
+        hasher.update(bun_core::bytes_of(&[
+            version.major,
+            version.minor,
+            version.patch,
+            version.tag.pre.hash,
+            version.tag.build.hash,
+        ]));
         Id(hasher.final_())
     }
 

@@ -68,11 +68,17 @@ const pinnedRegistry = Bun.serve({
   fetch(request) {
     const requested = decodeURIComponent(new URL(request.url).pathname.slice(1));
     if (requested.includes("/-/")) return Response.redirect(`https://registry.npmjs.org/${requested}`);
-    if (Object.hasOwn(pinnedPackages, requested)) return Response.json(pinnedPackages[requested]);
-    console.error(`pinned-packages.json has no package "${requested}". pin-packages.ts writes that file.`);
-    return new Response(null, { status: 404 });
+    return Object.hasOwn(pinnedPackages, requested)
+      ? Response.json(pinnedPackages[requested])
+      : new Response(null, { status: 404 });
   },
 });
+// For a build case whose `bun create` ends before its server is up. When the cause is a package or a range that
+// `bun create` installs now and the registry does not have, bun's own message names neither file.
+function withPinnedHint(error: Error): never {
+  error.message += "\n\nIf bun asked for a package or a range that pinned-packages.json lacks, run pin-packages.ts.";
+  throw error;
+}
 // The four cases have one cache, and it is not the user's: bun's cache keeps the packages of each registry URL
 // apart, and this URL has another port in every run.
 const pinnedCache = tempDir("create-jsx-cache", {});
@@ -197,7 +203,7 @@ for (const development of [true, false]) {
             stdin: "ignore",
           });
           const all = { text: "" };
-          const serverUrl = await getServerUrl(process, all);
+          const serverUrl = await getServerUrl(process, all).catch(withPinnedHint);
           process.kill();
         }
 
@@ -263,7 +269,7 @@ for (const development of [true, false]) {
             stdin: "ignore",
           });
           const all = { text: "" };
-          const serverUrl = await getServerUrl(process, all);
+          const serverUrl = await getServerUrl(process, all).catch(withPinnedHint);
           process.kill();
         }
 

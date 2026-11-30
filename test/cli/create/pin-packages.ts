@@ -3,8 +3,8 @@
 //
 //   bun test/cli/create/pin-packages.ts
 //
-// Run it when `bun create` installs another package or another range. Then run the test: it downloads every pinned
-// tarball.
+// When `bun create` installs another package or another range, give `installed` the same change and run this file.
+// Then run the test: it downloads every pinned tarball.
 import { join } from "node:path";
 
 // What `bun create` passes to its two installs (src/runtime/cli/create/SourceFileProjectGenerator.rs) for
@@ -51,30 +51,33 @@ async function packument(name: string) {
   return found;
 }
 
-// Pins the version that an install takes for `range`, and what that version needs. The version is the one that a
-// tag names, else `latest` when it is in the range, else the newest one in the range. A deprecated version counts
-// only when every version in the range is deprecated.
+// The version that an install takes for `range`: the one that a tag names, else `latest` when it is in the range,
+// else the newest one in the range. `*` is the range of a spec without one, and `latest` is in it as a prerelease
+// too. A deprecated version counts only when every version in the range is deprecated.
+function choose({ "dist-tags": tags, versions }: Packument, range: string): string | undefined {
+  if (tags[range] !== undefined) return tags[range];
+  const inRange = Object.keys(versions)
+    .filter(version => Bun.semver.satisfies(version, range))
+    .sort(Bun.semver.order)
+    .reverse();
+  const current = inRange.filter(version => !versions[version].deprecated);
+  const latestIsInRange = range === "*" || inRange.includes(tags.latest);
+  return latestIsInRange && !versions[tags.latest].deprecated ? tags.latest : (current[0] ?? inRange[0]);
+}
+
+// Pins the version that an install takes for `range`, and what that version needs.
 async function pin(name: string, range: string) {
-  const { "dist-tags": tags, versions } = await packument(name);
+  const found = await packument(name);
+  const version = choose(found, range);
+  if (version === undefined) throw new Error(`No version of ${name} is in ${range}`);
+
   const ofName = pinned.get(name) ?? { versions: new Set(), tags: {} };
   pinned.set(name, ofName);
-
-  let version: string | undefined = tags[range];
-  if (version !== undefined) {
-    ofName.tags[range] = version;
-  } else {
-    const inRange = Object.keys(versions)
-      .filter(version => Bun.semver.satisfies(version, range))
-      .sort(Bun.semver.order)
-      .reverse();
-    const current = inRange.filter(version => !versions[version].deprecated);
-    version = current.includes(tags.latest) ? tags.latest : (current[0] ?? inRange[0]);
-    if (version === undefined) throw new Error(`No version of ${name} is in ${range}`);
-  }
+  if (found["dist-tags"][range] !== undefined) ofName.tags[range] = version;
   if (ofName.versions.has(version)) return;
   ofName.versions.add(version);
 
-  const { dependencies, optionalDependencies, peerDependencies, peerDependenciesMeta } = versions[version];
+  const { dependencies, optionalDependencies, peerDependencies, peerDependenciesMeta } = found.versions[version];
   for (const [dependency, itsRange] of Object.entries({ ...dependencies, ...optionalDependencies })) {
     await pin(dependency, itsRange);
   }

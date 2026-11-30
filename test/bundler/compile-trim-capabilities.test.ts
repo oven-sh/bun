@@ -310,7 +310,7 @@ function elfWithOneStub(stub: number, isTaken: boolean) {
   file.writeInt32LE(slot - (stub + 6), code + 0x22);
   file.write("6800000000e900000000", code + 0x26, "hex");
   u64(stub + 6, slotAt);
-  return { file, call: codeAddress + 3, stub, slot, base, constants };
+  return { file, call: codeAddress + 3, stub, slot, base, constants, code, codeAddress };
 }
 
 test.each([
@@ -352,4 +352,91 @@ test("in an ELF file a word of the data is a place only where it holds the addre
     slotOfIt: ["the call"],
     stubThatIsOnlyCalled: ["the call"],
   });
+});
+
+// The same file with a second function, 16 bytes behind the first. The linker fills the room between two functions with
+// `cc`, and the scan takes a multiple of 16 behind a `cc` for the beginning of one. The stub of dlopen is at 0x83d0010,
+// which is `10003d08` in an instruction, and its slot at 0x83d2070. The stub lies 16 bytes behind the second function,
+// and what of `code` does not fit ahead of it goes behind it.
+function placesWithASecondFunction(code: string, { isTaken = true, isPadded = true, stub = 0x083d0010 } = {}) {
+  const elf = elfWithOneStub(stub, isTaken);
+  if (isPadded) elf.file[elf.code + 15] = 0xcc;
+  elf.file.write(code.slice(0, 32), elf.code + 16, "hex");
+  elf.file.write(code.slice(32), elf.code + 48, "hex");
+  return placesThatCall(elf.file, ["dlopen"]).map(({ address }) =>
+    address === elf.call ? "the call" : address - (elf.codeAddress + 16),
+  );
+}
+
+test.each([
+  // mov qword ptr [rbp - 0x428], 0x83d0010. So bun:ffi puts the address of dlopen into the table that it gives TinyCC.
+  ["a `mov` to memory", "48c785d8fbffff10003d08", 7],
+  // mov qword ptr [rsp + 0x3d8], 0x83d0010
+  ["a `mov` to memory that rsp addresses", "48c78424d803000010003d08", 8],
+  // push rbp; mov rbp, rsp; mov esi, 0x83d0010
+  ["a `mov` to a register, behind other instructions", "554889e5be10003d08", 5],
+  // mov r9d, 0x83d0010
+  ["a `mov` to one of the upper registers", "41b910003d08", 2],
+  // mov rax, [rax + rdi * 4 + 0x83d0010]; mov esi, 0x83d0010
+  ["a `mov` behind an instruction that holds the same four bytes as a distance", "488b84b810003d08be10003d08", 9],
+  // 16 times nop, the three instructions of the stub, then mov esi, 0x83d0010
+  ["a `mov` 32 bytes behind the beginning of its function", "90909090909090909090909090909090be10003d08", 33],
+  // mov rax, 0x83d0010, as an assembler writes it
+  ["a `mov` to a 64-bit register", "48c7c010003d08", 3],
+  // push 0x83d0010
+  ["a `push`", "6810003d08", 1],
+  // cmp rdi, 0x83d0010
+  ["a `cmp` with a register", "4881ff10003d08", 3],
+  // cmp rax, 0x83d0010
+  ["a `cmp` with rax", "483d10003d08", 2],
+])("in an ELF file for x64 the address of a stub as the immediate of %s is a place", (_, code, place) => {
+  expect(placesWithASecondFunction(code)).toEqual(["the call", place]);
+});
+
+test.each([
+  // mov rax, [rax + rdi * 4 + 0x83d0010]. The byte `b8` names the registers, and the four bytes are a distance.
+  ["behind a `b8` in the operand of another instruction", "488b84b810003d08"],
+  // mov qword ptr [rbp + 0x83d0010], 0x11223344
+  ["as the distance in a `mov` that stores another number", "48c78510003d0844332211"],
+  // mov rax, 0x83d001000000000
+  ["as the upper half of a 64-bit number", "48b80000000010003d08"],
+  // mov dword ptr [rbp - 8], 0x83d0010
+  ["as a 32-bit number that a `mov` stores", "c745f810003d08"],
+  // cmp edi, 0x83d0010; cmp eax, 0x83d0010
+  ["as a 32-bit number that a `cmp` compares", "81ff10003d083d10003d08"],
+  // add rdi, 0x83d0010
+  ["as a number that an `add` adds", "4881c710003d08"],
+  // xbegin, which has the opcode of `mov` to memory. The four bytes are a distance.
+  ["as the distance of an `xbegin`", "48c7f810003d08"],
+  // An opcode that x64 does not have, then mov esi, 0x83d0010
+  ["in a `mov` behind an instruction that the scan does not know", "06be10003d08"],
+])("in an ELF file for x64 the address of a stub %s is no place", (_, code) => {
+  expect(placesWithASecondFunction(code)).toEqual(["the call"]);
+});
+
+test("in an ELF file for x64 an immediate is a place only where it holds the address that the linker gave the import", () => {
+  // mov esi, 0x83d0010. Then the same with the address of the slot, and with a stub at 0x83d0000.
+  expect({
+    stubWhoseAddressIsTaken: placesWithASecondFunction("be10003d08"),
+    slotOfIt: placesWithASecondFunction("be70203d08"),
+    stubThatIsOnlyCalled: placesWithASecondFunction("be10003d08", { isTaken: false }),
+    stubAtAMultipleOf65536: placesWithASecondFunction("be00003d08", { stub: 0x083d0000 }),
+  }).toEqual({
+    stubWhoseAddressIsTaken: ["the call", 1],
+    slotOfIt: ["the call"],
+    stubThatIsOnlyCalled: ["the call"],
+    stubAtAMultipleOf65536: ["the call"],
+  });
+});
+
+test("in an ELF file for x64 an immediate is no place where the scan finds no beginning of a function ahead of it", () => {
+  // mov esi, 0x83d0010, behind a zero and not behind the `cc` of the linker
+  expect(placesWithASecondFunction("be10003d08", { isPadded: false })).toEqual(["the call"]);
+});
+
+test("in an ELF file for x64 bytes of the data that read as a `mov` with the address of a stub are no place", () => {
+  // The slot is the last word of the file, and the scan does not read what it holds: `cc`, then mov esi, 0x83d0010.
+  const { file, call } = elfWithOneStub(0x083d0010, true);
+  file.write("ccbe10003d08", file.length - 9, "hex");
+  expect(placesThatCall(file, ["dlopen"]).map(place => place.address)).toEqual([call]);
 });

@@ -189,6 +189,9 @@ function placesIn(elf: Image, wanted: (name: string) => boolean): Place[] {
     return false;
   };
   const isInOwnTable = (address: number) => elf.ownTables.some(([start, end]) => address >= start && address < end);
+  // What an instruction holds where it takes the address of a wanted import as a number. As for a word of the data, only the value of the
+  // import's symbol counts, and no multiple of 65536.
+  const pointers = [...elf.pointerTo].filter(([value, name]) => wanted(name) && value % 65536 !== 0);
   const found = (name: string | undefined, address: number) => {
     if (name !== undefined && !isInAStub(address)) places.push({ name, address, code: codeAt(elf, address, 16, 24) });
   };
@@ -240,6 +243,13 @@ function placesIn(elf: Image, wanted: (name: string) => boolean): Place[] {
       const name = nameAt(base + at + 4 + word);
       const isShortBranch = before === 0xe8 || before === 0xe9;
       if (name !== undefined && (!isShortBranch || beginsAnInstruction(elf, at - 1, offset, base))) found(name, base + at);
+    }
+    // Code that is linked for one address takes the address of an import as a number: `mov qword ptr [rbp - 0x428], 0x9755380`.
+    const code = Buffer.from(file.buffer, file.byteOffset + offset, end - offset);
+    for (const [value, name] of pointers) {
+      const bytes = Buffer.alloc(4);
+      bytes.writeUInt32LE(value);
+      for (let at = code.indexOf(bytes); at >= 0; at = code.indexOf(bytes, at + 1)) if (isAnImmediate(file, offset + at, offset)) found(name, base + offset + at);
     }
   }
   return places;
@@ -342,6 +352,34 @@ function beginsAnInstruction({ file, functionStarts }: Image, at: number, start:
     heads++;
   }
   return heads === 0;
+}
+
+// Whether an instruction holds the four bytes at `at` as an address: `mov r32, imm32` (`b8+r`) and `push imm32` (`68`), or with 64-bit
+// operands `mov r/m, imm32` (`c7 /0`), `cmp r/m, imm32` (`81 /7`) and `cmp rax, imm32` (`3d`). The bytes inside other instructions read as
+// one of these too. Unlike for a call, a place that the scan does not see is better here than a number that it reports. So instructions
+// that the decoder knows have to lead to it from where a function begins in the 64 KiB ahead: a multiple of 16 behind `cc`.
+function isAnImmediate(file: Uint8Array, at: number, start: number): boolean {
+  for (let from = at - 1; from >= start && from >= at - 8; from--) {
+    const isWide = (file[from]! & 0xf8) === 0x48;
+    const opcodeAt = (file[from]! & 0xf0) === 0x40 ? from + 1 : from;
+    const [opcode, extension] = [file[opcodeAt]!, (file[opcodeAt + 1]! >> 3) & 7];
+    const holdsAnAddress = isWide ? opcode === 0x3d || (opcode === 0xc7 && extension === 0) || (opcode === 0x81 && extension === 7) : (opcode & 0xf8) === 0xb8 || opcode === 0x68;
+    if (!holdsAnAddress || instructionLength(file, from) !== at + 4 - from) continue;
+    // From two beginnings the decoder soon reads the same instructions, so it stops where it reaches one that it read from another.
+    const read = new Set<number>();
+    for (let head = from & ~15; head > start && head > from - 65536; head -= 16) {
+      if (file[head - 1] !== 0xcc) continue;
+      let next = head;
+      while (next < from && !read.has(next)) {
+        read.add(next);
+        const length = instructionLength(file, next);
+        if (length === 0) break;
+        next += length;
+      }
+      if (next === from) return true;
+    }
+  }
+  return false;
 }
 
 function numberLoadedAhead(elf: Image, at: number, start: number, isFirstArgument: boolean): number | undefined {

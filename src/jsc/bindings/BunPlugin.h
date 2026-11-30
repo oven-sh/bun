@@ -219,6 +219,9 @@ public:
             mocksOutsideRegistry.clear();
             filesMockedOutsideRegistry.clearAll();
             bodyMocks.clear();
+            bodyMocksByFile.clear();
+            bodyMocksByImporter.clear();
+            forgottenBodyMockCount = 0;
             modulesWithBodyMocks.clear();
 #endif
         }

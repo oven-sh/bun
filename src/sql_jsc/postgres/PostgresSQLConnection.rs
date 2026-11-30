@@ -225,7 +225,7 @@ impl PostgresSQLConnection {
     fn terminate(&self) {
         let socket = self.socket.get();
         if self.is_ready()
-            && matches!(self.writer.get(), Writer::Idle)
+            && matches!(self.writer.get(), Writer::Idle | Writer::Advancing)
             && !self.pipeline.get().awaits_reply()
             && self.write_buffer.get().is_empty()
             && !self.flags.get().contains(ConnectionFlags::HAS_BACKPRESSURE)
@@ -240,7 +240,7 @@ impl PostgresSQLConnection {
 
     /// The server ended the session, so it is owed no Terminate.
     fn server_left(&self) {
-        if let Writer::Idle = self.writer.get() {
+        if let Writer::Idle | Writer::Advancing = self.writer.get() {
             self.writer.set(Writer::Terminated);
         }
     }
@@ -1024,10 +1024,14 @@ impl PostgresSQLConnection {
     }
 
     pub fn do_close(&self, _: &mut JsScope<'_>) {
-        // The socket's close event comes back inside `fail`: its scope would run microtasks ahead of `onclose`.
-        let _entered = self.event_loop().enter_scope();
-        if !self.is_closed() {
-            self.fail(b"Connection closed", AnyPostgresError::ConnectionClosed);
+        match self.state() {
+            Phase::Ready { .. } => {
+                // The socket's close event comes back inside `fail`: its scope would run microtasks ahead of `onclose`.
+                let _entered = self.event_loop().enter_scope();
+                self.fail(b"Connection closed", AnyPostgresError::ConnectionClosed);
+            }
+            Phase::Closed { .. } => {}
+            _ => self.fail(b"Connection closed", AnyPostgresError::ConnectionClosed),
         }
         self.unregister_auto_flusher();
         self.abandon_incomplete_request();

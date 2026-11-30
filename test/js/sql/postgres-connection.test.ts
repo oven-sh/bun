@@ -1163,14 +1163,78 @@ describe.concurrent("Terminate", () => {
     ["close()", {}, sql => sql.close(), {}],
     ["close() on a TLS session", verifyFull, sql => sql.close(), { tls: true }],
     ["reserved.close()", {}, reserveAndClose, {}],
-    ["idleTimeout", { idleTimeout: 1 }, async () => {}, {}],
-    ["maxLifetime", { maxLifetime: 1 }, async () => {}, {}],
   ])("is the last message of an idle session that %s ends", async (_, options, end, serverOptions) => {
     await using server = await cancelServer(serverOptions);
     server.auto = true;
     await using sql = new SQL(server.url, { max: 1, ...options });
     await sql`select 1`;
     await end(sql);
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDBESX");
+  });
+
+  test.each(["idleTimeout", "maxLifetime"])("is the last message of an idle session that %s ends", async option => {
+    const sessions = new Map<net.Socket, string>();
+    const ended = Promise.withResolvers<string>();
+    const mock = await pgMockServer((type, _, socket) => {
+      if (type === "Q") socket.once("close", () => ended.resolve(sessions.get(socket)!));
+      sessions.set(socket, (sessions.get(socket) ?? "") + type);
+      if (type === "Q") return [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+    });
+    try {
+      await using sql = new SQL(`postgres://u@127.0.0.1:${mock.port}/db`, { max: 1, [option]: 1 });
+      // maxLifetime counts from the dial. On a machine that needs longer for the handshake it rejects the query, and
+      // the next one dials again: the session that is read is the one that ran a query.
+      let rejected: string | undefined;
+      do {
+        rejected = await sql`select 1`.simple().then(
+          () => undefined,
+          e => e.code,
+        );
+      } while (rejected === "ERR_POSTGRES_LIFETIME_TIMEOUT");
+      expect({ rejected, messages: await ended.promise }).toEqual({ rejected: undefined, messages: "QX" });
+    } finally {
+      mock.server.close();
+    }
+  });
+
+  // advance() has taken the writer when it calls the code of a parameter, and has written nothing of the request.
+  test("is written for a close() from the conversion of a parameter", async () => {
+    await using server = await cancelServer();
+    server.auto = true;
+    await using sql = new SQL(server.url, { max: 1 });
+    const text = (value: unknown) => sql`select ${value}::text`;
+    await text("a");
+    const closes = { toString: () => (void sql.close({ timeout: 0 }), "b") };
+    expect(await settled(text(closes))).toMatchObject({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+    await server.sessionClosed;
+    expect(server.messages).toBe("PDSBESX");
+  });
+
+  // Nothing has entered the event loop when "beforeExit" runs: the close event of the socket would be the first, and
+  // the microtasks that wait would run at its end, ahead of `onclose`.
+  test("is written by a close() from a beforeExit handler, which runs onclose ahead of the microtasks", async () => {
+    await using server = await cancelServer();
+    server.auto = true;
+    const script = `
+      const order = [];
+      const sql = new Bun.SQL(process.env.POSTGRES_URL, { max: 1, onclose: () => order.push("onclose") });
+      await sql\`select 1\`;
+      process.once("beforeExit", () => {
+        queueMicrotask(() => order.push("microtask"));
+        sql.close({ timeout: 0 });
+        order.push("returned");
+        console.log(order.join(","));
+      });
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, POSTGRES_URL: server.url },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "onclose,microtask,returned\n", stderr: "", exitCode: 0 });
     await server.sessionClosed;
     expect(server.messages).toBe("PDBESX");
   });

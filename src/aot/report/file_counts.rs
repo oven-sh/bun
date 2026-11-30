@@ -19,18 +19,34 @@ fn statistic_of(origin: FileOrigin, role: FileRole, is_data: bool) -> StatisticI
     }
 }
 
-/// The files that `count_files` counts as checked, inferred or data, for a build that stops before the roles are
-/// decided.
+fn statistic_of_file(view: ProgramView<'_, '_>, roles: &RoleDecision, file: FileId) -> StatisticId {
+    let role = if view.files().is_compiled(file) {
+        roles.role(file)
+    } else {
+        FileRole::TypesOnly
+    };
+    statistic_of(view.origin(file), role, view.sources.is_data(file))
+}
+
+/// Whether the last lines of the build count the files of this statistic: checked, inferred or data.
+fn is_of_modules(statistic: StatisticId) -> bool {
+    statistic != StatisticId::SourceFilesTypesOnly && statistic != StatisticId::SourceFilesRuntime
+}
+
+pub(crate) fn counts_as_module(
+    view: ProgramView<'_, '_>,
+    roles: &RoleDecision,
+    file: FileId,
+) -> bool {
+    is_of_modules(statistic_of_file(view, roles, file))
+}
+
+/// The files that `count_files` counts as modules, for a build that stops before the roles are decided.
 pub(crate) fn count_module_files(loaded: &LoadedProgram<'_>) -> u32 {
     let files = loaded.files();
     let compiled = files.compiled_files().iter();
-    let modules = compiled.filter(|&&file| {
-        let of_no_module = [
-            StatisticId::SourceFilesTypesOnly,
-            StatisticId::SourceFilesRuntime,
-        ];
-        !of_no_module.contains(&statistic_of(loaded.origin(file), files.role(file), false))
-    });
+    let modules = compiled
+        .filter(|&&file| is_of_modules(statistic_of(loaded.origin(file), files.role(file), false)));
     u32::try_from(modules.count()).unwrap_or(u32::MAX)
 }
 
@@ -74,13 +90,8 @@ pub(crate) fn count_files(
     let mut counted_texts: Vec<(&[u8], u64, &[(StatisticId, StatisticId)])> = Vec::new();
     for index in 0..roles.roles.len() {
         let file = FileId(index as u32);
-        let role = if files.is_compiled(file) {
-            roles.role(file)
-        } else {
-            FileRole::TypesOnly
-        };
         let origin = view.origin(file);
-        let statistic = statistic_of(origin, role, view.sources.is_data(file));
+        let statistic = statistic_of_file(view, roles, file);
         statistics.count(statistic, 1);
         let hir = files.hir(file);
         let text: &[u8] = &hir.text[..hir.written_text_end() as usize];

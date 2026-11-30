@@ -1,6 +1,7 @@
 use core::num::NonZeroU32;
 
 use bstr::BStr;
+use bun_aot::compile::TypeCheck;
 use bun_aot::report;
 use bun_aot::report::build_rows::{format_line_count, format_rate, format_untyped_files};
 use bun_core::{Global, Output};
@@ -160,14 +161,19 @@ fn report_compile_check(
         let mut closing = Vec::new();
         format::write_stopped_note(
             &mut closing,
-            checked_files.stopped_before() as usize,
+            count_files_stopped_before(&checked_files) as usize,
             Output::enable_ansi_colors_stderr(),
         );
-        closing.extend_from_slice(&errors_line(log, checked_files.type_checked()));
+        closing.extend_from_slice(&errors_line(log, count_type_checked(&checked_files)));
         closing.push(b'\n');
         let _ = Output::error_writer().write_all(&closing);
     } else if let Some(outcome) = &outcome {
-        let clean_files = checked_files.type_checked().unwrap_or(0);
+        let clean_files = count_type_checked(&checked_files);
+        debug_assert!(
+            clean_files.is_some(),
+            "a build that ends well has run its check"
+        );
+        let clean_files = clean_files.unwrap_or(0);
         let files = format::plural(clean_files as usize, b"file", b"files");
         let whole_check = time_since_start(bun_core::time::nano_timestamp());
         let counts = [
@@ -196,6 +202,34 @@ fn report_compile_check(
     }
     Output::flush();
     Global::exit(u32::from(has_failed));
+}
+
+/// The files of the note: errors that are listed kept the check from their types.
+fn count_files_stopped_before(files: &CheckedFiles) -> u32 {
+    match files.type_check {
+        TypeCheck::NotReached { files_loaded } => files_loaded.unwrap_or(0),
+        TypeCheck::Ran {
+            files_stopped_at_syntax_errors,
+            ..
+        } => files_stopped_at_syntax_errors,
+    }
+}
+
+/// The modules whose type errors are all reported. `None`: the build ended before it knew its files.
+fn count_type_checked(files: &CheckedFiles) -> Option<u64> {
+    match files.type_check {
+        TypeCheck::NotReached { files_loaded } => files_loaded.map(|_| 0),
+        TypeCheck::Ran {
+            files_stopped_at_syntax_errors,
+            files_with_silent_syntax_errors,
+        } => {
+            let left_out = files.unverified_dependency_file_count
+                + u64::from(files_stopped_at_syntax_errors)
+                + u64::from(files_with_silent_syntax_errors);
+            debug_assert!(left_out <= u64::from(files.module_count));
+            Some(u64::from(files.module_count).saturating_sub(left_out))
+        }
+    }
 }
 
 /// The last line of plain `bun check`: sema/driver/format.rs.

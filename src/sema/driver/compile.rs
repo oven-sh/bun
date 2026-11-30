@@ -303,9 +303,8 @@ pub struct CheckedProgram<T> {
     pub lowered: Vec<(FileId, T)>,
     pub diagnostics: Vec<BuildDiagnostic>,
     pub incomplete: Vec<Incomplete>,
-    /// The checked sources of the program that were asked for their syntax errors alone. The type errors in them are
-    /// not known.
-    pub files_with_syntax_errors: u32,
+    /// The files of the queue that have syntax errors. None of them is asked for its type errors.
+    pub files_with_syntax_errors: Vec<FileId>,
     #[cfg(test)]
     pub rounds: Vec<RoundReport>,
 }
@@ -315,9 +314,6 @@ pub(crate) type AfterFile<'a, 's> =
 
 pub(crate) struct FileWork<'a, 's> {
     pub requested: &'a (dyn Fn(FileId) -> Requested + Sync),
-    /// Called for each file of the queue that is asked for less than `Requested::All`, before any file is checked or
-    /// its tree freed.
-    pub note_asked_for_less: Option<&'a (dyn Fn(FileId) + Sync)>,
     pub after_file: Option<&'a AfterFile<'a, 's>>,
     pub after_commit: &'a (dyn Fn(FileId) + Sync),
     pub frees_tree: &'a (dyn Fn(FileId) -> bool + Sync),

@@ -194,7 +194,7 @@ pub(super) fn check_whole_files(program: &TestProgram<'_, '_>) -> CheckedBuild<(
             lowered: Vec::new(),
             diagnostics: loaded.program_origins().apply_effects(report.diagnostics),
             incomplete: report.incomplete,
-            files_with_syntax_errors: 0,
+            files_with_syntax_errors: Vec::new(),
             rounds: report.rounds,
         },
     }

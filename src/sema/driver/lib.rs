@@ -5023,11 +5023,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         .partition(|&file| file_work.is_some() || checker.reports_semantic_errors(file));
     if let Some(work) = file_work {
         for &file in &type_checked {
-            if (work.requested)(file) != Requested::All {
-                if let Some(note) = work.note_asked_for_less {
-                    note(file);
-                }
-            } else if checker.reports_semantic_errors(file) {
+            if (work.requested)(file) == Requested::All && checker.reports_semantic_errors(file) {
                 program.set_check_pending(file);
             }
         }

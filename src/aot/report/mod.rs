@@ -30,7 +30,7 @@ use bun_options_types::aot_options::{AotOptions, ExplainSet};
 use bun_trim::{Decision, UsedFeatures};
 
 pub use self::entry::{ReportEntry, to_messages};
-pub(crate) use self::file_counts::{count_files, count_module_files};
+pub(crate) use self::file_counts::{count_files, count_module_files, counts_as_module};
 pub use self::levels::{
     AccessColumn, CostCounts, LevelCounts, ProgramTotals, SiteTotals, compute_totals,
 };

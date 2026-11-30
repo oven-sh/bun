@@ -1170,7 +1170,7 @@ fn a_project_that_writes_no_check_is_told_of_early_errors_alone() {
 }
 
 #[test]
-fn sources_told_of_syntax_errors_alone_are_counted() {
+fn files_with_syntax_errors_are_listed_and_told_of_no_type_error() {
     let no_check = (
         "tsconfig.json",
         r#"{ "compilerOptions": { "strict": true, "noLib": true, "types": [], "noCheck": true } }"#,
@@ -1186,18 +1186,37 @@ fn sources_told_of_syntax_errors_alone_are_counted() {
     let finished = ("broken.ts", "export const weight: number = \"three\";\n");
     let wrong = ("wrong.ts", "export const part: string = 1;\n");
     let script = ("script.js", "export const unfinished = ;\n");
-    let rows: [(&[(&str, &str)], &[u32], u32); 3] = [
-        (&[main, broken, wrong, script], &[2322], 1),
-        (&[main, finished, wrong, script], &[2322, 2322], 0),
-        (&[main, broken, wrong, script, no_check], &[], 0),
+    let rows: [(&[(&str, &str)], &[u32], &[&str]); 3] = [
+        (
+            &[main, broken, wrong, script],
+            &[2322],
+            &["broken.ts", "script.js"],
+        ),
+        (
+            &[main, finished, wrong, script],
+            &[2322, 2322],
+            &["script.js"],
+        ),
+        (
+            &[main, broken, wrong, script, no_check],
+            &[],
+            &["broken.ts", "script.js"],
+        ),
     ];
-    for (files, type_errors, counted) in rows {
+    for (files, type_errors, with_syntax_errors) in rows {
         with_look_for_type_errors(files, &["./main.ts"], |program| {
             let build = check_only(program);
             let mut codes = build.codes();
             codes.retain(|&code| code == 2322);
             assert_eq!(codes, type_errors);
-            assert_eq!(build.program.files_with_syntax_errors, counted);
+            let mut listed = build.program.files_with_syntax_errors.clone();
+            listed.sort_unstable();
+            let mut expected: Vec<_> = with_syntax_errors
+                .iter()
+                .map(|path| program.file(path))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(listed, expected);
         });
     }
 }

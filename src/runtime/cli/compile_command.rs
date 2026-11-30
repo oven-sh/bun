@@ -146,32 +146,6 @@ pub(crate) struct CheckedFiles {
     pub(crate) type_check: TypeCheck,
 }
 
-impl CheckedFiles {
-    /// The modules that errors kept from the type check.
-    pub(crate) fn stopped_before(&self) -> u32 {
-        match self.type_check {
-            TypeCheck::NotReached { files_loaded } => files_loaded.unwrap_or(0),
-            TypeCheck::Ran {
-                files_with_syntax_errors,
-            } => files_with_syntax_errors,
-        }
-    }
-
-    /// The modules whose type errors are all reported. `None`: the build ended before it knew its files.
-    pub(crate) fn type_checked(&self) -> Option<u64> {
-        match self.type_check {
-            TypeCheck::NotReached { files_loaded } => files_loaded.map(|_| 0),
-            TypeCheck::Ran {
-                files_with_syntax_errors,
-            } => {
-                let left_out =
-                    self.unverified_dependency_file_count + u64::from(files_with_syntax_errors);
-                Some(u64::from(self.module_count).saturating_sub(left_out))
-            }
-        }
-    }
-}
-
 pub(crate) enum AssetError {
     WorkingDirectoryUnreadable(bun_sys::Error),
     Unreadable {

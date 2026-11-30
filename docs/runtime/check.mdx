@@ -422,6 +422,8 @@ note: TS6500: The expected type comes from property 'age' which is declared here
    at /app/src/greet.ts:1:46
 ```
 
+If the bundler itself reports an error, such as a syntax error or an import that it can't resolve, the build stops there. It prints no type errors and no note that says so.
+
 ### `Bun.build`
 
 Pass `check: true` to [`Bun.build`](/bundler). A type error fails the build like any other build error. Each one is a `BuildMessage` whose message starts with the TypeScript error code.
@@ -453,8 +455,10 @@ The build doesn't stop for a type error in a package. If the TypeScript of a pac
 
 A build ends at the errors that stop it, so `bun check --aot` can list fewer errors than plain `bun check`. It prints the [same note](#stopped-before-type-checking) when type errors can be hidden:
 
-- A syntax error stops the type check of the file that has it. The other files are still checked.
+- A syntax error stops the type check of the file that has it. The other files are still checked, unless one of them imports a name that the file no longer exports because of the error.
 - An import that can't be resolved, an import of a name that the file doesn't export, or an invalid option in `tsconfig.json` stops the build before it checks any types.
+
+An entry point that can't be found stops the build before it reads any file. The last line has no file count then, and there is no note.
 
 ```txt
 other.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.
@@ -463,7 +467,7 @@ note: Stopped before type checking 1 file. Fix the errors above to see the rest.
 Found 2 errors in 2 files, checked 1 file
 ```
 
-The last line counts the files that the build compiles, without the files in the note. It also counts a JavaScript file, a file with `// @ts-nocheck`, and the files of a project with `noCheck`. `bun compile` prints the same errors and no note.
+The last line counts the files that the build compiles, without the files in the note. It counts a JavaScript file, a file with `// @ts-nocheck`, and the files of a project with `noCheck`, as plain `bun check` does. It doesn't count a file with a syntax error that the build lets pass, such as a file that only an `import()` with a computed path loads. `bun compile` prints the same errors and no note.
 
 Pass both commands the same `--define` flags. The build reports no errors in code that a define removes.
 
@@ -622,7 +626,7 @@ A syntax error, an invalid compiler option, or a missing global type stops `bun 
 
 With [project references](#monorepos), each project stops on its own, and the other projects are still checked.
 
-[`bun check --aot`](#bun-compile) prints the note when an error stops the build. There, a syntax error stops the check of one file only.
+[`bun check --aot`](#bun-compile) prints the note too. There, a syntax error doesn't always stop the check of the other files.
 
 ### Cannot find module './logo.svg' or './index.css'
 

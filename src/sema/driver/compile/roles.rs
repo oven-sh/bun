@@ -60,7 +60,6 @@ pub fn decide_roles<'s>(
         candidates.clone(),
         &FileWork {
             requested: &|file| requested_diagnostics(loaded.origin(file), false),
-            note_asked_for_less: None,
             after_file: None,
             after_commit: &|_| {},
             frees_tree: &|_| false,

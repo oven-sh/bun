@@ -6,7 +6,8 @@ use super::runtime_reach::{
 use super::{BoundBuild, Build, LoadedBuild, LoadedProject, TypeCheck};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
-    DiagnosticBuffer, Diagnostics, InternalError, describe_first_fold_error, syntax_errors_of,
+    DiagnosticBuffer, Diagnostics, InternalError, ProgramView, describe_first_fold_error,
+    syntax_errors_of,
 };
 use crate::ir::generated::FunctionRole;
 use crate::ir::{InParallel, extend_from_boxes, run_serially};
@@ -346,6 +347,7 @@ impl Build<'_> {
             &mut checked.application,
         );
         let view = loaded.project(ProjectId::Application).view();
+        self.type_check = type_check_of(view, &decided.application.roles, &checked.application);
         for (file, unit) in &checked.application.lowered {
             if let Some(sentence) = thrown_at_load(unit)
                 && self.files_of_guesses.binary_search(file).is_ok()
@@ -578,11 +580,6 @@ impl Build<'_> {
         self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete);
         let in_parallel = self.parallel_runner();
         report::count_files(&mut self.statistics, view, roles, &in_parallel);
-        if project == ProjectId::Application {
-            self.type_check = TypeCheck::Ran {
-                files_with_syntax_errors: checked.files_with_syntax_errors,
-            };
-        }
         if self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked {
             let program = loaded.project(project).loaded;
             let compiled_files = program.files().compiled_files().iter();
@@ -1279,6 +1276,25 @@ fn drop_reports_on_unloadable_modules(
                 Some(file) => !lowered.contains(&file),
                 None => !paths.contains(&reported.diagnostic.path[..]),
             });
+    }
+}
+
+/// Called once the errors that stop no build are dropped.
+fn type_check_of(
+    view: ProgramView<'_, '_>,
+    roles: &RoleDecision,
+    checked: &CheckedProgram<Option<LoweredUnit>>,
+) -> TypeCheck {
+    let with_syntax_errors = checked.files_with_syntax_errors.iter().copied();
+    let modules = with_syntax_errors.filter(|&file| report::counts_as_module(view, roles, file));
+    let stops_build = |&file: &FileId| {
+        let mut reported = roles.diagnostics.iter().chain(&checked.diagnostics);
+        reported.any(|it| it.effect == Effect::StopsBuild && it.diagnostic.file == Some(file))
+    };
+    let (stopped, silent): (Vec<FileId>, Vec<FileId>) = modules.partition(stops_build);
+    TypeCheck::Ran {
+        files_stopped_at_syntax_errors: stopped.len() as u32,
+        files_with_silent_syntax_errors: silent.len() as u32,
     }
 }
 

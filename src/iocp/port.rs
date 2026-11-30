@@ -431,10 +431,10 @@ impl Port {
         self.dispatch_deferred(&on_event);
         self.dispatch_batch(&on_event);
         self.prepare();
-        for round in 0..MAX_READ_ROUNDS {
-            if (round >= MAX_ROUNDS && !self.has_deferred_read())
-                || !self.dispatch_deferred(&on_event)
-            {
+        let mut rounds_without_read = 0;
+        for _ in 0..MAX_READ_ROUNDS {
+            rounds_without_read += usize::from(!self.has_deferred_read());
+            if rounds_without_read > MAX_ROUNDS || !self.dispatch_deferred(&on_event) {
                 break;
             }
         }

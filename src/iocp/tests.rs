@@ -282,6 +282,27 @@ fn iteration_reads_until_pipe_is_empty() {
     }
 }
 
+#[test]
+fn callback_deferred_after_many_reads_runs_in_same_iteration() {
+    let port = Port::new().unwrap();
+    let (file, peer) = create_pipe(&port, OverlappedFile::new_exclusive);
+    peer.write_all(&[b'x'; 100]).unwrap();
+    let log = Rc::<RefCell<String>>::default();
+    let log_clone = Rc::clone(&log);
+    let port_clone = Rc::clone(&port);
+    let on_byte = move || {
+        if log_clone.borrow().len() == 100 {
+            let log = Rc::clone(&log_clone);
+            let on_end = move || log.borrow_mut().push('E');
+            core::mem::forget(Request::defer(&port_clone, on_end));
+        }
+    };
+    start_read_loop(Rc::new(file), Rc::clone(&log), Rc::new(on_byte));
+    run_iteration(&port, Duration::ZERO);
+    assert!(log.borrow().ends_with('E'));
+    port.shutdown();
+}
+
 /// Reads one byte at a time until a read returns no data.
 fn start_read_loop(file: Rc<OverlappedFile>, log: Rc<RefCell<String>>, on_byte: Rc<dyn Fn()>) {
     let file_clone = Rc::clone(&file);

@@ -38,6 +38,7 @@ A file's record holds:
 - every question the file asked the module resolver, and its answer;
 - every module the file loaded, with a SHA-256 hash of its source;
 - what the file's own code read through `node:fs`, `Bun.file`, `Bun.Glob`, snapshots and `Bun.mmap`;
+- the environment variables the file's own code read, each with a hash of its name and value, or as not set;
 - what each path the file wrote holds when the file ends;
 - the file's pass, fail, skip and todo counts.
 
@@ -50,6 +51,7 @@ Bun runs a file, and records it again, when any of these is true:
 - The file failed, or an unhandled error happened during it.
 - A module it loaded or a file it read has other bytes.
 - A question it asked the resolver now gets another answer.
+- An environment variable it read has another value, or is now set or unset.
 - A path it wrote no longer holds what it left there.
 - It did something a record cannot replay. Examples are starting a process, calling `Bun.which`, loading a native addon, using `bun:ffi`, starting a `Worker`, opening a SQLite database, and using a macro or `import.meta.glob`.
 - A write it started was still under way when it ended.
@@ -57,6 +59,21 @@ Bun runs a file, and records it again, when any of these is true:
 - A plugin answered one of its resolutions or served one of its sources.
 
 A run that collects coverage or uses `--aot` neither records nor reuses.
+
+## Environment variables a test reads
+
+With `--reuse`, Bun records each environment variable that a test file, its preloads and the modules it loads read from `process.env`, `Bun.env` or `import.meta.env`. A file that reads `DATABASE_URL` runs again when `DATABASE_URL` changes, and a file that does not read it is still reused. `--reuse=explain` names the variable: `reuse: db.test.ts runs: env DATABASE_URL`.
+
+- Asking whether a variable is set, with `"NAME" in process.env` or `Object.hasOwn(process.env, "NAME")`, is a read. So is reading one that is not set: the file runs again when it appears.
+- A variable that the file set or deleted before it read it is not an input. What the file reads then is its own value.
+- The value compared is the one `bun test` started with, after it loaded the `.env` files.
+- A file that lists the variables, with `Object.keys(process.env)`, `{ ...process.env }`, `for...in` or `JSON.stringify(process.env)`, depends on all of them. It runs again when any variable changes, appears or goes away. `--reuse=explain` names the variable that changed or went away, and says `env-listed` when one appeared.
+- The variables that a shell, a terminal or a login session sets anew each time do not count for a file that lists the variables. They are `_`, `PWD`, `OLDPWD`, `SHLVL`, `COLUMNS`, `LINES`, `WINDOWID`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `KITTY_WINDOW_ID`, `KITTY_PID`, `KITTY_LISTEN_ON`, `WEZTERM_PANE`, `WEZTERM_UNIX_SOCKET`, `ALACRITTY_WINDOW_ID`, `ALACRITTY_SOCKET`, `WT_SESSION`, `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, `XDG_SESSION_ID`, `SSH_TTY`, `SSH_CLIENT`, `SSH_CONNECTION`, `SSH_AUTH_SOCK`, `GPG_TTY`, `INVOCATION_ID`, `JOURNAL_STREAM` and `SYSTEMD_EXEC_PID`. A file that reads one of them by name and does not list the variables still depends on it.
+- The variables that `bun test` sets itself are never inputs: `JEST_WORKER_ID`, `BUN_TEST_WORKER_ID`, `VITEST_POOL_ID`, `VITEST_WORKER_ID` and those that start with `BUN_TEST_INPUT_`. Under `--parallel`, `FORCE_COLOR` counts with the value the run started with, not with the one the coordinator sets for its workers.
+
+Bun does not record the variables that only its native code reads, because no test code looks them up. Examples are `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` for `fetch`, `S3_*` and `AWS_*` for `Bun.s3`, `REDIS_URL` for `Bun.redis`, `HOME` for `os.homedir()`, and `SSL_CERT_FILE`. If one of them changes what your tests do, name it in `BUN_TEST_INPUT_RECORD_ENV`.
+
+While reads are recorded, `process.env` is a `Proxy` of the object it is otherwise, so `util.types.isProxy(process.env)` is `true`. Reading, writing, deleting and listing do what they do without `--reuse`.
 
 ## Modes
 
@@ -79,7 +96,7 @@ These variables work with or without `--reuse`. `BUN_TEST_INPUT_RECORD_DIR` and 
 | `BUN_TEST_INPUT_REUSE=<mode>`        | The mode: `1`, `true`, `explain`, `check` or `list`. `0`, `false`, `no` and `off` turn reuse off and keep recording. Any other value is an error. |
 | `BUN_TEST_INPUT_REUSE_REPORT=<file>` | Writes one JSON line per file that says whether its record held, and why not.                                                                     |
 | `BUN_TEST_INPUT_RECORD_SALT=<text>`  | Adds `<text>` to the fingerprint. Use it for what you know changes outcomes, such as the version of a database.                                   |
-| `BUN_TEST_INPUT_RECORD_ENV=<A,B>`    | Adds the values of these environment variables to the fingerprint.                                                                                |
+| `BUN_TEST_INPUT_RECORD_ENV=<A,B>`    | Adds the values of these environment variables to the fingerprint, for the ones that Bun does not record by itself.                               |
 | `BUN_TEST_INPUT_RECORD_ROOT=<dir>`   | The record root, resolved against the working directory. It must be the working directory or a directory above it.                                |
 | `BUN_TEST_INPUT_RECORD_JSON=1`       | Also writes each record as a JSON file beside the store, so you can read it.                                                                      |
 
@@ -88,5 +105,7 @@ These variables work with or without `--reuse`. `BUN_TEST_INPUT_RECORD_DIR` and 
 - Reuse works on Linux, macOS and the other Unix systems. On Windows, `--reuse` prints that it is not available, and every file runs.
 - Reuse needs `--isolate`. `--reuse` turns it on, and `--reuse --no-isolate` is an error.
 - Bun sees a change to a path that a file read through the path's size and modification time while the file runs. Two writes of the same size within one timestamp tick can go unseen.
-- Bun does not record what a test reads from `process.env`. A variable such as a database port can differ on every run, and it would make every record stale. Name the variables that matter in `BUN_TEST_INPUT_RECORD_ENV`.
+- A file that reads a variable which differs on every run, such as a port that a setup script picks, runs every time. So does a file that lists the variables when one of them differs on every run, as the run id of a CI job does.
+- Bun does not record the environment variables that only its native code reads. See [Environment variables a test reads](#environment-variables-a-test-reads).
+- After a file starts a `Worker` with `worker_threads.SHARE_ENV`, that file and the files that run after it in the same process are not reused.
 - A file keeps its last four distinct records.

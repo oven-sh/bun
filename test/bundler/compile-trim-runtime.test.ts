@@ -79,6 +79,9 @@ function printedBy(trimmed: Build) {
   return { size, removed: Number(removed) };
 }
 
+/** As the build prints a size: tenths of a megabyte, a half rounded up. `(78_550_000 / 1e6).toFixed(1)` is "78.5". */
+const megabytes = (bytes: number) => (Math.round(bytes / 1e5) / 10).toFixed(1);
+
 let lastBuildInThisProcess: Promise<unknown> = Promise.resolve();
 let buildsInThisProcess = 0;
 
@@ -233,7 +236,7 @@ test("--trim-without suggests a name that it takes", async () => {
         const trimmed = await build("hello.ts", ...flags, "--trim");
         const { size, removed } = printedBy(trimmed);
         expect({ size, stdout: trimmed.stdout }).toEqual({
-          size: (sizeOf(trimmed) / 1e6).toFixed(1),
+          size: megabytes(sizeOf(trimmed)),
           stdout: trimmed.stdout,
         });
         // The figure is how much smaller --trim made the file, and never more than that.

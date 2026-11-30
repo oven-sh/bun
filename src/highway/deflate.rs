@@ -307,26 +307,6 @@ pub fn parse(
             (5, tables)
         }
     };
-    let chains = match &mut links {
-        Some((links, depth)) => {
-            let ring = links.ring.spare_capacity_mut();
-            let mask = (1u32 << ring.len().checked_sub(8)?.checked_ilog2()?.min(15)) - 1;
-            let again = links
-                .end
-                .wrapping_sub(batch.stamp.wrapping_add(hashed.start));
-            let before = links.len.saturating_sub(again).min(hashed.start);
-            links.end = batch.stamp.wrapping_add(hashed.end);
-            links.len = before + hashed.len() as u32;
-            (
-                ring.as_mut_ptr(),
-                mask.checked_sub(8)? + 8,
-                hashed.start - before,
-                *depth,
-                links.did_pay,
-            )
-        }
-        _ => (null_mut(), 0, 0, 0, false),
-    };
     let mut raw_tables = [RawTable {
         entries: null_mut(),
         mask: 0,
@@ -339,6 +319,28 @@ pub fn parse(
             gram_len: table.gram_len.clamp(3, 24).into(),
         };
     }
+    let chains = match &mut links {
+        Some((links, depth)) => {
+            let ring = links.ring.spare_capacity_mut();
+            let mask = (1u32 << ring.len().checked_sub(8)?.checked_ilog2()?.min(15)) - 1;
+            // The kernel writes garbage behind the last.
+            let most = mask.checked_sub(8).filter(|&it| it as usize >= hashed.len())?;
+            let again = links
+                .end
+                .wrapping_sub(batch.stamp.wrapping_add(hashed.start));
+            let before = links.len.saturating_sub(again).min(hashed.start);
+            links.end = batch.stamp.wrapping_add(hashed.end);
+            links.len = most.min(before + hashed.len() as u32);
+            (
+                ring.as_mut_ptr(),
+                mask,
+                hashed.start - before,
+                *depth,
+                links.did_pay,
+            )
+        }
+        _ => (null_mut(), 0, 0, 0, false),
+    };
     // Or it might choose matches that are too short.
     costs.distances = costs.distances.map(|cost| cost.max(2 * LITERAL_COST + 1));
     let raw = RawBatch {

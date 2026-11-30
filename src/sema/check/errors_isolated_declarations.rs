@@ -1588,14 +1588,34 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Satisfies { expr, .. } => hir.data(hir.node(expr)),
                 ExprKind::NonNull(x) | ExprKind::AsConst(x) => hir.data(hir.node(x)),
                 ExprKind::Object(_) => return true,
-                // No object literal is in `of`, and `getTypeOfExpression` returns the same type for it on every call.
-                // The type's arguments aren't read: to resolve them can report TS2589.
-                ExprKind::Ident(_) | ExprKind::This => return false,
                 _ => break,
             };
         }
+        // Without a literal in `of`, no type is identified by one. The type arguments aren't read then: to resolve
+        // them can report TS2589, which typescript-go, which reads none here, doesn't.
+        if matches!(
+            *self.data(ty),
+            TypeData::Ref { .. } | TypeData::Tuple { .. }
+        ) && !self.iso_has_literal_in(file, of)
+        {
+            return false;
+        }
         let (mut seen, mut listed) = (SmallVec::new(), FxHashSet::default());
         self.iso_has_type_of_literal_in(file, of, ty, &mut seen, &mut listed)
+    }
+
+    /// True if `node` is an object literal or a class expression, or has one in it that isn't inside of what
+    /// `is_checked_once`. Those are the literals that `iso_has_type_of_literal_in` can find a type of.
+    fn iso_has_literal_in(&self, file: FileId, node: Node) -> bool {
+        let hir = self.hir(file);
+        match hir.kind(node) {
+            Kind::ObjectLiteralExpression | Kind::ClassExpression => true,
+            kind if is_checked_once(kind) => false,
+            _ => {
+                self.is_stack_low_for_printing()
+                    || hir.for_each_child(node, &mut |child| self.iso_has_literal_in(file, child))
+            }
+        }
     }
 
     /// True if `ty` is identified by the type of an object literal in `of`. `seen` has every reference whose type
@@ -1638,24 +1658,11 @@ impl<'p, 's> Checker<'p, 's> {
         if literal_file != file {
             return false;
         }
-        // A call's resolved signature and a function's return type are cached, so what's inside them isn't checked
-        // again.
         let hir = self.hir(file);
         let mut node = hir.node(literal);
         while node.is_some() && node != of {
             node = hir.parent(node);
-            if matches!(
-                hir.kind(node),
-                Kind::CallExpression
-                    | Kind::NewExpression
-                    | Kind::TaggedTemplateExpression
-                    | Kind::FunctionExpression
-                    | Kind::ArrowFunction
-                    | Kind::MethodDeclaration
-                    | Kind::GetAccessor
-                    | Kind::SetAccessor
-                    | Kind::ClassExpression
-            ) {
+            if is_checked_once(hir.kind(node)) {
                 return false;
             }
         }
@@ -2099,6 +2106,22 @@ impl<'p, 's> Checker<'p, 's> {
         }
         false
     }
+}
+
+/// A call's resolved signature and a function's return type are cached, so what's inside them isn't checked again.
+fn is_checked_once(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::CallExpression
+            | Kind::NewExpression
+            | Kind::TaggedTemplateExpression
+            | Kind::FunctionExpression
+            | Kind::ArrowFunction
+            | Kind::MethodDeclaration
+            | Kind::GetAccessor
+            | Kind::SetAccessor
+            | Kind::ClassExpression
+    )
 }
 
 /// `IsStatement`

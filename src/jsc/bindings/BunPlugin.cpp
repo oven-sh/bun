@@ -1527,7 +1527,7 @@ static bool isOriginalLoadedAgain(Zig::GlobalObject* globalObject, JSModuleMock*
         return true;
     if (file && (mock->isOfVitest() || mock->coversFileOfPreload) && !isInNodeModules(specifier) && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && JSC::AOT::hasIntactOriginal(globalObject, *file)) {
         JSC::AOT::LoadedBy loadedBy = JSC::AOT::evaluatedBy(globalObject, *file);
-        if (loadedBy == JSC::AOT::LoadedBy::EarlierTestFile || (loadedBy == JSC::AOT::LoadedBy::Preload && !hasOriginalOfPreload(mock, specifier)) || (mock->isOfVitest() && JSC::AOT::wasRunByPreloadHook(globalObject, *file)))
+        if (loadedBy == JSC::AOT::LoadedBy::EarlierTestFile || (loadedBy == JSC::AOT::LoadedBy::Preload && !hasOriginalOfPreload(mock, specifier)))
             return true;
     }
     return file && mock->state == JSModuleMock::State::NotCalled && !mock->originalNamespace && JSC::AOT::isMockUnseen(globalObject, *file);
@@ -5199,7 +5199,8 @@ bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
         }
         // The body has already run beside the mock, which keeps waiting.
         if (JSC::AOT::hasStartedLoading(globalObject, module)) {
-            if (JSC::AOT::hasIntactOriginal(globalObject, module) && isOriginalLoadedAgain(globalObject, mock, mock->specifier->tryGetValue().data))
+            auto isFileOfHook = [&] { return mock->isOfVitest() && !JSC::AOT::isDataFile(module) && !isInNodeModules(mock->specifier->tryGetValue().data) && JSC::AOT::wasRunByPreloadHook(globalObject, module); };
+            if (JSC::AOT::hasIntactOriginal(globalObject, module) && (isOriginalLoadedAgain(globalObject, mock, mock->specifier->tryGetValue().data) || isFileOfHook()))
                 Bun::recordRepeatedFileRun(globalObject, mock->specifier->tryGetValue().data, "the factory of a mock had not settled when it was required"_s);
             waiting.append({ module.index(), JSC::Strong<JSC::JSObject> { vm, mock } });
             JSC::AOT::deferMockAfterAsyncFailure(globalObject, module);
@@ -7400,13 +7401,13 @@ static void redisplacePreloadMock(Zig::GlobalObject* globalObject, JSModuleMock*
 #endif
 
 #if ENABLE(AOT)
-static std::optional<JSC::AOT::ModuleID> commonJSFileOfPreloadSetAside(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier)
+static std::optional<JSC::AOT::ModuleID> commonJSFileOfPreloadSetAside(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier, bool isSettled)
 {
     if (!globalObject->vm().hasCompiledCode() || !Bun::isBunTest || JSMock__isInPreload(globalObject) || isInNodeModules(specifier) || restoresCompiledFile(globalObject, mock, specifier))
         return std::nullopt;
     auto file = Bun::compiledModuleForPath(specifier);
     bool isSetAside = file && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && (JSC::AOT::hasIntactOriginal(globalObject, *file) || (mock->isOfVitest() && !mock->isFromPreload && JSC::AOT::isPatchedByMock(globalObject, *file))) && !JSC::AOT::isEvicted(globalObject, *file);
-    return isSetAside && (mock->isOfVitest() ? ranInPreloadOrItsHook(globalObject, *file) : JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload) ? file : std::nullopt;
+    return isSetAside && (JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload || (isSettled && mock->isOfVitest() && JSC::AOT::wasRunByPreloadHook(globalObject, *file))) ? file : std::nullopt;
 }
 #endif
 
@@ -7430,10 +7431,10 @@ static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* lexicalGlobalObject, JSC:
 #if ENABLE(AOT)
         if (auto file = vm.hasCompiledCode() && Bun::isBunTest ? Bun::compiledModuleForPath(specifier.key) : std::nullopt)
             JSC::AOT::tellIfMockedBelowImport(globalObject, *file, Bun::compiledModuleForPath(callerPath(vm, callframe)));
-        auto setAside = commonJSFileOfPreloadSetAside(globalObject, mock, specifier.key);
         // In `bun test` a require() beside an async factory runs the file again.
         JSObject* factory = mock->factory.get() ? mock->factory.get().getObject() : nullptr;
         bool isSettled = mock->state == JSModuleMock::State::Settled && !mock->momentOfPendingPatch && (!factory || factory->getPrototypeDirect() != globalObject->asyncFunctionStructure()->storedPrototype());
+        auto setAside = commonJSFileOfPreloadSetAside(globalObject, mock, specifier.key, isSettled);
 #endif
         unmockModule(globalObject, mock, specifier.key);
         RETURN_IF_EXCEPTION(scope, {});

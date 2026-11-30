@@ -88,33 +88,6 @@ impl Query {
             }),
         })
     }
-
-    /// SAFETY: the pointers, except a null `overlapped`, stay valid until the lookup has ended, which can be before this returns.
-    unsafe fn start(
-        this: *const Query,
-        list: *mut *mut ADDRINFOEXW,
-        overlapped: *mut OVERLAPPED,
-        on_complete: Option<CompletionRoutine>,
-    ) -> c_int {
-        /// The namespace that `GetAddrInfoW` queries.
-        const NS_DNS: DWORD = 12;
-        ws2_32::ensure_started();
-        // SAFETY: fn contract. The names are NUL-terminated.
-        unsafe {
-            GetAddrInfoExW(
-                ((*this).host.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
-                ((*this).service.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
-                NS_DNS,
-                ptr::null(),
-                ((*this).hints.as_ref()).map_or(ptr::null(), ptr::from_ref),
-                list,
-                ptr::null(),
-                overlapped,
-                on_complete,
-                ptr::null_mut(),
-            )
-        }
-    }
 }
 
 type Callback = Box<dyn FnOnce(Result<AddrInfoList, c_int>) + Send>;
@@ -129,19 +102,32 @@ struct AsyncLookup {
 
 impl AsyncLookup {
     fn start(query: Query, done: Callback) {
+        /// The namespace that `GetAddrInfoW` queries.
+        const NS_DNS: DWORD = 12;
         static STACK_SIZE: Once = Once::new();
         // Each pending lookup occupies a thread of the process's default pool, which otherwise commits as much stack as the main thread.
         STACK_SIZE.call_once(|| _ = RpcMgmtSetServerStackSize(4096));
+        ws2_32::ensure_started();
         let this = bun_core::heap::into_raw(Box::new(AsyncLookup {
             overlapped: bun_core::ffi::zeroed(),
             list: ptr::null_mut(),
             query,
             done,
         }));
-        // SAFETY: `this` is live until `complete`, which Winsock calls for a pending lookup only.
+        // SAFETY: `this` is live until `complete`, which Winsock calls for a pending lookup only. The names are NUL-terminated.
         unsafe {
-            let (query, list) = (&raw const (*this).query, &raw mut (*this).list);
-            let status = Query::start(query, list, this.cast(), Some(Self::complete));
+            let status = GetAddrInfoExW(
+                ((*this).query.host.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
+                ((*this).query.service.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
+                NS_DNS,
+                ptr::null(),
+                ((*this).query.hints.as_ref()).map_or(ptr::null(), ptr::from_ref),
+                &raw mut (*this).list,
+                ptr::null(),
+                this.cast(),
+                Some(Self::complete),
+                ptr::null_mut(),
+            );
             if status != Win32Error::IO_PENDING.0.into() {
                 Self::complete(status as DWORD, 0, this.cast());
             }
@@ -154,7 +140,10 @@ impl AsyncLookup {
         }
         // SAFETY: `overlapped` is the first field of the box that `start` gave up, and a lookup ends once.
         let this = unsafe { bun_core::heap::take(overlapped.cast::<AsyncLookup>()) };
-        (this.done)(AddrInfoList::from_result(status as c_int, this.list));
+        (this.done)(match NonNull::new(this.list) {
+            Some(list) if status == 0 => Ok(AddrInfoList(list)),
+            _ => Err(status as c_int),
+        });
     }
 }
 
@@ -164,21 +153,7 @@ pub struct AddrInfoList(NonNull<ADDRINFOEXW>);
 impl AddrInfoList {
     pub const MAX_NAME_LEN: usize = 255;
 
-    /// Blocking. `Err` is the `EAI_*` status, or 0 for an empty list.
-    pub fn lookup(
-        host: Option<&[u8]>,
-        service: Option<&[u8]>,
-        hints: Option<&ws2_32::addrinfo>,
-    ) -> Result<Self, c_int> {
-        let query = Query::new(host, service, hints)?;
-        let mut list = ptr::null_mut();
-        // SAFETY: without an `OVERLAPPED` the lookup has ended when the call returns.
-        let status =
-            unsafe { Query::start(&raw const query, &raw mut list, ptr::null_mut(), None) };
-        Self::from_result(status, list)
-    }
-
-    /// `done` gets what [`lookup`](Self::lookup) returns, on a thread of the system or before this returns.
+    /// Calls `done` on a thread of the system, or before it returns. `Err` is the `EAI_*` status, or 0 for an empty list.
     pub fn lookup_async(
         host: Option<&[u8]>,
         service: Option<&[u8]>,
@@ -188,13 +163,6 @@ impl AddrInfoList {
         match Query::new(host, service, hints) {
             Ok(query) => AsyncLookup::start(query, done),
             Err(status) => done(Err(status)),
-        }
-    }
-
-    fn from_result(status: c_int, list: *mut ADDRINFOEXW) -> Result<Self, c_int> {
-        match NonNull::new(list) {
-            Some(list) if status == 0 => Ok(Self(list)),
-            _ => Err(status),
         }
     }
 
@@ -228,10 +196,15 @@ mod tests {
 
     fn lookup(host: &[u8], family: c_int) -> Result<Vec<Vec<u8>>, c_int> {
         const AI_NUMERICHOST: c_int = 4;
-        lookup_with_flags(host, family, AI_NUMERICHOST)
+        lookup_with(host, b"80", family, AI_NUMERICHOST)
     }
 
-    fn lookup_with_flags(host: &[u8], family: c_int, flags: c_int) -> Result<Vec<Vec<u8>>, c_int> {
+    fn lookup_with(
+        host: &[u8],
+        service: &[u8],
+        family: c_int,
+        flags: c_int,
+    ) -> Result<Vec<Vec<u8>>, c_int> {
         let mut hints: ws2_32::addrinfo = bun_core::ffi::zeroed();
         hints.ai_flags = flags;
         hints.ai_family = family;
@@ -239,13 +212,11 @@ mod tests {
         hints.ai_addrlen = 1;
         hints.ai_next = ptr::dangling_mut();
         let to_vec = |list: AddrInfoList| list.addresses().map(Vec::from).collect();
-        let result = AddrInfoList::lookup(Some(host), Some(b"80"), Some(&hints)).map(to_vec);
         let (result_tx, result_rx) = mpsc::channel();
         let done =
             Box::new(move |result: Result<_, _>| result_tx.send(result.map(to_vec)).unwrap());
-        AddrInfoList::lookup_async(Some(host), Some(b"80"), Some(&hints), done);
-        assert_eq!(result_rx.recv().unwrap(), result);
-        result
+        AddrInfoList::lookup_async(Some(host), Some(service), Some(&hints), done);
+        result_rx.recv().unwrap()
     }
 
     #[test]
@@ -263,7 +234,7 @@ mod tests {
     #[test]
     fn resolves_localhost() {
         let v4 = [2, 0, 0, 80, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-        let result = lookup_with_flags(b"localhost", ws2_32::AF_INET, 0);
+        let result = lookup_with(b"localhost", b"80", ws2_32::AF_INET, 0);
         assert_eq!(result, Ok(vec![v4.to_vec()]));
     }
 
@@ -271,8 +242,8 @@ mod tests {
     fn failed_lookup_returns_eai_status() {
         assert_eq!(lookup(b"name", 0), Err(EAI_NONAME));
         assert_eq!(lookup(b"127.0.0.1", 12345), Err(EAI_FAMILY));
-        let result = AddrInfoList::lookup(Some(b"127.0.0.1"), Some(b"no-such-service"), None);
-        assert_eq!(result.err(), Some(EAI_SERVICE));
+        let result = lookup_with(b"127.0.0.1", b"no-such-service", 0, 0);
+        assert_eq!(result, Err(EAI_SERVICE));
         assert_eq!(lookup(b"", 0), Err(EAI_NONAME));
         assert_eq!(lookup("\u{FC}".as_bytes(), 0), Err(EAI_NONAME));
     }

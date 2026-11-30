@@ -578,6 +578,12 @@ impl IOWriter {
         // holding a stale `&mut`.
         let amt = match result {
             bun_io::WriteResult::Done(amt) | bun_io::WriteResult::Wrote(amt) => amt,
+            #[cfg(windows)]
+            bun_io::WriteResult::Pending(_) => {
+                let err = sys::Error::from_code(E::EAGAIN, sys::Tag::write);
+                return self.on_sync_error(child, &err);
+            }
+            #[cfg(not(windows))]
             bun_io::WriteResult::Pending(amt) => {
                 // EAGAIN from a target that was classified non-pollable (a
                 // FIFO or chardev opened by path with O_NONBLOCK). Record the
@@ -585,14 +591,10 @@ impl IOWriter {
                 self.record_write_progress(idx, amt);
                 let s = self.state();
                 s.flags.pollable = true;
-                #[cfg(not(windows))]
-                {
-                    s.flags.nonblock = true;
-                }
+                s.flags.nonblock = true;
                 s.started = false;
                 return match self.write() {
                     WriteOutcome::Suspended => Yield::suspended(),
-                    #[cfg(not(windows))]
                     WriteOutcome::IsActuallyFile => self
                         .on_sync_error(child, &sys::Error::from_code(E::EAGAIN, sys::Tag::write)),
                     WriteOutcome::Failed(e) => self.on_sync_error(child, &e),

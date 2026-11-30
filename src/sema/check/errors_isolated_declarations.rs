@@ -1588,8 +1588,8 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Satisfies { expr, .. } => hir.data(hir.node(expr)),
                 ExprKind::NonNull(x) | ExprKind::AsConst(x) => hir.data(hir.node(x)),
                 ExprKind::Object(_) => return true,
-                // There is no literal in `of`, so the type's arguments aren't read. To resolve them can report
-                // TS2589.
+                // No object literal is in `of`, and `getTypeOfExpression` returns the same type for it on every call.
+                // The type's arguments aren't read: to resolve them can report TS2589.
                 ExprKind::Ident(_) | ExprKind::This => return false,
                 _ => break,
             };

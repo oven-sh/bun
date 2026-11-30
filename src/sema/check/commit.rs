@@ -132,7 +132,8 @@ pub(super) struct Commits<'s> {
     /// Indexed by file: the number of the first commit by a task that was checking another file and found an error while
     /// evaluating something about this file. 0 if there's none. See `View::hides`.
     first_with_error: &'s [AtomicU32],
-    /// One bit per file. Set until the file's type errors have been collected. See `Checker::needs_argument_check`.
+    /// One bit per file. Set until the file's type errors have been collected. See
+    /// `Checker::is_error_still_reported_in`.
     pending_checks: &'s [AtomicU32],
     /// `tables_written_immediately`
     immediate_tables: u128,
@@ -1164,6 +1165,9 @@ impl<'s> Checker<'_, 's> {
     /// round's task.
     pub fn commit_after_file(&mut self, is_last: bool) -> bool {
         self.discard_if_missed_cycle_member();
+        if self.has_kept_deferred_diagnostics {
+            self.call_kept_deferred_diagnostics();
+        }
         if let Some(file) = self.task.file
             && !self.bound(file).resolved_on_demand.is_empty()
         {

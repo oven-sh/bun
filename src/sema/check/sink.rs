@@ -26,7 +26,8 @@
 //!
 //! An `addDeferredDiagnostic` callback whose message prints a type is a `Reported` too, with
 //! `Reported::deferred` in place of the arguments. So it belongs to the task or to a query, and is
-//! dropped with a frame, like a diagnostic. `call_deferred_diagnostics` creates the message.
+//! dropped with a frame, like a diagnostic. `call_deferred_diagnostics` creates the message, or
+//! `call_kept_deferred_diagnostics` if a query added the callback after the check of the task's file.
 //!
 //! A diagnostic that leaves its task is settled (`Checker::settled`): every field that only its
 //! file's HIR can provide has been filled in. The HIR of a file that nothing imports is freed at
@@ -438,6 +439,10 @@ impl super::Program<'_> {
 
     /// Pushes to the file's buffer, or to `global_errors` if the diagnostic has no file (`c.error(nil, ..)`).
     fn push_diagnostic(&self, diagnostic: Reported) {
+        debug_assert!(
+            diagnostic.deferred.is_none(),
+            "a callback that nothing called"
+        );
         if diagnostic.file != NOWHERE.0 {
             return self.sink.by_file[diagnostic.file.idx()]
                 .lock()
@@ -793,12 +798,16 @@ impl Checker<'_, '_> {
         if self.save_deferred_diagnostics {
             self.reported.push(callback);
         } else if self.is_type_checked
+            && self.task.is_planned()
             && self.task.file != Some(callback.file)
             && self.reports_semantic_errors(callback.file)
+            && self.is_error_still_reported_in(callback.file)
         {
             // `Emit` runs after every file's check. Here it runs after that of the task's file, and the check of
-            // `callback.file` may still come. Nothing is stored, so it evaluates this itself and calls the callback.
-            self.store_nothing_in_progress();
+            // `callback.file` may still come and find what this query stores. So the callback goes with the entry, like
+            // a diagnostic, and `call_kept_deferred_diagnostics` calls it.
+            self.reported.push(callback);
+            self.has_kept_deferred_diagnostics = true;
         }
     }
 
@@ -946,7 +955,10 @@ impl Checker<'_, '_> {
         {
             return self.store_nothing_in_progress();
         }
-        if diagnostic.file != NOWHERE.0 && self.defers_to_earlier_file(owner, diagnostic.file) {
+        if diagnostic.file != NOWHERE.0
+            && self.defers_to_earlier_file(owner, diagnostic.file)
+            && !self.is_ahead_of_pending_check_of(diagnostic.file)
+        {
             // Not every error goes through `add_diagnostic`.
             return self.note_error_in(diagnostic.file);
         }
@@ -956,6 +968,18 @@ impl Checker<'_, '_> {
             // A checker without a task shares no entries, so no other task reports under its queries.
             self.p.push_diagnostic(diagnostic);
         }
+    }
+
+    /// True if the task's file reports no type errors and isn't after `file`, whose check is still to come. That check
+    /// finds what this task stores about `file` and doesn't evaluate it again (`View::hides` is for the commits of
+    /// later files). So an error there goes with the entry, as if the task's file were checked.
+    fn is_ahead_of_pending_check_of(&self, file: FileId) -> bool {
+        let files = self.files();
+        self.task.file.is_some_and(|visited| {
+            !self.reports_semantic_errors(visited)
+                && files.rank_of_file(visited) <= files.rank_of_file(file)
+                && self.p.is_check_pending(file)
+        })
     }
 
     /// `getBindAndCheckDiagnosticsWithChecker`: a file's diagnostics are the ones the checker has for it right after
@@ -1054,7 +1078,8 @@ impl Checker<'_, '_> {
     /// task is discarded before that, the task that rechecks the file reports them.
     ///
     /// Returns `None` if the commit has to wait:
-    /// - One of them is a callback that hasn't been called yet. `check_file` calls it at the end of the file.
+    /// - One of them is a callback that hasn't been called yet. `check_file` calls it at the end of the file, and
+    ///   `commit_after_file` if a query kept it after that.
     /// - Or one of them belongs to a query about the file being checked, so it waits for the end of the file. If the
     ///   query reported it because it re-entered itself, a commit now would publish what the query computed on the way.
     ///   If the task is discarded later, the task that rechecks the file finds those results, doesn't re-enter the

@@ -1244,6 +1244,7 @@ impl<'s> Program<'s> {
             is_deferred_node: Default::default(),
             deferred_diagnostics: Vec::new(),
             save_deferred_diagnostics: false,
+            has_kept_deferred_diagnostics: false,
             node_check_flags: Default::default(),
             within_unreachable_code: false,
             reported_unreachable_nodes: Default::default(),
@@ -2775,9 +2776,10 @@ pub struct Checker<'p, 's> {
     is_checking_in_flow_loop: bool,
     /// True if anything in the file being checked is in an ambient context.
     has_ambient_context: bool,
-    /// True from the start of a file's check until `produceDeferredDiagnostics`. A callback that's
-    /// added later is never called.
+    /// True from the start of a file's check until `produceDeferredDiagnostics`.
     save_deferred_diagnostics: bool,
+    /// A query has kept a callback since then. See `call_kept_deferred_diagnostics`.
+    has_kept_deferred_diagnostics: bool,
     /// `withinUnreachableCode`
     within_unreachable_code: bool,
     /// True if the call that `resolve_signature` is resolving was already being resolved.

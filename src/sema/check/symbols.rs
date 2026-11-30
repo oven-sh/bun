@@ -6206,6 +6206,30 @@ impl<'p, 's> Checker<'p, 's> {
             .retain(|node, _| Some(node.0) != checked);
     }
 
+    /// Calls the callbacks that queries have kept since `call_deferred_diagnostics`, for the commit that publishes
+    /// them with the entries of those queries. No query is in progress. Calling one can keep another.
+    ///
+    /// `Query::ExprInFlowLoop` stores no entry, and only this checker knows that the node's error exists. So the
+    /// expression is checked to the end here: the commit stores its type, and the check of its file, which finds
+    /// that, adds no second callback for the node.
+    #[cold]
+    pub(super) fn call_kept_deferred_diagnostics(&mut self) {
+        let mut called = 0;
+        while let Some((owner, callback)) = self.task.diagnostics.get(called) {
+            if callback.deferred.is_some() {
+                let (owner, callback) = (*owner, callback.clone());
+                self.task.diagnostics[called].1 = self.call_deferred_diagnostic(callback);
+                if let Some(Query::ExprInFlowLoop(file, e)) = owner
+                    && !self.task.was_discarded()
+                {
+                    self.type_of_expr(file, e);
+                }
+            }
+            called += 1;
+        }
+        self.has_kept_deferred_diagnostics = false;
+    }
+
     /// Calls `callback` and returns it as the diagnostic, or a placeholder if it reports nothing.
     fn call_deferred_diagnostic(&mut self, mut callback: Reported) -> Reported {
         let deferred = match callback.deferred.take() {

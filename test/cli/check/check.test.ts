@@ -10414,6 +10414,91 @@ export const o = c(1);
       }
     });
 
+    // y.ts is checked first. Its declarations print what `f` returns, which analyzes the loop from the `return` and is
+    // the first to find that `x` has no `v`. That error goes with what the analysis stores, so the check of x.ts finds
+    // it there. tsc's first look at `x?.v` has the type that `x` starts with.
+    test("with declaration, a missing property in a loop that an earlier file's declarations analyze first has the type of the first look", async () => {
+      using dir = project({
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "declaration": true, "noEmit": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "skipLibCheck": true }, "files": ["x.ts"] }
+`,
+        "x.ts": `import "./h";
+interface A { a: number; both: string }
+interface B { b: string; both: number }
+declare const a0: A;
+declare const cond: boolean;
+function f() {
+  let x: number | bigint | undefined = 1n;
+  let y: A | B | undefined = a0;
+  do {
+    x = x?.v;
+    if (cond) break;
+    for (const inner of [1]) { if (cond) break; void y?.both; }
+  } while (cond);
+  return [x, y];
+}
+export class Api { run() { return f(); } }
+`,
+        "h.ts": `import "./y";
+import { Api } from "./x";
+export function mk() { return { run: () => ({ deep: () => new Api().run() }) }; }
+`,
+        "y.ts": `import { mk } from "./h";
+export default mk();
+`,
+      });
+      for (const threads of ["1", "8"]) {
+        const { stdout, exitCode } = await check(dir, ["--threads", threads]);
+        expect(stdout).toBe("x.ts(10,12): error TS2339: Property 'v' does not exist on type 'bigint'.");
+        expect(exitCode).toBe(1);
+      }
+    });
+
+    // The same order. The declarations of y.ts find that `x` has no `v` while the loop is analyzed, and what they store
+    // spares the check of x.ts that analysis. So they check `x?.v` to the end too, or the walk of x.ts would report it
+    // a second time, with the final type of `x`.
+    test("with declaration, a missing property in a loop that an earlier file's declarations analyze first is reported once", async () => {
+      using dir = project({
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "declaration": true, "noEmit": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "skipLibCheck": true }, "files": ["x.ts"] }
+`,
+        "x.ts": `import "./h";
+interface A { a: number; both: string }
+interface B { b: string; both: number }
+declare const a0: A;
+declare const cond: boolean;
+declare function pipe<T, R>(v: T, f: (v: T) => R): R;
+function f() {
+  let x: string | number | undefined = "";
+  let y: A | B | undefined = a0;
+  for (const e of [1]) {
+    x = x?.v;
+    x = y as typeof x;
+    while (cond) { x = pipe(y, e => e?.both); void y?.b; }
+  }
+  return x;
+}
+export class Api { run() { return f(); } }
+`,
+        "h.ts": `import "./y";
+import { Api } from "./x";
+export function mk() { return { run: () => ({ deep: () => new Api().run() }) }; }
+`,
+        "y.ts": `import { mk } from "./h";
+export const o = { first: mk(), second: mk() };
+`,
+      });
+      for (const threads of ["1", "8"]) {
+        const { stdout, exitCode } = await check(dir, ["--threads", threads]);
+        expect(stdout).toBe(
+          [
+            "x.ts(11,12): error TS2339: Property 'v' does not exist on type 'string'.",
+            "x.ts(12,9): error TS2352: Conversion of type 'A' to type 'string | number | undefined' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.",
+            "x.ts(13,55): error TS2339: Property 'b' does not exist on type 'A'.",
+          ].join("\n"),
+        );
+        expect(exitCode).toBe(1);
+      }
+    });
+
     test("an error that's deferred while the deferred messages of another file are printed isn't lost", async () => {
       using dir = project({
         "m0.ts": `import "./m3";

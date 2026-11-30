@@ -938,11 +938,11 @@ impl<'p, 's> Checker<'p, 's> {
         self.resolve_call_or_new(file, call, id, is_new)
     }
 
-    /// False if an error is all that the arguments of a call can add to its resolution, and nobody reports it. Lowering
-    /// reports none. But if `file` hasn't been checked yet, its check finds the resolved call and doesn't check the
-    /// arguments itself.
+    /// False if nobody reports a type error that this task finds in `file` now. Lowering reports none. But if `file`
+    /// hasn't been checked yet, its check finds what this task stores and doesn't evaluate it again. So the arguments
+    /// of a call, which can add nothing but an error to its resolution, are checked only if this returns true.
     #[inline]
-    fn needs_argument_check(&self, file: FileId) -> bool {
+    pub(super) fn is_error_still_reported_in(&self, file: FileId) -> bool {
         !self.answers_lowering || self.task.file != Some(file) && self.p.is_check_pending(file)
     }
 
@@ -950,7 +950,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Anything there that re-enters a resolution in progress is a cycle. The result is
     /// `anySignature`.
     fn resolve_untyped_call(&mut self, file: FileId, args: IdList<ExprId>) -> ResolvedCall {
-        if !self.needs_argument_check(file) {
+        if !self.is_error_still_reported_in(file) {
             return ResolvedCall {
                 sig: None,
                 ret: TypeId::ANY,
@@ -1360,7 +1360,7 @@ impl<'p, 's> Checker<'p, 's> {
         let is_single_non_generic_candidate =
             candidates.len() == 1 && self.sig_type_params(candidates[0]).is_empty();
         // If the arguments don't fit, `candidate_for_overload_failure` returns the candidate too, and an error is reported.
-        if is_single_non_generic_candidate && !self.needs_argument_check(file) {
+        if is_single_non_generic_candidate && !self.is_error_still_reported_in(file) {
             return self.resolved_to(file, call, candidates[0], expects_return);
         }
         let mut s = CallState {

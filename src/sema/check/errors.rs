@@ -387,6 +387,9 @@ impl Checker<'_, '_> {
         // The file will be rechecked, so skip the remaining passes.
         if self.task.was_discarded() {
             self.reported.clear();
+            // A callback that a query logged with an entry that's visible already is still published.
+            self.save_deferred_diagnostics = false;
+            self.has_kept_deferred_diagnostics |= self.task.diagnostics.len() > logged;
             self.is_type_checked = true;
             return self.checked(syntactic, Vec::new());
         }
@@ -509,6 +512,8 @@ impl Checker<'_, '_> {
             self.check_declaration_emit(file);
         }
         let mut reported = std::mem::take(&mut self.reported);
+        // A callback that no query kept is the task's, and `Emit` calls none.
+        reported.retain(|d| d.deferred.is_none());
         for d in &mut reported {
             d.class = DiagnosticClass::DeclarationFile;
         }

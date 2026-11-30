@@ -16,6 +16,7 @@
 #include "JavaScriptCore/JSArray.h"
 #include "JavaScriptCore/JSCast.h"
 #include "JavaScriptCore/JSCJSValue.h"
+#include "JavaScriptCore/JSGlobalProxy.h"
 #include "JavaScriptCore/JSObject.h"
 #include "JavaScriptCore/JSString.h"
 #include "JavaScriptCore/StackFrame.h"
@@ -24,6 +25,7 @@
 #include "BunClientData.h"
 #include "CallSite.h"
 #include "ErrorStackTrace.h"
+#include "NodeVM.h"
 #include "ObjectBindings.h"
 #include "headers-handwritten.h"
 
@@ -35,6 +37,42 @@ using namespace JSC;
 using namespace WebCore;
 
 namespace Bun {
+
+// putDirect() on a global proxy writes to the proxy cell, which no read looks at. The global object behind it takes a [[DefineOwnProperty]], and V8's refusals apply.
+NEVER_INLINE static void defineStackOnGlobalProxy(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* proxy, JSC::JSValue value)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    bool isExtensible = proxy->isExtensible(lexicalGlobalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    if (!isExtensible) {
+        throwTypeError(lexicalGlobalObject, scope, "Cannot define property stack, object is not extensible"_s);
+        return;
+    }
+
+    JSC::PropertyDescriptor existing;
+    bool hasStack = proxy->getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->stack, existing);
+    RETURN_IF_EXCEPTION(scope, );
+    if (hasStack && !existing.configurable()) {
+        throwTypeError(lexicalGlobalObject, scope, "Cannot redefine property: stack"_s);
+        return;
+    }
+
+    JSC::PropertyDescriptor descriptor(value, JSC::PropertyAttribute::DontEnum | 0);
+    scope.release();
+    proxy->methodTable()->defineOwnProperty(proxy, lexicalGlobalObject, vm.propertyNames->stack, descriptor, true);
+}
+
+// Stores `stack` on the target of Error.captureStackTrace() when the target is not an Error.
+ALWAYS_INLINE static void storeStackProperty(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* target, JSC::JSValue value)
+{
+    if (target->type() != JSC::GlobalProxyType) [[likely]] {
+        putDirectOrThrow(lexicalGlobalObject, target, JSC::getVM(lexicalGlobalObject).propertyNames->stack, value, JSC::PropertyAttribute::DontEnum | 0);
+        return;
+    }
+    defineStackOnGlobalProxy(lexicalGlobalObject, target, value);
+}
 
 // What `.stack` is when the frames do not fit in one string. It cannot throw: `formatStackTrace` also runs in a GC finalizer.
 static WTF::String stackTraceHeaderOnly(const WTF::String& name, const WTF::String& message)
@@ -168,7 +206,7 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     if (callsPrepareStackTrace) {
         // In Node, if you console.log(error.stack) inside Error.prepareStackTrace
         // it will display the stack as a formatted string, so we have to do the same.
-        putDirectOrThrow(lexicalGlobalObject, errorObject, vm.propertyNames->stack, stackStringValue, JSC::PropertyAttribute::DontEnum | 0);
+        storeStackProperty(lexicalGlobalObject, errorObject, stackStringValue);
         RETURN_IF_EXCEPTION(scope, {});
 
         JSC::MarkedArgumentBuffer arguments;
@@ -424,7 +462,8 @@ WTF::String formatStackTrace(
                 showsSourcePosition |= frame.isCompiledFrame() && !frame.isBuiltinFunction() && !sourceURLForFrame.isEmpty();
 #endif
                 if (showsSourcePosition) {
-                    if (errorInstance) {
+                    // Nothing reads what putDirect() leaves on a global proxy cell.
+                    if (errorInstance && errorInstance->type() != JSC::GlobalProxyType) {
                         errorInstance->putDirect(vm, builtinNames(vm).originalLinePublicName(), jsNumber(originalLine.oneBasedInt()), PropertyAttribute::DontEnum | 0);
                         errorInstance->putDirect(vm, builtinNames(vm).originalColumnPublicName(), jsNumber(originalColumn.oneBasedInt()), PropertyAttribute::DontEnum | 0);
                     }
@@ -863,8 +902,8 @@ bool isImportMetaEnvForTests(JSC::JSObject*);
 
 JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
-    Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
+    // Every Bun::GlobalScope installs this. In a node:vm context, lexicalGlobalObject is a NodeVMGlobalObject, not a Zig::GlobalObject.
+    auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSC::JSValue objectArg = callFrame->argument(0);
@@ -877,14 +916,23 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     JSC::JSObject* errorObject = objectArg.asCell()->getObject();
     JSC::JSValue caller = callFrame->argument(1);
 
-    size_t stackTraceLimit = globalObject->stackTraceLimit().value_or(DEFAULT_ERROR_STACK_TRACE_LIMIT);
-    if (stackTraceLimit == 0) {
-        stackTraceLimit = DEFAULT_ERROR_STACK_TRACE_LIMIT;
+    // A define on a contextified node:vm global goes to the sandbox object, and Node shows no `stack` on either. Nothing is captured.
+    if (errorObject->type() == JSC::GlobalProxyType) [[unlikely]] {
+        auto* vmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(uncheckedDowncast<JSC::JSGlobalProxy>(errorObject)->target());
+        if (vmGlobalObject && vmGlobalObject->contextifiedObject())
+            return JSC::JSValue::encode(JSC::jsUndefined());
     }
 
+    size_t stackTraceLimit = lexicalGlobalObject->stackTraceLimit().value_or(0);
+    // With a limit of 0 or one that is no number, a node:vm context records no frame, as V8 does. A Zig::GlobalObject takes the default.
+    if (!stackTraceLimit && lexicalGlobalObject->inherits<Zig::GlobalObject>())
+        stackTraceLimit = DEFAULT_ERROR_STACK_TRACE_LIMIT;
+
     WTF::Vector<JSC::StackFrame> stackTrace;
-    JSCStackTrace::getFramesForCaller(vm, callFrame, errorObject, caller, stackTrace, stackTraceLimit);
-    RETURN_IF_EXCEPTION(scope, {});
+    if (stackTraceLimit) {
+        JSCStackTrace::getFramesForCaller(vm, callFrame, errorObject, caller, stackTrace, stackTraceLimit);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
 
     if (auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject)) {
         if (instance->hasMaterializedErrorInfo()) {
@@ -907,10 +955,12 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
                 const auto& propertyName = vm.propertyNames->stack;
                 VM::DeletePropertyModeScope deleteScope(vm, VM::DeletePropertyMode::IgnoreConfigurable);
                 DeletePropertySlot slot;
-                JSObject::deleteProperty(instance, globalObject, propertyName, slot);
+                JSObject::deleteProperty(instance, lexicalGlobalObject, propertyName, slot);
             }
             RETURN_IF_EXCEPTION(scope, {});
 
+            // A CustomGetterSetter cell belongs to no realm, so a node:vm context shares the one the Zig::GlobalObject owns.
+            Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
             instance->putDirectCustomAccessor(vm, vm.propertyNames->stack, globalObject->m_lazyStackCustomGetterSetter.get(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::CustomAccessor | 0);
         }
     } else {
@@ -919,7 +969,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         String sourceURL;
         JSValue result = computeErrorInfoToJSValue(vm, stackTrace, line, column, sourceURL, errorObject);
         RETURN_IF_EXCEPTION(scope, {});
-        putDirectOrThrow(globalObject, errorObject, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+        storeStackProperty(lexicalGlobalObject, errorObject, result);
         RETURN_IF_EXCEPTION(scope, {});
     }
 

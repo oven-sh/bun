@@ -9,6 +9,7 @@
 #include "JavaScriptCore/LazyClassStructureInlines.h"
 #include "JavaScriptCore/TypeError.h"
 #include "BunClientData.h"
+#include "FormatStackTraceForJS.h"
 
 namespace Bun {
 
@@ -18,6 +19,9 @@ void GlobalScope::finishCreation(JSC::VM& vm)
 {
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
+
+    // Replaces JavaScriptCore's Error.captureStackTrace. Here, not in Zig::GlobalObject, so that a node:vm context runs the same function.
+    errorConstructor()->putDirectNativeFunction(vm, this, vm.propertyNames->captureStackTrace, 2, errorConstructorFuncCaptureStackTrace, ImplementationVisibility::Public, JSC::NoIntrinsic, PropertyAttribute::DontEnum | 0);
 
     m_encodeIntoObjectStructure.initLater(
         [](const JSC::LazyProperty<JSC::JSGlobalObject, JSC::Structure>::Initializer& init) {

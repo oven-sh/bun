@@ -144,7 +144,8 @@ void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, J
 {
     UNUSED_PARAM(callFrame);
 
-    JSC::JSObject* callerObject = caller.getObject();
+    // Like V8, only a function selects a frame. Any other value is ignored.
+    JSC::JSObject* callerObject = caller.isCallable() ? caller.getObject() : nullptr;
     // Made at the first frame that is not the caller's by identity.
     std::optional<WTF::String> nameOfCaller;
 

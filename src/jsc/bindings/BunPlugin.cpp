@@ -6594,6 +6594,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     if (keepsLoadedModule && remainsOriginal && isInNodeModules(specifier) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload)
         JSC::AOT::noteRequirersBehindMock(globalObject, *loaded.compiledModule);
     if (keepsLoadedModule && (!remainsOriginal || mock->spy) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload) {
+        JSC::AOT::tellIfImportersKeepPatch(globalObject, *loaded.compiledModule);
         JSC::AOT::didRemoveMock(globalObject, *loaded.compiledModule, JSC::AOT::RetainedOriginalPolicy::Keep, false, false);
         RETURN_IF_EXCEPTION(scope, {});
     }

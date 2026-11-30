@@ -179,7 +179,6 @@ test.skipIf(isASAN || !isLinux)(
       ),
     ).toEqual(["the same", "the same", "the same"]);
   },
-  240_000,
 );
 
 // Where the processor's counters may be read. In a container they often may not.

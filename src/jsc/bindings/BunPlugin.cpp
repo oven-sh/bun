@@ -658,6 +658,8 @@ public:
     bool isDecidingFailureRetention { false };
     bool wasActiveMockSettled { false };
     WriteBarrier<JSObject> activeMockAtFailure;
+    // What Bun.plugin.clearAll() had left in place is the original of this mock.
+    WriteBarrier<JSObject> mockLeftInPlace;
     void clearRetainedFailure()
     {
         if (std::exchange(retainsFailureForImports, false) && !--numberOfImportsOwedError)
@@ -4363,6 +4365,12 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
         // The key of the module is empty: its next load runs it again.
         if (compiledModule && !laterMock && mock->coversImportedActual && !restoresOriginal && mock->state != JSModuleMock::State::Running)
             JSC::AOT::releaseModule(globalObject, *compiledModule);
+        if (auto* leftInPlace = compiledModule && !laterMock && mock->mockLeftInPlace ? uncheckedDowncast<JSModuleMock>(mock->mockLeftInPlace.get()) : nullptr) {
+            LoadedModule inPlace;
+            inPlace.compiledModule = compiledModule;
+            overrideLoadedModuleExports(globalObject, leftInPlace, inPlace);
+            RETURN_IF_EXCEPTION(scope, );
+        }
     }
 #endif
     keepInFlightModuleMock(globalObject, mock, specifier, loaded);
@@ -6182,6 +6190,20 @@ void BunPlugin::OnLoad::removeForgottenBodyMocks()
         indexBodyMock(index);
 }
 
+void BunPlugin::OnLoad::forgetBodyMocksOfFilesWithLoadedMock()
+{
+    WTF::UncheckedKeyHashSet<String> files;
+    for (auto& each : bodyMocks) {
+        auto* mock = !each.isForgotten() && !each.waits && each.mock ? uncheckedDowncast<JSModuleMock>(each.mock.get()) : nullptr;
+        if (mock && mock->state == JSModuleMock::State::Settled)
+            files.add(each.file);
+    }
+    for (size_t index = 0; index < bodyMocks.size(); ++index) {
+        if (!bodyMocks[index].isForgotten() && files.contains(bodyMocks[index].file))
+            forgetBodyMock(index);
+    }
+}
+
 static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC::CallFrame* callframe, ModuleMockFunction function)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -6299,6 +6321,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     std::optional<size_t> remembered;
     if (vm.hasCompiledCode() && !mock->isFromPreload)
         remembered = recordBodyMock(globalObject, callframe, function);
+    if (auto index = std::exchange(globalObject->onLoadPlugins.replayedBodyMock, std::nullopt); index || remembered)
+        globalObject->onLoadPlugins.bodyMocks[index ? *index : *remembered].mock = JSC::Strong<JSC::JSObject> { vm, mock };
     auto remembersThrow = makeScopeExit([&, epoch = globalObject->onLoadPlugins.bodyMockEpoch] {
         auto& recorded = globalObject->onLoadPlugins.bodyMocks;
         if (remembered && epoch == globalObject->onLoadPlugins.bodyMockEpoch && *remembered < recorded.size() && vm.exceptionForInspection()) [[unlikely]]
@@ -6341,6 +6365,14 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     [[maybe_unused]] bool wasMocked = previous;
 #if ENABLE(AOT)
     mock->standsBesideVariant = previous && previous->standsBesideVariant;
+    if (previous)
+        mock->mockLeftInPlace.setMayBeNull(vm, mock, previous->mockLeftInPlace.get());
+    else if (auto left = globalObject->onLoadPlugins.mocksLeftInPlace.find(specifier); left != globalObject->onLoadPlugins.mocksLeftInPlace.end()) {
+        if (loaded.compiledModule && JSC::AOT::isPatchedByMock(globalObject, *loaded.compiledModule))
+            mock->mockLeftInPlace.set(vm, mock, left->value.get());
+        else
+            globalObject->onLoadPlugins.mocksLeftInPlace.remove(left);
+    }
     if (vm.hasCompiledCode()) {
         JSC::AOT::releaseImportersBesideVariants(globalObject, specifier, loaded.compiledModule, mock->isOfVitest() && previous && !previous->isFromPreload);
         RETURN_IF_EXCEPTION(scope, {});
@@ -7250,6 +7282,7 @@ bool reinstallBodyMocks(Zig::GlobalObject* globalObject, const WTF::ScopedLambda
         JSC::JSFunction* function = JSC::JSFunction::create(vm, globalObject, 2, String(), functions[plugins.bodyMocks[index].function], ImplementationVisibility::Private);
         SetForScope caller(plugins.replayingFile, plugins.bodyMocks[index].file);
         SetForScope<const void*> frame(plugins.replayFrame, nullptr);
+        SetForScope<std::optional<size_t>> replayed(plugins.replayedBodyMock, index);
         JSC::Exception* thrown = nullptr;
         uint64_t epoch = plugins.bodyMockEpoch;
         bool threw = plugins.bodyMocks[index].threw;
@@ -8665,6 +8698,7 @@ void JSModuleMock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(mock->lateFactoryError);
     visitor.append(mock->errorOwedToImports);
     visitor.append(mock->activeMockAtFailure);
+    visitor.append(mock->mockLeftInPlace);
     visitor.append(mock->earlyOriginalLoad);
     visitor.append(mock->originalRequestedByFactory);
 #endif
@@ -9761,6 +9795,10 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionBunPluginClear, (JSC::JSGlobalObject * global
             auto loaded = Zig::findLoadedModule(global, mock->specifier.get());
             RETURN_IF_EXCEPTION(scope, {});
             Zig::keepInFlightModuleMock(global, mock, specifier, loaded);
+#if ENABLE(AOT)
+            if (loaded.compiledModule && mock->state == Zig::JSModuleMock::State::Settled && !mock->unevaluatedCompiledModule && JSC::AOT::isPatchedByMock(global, *loaded.compiledModule))
+                plugins.mocksLeftInPlace.set(specifier, JSC::Strong<JSC::JSObject> { JSC::getVM(globalObject), mock });
+#endif
         }
     }
 #if ENABLE(AOT)
@@ -9773,7 +9811,10 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionBunPluginClear, (JSC::JSGlobalObject * global
     auto runningModuleMocks = std::exchange(plugins.runningModuleMocks, {});
     auto waitingModuleMocks = std::exchange(plugins.waitingModuleMocks, {});
     auto moduleMocksWithTurn = std::exchange(plugins.moduleMocksWithTurn, {});
-    plugins.clear();
+#if ENABLE(AOT)
+    plugins.forgetBodyMocksOfFilesWithLoadedMock();
+#endif
+    plugins.clearKeepingBodyMocks();
     plugins.moduleMocksBeingLoaded = WTF::move(moduleMocksBeingLoaded);
     plugins.runningModuleMocks = WTF::move(runningModuleMocks);
     plugins.waitingModuleMocks = WTF::move(waitingModuleMocks);

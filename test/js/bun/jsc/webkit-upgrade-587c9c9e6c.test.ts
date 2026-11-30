@@ -1,14 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 
 // Coverage for the WebKit 587c9c9e6c sync. Five cases pin a difference between the old and the new JavaScriptCore: the
 // order of a store under a computed key to undefined or null, the order of a relational comparison with a symbol, the
 // body function that the calls of a generator share, the size of an object whose class has accessors, and the one pool
 // of threads that helps the collector and compiles. The others pin what had to stay the same in code that the sync
-// rewrote: the state of each call of a generator, a program given with -e that starts no helper thread, typeof tests,
-// loose equality with booleans, relational comparisons of strings and objects, reads under a key from strings, reads
-// under a constant symbol, for-of, stores into holes, positions behind every kind of line terminator, buffers with many
-// views, and text with invalid UTF-8.
+// rewrote and that Bun's fork changes, or that only Bun reaches: the state of each call of a generator, a program given
+// with -e that starts no helper thread, a pool that does not count the VMs that run JavaScript, typeof tests over Bun's
+// kinds of function, for-of, positions behind every kind of line terminator, buffers with many views that Bun
+// transfers, and text with invalid UTF-8. Upstream's own tests of what the sync changed in the engine alone are
+// fixtures of test/js/bun/jsc-stress.
 
 // What depends on the compiler runs in two children: one with the interpreter alone, one in which every tier of
 // JavaScript compiles after a few calls, on the thread that asks.
@@ -366,6 +367,48 @@ describe.concurrent("WebKit 587c9c9e6c upgrade", () => {
     expect(exitCode).toBe(0);
   });
 
+  // Upstream's pool counts the VMs that have JavaScript on their stacks (a3610f18d8): each other one takes a thread
+  // from what the pool may run. The count is one word that every thread writes at each entry into a VM and at each
+  // exit, and an exit that changes what the pool may run takes the pool's lock. With workers that enter their VMs from
+  // an event loop that is most exits (oven-sh/WebKit#1108 has the numbers). Bun had no such count, and its
+  // JavaScriptCore has it compiled out. Three workers and the main thread are inside their VMs when the main thread
+  // asks the pool. $vm is in a JavaScriptCore with assertions, which a debug build and an ASAN build link.
+  test.skipIf(!isDebug && !isASAN)("the helper pool does not count the VMs that run JavaScript", async () => {
+    const source = `
+      const { Worker, isMainThread, workerData } = require("node:worker_threads");
+      const spinning = 0, mayLeave = 1;
+      if (isMainThread) {
+        const state = new Int32Array(new SharedArrayBuffer(8));
+        const workers = [0, 1, 2].map(() => new Worker(__filename, { workerData: state }));
+        const exits = workers.map(worker => new Promise((resolve, reject) => { worker.once("exit", resolve); worker.once("error", reject); }));
+        (async () => {
+          while (Atomics.load(state, spinning) < workers.length) await new Promise(resolve => setImmediate(resolve));
+          const { enteredVMs } = $vm.helperThreadPoolStatistics();
+          Atomics.store(state, mayLeave, 1);
+          await Promise.all(exits);
+          console.log(JSON.stringify({ enteredVMs }));
+        })();
+      } else {
+        Atomics.add(workerData, spinning, 1);
+        while (!Atomics.load(workerData, mayLeave));
+      }
+    `;
+    using dir = tempDir("webkit-upgrade-entered-vms", { "main.cjs": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: { ...bunEnv, BUN_JSC_useDollarVM: "1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr: stderr.trim() }).toEqual({
+      stdout: JSON.stringify({ enteredVMs: 0 }),
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
   // LLInt and Baseline answer typeof x === "object" and typeof x === "function" without a call now, from the type and
   // two flags of the cell (04ab78ad6a). The answers are those of typeof for every kind of value that Bun has.
   test("typeof tests of objects and functions answer as typeof does", async () => {
@@ -421,222 +464,6 @@ describe.concurrent("WebKit 587c9c9e6c upgrade", () => {
     );
   });
 
-  // == and != with a boolean are answered in LLInt and Baseline without a call when the other side is a boolean too, and
-  // with a literal true or false inline (6636f43d9c).
-  test("loose equality with a boolean", async () => {
-    const body = `
-      const calls = [];
-      const counted = { valueOf() { calls.push("valueOf"); return 0; } };
-      const values = {
-        "true": true, "false": false, "0": 0, "-0": -0, "1": 1, "2": 2, "NaN": NaN, "''": "", "'0'": "0", "'1'": "1", "'true'": "true", "'false'": "false",
-        "null": null, "undefined": undefined, "0n": 0n, "1n": 1n, "[]": [], "[0]": [0], "[1]": [1], "[[]]": [[]], "{}": {},
-        "new Boolean(false)": new Boolean(false), "new Boolean(true)": new Boolean(true), "symbol": Symbol(), "counted": counted,
-      };
-      function equalsFalse(v) { return v == false; }
-      function equalsTrue(v) { return v == true; }
-      function falseEquals(v) { return false == v; }
-      function notEqualsTrue(v) { return v != true; }
-      function both(a, b) { return a == b; }
-      function jump(v) { if (v == false) return "false"; if (v != true) return "neither"; return "true"; }
-      const out = {};
-      for (let round = 0; round < 30; round++) {
-        for (const [name, value] of Object.entries(values)) {
-          out[name] = [equalsFalse(value), equalsTrue(value), falseEquals(value), notEqualsTrue(value), both(value, true), both(false, value), jump(value)].join();
-        }
-      }
-      // Each comparison converts the object once.
-      calls.length = 0;
-      equalsFalse(counted); both(true, counted);
-      return { out, calls };
-    `;
-    const isFalse = "true,false,true,true,false,true,false";
-    const isTrue = "false,true,false,false,true,false,true";
-    const neither = "false,false,false,true,false,false,neither";
-    expect(await inEachTier(body)).toEqual(
-      inBothTiers({
-        out: {
-          "true": isTrue,
-          "false": isFalse,
-          "0": isFalse,
-          "-0": isFalse,
-          "1": isTrue,
-          "2": neither,
-          "NaN": neither,
-          "''": isFalse,
-          "'0'": isFalse,
-          "'1'": isTrue,
-          "'true'": neither,
-          "'false'": neither,
-          "null": neither,
-          "undefined": neither,
-          "0n": isFalse,
-          "1n": isTrue,
-          "[]": isFalse,
-          "[0]": isFalse,
-          "[1]": isTrue,
-          "[[]]": isFalse,
-          "{}": neither,
-          "new Boolean(false)": isFalse,
-          "new Boolean(true)": isTrue,
-          "symbol": neither,
-          "counted": isFalse,
-        },
-        calls: ["valueOf", "valueOf"],
-      }),
-    );
-  });
-
-  // jsLess() and jsLessEq() answer for two objects from the text of Object.prototype.toString() without a call where
-  // no program can see the conversion, and for one string compared with itself at once (6636f43d9c).
-  test("relational comparisons of strings and of objects", async () => {
-    const body = `
-      function less(a, b) { return a < b; }
-      function lessOrEqual(a, b) { return a <= b; }
-      function greater(a, b) { return a > b; }
-      function greaterOrEqual(a, b) { return a >= b; }
-      const all = (a, b) => [less(a, b), lessOrEqual(a, b), greater(a, b), greaterOrEqual(a, b)].map(Number).join("");
-      const text = "same text";
-      const tagged = tag => ({ [Symbol.toStringTag]: tag });
-      const out = {};
-      for (let round = 0; round < 90; round++) {
-        out.sameString = all(text, text);
-        out.strings = all("apple", "banana");
-        out.numericStrings = all("10", "9");
-        out.stringAndNumber = all("10", 9);
-        out.plainObjects = all({}, {});
-        out.sameObject = (object => all(object, object))({});
-        out.tagged = all(tagged("A"), tagged("B"));
-        out.arrays = all([10], [9]);
-        out.arrayAndObject = all([], {});
-        out.dates = all(new Date(1), new Date(2));
-        out.withValueOf = all({ valueOf: () => 1 }, { valueOf: () => 2 });
-        out.withToString = all({ toString: () => "b" }, { toString: () => "a" });
-        out.nullPrototype = (() => { try { return all(Object.create(null), {}); } catch (error) { return error.name; } })();
-        out.undefinedAndObject = all(undefined, {});
-        out.nullAndZero = all(null, 0);
-        out.bigintAndString = all(1n, "2");
-        out.functionAndObject = all(function () {}, {});
-        out.regexps = all(/a/, /b/);
-      }
-      // A conversion that a program put on the prototype is called.
-      const calls = [];
-      const original = Object.prototype.toString;
-      Object.prototype.toString = function () { calls.push("toString"); return "x"; };
-      out.replacedToString = all({}, {});
-      Object.prototype.toString = original;
-      Object.prototype.valueOf = function () { calls.push("valueOf"); return 3; };
-      out.replacedValueOf = all({}, { valueOf: () => 4 });
-      return { out, calls: calls.length };
-    `;
-    expect(await inEachTier(body)).toEqual(
-      inBothTiers({
-        out: {
-          sameString: "0101",
-          strings: "1100",
-          numericStrings: "1100",
-          stringAndNumber: "0011",
-          plainObjects: "0101",
-          sameObject: "0101",
-          tagged: "1100",
-          arrays: "1100",
-          arrayAndObject: "1100",
-          dates: "1100",
-          withValueOf: "1100",
-          withToString: "0011",
-          nullPrototype: "TypeError",
-          undefinedAndObject: "0000",
-          nullAndZero: "0101",
-          bigintAndString: "1100",
-          functionAndObject: "0011",
-          regexps: "1100",
-          replacedToString: "0101",
-          replacedValueOf: "1100",
-        },
-        // Four comparisons of two objects with the replaced toString(), then four that ask the replaced valueOf() once each.
-        calls: 12,
-      }),
-    );
-  });
-
-  // A read under a key at a place that has seen many shapes asks the megamorphic cache for a string base too (cc60cb66df).
-  // A cache that answers for String.prototype has to hear of a change to it.
-  test("reads under a key from strings at a place that has seen many shapes", async () => {
-    const body = `
-      function get(base, key) { return base[key]; }
-      const shapes = [[1], new Set(), new Map(), { a: 1 }, { b: 1 }, { c: 1 }, { d: 1 }, { e: 1 }, { f: 1 }, { g: 1 }];
-      const keys = ["length", "at", "missing", Symbol.iterator, "a", 0];
-      for (let round = 0; round < 100; round++) for (const shape of shapes) for (const key of keys) get(shape, key);
-      const rope = "ro" + String(Date.now()).slice(0, 0) + "pe";
-      const out = {};
-      for (let round = 0; round < 80; round++) {
-        out.length = [get("abc", "length"), get("", "length"), get(rope, "length"), get("\\u4e2d\\u6587", "length")];
-        out.index = [get("abc", 1), get("abc", "1"), get("abc", 5), get("abc", "-1"), get("abc", -1), get("abc", 1.5), get(rope, 3)];
-        out.methods = [get("abc", "at") === String.prototype.at, get("abc", Symbol.iterator) === String.prototype[Symbol.iterator], get("abc", "toString") === String.prototype.toString];
-        out.missing = [get("abc", "missing"), get("abc", Symbol.for("missing"))];
-        out.object = (object => { object.own = "own"; return [get(object, "own"), get(object, "length"), get(object, 0)]; })(new String("abc"));
-      }
-      const changes = [get("abc", "added")];
-      String.prototype.added = 7;
-      changes.push(get("abc", "added"), get(rope, "added"));
-      Object.defineProperty(String.prototype, "added", { get() { return this.length; }, configurable: true });
-      changes.push(get("abc", "added"), get("abcde", "added"));
-      delete String.prototype.added;
-      changes.push(get("abc", "added"));
-      Object.prototype.added = "from Object.prototype";
-      changes.push(get("abc", "added"));
-      delete Object.prototype.added;
-      return { out, changes };
-    `;
-    expect(await inEachTier(body)).toEqual(
-      inBothTiers({
-        out: {
-          length: [3, 0, 4, 2],
-          index: ["b", "b", null, null, null, null, "e"],
-          methods: [true, true, true],
-          missing: [null, null],
-          object: ["own", 3, "a"],
-        },
-        changes: [null, 7, 7, 3, 5, null, "from Object.prototype"],
-      }),
-    );
-  });
-
-  // The DFG turns a read under a symbol that is a constant into a read of a named property (a1e517f227).
-  test("a read under a symbol that is a constant", async () => {
-    const body = `
-      const own = Symbol("own");
-      function iteratorOf(value) { return value[Symbol.iterator]; }
-      function tagOf(value) { return value[Symbol.toStringTag]; }
-      function ownOf(value) { return value[own]; }
-      const calls = [];
-      const withGetter = { get [own]() { calls.push("getter"); return "from the getter"; } };
-      const proxy = new Proxy({}, { get(target, key) { calls.push(typeof key); return "from the trap"; } });
-      const inherited = Object.create({ [own]: "inherited" });
-      const out = {};
-      for (let round = 0; round < 120; round++) {
-        calls.length = 0;
-        out.iterators = [iteratorOf([]) === Array.prototype[Symbol.iterator], iteratorOf(new Map()) === Map.prototype.entries, iteratorOf("s") === String.prototype[Symbol.iterator], iteratorOf({}), iteratorOf(5)];
-        out.tags = [tagOf(new Map()), tagOf(Promise.resolve()), tagOf({}), tagOf(new Uint8Array(1)), tagOf(globalThis.Math)];
-        out.own = [ownOf({ [own]: 1 }), ownOf(inherited), ownOf(withGetter), ownOf(proxy), ownOf({}), ownOf("text"), ownOf(Object.freeze({ [own]: 2 }))];
-        out.calls = calls.join();
-      }
-      let refused = "no error";
-      try { ownOf(null); } catch (error) { refused = error.name; }
-      return { out, refused };
-    `;
-    expect(await inEachTier(body)).toEqual(
-      inBothTiers({
-        out: {
-          iterators: [true, true, true, null, null],
-          tags: ["Map", "Promise", null, "Uint8Array", "Math"],
-          own: [1, "inherited", "from the getter", "from the trap", null, null, 2],
-          calls: "getter,symbol",
-        },
-        refused: "TypeError",
-      }),
-    );
-  });
-
   // The DFG tests `done` in each arm of iterator_next: the fast arm for arrays, and the generic arm (14a359a9cd). A value
   // that is not a boolean decides by its truth, and a result that is no object is refused.
   test("for-of over arrays, collections and iterators that are written by hand", async () => {
@@ -687,46 +514,6 @@ describe.concurrent("WebKit 587c9c9e6c upgrade", () => {
     );
   });
 
-  // A store into a hole that also changes how the array holds its elements is recorded in the profile of the store
-  // (96d3b11e76). The store itself does what it did.
-  test("stores into holes that change how the array holds its elements", async () => {
-    const body = `
-      function store(array, index, value) { array[index] = value; return array; }
-      const show = array => Array.from({ length: array.length }, (_, index) => (index in array ? array[index] : "hole")).join();
-      const out = {};
-      for (let round = 0; round < 100; round++) {
-        out.doubleIntoInt32 = show(store([1, , 3], 1, 1.5));
-        out.objectIntoInt32 = show(store([1, , 3], 1, "text"));
-        out.objectIntoDouble = show(store([1.5, , 3.5], 1, "text"));
-        out.pastTheEnd = show(store([1, 2], 4, 0.5));
-        out.intoEmpty = show(store([], 0, 1.5));
-        out.intoArrayOfHoles = show(store(new Array(3), 1, 2.5));
-        out.intoFrozen = show(store(Object.freeze([1, , 3]), 1, 2.5));
-        out.nanIntoInt32 = show(store([1, , 3], 1, NaN));
-      }
-      // A setter on the prototype takes a store into a hole, and the hole stays.
-      const log = [];
-      Object.defineProperty(Array.prototype, 1, { set(value) { log.push(value); }, get() { return "inherited"; }, configurable: true });
-      const withHole = store([0, , 2], 1, 5.5);
-      out.intoHoleWithSetter = [Object.hasOwn(withHole, 1) ? "own" : "hole", withHole[1], log.join()];
-      delete Array.prototype[1];
-      return out;
-    `;
-    expect(await inEachTier(body)).toEqual(
-      inBothTiers({
-        doubleIntoInt32: "1,1.5,3",
-        objectIntoInt32: "1,text,3",
-        objectIntoDouble: "1.5,text,3.5",
-        pastTheEnd: "1,2,hole,hole,0.5",
-        intoEmpty: "1.5",
-        intoArrayOfHoles: "hole,2.5,hole",
-        intoFrozen: "1,hole,3",
-        nanIntoInt32: "1,NaN,3",
-        intoHoleWithSetter: ["hole", "inherited", "5.5"],
-      }),
-    );
-  });
-
   // On ARM64 the table of where the lines of a source start is made from 64 bytes of text at a time (f2bcfa418d). A
   // line ends at LF, at CR, at CR LF as one, and in 16-bit text at U+2028 and U+2029, wherever in a block they are.
   test("an error says its line behind every kind of line terminator", () => {
@@ -754,8 +541,9 @@ describe.concurrent("WebKit 587c9c9e6c upgrade", () => {
           }
         }
       }
-      // Many more line ends than a block has room for in its two first places, and than the table collects at a time.
-      for (const count of [70, 300, 450]) {
+      // Many more line ends than a block has room for in its two first places, and more than the scan collects before it
+      // hands them on (448). A text of 1024 characters or more has its lines from Bun's lexer and does not reach the scan.
+      for (const count of [70, 300, 495, ...(terminator.length === 1 ? [990] : [])]) {
         const line = lineOf(Array.from({ length: count }, () => terminator).join("") + "throw new Error('here')");
         if (line !== count + 1) wrong.push([name, "run", count, line]);
       }

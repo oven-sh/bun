@@ -2866,7 +2866,12 @@ impl TestCommand {
                     Some(given) if ctx.test_options.test_worker => given.to_vec(),
                     _ => InputReuse::fingerprint(ctx, vm),
                 };
-                jsc::test_input_recorder::enable(vm, &fingerprint, record_dir.into_boxed_slice());
+                jsc::test_input_recorder::enable(
+                    vm,
+                    &fingerprint,
+                    record_dir.into_boxed_slice(),
+                    InputReuse::environment(ctx, vm),
+                );
             }
         }
         vm.test_isolation_state

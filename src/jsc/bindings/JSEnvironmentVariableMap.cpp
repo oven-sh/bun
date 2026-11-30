@@ -32,6 +32,7 @@
 #include "SharedEnvStore.h"
 #include "wtf/NeverDestroyed.h"
 #include "WebCoreJSBuiltins.h"
+#include "TestInputRecorder.h"
 
 using namespace JSC;
 
@@ -1010,6 +1011,8 @@ RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalOb
 
     // Swap this global's process.env to the shared, write-through variant.
     auto* shared = createSharedEnvironmentVariablesMap(globalObject).getObject();
+    if (TestInputRecorder::enabled()) [[unlikely]]
+        Bun__TestInputRecorder__envIsShared(globalObject->bunVM());
     globalObject->m_processEnvObject.set(vm, globalObject, shared);
 
     auto envIdentifier = JSC::Identifier::fromString(vm, "env"_s);
@@ -1037,6 +1040,44 @@ RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalOb
         JSC::AOT::hostDidReplaceProperty(globalObject, envIdentifier.impl());
 
     return store;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsRecordEnvironmentVariable, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    void* bunVM = defaultGlobalObject(globalObject)->bunVM();
+    JSValue name = callFrame->argument(0);
+    if (!name.isString()) {
+        Bun__TestInputRecorder__env(bunVM, nullptr, false);
+        return JSValue::encode(jsUndefined());
+    }
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String string = asString(name)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    BunString borrowed = Bun::toString(string);
+    Bun__TestInputRecorder__env(bunVM, &borrowed, callFrame->argument(1).isTrue());
+    return JSValue::encode(jsUndefined());
+}
+
+JSObject* recordedEnvironmentVariables(Zig::GlobalObject* globalObject, JSObject* env)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSFunction* wrap = JSC::JSFunction::create(vm, globalObject, processObjectInternalsRecordedEnvCodeGenerator(vm), globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::MarkedArgumentBuffer args;
+    args.append(env);
+    args.append(JSC::JSFunction::create(vm, globalObject, 2, "recordEnvironmentVariable"_s, jsRecordEnvironmentVariable, ImplementationVisibility::Private));
+    JSValue proxy = JSC::profiledCall(globalObject, JSC::ProfilingReason::API, wrap, JSC::getCallData(wrap), globalObject->globalThis(), args);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return asObject(proxy);
+}
+
+bool isRecordedProcessEnv(JSObject* object)
+{
+    if (object->type() != JSC::ProxyObjectType || !TestInputRecorder::enabled())
+        return false;
+    auto* globalObject = dynamicDowncast<Zig::GlobalObject>(object->globalObject());
+    return globalObject && globalObject->m_processEnvObject.get() == object && TestInputRecorder::recordsEnv(globalObject->bunVM());
 }
 
 JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)

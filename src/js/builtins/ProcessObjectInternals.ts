@@ -476,6 +476,53 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
 type InternalEnvMap = Record<string, string>;
 type EditWindowsEnvVarCb = (key: string, value: null | string) => void;
 
+type RecordEnv = (name?: string, wrote?: boolean) => void;
+
+// `bun test --reuse`: `process.env` behind a proxy that tells the test input recorder the name of each variable
+// that is looked up, the name of each one that is written or deleted, and nothing but the fact when the variables
+// are listed. Every operation is the target's own, so what `process.env` does and throws stays the same.
+export function recordedEnv(env: object, record: RecordEnv) {
+  const proxy = new Proxy(env, {
+    get(target, name) {
+      if (typeof name === "string") record(name);
+      // The accessors of the target, such as TZ, take the target as `this`.
+      return target[name];
+    },
+    has(target, name) {
+      if (typeof name === "string") record(name);
+      return name in target;
+    },
+    getOwnPropertyDescriptor(target, name) {
+      if (typeof name === "string") record(name);
+      return Reflect.getOwnPropertyDescriptor(target, name);
+    },
+    ownKeys(target) {
+      record();
+      return Reflect.ownKeys(target);
+    },
+    set(target, name, value, receiver) {
+      // A write to an object that inherits from process.env is that object's own: OrdinarySet past a prototype
+      // chain that does not have the key.
+      if (receiver !== proxy) return Reflect.set({ __proto__: null }, name, value, receiver);
+      const written = Reflect.set(target, name, value);
+      // After the write: one that throws leaves the variable as it was, still an input when read.
+      if (written && typeof name === "string") record(name, true);
+      return written;
+    },
+    deleteProperty(target, name) {
+      const deleted = Reflect.deleteProperty(target, name);
+      if (deleted && typeof name === "string") record(name, true);
+      return deleted;
+    },
+    defineProperty(target, name, descriptor) {
+      const defined = Reflect.defineProperty(target, name, descriptor);
+      if (defined && typeof name === "string") record(name, true);
+      return defined;
+    },
+  });
+  return proxy;
+}
+
 export function windowsEnv(
   internalEnv: InternalEnvMap,
   envMapList: Array<string>,

@@ -3,7 +3,9 @@
 //! `<dir>/<path relative to the record root, URI-component-encoded>.json`) what the file
 //! depended on: every resolution made while it was the current file (question and answer), every
 //! module it loaded with a hash of the bytes this process transpiled for it, the files that answered
-//! a resolution but were never loaded, what it did that a record can't replay, and its outcome counts.
+//! a resolution but were never loaded, what its own code read from the file system
+//! (`test_own_reads`) and from the environment (`test_env_reads`), what it did that a record can't
+//! replay, and its outcome counts.
 //!
 //! Paths under the record root (the repository, see [`record_root`]) are written relative to it, so a
 //! record holds in another checkout, and a test file is named by its path from there;
@@ -27,6 +29,8 @@ use bun_collections::StringHashMap;
 use bun_core::String as BunString;
 use bun_resolver::Result as ResolverResult;
 
+use crate::test_env_reads::EnvReads;
+pub use crate::test_env_reads::Environment;
 use crate::test_input_store::{self as store, Entry, Segment};
 pub use crate::test_own_reads::Root;
 pub use crate::test_own_reads::Wrote;
@@ -35,8 +39,8 @@ use crate::virtual_machine::{ResolveMode, VirtualMachine};
 use crate::{JSGlobalObject, JSValue};
 
 /// The record format. 3 adds `reads`: a record without them did not record its own reads, so it
-/// must not be taken for one that read nothing.
-pub const RECORD_VERSION: u32 = 3;
+/// must not be taken for one that read nothing. 4 adds `env`, the same way.
+pub const RECORD_VERSION: u32 = 4;
 
 pub struct TestInputRecorder {
     dir: Box<[u8]>,
@@ -45,6 +49,12 @@ pub struct TestInputRecorder {
     /// What the run was started with, one `name=value` per line; see `InputReuse::fingerprint`.
     fingerprint: Box<[u8]>,
     fingerprint_hash: [u8; 32],
+    /// What the environment variables a test file reads are compared with.
+    environment: Environment,
+    /// Bun itself is reading `process.env`: see [`bun_reads_env`].
+    env_read_by_bun: core::cell::Cell<bool>,
+    /// See [`Bun__TestInputRecorder__envIsShared`].
+    env_is_shared: core::cell::Cell<bool>,
     state: RefCell<State>,
     /// Opened at the first record; `Some(None)` when it could not be.
     segment: RefCell<Option<Option<Segment>>>,
@@ -88,6 +98,8 @@ struct FileState {
     late_from_earlier_files: u32,
     /// What the file's own code looked at on the file system.
     own: OwnReads,
+    /// What the file's own code read from the environment.
+    env: EnvReads,
     /// Modules and questions left out because the file's own code wrote them (see [`FileState::add_resolution`]).
     generated: u32,
     /// Writes whose call returned a promise that had not settled yet: their effects apply once it
@@ -106,13 +118,17 @@ struct Found {
 }
 
 /// Records into the store in `dir`, an absolute path. `fingerprint` describes the run; records of
-/// another fingerprint are not reused.
-pub fn enable(vm: &VirtualMachine, fingerprint: &[u8], dir: Box<[u8]>) {
+/// another fingerprint are not reused. `environment` is what the run was started with. Called
+/// before anything reads `process.env`, which is made to report its reads only from here on.
+pub fn enable(vm: &VirtualMachine, fingerprint: &[u8], dir: Box<[u8]>, environment: Environment) {
     let recorder = TestInputRecorder {
         dir,
         root: record_root(vm),
         fingerprint: Box::from(fingerprint),
         fingerprint_hash: source_hash(fingerprint),
+        environment,
+        env_read_by_bun: core::cell::Cell::new(false),
+        env_is_shared: core::cell::Cell::new(false),
         state: RefCell::default(),
         segment: RefCell::default(),
     };
@@ -586,6 +602,87 @@ fn own_read_with_slow(vm: &VirtualMachine, look: Look, path: &[u8], extra: &[u8]
     }
 }
 
+/// Whether `process.env` of this VM is to report what is read of it. A `Worker`'s VM has no recorder.
+#[unsafe(no_mangle)]
+pub extern "C" fn Bun__TestInputRecorder__recordsEnv(vm: &VirtualMachine) -> bool {
+    recorder_of(vm).is_some()
+}
+
+/// `process.env` of this VM became the view of an environment that threads share
+/// (`worker_threads.SHARE_ENV`), which reports no reads and which another thread can write: the
+/// current file and every later one of this process is not reusable.
+#[unsafe(no_mangle)]
+pub extern "C" fn Bun__TestInputRecorder__envIsShared(vm: &VirtualMachine) {
+    let Some(recorder) = recorder_of(vm) else {
+        return;
+    };
+    recorder.env_is_shared.set(true);
+    if let Some(file) = recorder.state.borrow_mut().file.as_mut() {
+        file.mark(b"shared-env");
+    }
+}
+
+/// From the proxy `process.env` is behind while this VM records: the variable `name` was looked
+/// up, or with `wrote` set or deleted; without a name, the variables were listed. Outside a test
+/// file nothing is recorded: reading a variable does nothing to the file that runs next.
+#[unsafe(no_mangle)]
+pub extern "C" fn Bun__TestInputRecorder__env(
+    vm: &VirtualMachine,
+    name: Option<&BunString>,
+    wrote: bool,
+) {
+    let Some(recorder) = recorder_of(vm) else {
+        return;
+    };
+    if recorder.env_read_by_bun.get() {
+        return;
+    }
+    let mut state = recorder.state.borrow_mut();
+    let Some(file) = state.file.as_mut() else {
+        return;
+    };
+    let Some(name) = name else {
+        file.env.list();
+        return;
+    };
+    let name = name.to_utf8();
+    if wrote {
+        file.env.wrote(name.slice());
+    } else {
+        file.env.read(&recorder.environment, name.slice());
+    }
+}
+
+/// Until the returned guard is dropped, what reads and writes `process.env` is Bun itself and not
+/// the test file: the restore of the globals between two files that share one (`--isolate=modules`)
+/// lists the variables and puts back the ones a file changed.
+#[inline(always)]
+pub fn bun_reads_env(vm: &VirtualMachine) -> Option<impl Drop + '_> {
+    if !enabled() {
+        return None;
+    }
+    let recorder = recorder_of(vm)?;
+    recorder.env_read_by_bun.set(true);
+    Some(scopeguard::guard((), |()| {
+        recorder.env_read_by_bun.set(false);
+    }))
+}
+
+/// The value the run was started with for the environment variable `name`.
+pub fn started_with<'a>(vm: &'a VirtualMachine, name: &[u8]) -> Option<&'a [u8]> {
+    recorder_of(vm)?.environment.get(name)
+}
+
+/// What an entry of the environment variable `name` would carry now, for validation.
+pub fn env_check(vm: &VirtualMachine, name: &[u8]) -> Option<[u8; 32]> {
+    recorder_of(vm)?.environment.check(name)
+}
+
+/// What the entry of a file that listed the environment would carry now, for validation.
+pub fn env_listed_check(vm: &VirtualMachine) -> Option<[u8; 32]> {
+    Some(recorder_of(vm)?.environment.listed_check())
+}
+
 /// What one call writes, for [`own_wrote`] to apply when it succeeded. Made when the call is made:
 /// paths are absolute then, and what the file looked at there is observed then.
 pub struct OwnWrites {
@@ -956,10 +1053,14 @@ fn will_run_file_slow<'a>(
     let mut state = recorder.state.borrow_mut();
     let unattributed_before = core::mem::take(&mut state.unattributed);
     state.file_number += 1;
-    state.file = Some(FileState {
+    let mut file = FileState {
         unattributed_before,
         ..Default::default()
-    });
+    };
+    if recorder.env_is_shared.get() {
+        file.mark(b"shared-env");
+    }
+    state.file = Some(file);
     FileRecording {
         vm,
         recording: Some((recorder, Box::from(file_name), *counts)),
@@ -1374,7 +1475,7 @@ impl TestInputRecorder {
         }
         let state = self.state.borrow();
         let mut entries = Vec::with_capacity(
-            file.resolutions.len() + file.modules.len() + answers.len() + own.reads.len(),
+            file.resolutions.len() + file.modules.len() + answers.len() + own.reads.len() + 8,
         );
         for ((path, _), aot) in file.modules.iter().zip(aot) {
             let source = state.sources.get(&**path);
@@ -1406,6 +1507,20 @@ impl TestInputRecorder {
                 path: self.written(&read.path).0,
                 extra: read.extra.clone(),
                 value: read.value.clone().unwrap_or_default(),
+            });
+        }
+        for name in file.env.names() {
+            entries.push(Entry::Env {
+                flags: 0,
+                name: Box::from(name),
+                value: self.environment.check(name),
+            });
+        }
+        if file.env.listed() {
+            entries.push(Entry::Env {
+                flags: store::ENV_LISTED,
+                name: Box::default(),
+                value: Some(self.environment.listed_check()),
             });
         }
         entries.extend(file.resolutions.into_iter().map(|(_, entry)| entry));
@@ -1561,7 +1676,30 @@ impl TestInputRecorder {
                 )
             );
         }
-        out.extend_from_slice(b"]}\n");
+        out.extend_from_slice(b"],\"env\":[");
+        for (i, name) in file.env.names().enumerate() {
+            out.extend_from_slice(if i > 0 { b",\n" } else { b"\n" });
+            let _ = write!(
+                out,
+                "{{\"name\":{},\"check\":",
+                bun_core::fmt::format_json_string_utf8(name, Default::default())
+            );
+            match self.environment.check(name) {
+                Some(check) => {
+                    out.push(b'"');
+                    write_hex(&mut out, &check);
+                    out.extend_from_slice(b"\"}");
+                }
+                None => out.extend_from_slice(b"null}"),
+            }
+        }
+        out.push(b']');
+        if file.env.listed() {
+            out.extend_from_slice(b",\"envListed\":\"");
+            write_hex(&mut out, &self.environment.listed_check());
+            out.push(b'"');
+        }
+        out.extend_from_slice(b"}\n");
         drop(state);
         self.write_file(file_path, &out);
     }

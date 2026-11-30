@@ -2,8 +2,9 @@
 //! megabytes instead of one JSON file per test file that repeats the same resolutions and modules.
 //!
 //! What a test file's pass depended on is a list of entries: resolutions (the question and the
-//! `check` of its answer), modules and answer files (path and content hash) and own reads (look,
-//! path, what else the look needs, value). Test files of one suite share most of them, so the store
+//! `check` of its answer), modules and answer files (path and content hash), own reads (look,
+//! path, what else the look needs, value) and environment variables (name and a hash of the value).
+//! Test files of one suite share most of them, so the store
 //! keeps one table of strings and one of entries, and per test file a few states: the fingerprint of
 //! the run, the outcome and what else the record says, and one list of entry ids per kind.
 //!
@@ -31,7 +32,8 @@ use bun_paths::Path;
 use bun_sys::{FileLockMode, O};
 
 /// 2: paths are relative to the record root (the repository) instead of the project directory.
-pub const STORE_VERSION: u32 = 2;
+/// 3: a state has a list of [`ENV`] entries.
+pub const STORE_VERSION: u32 = 3;
 const MAGIC: &[u8; 4] = b"BTIS";
 /// How many distinct input states of one test file the store keeps, newest first.
 pub const STATES_PER_FILE: usize = 4;
@@ -44,6 +46,9 @@ pub const RESOLUTION: u8 = 0;
 pub const MODULE: u8 = 1;
 pub const ANSWER: u8 = 2;
 pub const READ: u8 = 3;
+pub const ENV: u8 = 4;
+/// How many kinds there are.
+pub const KINDS: usize = 5;
 
 pub const IMPORTER_IS_FILE: u32 = 1;
 pub const SPECIFIER_FROM_ROOT: u32 = 2;
@@ -55,6 +60,10 @@ pub const HAS_SHA: u32 = 1;
 pub const VIRTUAL: u32 = 2;
 pub const CHANGED_DURING_RUN: u32 = 4;
 pub const HAS_AOT: u32 = 8;
+
+/// An [`ENV`] entry with [`HAS_SHA`] is of a variable that is set.
+/// The entry is of the whole environment, which the file listed, and has no name.
+pub const ENV_LISTED: u32 = 2;
 
 /// An entry as the recorder hands it over: strings as records write them, paths under the root
 /// relative to it.
@@ -84,6 +93,12 @@ pub enum Entry {
         extra: Box<[u8]>,
         value: Box<[u8]>,
     },
+    /// `value` is `None` for a variable that is not set.
+    Env {
+        flags: u32,
+        name: Box<[u8]>,
+        value: Option<[u8; 32]>,
+    },
 }
 
 impl Entry {
@@ -93,6 +108,7 @@ impl Entry {
             Entry::Module { .. } => MODULE,
             Entry::Answer { .. } => ANSWER,
             Entry::Read { .. } => READ,
+            Entry::Env { .. } => ENV,
         }
     }
 }
@@ -123,8 +139,8 @@ pub struct State {
     /// Nanoseconds since the epoch when it was written.
     pub time: u64,
     pub header: Header<u32>,
-    /// Entry ids by kind: [`RESOLUTION`], [`MODULE`], [`ANSWER`], [`READ`].
-    pub lists: [Vec<u32>; 4],
+    /// Entry ids by kind: [`RESOLUTION`], [`MODULE`], [`ANSWER`], [`READ`], [`ENV`].
+    pub lists: [Vec<u32>; KINDS],
 }
 
 /// An entry of the store, decoded.
@@ -152,6 +168,11 @@ pub enum EntryView<'a> {
         path: &'a [u8],
         extra: &'a [u8],
         value: &'a [u8],
+    },
+    Env {
+        flags: u32,
+        name: &'a [u8],
+        value: Option<&'a [u8; 32]>,
     },
 }
 
@@ -240,7 +261,7 @@ fn remap_entry(
                 out.extend_from_slice(take(input, 32)?);
             }
         }
-        MODULE | ANSWER => {
+        MODULE | ANSWER | ENV => {
             let flags = id(input)?;
             put_varint(out, u64::from(flags));
             sid(input, out)?;
@@ -313,7 +334,7 @@ fn get_state(
     for _ in 0..id(input)? {
         marks.push(strings(id(input)?)?);
     }
-    let mut lists: [Vec<u32>; 4] = Default::default();
+    let mut lists: [Vec<u32>; KINDS] = Default::default();
     for list in &mut lists {
         let n = id(input)? as usize;
         list.reserve(n.min(input.len()));
@@ -428,7 +449,7 @@ impl Segment {
         };
         let mut new_entries = Vec::new();
         let mut n_entries = 0u64;
-        let mut lists: [Vec<u32>; 4] = Default::default();
+        let mut lists: [Vec<u32>; KINDS] = Default::default();
         let mut encoded = Vec::with_capacity(128);
         for entry in state.entries {
             encoded.clear();
@@ -489,6 +510,14 @@ impl Segment {
                 } => {
                     for part in [look.as_bytes(), &path[..], &extra[..], &value[..]] {
                         put_varint(&mut encoded, u64::from(sid(part)));
+                    }
+                }
+                Entry::Env { flags, name, value } => {
+                    let flags = flags | if value.is_some() { HAS_SHA } else { 0 };
+                    put_varint(&mut encoded, u64::from(flags));
+                    put_varint(&mut encoded, u64::from(sid(&name[..])));
+                    if let Some(value) = value {
+                        encoded.extend_from_slice(value);
                     }
                 }
             }
@@ -677,7 +706,7 @@ impl Store {
                     check,
                 }
             }
-            MODULE | ANSWER => {
+            MODULE | ANSWER | ENV => {
                 let flags = id(input)?;
                 let path = s(input)?;
                 let sha256 = if flags & HAS_SHA != 0 {
@@ -687,6 +716,12 @@ impl Store {
                 };
                 if kind == ANSWER {
                     EntryView::Answer { path, sha256 }
+                } else if kind == ENV {
+                    EntryView::Env {
+                        flags,
+                        name: path,
+                        value: sha256,
+                    }
                 } else {
                     let aot = if flags & HAS_AOT != 0 {
                         Some(hash32(input)?)
@@ -764,7 +799,7 @@ impl Store {
             Some(*slot)
         };
         for state in &kept {
-            let mut lists: [Vec<u32>; 4] = Default::default();
+            let mut lists: [Vec<u32>; KINDS] = Default::default();
             for (list, old) in lists.iter_mut().zip(&state.lists) {
                 for &entry in old {
                     let slot = &mut entry_map[entry as usize];

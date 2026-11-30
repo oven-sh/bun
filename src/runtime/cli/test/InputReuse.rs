@@ -326,8 +326,9 @@ pub(crate) fn fingerprint(ctx: &ContextData, vm: &VirtualMachine) -> Vec<u8> {
 }
 
 /// The environment Bun itself acts on, the `.env` files `bun test` loads, and the variables named in
-/// `BUN_TEST_INPUT_RECORD_ENV`. What test code reads from `process.env` is not recorded per file:
-/// a variable that differs on every run, such as a database port, would make every record stale.
+/// `BUN_TEST_INPUT_RECORD_ENV`. What a test file reads from `process.env` is in its own record
+/// ([`environment`]), so a variable only some files read does not make every record stale. What
+/// only Bun's native clients read, which no record sees, belongs in `BUN_TEST_INPUT_RECORD_ENV`.
 fn write_environment(out: &mut Vec<u8>, ctx: &ContextData, vm: &VirtualMachine) {
     // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
     let loaded = unsafe { &*vm.transpiler.get().env };
@@ -394,6 +395,29 @@ fn write_environment(out: &mut Vec<u8>, ctx: &ContextData, vm: &VirtualMachine) 
             Err(_) => out.extend_from_slice(b"-\n"),
         }
     }
+}
+
+/// What the environment variables that test files read are compared with: what the env loader
+/// holds now, when recording starts, which seeds every test file's `process.env`.
+pub(crate) fn environment(ctx: &ContextData, vm: &VirtualMachine) -> recorder::Environment {
+    let variables =
+        (vm.env_loader().map.map.iter()).map(|(name, value)| (name.clone(), value.value.clone()));
+    let mut environment = recorder::Environment::new(variables, set_by_runner);
+    // A coordinator may have put its own FORCE_COLOR in the place of what the run was started with.
+    if ctx.test_options.test_worker
+        && let Some(given) = bun_core::env_var::BUN_TEST_INPUT_RECORD_FORCE_COLOR.get()
+    {
+        environment.set(b"FORCE_COLOR", given.strip_prefix(b"="));
+    }
+    environment
+}
+
+/// The variables the runner sets itself, so their values say nothing of the run's environment and
+/// a test file's read of one is no input: the worker ids, which also differ between the workers
+/// of one run, and what configures the records.
+fn set_by_runner(name: &[u8]) -> bool {
+    name.starts_with(b"BUN_TEST_INPUT_")
+        || super::parallel::runner::WORKER_ID_VARIABLES.contains(&name)
 }
 
 /// A test file that is not run: its record holds.
@@ -1076,7 +1100,7 @@ impl<'a> Validator<'a> {
 
     /// Why the state's inputs do not hold on the current tree, if they don't.
     fn inputs_why(&mut self, state: &store::State) -> Option<Why> {
-        let [resolutions, modules, answers, reads] = &state.lists;
+        let [resolutions, modules, answers, reads, env] = &state.lists;
         for &id in modules {
             let why = self.step(id, STATIC, |this, entry| {
                 let EntryView::Module { flags, path, .. } = entry else {
@@ -1122,6 +1146,24 @@ impl<'a> Validator<'a> {
                     },
                     question,
                 ))
+            });
+            if why.is_some() {
+                return why;
+            }
+        }
+        for &id in env {
+            let why = self.step(id, AGAIN, |this, entry| {
+                let EntryView::Env { flags, name, value } = entry else {
+                    return None;
+                };
+                if flags & store::ENV_LISTED != 0 {
+                    if recorder::env_listed_check(this.vm).as_ref() != value {
+                        return Some(Why::new("env-listed"));
+                    }
+                } else if recorder::env_check(this.vm, name).as_ref() != value {
+                    return Some(Why::with("env", name.to_vec()));
+                }
+                None
             });
             if why.is_some() {
                 return why;

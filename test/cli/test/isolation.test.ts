@@ -4088,17 +4088,19 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
   test("check runs every file and fails when one whose record held now has other counts", async () => {
     using dir = tempDir("input-reuse-check", {
       ...files,
+      // What native code reads of the environment for a test, here HOME, is in no record.
       "flavor.test.ts": `
         import { expect, test } from "bun:test";
-        test("flavor", () => expect(process.env.FLAVOR).toBe("a"));
+        import os from "node:os";
+        test("flavor", () => expect(os.homedir()).toBe("/flavor/a"));
       `,
     });
     const these = ["./a.test.ts", "./flavor.test.ts", "./spawns.test.ts"];
-    await runTests(String(dir), ["--isolate"], these, { ...record, FLAVOR: "a" });
+    await runTests(String(dir), ["--isolate"], these, { ...record, HOME: "/flavor/a" });
     const report = join(String(dir), "report.jsonl");
     const check = { ...record, BUN_TEST_INPUT_REUSE: "check", BUN_TEST_INPUT_REUSE_REPORT: report };
-    const same = await runTests(String(dir), ["--isolate"], these, { ...check, FLAVOR: "a" });
-    const differs = await runTests(String(dir), ["--isolate"], these, { ...check, FLAVOR: "b" });
+    const same = await runTests(String(dir), ["--isolate"], these, { ...check, HOME: "/flavor/a" });
+    const differs = await runTests(String(dir), ["--isolate"], these, { ...check, HOME: "/flavor/b" });
     const lines = fs
       .readFileSync(report, "utf8")
       .trim()
@@ -4327,19 +4329,21 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
   test("check says a different number of expect() calls alone, without failing the run", async () => {
     using dir = tempDir("input-reuse-check-expectations", {
       ...files,
+      // What native code reads of the environment for a test, here HOME, is in no record.
       "varies.test.ts": `
         import { expect, test } from "bun:test";
+        import os from "node:os";
         test("varies", () => {
-          for (let i = 0; i < Number(process.env.EXPECTS ?? 1); i++) expect(i).toBe(i);
+          for (let i = 0; i < Number(os.homedir().slice(1)); i++) expect(i).toBe(i);
         });
       `,
     });
     const these = ["./a.test.ts", "./varies.test.ts"];
-    await runTests(String(dir), ["--isolate"], these, { ...record, EXPECTS: "1" });
+    await runTests(String(dir), ["--isolate"], these, { ...record, HOME: "/1" });
     const check = await runTests(String(dir), ["--isolate"], these, {
       ...record,
       BUN_TEST_INPUT_REUSE: "check",
-      EXPECTS: "3",
+      HOME: "/3",
     });
     expect(check.exitCode).toBe(0);
     expect(check.stderr).toContain(
@@ -4502,6 +4506,307 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
       again: reusedFiles(again.stderr),
       envFile: reusedFiles(envFile.stderr),
     }).toEqual({ unlisted: ["a.test.ts", "c.test.ts"], variable: [], again: ["a.test.ts", "c.test.ts"], envFile: [] });
+  });
+
+  describe("environment variables a file reads are inputs of its record", () => {
+    const body = (expression: string) => `
+      import { expect, test } from "bun:test";
+      test("reads", () => expect(${expression}).toBeDefined());
+    `;
+    const explained = (stderr: string) =>
+      [...stderr.matchAll(/^reuse: (\S+) runs: (.+)$/gm)].map(m => `${m[1]}: ${m[2]}`).sort();
+
+    test("a variable set, changed or unset runs the file that reads it again, another variable does not", async () => {
+      using dir = tempDir("input-reuse-env-read", {
+        "package.json": `{ "name": "env-read" }`,
+        "reads.test.ts": body(`process.env.API_URL ?? "none"`),
+        "plain.test.ts": body(`1`),
+      });
+      const two = ["./reads.test.ts", "./plain.test.ts"];
+      const run = (env: Record<string, string>) => runTests(String(dir), ["--isolate"], two, { ...reuse, ...env });
+      await runTests(String(dir), ["--isolate"], two, { ...record, BUN_TEST_INPUT_RECORD_JSON: "1" });
+      const json = JSON.parse(fs.readFileSync(join(String(dir), "records", "reads.test.ts.json"), "utf8"));
+      const unchanged = await run({});
+      const unrelated = await run({ API_PORT: "8080" });
+      const set = await run({ API_URL: "http://one" });
+      const same = await run({ API_URL: "http://one" });
+      const changed = await run({ API_URL: "http://two" });
+      // The record of the first run is still one of the file's states.
+      const unset = await run({});
+      expect({
+        // Nothing Bun reads for itself is taken for the file's.
+        env: json.env,
+        unchanged: reusedFiles(unchanged.stderr),
+        unrelated: reusedFiles(unrelated.stderr),
+        set: [reusedFiles(set.stderr), explained(set.stderr)],
+        same: reusedFiles(same.stderr),
+        changed: [reusedFiles(changed.stderr), explained(changed.stderr)],
+        unset: reusedFiles(unset.stderr),
+      }).toEqual({
+        env: [{ name: "API_URL", check: null }],
+        unchanged: ["plain.test.ts", "reads.test.ts"],
+        unrelated: ["plain.test.ts", "reads.test.ts"],
+        set: [["plain.test.ts"], ["reads.test.ts: env API_URL"]],
+        same: ["plain.test.ts", "reads.test.ts"],
+        changed: [["plain.test.ts"], ["reads.test.ts: env API_URL"]],
+        unset: ["plain.test.ts", "reads.test.ts"],
+      });
+    });
+
+    test("Bun.env, import.meta.env, the in operator, hasOwnProperty and destructuring are reads", async () => {
+      using dir = tempDir("input-reuse-env-forms", {
+        "package.json": `{ "name": "env-forms" }`,
+        "bun.test.ts": body(`Bun.env.VIA_BUN ?? "none"`),
+        "meta.test.ts": body(`import.meta.env.VIA_META ?? "none"`),
+        "in.test.ts": body(`"VIA_IN" in process.env`),
+        "own.test.ts": body(`Object.hasOwn(process.env, "VIA_OWN")`),
+        "destructured.test.ts": `
+          import { expect, test } from "bun:test";
+          const { VIA_DESTRUCTURING = "none" } = process.env;
+          test("reads", () => expect(VIA_DESTRUCTURING).toBeDefined());
+        `,
+        "plain.test.ts": body(`1`),
+      });
+      const all = ["bun", "meta", "in", "own", "destructured", "plain"].map(name => `./${name}.test.ts`);
+      await runTests(String(dir), ["--isolate"], all, record);
+      const unchanged = await runTests(String(dir), ["--isolate"], all, reuse);
+      const changed = await runTests(String(dir), ["--isolate"], all, {
+        ...reuse,
+        VIA_BUN: "1",
+        VIA_META: "1",
+        VIA_IN: "1",
+        VIA_OWN: "1",
+        VIA_DESTRUCTURING: "1",
+      });
+      expect({
+        unchanged: reusedFiles(unchanged.stderr).length,
+        changed: [reusedFiles(changed.stderr), explained(changed.stderr)],
+      }).toEqual({
+        unchanged: 6,
+        changed: [
+          ["plain.test.ts"],
+          [
+            "bun.test.ts: env VIA_BUN",
+            "destructured.test.ts: env VIA_DESTRUCTURING",
+            "in.test.ts: env VIA_IN",
+            "meta.test.ts: env VIA_META",
+            "own.test.ts: env VIA_OWN",
+          ],
+        ],
+      });
+    });
+
+    test("a file that lists the variables depends on all of them but those of the shell's session", async () => {
+      using dir = tempDir("input-reuse-env-listed", {
+        "package.json": `{ "name": "env-listed" }`,
+        "keys.test.ts": body(`Object.keys(process.env)`),
+        "spread.test.ts": body(`{ ...process.env }`),
+        "for-in.test.ts": `
+          import { expect, test } from "bun:test";
+          test("reads", () => {
+            let count = 0;
+            for (const name in process.env) count++;
+            expect(count).toBeGreaterThan(0);
+          });
+        `,
+        "json.test.ts": body(`JSON.stringify(process.env)`),
+        "plain.test.ts": body(`1`),
+      });
+      const all = ["keys", "spread", "for-in", "json", "plain"].map(name => `./${name}.test.ts`);
+      const session = { COLUMNS: "80", SHLVL: "1", TMUX_PANE: "%1", SSH_AUTH_SOCK: "/tmp/one", GREETING: "hello" };
+      const run = (env: Record<string, string>) =>
+        runTests(String(dir), ["--isolate"], all, { ...reuse, ...session, ...env });
+      await runTests(String(dir), ["--isolate"], all, { ...record, ...session });
+      const unchanged = await run({});
+      const otherSession = await run({ COLUMNS: "132", SHLVL: "2", TMUX_PANE: "%7", SSH_AUTH_SOCK: "/tmp/two" });
+      const added = await run({ ADDED: "1" });
+      const changed = await run({ GREETING: "goodbye" });
+      expect({
+        unchanged: reusedFiles(unchanged.stderr).length,
+        otherSession: reusedFiles(otherSession.stderr).length,
+        added: [reusedFiles(added.stderr), explained(added.stderr)],
+        changed: [reusedFiles(changed.stderr), explained(changed.stderr)],
+      }).toEqual({
+        unchanged: 5,
+        otherSession: 5,
+        added: [
+          ["plain.test.ts"],
+          [
+            "for-in.test.ts: env-listed",
+            "json.test.ts: env-listed",
+            "keys.test.ts: env-listed",
+            "spread.test.ts: env-listed",
+          ],
+        ],
+        // Listing asks for each variable by its name too, so the one that changed is named.
+        changed: [
+          ["plain.test.ts"],
+          [
+            "for-in.test.ts: env GREETING",
+            "json.test.ts: env GREETING",
+            "keys.test.ts: env GREETING",
+            "spread.test.ts: env GREETING",
+          ],
+        ],
+      });
+    });
+
+    test("a variable the file wrote before it read it is not an input, one it read first is", async () => {
+      using dir = tempDir("input-reuse-env-written", {
+        "package.json": `{ "name": "env-written" }`,
+        "writes.test.ts": `
+          import { expect, test } from "bun:test";
+          test("writes first", () => {
+            process.env.ASSIGNED = "own";
+            delete process.env.DELETED;
+            Object.defineProperty(process.env, "DEFINED", { value: "own", writable: true, enumerable: true, configurable: true });
+            expect([process.env.ASSIGNED, process.env.DELETED, process.env.DEFINED]).toEqual(["own", undefined, "own"]);
+          });
+        `,
+        "reads-first.test.ts": `
+          import { expect, test } from "bun:test";
+          test("reads first", () => {
+            const before = process.env.READ_FIRST;
+            process.env.READ_FIRST = "own";
+            expect([typeof before, process.env.READ_FIRST]).toContain("own");
+          });
+        `,
+        "throws.test.ts": `
+          import { expect, test } from "bun:test";
+          test("a write that throws wrote nothing", () => {
+            expect(() => { process.env.NOT_WRITTEN = Symbol("no"); }).toThrow(TypeError);
+            expect(process.env.NOT_WRITTEN ?? "none").toBeDefined();
+          });
+        `,
+      });
+      const three = ["./writes.test.ts", "./reads-first.test.ts", "./throws.test.ts"];
+      await runTests(String(dir), ["--isolate"], three, record);
+      const written = await runTests(String(dir), ["--isolate"], three, {
+        ...reuse,
+        ASSIGNED: "theirs",
+        DELETED: "theirs",
+        DEFINED: "theirs",
+      });
+      const read = await runTests(String(dir), ["--isolate"], three, {
+        ...reuse,
+        READ_FIRST: "theirs",
+        NOT_WRITTEN: "theirs",
+      });
+      expect({
+        written: [written.exitCode, reusedFiles(written.stderr)],
+        read: [read.exitCode, reusedFiles(read.stderr), explained(read.stderr)],
+      }).toEqual({
+        written: [0, ["reads-first.test.ts", "throws.test.ts", "writes.test.ts"]],
+        read: [0, ["writes.test.ts"], ["reads-first.test.ts: env READ_FIRST", "throws.test.ts: env NOT_WRITTEN"]],
+      });
+    });
+
+    // Under `--isolate=modules` the files share a global, and the runner lists `process.env` between
+    // them to put it back. Under `--parallel` the coordinator, which checks the records, sets
+    // variables of its own for the workers, which write them.
+    test.each(["--isolate=modules", "--parallel=2", "--isolate=modules --parallel=2"])("with %s", async mode => {
+      const flags = mode.split(" ");
+      using dir = tempDir("input-reuse-env-modes", {
+        "package.json": `{ "name": "env-modes" }`,
+        "one.test.ts": body(`process.env.ONE ?? "none"`),
+        "two.test.ts": body(`process.env.TWO ?? "none"`),
+        "listed.test.ts": body(`Object.keys(process.env)`),
+        "changes.test.ts": `
+            import { expect, test } from "bun:test";
+            test("changes", () => {
+              process.env.LEFT_BEHIND = "1";
+              delete process.env.TWO;
+              expect(process.env.LEFT_BEHIND).toBe("1");
+            });
+          `,
+        // What the runner sets for a worker is no input, nor is the color it forces on one.
+        "worker.test.ts": body(`[process.env.JEST_WORKER_ID, process.env.BUN_TEST_WORKER_ID, process.env.FORCE_COLOR]`),
+      });
+      const all = ["changes", "one", "two", "listed", "worker"].map(name => `./${name}.test.ts`);
+      const scale = { BUN_TEST_PARALLEL_SCALE_MS: "0", TWO: "2" };
+      const run = (env: Record<string, string>) => runTests(String(dir), flags, all, { ...reuse, ...scale, ...env });
+      const first = await runTests(String(dir), flags, all, { ...record, ...scale });
+      const unchanged = await run({});
+      const changed = await run({ TWO: "3" });
+      const added = await run({ TWO: "3", THREE: "3" });
+      expect({
+        first: first.exitCode,
+        unchanged: reusedFiles(unchanged.stderr),
+        changed: [reusedFiles(changed.stderr), explained(changed.stderr)],
+        added: [reusedFiles(added.stderr), explained(added.stderr)],
+      }).toEqual({
+        first: 0,
+        unchanged: ["changes.test.ts", "listed.test.ts", "one.test.ts", "two.test.ts", "worker.test.ts"],
+        changed: [
+          ["changes.test.ts", "one.test.ts", "worker.test.ts"],
+          ["listed.test.ts: env TWO", "two.test.ts: env TWO"],
+        ],
+        added: [["changes.test.ts", "one.test.ts", "two.test.ts", "worker.test.ts"], ["listed.test.ts: env-listed"]],
+      });
+    });
+
+    test("process.env behaves the same while its reads are recorded, and is no proxy when they are not", async () => {
+      using dir = tempDir("input-reuse-env-same", {
+        "package.json": `{ "name": "env-same" }`,
+        "same.test.ts": `
+          import { expect, test } from "bun:test";
+          import fs from "node:fs";
+          import util from "node:util";
+          const thrown = (fn: () => unknown) => {
+            try {
+              return ["returned", fn()];
+            } catch (error) {
+              return ["threw", (error as Error).constructor.name, (error as any).code];
+            }
+          };
+          test("observe", () => {
+            const env = process.env;
+            const seen: Record<string, unknown> = {};
+            seen.same = [Bun.env === env, process.env === env];
+            seen.keys = Object.keys(env).filter(name => name.startsWith("ORDER_"));
+            seen.entries = Object.entries(env).filter(([name]) => name.startsWith("ORDER_"));
+            seen.descriptor = Object.getOwnPropertyDescriptor(env, "ORDER_B");
+            seen.missing = [env.MISSING, "MISSING" in env, Object.getOwnPropertyDescriptor(env, "MISSING")];
+            env.NUMBER = 1 as any;
+            env.UNDEFINED = undefined as any;
+            seen.coerced = [env.NUMBER, env.UNDEFINED, Object.keys(env).slice(-2)];
+            seen.deleted = [delete env.NUMBER, delete env.NEVER_SET, "NUMBER" in env];
+            seen.symbolKey = thrown(() => ((env as any)[Symbol("key")] = "1"));
+            seen.symbolValue = thrown(() => (env.SYMBOL = Symbol("value") as any));
+            seen.accessor = thrown(() => Object.defineProperty(env, "ACCESSOR", { get: () => "1" }));
+            seen.partial = thrown(() => Object.defineProperty(env, "PARTIAL", { value: "1" }));
+            seen.defined = thrown(() =>
+              Object.keys(Object.defineProperty(env, "DEFINED", { value: 2, writable: true, enumerable: true, configurable: true })).includes("DEFINED"),
+            );
+            const child = Object.create(env);
+            child.ONLY_CHILD = "1";
+            seen.inherits = [child.ORDER_A, Object.keys(child), env.ONLY_CHILD];
+            seen.prototype = [Object.getPrototypeOf(env) === Object.prototype, typeof env.hasOwnProperty, String(env)];
+            seen.cloned = thrown(() => structuredClone(env).ORDER_A);
+            seen.frozen = thrown(() => Object.freeze(env) === env);
+            env.TZ = "America/New_York";
+            seen.timeZone = [env.TZ, new Date(0).getHours()];
+            seen.inspected = util.inspect({ ORDER_A: env.ORDER_A }) === util.inspect({ ORDER_A: "1" });
+            seen.isProxy = util.types.isProxy(env);
+            fs.writeFileSync(process.env.SEEN_FILE!, JSON.stringify(seen, null, 1));
+            expect(seen.keys).toEqual(["ORDER_B", "ORDER_A", "ORDER_C"]);
+          });
+        `,
+      });
+      const order = { ORDER_B: "2", ORDER_A: "1", ORDER_C: "3" };
+      const seen = async (env: Record<string, string | undefined>, name: string) => {
+        const file = join(String(dir), name);
+        const { exitCode } = await runTests(String(dir), ["--isolate"], ["./same.test.ts"], {
+          ...env,
+          ...order,
+          SEEN_FILE: file,
+        });
+        return { exitCode, ...JSON.parse(fs.readFileSync(file, "utf8")) };
+      };
+      const [plain, recorded] = await Promise.all([seen(bunEnv, "plain.json"), seen(record, "recorded.json")]);
+      expect(plain).toMatchObject({ exitCode: 0, isProxy: false, cloned: ["returned", "1"] });
+      expect(recorded).toEqual({ ...plain, isProxy: true });
+    });
   });
 
   // Records leave out the JSX and decorator settings a resolver result carries per module, because

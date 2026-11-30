@@ -14,7 +14,9 @@ describe.skipIf(!canBuildNodeAddons() || isWindows).todoIf(isBroken && isMusl)("
     // fixture/bun.lock pins every package of the install, so the install asks the
     // registry for no list of versions. An install that resolves the newest versions
     // fails while one of them is being published: the registry lists a version a few
-    // minutes before it serves the tarball.
+    // minutes before it serves the tarball. To pin again, delete bun.lock and run
+    // `bun install --lockfile-only --minimum-release-age=259200` in fixture/. Without
+    // the age of three days, the lockfile can pin a version that is still in publication.
     const fixture = join(import.meta.dir, "fixture");
     using dir = tempDir("pprof", {
       "package.json": readFileSync(join(fixture, "package.json")),
@@ -63,7 +65,7 @@ describe.skipIf(!canBuildNodeAddons() || isWindows).todoIf(isBroken && isMusl)("
 
     {
       await using install = Bun.spawn({
-        // --frozen-lockfile: if bun.lock stops covering package.json, the install fails. A plain install resolves again.
+        // --frozen-lockfile: if bun.lock stops covering package.json, the install fails. A plain one resolves again.
         cmd: [bunExe(), "install", "--frozen-lockfile", "--ignore-scripts"],
         env: bunEnv,
         cwd: String(dir),

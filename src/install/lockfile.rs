@@ -3015,6 +3015,10 @@ impl<'a> StringBuilder<'a> {
 
     pub(crate) fn append<T: StringBuilderType>(&mut self, slice: &[u8]) -> T {
         let hash = SemverStringBuilder::string_hash(slice);
+        T::from_pooled(self.append_with_hash(slice, hash), hash)
+    }
+
+    fn append_with_hash(&mut self, slice: &[u8], hash: u64) -> SemverString {
         let appended = self.start..self.string_bytes.len();
         let mut buf = SemverStringBuf {
             bytes: self.string_bytes,
@@ -3024,7 +3028,7 @@ impl<'a> StringBuilder<'a> {
         if !string.is_inline() && appended.contains(&(string.ptr().off as usize)) {
             self.repeated += slice.len();
         }
-        T::from_pooled(string, hash)
+        string
     }
 
     /// After its overrides, catalogs and patch paths, bun.lockb has a zero for each byte of a new

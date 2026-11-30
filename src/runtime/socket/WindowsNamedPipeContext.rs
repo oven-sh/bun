@@ -3,17 +3,20 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::dispatch::fold;
 use crate::socket::SSLConfig;
 use crate::socket::windows_named_pipe::{Handlers as NamedPipeHandlers, WindowsNamedPipe};
-use crate::socket::{TCPSocket, TLSSocket};
+use crate::socket::{NewSocket, TCPSocket, TLSSocket};
 use bun_boringssl_sys as boringssl;
 use bun_core::ZStr;
 use bun_event_loop::Task;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, SysErrorJsc};
-use bun_ptr::RefPtr;
+use bun_ptr::{AliasableBox, RefPtr};
 use bun_sys::{self, Error as SysError, Fd, SystemErrno};
-use bun_uws::{self as uws, us_bun_verify_error_t};
+use bun_uws::{
+    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, us_bun_verify_error_t,
+};
 
 bun_output::declare_scope!(WindowsNamedPipeContext, visible);
 
@@ -23,7 +26,7 @@ bun_output::declare_scope!(WindowsNamedPipeContext, visible);
 pub(crate) static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = schedule_deinit)]
+#[ref_count(destroy_box = schedule_deinit)]
 pub(crate) struct WindowsNamedPipeContext {
     // Intrusive refcount; on zero → `schedule_deinit` (deferred free), not
     // immediate `Box::from_raw`.
@@ -31,7 +34,7 @@ pub(crate) struct WindowsNamedPipeContext {
     /// Held until the pipe closes, or fails to open.
     pub(super) self_ref: Cell<Option<RefPtr<Self>>>,
     /// `on_close` and `fail_connect` hand it to the socket's last event. Drops before `named_pipe`.
-    socket: Option<OwnedSocket>,
+    socket: OwnedSocket,
     /// `pub(super)` so `WindowsNamedPipeListeningContext::on_client_connect`
     /// (sibling module) can call `get_accepted_by` on the freshly-created
     /// client.
@@ -39,7 +42,6 @@ pub(crate) struct WindowsNamedPipeContext {
 
     vm: &'static VirtualMachine,
     global_this: GlobalRef,
-    task_event: EventState,
     is_open: bool,
     /// A socket over a Windows named pipe is in no uSockets group: the context
     /// that opened it closes it through this owner when it stops.
@@ -52,117 +54,82 @@ bun_jsc::impl_abort_handle_owner!(WindowsNamedPipeContext, abort_handle, |this, 
     unsafe { (*ptr::addr_of_mut!((*this).named_pipe)).close_or_cancel_connect() }
 });
 
-/// Reached from `on_close` while `WindowsNamedPipe::on_close`
-/// still holds a live `&mut (*this).named_pipe` and uses it after we return, so
-/// project raw fields only — same constraint as the `on_*` handlers below.
-fn schedule_deinit(this: *mut WindowsNamedPipeContext) {
-    // SAFETY: called from `deref()` at count zero; `this` is live until the task fires.
-    // `task_event`/`vm` are disjoint from the caller's `&mut named_pipe`.
-    unsafe {
-        debug_assert!((*this).task_event != EventState::Deinit);
-        (*this).task_event = EventState::Deinit;
-        (*this).vm.enqueue_task(Task::init(this));
-    }
-}
-
-#[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum EventState {
-    Deinit,
-    None,
+/// Not freed in place: `WindowsNamedPipe::on_close` uses the pipe after `on_close` returns.
+fn schedule_deinit(this: AliasableBox<WindowsNamedPipeContext>) {
+    let vm = this.vm;
+    vm.enqueue_task(Task::new::<WindowsNamedPipeContext>(this));
 }
 
 /// The ref a pipe holds on the socket it carries.
-#[derive(Clone)]
 pub(crate) enum OwnedSocket {
-    Tls(RefPtr<TLSSocket>),
-    Tcp(RefPtr<TCPSocket>),
+    Tls(SocketOwnerRef<TLSSocket, true>),
+    Tcp(SocketOwnerRef<TCPSocket, false>),
 }
 
-/// Build a `uws::NewSocketHandler` from the wrapped named pipe.
-///
-/// Takes a raw `*mut WindowsNamedPipe` (NOT `&mut`) because every caller is a
-/// `NamedPipeHandlers` callback invoked *from* `WindowsNamedPipe::on_*`, which
-/// already holds a live `&mut WindowsNamedPipe` to the same field and touches
-/// it again after the callback returns. Forming a second `&mut` here would
-/// retag the field and invalidate the caller's reference (Stacked Borrows).
-/// The handler only needs the raw address to stuff into `InternalSocket::Pipe`.
-#[inline]
-fn socket_from_named_pipe<const SSL: bool>(
-    pipe: *mut WindowsNamedPipe,
-) -> uws::NewSocketHandler<SSL> {
-    uws::NewSocketHandler {
-        socket: uws::InternalSocket::Pipe(pipe.cast()),
+impl OwnedSocket {
+    pub(crate) fn tls(socket: RefPtr<TLSSocket>) -> Self {
+        Self::Tls(SocketOwnerRef::new(Some(socket)))
+    }
+
+    pub(crate) fn tcp(socket: RefPtr<TCPSocket>) -> Self {
+        Self::Tcp(SocketOwnerRef::new(Some(socket)))
     }
 }
 
-/// Dispatch an `Option<OwnedSocket>` to a single body written generically over
-/// `NewSocket<SSL>`. Binds the inner `RefPtr<NewSocket<{true|false}>>` as `$s`
-/// and a per-arm `const $ssl: bool` so the body can call
-/// `$s.on_x(socket_from_named_pipe::<$ssl>(..), ..)` once instead
-/// of hand-duplicating the `Tls`/`Tcp` arms. `None` is a no-op.
-///
-/// Takes a clone by *value*: see the Stacked-Borrows note on the `on_*` block below.
+/// Runs `$body`, which is generic over `NewSocket<SSL>`, with the pipe of `$context` and its socket as `$s`.
 macro_rules! match_socket {
-    ($scrutinee:expr, |$s:ident: NewSocket<$ssl:ident>| $body:expr) => {
-        // This context is the named-pipe sockets' trampoline: what a handler
-        // left pending is folded here.
-        match $scrutinee {
-            Some(OwnedSocket::Tls($s)) => {
-                const $ssl: bool = true;
-                let _ = $ssl;
-                crate::dispatch::fold($body)
-            }
-            Some(OwnedSocket::Tcp($s)) => {
-                const $ssl: bool = false;
-                let _ = $ssl;
-                crate::dispatch::fold($body)
-            }
-            None => {}
+    ($context:expr, |$s:ident| $body:expr) => {
+        match WindowsNamedPipeContext::pipe_with_owner($context) {
+            PipeWithOwner::Tls($s) => $body,
+            PipeWithOwner::Tcp($s) => $body,
         }
     };
 }
 
+enum PipeWithOwner<'a> {
+    Tls(SocketWithOwner<'a, TLSSocket, true>),
+    Tcp(SocketWithOwner<'a, TCPSocket, false>),
+}
+
 // ── NamedPipeHandlers callbacks ──────────────────────────────────────────────
-//
-// All eight `on_*` handlers below take `this: *mut Self` (NOT `&mut self`).
-// They are invoked from `WindowsNamedPipe::on_*` via `(self.handlers.on_x)(ctx, ..)`
-// where the caller already holds a live `&mut WindowsNamedPipe` — i.e. a
-// `&mut (*this).named_pipe` — and *uses it again after the handler returns*
-// (e.g. `self.incoming.clear()`, `self.close()`, `self.release_resources()`).
-//
-// Forming `&mut *this` (or `&mut (*this).named_pipe`) here would retag from the
-// allocation-root provenance and pop the caller's Unique tag off the borrow
-// stack → Stacked Borrows UB / LLVM `noalias` violation when control returns.
-//
-// Instead each handler projects only the disjoint fields it needs (`socket`,
-// `is_open`, `global_this`) via raw-pointer place expressions, and passes
-// `addr_of_mut!((*this).named_pipe)` as a raw pointer without retagging.
 impl WindowsNamedPipeContext {
+    fn pipe_with_owner(&self) -> PipeWithOwner<'_> {
+        // SAFETY: the opaque handle stands for `named_pipe`, and `socket` drops before it.
+        unsafe {
+            let pipe = uws::InternalSocket::Pipe(&*ptr::from_ref(&self.named_pipe).cast());
+            match &self.socket {
+                OwnedSocket::Tls(s) => {
+                    PipeWithOwner::Tls(SocketWithOwner::new(s, uws::SocketTLS::from_any(pipe)))
+                }
+                OwnedSocket::Tcp(s) => {
+                    PipeWithOwner::Tcp(SocketWithOwner::new(s, uws::SocketTCP::from_any(pipe)))
+                }
+            }
+        }
+    }
+
     fn on_open(this: *mut Self) {
-        // SAFETY: `this` is the live ctx ptr registered in `create()`; `is_open`,
-        // `socket` and the `named_pipe` field *address* are all reachable without
-        // forming a reference that overlaps the caller's `&mut named_pipe`.
-        let (socket, pipe) = unsafe {
+        // SAFETY: `this` is the ctx ptr registered in `create()`, and a task frees it.
+        let this = unsafe {
             (*this).is_open = true;
-            ((*this).socket.clone(), &raw mut (*this).named_pipe)
+            &*this
         };
-        match_socket!(socket, |s: NewSocket<SSL>| s
-            .on_open(socket_from_named_pipe::<SSL>(pipe)));
+        match_socket!(this, |s| NewSocket::on_duplex_or_pipe_open(&s));
     }
 
     fn on_data(this: *mut Self, decoded_data: &[u8]) {
         // SAFETY: see `on_open`.
-        let (socket, pipe) = unsafe { ((*this).socket.clone(), &raw mut (*this).named_pipe) };
-        match_socket!(socket, |s: NewSocket<SSL>| s
-            .on_data(socket_from_named_pipe::<SSL>(pipe), decoded_data));
+        let this = unsafe { &*this };
+        match_socket!(this, |s| NewSocket::dispatch_data(s, decoded_data));
     }
 
     fn on_session(this: *mut Self, session: &[u8]) {
         // Only the TLS wrapper parks sessions; the TCP arm can never get here.
         // SAFETY: see `on_open`.
-        if let Some(OwnedSocket::Tls(s)) = unsafe { (*this).socket.clone() } {
-            crate::dispatch::fold(s.on_session(session));
+        if let OwnedSocket::Tls(s) = unsafe { &(*this).socket }
+            && let Some(s) = s.cloned()
+        {
+            fold(s.on_session(session));
         }
     }
 
@@ -170,108 +137,87 @@ impl WindowsNamedPipeContext {
         this: *mut Self,
         ssl: &mut bun_boringssl_sys::SSL,
     ) -> bun_boringssl::ServerIdentity {
-        // SAFETY: see `on_open`.
-        match unsafe { &(*this).socket } {
-            Some(OwnedSocket::Tls(s)) => s.server_identity(ssl),
-            _ => bun_boringssl::ServerIdentity::Unchecked,
+        // SAFETY: see `on_open`. A name check runs no script and closes nothing.
+        unsafe {
+            match &(*this).socket {
+                OwnedSocket::Tls(s) => s.with_owner(|s| s.server_identity(ssl)),
+                OwnedSocket::Tcp(_) => None,
+            }
         }
+        .unwrap_or(bun_boringssl::ServerIdentity::Unchecked)
     }
 
     fn on_keylog(this: *mut Self, line: &[u8]) {
         // SAFETY: see `on_open`.
-        if let Some(OwnedSocket::Tls(s)) = unsafe { (*this).socket.clone() } {
-            crate::dispatch::fold(s.on_keylog(line));
+        if let OwnedSocket::Tls(s) = unsafe { &(*this).socket }
+            && let Some(s) = s.cloned()
+        {
+            fold(s.on_keylog(line));
         }
     }
 
     fn on_handshake(this: *mut Self, success: bool, ssl_error: us_bun_verify_error_t) {
         // SAFETY: see `on_open`.
-        let (socket, pipe) = unsafe { ((*this).socket.clone(), &raw mut (*this).named_pipe) };
-        match_socket!(socket, |s: NewSocket<SSL>| s.on_handshake(
-            socket_from_named_pipe::<SSL>(pipe),
-            success as i32,
-            ssl_error
-        ));
+        let this = unsafe { &*this };
+        match_socket!(this, |s| {
+            NewSocket::dispatch_handshake(s, success as i32, ssl_error)
+        });
     }
 
     fn on_end(this: *mut Self) {
         // SAFETY: see `on_open`.
-        let (socket, pipe) = unsafe { ((*this).socket.clone(), &raw mut (*this).named_pipe) };
-        match_socket!(socket, |s: NewSocket<SSL>| s
-            .on_end(socket_from_named_pipe::<SSL>(pipe)));
+        let this = unsafe { &*this };
+        match_socket!(this, |s| if let Some(owner) = s.owner().cloned() {
+            fold(owner.on_end(s.socket()));
+        });
     }
 
     fn on_writable(this: *mut Self) {
         // SAFETY: see `on_open`.
-        let (socket, pipe) = unsafe { ((*this).socket.clone(), &raw mut (*this).named_pipe) };
-        match_socket!(socket, |s: NewSocket<SSL>| s
-            .on_writable(socket_from_named_pipe::<SSL>(pipe)));
+        let this = unsafe { &*this };
+        match_socket!(this, |s| NewSocket::dispatch_writable(s));
     }
 
     fn on_error(this: *mut Self, err: &SysError) {
         // SAFETY: see `on_open`.
-        let (is_open, socket) = unsafe { ((*this).is_open, (*this).socket.clone()) };
-        if is_open {
-            match_socket!(socket, |s: NewSocket<SSL>| {
-                // SAFETY: `this` is live; `global_this` is disjoint from the caller's
-                // `&mut named_pipe` and the borrow ends before `handle_error` runs JS.
-                let js_err = err.to_js(unsafe { &(*this).global_this });
-                s.handle_error(js_err)
+        let context = unsafe { &*this };
+        if context.is_open {
+            match_socket!(context, |s| if let Some(owner) = s.owner().cloned() {
+                fold(owner.handle_error(err.to_js(&context.global_this)));
             });
         } else {
-            Self::fail_connect(this, err.errno as i32);
+            context.fail_connect(err.errno as i32);
         }
     }
 
     /// `connectError` is the socket's last event: a later `on_close` of the pipe finds no socket.
-    fn fail_connect(this: *mut Self, errno: i32) {
-        // SAFETY: see `on_open`. Taken before `connectError` runs JS, which may
-        // connect the same socket again through a new context.
-        crate::dispatch::fold(match unsafe { (*this).socket.take() } {
-            Some(OwnedSocket::Tls(s)) => s.handle_connect_error(errno, 0),
-            Some(OwnedSocket::Tcp(s)) => s.handle_connect_error(errno, 0),
-            None => Ok(()),
+    fn fail_connect(&self, errno: i32) {
+        // Taken before `connectError` runs JS, which may connect the same socket again through a new context.
+        match_socket!(self, |s| if let Some(owner) = s.owner().take() {
+            fold(owner.handle_connect_error(errno, 0));
         });
     }
 
     fn on_timeout(this: *mut Self) {
         // SAFETY: see `on_open`.
-        let (socket, pipe) = unsafe { ((*this).socket.clone(), &raw mut (*this).named_pipe) };
-        match_socket!(socket, |s: NewSocket<SSL>| s
-            .on_timeout(socket_from_named_pipe::<SSL>(pipe)));
+        let this = unsafe { &*this };
+        match_socket!(this, |s| if let Some(owner) = s.owner().cloned() {
+            fold(owner.on_timeout());
+        });
     }
 
     fn on_close(this: *mut Self) {
         // SAFETY: see `on_open`.
-        let (_self_ref, socket, pipe) = unsafe {
-            let pipe = &raw mut (*this).named_pipe;
-            ((*this).self_ref.take(), (*this).socket.take(), pipe)
-        };
-        crate::dispatch::fold(match socket {
-            Some(OwnedSocket::Tls(s)) => s.on_close(socket_from_named_pipe(pipe), 0, None),
-            Some(OwnedSocket::Tcp(s)) => s.on_close(socket_from_named_pipe(pipe), 0, None),
-            None => Ok(()),
+        let this = unsafe { &*this };
+        let _self_ref = this.self_ref.take();
+        match_socket!(this, |s| if let Some(owner) = s.owner().take() {
+            fold(owner.on_close(s.socket(), 0));
         });
-    }
-
-    /// # Safety
-    /// `this` is the live queued pointer; the call may free it.
-    pub(crate) unsafe fn run_event(this: *mut Self) {
-        // SAFETY: called from the `task_tag::WindowsNamedPipeContext` dispatch
-        // arm; `this` is the live ctx pointer registered in create()
-        match unsafe { (*this).task_event } {
-            EventState::Deinit => {
-                // SAFETY: `this` was allocated via heap::alloc in create(); refcount hit zero
-                // and this deferred task is the sole remaining owner. Drop runs field destructors.
-                drop(unsafe { bun_core::heap::take(this) });
-            }
-            EventState::None => panic!("Invalid event state"),
-        }
     }
 
     fn fail_open(self: &RefPtr<Self>) {
         let _self_ref = self.self_ref.take();
-        Self::fail_connect(self.as_ptr(), SystemErrno::ENOENT as i32);
+        self.fail_connect(SystemErrno::ENOENT as i32);
     }
 
     pub(crate) fn create(cx: &bun_jsc::JsThread<'_>, socket: OwnedSocket) -> RefPtr<Self> {
@@ -284,10 +230,7 @@ impl WindowsNamedPipeContext {
 
         // named_pipe owns the pipe (PipeWriter owns the pipe and will close and deinit it)
         // Non-capturing closures coerce to `fn(*mut c_void, …)`; each casts the
-        // erased ctx ptr back to `*mut Self` and forwards it RAW — the callee
-        // must not form `&mut Self` (see the doc-comment on the `on_*` block
-        // above for the Stacked-Borrows constraint vs the caller's
-        // `&mut WindowsNamedPipe`).
+        // erased ctx ptr back to `*mut Self`.
         let handlers = NamedPipeHandlers {
             ctx: this.cast::<c_void>(),
             on_open: |p| Self::on_open(p.cast::<Self>()),
@@ -311,11 +254,10 @@ impl WindowsNamedPipeContext {
                 WindowsNamedPipeContext {
                     ref_count: Cell::new(1),
                     self_ref: Cell::new(None),
-                    socket: Some(socket),
+                    socket,
                     named_pipe,
                     vm,
                     global_this,
-                    task_event: EventState::None,
                     is_open: false,
                     abort_handle: bun_jsc::AbortHandle::for_owner::<WindowsNamedPipeContext>(),
                 },
@@ -362,22 +304,23 @@ impl WindowsNamedPipeContext {
         ssl_config: Option<SSLConfig>,
         owned_ctx: Option<boringssl::OwnedSslCtx>,
         socket: OwnedSocket,
-    ) -> Result<*mut WindowsNamedPipe, crate::Error> {
+    ) {
         // TODO: reuse the same context for multiple connections when possibles
 
         let this = WindowsNamedPipeContext::create(cx, socket);
         let named_pipe = &this.named_pipe;
 
-        if path[path.len() - 1] == 0 {
+        let connecting = if path[path.len() - 1] == 0 {
             // is already null terminated
             let slice_z = ZStr::from_slice_with_nul(path);
             named_pipe.connect(slice_z, ssl_config, owned_ctx)
         } else {
             named_pipe.connect(&bun_paths::Path::from(path), ssl_config, owned_ctx)
+        };
+        if connecting.is_err() {
+            return this.fail_open();
         }
-        .inspect_err(|_| this.fail_open())?;
-
-        Ok(this.named_pipe.root.get())
+        match_socket!(&this, |s| s.attach());
     }
 }
 
@@ -390,14 +333,10 @@ impl Drop for WindowsNamedPipeContext {
 
 impl bun_event_loop::Taskable for WindowsNamedPipeContext {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::WindowsNamedPipeContext;
-    /// A `Deinit` hop (refcount already zero) that will not run: `this` is the
-    /// heap context, freed by nobody else — do what the hop does, script-free.
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract.
-        unsafe { Self::run_event(this) }
-    }
+    type Payload = AliasableBox<Self>;
+    fn release_unrun(_: Self::Payload) {}
     /// A socket's own hop; its handlers carry their context.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }

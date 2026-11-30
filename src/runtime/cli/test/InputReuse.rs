@@ -10,12 +10,15 @@
 //! run, however many records list it. `explain` says why each other file runs. `check` runs every
 //! file anyway and fails the run when a file whose record held ends with other counts than its
 //! record has: a miss of the records, found in one run. `list` validates, says for each file whether
-//! it would run and why, and exits without running any.
+//! it would run and why, and exits without running any. `sample=N` reuses, except that about one in
+//! N of the files whose record held runs and is compared as under `check`, picked by a hash of
+//! `BUN_TEST_INPUT_SAMPLE_KEY` and the file's path, so a key that changes every run turns the sample.
 //!
 //! Records are states in the store of the record directory (`bun_jsc::test_input_store`); a file
 //! has up to a few, and the newest one whose inputs hold on the current tree decides.
 
 use bun_collections::HashMap;
+use core::num::NonZeroU32;
 use std::io::Write as _;
 
 use bun_core::{Global, env, pretty_error};
@@ -442,7 +445,7 @@ pub(crate) fn mode(ctx: &ContextData) -> Option<Mode> {
             None => {
                 // A mistyped off switch must not skip files.
                 pretty_error!(
-                    "<r><red>error<r><d>:<r> BUN_TEST_INPUT_REUSE={} is not one of 1, true, explain, check, list, or 0, false, no, off\n",
+                    "<r><red>error<r><d>:<r> BUN_TEST_INPUT_REUSE={} is not one of 1, true, explain, check, list, sample=N, or 0, false, no, off\n",
                     bstr::BStr::new(other)
                 );
                 bun_core::Output::flush();
@@ -485,7 +488,8 @@ thread_local! {
 
 /// With a reuse `mode`, moves the files to run to the front of `files` and returns how many there
 /// are, with the files whose record holds. `None` when reuse is off. Under `check`, every file runs
-/// and none is returned as reused; [`finish_run`] compares them after the run.
+/// and none is returned as reused; [`finish_run`] compares them after the run. Under `sample`, so
+/// do the files [`sampled`] picks.
 ///
 /// `BUN_TEST_INPUT_REUSE_REPORT=<path>` writes one JSON line per file: whether its record held, and
 /// if not, why (`why`, and `detail` when there is one).
@@ -508,6 +512,20 @@ pub(crate) fn take_reusable(
             "<r><yellow>warn<r><d>:<r> --reuse needs a record directory and --isolate; every file runs\n"
         );
         return None;
+    };
+    let sample = match mode {
+        Mode::Sample(count) => {
+            let Some(key) = bun_core::env_var::BUN_TEST_INPUT_SAMPLE_KEY.get_not_empty() else {
+                // Without a key every run would check the same files.
+                pretty_error!(
+                    "<r><red>error<r><d>:<r> --reuse=sample needs BUN_TEST_INPUT_SAMPLE_KEY, such as the commit under test, to pick the files it checks\n"
+                );
+                bun_core::Output::flush();
+                Global::exit(1);
+            };
+            Some((bun_wyhash::hash(key), count))
+        }
+        _ => None,
     };
     let run_started = now_ns();
     let loading = std::time::Instant::now();
@@ -557,7 +575,9 @@ pub(crate) fn take_reusable(
                             todo: outcome[3],
                             expectations: outcome[4],
                         });
-                    } else if mode == Mode::Check {
+                    } else if mode == Mode::Check
+                        || sample.is_some_and(|(key, count)| sampled(vm, key, count, file))
+                    {
                         checking.push(WouldReuse {
                             file,
                             recorded: outcome,
@@ -622,7 +642,8 @@ pub(crate) fn take_reusable(
             }
         );
     }
-    if mode != Mode::Reuse {
+    // Under `sample`, the summary and the check say what was reused and what was checked.
+    if mode != Mode::Reuse && sample.is_none() {
         pretty_error!(
             "<r><d>reuse: {} of {} files {}; {} paths hashed, {} questions asked, {} looks repeated, in {} ms<r>\n",
             held,
@@ -659,7 +680,7 @@ pub(crate) fn take_reusable(
         bun_core::Output::flush();
         Global::exit(0);
     }
-    if mode == Mode::Check {
+    if mode == Mode::Check || sample.is_some() {
         CHECKING.with_borrow_mut(|it| *it = Some((checking, run_started)));
     }
     Some((kept, reused))
@@ -758,6 +779,14 @@ pub(crate) fn finish_run(vm: &VirtualMachine) -> Option<usize> {
         );
     }
     finish_check(vm, dir)
+}
+
+/// Under `sample`, whether a file whose record holds runs anyway, to check it: about one in `count`
+/// does, by a hash of the key and the file's path as records write it, so another checkout with the
+/// same key picks the same files and another key picks others.
+fn sampled(vm: &VirtualMachine, key: u64, count: NonZeroU32, file: Interned) -> bool {
+    recorder::written_path(vm, file.as_bytes())
+        .is_some_and(|path| bun_wyhash::Wyhash::hash(key, &path) % u64::from(count.get()) == 0)
 }
 
 fn now_ns() -> u64 {

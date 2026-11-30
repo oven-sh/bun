@@ -7,6 +7,7 @@
 
 use crate::schema::api;
 use bun_collections::ArrayHashMap;
+use core::num::NonZeroU32;
 
 use crate::bundle_enums;
 use crate::code_coverage_options::CodeCoverageOptions;
@@ -568,6 +569,8 @@ pub enum TestReuse {
     Check,
     /// Say for each file whether it would run and why, and run none.
     List,
+    /// Skip them, except about one in N, which run as under `Check`. `BUN_TEST_INPUT_SAMPLE_KEY` picks which.
+    Sample(NonZeroU32),
 }
 
 impl TestReuse {
@@ -578,7 +581,11 @@ impl TestReuse {
             b"explain" => Some(Self::Explain),
             b"check" => Some(Self::Check),
             b"list" => Some(Self::List),
-            _ => None,
+            _ => {
+                let count = name.strip_prefix(b"sample=")?;
+                let count = bun_core::strings::parse_int::<u32>(count, 10).ok()?;
+                Some(Self::Sample(NonZeroU32::new(count)?))
+            }
         }
     }
 }

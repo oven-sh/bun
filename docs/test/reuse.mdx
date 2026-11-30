@@ -26,7 +26,7 @@ To turn it on for every run, set `reuse` in `bunfig.toml`. The `--reuse` flag ov
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
-reuse = true # or "explain", "check", "list"
+reuse = true # or "explain", "check", "list", "sample=10"
 ```
 
 ## What a record holds
@@ -60,14 +60,21 @@ A run that collects coverage or uses `--aot` neither records nor reuses.
 
 ## Modes
 
-| Flag              | What it does                                                                                                  |
-| ----------------- | ------------------------------------------------------------------------------------------------------------- |
-| `--reuse`         | Skips the files whose record holds, and records the others.                                                   |
-| `--reuse=explain` | The same, and prints why each other file runs, such as `reuse: a.test.ts runs: changed src/a.ts`.             |
-| `--reuse=check`   | Runs every file. The run fails when a file whose record held ends with other pass, fail, skip or todo counts. |
-| `--reuse=list`    | Prints for each file whether it would be reused or why it runs, and runs no file.                             |
+| Flag               | What it does                                                                                                  |
+| ------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `--reuse`          | Skips the files whose record holds, and records the others.                                                   |
+| `--reuse=explain`  | The same, and prints why each other file runs, such as `reuse: a.test.ts runs: changed src/a.ts`.             |
+| `--reuse=check`    | Runs every file. The run fails when a file whose record held ends with other pass, fail, skip or todo counts. |
+| `--reuse=list`     | Prints for each file whether it would be reused or why it runs, and runs no file.                             |
+| `--reuse=sample=N` | Skips the files whose record holds, except about 1 in N, which run and are compared as under `--reuse=check`. |
 
 `--reuse=check` tells you whether reuse would have skipped a file that now behaves differently. A different number of `expect()` calls alone gets one dimmed line, and the run does not fail.
+
+`--reuse=sample=N` checks part of the records on every run, for about 1/N of what `--reuse=check` costs. Bun picks the files from a hash of `BUN_TEST_INPUT_SAMPLE_KEY` and each file's path, so the same key picks the same files in any checkout. Set the key to something that changes on every run, such as the commit under test, and each run checks other files:
+
+```sh terminal icon="terminal"
+BUN_TEST_INPUT_SAMPLE_KEY=$GITHUB_SHA bun test --reuse=sample=10
+```
 
 ## Environment variables
 
@@ -76,8 +83,9 @@ These variables work with or without `--reuse`. `BUN_TEST_INPUT_RECORD_DIR` and 
 | Variable                             | Effect                                                                                                                                            |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `BUN_TEST_INPUT_RECORD_DIR=<dir>`    | Records into `<dir>` instead of the default store. With `--isolate` and without `--reuse`, Bun records and skips no file.                         |
-| `BUN_TEST_INPUT_REUSE=<mode>`        | The mode: `1`, `true`, `explain`, `check` or `list`. `0`, `false`, `no` and `off` turn reuse off and keep recording. Any other value is an error. |
+| `BUN_TEST_INPUT_REUSE=<mode>`        | The mode: `1`, `true`, `explain`, `check`, `list` or `sample=N`. `0`, `false`, `no` and `off` turn it off and go on recording. Others are errors. |
 | `BUN_TEST_INPUT_REUSE_REPORT=<file>` | Writes one JSON line per file that says whether its record held, and why not.                                                                     |
+| `BUN_TEST_INPUT_SAMPLE_KEY=<text>`   | Picks the files `--reuse=sample=N` checks. Use a value that changes on every run, such as the commit under test.                                  |
 | `BUN_TEST_INPUT_RECORD_SALT=<text>`  | Adds `<text>` to the fingerprint. Use it for what you know changes outcomes, such as the version of a database.                                   |
 | `BUN_TEST_INPUT_RECORD_ENV=<A,B>`    | Adds the values of these environment variables to the fingerprint.                                                                                |
 | `BUN_TEST_INPUT_RECORD_ROOT=<dir>`   | The record root, resolved against the working directory. It must be the working directory or a directory above it.                                |

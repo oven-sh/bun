@@ -55,10 +55,12 @@ new!(pub BUN_BYTECODE_ORDER_NAMES_OUT: string, "BUN_BYTECODE_ORDER_NAMES_OUT", {
 new!(pub BUN_BYTECODE_ORDER_OUT: string, "BUN_BYTECODE_ORDER_OUT", {});
 // `bun test --isolate` writes one record of its inputs per test file into this directory. Overrides the default directory of `--reuse`.
 new!(pub BUN_TEST_INPUT_RECORD_DIR: string, "BUN_TEST_INPUT_RECORD_DIR", {});
-// With a record directory, overriding the mode of `--reuse`: "1" skips test files whose record still holds and counts them as it says; "explain" also says why each other file runs; "check" runs every file and fails when one whose record held has other counts; "list" says which would run and runs none; "0" turns reuse off.
+// With a record directory, overriding the mode of `--reuse`: "1" skips test files whose record still holds and counts them as it says; "explain" also says why each other file runs; "check" runs every file and fails when one whose record held has other counts; "list" says which would run and runs none; "sample=N" skips them but runs about 1 in N to check it; "0" turns reuse off.
 new!(pub BUN_TEST_INPUT_REUSE: string, "BUN_TEST_INPUT_REUSE", {});
 // With BUN_TEST_INPUT_REUSE: a file to write one JSON line per test file to, saying whether its record held and why not.
 new!(pub BUN_TEST_INPUT_REUSE_REPORT: string, "BUN_TEST_INPUT_REUSE_REPORT", {});
+// With `--reuse=sample=N`: what picks the files whose record held that run to check it, such as the commit under test.
+new!(pub BUN_TEST_INPUT_SAMPLE_KEY: string, "BUN_TEST_INPUT_SAMPLE_KEY", {});
 // Part of the fingerprint of every record, for what the caller knows changes outcomes, such as the version of a database.
 new!(pub BUN_TEST_INPUT_RECORD_SALT: string, "BUN_TEST_INPUT_RECORD_SALT", {});
 // With a record directory: "1" also writes each record as JSON beside the store, to read.

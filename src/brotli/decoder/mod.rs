@@ -529,14 +529,14 @@ impl Decoder {
         /// The caller does not seem to take output before the end.
         const PILED_UP: usize = 256 * 1024;
         let max_len = max_len.max(out.len());
-        let mut has_memory = true;
         if matches!(self.state, State::StreamHeader) && self.bits.count() == 0 {
             let (whole_input, len) = (*input, out.len());
             match self.begin_in(input, out, max_len) {
                 Ok(DecodeStatus::Finished) => return Ok(DecodeStatus::Finished),
                 Ok(status) => {
-                    has_memory = self.ring.go_on_after(out, self.whole_window).is_ok();
-                    if has_memory && status == DecodeStatus::NeedsInput {
+                    if self.ring.go_on_after(out, self.whole_window).is_err() {
+                        self.state = State::Failed(DecodeError::AllocRingBuffer2);
+                    } else if status == DecodeStatus::NeedsInput {
                         return Ok(status);
                     }
                 }
@@ -549,6 +549,7 @@ impl Decoder {
             }
         }
         let announced = match self.state {
+            State::Failed(error) => return Err(error),
             State::Metadata => 0,
             _ => self.remaining.max(0) as usize,
         };
@@ -561,7 +562,7 @@ impl Decoder {
             wanted = wanted.max(if limit_moves { all } else { all.min(room) });
         }
         let mut reserves = |more| out.try_reserve(more).is_ok();
-        if !has_memory || !(reserves(wanted) || reserves(MIN_ROOM.min(room))) {
+        if !(reserves(wanted) || reserves(MIN_ROOM.min(room))) {
             self.state = State::Failed(DecodeError::AllocRingBuffer2);
         }
         append_with(out, room, |output| self.decompress(input, output))

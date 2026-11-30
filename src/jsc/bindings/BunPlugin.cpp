@@ -6364,8 +6364,11 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     }
 
 #if ENABLE(AOT)
-    if (globalObject->vm().hasCompiledCode())
+    if (globalObject->vm().hasCompiledCode()) {
         JSC::AOT::evictLoadedModules(globalObject);
+        if (auto file = Bun::isBunTest && JSC::AOT::hasRequestedPreload(globalObject) ? Bun::compiledModuleForPath(specifier) : std::nullopt)
+            JSC::AOT::takeFromPreloadHook(globalObject, *file);
+    }
 #endif
     LoadedModule loaded = findLoadedModule(globalObject, specifierString);
     RETURN_IF_EXCEPTION(scope, {});
@@ -6389,6 +6392,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         Bun::recordRepeatedFileRun(globalObject, specifier, "it was mocked while the factory of the mock of a preload ran"_s);
     if (auto file = vm.hasCompiledCode() && Bun::isBunTest && !mock->isFromPreload ? Bun::compiledModuleForPath(specifier) : std::nullopt) {
         JSC::AOT::keepFileLetGoAtUnmock(globalObject, *file);
+        JSC::AOT::tellIfFileRanAgainBehindUnmock(globalObject, *file);
         JSC::AOT::tellIfMockedBelowImport(globalObject, *file, Bun::compiledModuleForPath(callerPath(vm, callframe)));
     }
     if (auto module = vm.hasCompiledCode() && previous ? Bun::findMockedModule(specifier) : std::nullopt)
@@ -7409,6 +7413,9 @@ static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* lexicalGlobalObject, JSC:
         if (auto file = vm.hasCompiledCode() && Bun::isBunTest ? Bun::compiledModuleForPath(specifier.key) : std::nullopt)
             JSC::AOT::tellIfMockedBelowImport(globalObject, *file, Bun::compiledModuleForPath(callerPath(vm, callframe)));
         auto setAside = commonJSFileOfPreloadSetAside(globalObject, mock, specifier.key);
+        // In `bun test` a require() beside an async factory runs the file again.
+        JSObject* factory = mock->factory.get() ? mock->factory.get().getObject() : nullptr;
+        bool isSettled = mock->state == JSModuleMock::State::Settled && !mock->momentOfPendingPatch && (!factory || factory->getPrototypeDirect() != globalObject->asyncFunctionStructure()->storedPrototype());
 #endif
         unmockModule(globalObject, mock, specifier.key);
         RETURN_IF_EXCEPTION(scope, {});
@@ -7417,7 +7424,9 @@ static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* lexicalGlobalObject, JSC:
         didEndMockOverPreload(globalObject, mock, specifier.key);
         RETURN_IF_EXCEPTION(scope, {});
         if (setAside)
-            JSC::AOT::letGoUntilEndOfTestFile(globalObject, *setAside);
+            JSC::AOT::letGoUntilEndOfTestFile(globalObject, *setAside, isSettled);
+        else if (auto file = vm.hasCompiledCode() && Bun::isBunTest && JSMock__isInPreload(globalObject) ? Bun::compiledModuleForPath(specifier.key) : std::nullopt)
+            JSC::AOT::tellIfRequirerWasKept(globalObject, *file);
 #endif
     }
     return JSValue::encode(returned);
@@ -7663,6 +7672,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue resetModules(JSC::JSGlobalOb
                 mock->lostCommonJSExportsToReset = true;
         }
     }
+    if (vm.hasCompiledCode())
+        JSC::AOT::releaseFilesKeptForPreloadHooks(globalObject, evict.exceptPackages);
     Bun::willResetModules(globalObject, callFactoriesAgain ? "jest.resetModules()"_s : "vi.resetModules()"_s, evict.exceptPackages);
     RETURN_IF_EXCEPTION(scope, {});
     globalObject->onLoadPlugins.compiledImportersLinkedBeforeMocks.removeAllMatching([&](const auto& linked) { return !evict.exceptPackages || !isInNodeModules(linked.importer); });

@@ -265,7 +265,7 @@ fn detect(input: View<'_>) -> Fallible<Format> {
         len = 128 * TAR_BLOCK_LEN as u64;
     }
     let first = input.read_up_to(skipped, TAR_BLOCK_LEN as u64, &mut buffer)?;
-    let starts_like_zip = skipped == 0 && first.starts_with(b"PK\x03\x04");
+    let starts_like_zip = first.starts_with(b"PK\x03\x04");
     let unrecognized = match bun_archive::open_memory(first, tar::Dialect::General) {
         Err(error @ tar::Error::UnrecognizedFormat) if !tar::gzip::starts_like_header(first) => {
             error
@@ -273,19 +273,20 @@ fn detect(input: View<'_>) -> Fallible<Format> {
         _ if starts_like_zip => return Err(Failure::TarOrZip),
         _ => return Ok(Format::Tar),
     };
-    if starts_like_zip {
-        return Ok(Format::Zip);
-    }
-    match zip::is_embedded(input) {
-        Err(Failure::Zip(error)) if error.problem == bun_zip::Problem::NoEnd => match skipped {
-            0 => Err(unrecognized.into()),
-            _ => Ok(Format::Tar),
-        },
+    let is_embedded = match starts_like_zip {
+        true => Ok(false),
+        false => zip::is_embedded(input),
+    };
+    // One that is embedded can be the last file of a damaged tarball.
+    match is_embedded {
         // Zeros end a tarball.
-        Ok(_) | Err(Failure::Zip(_)) if skipped != 0 => Err(Failure::TarOrZip),
+        Ok(false) if skipped != 0 => Err(Failure::TarOrZip),
         Ok(false) => Ok(Format::Zip),
-        // It can be the last file of a damaged tarball.
+        Ok(true) | Err(Failure::Zip(_)) if skipped != 0 => Ok(Format::Tar),
         Ok(true) => Err(unrecognized.into()),
+        Err(Failure::Zip(error)) if error.problem == bun_zip::Problem::NoEnd => {
+            Err(unrecognized.into())
+        }
         Err(error) => Err(error),
     }
 }

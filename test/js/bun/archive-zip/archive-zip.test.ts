@@ -1159,6 +1159,12 @@ describe.concurrent("the format of existing data", () => {
     }
   });
 
+  test("is tar for a damaged tarball behind zeros that has a zip archive in it", async () => {
+    const outer = await new Bun.Archive({ empty: "", "inner.zip": zipped }).bytes();
+    const files = await new Bun.Archive(Buffer.concat([Buffer.alloc(512), outer.with(0, 1)])).files();
+    expect([...files.keys()]).toEqual(["inner.zip"]);
+  });
+
   test("is the outer one for a zip archive that has another in it", async () => {
     const cutOff = build([{ name: "a" }], Buffer.alloc(200, "c")).subarray(0, -200);
     for (const inner of [zipped, cutOff]) {

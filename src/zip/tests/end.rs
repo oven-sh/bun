@@ -73,6 +73,14 @@ fn record_in_the_comment_is_not_passed_over_if_it_can_be_followed() {
         let bytes = commented(&named("a"), &record);
         assert_eq!(names(&bytes), Err(Problem::DirectoryDoesNotFit));
     }
+    for (len, offset, expected) in [
+        (46, 1000, Err(Problem::MultiDisk)),
+        (1000, 0, Err(Problem::MultiDisk)),
+        (1000, 1000, ok("a")),
+    ] {
+        let without_zeros = patched(&end(1, len, offset, b""), 18, &bytes![1u16, 1u16]);
+        assert_eq!(names(&commented(&named("a"), &without_zeros)), expected);
+    }
     let with_locator = bytes![locator(1000), end(1, 1000, 1000, b"")];
     let bytes = commented(&named("a"), &with_locator);
     assert_eq!(names(&bytes), Err(Problem::DirectoryDoesNotFit));
@@ -439,6 +447,7 @@ fn locator_that_leads_to_another_record() {
     let second = |offset| commented(&bytes![other, locator(offset)]);
     assert_eq!(names(&second(wide.len() as u64)), AMBIGUOUS);
     assert_eq!(names(&second(wide.len() as u64 + 1)), ok("a"));
+    assert_eq!(names(&commented(&locator(0)[..19])), ok("a"));
 
     let start = Raw::stored("a", "").local_header().len() as u64;
     let stored = |offset| archive(&[Raw::stored("a", bytes![other, locator(offset)])]);

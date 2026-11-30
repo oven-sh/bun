@@ -81,9 +81,15 @@ pub(crate) struct FSWatcher {
     /// Path events `PathWatcher::emit` forwarded to this watcher. The watcher thread counts.
     #[cfg(not(windows))]
     forwarded: AtomicU64,
-    /// The `forwarded` of the newest batch that started on the JS thread.
+    /// The `forwarded` up to which the listener, or the consumer of a listener that queues, got the events.
     #[cfg(not(windows))]
     started: AtomicU64,
+    /// The `forwarded` of the newest batch that ran. JS thread.
+    #[cfg(not(windows))]
+    ran: Cell<u64>,
+    /// `fs.promises.watch`: the listener queues, and `consumed()` says when its consumer took the events.
+    #[cfg(not(windows))]
+    listener_queues: bool,
 
     /// Armed until `detach()`: the watcher closes with the context that started it.
     abort_handle: bun_jsc::AbortHandle,
@@ -153,7 +159,10 @@ impl FSWatchTaskPosix {
     /// JS thread: deliver each batched event to the listener.
     pub(crate) fn run(&mut self) -> JsResult<()> {
         // Before the first listener call: a later record must not fold into an event of this batch.
-        self.ctx.started.fetch_max(self.forwarded, Ordering::SeqCst);
+        self.ctx.ran.set(self.ctx.ran.get().max(self.forwarded));
+        if !self.ctx.listener_queues {
+            self.ctx.consumed();
+        }
         for event in self.events.as_slice() {
             let emitted = match event {
                 Event::Rename(file_path) => self.ctx.emit::<{ EventType::Rename }>(file_path),
@@ -491,6 +500,8 @@ pub(crate) struct Arguments<'a> {
     pub(crate) recursive: bool,
     pub(crate) encoding: Encoding,
     pub(crate) verbose: bool,
+    #[cfg(not(windows))]
+    pub(crate) listener_queues: bool,
 }
 
 impl<'a> Arguments<'a> {
@@ -585,6 +596,8 @@ impl<'a> Arguments<'a> {
                 .global()
                 .throw_invalid_arguments(format_args!("Expected \"listener\" callback")));
         }
+        #[cfg(not(windows))]
+        let listener_queues = arguments.next_eat().is_some_and(JSValue::to_boolean);
 
         Ok(Arguments {
             path,
@@ -596,6 +609,8 @@ impl<'a> Arguments<'a> {
             recursive,
             encoding,
             verbose,
+            #[cfg(not(windows))]
+            listener_queues,
         })
     }
 
@@ -789,6 +804,11 @@ fn emit_js<const EVENT_TYPE: EventType>(
 }
 
 impl FSWatcher {
+    pub(crate) fn consumed(&self) {
+        #[cfg(not(windows))]
+        self.started.fetch_max(self.ran.get(), Ordering::SeqCst);
+    }
+
     pub(crate) fn r#ref(&self) {
         if !self.closed.get() && !self.persistent.get() {
             self.persistent.set(true);
@@ -919,6 +939,10 @@ impl FSWatcher {
             forwarded: AtomicU64::new(0),
             #[cfg(not(windows))]
             started: AtomicU64::new(0),
+            #[cfg(not(windows))]
+            ran: Cell::new(0),
+            #[cfg(not(windows))]
+            listener_queues: args.listener_queues,
             mutex: Mutex::default(),
             signal: JsCell::new(args.signal),
             persistent: Cell::new(args.persistent),

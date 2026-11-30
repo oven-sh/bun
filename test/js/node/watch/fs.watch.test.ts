@@ -646,29 +646,58 @@ describe("fs.watch", () => {
       expect(names).toEqual(["a", "b"]);
     });
 
+    // Does each step, and waits until the listener of the iterator got its event.
+    async function stepsForIterator(steps: (() => void)[]) {
+      for (const step of steps) {
+        // A rule that goes by the clock does not fold these.
+        pause();
+        step();
+        await order.delivered();
+      }
+    }
+    const take = async (iterator: AsyncIterator<{ eventType: string; filename: unknown }>, count: number) => {
+      const events: string[] = [];
+      while (events.length < count) {
+        const { value } = await iterator.next();
+        events.push(`${value.eventType} ${value.filename}`);
+      }
+      return events;
+    };
+
     test.each(["utf8", "buffer"] as const)(
-      "fs.promises.watch does not queue a 'change' that repeats the newest event in its queue (%s)",
+      "fs.promises.watch folds a repeat of an event that its iterator has not given out (%s)",
       async encoding => {
         using dir = tempDir("fs-promises-watch-repeat", { "t": "", "u": "" });
         const p = (name: string) => path.join(String(dir), name);
         const iterator = fs.promises.watch(String(dir), { encoding })[Symbol.asyncIterator]();
-        // The queue must not go through a method that a script can replace.
-        const equals = Buffer.prototype.equals;
-        Buffer.prototype.equals = () => false;
         try {
-          // The listener of the iterator gets each event before the next write.
-          for (const name of ["t", "t", "u"]) {
-            fs.appendFileSync(p(name), "x");
-            await order.delivered();
-          }
-          const given = [await iterator.next(), await iterator.next()];
-          expect(given.map(result => String(result.value?.filename))).toEqual(["t", "u"]);
+          await stepsForIterator([
+            () => fs.appendFileSync(p("t"), "x"),
+            () => fs.appendFileSync(p("t"), "x"),
+            () => touch(p("n")),
+            () => fs.unlinkSync(p("n")),
+            () => fs.appendFileSync(p("u"), "x"),
+          ]);
+          expect(await take(iterator, 3)).toEqual(["change t", "rename n", "change u"]);
         } finally {
-          Buffer.prototype.equals = equals;
           await iterator.return?.();
         }
       },
     );
+
+    test("fs.promises.watch gives a repeat of an event that its iterator gave out", async () => {
+      using dir = tempDir("fs-promises-watch-taken", { "t": "", "u": "" });
+      const p = (name: string) => path.join(String(dir), name);
+      const iterator = fs.promises.watch(String(dir))[Symbol.asyncIterator]();
+      try {
+        await stepsForIterator([() => fs.appendFileSync(p("t"), "x")]);
+        const first = await take(iterator, 1);
+        await stepsForIterator([() => fs.appendFileSync(p("t"), "x"), () => fs.appendFileSync(p("u"), "x")]);
+        expect([...first, ...(await take(iterator, 2))]).toEqual(["change t", "change t", "change u"]);
+      } finally {
+        await iterator.return?.();
+      }
+    });
 
     test("fs.promises.watch queues both 'rename' of a removed file", async () => {
       using dir = tempDir("fs-promises-watch-unlink", { "t": "" });

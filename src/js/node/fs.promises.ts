@@ -27,7 +27,6 @@ const kTransfer = Symbol("kTransfer");
 const kTransferList = Symbol("kTransferList");
 const kDeserialize = Symbol("kDeserialize");
 const kEmptyObject = ObjectFreeze(Object.create(null));
-const BufferPrototypeEquals = Buffer.prototype.equals;
 const kFlag = Symbol("kFlag");
 const kLocked = Symbol("kLocked");
 const kCloseSync = Symbol("kCloseSync");
@@ -90,33 +89,23 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     };
   }
 
-  // Only a named 'change' folds into the queue: the watcher sends other repeats on purpose.
-  let queuedChange: string | Buffer | undefined;
-  const watcher = fs.watch(filename, options || {}, (eventType, filename) => {
-    if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
-      return;
-    }
-    if (eventType === "change" && filename != null) {
-      if (queue.isNotEmpty() && queuedChange !== undefined) {
-        if (
-          typeof filename === "string"
-            ? filename === queuedChange
-            : typeof queuedChange !== "string" && BufferPrototypeEquals.$call(filename, queuedChange)
-        ) {
-          return;
-        }
+  // The watcher folds a repeat of an event until `consumed()` says that the iterator gave it out.
+  const watcher = fs.watch(
+    filename,
+    options || {},
+    (eventType, filename) => {
+      if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
+        return;
       }
-      queuedChange = filename;
-    } else {
-      queuedChange = undefined;
-    }
-    queue.push({ __proto__: null, eventType, filename });
-    if (nextEventResolve) {
-      const resolve = nextEventResolve;
-      nextEventResolve = null;
-      resolve();
-    }
-  });
+      queue.push({ __proto__: null, eventType, filename });
+      if (nextEventResolve) {
+        const resolve = nextEventResolve;
+        nextEventResolve = null;
+        resolve();
+      }
+    },
+    true,
+  );
 
   function onAbort() {
     watcher.close();
@@ -156,6 +145,7 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
                 removeAbortListener();
                 throw event.filename;
               }
+              if (queue.isEmpty()) watcher.consumed();
               return { value: event, done: false };
             }
             const { promise, resolve } = Promise.withResolvers<void>();

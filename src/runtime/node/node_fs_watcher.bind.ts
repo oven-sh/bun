@@ -10,5 +10,6 @@ export const FSWatcher = b.class({
     close: { capability: "js", rustName: "do_close" },
     ref: {},
     unref: {},
+    consumed: {},
   },
 });

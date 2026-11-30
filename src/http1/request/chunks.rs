@@ -26,7 +26,6 @@ impl RequestParser {
                     if self.body != Body::ChunkData || self.remaining != 2 {
                         continue;
                     }
-                    self.remaining = 0;
                     if let [b'\r', b'\n', rest @ ..] = *input {
                         (self.body, *input) = (Body::AfterTrailers, rest);
                         return Some(&[]);

@@ -699,7 +699,8 @@ describe.if(isPosix)("HTTP server reads the trailer section of a chunked request
    * server closes the connection, which the last request asks for with `Connection: close`.
    *
    * The server reads each segment separately. Once it has answered or hung up, the remaining segments
-   * aren't sent, so a server that answers before the end of the trailer section never gets to close.
+   * aren't sent and the client ends the connection. An answer before the end of the trailer section is
+   * then the only status.
    */
   async function exchange(segments: readonly string[]) {
     const seen: SeenRequest[] = [];
@@ -745,16 +746,19 @@ describe.if(isPosix)("HTTP server reads the trailer section of a chunked request
       },
     });
 
+    let sent = 0;
     for (const segment of segments) {
       if (received !== "" || closed) break;
       socket.write(segment);
       socket.flush();
+      sent++;
       // After the first tick the server has read the segment and written any response.
       // After the second, that response is in `received`.
       await clock.tick();
       await clock.tick();
     }
 
+    if (sent < segments.length) socket.end();
     await closedPromise;
     await Promise.all(handled);
 

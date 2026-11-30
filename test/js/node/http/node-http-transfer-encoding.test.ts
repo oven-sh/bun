@@ -827,7 +827,7 @@ test("insecureHTTPParser accepts a CTL byte in a trailer value like node", async
 // in trailers. llhttp runs trailers through the same header state machine and the
 // already-set F_CHUNKED collides, so node rejects both before the body completes.
 // `req.rawTrailers` keeps the first 199 fields. A framing field behind them is rejected too.
-const manyTrailers = "a: b\r\n".repeat(200);
+const manyTrailers = Buffer.alloc(200 * 6, "a: b\r\n").toString();
 for (const { field, value, code, before = "" } of [
   { field: "Content-Length", value: "5", code: "HPE_INVALID_CONTENT_LENGTH" },
   { field: "content-length", value: "5", code: "HPE_INVALID_CONTENT_LENGTH" },

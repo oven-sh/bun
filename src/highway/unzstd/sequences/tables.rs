@@ -255,6 +255,8 @@ impl Tables {
 
     /// For sequences that all have `code`.
     pub fn set_only(&mut self, codes: &Codes, code: usize) {
+        self.has_long_matches &= codes.kind != MATCH_LENGTH;
+        self.has_far_matches &= codes.kind != OFFSET;
         let (rows, address) = self.rows_for(codes.kind, 0);
         rows[0].write(codes.rows[code % CODES_MAX] | u64::from(address) << NEXT_SHIFT);
     }

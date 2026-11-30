@@ -3299,6 +3299,21 @@ it.concurrent("a package without a bin isn't installed again just to report that
   });
 });
 
+// `bun create <name>@<version>` is `bunx create-<name>@<version>`. What follows the name goes to its bin as it is.
+it.concurrent("bun create <template>@<version> runs that version of create-<template> with the arguments", async () => {
+  using registry = await localRegistry(
+    fixturePackage("create-thing", "1.0.0", "create-thing"),
+    fixturePackage("create-thing", "2.0.0", "create-thing"),
+  );
+  using box = sandbox(registry);
+
+  expect(await box.run(["thing@1", "app", "--template", "solid-ts"], { bunx: [bunExe(), "create"] })).toMatchObject({
+    stdout: "create-thing 1.0.0 app --template solid-ts\n",
+    exitCode: 0,
+    requests: ["/create-thing", "/create-thing/-/create-thing-1.0.0.tgz"],
+  });
+});
+
 describe("flags", () => {
   // Skipping a flag made the value of `--flag value` the package that is downloaded and run.
   it.concurrent.each([

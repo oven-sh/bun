@@ -6,7 +6,7 @@ use crate::engine::testing::ResultRecords;
 use crate::engine::{
     FunctionNameRecord, LayoutNameRecord, Position, SourceLocation, TextRange, Witness,
 };
-use crate::ir::ids::{ABSENT_WORD, ModuleId};
+use crate::ir::ids::{ABSENT_WORD, FunctionId, ModuleId};
 use crate::statistics::Statistics;
 
 pub(super) const PROGRAM: u32 = 0;
@@ -25,7 +25,12 @@ const DEPENDENCY_PATH: &[u8] = b"node_modules/b/b.js";
 const DEPENDENCY_TEXT: &[u8] = b"module.exports = {};\n";
 const RUNTIME_PATH: &[u8] = b"node:fs";
 
-const FUNCTIONS: [(u32, u32, &[u8]); 2] = [(0, PROGRAM, b"double"), (1, RUNTIME, b"readFile")];
+pub(super) const BODY_OF_PROGRAM: u32 = 2;
+const FUNCTIONS: [(u32, u32, &[u8]); 3] = [
+    (0, PROGRAM, b"double"),
+    (1, RUNTIME, b"readFile"),
+    (BODY_OF_PROGRAM, PROGRAM, b""),
+];
 const LAYOUTS: [(u32, &[u8]); 2] = [(0, b"Item"), (1, b"Order")];
 
 pub(super) fn location(module: u32, position: u32) -> SourceLocation {
@@ -52,11 +57,21 @@ fn source(path: &[u8], text: &[u8], origin: ModuleOrigin) -> Option<ModuleSource
 }
 
 fn texts() -> SourceTexts {
-    SourceTexts::new(vec![
+    let mut texts = SourceTexts::new(vec![
         source(PROGRAM_PATH, PROGRAM_TEXT, ModuleOrigin::Program),
         source(DEPENDENCY_PATH, DEPENDENCY_TEXT, ModuleOrigin::Dependency),
         source(RUNTIME_PATH, b"", ModuleOrigin::Runtime),
-    ])
+    ]);
+    texts.set_module_bodies(vec![Some(FunctionId::from_word(BODY_OF_PROGRAM))]);
+    let module = |module| Some(ModuleId::from_word(module));
+    let classes = [
+        (&b"Response"[..], module(RUNTIME)),
+        (b"Item", module(PROGRAM)),
+        (b"Window", None),
+        (b"", module(RUNTIME)),
+    ];
+    texts.set_runtime_classes(classes.into_iter());
+    texts
 }
 
 fn append_name(text: &mut Vec<u8>, name: &[u8]) -> TextRange {

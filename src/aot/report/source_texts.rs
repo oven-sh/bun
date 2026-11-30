@@ -2,12 +2,12 @@ use bun_core::strings;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::messages::Category;
 use bun_sema_driver::{self as driver, TextLocator};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::diagnostics::{SourcePosition, new_driver_diagnostic};
 use crate::engine::Position;
 use crate::ir::StringTable;
-use crate::ir::ids::{Id, ModuleId};
+use crate::ir::ids::{FunctionId, Id, ModuleId};
 use crate::load::read_file_bytes;
 use std::cell::UnsafeCell;
 use std::ops::Range;
@@ -193,6 +193,8 @@ pub struct SourceTexts {
     modules: Vec<Option<ModuleSource>>,
     function_sources: Arc<FunctionSources>,
     written_names: Vec<u8>,
+    module_bodies: Vec<Option<FunctionId>>,
+    runtime_classes: FxHashSet<Box<[u8]>>,
 }
 
 impl SourceTexts {
@@ -201,6 +203,8 @@ impl SourceTexts {
             modules,
             function_sources: Arc::default(),
             written_names: Vec::new(),
+            module_bodies: Vec::new(),
+            runtime_classes: FxHashSet::default(),
         }
     }
 
@@ -226,6 +230,40 @@ impl SourceTexts {
     pub fn written_names(&self) -> FxHashMap<&[u8], &[u8]> {
         let mut parts = strings::split(&self.written_names, b"\0");
         core::iter::from_fn(|| Some((parts.next()?, parts.next()?))).collect()
+    }
+
+    pub fn set_module_bodies(&mut self, bodies: Vec<Option<FunctionId>>) {
+        self.module_bodies = bodies;
+    }
+
+    /// The function that holds the top-level code of `module`.
+    pub fn module_body(&self, module: ModuleId) -> Option<FunctionId> {
+        *self.module_bodies.get(module.index())?
+    }
+
+    /// A name that the program or a package gives to a class too doesn't count.
+    pub fn set_runtime_classes<'a>(
+        &mut self,
+        classes: impl Iterator<Item = (&'a [u8], Option<ModuleId>)>,
+    ) {
+        let is_of_runtime = |module: Option<ModuleId>| {
+            module.is_some_and(|module| self.origin(module) == ModuleOrigin::Runtime)
+        };
+        let named = classes.filter(|&(name, _)| !name.is_empty());
+        let (of_runtime, others): (Vec<_>, Vec<_>) =
+            named.partition(|&(_, module)| is_of_runtime(module));
+        let mut names: FxHashSet<Box<[u8]>> = of_runtime
+            .into_iter()
+            .map(|(name, _)| name.into())
+            .collect();
+        for (name, _) in others {
+            names.remove(name);
+        }
+        self.runtime_classes = names;
+    }
+
+    pub fn is_runtime_class(&self, name: &[u8]) -> bool {
+        self.runtime_classes.contains(name)
     }
 
     pub fn get(&self, module: ModuleId) -> Option<&ModuleSource> {
@@ -288,6 +326,10 @@ impl<'t> ModuleLocator<'t> {
     pub fn has_text(&self, module: ModuleId) -> bool {
         let source = self.texts.get(module);
         source.and_then(ModuleSource::text).is_some()
+    }
+
+    pub fn line(&mut self, position: Position) -> Option<u32> {
+        Some(self.locator_of(position.module)?.line(position.offset))
     }
 
     pub fn line_and_column(&mut self, position: Position) -> Option<(u32, u32)> {

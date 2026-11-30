@@ -40,6 +40,8 @@ interface Wording {
 
 interface Cause extends Place, Wording {
   rank: number;
+  level: "warn" | "note";
+  runs: "in-loop" | "per-call" | "once";
   inDependency: boolean;
   source: string;
   why: string;
@@ -66,10 +68,11 @@ interface Report {
 const env = { ...bunEnv, NO_COLOR: "1" };
 const buildTimeout = 300_000;
 const maxShownCauses = 20;
+const heading = "These lines make your compiled program slower, worst first. It works the same either way.";
 const textAndJSON = ["--explain", "--explain=json"];
 const membersOfCause =
-  "rank reason file line column inDependency source message fix url why uses accesses dependencyAccesses calls " +
-  "operators inLoops withOtherCauses function types";
+  "rank level runs reason file line column inDependency source message fix url why uses accesses dependencyAccesses " +
+  "calls operators inLoops withOtherCauses function types";
 
 const pagePath = join(import.meta.dir, "..", "..", "docs", "compiler", "explain.mdx");
 const page = readFileSync(pagePath, "utf8").replaceAll("\r\n", "\n");
@@ -404,41 +407,29 @@ const check = (files: Files, ...flags: string[]) => run(files, "check", "--aot",
 const compile = (files: Files, ...flags: string[]) => run(files, "compile", "./main.ts", ...flags);
 
 const count = (number: number) => number.toLocaleString("en-US");
-const counted = (number: number, one: string, many: string) => `${count(number)} ${number === 1 ? one : many}`;
 const sum = (causes: Cause[], of: (cause: Cause) => number) => causes.reduce((total, cause) => total + of(cause), 0);
 const all = ({ byName, tested, free }: AccessCounts) => byName + tested + free;
 const untyped = ({ byName, tested }: AccessCounts) => byName + tested;
 const lineOf = ({ file, line }: Place) => `${file}:${line}`;
-const at = ({ file, line, column }: Place) => `   at ${file}:${line}:${column}`;
 
-function closingLine(label: string, accesses: AccessCounts) {
+function speedLine(whose: string, accesses: AccessCounts) {
   const tenths = Math.max(Math.floor((accesses.free * 1000) / all(accesses)), accesses.free > 0 ? 1 : 0);
-  const columns = `${count(accesses.free)} free, ${count(accesses.tested)} tested, ${count(accesses.byName)} by name`;
-  return `${label}${tenths / 10}% of property accesses are one load: ${columns} (${count(all(accesses))})`;
+  const shown = `(${count(accesses.free)} of ${count(all(accesses))})`;
+  return `${tenths / 10}% of property accesses in ${whose} run at full speed ${shown}.`;
 }
 
-const closingLines = ({ accesses, dependencyAccesses }: Numbers) => [
-  ...(all(dependencyAccesses) > 0 ? [closingLine("Dependencies: ", dependencyAccesses)] : []),
-  ...(all(accesses) > 0 ? [closingLine("", accesses)] : []),
+const speedLines = ({ accesses, dependencyAccesses }: Numbers) => [
+  ...(all(dependencyAccesses) > 0 ? [speedLine("packages", dependencyAccesses)] : []),
+  ...(all(accesses) > 0 ? [speedLine("your code", accesses)] : []),
 ];
 
-/** The lines of the text report that the JSON decides, in the order in which they are printed. */
-function linesDecidedBy(causes: Cause[]) {
-  if (causes.length === 0) return ["note: Every property access is typed. Nothing to fix."];
-  return [
-    `note: Untyped code works, but runs slower. ${counted(causes.length, "cause", "causes")}:`,
-    ...causes
-      .slice(0, maxShownCauses)
-      .flatMap(cause => [
-        `note: ${cause.rank}. ${cause.reason}: ${cause.message}`,
-        ...(cause.line > 0 ? [at(cause)] : []),
-        ...(cause.inLoops > 0
-          ? [`note: ${counted(cause.inLoops, "of these runs in a loop", "of these run in a loop")}`]
-          : []),
-        `note: fix: ${cause.fix}`,
-        `note: ${cause.url}`,
-      ]),
-  ];
+/** The last line tells the reader what to do next. */
+function nextStep(warnings: number, lines: string[]) {
+  if (warnings === 0) return expect.stringMatching(/^(No warnings\. |Nothing to fix\. )/);
+  if (warnings === 1) return "1 warning: it slows down a loop. Fix it, then run this again.";
+  const first = lines.find(line => line.startsWith("warn: "));
+  expect(first).toBeDefined();
+  return expect.stringMatching(new RegExp(`^${warnings} warnings: they slow down loops\\. Start with `));
 }
 
 /** An access has one cause, so together the entries count what is missing from 100%. */
@@ -452,13 +443,30 @@ function expectCountsToAgree({ lines, numbers, causes }: Report) {
     expect(operations).toBeGreaterThan(0);
     expect(cause.inLoops).toBeLessThanOrEqual(operations);
     if (cause.accesses > 0) expect(cause.inDependency).toBe(false);
-    expect(cause.url).toBe(`https://bun.com/docs/compiler/explain#${cause.reason}`);
-    expect(page).toContain(`\n### ${cause.reason}\n`);
+    expect(["warn", "note"]).toContain(cause.level);
+    expect(["in-loop", "per-call", "once"]).toContain(cause.runs);
+    expect(cause.level === "warn" ? "in-loop" : cause.runs).toBe(cause.runs);
+    const section = cause.url.replace("https://bun.com/docs/compiler/explain#", "");
+    expect(page).toContain(`\n### ${section}\n`);
   }
-  const decided = linesDecidedBy(causes);
-  expect(lines.filter(line => decided.includes(line))).toEqual(decided);
-  const closing = closingLines(numbers);
-  expect(lines.slice(lines.length - closing.length)).toEqual(closing);
+
+  // Every warning of the text is a warning of the JSON, and each entry that is shown links to the documentation.
+  const warnings = lines.filter(line => line.startsWith("warn: "));
+  const warned = causes.filter(cause => cause.level === "warn");
+  expect(warned.map(cause => `warn: ${cause.message}`)).toEqual(expect.arrayContaining(warnings));
+  const links = lines.filter(line => line.startsWith("docs: "));
+  const fixes = lines.filter(line => line.startsWith(" fix: "));
+  expect(fixes).toHaveLength(links.length);
+  for (const link of links) expect(causes.map(cause => `docs: ${cause.url}`)).toContain(link);
+  for (const fix of fixes) expect(causes.map(cause => ` fix: ${cause.fix}`)).toContain(fix);
+
+  // The closing lines come after the entries, and one of them counts what the text leaves out.
+  expect(lines.at(-1)).toEqual(nextStep(warnings.length, lines));
+  const lastEntry = lines.findLastIndex(line => line.startsWith("docs: "));
+  const closing = lines.slice(lastEntry + 1);
+  expect(closing.filter(line => line.includes("full speed"))).toEqual(speedLines(numbers));
+  expect(closing.filter(line => line.startsWith("Not shown: ")).length).toBeLessThan(2);
+  if (links.length > 0) expect(lines[0]).toBe(heading);
 }
 
 async function explain(files: Files) {
@@ -551,7 +559,10 @@ describe.concurrent("--explain", () => {
         const { lines, numbers, causes } = await explain(typed);
         expect(causes).toEqual([]);
         expect(numbers.accesses.free).toBeGreaterThan(0);
-        expect(lines.at(-1)).toStartWith("100% of property accesses are one load: ");
+        expect(lines).toEqual([
+          expect.stringMatching(/^100% of property accesses in your code run at full speed \(\d+ of \d+\)\.$/),
+          "Nothing to fix. The compiler found no slow code.",
+        ]);
       }),
     buildTimeout,
   );
@@ -596,10 +607,12 @@ describe.concurrent("--explain", () => {
         const isJSON = ({ texts }: { texts: string[] }) => texts[0]!.startsWith("{");
         expect([...new Set(logs.map(log => log.level))]).toEqual(["verbose"]);
         expect(logs.filter(isJSON).map(log => JSON.parse(log.texts[0]!))).toEqual([printed.numbers, ...printed.causes]);
+        // A log has one kind of note, so a label that the text prints in front of a note starts its text there.
         const notes = logs.filter(log => !isJSON(log)).flatMap(log => log.texts);
-        const text = notes.flatMap(note => linesOf(`note: ${note}`));
+        const text = notes.flatMap(note => linesOf(note));
         expect(text).not.toBeEmpty();
-        expect(printed.lines.filter(line => text.includes(line))).toEqual(text);
+        const printedAs = (note: string) => printed.lines.some(line => line.replace(/^\s*\S+: /, "") === note);
+        expect(text.filter(note => !printedAs(note.replace(/^(slow|also|fix|docs): /, "")))).toEqual([]);
       }),
     buildTimeout,
   );

@@ -21,7 +21,7 @@ fn is_about_load_by_unknown_name(record: &UserDiagnosticRecord) -> bool {
     )
 }
 
-pub(super) fn package_name_in(path: &[u8]) -> Option<&[u8]> {
+pub(crate) fn package_name_in(path: &[u8]) -> Option<&[u8]> {
     const FOLDER: &[u8] = b"node_modules/";
     let name = &path[strings::last_index_of(path, FOLDER)? + FOLDER.len()..];
     let parts = if name.starts_with(b"@") { 2 } else { 1 };

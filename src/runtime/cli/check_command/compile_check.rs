@@ -180,9 +180,7 @@ fn report_compile_check(
     if let Some(outcome) = outcome {
         let mut lines = Vec::new();
         report::write_lines(&outcome.report_messages, false, &mut lines);
-        let mut report_log = bun_ast::Log::init();
-        report::add_messages_to_log(outcome.report_messages, &mut report_log);
-        compile_command::print_report_log(report_log);
+        compile_command::print_report_messages(outcome.report_messages);
         lines.extend_from_slice(&outcome.summary);
         let _ = Output::error_writer().write_all(&lines);
     }

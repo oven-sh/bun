@@ -21,7 +21,7 @@ use bun_sema_driver::{self as driver, LoadedProgram, Locator};
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) use self::engine_records::package_with_slow_code;
+pub(crate) use self::engine_records::{package_name_in, package_with_slow_code};
 pub(crate) use self::front_end::{describe_first_fold_error, module_name, syntax_errors_of};
 use self::ignore_comments::IgnoreComment;
 pub(crate) use self::ignore_comments::IgnoreCommentOptions;

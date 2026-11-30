@@ -32,6 +32,15 @@ impl<'a> Names<'a> {
         self.function_record(function)?.module_id()
     }
 
+    pub(super) fn is_module_body(&self, function: FunctionId) -> bool {
+        let module = self.function_module(function);
+        module.and_then(|module| self.texts.module_body(module)) == Some(function)
+    }
+
+    pub(super) fn is_runtime_class(&self, name: &[u8]) -> bool {
+        self.texts.is_runtime_class(name)
+    }
+
     pub(super) fn layout_name(&self, layout: LayoutId) -> &'a [u8] {
         let records = self.engine.layout_names();
         match records.binary_search_by_key(&layout.to_word(), |record| record.layout) {

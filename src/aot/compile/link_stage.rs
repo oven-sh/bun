@@ -19,6 +19,7 @@ use crate::load::{ProgramFile, ProjectId};
 use crate::module_keys::{path_without_form, stamp_of_file};
 use crate::modules::Shape;
 use crate::statistics::{Stage, StatisticId, StepClock};
+use bun_options_types::aot_options::ExplainSet;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
@@ -293,6 +294,15 @@ impl Build<'_> {
             },
         );
         texts.set_written_names(core::mem::take(&mut self.written_function_names));
+        // Only `--explain` and `--explain=json` read these.
+        let explain = self.options.aot.explain;
+        if explain.intersects(ExplainSet::TEXT | ExplainSet::JSON) {
+            texts.set_module_bodies(program.modules.iter().map(|module| module.body).collect());
+            texts.set_runtime_classes(
+                (program.layouts.iter())
+                    .filter_map(|layout| Some((program.strings.get(layout.name?), layout.module))),
+            );
+        }
         let (entry_points, folders, listed_modules) = added;
         let (functions, functions_without_code) = functions;
         self.leftovers.push(leftovers);

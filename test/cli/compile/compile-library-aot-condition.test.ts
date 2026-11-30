@@ -68,13 +68,17 @@ async function compileAheadOfTime(app: string, entry: string) {
     `--metafile=${meta}`,
   ];
   const built = await slot(() => bun(app, "build", ...flags));
-  expect({ said: built.stderr.match(/^(?:warn|error): .*$/gm), exitCode: built.exitCode }).toEqual({
+  // A `warn:` line of `--explain` names a slow line of the program. A warning of the build carries a code.
+  const said = built.stderr.match(/^error: .*$|^warn: .*\bTS\d+\b.*$/gm);
+  expect({ said, exitCode: built.exitCode }).toEqual({
     said: null,
     exitCode: 0,
   });
   return {
     read: javascriptOfPackage(Object.keys(json(join(app, meta)).inputs)),
-    accessesOfPackages: built.stderr.match(/^Dependencies: .* of property accesses are one load: (.*) \(\d+\)$/m)?.[1],
+    accessesOfPackages: built.stderr.match(
+      /^[\d.]+% of property accesses in packages run at full speed \((.*)\)\.$/m,
+    )?.[1],
     ran: await run(app, [executable(app, compiled)]),
   };
 }

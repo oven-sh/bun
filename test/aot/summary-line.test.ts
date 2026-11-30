@@ -1,6 +1,6 @@
-// The line that ends the report of `--explain` says how many of the program's property accesses are one load or store. A build
-// without that report prints no such line. They are counted in the optimized program, so no count is written down here: a test
-// says whether its program has typed and untyped accesses, and computes the line from the numbers of `--explain=json`.
+// The lines that end the report of `--explain` say how many of the program's property accesses run at full speed, which is one
+// load or store. A build without that report prints no such line. They are counted in the optimized program, so no count is
+// written down here: a test says whether its program has typed and untyped accesses, and computes the line from `--explain=json`.
 // The read of `console.log` is one of the typed accesses, so only a program that prints nothing has none. An object that never
 // leaves its function is not allocated. So a program that is to be typed keeps its objects in an array.
 // The `No type errors` line of `bun check --aot` also gives the number of files and the number of lines.
@@ -189,10 +189,9 @@ export default greeting;
   },
 };
 
-const nothingToExplain = "note: Every property access is typed. Nothing to fix.";
-const summaryLine =
-  /^((Dependencies: )?[\d.]+% of property accesses are one load: |Untyped code works, but runs slower\. Run)/;
-const entryLine = /^note: \d+\. [a-z-]+: /;
+const nothingToExplain = "Nothing to fix. The compiler found no slow code.";
+const summaryLine = /^[\d.]+% of property accesses in (your code|packages) run at full speed /;
+const entryLine = /^(warn|note): [A-Z]/;
 const placeInProgram = /^ +at (.*[\\/])?(main\.ts|stock\.ts|helper\.js):\d+:\d+$/;
 const buildTimeout = 300_000;
 
@@ -221,8 +220,8 @@ function summaryOf({ accesses }: ExplainNumbers) {
   const [typed, total] = [accesses.free, countAccesses(accesses)];
   if (total === 0) return [];
   const tenths = Math.max(Math.floor((typed * 1000) / total), typed > 0 ? 1 : 0);
-  const columns = `${count(accesses.free)} free, ${count(accesses.tested)} tested, ${count(accesses.byName)} by name`;
-  return [`${tenths / 10}% of property accesses are one load: ${columns} (${count(total)})`];
+  const shown = `(${count(typed)} of ${count(total)})`;
+  return [`${tenths / 10}% of property accesses in your code run at full speed ${shown}.`];
 }
 
 describe.concurrent("typed percentage", () => {
@@ -240,10 +239,13 @@ describe.concurrent("typed percentage", () => {
         const { lines, summary } = await check(files, "--explain");
         expect(summary).toEqual(summaryOf(numbers));
         expect(lines.includes(nothingToExplain)).toBe(!expected.hasUntyped);
-        expect({
-          hasEntry: lines.some(line => entryLine.test(line)),
-          hasEntryInProgram: lines.some(line => placeInProgram.test(line)),
-        }).toEqual({ hasEntry: expected.hasUntyped, hasEntryInProgram: expected.hasUntyped });
+        const said = lines.filter(line => line !== "" && !line.includes("No type errors"));
+        expect(said.at(-1)).toMatch(/^(No warnings|Nothing to fix|\d+ warnings?)/);
+        // Only a program with untyped code gets an entry, and the entry stands at a line of that program. The rest of its
+        // untyped code may need no fix, which the report counts instead of showing it.
+        const hasEntry = said.some(line => entryLine.test(line));
+        if (hasEntry) expect(expected.hasUntyped).toBe(true);
+        expect(lines.some(line => placeInProgram.test(line))).toBe(hasEntry);
       }),
     buildTimeout,
   );

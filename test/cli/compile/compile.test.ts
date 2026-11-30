@@ -95,15 +95,12 @@ describe.concurrent("bun compile", () => {
       const megabytes = Number(/ (\d+\.\d) MB$/m.exec(built.stdout)![1]);
       expect(megabytes).toBeCloseTo(statSync(executable(String(dir), "app")).size / 1_000_000, 0);
       const explained = await compile(String(dir), "app.ts", "--explain");
-      const summary = said(explained).filter(line => /of property accesses|^Untyped code works/.test(line));
+      const summary = said(explained).filter(line => /of property accesses/.test(line));
       expect(summary).toEqual([
-        expect.stringMatching(
-          /^[\d.]+% of property accesses are one load: \d+ free, \d+ tested, [1-9]\d* by name \(\d+\)$/,
-        ),
+        expect.stringMatching(/^[\d.]+% of property accesses in your code run at full speed \(\d+ of \d+\)\.$/),
       ]);
-      const accesses = Number(/(\d+) by name/.exec(summary[0]!)![1]);
-      expect(said(explained)).toContainEqual(expect.stringMatching(/^note: 1\. [a-z-]+: /));
-      expect(said(explained)).toContain(`note: ${accesses} of ${accesses} untyped access${accesses === 1 ? "" : "es"}`);
+      expect(said(explained)).toContainEqual(expect.stringMatching(/^(warn|note): The compiler can't tell /));
+      expect(said(explained)).toContainEqual(expect.stringMatching(/^ fix: /));
       expect(
         said(await bun(String(dir), "build", "--compile", "--aot", "app.ts", "--explain")).filter(
           line => !/\[\d/.test(line),

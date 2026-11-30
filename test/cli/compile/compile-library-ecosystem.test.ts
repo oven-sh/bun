@@ -293,13 +293,17 @@ async function compileAheadOfTime(app: string, entry: string) {
     `--metafile=${meta}`,
   ];
   const built = await slot(() => bun(app, "build", ...flags));
-  expect({ said: built.stderr.match(/^(?:warn|error): .*$/gm), exitCode: built.exitCode }).toEqual({
+  // A `warn:` line of `--explain` names a slow line of the program. A warning of the build carries a code.
+  const said = built.stderr.match(/^error: .*$|^warn: .*\bTS\d+\b.*$/gm);
+  expect({ said, exitCode: built.exitCode }).toEqual({
     said: null,
     exitCode: 0,
   });
   return {
     read: javascriptOfPackage(Object.keys(json(join(app, meta)).inputs)),
-    accessesOfPackages: built.stderr.match(/^Dependencies: .* of property accesses are one load: (.*) \(\d+\)$/m)?.[1],
+    accessesOfPackages: built.stderr.match(
+      /^[\d.]+% of property accesses in packages run at full speed \((.*)\)\.$/m,
+    )?.[1],
     ran: await run(app, [executable(app, compiled)]),
   };
 }
@@ -456,10 +460,7 @@ describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
         expect(await compileAheadOfTime(app, entry)).toEqual({
           read: inPackage("index.aot.ts", "version.aot.ts"),
           // The free ones count each copy that the build makes of a function, so that number moves with the compiler. The number by name is what the test is for.
-          accessesOfPackages:
-            entry === "app.cjs"
-              ? expect.stringMatching(/^\d+ free, 0 tested, 0 by name$/)
-              : "4 free, 0 tested, 0 by name",
+          accessesOfPackages: entry === "app.cjs" ? expect.stringMatching(/^(\d+) of \1$/) : "4 of 4",
           ran: { stdout: printed, stderr: "", exitCode: 0 },
         });
       },
@@ -690,7 +691,7 @@ describe.concurrent("a package from bun compile --library --splitting", () => {
       const { app, chunk } = await installed();
       expect(await compileAheadOfTime(app, "app.ts")).toEqual({
         read: [chunk, "index", "version"].map(stem => `node_modules/@acme/shapes/${stem}.aot.ts`),
-        accessesOfPackages: "4 free, 0 tested, 0 by name",
+        accessesOfPackages: "4 of 4",
         ran: { stdout: printed, stderr: "", exitCode: 0 },
       });
     },

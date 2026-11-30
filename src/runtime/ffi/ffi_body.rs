@@ -1466,6 +1466,23 @@ impl FFI {
     }
 }
 
+fn dlopen_failed(
+    global: &JSGlobalObject,
+    syscall: &'static [u8],
+    context: core::fmt::Arguments<'_>,
+) -> JSValue {
+    let detail = get_dl_error();
+    let mut message = Vec::new();
+    let _ = write!(&mut message, "{}: {}", context, BStr::new(&detail));
+    SystemError {
+        code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),
+        message: bun_core::String::clone_utf8(&message),
+        syscall: bun_core::String::clone_utf8(syscall),
+        ..Default::default()
+    }
+    .to_error_instance(global)
+}
+
 /// Creates an Exception object indicating that options object is invalid.
 /// The exception is not thrown on the VM.
 fn invalid_options_arg(global: &JSGlobalObject) -> JSValue {
@@ -1547,23 +1564,11 @@ impl FFI {
                     match open(&bun_resolver::resolve_keeping_sep(&[cwd, name])) {
                         Ok(d) => break 'brk d,
                         Err(_) => {
-                            // Then, if that fails, report an error with the library name and system error
-                            let dlerror_msg = get_dl_error();
-
-                            let mut msg = Vec::new();
-                            let _ = write!(
-                                &mut msg,
-                                "Failed to open library \"{}\": {}",
-                                BStr::new(name),
-                                BStr::new(&dlerror_msg)
-                            );
-                            let system_error = SystemError {
-                                code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),
-                                message: bun_core::String::clone_utf8(&msg),
-                                syscall: bun_core::String::clone_utf8(b"dlopen"),
-                                ..Default::default()
-                            };
-                            return Ok(system_error.to_error_instance(global));
+                            return Ok(dlopen_failed(
+                                global,
+                                b"dlopen",
+                                format_args!("Failed to open library \"{}\"", BStr::new(name)),
+                            ));
                         }
                     }
                 }
@@ -1588,12 +1593,15 @@ impl FFI {
             // optional if the user passed "ptr"
             if function.symbol_from_dynamic_library.is_none() {
                 let Some(resolved_symbol) = dylib.lookup(&function_name) else {
-                    let ret = global.to_invalid_arguments(format_args!(
-                        "Symbol \"{}\" not found in \"{}\"",
-                        BStr::new(function_name.as_bytes()),
-                        BStr::new(name)
+                    return Ok(dlopen_failed(
+                        global,
+                        b"dlsym",
+                        format_args!(
+                            "Symbol \"{}\" not found in \"{}\"",
+                            BStr::new(function_name.as_bytes()),
+                            BStr::new(name)
+                        ),
                     ));
-                    return Ok(ret);
                 };
 
                 function.symbol_from_dynamic_library =

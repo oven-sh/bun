@@ -7639,8 +7639,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue resetModules(JSC::JSGlobalOb
             }
             if (!isOfPackage) {
                 mock->patchesPreloadMock = false;
-                if (auto file = mock->isFromPreload ? Bun::compiledModuleForPath(mock->specifier->tryGetValue().data) : std::nullopt; file && (mock->state != JSModuleMock::State::NotCalled || JSC::AOT::hasActiveMock(globalObject, *file)))
+                if (auto file = mock->isFromPreload ? Bun::compiledModuleForPath(mock->specifier->tryGetValue().data) : std::nullopt; file && (mock->state != JSModuleMock::State::NotCalled || JSC::AOT::hasActiveMock(globalObject, *file))) {
                     JSC::AOT::didRemoveActiveMockEntry(globalObject, *file);
+                    RETURN_IF_EXCEPTION(scope, {});
+                }
             }
             if (std::exchange(mock->wasRestoredByTestMock, false))
                 restoredPreloadMocks.append(mock);
@@ -8059,6 +8061,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
         mock->firstLoadTestFile = 0;
         JSC::AOT::releaseMockImporters(globalObject, *compiled);
         JSC::AOT::didRemoveActiveMockEntry(globalObject, *compiled);
+        if (scope.exception()) [[unlikely]]
+            (void)scope.tryClearException();
     }
     if (globalObject->vm().hasCompiledCode())
         JSC::AOT::releaseRemovedMocks(globalObject);
@@ -8153,6 +8157,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
                 mock->firstLoadTestFile = 0;
                 JSC::AOT::releaseMockImporters(globalObject, *compiled);
                 JSC::AOT::didRemoveActiveMockEntry(globalObject, *compiled);
+                if (scope.exception()) [[unlikely]]
+                    (void)scope.tryClearException();
             }
             // No mock of a later test file finds what an earlier one loaded there.
             // Compiled files have no saved originals. What a preload evaluated was patched by its mock, and in `bun test` does not get here.

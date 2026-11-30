@@ -208,6 +208,7 @@ public:
             filesWithRestoredOriginal.clear();
 #if ENABLE(AOT)
             pendingCompiledMocks.clear();
+            compiledMocksOverPatches.clear();
             compiledMockFactories.clear();
             patchesOfRequiredMocks.clear();
             latestCompiledFactoryCalls.clear();
@@ -225,6 +226,8 @@ public:
 #if ENABLE(AOT)
         // By module. Each factory runs when a load reaches its module.
         WTF::Vector<std::pair<uint32_t, JSC::Strong<JSC::JSObject>>> pendingCompiledMocks;
+        // By package that the mock of a preload has patched. Each factory runs in front of the load that reaches its package.
+        WTF::Vector<std::pair<uint32_t, JSC::Strong<JSC::JSObject>>> compiledMocksOverPatches;
         // The pending calls of those factories. Loads that reach the module wait for them.
         struct CompiledMockFactory {
             uint32_t module;

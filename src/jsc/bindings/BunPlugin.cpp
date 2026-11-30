@@ -5976,9 +5976,46 @@ static WTF::BitVector unfinishedModulesOfLoad(Zig::GlobalObject* globalObject, J
     return JSC::AOT::unfinishedModulesInLoadGraph(globalObject, requested, graphMode, unsettledMocks);
 }
 
+// An import may reach the package by a statement, so each import of an ES module counts.
+static void runMocksOverPatches(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID requested)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    auto& waiting = globalObject->onLoadPlugins.compiledMocksOverPatches;
+    Vector<std::pair<uint32_t, JSC::Strong<JSC::JSObject>>> due;
+    waiting.removeAllMatching([&](auto& each) {
+        if (each.first != requested.index() && !JSC::AOT::isESModule(requested))
+            return false;
+        due.append(each);
+        return true;
+    });
+    for (auto& each : due) {
+        auto* mock = uncheckedDowncast<JSModuleMock>(each.second.get());
+        if (mock->state != JSModuleMock::State::NotCalled || !isStillRegisteredModuleMock(globalObject, mock->specifier->tryGetValue().data, mock))
+            continue;
+        LoadedModule loaded;
+        loaded.compiledModule = JSC::AOT::ModuleID(each.first);
+        JSC::JSPromise* pendingFactory = mock->run(globalObject, false);
+        if (!scope.exception()) [[likely]] {
+            if (pendingFactory)
+                patchWhenFactorySettles(globalObject, mock, pendingFactory);
+            else
+                overrideLoadedModuleExports(globalObject, mock, loaded);
+        }
+        // The load asks the mock again, which throws there.
+        if (scope.exception() && scope.tryClearException()) [[unlikely]] {
+            globalObject->onLoadPlugins.pendingCompiledMocks.append({ each.first, JSC::Strong<JSC::JSObject> { vm, mock } });
+            JSC::AOT::deferMock(globalObject, JSC::AOT::ModuleID(each.first), JSC::AOT::FactoryFailurePolicy::RetryFactory, false);
+            (void)scope.tryClearException();
+        }
+    }
+}
+
 uint32_t addToFactoryImportChains(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID importer, JSC::AOT::ModuleID requested, JSC::AOT::LoadKind loadedBy)
 {
     uint32_t moment = loadedBy == JSC::AOT::LoadKind::Import ? ++globalObject->onLoadPlugins.moduleMockSequenceNumber : globalObject->onLoadPlugins.moduleMockSequenceNumber;
+    if (!globalObject->onLoadPlugins.compiledMocksOverPatches.isEmpty()) [[unlikely]]
+        runMocksOverPatches(globalObject, requested);
     if (globalObject->onLoadPlugins.runningModuleMocks.isEmpty()) [[likely]]
         return moment;
     Vector<JSModuleMock*, 1> replaced, unawaited;
@@ -6857,6 +6894,13 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 
     JSC::JSPromise* pendingFactory = nullptr;
 #if ENABLE(AOT)
+    // `bun test` puts such a package aside as the preload's mock has patched it, and calls the factory when the package is loaded again.
+    bool isSynchronousFactory = ownFactory && ownFactory.isCallable() && asObject(ownFactory)->getPrototypeDirect() != globalObject->asyncFunctionStructure()->storedPrototype();
+    if (isSynchronousFactory && keepsLoadedModule && remainsOriginal && isInNodeModules(specifier) && previous && previous->isFromPreload && previous->state == JSModuleMock::State::Settled && !isPreviousMockKeyEmpty && loaded.compiledModule && !endedMockModule && !loaded.esmNamespace && !loaded.commonJSModule
+        && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload) {
+        globalObject->onLoadPlugins.compiledMocksOverPatches.append({ loaded.compiledModule->index(), JSC::Strong<JSC::JSObject> { vm, mock } });
+        loaded.compiledModule = std::nullopt;
+    }
     std::optional<JSC::AOT::ModuleID> fileWithRequiredMock;
 #endif
     // False once the factory itself has re-mocked or unmocked the module, which wins.
@@ -7853,6 +7897,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     ModulesToEvict evict;
 #if ENABLE(AOT)
     plugins.waitingMockFetches.clear();
+    plugins.compiledMocksOverPatches.clear();
     plugins.fetchesBlockedOnFactories.clear();
     plugins.compiledImportersLinkedBeforeMocks.clear();
     if (globalObject->vm().hasCompiledCode())

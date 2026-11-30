@@ -1,6 +1,6 @@
 //! Where results go.
 
-use crate::{Error, Result, copy_prefix};
+use bun_deflate::{Error, Result, copy_prefix};
 
 /// Above this, glibc's `memset` takes `rep stosb`, which is slower.
 const FILL_LEN: usize = 2 * 1024;
@@ -14,7 +14,7 @@ pub enum Output<'a> {
     Vec { vec: &'a mut Vec<u8>, limit: usize },
 }
 
-pub(crate) struct Sink<'a> {
+pub(super) struct Sink<'a> {
     output: Output<'a>,
     /// Where the result starts in a `Vec`.
     start: usize,
@@ -22,7 +22,7 @@ pub(crate) struct Sink<'a> {
 
 impl<'a> Sink<'a> {
     #[inline]
-    pub(crate) fn new(output: Output<'a>) -> Self {
+    pub(super) fn new(output: Output<'a>) -> Self {
         let start = match &output {
             Output::Slice(_) => 0,
             Output::Vec { vec, .. } => vec.len(),
@@ -30,7 +30,7 @@ impl<'a> Sink<'a> {
         Self { output, start }
     }
 
-    fn bytes(&mut self) -> &mut [u8] {
+    pub(super) fn bytes(&mut self) -> &mut [u8] {
         match &mut self.output {
             Output::Slice(slice) => slice,
             Output::Vec { vec, .. } => vec.get_mut(self.start..).unwrap_or_default(),
@@ -52,7 +52,7 @@ impl<'a> Sink<'a> {
         Ok(())
     }
 
-    pub(crate) fn bytes_up_to(&mut self, len: usize) -> Result<&mut [u8]> {
+    pub(super) fn bytes_up_to(&mut self, len: usize) -> Result<&mut [u8]> {
         self.make_room(len)?;
         if let Output::Vec { vec, .. } = &mut self.output {
             let end = self.start + len;
@@ -67,7 +67,7 @@ impl<'a> Sink<'a> {
         self.bytes().get_mut(..len).ok_or(Error::InsufficientSpace)
     }
 
-    pub(crate) fn write(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
+    pub(super) fn write(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
         debug_assert!(at <= self.bytes().len());
         self.make_room(at + bytes.len())?;
         let copied = copy_prefix(self.bytes().get_mut(at..).unwrap_or_default(), bytes);
@@ -78,7 +78,7 @@ impl<'a> Sink<'a> {
     }
 
     #[inline]
-    pub(crate) fn finish(self, written: usize) {
+    pub(super) fn finish(self, written: usize) {
         if let Output::Vec { vec, .. } = self.output {
             vec.truncate(self.start + written);
         }

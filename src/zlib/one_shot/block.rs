@@ -1,33 +1,33 @@
 //! Writes a block in the form that is the shortest.
 
-use crate::bit_writer::{BitWriter, SLACK};
-use crate::encoder::{Block, Scratch};
-use crate::format::STORED;
-use crate::output::Sink;
-use crate::{Error, Result};
-use std::io::BorrowedCursor;
+use bun_core::vec::BorrowedCursor;
+use bun_deflate::encoder::{Block, Scratch};
+use bun_deflate::format::STORED;
+use bun_deflate::{Error, Result};
 
-const MAX_STORED_LEN: usize = u16::MAX as usize;
+use super::bit_writer::{BitWriter, SLACK};
+use super::output::Sink;
+use crate::format::MAX_STORED_LEN;
 
 /// The stream that blocks are added to.
-pub(crate) struct Stream<'s, 'o> {
+pub(super) struct Stream<'s, 'o> {
     sink: &'s mut Sink<'o>,
     writer: BitWriter,
 }
 
 impl<'s, 'o> Stream<'s, 'o> {
-    pub(crate) fn new(sink: &'s mut Sink<'o>, position: usize) -> Self {
+    pub(super) fn new(sink: &'s mut Sink<'o>, position: usize) -> Self {
         Self {
             sink,
             writer: BitWriter::at(position),
         }
     }
 
-    pub(crate) fn end(&self) -> usize {
+    pub(super) fn end(&self) -> usize {
         self.writer.end_after(0)
     }
 
-    pub(crate) fn write_stored(&mut self, mut data: &[u8], is_final: bool) -> Result<()> {
+    pub(super) fn write_stored(&mut self, mut data: &[u8], is_final: bool) -> Result<()> {
         loop {
             let (block, rest) = data.split_at(data.len().min(MAX_STORED_LEN));
             let len = block.len() as u32;
@@ -60,7 +60,7 @@ impl<'s, 'o> Stream<'s, 'o> {
     }
 
     /// `block` stands for `data`.
-    pub(crate) fn write_tokens(
+    pub(super) fn write_tokens(
         &mut self,
         data: &[u8],
         block: &mut Block,

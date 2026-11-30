@@ -23,16 +23,3 @@ pub const fn plain_header(effort: u8, system: u8) -> [u8; HEADER_LEN] {
 pub const fn trailer_for(crc: u32, len: u32) -> [u8; TRAILER_LEN] {
     (crc as u64 | (len as u64) << 32).to_le_bytes()
 }
-
-pub(crate) fn header(level: u8) -> [u8; HEADER_LEN] {
-    let effort = match level {
-        ..2 => 4,
-        2..8 => 0,
-        _ => 2,
-    };
-    plain_header(effort, UNKNOWN_SYSTEM)
-}
-
-pub(crate) fn trailer(data: &[u8]) -> [u8; TRAILER_LEN] {
-    trailer_for(bun_highway::crc32(0, data), data.len() as u32)
-}

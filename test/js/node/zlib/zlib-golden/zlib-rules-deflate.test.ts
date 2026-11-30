@@ -17,6 +17,7 @@ import {
 } from "./engine";
 import { input, kinds } from "./inputs";
 import { fewerIfSlow } from "./observe";
+import { inflateSlowly } from "./read";
 import { adler32, Bits, crc32, fixed, inGzip, inZlib, stored, type Token } from "./write";
 
 const levels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -231,10 +232,10 @@ test.each([
   ...[1, 6, 9].flatMap(level => [FILTERED, HUFFMAN_ONLY, RLE, FIXED].map(strategy => [level, strategy])),
 ])("another inflater reads what level %d writes with strategy %d", (level, strategy) => {
   kinds.forEach((kind, i) => {
-    const [data, library] = [input(kind, i % 4 === level % 4 ? 70000 : 9000), "libdeflate" as const];
+    const data = input(kind, i % 4 === level % 4 ? 70000 : 9000);
     const options = { level, strategy, memLevel: 1 + ((level + i) % 9) };
-    expect(data.equals(Bun.inflateSync(zlib.deflateRawSync(data, options), { library }))).toBe(true);
-    expect(data.equals(Bun.gunzipSync(zlib.gzipSync(data, options), { library }))).toBe(true);
+    expect(data.equals(inflateSlowly(zlib.deflateRawSync(data, options), data.length))).toBe(true);
+    expect(data.equals(inflateSlowly(zlib.gzipSync(data, options).subarray(10, -8), data.length))).toBe(true);
   });
 });
 

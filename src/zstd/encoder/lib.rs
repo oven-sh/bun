@@ -37,8 +37,9 @@ mod vec;
 mod window;
 mod workers;
 
-use bun_zstd_decoder::format::BLOCK_LEN_MAX;
-use bun_zstd_decoder::{Output, Result};
+use bun_core::round_trip::{Failure, RoundTrip, Written};
+use bun_zstd_decoder::format::{BLOCK_LEN_MAX, WINDOW_LOG_MAX};
+use bun_zstd_decoder::{Decoder, Error, Output, Result, Status};
 
 pub use parameters::DEFAULT_LEVEL;
 pub use stream::{Encoder, EndDirective, Spare};
@@ -69,5 +70,29 @@ pub fn compress(bytes: &[u8], out: &mut Output<'_>, level: i32) -> Result<()> {
     writer.start(plan, len, Start::Frame(None))?;
     let written_before = out.written();
     let result = writer.write(&Input::alone(bytes, &[]), None, true, out);
-    result.inspect_err(|_| out.rewind(written_before))
+    result.inspect_err(|_| out.rewind(written_before))?;
+    let frame_bytes = out.last_written(out.written() - written_before);
+    round_trip(&[]).check(bytes, frame_bytes, Written::Whole);
+    Ok(())
+}
+
+/// Of one frame.
+#[inline(always)]
+fn round_trip(dictionary: &[u8]) -> RoundTrip {
+    const WINDOW_LOG_MAX_KEY: u32 = 100;
+    let decoder = || {
+        let mut decoder = Decoder::new();
+        decoder.load_dictionary(dictionary).ok()?;
+        (decoder.set_parameter(WINDOW_LOG_MAX_KEY, WINDOW_LOG_MAX as i32)).ok()?;
+        Some(decoder)
+    };
+    RoundTrip::new(decoder, |decoder, input, out, max| {
+        let (read, status) = decoder.step(input, &mut Output::spare_capacity(out, max));
+        *input = input.split_at(read).1;
+        let has_ended = status.map(|it| it == Status::Complete);
+        has_ended.map_err(|error| match error {
+            Error::MemoryAllocation => Failure::OutOfMemory,
+            _ => Failure::Damaged,
+        })
+    })
 }

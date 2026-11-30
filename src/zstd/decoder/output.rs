@@ -352,7 +352,7 @@ impl<'a> Output<'a> {
 
     /// The last `len` bytes that were written.
     #[inline]
-    pub(crate) fn last_written(&self, len: usize) -> &[u8] {
+    pub fn last_written(&self, len: usize) -> &[u8] {
         let start = self.position - len.min(self.written());
         (self.target.bytes().get(start..self.position)).unwrap_or_default()
     }

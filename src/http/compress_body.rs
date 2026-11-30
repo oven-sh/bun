@@ -3,12 +3,13 @@
 //! Runs on the HTTP thread inside `HTTPClient::compress_body_for_send()` so it can reuse
 //! [`CompressorState`]'s 512 KiB scratch buffer and cached compressor
 //! (the same struct that backs the response-decompression fast path).
-//! gzip/deflate go through `bun_deflate`; brotli/zstd take one call of their
+//! gzip/deflate go through `one_shot`; brotli/zstd take one call of their
 //! encoders. Only buffered bodies reach this — streams and sendfile are
 //! filtered out on the JS thread.
 
 use crate::http_thread::{CompressorState, SHARED_BUFFER_LEN};
-use bun_deflate::{Compressor, Format, Level, Output};
+use bun_zlib::deflate::Container;
+use bun_zlib::one_shot::{Compressor, Level, Output};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum CompressEncoding {
@@ -62,13 +63,15 @@ pub(crate) fn compress_into(
     spill.clear();
     match opt.encoding {
         CompressEncoding::Gzip | CompressEncoding::Deflate => {
-            let gzip = opt.encoding == CompressEncoding::Gzip;
             // HTTP "deflate" is the zlib-wrapped DEFLATE stream (RFC 9110 §8.4.1.2).
-            let format = if gzip { Format::Gzip } else { Format::Zlib };
-            match deflate_to_shared_buffer(state, input, format, opt.level) {
+            let container = match opt.encoding {
+                CompressEncoding::Gzip => Container::Gzip,
+                _ => Container::Zlib,
+            };
+            match deflate_to_shared_buffer(state, input, container, opt.level) {
                 Some(n) => Ok(CompressOutput::Shared(n)),
                 None => {
-                    compress_zlib_streaming(input, gzip, opt.level, spill)?;
+                    compress_zlib_streaming(input, container, opt.level, spill)?;
                     Ok(CompressOutput::Spilled)
                 }
             }
@@ -92,10 +95,10 @@ pub(crate) fn compress_into(
 fn deflate_to_shared_buffer(
     state: &mut CompressorState,
     input: &[u8],
-    format: Format,
+    container: Container,
     level: Option<i32>,
 ) -> Option<usize> {
-    if bun_deflate::compress_bound(input.len(), format) > SHARED_BUFFER_LEN {
+    if bun_zlib::one_shot::compress_bound(input.len(), container) > SHARED_BUFFER_LEN {
         return None;
     }
 
@@ -111,7 +114,7 @@ fn deflate_to_shared_buffer(
         limit: SHARED_BUFFER_LEN,
     };
     compressor
-        .compress(input, format, Level::new(level)?, output)
+        .compress(input, container, Level::new(level)?, output)
         .ok()
 }
 
@@ -120,19 +123,13 @@ fn deflate_to_shared_buffer(
 /// allocation tracks the actual compressed size, not the worst-case bound.
 fn compress_zlib_streaming(
     input: &[u8],
-    gzip: bool,
+    container: Container,
     level: Option<i32>,
     out: &mut Vec<u8>,
 ) -> crate::Result<()> {
-    use bun_zlib::deflate::{Container, Deflater, Flush, Options};
+    use bun_zlib::deflate::{Deflater, Flush, Options};
 
-    // HTTP "deflate" is the zlib-wrapped stream (RFC 9110 §8.4.1.2).
-    let container = if gzip {
-        Container::Gzip
-    } else {
-        Container::Zlib
-    };
-    // `bun_deflate` accepts 0..=12; zlib only 0..=9.
+    // `one_shot` accepts 0..=12; zlib only 0..=9.
     let level = level.unwrap_or(DEFAULT_DEFLATE_LEVEL).min(9);
     let result = level.try_into().and_then(|level| {
         let options = Options {

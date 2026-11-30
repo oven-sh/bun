@@ -282,7 +282,7 @@ test.concurrent("an unread chunked response does not hold memory for its framing
 test("fetch() compress option does not leak bodies or compressor state", async () => {
   // Exercises:
   //  - all four encodings
-  //  - the custom-level path (allocates a temporary libdeflate compressor that
+  //  - the custom-level path (allocates a temporary compressor that
   //    must be freed each call)
   //  - a small body (HTTP-thread CompressorState shared_buffer fast path)
   //  - a ~700 KiB body (zlib-streaming slow path → per-request Vec, freed
@@ -310,7 +310,7 @@ test("fetch() compress option does not leak bodies or compressor state", async (
       { compress: "deflate" },
       { compress: "br" },
       { compress: "zstd" },
-      // custom level → temp libdeflate compressor alloc/free each call
+      // custom level → temp compressor alloc/free each call
       { compress: { encoding: "gzip", level: 1 } },
     ];
 
@@ -353,11 +353,8 @@ test("fetch() compress option does not leak bodies or compressor state", async (
   expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
 }, 60000);
 
-// Response-side: a compressed body that arrives across many packets bypasses
-// the libdeflate one-shot fast path (InternalState.rs:256) and allocates a
-// boxed streaming Decompressor (zlib/brotli/zstd) per request,
-// freed via Drop on InternalState::reset(). Dripping the body over chunked
-// transfer encoding forces that path.
+// Response-side: a compressed body allocates a boxed streaming Decompressor (zlib/brotli/zstd) per request,
+// freed via Drop on InternalState::reset(). Dripping the body makes it allocate its window too.
 // Paired with compress: on the request side so the same loop covers the
 // multi-write send of a large compressed request body too.
 test("fetch() does not leak streaming decompressor state across fragmented compressed responses", async () => {

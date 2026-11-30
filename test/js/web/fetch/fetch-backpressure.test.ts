@@ -911,10 +911,10 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
   });
 
   // A gzip body that arrives whole, and whose trailer says it inflates to between 512 KB and
-  // 32 MB, is worth one exact-size libdeflate call instead of zlib passes. A reader's budget rules
-  // that call out, and such a body is usually here before anyone has said how the Response is
+  // 32 MB, is worth one pass into an allocation of that size. A reader's budget rules
+  // that pass out, and such a body is usually here before anyone has said how the Response is
   // read. So the client holds it undecoded until a consumer attaches: `.bytes()` gets the one
-  // call, a reader gets its passes.
+  // pass, a reader gets its passes.
   describe("a gzip body that arrived whole waits for its consumer", () => {
     const SIZE = 1024 * 1024 + 77;
     const raw = Buffer.alloc(SIZE, "alpha beta gamma delta lorem ipsum ");
@@ -971,9 +971,8 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       ],
     ];
 
-    // The libdeflate call logs "Decompressing N bytes with libdeflate", and every zlib pass
-    // "Decompressing N bytes". Only a debug build has the log.
-    test.skipIf(!isDebug)("res.bytes() inflates it in one libdeflate call", async () => {
+    // Every pass logs "Decompressing N bytes". Only a debug build has the log.
+    test.skipIf(!isDebug)("res.bytes() inflates it in one pass", async () => {
       await using server = await serveWhole("content-length", "with the head");
       const script = /* js */ `
         const bytes = await (await fetch(${JSON.stringify(server.url)})).bytes();
@@ -993,7 +992,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
         passes: output.match(/Decompressing \d+ bytes.*/g),
       }).toEqual({
         result: [`RESULT ${SIZE} ${digest}`],
-        passes: [`Decompressing ${wire.length} bytes with libdeflate`],
+        passes: [`Decompressing ${wire.length} bytes`],
       });
       expect(exitCode).toBe(0);
     });

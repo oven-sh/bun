@@ -1,4 +1,4 @@
-//! What this crate and `bun_zlib` compress with.
+//! Finds matches and writes blocks.
 
 mod block;
 mod codes;

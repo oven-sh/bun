@@ -207,7 +207,7 @@ struct CertCheckResumeMessage {
 pub(crate) const SHARED_BUFFER_LEN: usize = 512 * 1024;
 
 pub struct CompressorState {
-    pub(crate) compressor: bun_deflate::Compressor,
+    pub(crate) compressor: bun_zlib::one_shot::Compressor,
     /// `SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
     pub(crate) shared_buffer: Vec<u8>,
 }

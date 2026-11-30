@@ -575,8 +575,6 @@ version = "0.0.0"
 dependencies = [
  "bun_alloc",
  "bun_highway",
- "bun_removable_features",
- "bun_zlib",
  "thiserror",
 ]
 
@@ -775,7 +773,6 @@ dependencies = [
  "bun_brotli",
  "bun_collections",
  "bun_core",
- "bun_deflate",
  "bun_dotenv",
  "bun_errno",
  "bun_event_loop",
@@ -1665,7 +1662,6 @@ dependencies = [
  "bun_csrf",
  "bun_css",
  "bun_css_jsc",
- "bun_deflate",
  "bun_dns",
  "bun_dns_client",
  "bun_dotenv",
@@ -2308,6 +2304,7 @@ dependencies = [
  "bun_core",
  "bun_deflate",
  "bun_highway",
+ "bun_removable_features",
  "thiserror",
 ]
 

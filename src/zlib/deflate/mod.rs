@@ -3,6 +3,7 @@
 mod pending;
 mod stored;
 
+use bun_core::round_trip::{Failure, RoundTrip, Written};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 use bun_deflate::encoder::{Block, Effort, Method, Parser, Scratch, Window};
 use bun_deflate::gzip;
@@ -14,6 +15,7 @@ use crate::format::{
     DEFLATE_METHOD, MAX_STORED_LEN, MAX_WINDOW_BITS, MIN_WINDOW_BITS, ZLIB_HEADER_DIVISOR,
     ZLIB_PRESET_DICTIONARY,
 };
+use crate::inflate::{self, Inflater};
 use pending::Pending;
 
 /// What is put around the compressed data.
@@ -201,6 +203,7 @@ pub struct Deflater {
     parser: Parser,
     block: Block,
     pending: Pending,
+    round_trip: RoundTrip,
 }
 
 impl Deflater {
@@ -227,6 +230,7 @@ impl Deflater {
             parser: Parser::default(),
             block: Block::default(),
             pending: Pending::new(256 << options.memory_level),
+            round_trip: round_trip(container, window_bits, &[]),
         })
         .map_err(|_| Error::Alloc(bun_alloc::AllocError))
     }
@@ -235,7 +239,7 @@ impl Deflater {
     fn allocate(&mut self) -> Result<()> {
         if !self.window.has_memory() {
             (self.block).try_reserve(self.pending.size() * 3 / 16, usize::MAX)?;
-            let mut window = Window::new(self.window.size.ilog2() as u8);
+            let mut window = Window::new(self.window_bits());
             window.try_reserve(usize::MAX)?;
             if let Some(method) = method(self.level, self.strategy) {
                 self.parser.try_reserve(method, &window)?;
@@ -255,6 +259,11 @@ impl Deflater {
         self.forget_history();
         self.block.clear();
         self.pending.clear();
+        self.round_trip = round_trip(self.container, self.window_bits(), &[]);
+    }
+
+    fn window_bits(&self) -> u8 {
+        self.window.size.ilog2() as u8
     }
 
     /// Before anything else. gzip has no dictionaries.
@@ -273,6 +282,7 @@ impl Deflater {
         let start = dictionary.len().saturating_sub(self.window.size as usize);
         let used = dictionary.get(start..).unwrap_or_default();
         self.add_history(used);
+        self.round_trip = round_trip(self.container, self.window_bits(), dictionary);
         Ok(())
     }
 
@@ -300,6 +310,26 @@ impl Deflater {
 
     /// Goes as far as it can, and advances `input` past what it has consumed.
     pub fn deflate(
+        &mut self,
+        input: &mut &[u8],
+        mut out: BorrowedCursor<'_, u8>,
+        flush: Flush,
+    ) -> Result<Status> {
+        let all = *input;
+        out.with_unfilled_buf(|out| {
+            let status = self.step(input, out.unfilled(), flush);
+            let so_far = match status {
+                Ok(Status::StreamEnd) => Written::Whole,
+                Ok(Status::NeedsInput) if flush >= Flush::Partial => Written::Flushed,
+                _ => Written::Part,
+            };
+            let read = all.split_at(all.len() - input.len()).0;
+            self.round_trip.check(read, out.filled(), so_far);
+            status
+        })
+    }
+
+    fn step(
         &mut self,
         input: &mut &[u8],
         out: BorrowedCursor<'_, u8>,
@@ -453,7 +483,7 @@ impl Deflater {
         match self.container {
             Container::Raw => {}
             Container::Zlib => {
-                let window_bits = self.window.size.ilog2() as u8;
+                let window_bits = self.window_bits();
                 let method_and_window = (window_bits - MIN_WINDOW_BITS) << 4 | DEFLATE_METHOD;
                 let mut flags = match self.level.0 {
                     _ if is_fastest => 0,
@@ -632,6 +662,34 @@ impl Deflater {
             Progress::NeedsMore
         }
     }
+}
+
+#[inline(always)]
+pub(crate) fn round_trip(container: Container, window_bits: u8, dictionary: &[u8]) -> RoundTrip {
+    let decoder = || {
+        let container = match container {
+            Container::Raw => inflate::Container::Raw,
+            Container::Zlib => inflate::Container::Zlib,
+            Container::Gzip => inflate::Container::Gzip,
+        };
+        let mut inflater = Inflater::with_window_bits(container, window_bits).ok()?;
+        if container == inflate::Container::Raw {
+            inflater.set_dictionary(dictionary).ok()?;
+        }
+        let mut copy = crate::vec::with_room(dictionary.len()).ok()?;
+        copy.extend_from_slice(dictionary);
+        Some((inflater, copy))
+    };
+    RoundTrip::new(decoder, |(inflater, copy), input, out, max| {
+        let result = match inflater.inflate_to_vec(input, out, max) {
+            Ok(inflate::Status::NeedsDictionary) => inflater.set_dictionary(copy).map(|()| false),
+            result => result.map(|it| it == inflate::Status::StreamEnd),
+        };
+        result.map_err(|error| match error {
+            Error::Alloc(_) => Failure::OutOfMemory,
+            _ => Failure::Damaged,
+        })
+    })
 }
 
 /// Enough for nearly any input, with the largest window.

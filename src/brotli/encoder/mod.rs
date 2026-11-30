@@ -40,7 +40,10 @@ use windowed::Windowed;
 use crate::error::EncodeError;
 use crate::format::{Alphabet, MAX_DICTIONARY_SIZE};
 use crate::memory;
-use bun_core::vec::BorrowedCursor;
+use crate::{DecodeStatus, Decoder};
+use bun_core::round_trip::{Failure, RoundTrip, Written};
+use bun_core::vec::{BorrowedCursor, append_with};
+use bun_removable_features::{Feature, is_removed};
 
 const MAX_METADATA_SIZE: usize = 1 << 24;
 
@@ -68,6 +71,7 @@ pub struct Encoder {
     dictionary: Vec<u8>,
     spare: SpareMemory,
     stream: Option<Stream>,
+    round_trip: RoundTrip,
 }
 
 /// What one encoder leaves to the next, which is at most 3 MiB. The output does not depend on it.
@@ -127,11 +131,27 @@ impl Encoder {
                 }
                 let stream =
                     Stream::new(&self.requested, &self.dictionary, input, &mut self.spare)?;
+                self.round_trip = round_trip(&self.requested, &self.dictionary);
                 self.dictionary = Vec::new();
                 none.insert(stream)
             }
         };
-        let result = stream.compress(operation, input, &mut output);
+        let all = *input;
+        let result = output.with_unfilled_buf(|out| {
+            let result = stream.compress(operation, input, &mut out.unfilled());
+            let read = match operation {
+                Operation::EmitMetadata => &[],
+                _ => all.split_at(all.len() - input.len()).0,
+            };
+            let so_far = match operation {
+                _ if result != Ok(EncodeStatus::Done) => Written::Part,
+                Operation::Process => Written::Part,
+                Operation::Flush | Operation::EmitMetadata => Written::Flushed,
+                Operation::Finish => Written::Whole,
+            };
+            self.round_trip.check(read, out.filled(), so_far);
+            result
+        });
         if result == Err(EncodeError::OutOfMemory) {
             stream.state = State::OutOfMemory;
         }
@@ -170,7 +190,7 @@ impl Encoder {
         loop {
             out.try_reserve(room)
                 .map_err(|_| EncodeError::OutOfMemory)?;
-            let status = bun_core::vec::append_with(out, room, |out| {
+            let status = append_with(out, room, |out| {
                 self.compress(Operation::Finish, &mut input, out)
             });
             if status? == EncodeStatus::Done {
@@ -178,6 +198,27 @@ impl Encoder {
             }
         }
     }
+}
+
+#[inline(always)]
+fn round_trip(requested: &Requested, dictionary: &[u8]) -> RoundTrip {
+    const LARGE_WINDOW: u32 = 1;
+    let decoder = || {
+        if requested.continues_stream() || is_removed(Feature::BrotliDecoder) {
+            return None;
+        }
+        let mut decoder = Decoder::with_dictionary(dictionary)?;
+        decoder.set_parameter(LARGE_WINDOW, 1);
+        Some(decoder)
+    };
+    RoundTrip::new(decoder, |decoder, input, out, max| {
+        let result = append_with(out, max, |out| decoder.decompress(input, out));
+        let has_ended = result.map(|it| it == DecodeStatus::Finished);
+        has_ended.map_err(|error| match error.is_out_of_memory() {
+            true => Failure::OutOfMemory,
+            false => Failure::Damaged,
+        })
+    })
 }
 
 /// Enough for [`Encoder::with_quality`] to finish a stream in one call.

@@ -1,6 +1,6 @@
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "bun";
 import { describe, expect, it, spyOn } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
 import * as buffer from "node:buffer";
 import { randomFillSync } from "node:crypto";
 import { once } from "node:events";
@@ -209,9 +209,7 @@ describe("zlib", () => {
       const sums = [];
       for (let level = 0; level <= 12; level++) {
         const streams = inputs[name].map(input => deflateSync(input, { library, level }));
-        for (const library of ["zlib", "libdeflate"]) {
-          expect(inputs[name].findIndex((input, i) => !input.equals(inflateSync(streams[i], { library })))).toBe(-1);
-        }
+        expect(inputs[name].findIndex((input, i) => !input.equals(inflateSync(streams[i])))).toBe(-1);
         const all = Buffer.concat(streams);
         sums.push(`${all.length} ${zlib.crc32(all).toString(16)}`);
       }
@@ -265,32 +263,13 @@ describe("zlib", () => {
         const file = Buffer.concat([header, Buffer.from(flags & 2 ? [crc, crc >> 8] : []), member.subarray(10)]);
         expect(Buffer.from(gunzipSync(file, { library })).toString()).toBe("hello");
         for (let length = 0; length < file.length; length++) {
-          expect(() => gunzipSync(file.subarray(0, length), { library })).toThrow("bad data");
+          expect(() => gunzipSync(file.subarray(0, length), { library })).toThrow("Zlib returned an error");
         }
       }
     });
 
-    it.each([
-      ["stored", { level: 0 }],
-      ["static", { strategy: zlib.constants.Z_FIXED }],
-      ["dynamic", {}],
-    ])("agrees with zlib on a %s block that is cut off or has a bit flipped", (_, options) => {
-      const outcome = (decompress, file) => {
-        try {
-          return Buffer.from(decompress(file)).toString("hex");
-        } catch {
-          return "refused";
-        }
-      };
-      const file = Buffer.from(gzipSync(text(200), options));
-      const damaged = Array.from(file, (_, length) => file.subarray(0, length));
-      for (let bit = 0; bit < file.length * 8; bit += bit < 600 ? 1 : 11) {
-        damaged.push(Buffer.from(file));
-        damaged.at(-1)[bit >> 3] ^= 1 << (bit & 7);
-      }
-      expect(damaged.map(file => outcome(file => gunzipSync(file, { library }), file))).toEqual(
-        damaged.map(file => outcome(gunzipSync, file)),
-      );
+    it("takes no window for decompressing", () => {
+      expect(Buffer.from(inflateSync(deflateSync("hello"), { library, windowBits: 15 })).toString()).toBe("hello");
     });
   });
 
@@ -2006,7 +1985,11 @@ it.skipIf(!isASAN)(
         resolve(import.meta.dir, "libdeflate-racing-input-fixture.ts"),
         resolve(String(dir), "bytes.bin"),
       ],
-      env: { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0"].filter(Boolean).join(":") },
+      env: {
+        ...bunEnv,
+        BUN_INTERNAL_CHECK_COMPRESSION: "0",
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0"].filter(Boolean).join(":"),
+      },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2015,6 +1998,27 @@ it.skipIf(!isASAN)(
   },
   20_000,
 );
+
+it.concurrent.skipIf(isWindows || !(isASAN || isDebug)).each([
+  ["createGzip", zlib.constants.Z_SYNC_FLUSH],
+  ["createBrotliCompress", zlib.constants.BROTLI_OPERATION_FLUSH],
+  ["createZstdCompress", zlib.constants.ZSTD_e_flush],
+])("BUN_INTERNAL_CHECK_COMPRESSION notices that %s wrote something else than its input", async (create, flush) => {
+  using dir = tempDir("check-compression", { "bytes.bin": Buffer.alloc(4096, "hello world ") });
+  // Two mappings of one file: the output lands on the input.
+  const script = `
+    const [input, output] = [0, 1].map(() => Bun.mmap("bytes.bin", { shared: true }));
+    require("node:zlib").${create}()._handle.writeSync(${flush}, input, 0, 1000, output, 0, 4096);`;
+  await using proc = Bun.spawn({
+    cmd: ["/bin/sh", "-c", `ulimit -c 0 && exec "$@"`, "--", bunExe(), "-e", script],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_CRASH_REPORT_URL: "", BUN_ENABLE_CRASH_REPORTING: "0" },
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain("compressed to something else");
+  expect(exitCode).not.toBe(0);
+});
 
 // `grow()` detaches a `WebAssembly.Memory`'s buffer and frees the old block even if the buffer is pinned.
 it("zstdCompress compresses the bytes the caller passed when a WebAssembly.Memory grows after the call", async () => {

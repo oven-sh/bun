@@ -1,4 +1,4 @@
-//! The core of `bun_zlib`, and a one-shot compressor with the levels of libdeflate 1.26, from which parts are derived (LICENSE.md).
+//! What `bun_zlib` compresses and decompresses blocks with. Parts are derived from libdeflate 1.26 (LICENSE.md).
 #![forbid(unsafe_code)]
 // Streams come from anywhere and a panic aborts the process.
 #![deny(
@@ -27,20 +27,13 @@ macro_rules! table {
     }};
 }
 
-mod bit_writer;
-mod block;
-mod compressor;
 pub mod encoder;
 mod error;
 pub mod format;
 pub mod gzip;
 pub mod lanes;
-mod output;
-mod zlib;
 
-pub use compressor::{Compressor, Format, Level, compress_bound, compress_to_vec};
 pub use error::{Error, Result};
-pub use output::Output;
 
 /// What this thread keeps for the next stream that it decompresses or compresses, up to 210 and 288 KiB.
 pub fn free_spare_memory() {
@@ -68,7 +61,7 @@ fn chunk_at_mut<T, const N: usize>(items: &mut [T], at: usize) -> Option<&mut [T
 
 /// Copies as many items as both have. Returns how many.
 #[inline(always)]
-fn copy_prefix<T: Copy>(to: &mut [T], from: &[T]) -> usize {
+pub fn copy_prefix<T: Copy>(to: &mut [T], from: &[T]) -> usize {
     let len = to.len().min(from.len());
     to.split_at_mut(len).0.copy_from_slice(from.split_at(len).0);
     len

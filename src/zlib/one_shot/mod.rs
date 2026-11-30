@@ -1,10 +1,22 @@
-//! Compresses a whole input at once.
+//! Compresses a whole input at once, with the levels of libdeflate.
 
-use crate::bit_writer::SLACK;
-use crate::block::Stream;
-use crate::encoder::{Block, Effort, Method, Parser, Scratch, Window};
-use crate::output::{Output, Sink};
-use crate::{Error, Result, copy_prefix, gzip, zlib};
+mod bit_writer;
+mod block;
+mod output;
+mod wrapping;
+
+use bun_core::round_trip::Written;
+use bun_deflate::encoder::{Block, Effort, Method, Parser, Scratch, Window};
+pub use bun_deflate::{Error, Result};
+use bun_deflate::{copy_prefix, gzip};
+
+use crate::deflate::{Container, round_trip};
+use crate::format::MAX_WINDOW_BITS;
+use bit_writer::SLACK;
+use block::Stream;
+pub use output::Output;
+use output::Sink;
+use wrapping::{ZLIB_HEADER_LEN, gzip_header, gzip_trailer, zlib_header, zlib_trailer};
 
 /// From 0, which only stores, to [`Level::MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,37 +32,30 @@ impl Level {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format {
-    Raw,
-    Zlib,
-    Gzip,
-}
-
 /// The last block may be shorter.
 const MIN_BLOCK_LEN: usize = 5000;
 
 /// An output length with which [`Compressor::compress`] succeeds.
-pub fn compress_bound(input_len: usize, format: Format) -> usize {
+pub fn compress_bound(input_len: usize, container: Container) -> usize {
     const { assert!(gzip::TRAILER_LEN <= SLACK) };
-    let header_len = match format {
-        Format::Raw => 0,
-        Format::Zlib => zlib::HEADER_LEN,
-        Format::Gzip => gzip::HEADER_LEN,
+    let header_len = match container {
+        Container::Raw => 0,
+        Container::Zlib => ZLIB_HEADER_LEN,
+        Container::Gzip => gzip::HEADER_LEN,
     };
     let blocks = input_len.div_ceil(MIN_BLOCK_LEN).max(1);
     input_len.saturating_add(header_len + 5 * blocks + SLACK)
 }
 
-pub fn compress_to_vec(input: &[u8], format: Format, level: Level) -> Result<Vec<u8>> {
-    let limit = compress_bound(input.len(), format);
+pub fn compress_to_vec(input: &[u8], container: Container, level: Level) -> Result<Vec<u8>> {
+    let limit = compress_bound(input.len(), container);
     let mut vec = Vec::new();
     vec.try_reserve_exact(limit)?;
     let output = Output::Vec {
         vec: &mut vec,
         limit,
     };
-    Compressor::default().compress(input, format, level, output)?;
+    Compressor::default().compress(input, container, level, output)?;
     Ok(vec)
 }
 
@@ -68,7 +73,7 @@ impl Compressor {
     pub fn compress(
         &mut self,
         input: &[u8],
-        format: Format,
+        container: Container,
         Level(level): Level,
         output: Output<'_>,
     ) -> Result<usize> {
@@ -82,11 +87,14 @@ impl Compressor {
             sink.write(end, trailer)?;
             Ok(end + trailer.len())
         };
-        let written = match format {
-            Format::Raw => wrap(&[], &[]),
-            Format::Zlib => wrap(&zlib::header(level), &zlib::trailer(input)),
-            Format::Gzip => wrap(&gzip::header(level), &gzip::trailer(input)),
+        let written = match container {
+            Container::Raw => wrap(&[], &[]),
+            Container::Zlib => wrap(&zlib_header(level), &zlib_trailer(input)),
+            Container::Gzip => wrap(&gzip_header(level), &gzip_trailer(input)),
         };
+        if let Some(stream) = written.ok().and_then(|len| sink.bytes().get(..len)) {
+            round_trip(container, MAX_WINDOW_BITS, &[]).check(input, stream, Written::Whole);
+        }
         sink.finish(written.unwrap_or(0));
         written
     }

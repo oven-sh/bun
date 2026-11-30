@@ -1,8 +1,9 @@
 use crate::cases::{CASES, Part};
 use crate::decompress::to_slice;
 use crate::support::{Random, adler32, bytes_allocated_by, copy, crc32, with_failing};
-use bun_deflate::{Compressor, Error, Format, Level, Output, compress_bound, compress_to_vec};
+use bun_zlib::deflate::Container as Format;
 use bun_zlib::inflate::Container;
+use bun_zlib::one_shot::{Compressor, Error, Level, Output, compress_bound, compress_to_vec};
 
 const FORMATS: [Format; 3] = [Format::Raw, Format::Zlib, Format::Gzip];
 

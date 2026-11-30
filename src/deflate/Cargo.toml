@@ -2,7 +2,6 @@
 name = "bun_deflate"
 version.workspace = true
 edition.workspace = true
-autotests = false
 
 [lib]
 path = "lib.rs"
@@ -14,12 +13,3 @@ workspace = true
 thiserror.workspace = true
 bun_alloc.workspace = true
 bun_highway.workspace = true
-bun_removable_features.workspace = true
-
-[dev-dependencies]
-bun_zlib.workspace = true
-bun_highway = { workspace = true, features = ["test_support"] }
-
-[[test]]
-name = "deflate"
-path = "tests/main.rs"

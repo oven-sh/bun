@@ -1572,7 +1572,7 @@ extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
 #[allow(non_snake_case)]
 pub(crate) mod JSZlib {
     use super::*;
-    use bun_deflate::{Error, Format, Level};
+    use bun_zlib::one_shot::{Error, Level, compress_to_vec};
 
     type BufferResult<'a> = bindgen::Result<'a, JsLocal<'a, BufferSource>>;
 
@@ -1688,14 +1688,14 @@ pub(crate) mod JSZlib {
         is_gzip: bool,
     ) -> BufferResult<'a> {
         let level = options.level.map_or(6, |level| level as i32);
+        let container = if is_gzip {
+            deflate::Container::Gzip
+        } else {
+            deflate::Container::Raw
+        };
 
         match Library::from_option(heap, options.library)? {
             Library::Zlib => {
-                let container = if is_gzip {
-                    deflate::Container::Gzip
-                } else {
-                    deflate::Container::Raw
-                };
                 let mut out = OutputScratch::for_encoder();
                 let mut compress = || {
                     let options = deflate::Options {
@@ -1716,8 +1716,7 @@ pub(crate) mod JSZlib {
                         Level::MAX,
                     )));
                 };
-                let format = if is_gzip { Format::Gzip } else { Format::Raw };
-                match bun_deflate::compress_to_vec(data, format, level) {
+                match compress_to_vec(data, container, level) {
                     Ok(list) => heap.create_uint8_array_from_box(list.into_boxed_slice()),
                     Err(Error::Alloc(err)) => Err(err.into()),
                     Err(err) => Err(heap.error(format_args!("libdeflate error: {err}"))),

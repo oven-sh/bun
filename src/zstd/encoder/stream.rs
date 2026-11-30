@@ -2,9 +2,10 @@
 
 use core::ops::Range;
 
+use bun_core::round_trip::{RoundTrip, Written};
 use bun_removable_features::removable_definition;
 use bun_zstd_decoder::array::allocate;
-use bun_zstd_decoder::format::BLOCK_LEN_MAX;
+use bun_zstd_decoder::format::{BLOCK_LEN_MAX, FRAME_MAGIC};
 use bun_zstd_decoder::{Error, Output, Result, Status};
 
 use crate::dictionary::Dictionary;
@@ -13,7 +14,7 @@ use crate::parameters::{JOB_LEN_MIN, Plan, Purpose, Request};
 use crate::vec::{self, Shared};
 use crate::window::Input;
 use crate::workers::{Pool, Workers};
-use crate::worst_case_len;
+use crate::{round_trip, worst_case_len};
 
 /// The values are those of `ZSTD_EndDirective`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +265,8 @@ impl Spare {
         let written_before = out.written();
         let result = (frame.writer).write(&Input::alone(bytes, &[]), None, true, out);
         result.inspect_err(|_| out.rewind(written_before))?;
+        let frame_bytes = out.last_written(out.written() - written_before);
+        round_trip(&[]).check(bytes, frame_bytes, Written::Whole);
         *self = Self::new(frame);
         Ok(())
     }
@@ -288,6 +291,7 @@ pub struct Encoder {
     /// Waits for the jobs of `frame`, so it has to be dropped after it.
     pool: Pool,
     error: Option<Error>,
+    round_trip: RoundTrip,
 }
 
 impl Encoder {
@@ -301,6 +305,7 @@ impl Encoder {
             finished: None,
             pool: Pool::default(),
             error: None,
+            round_trip: RoundTrip::default(),
         }
     }
 
@@ -353,6 +358,10 @@ impl Encoder {
     fn start_frame(&mut self, input_len: Option<u64>) -> Result<Frame> {
         if let (Some(bytes), None) = (&self.dictionary_bytes, &self.dictionary) {
             self.dictionary = Some(vec::shared(Dictionary::new(bytes, &self.request)?)?);
+        }
+        self.round_trip = round_trip(self.dictionary_bytes.as_ref().map_or(&[], |it| it));
+        if !self.request.header.has_magic {
+            (self.round_trip).check(&[], &FRAME_MAGIC.to_le_bytes(), Written::Part);
         }
         let dictionary = self.dictionary.as_deref();
         let copied = dictionary.filter(|it| !it.is_attached_for(input_len));
@@ -421,7 +430,18 @@ impl Encoder {
         }
         let (mut left, written_before) = (input, out.written());
         match self.try_step(&mut left, out, directive) {
-            Ok(status) => (input.len() - left.len(), Ok(status)),
+            Ok(status) => {
+                let read = input.split_at(input.len() - left.len()).0;
+                let so_far = match directive {
+                    _ if status != Status::Complete => Written::Part,
+                    EndDirective::Continue => Written::Part,
+                    EndDirective::Flush => Written::Flushed,
+                    EndDirective::End => Written::Whole,
+                };
+                let written = out.last_written(out.written() - written_before);
+                self.round_trip.check(read, written, so_far);
+                (read.len(), Ok(status))
+            }
             Err(error) => {
                 out.rewind(written_before);
                 (self.error, self.frame) = (Some(error), None);

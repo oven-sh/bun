@@ -206,7 +206,7 @@ describe("fetch() decodes Content-Encoding case-insensitively", () => {
   describe.each(["gzip", "deflate", "br", "zstd"] as const)(
     "streaming %s decompression over multiple chunks",
     encoding => {
-      it.concurrent.each(["0", "1"])("BUN_FEATURE_FLAG_NO_LIBDEFLATE=%s", async noLibdeflate => {
+      it.concurrent("res.body", async () => {
         // Body large enough that the compressed form spans many 17-byte writes.
         const expected = JSON.stringify({
           data: Array.from({ length: 64 }, (_, i) => ({ i, s: `item-${i}` })),
@@ -247,7 +247,7 @@ describe("fetch() decodes Content-Encoding case-insensitively", () => {
                process.stdout.write(Buffer.concat(chunks).toString("utf8"));`,
               `http://127.0.0.1:${port}/`,
             ],
-            env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
+            env: bunEnv,
             stderr: "pipe",
           });
           const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -726,7 +726,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
     ["content-length, trailing CRLF garbage", [Buffer.concat([BODY, Buffer.from("\r\n")])], false],
   ];
 
-  describe.each(["0", "1"])("BUN_FEATURE_FLAG_NO_LIBDEFLATE=%s", noLibdeflate => {
+  describe("res.arrayBuffer()", () => {
     it.concurrent.each(cases)("%s", async (_label, pieces, chunked) => {
       const total = pieces.reduce((n, p) => n + p.length, 0);
       const server = createNetServer(socket => {
@@ -762,7 +762,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
              process.stdout.write(buf);`,
             `http://127.0.0.1:${port}/`,
           ],
-          env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
+          env: bunEnv,
           stderr: "pipe",
         });
         const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -782,7 +782,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
   // must still decode successfully (prior Bun behavior, and what browsers /
   // curl / Go do). The multi-member loop only resumes on 0x1f so stray
   // CRLF/footer junk from misconfigured origins does not fail the fetch.
-  it.concurrent.each(["0", "1"])("single member with trailing garbage (NO_LIBDEFLATE=%s)", async noLibdeflate => {
+  it.concurrent("single member with trailing garbage", async () => {
     const body = Buffer.concat([M1, Buffer.from("\r\ngarbage")]);
     const server = createNetServer(socket => {
       socket.on("error", () => {});
@@ -806,7 +806,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
            process.stdout.write(Buffer.from(await res.arrayBuffer()));`,
           `http://127.0.0.1:${port}/`,
         ],
-        env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
+        env: bunEnv,
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -821,9 +821,7 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
     }
   });
 
-  // Last member's ISIZE trailer > 512 KiB (LibdeflateState::shared_buffer) so
-  // the libdeflate fast path takes the exact-size branch, which must
-  // also detect unconsumed input and fall through.
+  // What is reserved on the word of the last member's ISIZE is too little for all members.
   it.concurrent("content-length, last member > 512 KiB (exact-size branch)", async () => {
     const big = Buffer.alloc(600 * 1024, "BIG-LAST-MEMBER-");
     const body = Buffer.concat([M1, gzipSync(big)]);
@@ -1447,36 +1445,33 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     return { length: row, chunked: row, close: row };
   };
 
-  it.concurrent.each(["0", "1"])(
-    "the read boundary and the framing do not change the result (BUN_FEATURE_FLAG_NO_LIBDEFLATE=%s)",
-    async noLibdeflate => {
-      // node:zlib reads `twoReadings` both ways.
-      expect(inflateSync(twoReadings)).toEqual(zlibReading);
-      expect(inflateRawSync(twoReadings)).not.toEqual(zlibReading);
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "-e", fixture, input],
-        env: { ...bunEnv, BUN_FEATURE_FLAG_NO_LIBDEFLATE: noLibdeflate },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      let results: unknown = stdout;
-      try {
-        results = JSON.parse(stdout);
-      } catch {}
-      expect({
-        results,
-        errorLines: stderr.split("\n").filter(line => line.includes("Decompression error")).length,
-        exitCode,
-      }).toEqual({
-        results: {
-          ...Object.fromEntries(Object.keys(decodes).map(body => [body, everyCell("ok")])),
-          ...Object.fromEntries(Object.keys(fails).map(body => [body, everyCell("ZlibError")])),
-        },
-        // Only a body that fails prints an error: one line for each of its nine cells.
-        errorLines: Object.keys(fails).length * 9,
-        exitCode: 0,
-      });
-    },
-  );
+  it.concurrent("the read boundary and the framing do not change the result", async () => {
+    // node:zlib reads `twoReadings` both ways.
+    expect(inflateSync(twoReadings)).toEqual(zlibReading);
+    expect(inflateRawSync(twoReadings)).not.toEqual(zlibReading);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture, input],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    let results: unknown = stdout;
+    try {
+      results = JSON.parse(stdout);
+    } catch {}
+    expect({
+      results,
+      errorLines: stderr.split("\n").filter(line => line.includes("Decompression error")).length,
+      exitCode,
+    }).toEqual({
+      results: {
+        ...Object.fromEntries(Object.keys(decodes).map(body => [body, everyCell("ok")])),
+        ...Object.fromEntries(Object.keys(fails).map(body => [body, everyCell("ZlibError")])),
+      },
+      // Only a body that fails prints an error: one line for each of its nine cells.
+      errorLines: Object.keys(fails).length * 9,
+      exitCode: 0,
+    });
+  });
 });

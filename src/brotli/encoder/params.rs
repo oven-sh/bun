@@ -70,6 +70,10 @@ impl Requested {
         true
     }
 
+    pub(super) fn continues_stream(&self) -> bool {
+        self.stream_offset != 0
+    }
+
     /// The next quality takes less time to build its codes, but more if everything matches something.
     pub(super) fn adapt_to(&mut self, whole_stream: &[u8]) {
         if self.quality == 1 && self.stream_offset == 0 && whole_stream.len() < 2 << 10 {

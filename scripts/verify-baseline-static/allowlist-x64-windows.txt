@@ -840,11 +840,9 @@ bun_brotli::encoder::fragment::write_literals::bmi2          [BMI2]
 
 
 # ----------------------------------------------------------------------------
-# Bun DEFLATE (src/deflate, src/zlib).
-# Gate: with_bmi2! (src/highway/lib.rs) via is_x86_feature_detected!("bmi2"). (6 symbols)
+# Bun DEFLATE (src/zlib).
+# Gate: with_bmi2! (src/highway/lib.rs) via is_x86_feature_detected!("bmi2"). (4 symbols)
 # ----------------------------------------------------------------------------
-bun_deflate::decompressor::decode_blocks::bmi2             [BMI2]
-bun_deflate::decompressor::decode_dynamic::bmi2            [BMI2]
 bun_zlib::inflate::codes::decode_to_slice::masked::bmi2    [BMI2]
 bun_zlib::inflate::codes::decode_to_slice::unmasked::bmi2  [BMI2]
 bun_zlib::inflate::codes::decode_to_vec::masked::bmi2      [BMI2]
@@ -956,11 +954,10 @@ bun::N_AVX2::Publish          [AVX, AVX2, BMI1, BMI2, LZCNT]
 
 
 # ----------------------------------------------------------------------------
-# Bun decoders (src/highway/{brotli_decoder,inflate,unzstd}) and what with_avx2() and with_bmi2! run.
-# Gate: is_x86_feature_detected! in their only callers. (10 symbols)
+# Bun decoders (src/highway/{brotli_decoder,inflate,unzstd}) and what with_avx2() runs.
+# Gate: is_x86_feature_detected! in their only callers. (9 symbols)
 # ----------------------------------------------------------------------------
 _RNvNt<rust-hash>11bun_highway14brotli_decoder5enter                    [AVX, AVX2, BMI1, BMI2]
-bun_deflate::decompressor::decode_static::bmi2                          [BMI2]
 bun_highway::brotli_decoder::SymbolLists::read_lengths                  [AVX, BMI1, BMI2]
 bun_highway::inflate::avx2<generic-args>                                [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun_highway::unzstd::checksum::with_avx2                                [AVX, AVX2]

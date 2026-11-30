@@ -358,9 +358,7 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 }
 #endif
 
-// Upstream's pool of helper threads counts the VMs that run JavaScript in one word that every thread writes at each entry
-// into a VM and at each exit, and an exit takes the pool's lock. Bun's JavaScriptCore has that compiled out.
-static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "an entry into a VM writes what every other thread writes");
+static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
@@ -448,15 +446,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
 #endif
 
             if (oneShotStartup) {
-                // One-shot invocations (`bun -e ...` / `bun --print ...`) run a
-                // trivial amount of JavaScript and then exit; they never reach a
-                // long-running event loop. The first compile and the first
-                // collection otherwise ask JSC's helper pool for threads, which is
-                // pure overhead here (clone3 + faulting fresh thread stacks): none
-                // of those threads do useful work before the process exits. Run
-                // the DFG/FTL on the executing thread and use a single GC marker,
-                // so that nothing asks the pool. A `BUN_JSC_<option>` environment
-                // override below can still flip either knob back on for debugging.
+                // `bun -e ...` and `bun --print ...` exit before a helper thread of JSC does useful work, and a thread
+                // costs clone3 and fresh stack pages. With the DFG/FTL on the executing thread and one GC marker,
+                // nothing asks the helper pool for one. A `BUN_JSC_<option>` override below can turn either back on.
                 JSC::Options::useConcurrentJIT() = false;
                 JSC::Options::numberOfGCMarkers() = 1;
             }

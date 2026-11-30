@@ -507,7 +507,7 @@ function makeNodeModules(root: string): string[] {
   for (let i = 0; i < 140; i++) addPackage(`node_modules/package-${i}`, i < 4 ? 2 : 0);
   for (let i = 0; i < 16; i++) addPackage(`node_modules/@scope/package-${i}`);
   for (let i = 0; i < 13; i++) symlinkSync(`../package-${i}/index.js`, add(`node_modules/.bin/package-${i}`));
-  // More entries than one read of the folder returns.
+  // `bun_sys::dir_iterator` reads 8192 bytes at a time and an entry takes 32 or more, so this folder takes two reads.
   folder("node_modules/package-0/lib/rules", numbered(344, "rule"));
   return lines.sort();
 }

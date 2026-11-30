@@ -325,7 +325,10 @@ fn enqueue_download(
         task_id,
         github_url.as_deref(),
         is_required,
-        dependency_id,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         &package,
     )? {
         this.network_tarball_batch.push(task.into_request());
@@ -349,16 +352,16 @@ fn enqueue_tarball_for_reading(
         return Ok(());
     }
 
-    let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
-
     let alias = this.lockfile.buffers.dependencies[dependency_id as usize].name;
     let task = enqueue_local_tarball(
         this,
         task_id,
-        dependency_id,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         alias,
         &resolution,
-        Some(&integrity),
     );
     this.task_batch.push(task.into_batch());
     Ok(())
@@ -403,7 +406,10 @@ fn enqueue_git_for_checkout(
             this,
             checkout_id,
             repo_fd,
-            dependency_id,
+            Task::Subject::Package {
+                id: package_id,
+                reached_by: dependency_id,
+            },
             alias,
             &resolution,
             resolved,
@@ -2246,7 +2252,7 @@ fn bind_row_without_manifest(
                     this,
                     checkout_id,
                     repo_fd,
-                    id,
+                    Task::Subject::Dependency(id),
                     alias,
                     &res,
                     stored_string(&resolved),
@@ -2412,8 +2418,13 @@ fn bind_row_without_manifest(
                     return Ok(());
                 }
                 if !this.has_created_network_task(task_id, dependency.behavior.is_required()) {
-                    let task =
-                        enqueue_local_tarball(this, task_id, id, dependency.name, &res, None);
+                    let task = enqueue_local_tarball(
+                        this,
+                        task_id,
+                        Task::Subject::Dependency(id),
+                        dependency.name,
+                        &res,
+                    );
                     this.task_batch.push(task.into_batch());
                 }
                 return Ok(());
@@ -2424,7 +2435,7 @@ fn bind_row_without_manifest(
                 task_id,
                 github_url.as_deref(),
                 dependency.behavior.is_required(),
-                id,
+                Task::Subject::Dependency(id),
                 &Package {
                     name: dependency.name,
                     name_hash: dependency.name_hash,
@@ -2801,7 +2812,7 @@ pub fn enqueue_git_checkout(
     this: &mut PackageManager,
     task_id: Task::Id,
     dir: Fd,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
     resolved: StringOrTinyString,
@@ -2827,7 +2838,7 @@ pub fn enqueue_git_checkout(
         request: Task::GitCheckoutRequest {
             repo_dir: dir,
             resolution: *resolution,
-            dependency_id,
+            subject,
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&resolution.git().repo)),
             resolved,
@@ -2845,13 +2856,17 @@ pub fn enqueue_git_checkout(
 fn enqueue_local_tarball(
     this: &mut PackageManager,
     task_id: Task::Id,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
-    // Of the package in the loaded lockfile.
-    locked_integrity: Option<&Integrity>,
 ) -> Unique<Task::Task> {
     let temp_dir = get_temporary_directory(this);
+    let integrity = match subject {
+        Task::Subject::Dependency(_) => Integrity::default(),
+        Task::Subject::Package { id, .. } => {
+            this.lockfile.packages.items_meta()[id as usize].integrity
+        }
+    };
     let path = this.lockfile.str(resolution.local_tarball());
     // Resolve the on-disk tarball path here on the main thread. The task
     // callback runs on a ThreadPool worker and must not read
@@ -2860,7 +2875,7 @@ fn enqueue_local_tarball(
     // other dependencies (e.g. `appendPackage` / `StringBuilder.allocate`
     // in `Package.fromNPM`).
     let (tarball_path, normalize) =
-        match local_tarball_base_dir(&this.lockfile, dependency_id, path) {
+        match local_tarball_base_dir(&this.lockfile, subject.dependency(), path) {
             None => (stored_string(&from_portable_rooted(path)), true),
             Some(base_dir) => (
                 stored_string(&Path::resolve(&[
@@ -2878,9 +2893,9 @@ fn enqueue_local_tarball(
             name: stored_string(this.lockfile.str(&name)),
             resolution: *resolution,
             temp_dir,
-            dependency_id,
-            integrity: locked_integrity.copied().unwrap_or_default(),
-            stays_unpinned: locked_integrity.is_some() && !this.pins_tarballs(),
+            subject,
+            integrity,
+            stays_unpinned: subject.stays_unpinned(this),
             url: stored_string(path),
             skip_verify: false,
             in_trusted_dependencies: false,
@@ -3154,7 +3169,10 @@ fn tarball_task(
         task_id,
         None,
         behavior.is_required(),
-        dependency_id,
+        Task::Subject::Package {
+            id: package.meta.id,
+            reached_by: dependency_id,
+        },
         package,
     )?;
     Ok(Some(ResolvedPackageTask::NetworkTask(

@@ -593,11 +593,6 @@ pub fn enqueue_dependency_to_root(
             version: version.clone(),
             behavior,
         };
-        dummy.count_with_different_buffers(name, version_buf, &mut builder);
-
-        if let Err(err) = builder.allocate() {
-            return DependencyToEnqueue::Failure(err.into());
-        }
 
         // The importing file can belong to any package, so no `npm:` alias is registered for this
         // import. The project's own aliases were registered when its package.json was parsed.
@@ -609,7 +604,6 @@ pub fn enqueue_dependency_to_root(
                 &mut builder,
             )
             .expect("unreachable");
-        builder.clamp();
         let index = lf.dependencies.len();
         lf.dependencies.push(dep);
         lf.resolutions.push(invalid_package_id);
@@ -2872,7 +2866,7 @@ fn enqueue_local_tarball(
     // callback runs on a ThreadPool worker and must not read
     // `lockfile.packages` / `lockfile.buffers.string_bytes`: those buffers
     // can be reallocated concurrently by the main thread while processing
-    // other dependencies (e.g. `appendPackage` / `StringBuilder.allocate`
+    // other dependencies (e.g. `appendPackage` / `StringBuilder.append`
     // in `Package.fromNPM`).
     let (tarball_path, normalize) =
         match local_tarball_base_dir(&this.lockfile, subject.dependency(), path) {
@@ -3277,7 +3271,7 @@ fn get_or_put_resolved_package_with_find_result(
         find_result.version,
         find_result.package,
         Features::NPM,
-    )?;
+    );
     // appendPackage sets the PackageID on the package
     let package = this.lockfile.append_package(&package)?;
 
@@ -3764,14 +3758,9 @@ fn get_or_put_resolved_package(
                 let mut package = Package::default();
 
                 {
-                    // Copied out of `string_bytes`, which `StringBuilder::allocate` may grow.
+                    // Copied out of `string_bytes`, which `append` may grow.
                     let name_slice: Vec<u8> = this.lockfile.str(&name).to_vec();
                     let mut builder = this.lockfile.string_builder();
-
-                    builder.count(&name_slice);
-                    builder.count(&folder_path);
-
-                    builder.allocate().unwrap_or_oom();
 
                     package.name = builder.append::<SemverString>(&name_slice);
                     package.name_hash = name_hash;
@@ -3782,8 +3771,6 @@ fn get_or_put_resolved_package(
 
                     package.scripts.filled = true;
                     package.meta.set_has_install_script(false);
-
-                    builder.clamp();
                 }
 
                 package = this.lockfile.append_package(&package).unwrap_or_oom();

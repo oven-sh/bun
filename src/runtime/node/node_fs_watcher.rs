@@ -191,7 +191,7 @@ impl FSWatcher {
     pub(super) fn is_last_forwarded_unstarted(ctx: *mut c_void) -> bool {
         let ctx = Some(ctx);
         let this = Self::from_ctx(&ctx);
-        this.started.load(Ordering::SeqCst) < this.forwarded.load(Ordering::Relaxed)
+        this.started.load(Ordering::SeqCst) < this.forwarded.load(Ordering::SeqCst)
     }
 
     /// Watcher thread, once a path event is in `pending_events`. Counted after the append: a
@@ -199,7 +199,7 @@ impl FSWatcher {
     pub(super) fn did_forward(ctx: *mut c_void) {
         Self::from_ctx(&Some(ctx))
             .forwarded
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(1, Ordering::SeqCst);
     }
 
     fn append_event(self: &RefPtr<Self>, event: Event) {
@@ -225,7 +225,7 @@ impl FSWatcher {
         };
         let batch = Box::new(FSWatchTaskPosix {
             events: self.pending_events.take(),
-            forwarded: self.forwarded.load(Ordering::Relaxed),
+            forwarded: self.forwarded.load(Ordering::SeqCst),
             concurrent_task: ConcurrentTask::default(),
             ctx,
         });

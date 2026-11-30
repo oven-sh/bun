@@ -89,19 +89,11 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     };
   }
 
-  // The newest event in `queue`. The iterator has not given it out while the queue is not empty,
-  // so an event that repeats it says nothing new: `fs.watch` folds a repeat the same way.
-  let newest: Event | undefined;
   const watcher = fs.watch(filename, options || {}, (eventType, filename) => {
-    if (eventType !== "close" && eventType !== "error") {
-      if (filename != null && ignoreMatcher?.(filename)) {
-        return;
-      }
-      if (queue.isNotEmpty() && newest!.eventType === eventType && newest!.filename === filename) {
-        return;
-      }
+    if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
+      return;
     }
-    queue.push((newest = { __proto__: null, eventType, filename }));
+    queue.push({ __proto__: null, eventType, filename });
     if (nextEventResolve) {
       const resolve = nextEventResolve;
       nextEventResolve = null;

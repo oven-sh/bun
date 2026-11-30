@@ -358,12 +358,13 @@ describe("fs.watch", () => {
     });
   }, 10000);
 
-  describe("events for one file that follow each other closely", () => {
-    // The watcher thread handles the records of every watch in the order of the writes. A Worker
-    // with a watcher of its own counts the sentinels: once it has counted a sentinel, the watcher
-    // thread has handled every record written before it. Each sentinel is a new file, so its
-    // event never repeats an earlier one. FSEvents does not keep the order of two watches, so
-    // Linux only.
+  // Linux only. inotify queues a record for each call as it happens, and one thread handles the
+  // records of every watch in the order of the calls. FSEvents reports later and keeps no order
+  // between two watches, so these counts say nothing there.
+  describe.skipIf(!isLinux)("events for one file that follow each other closely", () => {
+    // A Worker with a watcher of its own counts the sentinels: once it has counted a sentinel,
+    // the watcher thread has handled every record written before it. Each sentinel is a new
+    // file, so its event never repeats an earlier one.
     const touch = (file: string) => fs.closeSync(fs.openSync(file, "w"));
     const orderFiles = {
       "worker.js": `
@@ -414,9 +415,8 @@ describe("fs.watch", () => {
     }
 
     let orderDir: ReturnType<typeof tempDir> | undefined;
-    let order: Awaited<ReturnType<typeof watchOrder>> | undefined;
+    let order: Awaited<ReturnType<typeof watchOrder>>;
     beforeAll(async () => {
-      if (!isLinux) return;
       orderDir = tempDir("fs-watch-order", orderFiles);
       order = await watchOrder(String(orderDir));
     });
@@ -426,85 +426,52 @@ describe("fs.watch", () => {
     });
 
     // Watches a directory with `files`, does `first`, and has the listener do `again` on its
-    // first event. Returns every event up to the one for the sentinel, which the listener
-    // writes after `again`.
+    // first event. Returns the events.
     async function eventsWhenListenerDoesItAgain(
       files: object,
       first: (watched: string) => void,
       again: (watched: string) => void,
     ) {
-      using dir = tempDir("fs-watch-after-delivery", { ...files, "sentinel": "", "warm": "", "marker": "" });
+      using dir = tempDir("fs-watch-after-delivery", files);
       const watched = String(dir);
 
-      const events: [string, string | null][] = [];
-      const done = Promise.withResolvers<void>();
-      const onEvent = (event: string, filename: string | null) => {
-        events.push([event, filename]);
-        if (filename === "sentinel") return done.resolve();
+      const events: string[] = [];
+      const watcher = fs.watch(watched, (event, filename) => {
+        events.push(`${event} ${filename}`);
         if (events.length === 1) {
           again(watched);
-          fs.appendFileSync(path.join(watched, "sentinel"), "x");
           // Still inside the first listener call of the batch: the watcher thread decides
           // about the record for `again` while the listener has the event before it.
-          order?.settle();
-        }
-      };
-
-      // macOS can return a watcher before it reports anything. Write until one event comes, then
-      // wait for a marker written after that: events come in order, so none of the warm-up
-      // follows the marker.
-      let live = false;
-      const sawAny = Promise.withResolvers<void>();
-      const sawMarker = Promise.withResolvers<void>();
-      const watcher = fs.watch(watched, (event, filename) => {
-        if (live) return onEvent(event, filename);
-        sawAny.resolve();
-        if (filename === "marker") {
-          live = true;
-          sawMarker.resolve();
+          order.settle();
         }
       });
-      const interval = repeat(() => fs.appendFileSync(path.join(watched, "warm"), "x"));
       try {
-        try {
-          await sawAny.promise;
-        } finally {
-          clearInterval(interval);
-        }
-        fs.appendFileSync(path.join(watched, "marker"), "x");
-        await sawMarker.promise;
-
         first(watched);
-        await done.promise;
+        // Once for `first`, once for what the listener did.
+        await order.delivered();
+        await order.delivered();
       } finally {
         watcher.close();
       }
       return events;
     }
 
-    // The Windows backend (win_watcher.rs) still drops an event that repeats the previous one
-    // within 1 ms.
-    test.todoIf(isWindows)("a write made after the listener got the previous event gets its own event", async () => {
+    test("a write made after the listener got the previous event gets its own event", async () => {
       const append = (watched: string) => fs.appendFileSync(path.join(watched, "t.jsonl"), "line\n");
       expect(await eventsWhenListenerDoesItAgain({ "t.jsonl": "" }, append, append)).toEqual([
-        ["change", "t.jsonl"],
-        ["change", "t.jsonl"],
-        ["change", "sentinel"],
+        "change t.jsonl",
+        "change t.jsonl",
       ]);
     });
 
-    test.skipIf(!isLinux)("a directory made again after the listener got its removal gets its own event", async () => {
+    test("a directory made again after the listener got its removal gets its own event", async () => {
       expect(
         await eventsWhenListenerDoesItAgain(
           { "d": {} },
           watched => fs.rmdirSync(path.join(watched, "d")),
           watched => fs.mkdirSync(path.join(watched, "d")),
         ),
-      ).toEqual([
-        ["rename", "d"],
-        ["rename", "d"],
-        ["change", "sentinel"],
-      ]);
+      ).toEqual(["rename d", "rename d"]);
     });
 
     // Longer than a rule that goes by the clock would wait for a repeat.
@@ -518,8 +485,7 @@ describe("fs.watch", () => {
       act: (p: (name: string) => string) => void;
       events: string[];
     };
-    // One block of synchronous calls each: the listener cannot run before the block ends. inotify
-    // queues a record for each call as it happens, and FSEvents reports later, so Linux only.
+    // One block of synchronous calls each: the listener cannot run before the block ends.
     const rows: [string, Row][] = [
       [
         "append, pause, append",
@@ -606,13 +572,27 @@ describe("fs.watch", () => {
         },
       ],
       [
-        // Two records: one from the parent's watch with the name, one from the directory's own.
+        // The watch of the parent reports the subdirectory by name, and its own watch reports
+        // it too.
+        "recursive: rmdir of a subdirectory",
+        { files: { "sub": {} }, target: "recursive", act: p => fs.rmdirSync(p("sub")), events: ["rename sub"] },
+      ],
+      [
+        "recursive: a subdirectory with a file gets a new name",
+        {
+          files: { "sub": { "f": "" } },
+          target: "recursive",
+          act: p => fs.renameSync(p("sub"), p("sub2")),
+          events: ["rename sub", "rename sub2", "rename sub2/f"],
+        },
+      ],
+      [
         "recursive: chmod of a subdirectory",
         { files: { "sub": {} }, target: "recursive", act: p => fs.chmodSync(p("sub"), 0o700), events: ["change sub"] },
       ],
     ];
 
-    test.skipIf(!isLinux).each(rows)("before the listener can run: %s", async (_name, row) => {
+    test.each(rows)("before the listener can run: %s", async (_name, row) => {
       using dir = tempDir("fs-watch-before-delivery", row.files ?? { "t": "" });
       const p = (name: string) => path.join(String(dir), name);
 
@@ -624,8 +604,8 @@ describe("fs.watch", () => {
       );
       try {
         row.act(p);
-        order!.settle();
-        await order!.delivered();
+        order.settle();
+        await order.delivered();
       } finally {
         watcher.close();
       }
@@ -633,7 +613,7 @@ describe("fs.watch", () => {
       expect(events).toEqual(row.events);
     });
 
-    test.skipIf(!isLinux)("an event folds a repeat until its own batch starts, not an earlier one", async () => {
+    test("an event folds a repeat until its own batch starts, not an earlier one", async () => {
       using dir = tempDir("fs-watch-own-batch", { "a": "", "b": "" });
       const p = (name: string) => path.join(String(dir), name);
 
@@ -644,44 +624,24 @@ describe("fs.watch", () => {
           // The batch with the event for "a" has started. The one with the event for "b" has
           // not, so the listener call for "b" is still to come and covers this write.
           fs.appendFileSync(p("b"), "x");
-          order!.settle();
+          order.settle();
         }
       });
       try {
         // Two batches: the watcher thread posts the first before it sees the second write.
         fs.appendFileSync(p("a"), "x");
-        order!.settle();
+        order.settle();
         fs.appendFileSync(p("b"), "x");
-        order!.settle();
+        order.settle();
         // Once for the two batches, once for what the listener wrote in the first of them.
-        await order!.delivered();
-        await order!.delivered();
+        await order.delivered();
+        await order.delivered();
       } finally {
         watcher.close();
       }
 
       expect(names).toEqual(["a", "b"]);
     });
-
-    test.skipIf(!isLinux)(
-      "fs.promises.watch does not queue an event that repeats the newest one in its queue",
-      async () => {
-        using dir = tempDir("fs-promises-watch-repeat", { "t": "", "u": "" });
-        const p = (name: string) => path.join(String(dir), name);
-        const iterator = fs.promises.watch(String(dir))[Symbol.asyncIterator]();
-        try {
-          // The listener of the iterator gets each event before the next write.
-          for (const name of ["t", "t", "u"]) {
-            fs.appendFileSync(p(name), "x");
-            await order!.delivered();
-          }
-          const given = [await iterator.next(), await iterator.next()];
-          expect(given.map(result => result.value?.filename)).toEqual(["t", "u"]);
-        } finally {
-          await iterator.return?.();
-        }
-      },
-    );
   });
 
   test.skipIf(isWindows)("a backslash is part of the file name", async () => {

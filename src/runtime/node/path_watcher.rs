@@ -876,6 +876,12 @@ impl Linux {
                             name
                         }
                     } else if name.is_empty() {
+                        if ev.mask & (IN::DELETE_SELF | IN::MOVE_SELF) != 0 {
+                            // A subdirectory went away. The wd of its parent reports that
+                            // under its name (IN_DELETE, IN_MOVED_FROM).
+                            oi += 1;
+                            continue;
+                        }
                         owner_subpath
                     } else {
                         rel_path.set(owner_subpath);

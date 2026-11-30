@@ -370,6 +370,27 @@ pub(super) fn for_each_trailer<'a>(
     true
 }
 
+/// For a CR without its LF behind `before`, the start of a trailer section. llhttp's code depends on where in the line it is.
+#[cold]
+pub(super) fn stray_cr_in_trailers(mut before: &[u8], has_lenient_values: bool) -> RequestError {
+    let values = match has_lenient_values {
+        true => &RELAXED_CONTENT,
+        false => &CONTENT,
+    };
+    while !before.is_empty() {
+        let ([_, ..], [b':', value @ ..]) = split_run(before, &TOKEN) else {
+            return RequestError::InvalidField;
+        };
+        match split_run(value, values) {
+            (_, [b'\r', b'\n', next @ ..]) => before = next,
+            (value, []) if strings::trim(value, BLANKS).is_empty() => break,
+            (_, []) => return RequestError::LfExpected,
+            _ => return RequestError::InvalidField,
+        }
+    }
+    RequestError::ChunkTerminatorExpected
+}
+
 /// By llhttp's grammar of `Connection`, where a control character ends the list.
 fn has_element(mut list: &[u8], expected: &[u8]) -> bool {
     loop {

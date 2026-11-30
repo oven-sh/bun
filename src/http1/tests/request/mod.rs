@@ -819,6 +819,8 @@ fn chunks() {
 #[test]
 fn trailers() {
     const NO_LF: &str = "!ChunkTerminatorExpected";
+    const NO_LF_IN_VALUE: &str = "!LfExpected";
+    const INVALID: &str = "!InvalidField";
     for (body, serve, node, insecure) in [
         (&b"0\r\n"[..], "..body", "..body", "..body"),
         (b"0\r\n\r", "..body", "..body", "..body"),
@@ -847,7 +849,27 @@ fn trailers() {
             "!InvalidField",
             "!InvalidField",
         ),
-        (b"0\r\na: b\rc", NO_LF, NO_LF, NO_LF),
+        (
+            b"0\r\na: b\rc",
+            NO_LF_IN_VALUE,
+            NO_LF_IN_VALUE,
+            NO_LF_IN_VALUE,
+        ),
+        (b"0\r\na: \rc", NO_LF, NO_LF, NO_LF),
+        (b"0\r\na: b\r\n\rc", NO_LF, NO_LF, NO_LF),
+        (b"0\r\na\rb", INVALID, INVALID, INVALID),
+        (b"0\r\na: b\r\nc\rd", INVALID, INVALID, INVALID),
+        (b"0\r\na b: c\r\nd: e\rf", INVALID, INVALID, INVALID),
+        (b"0\r\n:a\rb", INVALID, INVALID, INVALID),
+        (b"0\r\na: b\r\nc:\t\rd", NO_LF, NO_LF, NO_LF),
+        (
+            b"0\r\na: b\r\nc: d\re",
+            NO_LF_IN_VALUE,
+            NO_LF_IN_VALUE,
+            NO_LF_IN_VALUE,
+        ),
+        (b"0\r\na: \x01\rb", INVALID, INVALID, NO_LF_IN_VALUE),
+        (b"0\r\na: \x01\r\n\rb", INVALID, INVALID, NO_LF),
         (b"0\r\n\rx", NO_LF, NO_LF, NO_LF),
         (b"0\r\n\r\r", NO_LF, NO_LF, NO_LF),
         (

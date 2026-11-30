@@ -773,13 +773,29 @@ test("bare-LF in trailer section fires clientError instead of hanging", async ()
   expect(err.code).toMatch(/^HPE_/);
 });
 
+const manyTrailers = Buffer.alloc(8 * 200, "X-T: 1\r\n").toString();
 test.each([
-  ["a CR without LF, before the section ends", "\rX"],
-  ["a malformed line behind 200 fields", "X-T: 1\r\n".repeat(200) + "justtext\r\n\r\n"],
-  ["Transfer-Encoding behind 200 fields", "X-T: 1\r\n".repeat(200) + "Transfer-Encoding: chunked\r\n\r\n"],
-])("%s in the trailer section fires clientError", async (_name, trailers) => {
+  ["a CR without LF, before the section ends", "strict", "\rX", "HPE_STRICT"],
+  ["a CR in a name", "strict", "a\rb: c\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a CR in the second name", "strict", "a: b\r\nc\rd: e\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a CR behind an empty name", "strict", ":a\rb\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a CR in place of a value", "strict", "a:\rc\r\n\r\n", "HPE_STRICT"],
+  ["a CR in place of the second value", "strict", "a: b\r\nc:\t\rd\r\n\r\n", "HPE_STRICT"],
+  ["a CR in a value", "strict", "a: b\rc\r\n\r\n", "HPE_LF_EXPECTED"],
+  ["a CR in the second value", "strict", "a: b\r\nc: d\re\r\n\r\n", "HPE_LF_EXPECTED"],
+  ["a malformed line ahead of a CR", "strict", "a b: c\r\nd: e\rf\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a control character ahead of a CR", "strict", "a: \x01\rb\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["an allowed control character ahead of a CR", "relaxed", "a: \x01\rb\r\n\r\n", "HPE_LF_EXPECTED"],
+  ["a malformed line behind 200 fields", "strict", manyTrailers + "justtext\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  [
+    "Transfer-Encoding behind 200 fields",
+    "strict",
+    manyTrailers + "Transfer-Encoding: chunked\r\n\r\n",
+    "HPE_INVALID_TRANSFER_ENCODING",
+  ],
+])("%s in the trailer section fires clientError", async (_name, httpValidation, trailers, code) => {
   const { promise, resolve, reject } = Promise.withResolvers<any>();
-  await using server = createServer((req, res) => {
+  await using server = createServer({ httpValidation } as any, (req, res) => {
     req.resume();
     req.on("end", () => reject(new Error("request completed despite a malformed trailer")));
   });
@@ -794,9 +810,10 @@ test.each([
     socket.write("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + trailers);
   });
   socket.on("error", () => {});
+  socket.on("close", () => reject(new Error("connection closed without clientError")));
   const err = await promise;
   socket.destroy();
-  expect(err.code).toMatch(/^HPE_/);
+  expect(err.code).toBe(code);
 });
 
 test("bare-LF between trailer fields is rejected, not silently accepted", async () => {

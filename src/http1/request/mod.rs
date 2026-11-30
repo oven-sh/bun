@@ -382,7 +382,11 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
         }
         loop {
             let parser = connection.parser();
-            let chunk = parser.next_chunk(&mut rest, self.max_head_len);
+            let chunk = parser.next_chunk(
+                &mut rest,
+                self.max_head_len,
+                self.options.has_lenient_values,
+            );
             if parser.extension_len > MAX_EXTENSION_LEN {
                 return Err(RequestError::ChunkExtensionsTooLarge.into());
             }

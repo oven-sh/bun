@@ -401,6 +401,7 @@ bool hasMockOverFileOfPreload(Zig::GlobalObject*, const String& path);
 bool canRequireMockOriginalAt(Zig::GlobalObject*, const String& path);
 // In `bun test` the require map holds a restored preload mock, which is dropped with the key.
 void didDeleteModuleMockKey(Zig::GlobalObject*, const String& key);
+void willDeleteEntryOfModuleMock(Zig::GlobalObject*, const String& key);
 #endif
 // What jest.requireActual() returns for the mocked module.
 JSC::JSValue requireOriginalOfModuleMock(Zig::GlobalObject*, JSC::JSObject* moduleMock);

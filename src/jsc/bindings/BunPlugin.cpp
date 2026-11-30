@@ -655,6 +655,7 @@ public:
     WriteBarrier<JSC::JSPromise> originalRequestedByFactory;
     bool wasRequested { false };
     bool wasLoadedByRequire { false };
+    bool wasEntryDeletedDuringCall { false };
     bool retainsFailureForImports { false };
     bool isDecidingFailureRetention { false };
     bool wasActiveMockSettled { false };
@@ -1028,7 +1029,7 @@ static JSValue requireModuleKey(Zig::GlobalObject* globalObject, const String& f
 #if ENABLE(AOT)
     // `from` is the source origin of the caller.
     JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForUncompiledImportCall(from));
-    JSValue required = Bun::requireCompiledModuleForTestRunner(globalObject, key);
+    JSValue required = Bun::requireCompiledModuleForTestRunner(globalObject, key, from);
     RETURN_IF_EXCEPTION(scope, {});
     if (required)
         return required;
@@ -2281,8 +2282,10 @@ static void didStopRunning(Zig::GlobalObject* globalObject, JSModuleMock* mock)
         for (uint32_t requirer : requirers)
             JSC::AOT::evictAtNextLoad(globalObject, JSC::AOT::ModuleID(requirer));
         // The pass that evicts them evicts whatever has failed.
-        if (!requirers.isEmpty())
+        if (!requirers.isEmpty()) {
             clearCompiledProgramFailures(globalObject);
+            JSC::AOT::evictLoadedModules(globalObject);
+        }
     }
 #endif
     evictModulesAndTheirImporters(globalObject, stopRunning(globalObject, mock));
@@ -2591,6 +2594,7 @@ __attribute__((minsize)) JSC::JSPromise* JSModuleMock::run(Zig::GlobalObject* gl
     lateFactoryError.clear();
     waitingImportCount = 0;
     wasRequested = true;
+    wasEntryDeletedDuringCall = false;
 #endif
     globalObject->onLoadPlugins.runningModuleMocks.append(BunPlugin::OnLoad::RunningModuleMock { JSC::Strong<JSC::JSObject> { vm, this }, fileOfFunction(factory.get()), {}, {}, {}, {} });
 #if ENABLE(AOT)
@@ -5364,6 +5368,10 @@ bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
         return false;
     }
     mock->wasLoadedByRequire |= !pendingFactory && JSC::AOT::requireRunsMocks(vm);
+    if (std::exchange(mock->wasEntryDeletedDuringCall, false) && !pendingFactory && JSC::AOT::requireRunsMocks(vm)) [[unlikely]] {
+        JSC::AOT::didRemoveActiveMockEntry(globalObject, module);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
     if (pendingFactory) {
         auto& plugins = globalObject->onLoadPlugins;
         // A separate promise, because the job after the factory settles its own promise unconditionally.
@@ -9187,6 +9195,15 @@ extern "C" bool Bun__hasOnLoad(Zig::GlobalObject* globalObject, const BunString*
 namespace Bun {
 
 #if ENABLE(AOT)
+void willDeleteEntryOfModuleMock(Zig::GlobalObject* globalObject, const String& key)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, void)
+    auto* mock = Zig::registeredModuleMock(globalObject, key);
+    if (mock && mock->state == Zig::JSModuleMock::State::Running)
+        mock->wasEntryDeletedDuringCall = true;
+    BUN_END_REMOVABLE_ENTRY_POINT
+}
+
 void didDeleteModuleMockKey(Zig::GlobalObject* globalObject, const String& key)
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, void)

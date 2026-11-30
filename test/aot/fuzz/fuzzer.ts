@@ -83,7 +83,7 @@ export interface Summary {
   status: string;
 }
 
-interface Known {
+export interface Known {
   pattern: RegExp;
   owner: string;
   why: string;
@@ -94,6 +94,25 @@ interface Known {
   where: string;
   count: number;
 }
+
+/** Reads files of accepted differences: see accepted-differences.tsv. A line without a reason is no pattern. */
+export function readKnown(files: string[]): Known[] {
+  const known: Known[] = [];
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      const [pattern, owner, why, where = "finding"] = line.split("\t");
+      if (line.startsWith("#") || why === undefined) continue;
+      known.push({ pattern: new RegExp(pattern), owner, why, where, count: 0 });
+    }
+  }
+  return known;
+}
+
+// Only the end of a long line is shown, prefixed with its offset. Accepted-difference patterns match "plain ..
+// compiled ..", so the prefix is removed.
+export const described = (runner: Pick<Runner, "name">, mode: string, failure: Failure, group?: string) =>
+  `${runner.name} ${mode} ${failure.kind} ${failure.detail.replace(/^at character \d+ of the line /, "")}${group ? ` | ${group}` : ""}`;
 
 export async function fuzz(settings: Settings): Promise<Summary> {
   const { out, work, runners } = settings;
@@ -138,19 +157,7 @@ export async function fuzz(settings: Settings): Promise<Summary> {
         ],
   );
 
-  const known: Known[] = [];
-  for (const file of settings.known) {
-    if (!existsSync(file)) continue;
-    for (const line of readFileSync(file, "utf8").split("\n")) {
-      const [pattern, owner, why, where = "finding"] = line.split("\t");
-      if (line.startsWith("#") || why === undefined) continue;
-      known.push({ pattern: new RegExp(pattern), owner, why, where, count: 0 });
-    }
-  }
-  // Only the end of a long line is shown, prefixed with its offset. Accepted-difference patterns match "plain ..
-  // compiled ..", so the prefix is removed.
-  const described = (runner: Runner, mode: string, failure: Failure, group?: string) =>
-    `${runner.name} ${mode} ${failure.kind} ${failure.detail.replace(/^at character \d+ of the line /, "")}${group ? ` | ${group}` : ""}`;
+  const known = readKnown(settings.known);
   const knownAs = (runner: Runner, mode: string, failure: Failure, group?: string) =>
     known.find(entry => entry.where === "finding" && entry.pattern.test(described(runner, mode, failure, group)));
   const knownText = (where: "reduced" | "program", text: string) =>

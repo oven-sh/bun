@@ -8,6 +8,9 @@ impl RequestParser {
     }
 
     /// Takes the next data from `input`. It is empty at the end of the body.
+    ///
+    /// Inlined, as when it took `IS_NODE`: out of line, it costs 17 instructions more for each chunk.
+    #[inline(always)]
     pub(super) fn next_chunk<'a>(
         &mut self,
         input: &mut &'a [u8],

@@ -1,9 +1,9 @@
 import { $ } from "bun";
 import { beforeAll, describe, expect, test } from "bun:test";
 import { isLinux, isPosix, isRoot, isWindows, tempDir, tempDirWithFiles } from "harness";
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync } from "node:fs";
 import { basename, join } from "node:path";
-import { createTestBuilder } from "../util";
+import { createTestBuilder, makeNodeModules } from "../util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
 const fileExists = async (path: string): Promise<boolean> =>
@@ -51,7 +51,9 @@ describe.concurrent("bunshell ls", () => {
   describe("recursive", () => {
     test.if(isPosix)("node_modules", async () => {
       using dir = tempDir("ls-node_modules", {});
-      const allNodeModuleFiles = makeNodeModules(String(dir));
+      const { entries, folders } = await makeNodeModules(String(dir));
+      // `ls -R` prints each entry by name, and each folder once more as the header of its list.
+      const allNodeModuleFiles = [...entries.map(path => basename(path)), ...folders.map(path => `./${path}:`)].sort();
       // The pool tasks of `ls -R` finish in a different order on each run. Each run has to print every line once.
       for (let run = 0; run < 2; run++) {
         const s = await Bun.$`ls -RA .`.quiet().throws(true).cwd(String(dir)).text();
@@ -475,39 +477,3 @@ describe.concurrent("bunshell ls", () => {
     });
   });
 });
-
-// Makes a tree like an installed node_modules folder: 164 packages, 504 folders (a pool task of `ls -R` each),
-// 4118 files and 13 links, 8 levels deep. Returns the sorted lines that `ls -RA .` prints for it.
-function makeNodeModules(root: string): string[] {
-  const lines: string[] = [];
-  const add = (path: string) => {
-    lines.push(basename(path));
-    return join(root, path);
-  };
-  const folder = (path: string, files: string[] = []) => {
-    mkdirSync(add(path));
-    lines.push(`./${path}:`);
-    for (const name of files) writeFileSync(add(`${path}/${name}`), "");
-  };
-  const numbered = (count: number, name: string) => Array.from({ length: count }, (_, i) => `${name}-${i}.js`);
-  const addPackage = (path: string, nested = 0) => {
-    folder(path, ["package.json", "index.js", "README.md", "LICENSE", ".npmignore"]);
-    folder(`${path}/lib`, numbered(12, "module"));
-    folder(`${path}/dist`, numbered(6, "chunk"));
-    if (nested > 0) {
-      folder(`${path}/node_modules`);
-      addPackage(`${path}/node_modules/dependency`, nested - 1);
-    }
-  };
-
-  for (const name of ["package.json", "bun.lock"]) writeFileSync(add(name), "");
-  folder("node_modules");
-  folder("node_modules/.bin");
-  folder("node_modules/@scope");
-  for (let i = 0; i < 140; i++) addPackage(`node_modules/package-${i}`, i < 4 ? 2 : 0);
-  for (let i = 0; i < 16; i++) addPackage(`node_modules/@scope/package-${i}`);
-  for (let i = 0; i < 13; i++) symlinkSync(`../package-${i}/index.js`, add(`node_modules/.bin/package-${i}`));
-  // `bun_sys::dir_iterator` reads 8192 bytes at a time and an entry takes 32 or more, so this folder takes two reads.
-  folder("node_modules/package-0/lib/rules", numbered(344, "rule"));
-  return lines.sort();
-}

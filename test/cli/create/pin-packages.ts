@@ -1,6 +1,6 @@
 // Pins what `bun create` installs in the build cases of create-jsx.test.ts: `bun bd test/cli/create/pin-packages.ts`.
-import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { bunEnv, bunExe, tempDir, type DirectoryTree } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 interface Packument {
@@ -8,32 +8,26 @@ interface Packument {
   versions: Record<string, { devDependencies?: unknown; dist: { integrity: string } }>;
 }
 
-// The `name@version` of each row in the bun.lock that `bun create <entry>` writes for a copy of `project`.
-async function installedBy(project: string, copy: string, entry: string) {
-  const dir = mkdtempSync(join(tmpdir(), "pin-packages-"));
-  cpSync(join(import.meta.dir, project), join(dir, copy), { recursive: true });
-  const proc = Bun.spawn([process.execPath, "create", entry], {
-    cwd: dir,
-    env: { ...process.env, BUN_PORT: "0" },
+// The `name@version` of each row in the bun.lock that `bun create <entry>` writes for a project of `files`.
+async function installedBy(files: DirectoryTree | string, entry: string) {
+  using dir = tempDir("pin-packages", files);
+  // bun passes the signal that ends `bun create` on to the `bun dev` that it has started, and to the server.
+  await using proc = Bun.spawn([bunExe(), "create", entry], {
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_PORT: "0", BUN_CONFIG_REGISTRY: "https://registry.npmjs.org/" },
     stdout: "pipe",
     stdin: "ignore",
-    // One signal to the group also ends the `bun dev` and the server that `bun create` starts.
-    detached: true,
   });
   let stdout = "";
   for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
     stdout += chunk;
     if (stdout.includes("http://")) break;
   }
-  const serverIsUp = stdout.includes("http://");
-  if (serverIsUp) process.kill(-proc.pid);
-  await proc.exited;
-  if (!serverIsUp) throw new Error(`bun create ${entry} ended before its server was up:\n${stdout}`);
+  if (!stdout.includes("http://")) throw new Error(`bun create ${entry} ended before its server was up:\n${stdout}`);
 
-  const lockfile = Bun.JSONC.parse(readFileSync(join(dir, "bun.lock"), "utf8")) as {
+  const lockfile = Bun.JSONC.parse(readFileSync(join(String(dir), "bun.lock"), "utf8")) as {
     packages: Record<string, [spec: string, registry?: unknown]>;
   };
-  rmSync(dir, { recursive: true, force: true });
   return Object.values(lockfile.packages).map(([spec, registry]) => {
     // Only the row of a registry package has a URL, or "", in second place.
     if (typeof registry !== "string") throw new Error(`${spec} is not from a registry, so it cannot be pinned`);
@@ -43,8 +37,8 @@ async function installedBy(project: string, copy: string, entry: string) {
 
 const pinned = new Map<string, Set<string>>();
 for (const spec of [
-  ...(await installedBy("react-spa-no-tailwind", "", "./index.jsx")),
-  ...(await installedBy("tailwind.tsx", "index.tsx", "./index.tsx")),
+  ...(await installedBy(join(import.meta.dir, "react-spa-no-tailwind"), "./index.jsx")),
+  ...(await installedBy({ "index.tsx": readFileSync(join(import.meta.dir, "tailwind.tsx"), "utf8") }, "./index.tsx")),
 ]) {
   const at = spec.lastIndexOf("@");
   const name = spec.slice(0, at);

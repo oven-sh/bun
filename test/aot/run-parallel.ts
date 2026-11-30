@@ -106,16 +106,17 @@
 //                                      build holds at its peak may rise by 200 bytes for each byte that the program grows by (the dearest takes 70), and 32 MB.
 //                                      The peak is the largest resident set that the kernel counted for the build. It holds what is mapped from files too, which is the same
 //                                      at all three sizes. What a watcher sees in looks 50 ms apart differs from one run to the next by more than the 32 MB leave room for.
-//                                      It is read of one more build of each size. That build is started below a process that holds little: of a child the kernel tells no
-//                                      less than the process that started it has ever held, and the driver has held more than many a build holds. And it hands what it
-//                                      frees back to the system at once (MIMALLOC_PURGE_DELAY=0): Bun's allocator keeps freed pages for 100 ms, so the peak hung on
-//                                      whether a unit takes longer than that to compile. Without it one program read 186 to 200 MB in a hundred builds on one machine,
-//                                      and with it 172 MB in each.
+//                                      It is read of one more build of each size. That build hands what it frees back to the system at once (MIMALLOC_PURGE_DELAY=0):
+//                                      Bun's allocator keeps freed pages for 100 ms, so the peak hung on whether a unit takes longer than that to compile. Without it one
+//                                      program read 186 to 200 MB in a hundred builds on one machine, and with it 172 MB in each. And the build is started below a process
+//                                      that holds little: of a child the kernel tells no less than the process that started it has ever held, so the peak of a small build
+//                                      would hang on how much the driver has run before it.
 //   // Room of the peak: 62 MB: <why>  in place of the 32 MB, for a writer whose short lines each copy much code in line: its peak rises in line with its size and by more than its
 //                                      text says. The why names the cause and the numbers that were read.
 //                                      WHERE INSTRUCTIONS ARE COUNTED what the build takes must grow as the size does: (t3 - t2) / (t2 - t1) is at most 1.5 times (s3 - s2) / (s2 - s1).
 //                                      That is under --instructions, and without it wherever Linux lets this process open a counter of its own (in CI: Alpine on x64, as for build-scaling).
-//                                      Only a count says that: a build has a long start of its own, and by the clock what lies between two builds drowns in it
+//                                      Only a count says that: a build has a long start of its own, and by the clock what lies between two builds drowns in it.
+//                                      In CI the programs under parallel/ run on Ubuntu, where no counter opens: there the peak is all that is judged of a build
 //   // Grows: the build, a square      the same, held against the squares of the sizes: what is so today and ought to be linear. Work that doubles with each step is over both
 // Those lines may also stand at the end, in front of the last comment: a stored output may name lines of the program, and a line more at the top moves them.
 // It may end with a comment that says what is expected where that is not what plain Bun does:
@@ -1166,7 +1167,7 @@ async function measureGrowthOfBuild(
       let held: number | undefined = 0;
       if (!isWindows) {
         const alone = await withSlot(() =>
-          startBelowSmallProcess(cmd, folder, environmentOfMeasuredBuilds, timeLimit(cmd, 8), true),
+          startBuildBelowSmallProcess(cmd, folder, environmentOfMeasuredBuilds, timeLimit(cmd, 8)),
         );
         held = mostResidentTold(alone.output, build.output);
         // No `// Todo: it grows` stands for this: nothing was read of how the build grows.
@@ -1220,21 +1221,14 @@ async function measureGrowthOfBuild(
 }
 
 /**
- * A run or a build below a process that holds little and prints how it ended and what it held at most. Linux counts for a child what the process that
+ * A run below a process that holds little and prints how the run ended and what it held at most. Linux counts for a child what the process that
  * starts it holds, until the child runs its program: a driver that held 334 MB was told so of /bin/true.
- * `saysWhy`: what it writes to stderr comes through, for one whose end has to be explained.
  */
-const startBelowSmallProcess = (
-  cmd: string[],
-  cwd: string,
-  env: Record<string, string | undefined>,
-  seconds?: number,
-  saysWhy = false,
-) => {
-  const script = `const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, stdio: ["ignore", "ignore", "${saysWhy ? "inherit" : "ignore"}"] });
+const startBelowSmallProcess: typeof start = (cmd, cwd, env) => {
+  const script = `const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, stdio: ["ignore", "ignore", "ignore"] });
     await child.exited;
-    console.log((child.signalCode ?? child.exitCode) + " " + child.resourceUsage().maxRSS);`;
-  return start([process.execPath, "-e", script], cwd, env, seconds);
+    console.log(child.exitCode + " " + child.resourceUsage().maxRSS);`;
+  return start([process.execPath, "-e", script], cwd, env);
 };
 
 /** What the small process told, where it ended by itself and its run ended as `run` did. */
@@ -1242,6 +1236,17 @@ function mostResidentTold(told: Output, run: Output) {
   const [, exitCode, bytes] = /^(\d+) (\d+)\n$/.exec(told.stdout) ?? [];
   const isTold = told.exitCode === 0 && !told.overLimit && exitCode === `${run.exitCode}`;
   return isTold ? Math.round(Number(bytes) / 2 ** 20) : undefined;
+}
+
+/**
+ * A build below such a process, with the time limit of a build. What the build writes to stderr comes through and a signal that ends it is told by name:
+ * where it does not end as the build before it, that says why.
+ */
+function startBuildBelowSmallProcess(cmd: string[], cwd: string, env: Parameters<typeof start>[2], seconds: number) {
+  const script = `const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, stdio: ["ignore", "ignore", "inherit"] });
+    await child.exited;
+    console.log((child.signalCode ?? child.exitCode) + " " + child.resourceUsage().maxRSS);`;
+  return start([process.execPath, "-e", script], cwd, env, seconds);
 }
 
 /** Every way to build a file is held to one run of the reference. */

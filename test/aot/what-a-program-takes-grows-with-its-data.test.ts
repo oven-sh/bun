@@ -114,8 +114,8 @@ test("what a program takes may grow as its data grows, and no faster", async () 
 // allocator keeps freed pages for as long as MIMALLOC_PURGE_DELAY says, 100 ms where nothing says. Read of a build that the driver starts, the peaks of this writer
 // were 419 | 419 | 419 MB behind a driver that had held 384 MB, and 107 | 117 | 199 MB where freed pages are kept for a second against 98 | 112 | 172 MB where they
 // are handed back at once. Each of its generators is one large unit for the back end, and what one unit frees is still counted while the next is compiled.
-const headOfLargeUnits =
-  "// Sizes: 25 100 400\n// Passes: 4\n// Grows: the build, linear\n// Room of the peak: 400 MB: the peak is read here and not judged\n";
+const headOfLargeUnits = (room: string) =>
+  `// Sizes: 25 100 400\n// Passes: 4\n// Grows: the build, linear\n// Room of the peak: ${room}\n`;
 const writerOfLargeUnits = `const size = Number(process.env.SIZE ?? 2), copies = Number(process.env.PASSES ?? 1);
 const out = [];
 for (let copy = 0; copy < copies; copy++) {
@@ -136,12 +136,14 @@ test.skipIf(isASAN || !isLinux)(
   async () => {
     using dir = tempDir("the-peak-of-a-build-is-read-of-the-build-alone", {
       "tsconfig.json": "{}",
-      "a-writer-of-large-units.js": headOfLargeUnits + writerOfLargeUnits,
+      "with-room.js": headOfLargeUnits("400 MB: nothing that is read here is over it") + writerOfLargeUnits,
+      // The largest build holds some 70 MB more than the smallest: over this bound whatever the machine.
+      "with-little-room.js": headOfLargeUnits("1 MB: so that the bound is passed") + writerOfLargeUnits,
       "holds-much.js": "Buffer.alloc(384 * 2 ** 20, 1);\n",
     });
     const root = String(dir);
-    /** The three peaks that the driver reads, in MB, and how it judges the writer. `inFront`: flags of the Bun that runs the driver. */
-    const read = async (env: Record<string, string>, ...inFront: string[]) => {
+    /** How the driver judges a writer, the three peaks that it read and the most that the last may be, in MB. `inFront`: flags of the Bun that runs the driver. */
+    const read = async (writer: string, env: Record<string, string>, ...inFront: string[]) => {
       const { stdout } = await run(
         [
           bunExe(),
@@ -150,7 +152,7 @@ test.skipIf(isASAN || !isLinux)(
           `--root=${root}`,
           "--jobs=4",
           "--no-erased",
-          join(root, "a-writer-of-large-units.js"),
+          join(root, writer),
         ],
         root,
         { ...bunEnv, ...env },
@@ -160,17 +162,25 @@ test.skipIf(isASAN || !isLinux)(
         .filter(Boolean)
         .map(line => JSON.parse(line))
         .filter(({ state }) => state !== "compiling");
-      const peaks = /^(\d+) \| (\d+) \| (\d+) MB /
-        .exec(measured ?? "")
-        ?.slice(1)
-        .map(Number);
-      return { verdict: state === "pass" ? "pass" : `${stage}: ${message}`, peaks: peaks ?? [] };
+      // A writer that passes says them in `measured`, one that is over its bound in its message.
+      const [, ...numbers] =
+        /(\d+) \| (\d+) \| (\d+) MB .* at most (\d+) MB at the last$/.exec(measured ?? message) ?? [];
+      return {
+        verdict: state === "pass" ? "pass" : `${stage}: ${message.split(": ")[0]}`,
+        peaks: numbers.slice(0, 3).map(Number),
+        mayHold: Number(numbers[3]),
+      };
     };
     const [behindMuch, atOnce] = await Promise.all([
-      read({ MIMALLOC_PURGE_DELAY: "1000" }, "--preload", join(root, "holds-much.js")),
-      read({ MIMALLOC_PURGE_DELAY: "0" }),
+      read("with-room.js", { MIMALLOC_PURGE_DELAY: "1000" }, "--preload", join(root, "holds-much.js")),
+      read("with-little-room.js", { MIMALLOC_PURGE_DELAY: "0" }),
     ]);
-    expect({ behindMuch: behindMuch.verdict, atOnce: atOnce.verdict }).toEqual({ behindMuch: "pass", atOnce: "pass" });
+    expect({ behindMuch: behindMuch.verdict, atOnce: atOnce.verdict }).toEqual({
+      behindMuch: "pass",
+      atOnce: "growth: what the build holds at its peak grows faster than its program",
+    });
+    // The megabyte of room, and 200 bytes for each of the 157,500 bytes that the largest program has more than the smallest.
+    expect(atOnce.mayHold - atOnce.peaks[0]).toBe(31);
     // Two builds of one program differ by a megabyte or two, and under a busy machine the small ones by some more.
     const differs = (peak: number, size: number) => Math.abs(peak - atOnce.peaks[size]) > 16;
     expect(
@@ -178,6 +188,59 @@ test.skipIf(isASAN || !isLinux)(
         differs(peak, size) ? `${peak} MB, not ${atOnce.peaks[size]} MB` : "the same",
       ),
     ).toEqual(["the same", "the same", "the same"]);
+  },
+);
+
+// The program that this one writes takes its own text away where plain Bun runs it, so the build whose peak is read finds no entry point.
+const writerOfWhatIsGone = writer("size").replace(
+  "const out = [];",
+  `const out = ['try { require("node:fs").rmSync(process.argv[1]); } catch {}'];`,
+);
+const endsOtherwise =
+  "compile: the build of its program of the size 2 whose peak is read did not end as the build before it: " +
+  'the process that started it told "1 <bytes>" and ended with exit code 0';
+
+test.skipIf(isASAN || !isLinux)(
+  "a build whose peak is read and that ends otherwise fails the program whatever its mark, and every way to build a writer leaves what was read on its line",
+  async () => {
+    const expected = {
+      "a-writer.js": "pass",
+      "its-program-is-gone.js": endsOtherwise,
+      // Nothing was read of how the build grows, so the mark does not stand for that.
+      "its-program-is-gone-behind-a-mark.js": endsOtherwise + ": its `// Todo` does not stand for that",
+    };
+    using dir = tempDir("a-build-whose-peak-is-read-ends-otherwise", {
+      "tsconfig.json": "{}",
+      "a-writer.js": headOfLarger + writer("size * 10"),
+      "its-program-is-gone.js": headOfWriter + writerOfWhatIsGone,
+      "its-program-is-gone-behind-a-mark.js": headOfWriter + "// Todo: it grows: some day\n" + writerOfWhatIsGone,
+    });
+    const root = String(dir);
+    const files = Object.keys(expected).map(name => join(root, name));
+    // Every way to build: the first build is the one that is judged of how it grows, and another may end in front of it.
+    const { stdout } = await run(
+      [bunExe(), join(import.meta.dir, "run-parallel.ts"), `--root=${root}`, "--jobs=4", ...files],
+      root,
+      bunEnv,
+    );
+    const lines = stdout
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map(line => JSON.parse(line))
+      .filter(({ state }) => state !== "compiling");
+    const verdicts = Object.fromEntries(
+      lines.map(({ file, state, stage, message }) => [
+        basename(file),
+        state === "pass" ? "pass" : `${stage}: ${message.replace(/told "1 \d+"/, 'told "1 <bytes>"')}`,
+      ]),
+    );
+    expect(verdicts).toEqual(expected);
+    const lineOf = (name: string) => lines.find(({ file }) => basename(file) === name);
+    expect(lineOf("a-writer.js").measured).toMatch(
+      /^\d+ \| \d+ \| \d+ MB at the sizes 10 \| 20 \| 40, 20 copies, and at most \d+ MB at the last$/,
+    );
+    // The build says why: its entry point is gone.
+    expect(lineOf("its-program-is-gone.js").actual.stderr).toContain("-of-the-size-2.js");
   },
 );
 

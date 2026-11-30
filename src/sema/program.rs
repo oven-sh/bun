@@ -10355,6 +10355,21 @@ impl<'s> Files<'s> {
         self.leads_to_bun_types = leads_to_bun_types;
     }
 
+    /// True if the code of a compile build refers to the file, directly or through others.
+    pub fn is_reached_from_code(&self, file: FileId) -> bool {
+        let mut pending = self.compiled_files().to_vec();
+        let mut is_reached = vec![false; self.modules.len()];
+        while let Some(reached) = pending.pop() {
+            if reached == file {
+                return true;
+            }
+            if !std::mem::replace(&mut is_reached[reached.idx()], true) {
+                pending.extend(self.module(reached).edges);
+            }
+        }
+        false
+    }
+
     /// A file of the declarations that a build brings along where the project has not installed them
     /// (`Options::type_root_of_last_resort`), or has neither named them (`Options::names_bun_types_by_itself`) nor leads to
     /// them.

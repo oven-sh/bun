@@ -47,6 +47,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
 #include "BunString.h"
+#include "TestInputRecorder.h"
 #include "JSDOMBinding.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "DOMIsoSubspaces.h"
@@ -124,8 +125,6 @@ static const char* probeSqliteVersion()
     return out;
 }
 #endif
-
-extern "C" void Bun__TestInputRecorder__mark(void* bunVM, const char* name);
 
 extern "C" const char* Bun__sqlite3_version()
 {
@@ -814,7 +813,7 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
 
     auto utf8 = tryUTF8(globalObject, scope, m_location);
     RETURN_IF_EXCEPTION(scope, false);
-    if (m_location != ":memory:"_s)
+    if (Bun::TestInputRecorder::enabled() && m_location != ":memory:"_s) [[unlikely]]
         Bun__TestInputRecorder__mark(defaultGlobalObject(globalObject)->bunVM(), "sqlite");
     SqlitePtr<sqlite3> db;
     int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), flags, nullptr);

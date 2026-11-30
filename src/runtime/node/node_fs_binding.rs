@@ -26,7 +26,20 @@ use bun_jsc::test_input_recorder::OwnWrites;
 /// operation runs or is scheduled: looks are noted then, and what the call writes is returned, to be
 /// applied with `own_wrote` once it succeeded. Calls on a file descriptor are covered by the `open`
 /// that made it.
+#[inline(always)]
 fn note_own<A: FsArgument + 'static>(
+    vm: &VirtualMachine,
+    function: NodeFSFunctionEnum,
+    args: &A,
+) -> Option<bun_jsc::test_input_recorder::OwnWrites> {
+    if !bun_jsc::test_input_recorder::enabled() {
+        return None;
+    }
+    note_own_slow(vm, function, args)
+}
+
+#[cold]
+fn note_own_slow<A: FsArgument + 'static>(
     vm: &VirtualMachine,
     function: NodeFSFunctionEnum,
     args: &A,
@@ -215,7 +228,29 @@ fn run_sync_with<R: FsReturn, A: FsArgument + 'static>(
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
     let args = <A as FsArgument>::from_js(global, &mut slice)?;
-    let own = note_own(vm, function, &args);
+    if bun_jsc::test_input_recorder::enabled() {
+        return run_sync_recorded(global, function, args, dispatch);
+    }
+    move_waiting_descriptors();
+    match dispatch(&args) {
+        Err(err) => Err(global.throw_value(err.to_js(global))),
+        Ok(res) => res.fs_to_js(global),
+    }
+}
+
+/// The rest of [`run_sync_with`] when some VM of the process records. It is a function of its own
+/// so that a call that records nothing keeps no `OwnWrites` across the operation: holding one moved
+/// the result on its way to JS and saved three more registers, in every synchronous `node:fs` call.
+/// It takes `args` whole and finds the VM again so that its caller keeps neither in a register.
+#[cold]
+fn run_sync_recorded<R: FsReturn, A: FsArgument + 'static>(
+    global: &JSGlobalObject,
+    function: NodeFSFunctionEnum,
+    args: A,
+    dispatch: impl FnOnce(&A) -> Maybe<R>,
+) -> JsResult<JSValue> {
+    let vm: &VirtualMachine = global.bun_vm();
+    let own = note_own_slow(vm, function, &args);
     move_waiting_descriptors();
     match dispatch(&args) {
         Err(err) => Err(global.throw_value(err.to_js(global))),
@@ -643,7 +678,16 @@ impl Binding {
 /// `fs.cp`: what is below the source, and the destination, for the test input recorder. A copy
 /// into a directory that is there and is not the file's product merges into it, so what was there
 /// stays an input; otherwise everything at the destination is the file's product.
+#[inline(always)]
 fn note_cp(vm: &VirtualMachine, args: &args::Cp<'static>) -> Option<OwnWrites> {
+    if !bun_jsc::test_input_recorder::enabled() {
+        return None;
+    }
+    note_cp_slow(vm, args)
+}
+
+#[cold]
+fn note_cp_slow(vm: &VirtualMachine, args: &args::Cp<'static>) -> Option<OwnWrites> {
     use bun_jsc::test_input_recorder as recorder;
     use bun_jsc::test_own_reads::Look;
     let mut own = OwnWrites::new(vm)?;

@@ -181,10 +181,13 @@ pub(crate) struct Handle(WatcherId);
 
 /// The last path event `emit` forwarded to one handler.
 ///
-/// A record folds into that event only while the handler's listener has not been given it: same
-/// path hash, same event type, and [`FSWatcher::is_tail_undelivered`]. This is the kernel's rule
-/// for an unread inotify record, carried across the hop to the JS thread. No clock: a write made
-/// after the listener ran always gets its own event, as in node. `win_watcher.rs` has its own rule.
+/// `should_emit` drops a record that repeats it (same path hash, same event type) while the batch
+/// that holds it has not started on the JS thread: the listener call still to come is after the
+/// write. A record that comes later gets its own event, as in node. No clock is involved.
+///
+/// inotify merges a record into an identical unread one in the same way, but its key is the
+/// watch, the mask and the name. This key is coarser: a chmod and a write of one file that the
+/// listener has not been given are one 'change'. `win_watcher.rs` has its own rule.
 ///
 /// Fields are `Cell` so `should_emit` takes `&self` — the emit paths then only
 /// ever need shared access to a `PathWatcher`.
@@ -198,13 +201,12 @@ impl ChangeEvent {
     fn should_emit(&self, handler: *mut c_void, hash: u64, event_type: WatchEventKind) -> bool {
         if self.hash.get() == hash
             && self.event_type.get() == event_type
-            && FSWatcher::is_tail_undelivered(handler)
+            && FSWatcher::is_last_forwarded_unstarted(handler)
         {
             return false;
         }
         self.hash.set(hash);
         self.event_type.set(event_type);
-        FSWatcher::set_tail_undelivered(handler);
         true
     }
 }
@@ -225,6 +227,7 @@ impl PathWatcher {
                     event_type.to_event(rel_path.into()),
                     is_file,
                 );
+                FSWatcher::did_forward(ctx);
             }
         }
     }
@@ -912,8 +915,10 @@ impl Linux {
                         // for every discovered entry, like node's recursive watcher
                         // does when it scans a newly added folder
                         // (lib/internal/fs/recursive_watch.js). An entry created after
-                        // the watch attached may emit twice; `should_emit` absorbs the
-                        // duplicate unless the listener was already given the first one.
+                        // the watch attached may emit twice. `should_emit` drops the second
+                        // one only when no other event came between the two and the listener
+                        // has not been given the first: a directory with several entries can
+                        // report some of them twice.
                         walk_subtree::<false>(
                             child_abs,
                             &rel_owned,

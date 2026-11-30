@@ -26,6 +26,8 @@ impl Level {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Raw,
+    /// A raw stream that has not ended: it stops at a byte boundary, where more blocks can follow.
+    RawPart,
     Zlib,
     Gzip,
 }
@@ -35,6 +37,8 @@ pub fn compress_bound(input_len: usize, format: Format) -> usize {
     const { assert!(gzip::TRAILER_LEN <= SLACK) };
     let header_len = match format {
         Format::Raw => 0,
+        // For the empty block at the end.
+        Format::RawPart => 5,
         Format::Zlib => zlib::HEADER_LEN,
         Format::Gzip => gzip::HEADER_LEN,
     };
@@ -78,14 +82,18 @@ impl Compressor {
         let mut sink = Sink::new(output, 0);
         let mut wrap = |header: &[u8], trailer: &[u8]| {
             sink.write(0, header)?;
-            let mut stream = Stream::new(&mut sink, header.len());
+            let is_part = format == Format::RawPart;
+            let mut stream = Stream::new(&mut sink, header.len(), !is_part);
             self.deflate(level, input, &mut stream)?;
+            if is_part {
+                stream.write_stored(&[], false)?;
+            }
             let end = stream.end();
             sink.write(end, trailer)?;
             Ok(end + trailer.len())
         };
         let written = match format {
-            Format::Raw => wrap(&[], &[]),
+            Format::Raw | Format::RawPart => wrap(&[], &[]),
             Format::Zlib => wrap(&zlib::header(level), &zlib::trailer(input)),
             Format::Gzip => wrap(&gzip::header(level), &gzip::trailer(input)),
         };

@@ -3308,7 +3308,6 @@ pub(crate) fn mkdirp_parent(path: &[u8]) -> bun_sys::Result<()> {
 }
 
 /// Runs `create` again if the parents of `path` were missing and could be made, which clears `mkdirp`.
-#[cfg(not(windows))]
 pub(crate) fn creating_parents<T>(
     mkdirp: &mut bool,
     path: &[u8],
@@ -4143,7 +4142,12 @@ pub(crate) fn write_file_internal(
 
         // Check for Archive - allows Bun.write() and S3 writes to accept Archive instances
         if let Some(archive) = data.as_class_ref::<Archive>() {
-            break 'brk archive.data().dupe();
+            if options.mode.is_none()
+                && let Some(ready) = archive.as_ready_blob()
+            {
+                break 'brk ready.dupe();
+            }
+            return archive.write_to_blob(cx, destination_blob, &options);
         }
 
         if let Some(readable) = ReadableStream::from_js_direct(data) {

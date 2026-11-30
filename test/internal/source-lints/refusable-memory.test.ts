@@ -8,7 +8,7 @@ import path from "node:path";
 //
 // What fills a `Vec` (`push()`, `extend()`, `resize()`) is invisible to this lint. It aborts in the same way once it
 // leaves the room that was reserved.
-const crates = ["brotli", "deflate", "icu", "jpeg", "png", "webp", "zlib"];
+const crates = ["brotli", "deflate", "icu", "jpeg", "png", "webp", "zip", "zlib"];
 test.each(crates)("bun_%s does not ask for memory in a way that aborts on a refusal", async name => {
   const crate = path.resolve(import.meta.dir, "..", "..", "..", "src", name);
   // What is `Clone` in bun_icu shares its memory or has none. The rest is `TryClone`.

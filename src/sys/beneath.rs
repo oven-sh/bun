@@ -109,6 +109,11 @@ fn openat_by_kernel(
     }
 }
 
+/// To look names up in.
+pub fn open_dir(dir: Fd, path: &ZStr, symlinks: Symlinks) -> Maybe<Dir> {
+    openat(dir, path, SEARCH, 0, symlinks).map(Dir::from_fd)
+}
+
 pub fn mkdirat(dir: Fd, path: &[u8], mode: Mode, symlinks: Symlinks) -> Maybe<()> {
     in_parent(dir, path, symlinks, Tag::mkdir, |parent, name| {
         crate::mkdirat(parent, name, mode)
@@ -174,7 +179,7 @@ fn in_parent<T>(
     let Some(slash) = strings::last_index_of_char(path, b'/') else {
         return f(dir, &z(path, tag)?);
     };
-    let parent = Dir::from_fd(openat(dir, &z(&path[..slash], tag)?, SEARCH, 0, symlinks)?);
+    let parent = open_dir(dir, &z(&path[..slash], tag)?, symlinks)?;
     f(parent.fd(), &z(&path[slash + 1..], tag)?).map_err(|e| e.with_path(path))
 }
 

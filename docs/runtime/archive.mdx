@@ -1,9 +1,9 @@
 ---
 title: Archive
-description: Create and extract tar archives with Bun's fast native implementation
+description: Create and extract tar and zip archives with Bun's fast native implementation
 ---
 
-`Bun.Archive` is Bun's native API for tar archives. It creates archives from in-memory data, extracts archives to disk, and reads archive contents without extraction.
+`Bun.Archive` is Bun's native API for tar, tar.gz and zip archives. It creates archives from in-memory data or files on disk, extracts archives to disk, and reads archive contents without extraction.
 
 ## Quickstart
 
@@ -20,11 +20,18 @@ const archive = new Bun.Archive({
 await Bun.write("bundle.tar", archive);
 ```
 
+**Create a zip archive:**
+
+```ts
+const archive = new Bun.Archive({ "hello.txt": "Hello, World!" }, { format: "zip" });
+await Bun.write("bundle.zip", archive);
+```
+
 **Extract an archive:**
 
 ```ts
-const tarball = await Bun.file("package.tar.gz").bytes();
-const archive = new Bun.Archive(tarball);
+// Bun detects the format: tar, tar.gz or zip
+const archive = new Bun.Archive(Bun.file("package.zip"));
 const entryCount = await archive.extract("./output");
 console.log(`Extracted ${entryCount} entries`);
 ```
@@ -43,7 +50,7 @@ for (const [path, file] of files) {
 
 ## Creating Archives
 
-Use `new Bun.Archive()` to create an archive from an object where keys are file paths and values are file contents. By default, archives are uncompressed:
+Use `new Bun.Archive()` to create an archive from an object where keys are file paths and values are file contents. By default, the archive is an uncompressed tarball:
 
 ```ts
 // Creates an uncompressed tar archive (default)
@@ -58,6 +65,7 @@ File contents can be:
 
 - **Strings** - Text content
 - **Blobs** - Binary data
+- **`Bun.file()`** - A regular file on disk, with its permissions and modification time
 - **ArrayBufferViews** (such as `Uint8Array`) - Raw bytes
 - **ArrayBuffers** - Raw binary data
 
@@ -70,8 +78,26 @@ const archive = new Bun.Archive({
   "blob.bin": new Blob([data]),
   "bytes.bin": new Uint8Array([1, 2, 3, 4]),
   "buffer.bin": arrayBuffer,
+  "photo.jpg": Bun.file("./photos/1.jpg"),
 });
 ```
+
+The constructor copies strings and buffers. It does not touch the disk: Bun reads a `Bun.file()` each time you call a method of the archive, and that method rejects if the file is missing. Like `file.bytes()`, it reads at most `file.size` bytes if you used `file.size` or `file.exists()` before you created the archive.
+
+A path that ends with `/` is a directory. Its contents must be empty.
+
+### File Permissions
+
+Pass `{ data, mode }` to set the Unix permissions of an entry:
+
+```ts
+const archive = new Bun.Archive({
+  "bin/run.sh": { data: "#!/bin/sh\necho hi\n", mode: 0o755 },
+  "private/": { data: "", mode: 0o700 },
+});
+```
+
+Without `mode`, a `Bun.file()` keeps its permissions on disk, a directory in a zip archive gets `0o755`, and any other entry gets `0o644`.
 
 ### Writing Archives to Disk
 
@@ -88,7 +114,13 @@ await Bun.write("output.tar", archive);
 // Write gzipped tar
 const compressed = new Bun.Archive({ "src/index.ts": "console.log('Hello');" }, { compress: "gzip" });
 await Bun.write("output.tar.gz", compressed);
+
+// Write zip
+const zip = new Bun.Archive({ "video.mp4": Bun.file("video.mp4") }, { format: "zip" });
+await Bun.write("output.zip", zip);
 ```
+
+A new zip archive, or a new tarball with `Bun.file()` entries, streams to a temporary file in the same directory without being held in memory. Bun does not touch the destination until the archive is complete, so an existing file is still there when an entry cannot be read. For a destination that is not the path of a file, such as S3 or a pipe, Bun creates the archive in memory first. It does the same for `files()` and `extract()` of a new archive.
 
 ### Getting Archive Bytes
 
@@ -113,18 +145,32 @@ const gzippedBlob = await gzipped.blob();
 
 ### From Existing Archive Data
 
-Create an archive from existing tar/tar.gz data:
+Create an archive from existing tar, tar.gz or zip data. Bun detects the format from the contents:
 
 ```ts
-// From a file
+// From bytes
 const tarball = await Bun.file("package.tar.gz").bytes();
-const archiveFromFile = new Bun.Archive(tarball);
+const archiveFromBytes = new Bun.Archive(tarball);
+```
+
+```ts
+// From a file. Of a zip file, Bun reads only the index and the entries you ask for
+const archiveFromFile = new Bun.Archive(Bun.file("large.zip"));
+const manifest = await archiveFromFile.files("META-INF/MANIFEST.MF");
 ```
 
 ```ts
 // From a fetch response
 const response = await fetch("https://example.com/archive.tar.gz");
 const archiveFromFetch = new Bun.Archive(await response.blob());
+```
+
+Bun reads a file again for each method that you call. A pipe, such as `Bun.stdin`, lasts for one call: pass `await Bun.stdin.bytes()` to call more.
+
+To accept only one format, or to read a zip archive that has other data both in front of it and behind it, set `format`. Every method rejects when the data is not in that format:
+
+```ts
+const upload = new Bun.Archive(await request.blob(), { format: "zip" });
 ```
 
 ### Extracting to Disk
@@ -149,6 +195,8 @@ On Linux and macOS, `extract()` also stays inside the target directory when that
 - Bun does not write through a symlink that leads out of the target directory, or through one with an absolute target. When a file entry needs such a symlink, `extract()` rejects, or skips the entry if you pass a glob. The `code` of the error is `"EXDEV"`, and its `path` is where Bun would have written the entry, relative to the target directory. Extraction stops at that entry, and what Bun has already written stays. A symlink that Bun cannot resolve at all, such as a loop, is a `ReadError` without a `code`. `extract()` skips a directory entry that needs one.
 - Bun follows a relative symlink that stays inside the target directory.
 - Bun creates a symlink entry only in a directory that it reaches without following a symlink, and skips the entry otherwise.
+
+For a zip archive, a glob makes no difference to these rules, and Bun replaces a symlink that is in the place of a file. See [Zip Archives](#zip-archives).
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.
 
@@ -330,8 +378,77 @@ The `options` argument accepts:
 - No options or `undefined` - Uncompressed tar (default)
 - `{ compress: "gzip" }` - Enable gzip compression at level 6
 - `{ compress: "gzip", level: number }` - Gzip with custom level 1-12 (1 = fastest, 12 = smallest)
+- `{ format: "zip" }` - Zip, see [Zip Archives](#zip-archives)
 
 Bun also reads an archive that was gzipped more than once. `files()` and `extract()` reject once the inner gzip layers decompress to more than 1,032 times the size of the archive as it was given. A single layer never goes past that ratio. Bun always reads up to 64 MiB from the inner layers.
+
+## Zip Archives
+
+A zip archive compresses each file on its own. Bun compresses and extracts the files on several threads.
+
+```ts
+const files = { "hello.txt": "Hello, World!" };
+
+// Deflate at level 6 (default)
+new Bun.Archive(files, { format: "zip" });
+
+// Deflate with custom level (1-12)
+new Bun.Archive(files, { format: "zip", level: 12 });
+
+// No compression
+new Bun.Archive(files, { format: "zip", compress: "store" });
+
+// Zstandard at level 3, or with custom level (1-22)
+new Bun.Archive(files, { format: "zip", compress: "zstd" });
+```
+
+Every zip tool reads `"deflate"` and `"store"`. Many tools do not read `"zstd"`.
+
+To put the files of a tarball into a zip archive, pass them as an object:
+
+```ts
+const tarball = new Bun.Archive(Bun.file("package.tar.gz"));
+await Bun.Archive.write("package.zip", Object.fromEntries(await tarball.files()), { format: "zip" });
+```
+
+When Bun writes a zip archive:
+
+- A file of up to 1 MiB that would not get smaller is stored without compression.
+- Entries are in the order of the object's keys. If the first key is `mimetype`, Bun stores it without compression, as EPUB and OpenDocument require.
+- Paths are UTF-8 and relative. Bun replaces `\` with `/`, removes a leading `/`, and resolves `.` and `..`, so `../a` becomes `a`. On Windows it removes the drive. On Linux and macOS, `C:/a` becomes `C_/a`. The constructor throws if that makes two paths the same.
+- The entry of a `File` gets its `lastModified`.
+- Zstandard looks back at most 8 MiB, at any level, and compresses each file on one thread.
+- Bun uses Zip64 only for files and archives of about 4 GiB or more, and for 65,535 entries or more.
+
+Bun reads Zip64, entries with data descriptors, archives with data in front of them (such as self-extracting executables), file names in UTF-8 and CP437, and the compression methods store, Deflate, Deflate64 and Zstandard. It checks each file against its CRC-32. It treats `\` in a path as `/`.
+
+`files()` and `extract()` select the same entries for the same glob: both match it against the path that the entry is extracted to, so `lib/**` matches `./lib/a.ts`. `files()` returns the file under that path, `lib/a.ts`. Both skip an entry whose path is the target directory itself, such as `..`. They check the headers of the entries they select before they decompress anything. Use a glob to leave out entries that Bun cannot read.
+
+When Bun extracts a zip archive, with or without a glob:
+
+- Bun removes a file or symlink that is in the place of a file or symlink entry, and creates a new one. It does not write to the old file. A file entry does not replace a directory, or a symlink to one.
+- Of several file entries with the same path, the last one wins. Bun skips a symlink entry that has the path of a file or directory entry, or of a directory that an entry is in.
+- On Linux and macOS, files and new directories get the permissions in the archive, less the umask and the setuid, setgid and sticky bits. The owner can always read, write and enter a new directory.
+- An absolute path becomes relative to the target directory.
+- On Windows, Bun replaces the characters that a name cannot have (`<>:"|?*`, control characters, and dots and spaces at its end) with `_`, and puts `_` in front of the name of a device, such as `nul` or `aux.c`.
+- Bun does not restore modification times.
+- `extract()` rejects when it cannot create a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry.
+- When `extract()` fails in the middle of a file, it removes that file.
+- The returned count leaves out symlinks that Bun skipped.
+
+Errors about the archive itself have one of these codes:
+
+| `code`                        | Cause                                                                                                |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `ERR_ZIP_INVALID_ARCHIVE`     | The archive is truncated or malformed, its entries overlap, or the two headers of an entry disagree  |
+| `ERR_ZIP_UNSUPPORTED_FEATURE` | An entry is encrypted or uses another compression method, or the archive is split into several files |
+| `ERR_ZIP_ENTRY_CORRUPT`       | The contents of an entry do not match its size or CRC-32                                             |
+| `ERR_ZIP_ENTRY_TOO_LARGE`     | A path is longer than 65,535 bytes                                                                   |
+| `ERR_ZIP_ARCHIVE_TOO_LARGE`   | The selected entries add up to more than 64 MiB and more than 1,032 times the size of the archive    |
+
+Deflate never goes past that ratio. Zstandard and Deflate64 can, for example for a file that is nearly all zeros.
+
+To read such a file, to stream a single entry, or to add entries to an existing zip file, use `ZipFile` from [`node:zlib`](/runtime/nodejs-compat#node-zlib).
 
 ## Examples
 
@@ -411,15 +528,30 @@ await Bun.write("my-project.tar.gz", archive);
 > **Note**: The following type signatures are simplified. See [`packages/bun-types/bun.d.ts`](https://github.com/oven-sh/bun/blob/main/packages/bun-types/bun.d.ts) for the full type definitions.
 
 ```ts
-type ArchiveInput =
-  Record<string, string | Blob | Bun.ArrayBufferView | ArrayBufferLike> | Blob | Bun.ArrayBufferView | ArrayBufferLike;
+type ArchiveContents = string | Blob | Bun.ArrayBufferView | ArrayBufferLike;
 
-type ArchiveOptions = {
-  /** Compression algorithm. Currently only "gzip" is supported. */
+type ArchiveInput =
+  | Record<string, ArchiveContents | { data: ArchiveContents; mode?: number }>
+  | Blob
+  | Bun.ArrayBufferView
+  | ArrayBufferLike;
+
+interface ArchiveOptions {
+  /** Format of a new archive, or the only format to accept for existing data. */
+  format?: "tar";
+  /** Uncompressed by default. */
   compress?: "gzip";
-  /** Compression level 1-12 (default 6 when gzip is enabled). */
+  /** 1-12 (default 6). */
   level?: number;
-};
+}
+
+interface ZipArchiveOptions {
+  format: "zip";
+  /** "deflate" by default. */
+  compress?: "deflate" | "store" | "zstd";
+  /** 1-12 for "deflate" (default 6), 1-22 for "zstd" (default 3). */
+  level?: number;
+}
 
 interface ArchiveExtractOptions {
   /** Glob pattern(s) to filter extraction. Supports negative patterns with "!" prefix. */
@@ -430,10 +562,14 @@ class Archive {
   /**
    * Create an Archive from input data
    * @param data - Files to archive (as object) or existing archive data (as bytes/blob)
-   * @param options - Compression options. Uncompressed by default.
-   *                  Pass { compress: "gzip" } to enable compression.
+   * @param options - Format and compression options. Uncompressed tar by default.
    */
-  constructor(data: ArchiveInput, options?: ArchiveOptions);
+  constructor(data: ArchiveInput, options?: ArchiveOptions | ZipArchiveOptions);
+
+  /**
+   * Create an archive and write it to a file
+   */
+  static write(path: string, data: ArchiveInput | Archive, options?: ArchiveOptions | ZipArchiveOptions): Promise<void>;
 
   /**
    * Extract archive to a directory

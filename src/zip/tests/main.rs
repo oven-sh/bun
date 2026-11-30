@@ -1,0 +1,16 @@
+//! What tests in JavaScript cannot bring about or see: archives of many gigabytes, how often the source is read, memory that is refused.
+
+mod build;
+mod compress;
+mod contents;
+mod deflate64;
+mod directory;
+mod end;
+mod errors;
+mod kernels;
+mod local;
+mod metadata;
+#[path = "../../parsers/native_test_shims.rs"]
+mod native_test_shims;
+mod refusals;
+mod writer;

@@ -266,13 +266,15 @@ fn block_start(is_final: bool, kind: u32) -> u64 {
 pub(crate) struct Stream<'s, 'o> {
     sink: &'s mut Sink<'o>,
     writer: BitWriter,
+    ends_with_input: bool,
 }
 
 impl<'s, 'o> Stream<'s, 'o> {
-    pub(crate) fn new(sink: &'s mut Sink<'o>, position: usize) -> Self {
+    pub(crate) fn new(sink: &'s mut Sink<'o>, position: usize, ends_with_input: bool) -> Self {
         Self {
             sink,
             writer: BitWriter::at(position),
+            ends_with_input,
         }
     }
 
@@ -281,6 +283,7 @@ impl<'s, 'o> Stream<'s, 'o> {
     }
 
     pub(crate) fn write_stored(&mut self, mut data: &[u8], is_final: bool) -> Result<()> {
+        let is_final = is_final && self.ends_with_input;
         loop {
             let (block, rest) = data.split_at(data.len().min(MAX_STORED_LEN));
             let len = block.len() as u32;
@@ -324,6 +327,7 @@ impl<'s, 'o> Stream<'s, 'o> {
             return self.write_stored(data, is_final);
         }
 
+        let is_final = is_final && self.ends_with_input;
         let mut writer = self.writer;
         let output = self.sink.bytes_up_to(writer.end_after(3 + cost) + SLACK)?;
         let dynamic_codewords;
@@ -482,7 +486,7 @@ mod tests {
         let mut room = [0; 100];
         let mut sink = Sink::new(Output::Slice(&mut room), 0);
         let lens = frequencies.lens();
-        Stream::new(&mut sink, 0).write_block(data, sequences, frequencies, &lens, true)
+        Stream::new(&mut sink, 0, true).write_block(data, sequences, frequencies, &lens, true)
     }
 
     #[test]

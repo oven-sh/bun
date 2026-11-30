@@ -1,0 +1,27 @@
+[package]
+name = "bun_zip"
+version.workspace = true
+edition.workspace = true
+autotests = false
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+bun_alloc.workspace = true
+bun_core.workspace = true
+bun_deflate.workspace = true
+bun_highway.workspace = true
+bun_zlib.workspace = true
+bun_zstd.workspace = true
+
+[dev-dependencies]
+bun_highway = { workspace = true, features = ["test_support"] }
+
+[[test]]
+name = "zip"
+path = "tests/main.rs"

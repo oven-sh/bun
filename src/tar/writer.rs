@@ -212,6 +212,11 @@ impl<O: Output> Writer<O> {
         Ok(())
     }
 
+    /// How much has gone to the output.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
     /// Returns how much was taken. What goes past the size in the header is dropped.
     pub fn data(&mut self, bytes: &[u8]) -> Result<usize> {
         let take = usize::try_from(self.remaining)

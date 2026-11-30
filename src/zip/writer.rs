@@ -1,0 +1,300 @@
+//! Writes headers. Zip64 is used where 32 bits are too few, and nowhere else: not every reader knows it.
+
+use bun_core::S;
+
+use crate::end::Candidate;
+use crate::format::{
+    CentralRecord, DOS_DIRECTORY, Descriptor, Descriptor64, End64Record, EndRecord, LocalRecord,
+    Locator, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, method, narrow, needs_zip64, record_at,
+    version,
+};
+use crate::header::{EntryKind, Header};
+use crate::time::{self, DosTime};
+use crate::{Problem, append, extra};
+
+fn len_of(bytes: &[u8], too_long: Problem) -> Result<u16, Problem> {
+    u16::try_from(bytes.len()).map_err(|_| too_long)
+}
+
+fn made_on_unix(version: u16) -> u16 {
+    (u16::from(host::UNIX) << 8) | version
+}
+
+/// What is known about an entry before its contents are.
+pub struct NewEntry<'a> {
+    /// UTF-8, like the comment.
+    pub name: &'a [u8],
+    pub comment: &'a [u8],
+    pub kind: EntryKind,
+    pub permissions: u32,
+    pub modified: DosTime,
+    /// The same time in milliseconds since 1970, for an extra field that has it without the shortcomings of the other.
+    pub modified_precisely: Option<i64>,
+}
+
+impl NewEntry<'_> {
+    /// For [`Member::header`].
+    pub fn write_header(&self, out: &mut Vec<u8>) -> Result<(), Problem> {
+        let mut extra = Vec::new();
+        if let Some(milliseconds) = self.modified_precisely {
+            time::write_extra(&mut extra, milliseconds)?;
+        }
+        let (file_type, dos_attributes) = match self.kind {
+            EntryKind::File => (S::IFREG, 0),
+            EntryKind::Directory => (S::IFDIR, DOS_DIRECTORY),
+            EntryKind::Symlink => (S::IFLNK, 0),
+        };
+        CentralRecord {
+            made_by: made_on_unix(version::DEFLATE),
+            version_needed: version::DEFLATE,
+            flags: flag::UTF8,
+            method: method::STORE,
+            time: self.modified.time,
+            date: self.modified.date,
+            crc32: 0,
+            compressed_size: 0,
+            size: 0,
+            name_len: len_of(self.name, Problem::NameTooLong)?,
+            extra_len: extra.len() as u16,
+            comment_len: len_of(self.comment, Problem::EntryCommentTooLong)?,
+            disk: 0,
+            internal_attributes: 0,
+            external_attributes: ((file_type | (self.permissions & 0o7777)) << 16) | dos_attributes,
+            local_offset: 0,
+        }
+        .write(out)?;
+        [self.name, &extra, self.comment]
+            .into_iter()
+            .try_for_each(|part| append(out, part))
+    }
+}
+
+/// Where a reader that starts at the local header finds the sizes and the CRC-32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sizes {
+    InHeader,
+    InDescriptor,
+    InBoth,
+}
+
+impl Sizes {
+    /// For an entry whose compressed bytes are copied, and that has `flags` in either header.
+    pub fn of_copy(flags: u16) -> Self {
+        // 6.1.6: with a descriptor, a password is checked against the time and not against the CRC-32.
+        const BOTH: u16 = flag::ENCRYPTED | flag::DESCRIPTOR;
+        match flags & BOTH {
+            BOTH => Self::InBoth,
+            _ => Self::InHeader,
+        }
+    }
+
+    /// For an entry that stays where it is, and whose central header has `flags`.
+    pub fn of_existing(flags: u16) -> Self {
+        match flags & flag::DESCRIPTOR {
+            0 => Self::InHeader,
+            _ => Self::InDescriptor,
+        }
+    }
+}
+
+/// An entry on its way into an archive.
+pub struct Member<'a> {
+    /// Of another archive, or of a [`NewEntry`]. The fields below go before what it says.
+    pub header: Header<'a>,
+    pub local_extra: &'a [u8],
+    pub method: u16,
+    pub crc32: u32,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub sizes: Sizes,
+    /// What neither size is going to exceed, if they are not final when the local header is written and that is known.
+    pub size_limit: u64,
+}
+
+impl Member<'_> {
+    pub fn flags(&self) -> u16 {
+        match self.sizes {
+            Sizes::InHeader => self.header.flags() & !flag::DESCRIPTOR,
+            Sizes::InDescriptor | Sizes::InBoth => self.header.flags() | flag::DESCRIPTOR,
+        }
+    }
+
+    fn version_needed(&self, has_zip64: bool) -> u16 {
+        let least = match (self.method, has_zip64) {
+            (method::ZSTD, _) => version::ZSTD,
+            (_, true) => version::ZIP64,
+            (_, false) => 0,
+        };
+        at_least(self.header.record.version_needed, least)
+    }
+
+    fn has_wide_sizes(&self) -> bool {
+        needs_zip64(self.size.max(self.compressed_size).max(self.size_limit))
+    }
+
+    /// It is as long for any sizes within [`Self::size_limit`].
+    pub fn write_local_header(&self, out: &mut Vec<u8>) -> Result<(), Problem> {
+        let (crc32, size, compressed_size) = match self.sizes {
+            Sizes::InDescriptor => (0, 0, 0),
+            Sizes::InHeader | Sizes::InBoth => (self.crc32, self.size, self.compressed_size),
+        };
+        let (is_wide, mut extra) = (self.has_wide_sizes(), Vec::new());
+        // 4.5.3: both or none.
+        let wide = |size| is_wide.then_some(size);
+        extra::write_zip64(&mut extra, [wide(size), wide(compressed_size), None])?;
+        extra::write_kept(&mut extra, self.local_extra)?;
+        let narrow = |size| if is_wide { SEE_ZIP64_32 } else { size as u32 };
+
+        let record = &self.header.record;
+        LocalRecord {
+            version_needed: self.version_needed(is_wide),
+            flags: self.flags(),
+            method: self.method,
+            time: record.time,
+            date: record.date,
+            crc32,
+            compressed_size: narrow(compressed_size),
+            size: narrow(size),
+            name_len: record.name_len,
+            extra_len: len_of(&extra, Problem::ExtraTooLong)?,
+        }
+        .write(out)?;
+        append(out, self.header.name)?;
+        append(out, &extra)
+    }
+
+    /// What follows the compressed bytes, if anything.
+    pub fn write_descriptor(&self, out: &mut Vec<u8>) -> Result<(), Problem> {
+        let Self {
+            crc32,
+            size,
+            compressed_size,
+            ..
+        } = *self;
+        match self.sizes {
+            Sizes::InHeader => Ok(()),
+            // Also if the local header could not tell, like Go and Java.
+            _ if self.has_wide_sizes() => Descriptor64 {
+                crc32,
+                compressed_size,
+                size,
+            }
+            .write(out),
+            _ => Descriptor {
+                crc32,
+                compressed_size: compressed_size as u32,
+                size: size as u32,
+            }
+            .write(out),
+        }
+    }
+}
+
+/// The low byte is the version.
+fn at_least(field: u16, version: u16) -> u16 {
+    (field & 0xff00) | (field & 0xff).max(version & 0xff)
+}
+
+/// The central directory in the making.
+#[derive(Default)]
+pub struct Directory {
+    bytes: Vec<u8>,
+    /// Without what `finish()` added.
+    len: usize,
+    count: u64,
+}
+
+impl Directory {
+    pub fn add(&mut self, member: &Member<'_>, local_offset: u64) -> Result<(), Problem> {
+        let wide = [member.size, member.compressed_size, local_offset]
+            .map(|value| needs_zip64(value).then_some(value));
+        let mut extra = Vec::new();
+        extra::write_zip64(&mut extra, wide)?;
+        let version_needed = member.version_needed(!extra.is_empty() || member.has_wide_sizes());
+        extra::write_kept(&mut extra, member.header.extra)?;
+
+        let Header {
+            record,
+            name,
+            comment,
+            ..
+        } = member.header;
+        let record = CentralRecord {
+            made_by: at_least(record.made_by, version_needed),
+            version_needed,
+            flags: member.flags(),
+            method: member.method,
+            crc32: member.crc32,
+            compressed_size: narrow(member.compressed_size),
+            size: narrow(member.size),
+            extra_len: len_of(&extra, Problem::ExtraTooLong)?,
+            disk: 0,
+            local_offset: narrow(local_offset),
+            ..record
+        };
+        let len = CentralRecord::LEN + name.len() + extra.len() + comment.len();
+        self.bytes.truncate(self.len);
+        self.bytes.try_reserve(len)?;
+        record.write(&mut self.bytes)?;
+        for part in [name, &extra, comment] {
+            self.bytes.extend_from_slice(part);
+        }
+        (self.len, self.count) = (self.bytes.len(), self.count + 1);
+        Ok(())
+    }
+
+    pub fn check_comment(comment: &[u8]) -> Result<u16, Problem> {
+        len_of(comment, Problem::CommentTooLong)
+    }
+
+    /// The rest of the archive, which goes to `offset`. More entries can take its place.
+    pub fn finish(&mut self, offset: u64, comment: &[u8]) -> Result<&[u8], Problem> {
+        let (bytes, len, count) = (&mut self.bytes, self.len as u64, self.count);
+        bytes.truncate(self.len);
+        let short_count = u16::try_from(count).unwrap_or(SEE_ZIP64_16);
+        let before_end = bytes.len().checked_sub(Locator::LEN);
+        let name_passes_for_locator =
+            before_end.is_some_and(|at| record_at::<Locator>(bytes, at).is_some());
+        if short_count == SEE_ZIP64_16 || needs_zip64(len.max(offset)) || name_passes_for_locator {
+            End64Record {
+                rest_len: (End64Record::LEN - End64Record::START_LEN) as u64,
+                made_by: made_on_unix(version::ZIP64),
+                version_needed: version::ZIP64,
+                disk: 0,
+                directory_disk: 0,
+                count_on_disk: count,
+                count,
+                directory_len: len,
+                directory_offset: offset,
+            }
+            .write(bytes)?;
+            Locator {
+                disk: 0,
+                offset: offset + len,
+                disks: 1,
+            }
+            .write(bytes)?;
+        }
+
+        let end_at = bytes.len();
+        EndRecord {
+            disk: 0,
+            directory_disk: 0,
+            count_on_disk: short_count,
+            count: short_count,
+            directory_len: narrow(len),
+            directory_offset: narrow(offset),
+            comment_len: Self::check_comment(comment)?,
+        }
+        .write(bytes)?;
+        append(bytes, comment)?;
+
+        let behind = end_at + EndRecord::SIGNATURE.len();
+        let size = offset + bytes.len() as u64;
+        let mut candidates = Candidate::all_in(bytes.split_at(behind).1, offset + behind as u64);
+        match candidates.any(|it| it.leads_somewhere(size) && !it.may_be_text(size)) {
+            true => Err(Problem::EndInComment),
+            false => Ok(bytes),
+        }
+    }
+}

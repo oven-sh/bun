@@ -131,6 +131,9 @@ pub(crate) mod node_assert;
 #[path = "node/node_assert_binding.rs"]
 pub(crate) mod node_assert_binding;
 
+#[path = "node/node_zip_binding.rs"]
+pub(crate) mod node_zip_binding;
+
 #[path = "node/node_zlib_binding.rs"]
 pub(crate) mod node_zlib_binding;
 

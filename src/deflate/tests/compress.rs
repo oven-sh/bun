@@ -172,6 +172,38 @@ fn formats_wrap_the_same_stream() {
 }
 
 #[test]
+fn parts_add_up_to_one_stream() {
+    let mixed = Part::Mixed(20000, 60, 8, [3, 30], [1, 300]);
+    let data = generate(1, &[mixed, Part::Even(20000, 256, 0), mixed]);
+    for effort in 0..=Level::MAX {
+        for len in [7, 15000, data.len()] {
+            let data = &data[..data.len().min(10 * len)];
+            let mut stream = Vec::new();
+            for part in data.chunks(len).chain([&[][..]]) {
+                let part = compress_to_vec(part, Format::RawPart, level(effort)).unwrap();
+                assert!(part.ends_with(&[0, 0, 0xFF, 0xFF]));
+                stream.extend(part);
+            }
+            let unfinished = inflate(&stream, Output::Slice(&mut vec![0; data.len()]));
+            assert_eq!(unfinished.err(), Some(Error::BadData));
+            stream.extend([3, 0]);
+            inflates_to(&stream, data);
+        }
+    }
+}
+
+#[test]
+fn part_that_does_not_shrink_fits_its_bound() {
+    for len in [0, 1, 5000, 5001, 70000] {
+        let data = Random(1).bytes(len);
+        let mut room = vec![0; compress_bound(len, Format::RawPart)];
+        let output = Output::Slice(&mut room);
+        let written = Compressor::default().compress(&data, Format::RawPart, level(6), output);
+        assert!(written.unwrap() >= len + 10);
+    }
+}
+
+#[test]
 fn short_inputs() {
     let mut compressor = Compressor::default();
     for effort in 0..=Level::MAX {

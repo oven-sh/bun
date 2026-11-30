@@ -440,6 +440,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "node_tls_binding.bind.ts": null,
   "node_util_binding.bind.ts": null,
   "node_validators.bind.ts": null,
+  "node_zip_binding.bind.ts": null,
   "node_zlib_binding.bind.ts": null,
   "npm_jsc.bind.ts": null,
   "pack_command.bind.ts": null,

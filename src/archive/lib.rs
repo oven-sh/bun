@@ -1,4 +1,4 @@
-//! Extracts tar archives to disk. The format itself is `bun_tar`'s.
+//! Moves archives to and from the disk. The formats themselves are `bun_tar`'s and `bun_zip`'s.
 #![warn(unused_must_use)]
 
 use bun_alloc::AllocError;
@@ -11,10 +11,14 @@ use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{self, Fd, FdExt, File};
 use bun_wyhash::hash;
 
+mod crew;
 pub mod error;
-pub use error::{Error, ReadDataError, Result};
+pub use error::{Error, Failure, ReadDataError, Result};
+pub mod input;
 mod npm_path;
 pub use npm_path::{normalize_npm_entry_path, npm_entry_destination};
+pub mod pack;
+pub mod zip;
 
 pub use bun_tar as tar;
 use bun_tar::{Dialect, Entry, Event, MemoryDecoder, Options};

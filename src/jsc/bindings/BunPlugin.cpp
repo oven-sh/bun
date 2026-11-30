@@ -6405,9 +6405,23 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     bool remainsOriginal = wasLoadedByImportActual || isInNodeModules(specifier) || (isDoMock && loadedByTestFile == globalObject->onLoadPlugins.testFile);
 #if ENABLE(AOT)
     // A load that waits for a factory has fetched what it imports. Nothing is loaded for a data file until it is asked for.
-    if (isDoMock && !wasMocked && loaded.compiledModule && (remainsOriginal || (!loadedByTestFile && JSC::AOT::isDataFile(*loaded.compiledModule)))) {
-        for (const String& importer : JSC::AOT::importersInLoadsThatWaitForFactories(globalObject, *loaded.compiledModule))
-            globalObject->onLoadPlugins.compiledImportersLinkedBeforeMocks.append({ specifier, importer });
+    // The load keeps a module that has yet to run, and is evicted once it has settled: the mock is for later requests.
+    if (!wasMocked && loaded.compiledModule && !mock->isFromPreload) {
+        bool hasYetToRun = JSC::AOT::isESModule(*loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Nobody;
+        // What an earlier test file left is loaded again, and so is whatever imports it.
+        bool isLeftByEarlierTestFile = isDoMock && JSC::AOT::isDataFile(*loaded.compiledModule) && loadedByTestFile && !remainsOriginal;
+        bool isKeptByLoads = isDoMock && !hasYetToRun && (remainsOriginal || (!loadedByTestFile && JSC::AOT::isDataFile(*loaded.compiledModule)));
+        if (hasYetToRun || isLeftByEarlierTestFile || isKeptByLoads) {
+            for (const String& importer : JSC::AOT::importersInLoadsThatWaitForFactories(globalObject, *loaded.compiledModule)) {
+                // In `bun test` a spy runs the file again for the load after the eviction.
+                if (hasYetToRun && mock->spy)
+                    Bun::recordRepeatedFileRun(globalObject, specifier, "another import, mock or factory was under way when its top-level code ran"_s);
+                globalObject->onLoadPlugins.compiledImportersLinkedBeforeMocks.append({ specifier, importer });
+                auto file = hasYetToRun || isLeftByEarlierTestFile ? Bun::compiledModuleForPath(importer) : std::nullopt;
+                if (file)
+                    JSC::AOT::evictAtNextLoad(globalObject, *file);
+            }
+        }
     }
 #endif
     bool keepsLoadedModule = mock->isOfVitest() && Bun::isBunTest && !mock->isFromPreload && !isBuiltinModuleKey(specifier) && (!loadedByTestFile || remainsOriginal || isDoMock);

@@ -2179,6 +2179,12 @@ static bool wasLinkedBeforeMock(JSGlobalObject* globalObject, const ScopedLambda
     return !linkedImporters.isEmpty() && linkedImporters.containsIf([mocked = path(), linkedImporter = importer()](const auto& linked) { return linked.mocked == mocked && linked.importer == linkedImporter; });
 }
 
+// The importer is linked anew, to the mocks of that time.
+static void didEvictImporter(JSGlobalObject* globalObject, const String& path)
+{
+    defaultGlobalObject(globalObject)->onLoadPlugins.compiledImportersLinkedBeforeMocks.removeAllMatching([&](const auto& linked) { return linked.importer == path; });
+}
+
 static bool shouldBypassMock(JSGlobalObject* globalObject, const String& path, const String& importer, bool isImport)
 {
     // A later mock waits over the active one, and a require() cannot wait for its factory: as in ModuleLoader.cpp.
@@ -2444,9 +2450,10 @@ const AOT::ModuleHost compiledModuleHost = {
     &evictOriginal,
     &requiresPatch,
     &isESModuleInNode,
+    &didEvictImporter,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 69 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 70 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);

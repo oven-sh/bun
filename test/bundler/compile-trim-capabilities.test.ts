@@ -159,7 +159,17 @@ if (isASAN)
 
     test("holds no place that calls dlopen", async () => {
       const whole = await build([]);
-      expect(namesOf(placesThatCall(whole.file, loadsNativeCode.functions))).toEqual(["dlopen"]);
+      const places = placesThatCall(whole.file, loadsNativeCode.functions);
+      expect(namesOf(places)).toEqual(["dlopen"]);
+      // The linker gives an import an address only where something takes it. On x64 a word of the data or an
+      // instruction then holds that address, and the scan has to find it there. If it did not, the cut executable
+      // could keep that place unseen. A multiple of 65536 is the one address that the scan does not look for.
+      const pointer = isLinux && process.arch === "x64" ? addressThatPointsTo(whole.file, "dlopen") : undefined;
+      if (pointer !== undefined && pointer % 65536 !== 0) {
+        const bytes = Buffer.alloc(4);
+        bytes.writeUInt32LE(pointer);
+        expect(places.filter(place => Buffer.from(place.code, "hex").includes(bytes)).length).toBeGreaterThan(0);
+      }
 
       const cut = await build(loadsNativeCode.features);
       expect(
@@ -355,15 +365,16 @@ test("in an ELF file a word of the data is a place only where it holds the addre
 });
 
 // The same file with a second function, 16 bytes behind the first. The linker fills the room between two functions with
-// `cc`, and the scan takes a multiple of 16 behind a `cc` for the beginning of one. The stub of dlopen is at 0x83d0010,
+// `cc`, and the scan takes a multiple of 16 behind a `cc` for the beginning of one. Here an opcode that x64 does not have
+// is behind the first function, so that no instruction of it leads on to the second. The stub of dlopen is at 0x83d0010,
 // which is `10003d08` in an instruction, and its slot at 0x83d2070. The stub lies 16 bytes behind the second function,
 // and what of `code` does not fit ahead of it goes behind it.
-function placesWithASecondFunction(code: string, { isTaken = true, isPadded = true, stub = 0x083d0010 } = {}) {
+function placesWithASecondFunction(code: string, { isTaken = true, stub = 0x083d0010, wanted = "dlopen" } = {}) {
   const elf = elfWithOneStub(stub, isTaken);
-  if (isPadded) elf.file[elf.code + 15] = 0xcc;
+  elf.file.write("06000000000000cc", elf.code + 8, "hex");
   elf.file.write(code.slice(0, 32), elf.code + 16, "hex");
   elf.file.write(code.slice(32), elf.code + 48, "hex");
-  return placesThatCall(elf.file, ["dlopen"]).map(({ address }) =>
+  return placesThatCall(elf.file, [wanted]).map(({ address }) =>
     address === elf.call ? "the call" : address - (elf.codeAddress + 16),
   );
 }
@@ -415,23 +426,53 @@ test.each([
 });
 
 test("in an ELF file for x64 an immediate is a place only where it holds the address that the linker gave the import", () => {
-  // mov esi, 0x83d0010. Then the same with the address of the slot, and with a stub at 0x83d0000.
+  // mov esi, 0x83d0010. Then the same with the address of the slot, with a stub at 0x83d0000, and with a stub at
+  // 0x1083d0010, of whose address the instruction holds the lower half. The last scan wants another import.
   expect({
     stubWhoseAddressIsTaken: placesWithASecondFunction("be10003d08"),
     slotOfIt: placesWithASecondFunction("be70203d08"),
     stubThatIsOnlyCalled: placesWithASecondFunction("be10003d08", { isTaken: false }),
     stubAtAMultipleOf65536: placesWithASecondFunction("be00003d08", { stub: 0x083d0000 }),
+    stubAbove4GiB: placesWithASecondFunction("be10003d08", { stub: 0x1_083d_0010 }),
+    stubOfAnImportThatIsNotWanted: placesWithASecondFunction("be10003d08", { wanted: "execve" }),
   }).toEqual({
     stubWhoseAddressIsTaken: ["the call", 1],
     slotOfIt: ["the call"],
     stubThatIsOnlyCalled: ["the call"],
     stubAtAMultipleOf65536: ["the call"],
+    stubAbove4GiB: ["the call"],
+    stubOfAnImportThatIsNotWanted: [],
   });
 });
 
-test("in an ELF file for x64 an immediate is no place where the scan finds no beginning of a function ahead of it", () => {
-  // mov esi, 0x83d0010, behind a zero and not behind the `cc` of the linker
-  expect(placesWithASecondFunction("be10003d08", { isPadded: false })).toEqual(["the call"]);
+test("in an ELF file for arm64 the bytes of an x64 `mov` with the address of a stub are no place", () => {
+  // The same file with mov esi, 0x83d0010 in a second function, but its header says arm64. Its bytes are no code for
+  // arm64, so the scan finds no stub, and no call.
+  const elf = elfWithOneStub(0x083d0010, true);
+  elf.file.write("ccbe10003d08", elf.code + 15, "hex");
+  elf.file.writeUInt16LE(183, 18);
+  expect(placesThatCall(elf.file, ["dlopen"])).toEqual([]);
+});
+
+test("in an ELF file for x64 a function begins at the first byte of the code, and at a multiple of 16 only behind `cc`", () => {
+  // The first function is xor eax, eax; call stub; ret. Zeros follow it, and `code` goes behind the `ret`.
+  const placesBehindTheFirstFunction = (code: string) => {
+    const elf = elfWithOneStub(0x083d0010, true);
+    elf.file.write(code, elf.code + 8, "hex");
+    return placesThatCall(elf.file, ["dlopen"]).map(({ address }) =>
+      address === elf.call ? "the call" : address - elf.codeAddress,
+    );
+  };
+  expect({
+    // mov esi, 0x83d0010
+    behindTheFirstByte: placesBehindTheFirstFunction("be10003d08"),
+    // An opcode that x64 does not have, so that no instruction leads on from the first byte. Then zeros, and the same
+    // `mov` 16 bytes behind the first byte.
+    behindNoBeginning: placesBehindTheFirstFunction("0600000000000000be10003d08"),
+  }).toEqual({
+    behindTheFirstByte: ["the call", 9],
+    behindNoBeginning: ["the call"],
+  });
 });
 
 test("in an ELF file for x64 bytes of the data that read as a `mov` with the address of a stub are no place", () => {

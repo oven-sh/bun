@@ -69,11 +69,11 @@ declare function same<T>(value: T): T;
   const tuple = `["op1", string | E, (E | undefined)?]`;
 
   test.each([
-    // No object literal is in the value, so its type isn't gone through.
+    // The value has no object literal of its own, so its type isn't gone through.
     ["a name", "size", tuple],
     ["a property", "held.size", tuple],
     ["a list with an object literal in a call", "[size, same({ a: 1 })]", `({ a: number; } | ${tuple})[]`],
-    // The tuples are gone through before the type of the object literal is found.
+    // The tuples are gone through, each once, before the type of the object literal is found.
     ["a list with a list of it and an object literal", "[[size], { b: 1 }]", `(${tuple}[] | { b: number; })[]`],
     ["a list with a set of the union and an object literal", "[set, { b: 1 }]", `(Set<E> | { b: number; })[]`],
     [
@@ -146,9 +146,9 @@ export const all = { property: [held.pairs, { a: 1 }] };
 );
 
 // `B<string, []>` has 2 to the power of 20 tuples in it, each a type of its own, which is more than TypeScript lets one
-// statement make.
+// statement make. What is in a call or in a function is checked once, so an object literal there doesn't count.
 test.concurrent(
-  "the type arguments of a value without an object literal aren't made",
+  "the type arguments of a value with no object literal of its own aren't made",
   async () => {
     const values = [
       "size",

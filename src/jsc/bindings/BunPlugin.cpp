@@ -1476,13 +1476,19 @@ uint32_t addToFactoryImportChains(Zig::GlobalObject*, JSC::AOT::ModuleID importe
 #endif
 
 #if ENABLE(AOT)
+// What a hook of a preload has loaded belongs to no test file either.
+static bool ranInPreloadOrItsHook(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID file)
+{
+    return JSC::AOT::evaluatedBy(globalObject, file) == JSC::AOT::LoadedBy::Preload || JSC::AOT::wasRunByPreloadHook(globalObject, file);
+}
+
 // In `bun test` a Vitest mock loads its own copy of a CommonJS file that a preload has run, also where the mock of a preload has patched it.
 static void tellIfOriginalWouldRunAgain(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier)
 {
     if (!mock->isOfVitest() || mock->isFromPreload || isInNodeModules(specifier))
         return;
     auto file = Bun::compiledModuleForPath(specifier);
-    if (file && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && JSC::AOT::isPatchedByMock(globalObject, *file) && JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload)
+    if (file && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && JSC::AOT::isPatchedByMock(globalObject, *file) && ranInPreloadOrItsHook(globalObject, *file))
         JSC::AOT::reportReloadableFileKept(globalObject, *file);
 }
 
@@ -1511,7 +1517,7 @@ static bool isOriginalLoadedAgain(Zig::GlobalObject* globalObject, JSModuleMock*
         return true;
     if (file && (mock->isOfVitest() || mock->coversFileOfPreload) && !isInNodeModules(specifier) && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && JSC::AOT::hasIntactOriginal(globalObject, *file)) {
         JSC::AOT::LoadedBy loadedBy = JSC::AOT::evaluatedBy(globalObject, *file);
-        if (loadedBy == JSC::AOT::LoadedBy::EarlierTestFile || loadedBy == JSC::AOT::LoadedBy::Preload)
+        if (loadedBy == JSC::AOT::LoadedBy::EarlierTestFile || loadedBy == JSC::AOT::LoadedBy::Preload || (mock->isOfVitest() && JSC::AOT::wasRunByPreloadHook(globalObject, *file)))
             return true;
     }
     return file && mock->state == JSModuleMock::State::NotCalled && !mock->originalNamespace && JSC::AOT::isMockUnseen(globalObject, *file);
@@ -7376,7 +7382,7 @@ static std::optional<JSC::AOT::ModuleID> commonJSFileOfPreloadSetAside(Zig::Glob
         return std::nullopt;
     auto file = Bun::compiledModuleForPath(specifier);
     bool isSetAside = file && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && (JSC::AOT::hasIntactOriginal(globalObject, *file) || (mock->isOfVitest() && !mock->isFromPreload && JSC::AOT::isPatchedByMock(globalObject, *file))) && !JSC::AOT::isEvicted(globalObject, *file);
-    return isSetAside && JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload ? file : std::nullopt;
+    return isSetAside && (mock->isOfVitest() ? ranInPreloadOrItsHook(globalObject, *file) : JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload) ? file : std::nullopt;
 }
 #endif
 

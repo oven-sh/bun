@@ -20,6 +20,9 @@
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/NativeCallee.h>
 #include <JavaScriptCore/Interpreter.h>
+#include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSRemoteFunction.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/VMEntryRecord.h>
 #include <wtf/IterationStatus.h>
 #include <wtf/ScopedLambda.h>
@@ -140,12 +143,21 @@ static bool severalEntriesResumedAsyncFunctions(JSC::VM& vm)
     return false;
 }
 
+// V8 looks for the caller argument on the stack only when it is a JSFunction. A bound function, a function that a
+// ShadowRealm wraps, a Proxy and a value that is not callable are none, so every frame is kept:
+// https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/builtins/builtins-error.cc#L41
+static JSC::JSObject* functionToFindOnStack(JSC::JSValue caller)
+{
+    if (!caller.isCallable() || caller.inherits<JSC::JSBoundFunction>() || caller.inherits<JSC::JSRemoteFunction>() || caller.inherits<JSC::ProxyObject>())
+        return nullptr;
+    return caller.getObject();
+}
+
 void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, JSC::JSCell* owner, JSC::JSValue caller, WTF::Vector<JSC::StackFrame>& stackTrace, size_t stackTraceLimit)
 {
     UNUSED_PARAM(callFrame);
 
-    // Like V8, only a function selects a frame. Any other value is ignored.
-    JSC::JSObject* callerObject = caller.isCallable() ? caller.getObject() : nullptr;
+    JSC::JSObject* callerObject = functionToFindOnStack(caller);
     // Made at the first frame that is not the caller's by identity.
     std::optional<WTF::String> nameOfCaller;
 

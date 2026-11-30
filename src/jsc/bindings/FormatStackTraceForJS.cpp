@@ -38,40 +38,17 @@ using namespace WebCore;
 
 namespace Bun {
 
-// putDirect() on a global proxy writes to the proxy cell, which no read looks at. The global object behind it takes a [[DefineOwnProperty]], and V8's refusals apply.
-NEVER_INLINE static void defineStackOnGlobalProxy(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* proxy, JSC::JSValue value)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    bool isExtensible = proxy->isExtensible(lexicalGlobalObject);
-    RETURN_IF_EXCEPTION(scope, );
-    if (!isExtensible) {
-        throwTypeError(lexicalGlobalObject, scope, "Cannot define property stack, object is not extensible"_s);
-        return;
-    }
-
-    JSC::PropertyDescriptor existing;
-    bool hasStack = proxy->getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->stack, existing);
-    RETURN_IF_EXCEPTION(scope, );
-    if (hasStack && !existing.configurable()) {
-        throwTypeError(lexicalGlobalObject, scope, "Cannot redefine property: stack"_s);
-        return;
-    }
-
-    JSC::PropertyDescriptor descriptor(value, JSC::PropertyAttribute::DontEnum | 0);
-    scope.release();
-    proxy->methodTable()->defineOwnProperty(proxy, lexicalGlobalObject, vm.propertyNames->stack, descriptor, true);
-}
-
 // Stores `stack` on the target of Error.captureStackTrace() when the target is not an Error.
 ALWAYS_INLINE static void storeStackProperty(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* target, JSC::JSValue value)
 {
+    auto& vm = JSC::getVM(lexicalGlobalObject);
     if (target->type() != JSC::GlobalProxyType) [[likely]] {
-        putDirectOrThrow(lexicalGlobalObject, target, JSC::getVM(lexicalGlobalObject).propertyNames->stack, value, JSC::PropertyAttribute::DontEnum | 0);
+        putDirectOrThrow(lexicalGlobalObject, target, vm.propertyNames->stack, value, JSC::PropertyAttribute::DontEnum | 0);
         return;
     }
-    defineStackOnGlobalProxy(lexicalGlobalObject, target, value);
+    // putDirect() on a global proxy writes to the proxy cell, which no read looks at. A [[DefineOwnProperty]] goes to the global object behind it.
+    JSC::PropertyDescriptor descriptor(value, JSC::PropertyAttribute::DontEnum | 0);
+    target->methodTable()->defineOwnProperty(target, lexicalGlobalObject, vm.propertyNames->stack, descriptor, true);
 }
 
 // What `.stack` is when the frames do not fit in one string. It cannot throw: `formatStackTrace` also runs in a GC finalizer.
@@ -916,15 +893,32 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     JSC::JSObject* errorObject = objectArg.asCell()->getObject();
     JSC::JSValue caller = callFrame->argument(1);
 
-    // A define on a contextified node:vm global goes to the sandbox object, and Node shows no `stack` on either. Nothing is captured.
     if (errorObject->type() == JSC::GlobalProxyType) [[unlikely]] {
+        // For a contextified node:vm global, Node puts V8's `stack` accessor on the sandbox object, where it reads as undefined:
+        // https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/src/node_contextify.cc#L706-L712
+        // A define here would show the string on the sandbox object, so nothing is captured.
         auto* vmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(uncheckedDowncast<JSC::JSGlobalProxy>(errorObject)->target());
         if (vmGlobalObject && vmGlobalObject->contextifiedObject())
             return JSC::JSValue::encode(JSC::jsUndefined());
+
+        // V8 refuses these two targets before it captures a frame:
+        // https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/messages.cc#L1224-L1238
+        // It does so for every object. Here only a global proxy is checked: the putDirect() that other targets get refuses nothing.
+        bool isExtensible = errorObject->isExtensible(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!isExtensible)
+            return JSC::JSValue::encode(throwTypeError(lexicalGlobalObject, scope, "Cannot define property stack, object is not extensible"_s));
+        JSC::PropertyDescriptor existing;
+        bool hasStack = errorObject->getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->stack, existing);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (hasStack && !existing.configurable())
+            return JSC::JSValue::encode(throwTypeError(lexicalGlobalObject, scope, "Cannot redefine property: stack"_s));
     }
 
     size_t stackTraceLimit = lexicalGlobalObject->stackTraceLimit().value_or(0);
-    // With a limit of 0 or one that is no number, a node:vm context records no frame, as V8 does. A Zig::GlobalObject takes the default.
+    // In a node:vm context, a limit of 0 records no frame, as in V8. A limit that is no number is taken as 0, where V8 stores no `stack` at all:
+    // https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/isolate.cc#L1836-L1843
+    // A Zig::GlobalObject takes the default for both.
     if (!stackTraceLimit && lexicalGlobalObject->inherits<Zig::GlobalObject>())
         stackTraceLimit = DEFAULT_ERROR_STACK_TRACE_LIMIT;
 

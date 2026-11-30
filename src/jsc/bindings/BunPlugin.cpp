@@ -6102,6 +6102,47 @@ bool isRequestedByCompiledFactory(Zig::GlobalObject* globalObject, JSC::AOT::Mod
     return false;
 }
 
+void BunPlugin::OnLoad::indexBodyMock(size_t index)
+{
+    const BodyMock& mock = bodyMocks[index];
+    bodyMocksByFile.ensure(mock.file, [] { return BodyMockIndices(); }).iterator->value.append(index);
+    for (uint32_t importer : mock.importers)
+        bodyMocksByImporter.ensure(importer, [] { return BodyMockIndices(); }).iterator->value.append(index);
+    for (uint32_t importer : mock.importersByCall)
+        bodyMocksByImporter.ensure(importer, [] { return BodyMockIndices(); }).iterator->value.append(index);
+}
+
+size_t BunPlugin::OnLoad::addBodyMock(BodyMock&& mock)
+{
+    ++modulesWithBodyMocks.add(mock.module, 0).iterator->value;
+    size_t index = bodyMocks.size();
+    bodyMocks.append(WTF::move(mock));
+    indexBodyMock(index);
+    return index;
+}
+
+void BunPlugin::OnLoad::forgetBodyMock(size_t index)
+{
+    BodyMock& mock = bodyMocks[index];
+    auto count = modulesWithBodyMocks.find(mock.module);
+    if (!--count->value)
+        modulesWithBodyMocks.remove(count);
+    mock = { };
+    ++forgottenBodyMockCount;
+}
+
+void BunPlugin::OnLoad::removeForgottenBodyMocks()
+{
+    if (forgottenBodyMockCount * 2 <= bodyMocks.size())
+        return;
+    bodyMocks.removeAllMatching([](const BodyMock& mock) { return mock.isForgotten(); });
+    forgottenBodyMockCount = 0;
+    bodyMocksByFile.clear();
+    bodyMocksByImporter.clear();
+    for (size_t index = 0; index < bodyMocks.size(); ++index)
+        indexBodyMock(index);
+}
+
 static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC::CallFrame* callframe, ModuleMockFunction function)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -6126,16 +6167,13 @@ static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC
     });
     if (!recorded.isFromOwnBody && recorded.importers.isEmpty() && recorded.importersByCall.isEmpty())
         return std::nullopt;
-    for (uint32_t other : plugins.modulesWithBodyMocks) {
+    for (uint32_t other : plugins.modulesWithBodyMocks.keys()) {
         if (other != recorded.module && !recorded.importers.contains(other) && !recorded.importersByCall.contains(other) && JSC::AOT::isBeingEvaluated(globalObject, JSC::AOT::ModuleID(other)))
             recorded.importersByCall.append(other);
     }
     for (size_t index = 0; index < std::min<size_t>(callframe->argumentCount(), 2); ++index)
         recorded.arguments.append(JSC::Strong<JSC::Unknown> { vm, callframe->uncheckedArgument(index) });
-    if (!plugins.modulesWithBodyMocks.contains(recorded.module))
-        plugins.modulesWithBodyMocks.append(recorded.module);
-    plugins.bodyMocks.append(WTF::move(recorded));
-    return plugins.bodyMocks.size() - 1;
+    return plugins.addBodyMock(WTF::move(recorded));
 }
 #endif
 
@@ -7174,22 +7212,36 @@ bool reinstallBodyMocks(Zig::GlobalObject* globalObject, const WTF::ScopedLambda
 // Undoes the mocks of the test file that ended. Those installed by the body of a compiled module are replayed for the next test file that imports it.
 static void scheduleBodyMockReplay(Zig::GlobalObject* globalObject, const WTF::UncheckedKeyHashSet<String>& mockingModules, const String& testFile)
 {
-    auto& recorded = globalObject->onLoadPlugins.bodyMocks;
-    std::optional<JSC::AOT::ModuleID> testFileModule = Bun::compiledModuleForPath(testFile);
-    recorded.removeAllMatching([&](auto& each) {
-        if (testFileModule) {
-            each.importers.removeAll(testFileModule->index());
-            each.importersByCall.removeAll(testFileModule->index());
+    auto& plugins = globalObject->onLoadPlugins;
+    if (std::optional<JSC::AOT::ModuleID> module = Bun::compiledModuleForPath(testFile)) {
+        for (size_t index : plugins.bodyMocksByImporter.take(module->index())) {
+            auto& each = plugins.bodyMocks[index];
+            if (each.isForgotten())
+                continue;
+            each.importers.removeAll(module->index());
+            each.importersByCall.removeAll(module->index());
+            if (!each.isFromOwnBody && each.importers.isEmpty() && each.importersByCall.isEmpty())
+                plugins.forgetBodyMock(index);
         }
-        return each.file == testFile || (!each.isFromOwnBody && each.importers.isEmpty() && each.importersByCall.isEmpty());
-    });
-    auto& modules = globalObject->onLoadPlugins.modulesWithBodyMocks;
-    modules.removeAllMatching([&](uint32_t module) { return !recorded.containsIf([&](const auto& each) { return each.module == module; }); });
-    for (auto& each : recorded) {
-        if (!mockingModules.contains(each.file))
+    }
+    if (!testFile.isNull()) {
+        for (size_t index : plugins.bodyMocksByFile.take(testFile)) {
+            if (!plugins.bodyMocks[index].isForgotten())
+                plugins.forgetBodyMock(index);
+        }
+    }
+    plugins.removeForgottenBodyMocks();
+    for (auto& file : mockingModules) {
+        auto indices = plugins.bodyMocksByFile.find(file);
+        if (indices == plugins.bodyMocksByFile.end())
             continue;
-        each.waits = true;
-        letMockWaitForLoads(globalObject, each, true);
+        for (size_t index : indices->value) {
+            auto& each = plugins.bodyMocks[index];
+            if (each.isForgotten())
+                continue;
+            each.waits = true;
+            letMockWaitForLoads(globalObject, each, true);
+        }
     }
 }
 #endif

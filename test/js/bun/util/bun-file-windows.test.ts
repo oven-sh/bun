@@ -47,7 +47,6 @@ const { symbols: kernel32 } = isWindows
       CreatePipe: { args: ["ptr", "ptr", "ptr", "u32"], returns: "i32" },
       CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
       CloseHandle: { args: ["i64"], returns: "i32" },
-      WaitForSingleObject: { args: ["u64", "u32"], returns: "u32" },
     })
   : ({ symbols: {} } as any);
 
@@ -59,7 +58,7 @@ function createPipe() {
     .fd as number;
   const openFds = new Set([readFd, writeFd]);
   const close = (fd: number) => openFds.delete(fd) && closeSync(fd);
-  return { readFd, readHandle: handles[0], writeFd, close, [Symbol.dispose]: () => [...openFds].forEach(close) };
+  return { readFd, writeFd, close, [Symbol.dispose]: () => [...openFds].forEach(close) };
 }
 
 function createPattern(size: number) {
@@ -216,7 +215,10 @@ describe.skipIf(!isWindows)("Bun.write(destination, bytes)", () => {
     }
     expect([...contents]).toEqual(["written", "copied"]);
     pipe.close(pipe.writeFd);
-    expect(await Bun.file(pipe.readFd).text()).toBe(Buffer.alloc(1300, "writtencopied").toString());
+    expect((await Bun.file(pipe.readFd).text()).match(/written|copied/g)!.sort()).toEqual([
+      ...Array(100).fill("copied"),
+      ...Array(100).fill("written"),
+    ]);
   });
 
   test.concurrent.each([
@@ -460,81 +462,67 @@ describe.skipIf(!isWindows)("Bun.write(destination, Bun.file())", () => {
   });
 });
 
-describe.skipIf(!isWindows)("unawaited Bun.write() calls are applied in order", () => {
+describe("small unawaited Bun.write() calls are applied in order", () => {
   const chunks = Array.from({ length: 200 }, (_, i) => `${i} `);
 
   test("to Bun.stdout", async () => {
-    using dir = tempDir("bun-write-order-stdout", { file: "file " });
-    const script = `for (let i = 0; i < 200; i++) Bun.write(Bun.stdout, i % 50 ? i + " " : Bun.file("file"));`;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const script = `for (let i = 0; i < 200; i++) i % 50 ? Bun.write(Bun.stdout, i + " ") : console.write(i + " ");`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({
-      stdout: chunks.map((chunk, i) => (i % 50 ? chunk : "file ")).join(""),
-      stderr: "",
-      exitCode: 0,
-    });
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: chunks.join(""), stderr: "", exitCode: 0 });
   });
 
-  test("to an fd", async () => {
+  test("to an fd", () => {
     using dir = tempDir("bun-write-order-fd", {});
     using file = openFile(join(String(dir), "file"), "w");
-    await Promise.all(chunks.map(chunk => Bun.write(file.fd, chunk)));
+    for (const chunk of chunks) Bun.write(file.fd, chunk);
     expect(fs.readFileSync(join(String(dir), "file"), "utf8")).toBe(chunks.join(""));
   });
 
-  test("to a path", async () => {
-    using dir = tempDir("bun-write-order-path", { source: "a copy that is longer" });
+  test("to a path", () => {
+    using dir = tempDir("bun-write-order-path", {});
     const path = join(String(dir), "file");
-    for (let i = 0; i < 20; i++) {
-      await Promise.all([
-        Bun.write(path, "a first version that is longer"),
-        Bun.write(path, Bun.file(join(String(dir), "source"))),
-        Bun.write(Bun.file(path), `last ${i}`),
-      ]);
-      expect(fs.readFileSync(path, "utf8")).toBe(`last ${i}`);
-    }
+    Bun.write(path, "a first version that is longer");
+    Bun.write(Bun.file(path), Buffer.from("last"));
+    expect(fs.readFileSync(path, "utf8")).toBe("last");
   });
+});
 
-  test.each(["./subdir/../file", "FILE", "absolute"])("to a path and an alias of it (%s)", async alias => {
-    using dir = tempDir("bun-write-order-alias", {});
-    const script = `
-      const alias = ${JSON.stringify(alias === "absolute" ? join(String(dir), "file") : alias)};
-      for (let i = 0; i < 20; i++) {
-        await Promise.all([Bun.write("file", "a first version that is longer"), Bun.write(alias, "last")]);
-        console.write(fs.readFileSync("file", "utf8"));
-      }`;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "inherit" });
-    expect(await proc.stdout.text()).toBe(Buffer.alloc(80, "last").toString());
-    expect(await proc.exited).toBe(0);
-  });
-
-  test("to an fd that is closed before they complete", async () => {
-    using dir = tempDir("bun-write-order-close", { source: "source" });
-    const fd = openSync(join(String(dir), "file"), "w");
-    const fileWrites = [...chunks, Bun.file(join(String(dir), "source"))].map(data => Bun.write(fd, data));
-    closeSync(fd);
-    await Promise.all(fileWrites);
-    expect(fs.readFileSync(join(String(dir), "file"), "utf8")).toBe(chunks.join("") + "source");
-
+describe.skipIf(!isWindows)("Bun.write() to a pipe", () => {
+  // More than the pipe holds, and the reader needs this thread.
+  test("does not block the thread (fd)", async () => {
     using pipe = createPipe();
-    const pipeWrites = chunks.map(chunk => Bun.write(pipe.writeFd, chunk));
-    pipe.close(pipe.writeFd);
-    expect(await Bun.file(pipe.readFd).text()).toBe(chunks.join(""));
-    await Promise.all(pipeWrites);
+    const data = createPattern(200_000);
+    const write = Bun.write(pipe.writeFd, data).finally(() => pipe.close(pipe.writeFd));
+    expect(Buffer.from(await Bun.file(pipe.readFd).bytes()).equals(data)).toBe(true);
+    expect(await write).toBe(data.length);
   });
 
-  test("a failed write does not block the next one", async () => {
-    using dir = tempDir("bun-write-order-failure", {});
-    const path = join(String(dir), "subdir", "file");
-    const results = await Promise.all([
-      captureError(Bun.write(path, "a", { createPath: false })),
-      captureError(Bun.write(path, Bun.file(join(String(dir), "missing")))),
-      captureError(Bun.write(path, "b")),
-    ]);
-    expect(results).toMatchObject([{ code: "ENOENT" }, { code: "ENOENT" }, { resolved: 1 }]);
+  test.each(["\\\\.\\pipe\\", "\\\\?\\pipe\\", "//./pipe/"])("does not block the thread (%s)", async prefix => {
+    const data = createPattern(250_000);
+    const name = `bun-write-${crypto.randomUUID()}`;
+    await using server = net.createServer();
+    await once(server.listen(`\\\\.\\pipe\\${name}`), "listening");
+    const connection = once(server, "connection");
+    const write = Bun.write(prefix + name, data);
+    expect(Buffer.concat(await Array.fromAsync((await connection)[0])).equals(data)).toBe(true);
+    expect(await write).toBe(data.length);
   });
 
-  test.each(["bytes", "file"])("except to a named pipe path, where each call connects (%s)", async kind => {
+  test("does not block the thread, and connects once (symbolic link)", async () => {
+    using dir = tempDir("bun-write-pipe-link", {});
+    const data = createPattern(250_000);
+    const pipePath = `\\\\.\\pipe\\bun-write-${crypto.randomUUID()}`;
+    fs.symlinkSync(pipePath, join(String(dir), "link"), "file");
+    await using server = net.createServer();
+    await once(server.listen(pipePath), "listening");
+    const connection = once(server, "connection");
+    const write = Bun.write(join(String(dir), "link"), data);
+    expect(Buffer.concat(await Array.fromAsync((await connection)[0])).equals(data)).toBe(true);
+    expect(await write).toBe(data.length);
+  });
+
+  test.each(["bytes", "file"])("connects for each call with a path (%s)", async kind => {
     using dir = tempDir("bun-write-order-named-pipe", { source: createPattern(1 << 20) });
     const data = kind === "file" ? Bun.file(join(String(dir), "source")) : createPattern(1 << 20);
     const pipePath = `\\\\.\\pipe\\bun-write-${crypto.randomUUID()}`;
@@ -559,108 +547,12 @@ describe.skipIf(!isWindows)("unawaited Bun.write() calls are applied in order", 
   });
 });
 
-describe.skipIf(!isWindows)("unawaited node:fs calls run in order", () => {
-  const chunks = Array.from({ length: 200 }, (_, i) => `${i} `);
-  const writeMethods = {
-    write: (fd: number, text: string) => promisify(fs.write)(fd, text),
-    writev: (fd: number, text: string) => promisify(fs.writev)(fd, [Buffer.from(text)]),
-    writeFile: (fd: number, text: string) => promisify(fs.writeFile)(fd, text),
-    appendFile: (fd: number, text: string) => promisify(fs.appendFile)(fd, text),
-  };
-
-  test.each(Object.entries(writeMethods))("%s to a file, then close", async (_, write) => {
-    using dir = tempDir("fs-order-file", {});
-    const fd = openSync(join(String(dir), "file"), "w");
-    await Promise.all([...chunks.map(chunk => write(fd, chunk)), promisify(fs.close)(fd)]);
-    expect(fs.readFileSync(join(String(dir), "file"), "utf8")).toBe(chunks.join(""));
-  });
-
-  test.each(Object.entries(writeMethods))("%s to a pipe", async (_, write) => {
-    using pipe = createPipe();
-    const text = Bun.file(pipe.readFd).text();
-    await Promise.all(chunks.map(chunk => write(pipe.writeFd, chunk)));
-    pipe.close(pipe.writeFd);
-    expect(await text).toBe(chunks.join(""));
-  });
-
-  test("read from a pipe", async () => {
-    using pipe = createPipe();
-    const bytes = Buffer.from(chunks.map((_, i) => i));
-    const received = Buffer.alloc(bytes.length);
-    const reads = chunks.map((_, i) => promisify(fs.read)(pipe.readFd, received, i, 1, null));
-    fs.writeSync(pipe.writeFd, bytes);
-    await Promise.all(reads);
-    expect(received).toEqual(bytes);
-  });
-
-  test("fstat, ftruncate and Bun.file() run after pending writes", async () => {
-    using dir = tempDir("fs-order-mixed", {});
-    using file = openFile(join(String(dir), "file"), "w+");
-    const writes = chunks.map(chunk => writeMethods.write(file.fd, chunk));
-    const [{ size }, text, , truncatedText] = await Promise.all([
-      promisify(fs.fstat)(file.fd),
-      Bun.file(file.fd).text(),
-      promisify(fs.ftruncate)(file.fd, 2),
-      Bun.file(file.fd).text(),
-      ...writes,
-    ]);
-    expect({ size, text, truncatedText }).toEqual({
-      size: chunks.join("").length,
-      text: chunks.join(""),
-      truncatedText: "0 ",
-    });
-  });
-
-  test("calls that wait for a pipe read do not hold up files", async () => {
-    using pipe = createPipe();
-    const read = promisify(fs.read)(pipe.readFd, Buffer.alloc(1), 0, 1, null);
-    // The handle is not signaled while a request is in flight.
-    const isIdle = () => kernel32.WaitForSingleObject(pipe.readHandle, 0) === 0;
-    for (const deadline = Date.now() + 4000; isIdle() && Date.now() < deadline;) await Bun.sleep(1);
-    expect(isIdle()).toBe(false);
-    const calls = Array.from({ length: 8 }, () => captureError(promisify(fs.futimes)(pipe.readFd, 1, 1)));
-    await (await open(import.meta.path)).close();
-    fs.writeSync(pipe.writeFd, "x");
-    await Promise.all([read, ...calls]);
-  });
-
-  test.each(["fsync", "fdatasync"])("a Worker that exits does not wait for %s on a pipe", async method => {
-    using pipe = createPipe();
-    const worker = new Worker(
-      `const fs = require("fs");
-       fs.write(${pipe.writeFd}, "abc", () => {});
-       fs.${method}(${pipe.writeFd}, () => {});
-       process.exit(0);`,
-      { eval: true },
-    );
-    await once(worker, "exit");
-    expect(readThreeBytes(pipe.readFd)).toBe("abc");
-  });
-
-  test("a Worker that exits completes queued ftruncate, futimes and fchmod calls", async () => {
-    using dir = tempDir("fs-order-worker-exit", {});
-    const path = join(String(dir), "file");
-    const worker = new Worker(
-      `const fs = require("fs");
-       const fd = fs.openSync(require("worker_threads").workerData, "w");
-       for (let size = 1; size <= 1000; size++) fs.ftruncate(fd, size, () => {});
-       fs.futimes(fd, 5, 5, () => {});
-       fs.fchmod(fd, 0o444, () => {});
-       fs.close(fd, () => {});
-       process.exit(0);`,
-      { eval: true, workerData: path },
-    );
-    await once(worker, "exit");
-    expect(fs.statSync(path)).toMatchObject({ size: 1000, mtimeMs: 5000, mode: 0o100444 });
-  });
-
-  test("errors report the fd", async () => {
-    using pipe = createPipe();
-    expect(await captureError(writeMethods.write(pipe.readFd, "x"))).toMatchObject({
-      code: "EBADF",
-      syscall: "write",
-      fd: pipe.readFd,
-    });
+test.skipIf(!isWindows)("fs.write() to the read end of a pipe reports the fd", async () => {
+  using pipe = createPipe();
+  expect(await captureError(promisify(fs.write)(pipe.readFd, "x"))).toMatchObject({
+    code: "EBADF",
+    syscall: "write",
+    fd: pipe.readFd,
   });
 });
 
@@ -669,8 +561,8 @@ test.skipIf(!isWindows)("relative paths resolve against the cwd at call time", a
   const script = `
     const promises = [];
     for (let i = 0; i < 20; i++) {
-      promises.push(Bun.write("subdir/bytes", "bytes", { createPath: false }));
-      promises.push(Bun.write("subdir/copy", Bun.file("subdir/source"), { createPath: false }));
+      promises.push(Bun.write("subdir/bytes" + i, new Blob(["bytes"]), { createPath: false }));
+      promises.push(Bun.write("subdir/copy" + i, Bun.file("subdir/source"), { createPath: false }));
       promises.push(Bun.file("subdir/source").text());
     }
     process.chdir("empty");
@@ -758,7 +650,6 @@ describe.concurrent("unawaited writes complete before the process exits", () => 
     [`Bun.write(1, bytes)`, undefined],
     [`Bun.write(1, bytes)`, "1"],
     [`fs.write(1, bytes, () => {})`, undefined],
-    [`fs.write(1, bytes, () => {})`, "1"],
   ])(
     "%s does not block process.exit() when the pipe is never drained (BUN_DESTRUCT_VM_ON_EXIT=%s)",
     async (call, BUN_DESTRUCT_VM_ON_EXIT) => {

@@ -5,7 +5,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 #![allow(unsafe_op_in_unsafe_fn)]
-#![cfg_attr(unix, feature(core_io_borrowed_buf))]
+#![feature(core_io_borrowed_buf)]
 // ── submodules ──────────────────────────────────────────────────────────────
 
 pub mod error;
@@ -507,23 +507,23 @@ pub mod waker {
 
 // ─── Closer (moved from bun_io) ─────────────────────────────────────────────
 //
-// Schedules an async fd close on the thread pool. io (T2) owns it so
+// Schedules an async fd close on the thread pool (not for a disk file on Windows). io (T2) owns it so
 // `pipes::PipeHandle::close` has no upward dep on bun_io (T3).
 
 pub mod closer {
     use bun_sys::File;
-    use bun_threading::work_pool::FilePool;
+    use bun_threading::work_pool::WorkPool;
 
     pub struct Closer;
 
     impl Closer {
         pub fn close(file: File) {
-            FilePool::go(move || drop(file));
-        }
-
-        #[cfg(windows)]
-        pub fn close_pending(file: File, pending: Option<bun_iocp::PendingClose>) {
-            FilePool::go(move || drop((file, pending)));
+            // A directory cannot be renamed while a file in it is open, so this does not wait for the pool.
+            #[cfg(windows)]
+            if bun_sys::windows::is_disk_file(file.fd()) {
+                return drop(file);
+            }
+            let _ = WorkPool::go(file, drop);
         }
     }
 }

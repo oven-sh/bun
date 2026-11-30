@@ -7,15 +7,12 @@ use std::os::windows::io::{BorrowedHandle, OwnedHandle};
 use std::sync::Arc;
 
 use bun_sys::windows::{Interrupt, Win32Error};
-use bun_threading::fifo_pool::{Config, FifoPool};
 
 use crate::sys::{self, Packet, Timeout, WaitPacket};
 
-const STACK_SIZE: usize = 256 * 1024;
-
 /// For a `job` that would occupy a pool thread forever.
 pub fn try_spawn_dedicated(job: impl FnOnce() + Send + 'static) -> bool {
-    let builder = std::thread::Builder::new().stack_size(STACK_SIZE);
+    let builder = std::thread::Builder::new().stack_size(256 * 1024);
     let run = || {
         bun_core::Output::Source::configure_thread_no_js();
         job();
@@ -23,20 +20,13 @@ pub fn try_spawn_dedicated(job: impl FnOnce() + Send + 'static) -> bool {
     builder.name("Watcher".into()).spawn(run).is_ok()
 }
 
-/// `job` does not queue behind other jobs: the pool has no thread limit.
 pub fn spawn(job: impl FnOnce() + Send + 'static) {
-    static POOL: FifoPool = FifoPool::new(Config {
-        name: "Blocking I/O",
-        max_threads: usize::MAX,
-        stack_size: STACK_SIZE,
-        on_thread_start: if cfg!(test) {
-            || {}
-        } else {
-            bun_core::Output::Source::configure_thread_no_js
-        },
-        keeps_idle_threads: false,
+    sys::queue_long_function(|| {
+        if !cfg!(test) {
+            bun_core::Output::Source::configure_thread_no_js();
+        }
+        job();
     });
-    POOL.go(job);
 }
 
 /// Blocks one thread until another thread enters a wait of any kind.
@@ -101,11 +91,6 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.interrupt.is_set()
-    }
-
-    /// Does not interrupt I/O that has already started.
-    pub fn mark_cancelled(&self) {
-        self.0.interrupt.set();
     }
 
     /// `run` has usually returned when this returns. Otherwise a background job keeps retrying.

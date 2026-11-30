@@ -1515,6 +1515,22 @@ it("fs.promises.writeFile with iterables under GC pressure does not crash", asyn
   expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "ok", stderr: "", exitCode: 0 });
 });
 
+it("end() reports the error if a write() could not flush what was buffered", async () => {
+  using dir = tempDir("filesink-read-only", { file: "" });
+  const fd = fs.openSync(join(String(dir), "file"), "r");
+  try {
+    const writer = Bun.file(fd).writer();
+    const codeOf = (call: () => unknown) => Promise.try(call).then(String, error => error.code);
+    expect(writer.write("buffered")).toBe(8);
+    expect(await Promise.all([codeOf(() => writer.write(Buffer.alloc(65536))), codeOf(() => writer.end())])).toEqual([
+      "EBADF",
+      "EBADF",
+    ]);
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
 it("throws on invalid writer options instead of crashing", async () => {
   const stderr = Bun.stderr;
   const baseline = fileSinkInternals.liveCount();
@@ -1662,45 +1678,25 @@ describe.concurrent("start() on an open writer", () => {
     expect(result).toEqual({ target: "short", initial: "", closed: "all" });
   });
 
-  // On POSIX a file write completes before the call returns.
-  describe.skipIf(!isWindows).each(["flush", "end"])("start({ path }) with a pending %s()", method => {
-    it.each(["setImmediate(main)", "process.once('beforeExit', main)"])("resolves it in %s", async schedule => {
-      const result = await run(`
-        async function main() {
-          const initial = join(dir, "initial.txt");
-          const target = join(dir, "target.txt");
-          const writer = Bun.file(initial).writer();
-          writer.write(Buffer.alloc(8 << 20));
-          const pendingSize = writer.${method}().then(() => {
-            const { size } = fs.statSync(initial);
-            writer.write("second");
-            return size;
-          });
-          writer.start({ path: target });
-          const size = await pendingSize;
-          await writer.end();
-          console.log(JSON.stringify({ size, target: read(target), closed: await closed() }));
-        }
-        ${schedule};
-      `);
-      expect(result).toEqual({ size: 8 << 20, target: "second", closed: "all" });
-    });
-
-    it("rejects it if the write fails", async () => {
-      const result = await run(`
-        fs.writeFileSync(join(dir, "initial.txt"), "");
-        const fd = fs.openSync(join(dir, "initial.txt"), "r");
-        const writer = Bun.file(fd).writer();
-        writer.write("first");
-        const pending = writer.${method}();
-        writer.start({ path: join(dir, "target.txt") });
-        const code = await pending.catch(error => error.code);
-        writer.write("second");
-        await writer.end();
-        console.log(JSON.stringify({ code, target: read(join(dir, "target.txt")) }));
-      `);
-      expect(result).toEqual({ code: "EBADF", target: "second" });
-    });
+  // A write to a device is still in flight when the call returns.
+  it.skipIf(!isWindows).each([
+    ["flush()", `writer.flush()`, ""],
+    ["end()", `writer.end()`, ""],
+    ["write()", `writer.write("queued")`, "queued"],
+  ])("start({ path }) on a device settles a pending %s", async (_, call, queued) => {
+    const result = await run(String.raw`
+      const target = join(dir, "target.txt");
+      const writer = Bun.file("\\\\.\\NUL").writer();
+      writer.write("first");
+      const pending = ${call};
+      const status = Bun.peek.status(pending);
+      writer.start({ path: target });
+      await pending;
+      writer.write("second");
+      await writer.end();
+      console.log(JSON.stringify({ status, target: read(target), closed: await closed() }));
+    `);
+    expect(result).toEqual({ status: "pending", target: queued + "second", closed: "all" });
   });
 
   it.skipIf(!isLinux)("start({ path }) moves a writer from a regular file to a FIFO and closes the file", async () => {
@@ -1784,7 +1780,6 @@ describe.concurrent("start() on an open writer", () => {
   });
 
   it("start({ path }) settles a queued write and flushes it to the new path", async () => {
-    // On Windows the first chunk is in flight and the second waits in the writer's queue.
     const result = await run(`
       const a = join(dir, "a.txt");
       const b = join(dir, "b.txt");
@@ -1910,6 +1905,18 @@ it.skipIf(!isWindows).each([
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "pipe" });
   expect(await proc.stderr.text()).toBe("");
   expect(await proc.exited).toBe(0);
+});
+
+it.skipIf(!isWindows)("a writer that is collected before its flush writes what it has buffered", async () => {
+  using dir = tempDir("filesink-collected", {});
+  const paths = Array.from({ length: 50 }, (_, i) => join(String(dir), String(i)));
+  Bun.gc(true);
+  const liveBefore = fileSinkInternals.liveCount();
+  for (const path of paths) Bun.file(path).writer().write("x");
+  Bun.gc(true);
+  expect(fileSinkInternals.liveCount()).toBeLessThan(liveBefore + paths.length);
+  await new Promise(setImmediate);
+  expect(paths.filter(path => fs.readFileSync(path, "utf8") !== "x")).toEqual([]);
 });
 
 it.skipIf(!isWindows)("start() works on a writer that was closed with queued data", async () => {

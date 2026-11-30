@@ -2062,7 +2062,6 @@ impl VirtualMachine {
         {
             self.run_deferred_tasks();
             let port = self.uws_loop().port();
-            port.finish_writes();
             // A worker keeps waiting while the writes make progress. The main thread waits once.
             while port.wait_for_pending_writes() == bun_iocp::WriteProgress::Partial
                 && !self.is_main_thread()

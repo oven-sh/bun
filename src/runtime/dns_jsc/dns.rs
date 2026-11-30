@@ -90,37 +90,6 @@ bun_output::declare_scope!(DNSResolver, visible);
 pub(crate) mod dns_sd;
 
 // ──────────────────────────────────────────────────────────────────────────
-// resolver_pool (Windows): threads that block in getaddrinfo.
-// ──────────────────────────────────────────────────────────────────────────
-
-#[cfg(windows)]
-mod resolver_pool {
-    use std::sync::LazyLock;
-
-    use bun_threading::fifo_pool::{Config, FifoPool};
-    use bun_threading::work_pool::FilePool;
-
-    pub(super) static SCRIPT_POOL: LazyLock<FifoPool> = LazyLock::new(|| {
-        FifoPool::new(Config {
-            // Follows a `UV_THREADPOOL_SIZE` that the script has assigned to `process.env`.
-            max_threads: config().max_threads.max(FilePool::get().max_threads()),
-            ..config()
-        })
-    });
-    pub(super) static SOCKET_POOL: LazyLock<FifoPool> = LazyLock::new(|| FifoPool::new(config()));
-
-    fn config() -> Config {
-        Config {
-            name: "DNS",
-            max_threads: bun_core::get_thread_count().max(4).into(),
-            stack_size: 1024 * 1024,
-            on_thread_start: bun_core::Output::Source::configure_thread_no_js,
-            keeps_idle_threads: false,
-        }
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
 // normalizeDNSName
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -138,17 +107,13 @@ fn normalize_dns_name<'a>(name: &'a [u8], backend: &mut GetAddrInfoBackend) -> &
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// LibC (blocking getaddrinfo on a worker thread)
+// LibC (blocking getaddrinfo on a worker thread; Windows: asynchronous GetAddrInfoExW)
 // ──────────────────────────────────────────────────────────────────────────
 
 mod lib_c {
     use super::*;
     use bun_jsc::job::{OwnedJob, Running};
-    #[cfg(windows)]
-    use bun_threading::Guarded;
     use core::convert::Infallible;
-    #[cfg(windows)]
-    use std::sync::Arc;
 
     pub(crate) fn start(
         this: &Resolver,
@@ -162,12 +127,12 @@ mod lib_c {
         };
         let request = LibcRequest(Some(pending));
         #[cfg(windows)]
-        bun_jsc::Job::<LibcLookup>::create(&cx, lookup, request, Arc::default()).run_inline();
+        bun_jsc::Job::<LibcLookup>::run_inline(&cx, lookup, request);
         #[cfg(not(windows))]
         bun_jsc::Job::<LibcLookup>::schedule(&cx, lookup, request);
     }
 
-    /// The blocking `getaddrinfo` of one libc-backend lookup, run on the pool (Windows: `resolver_pool`).
+    /// The `getaddrinfo` of one libc-backend lookup.
     struct LibcLookup {
         backend: LibcBackend,
     }
@@ -185,36 +150,24 @@ mod lib_c {
     impl OwnedJob for LibcLookup {
         type OffThread = Self;
         type Js = LibcRequest;
-        #[cfg(windows)]
-        type Shared = Arc<Guarded<Option<Running<Self>>>>;
-        #[cfg(not(windows))]
         type Shared = ();
         type Resume = Infallible;
         /// Lookups of the same name from any context wait on the one in flight.
         const OUTLIVES_SCRIPT: bool = true;
         #[cfg(windows)]
         fn run(mut job: Running<Self>) {
-            let cancelled = LibcBackend::Err(bun_sys::windows::ws2_32::WSA_E_CANCELLED);
-            let mut backend = core::mem::replace(&mut job.off().backend, cancelled);
-            let can_block = backend.can_block();
-            let slot = Arc::clone(job.shared());
-            *slot.lock() = Some(job);
-            let resolve = move || {
-                if slot.lock().is_none() {
-                    return;
-                }
-                backend.run();
-                let job = slot.lock().take();
-                if let Some(mut job) = job {
-                    job.off().backend = backend;
-                    job.finish();
-                }
+            let backend = core::mem::replace(&mut job.off().backend, LibcBackend::Err(0));
+            let LibcBackend::Query(query) = backend else {
+                unreachable!()
             };
-            if can_block {
-                resolver_pool::SCRIPT_POOL.go(resolve);
-            } else {
-                resolve();
-            }
+            let mut port_buf = [0u8; 5];
+            let port = bun_fmt::int_as_bytes(&mut port_buf, query.port);
+            let hints = query.options.to_libc();
+            let done = Box::new(move |result| {
+                job.off().backend = LibcBackend::from(result);
+                job.finish();
+            });
+            AddrInfoList::lookup_async(Some(&query.name), Some(port), hints.as_ref(), done);
         }
         #[cfg(not(windows))]
         fn run(mut job: Running<Self>) {
@@ -246,34 +199,12 @@ mod lib_c {
         Query(GetAddrInfo),
     }
 
-    #[cfg(windows)]
-    impl LibcBackend {
-        /// An address of the requested family needs no lookup.
-        fn can_block(&self) -> bool {
-            let LibcBackend::Query(query) = self else {
-                unreachable!()
-            };
-            bun_core::ip_address::parse_strict(&query.name).is_none_or(|ip| {
-                let other_family = if ip.is_ipv4() {
-                    bun_dns::Family::Inet6
-                } else {
-                    bun_dns::Family::Inet
-                };
-                query.options.family == other_family
-            })
-        }
-
-        fn run(&mut self) {
-            let LibcBackend::Query(query) = self else {
-                unreachable!()
-            };
-            let mut port_buf = [0u8; 5];
-            let port = bun_fmt::int_as_bytes(&mut port_buf, query.port);
-            let hints = query.options.to_libc();
-            *self = match AddrInfoList::lookup(Some(&query.name), Some(port), hints.as_ref()) {
+    impl From<Result<AddrInfoList, i32>> for LibcBackend {
+        fn from(result: Result<AddrInfoList, i32>) -> Self {
+            match result {
                 Ok(list) => LibcBackend::Success(bun_dns::to_result_list(&list)),
                 Err(err) => LibcBackend::Err(err),
-            };
+            }
         }
     }
 
@@ -304,10 +235,7 @@ mod lib_c {
                 result.as_ref().err().unwrap_or(&0),
                 debug_timer,
             );
-            *self = match result {
-                Ok(list) => LibcBackend::Success(bun_dns::to_result_list(&list)),
-                Err(err) => LibcBackend::Err(err),
-            };
+            *self = result.into();
         }
     }
 }
@@ -1143,41 +1071,44 @@ pub(crate) mod internal {
         drop(guard);
     }
 
+    #[cfg(windows)]
+    fn lookup_async(req: Arc<Request>) {
+        let mut service_buf = [0u8; 5];
+        let caller_ref = Arc::clone(&req);
+        let key = &caller_ref.key;
+        let host = key.host.as_deref().map(ZStr::as_bytes);
+        let service = (key.port > 0).then(|| bun_fmt::int_as_bytes(&mut service_buf, key.port));
+        let mut hints: AddrInfo = bun_core::ffi::zeroed();
+        hints.ai_family = netc::AF_UNSPEC;
+        hints.ai_socktype = netc::SOCK_STREAM;
+        let done = Box::new(|result: Result<AddrInfoList, c_int>| {
+            after_result_entries(req, result.map(|list| process_results(list.addresses())));
+        });
+        AddrInfoList::lookup_async(host, service, Some(&hints), done);
+    }
+
+    #[cfg(not(windows))]
     fn work_pool_callback(req: Arc<Request>) {
         let mut service_buf = [0u8; 21];
         let key = &req.key;
         let host = key.host.as_deref();
         let service = (key.port > 0).then(|| bun_fmt::itoa_z(&mut service_buf, key.port as u64));
+        let mut hints = get_hints();
+        let mut result = AddrInfoList::lookup(host, service, Some(&hints));
 
-        #[cfg(windows)]
-        let result = {
-            let mut hints: AddrInfo = bun_core::ffi::zeroed();
-            hints.ai_family = netc::AF_UNSPEC;
-            hints.ai_socktype = netc::SOCK_STREAM;
-            let host = host.map(ZStr::as_bytes);
-            let service = service.map(ZStr::as_bytes);
-            AddrInfoList::lookup(host, service, Some(&hints))
-        };
-        #[cfg(not(windows))]
-        let result = {
-            let mut hints = get_hints();
-            let mut result = AddrInfoList::lookup(host, service, Some(&hints));
-
-            // Chrome's retries: AI_ADDRCONFIG left nothing, or only one family's loopback.
-            if (hints.ai_flags & netc::AI_ADDRCONFIG) != 0
-                && match &result {
-                    Ok(list) => is_all_loopback_of_one_family(list.addresses()),
-                    Err(err) => *err == netc::EAI_NONAME,
-                }
-            {
-                hints.ai_flags &= !netc::AI_ADDRCONFIG;
-                let unfiltered = AddrInfoList::lookup(host, service, Some(&hints));
-                if unfiltered.is_ok() || result.is_err() {
-                    result = unfiltered;
-                }
+        // Chrome's retries: AI_ADDRCONFIG left nothing, or only one family's loopback.
+        if (hints.ai_flags & netc::AI_ADDRCONFIG) != 0
+            && match &result {
+                Ok(list) => is_all_loopback_of_one_family(list.addresses()),
+                Err(err) => *err == netc::EAI_NONAME,
             }
-            result
-        };
+        {
+            hints.ai_flags &= !netc::AI_ADDRCONFIG;
+            let unfiltered = AddrInfoList::lookup(host, service, Some(&hints));
+            if unfiltered.is_ok() || result.is_err() {
+                result = unfiltered;
+            }
+        }
         after_result_entries(req, result.map(|list| process_results(list.addresses())));
     }
 
@@ -1464,18 +1395,19 @@ pub(crate) mod internal {
             "getaddrinfo({}) = cache miss (libc)",
             bstr::BStr::new(host.unwrap_or(b""))
         );
+        #[cfg(windows)]
+        lookup_async(req);
+        #[cfg(not(windows))]
         run_on_work_pool(req);
         caller_ref
     }
 
-    /// getaddrinfo() on the work pool (Windows: `resolver_pool`); the result reaches every waiter through
+    /// getaddrinfo() on the work pool; the result reaches every waiter through
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).
+    #[cfg(not(windows))]
     pub(super) fn run_on_work_pool(req: Arc<Request>) {
-        #[cfg(windows)]
-        resolver_pool::SOCKET_POOL.go(move || work_pool_callback(req));
-        #[cfg(not(windows))]
         let _ = bun_threading::work_pool::WorkPool::go(req, work_pool_callback);
     }
 

@@ -38,9 +38,7 @@ use bun_jsc::{JSGlobalObject, Job, JsError, JsResult, JsThread, LoopKind, Posted
 use bun_ptr::{AliasableBox, CellExt};
 use bun_sys::UV_E;
 use bun_threading::Guarded;
-use bun_threading::work_pool::FilePool;
-#[cfg(windows)]
-use bun_threading::work_pool::Task as WorkPoolTask;
+use bun_threading::work_pool::WorkPool;
 
 use crate::jsc_hooks::{RuntimeState, runtime_state, try_runtime_state};
 use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
@@ -1370,9 +1368,6 @@ pub(crate) struct WorkFields {
     after_work_cb: Option<UvAfterWorkCb>,
     /// A [`WorkState`]. The pool thread and `uv_cancel` race to change it from `Queued`.
     state: AtomicU32,
-    /// Null if a thread without a VM queued the request.
-    #[cfg(windows)]
-    task: *mut WorkPoolTask,
 }
 
 const _: () = assert!(core::mem::offset_of!(UvWork, fields.body.loop_) == layout::REQ_SIZE);
@@ -1451,9 +1446,9 @@ impl WorkRef {
             return UV_ECANCELED;
         };
         vm.add_keep_alive(LoopKind::Regular, 1);
-        FilePool::go(move || {
-            self.run();
-            ticket.post(ConcurrentTask::create::<WorkRef>(self));
+        let _ = WorkPool::go((self, ticket), |(req, ticket)| {
+            req.run();
+            ticket.post(ConcurrentTask::create::<WorkRef>(req));
         });
         0
     }
@@ -1495,8 +1490,6 @@ impl OwnedJob for UvWorkJob {
     const OUTLIVES_SCRIPT: bool = cfg!(windows);
     /// Addons that never call `uv_cancel` ignore the status that `after_work_cb` gets.
     const SHOULD_RUN_DURING_TEARDOWN: bool = cfg!(windows);
-    /// `work_cb` can block, and addons rely on the order and on `UV_THREADPOOL_SIZE`.
-    const IS_FILE_IO: bool = true;
 
     fn run(mut job: Running<Self>) {
         job.off().run();
@@ -1555,8 +1548,6 @@ pub(crate) unsafe extern "C" fn uv_queue_work(
             work_cb,
             after_work_cb,
             state: AtomicU32::new(WorkState::Queued as u32),
-            #[cfg(windows)]
-            task: core::ptr::null_mut(),
         },
     };
     // SAFETY: fn contract.
@@ -1566,13 +1557,7 @@ pub(crate) unsafe extern "C" fn uv_queue_work(
         return WorkRef(req).schedule_for(unsafe { &(*loop_.as_ptr()).shared.handle });
     };
     runtime_state().uv_loop.work_count.update(|count| count + 1);
-    let job = Job::<UvWorkJob>::create(&vm.global().js_thread_of_caller(), WorkRef(req), (), ());
-    // SAFETY: fn contract. No other thread has the request yet.
-    #[cfg(windows)]
-    unsafe {
-        (*req.as_ptr()).fields.body.task = job.task();
-    }
-    job.schedule();
+    Job::<UvWorkJob>::schedule(&vm.global().js_thread_of_caller(), WorkRef(req), ());
     0
 }
 
@@ -1595,19 +1580,13 @@ pub(crate) unsafe extern "C" fn uv_cancel(req: *mut UvReq) -> c_int {
     }
     // SAFETY: `type` says this is a `UvWork`.
     let work = unsafe { &(*req.cast::<UvWork>()).fields.body };
-    #[cfg(windows)]
-    let task = work.task;
     match work.state.compare_exchange(
         WorkState::Queued as u32,
         WorkState::Cancelled as u32,
         Ordering::SeqCst,
         Ordering::SeqCst,
     ) {
-        Ok(_) => {
-            #[cfg(windows)]
-            FilePool::get().run_if_queued(task);
-            0
-        }
+        Ok(_) => 0,
         Err(state) if state == WorkState::Cancelled as u32 => 0,
         Err(_) => UV_EBUSY,
     }

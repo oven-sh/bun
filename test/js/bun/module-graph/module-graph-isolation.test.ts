@@ -1838,8 +1838,7 @@ const dir = String(
         // Over 128 KB a chunk is coded on a thread pool, one step scheduling the next.
         "CompressionStream (off-thread)": () => new Response(new Blob([Buffer.alloc(1 << 20, "abcdefgh")]).stream().pipeThrough(new CompressionStream("gzip")).pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(),
         "Bun.write(file, Blob)": () => Bun.write(dataFile + ".big", new Blob([Buffer.alloc(1 << 20, "x")])),
-        // (On Windows a file sink's writes complete from the event loop.)
-        "Bun.file().writer(): write, end": async () => { const writer = Bun.file(dataFile + ".sink-" + Math.random().toString(36).slice(2)).writer(); // (end() while the write is in flight: a promise on Windows, a number on POSIX.)
+        "Bun.file().writer(): write, end": async () => { const writer = Bun.file(dataFile + ".sink-" + Math.random().toString(36).slice(2)).writer();
           writer.write(Buffer.alloc(1 << 20, "x"));
           await writer.end(); },
         "Bun.spawn stdin: write, end": async () => { const child = Bun.spawn({ cmd: [process.execPath, "-e", "process.stdin.resume()"], stdin: "pipe", stdout: "ignore", stderr: "ignore" }); child.stdin.write(Buffer.alloc(1 << 16, "x")); await child.stdin.end(); },
@@ -4368,8 +4367,9 @@ const mayStillSettle = [
   "CompressionStream",
   // Computed inside the call; the callback is a process.nextTick.
   "crypto.randomInt",
-  // A file sink's writes complete inside write() on POSIX, from the event loop on Windows.
-  ...(isWindows ? [] : ["Bun.file().writer(): write, end", "Bun.spawn stdin: write, end"]),
+  "Bun.file().writer(): write, end",
+  // Writes to a pipe complete inside write() on POSIX, from the event loop on Windows.
+  ...(isWindows ? [] : ["Bun.spawn stdin: write, end"]),
 ];
 
 describe.concurrent(

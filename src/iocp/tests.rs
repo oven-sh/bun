@@ -13,8 +13,6 @@ use std::time::Instant;
 
 use bun_sys::windows::{self as w, InterruptibleIo, NTSTATUS, PipeDirection, PipeMode};
 use bun_sys::{E, Fd, IoVecMut};
-use bun_threading::fifo_pool::{Config, FifoPool};
-use bun_threading::work_pool::Task;
 
 use crate::blocking::{self, CancelToken, ConcurrencyGate};
 use crate::faults::{self, Call, fail, intercept};
@@ -394,10 +392,7 @@ fn wait_delay_and_completer_requests_complete() {
 }
 
 fn read_byte(token: &CancelToken, fd: Fd) -> Result<usize, E> {
-    let io = InterruptibleIo {
-        interrupt: token.interrupt(),
-        origin: None,
-    };
+    let io = InterruptibleIo(token.interrupt());
     let mut byte = 0;
     // SAFETY: `byte` is not used otherwise.
     let vecs = [unsafe { IoVecMut::from_raw(&raw mut byte, 1) }];
@@ -455,31 +450,36 @@ fn read_after_cancel_fails_with_ecanceled() {
 
 #[test]
 fn concurrency_gate_opens_only_after_poster_blocks() {
-    if !has_wait_packets() {
-        return;
-    }
-    let event = w::CreateEventW().unwrap();
-    let post_and_spin = |gate: &ConcurrencyGate| {
+    fn post_and_spin(gate: &ConcurrencyGate) {
+        let event = w::CreateEventW().unwrap();
         gate.post();
         gate.post_on_signal(event.as_handle());
         w::set_event(&event);
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(30) {}
-    };
-    // Fault the code in first: waiting on a page fault also counts as blocking.
-    post_and_spin(&ConcurrencyGate::new().unwrap());
-    let gate = ConcurrencyGate::new().unwrap();
-    let is_running = AtomicBool::new(true);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for _ in 0..2 {
-                gate.wait();
-                assert!(!is_running.load(Ordering::SeqCst));
-            }
+    }
+    if !has_wait_packets() {
+        return;
+    }
+    let gate = Arc::new(ConcurrencyGate::new().unwrap());
+    // The pool reuses its thread, which leaves the gate between the jobs.
+    for _ in 0..3 {
+        let is_running = Arc::new(AtomicBool::new(true));
+        let (poster_gate, is_poster_running) = (Arc::clone(&gate), Arc::clone(&is_running));
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        blocking::spawn(move || {
+            // Fault the code in first: waiting on a page fault also counts as blocking.
+            post_and_spin(&ConcurrencyGate::new().unwrap());
+            post_and_spin(&poster_gate);
+            is_poster_running.store(false, Ordering::SeqCst);
+            proceed_rx.recv().unwrap();
         });
-        post_and_spin(&gate);
-        is_running.store(false, Ordering::SeqCst);
-    });
+        for _ in 0..2 {
+            gate.wait();
+            assert!(!is_running.load(Ordering::SeqCst));
+        }
+        proceed_tx.send(()).unwrap();
+    }
 }
 
 fn create_socket_pair() -> (TcpStream, TcpStream) {
@@ -1229,29 +1229,15 @@ fn cancel_is_retried_until_call_returns() {
 }
 
 #[test]
-fn task_queued_before_return_needs_no_thread() {
-    static POOL: FifoPool = FifoPool::new(Config {
-        name: "Test",
-        max_threads: 8,
-        stack_size: 256 * 1024,
-        on_thread_start: || {},
-        keeps_idle_threads: false,
-    });
-    static BARRIER: Barrier = Barrier::new(3);
-    let (count_tx, count_rx) = mpsc::channel();
-    POOL.go(move || {
-        let (_guard, spawn_count) = count_calls(Call::CreateThread);
-        let task = Box::leak(Box::new(Task {
-            node: Default::default(),
-            callback: |_| _ = BARRIER.wait(),
-        }));
-        // SAFETY: the task is leaked and scheduled once.
-        unsafe { POOL.schedule_before_return(task) };
-        POOL.go(|| _ = BARRIER.wait());
-        count_tx.send(spawn_count.get()).unwrap();
-    });
+fn blocked_jobs_do_not_hold_up_later_jobs() {
+    const JOB_COUNT: usize = 200;
+    static BARRIER: Barrier = Barrier::new(JOB_COUNT + 1);
+    let start = Instant::now();
+    for _ in 0..JOB_COUNT {
+        blocking::spawn(|| _ = BARRIER.wait());
+    }
     BARRIER.wait();
-    assert_eq!(count_rx.recv(), Ok(1));
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -1263,11 +1249,8 @@ fn exit_handlers_are_stopped_once() {
         _registration: ExitRegistration,
     }
     impl ExitHandler for Handler {
-        fn finish_write(self: Rc<Self>) {
-            self.log.borrow_mut().push(self.tag);
-        }
         fn stop(self: Rc<Self>) {
-            self.log.borrow_mut().push(self.tag.to_ascii_uppercase());
+            self.log.borrow_mut().push(self.tag);
             self.on_stop.take().into_iter().for_each(|f| f());
         }
     }
@@ -1288,115 +1271,9 @@ fn exit_handlers_are_stopped_once() {
     let log_clone = Rc::clone(&log);
     let register_late = move || core::mem::forget(register(&port_clone, &log_clone, 'd'));
     first.on_stop.set(Some(Box::new(register_late)));
-    port.finish_writes();
     port.stop_exit_handlers();
     port.stop_exit_handlers();
-    assert_eq!(*log.borrow(), "acCAD");
-}
-
-#[test]
-fn queued_task_runs_after_thread_spawn_failure() {
-    static POOL: FifoPool = FifoPool::new(Config {
-        name: "Test",
-        max_threads: 2,
-        stack_size: 256 * 1024,
-        on_thread_start: || {},
-        keeps_idle_threads: false,
-    });
-    let (started_tx, started_rx) = mpsc::channel();
-    let (proceed_tx, proceed_rx) = mpsc::channel();
-    let started_tx_clone = started_tx.clone();
-    POOL.go(move || {
-        started_tx_clone.send(1).unwrap();
-        proceed_rx.recv().unwrap();
-    });
-    assert_eq!(started_rx.recv(), Ok(1));
-
-    let _failure = fail(Call::CreateThread, usize::MAX, WIN32_FAILURE);
-    POOL.go(move || started_tx.send(2).unwrap());
-    assert!(started_rx.try_recv().is_err());
-    proceed_tx.send(()).unwrap();
-    assert_eq!(started_rx.recv(), Ok(2));
-}
-
-/// Makes every later timed condition wait on this thread expire immediately. Sends whether each wait is timed.
-fn expire_timed_waits(is_timed_tx: mpsc::Sender<bool>) {
-    core::mem::forget(intercept(Call::SleepConditionVariableSRW, move |args| {
-        let is_timed = args[2] as u32 != u32::MAX;
-        _ = is_timed_tx.send(is_timed);
-        is_timed.then_some(WIN32_FAILURE)
-    }));
-}
-
-#[test]
-fn pool_keeps_last_idle_thread() {
-    static POOL: FifoPool = FifoPool::new(Config {
-        name: "Test",
-        max_threads: 2,
-        stack_size: 256 * 1024,
-        on_thread_start: || {},
-        keeps_idle_threads: false,
-    });
-    static BARRIER: Barrier = Barrier::new(2);
-    let (is_timed_tx, is_timed_rx) = mpsc::channel();
-    for is_timed_tx in [is_timed_tx.clone(), is_timed_tx] {
-        POOL.go(move || {
-            expire_timed_waits(is_timed_tx);
-            BARRIER.wait();
-        });
-    }
-    assert_eq!(
-        [is_timed_rx.recv(), is_timed_rx.recv()],
-        [Ok(false), Ok(true)]
-    );
-
-    let _failure = fail(Call::CreateThread, usize::MAX, WIN32_FAILURE);
-    let (done_tx, done_rx) = mpsc::channel();
-    POOL.go(move || done_tx.send(()).unwrap());
-    assert_eq!(done_rx.recv(), Ok(()));
-}
-
-#[test]
-fn pool_can_keep_all_idle_threads() {
-    static POOL: FifoPool = FifoPool::new(Config {
-        name: "Test",
-        max_threads: 2,
-        stack_size: 256 * 1024,
-        on_thread_start: || {},
-        keeps_idle_threads: true,
-    });
-    static BARRIER: Barrier = Barrier::new(2);
-    let (is_timed_tx, is_timed_rx) = mpsc::channel();
-    for is_timed_tx in [is_timed_tx.clone(), is_timed_tx] {
-        POOL.go(move || {
-            expire_timed_waits(is_timed_tx);
-            BARRIER.wait();
-        });
-    }
-    assert_eq!(
-        [is_timed_rx.recv(), is_timed_rx.recv()],
-        [Ok(false), Ok(false)]
-    );
-}
-
-#[test]
-fn last_pending_close_wakes_the_port() {
-    let port = Port::new().unwrap();
-    let closes = [port.add_pending_close(), port.add_pending_close()];
-    assert!(port.has_closing_files());
-    blocking::spawn(move || drop(closes));
-    run_until(&port, || !port.has_closing_files());
-
-    let close = port.add_pending_close();
-    let is_closed = Arc::new(AtomicBool::new(false));
-    let worker_is_closed = Arc::clone(&is_closed);
-    blocking::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        worker_is_closed.store(true, Ordering::SeqCst);
-        drop(close);
-    });
-    port.shutdown();
-    assert!(is_closed.load(Ordering::SeqCst));
+    assert_eq!(*log.borrow(), "cad");
 }
 
 #[test]

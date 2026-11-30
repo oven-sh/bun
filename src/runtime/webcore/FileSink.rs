@@ -534,11 +534,7 @@ impl FileSink {
             && !self.writer.is_backed_up()
             && self.writer.is_writing_to_file()
         {
-            let mut pending = self.pending.take();
-            if let Err(err) = self.writer.finish_disk_write() {
-                pending.result = streams::Writable::Err(err);
-            }
-            pending.run();
+            self.pending.take().run();
             self.js_sink_ref.set(Default::default());
         }
     }
@@ -1310,8 +1306,8 @@ impl FileSink {
                 // On Windows `inflight_write_ref` keeps the sink alive.
                 #[cfg(not(windows))]
                 self.keep_alive_until_eof();
-                // A Windows write is always async: Pending with an empty
-                // outgoing buffer is not backpressure, so keep the source flowing.
+                // On Windows, Pending with an empty outgoing buffer is
+                // not backpressure, so keep the source flowing.
                 if !self.writer.is_backed_up() {
                     return streams::Writable::Owned(accepted);
                 }

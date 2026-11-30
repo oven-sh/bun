@@ -635,6 +635,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
             "IPHLPAPI.DLL",
             "KERNEL32.dll",
             "OLEAUT32.dll",
+            "RPCRT4.dll",
             "USER32.dll",
             "USERENV.dll",
             "WS2_32.dll",

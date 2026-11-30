@@ -304,16 +304,11 @@ impl FileReader {
             // The across-read ref roots the JS wrapper (`increment_count`
             // upgrades `this_jsvalue` to Strong) so an event-loop callback
             // firing with no JS on the stack never lands on a freed box. For a
-            // POSIX non-pollable regular file every read is synchronous
+            // non-pollable regular file every read is synchronous
             // (`read_file` → `sys::pread`), so there is no such callback —
             // holding the Strong there would root an abandoned reader forever
-            // and leak its fd. Windows file reads are async even for
-            // regular files, so the ref is always taken there.
-            #[cfg(unix)]
-            let need_io_ref = pollable;
-            #[cfg(windows)]
-            let need_io_ref = true;
-            if need_io_ref {
+            // and leak its fd.
+            if pollable {
                 self.io_ref.set(Some(self.ref_guard()));
             }
             self.reader.set_limit(self.max_size);
@@ -325,7 +320,13 @@ impl FileReader {
                 self.reader.start(event_loop, fd, pollable)
             };
             match start_result {
-                Ok(result) => self.on_read_result(result),
+                Ok(result) => {
+                    #[cfg(windows)]
+                    if !self.reader.has_flag(ReaderFlags::DISK_FILE) {
+                        self.io_ref.set(Some(self.ref_guard()));
+                    }
+                    self.on_read_result(result);
+                }
                 Err(e) => {
                     self.io_ref.set(None);
                     return streams::Start::Err(e);
@@ -552,7 +553,7 @@ impl FileReader {
             });
             match wrote {
                 streams::Writable::Backpressure(_) => {
-                    // Returning `false` ends a synchronous read loop; an event-driven reader (Windows, pollable fds) has to be paused or its next completion piles into the sink. `pull_into_sink` unpauses.
+                    // Returning `false` ends a synchronous read loop; an event-driven reader (pollable fds) has to be paused or its next completion piles into the sink. `pull_into_sink` unpauses.
                     self.sink_paused.set(true);
                     self.reader.pause();
                     return false;

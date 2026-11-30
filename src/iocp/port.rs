@@ -3,7 +3,7 @@ use core::cell::{Cell, RefCell};
 use core::cmp::Reverse;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BinaryHeap, VecDeque};
 use std::os::windows::io::OwnedHandle;
 use std::rc::{Rc, Weak};
@@ -44,7 +44,6 @@ pub(crate) struct Shared {
     completer_results: Guarded<Vec<(Token, Box<dyn Any + Send>)>>,
     pending_write_count: Guarded<usize>,
     writes_drained: Condition,
-    pending_close_count: AtomicUsize,
 }
 
 impl Shared {
@@ -84,18 +83,6 @@ impl Drop for PendingWrite {
         *count -= 1;
         if *count == 0 {
             self.0.writes_drained.notify_one();
-        }
-    }
-}
-
-/// Counts a file that another thread closes as open until it is dropped.
-pub struct PendingClose(Waker);
-
-impl Drop for PendingClose {
-    fn drop(&mut self) {
-        let count = &self.0.0.pending_close_count;
-        if count.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.wake();
         }
     }
 }
@@ -159,7 +146,6 @@ impl Port {
                 is_parked: AtomicBool::new(false),
                 completer_results: Guarded::default(),
                 pending_write_count: Guarded::default(),
-                pending_close_count: AtomicUsize::new(0),
                 writes_drained: Condition::new(),
             }),
             sockets: Sockets::new(),
@@ -192,25 +178,12 @@ impl Port {
         PendingWrite(Arc::clone(&self.shared))
     }
 
-    pub fn add_pending_close(&self) -> PendingClose {
-        let count = &self.shared.pending_close_count;
-        count.fetch_add(1, Ordering::SeqCst);
-        PendingClose(self.waker())
-    }
-
     fn exit_handlers(&self) -> Vec<Rc<dyn ExitHandler>> {
         let handlers = self.exit_handlers.borrow();
         let upgrade = |handler: &Option<Weak<_>>| handler.as_ref()?.upgrade();
         (handlers.iter())
             .filter_map(|(_, slot)| slot.with_taken(|handler| upgrade(handler)))
             .collect()
-    }
-
-    /// For a loop that will not run again.
-    pub fn finish_writes(&self) {
-        for handler in self.exit_handlers() {
-            handler.finish_write();
-        }
     }
 
     /// Calls each handler once, including those that are registered meanwhile.
@@ -266,13 +239,8 @@ impl Port {
     }
 
     /// Whether a dropped request is still in flight. The kernel keeps its file open until the packet is dequeued.
-    pub(crate) fn has_abandoned_requests(&self) -> bool {
+    pub fn has_abandoned_requests(&self) -> bool {
         self.requests.has_abandoned()
-    }
-
-    /// Whether a file that was dropped is still open.
-    pub fn has_closing_files(&self) -> bool {
-        self.has_abandoned_requests() || self.shared.pending_close_count.load(Ordering::SeqCst) > 0
     }
 
     /// Does not count [`ReadinessHandler::UserData`](crate::ReadinessHandler::UserData).
@@ -586,7 +554,7 @@ impl Port {
 
     /// Valid only during `shutdown`.
     fn has_io_in_flight(&self) -> bool {
-        self.sockets.has_polls_in_flight() || self.has_closing_files()
+        self.sockets.has_polls_in_flight() || self.has_abandoned_requests()
     }
 }
 
@@ -602,8 +570,6 @@ impl Drop for Port {
 
 /// A user of a port that has to act when the loop ends.
 pub trait ExitHandler {
-    /// Does the write that waits for another thread, if it cannot block.
-    fn finish_write(self: Rc<Self>);
     /// Releases whatever is kept alive while waiting for an event.
     fn stop(self: Rc<Self>);
 }

@@ -563,10 +563,11 @@ describe("uv stubs", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.concurrent.skipIf(!isWindows)("after_work_cb of cancelled work does not wait for a thread", async () => {
+  test.concurrent("uv_cancel cancels work that waits for a thread", async () => {
     const { stdout, stderr, exitCode } = await runInChild(
       `addon.queueBlockingWorks();
-       console.log(JSON.stringify(addon.queueReleasingWork(true)));`,
+       console.log(JSON.stringify(addon.queueReleasingWork(true)));
+       addon.releaseBlockingWorks();`,
       { UV_THREADPOOL_SIZE: "2" },
     );
     expect(stderr).toBe("");
@@ -590,43 +591,6 @@ describe("uv stubs", () => {
     );
     expect(stderr).toBe("");
     expect(stdout).toBe(expected + "exit\n");
-    expect(exitCode).toBe(0);
-  });
-
-  test.concurrent.skipIf(!isWindows)(
-    "blocked uv_queue_work callbacks do not hold up other background tasks",
-    async () => {
-      const { stdout, stderr, exitCode } = await runInChild(
-        `addon.queueBlockingWorks();
-       console.log((await fs.promises.stat(".")).isDirectory());
-       addon.releaseBlockingWorks();`,
-        { GOMAXPROCS: "2" },
-      );
-      expect(stderr).toBe("");
-      expect(stdout).toBe("true\n");
-      expect(exitCode).toBe(0);
-    },
-  );
-
-  test.concurrent.skipIf(!isWindows).each(["1", "1.5"])("a script can set UV_THREADPOOL_SIZE to %s", async size => {
-    const { stdout, stderr, exitCode } = await runInChild(
-      `process.env.UV_THREADPOOL_SIZE = "${size}";
-       addon.queueOverlappingWorks();
-       process.on("exit", () => console.log(addon.didWorksOverlap()));`,
-    );
-    expect(stderr).toBe("");
-    expect(stdout).toBe("false\n");
-    expect(exitCode).toBe(0);
-  });
-
-  test.concurrent.skipIf(!isWindows).each(["2.5", "+2"])("UV_THREADPOOL_SIZE=%s starts two threads", async size => {
-    const { stdout, stderr, exitCode } = await runInChild(
-      `addon.queueBlockingWorks();
-       addon.releaseBlockingWorks();`,
-      { UV_THREADPOOL_SIZE: size },
-    );
-    expect(stderr).toBe("");
-    expect(stdout).toBe("");
     expect(exitCode).toBe(0);
   });
 

@@ -1313,10 +1313,8 @@ mod spawn_process_body {
         let map_win32_error = |err| Error::from_win32(err, Tag::uv_spawn);
         let duplicate_fd = |fd: Fd| {
             let tag = fd.stdio_tag();
-            if let None | Some(bun_core::Stdio::StdIn) = tag
-                && let Some(device) = w::find_device(fd)
-            {
-                device.mark_concurrent_reader();
+            if let None | Some(bun_core::Stdio::StdIn) = tag {
+                w::mark_concurrent_reader(fd);
             }
             match Descriptor::duplicate(fd.native()) {
                 Err(w::Win32Error::INVALID_HANDLE) if !fd.is_valid() || tag.is_some() => Ok(None),

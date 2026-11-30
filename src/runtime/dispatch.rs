@@ -794,7 +794,7 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
             FileSink,
             |this, _, event| this.on_writer_io(event)
         ),
-        // Every write completes here, also those of a stream that `Bun.write()` writes to a file.
+        // Also the writes of a stream that `Bun.write()` writes to a pipe.
         #[cfg(windows)]
         PollTag::FileSink => io_arm!(
             [FileSink, Bodies, Spawn, Shell],

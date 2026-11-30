@@ -619,7 +619,7 @@ pub struct Fd(pub FdBacking);
 const FD_KIND_BIT: u64 = 1u64 << 63;
 #[cfg(windows)]
 const FD_VALUE_MASK: u64 = FD_KIND_BIT - 1;
-// Handles and CRT fds fit in bits 0..32. With bit 61 set and bit 62 clear, bits 32..61 hold the origin.
+// Handles fit in bits 0..32. With bit 61 set and bit 62 clear, bits 32..61 hold the origin.
 #[cfg(windows)]
 const FD_ORIGIN_BIT: u64 = 1u64 << 61;
 #[cfg(windows)]
@@ -667,7 +667,7 @@ impl Fd {
         debug_assert!((h as u64) <= FD_VALUE_MASK);
         Fd((h as u64) & FD_VALUE_MASK)
     }
-    /// `origin` identifies the CRT descriptor that this fd derives from.
+    /// `origin` identifies the CRT descriptor that this handle duplicates.
     #[cfg(windows)]
     #[inline]
     pub fn with_origin(self, origin: u32) -> Fd {

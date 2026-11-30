@@ -14,8 +14,8 @@ use bun_windows_sys::externs as w;
 use super::nt::{self, NtPath};
 use super::{
     FILE_OPEN_FOR_BACKUP_INTENT, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
-    HANDLE, Interrupt, NTSTATUS, NtCreateFile, ReadOrigin, Win32Error, Win32ErrorExt as _, check,
-    fd_table, sync_io,
+    HANDLE, Interrupt, NTSTATUS, NtCreateFile, Win32Error, Win32ErrorExt as _, check, fd_table,
+    sync_io,
 };
 use crate::windows_format::reparse::{self, JunctionError, LinkTarget};
 use crate::windows_format::wtf16::{self, EncodeError};
@@ -104,6 +104,11 @@ pub fn verbatim_path(path: &[u8]) -> Option<ZBox> {
     };
     let [prefix, rest] = path_syntax::to_verbatim_parts(full_path);
     Some(ZBox::from_vec_with_nul([prefix, rest, &[0]].concat()))
+}
+
+/// Whether `path` names a pipe, a console or another device.
+pub fn is_device_path(path: &ZStr) -> bool {
+    resolve_nt_path(path).is_ok_and(|nt_path| path_syntax::is_device_name(nt_path.full_name()))
 }
 
 fn open_existing(
@@ -276,7 +281,7 @@ impl IoPosition {
 }
 
 fn read_impl(fd: Fd, vecs: &[IoVecMut<'_>], position: IoPosition) -> Maybe<usize> {
-    read_with(fd, vecs, position, None, None)
+    read_with(fd, vecs, position, None)
 }
 
 fn read_with(
@@ -284,7 +289,6 @@ fn read_with(
     vecs: &[IoVecMut<'_>],
     position: IoPosition,
     interrupt: Option<&Interrupt>,
-    origin: Option<&ReadOrigin>,
 ) -> Maybe<usize> {
     let result = loop {
         let result = position.run_request(fd, |handle, offset| {
@@ -292,7 +296,7 @@ fn read_with(
                 is_synchronous: fd_table::is_synchronous(fd, true),
                 interrupt,
             };
-            sync_io::readv(handle, vecs, offset, context, origin)
+            sync_io::readv(handle, vecs, offset, context)
         });
         match result {
             Err(Win32Error::HANDLE_EOF | Win32Error::BROKEN_PIPE) => break Ok(0),
@@ -332,16 +336,12 @@ fn write_with(
 
 /// Reads and writes inside [`Interrupt::run`].
 #[derive(Clone, Copy)]
-pub struct InterruptibleIo<'a> {
-    pub interrupt: &'a Interrupt,
-    /// Set if the file is a duplicate of a descriptor that the caller can close.
-    pub origin: Option<&'a ReadOrigin>,
-}
+pub struct InterruptibleIo<'a>(pub &'a Interrupt);
 
 impl InterruptibleIo<'_> {
     pub fn readv(self, fd: Fd, vecs: &[IoVecMut<'_>], offset: Option<i64>) -> Maybe<usize> {
         let position = offset.map_or(IoPosition::Current, IoPosition::Offset);
-        read_with(fd, vecs, position, Some(self.interrupt), self.origin)
+        read_with(fd, vecs, position, Some(self.0))
     }
 
     pub fn read_buf(
@@ -357,9 +357,8 @@ impl InterruptibleIo<'_> {
         }
     }
 
-    pub fn writev(self, fd: Fd, vecs: &[IoVec<'_>], offset: Option<i64>) -> Maybe<usize> {
-        let position = offset.map_or(IoPosition::Current, IoPosition::Offset);
-        write_with(fd, vecs, position, Some(self.interrupt))
+    pub fn write(self, fd: Fd, buf: &[u8]) -> Maybe<usize> {
+        write_with(fd, &[IoVec::new(buf)], IoPosition::Current, Some(self.0))
     }
 }
 

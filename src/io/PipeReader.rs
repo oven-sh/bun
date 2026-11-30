@@ -3,8 +3,9 @@ use core::mem;
 #[cfg(unix)]
 use core::ops::ControlFlow;
 
+use bun_core::vec::BorrowedBuf;
 #[cfg(unix)]
-use bun_core::vec::{BorrowedBuf, BorrowedCursor};
+use bun_core::vec::BorrowedCursor;
 #[cfg(unix)]
 use bun_sys::Fd;
 use bun_sys::{self as sys, MaybeOwnedFile};
@@ -67,6 +68,8 @@ bitflags::bitflags! {
         const SOCKET                   = 1 << 3;
         const RECEIVED_EOF             = 1 << 4;
         const CLOSED_WITHOUT_REPORTING = 1 << 5;
+        /// Windows: the owner gets no events. Its calls read, as on POSIX for a file that is not `POLLABLE`.
+        const DISK_FILE                = 1 << 6;
         const MEMFD                    = 1 << 7;
         const USE_PREAD                = 1 << 8;
         const IS_PAUSED                = 1 << 9; // default true on Windows
@@ -870,6 +873,9 @@ impl WindowsBufferedReader {
     }
 
     fn set_source_owner(&self) {
+        if self.has_flag(ReaderFlags::DISK_FILE) {
+            return;
+        }
         // SAFETY: `set_owner`'s caller keeps the owner valid, and the source does not outlive `self`.
         self.with_source(|source| unsafe { source.set_owner(self.owner.get()) });
     }
@@ -891,6 +897,7 @@ impl WindowsBufferedReader {
     }
 
     fn fail(&self, err: sys::Error) -> ReadResult {
+        self.update_flags(|f| f.insert(ReaderFlags::IS_PAUSED));
         self.finish();
         ReadResult::Err(err)
     }
@@ -947,7 +954,9 @@ impl WindowsBufferedReader {
         let offset = self
             .has_flag(ReaderFlags::USE_PREAD)
             .then(|| self.offset.get() as u64);
-        self.set_source(ReadSource::open(ev.loop_().port(), file, offset)?);
+        let source = ReadSource::open(ev.loop_().port(), file, offset)?;
+        self.update_flags(|f| f.set(ReaderFlags::DISK_FILE, source.is_disk_file()));
+        self.set_source(source);
         self.start_with_current_source()?;
         sys::Result::Ok(ReadResult::Pending)
     }
@@ -967,7 +976,13 @@ impl WindowsBufferedReader {
             return;
         }
         self.update_flags(|f| f.remove(ReaderFlags::IS_PAUSED));
-        self.with_source(|source| source.read(self.clamp_len(usize::MAX)));
+        if !self.has_flag(ReaderFlags::DISK_FILE) {
+            self.with_source(|source| source.read(self.clamp_len(usize::MAX)));
+        }
+    }
+
+    fn can_read_disk(&self) -> bool {
+        self.has_flag(ReaderFlags::DISK_FILE) && !self.has_flag(ReaderFlags::IS_PAUSED)
     }
 
     pub fn pause(&self) {
@@ -1019,17 +1034,12 @@ impl WindowsBufferedReader {
         };
         let has_more = match event {
             ReadEvent::Data(data) => {
-                // Using the limit up is this reader's EOF (`ReadLimit`); so is exhausting `maxBuffer`.
-                let limit_reached = self.limit.charge(data.len());
-                let has_more = !(self.charge_max_buffer(data.len()) || limit_reached);
+                let has_more = self.charge(data.len());
                 self.append(data);
                 has_more
             }
             ReadEvent::Eof => false,
-            ReadEvent::Err(err) => {
-                self.update_flags(|f| f.insert(ReaderFlags::IS_PAUSED));
-                return Err(self.fail(err));
-            }
+            ReadEvent::Err(err) => return Err(self.fail(err)),
             ReadEvent::VmTeardown => return Err(self.close()),
         };
         if !has_more {
@@ -1037,6 +1047,12 @@ impl WindowsBufferedReader {
             return Ok(ReadState::Eof);
         }
         Ok(ReadState::Progress)
+    }
+
+    /// `false` at this reader's EOF: the limit (`ReadLimit`) or `maxBuffer` is used up.
+    fn charge(&self, bytes_read: usize) -> bool {
+        let limit_reached = self.limit.charge(bytes_read);
+        !(self.charge_max_buffer(bytes_read) || limit_reached)
     }
 
     fn append(&self, data: Vec<u8>) {
@@ -1054,7 +1070,7 @@ impl WindowsBufferedReader {
         if state == ReadState::Eof {
             return self.close();
         }
-        if !self.has_flag(ReaderFlags::IS_PAUSED) {
+        if !(self.flags.get()).intersects(ReaderFlags::IS_PAUSED | ReaderFlags::DISK_FILE) {
             self.with_source(|source| source.continue_read(self.clamp_len(usize::MAX)));
         }
         ReadResult::Pending
@@ -1082,27 +1098,51 @@ impl WindowsBufferedReader {
     pub fn read_chunks(
         &self,
         _: EventLoopHandle,
-        event: Option<IoEvent>,
+        mut event: Option<IoEvent>,
         mut on_chunk: impl FnMut(Chunk<'_>, ReadState) -> bool,
     ) -> ReadResult {
-        let state = match self.consume_event(event) {
-            Ok(state) => state,
-            Err(result) => return result,
-        };
-        let mut buffer = self.buffer.take();
-        // Owners that want the reader paused call `pause()` themselves.
-        if !buffer.is_empty() && state == ReadState::Eof {
-            on_chunk(Chunk::Owned(buffer), state);
-        } else if !buffer.is_empty() {
-            on_chunk(Chunk::Buffer(&mut buffer), state);
-            self.with_source(|source| source.reuse_buffer(buffer));
+        loop {
+            let state = match self.consume_event(event.take().or_else(|| self.read_disk())) {
+                Ok(state) => state,
+                Err(result) => return result,
+            };
+            let mut buffer = self.buffer.take();
+            // Owners that want no more events call `pause()` themselves.
+            let mut keep_going = false;
+            if !buffer.is_empty() && state == ReadState::Eof {
+                on_chunk(Chunk::Owned(buffer), state);
+            } else if !buffer.is_empty() {
+                keep_going = on_chunk(Chunk::Buffer(&mut buffer), state);
+                self.with_source(|source| source.reuse_buffer(buffer));
+            }
+            let result = self.advance(state);
+            if !(keep_going && self.can_read_disk()) {
+                return result;
+            }
         }
-        self.advance(state)
     }
 
-    /// Reads never complete synchronously on Windows; this just makes sure one is in flight.
-    pub fn read_into(&self, _: EventLoopHandle, _dst: &mut [u8]) -> (usize, ReadState, ReadResult) {
-        (0, ReadState::Progress, self.unpause())
+    fn read_disk(&self) -> Option<IoEvent> {
+        if !self.can_read_disk() {
+            return None;
+        }
+        self.with_source(|source| source.read_disk(self.clamp_len(usize::MAX)))?
+            .map(IoEvent::Read)
+    }
+
+    /// Unless it is a disk file, this just makes sure that a read is in flight.
+    pub fn read_into(&self, _: EventLoopHandle, dst: &mut [u8]) -> (usize, ReadState, ReadResult) {
+        if dst.is_empty() || !self.can_read_disk() {
+            return (0, ReadState::Progress, self.unpause());
+        }
+        let len = self.clamp_len(dst.len());
+        let mut buf = BorrowedBuf::from(&mut dst[..len]);
+        let result = self.with_source(|source| source.read_disk_into(buf.unfilled()));
+        match result.flatten().unwrap_or(Ok(0)) {
+            Ok(n) if n > 0 && self.charge(n) => (n, ReadState::Progress, ReadResult::Pending),
+            Ok(n) => (n, ReadState::Eof, self.close()),
+            Err(err) => (0, ReadState::Progress, self.fail(err)),
+        }
     }
 }
 

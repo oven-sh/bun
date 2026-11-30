@@ -7,7 +7,6 @@ use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
 use bun_windows_sys::externs::{IO_STATUS_BLOCK, NT_SUCCESS};
 
-use super::device::ReadOrigin;
 use super::interrupt::{Interrupt, PendingRequest};
 use super::kernel32::{ReadFile, WaitForSingleObject, WriteFile};
 use super::named_pipe::MAX_REMOTE_TRANSFER_LEN;
@@ -25,14 +24,14 @@ thread_local! {
 pub(super) struct Event(Option<OwnedHandle>);
 
 impl Event {
-    pub(super) fn acquire() -> Result<Event, Win32Error> {
+    fn acquire() -> Result<Event, Win32Error> {
         let spare = SPARE_EVENT.try_with(Cell::take).ok().flatten();
         spare
             .map_or_else(super::CreateEventW, Ok)
             .map(|event| Event(Some(event)))
     }
 
-    pub(super) fn raw(&self) -> HANDLE {
+    fn raw(&self) -> HANDLE {
         (self.0.as_ref()).map_or(ptr::null_mut(), OwnedHandle::as_raw_handle)
     }
 
@@ -110,15 +109,6 @@ pub(crate) fn complete(
     context: Context<'_>,
     start: impl FnOnce(HANDLE, *mut IO_STATUS_BLOCK) -> NTSTATUS,
 ) -> (NTSTATUS, usize) {
-    complete_read(handle, context, None, start)
-}
-
-fn complete_read(
-    handle: HANDLE,
-    context: Context<'_>,
-    origin: Option<&ReadOrigin>,
-    start: impl FnOnce(HANDLE, *mut IO_STATUS_BLOCK) -> NTSTATUS,
-) -> (NTSTATUS, usize) {
     let Ok(event) = context.acquire_event() else {
         return (NTSTATUS::INSUFFICIENT_RESOURCES, 0);
     };
@@ -130,7 +120,7 @@ fn complete_read(
     if status != NTSTATUS::PENDING {
         return (status, io.get().1);
     }
-    wait_for_request(handle, &io, event.as_ref(), context.interrupt, origin)
+    wait_for_request(handle, &io, event.as_ref(), context.interrupt)
 }
 
 fn wait_for_request(
@@ -138,18 +128,14 @@ fn wait_for_request(
     io: &StatusBlock,
     event: Option<&Event>,
     interrupt: Option<&Interrupt>,
-    origin: Option<&ReadOrigin>,
 ) -> (NTSTATUS, usize) {
-    let request = PendingRequest::new(handle, io.as_ptr());
-    let wait = || match (event, interrupt) {
-        (Some(event), Some(interrupt)) => interrupt.wait_for_request(event, request),
+    match (event, interrupt) {
+        (Some(event), Some(interrupt)) => {
+            interrupt.wait_for_request(event, PendingRequest::new(handle, io.as_ptr()));
+        }
         (Some(event), None) => event.wait(),
         // Other code has closed the handle, and its value was reused.
         (None, _) => _ = WaitForSingleObject(handle, INFINITE),
-    };
-    match origin {
-        Some(origin) => origin.wait_for_read(request, wait),
-        None => wait(),
     }
     let result = io.get();
     assert_ne!(result.0, NTSTATUS::PENDING);
@@ -219,15 +205,10 @@ pub(crate) fn readv(
     vecs: &[IoVecMut<'_>],
     offset: Option<i64>,
     context: Context<'_>,
-    origin: Option<&ReadOrigin>,
 ) -> Result<usize, Win32Error> {
     let null = ptr::null_mut();
     let is_console = is_console(handle);
-    let chunks = IoVecMut::chunks(vecs).inspect(|_| {
-        if let Some((origin, interrupt)) = origin.zip(context.interrupt) {
-            origin.wait_for_queued_writes(handle, interrupt);
-        }
-    });
+    let chunks = IoVecMut::chunks(vecs);
     transfer_chunks(chunks, offset, context, |buf, len, offset| {
         if is_console {
             let mut read = 0;
@@ -235,8 +216,8 @@ pub(crate) fn readv(
             let rc = unsafe { ReadFile(handle, buf, len, &raw mut read, null) };
             return super::check(rc).map(|()| read as usize);
         }
-        let result = complete_read(handle, context, origin, |event, io| {
-            // SAFETY: `buf` is writable for `len` bytes, and `io` is live, until `complete_read` returns.
+        let result = complete(handle, context, |event, io| {
+            // SAFETY: `buf` is writable for `len` bytes, and `io` is live, until `complete` returns.
             unsafe {
                 ntdll::NtReadFile(
                     handle,
@@ -252,11 +233,6 @@ pub(crate) fn readv(
             }
         });
         match result {
-            (NTSTATUS::CANCELLED, _)
-                if origin.is_some_and(ReadOrigin::is_closed) && !context.is_interrupted() =>
-            {
-                Err(Win32Error::BROKEN_PIPE)
-            }
             // A partial message read: the next read returns the remainder.
             (NTSTATUS::BUFFER_OVERFLOW, bytes) => Ok(bytes),
             result => transferred(result),

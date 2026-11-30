@@ -3686,9 +3686,6 @@ pub(crate) fn write_file_internal(
 
     // If you're doing Bun.write(), try to go fast by writing short input on the main thread.
     // This is a heuristic, but it's a good one.
-    //
-    // except if you're on Windows. Windows I/O is slower. Let's not even try.
-    #[cfg(not(windows))]
     {
         let mut needs_async = false;
         let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(_))
@@ -4127,6 +4124,31 @@ pub(crate) fn write(
 }
 
 const WRITE_PERMISSIONS: bun_sys::Mode = 0o664;
+
+#[cfg(windows)]
+fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
+    global_this: &JSGlobalObject,
+    pathlike: &PathOrFileDescriptor,
+    str: &BunString,
+    needs_async: &mut bool,
+) -> JSValue {
+    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8(), needs_async)
+}
+
+#[cfg(windows)]
+fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
+    global_this: &JSGlobalObject,
+    pathlike: &PathOrFileDescriptor,
+    bytes: &[u8],
+    needs_async: &mut bool,
+) -> JSValue {
+    // `write_file_with_empty_source_to_destination` is synchronous too.
+    let promise = (!bytes.is_empty())
+        .then(|| write_file::WriteFile::start_small(pathlike, bytes, global_this))
+        .flatten();
+    *needs_async = promise.is_none();
+    promise.unwrap_or_default()
+}
 
 #[cfg(not(windows))]
 fn write_string_to_file_fast<const NEEDS_OPEN: bool>(

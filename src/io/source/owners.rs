@@ -1,10 +1,8 @@
 use core::cell::Cell;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 
 use bun_iocp::{ExitHandler, ExitRegistration, Port};
 
-use super::file::WriteJob;
 use crate::owner::__bun_run_io;
 use crate::pipe_reader::ReadEvent;
 use crate::pipe_writer::WriteEvent;
@@ -14,7 +12,6 @@ use crate::{IoEvent, Owner};
 pub(super) struct Owners {
     reader: Cell<Owner>,
     writer: Cell<Owner>,
-    pub(super) disk_write: Cell<Option<Arc<WriteJob>>>,
     _registration: ExitRegistration,
 }
 
@@ -23,7 +20,6 @@ impl Owners {
         Rc::new_cyclic(|this: &Weak<Owners>| Owners {
             reader: Cell::new(Owner::NULL),
             writer: Cell::new(Owner::NULL),
-            disk_write: Cell::new(None),
             _registration: ExitRegistration::new(port, Weak::clone(this) as _),
         })
     }
@@ -63,12 +59,6 @@ fn report_event(owner: Owner, event: IoEvent) {
 }
 
 impl ExitHandler for Owners {
-    fn finish_write(self: Rc<Self>) {
-        if self.disk_write.take().is_some_and(|job| job.run().is_ok()) {
-            self.report_write(WriteEvent::FlushSync);
-        }
-    }
-
     fn stop(self: Rc<Self>) {
         Rc::clone(&self).report_read(ReadEvent::VmTeardown);
         self.report_write(WriteEvent::VmTeardown);

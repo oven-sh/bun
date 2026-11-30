@@ -9,6 +9,7 @@ mod state;
 
 use std::rc::Rc;
 
+use bun_core::vec::BorrowedCursor;
 use bun_iocp::Port;
 use bun_sys::windows::{self as w, HandleKind};
 use bun_sys::{self as sys, E, Fd, MaybeOwnedFile, Tag};
@@ -67,7 +68,7 @@ impl Source {
         }
         let (file, is_only_handle) = match file {
             MaybeOwnedFile::Owned(file) if file.fd().stdio_tag().is_none() => (file, true),
-            // Worker threads use the handle, so a borrowed or stdio fd is duplicated to stay open for them.
+            // The handle is used after the caller may have closed its fd.
             original => (sys::File::from_fd(sys::dup(original.fd())?), false),
         };
         Ok(match classify(file.fd()) {
@@ -85,6 +86,13 @@ impl Source {
             Source::Pipe(pipe) => pipe.state(),
             Source::Console(console) => console.state(),
             Source::File(file) => file.state(),
+        }
+    }
+
+    fn disk_file(&self) -> Option<&File> {
+        match self {
+            Source::File(file) if file.is_on_disk() => Some(file),
+            _ => None,
         }
     }
 
@@ -119,9 +127,7 @@ impl ReadSource {
 
     /// Reads with plain blocking calls, like a child process would.
     pub(crate) fn open_as_file(port: &Rc<Port>, file: MaybeOwnedFile) -> sys::Result<ReadSource> {
-        if let Some(device) = w::find_device(file.fd()) {
-            device.mark_concurrent_reader();
-        }
+        w::mark_concurrent_reader(file.fd());
         Source::open(port, file, |_| HandleKind::File, Pipe::open_for_reading).map(ReadSource)
     }
 
@@ -167,6 +173,21 @@ impl ReadSource {
             Source::Pipe(pipe) => pipe.try_read(),
             Source::Console(_) | Source::File(_) => None,
         }
+    }
+
+    pub(crate) fn is_disk_file(&self) -> bool {
+        self.0.disk_file().is_some()
+    }
+
+    /// `None` unless it is a disk file.
+    pub(crate) fn read_disk_into(&self, buf: BorrowedCursor<'_, u8>) -> Option<sys::Result<usize>> {
+        Some(self.0.disk_file()?.read_sync(buf))
+    }
+
+    /// `None` unless it is a disk file.
+    pub(crate) fn read_disk(&self, max_len: usize) -> Option<ReadEvent> {
+        let file = self.0.disk_file()?;
+        Some(file.state().read_with(max_len, |buf| file.read_sync(buf)))
     }
 
     pub(crate) fn reuse_buffer(&self, buffer: Vec<u8>) {
@@ -234,6 +255,15 @@ impl WriteSource {
         }
     }
 
+    pub(crate) fn is_disk_file(&self) -> bool {
+        self.0.disk_file().is_some()
+    }
+
+    /// `None` unless it is a disk file.
+    pub(crate) fn write_disk(&self, bytes: &[u8]) -> Option<sys::Result<()>> {
+        Some(self.0.disk_file()?.write_sync(bytes))
+    }
+
     pub(crate) fn is_console(&self) -> bool {
         matches!(self.0, Source::Console(_))
     }
@@ -242,19 +272,6 @@ impl WriteSource {
         match &self.0 {
             Source::Console(console) => Some(console.write_sync(bytes)),
             Source::Pipe(_) | Source::File(_) => None,
-        }
-    }
-
-    /// The write's event is still reported.
-    pub(crate) fn finish_disk_write(&self) -> sys::Result<()> {
-        let job = self.0.state().owners.disk_write.take();
-        job.map_or(Ok(()), |job| job.run())
-    }
-
-    /// For `WriteEvent::FlushSync`.
-    pub(crate) fn write_file_sync(&self, bytes: &[u8]) {
-        if let Source::File(file) = &self.0 {
-            let _ = file.write_sync(bytes);
         }
     }
 

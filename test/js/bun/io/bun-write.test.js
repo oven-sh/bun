@@ -1891,7 +1891,6 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
 describe.skipIf(!isWindows || IS_UV_FS_COPYFILE_DISABLED)("closes the file while the work pool is saturated", () => {
   it.each([
     ["Bun.write()", `await Bun.write(file, "abc")`],
-    ["text()", `await Bun.file(file).text()`],
     ["stream()", `for await (const _ of Bun.file(file).stream());`],
     ["writer()", `const sink = Bun.file(file).writer(); sink.write("x"); await sink.end()`],
     [
@@ -1899,8 +1898,6 @@ describe.skipIf(!isWindows || IS_UV_FS_COPYFILE_DISABLED)("closes the file while
       `using server = Bun.serve({ port: 0, fetch: () => new Response(Bun.file(file)) }); await (await fetch(server.url)).text()`,
     ],
     ["shell redirect", "await Bun.$`echo hi > ${file}`"],
-    ["FileHandle", `await (await fs.promises.open(file)).close()`],
-    ["createReadStream()", `for await (const _ of fs.createReadStream(file));`],
   ])("%s", async (_, operation) => {
     using dir = tempDir("bun-write-close-busy-pool", { "subdir/file": "hello" });
     await using proc = Bun.spawn({
@@ -1912,7 +1909,7 @@ describe.skipIf(!isWindows || IS_UV_FS_COPYFILE_DISABLED)("closes the file while
          let completedCount = 0;
          for (let i = 0; i < 4; i++) require("crypto").pbkdf2("a", "b", 2e7, 32, "sha256", () => completedCount++);
          { ${operation} }
-         for (;;) { try { fs.renameSync("subdir", "renamed"); break; } catch { await Bun.sleep(1); } }
+         fs.renameSync("subdir", "renamed");
          console.log(completedCount);
          process.reallyExit(0);`,
       ],

@@ -1,30 +1,34 @@
 use core::convert::Infallible;
 use core::ops::Range;
 
+use bun_core::Stdio;
+use bun_iocp::PendingWrite;
 use bun_jsc::job::{CancelTokens, OwnedJob, Running};
-use bun_jsc::{JSGlobalObject, JSPromiseStrong, JSValue, Job, JsResult, JsThread};
+use bun_jsc::{
+    JSGlobalObject, JSPromise, JSPromiseStrong, JSValue, Job, JsResult, JsThread, SysErrorJsc as _,
+};
 use bun_ptr::{BackRef, RefPtr};
 use bun_sys::windows_format::open_flags::SEQUENTIAL;
-use bun_sys::{self as sys, O};
+use bun_sys::{self as sys, E, O};
 
-use super::blocking::{BlockingIo, run_and_finish};
-use super::job_file::{JobFile, Target, is_device};
-use crate::io_order;
-use crate::webcore::blob::write_file::{note_written, settle};
+use super::blocking::run_and_finish;
+use super::job_file::{JobFile, Target};
+use crate::webcore::blob::write_file::settle;
 use crate::webcore::blob::{Blob, SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
+const OPEN_FLAGS: i32 = O::TRUNC | SEQUENTIAL;
+
 pub(crate) struct WriteFile {
-    /// Mutated on the JS thread, so `run` must not access it.
-    destination: RefPtr<Store>,
     source: RefPtr<Store>,
     /// Byte range within `source`.
     range: Range<usize>,
     mkdirp: bool,
     target: Target,
-    order_guard: Option<io_order::OrderGuard>,
+    /// Set if `target` is open already.
+    file: Option<JobFile>,
+    pending_write: Option<PendingWrite>,
     result: sys::Result<()>,
-    blocking_io: BlockingIo,
 }
 
 impl OwnedJob for WriteFile {
@@ -33,25 +37,19 @@ impl OwnedJob for WriteFile {
     type Shared = CancelTokens;
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = false;
-    /// Small writes have no synchronous fast path on Windows, so an exiting Worker would lose them.
+    /// A Worker completes its writes before it exits.
     const SHOULD_RUN_DURING_TEARDOWN: bool = true;
-    const IS_FILE_IO: bool = true;
 
     fn run(mut job: Running<Self>) {
         let this = job.off();
-        let mut order_guard = this.order_guard.take();
-        let file = JobFile::open_destination(&mut this.target, O::TRUNC | SEQUENTIAL, this.mkdirp);
+        let open = || JobFile::open_destination(&this.target, OPEN_FLAGS, this.mkdirp);
+        let file = this.file.take().map_or_else(open, Ok);
         // A bad descriptor is reported by the write.
         let can_block = matches!(file.as_ref().map(JobFile::can_block), Ok(Ok(true)));
-        let is_own_connection = can_block && file.as_ref().is_ok_and(JobFile::is_own_connection);
-        let pending_write = order_guard
-            .take_if(|_| is_own_connection)
-            .and_then(io_order::OrderGuard::release_early);
-        run_and_finish(job, can_block, order_guard, move |this| {
-            let _pending_write = pending_write;
+        run_and_finish(job, can_block, move |this, io| {
             let bytes = &this.source.shared_view()[this.range.clone()];
-            let io = can_block.then_some(&this.blocking_io);
-            this.result = file.and_then(|file| file.write_all(bytes, io));
+            this.result = file.and_then(|file| file.write_all(bytes, can_block.then_some(io)));
+            this.pending_write.take();
         });
     }
 
@@ -62,15 +60,12 @@ impl OwnedJob for WriteFile {
     fn then(this: Self, (mut promise, global): Self::Js, _: &JsThread<'_>) -> JsResult<()> {
         let result = match this.result {
             Ok(()) => {
-                note_written(&this.destination);
+                this.target.note_written();
                 Ok(this.range.len() as SizeType)
             }
-            Err(err) => Err(match &this.destination.data.as_file().pathlike {
-                PathOrFileDescriptor::Path(path) => err.with_path(path.slice()).into(),
-                PathOrFileDescriptor::Fd(fd) => err.with_fd(*fd).into(),
-            }),
+            Err(err) => Err(this.target.attach_path_or_fd(&err).into()),
         };
-        drop((this.target, this.source, this.destination));
+        drop((this.target, this.source));
         settle(promise.swap(), global.get(), result)
     }
 }
@@ -84,30 +79,79 @@ impl WriteFile {
         mkdirp: bool,
         cx: &JsThread<'_>,
     ) -> JSValue {
-        let pathlike = &destination.data.as_file().pathlike;
-        let target = Target::new(pathlike);
-        let key = target.key(pathlike);
-        let can_block = is_device(pathlike);
         let start = (source_blob.offset.get() as usize).min(source.shared_view().len());
-        let mut write = WriteFile {
-            range: start..start + source_blob.shared_view().len(),
-            destination,
+        let range = start..start + source_blob.shared_view().len();
+        let target = Target::new(&destination.data.as_file().pathlike);
+        Self::schedule(source, range, mkdirp, target, None, cx)
+    }
+
+    fn schedule(
+        source: RefPtr<Store>,
+        range: Range<usize>,
+        mkdirp: bool,
+        target: Target,
+        file: Option<JobFile>,
+        cx: &JsThread<'_>,
+    ) -> JSValue {
+        target.mark_busy();
+        let write = WriteFile {
             source,
+            range,
             mkdirp,
             target,
-            order_guard: None,
+            file,
+            pending_write: Some(cx.vm().uws_loop().port().add_pending_write()),
             result: Ok(()),
-            blocking_io: BlockingIo::default(),
         };
         let promise = JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        let access = write.target.write_access();
-        io_order::OrderGuard::enqueue_job(cx, key, access, |order_guard| {
-            write.order_guard = Some(order_guard);
-            let js = (promise, BackRef::new(cx.global()));
-            let cancel_tokens = write.blocking_io.cancel_tokens(cx);
-            Job::<Self>::create_with(cx, write, js, cancel_tokens, can_block)
-        });
+        Job::<Self>::schedule(cx, write, (promise, BackRef::new(cx.global())));
         value
+    }
+
+    /// Writes on this thread, except to a pipe, whose reader may be waiting for it. `None` leaves the write to `start`.
+    pub(crate) fn start_small(
+        pathlike: &PathOrFileDescriptor<'_>,
+        bytes: &[u8],
+        global: &JSGlobalObject,
+    ) -> Option<JSValue> {
+        let target = Target::new(pathlike);
+        let is_allowed = match &target {
+            Target::Fd(fd) => {
+                matches!(fd.stdio_tag(), Some(Stdio::StdOut | Stdio::StdErr))
+                    || sys::windows::is_disk_file(*fd)
+            }
+            Target::Path { resolved_path, .. } => !sys::windows::is_device_path(resolved_path),
+        };
+        if !is_allowed {
+            return None;
+        }
+        let result = match JobFile::open_destination(&target, OPEN_FLAGS, false) {
+            Err(err) if err.get_errno() == E::ENOENT => return None,
+            // Through a link. Another open would be another connection.
+            Ok(file) if !file.is_borrowed() && matches!(file.can_block(), Ok(true)) => {
+                let (source, cx) = (Store::init(bytes.to_vec()), global.js_thread_of_caller());
+                let range = 0..bytes.len();
+                return Some(Self::schedule(
+                    source,
+                    range,
+                    false,
+                    target,
+                    Some(file),
+                    &cx,
+                ));
+            }
+            file => file.and_then(|file| file.write_all(bytes, None)),
+        };
+        Some(match result {
+            Ok(()) => {
+                target.note_written();
+                JSPromise::resolved_promise_value(global, JSValue::js_number(bytes.len() as f64))
+            }
+            Err(err) => {
+                let err = target.attach_path_or_fd(&err).to_js(global);
+                JSPromise::rejected_promise(global, err).to_js()
+            }
+        })
     }
 }

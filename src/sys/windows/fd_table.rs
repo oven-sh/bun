@@ -118,9 +118,7 @@ impl Descriptor {
         let generation = self.state.load(Ordering::Acquire) >> FLAG_BITS;
         let state = generation.wrapping_add(1) << FLAG_BITS | flags;
         self.state.store(state, Ordering::Release);
-        if let Some(device) = self.device.lock().take() {
-            device.close();
-        }
+        self.device.lock().take();
     }
 
     /// Does nothing if the state has changed since it was `state`.
@@ -167,24 +165,16 @@ impl Descriptor {
     }
 }
 
-fn lock_position(
-    fd: Fd,
-    crt_fd: Option<i32>,
-) -> Result<Option<MutexGuard<'static, ()>>, Win32Error> {
+fn lock_position(fd: Fd, crt_fd: Option<i32>) -> Option<MutexGuard<'static, ()>> {
     let Some(origin) = fd.origin().map(Origin) else {
-        return Ok(crt_fd.and_then(|crt_fd| Descriptor::get(crt_fd)?.lock_disk_file(fd)));
+        return Descriptor::get(crt_fd?)?.lock_disk_file(fd);
     };
     if origin.is_device() {
-        return Ok(None);
-    }
-    if let Some(guard) = origin.descriptor().lock_generation(origin.generation()) {
-        return Ok(Some(guard));
+        return None;
     }
     let locks = &TABLE.orphan_position_locks;
-    match fd.kind() {
-        FdKind::Crt => Err(Win32Error::INVALID_HANDLE),
-        FdKind::System => Ok(Some(locks[origin.0 as usize % locks.len()].lock())),
-    }
+    let guard = origin.descriptor().lock_generation(origin.generation());
+    Some(guard.unwrap_or_else(|| locks[origin.0 as usize % locks.len()].lock()))
 }
 
 /// A `HANDLE` only matches the standard descriptors.
@@ -209,27 +199,15 @@ pub(crate) fn register(crt_fd: i32, is_synchronous: bool) {
     }
 }
 
-/// Runs `close` under the lock unless `fd` is out of range or stale. Returns whether it was closed.
+/// Runs `close` under the lock unless `fd` is out of range. Returns whether it was closed.
 pub(crate) fn try_close(fd: Fd, close: impl FnOnce() -> bool) -> bool {
     let Some(descriptor) = Descriptor::get(fd.crt()) else {
         return false;
     };
     let guard = descriptor.position_lock.lock();
-    if fd
-        .origin()
-        .is_some_and(|origin| Origin(origin).generation() != descriptor.generation())
-    {
-        return false;
-    }
     let is_closed = close();
     descriptor.bump_generation(&guard, KIND_UNREGISTERED);
     is_closed
-}
-
-/// Whether `fd` is known to derive from a descriptor for a disk file.
-pub fn has_disk_file_origin(fd: Fd) -> bool {
-    fd.origin()
-        .is_some_and(|origin| !Origin(origin).is_device())
 }
 
 /// Does not block. The result is cached for registered descriptors.
@@ -239,10 +217,10 @@ pub fn is_disk_file(fd: Fd) -> bool {
 
 /// `false` if that is not known. For a request that is about to start: the first call can wait for other requests.
 pub(super) fn is_synchronous(fd: Fd, is_read: bool) -> bool {
-    let crt_fd = match (fd.kind(), fd.origin()) {
+    let crt_fd = match fd.origin() {
         // Only the standard descriptors stay open for as long as their duplicates.
-        (FdKind::System, Some(origin)) => Some(Origin(origin).crt_fd()).filter(|&it| it <= 2),
-        _ => find_crt_fd(fd),
+        Some(origin) => Some(Origin(origin).crt_fd()).filter(|&it| it <= 2),
+        None => find_crt_fd(fd),
     };
     let Some(descriptor) = crt_fd.and_then(Descriptor::get) else {
         return false;
@@ -272,6 +250,13 @@ pub fn find_device(fd: Fd) -> Option<Arc<Device>> {
         .then(|| Arc::clone(device.get_or_insert_default()))
 }
 
+/// See [`Device::mark_concurrent_reader`].
+pub fn mark_concurrent_reader(fd: Fd) {
+    if let Some(device) = find_device(fd) {
+        device.mark_concurrent_reader();
+    }
+}
+
 /// Changes when the descriptor is closed, even if its number is reused.
 pub fn fd_identity(fd: Fd) -> u64 {
     let Some(crt_fd) = find_crt_fd(fd) else {
@@ -284,16 +269,8 @@ pub fn fd_identity(fd: Fd) -> u64 {
 
 /// Whether JavaScript can observe the file position.
 pub(crate) fn is_position_shared(fd: Fd) -> bool {
-    has_disk_file_origin(fd) || find_crt_fd(fd).is_some()
-}
-
-/// The result fails with `EBADF` once the descriptor is closed. `None` if `fd` is not a disk file.
-pub fn pin_fd_generation(fd: Fd) -> Option<Fd> {
-    let crt_fd = find_crt_fd(fd)?;
-    let (generation, true) = Descriptor::get(crt_fd)?.classify(fd) else {
-        return None;
-    };
-    Some(fd.with_origin(generation << CRT_FD_BITS | crt_fd as u32))
+    let is_disk_file = |origin| !Origin(origin).is_device();
+    fd.origin().is_some_and(is_disk_file) || find_crt_fd(fd).is_some()
 }
 
 /// The duplicate shares the file position or the [`Device`] of `fd`.
@@ -308,7 +285,7 @@ pub(crate) fn with_position_locked<T>(
     fd: Fd,
     request: impl FnOnce(HANDLE) -> Result<T, Win32Error>,
 ) -> Result<T, Win32Error> {
-    let _guard = lock_position(fd, (fd.kind() == FdKind::Crt).then(|| fd.crt()))?;
+    let _guard = lock_position(fd, (fd.kind() == FdKind::Crt).then(|| fd.crt()));
     request(check_handle(fd.native())?)
 }
 
@@ -317,7 +294,7 @@ pub(crate) fn with_position_preserved<T>(
     fd: Fd,
     request: impl FnOnce(HANDLE) -> Result<T, Win32Error>,
 ) -> Result<T, Win32Error> {
-    let guard = lock_position(fd, find_crt_fd(fd))?;
+    let guard = lock_position(fd, find_crt_fd(fd));
     let handle = check_handle(fd.native())?;
     if guard.is_none() && !query_is_disk_file(fd) {
         return request(handle);
@@ -333,7 +310,6 @@ pub(crate) fn with_handle<T>(
     fd: Fd,
     request: impl FnOnce(HANDLE) -> Result<T, Win32Error>,
 ) -> Result<T, Win32Error> {
-    let _guard = lock_position(fd, None)?;
     request(check_handle(fd.native())?)
 }
 
@@ -341,7 +317,7 @@ pub(crate) fn with_handle<T>(
 mod tests {
     use std::os::windows::io::{IntoRawHandle, OwnedHandle};
 
-    use super::super::{PipeDirection, PipeMode, ReadOrigin, create_pipe_pair, open_osfhandle};
+    use super::super::{PipeDirection, PipeMode, create_pipe_pair, open_osfhandle};
     use super::*;
     use crate::File;
 
@@ -366,10 +342,8 @@ mod tests {
         let first = File::from_fd(duplicate(file.fd()).unwrap());
         let second = File::from_fd(duplicate(first.fd()).unwrap());
         let descriptor = Descriptor::get(file.fd().crt()).unwrap();
-        let duplicate_locks = || {
-            [&first, &second]
-                .map(|dup| lock_address(&lock_position(dup.fd(), None).unwrap().unwrap()))
-        };
+        let duplicate_locks =
+            || [&first, &second].map(|dup| lock_address(&lock_position(dup.fd(), None).unwrap()));
         let origin_lock = lock_address(&descriptor.lock_disk_file(file.fd()).unwrap());
         assert_eq!(duplicate_locks(), [origin_lock; 2]);
         drop(file);
@@ -414,10 +388,8 @@ mod tests {
         assert!(find(&first).has_concurrent_reader());
         assert!(!find(&other_pipe).has_concurrent_reader());
 
-        let origin = ReadOrigin::new(find(&pipe));
-        assert!(!origin.is_closed());
         drop(pipe);
-        assert!(origin.is_closed() && find_device(first.fd()).is_none());
+        assert!(find_device(first.fd()).is_none());
         assert!(find_device(open_disk_file().fd()).is_none());
     }
 
@@ -435,20 +407,12 @@ mod tests {
     }
 
     #[test]
-    fn close_changes_identity_and_invalidates_pinned_fd() {
+    fn close_changes_identity() {
         let file = open_disk_file();
         let fd = file.fd();
-        let open_identity = fd_identity(file.fd());
-        let pinned = pin_fd_generation(fd).unwrap();
-        assert_eq!((fd_identity(fd), pinned.crt()), (open_identity, fd.crt()));
-        assert_eq!(with_position_locked(pinned, Ok), Ok(fd.native()));
+        let open_identity = fd_identity(fd);
         drop(file);
         assert_ne!(fd_identity(fd), open_identity);
-        assert_eq!(
-            with_position_locked(pinned, Ok),
-            Err(Win32Error::INVALID_HANDLE)
-        );
-        assert!(!try_close(pinned, || unreachable!()));
     }
 
     #[test]

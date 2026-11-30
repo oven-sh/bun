@@ -1,8 +1,10 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
+use bun_core::vec::{BorrowedCursor, append_with};
 use bun_iocp::{LoopRef, Port};
 use bun_ptr::OptionCellExt as _;
+use bun_sys as sys;
 
 use super::owners::Owners;
 use crate::pipe_reader::ReadEvent;
@@ -97,6 +99,19 @@ impl SourceState {
             spare_buffer
         } else {
             Vec::with_capacity(size)
+        }
+    }
+
+    pub(super) fn read_with(
+        &self,
+        max_len: usize,
+        read: impl FnOnce(BorrowedCursor<'_, u8>) -> sys::Result<usize>,
+    ) -> ReadEvent {
+        let mut buffer = self.acquire_buffer(max_len);
+        match append_with(&mut buffer, max_len, read) {
+            Ok(0) => ReadEvent::Eof,
+            Ok(_) => ReadEvent::Data(buffer),
+            Err(err) => ReadEvent::Err(err),
         }
     }
 

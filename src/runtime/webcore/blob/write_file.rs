@@ -3,6 +3,7 @@ use core::ptr::NonNull;
 
 #[cfg(not(windows))]
 use bun_io::fd_wait::{Interest, JobFd};
+#[cfg(not(windows))]
 use bun_jsc::node_path::PathOrFileDescriptor;
 use bun_jsc::{self as jsc, JSGlobalObject, JSPromise, JSValue, SystemError};
 #[cfg(not(windows))]
@@ -156,6 +157,7 @@ pub(super) fn settle(
 
 // ──────────────────────────────────────────────────────────────────────────
 
+#[cfg(not(windows))]
 pub(super) fn note_written(destination: &blob::Store) {
     if let blob::store::Data::File(file) = &destination.data
         && let PathOrFileDescriptor::Path(path) = &file.pathlike

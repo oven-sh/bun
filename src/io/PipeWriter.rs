@@ -700,8 +700,6 @@ pub enum WriteEvent {
     /// Carries the payload's allocation for reuse.
     Wrote(Vec<u8>),
     Err(sys::Error),
-    /// The write in flight is done and the loop will not run again, so queued data has to be written synchronously.
-    FlushSync,
     /// The write in flight will not report its completion.
     VmTeardown,
 }
@@ -783,7 +781,7 @@ impl WindowsPipeWriter {
         let result = match event {
             IoEvent::Write(WriteEvent::Wrote(buffer)) => Ok(self.reset_payload(buffer)),
             IoEvent::Write(WriteEvent::Err(err)) => Err(err),
-            IoEvent::Write(WriteEvent::FlushSync | WriteEvent::VmTeardown) => return None,
+            IoEvent::Write(WriteEvent::VmTeardown) => return None,
             IoEvent::Read(_) => unreachable!("a read was passed to a writer"),
         };
         self.has_inflight_write.set(false);
@@ -935,12 +933,10 @@ impl WindowsBufferedWriter {
     }
 
     pub fn on_io(&self, handler: &impl BufferedWriteHandler, event: IoEvent) {
-        let is_teardown = matches!(event, IoEvent::Write(WriteEvent::VmTeardown));
         match self.base.end_write(handler, event) {
             Some(Ok(written)) => handler.on_write(written, WriteStatus::Pending),
             Some(Err(err)) => self.close_and_report_error(handler, err),
-            None if is_teardown => self.base.close(handler, false),
-            None => {}
+            None => self.base.close(handler, false),
         }
     }
 
@@ -1217,13 +1213,6 @@ impl WindowsStreamingWriter {
             && self.base.with_source(WriteSource::is_file) == Some(true)
     }
 
-    /// Blocks until the disk write in flight is done.
-    pub fn finish_disk_write(&self) -> sys::Result<()> {
-        self.base
-            .with_source(WriteSource::finish_disk_write)
-            .unwrap_or(Ok(()))
-    }
-
     /// Bytes accepted from callers that have not reached the fd yet.
     pub fn buffered_len(&self) -> usize {
         self.queued_len() + self.base.payload_len.get()
@@ -1275,8 +1264,53 @@ impl WindowsStreamingWriter {
 
     fn start_with_current_source(&self, handler: &impl WriteHandler) {
         self.base.is_done.set(false);
-        // The old source's write never reports completion, so send the queued chunks here.
-        self.process_send(handler);
+        if !self.is_disk_file() {
+            // The old source's write never reports completion, so send the queued chunks here.
+            self.process_send(handler);
+        } else if self.has_pending_data() {
+            // The handler schedules a flush.
+            handler.on_write(0, WriteStatus::Pending);
+        }
+    }
+
+    fn is_disk_file(&self) -> bool {
+        self.base.with_source(WriteSource::is_disk_file) == Some(true)
+    }
+
+    /// `None` unless it is a disk file.
+    fn write_disk(&self, bytes: &[u8]) -> Option<WriteResult> {
+        let result = self.base.with_source(|source| source.write_disk(bytes))??;
+        Some(result.map_or_else(WriteResult::Err, |()| WriteResult::Wrote(bytes.len())))
+    }
+
+    /// `None` unless it is a disk file.
+    fn write_outgoing_to_disk(&self) -> Option<WriteResult> {
+        (self.outgoing).with_taken(|outgoing| self.write_disk(outgoing.slice()))
+    }
+
+    /// `None` unless it is a disk file.
+    fn drain_to_disk(&self) -> Option<WriteResult> {
+        (self.write_outgoing_to_disk()).inspect(|_| self.outgoing.reset())
+    }
+
+    /// As `PosixStreamingWriter::write` for a file that is not pollable.
+    fn write_chunk_to_disk(&self, chunk: WriteChunk<'_>) -> Option<WriteResult> {
+        const CHUNK_SIZE: usize = 4096;
+        let queued_len = self.queued_len();
+        match chunk {
+            WriteChunk::Bytes(bytes) if queued_len == 0 && bytes.len() >= CHUNK_SIZE => {
+                return self.write_disk(bytes);
+            }
+            chunk => self.outgoing.write_chunk(chunk),
+        }
+        if self.queued_len() < CHUNK_SIZE {
+            return Some(WriteResult::Wrote(self.queued_len() - queued_len));
+        }
+        let result = self.write_outgoing_to_disk();
+        if let Some(WriteResult::Wrote(_)) = result {
+            self.outgoing.reset();
+        }
+        result
     }
 
     pub fn start_sync(&self, handler: &impl WriteHandler, file: MaybeOwnedFile) -> sys::Result<()> {
@@ -1307,11 +1341,8 @@ impl WindowsStreamingWriter {
     }
 
     pub fn on_io(&self, handler: &impl WriteHandler, event: IoEvent) {
-        if let IoEvent::Write(WriteEvent::FlushSync) = event {
-            self.base
-                .with_source(|source| source.write_file_sync(self.outgoing.take().slice()));
-        }
         if let IoEvent::Write(WriteEvent::VmTeardown) = event {
+            let _ = self.drain_to_disk();
             return self.base.close(handler, false);
         }
         match self.base.end_write(handler, event) {
@@ -1384,15 +1415,6 @@ impl WindowsStreamingWriter {
 
     /// `None`: `chunk` was queued and the caller has to `process_send`.
     fn write_without_reporting(&self, chunk: WriteChunk<'_>) -> Option<WriteResult> {
-        if self.is_done() {
-            return Some(WriteResult::Done(0));
-        }
-        let chunk = match chunk {
-            WriteChunk::Latin1(bytes) if bun_core::strings::is_all_ascii(bytes) => {
-                WriteChunk::Bytes(bytes)
-            }
-            chunk => chunk,
-        };
         if let Some(fd) = self.sync_fd() {
             let result = match chunk {
                 WriteChunk::Bytes(bytes) => write_sync(fd, bytes),
@@ -1424,6 +1446,22 @@ impl WindowsStreamingWriter {
     }
 
     fn write_chunk(&self, handler: &impl WriteHandler, chunk: WriteChunk<'_>) -> WriteResult {
+        if self.is_done() {
+            return WriteResult::Done(0);
+        }
+        let chunk = match chunk {
+            WriteChunk::Latin1(bytes) if bun_core::strings::is_all_ascii(bytes) => {
+                WriteChunk::Bytes(bytes)
+            }
+            chunk => chunk,
+        };
+        if self.is_disk_file() {
+            let result = self.write_chunk_to_disk(chunk);
+            if let Some(WriteResult::Wrote(amount)) = result {
+                handler.on_write(amount, WriteStatus::Drained);
+            }
+            return result.unwrap_or(WriteResult::Done(0));
+        }
         self.write_without_reporting(chunk)
             .unwrap_or_else(|| self.process_send(handler))
     }
@@ -1444,7 +1482,7 @@ impl WindowsStreamingWriter {
         if self.is_done() {
             return WriteResult::Done(0);
         }
-        self.process_send(handler)
+        (self.drain_to_disk()).unwrap_or_else(|| self.process_send(handler))
     }
 
     /// For an idle writer. `true` if `bufs` were written synchronously, in which case `handler` is not called.
@@ -1482,6 +1520,13 @@ impl WindowsStreamingWriter {
             self.base.closed_without_reporting.set(true);
             self.close(handler);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsStreamingWriter {
+    fn drop(&mut self) {
+        let _ = self.drain_to_disk();
     }
 }
 

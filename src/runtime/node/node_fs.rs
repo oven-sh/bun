@@ -8,15 +8,11 @@ use core::ffi::{c_char, c_int, c_uint};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[cfg(windows)]
-use crate::io_order::{self, Access, Key, RetainedFile};
 use crate::webcore;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 use bun_core::{String as BunString, Utf8WithString, ZBox, ZStr};
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_io::JsKeepAlive;
-#[cfg(windows)]
-use bun_iocp::blocking::CancelToken;
 use bun_jsc::AbortSignal;
 use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -398,72 +394,6 @@ pub(crate) fn read_descriptor(fd: FD, buffer: BorrowedCursor<'_, u8>) -> Maybe<u
     return bun_standalone_graph::read_descriptor(fd, || sys::read_buf(fd, buffer));
     #[cfg(windows)]
     sys::read_buf(fd, buffer)
-}
-
-/// The reads and writes of a call on a descriptor.
-#[derive(Default)]
-pub(crate) struct DescriptorIo {
-    /// Set for the job of a call on a device.
-    #[cfg(windows)]
-    device: Option<(CancelToken, Option<windows::ReadOrigin>)>,
-}
-
-impl DescriptorIo {
-    #[cfg(windows)]
-    fn device(&self) -> Option<windows::InterruptibleIo<'_>> {
-        let (cancel_token, origin) = self.device.as_ref()?;
-        Some(windows::InterruptibleIo {
-            interrupt: cancel_token.interrupt(),
-            origin: origin.as_ref(),
-        })
-    }
-
-    fn read(&self, fd: FD, buffer: BorrowedCursor<'_, u8>, position: Option<i64>) -> Maybe<usize> {
-        #[cfg(windows)]
-        if let Some(device) = self.device() {
-            return device.read_buf(fd, buffer, position);
-        }
-        match position {
-            Some(position) => sys::pread_buf(fd, buffer, position),
-            None => read_descriptor(fd, buffer),
-        }
-    }
-
-    fn readv(&self, fd: FD, bufs: &[sys::IoVecMut<'_>], position: Option<i64>) -> Maybe<usize> {
-        #[cfg(windows)]
-        if let Some(device) = self.device() {
-            return device.readv(fd, bufs, position);
-        }
-        match position {
-            Some(position) => sys::preadv(fd, bufs, position),
-            #[cfg(not(windows))]
-            None => bun_standalone_graph::read_descriptor(fd, || sys::readv(fd, bufs)),
-            #[cfg(windows)]
-            None => sys::readv(fd, bufs),
-        }
-    }
-
-    fn write(&self, fd: FD, buf: &[u8], position: Option<i64>) -> Maybe<usize> {
-        #[cfg(windows)]
-        if let Some(device) = self.device() {
-            return device.writev(fd, &[sys::IoVec::new(buf)], position);
-        }
-        match position {
-            Some(position) => sys::pwrite(fd, buf, position),
-            None => sys::write(fd, buf),
-        }
-    }
-
-    fn writev(&self, fd: FD, bufs: &[sys::IoVec<'_>], position: Option<i64>) -> Maybe<usize> {
-        #[cfg(windows)]
-        if let Some(device) = self.device() {
-            return device.writev(fd, bufs, position);
-        }
-        match position {
-            Some(position) => sys::pwritev(fd, bufs, position),
-            None => sys::writev(fd, bufs),
-        }
-    }
 }
 
 /// In front of each call of `node:fs` and behind each that a thread of the pool has made.
@@ -1067,8 +997,6 @@ fn cp_name_too_long(path: &[u8]) -> sys::Error {
 // `cp` builtin).
 mod _async_tasks {
     use super::*;
-    #[cfg(windows)]
-    use bun_jsc::job::CancelTokens;
     use bun_jsc::job::{OwnedJob, Running};
     use core::convert::Infallible;
 
@@ -1196,8 +1124,9 @@ mod _async_tasks {
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [None, None]
         }
+        /// The descriptor that the call can keep busy indefinitely.
         #[cfg(windows)]
-        fn fd_mut(&mut self) -> Option<&mut FD> {
+        fn blocking_fd(&self) -> Option<FD> {
             None
         }
     }
@@ -1210,10 +1139,10 @@ mod _async_tasks {
     }
 
     #[cfg(windows)]
-    fn as_fd_mut<'a>(file: &'a mut PathOrFileDescriptor<'static>) -> Option<&'a mut FD> {
+    fn fd_of(file: &PathOrFileDescriptor<'static>) -> Option<FD> {
         match file {
             PathOrFileDescriptor::Path(_) => None,
-            PathOrFileDescriptor::Fd(fd) => Some(fd),
+            PathOrFileDescriptor::Fd(fd) => Some(*fd),
         }
     }
 
@@ -1228,7 +1157,7 @@ mod _async_tasks {
         impl FsArgument for $ty {
             #[inline] fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> { <$ty>::from_js(ctx, arguments) }
             $( fn paths(&self) -> [Option<&PathLike<'static>>; 2] { let $args = self; [$first, $second] } )?
-            $( #[cfg(windows)] fn fd_mut(&mut self) -> Option<&mut FD> { Some(&mut self.$fd) } )?
+            $( #[cfg(windows)] fn blocking_fd(&self) -> Option<FD> { Some(self.$fd) } )?
         } )+
     };
 }
@@ -1259,14 +1188,14 @@ mod _async_tasks {
     impl_fs_argument!(
         args::Writev = fd,
         args::Write<'static> = fd,
-        args::FTruncate = fd,
-        args::Fchown = fd,
-        args::FChmod = fd,
-        args::Fstat = fd,
-        args::Futimes = fd,
+        args::FTruncate,
+        args::Fchown,
+        args::FChmod,
+        args::Fstat,
+        args::Futimes,
         args::FdataSync = fd,
         args::Fsync = fd,
-        args::Close = fd,
+        args::Close,
     );
     // SAFETY: same as `impl_fs_argument!`.
     unsafe impl ThreadIsolatedArg for args::Read {}
@@ -1282,8 +1211,8 @@ mod _async_tasks {
             }
         }
         #[cfg(windows)]
-        fn fd_mut(&mut self) -> Option<&mut FD> {
-            Some(&mut self.fd)
+        fn blocking_fd(&self) -> Option<FD> {
+            Some(self.fd)
         }
     }
     // SAFETY: same as `impl_fs_argument!`.
@@ -1298,8 +1227,8 @@ mod _async_tasks {
             self.buffers.write_back(bytes_read as usize);
         }
         #[cfg(windows)]
-        fn fd_mut(&mut self) -> Option<&mut FD> {
-            Some(&mut self.fd)
+        fn blocking_fd(&self) -> Option<FD> {
+            Some(self.fd)
         }
     }
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
@@ -1325,8 +1254,8 @@ mod _async_tasks {
             [path_of(&self.path), None]
         }
         #[cfg(windows)]
-        fn fd_mut(&mut self) -> Option<&mut FD> {
-            as_fd_mut(&mut self.path)
+        fn blocking_fd(&self) -> Option<FD> {
+            fd_of(&self.path)
         }
     }
     impl FsArgument for args::WriteFile<'static> {
@@ -1343,8 +1272,8 @@ mod _async_tasks {
             [path_of(&self.file), None]
         }
         #[cfg(windows)]
-        fn fd_mut(&mut self) -> Option<&mut FD> {
-            as_fd_mut(&mut self.file)
+        fn blocking_fd(&self) -> Option<FD> {
+            fd_of(&self.file)
         }
     }
     impl FsArgument for args::AppendFile<'static> {
@@ -1362,8 +1291,8 @@ mod _async_tasks {
             [path_of(&self.0.file), None]
         }
         #[cfg(windows)]
-        fn fd_mut(&mut self) -> Option<&mut FD> {
-            as_fd_mut(&mut self.0.file)
+        fn blocking_fd(&self) -> Option<FD> {
+            fd_of(&self.0.file)
         }
     }
 
@@ -1466,25 +1395,7 @@ mod _async_tasks {
         pub(crate) result: Maybe<R>,
         pub args: ThreadIsolated<A>,
         #[cfg(windows)]
-        guards: IoGuards,
-    }
-
-    /// Released as soon as the operation returns.
-    #[cfg(windows)]
-    #[derive(Default)]
-    struct IoGuards {
-        _pending_write: Option<bun_iocp::PendingWrite>,
-        device: Option<Device>,
-        order_guard: Option<io_order::OrderGuard>,
-    }
-
-    /// A pipe, a console or another device, whose I/O can block indefinitely.
-    #[cfg(windows)]
-    struct Device {
-        cancel_token: CancelToken,
-        /// Replaces `original_fd` in the arguments.
-        file: RetainedFile,
-        original_fd: FD,
+        pending_write: Option<bun_iocp::PendingWrite>,
     }
     // SAFETY: results are plain data / owned buffers / WTF strings built off
     // thread for hand-off (`ret::*`); `ThreadIsolated<A>` is Send by its contract.
@@ -1615,32 +1526,18 @@ mod _async_tasks {
     {
         type OffThread = Self;
         type Js = AsyncFSJs;
-        #[cfg(windows)]
-        type Shared = CancelTokens;
-        #[cfg(not(windows))]
         type Shared = ();
         type Resume = Infallible;
         const OUTLIVES_SCRIPT: bool = false;
-        const SHOULD_RUN_DURING_TEARDOWN: bool = {
-            use NodeFSFunctionEnum::{Close, Fchmod, Fdatasync, Fsync, Ftruncate, Futimes};
-            let changes_file = matches!(F, Fchmod | Fdatasync | Fsync | Ftruncate | Futimes);
-            cfg!(windows) && (Self::IS_WRITE || changes_file || matches!(F, Close))
-        };
-        const IS_FILE_IO: bool = {
-            use NodeFSFunctionEnum::*;
-            matches!(F, Close | Open | Read | Readv | Write | Writev)
-                || matches!(F, Fchmod | Fchown | Fstat | Ftruncate | Futimes)
-        };
+        const SHOULD_RUN_DURING_TEARDOWN: bool =
+            cfg!(windows) && (Self::IS_WRITE || matches!(F, NodeFSFunctionEnum::Close));
 
         fn run(mut job: Running<Self>) {
             let this = job.off();
-            this.result = this.run_operation();
+            let mut node_fs = NodeFS::default();
+            this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
             #[cfg(windows)]
-            {
-                let next = this.release_guards();
-                job.finish_before(next);
-            }
-            #[cfg(not(windows))]
+            this.pending_write.take();
             job.finish();
         }
 
@@ -1701,43 +1598,6 @@ mod _async_tasks {
             matches!(F, AppendFile | Write | WriteFile | Writev)
         };
 
-        #[cfg(windows)]
-        const IS_READ: bool = {
-            use NodeFSFunctionEnum::{Read, ReadFile, Readv};
-            matches!(F, Read | ReadFile | Readv)
-        };
-
-        /// The other calls wait for I/O that is in flight on the handle.
-        #[cfg(windows)]
-        const IS_IMMEDIATE_ON_DEVICE: bool = {
-            use NodeFSFunctionEnum::{Close, Fchown, Fstat};
-            matches!(F, Close | Fchown | Fstat)
-        };
-
-        fn run_operation(&self) -> Maybe<R> {
-            let dispatch = |io| {
-                let mut node_fs = NodeFS {
-                    io,
-                    ..Default::default()
-                };
-                NodeFS::dispatch::<R, A, F>(&mut node_fs, &self.args, Flavor::Async)
-            };
-            #[cfg(windows)]
-            if let Some(device) = &self.guards.device {
-                let tag = if Self::IS_READ {
-                    sys::Tag::read
-                } else {
-                    sys::Tag::write
-                };
-                let io = DescriptorIo {
-                    device: Some((device.cancel_token.clone(), device.file.origin().cloned())),
-                };
-                return (device.cancel_token.run(|| dispatch(io)))
-                    .unwrap_or_else(|| Err(sys::Error::from_code(E::ECANCELED, tag)));
-            }
-            dispatch(DescriptorIo::default())
-        }
-
         /// `callback`: the `node:fs` callback to call with the result. `None` returns a promise.
         pub(crate) fn schedule(
             cx: &bun_jsc::JsThread<'_>,
@@ -1749,82 +1609,26 @@ mod _async_tasks {
             tracker.did_schedule(cx.global());
             let completion = FsCompletion::new(cx.global(), callback);
             let value = completion.value();
-            let task = Self {
-                args,
-                // Sentinel — overwritten by `run` before any read. `Maybe<R>`
-                // may be niche-optimised; never construct an all-zero `Result`.
-                result: Err(sys::Error::default()),
-                #[cfg(windows)]
-                guards: IoGuards::default(),
-            };
-            let js = AsyncFSJs {
-                completion,
-                tracker,
-            };
-            task.start(cx, js);
+            #[cfg(windows)]
+            if let Some(fd) = args.blocking_fd() {
+                windows::mark_concurrent_reader(fd);
+            }
+            bun_jsc::Job::<Self>::schedule(
+                cx,
+                Self {
+                    args,
+                    // Sentinel — overwritten by `run` before any read. `Maybe<R>`
+                    // may be niche-optimised; never construct an all-zero `Result`.
+                    result: Err(sys::Error::default()),
+                    #[cfg(windows)]
+                    pending_write: Self::IS_WRITE.then(|| vm.uws_loop().port().add_pending_write()),
+                },
+                AsyncFSJs {
+                    completion,
+                    tracker,
+                },
+            );
             value
-        }
-
-        #[cfg(not(windows))]
-        fn start(self, cx: &bun_jsc::JsThread<'_>, js: AsyncFSJs) {
-            bun_jsc::Job::<Self>::schedule(cx, self, js);
-        }
-
-        #[cfg(windows)]
-        fn start(mut self, cx: &bun_jsc::JsThread<'_>, js: AsyncFSJs) {
-            let Some(fd) = self.args.fd_mut() else {
-                let port = cx.vm().uws_loop().port();
-                self.guards._pending_write = Self::IS_WRITE.then(|| port.add_pending_write());
-                return bun_jsc::Job::<Self>::schedule(cx, self, js);
-            };
-            let mut key = Key::from_fd(*fd);
-            let mut cancel_tokens = CancelTokens::default();
-            if let Some(pinned_fd) = windows::pin_fd_generation(*fd) {
-                *fd = pinned_fd;
-            } else if Self::IS_IMMEDIATE_ON_DEVICE {
-                // Not ordered: in-flight device calls retain the file themselves.
-                return bun_jsc::Job::<Self>::schedule(cx, self, js);
-            } else {
-                let cancel_token = CancelToken::default();
-                if Self::IS_READ {
-                    key = Key::from_device_input(*fd);
-                }
-                if !Self::IS_WRITE {
-                    cancel_tokens.on_stop = Some(cancel_token.clone());
-                } else if cx.vm().is_main_thread.get() {
-                    // A Worker waits for its writes, as in Node.js.
-                    cancel_tokens.on_teardown = Some(cancel_token.clone());
-                }
-                let file = RetainedFile::new(*fd);
-                let original_fd = core::mem::replace(fd, file.fd());
-                self.guards.device = Some(Device {
-                    cancel_token,
-                    file,
-                    original_fd,
-                });
-            }
-            let access = match &self.guards.device {
-                _ if !Self::IS_WRITE => Access::Other,
-                Some(device) => device.file.write_access(),
-                None => Access::Write(None),
-            };
-            io_order::OrderGuard::enqueue_job(cx, key, access, |order_guard| {
-                let can_block = self.guards.device.is_some();
-                self.guards.order_guard = Some(order_guard);
-                bun_jsc::Job::<Self>::create_with(cx, self, js, cancel_tokens, can_block)
-            });
-        }
-
-        #[cfg(windows)]
-        fn release_guards(&mut self) -> Option<bun_jsc::job::UnscheduledJob> {
-            let order_guard = self.guards.order_guard.take();
-            if let Some(device) = core::mem::take(&mut self.guards).device
-                && let Err(err) = &mut self.result
-                && err.fd == device.file.fd()
-            {
-                err.fd = device.original_fd;
-            }
-            order_guard.and_then(io_order::OrderGuard::release)
         }
     }
 
@@ -4737,7 +4541,6 @@ pub(crate) struct NodeFS {
     /// Scratch for a temporary file path that might appear in a returned error message.
     pub(crate) sync_error_buf: Path,
     pub(crate) vm: Option<&'static VirtualMachine>,
-    pub(crate) io: DescriptorIo,
 }
 
 impl Default for NodeFS {
@@ -4745,7 +4548,6 @@ impl Default for NodeFS {
         Self {
             sync_error_buf: Path::new(),
             vm: None,
-            io: DescriptorIo::default(),
         }
     }
 }
@@ -4816,7 +4618,7 @@ impl NodeFS {
         match &args.file {
             PathOrFileDescriptor::Fd(fd) => {
                 while !data.is_empty() {
-                    let written = self.io.write(*fd, data, None)?;
+                    let written = sys::write(*fd, data)?;
                     data = &data[written..];
                 }
                 Ok(())
@@ -5859,10 +5661,7 @@ impl NodeFS {
         buf = &mut buf[off..];
         let l = (args.length as usize).min(buf.len());
         buf = &mut buf[..l];
-        match self
-            .io
-            .read(args.fd, BorrowedBuf::from(buf).unfilled(), None)
-        {
+        match read_descriptor(args.fd, BorrowedBuf::from(buf).unfilled()) {
             Err(err) => Err(err),
             Ok(amt) => Ok(ret::Read {
                 bytes_read: amt as u64,
@@ -5878,8 +5677,7 @@ impl NodeFS {
         buf = &mut buf[off..];
         let l = (args.length as usize).min(buf.len());
         buf = &mut buf[..l];
-        let mut buf = BorrowedBuf::from(buf);
-        match self.io.read(args.fd, buf.unfilled(), args.position) {
+        match sys::pread(args.fd, buf, args.position.unwrap()) {
             Err(err) => Err(sys::Error {
                 errno: err.errno,
                 fd: args.fd,
@@ -5941,7 +5739,7 @@ impl NodeFS {
         buf = &buf[off..];
         let l = (args.length as usize).min(buf.len());
         buf = &buf[..l];
-        match self.io.write(args.fd, buf, None) {
+        match sys::write(args.fd, buf) {
             Err(err) => Err(err),
             Ok(amt) => Ok(ret::Write {
                 bytes_written: amt as u64,
@@ -5956,7 +5754,7 @@ impl NodeFS {
         buf = &buf[off..];
         let l = (args.length as usize).min(buf.len());
         buf = &buf[..l];
-        match self.io.write(args.fd, buf, Some(position)) {
+        match sys::pwrite(args.fd, buf, position) {
             Err(err) => Err(sys::Error {
                 errno: err.errno,
                 fd: args.fd,
@@ -5974,7 +5772,7 @@ impl NodeFS {
         let bufs = args.buffers.writable();
         // libuv `uv__fs_read`: cap `nbufs` at IOV_MAX and issue one syscall.
         let bufs = &bufs[..bufs.len().min(IOV_MAX)];
-        match self.io.readv(args.fd, bufs, Some(position as i64)) {
+        match sys::preadv(args.fd, bufs, position as i64) {
             Err(err) => Err(err),
             Ok(amt) => Ok(ret::Readv {
                 bytes_read: amt as u64,
@@ -5986,7 +5784,11 @@ impl NodeFS {
         let bufs = args.buffers.writable();
         // libuv `uv__fs_read`: cap `nbufs` at IOV_MAX and issue one syscall.
         let bufs = &bufs[..bufs.len().min(IOV_MAX)];
-        match self.io.readv(args.fd, bufs, None) {
+        #[cfg(not(windows))]
+        let read = bun_standalone_graph::read_descriptor(args.fd, || sys::readv(args.fd, bufs));
+        #[cfg(windows)]
+        let read = sys::readv(args.fd, bufs);
+        match read {
             Err(err) => Err(err),
             Ok(amt) => Ok(ret::Readv {
                 bytes_read: amt as u64,
@@ -6004,7 +5806,7 @@ impl NodeFS {
         while !remaining.is_empty() {
             let chunk_len = remaining.len().min(IOV_MAX);
             let chunk = &remaining[..chunk_len];
-            match self.io.writev(args.fd, chunk, Some(position)) {
+            match sys::pwritev(args.fd, chunk, position) {
                 Err(err) if total == 0 => return Err(err),
                 Err(_) => break,
                 Ok(0) => break,
@@ -6033,7 +5835,7 @@ impl NodeFS {
         while !remaining.is_empty() {
             let chunk_len = remaining.len().min(IOV_MAX);
             let chunk = &remaining[..chunk_len];
-            match self.io.writev(args.fd, chunk, None) {
+            match sys::writev(args.fd, chunk) {
                 Err(err) if total == 0 => return Err(err),
                 Err(_) => break,
                 Ok(0) => break,
@@ -6693,7 +6495,7 @@ impl NodeFS {
             }
         };
         while pre_stat_buf.len() < pre_stat_buf.capacity() {
-            if self.io.read(file.fd(), pre_stat_buf.unfilled(), None)? == 0 {
+            if read_descriptor(file.fd(), pre_stat_buf.unfilled())? == 0 {
                 did_succeed = true;
                 break;
             }
@@ -6827,7 +6629,7 @@ impl NodeFS {
             }
             // With no room left this reads nothing, which ends the loop.
             let max = (max_size as usize).saturating_sub(buf.len());
-            let amt = append_with(&mut buf, max, |spare| self.io.read(file.fd(), spare, None))?;
+            let amt = append_with(&mut buf, max, |spare| read_descriptor(file.fd(), spare))?;
             let total = buf.len();
 
             if args.limit_size_for_javascript {
@@ -6890,7 +6692,6 @@ impl NodeFS {
 
     pub(crate) fn write_file_with_path_buffer(
         pathbuf: &mut Path,
-        io: &DescriptorIo,
         args: &args::WriteFile,
     ) -> Maybe<ret::WriteFile> {
         let opened;
@@ -6967,7 +6768,7 @@ impl NodeFS {
         // the bytes that did land.
         let mut write_err: Option<sys::Error> = None;
         while !buf.is_empty() {
-            match io.write(file.fd(), buf, None) {
+            match sys::write(file.fd(), buf) {
                 Err(err) => {
                     write_err = Some(err);
                     break;
@@ -7011,7 +6812,7 @@ impl NodeFS {
         args: &args::WriteFile,
         _: Flavor,
     ) -> Maybe<ret::WriteFile> {
-        Self::write_file_with_path_buffer(&mut self.sync_error_buf, &self.io, args)
+        Self::write_file_with_path_buffer(&mut self.sync_error_buf, args)
     }
 
     pub(crate) fn readlink(&mut self, args: &args::Readlink, _: Flavor) -> Maybe<ret::Readlink> {

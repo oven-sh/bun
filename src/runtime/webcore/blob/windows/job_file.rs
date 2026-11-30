@@ -1,11 +1,11 @@
 //! The file a `ReadFile`, `WriteFile` or `CopyFile` job operates on.
 
 use bun_core::{ZBox, ZStr};
+use bun_sys::windows::named_pipe;
 use bun_sys::windows_format::wtf16;
-use bun_sys::{self as sys, E, File, FileKind, O, Tag};
+use bun_sys::{self as sys, E, Fd, File, FileKind, O, Tag};
 
 use super::blocking::BlockingIo;
-use crate::io_order::{Access, Key, RetainedFile};
 use crate::node::fs::DEFAULT_PERMISSION;
 use crate::node::types::PathLikeExt as _;
 use crate::webcore::blob::mkdirp;
@@ -13,7 +13,7 @@ use crate::webcore::node_types::PathOrFileDescriptor;
 
 /// What a job opens.
 pub(super) enum Target {
-    Fd(RetainedFile),
+    Fd(Fd),
     Path {
         resolved_path: ZBox,
         /// Reported in errors.
@@ -25,7 +25,7 @@ impl Target {
     /// Resolves a path like `node:fs`.
     pub(super) fn new(pathlike: &PathOrFileDescriptor<'_>) -> Self {
         match pathlike {
-            PathOrFileDescriptor::Fd(fd) => Self::Fd(RetainedFile::new(*fd)),
+            PathOrFileDescriptor::Fd(fd) => Self::Fd(*fd),
             PathOrFileDescriptor::Path(original_path) => {
                 let mut buf = bun_paths::Path::new();
                 let path = original_path.slice_z(&mut buf).as_bytes();
@@ -39,18 +39,10 @@ impl Target {
         }
     }
 
-    /// `pathlike` must be the value passed to [`Target::new`].
-    pub(super) fn key(&self, pathlike: &PathOrFileDescriptor<'_>) -> Key {
-        match self {
-            Self::Fd(_) => Key::from_fd(pathlike.fd()),
-            Self::Path { resolved_path, .. } => Key::from_path(resolved_path.as_bytes()),
-        }
-    }
-
-    pub(super) fn write_access(&self) -> Access {
-        match self {
-            Self::Fd(file) => file.write_access(),
-            Self::Path { .. } => Access::Write(None),
+    /// Call before another thread uses the target.
+    pub(super) fn mark_busy(&self) {
+        if let Self::Fd(fd) = *self {
+            sys::windows::mark_concurrent_reader(fd);
         }
     }
 
@@ -60,16 +52,24 @@ impl Target {
             Self::Path { original_path, .. } => err.with_path(original_path),
         }
     }
-}
 
-/// [`JobFile::can_block`] before the open, when only a descriptor can be classified.
-pub(super) fn is_device(pathlike: &PathOrFileDescriptor<'_>) -> bool {
-    matches!(pathlike, PathOrFileDescriptor::Fd(fd) if !sys::windows::is_disk_file(*fd))
+    pub(super) fn attach_path_or_fd(&self, err: &sys::Error) -> sys::Error {
+        match self {
+            Self::Fd(fd) => err.with_fd(*fd),
+            Self::Path { original_path, .. } => err.with_path(original_path),
+        }
+    }
+
+    pub(super) fn note_written(&self) {
+        if let Self::Path { original_path, .. } = self {
+            crate::node::fs::note_opened_for_write(original_path, true);
+        }
+    }
 }
 
 pub(super) enum JobFile {
     Opened(File),
-    Borrowed(RetainedFile),
+    Borrowed(Fd),
 }
 
 impl core::ops::Deref for JobFile {
@@ -77,15 +77,15 @@ impl core::ops::Deref for JobFile {
     fn deref(&self) -> &File {
         match self {
             Self::Opened(file) => file,
-            Self::Borrowed(file) => file,
+            Self::Borrowed(fd) => File::borrow(fd),
         }
     }
 }
 
 impl JobFile {
-    pub(super) fn open_source(target: &mut Target) -> sys::Result<Self> {
+    pub(super) fn open_source(target: &Target) -> sys::Result<Self> {
         match target {
-            Target::Fd(file) => Ok(Self::Borrowed(core::mem::take(file))),
+            Target::Fd(fd) => Ok(Self::Borrowed(*fd)),
             Target::Path { resolved_path, .. } => File::open(resolved_path.as_zstr(), O::RDONLY, 0)
                 .map(Self::Opened)
                 .map_err(|err| target.attach_path(err)),
@@ -93,12 +93,12 @@ impl JobFile {
     }
 
     pub(super) fn open_destination(
-        target: &mut Target,
+        target: &Target,
         extra_flags: i32,
         mut should_mkdirp: bool,
     ) -> sys::Result<Self> {
         let (path, original_path) = match target {
-            Target::Fd(file) => return Ok(Self::Borrowed(core::mem::take(file))),
+            Target::Fd(fd) => return Ok(Self::Borrowed(*fd)),
             Target::Path {
                 resolved_path,
                 original_path,
@@ -125,15 +125,7 @@ impl JobFile {
 
     /// Whether this is a pipe, a console or another device.
     pub(super) fn can_block(&self) -> sys::Result<bool> {
-        if sys::windows::has_disk_file_origin(self.fd()) {
-            return Ok(false);
-        }
         Ok(self.kind()? != FileKind::File)
-    }
-
-    /// Each open of a named pipe is a connection of its own.
-    pub(super) fn is_own_connection(&self) -> bool {
-        !self.is_borrowed() && matches!(self.kind(), Ok(FileKind::NamedPipe))
     }
 
     pub(super) fn write_all(
@@ -147,7 +139,8 @@ impl JobFile {
                 None => sys::write(self.fd(), bytes)?,
             };
             if written == 0 {
-                return Err(sys::Error::from_code(E::EIO, Tag::write));
+                named_pipe::set_blocking(self.fd().native())
+                    .map_err(|_| sys::Error::from_code(E::EAGAIN, Tag::write))?;
             }
             bytes = &bytes[written..];
         }

@@ -143,7 +143,6 @@ pub mod kernel32 {
         ) -> DWORD;
         pub safe fn Sleep(dwMilliseconds: DWORD);
         pub(super) safe fn SetEvent(hEvent: HANDLE) -> BOOL;
-        pub(super) safe fn ResetEvent(hEvent: HANDLE) -> BOOL;
         pub(super) fn WaitForMultipleObjects(
             nCount: DWORD,
             lpHandles: *const HANDLE,
@@ -2299,16 +2298,14 @@ pub fn SetEnvironmentVariableW(name: &WStr, value: Option<&WStr>) -> Result<(), 
 pub mod console;
 mod device;
 pub mod env;
-pub use device::{Device, QueuedWrite, ReadOrigin};
+pub use device::Device;
 pub(crate) mod fd_table;
-pub use fd_table::{
-    fd_identity, find_device, has_disk_file_origin, is_disk_file, pin_fd_generation,
-};
+pub use fd_table::{fd_identity, find_device, is_disk_file, mark_concurrent_reader};
 pub(crate) mod fs;
 pub use fs::{
     HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
-    guess_handle, is_delete_pending, mkdtemp, open_osfhandle, reopen_buffered, symlink_dir,
-    verbatim_path,
+    guess_handle, is_delete_pending, is_device_path, mkdtemp, open_osfhandle, reopen_buffered,
+    symlink_dir, verbatim_path,
 };
 mod interrupt;
 pub use interrupt::Interrupt;

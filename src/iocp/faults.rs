@@ -60,11 +60,7 @@ fn run_interceptor(call: Call, args: &[usize]) -> Option<usize> {
         interceptor(args)
     });
     let result = result.ok()??;
-    let error = match call {
-        Call::SleepConditionVariableSRW => Win32Error::TIMEOUT,
-        _ => Win32Error::NOT_ENOUGH_MEMORY,
-    };
-    SetLastError(error.0.into());
+    SetLastError(Win32Error::NOT_ENOUGH_MEMORY.0.into());
     Some(result)
 }
 
@@ -147,7 +143,6 @@ define_calls! {
     imported {
         CreateEventW(a b c d)
         CreateIoCompletionPort(a b c d)
-        CreateThread(a b c d e f)
         CreateWaitableTimerExW(a b c d)
         DuplicateHandle(a b c d e f g)
         NtCancelIoFileEx(a b c)
@@ -158,7 +153,6 @@ define_calls! {
         OpenThread(a b c)
         SetFileCompletionNotificationModes(a b)
         SetWaitableTimer(a b c d e f)
-        SleepConditionVariableSRW(a b c d)
         WSAIoctl(a b c d e f g h i)
     }
     dynamic {

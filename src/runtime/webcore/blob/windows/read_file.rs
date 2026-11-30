@@ -8,8 +8,7 @@ use bun_sys::windows::named_pipe;
 use bun_sys::{self as sys, E, Stat, Tag};
 
 use super::blocking::{BlockingIo, run_and_finish};
-use super::job_file::{JobFile, Target, is_device, strip_error_context};
-use crate::io_order::{self, Key};
+use super::job_file::{JobFile, Target, strip_error_context};
 use crate::node::fs::error_for_caller;
 use crate::webcore::blob::read_file::{
     PendingReadFileCompletion, ReadFileCompletion, directory_error,
@@ -24,14 +23,12 @@ pub(crate) struct ReadFile {
     /// Mutated on the JS thread, so `run` must not access it.
     store: RefPtr<Store>,
     target: Target,
-    order_guard: Option<io_order::OrderGuard>,
     offset: SizeType,
     max_length: SizeType,
     result: sys::Result<Vec<u8>>,
     is_directory: bool,
     /// Copied to the store in `then`.
     last_modified: Option<JSTimeType>,
-    blocking_io: BlockingIo,
 }
 
 impl OwnedJob for ReadFile {
@@ -40,21 +37,14 @@ impl OwnedJob for ReadFile {
     type Shared = CancelTokens;
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = false;
-    const IS_FILE_IO: bool = true;
 
     fn run(mut job: Running<Self>) {
-        let order_guard = job.off().order_guard.take();
         let opened = job.off().open();
         let can_block = matches!(&opened, Ok((_, stat)) if !sys::S::ISREG(stat.st_mode as _));
-        run_and_finish(job, can_block, order_guard, move |this| {
+        run_and_finish(job, can_block, move |this, io| {
             this.result = opened.and_then(|(file, stat)| {
                 let result = if can_block {
-                    read_stream(
-                        &file,
-                        this.offset,
-                        this.max_length as usize,
-                        &this.blocking_io,
-                    )
+                    read_stream(&file, this.offset, this.max_length as usize, io)
                 } else {
                     this.read_regular_file(&file, stat.st_size)
                 };
@@ -93,36 +83,21 @@ fn pathlike(store: &Store) -> &PathOrFileDescriptor<'static> {
 impl ReadFile {
     pub(crate) fn start(blob: &Blob, completion: Box<dyn ReadFileCompletion>, cx: &JsThread<'_>) {
         let store = blob.store().expect("infallible: store present").clone();
-        let mut read = ReadFile {
+        let read = ReadFile {
             target: Target::new(pathlike(&store)),
-            order_guard: None,
             store,
             offset: blob.offset.get(),
             max_length: blob.size.get(),
             result: Ok(Vec::new()),
             is_directory: false,
             last_modified: None,
-            blocking_io: BlockingIo::default(),
         };
-        let completion = PendingReadFileCompletion::new(completion);
-        let cancel_tokens = read.blocking_io.cancel_tokens(cx);
-        let &PathOrFileDescriptor::Fd(fd) = pathlike(&read.store) else {
-            return Job::<Self>::create(cx, read, completion, cancel_tokens).schedule();
-        };
-        let can_block = is_device(pathlike(&read.store));
-        let key = if can_block {
-            Key::from_device_input(fd)
-        } else {
-            Key::from_fd(fd)
-        };
-        io_order::OrderGuard::enqueue_job(cx, key, io_order::Access::Other, |order_guard| {
-            read.order_guard = Some(order_guard);
-            Job::<Self>::create_with(cx, read, completion, cancel_tokens, can_block)
-        });
+        read.target.mark_busy();
+        Job::<Self>::schedule(cx, read, PendingReadFileCompletion::new(completion));
     }
 
     fn open(&mut self) -> sys::Result<(JobFile, Stat)> {
-        let file = JobFile::open_source(&mut self.target)?;
+        let file = JobFile::open_source(&self.target)?;
         let stat = file.stat().map_err(|err| strip_error_context(&err))?;
         self.last_modified = Some(stat_to_js_mtime(&stat));
         self.is_directory = sys::S::ISDIR(stat.st_mode as _);
@@ -179,7 +154,7 @@ fn read_stream(
         }
         let offset = offset + bytes.len() as u64;
         let bytes_read = append_with(&mut bytes, remaining.min(max_read_len), |spare| {
-            io.read(file, spare, Some(offset))
+            io.read(file.fd(), spare, Some(offset))
         })?;
         if bytes_read == 0 {
             break;

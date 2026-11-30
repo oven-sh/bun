@@ -229,10 +229,10 @@ impl IOReader {
         self.start()
     }
 
-    /// Every listener still writes the chunks it got. Reading on would queue input without bound.
+    /// Every listener, if one is left, still writes the chunks it got. Reading on would queue input without bound.
     fn nobody_ready(&self) -> bool {
         let s = self.state();
-        !s.readers.is_empty() && s.readers.iter().all(|r| awaits_write(*r, s.interp))
+        s.readers.iter().all(|r| awaits_write(*r, s.interp))
     }
 
     /// Only adds if not already present.
@@ -296,7 +296,7 @@ impl IOReader {
             self.reader.pause();
             return false;
         }
-        if should_continue && !self.state().readers.is_empty() {
+        if should_continue {
             // The caller re-arms after we return (on posix, based on the `bool` below).
             self.set_reading(true);
         }

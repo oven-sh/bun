@@ -125,8 +125,6 @@ const ROWS: Row[] = [
     name: "dns lookup on the thread pool",
     worker: `Bun.dns.lookup("localhost", { backend: "libc" });`,
     ticket: "dns.rs",
-    // On Windows the stop phase completes the job itself if the resolver has not answered yet.
-    skip: isWindows,
   },
   {
     name: "Bun.Transpiler.transform",

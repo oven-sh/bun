@@ -56,7 +56,7 @@ const PATTERNS: [name: string, re: RegExp][] = [
   ],
   ["HTTPThread::schedule", /\bHTTPThread::schedule\s*\(/g],
   ["thread spawn", /\bthread::(?:Builder::new\s*\(|spawn\s*\()/g],
-  ["FifoPool", /\bFifoPool::new\b|\bFilePool::(?:go|get)\b|\b[A-Z_]*POOL\s*\.\s*(?:schedule|go)\w*\s*\(/g],
+  ["AddrInfoList::lookup_async", /\bAddrInfoList::lookup_async\b/g],
   ["blocking::spawn", /\bblocking::(?:\{[^}]*\b)?(?:spawn|try_spawn_dedicated)\b/g],
 ];
 

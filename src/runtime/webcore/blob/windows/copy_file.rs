@@ -3,6 +3,7 @@ use core::convert::Infallible;
 use bun_core::env_var::feature_flag;
 use bun_core::vec::append_with;
 use bun_core::{ZStr, strings};
+use bun_iocp::PendingWrite;
 use bun_jsc::job::{CancelTokens, OwnedJob, Running};
 use bun_jsc::{JSPromiseStrong, JSValue, Job, JsResult, JsThread, SystemError};
 use bun_ptr::RefPtr;
@@ -11,19 +12,17 @@ use bun_sys::windows_format::wtf16;
 use bun_sys::{self as sys, E, Mode, O, Tag, Win32ErrorExt as _};
 
 use super::blocking::{BlockingIo, run_and_finish};
-use super::job_file::{JobFile, Target, create_parent_dirs, is_device, strip_error_context};
-use crate::io_order;
+use super::job_file::{JobFile, Target, create_parent_dirs, strip_error_context};
 use crate::webcore::blob::{MAX_SIZE, SizeType, Store};
 
 pub(crate) struct CopyFile {
     source: Target,
     destination: Target,
-    order_guard: Option<io_order::OrderGuard>,
+    pending_write: Option<PendingWrite>,
     max_length: SizeType,
     mkdirp_if_not_exists: bool,
     destination_mode: Option<Mode>,
     result: sys::Result<SizeType>,
-    blocking_io: BlockingIo,
 }
 
 impl OwnedJob for CopyFile {
@@ -34,32 +33,29 @@ impl OwnedJob for CopyFile {
     const OUTLIVES_SCRIPT: bool = false;
     /// See `WriteFile`.
     const SHOULD_RUN_DURING_TEARDOWN: bool = true;
-    const IS_FILE_IO: bool = true;
 
     fn run(mut job: Running<Self>) {
         let this = job.off();
-        let mut order_guard = this.order_guard.take();
+        let pending_write = this.pending_write.take();
         if let Some(result) = this.try_copy_file() {
             this.result = result;
-            return job.finish_before(order_guard.and_then(io_order::OrderGuard::release));
+            return job.finish();
         }
         let transfer = this.open();
         let (source_can_block, destination_can_block) =
             transfer.as_ref().map_or((false, false), |transfer| {
                 (transfer.source_can_block, transfer.destination_can_block)
             });
-        let is_own_connection = destination_can_block
-            && (transfer.as_ref()).is_ok_and(|transfer| transfer.destination.is_own_connection());
-        // Neither other writes nor the exit wait for a source that may never reach EOF.
-        let pending_write = order_guard
-            .take_if(|_| source_can_block || is_own_connection)
-            .and_then(io_order::OrderGuard::release_early)
-            .filter(|_| !source_can_block);
-        let can_block = source_can_block || destination_can_block;
-        run_and_finish(job, can_block, order_guard, |this| {
-            let _pending_write = pending_write;
-            this.result = transfer.and_then(|transfer| transfer.run(&this.blocking_io));
-        });
+        // The exit does not wait for a source that may never reach EOF.
+        let pending_write = pending_write.filter(|_| !source_can_block);
+        run_and_finish(
+            job,
+            source_can_block || destination_can_block,
+            |this, io| {
+                let _pending_write = pending_write;
+                this.result = transfer.and_then(|transfer| transfer.run(io));
+            },
+        );
     }
 
     fn resume(_: Running<Self>, with: Infallible) {
@@ -71,9 +67,7 @@ impl OwnedJob for CopyFile {
         let global = cx.global();
         match this.result {
             Ok(copied) => {
-                if let Target::Path { original_path, .. } = &this.destination {
-                    crate::node::fs::note_opened_for_write(original_path, true);
-                }
+                this.destination.note_written();
                 promise.resolve(global, JSValue::js_number_from_uint64(copied))
             }
             Err(err) => {
@@ -95,30 +89,22 @@ impl CopyFile {
         mkdirp_if_not_exists: bool,
         destination_mode: Option<Mode>,
     ) -> JSValue {
-        let stores = [source_store, destination_store];
-        let [from, to] = stores
-            .each_ref()
-            .map(|store| &store.data.as_file().pathlike);
-        let source = Target::new(from);
-        let destination = Target::new(to);
-        let can_block = is_device(from) || is_device(to);
+        let [source, destination] = [source_store, destination_store]
+            .map(|store| Target::new(&store.data.as_file().pathlike));
+        source.mark_busy();
+        destination.mark_busy();
+        let copy = CopyFile {
+            source,
+            destination,
+            pending_write: Some(cx.vm().uws_loop().port().add_pending_write()),
+            max_length,
+            mkdirp_if_not_exists,
+            destination_mode,
+            result: Ok(0),
+        };
         let promise = JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        let access = destination.write_access();
-        io_order::OrderGuard::enqueue_job(cx, destination.key(to), access, |order_guard| {
-            let copy = CopyFile {
-                source,
-                destination,
-                order_guard: Some(order_guard),
-                max_length,
-                mkdirp_if_not_exists,
-                destination_mode,
-                result: Ok(0),
-                blocking_io: BlockingIo::default(),
-            };
-            let cancel_tokens = copy.blocking_io.cancel_tokens(cx);
-            Job::<Self>::create_with(cx, copy, promise, cancel_tokens, can_block)
-        });
+        Job::<Self>::schedule(cx, copy, promise);
         value
     }
 
@@ -139,8 +125,8 @@ impl CopyFile {
         }
         let to = to?;
         let source = match &self.source {
-            Target::Fd(source) if w::is_disk_file(source.fd()) && self.max_length == MAX_SIZE => {
-                source
+            Target::Fd(source) if w::is_disk_file(*source) && self.max_length == MAX_SIZE => {
+                sys::File::borrow(source)
             }
             _ => return Some(self.copy_file(from?, to, None)),
         };
@@ -217,16 +203,16 @@ impl CopyFile {
         Ok(size)
     }
 
-    fn open(&mut self) -> sys::Result<Transfer> {
+    fn open(&self) -> sys::Result<Transfer> {
         let is_destination_fd = matches!(self.destination, Target::Fd(_));
-        let mut open_destination = |flags| {
+        let open_destination = |flags| {
             let mkdirp = self.mkdirp_if_not_exists;
-            let file = JobFile::open_destination(&mut self.destination, flags, mkdirp)?;
+            let file = JobFile::open_destination(&self.destination, flags, mkdirp)?;
             file.can_block().map(|can_block| (file, can_block))
         };
         let borrowed_destination = is_destination_fd.then(|| open_destination(0)).transpose()?;
 
-        let source = JobFile::open_source(&mut self.source)?;
+        let source = JobFile::open_source(&self.source)?;
         let source_can_block = source.can_block()?;
         // `stat` fails on a volume.
         let source_stat = (!source_can_block).then(|| source.stat().ok()).flatten();
@@ -292,7 +278,7 @@ impl CopyFile {
     }
 }
 
-/// `CopyFileW` on a pipe or a console would block a file pool thread.
+/// `CopyFileW` on a pipe or a console would block a work pool thread.
 fn can_use_copy_file(path: &[u8]) -> bool {
     let Some(path) = path.strip_prefix(b"\\\\?\\") else {
         return false;
@@ -386,7 +372,7 @@ impl Transfer {
             let bytes_read = source.run(|source| {
                 let fd = source.fd();
                 append_with(&mut buf, read_len, |spare| match source_io {
-                    Some(io) => io.read(source, spare, None),
+                    Some(io) => io.read(fd, spare, None),
                     None if self.should_read_from_start => sys::pread_buf(fd, spare, copied as i64),
                     None => sys::read_buf(fd, spare),
                 })

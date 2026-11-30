@@ -23,8 +23,6 @@ use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-#[cfg(windows)]
-use std::sync::Arc;
 
 use bun_core::{from_field_ptr, heap};
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
@@ -32,12 +30,6 @@ use bun_event_loop::{Task, Taskable};
 use bun_io::{JsKeepAlive, KeepAlive};
 #[cfg(windows)]
 use bun_iocp::blocking::CancelToken;
-#[cfg(windows)]
-use bun_threading::Guarded;
-#[cfg(windows)]
-use bun_threading::fifo_pool::FifoPool;
-#[cfg(windows)]
-use bun_threading::work_pool::{DEVICE_POOL, FilePool};
 use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
 
 use crate::StopReason;
@@ -229,10 +221,8 @@ pub trait OwnedJob: Sized + 'static {
     const OUTLIVES_SCRIPT: bool;
     /// Whether [`run`](Self::run) is also called during the VM's final wait.
     const SHOULD_RUN_DURING_TEARDOWN: bool = false;
-    /// Whether the job runs on the `FilePool` on Windows.
-    const IS_FILE_IO: bool = false;
 
-    /// Pool thread, or the caller of `UnscheduledJob::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
+    /// Pool thread, or the caller of `Job::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
     fn run(job: Running<Self>);
     /// Pool thread.
     fn resume(job: Running<Self>, with: Self::Resume);
@@ -248,25 +238,21 @@ mod sealed {
     /// What both sides of a job can see. Sealed: `cancel` must not complete a job, because the
     /// [`JobList`](super::JobList) is being walked.
     pub trait Shared: Send + Sync + Default {
-        /// Whether `cancel` does anything. Only such jobs are tracked by the VM, so the answer must not change.
-        fn is_cancellable(&self) -> bool;
+        /// Whether `cancel` does anything. Only such jobs are tracked by the VM.
+        const CANCELLABLE: bool;
         /// JS thread, when the job's VM or context stops (possibly more than once), wherever the
         /// job is: make it finish soon.
         fn cancel(&self, reason: StopReason);
     }
 
     impl Shared for () {
-        fn is_cancellable(&self) -> bool {
-            false
-        }
+        const CANCELLABLE: bool = false;
         fn cancel(&self, _: StopReason) {}
     }
 
     #[cfg(not(windows))]
     impl<J: bun_io::fd_wait::Waiter> Shared for bun_io::fd_wait::Parking<J> {
-        fn is_cancellable(&self) -> bool {
-            true
-        }
+        const CANCELLABLE: bool = true;
         fn cancel(&self, _: StopReason) {
             self.cancel();
         }
@@ -276,41 +262,20 @@ use sealed::Shared;
 
 /// Interrupts the blocking I/O of a job.
 #[cfg(windows)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CancelTokens {
-    /// Cancelled when the job's context or VM stops.
-    pub on_stop: Option<CancelToken>,
-    /// Cancelled when the VM is torn down, after `VirtualMachine::on_exit` has waited for pending writes.
-    pub on_teardown: Option<CancelToken>,
+    pub read: CancelToken,
+    pub write: CancelToken,
 }
 
 #[cfg(windows)]
 impl Shared for CancelTokens {
-    fn is_cancellable(&self) -> bool {
-        self.on_stop.is_some() || self.on_teardown.is_some()
-    }
+    const CANCELLABLE: bool = true;
     fn cancel(&self, reason: StopReason) {
-        if let Some(token) = &self.on_stop {
-            token.cancel();
-        }
-        if let Some(token) = &self.on_teardown
-            && reason == StopReason::VmTeardown
-        {
-            token.cancel();
-        }
-    }
-}
-
-/// Filled by an inline `run` that leaves an uninterruptible call to another thread. `cancel` posts the job without the result.
-#[cfg(windows)]
-impl<C: OwnedJob> Shared for Arc<Guarded<Option<Running<C>>>> {
-    fn is_cancellable(&self) -> bool {
-        true
-    }
-    fn cancel(&self, _: StopReason) {
-        let job = self.lock().take();
-        if let Some(job) = job {
-            job.finish();
+        self.read.cancel();
+        // A Worker waits for its writes.
+        if reason == StopReason::VmTeardown && VirtualMachine::get().is_main_thread.get() {
+            self.write.cancel();
         }
     }
 }
@@ -353,7 +318,7 @@ pub struct JobHeader {
     generation: u32,
 }
 
-/// A VM's live [cancellable](Shared::is_cancellable) jobs (JS thread only;
+/// A VM's live [cancellable](Shared::CANCELLABLE) jobs (JS thread only;
 /// empty by default), so its stop phase can [`cancel`](Shared::cancel) them.
 #[derive(Default)]
 pub struct JobList {
@@ -415,7 +380,7 @@ impl JobList {
     }
 }
 
-/// One pool-then-complete job. Heap-allocated by [`Job::create`]; freed on
+/// One pool-then-complete job. Heap-allocated by [`Job::schedule`]; freed on
 /// the JS thread by its completion or by the teardown's release.
 #[repr(C)]
 pub struct Job<C: OwnedJob> {
@@ -426,9 +391,6 @@ pub struct Job<C: OwnedJob> {
     /// What [`Running::finish`] queues on the JS thread.
     concurrent_task: ConcurrentTask,
     _keep_alive: JsKeepAlive,
-    /// `None` selects the [`WorkPool`].
-    #[cfg(windows)]
-    pool: Option<&'static FifoPool>,
     off: C::OffThread,
     js: C::Js,
 }
@@ -447,35 +409,20 @@ impl<C: OwnedJob> Job<C> {
     /// JS thread: build the job, keep the loop alive for it, hand it to the pool.
     #[track_caller]
     pub fn schedule(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
-        Self::create(cx, off, js, Default::default()).schedule();
+        // SAFETY: the pool owns the job now.
+        unsafe { WorkPool::schedule(Self::create(cx, off, js)) };
     }
 
-    /// Like [`schedule`](Self::schedule), but the caller hands the job to the pool.
+    /// Like [`schedule`](Self::schedule), for a `run` that only starts asynchronous work.
+    #[cfg(windows)]
     #[track_caller]
-    pub fn create(
-        cx: &JsThread<'_>,
-        off: C::OffThread,
-        js: C::Js,
-        shared: C::Shared,
-    ) -> UnscheduledJob {
-        Self::create_with(cx, off, js, shared, false)
+    pub fn run_inline(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
+        Self::run_on_pool(Self::create(cx, off, js));
     }
 
-    /// Like [`create`](Self::create). On Windows, a job that `can_block` indefinitely is for the device pool.
+    /// The task has to run exactly once.
     #[track_caller]
-    #[cfg_attr(not(windows), expect(unused_variables))]
-    pub fn create_with(
-        cx: &JsThread<'_>,
-        off: C::OffThread,
-        js: C::Js,
-        shared: C::Shared,
-        can_block: bool,
-    ) -> UnscheduledJob {
-        #[cfg(windows)]
-        let pool = match can_block {
-            true => Some(&DEVICE_POOL),
-            false => C::IS_FILE_IO.then(FilePool::get),
-        };
+    fn create(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) -> *mut WorkPoolTask {
         let job = heap::into_raw(Box::new(Self {
             header: JobHeader {
                 // SAFETY: (this and the entry below) the erased dispatchers are
@@ -500,7 +447,7 @@ impl<C: OwnedJob> Job<C> {
                 generation: cx.vm().test_isolation_generation.get(),
             },
             pooled: Pooled {
-                shared,
+                shared: Default::default(),
                 next_turn: Some((cx.vm().ticket(), None)),
                 task: WorkPoolTask {
                     node: Default::default(),
@@ -509,27 +456,21 @@ impl<C: OwnedJob> Job<C> {
             },
             concurrent_task: ConcurrentTask::default(),
             _keep_alive: JsKeepAlive::active(),
-            #[cfg(windows)]
-            pool,
             off,
             js,
         }));
-        // SAFETY: live until completed/released on this thread, which requires scheduling or running it first.
+        // SAFETY: live until completed/released on this thread.
         unsafe {
-            if (*job).pooled.shared.is_cancellable() {
+            if C::Shared::CANCELLABLE {
                 cx.vm().jobs.with_mut(|j| j.push(&raw mut (*job).header));
             }
-            UnscheduledJob {
-                task: &raw mut (*job).pooled.task,
-                #[cfg(windows)]
-                pool,
-            }
+            &raw mut (*job).pooled.task
         }
     }
 
     fn run_on_pool(task: *mut WorkPoolTask) {
-        // SAFETY: only reachable through the `task.callback` slot wired in
-        // `create`; the pool or `run_inline` passes exactly that field of a live job.
+        // SAFETY: the pool, through the `task.callback` slot wired in `create`,
+        // or `run_inline` passes exactly that field of a live job.
         let this: *mut Self = unsafe {
             let pooled = from_field_ptr!(Pooled<C::Shared, C::Resume>, task, task);
             from_field_ptr!(Self, pooled, pooled)
@@ -555,7 +496,7 @@ impl<C: OwnedJob> Job<C> {
     unsafe fn take(this: *mut Self, vm: &VirtualMachine) -> (C::OffThread, C::Js) {
         // SAFETY: fn contract.
         let mut job = unsafe { heap::take(this) };
-        if job.pooled.shared.is_cancellable() {
+        if C::Shared::CANCELLABLE {
             vm.jobs.with_mut(|j| j.unlink(&raw mut job.header));
         }
         (job.off, job.js)
@@ -569,41 +510,6 @@ impl<C: OwnedJob> Job<C> {
         // SAFETY: fn contract.
         let (off, js) = unsafe { Self::take(this, cx.vm()) };
         C::then(off, js, cx)
-    }
-}
-
-/// A job that has not been handed to a pool. It already holds its [`Ticket`], so teardown waits for it.
-#[must_use = "a job must be scheduled"]
-pub struct UnscheduledJob {
-    task: *mut WorkPoolTask,
-    #[cfg(windows)]
-    pool: Option<&'static FifoPool>,
-}
-// SAFETY: a pool task can be scheduled from, and run on, any thread.
-unsafe impl Send for UnscheduledJob {}
-impl UnscheduledJob {
-    #[inline]
-    pub fn schedule(self) {
-        // SAFETY: `task` belongs to a live job, and consuming `self` makes this its only run.
-        unsafe {
-            #[cfg(windows)]
-            if let Some(pool) = self.pool {
-                return pool.schedule(self.task);
-            }
-            WorkPool::schedule(self.task);
-        }
-    }
-
-    /// For [`FifoPool::run_if_queued`].
-    #[cfg(windows)]
-    pub fn task(&self) -> *mut WorkPoolTask {
-        self.task
-    }
-
-    #[cfg(windows)]
-    pub fn run_inline(self) {
-        // SAFETY: `task` belongs to a live job, and consuming `self` makes this its only run.
-        unsafe { ((*self.task).callback)(self.task) };
     }
 }
 
@@ -662,32 +568,6 @@ impl<C: OwnedJob> Running<C> {
         // SAFETY: nothing else touches the node of a job that is not finished, and `task` owns the job.
         let node = unsafe { ConcurrentTask::in_place(&raw mut (*job).concurrent_task, task) };
         self.ticket.post(node);
-    }
-    /// [`finish`](Self::finish), then schedules `next`. The last action of a job that its pool has called.
-    #[cfg(windows)]
-    pub fn finish_before(self, next: Option<UnscheduledJob>) {
-        // SAFETY: see `Unfinished`.
-        let pool = unsafe { (*self.job.0).pool };
-        self.finish();
-        let Some(next) = next else { return };
-        match pool.zip(next.pool) {
-            // SAFETY: as in `UnscheduledJob::schedule`.
-            Some((pool, next_pool)) if core::ptr::eq(pool, next_pool) => unsafe {
-                pool.schedule_before_return(next.task);
-            },
-            _ => next.schedule(),
-        }
-    }
-    /// Calls `then` on the device pool, where it can block indefinitely.
-    #[cfg(windows)]
-    pub fn continue_on_device_pool(self, then: impl FnOnce(Self) + Send + 'static) {
-        // SAFETY: see `Unfinished`.
-        let pool = unsafe { (*self.job.0).pool.replace(&DEVICE_POOL) };
-        if pool.is_some_and(|pool| core::ptr::eq(pool, &raw const DEVICE_POOL)) {
-            then(self);
-        } else {
-            DEVICE_POOL.go(move || then(self));
-        }
     }
 }
 

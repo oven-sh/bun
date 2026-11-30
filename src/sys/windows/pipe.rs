@@ -144,13 +144,7 @@ mod tests {
     fn read(reader: &OwnedHandle) -> Result<usize, Win32Error> {
         let mut buf = [MaybeUninit::uninit(); 8];
         let vecs = [IoVecMut::new(&mut buf)];
-        sync_io::readv(
-            reader.as_raw_handle(),
-            &vecs,
-            None,
-            Default::default(),
-            None,
-        )
+        sync_io::readv(reader.as_raw_handle(), &vecs, None, Default::default())
     }
 
     fn write_and_read(writer: &OwnedHandle, reader: &OwnedHandle) -> Result<usize, Win32Error> {

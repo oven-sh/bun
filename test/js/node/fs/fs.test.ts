@@ -19,7 +19,6 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
-import { once } from "node:events";
 import fs, {
   closeSync,
   constants,
@@ -60,7 +59,6 @@ import fs, {
   writeSync,
   writevSync,
 } from "node:fs";
-import net from "node:net";
 import * as os from "node:os";
 import path, { dirname, relative, resolve } from "node:path";
 import { inspect, promisify } from "node:util";
@@ -6484,48 +6482,19 @@ describe.if(isWindows)("windows file semantics", () => {
     closeSync(openSync("\\\\.\\NUL", flags));
   });
 
-  it("blocked pipe reads do not exhaust the thread pool", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const fs = require("fs");
-        const net = require("net");
-        const name = "\\\\\\\\.\\\\pipe\\\\fs-read-" + process.pid;
-        const peers = [];
-        const allAccepted = Promise.withResolvers();
-        const server = net.createServer(peer => peers.push(peer) === 3 && allAccepted.resolve());
-        await new Promise(resolve => server.listen(name, resolve));
-        const files = [];
-        for (let i = 0; i < 3; i++) files.push(await fs.promises.open(name, "r+"));
-        const reads = files.map(file => file.read(Buffer.alloc(1), 0, 1, null));
-        console.log((await fs.promises.stat(process.execPath)).isFile());
-        await allAccepted.promise;
-        for (const peer of peers) peer.end("x");
-        console.log((await Promise.all(reads)).map(read => read.buffer.toString()).join());
-        for (const file of files) await file.close();
-        server.close();`,
-      ],
-      env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("true\nx,x,x\n");
-    expect(exitCode).toBe(0);
-  });
-
+  // A read that starts after the close fails with EBADF.
   describe.concurrent.each([
     ["at once", `fs.closeSync(3)`],
     ["later", `process.stdin.on("end", () => fs.close(3)).resume()`],
   ])("closing an overlapped pipe %s ends", (_, close) => {
     it.each([
-      ["fs.read", `fs.read(3, Buffer.alloc(1), 0, 1, null, report)`, "0"],
-      ["fs.readv", `fs.readv(3, [Buffer.alloc(1)], report)`, "0"],
-      ["queued reads", `for (let i = 0; i < 3; i++) fs.read(3, Buffer.alloc(1), 0, 1, null, report)`, "000"],
-      ["fs.readFile", `fs.readFile(3, (error, data) => report(error, data?.length))`, "0"],
-      ["Bun.file().bytes()", `Bun.file(3).bytes().then(bytes => report(null, bytes.length), report)`, "0"],
-      ["Bun.write()", `Bun.write("copy", Bun.file(3)).then(length => report(null, length), report)`, "0"],
-    ])("%s", async (_, startRead, expected) => {
+      ["fs.read", `fs.read(3, Buffer.alloc(1), 0, 1, null, report)`, 1],
+      ["fs.readv", `fs.readv(3, [Buffer.alloc(1)], report)`, 1],
+      ["queued reads", `for (let i = 0; i < 3; i++) fs.read(3, Buffer.alloc(1), 0, 1, null, report)`, 3],
+      ["fs.readFile", `fs.readFile(3, (error, data) => report(error, data?.length))`, 1],
+      ["Bun.file().bytes()", `Bun.file(3).bytes().then(bytes => report(null, bytes.length), report)`, 1],
+      ["Bun.write()", `Bun.write("copy", Bun.file(3)).then(length => report(null, length), report)`, 1],
+    ])("%s", async (_, startRead, count) => {
       using dir = tempDir("fs-close-pipe", {});
       await using proc = Bun.spawn({
         cmd: [
@@ -6543,57 +6512,9 @@ describe.if(isWindows)("windows file semantics", () => {
       });
       await proc.stdout.getReader().read();
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited, proc.stdin.end()]);
-      expect(stderr).toBe(expected);
+      expect(stderr).toMatch(new RegExp(`^(0|EBADF){${count}}$`));
       expect(exitCode).toBe(0);
     });
-  });
-
-  // The peer sends one byte for each write that the child has called, and ends after the last one has arrived.
-  it.concurrent.each([
-    [
-      "fs.read",
-      `(async () => {
-        let length = 0;
-        for (let n; (n = (await promisify(fs.read)(fd, Buffer.alloc(9), 0, 9, null)).bytesRead); ) length += n;
-        return { length };
-      })()`,
-    ],
-    ["fs.readFile", `promisify(fs.readFile)(fd)`],
-    ["Bun.file().bytes()", `Bun.file(fd).bytes()`],
-  ])("%s does not pass a waiting write on a synchronous pipe", async (_, readToEnd) => {
-    const count = 100;
-    const name = `\\\\.\\pipe\\fs-order-${crypto.randomUUID()}`;
-    await using server = net.createServer();
-    await once(server.listen(name), "listening");
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const fs = require("fs");
-        const { promisify } = require("util");
-        const fd = fs.openSync(${JSON.stringify(name)}, "r+");
-        const received = ${readToEnd};
-        for (let i = 0; i < ${count}; i++) {
-          const written = promisify(fs.write)(fd, "x");
-          fs.writeSync(1, "y");
-          await written;
-        }
-        console.error((await received).length);`,
-      ],
-      env: bunEnv,
-      stderr: "pipe",
-    });
-    const [peer] = await once(server, "connection");
-    peer.on("error", () => {});
-    const received = new Promise(resolve => peer.on("data", () => peer.bytesRead === count && resolve()));
-    let sent = 0;
-    for await (const chunk of proc.stdout) {
-      peer.write(chunk);
-      if ((sent += chunk.length) === count) received.then(() => peer.end());
-    }
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toBe(`${count}\n`);
-    expect(exitCode).toBe(0);
   });
 
   it("readv and writev errors report the read and write syscalls", async () => {

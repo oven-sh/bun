@@ -118,7 +118,6 @@ struct Writer {
 }
 
 impl Writer {
-    #[cfg(not(windows))]
     #[inline]
     fn wrote_everything(&self) -> bool {
         self.written >= self.len
@@ -357,7 +356,6 @@ impl IOWriter {
     /// re-entering `Yield::run` (see `DbgDepthGuard`).
     fn write(&self) -> WriteOutcome {
         let s = self.state();
-        #[cfg(not(windows))]
         debug_assert!(s.flags.pollable);
 
         if !s.started {
@@ -550,7 +548,6 @@ impl IOWriter {
 
     /// Tee `amt` bytes from the current buffer position into `writers[idx]`'s
     /// capture and advance its `written` / `total_bytes_written` counters.
-    #[cfg(not(windows))]
     fn record_write_progress(&self, idx: usize, amt: usize) {
         let s = self.state();
         let lo = s.total_bytes_written;
@@ -559,8 +556,7 @@ impl IOWriter {
         s.writers[idx].written += amt;
     }
 
-    /// POSIX-only. `child` is the writer being enqueued (see `on_sync_error`).
-    #[cfg(not(windows))]
+    /// `child` is the writer being enqueued (see `on_sync_error`).
     fn do_file_write(&self, child: ChildPtr) -> Yield {
         {
             let s = self.state();
@@ -589,10 +585,14 @@ impl IOWriter {
                 self.record_write_progress(idx, amt);
                 let s = self.state();
                 s.flags.pollable = true;
-                s.flags.nonblock = true;
+                #[cfg(not(windows))]
+                {
+                    s.flags.nonblock = true;
+                }
                 s.started = false;
                 return match self.write() {
                     WriteOutcome::Suspended => Yield::suspended(),
+                    #[cfg(not(windows))]
                     WriteOutcome::IsActuallyFile => self
                         .on_sync_error(child, &sys::Error::from_code(E::EAGAIN, sys::Tag::write)),
                     WriteOutcome::Failed(e) => self.on_sync_error(child, &e),
@@ -627,7 +627,6 @@ impl IOWriter {
         // (matches the ordering in `on_error`).
         self.set_writing(false);
         let s = self.state();
-        #[cfg(not(windows))]
         debug_assert!(s.flags.pollable);
 
         if s.writer_idx >= s.writers.len() {
@@ -801,7 +800,6 @@ impl IOWriter {
         None
     }
 
-    #[cfg(not(windows))]
     fn enqueue_file(&self, child: ChildPtr) -> Yield {
         let s = self.state();
         if s.is_writing {
@@ -819,7 +817,6 @@ impl IOWriter {
     fn enqueue_internal(&self, child: ChildPtr) -> Yield {
         debug_assert!(!self.state().flags.broken_pipe);
         debug_assert!(self.state().err.is_none());
-        #[cfg(not(windows))]
         if !self.state().flags.pollable {
             return self.enqueue_file(child);
         }
@@ -897,11 +894,10 @@ impl WriteHandler for IOWriter {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// drainBufferedData / tryWrite (POSIX file path)
+// drainBufferedData / tryWrite (file path)
 // ──────────────────────────────────────────────────────────────────────────
 
 /// TODO: This function is a copy of PipeWriter's.
-#[cfg(not(windows))]
 fn try_write_with_write_fn(
     fd: Fd,
     buf: &[u8],
@@ -928,7 +924,6 @@ fn try_write_with_write_fn(
     bun_io::WriteResult::Wrote(offset)
 }
 
-#[cfg(not(windows))]
 fn drain_buffered_data(
     parent: &IOWriter,
     buf: &[u8],

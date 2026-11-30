@@ -65,6 +65,84 @@ process.on('disconnect', () => server.close());
   },
 );
 
+// On Windows, libuv reports a write in a later turn of the loop. A read that comes first in that turn takes all
+// that is in the pipe, so it can take the ack of the handle that is being written.
+test.concurrent.each(["in a message listener", "while a message waits to be read"])(
+  "the ack of a handle arrives before the parent is back in the event loop: %s",
+  async when => {
+    using dir = tempDir("ipc-handle-early-ack", {
+      "parent.js": `
+const { fork } = require('node:child_process');
+const fs = require('node:fs');
+const server = require('node:net').createServer();
+const seen = [];
+function finish(child) {
+  console.log(JSON.stringify(seen.sort()));
+  child.kill();
+  process.exit(0);
+}
+function blockUntil(file) {
+  const deadline = Date.now() + 30_000;
+  while (!fs.existsSync(file)) {
+    if (Date.now() > deadline) throw new Error('no ' + file);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+  }
+}
+function send(child) {
+  child.send('server', server, () => seen.push('callback'));
+  child.send('next');
+  blockUntil('acked');
+  // Nothing is reported if the ack is lost.
+  setTimeout(finish, 10_000, child);
+}
+server.listen(0, '127.0.0.1', () => {
+  const child = fork('child.js');
+  child.on('message', m => {
+    if (m === 'ready' && process.argv[2] === 'in a message listener') send(child);
+    else if (m === 'ready')
+      setImmediate(() => {
+        fs.writeFileSync('go', '');
+        blockUntil('sent');
+        send(child);
+      });
+    else if (m !== 'unprompted') seen.push(m);
+    if (m === 'got next') setImmediate(finish, child);
+  });
+});
+`,
+      "child.js": `
+const fs = require('node:fs');
+process.on('message', (m, handle) => {
+  handle?.close();
+  // The ack was queued before this listener ran.
+  process.send('got ' + m, () => fs.writeFileSync('acked', ''));
+});
+const poll = setInterval(() => {
+  if (!fs.existsSync('go')) return;
+  clearInterval(poll);
+  process.send('unprompted', () => fs.writeFileSync('sent', ''));
+}, 1);
+process.on('disconnect', () => process.exit(0));
+process.send('ready');
+`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "parent.js", when],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: `["callback","got next","got server"]`,
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  30_000,
+);
+
 describe.skipIf(isWindows)("process.send(message, handle)", () => {
   test.concurrent("bun parent -> bun child: net.Server handle and message both arrive", async () => {
     using dir = tempDir("ipc-handle-bun-bun", {

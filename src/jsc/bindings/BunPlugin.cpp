@@ -7836,6 +7836,10 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__didBeginTestFile(Zig::GlobalObje
 
 extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoModuleMocksOfTestFile(Zig::GlobalObject* globalObject, bool nextLoadSharesModules)
 {
+#if ENABLE(AOT)
+    if (nextLoadSharesModules && globalObject->vm().hasCompiledCode())
+        JSC::AOT::tellOfFilesRunAgainBehindUnmock(globalObject);
+#endif
     auto& plugins = globalObject->onLoadPlugins;
     plugins.testFile++;
 #if ENABLE(AOT)
@@ -8113,10 +8117,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     evict.isEndOfTestFile = plugins.hasVirtualModules();
     evictModulesAndTheirImporters(globalObject, WTF::move(evict));
 #if ENABLE(AOT)
-    if (globalObject->vm().hasCompiledCode()) {
+    if (globalObject->vm().hasCompiledCode())
         JSC::AOT::forgetRequirersBehindMocks(globalObject);
-        JSC::AOT::tellOfFilesRunAgainBehindUnmock(globalObject);
-    }
 #endif
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();

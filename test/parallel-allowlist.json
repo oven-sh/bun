@@ -1307,6 +1307,7 @@
     "aot/the-marking-version-wraps.test.ts",
     "aot/the-table-of-section-headers-has-room-on-windows.test.ts",
     "aot/under-zombie-mode-a-sweep-overwrites-dead-cells.test.ts",
+    "aot/the-promise-that-ranks-module-mocks-again-outlives-a-collection.test.ts",
     "aot/ways-to-start-an-executable.test.ts",
     "aot/fixed-runs.test.ts",
     "aot/a-hardened-build-runs-no-compiled-code-out-of-another-file.test.ts",

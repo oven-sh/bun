@@ -1,4 +1,4 @@
-//! On Windows: `RUSTFLAGS=-Clink-arg=/FORCE:UNRESOLVED cargo test -p bun_iocp --lib`
+//! On Windows: `bun run rust:test`
 
 use core::cell::{Cell, RefCell};
 use core::ptr::{self, NonNull};
@@ -389,8 +389,6 @@ fn wait_delay_and_completer_requests_complete() {
     drop(Request::wait(&port, event.as_handle(), record("dropped")).unwrap());
     drop(Request::delay(&port, Duration::ZERO, record("dropped")));
     let _signal = Request::wait(&port, event.as_handle(), record("signal")).unwrap();
-    let _long_delay = Request::delay(&port, Duration::from_millis(60), record("long delay"));
-    let _short_delay = Request::delay(&port, Duration::from_millis(30), record("short delay"));
     let on_result = record("result");
     let (_request, completer) = Request::with_completer(&port, move |value: u8| {
         assert_eq!(value, 7);
@@ -400,6 +398,8 @@ fn wait_delay_and_completer_requests_complete() {
     drop(dropped_request);
     w::set_event(&event);
     run_until(&port, || log.borrow().len() == 1);
+    let _long_delay = Request::delay(&port, Duration::from_millis(60), record("long delay"));
+    let _short_delay = Request::delay(&port, Duration::from_millis(30), record("short delay"));
     blocking::spawn(move || {
         orphaned_completer.complete(());
         completer.complete(7);

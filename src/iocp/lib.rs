@@ -6,6 +6,8 @@ mod afd;
 pub mod blocking;
 #[cfg(test)]
 mod faults;
+#[cfg(test)]
+mod native_test_shims;
 mod notifier;
 mod port;
 mod read_to_end;

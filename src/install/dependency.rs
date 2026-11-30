@@ -77,13 +77,6 @@ pub trait DependencyExt {
         log: impl Into<Option<&'a mut bun_ast::Log>>,
         package_manager: impl Into<Option<&'b mut PackageManager>>,
     ) -> Option<Version>;
-    fn count_with_different_buffers<SB: StringBuilderLike>(
-        &self,
-        name_buf: &[u8],
-        version_buf: &[u8],
-        builder: &mut SB,
-    );
-    fn count<SB: StringBuilderLike>(&self, buf: &[u8], builder: &mut SB);
     fn clone_in<SB: StringBuilderLike, PM: NpmAliasRegistry>(
         &self,
         package_manager: &mut PM,
@@ -159,23 +152,6 @@ impl DependencyExt for Dependency {
             log,
             package_manager,
         )
-    }
-
-    fn count_with_different_buffers<SB: StringBuilderLike>(
-        &self,
-        name_buf: &[u8],
-        version_buf: &[u8],
-        builder: &mut SB,
-    ) {
-        builder.count(self.name.slice(name_buf));
-        builder.count(self.version.literal.slice(version_buf));
-        if let Some((path, _)) = path_unlike_literal(&self.version, version_buf) {
-            builder.count(path.slice(version_buf));
-        }
-    }
-
-    fn count<SB: StringBuilderLike>(&self, buf: &[u8], builder: &mut SB) {
-        self.count_with_different_buffers(buf, buf, builder);
     }
 
     /// Named `clone_in` so it doesn't shadow
@@ -274,7 +250,7 @@ impl DependencyExt for Dependency {
 }
 
 // Uses the `bun_semver::StringBuilder` trait
-// (count / append<T> / append_string). The only extra method needed here is
+// (append<T> / append_string). The only extra method needed here is
 // access to the FULL backing buffer, which is intentionally NOT on the base trait since
 // `semver_string::Builder`'s isolated Box<[u8]> would be wrong for callers
 // that need the lockfile's full string_bytes.

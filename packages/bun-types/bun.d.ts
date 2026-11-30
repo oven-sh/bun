@@ -3322,11 +3322,11 @@ declare module "bun" {
      *
      * Each `import()` also adds a `<link rel="stylesheet">` for the CSS that
      * its target imports, the first time it runs. It loads the module when
-     * the stylesheet has loaded, and rejects if the stylesheet fails to load.
-     * That CSS is not in the entrypoint's CSS file, unless the entrypoint
-     * imports it too. The links have the `crossorigin`
-     * attribute, and the nonce of the page's `<meta property="csp-nonce">` tag
-     * if there is one. With `false`, the entrypoint's CSS file holds the CSS
+     * the stylesheet has loaded or failed to load. That CSS is not in the
+     * entrypoint's CSS file, unless the entrypoint imports it too. The links
+     * have the `crossorigin` attribute, and the nonce of the page's
+     * `<meta property="csp-nonce">` tag or of its first script, link or style
+     * element with a nonce. With `false`, the entrypoint's CSS file holds the CSS
      * behind every `import()` and nothing loads CSS at runtime.
      *
      * @default true

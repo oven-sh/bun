@@ -5227,7 +5227,8 @@ describe("bundler", () => {
         const links = [];
         globalThis.document = {
           createElement: tag => ({ tag }),
-          querySelector: sel => (sel === "meta[property=csp-nonce]" ? { nonce: "abc123" } : null),
+          // no <meta property="csp-nonce">: the nonce of the page's own script
+          querySelector: sel => (sel.split(",").includes("script[nonce]") ? { nonce: "abc123" } : null),
           head: {
             appendChild: link => {
               links.push([link.rel, link.nonce, link.crossOrigin]);
@@ -5331,15 +5332,19 @@ describe("bundler", () => {
     },
     run: { file: "/test.js", stdout: `a ["shared+a"]\nb ["b"]\na again []` },
   });
-  // An import() of an HTML file does not load that page's style sheets.
+  // An import() of an HTML file does not load that page's style sheets. That
+  // page registers no chunk graph, so its own sheet keeps the CSS behind the
+  // import() in its script.
   itBundled("splitting/LazyCSSLeavesImportedHTMLPageAlone", {
     files: {
       "/entry.js": `import "./entry.css"; export const go = () => import("./page.html");`,
       "/entry.css": `.entry { color: red; }`,
       "/page.html": `<!doctype html><html><head><link rel="stylesheet" href="./page.css"></head><body><script type="module" src="./page.js"></script></body></html>`,
-      "/page.js": `import "./more.css"; console.log("page");`,
+      "/page.js": `import "./more.css"; globalThis.nav = () => import("./lazy.js");`,
+      "/lazy.js": `import "./lazy.css"; export default "lazy";`,
       "/page.css": `.page { color: red; }`,
       "/more.css": `.more { color: red; }`,
+      "/lazy.css": `.lazy { color: red; }`,
     },
     entryPoints: ["/entry.js"],
     splitting: true,
@@ -5350,7 +5355,7 @@ describe("bundler", () => {
         ...api.readFile("/out/page.html").matchAll(/<link rel="stylesheet" crossorigin href="([^"]+)">/g),
       ];
       expect(sheets).toHaveLength(1);
-      expect(cssFilesIn(api)).toEqual(["entry", "page+more"]);
+      expect(cssFilesIn(api)).toEqual(["entry", "page+more+lazy"]);
       // a style sheet in the chunk graph is a bare path
       expect(api.readFile("/out/entry.js")).toMatch(/\["\.\/page\.html"\]/);
     },
@@ -5406,9 +5411,10 @@ describe("bundler", () => {
       { file: "/no-document.js", stdout: "styled" },
     ],
   });
-  // A style sheet that fails to load rejects the import(). The next import()
+  // A style sheet that fails to load does not fail the import(): the module
+  // runs, as it does when a page's own style sheet fails. The next import()
   // links the sheet again.
-  itBundled("splitting/LazyCSSImportRejectsWhenStyleSheetFails", {
+  itBundled("splitting/LazyCSSImportLoadsWhenStyleSheetFails", {
     files: {
       "/entry.js": `export const nav = () => import("./lazy.js");`,
       "/lazy.js": `import "./lazy.css"; events.push("lazy.js"); export default "lazy";`,
@@ -5432,17 +5438,19 @@ describe("bundler", () => {
             appendChild: link => {
               if (link.rel !== "stylesheet") return;
               const fails = sheets++ === 0;
+              events.push(fails ? "sheet fails" : "sheet loads");
               queueMicrotask(() => (fails ? link.onerror() : link.onload()));
             },
           },
         };
         const { nav } = await import("./out/entry.js");
-        const error = await nav().then(() => "loaded", error => error.message.replace(/file:.*\\//, "").replace(/-\\w+\\.css/, ".css"));
-        events.push(error);
-        console.log((await nav()).default, sheets, JSON.stringify(events));
+        events.push((await nav()).default);
+        events.push((await nav()).default);
+        await nav();
+        console.log(sheets, JSON.stringify(events));
       `,
     },
-    run: { file: "/test.js", stdout: `lazy 2 ["Failed to load lazy.css","lazy.js"]` },
+    run: { file: "/test.js", stdout: `2 ["sheet fails","lazy.js","lazy","sheet loads","lazy"]` },
   });
   // a.css is the name of the sheets that only a.js brings, so the file that
   // a.js and b.js share gets another name, also without [hash].

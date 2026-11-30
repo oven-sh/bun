@@ -282,11 +282,12 @@ pub(crate) fn compute_chunks<'a>(
             // discovered in JS source order, where JS source order is arbitrary but
             // consistent for dynamic imports. Then we run the CSS import order
             // algorithm to determine the final CSS file order for the chunk.
+            // An HTML file that is an `import()` target is a page that registers no chunk graph: its sheet keeps everything.
             let css_source_indices = find_imported_css_files_in_js_order(
                 this,
                 temp,
                 Index::init(source_index),
-                lazy_css,
+                lazy_css && !(is_import_target && has_html_chunk),
             );
             // Otherwise only an `import()` loads it, and `compute_lazy_css_chunks` makes its CSS chunks.
             let page = !(lazy_css && is_import_target && !has_html_chunk);

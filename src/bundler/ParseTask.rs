@@ -415,7 +415,7 @@ export var __require = /* @__PURE__ */ (x =>
 // imports — and each split `import()` of chunk `id` first `__preload`s it:
 // a `<link rel=modulepreload>` for every chunk it statically imports, so the
 // whole graph downloads in parallel instead of one module depth per round trip.
-// `__preloadCss` / `__chunksCss` are the two for a bundle with style sheets: a bare-path node is a sheet to link, `~i` in the entry's node says the page's own sheet holds sheet `i`, and an `import()` that waits for its sheets passes itself as `load`.
+// `__preloadCss` / `__chunksCss` are the two for a bundle with style sheets: a bare-path node is a sheet to link, `~i` in the entry's node says the page's own sheet holds sheet `i`, and an `import()` that waits for its sheets to load or fail passes itself as `load`.
 // Globals go through `globalThis` so bundling does not reserve their names.
 const RUNTIME_PRELOAD_BROWSER: &str = "
 var __chunkGraphs, __chunkSeen, __chunkNonce;
@@ -445,11 +445,11 @@ export var __chunks = (base, ids, nodes, entry) => {
 };
 var __chunkLater;
 var __chunkLoaded = (g, link, id) =>
-  new g.Promise((resolve, reject) => {
+  new g.Promise(resolve => {
     link.onload = resolve;
     link.onerror = () => {
       delete __chunkSeen[id];
-      reject(new g.Error('Failed to load ' + link.href));
+      resolve();
     };
   });
 export var __preloadCss = (id, seenOnly, load) => {
@@ -469,7 +469,7 @@ export var __preloadCss = (id, seenOnly, load) => {
             else if (seenOnly) __chunkSeen[ids[~head]] = 1;
         if (!link && !seenOnly && (css || load || j !== id) && (head = d && d.head)) {
           if (__chunkNonce === void 0)
-            __chunkNonce = ((k = d.querySelector('meta[property=csp-nonce]')) && (k.nonce || k.getAttribute('nonce'))) || '';
+            __chunkNonce = ((k = d.querySelector('meta[property=csp-nonce],script[nonce],link[nonce],style[nonce]')) && (k.nonce || k.getAttribute('nonce'))) || '';
           link = d.createElement('link');
           link.rel = css ? 'stylesheet' : 'modulepreload';
           link.crossOrigin = '';

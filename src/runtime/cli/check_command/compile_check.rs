@@ -157,15 +157,15 @@ fn report_compile_check(
     }
     let _ = Output::writer().write_all(&out);
     if log.errors > 0 {
-        let mut note = Vec::new();
+        let mut closing = Vec::new();
         format::write_stopped_note(
-            &mut note,
+            &mut closing,
             checked_files.stopped_before() as usize,
             Output::enable_ansi_colors_stderr(),
         );
-        let _ = Output::error_writer().write_all(&note);
-        let files_checked = checked_files.type_checked();
-        bun_core::pretty_errorln!("{}", BStr::new(&errors_line(log, files_checked)));
+        closing.extend_from_slice(&errors_line(log, checked_files.type_checked()));
+        closing.push(b'\n');
+        let _ = Output::error_writer().write_all(&closing);
     } else if let Some(outcome) = &outcome {
         let clean_files = checked_files.type_checked().unwrap_or(0);
         let files = format::plural(clean_files as usize, b"file", b"files");

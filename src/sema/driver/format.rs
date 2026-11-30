@@ -715,7 +715,6 @@ pub fn write_slowest_files(out: &mut Vec<u8>, report: &Report, style: &Style) {
     }
 }
 
-/// Warnings, notes, the error count, then a per-file error count for every file.
 /// The line above the last one, where errors kept the check from the types of `files_not_checked` files.
 pub fn write_stopped_note(out: &mut Vec<u8>, files_not_checked: usize, color: bool) {
     if files_not_checked > 0 {
@@ -728,6 +727,7 @@ pub fn write_stopped_note(out: &mut Vec<u8>, files_not_checked: usize, color: bo
     }
 }
 
+/// Warnings, notes, the error count, then a per-file error count for every file.
 pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
     let in_files =
         (report.diagnostics.iter()).filter(|d| d.category == Category::Error && !d.path.is_empty());

@@ -2,6 +2,9 @@
 // destructuring. What one operation cached about the key ("absent") must not answer for another, which throws, walks
 // the prototype chain or calls a trap. `AOT_FUZZ_ONE_KEY_WITHOUT=has,hasNot` leaves operations out, for a build that
 // predates a fix.
+//
+// A call under the key "toString" may answer with the text of a function or a class. That text is the source's in a
+// compiled program and the transpiler's in plain Bun, so it is printed without its white space.
 import type { Random } from "./random";
 
 const keys: Record<string, string> = {
@@ -163,7 +166,7 @@ export function generate(random: Random, typed = false): string {
     `const late = (text${typed ? ": string" : ""}) => String(Date.now() > 0 ? text : "");`,
     `function thinned(record${any}) {\n  delete record.b;\n  delete record.a;\n  return record;\n}`,
     `function walked(key${any}, value${any}) {\n  let found = 0;\n  for (const name in value) if (name === key) found++;\n  return found;\n}`,
-    `function show(value${any})${typed ? ": string" : ""} {\n  if (typeof value === "function") return "function";\n  if (typeof value === "symbol") return "symbol";\n  if (typeof value === "bigint") return value + "n";\n  if (typeof value === "string") return JSON.stringify(value);\n  if (value === null || typeof value !== "object") return Object.is(value, -0) ? "-0" : String(value);\n  return Array.isArray(value) ? "list" : "object";\n}`,
+    `function show(value${any})${typed ? ": string" : ""} {\n  if (typeof value === "function") return "function";\n  if (typeof value === "symbol") return "symbol";\n  if (typeof value === "bigint") return value + "n";\n  if (typeof value === "string") return JSON.stringify(/^(?:class|function)\\b/.test(value) ? value.replace(/\\s+/g, "") : value);\n  if (value === null || typeof value !== "object") return Object.is(value, -0) ? "-0" : String(value);\n  return Array.isArray(value) ? "list" : "object";\n}`,
     `const keys${typed ? ": (() => any)[]" : ""} = [${chosenKeys.map(name => `() => (${keys[name]})`).join(", ")}];`,
     `const values${typed ? ": ((key: any) => any)[]" : ""} = [${chosenValues.map(name => `(key${any}) => (${values[name]})`).join(", ")}];`,
   ];

@@ -1088,7 +1088,7 @@ export const refusalInOneWording = (text: string) =>
     " because built-in objects are read-only",
   );
 
-export function compare(runner: Pick<Runner, "name">, program: Program, plain: Run, compiled: Compiled): Verdict {
+export function compare(runner: Runner, program: Program, plain: Run, compiled: Compiled): Verdict {
   const failure = (kind: FindingKind, detail: string, signature = detail): Failure => ({ kind, detail, signature });
   const { build, run } = compiled;
   const said = build.stderr + "\n" + build.stdout;

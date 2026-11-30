@@ -15,6 +15,7 @@
 //   where a source says so, an executable built without the compiler is a second reference
 //   a miscompilation that is planted ends in findings/ with what it goes away without, in fuzz() and in run.ts as it is started by hand
 //   where plain Bun gives up on a regular expression, an executable may give up too or find the match, and nothing else
+//   a program of one-key-all-operations prints the text of a function or a class without its white space, which is the source's in an executable and the transpiler's in plain Bun
 //   a program over which TypeScript takes too long is skipped, and the fuzzer's one thread goes on meanwhile
 //   a fault of the fuzzer itself is written down and counted, costs no finding where it can be helped, and is the exit code of run.ts
 import { expect, test as one } from "bun:test";
@@ -24,6 +25,7 @@ import { join } from "path";
 import { withAnotherCall } from "./fuzz/another-call-of-what-the-program-holds";
 import { withFourCallers } from "./fuzz/four-callers";
 import { fuzz } from "./fuzz/fuzzer";
+import { generate as oneKeyAllOperations } from "./fuzz/one-key-all-operations";
 import { withOwnCopies } from "./fuzz/own-copies";
 import { Random } from "./fuzz/random";
 import { reduceFiles, type Whole } from "./fuzz/reduce";
@@ -363,6 +365,31 @@ test("where plain Bun gives up on a regular expression, only an executable that 
   expect(pastTheLimitOfSteps(gaveUp, "0: test true\n1: replaceAll 3, and the language says 2\n")).toBeUndefined();
   expect(pastTheLimitOfSteps(gaveUp, "0: test false, and the language says true\n1: replaceAll 2\n")).toBeUndefined();
 });
+
+test.each([false, true])(
+  "one-key-all-operations prints the text of a function or a class without its white space: typed %p",
+  typed => {
+    const helper = /^function show\(.*\n(?:  .*\n)*\}$/m.exec(oneKeyAllOperations(new Random(1), typed))![0];
+    const show = new Function(`${helper.replace("(value: any): string", "(value)")}\nreturn show;`)();
+    expect(
+      [
+        "class {\n    static [key] = 1;\n  }",
+        "class { static [key] = 1; }",
+        "function() {\n    return 1;\n  }",
+        "function() { return 1; }",
+        "classes are  kept\nas they are",
+        "[object Object]",
+      ].map(text => show(text)),
+    ).toEqual([
+      '"class{static[key]=1;}"',
+      '"class{static[key]=1;}"',
+      '"function(){return1;}"',
+      '"function(){return1;}"',
+      '"classes are  kept\\nas they are"',
+      '"[object Object]"',
+    ]);
+  },
+);
 
 unless(isWindows)(
   "TypeScript is asked in a thread of its own, and not for ever",

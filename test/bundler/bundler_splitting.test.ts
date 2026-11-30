@@ -4772,6 +4772,634 @@ describe("bundler", () => {
     },
     run: { file: "/test.js", stdout: `["abc123"]` },
   });
+  // Browser ESM: `__preload` also links the style sheets of the chunk that a
+  // split `import()` loads, so the entry point's sheet holds only what the
+  // entry point imports statically. Each sheet prints as the class names in it
+  // (a CSS module's without the hash).
+  const lazyCssShim = /* js */ `
+    const { readFileSync } = await import("node:fs");
+    globalThis.links = [];
+    globalThis.document = {
+      createElement: tag => ({ tag }),
+      querySelector: () => null,
+      head: {
+        appendChild: link => {
+          if (link.rel !== "stylesheet") return;
+          if (link.crossOrigin !== "") throw new Error("crossOrigin " + link.crossOrigin);
+          links.push([...readFileSync(new URL(link.href), "utf8").matchAll(/\\.([a-z0-9]+)\\w* ?\\{/g)].map(m => m[1]).join("+"));
+        },
+      },
+    };
+    globalThis.linked = () => JSON.stringify(links.splice(0));
+  `;
+  // The class names in each emitted .css file.
+  const cssFilesIn = (api: BundlerTestBundleAPI) =>
+    readdirSync(api.outdir, { recursive: true })
+      .map(String)
+      .filter(f => f.endsWith(".css"))
+      .map(f => [...api.readFile("/out/" + f).matchAll(/\.([a-z0-9]+)\w* ?\{/g)].map(m => m[1]).join("+"))
+      .sort();
+  // https://github.com/oven-sh/bun/issues/49750
+  itBundled("splitting/LazyCSSLoadsWithImportFromHTMLEntry", {
+    files: {
+      "/index.html": `<!doctype html><html><head></head><body><script type="module" src="./main.ts"></script></body></html>`,
+      "/main.ts": /* ts */ `
+        import "./base.css";
+        const mods = { a: () => import("./a.ts"), b: () => import("./b.ts") };
+        globalThis.load = name => mods[name]();
+      `,
+      "/a.ts": `import "./a.css"; export const a = 1;`,
+      "/b.ts": `import "./b.css"; export const b = 1;`,
+      "/base.css": `.base { color: red; }`,
+      "/a.css": `.a { color: blue; }`,
+      "/b.css": `.b { color: green; }`,
+    },
+    entryPoints: ["/index.html"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const html = readFileSync(new URL("./out/index.html", import.meta.url), "utf8");
+        await import("./out/" + html.match(/<script type="module" crossorigin src="\\.\\/([^"]+)">/)[1]);
+        console.log("page", linked());
+        await load("a");
+        console.log("a", linked());
+        await load("b");
+        console.log("b", linked());
+        await load("a");
+        console.log("a again", linked());
+      `,
+    },
+    onAfterBundle(api) {
+      const sheets = [
+        ...api.readFile("/out/index.html").matchAll(/<link rel="stylesheet" crossorigin href="([^"]+)">/g),
+      ];
+      expect(sheets).toHaveLength(1);
+      const sheet = api.readFile("/out/" + sheets[0][1]);
+      expect(sheet).toContain(".base");
+      expect(sheet).not.toContain(".a {");
+      expect(sheet).not.toContain(".b {");
+      expect(cssFilesIn(api)).toEqual(["a", "b", "base"]);
+    },
+    run: { file: "/test.js", stdout: `page []\na ["a"]\nb ["b"]\na again []` },
+  });
+  // A sheet the entry point imports too stays in the entry point's sheet only. A
+  // sheet two lazy chunks share is a file of its own, linked by whichever loads
+  // first, before that chunk's own sheet.
+  for (const minify of [false, true]) {
+    itBundled("splitting/LazyCSSSharedBetweenLazyChunks" + (minify ? "Minified" : ""), {
+      files: {
+        "/entry.js": /* js */ `
+        import "./base.css";
+        import "./both.css";
+        export const nav = name => (name === "a" ? import("./a.js") : import("./b.js"));
+      `,
+        "/a.js": `import "./both.css"; import "./shared.css"; import "./a.css"; export default "a";`,
+        "/b.js": `import "./both.css"; import "./shared.css"; import "./b.css"; export default "b";`,
+        "/base.css": `.base { color: red; }`,
+        "/both.css": `.both { color: red; }`,
+        "/shared.css": `.shared { color: red; }`,
+        "/a.css": `.a { color: red; }`,
+        "/b.css": `.b { color: red; }`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      outdir: "/out",
+      target: "browser",
+      minifySyntax: minify,
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      metafile: true,
+      runtimeFiles: {
+        "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/entry.js");
+        console.log("page", linked());
+        const pending = nav("a");
+        console.log("a", linked(), (await pending).default);
+        await nav("b");
+        console.log("b", linked());
+        await nav("a");
+        console.log("a again", linked());
+      `,
+        "/no-document.js": /* js */ `
+        const { nav } = await import("./out/entry.js");
+        console.log((await nav("a")).default, (await nav("b")).default);
+      `,
+      },
+      onAfterBundle(api) {
+        expect(cssFilesIn(api)).toEqual(["a", "b", "base+both", "shared"]);
+        // `cssBundle` of a lazy chunk is the file that only that chunk loads.
+        const { outputs } = JSON.parse(api.readFile("/metafile.json"));
+        const bundles = Object.fromEntries(
+          Object.entries<any>(outputs)
+            .filter(([, output]) => output.cssBundle)
+            .map(([path, output]) => [
+              path.replace(/^(?:.*\/)?(\w+?)(?:-\w+)?\.js$/, "$1"),
+              api.readFile("/out/" + output.cssBundle).match(/\.(\w+) ?\{/)![1],
+            ]),
+        );
+        expect(bundles).toEqual({ entry: "base", a: "a", b: "b" });
+      },
+      run: [
+        { file: "/test.js", stdout: `page []\na ["shared","a"] a\nb ["b"]\na again []` },
+        { file: "/no-document.js", stdout: "a b" },
+      ],
+    });
+  }
+  // A sheet a lazy chunk shares with the lazy chunk that imports it loads with
+  // the outer one; the inner `import()` links only what is new.
+  itBundled("splitting/LazyCSSNestedImports", {
+    files: {
+      "/entry.js": `export const nav = () => import("./level1.js");`,
+      "/level1.js": /* js */ `
+        import "./level1.css";
+        import "./common.css";
+        export const next = () => import("./level2.js");
+      `,
+      "/level2.js": `import "./common.css"; import "./level2.css"; export default "level2";`,
+      "/level1.css": `.level1 { color: red; }`,
+      "/level2.css": `.level2 { color: red; }`,
+      "/common.css": `.common { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/entry.js");
+        const { next } = await nav();
+        console.log("level1", linked());
+        console.log((await next()).default, linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["level1+common", "level2"]);
+    },
+    run: { file: "/test.js", stdout: `level1 ["level1+common"]\nlevel2 ["level2"]` },
+  });
+  // A page whose own sheet holds a sheet does not link it again; a page whose
+  // entry point does not import it links it with the lazy chunk.
+  itBundled("splitting/LazyCSSAlreadyInThePageSheet", {
+    files: {
+      "/plain.js": `export const nav = () => import("./lazy.js");`,
+      "/styled.js": `import "./theme.css"; import "./shared.css"; export const nav = () => import("./lazy.js");`,
+      // Its sheet is the file the lazy chunk links on the plain page.
+      "/same.js": `import "./shared.css"; export const nav = () => import("./lazy.js");`,
+      "/lazy.js": `import "./shared.css"; import "./lazy.css"; export default "lazy";`,
+      "/theme.css": `.theme { color: red; }`,
+      "/shared.css": `.shared { color: red; }`,
+      "/lazy.css": `.lazy { color: red; }`,
+    },
+    entryPoints: ["/plain.js", "/styled.js", "/same.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/" + process.argv[2] + ".js");
+        console.log((await nav()).default, linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["lazy", "shared", "theme+shared"]);
+      expect(api.readFile("/out/same.css")).toContain(".shared {");
+    },
+    run: [
+      { file: "/test.js", args: ["plain"], stdout: `lazy ["shared","lazy"]` },
+      { file: "/test.js", args: ["styled"], stdout: `lazy ["lazy"]` },
+      { file: "/test.js", args: ["same"], stdout: `lazy ["lazy"]` },
+    ],
+  });
+  // import() of a user entry point links that entry point's own sheet, and
+  // import() of a style sheet links the sheet.
+  itBundled("splitting/LazyCSSOfImportedUserEntryAndOfImportedSheet", {
+    files: {
+      "/a.js": /* js */ `
+        import "./a.css";
+        export const b = () => import("./b.js");
+        export const sheet = () => import("./sheet.css");
+      `,
+      "/b.js": `import "./b.css"; export default "b";`,
+      // Its own sheet holds the sheet that it imports with import() too.
+      "/c.js": `import "./sheet.css"; export const sheet = () => import("./sheet.css");`,
+      "/a.css": `.a { color: red; }`,
+      "/b.css": `.b { color: red; }`,
+      "/sheet.css": `.sheet { color: red; }`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const a = await import("./out/a.js");
+        console.log("page", linked());
+        console.log((await a.b()).default, linked());
+        await a.sheet();
+        console.log("sheet", linked());
+      `,
+      "/entry-b.js": /* js */ `
+        ${lazyCssShim}
+        await import("./out/b.js");
+        console.log("page", linked());
+      `,
+      "/entry-c.js": /* js */ `
+        ${lazyCssShim}
+        const c = await import("./out/c.js");
+        await c.sheet();
+        console.log("sheet", linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(api.readFile("/out/a.css")).not.toMatch(/\.(b|sheet) \{/);
+      expect(cssFilesIn(api)).toEqual(["a", "b", "sheet", "sheet"]);
+    },
+    run: [
+      { file: "/test.js", stdout: `page []\nb ["b"]\nsheet ["sheet"]` },
+      { file: "/entry-b.js", stdout: "page []" },
+      { file: "/entry-c.js", stdout: "sheet []" },
+    ],
+  });
+  // A user entry point that an import() loads has two roles: its own page links
+  // its whole sheet, and through the import() it brings only what the page lacks.
+  itBundled("splitting/LazyCSSOfImportedUserEntrySharesSheetWithPage", {
+    files: {
+      "/a.js": `import "./base.css"; import "./a.css"; export const b = () => import("./b.js");`,
+      "/b.js": `import "./base.css"; import "./b.css"; export const a = () => import("./a.js");`,
+      "/base.css": `.base { color: red; }`,
+      "/a.css": `.a { color: red; }`,
+      "/b.css": `.b { color: red; }`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const page = await import("./out/" + process.argv[2] + ".js");
+        console.log("page", linked());
+        await (page.a ?? page.b)();
+        console.log("other", linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["a", "b", "base", "base+a", "base+b"]);
+    },
+    run: [
+      { file: "/test.js", args: ["a"], stdout: `page []\nother ["b"]` },
+      { file: "/test.js", args: ["b"], stdout: `page []\nother ["a"]` },
+    ],
+  });
+  // The import() runs while a chunk that the entry point imports is evaluated,
+  // before the entry point's own code registers the chunk graph.
+  itBundled("splitting/LazyCSSOfImportThatRunsBeforeTheEntryPoint", {
+    files: {
+      "/one.js": `import "./shared.js"; console.log("one");`,
+      "/two.js": `import "./early.css"; import "./shared.js"; console.log("two");`,
+      "/shared.js": `globalThis.early = import("./early.js");`,
+      "/early.js": `import "./early.css"; export default "early";`,
+      "/early.css": `.early { color: red; }`,
+    },
+    entryPoints: ["/one.js", "/two.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        await import("./out/" + process.argv[2] + ".js");
+        console.log((await early).default, linked());
+      `,
+    },
+    run: [
+      { file: "/test.js", args: ["one"], stdout: `one\nearly ["early"]` },
+      { file: "/test.js", args: ["two"], stdout: `two\nearly []` },
+    ],
+  });
+  // about.js cannot load lazy.js, so the sheets it shares with lazy.js do not
+  // get a file of their own.
+  itBundled("splitting/LazyCSSIsNotSplitByEntryPointsThatCannotLoadIt", {
+    files: {
+      "/app.js": `import "./button.css"; export const nav = () => import("./lazy.js");`,
+      "/about.js": `import "./button.css"; import "./card.css";`,
+      "/lazy.js": `import "./button.css"; import "./card.css"; import "./lazy.css"; export default "lazy";`,
+      "/button.css": `.button { color: red; }`,
+      "/card.css": `.card { color: red; }`,
+      "/lazy.css": `.lazy { color: red; }`,
+    },
+    entryPoints: ["/app.js", "/about.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/app.js");
+        console.log((await nav()).default, linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["button", "button+card", "card+lazy"]);
+    },
+    run: { file: "/test.js", stdout: `lazy ["card+lazy"]` },
+  });
+  // A CSS module that a lazy sheet composes from is a sheet the lazy chunk
+  // brings: the page has it, so the lazy file does not repeat it. An "@import"
+  // is evaluated where it stands, so the lazy file repeats reset.css.
+  itBundled("splitting/LazyCSSComposesAndAtImportOfSheetsThePageHas", {
+    files: {
+      "/entry.js": /* js */ `
+        import base from "./base.module.css";
+        import "./entry.css";
+        globalThis.box = base.box;
+        export const nav = () => import("./lazy.js");
+      `,
+      "/lazy.js": `import styles from "./lazy.module.css"; import "./lazy.css"; export default styles.title;`,
+      "/base.module.css": `.box { padding: 1px; }`,
+      "/lazy.module.css": `.title { composes: box from "./base.module.css"; margin: 1px; }`,
+      "/reset.css": `.reset { color: red; }`,
+      "/entry.css": `@import "./reset.css";\n.entry { color: red; }`,
+      "/lazy.css": `@import "./reset.css";\n.lazy { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/entry.js");
+        console.log((await nav()).default.split(" ").map(name => name.replace(/_.*/, "")).join(" "), linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["box+reset+entry", "title+reset+lazy"]);
+    },
+    run: { file: "/test.js", stdout: `box title ["title+reset+lazy"]` },
+  });
+  // shared.css can be on the page before a.js loads, so the sheets only a.js
+  // brings always follow it, also the one a.js imports first.
+  for (const chunkNaming of [undefined, "[name].[ext]"]) {
+    itBundled("splitting/LazyCSSOwnSheetsFollowSharedSheets" + (chunkNaming ? "HashlessNames" : ""), {
+      files: {
+        "/entry.js": `export const nav = name => (name === "a" ? import("./a.js") : import("./b.js"));`,
+        "/a.js": `import "./a1.css"; import "./shared.css"; import "./a2.css"; export default "a";`,
+        "/b.js": `import "./shared.css"; import "./b.css"; export default "b";`,
+        "/shared.css": `.shared { color: red; }`,
+        "/a1.css": `.a1 { color: red; }`,
+        "/a2.css": `.a2 { color: red; }`,
+        "/b.css": `.b { color: red; }`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      outdir: "/out",
+      target: "browser",
+      chunkNaming,
+      runtimeFiles: {
+        "/test.js": /* js */ `
+          ${lazyCssShim}
+          const { nav } = await import("./out/entry.js");
+          for (const name of process.argv.slice(2)) {
+            await nav(name);
+            console.log(name, linked());
+          }
+        `,
+      },
+      onAfterBundle(api) {
+        expect(cssFilesIn(api)).toEqual(["a1+a2", "b", "shared"]);
+        if (chunkNaming) {
+          expect(readdirSync(api.outdir).sort()).toEqual(["a.css", "a.js", "b.css", "b.js", "entry.js", "shared.css"]);
+        }
+      },
+      run: [
+        { file: "/test.js", args: ["a", "b"], stdout: `a ["shared","a1+a2"]\nb ["b"]` },
+        { file: "/test.js", args: ["b", "a"], stdout: `b ["shared","b"]\na ["a1+a2"]` },
+      ],
+    });
+  }
+  // c.css is in the entry point's sheet where the entry point's static imports
+  // reach it, not where the import() in w.js reached it first.
+  for (const modulePreload of [true, false]) {
+    itBundled("splitting/LazyCSSEntrySheetFollowsStaticImports" + (modulePreload ? "" : "ModulePreloadOff"), {
+      files: {
+        "/entry.js": `import "./w.js"; import "./b.css"; import "./c.css";`,
+        "/w.js": `globalThis.nav = () => import("./lazy.js");`,
+        "/lazy.js": `import "./c.css"; import "./lazy.css"; export default "lazy";`,
+        "/b.css": `.b { color: red; }`,
+        "/c.css": `.c { color: red; }`,
+        "/lazy.css": `.lazy { color: red; }`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      outdir: "/out",
+      target: "browser",
+      modulePreload,
+      onAfterBundle(api) {
+        const sheets = [...api.readFile("/out/entry.css").matchAll(/\.(\w+) \{/g)].map(m => m[1]);
+        expect(sheets).toEqual(modulePreload ? ["b", "c"] : ["c", "lazy", "b"]);
+      },
+    });
+  }
+  itBundled("splitting/LazyCSSLinkCarriesCspNonce", {
+    files: {
+      "/entry.js": `export const nav = () => import("./lazy.js");`,
+      "/lazy.js": `import "./lazy.css"; export default "lazy";`,
+      "/lazy.css": `.lazy { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        const links = [];
+        globalThis.document = {
+          createElement: tag => ({ tag }),
+          querySelector: sel => (sel === "meta[property=csp-nonce]" ? { nonce: "abc123" } : null),
+          head: { appendChild: link => links.push([link.rel, link.nonce, link.crossOrigin]) },
+        };
+        const { nav } = await import("./out/entry.js");
+        await nav();
+        console.log(JSON.stringify(links));
+      `,
+    },
+    run: { file: "/test.js", stdout: `[["stylesheet","abc123",""]]` },
+  });
+  // The entry point is requested before lazy.js, and that is enough for its
+  // sheet: its top-level await does not give base.css a second file.
+  itBundled("splitting/LazyCSSOfEntryPointWithTopLevelAwait", {
+    files: {
+      "/entry.js": `import "./base.css"; await 0; export const nav = () => import("./lazy.js");`,
+      "/lazy.js": `import "./base.css"; import "./lazy.css"; export default "lazy";`,
+      "/base.css": `.base { color: red; }`,
+      "/lazy.css": `.lazy { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/entry.js");
+        console.log((await nav()).default, linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["base", "lazy"]);
+    },
+    run: { file: "/test.js", stdout: `lazy ["lazy"]` },
+  });
+  // x.css is an import() target and a sheet of lazy.js: one file, linked once.
+  itBundled("splitting/LazyCSSSheetThatIsAlsoAnImportTarget", {
+    files: {
+      "/entry.js": /* js */ `
+        export const sheet = () => import("./x.css");
+        export const nav = () => import("./lazy.js");
+      `,
+      "/lazy.js": `import "./x.css"; import "./lazy.css"; export default "lazy";`,
+      "/x.css": `.x { color: red; }`,
+      "/lazy.css": `.lazy { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const entry = await import("./out/entry.js");
+        for (const name of process.argv.slice(2)) {
+          await entry[name]();
+          console.log(name, linked());
+        }
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["lazy", "x"]);
+    },
+    run: [
+      { file: "/test.js", args: ["sheet", "nav"], stdout: `sheet ["x"]\nnav ["lazy"]` },
+      { file: "/test.js", args: ["nav", "sheet"], stdout: `nav ["x","lazy"]\nsheet []` },
+    ],
+  });
+  itBundled("splitting/LazyCSSOfChunksThatImportEachOther", {
+    files: {
+      "/entry.js": `export const nav = () => import("./a.js");`,
+      "/a.js": `import "./shared.css"; import "./a.css"; export const next = () => import("./b.js");`,
+      "/b.js": `import "./shared.css"; import "./b.css"; export const next = () => import("./a.js");`,
+      "/shared.css": `.shared { color: red; }`,
+      "/a.css": `.a { color: red; }`,
+      "/b.css": `.b { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/entry.js");
+        const a = await nav();
+        console.log("a", linked());
+        const b = await a.next();
+        console.log("b", linked());
+        await b.next();
+        console.log("a again", linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["b", "shared+a"]);
+    },
+    run: { file: "/test.js", stdout: `a ["shared+a"]\nb ["b"]\na again []` },
+  });
+  // An import() of an HTML file does not load that page's style sheets.
+  itBundled("splitting/LazyCSSLeavesImportedHTMLPageAlone", {
+    files: {
+      "/entry.js": `import "./entry.css"; export const go = () => import("./page.html");`,
+      "/entry.css": `.entry { color: red; }`,
+      "/page.html": `<!doctype html><html><head><link rel="stylesheet" href="./page.css"></head><body><script type="module" src="./page.js"></script></body></html>`,
+      "/page.js": `import "./more.css"; console.log("page");`,
+      "/page.css": `.page { color: red; }`,
+      "/more.css": `.more { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    onAfterBundle(api) {
+      const sheets = [
+        ...api.readFile("/out/page.html").matchAll(/<link rel="stylesheet" crossorigin href="([^"]+)">/g),
+      ];
+      expect(sheets).toHaveLength(1);
+      expect(cssFilesIn(api)).toEqual(["entry", "page+more"]);
+      // a style sheet in the chunk graph is a bare path
+      expect(api.readFile("/out/entry.js")).toMatch(/\["\.\/page\.html"\]/);
+    },
+  });
+  // --production with an HTML entry point gives equal sheets one CSS file.
+  // theme.css is b.html's whole sheet, and the import() in a.html's script
+  // names and links that file.
+  itBundled("splitting/LazyCSSImportOfSheetThatIsAnotherPagesSheet", {
+    files: {
+      "/a.html": `<!doctype html><html><head><link rel="stylesheet" href="./base.css"></head><body><script type="module" src="./a.js"></script></body></html>`,
+      "/b.html": `<!doctype html><html><head><link rel="stylesheet" href="./theme.css"></head><body></body></html>`,
+      "/a.js": `globalThis.sheet = () => import("./theme.css");`,
+      "/base.css": `.base { color: red; }`,
+      "/theme.css": `.theme { color: red; }`,
+    },
+    entryPoints: ["/a.html", "/b.html"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    production: true,
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const html = readFileSync(new URL("./out/a.html", import.meta.url), "utf8");
+        await import("./out/" + html.match(/<script type="module" crossorigin src="\\.\\/([^"]+)">/)[1]);
+        await sheet();
+        console.log("sheet", linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["base", "theme"]);
+    },
+    run: { file: "/test.js", stdout: `sheet ["theme"]` },
+  });
+  // Nothing links a style sheet at run time in these builds, so the sheets
+  // behind an import() stay in the sheet of the entry point that reaches it.
+  for (const [name, options] of Object.entries({
+    ModulePreloadOff: { target: "browser", modulePreload: false },
+    TargetBun: { target: "bun" },
+    NoSplitting: { target: "browser", splitting: false },
+  } as const)) {
+    itBundled(`splitting/LazyCSSStaysInEntrySheet_${name}`, {
+      files: {
+        "/entry.js": `import "./base.css"; export const nav = () => import("./lazy.js");`,
+        "/lazy.js": `import "./lazy.css"; export default "lazy";`,
+        "/base.css": `.base { color: red; }`,
+        "/lazy.css": `.lazy { color: red; }`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      outdir: "/out",
+      ...options,
+      onAfterBundle(api) {
+        expect(api.readFile("/out/entry.css")).toContain(".base {");
+        expect(api.readFile("/out/entry.css")).toContain(".lazy {");
+      },
+    });
+  }
+
   for (const target of ["bun", "node"] as const) {
     itBundled(`splitting/ModulePreloadIsBrowserOnly_${target}`, {
       files: {
@@ -4790,6 +5418,49 @@ describe("bundler", () => {
       },
     });
   }
+
+  // The order in which the routes finish loading decides the source index of
+  // each sheet. That order must not reach the names of the output files: the
+  // entry chunk names the CSS chunks that its import() calls link.
+  test("splitting/LazyCSSChunkNamesDoNotDependOnLoadOrder", async () => {
+    using dir = tempDir("lazy-css-names", {
+      "entry.js": `export const routes = [() => import("./r0.js"), () => import("./r1.js")];`,
+      "r0.js": `import "./r0.css"; export default 0;`,
+      "r1.js": `import "./r1.css"; export default 1;`,
+      "r0.css": `.r0 { color: red; }`,
+      "r1.css": `.r1 { color: red; }`,
+    });
+    // r<last>.js loads only after r<first>.css did.
+    const build = async (last: 0 | 1) => {
+      const gate = Promise.withResolvers<void>();
+      const result = await Bun.build({
+        entrypoints: [join(String(dir), "entry.js")],
+        splitting: true,
+        target: "browser",
+        naming: { entry: "[name]-[hash].[ext]" },
+        plugins: [
+          {
+            name: "load-order",
+            setup(builder) {
+              builder.onLoad({ filter: new RegExp(`r${last}\\.js$`) }, async args => {
+                await gate.promise;
+                return { contents: await Bun.file(args.path).text(), loader: "js" };
+              });
+              builder.onLoad({ filter: new RegExp(`r${1 - last}\\.css$`) }, async args => {
+                gate.resolve();
+                return { contents: await Bun.file(args.path).text(), loader: "css" };
+              });
+            },
+          },
+        ],
+      });
+      expect(result.success).toBe(true);
+      return result.outputs.map(output => output.path).sort();
+    };
+    const names = await build(0);
+    expect(names.filter(name => name.endsWith(".css"))).toHaveLength(2);
+    expect(await build(1)).toEqual(names);
+  });
 
   // N same-named cross-chunk exports must get unique aliases in O(N) total
   // (ExportRenamer::next_renamed_name). Debug/ASAN builds blow past the 15s

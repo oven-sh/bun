@@ -415,32 +415,44 @@ export var __require = /* @__PURE__ */ (x =>
 // imports — and each split `import()` of chunk `id` first `__preload`s it:
 // a `<link rel=modulepreload>` for every chunk it statically imports, so the
 // whole graph downloads in parallel instead of one module depth per round trip.
+// A node that is a bare path is a style sheet: a chunk that an `import()`
+// loads lists the sheets it needs, and each gets a `<link rel=stylesheet>`
+// the first time (`import()` does not wait for it). An index `~i` in the
+// entry's node says that the page's own sheet already holds sheet `i`.
+// An `import()` can run before the entry chunk's body registers the graph (at
+// the top level of a chunk the entry imports): `__chunks` preloads it then.
 // Globals go through `globalThis` so bundling does not reserve their names.
 const RUNTIME_PRELOAD_BROWSER: &str = "
-var __chunkGraphs, __chunkSeen, __chunkNonce;
+var __chunkGraphs, __chunkSeen, __chunkNonce, __chunkLater;
 export var __preload = (id, seenOnly) => {
+  var g = globalThis, d = g.document, known, stack, head, j, node, k, link, css;
   for (var [base, graph, ids] of __chunkGraphs || [])
-    for (var stack = [id], g = globalThis, d = g.document, head, j, node, k, link; (j = stack.pop()); )
+    for (stack = [id], known ||= graph[id]; (j = stack.pop()); )
       if (!__chunkSeen[j] && (node = graph[j])) {
         __chunkSeen[j] = 1;
-        for (k = 1; k < node.length; k++) stack.push(ids[node[k]]);
-        if (!seenOnly && j !== id && (head = d && d.head)) {
+        if (!(css = typeof node == 'string'))
+          for (k = 1; k < node.length; k++)
+            if ((link = node[k]) < 0) __chunkSeen[ids[~link]] = 1;
+            else stack.push(ids[link]);
+        if (!seenOnly && (css || j !== id) && (head = d && d.head)) {
           if (__chunkNonce === void 0)
             __chunkNonce = ((k = d.querySelector('meta[property=csp-nonce]')) && (k.nonce || k.getAttribute('nonce'))) || '';
           link = d.createElement('link');
-          link.rel = 'modulepreload';
+          link.rel = css ? 'stylesheet' : 'modulepreload';
           link.crossOrigin = '';
           if (__chunkNonce) link.nonce = __chunkNonce;
-          link.href = new g.URL(node[0], base);
+          link.href = new g.URL(css ? node : node[0], base);
           head.appendChild(link);
         }
       }
+  known || (__chunkLater ||= new g.Set()).add(id);
 };
 export var __chunks = (base, ids, nodes, entry) => {
   for (var graph = {}, i = 0; i < ids.length; i++) graph[ids[i]] = nodes[i];
   (__chunkGraphs ||= []).push([base, graph, ids]);
   __chunkSeen ||= {};
   __preload(ids[entry], 1);
+  for (i of [...(__chunkLater || [])]) __chunkLater.delete(i), __preload(i);
 };
 ";
 

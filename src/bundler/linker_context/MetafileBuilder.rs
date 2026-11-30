@@ -179,8 +179,15 @@ fn generate_chunk_json(
     if let ChunkContent::Javascript(js) = &chunk.content {
         let css_chunks = &js.css_chunks;
         if !css_chunks.is_empty() {
-            // Get the first CSS chunk path
-            let css_chunk_index = css_chunks[0];
+            // `cssBundle` names one file: the sheets only this chunk loads, or
+            // else the first it links.
+            let entry_point_id = chunk.entry_point.entry_point_id() as usize;
+            let css_chunk_index = (css_chunks.iter().copied())
+                .find(|&css_chunk| {
+                    let bits = chunks[css_chunk as usize].entry_bits();
+                    bits.count() == 1 && bits.is_set(entry_point_id)
+                })
+                .unwrap_or(css_chunks[0]);
             if (css_chunk_index as usize) < chunks.len() {
                 let css_chunk = &chunks[css_chunk_index as usize];
                 if !css_chunk.final_rel_path.is_empty() {

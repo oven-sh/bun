@@ -230,6 +230,8 @@ impl<'a> Chunk<'a> {
                 if other.entry_point.is_entry_point()
                     && other.entry_point.entry_point_id() == entry_point_id
                 {
+                    // An HTML file has one sheet (see `JavaScriptChunk::css_chunks`).
+                    debug_assert!(js.css_chunks.len() <= 1);
                     if let Some(&css_idx) = js.css_chunks.first() {
                         return Some(&chunks[css_idx as usize]);
                     }
@@ -1147,12 +1149,26 @@ pub struct JavaScriptChunk {
     pub(crate) cross_chunk_prefix_stmts: Vec<Stmt>,
     pub(crate) cross_chunk_suffix_stmts: Vec<Stmt>,
 
-    /// Indexes to CSS chunks. Currently this will only ever be zero or one
-    /// items long, but smarter css chunking will allow multiple js entry points
-    /// share a css file, or have an entry point contain multiple css files.
+    /// Indexes to the CSS chunks of this entry point's chunk. A page links
+    /// them: an entry point has at most one, the sheets it imports without
+    /// crossing a split `import()` where `__preload` links style sheets
+    /// (`LinkerContext::module_preload`), and all it reaches elsewhere. There,
+    /// an entry point that only an `import()` loads has `lazy_css_chunks` here.
     ///
     /// Mutated while sorting chunks in `computeChunks`
     pub(crate) css_chunks: Box<[u32]>,
+    /// The CSS chunks `__preload` links when an `import()` loads this chunk, in
+    /// that order: one per set of entry points that bring the same sheets, with
+    /// a chunk that only this entry point brings last. The sheets of a chunk
+    /// that an entry point loaded before this one always brings are not among them.
+    ///
+    /// Mutated while sorting chunks in `computeChunks`
+    pub(crate) lazy_css_chunks: Box<[u32]>,
+    /// The other CSS chunks whose sheets `css_chunks` already holds: a page
+    /// that links `css_chunks` must not link these too.
+    ///
+    /// Mutated while sorting chunks in `computeChunks`
+    pub(crate) covered_css_chunks: Box<[u32]>,
 
     /// Serialized ModuleInfo for ESM bytecode (--compile --bytecode --format=esm)
     pub(crate) module_info_bytes: Option<Box<[u8]>>,
@@ -1162,6 +1178,10 @@ pub struct JavaScriptChunk {
 
 pub struct CssChunk<'a> {
     pub(crate) imports_in_chunk_in_order: Vec<CssImportOrder<'a>>,
+    /// The sheet whose file name is the chunk's `[name]`, when that is not the
+    /// name of the chunk's entry point: several chunks can be made for one
+    /// `import()` target (`JavaScriptChunk::lazy_css_chunks`).
+    pub(crate) name_from_sheet: Option<Index>,
 }
 
 /// Borrows from `Graph::css_asts`.

@@ -187,6 +187,9 @@ pub mod linker_context {
     #[path = "computeChunks.rs"]
     pub mod compute_chunks;
 
+    #[path = "computeLazyCssChunks.rs"]
+    pub(crate) mod compute_lazy_css_chunks;
+
     #[path = "mergeSmallChunks.rs"]
     pub mod merge_small_chunks;
 

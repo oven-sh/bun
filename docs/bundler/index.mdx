@@ -632,6 +632,20 @@ A chunk that absorbs other chunks exports the symbols those chunks' importers ne
 
 With `splitting` and `target: "browser"`, the browser would otherwise discover a chunk's own imports only after downloading and parsing it, one level per round trip. Bun writes a `<link rel="modulepreload">` into HTML entrypoints for every chunk the page's script statically imports, and every `import()` first inserts one for each chunk its target statically imports (transitively), so the whole dependency chain downloads in parallel. Outside a document (workers, server-side) the `import()` helper does nothing. Inserted links copy the nonce from a `<meta property="csp-nonce" nonce="...">` tag if the page has one. Enabled by default; set `modulePreload: false` (`--no-module-preload`) to emit plain `import()` calls and no links.
 
+The same `import()` helper loads CSS on demand. The CSS that a module behind `import()` imports is not part of the entrypoint's CSS file. Bun writes it to CSS files of its own, and the `import()` inserts a `<link rel="stylesheet">` for each file the first time it runs.
+
+- A page does not link a CSS file again when its entrypoint imports that file too: the entrypoint's CSS file has it.
+- CSS that several lazily loaded modules share becomes one file. The first `import()` that needs it links it.
+- The `import()` does not wait for the stylesheet to load.
+- Bun appends each link at the end of `<head>`. Lazily loaded CSS comes after the entrypoint's CSS in the cascade, in the order the `import()` calls run. For one `import()`, the CSS that other modules share comes before the CSS that only its target imports.
+- A CSS file that a lazily loaded CSS file pulls in with `@import` is part of the lazily loaded file, also when the entrypoint's CSS file holds it. The rules of that file then apply again, after the rules already on the page.
+- The entrypoint's CSS file follows the order of the entrypoint's static imports. An `import()` earlier in the module graph does not move a CSS file that the entrypoint imports too.
+- Each link has the `crossorigin` attribute, like the stylesheet links Bun writes into HTML. A stylesheet on another origin needs CORS headers.
+- A page with a nonce-based `style-src` policy needs the `<meta property="csp-nonce" nonce="...">` tag. Bun copies the nonce to each stylesheet link.
+- Outside a document, nothing loads the CSS.
+
+With `modulePreload: false`, with another `target`, or without `splitting`, nothing links a stylesheet at runtime. The entrypoint's CSS file then holds the CSS behind every `import()` as well.
+
 ### plugins
 
 A list of plugins to use during bundling.
@@ -1622,7 +1636,7 @@ interface BuildMetafile {
       imports: Array<{ path: string; kind: ImportKind }>;
       exports: string[];
       entryPoint?: string;
-      cssBundle?: string; // Associated CSS file for JS entry points
+      cssBundle?: string; // CSS file of a JS entry point. For a chunk that import() loads: the CSS file only that chunk needs
     };
   };
 }
@@ -1879,7 +1893,7 @@ interface BuildConfig {
   splitting?: boolean; // default false, enable code splitting
   splitRequire?: boolean; // default true, with splitting and target "bun": require() of an ES module is a chunk too
   minChunkSize?: number; // default 0, also fold side-effect-free chunks smaller than this many source bytes
-  modulePreload?: boolean; // default true, with splitting and target "browser": <link rel=modulepreload> the chunks an entrypoint or import() depends on
+  modulePreload?: boolean; // default true, with splitting and target "browser": <link rel=modulepreload> the chunks an entrypoint or import() depends on, and load the CSS behind an import() when it runs
   plugins?: BunPlugin[];
   external?: string[];
   packages?: "bundle" | "external";

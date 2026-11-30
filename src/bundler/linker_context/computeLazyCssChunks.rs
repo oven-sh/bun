@@ -1,0 +1,358 @@
+//! Under `LinkerContext::module_preload`, the style sheets behind a split
+//! `import()` are not part of the importing entry point's sheet: `__preload`
+//! links them when the `import()` runs. This groups those sheets into CSS
+//! chunks so that a page links each sheet once, whichever `import()` runs first.
+
+use crate::mal_prelude::*;
+use bun_alloc::Arena;
+use bun_ast::ImportKind;
+use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet, MapEntry};
+
+use super::compute_chunks::{css_order_or_log, put_css_chunk_of_js};
+use super::find_imported_files_in_css_order::find_imported_files_in_css_order;
+use super::merge_small_chunks::{EntryLoadOrder, Loaded};
+use crate::{Chunk, EntryPoint, Index, LinkerContext, chunk};
+
+/// The style sheets a JS entry point imports, as
+/// `find_imported_css_files_in_js_order` found them with `stop_at_split`.
+pub(crate) struct CssWalk {
+    pub(crate) entry_id: usize,
+    /// The entry point has one sheet of its own that holds all of `sheets`: a
+    /// page links it. Otherwise only an `import()` loads the entry point.
+    pub(crate) page: bool,
+    /// The entry point is an HTML file.
+    pub(crate) html: bool,
+    pub(crate) sheets: Vec<Index>,
+}
+
+/// The sheets that the same entry points bring, once the entry points that
+/// load after another one of the set are left out (`EntryLoadOrder::load_class`).
+struct Group {
+    class: AutoBitSet,
+    /// The first lazy entry point of `class`: its walk gives the order of `sheets`.
+    owner: Option<usize>,
+    sheets: Vec<Index>,
+    /// Index in `css_chunks`, once `owner` made the chunk.
+    css_chunk: u32,
+}
+
+struct Groups<'t> {
+    temp: &'t Arena,
+    entry_points_len: usize,
+    order: EntryLoadOrder,
+    /// The entry points whose sheets `__preload` links when an `import()` loads them.
+    lazy_entries: AutoBitSet,
+    groups: ArrayHashMap<&'t [u8], Group>,
+    /// From the bytes of a set of entry points that reach a sheet to the group of the sheet.
+    group_of_reach: ArrayHashMap<&'t [u8], Option<usize>>,
+    /// Per entry point, what `EntryLoadOrder::reachable_from` returned.
+    loads: Vec<Option<AutoBitSet>>,
+}
+
+impl Groups<'_> {
+    /// The group of a sheet that the entry points in `reaching` import. `None`:
+    /// every page that can load the sheet has it in the sheet of its own entry point.
+    fn group_of(&mut self, reaching: &AutoBitSet) -> crate::Result<Option<usize>> {
+        let entry_points_len = self.entry_points_len;
+        if let Some(&group) = self.group_of_reach.get(&reaching.bytes(entry_points_len)) {
+            return Ok(group);
+        }
+        let mut class = self.order.load_class(reaching)?;
+        let group = if class.has_intersection(&self.lazy_entries) {
+            // An entry point that cannot load a lazy entry point of the class
+            // never links the group: the sheets it has must not split the group.
+            let members = class.clone()?;
+            let mut entries = members.iterator::<true, true>();
+            while let Some(entry_id) = entries.next() {
+                if self.lazy_entries.is_set(entry_id) {
+                    continue;
+                }
+                if self.loads[entry_id].is_none() {
+                    self.loads[entry_id] = Some(self.order.reachable_from(entry_id)?);
+                }
+                let loads = self.loads[entry_id].as_ref().expect("set above");
+                let mut others = members.iterator::<true, true>();
+                let mut loads_one = false;
+                while let Some(other) = others.next() {
+                    if self.lazy_entries.is_set(other) && loads.is_set(other) {
+                        loads_one = true;
+                        break;
+                    }
+                }
+                if !loads_one {
+                    class.unset(entry_id);
+                }
+            }
+            let key = self.temp.alloc_slice_copy(class.bytes(entry_points_len));
+            Some(match self.groups.entry(key) {
+                MapEntry::Occupied(group) => group.index(),
+                MapEntry::Vacant(group) => {
+                    let index = group.index();
+                    group.insert(Group {
+                        class,
+                        owner: None,
+                        sheets: Vec::new(),
+                        css_chunk: u32::MAX,
+                    });
+                    index
+                }
+            })
+        } else {
+            None
+        };
+        self.group_of_reach.put(
+            self.temp.alloc_slice_copy(reaching.bytes(entry_points_len)),
+            group,
+        )?;
+        Ok(group)
+    }
+}
+
+/// `sheets`, and before each sheet the CSS modules it takes classes from with
+/// `composes` (and theirs): those are sheets the entry point brings too, and
+/// grouping them by themselves keeps one copy of each on a page.
+fn with_composes(
+    this: &LinkerContext,
+    sheets: &[Index],
+    in_walk: &mut DynamicBitSet,
+) -> Vec<Index> {
+    let import_records = this.graph.ast.items_import_records();
+    let css_asts = &this.parse_graph().css_asts;
+    let mut expanded: Vec<Index> = Vec::with_capacity(sheets.len());
+    let mut stack: Vec<(u32, usize)> = Vec::new();
+    for sheet in sheets {
+        if in_walk.is_set(sheet.get() as usize) {
+            continue;
+        }
+        in_walk.set(sheet.get() as usize);
+        stack.push((sheet.get(), 0));
+        while let Some(&(file, next)) = stack.last() {
+            let records = import_records[file as usize].as_slice();
+            let target = records[next..].iter().position(|record| {
+                record.kind == ImportKind::Composes
+                    && record.source_index.is_valid()
+                    && css_asts[record.source_index.get() as usize].is_some()
+                    && !in_walk.is_set(record.source_index.get() as usize)
+            });
+            let Some(offset) = target else {
+                expanded.push(Index::init(file));
+                stack.pop();
+                continue;
+            };
+            let target = records[next + offset].source_index.get();
+            stack.last_mut().expect("checked above").1 = next + offset + 1;
+            in_walk.set(target as usize);
+            stack.push((target, 0));
+        }
+    }
+    expanded
+}
+
+enum Link {
+    Group(usize),
+    /// Index in `css_chunks` of the chunk of a sheet that is an `import()` target itself.
+    Chunk(u32),
+}
+
+/// Fills `JavaScriptChunk::lazy_css_chunks` and `covered_css_chunks`, and
+/// `css_chunks` of the entry points that only an `import()` loads.
+/// `imported_sheets` maps a sheet that is an `import()` target itself to its chunk in `css_chunks`.
+pub(crate) fn compute_lazy_css_chunks<'a>(
+    this: &LinkerContext<'_, 'a>,
+    temp: &Arena,
+    log: &mut bun_ast::Log,
+    css_chunks: &mut ArrayHashMap<u64, Chunk<'a>>,
+    js_chunks: &mut [Chunk<'a>],
+    entry_point_to_js_chunk_idx: &[u32],
+    mut walks: Vec<CssWalk>,
+    imported_sheets: &ArrayHashMap<u32, u32>,
+) -> crate::Result<()> {
+    let entry_points_len = this.graph.entry_points.len();
+    let entry_source_indices = this.graph.entry_points.items_source_index();
+    let kinds = this.graph.files.items_entry_point_kind();
+    let sources = this.parse_graph().input_files.items_source();
+    let files_len = this.graph.files.len();
+
+    let order = EntryLoadOrder::new(this, temp, Loaded::Requested)?;
+    let mut lazy_entries = AutoBitSet::init_empty(entry_points_len)?;
+    let mut pages = AutoBitSet::init_empty(entry_points_len)?;
+    for walk in &walks {
+        // An `import()` of an HTML file does not make the page part of this one.
+        if !walk.html && (!walk.page || order.is_imported(walk.entry_id)) {
+            lazy_entries.set(walk.entry_id);
+        }
+        if walk.page {
+            pages.set(walk.entry_id);
+        }
+    }
+    if lazy_entries.find_first_set().is_none() && imported_sheets.count() == 0 {
+        return Ok(());
+    }
+
+    // The entry points whose own walk reaches each sheet.
+    let mut reached_by: ArrayHashMap<u32, AutoBitSet> = ArrayHashMap::new();
+    let mut in_walk = DynamicBitSet::init_empty(files_len)?;
+    for walk in &mut walks {
+        in_walk.set_all(false);
+        walk.sheets = with_composes(this, &walk.sheets, &mut in_walk);
+        for sheet in &walk.sheets {
+            match reached_by.entry(sheet.get()) {
+                MapEntry::Occupied(bits) => bits.into_mut().set(walk.entry_id),
+                MapEntry::Vacant(bits) => {
+                    let mut reaching = AutoBitSet::init_empty(entry_points_len)?;
+                    reaching.set(walk.entry_id);
+                    bits.insert(reaching);
+                }
+            }
+        }
+    }
+
+    let mut groups = Groups {
+        temp,
+        entry_points_len,
+        order,
+        lazy_entries,
+        groups: ArrayHashMap::new(),
+        group_of_reach: ArrayHashMap::new(),
+        loads: (0..entry_points_len).map(|_| None).collect(),
+    };
+    let mut links: Vec<Link> = Vec::new();
+    // The groups whose chunk the walk makes.
+    let mut owned: Vec<usize> = Vec::new();
+    for walk in &walks {
+        if !groups.lazy_entries.is_set(walk.entry_id) {
+            continue;
+        }
+        links.clear();
+        owned.clear();
+        for &sheet in &walk.sheets {
+            let reaching = reached_by.get(&sheet.get()).expect("walked above");
+            let Some(group_index) = groups.group_of(reaching)? else {
+                continue;
+            };
+            let group = &mut groups.groups.values_mut()[group_index];
+            // Otherwise an entry point of the class loads first, and links it.
+            if !group.class.is_set(walk.entry_id) {
+                continue;
+            }
+            if let Some(&css_chunk) = imported_sheets.get(&sheet.get()) {
+                links.push(Link::Chunk(css_chunk));
+                continue;
+            }
+            // Every entry point of the class reaches every sheet of the group.
+            if group.owner.is_none() {
+                group.owner = Some(walk.entry_id);
+                owned.push(group_index);
+            }
+            if group.owner == Some(walk.entry_id) {
+                group.sheets.push(sheet);
+            }
+            if !links
+                .iter()
+                .any(|link| matches!(link, Link::Group(linked) if *linked == group_index))
+            {
+                links.push(Link::Group(group_index));
+            }
+        }
+
+        if !owned.is_empty() {
+            // A group does not repeat a CSS module that a sheet `composes`
+            // from: that module is a sheet of the walk, so a group or the sheet
+            // of a page has it.
+            in_walk.set_all(false);
+            for sheet in &walk.sheets {
+                in_walk.set(sheet.get() as usize);
+            }
+            let source_index = entry_source_indices[walk.entry_id];
+            for &group_index in &owned {
+                let group = &mut groups.groups.values_mut()[group_index];
+                let css_order =
+                    find_imported_files_in_css_order(this, group.sheets.as_slice(), Some(&in_walk));
+                let css_order = css_order_or_log(log, sources, css_order);
+                // The sheets that only this `import()` target brings are its CSS
+                // file, named after it. Any other group is named after its first sheet.
+                let own = group.class.count() == 1
+                    && kinds[source_index as usize] == EntryPoint::Kind::DynamicImport;
+                let entry_point_id = walk.entry_id as chunk::EntryPointId;
+                group.css_chunk = put_css_chunk_of_js(
+                    css_chunks,
+                    css_order,
+                    if own {
+                        chunk::EntryPoint::entry_point(source_index, entry_point_id)
+                    } else {
+                        chunk::EntryPoint::non_entry_point(source_index, entry_point_id)
+                    },
+                    &group.class,
+                    chunk::Flags::empty(),
+                    if own {
+                        None
+                    } else {
+                        group.sheets.first().copied()
+                    },
+                )?;
+            }
+        }
+
+        // A group that other entry points bring too can be on the page before
+        // this `import()` runs, so the sheets that only this entry point brings
+        // always come after it.
+        let css_chunk_of = |link: &Link| match *link {
+            Link::Group(group_index) => groups.groups.values()[group_index].css_chunk,
+            Link::Chunk(css_chunk) => css_chunk,
+        };
+        let is_own = |link: &Link| matches!(link, Link::Group(group_index) if groups.groups.values()[*group_index].class.count() == 1);
+        let mut linked: Vec<u32> = Vec::with_capacity(links.len());
+        for own in [false, true] {
+            for link in links.iter().filter(|link| is_own(link) == own) {
+                let css_chunk = css_chunk_of(link);
+                if !linked.contains(&css_chunk) {
+                    linked.push(css_chunk);
+                }
+            }
+        }
+        let js_chunk = &mut js_chunks[entry_point_to_js_chunk_idx[walk.entry_id] as usize];
+        if let chunk::Content::Javascript(js) = &mut js_chunk.content {
+            if !walk.page {
+                js.css_chunks = linked.clone().into_boxed_slice();
+            }
+            js.lazy_css_chunks = linked.into_boxed_slice();
+        }
+    }
+
+    // What the sheet of each page already holds.
+    let mut covered: Vec<Vec<u32>> = vec![Vec::new(); entry_points_len];
+    for group in groups.groups.values() {
+        if group.css_chunk == u32::MAX {
+            continue;
+        }
+        let mut entries = group.class.iterator::<true, true>();
+        while let Some(entry_id) = entries.next() {
+            if pages.is_set(entry_id) {
+                covered[entry_id].push(group.css_chunk);
+            }
+        }
+    }
+    for (&sheet, &css_chunk) in imported_sheets.keys().iter().zip(imported_sheets.values()) {
+        if let Some(reaching) = reached_by.get(&sheet) {
+            let mut entries = reaching.iterator::<true, true>();
+            while let Some(entry_id) = entries.next() {
+                if pages.is_set(entry_id) {
+                    covered[entry_id].push(css_chunk);
+                }
+            }
+        }
+    }
+    for (entry_id, mut covered) in covered.into_iter().enumerate() {
+        if covered.is_empty() {
+            continue;
+        }
+        let js_chunk = &mut js_chunks[entry_point_to_js_chunk_idx[entry_id] as usize];
+        if let chunk::Content::Javascript(js) = &mut js_chunk.content {
+            covered.sort_unstable();
+            covered.dedup();
+            covered.retain(|css_chunk| !js.css_chunks.contains(css_chunk));
+            js.covered_css_chunks = covered.into_boxed_slice();
+        }
+    }
+    Ok(())
+}

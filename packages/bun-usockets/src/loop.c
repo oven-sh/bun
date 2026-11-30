@@ -82,7 +82,7 @@ void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns)
     long long cur = loop->data.connect_next_tick_ns;
     if (cur >= 0 && cur <= ns) return;
     loop->data.connect_next_tick_ns = ns;
-    if (!loop->data.connect_timer) loop->data.connect_timer = us_create_timer(loop, 1, 0);
+    if (!loop->data.connect_timer) loop->data.connect_timer = us_create_timer(loop, 1);
     long long diff = ns - (long long) us_internal_monotonic_ns();
     /* us_timer_set(0) stops the timer; a due deadline still needs one fire. */
     int ms = diff < 1000000 ? 1 : (int) ((diff + 999999) / 1000000);

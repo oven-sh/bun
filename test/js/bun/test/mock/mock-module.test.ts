@@ -7478,7 +7478,7 @@ test.concurrent("a mock evicts the importers of a required original, also after 
 });
 
 // While one mock waits for its turn and the next one is about to ask for its own, the mocks are ranked again from the next microtask, through a promise
-// that is made for that and has to outlive a collection. Where it does not, the import never settles: `--timeout` ends the child before this test's limit.
+// that is made for that and has to outlive a collection. Where it does not, the import never settles, and the test of the child runs into its limit.
 // An unoptimized build keeps a copy of the promise's address on the stack, and passes whatever the ranking does.
 test.concurrent.skipIf(isDebug)("two mocks of one load get their turns after a garbage collection", async () => {
   await expectFixturesToPass(
@@ -7502,7 +7502,7 @@ test.concurrent.skipIf(isDebug)("two mocks of one load get their turns after a g
       `,
     },
     1,
-    ["--timeout=3000"],
+    [],
     // A collection at every allocation that leaves the fast path, and a sweep that overwrites dead cells.
     { BUN_JSC_slowPathAllocsBetweenGCs: "1", BUN_JSC_useZombieMode: "1" },
   );

@@ -2891,7 +2891,13 @@ pub(crate) mod __gated_printer {
 
             let preload = record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK)
                 && self.options.module_preload_ref.is_valid();
-            let wrap_preload = preload && !wrap && level.gte(Level::Comma);
+            // `__preload(id, 0, () => import(path))`: `__preload` calls the
+            // function once the style sheets of the chunk have loaded.
+            let preload_waits = preload
+                && record
+                    .flags
+                    .contains(ImportRecordFlags::WAITS_FOR_STYLE_SHEETS);
+            let wrap_preload = preload && !preload_waits && !wrap && level.gte(Level::Comma);
             if preload {
                 if wrap_preload {
                     self.print(b"(");
@@ -2899,7 +2905,17 @@ pub(crate) mod __gated_printer {
                 self.print_symbol(self.options.module_preload_ref);
                 self.print(b"(");
                 self.print_string_literal_utf8(record.path.pretty, false);
-                self.print(b"),");
+                if preload_waits {
+                    self.print(b",");
+                    self.print_space();
+                    self.print(b"0,");
+                    self.print_space();
+                    self.print(b"()");
+                    self.print_space();
+                    self.print(b"=>");
+                } else {
+                    self.print(b"),");
+                }
                 self.print_space();
             }
 
@@ -2927,6 +2943,9 @@ pub(crate) mod __gated_printer {
             }
 
             self.print(b")");
+            if preload_waits {
+                self.print(b")");
+            }
 
             // For CJS modules, unwrap the default export and convert to ESM
             if wrap_with_to_esm {

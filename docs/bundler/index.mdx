@@ -636,13 +636,16 @@ The same `import()` helper loads CSS on demand. The CSS that a module behind `im
 
 - A page does not link a CSS file again when its entrypoint imports that file too: the entrypoint's CSS file has it.
 - CSS that several lazily loaded modules share becomes one file. The first `import()` that needs it links it.
-- The `import()` does not wait for the stylesheet to load.
-- Bun appends each link at the end of `<head>`. Lazily loaded CSS comes after the entrypoint's CSS in the cascade, in the order the `import()` calls run. For one `import()`, the CSS that other modules share comes before the CSS that only its target imports.
+- The `import()` starts when those stylesheets have loaded, so the module does not run unstyled. The chunk downloads at the same time.
+- If a stylesheet fails to load, the `import()` rejects. The next `import()` of the module links the stylesheet again.
+- Bun appends each link at the end of `<head>`. Lazily loaded CSS comes after the entrypoint's CSS in the cascade, in the order the `import()` calls run. For one `import()`, the CSS that other modules share comes before the CSS that only its target imports. A CSS module comes after a CSS module that it takes a class from with `composes`.
 - A CSS file that a lazily loaded CSS file pulls in with `@import` is part of the lazily loaded file, also when the entrypoint's CSS file holds it. The rules of that file then apply again, after the rules already on the page.
 - The entrypoint's CSS file follows the order of the entrypoint's static imports. An `import()` earlier in the module graph does not move a CSS file that the entrypoint imports too.
 - Each link has the `crossorigin` attribute, like the stylesheet links Bun writes into HTML. A stylesheet on another origin needs CORS headers.
 - A page with a nonce-based `style-src` policy needs the `<meta property="csp-nonce" nonce="...">` tag. Bun copies the nonce to each stylesheet link.
-- Outside a document, nothing loads the CSS.
+- Outside a document, nothing loads the CSS and the `import()` does not wait.
+- The `import()` waits for the `load` or `error` event of each link. A DOM emulator that loads no stylesheets fires neither, and the `import()` stays pending there.
+- An `import()` that runs before the entrypoint's own code, at the top level of a module that the entrypoint imports, does not wait. Bun links its CSS when the entrypoint's code starts.
 
 With `modulePreload: false`, with another `target`, or without `splitting`, nothing links a stylesheet at runtime. The entrypoint's CSS file then holds the CSS behind every `import()` as well.
 

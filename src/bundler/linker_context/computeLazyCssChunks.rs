@@ -25,6 +25,12 @@ pub(crate) struct CssWalk {
     pub(crate) sheets: Vec<Index>,
 }
 
+/// A CSS module in a walk that takes classes from another one with `composes`.
+struct Composes {
+    sheet: u32,
+    from: u32,
+}
+
 /// The sheets that the same entry points bring, once the entry points that
 /// load after another one of the set are left out (`EntryLoadOrder::load_class`).
 struct Group {
@@ -115,6 +121,7 @@ fn with_composes(
     this: &LinkerContext,
     sheets: &[Index],
     in_walk: &mut DynamicBitSet,
+    composes: &mut Vec<Composes>,
 ) -> Vec<Index> {
     let import_records = this.graph.ast.items_import_records();
     let css_asts = &this.parse_graph().css_asts;
@@ -132,7 +139,6 @@ fn with_composes(
                 record.kind == ImportKind::Composes
                     && record.source_index.is_valid()
                     && css_asts[record.source_index.get() as usize].is_some()
-                    && !in_walk.is_set(record.source_index.get() as usize)
             });
             let Some(offset) = target else {
                 expanded.push(Index::init(file));
@@ -141,8 +147,16 @@ fn with_composes(
             };
             let target = records[next + offset].source_index.get();
             stack.last_mut().expect("checked above").1 = next + offset + 1;
-            in_walk.set(target as usize);
-            stack.push((target, 0));
+            if target != file {
+                composes.push(Composes {
+                    sheet: file,
+                    from: target,
+                });
+            }
+            if !in_walk.is_set(target as usize) {
+                in_walk.set(target as usize);
+                stack.push((target, 0));
+            }
         }
     }
     expanded
@@ -192,9 +206,12 @@ pub(crate) fn compute_lazy_css_chunks<'a>(
     // The entry points whose own walk reaches each sheet.
     let mut reached_by: ArrayHashMap<u32, AutoBitSet> = ArrayHashMap::new();
     let mut in_walk = DynamicBitSet::init_empty(files_len)?;
+    let mut composes: Vec<Vec<Composes>> = Vec::with_capacity(walks.len());
     for walk in &mut walks {
         in_walk.set_all(false);
-        walk.sheets = with_composes(this, &walk.sheets, &mut in_walk);
+        let mut edges = Vec::new();
+        walk.sheets = with_composes(this, &walk.sheets, &mut in_walk, &mut edges);
+        composes.push(edges);
         for sheet in &walk.sheets {
             match reached_by.entry(sheet.get()) {
                 MapEntry::Occupied(bits) => bits.into_mut().set(walk.entry_id),
@@ -219,12 +236,15 @@ pub(crate) fn compute_lazy_css_chunks<'a>(
     let mut links: Vec<Link> = Vec::new();
     // The groups whose chunk the walk makes.
     let mut owned: Vec<usize> = Vec::new();
-    for walk in &walks {
+    // Per sheet of the walk, its index in `links`.
+    let mut link_of_sheet: ArrayHashMap<u32, usize> = ArrayHashMap::new();
+    for (walk, composes) in walks.iter().zip(&composes) {
         if !groups.lazy_entries.is_set(walk.entry_id) {
             continue;
         }
         links.clear();
         owned.clear();
+        link_of_sheet.clear_retaining_capacity();
         for &sheet in &walk.sheets {
             let reaching = reached_by.get(&sheet.get()).expect("walked above");
             let Some(group_index) = groups.group_of(reaching)? else {
@@ -236,6 +256,7 @@ pub(crate) fn compute_lazy_css_chunks<'a>(
                 continue;
             }
             if let Some(&css_chunk) = imported_sheets.get(&sheet.get()) {
+                link_of_sheet.put(sheet.get(), links.len())?;
                 links.push(Link::Chunk(css_chunk));
                 continue;
             }
@@ -247,10 +268,10 @@ pub(crate) fn compute_lazy_css_chunks<'a>(
             if group.owner == Some(walk.entry_id) {
                 group.sheets.push(sheet);
             }
-            if !links
-                .iter()
-                .any(|link| matches!(link, Link::Group(linked) if *linked == group_index))
-            {
+            let link = (links.iter())
+                .position(|link| matches!(link, Link::Group(linked) if *linked == group_index));
+            link_of_sheet.put(sheet.get(), link.unwrap_or(links.len()))?;
+            if link.is_none() {
                 links.push(Link::Group(group_index));
             }
         }
@@ -295,19 +316,46 @@ pub(crate) fn compute_lazy_css_chunks<'a>(
 
         // A group that other entry points bring too can be on the page before
         // this `import()` runs, so the sheets that only this entry point brings
-        // always come after it.
+        // always come after it. And the file with a CSS module always comes
+        // after the file with a module it takes classes from: `composes` says
+        // that its own declarations are the later ones.
         let css_chunk_of = |link: &Link| match *link {
             Link::Group(group_index) => groups.groups.values()[group_index].css_chunk,
             Link::Chunk(css_chunk) => css_chunk,
         };
         let is_own = |link: &Link| matches!(link, Link::Group(group_index) if groups.groups.values()[*group_index].class.count() == 1);
-        let mut linked: Vec<u32> = Vec::with_capacity(links.len());
+        let mut order: Vec<usize> = Vec::with_capacity(links.len());
         for own in [false, true] {
-            for link in links.iter().filter(|link| is_own(link) == own) {
-                let css_chunk = css_chunk_of(link);
-                if !linked.contains(&css_chunk) {
-                    linked.push(css_chunk);
-                }
+            order.extend((0..links.len()).filter(|&link| is_own(&links[link]) == own));
+        }
+        // `(before, after)` in `links`.
+        let mut must_follow: Vec<(usize, usize)> = Vec::new();
+        for edge in composes {
+            if let (Some(&after), Some(&before)) = (
+                link_of_sheet.get(&edge.sheet),
+                link_of_sheet.get(&edge.from),
+            ) && after != before
+            {
+                must_follow.push((before, after));
+            }
+        }
+        let mut linked: Vec<u32> = Vec::with_capacity(links.len());
+        let mut placed = vec![false; links.len()];
+        for _ in 0..links.len() {
+            // The first in `order` with nothing left that must come before it.
+            // Files that take classes from each other keep the order above.
+            let ready = |link: &usize| {
+                !placed[*link]
+                    && !(must_follow.iter())
+                        .any(|&(before, after)| after == *link && !placed[before])
+            };
+            let next = (order.iter().copied().find(|link| ready(link)))
+                .or_else(|| order.iter().copied().find(|&link| !placed[link]))
+                .expect("one is not placed");
+            placed[next] = true;
+            let css_chunk = css_chunk_of(&links[next]);
+            if !linked.contains(&css_chunk) {
+                linked.push(css_chunk);
             }
         }
         let js_chunk = &mut js_chunks[entry_point_to_js_chunk_idx[walk.entry_id] as usize];

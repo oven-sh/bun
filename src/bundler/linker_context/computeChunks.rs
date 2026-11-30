@@ -158,6 +158,8 @@ pub(crate) fn compute_chunks<'a>(
     let mut css_walks: Vec<CssWalk> = Vec::new();
     // From a style sheet that is an `import()` target itself to its index in `css_chunks`.
     let mut imported_sheets: ArrayHashMap<u32, u32> = ArrayHashMap::new();
+    // Each style sheet that is an entry point, and its index in `css_chunks`.
+    let mut css_entry_chunks: Vec<(u32, u32)> = Vec::new();
     let could_be_browser_target_from_server_build =
         this.options.target.is_server_side() && this.graph.html_source_indices.len() > 0;
     let has_server_html_imports = parse_graph.html_imports.len() > 0;
@@ -235,11 +237,10 @@ pub(crate) fn compute_chunks<'a>(
             };
             let css_chunk_entry =
                 css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()))?;
+            let css_chunk = u32::try_from(css_chunk_entry.index).expect("int cast");
+            css_entry_chunks.push((source_index, css_chunk));
             if lazy_css && is_import_target {
-                imported_sheets.put(
-                    source_index,
-                    u32::try_from(css_chunk_entry.index).expect("int cast"),
-                )?;
+                imported_sheets.put(source_index, css_chunk)?;
             }
             if !css_chunk_entry.found_existing {
                 // const css_chunk_entry = try js_chunks.getOrPut();
@@ -596,8 +597,9 @@ pub(crate) fn compute_chunks<'a>(
                 u32::try_from(chunk_id).expect("int cast");
         }
     }
-    // With `css_chunking` the sheet can share the chunk that another entry point made first.
-    for (&source_index, &css_chunk) in imported_sheets.keys().iter().zip(imported_sheets.values()) {
+    // With `css_chunking` a style sheet that is an entry point can share the
+    // chunk that another entry point made first: an `import()` of it loads that chunk.
+    for &(source_index, css_chunk) in &css_entry_chunks {
         entry_point_chunk_indices[source_index as usize] = first_css_chunk + css_chunk;
     }
 
@@ -628,6 +630,21 @@ pub(crate) fn compute_chunks<'a>(
 
     let kinds = this.graph.files.items_entry_point_kind();
     let output_paths = this.graph.entry_points.items_output_path();
+    // The `[name]`s of the CSS chunks. A chunk named after a sheet must not take
+    // one that a chunk named after an entry point has: a template without
+    // `[hash]` gives both the same path.
+    let mut css_chunk_names = bun_collections::StringSet::new();
+    if chunks.iter().any(
+        |chunk| matches!(&chunk.content, chunk::Content::Css(css) if css.name_from_sheet.is_some()),
+    ) {
+        for chunk in chunks.iter() {
+            if matches!(&chunk.content, chunk::Content::Css(css) if css.name_from_sheet.is_none()) {
+                let entry_point_id = chunk.entry_point.entry_point_id() as usize;
+                css_chunk_names
+                    .insert(bun_fs::PathName::init(output_paths[entry_point_id].slice()).base)?;
+            }
+        }
+    }
     let mut compile_entry_point_pending =
         !bv2.transpiler().options.compile_entry_point_name.is_empty();
     for (chunk, keys) in chunks.iter_mut().zip(keys.chunks_exact(keys_len)) {
@@ -681,10 +698,20 @@ pub(crate) fn compute_chunks<'a>(
             _ => None,
         };
         let pathname = bun_fs::PathName::init(match name_from_sheet {
-            Some(sheet) => &sources[sheet.get() as usize].path.text,
+            Some(sheet) => sources[sheet.get() as usize].path.text,
             None => output_paths[chunk.entry_point.entry_point_id() as usize].slice(),
         });
-        chunk.template.placeholder.name = pathname.base.to_vec().into_boxed_slice();
+        let mut name = pathname.base.to_vec();
+        if name_from_sheet.is_some() {
+            let mut nth = 1u32;
+            while css_chunk_names.contains(&name) {
+                nth += 1;
+                name.truncate(pathname.base.len());
+                write!(name, "{nth}").expect("unreachable");
+            }
+            css_chunk_names.insert(&name)?;
+        }
+        chunk.template.placeholder.name = name.into_boxed_slice();
         chunk.template.placeholder.ext = chunk.content.ext().to_vec().into_boxed_slice();
 
         if chunk.template.needs(PlaceholderField::Target) {

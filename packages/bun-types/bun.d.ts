@@ -3321,9 +3321,10 @@ declare module "bun" {
      * instead of one import depth per round trip. CLI: `--no-module-preload`.
      *
      * Each `import()` also adds a `<link rel="stylesheet">` for the CSS that
-     * its target imports, the first time it runs. It does not wait for the
-     * stylesheet to load. That CSS is not in the entrypoint's CSS file, unless
-     * the entrypoint imports it too. The links have the `crossorigin`
+     * its target imports, the first time it runs. It loads the module when
+     * the stylesheet has loaded, and rejects if the stylesheet fails to load.
+     * That CSS is not in the entrypoint's CSS file, unless the entrypoint
+     * imports it too. The links have the `crossorigin`
      * attribute, and the nonce of the page's `<meta property="csp-nonce">` tag
      * if there is one. With `false`, the entrypoint's CSS file holds the CSS
      * behind every `import()` and nothing loads CSS at runtime.

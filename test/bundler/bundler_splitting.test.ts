@@ -4775,7 +4775,7 @@ describe("bundler", () => {
   // Browser ESM: `__preload` also links the style sheets of the chunk that a
   // split `import()` loads, so the entry point's sheet holds only what the
   // entry point imports statically. Each sheet prints as the class names in it
-  // (a CSS module's without the hash).
+  // (a CSS module's without the hash). A link loads in the next microtask.
   const lazyCssShim = /* js */ `
     const { readFileSync } = await import("node:fs");
     globalThis.links = [];
@@ -4787,6 +4787,7 @@ describe("bundler", () => {
           if (link.rel !== "stylesheet") return;
           if (link.crossOrigin !== "") throw new Error("crossOrigin " + link.crossOrigin);
           links.push([...readFileSync(new URL(link.href), "utf8").matchAll(/\\.([a-z0-9]+)\\w* ?\\{/g)].map(m => m[1]).join("+"));
+          queueMicrotask(() => link.onload?.());
         },
       },
     };
@@ -5224,14 +5225,20 @@ describe("bundler", () => {
         globalThis.document = {
           createElement: tag => ({ tag }),
           querySelector: sel => (sel === "meta[property=csp-nonce]" ? { nonce: "abc123" } : null),
-          head: { appendChild: link => links.push([link.rel, link.nonce, link.crossOrigin]) },
+          head: {
+            appendChild: link => {
+              links.push([link.rel, link.nonce, link.crossOrigin]);
+              queueMicrotask(() => link.onload?.());
+            },
+          },
         };
         const { nav } = await import("./out/entry.js");
         await nav();
         console.log(JSON.stringify(links));
       `,
     },
-    run: { file: "/test.js", stdout: `[["stylesheet","abc123",""]]` },
+    // the chunk itself downloads while its style sheet does
+    run: { file: "/test.js", stdout: `[["modulepreload","abc123",""],["stylesheet","abc123",""]]` },
   });
   // The entry point is requested before lazy.js, and that is enough for its
   // sheet: its top-level await does not give base.css a second file.
@@ -5345,6 +5352,198 @@ describe("bundler", () => {
       expect(api.readFile("/out/entry.js")).toMatch(/\["\.\/page\.html"\]/);
     },
   });
+  // The import() starts when the style sheets of its chunk have loaded, so the
+  // module never runs unstyled. An import() of a chunk without style sheets
+  // does not wait for anything.
+  itBundled("splitting/LazyCSSImportWaitsForStyleSheets", {
+    files: {
+      "/entry.js": /* js */ `
+        export const styled = () => import("./styled.js");
+        export const plain = () => import("./plain.js");
+      `,
+      "/styled.js": `import "./styled.css"; events.push("styled.js"); export default "styled";`,
+      "/plain.js": `events.push("plain.js"); export default "plain";`,
+      "/styled.css": `.styled { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        globalThis.events = [];
+        const sheets = [];
+        globalThis.document = {
+          createElement: tag => ({ tag }),
+          querySelector: () => null,
+          head: { appendChild: link => link.rel === "stylesheet" && sheets.push(link) },
+        };
+        const { styled, plain } = await import("./out/entry.js");
+        const first = styled();
+        const second = styled();
+        // Nothing holds this one back: when it is done, styled.js has had time to load too.
+        await plain();
+        events.push("sheets: " + sheets.length);
+        sheets[0].onload();
+        console.log((await first).default, (await second).default, JSON.stringify(events));
+      `,
+      "/no-document.js": /* js */ `
+        globalThis.events = [];
+        const { styled } = await import("./out/entry.js");
+        console.log((await styled()).default);
+      `,
+    },
+    onAfterBundle(api) {
+      const entry = api.readFile("/out/entry.js");
+      expect(entry).toMatch(/__preload\("(\w+)", 0, \(\) => import\("\.\/styled-\1\.js"\)\)/);
+      expect(entry).toMatch(/\(__preload\("(\w+)"\), import\("\.\/plain-\1\.js"\)\)/);
+    },
+    run: [
+      { file: "/test.js", stdout: `styled styled ["plain.js","sheets: 1","styled.js"]` },
+      { file: "/no-document.js", stdout: "styled" },
+    ],
+  });
+  // A style sheet that fails to load rejects the import(). The next import()
+  // links the sheet again.
+  itBundled("splitting/LazyCSSImportRejectsWhenStyleSheetFails", {
+    files: {
+      "/entry.js": `export const nav = () => import("./lazy.js");`,
+      "/lazy.js": `import "./lazy.css"; events.push("lazy.js"); export default "lazy";`,
+      "/lazy.css": `.lazy { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    minifySyntax: true,
+    minifyWhitespace: true,
+    minifyIdentifiers: true,
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        globalThis.events = [];
+        let sheets = 0;
+        globalThis.document = {
+          createElement: tag => ({ tag }),
+          querySelector: () => null,
+          head: {
+            appendChild: link => {
+              if (link.rel !== "stylesheet") return;
+              const fails = sheets++ === 0;
+              queueMicrotask(() => (fails ? link.onerror() : link.onload()));
+            },
+          },
+        };
+        const { nav } = await import("./out/entry.js");
+        const error = await nav().then(() => "loaded", error => error.message.replace(/file:.*\\//, "").replace(/-\\w+\\.css/, ".css"));
+        events.push(error);
+        console.log((await nav()).default, sheets, JSON.stringify(events));
+      `,
+    },
+    run: { file: "/test.js", stdout: `lazy 2 ["Failed to load lazy.css","lazy.js"]` },
+  });
+  // a.css is the name of the sheets that only a.js brings, so the file that
+  // a.js and b.js share gets another name, also without [hash].
+  itBundled("splitting/LazyCSSFileNamedAfterSheetDoesNotTakeNameOfChunk", {
+    files: {
+      "/entry.js": `export const nav = name => (name === "a" ? import("./a.js") : import("./b.js"));`,
+      "/a.js": `import "./a.css"; import "./only-a.css"; export default "a";`,
+      "/b.js": `import "./a.css"; export default "b";`,
+      "/a.css": `.shared { color: red; }`,
+      "/only-a.css": `.only { color: red; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    chunkNaming: "[name].[ext]",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const { nav } = await import("./out/entry.js");
+        await nav("a");
+        console.log(linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(readdirSync(api.outdir).sort()).toEqual(["a.css", "a.js", "a2.css", "b.js", "entry.js"]);
+      expect(api.readFile("/out/a.css")).toContain(".only {");
+      expect(api.readFile("/out/a2.css")).toContain(".shared {");
+    },
+    run: { file: "/test.js", stdout: `["shared","only"]` },
+  });
+  // admin.js is an entry point with a chunk graph of its own. Here an import()
+  // loads it before the page's entry point registers its graph, and the page
+  // does not have admin.js's style sheet.
+  itBundled("splitting/LazyCSSOfEntryPointImportedBeforeThePageRegisters", {
+    files: {
+      "/page.js": `import "./early.js"; import "./waits.js"; console.log("page");`,
+      "/other.js": `import "./early.js"; import "./waits.js";`,
+      "/early.js": `globalThis.admin = import("./admin.js");`,
+      "/waits.js": `await admin;`,
+      "/admin.js": /* js */ `
+        import "./admin.css";
+        console.log("admin");
+        export const more = () => import("./more.js");
+        export default "admin";
+      `,
+      "/more.js": `export default "more";`,
+      "/admin.css": `.admin { color: red; }`,
+    },
+    entryPoints: ["/page.js", "/admin.js", "/other.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        await import("./out/page.js");
+        console.log((await admin).default, linked());
+      `,
+      "/admin-page.js": /* js */ `
+        ${lazyCssShim}
+        const admin = await import("./out/admin.js");
+        console.log((await admin.more()).default, linked());
+      `,
+    },
+    run: [
+      { file: "/test.js", stdout: `admin\npage\nadmin ["admin"]` },
+      { file: "/admin-page.js", stdout: `admin\nmore []` },
+    ],
+  });
+  // button.module.css takes a class from base.module.css, which c.js brings
+  // too, so the two are in different files. The file with the class that
+  // "composes" comes after the file with the class it takes.
+  itBundled("splitting/LazyCSSComposedModuleIsLinkedFirst", {
+    files: {
+      "/entry.js": /* js */ `
+        export const a = () => import("./a.js");
+        export const b = () => import("./b.js");
+        export const c = () => import("./c.js");
+      `,
+      "/a.js": `import "./shared.css"; import styles from "./button.module.css"; export default styles.button;`,
+      "/b.js": `import "./shared.css"; import styles from "./button.module.css"; export default styles.button;`,
+      "/c.js": `import styles from "./base.module.css"; export default styles.base;`,
+      "/shared.css": `.shared { color: red; }`,
+      "/button.module.css": `.button { composes: base from "./base.module.css"; margin: 1px; }`,
+      "/base.module.css": `.base { padding: 1px; }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        ${lazyCssShim}
+        const entry = await import("./out/entry.js");
+        await entry.a();
+        console.log(linked());
+      `,
+    },
+    onAfterBundle(api) {
+      expect(cssFilesIn(api)).toEqual(["base", "shared+button"]);
+    },
+    run: { file: "/test.js", stdout: `["base","shared+button"]` },
+  });
   // --production with an HTML entry point gives equal sheets one CSS file.
   // theme.css is b.html's whole sheet, and the import() in a.html's script
   // names and links that file.
@@ -5374,6 +5573,28 @@ describe("bundler", () => {
       expect(cssFilesIn(api)).toEqual(["base", "theme"]);
     },
     run: { file: "/test.js", stdout: `sheet ["theme"]` },
+  });
+  // Without the runtime too, the import() names the CSS file that holds theme.css.
+  itBundled("splitting/ImportOfSheetThatIsAnotherPagesSheetNamesItsFile", {
+    files: {
+      "/a.html": `<!doctype html><html><head><link rel="stylesheet" href="./base.css"></head><body><script type="module" src="./a.js"></script></body></html>`,
+      "/b.html": `<!doctype html><html><head><link rel="stylesheet" href="./theme.css"></head><body></body></html>`,
+      "/a.js": `globalThis.sheet = () => import("./theme.css");`,
+      "/base.css": `.base { color: red; }`,
+      "/theme.css": `.theme { color: red; }`,
+    },
+    entryPoints: ["/a.html", "/b.html"],
+    splitting: true,
+    outdir: "/out",
+    target: "browser",
+    production: true,
+    modulePreload: false,
+    onAfterBundle(api) {
+      const script = api.readFile("/out/a.html").match(/<script type="module" crossorigin src="\.\/([^"]+)">/)![1];
+      const imported = api.readFile("/out/" + script).match(/import\("\.\/([^"]+)"\)/)![1];
+      expect(imported).toEndWith(".css");
+      expect(api.readFile("/out/" + imported)).toContain(".theme{");
+    },
   });
   // Nothing links a style sheet at run time in these builds, so the sheets
   // behind an import() stay in the sheet of the entry point that reaches it.

@@ -7280,7 +7280,7 @@ bool reinstallBodyMocks(Zig::GlobalObject* globalObject, const WTF::ScopedLambda
 
 #if ENABLE(AOT)
 // Undoes the mocks of the test file that ended. Those installed by the body of a compiled module are replayed for the next test file that imports it.
-static void scheduleBodyMockReplay(Zig::GlobalObject* globalObject, const WTF::UncheckedKeyHashSet<String>& mockingModules, const String& testFile)
+static void scheduleBodyMockReplay(Zig::GlobalObject* globalObject, const WTF::UncheckedKeyHashSet<String>& mockingModules, const WTF::UncheckedKeyHashSet<String>& modulesRunningAgain, const String& testFile)
 {
     auto& plugins = globalObject->onLoadPlugins;
     if (std::optional<JSC::AOT::ModuleID> module = Bun::compiledModuleForPath(testFile)) {
@@ -7297,6 +7297,16 @@ static void scheduleBodyMockReplay(Zig::GlobalObject* globalObject, const WTF::U
     if (!testFile.isNull()) {
         for (size_t index : plugins.bodyMocksByFile.take(testFile)) {
             if (!plugins.bodyMocks[index].isForgotten())
+                plugins.forgetBodyMock(index);
+        }
+    }
+    // A body that runs again makes its calls again.
+    for (auto& file : modulesRunningAgain) {
+        auto indices = plugins.bodyMocksByFile.find(file);
+        if (indices == plugins.bodyMocksByFile.end())
+            continue;
+        for (size_t index : indices->value) {
+            if (auto& each = plugins.bodyMocks[index]; !each.isForgotten() && each.isFromOwnBody)
                 plugins.forgetBodyMock(index);
         }
     }
@@ -8258,6 +8268,7 @@ extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::Gl
             JSC::AOT::releaseImporters(globalObject, *file);
         JSC::AOT::setReplacedTestFile(globalObject, file);
         auto retainedModules = mockingModules;
+        WTF::UncheckedKeyHashSet<String> modulesRunningAgain;
         for (auto& key : mockingModules) {
             auto module = key != testFile ? Bun::compiledModuleForPath(key) : std::nullopt;
             if (!module || JSC::AOT::evaluatedBy(globalObject, *module) == JSC::AOT::LoadedBy::Preload)
@@ -8266,9 +8277,11 @@ extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::Gl
             bool runsAgain = JSC::AOT::didEndMocksOfTestFile(globalObject, *module);
             if (JSC::AOT::releaseModuleAndImporters(globalObject, *module, std::nullopt) || runsAgain)
                 retainedModules.remove(key);
+            if (!retainedModules.contains(key))
+                modulesRunningAgain.add(key);
         }
         JSC::AOT::setReplacedTestFile(globalObject, std::nullopt);
-        scheduleBodyMockReplay(globalObject, retainedModules, testFile);
+        scheduleBodyMockReplay(globalObject, retainedModules, modulesRunningAgain, testFile);
     }
 #endif
     auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(vm, testFile));

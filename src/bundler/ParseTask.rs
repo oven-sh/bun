@@ -415,20 +415,7 @@ export var __require = /* @__PURE__ */ (x =>
 // imports — and each split `import()` of chunk `id` first `__preload`s it:
 // a `<link rel=modulepreload>` for every chunk it statically imports, so the
 // whole graph downloads in parallel instead of one module depth per round trip.
-//
-// `__preloadCss` / `__chunksCss` are the two for a bundle that has style sheets
-// (`LinkerContext::load` picks). There, a node that is a bare path is a style
-// sheet: a chunk that an `import()` loads lists the sheets it needs, and each
-// gets a `<link rel=stylesheet>` the first time. Such an `import()` passes
-// itself as `load`: `__preloadCss` calls it when those links have loaded, and
-// rejects if one fails (the next `import()` links that sheet again).
-// `__chunkSeen` holds the promise of a sheet that a `load` waits for. An index
-// `~i` in the entry's node says that the page's own sheet already holds sheet `i`.
-//
-// An `import()` can run before the entry chunk's body registers the graph (at
-// the top level of a chunk the entry imports): `__chunksCss` preloads it then.
-// If it loaded an entry point, that entry's own graph must not answer for it:
-// the page is not that entry's page.
+// `__preloadCss` / `__chunksCss` are the two for a bundle with style sheets: a bare-path node is a sheet to link, `~i` in the entry's node says the page's own sheet holds sheet `i`, and an `import()` that waits for its sheets passes itself as `load`.
 // Globals go through `globalThis` so bundling does not reserve their names.
 const RUNTIME_PRELOAD_BROWSER: &str = "
 var __chunkGraphs, __chunkSeen, __chunkNonce;

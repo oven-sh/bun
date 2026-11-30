@@ -42,9 +42,6 @@ use bun_ast::Index as AstIndex;
 ///
 /// The traversal recurses once per `@import`. Returns `Err` if the import chain
 /// is too deep for the thread's stack, and the caller reports it.
-///
-/// A file in `composed_elsewhere` is not visited for a `composes` that names
-/// it: another chunk that the page links has it.
 pub(crate) fn find_imported_files_in_css_order<'a>(
     this: &LinkerContext<'_, 'a>,
     entry_points: &[Index],
@@ -54,6 +51,7 @@ pub(crate) fn find_imported_files_in_css_order<'a>(
         arena: &'a Arena,
         all_import_records: &'v [bun_ast::import_record::List<'a>],
         parse_graph: &'v Graph<'a>,
+        /// Files not visited for a `composes` that names them: another chunk that the page links has them.
         composed_elsewhere: Option<&'v DynamicBitSet>,
 
         has_external_import: bool,

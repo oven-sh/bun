@@ -68,8 +68,7 @@ fn module_preload_registration(
     for (i, &chunk_index) in reached.iter().enumerate() {
         local[chunk_index as usize] = i as u32;
     }
-    // A chunk that an `import()` loads brings its style sheets. What imports a
-    // chunk statically has the sheets of that chunk.
+    // A chunk that an `import()` loads brings its style sheets; what imports a chunk statically already has them.
     let mut imported = bun_collections::AutoBitSet::init_empty(chunks.len())?;
     for &chunk_index in &reached[..imported_chunks] {
         for import in chunks[chunk_index as usize].cross_chunk_imports.iter() {
@@ -130,9 +129,7 @@ fn module_preload_registration(
                     write!(&mut code, ",{}", local[css_chunk as usize]).unwrap();
                 }
             }
-            // `~index`: the page has the sheet, so it is marked as linked and
-            // not linked. Only the sheet of the entry point that registers
-            // the graph is known to be on the page.
+            // `~index`: marked as linked, and not linked. Only the sheet of the entry point that registers the graph is known to be on the page.
             if i == 0 {
                 for &css_chunk in js.css_chunks.iter().chain(js.covered_css_chunks.iter()) {
                     if local[css_chunk as usize] != u32::MAX {

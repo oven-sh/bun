@@ -2891,8 +2891,7 @@ pub(crate) mod __gated_printer {
 
             let preload = record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK)
                 && self.options.module_preload_ref.is_valid();
-            // `__preload(id, 0, () => import(path))`: `__preload` calls the
-            // function once the style sheets of the chunk have loaded.
+            // `__preloadCss(id, 0, () => import(path))` calls the function once the style sheets of the chunk have loaded.
             let preload_waits = preload
                 && record
                     .flags

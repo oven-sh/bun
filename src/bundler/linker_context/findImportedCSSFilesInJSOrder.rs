@@ -25,10 +25,6 @@ use bun_collections::DynamicBitSet as BitSet;
 /// "require()" and "import()"). This is because the import order is impossible
 /// to determine since the imports happen at run-time instead of compile-time.
 /// In this case we just pick an arbitrary but consistent order.
-///
-/// With `stop_at_split` the walk does not cross an `import()` that loads another
-/// chunk (`LinkerContext::is_external_dynamic_import`): `__preload` links that
-/// chunk's style sheets when the `import()` runs.
 pub(crate) fn find_imported_css_files_in_js_order(
     this: &LinkerContext,
     _temp: &Arena,
@@ -79,12 +75,13 @@ pub(crate) fn find_imported_css_files_in_js_order(
             // to "require()" count as imports too, sort of as if the part has an
             // ESM "import" statement in it. This may seem weird because ESM imports
             // are a compile-time concept while CommonJS imports are a run-time
-            // concept. But nothing links a style sheet when a "require()" or an
-            // "import()" inside a chunk runs, so this is the only way to do it.
+            // concept. But we don't want to manipulate <style> tags at run-time so
+            // this is the only way to do it.
             for &import_record_index in part.import_record_indices.slice() {
                 let record = &records[import_record_index as usize];
                 if record.source_index.is_valid()
                     && !visited.is_set(record.source_index.get() as usize)
+                    // `__preloadCss` links the sheets behind a split `import()` when it runs.
                     && !(stop_at_split
                         && this.is_external_dynamic_import(record, source_index.get()))
                 {

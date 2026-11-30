@@ -87,9 +87,9 @@ pub(crate) struct LinkerContext<'l, 'a> {
     /// We may need to refer to the "__promiseAll" runtime symbol
     pub(crate) promise_all_runtime_ref: Ref,
     /// `__preload` / `__chunks`: modulepreload for split browser `import()`s.
-    /// `__preloadCss` / `__chunksCss` in a bundle that has style sheets.
     pub(crate) preload_runtime_ref: Ref,
     pub(crate) chunks_runtime_ref: Ref,
+    /// `__preload`, or `__preloadCss` in a bundle that has style sheets.
     pub(crate) preload_runtime_name: &'static [u8],
 
     pub(crate) options: LinkerOptions<'l>,

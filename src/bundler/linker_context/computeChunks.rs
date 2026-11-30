@@ -64,10 +64,7 @@ fn css_chunk_key<'a>(
     key
 }
 
-/// The index in `css_chunks` of the chunk for the style sheets a JS entry point
-/// imports, in `order`. JS entry points that import the same sheets in the
-/// same order share the chunk; `entry_point`, `entry_bits` and
-/// `name_from_sheet` are those of the first one.
+/// The index in `css_chunks` of the chunk with this import order. If no JS entry point made it yet, the other arguments make it.
 pub(super) fn put_css_chunk_of_js<'a>(
     css_chunks: &mut ArrayHashMap<u64, Chunk<'a>>,
     order: Vec<chunk::CssImportOrder<'a>>,
@@ -76,10 +73,7 @@ pub(super) fn put_css_chunk_of_js<'a>(
     flags: chunk::Flags,
     name_from_sheet: Option<Index>,
 ) -> crate::Result<u32> {
-    // Always use content-based hashing for CSS chunk deduplication.
-    // This ensures that when multiple JS entry points import the
-    // same CSS files, they share a single CSS output chunk rather
-    // than producing duplicates that collide on hash-based naming.
+    // Keyed by content: JS entry points that import the same CSS files share one chunk, not two files with one hashed name.
     let hash_to_use = {
         let mut hasher = Wyhash::init(5);
         bun_core::write_any_to_hasher(&mut hasher, order.len());
@@ -151,9 +145,7 @@ pub(crate) fn compute_chunks<'a>(
     let ast_targets = this.graph.ast.items_target();
 
     let code_splitting = this.graph.code_splitting;
-    // Where `__preload` runs before each split `import()`, it links the style
-    // sheets of the chunk the `import()` loads. Everywhere else the sheets behind
-    // an `import()` are part of the sheet of the entry point that reaches it.
+    // `__preloadCss` links the sheets behind a split `import()` when it runs. Elsewhere they are part of the importing entry point's sheet.
     let lazy_css = this.module_preload();
     let mut css_walks: Vec<CssWalk> = Vec::new();
     // From a style sheet that is an `import()` target itself to its index in `css_chunks`.
@@ -287,17 +279,16 @@ pub(crate) fn compute_chunks<'a>(
             // If this JS entry point has an associated CSS entry point, generate it
             // now. This is essentially done by generating a virtual CSS file that
             // only contains "@import" statements in the order that the files were
-            // discovered in JS source order. Then we run the CSS import order
+            // discovered in JS source order, where JS source order is arbitrary but
+            // consistent for dynamic imports. Then we run the CSS import order
             // algorithm to determine the final CSS file order for the chunk.
-            // With `lazy_css`, the files behind a split `import()` are not among
-            // them, and an entry point that only an `import()` loads gets its
-            // chunks from `compute_lazy_css_chunks` instead.
             let css_source_indices = find_imported_css_files_in_js_order(
                 this,
                 temp,
                 Index::init(source_index),
                 lazy_css,
             );
+            // Otherwise only an `import()` loads it, and `compute_lazy_css_chunks` makes its CSS chunks.
             let page = !(lazy_css && is_import_target && !has_html_chunk);
             if page && css_source_indices.len() > 0 {
                 let order =
@@ -330,28 +321,37 @@ pub(crate) fn compute_chunks<'a>(
         }
     }
 
-    // Nothing is lazy unless a live split `import()` exists: it loads a sheet,
-    // or an entry point that has no sheet of its own, or a user entry point.
+    // Lazy CSS needs a live split `import()`: of a sheet, of an entry point without a sheet of its own, or of a user entry point.
     if !css_walks.is_empty()
         && (imported_sheets.count() > 0
             || css_walks.iter().any(|walk| !walk.page)
             || this.preload_entries.find_first_set().is_some())
     {
-        compute_lazy_css_chunks(
+        let mut css_walks = Some(css_walks);
+        merge_small_chunks(
             this,
             temp,
-            log,
-            &mut css_chunks,
-            js_chunks.values_mut(),
-            entry_point_to_js_chunk_idx,
-            css_walks,
-            &imported_sheets,
+            0,
+            Some(&mut |this, importers, load_class| {
+                compute_lazy_css_chunks(
+                    this,
+                    temp,
+                    log,
+                    &mut css_chunks,
+                    js_chunks.values_mut(),
+                    entry_point_to_js_chunk_idx,
+                    css_walks.take().expect("called once"),
+                    &imported_sheets,
+                    importers,
+                    load_class,
+                )
+            }),
         )?;
     }
 
     if code_splitting && this.options.fold_chunks {
         let min_chunk_size = this.options.min_chunk_size;
-        merge_small_chunks(this, temp, min_chunk_size)?;
+        merge_small_chunks(this, temp, min_chunk_size, None)?;
     }
     let ast_targets = this.graph.ast.items_target();
 
@@ -475,8 +475,8 @@ pub(crate) fn compute_chunks<'a>(
         }
     }
 
-    // Order the chunks for determinism: a chunk index is a sort key and a hash
-    // input in a few places.
+    // Sort the chunks for determinism. This matters because we use chunk indices
+    // as sorting keys in a few places.
     let mut first_css_chunk: u32 = 0;
     let mut sorted_chunks: Vec<Chunk> = 'sort_chunks: {
         let mut sorted_chunks = Vec::<Chunk>::init_capacity(
@@ -561,9 +561,7 @@ pub(crate) fn compute_chunks<'a>(
                 }
             }
 
-            // CSS chunks keep the order they were made in, which follows the
-            // entry points: a key of `css_chunks` is a hash of source indices,
-            // and those differ from one run to the next.
+            // In the order made: a key of `css_chunks` hashes source indices, which differ from run to run.
             for css_chunk in css_chunks.values_mut() {
                 sorted_chunks.append_assume_capacity(core::mem::take(css_chunk));
             }
@@ -597,8 +595,7 @@ pub(crate) fn compute_chunks<'a>(
                 u32::try_from(chunk_id).expect("int cast");
         }
     }
-    // With `css_chunking` a style sheet that is an entry point can share the
-    // chunk that another entry point made first: an `import()` of it loads that chunk.
+    // Under `css_chunking` a CSS entry point can share the chunk another entry point made: an `import()` of it loads that chunk.
     for &(source_index, css_chunk) in &css_entry_chunks {
         entry_point_chunk_indices[source_index as usize] = first_css_chunk + css_chunk;
     }
@@ -630,9 +627,7 @@ pub(crate) fn compute_chunks<'a>(
 
     let kinds = this.graph.files.items_entry_point_kind();
     let output_paths = this.graph.entry_points.items_output_path();
-    // The `[name]`s of the CSS chunks. A chunk named after a sheet must not take
-    // one that a chunk named after an entry point has: a template without
-    // `[hash]` gives both the same path.
+    // `[name]`s of the CSS chunks: one named after a sheet must not take the name of one named after an entry point.
     let mut css_chunk_names = bun_collections::StringSet::new();
     if chunks.iter().any(
         |chunk| matches!(&chunk.content, chunk::Content::Css(css) if css.name_from_sheet.is_some()),

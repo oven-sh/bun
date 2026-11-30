@@ -934,6 +934,8 @@ const server = net.createServer().listen(0, '127.0.0.1', () => {
     { from: "parent", serialization: "json", sends: ["big", "a+handle", "b", "c+handle", "d"] },
     { from: "child", serialization: "json", sends: ["big", "a+handle", "b"] },
     { from: "child", serialization: "advanced", sends: ["big", "a+handle", "b"] },
+    // On Windows, a write is reported later whatever its size.
+    { from: "parent", serialization: "json", sends: ["a+handle", "b"] },
   ])("the $from delivers $sends ($serialization)", async ({ from, serialization, sends }) => {
     using dir = tempDir("ipc-handle-queued-disconnect", {
       "index.js": `

@@ -2,7 +2,14 @@
   "@types/bun": {
     "name": "@types/bun",
     "dist-tags": {
-      "latest": "1.4.5"
+      "latest": "1.4.5",
+      "ts5.6": "1.4.5",
+      "ts5.7": "1.4.5",
+      "ts5.8": "1.4.5",
+      "ts5.9": "1.4.5",
+      "ts6.0": "1.4.5",
+      "ts7.0": "1.4.5",
+      "ts7.1": "1.4.5"
     },
     "versions": {
       "1.4.5": {
@@ -20,7 +27,14 @@
   "@types/node": {
     "name": "@types/node",
     "dist-tags": {
-      "latest": "26.6.11"
+      "latest": "26.6.11",
+      "ts5.6": "26.6.11",
+      "ts5.7": "26.6.11",
+      "ts5.8": "26.6.11",
+      "ts5.9": "26.6.11",
+      "ts6.0": "26.6.11",
+      "ts7.0": "26.6.11",
+      "ts7.1": "26.6.11"
     },
     "versions": {
       "26.6.11": {
@@ -38,7 +52,14 @@
   "@types/react": {
     "name": "@types/react",
     "dist-tags": {
-      "latest": "19.3.3"
+      "latest": "19.3.3",
+      "ts5.6": "19.3.3",
+      "ts5.7": "19.3.3",
+      "ts5.8": "19.3.3",
+      "ts5.9": "19.3.3",
+      "ts6.0": "19.3.3",
+      "ts7.0": "19.3.3",
+      "ts7.1": "19.3.3"
     },
     "versions": {
       "19.3.3": {
@@ -56,7 +77,14 @@
   "@types/react-dom": {
     "name": "@types/react-dom",
     "dist-tags": {
-      "latest": "19.3.0"
+      "latest": "19.3.0",
+      "ts5.6": "19.3.0",
+      "ts5.7": "19.3.0",
+      "ts5.8": "19.3.0",
+      "ts5.9": "19.3.0",
+      "ts6.0": "19.3.0",
+      "ts7.0": "19.3.0",
+      "ts7.1": "19.3.0"
     },
     "versions": {
       "19.3.0": {
@@ -210,7 +238,7 @@
   "undici-types": {
     "name": "undici-types",
     "dist-tags": {
-      "latest": "8.14.0"
+      "latest": "8.9.0"
     },
     "versions": {
       "8.9.0": {
@@ -218,13 +246,6 @@
         "version": "8.9.0",
         "dist": {
           "integrity": "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="
-        }
-      },
-      "8.14.0": {
-        "name": "undici-types",
-        "version": "8.14.0",
-        "dist": {
-          "integrity": "sha512-adaTpowOLjSeKhwA1+gEN/F8Bw/wmKH7Csw+01zmDB1TAYJ+COEn/Cfb9RXSUdssbZOdPBRvI6wOubXyzbiotQ=="
         }
       }
     }

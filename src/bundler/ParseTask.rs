@@ -469,7 +469,7 @@ export var __preloadCss = (id, seenOnly, load) => {
             else if (seenOnly) __chunkSeen[ids[~head]] = 1;
         if (!link && !seenOnly && (css || load || j !== id) && (head = d && d.head)) {
           if (__chunkNonce === void 0)
-            __chunkNonce = ((k = d.querySelector('meta[property=csp-nonce],script[nonce],link[nonce],style[nonce]')) && (k.nonce || k.getAttribute('nonce'))) || '';
+            __chunkNonce = ((k = d.querySelector('meta[property=csp-nonce]') || d.querySelector('script[nonce],link[nonce],style[nonce]')) && (k.nonce || k.getAttribute('nonce'))) || '';
           link = d.createElement('link');
           link.rel = css ? 'stylesheet' : 'modulepreload';
           link.crossOrigin = '';

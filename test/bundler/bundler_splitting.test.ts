@@ -5227,8 +5227,15 @@ describe("bundler", () => {
         const links = [];
         globalThis.document = {
           createElement: tag => ({ tag }),
-          // no <meta property="csp-nonce">: the nonce of the page's own script
-          querySelector: sel => (sel.split(",").includes("script[nonce]") ? { nonce: "abc123" } : null),
+          // The <meta property="csp-nonce"> tag wins. Without it: the nonce of the page's own script.
+          querySelector: sel =>
+            sel === "meta[property=csp-nonce]"
+              ? process.argv[2] === "meta"
+                ? { nonce: "from-meta" }
+                : null
+              : sel.split(",").includes("script[nonce]")
+                ? { nonce: "from-script" }
+                : null,
           head: {
             appendChild: link => {
               links.push([link.rel, link.nonce, link.crossOrigin]);
@@ -5242,7 +5249,14 @@ describe("bundler", () => {
       `,
     },
     // the chunk itself downloads while its style sheet does
-    run: { file: "/test.js", stdout: `[["modulepreload","abc123",""],["stylesheet","abc123",""]]` },
+    run: [
+      { file: "/test.js", args: ["meta"], stdout: `[["modulepreload","from-meta",""],["stylesheet","from-meta",""]]` },
+      {
+        file: "/test.js",
+        args: ["script"],
+        stdout: `[["modulepreload","from-script",""],["stylesheet","from-script",""]]`,
+      },
+    ],
   });
   // The entry point is requested before lazy.js, and that is enough for its
   // sheet: its top-level await does not give base.css a second file.

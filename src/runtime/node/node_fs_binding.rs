@@ -228,7 +228,29 @@ fn run_sync_with<R: FsReturn, A: FsArgument + 'static>(
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
     let args = <A as FsArgument>::from_js(global, &mut slice)?;
-    let own = note_own(vm, function, &args);
+    if bun_jsc::test_input_recorder::enabled() {
+        return run_sync_recorded(global, function, args, dispatch);
+    }
+    move_waiting_descriptors();
+    match dispatch(&args) {
+        Err(err) => Err(global.throw_value(err.to_js(global))),
+        Ok(res) => res.fs_to_js(global),
+    }
+}
+
+/// The rest of [`run_sync_with`] when some VM of the process records. It is a function of its own
+/// so that a call that records nothing keeps no `OwnWrites` across the operation: holding one moved
+/// the result on its way to JS and saved three more registers, in every synchronous `node:fs` call.
+/// It takes `args` whole and finds the VM again so that its caller keeps neither in a register.
+#[cold]
+fn run_sync_recorded<R: FsReturn, A: FsArgument + 'static>(
+    global: &JSGlobalObject,
+    function: NodeFSFunctionEnum,
+    args: A,
+    dispatch: impl FnOnce(&A) -> Maybe<R>,
+) -> JsResult<JSValue> {
+    let vm: &VirtualMachine = global.bun_vm();
+    let own = note_own_slow(vm, function, &args);
     move_waiting_descriptors();
     match dispatch(&args) {
         Err(err) => Err(global.throw_value(err.to_js(global))),

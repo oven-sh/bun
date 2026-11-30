@@ -1000,7 +1000,7 @@ impl Terminal {
             if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
                 return bindgen::to_js::f64(heap, 0.0);
             }
-            let Some(termios_data) = get_termios(self.master_fd()) else {
+            let Ok(termios_data) = get_termios(self.master_fd()) else {
                 return bindgen::to_js::f64(heap, 0.0);
             };
             let raw: u64 = match FIELD {
@@ -1029,9 +1029,12 @@ impl Terminal {
                 return Ok(());
             }
             let num = value.to_js().coerce_f64(cx.global())?;
-            let Some(mut termios_data) = get_termios(self.master_fd()) else {
+            // `valueOf()` can close the terminal.
+            if self.flags.get().contains(Flags::CLOSED) || self.master.get().is_none() {
                 return Ok(());
-            };
+            }
+            let fd = self.master_fd();
+            let mut termios_data = get_termios(fd).map_err(|err| err.throw(cx.global()))?;
             let max_val: f64 = libc::tcflag_t::MAX as f64;
             // Match Zig's `@max(0, @min(num, max_val))`: apply min first so NaN
             // resolves to max_val (f64::min returns the non-NaN operand), not 0.
@@ -1043,8 +1046,17 @@ impl Terminal {
                 TermiosField::Lflag => termios_data.c_lflag = bits,
                 TermiosField::Cflag => termios_data.c_cflag = bits,
             }
-            let _ = set_termios(self.master_fd(), &termios_data);
-            Ok(())
+            match set_termios(fd, &termios_data) {
+                Ok(()) => Ok(()),
+                // Debian's glibc reports EINVAL when a PTY does not take PARENB, CREAD or CSIZE.
+                Err(err)
+                    if matches!(FIELD, TermiosField::Cflag)
+                        && err.get_errno() == sys::E::EINVAL =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(err.throw(cx.global())),
+            }
         }
     }
 
@@ -1285,14 +1297,14 @@ type Termios = sys::posix::Termios;
 
 /// Get terminal attributes using tcgetattr
 #[cfg(unix)]
-fn get_termios(fd: Fd) -> Option<Termios> {
-    sys::posix::tcgetattr(fd.native()).ok()
+fn get_termios(fd: Fd) -> sys::Result<Termios> {
+    sys::posix::tcgetattr(fd.native())
 }
 
 /// Set terminal attributes using tcsetattr (TCSANOW = immediate)
 #[cfg(unix)]
-fn set_termios(fd: Fd, termios_p: &Termios) -> bool {
-    sys::posix::tcsetattr(fd.native(), sys::posix::TCSA::Now, termios_p).is_ok()
+fn set_termios(fd: Fd, termios_p: &Termios) -> sys::Result<()> {
+    sys::posix::tcsetattr(fd.native(), sys::posix::TCSA::Now, termios_p)
 }
 
 impl Terminal {

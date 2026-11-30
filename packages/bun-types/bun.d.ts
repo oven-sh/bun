@@ -9568,32 +9568,37 @@ declare module "bun" {
     /**
      * Terminal input flags (c_iflag from termios).
      * Controls input processing behavior like ICRNL, IXON, etc.
-     * Returns 0 if the terminal is closed.
-     * Setting returns true on success, false on failure.
+     * Reads 0 if the terminal is closed or the flags cannot be read.
+     * An assignment does nothing on a closed terminal. It throws if the flags cannot be read or written.
+     * POSIX only. On Windows the property always reads 0 and an assignment does nothing.
      */
     inputFlags: number;
 
     /**
      * Terminal output flags (c_oflag from termios).
      * Controls output processing behavior like OPOST, ONLCR, etc.
-     * Returns 0 if the terminal is closed.
-     * Setting returns true on success, false on failure.
+     * Reads 0 if the terminal is closed or the flags cannot be read.
+     * An assignment does nothing on a closed terminal. It throws if the flags cannot be read or written.
+     * POSIX only. On Windows the property always reads 0 and an assignment does nothing.
      */
     outputFlags: number;
 
     /**
      * Terminal local flags (c_lflag from termios).
      * Controls local processing like ICANON, ECHO, ISIG, etc.
-     * Returns 0 if the terminal is closed.
-     * Setting returns true on success, false on failure.
+     * Reads 0 if the terminal is closed or the flags cannot be read.
+     * An assignment does nothing on a closed terminal. It throws if the flags cannot be read or written.
+     * POSIX only. On Windows the property always reads 0 and an assignment does nothing.
      */
     localFlags: number;
 
     /**
      * Terminal control flags (c_cflag from termios).
      * Controls hardware characteristics like CSIZE, PARENB, etc.
-     * Returns 0 if the terminal is closed.
-     * Setting returns true on success, false on failure.
+     * Reads 0 if the terminal is closed or the flags cannot be read.
+     * An assignment does nothing on a closed terminal. It throws if the flags cannot be read or written.
+     * On Linux a PTY always has CS8 and CREAD and never PARENB. A value that asks otherwise is not an error.
+     * POSIX only. On Windows the property always reads 0 and an assignment does nothing.
      */
     controlFlags: number;
   }

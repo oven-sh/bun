@@ -1,6 +1,7 @@
 import { $ } from "bun";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, normalizeBunSnapshot, tempDir } from "harness";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 
 test("name property is used for function calls in Error.stack", () => {
@@ -253,4 +254,176 @@ test.concurrent.each([
     exitCode: 0,
     signalCode: null,
   });
+});
+
+// `promise.then(resolve, reject)` with the resolve and reject functions of another promise: what awaits that
+// other promise is the caller (#49767).
+describe("async frames behind a promise that settles through the resolve function of another promise", () => {
+  // Where the Error comes from: an async function of script, or native code with no JS on the stack.
+  const origins: Record<string, () => Promise<unknown>> = {
+    "an async function throws": async () => {
+      await null;
+      throw new Error("boom");
+    },
+    "a native rejection": () => Bun.file(join(import.meta.dir, "does-not-exist.txt")).text(),
+  };
+
+  // As the Query of postgres: a Promise that starts its work in then().
+  class Query extends Promise<unknown> {
+    static get [Symbol.species]() {
+      return Promise;
+    }
+    #run;
+    constructor(run: () => Promise<unknown>) {
+      super(() => {});
+      this.#run = run;
+    }
+    then(onFulfilled: any, onRejected: any): any {
+      return this.#run().then(onFulfilled, onRejected);
+    }
+  }
+
+  type Wrap = (start: () => Promise<unknown>) => PromiseLike<unknown>;
+
+  const followed: Record<string, Wrap> = {
+    "new Promise: then(resolve, reject)": start =>
+      new Promise((resolve, reject) => {
+        start().then(resolve, reject);
+      }),
+    "new Promise: then(resolve).catch(reject)": start =>
+      new Promise((resolve, reject) => {
+        start().then(resolve).catch(reject);
+      }),
+    "Promise.withResolvers": start => {
+      const { promise, resolve, reject } = Promise.withResolvers();
+      start().then(resolve, reject);
+      return promise;
+    },
+    "a thenable": start => ({
+      then(resolve: any, reject: any) {
+        start().then(resolve, reject);
+      },
+    }),
+    "a Promise subclass with its own then": start => new Query(start),
+    "resolve(thenable)": start =>
+      new Promise(resolve => {
+        resolve({
+          then(resolve: any, reject: any) {
+            start().then(resolve, reject);
+          },
+        });
+      }),
+    "two promises in a row": start =>
+      new Promise((resolve, reject) => {
+        new Promise((resolve, reject) => {
+          start().then(resolve, reject);
+        }).then(resolve, reject);
+      }),
+  };
+
+  // The walk of an Error that script makes does not follow these, as in Node.
+  const notFollowed: Record<string, Wrap> = {
+    "then(closure, reject)": start =>
+      new Promise((resolve, reject) => {
+        start().then(value => resolve(value), reject);
+      }),
+    "catch(reject)": start =>
+      new Promise((resolve, reject) => {
+        start().catch(reject);
+      }),
+    "catch(resolve): the resolve function is not the fulfill handler": start =>
+      new Promise(resolve => {
+        start().catch(resolve);
+      }),
+    "a second reaction": start =>
+      new Promise((resolve, reject) => {
+        const promise = start();
+        promise.then(
+          () => {},
+          () => {},
+        );
+        promise.then(resolve, reject);
+      }),
+  };
+
+  const asyncFrames = (error: unknown) =>
+    Array.from(String((error as Error).stack).matchAll(/^\s+at async (\S+)/gm), match => match[1]);
+
+  // The async frames of the Error that comes out of `wrap`, as a rejection or as a value.
+  async function trace(origin: () => Promise<unknown>, wrap: Wrap) {
+    async function getUser() {
+      return await wrap(origin);
+    }
+    async function run() {
+      return await getUser();
+    }
+    const error = await run().catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    return asyncFrames(error);
+  }
+
+  describe.each(Object.keys(origins))("%s", origin => {
+    describe.each([false, true])("in an AsyncLocalStorage: %p", inStorage => {
+      const run = <T>(fn: () => T) => (inStorage ? new AsyncLocalStorage().run({}, fn) : fn());
+
+      test.each(Object.keys(followed))("%s", async shape => {
+        const frames = await run(() => trace(origins[origin], followed[shape]));
+        expect(frames.slice(0, 2)).toEqual(["getUser", "run"]);
+      });
+
+      if (origin === "an async function throws") {
+        test.each(Object.keys(notFollowed))("not followed: %s", async shape => {
+          expect(await run(() => trace(origins[origin], notFollowed[shape]))).toEqual([]);
+        });
+      }
+    });
+
+    test("a cycle ends with Error.stackTraceLimit = Infinity", async () => {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = Infinity;
+      try {
+        const caught = Promise.withResolvers<unknown>();
+        // again() awaits a promise that its own promise settles too.
+        async function again() {
+          await null;
+          try {
+            await new Promise((resolve, reject) => {
+              origins[origin]().then(resolve, reject);
+              promise.then(resolve, reject);
+            });
+          } catch (error) {
+            caught.resolve(error);
+          }
+        }
+        const promise = again();
+        expect(asyncFrames(await caught.promise)).toEqual(["again"]);
+      } finally {
+        Error.stackTraceLimit = limit;
+      }
+    });
+  });
+
+  // A native rejection goes to the promise that then() returned. Its awaiter comes before the awaiter of the
+  // promise of a resolve function.
+  test.each([
+    ["that nothing awaits", () => {}],
+    ["that has a handler", (promise: Promise<unknown>) => void promise.then(() => {})],
+    [
+      "that an async function awaits",
+      (promise: Promise<unknown>) =>
+        void (async function other() {
+          await promise;
+        })(),
+    ],
+  ])(
+    "a native rejection keeps the awaiter of then(resolve) with the resolve function of a promise %s",
+    async (_, use) => {
+      const frames = await trace(origins["a native rejection"], start => {
+        const { promise, resolve } = Promise.withResolvers();
+        use(promise);
+        return start().then(resolve);
+      });
+      expect(frames.slice(0, 2)).toEqual(["getUser", "run"]);
+    },
+  );
 });

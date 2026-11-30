@@ -17,6 +17,7 @@
 #include <JavaScriptCore/Options.h>
 #include <JavaScriptCore/StackFrame.h>
 #include <JavaScriptCore/UnlinkedCodeBlock.h>
+#include <wtf/SmallSet.h>
 
 using namespace JSC;
 
@@ -39,37 +40,50 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
         return JSC::Interpreter::asyncFunctionIn(context);
     };
 
+    // See getAwaitingGenerator in collectAsyncStackFramesFromPromise.
+    WTF::SmallSet<JSC::JSCell*> visitedLinks;
     auto getAwaitingAsyncFunction = [&](JSC::JSPromise* p) -> JSC::JSCell* {
-        for (unsigned hops = 0; p && hops < 32; hops++) {
-            if (p->status() != JSC::JSPromise::Status::Pending)
-                return nullptr;
-            switch (p->inlineReactionKind()) {
-            case JSC::JSPromise::InlineReactionKind::InternalMicrotask: {
-                if (auto* asyncFunction = unwrapAsyncFunctionFromContext(p->inlineReactionContext()))
-                    return asyncFunction;
-                if (auto* next = JSC::JSPromise::promiseForReactionCell(p->payloadCell())) {
-                    p = next;
-                    continue;
+        JSC::JSCell* link = nullptr;
+        for (unsigned hops = 0; hops < 32; hops++) {
+            JSC::JSPromise* next = nullptr;
+            if (p && p->status() == JSC::JSPromise::Status::Pending) {
+                switch (p->inlineReactionKind()) {
+                case JSC::JSPromise::InlineReactionKind::InternalMicrotask: {
+                    if (auto* asyncFunction = unwrapAsyncFunctionFromContext(p->inlineReactionContext()))
+                        return asyncFunction;
+                    next = JSC::JSPromise::promiseForReactionCell(p->payloadCell());
+                    break;
                 }
-                return nullptr;
+                case JSC::JSPromise::InlineReactionKind::FulfillHandler:
+                case JSC::JSPromise::InlineReactionKind::RejectHandler: {
+                    if (!link)
+                        link = p->asyncStackTraceSettlementTarget();
+                    next = p->inlineHandlerResultPromise();
+                    break;
+                }
+                case JSC::JSPromise::InlineReactionKind::None: {
+                    auto* reaction = dynamicDowncast<JSC::JSPromiseReaction>(p->payloadCell());
+                    if (!reaction)
+                        break;
+                    if (auto* asyncFunction = unwrapAsyncFunctionFromContext(JSC::JSPromiseReaction::tryGetContext(reaction)))
+                        return asyncFunction;
+                    if (!link)
+                        link = p->asyncStackTraceSettlementTarget();
+                    JSC::JSValue settled = reaction->promise();
+                    next = settled && settled.isCell() ? JSC::JSPromise::promiseForReactionCell(settled.asCell()) : nullptr;
+                    break;
+                }
+                }
             }
-            case JSC::JSPromise::InlineReactionKind::FulfillHandler:
-            case JSC::JSPromise::InlineReactionKind::RejectHandler: {
-                p = p->inlineHandlerResultPromise();
+            p = next;
+            if (p)
                 continue;
-            }
-            case JSC::JSPromise::InlineReactionKind::None:
-                break;
-            }
-            auto* reaction = dynamicDowncast<JSC::JSPromiseReaction>(p->payloadCell());
-            if (!reaction)
+            if (!link || !visitedLinks.add(link).isNewEntry)
                 return nullptr;
-            if (auto* asyncFunction = unwrapAsyncFunctionFromContext(JSC::JSPromiseReaction::tryGetContext(reaction)))
-                return asyncFunction;
-            JSC::JSValue settled = reaction->promise();
-            p = settled && settled.isCell() ? JSC::JSPromise::promiseForReactionCell(settled.asCell()) : nullptr;
+            p = dynamicDowncast<JSC::JSPromise>(link);
             if (!p)
-                return nullptr;
+                return JSC::Interpreter::asyncFunctionIn(link);
+            link = nullptr;
         }
         return nullptr;
     };
@@ -96,8 +110,9 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
 // chain that tells us where the user's code is.
 //
 // This replicates the minimal chain-walking from JSC's private
-// Interpreter::getAsyncStackTrace for the common case (direct await). Promise
-// combinators (all/race/any) are not traced through — we stop at them.
+// Interpreter::getAsyncStackTrace for the common case (direct await), and
+// the link of that walk through a resolve function. Promise combinators
+// (all/race/any) are not traced through — we stop at them.
 static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, JSC::JSPromise* promise, WTF::Vector<JSC::StackFrame>& results, size_t maxStackSize)
 {
     if (!JSC::Options::useAsyncStackTrace() || !promise)
@@ -138,43 +153,65 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
     //    payloadCell() and the handler in m_slot.
     //  - As a heap-allocated JSPromiseReaction list once a second handler is
     //    attached, headed at payloadCell().
+    //
+    // A reaction with handlers has two ways on. The promise that then()
+    // returned comes first, as before. Where that chain ends with no
+    // generator, the walk goes back to the first reaction on it whose fulfill
+    // handler is the resolve function of another promise
+    // (`p.then(resolve, reject)` in `new Promise`, a thenable) and goes on with
+    // what that function settles: JSPromise::asyncStackTraceSettlementTarget().
+    // visitedLinks ends a walk that comes to the same link again, whatever the
+    // frame limit is.
+    WTF::SmallSet<JSC::JSCell*> visitedLinks;
     auto getAwaitingGenerator = [&](JSC::JSPromise* p) -> JSC::JSAsyncFunctionGenerator* {
-        for (unsigned hops = 0; p && hops < 32; hops++) {
-            if (p->status() != JSC::JSPromise::Status::Pending)
-                return nullptr;
-            switch (p->inlineReactionKind()) {
-            case JSC::JSPromise::InlineReactionKind::InternalMicrotask: {
-                if (auto* generator = unwrapGeneratorFromContext(p->inlineReactionContext()))
-                    return generator;
-                // No generator in the context. For the resolve-with-promise fast
-                // path (`return promise` without await inside an async function),
-                // the reaction's cell payload is the outer promise being resolved —
-                // follow it to the next promise in the chain. Combinator reactions
-                // store a JSPromiseCombinatorsGlobalContext there, so the downcast
-                // fails and we stop, as before.
-                if (auto* next = dynamicDowncast<JSC::JSPromise>(p->payloadCell())) {
-                    p = next;
-                    continue;
+        JSC::JSCell* link = nullptr;
+        for (unsigned hops = 0; hops < 32; hops++) {
+            JSC::JSPromise* next = nullptr;
+            if (p && p->status() == JSC::JSPromise::Status::Pending) {
+                switch (p->inlineReactionKind()) {
+                case JSC::JSPromise::InlineReactionKind::InternalMicrotask: {
+                    if (auto* generator = unwrapGeneratorFromContext(p->inlineReactionContext()))
+                        return generator;
+                    // No generator in the context. For the resolve-with-promise fast
+                    // path (`return promise` without await inside an async function),
+                    // the reaction's cell payload is the outer promise being resolved —
+                    // follow it to the next promise in the chain. Combinator reactions
+                    // store a JSPromiseCombinatorsGlobalContext there, so the downcast
+                    // fails and we stop, as before.
+                    next = dynamicDowncast<JSC::JSPromise>(p->payloadCell());
+                    break;
                 }
-                return nullptr;
+                case JSC::JSPromise::InlineReactionKind::FulfillHandler:
+                case JSC::JSPromise::InlineReactionKind::RejectHandler: {
+                    if (!link)
+                        link = p->asyncStackTraceSettlementTarget();
+                    next = p->inlineHandlerResultPromise();
+                    break;
+                }
+                case JSC::JSPromise::InlineReactionKind::None: {
+                    auto* reaction = dynamicDowncast<JSC::JSPromiseReaction>(p->payloadCell());
+                    if (!reaction)
+                        break;
+                    if (auto* generator = unwrapGeneratorFromContext(JSC::JSPromiseReaction::tryGetContext(reaction)))
+                        return generator;
+                    if (!link)
+                        link = p->asyncStackTraceSettlementTarget();
+                    // No generator in context — follow the thenable chain to the
+                    // promise this reaction resolves/rejects.
+                    dynamicCastValue(reaction->promise(), &next);
+                    break;
+                }
+                }
             }
-            case JSC::JSPromise::InlineReactionKind::FulfillHandler:
-            case JSC::JSPromise::InlineReactionKind::RejectHandler: {
-                p = p->inlineHandlerResultPromise();
+            p = next;
+            if (p)
                 continue;
-            }
-            case JSC::JSPromise::InlineReactionKind::None:
-                break;
-            }
-            auto* reaction = dynamicDowncast<JSC::JSPromiseReaction>(p->payloadCell());
-            if (!reaction)
+            if (!link || !visitedLinks.add(link).isNewEntry)
                 return nullptr;
-            if (auto* generator = unwrapGeneratorFromContext(JSC::JSPromiseReaction::tryGetContext(reaction)))
-                return generator;
-            // No generator in context — follow the thenable chain to the
-            // promise this reaction resolves/rejects.
-            if (!dynamicCastValue(reaction->promise(), &p))
-                return nullptr;
+            p = dynamicDowncast<JSC::JSPromise>(link);
+            if (!p)
+                return unwrapGeneratorFromContext(link);
+            link = nullptr;
         }
         return nullptr;
     };

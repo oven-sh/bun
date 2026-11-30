@@ -446,9 +446,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
 #endif
 
             if (oneShotStartup) {
-                // `bun -e ...` and `bun --print ...` exit before a helper thread of JSC does useful work, and a thread
-                // costs clone3 and fresh stack pages. With the DFG/FTL on the executing thread and one GC marker,
-                // nothing asks the helper pool for one. A `BUN_JSC_<option>` override below can turn either back on.
+                // `bun -e` and `bun --print` exit before a helper thread of JSC would pay for its start.
                 JSC::Options::useConcurrentJIT() = false;
                 JSC::Options::numberOfGCMarkers() = 1;
             }

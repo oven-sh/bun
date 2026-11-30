@@ -254,6 +254,11 @@ export function addressesOf(file: Uint8Array, name: string): number[] {
   return [...readImage(file).importAt].filter(([, each]) => each === name).map(([address]) => address);
 }
 
+/** What a word of the data holds where it points to an import: the value of the import's symbol, if the linker gave it one. */
+export function addressThatPointsTo(file: Uint8Array, name: string): number | undefined {
+  return [...readImage(file).pointerTo].find(([, each]) => each === name)?.[0];
+}
+
 export function placesThatCall(file: Uint8Array, names: readonly string[]): Place[] {
   return placesIn(readImage(file), name => names.includes(name));
 }

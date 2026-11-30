@@ -14,7 +14,12 @@ import {
   trimFeatureNamed,
   withoutFeatures,
 } from "./compile-trim-features";
-import { addressesOf, placesThatCall, placesThatMakeSystemCalls } from "./what-an-executable-can-call";
+import {
+  addressesOf,
+  addressThatPointsTo,
+  placesThatCall,
+  placesThatMakeSystemCalls,
+} from "./what-an-executable-can-call";
 
 const featuresOf = (...names: string[]) => names.flatMap(name => trimFeatureNamed(name).features);
 
@@ -134,19 +139,21 @@ if (isASAN)
       async () => {
         const { file } = await build([]);
         const free = (file.indexOf(Buffer.alloc(24), 1 << 20) + 15) & ~7;
-        const newPlaces = (name: string) => {
+        const newPlaces = (name: string, addresses: number[]) => {
           const before = placesThatCall(file, [name]).length;
-          return addressesOf(file, name).map(address => {
+          return addresses.map(address => {
             const changed = Buffer.from(file);
             changed.writeBigUInt64LE(BigInt(address), free);
             return placesThatCall(changed, [name]).length - before;
           });
         };
-        // Bun takes the address of dlopen, so the linker gave it one: that of its stub, which comes after its slot. It
-        // only calls execve.
-        const stub = addressesOf(file, "dlopen")[1]!;
-        expect(newPlaces("dlopen")).toEqual([0, stub % 65536 === 0 ? 0 : 1]);
-        expect(newPlaces("execve")).toEqual([0, 0]);
+        // Bun takes the address of dlopen, so the linker gave its symbol one. It only calls execve.
+        const pointer = addressThatPointsTo(file, "dlopen");
+        expect(pointer).toBeDefined();
+        const slot = addressesOf(file, "dlopen")[0]!;
+        expect(newPlaces("dlopen", [slot, pointer!])).toEqual([0, pointer! % 65536 === 0 ? 0 : 1]);
+        expect(addressThatPointsTo(file, "execve")).toBeUndefined();
+        expect(newPlaces("execve", addressesOf(file, "execve"))).toEqual([0, 0]);
       },
     );
 

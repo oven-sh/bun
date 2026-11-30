@@ -179,15 +179,7 @@ unsafe impl Send for PathWatcher {}
 /// What a handler holds until it detaches.
 pub(crate) struct Handle(WatcherId);
 
-/// The last path event `emit` forwarded to one handler.
-///
-/// `should_emit` drops a record that repeats it (same path hash, same event type) while the batch
-/// that holds it has not started on the JS thread: the listener call still to come is after the
-/// write. A record that comes later gets its own event, as in node. No clock is involved.
-///
-/// inotify merges a record into an identical unread one in the same way, but its key is the
-/// watch, the mask and the name. This key is coarser: a chmod and a write of one file that the
-/// listener has not been given are one 'change'. `win_watcher.rs` has its own rule.
+/// The last path event `emit` forwarded to one handler, for `should_emit`.
 ///
 /// Fields are `Cell` so `should_emit` takes `&self` — the emit paths then only
 /// ever need shared access to a `PathWatcher`.
@@ -198,6 +190,7 @@ pub(crate) struct ChangeEvent {
 }
 
 impl ChangeEvent {
+    /// False for a repeat of the last event while its batch has not started on the JS thread.
     fn should_emit(&self, handler: *mut c_void, hash: u64, event_type: WatchEventKind) -> bool {
         if self.hash.get() == hash
             && self.event_type.get() == event_type
@@ -233,8 +226,8 @@ impl PathWatcher {
     }
 
     /// Like [`emit`](Self::emit), but without per-handler duplicate suppression.
-    /// The `IN_IGNORED` retiring a deleted inode's wd comes right after its
-    /// `IN_DELETE_SELF`, with the same path and type, so
+    /// The `IN_IGNORED` retiring a deleted inode's wd lands in the same
+    /// millisecond as its `IN_DELETE_SELF`, with the same path and type, so
     /// `should_emit` would fold the two into one; node (libuv) delivers both.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
@@ -877,8 +870,7 @@ impl Linux {
                         }
                     } else if name.is_empty() {
                         if ev.mask & (IN::DELETE_SELF | IN::MOVE_SELF) != 0 {
-                            // A subdirectory went away. The wd of its parent reports that
-                            // under its name (IN_DELETE, IN_MOVED_FROM).
+                            // The parent's wd reports a subdirectory that went away, by name.
                             oi += 1;
                             continue;
                         }
@@ -921,10 +913,8 @@ impl Linux {
                         // for every discovered entry, like node's recursive watcher
                         // does when it scans a newly added folder
                         // (lib/internal/fs/recursive_watch.js). An entry created after
-                        // the watch attached may emit twice. `should_emit` drops the second
-                        // one only when no other event came between the two and the listener
-                        // has not been given the first: a directory with several entries can
-                        // report some of them twice.
+                        // the watch attached may emit twice; per-handler ChangeEvent
+                        // coalescing absorbs back-to-back duplicates.
                         walk_subtree::<false>(
                             child_abs,
                             &rel_owned,

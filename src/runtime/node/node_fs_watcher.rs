@@ -78,12 +78,10 @@ pub(crate) struct FSWatcher {
     /// What the next task delivers. Under the lock of `PathWatcherManager`.
     #[cfg(not(windows))]
     pending_events: JsCell<Events>,
-    /// How many path events `PathWatcher::emit` forwarded to this watcher. The watcher thread
-    /// counts.
+    /// Path events `PathWatcher::emit` forwarded to this watcher. The watcher thread counts.
     #[cfg(not(windows))]
     forwarded: AtomicU64,
-    /// The `forwarded` of the newest batch that started on the JS thread: the listener was given,
-    /// or is being given, every forwarded event up to that one.
+    /// The `forwarded` of the newest batch that started on the JS thread.
     #[cfg(not(windows))]
     started: AtomicU64,
 
@@ -154,8 +152,7 @@ type Events = BoundedArray<Event, 8>;
 impl FSWatchTaskPosix {
     /// JS thread: deliver each batched event to the listener.
     pub(crate) fn run(&mut self) -> JsResult<()> {
-        // Before the first listener call: a record the watcher thread handles from here on is
-        // for a write the listener may not see, so it must not fold into an event of this batch.
+        // Before the first listener call: a later record must not fold into an event of this batch.
         self.ctx.started.fetch_max(self.forwarded, Ordering::SeqCst);
         for event in self.events.as_slice() {
             let emitted = match event {
@@ -186,16 +183,14 @@ impl FSWatchTaskPosix {
 
 #[cfg(not(windows))]
 impl FSWatcher {
-    /// Watcher thread: has the batch that holds the last forwarded path event not started on
-    /// the JS thread yet?
+    /// Watcher thread: is the batch with the last forwarded path event still to start?
     pub(super) fn is_last_forwarded_unstarted(ctx: *mut c_void) -> bool {
         let ctx = Some(ctx);
         let this = Self::from_ctx(&ctx);
         this.started.load(Ordering::SeqCst) < this.forwarded.load(Ordering::SeqCst)
     }
 
-    /// Watcher thread, once a path event is in `pending_events`. Counted after the append: a
-    /// batch that `append_event` posts to make room does not cover the event.
+    /// Watcher thread, after the append: a batch that `append_event` posts to make room excludes it.
     pub(super) fn did_forward(ctx: *mut c_void) {
         Self::from_ctx(&Some(ctx))
             .forwarded

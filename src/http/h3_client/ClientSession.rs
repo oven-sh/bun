@@ -206,7 +206,7 @@ impl ClientSession {
         debug_assert!(core::ptr::eq(st.session.as_ptr(), self));
         let request_body_done = st.request_body_done;
         if let Some(qs) = st.qstream_mut() {
-            *qs.ext::<Stream>() = None;
+            *qs.ext() = None;
             // The success path can reach here while the request body is still
             // being written (server responded early). FIN would be a
             // content-length violation; RESET_STREAM(H3_REQUEST_CANCELLED)
@@ -404,29 +404,15 @@ impl ClientSession {
 /// Upgrade a non-null `*mut quic::Socket` lsquic FFI handle to `&mut`.
 ///
 /// INVARIANT: every caller passes a non-null `quic::Socket` that lsquic owns
-/// and keeps live for the borrow's duration — either an `extern "C"` callback
+/// and keeps live for the borrow's duration — either the socket of a callback's
 /// argument (live for the callback), or a `ClientSession.qsocket` field (set
 /// by `ClientContext::connect`, valid until `on_conn_close`). The handle is an
 /// FFI-owned allocation distinct from any Rust struct holding it. All access
 /// is HTTP-thread-only, so the returned `&mut` is the sole live borrow.
-/// Centralises the raw `&mut *qs` upgrade shared by `callbacks::qsocket_arg`
-/// and `ClientSession::qsocket_mut`.
 #[inline(always)]
 pub(super) fn quic_socket_mut<'a>(qs: *mut quic::Socket) -> &'a mut quic::Socket {
     // SAFETY: see INVARIANT above.
     unsafe { &mut *qs }
-}
-
-/// Upgrade a non-null `*mut quic::Stream` lsquic FFI handle to `&mut`.
-///
-/// Same INVARIANT as [`quic_socket_mut`] — lsquic-owned, live for the
-/// borrow's duration (callback argument, or `Stream.qstream` set in
-/// `on_stream_open` and nulled in `on_stream_close` / `detach`), FFI
-/// allocation distinct from any Rust holder, HTTP-thread-only.
-#[inline(always)]
-pub(super) fn quic_stream_mut<'a>(s: *mut quic::Stream) -> &'a mut quic::Stream {
-    // SAFETY: see [`quic_socket_mut`] INVARIANT.
-    unsafe { &mut *s }
 }
 
 /// Upgrade a `*mut Stream` (a `self.pending` entry) to `&mut Stream`. Entries live

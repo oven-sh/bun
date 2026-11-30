@@ -290,6 +290,10 @@ pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResul
     let copy = JSValue::create_empty_object(global, NAMES.len());
     for name in NAMES {
         if let Some(value) = options.get(global, name)? {
+            let value = match value.is_string() {
+                true => value.to_js_string(global)?.to_js(),
+                false => value,
+            };
             copy.put(global, name.as_bytes(), value);
         }
     }

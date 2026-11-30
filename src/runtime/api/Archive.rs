@@ -251,6 +251,10 @@ fn detect(input: View<'_>) -> Fallible<Format> {
     // The reader of tarballs passes over blocks of zeros.
     let mut len = TAR_BLOCK_LEN as u64;
     loop {
+        // A file with holes is as long as it likes.
+        if skipped >= 1 << 30 && input.in_memory().is_none() {
+            return Err(tar::Error::UnrecognizedFormat.into());
+        }
         let blocks = input.read_up_to(skipped, len, &mut buffer)?;
         let blocks = blocks.chunks(TAR_BLOCK_LEN);
         let zeros = blocks.take_while(|block| *block == [0; TAR_BLOCK_LEN]);
@@ -261,23 +265,27 @@ fn detect(input: View<'_>) -> Fallible<Format> {
         len = 128 * TAR_BLOCK_LEN as u64;
     }
     let first = input.read_up_to(skipped, TAR_BLOCK_LEN as u64, &mut buffer)?;
+    let starts_like_zip = skipped == 0 && first.starts_with(b"PK\x03\x04");
     let unrecognized = match bun_archive::open_memory(first, tar::Dialect::General) {
         Err(error @ tar::Error::UnrecognizedFormat) if !tar::gzip::starts_like_header(first) => {
             error
         }
+        _ if starts_like_zip => return Err(Failure::TarOrZip),
         _ => return Ok(Format::Tar),
     };
-    if skipped == 0 && first.starts_with(b"PK\x03\x04") {
+    if starts_like_zip {
         return Ok(Format::Zip);
     }
-    // One that is embedded can be the last file of a damaged tarball.
     match zip::is_embedded(input) {
+        Err(Failure::Zip(error)) if error.problem == bun_zip::Problem::NoEnd => match skipped {
+            0 => Err(unrecognized.into()),
+            _ => Ok(Format::Tar),
+        },
+        // Zeros end a tarball.
+        Ok(_) | Err(Failure::Zip(_)) if skipped != 0 => Err(Failure::TarOrZip),
         Ok(false) => Ok(Format::Zip),
-        Ok(true) | Err(Failure::Zip(_)) if skipped != 0 => Ok(Format::Tar),
+        // It can be the last file of a damaged tarball.
         Ok(true) => Err(unrecognized.into()),
-        Err(Failure::Zip(error)) if error.problem == bun_zip::Problem::NoEnd => {
-            Err(unrecognized.into())
-        }
         Err(error) => Err(error),
     }
 }
@@ -586,9 +594,15 @@ impl Contents {
         }
 
         if is_zip {
-            let mut names = Vec::from_iter(files.iter().map(|file| &file.name));
-            names.sort_unstable();
-            if let Some([name, _]) = names.array_windows().find(|[name, next]| name == next) {
+            // What a directory has in it comes right behind a file of that name.
+            let order = |&it: &u8| if it == b'/' { 0 } else { it };
+            let mut names = Vec::from_iter(files.iter().map(|file| &*file.name));
+            names.sort_unstable_by(|a, b| a.iter().map(order).cmp(b.iter().map(order)));
+            let clash = |&&[name, next]: &&[&[u8]; 2]| match next.strip_prefix(name) {
+                Some(rest) => rest.is_empty() || (rest[0] == b'/' && !pack::is_directory(name)),
+                None => false,
+            };
+            if let Some([name, _]) = names.array_windows().find(clash) {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "Failed to create zip archive: more than one key stands for {}",
                     bun_core::fmt::quote(name)
@@ -746,7 +760,7 @@ fn get_entry_data<'a>(
 
 /// APPNOTE.TXT 4.4.17: no drive, no root, and `/` only. Empty if that leaves nothing.
 fn zip_name(global: &JSGlobalObject, key: &[u8]) -> JsResult<Vec<u8>> {
-    let mut name = zip::resolved(&key[bun_paths::root(key).len()..]);
+    let mut name = zip::resolved(&key[bun_paths::root(key).len()..])?;
     if let [drive, colon @ b':', ..] = name.as_mut_slice()
         && drive.is_ascii_alphabetic()
     {
@@ -778,7 +792,7 @@ fn path_from_js(global: &JSGlobalObject, path: JSValue) -> JsResult<Box<[u8]>> {
 fn permissions_from_js(global: &JSGlobalObject, mode: JSValue) -> JsResult<Mode> {
     match mode.get_number() {
         Some(mode) if mode.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&mode) => {
-            Ok(mode as Mode & 0o7777)
+            Ok(mode as Mode & 0o777)
         }
         _ => Err(global.throw_invalid_arguments(format_args!(
             "Archive: mode must be an integer between 0 and 0o177777"
@@ -1121,7 +1135,7 @@ impl Opened {
         }
         let files = with_filter(globs, |filter| zip::read_files(self.input, filter))?;
         let files = files.into_iter().map(|file| FileEntry {
-            path: file.name,
+            path: file.name.into(),
             data: file.data,
             modified: match file.modified {
                 bun_zip::Modified::Utc(ms) => Modified::Ms(ms as f64),
@@ -1137,7 +1151,7 @@ fn with_filter<T>(
     run: impl FnOnce(Option<zip::Filter<'_>>) -> T,
 ) -> T {
     match globs {
-        Some(globs) => run(Some(&|path| match_glob_patterns(globs, path))),
+        Some(globs) => run(Some(&|path| judge_zip_entry(globs, path))),
         None => run(None),
     }
 }
@@ -1199,18 +1213,20 @@ impl NewArchiveFile<'_> {
     fn create(&self) -> bun_sys::Result<File> {
         let path = self.path_to_open();
         creating_parents(&mut { self.mkdirp }, &path, || {
-            self.create_at(Fd::cwd(), &path)
+            self.create_at(Fd::cwd(), &path, 0)
         })
     }
 
-    fn create_at(&self, dir: Fd, path: &[u8]) -> bun_sys::Result<File> {
+    fn create_at(&self, dir: Fd, path: &[u8], flags: i32) -> bun_sys::Result<File> {
+        let flags = flags | O::CREAT | O::WRONLY;
         let Some(mode) = self.exact_mode.filter(|_| cfg!(unix)) else {
-            return File::openat(dir, path, O::CREAT | O::WRONLY | O::TRUNC, self.mode());
+            return File::openat(dir, path, flags | O::TRUNC, self.mode());
         };
         // Only the owner can change it, which has to come up while there is something to keep.
-        let file = File::openat(dir, path, O::CREAT | O::WRONLY, mode)?;
-        bun_sys::fchmod(file.fd(), mode)?;
+        let file = File::openat(dir, path, flags, mode)?;
+        bun_sys::fchmod(file.fd(), mode & file.stat()?.st_mode as Mode)?;
         bun_sys::ftruncate(file.fd(), 0)?;
+        bun_sys::fchmod(file.fd(), mode)?;
         Ok(file)
     }
 
@@ -1271,14 +1287,27 @@ impl NewArchiveFile<'_> {
     /// To what is there, which keeps its owner, its permissions and its other names as with anything else that is written to it.
     fn copy(&self, draft: Draft<'_>, dir: &Dir, name: &ZStr, mode: Mode) -> bun_sys::Result<()> {
         draft.file.seek_to(0)?;
-        let file = self.create_at(dir.fd(), name)?;
-        let Err(err) = bun_sys::copy_file(draft.file.fd(), file.fd()) else {
-            return Ok(());
+        // It can have become something else in the meantime.
+        #[cfg(unix)]
+        const FLAGS: i32 = O::NONBLOCK | O::NOCTTY;
+        #[cfg(windows)]
+        const FLAGS: i32 = 0;
+        let file = self.create_at(dir.fd(), name, FLAGS)?;
+        let stat = bun_sys::fstat(file.fd());
+        if cfg!(unix) && !stat.as_ref().is_ok_and(|it| S::ISREG(it.st_mode as _)) {
+            return Err(bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::write));
+        }
+        let err = match bun_sys::copy_file(draft.file.fd(), file.fd()) {
+            Err(err) if matches!(err.get_errno(), E::ENOSPC | E::EDQUOT) => err,
+            copied => return copied,
         };
         // There may be room for only one of them.
         let replace = || {
             #[cfg(unix)]
-            bun_sys::fchmod(draft.file.fd(), file.stat()?.st_mode as Mode & 0o7777)?;
+            stat.and_then(|stat| {
+                bun_sys::fchown(draft.file.fd(), stat.st_uid, stat.st_gid)?;
+                bun_sys::fchmod(draft.file.fd(), stat.st_mode as Mode & 0o777)
+            })?;
             let target = S::ISLNK(mode as _).then(|| bun_sys::get_fd_path_owned(file.fd()));
             // What a descriptor in /proc leads to may have been deleted.
             if let Some(target) = &target.transpose()? {
@@ -1347,8 +1376,10 @@ impl Task {
             }
         };
         let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
-            Format::Zip => zip::destination_of(name, pack::is_directory(name))
-                .is_some_and(|destination| match_glob_patterns(globs, &destination)),
+            Format::Zip => match zip::destination_of(name, pack::is_directory(name)) {
+                Ok(Some(destination)) => match_glob_patterns(globs, &destination),
+                Ok(None) | Err(_) => true,
+            },
             Format::Tar => {
                 // Any other name can read back in another form.
                 let is_plain = name.is_ascii()
@@ -1589,7 +1620,7 @@ impl bun_jsc::JobContext for Task {
     fn run(task: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         task.outcome = task.work().map_err(|error| task.name_in(error));
         if let Ok(Outcome::Bytes(bytes)) = &mut task.outcome {
-            bytes.shrink_to_fit();
+            let _ = bytes.try_shrink_to_fit();
         }
         Some(done)
     }
@@ -1720,6 +1751,8 @@ pub(crate) struct GlobPattern {
     /// It started with `!`, which isn't part of `glob`.
     is_negative: bool,
     glob: glob::Prepared<Box<[u8]>>,
+    /// For what is [`zip::folded`]. Only of a negative one, where file systems usually ignore case.
+    folded: Option<glob::Prepared<Box<[u8]>>>,
 }
 
 impl GlobPattern {
@@ -1728,7 +1761,33 @@ impl GlobPattern {
         GlobPattern {
             is_negative: positive.is_some(),
             glob: glob::Prepared::new(positive.unwrap_or(pattern).into()),
+            // `[A-Z]` is there to tell case apart.
+            folded: positive
+                .filter(|it| cfg!(any(windows, target_os = "macos")) && !it.is_empty())
+                .filter(|it| !strings::contains_char(it, b'['))
+                .map(|it| glob::Prepared::new(zip::folded(it).as_bytes().into())),
         }
+    }
+
+    fn excludes(&self, pathname: &[u8]) -> bool {
+        self.is_negative && !self.glob.pattern().is_empty() && self.glob.r#match(pathname).matches()
+    }
+}
+
+fn judge_zip_entry(patterns: &[GlobPattern], pathname: &[u8]) -> zip::Verdict {
+    let mut folded = None;
+    let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
+    if folded_patterns.any(|pattern| {
+        let folded = folded.get_or_insert_with(|| zip::folded(pathname));
+        pattern.r#match(folded).matches()
+    }) {
+        zip::Verdict::Excluded
+    } else if match_glob_patterns(patterns, pathname) {
+        zip::Verdict::Selected
+    } else if patterns.iter().any(|it| it.excludes(pathname)) {
+        zip::Verdict::Excluded
+    } else {
+        zip::Verdict::NotSelected
     }
 }
 
@@ -1743,7 +1802,7 @@ pub(crate) fn match_glob_patterns(patterns: &[GlobPattern], pathname: &[u8]) -> 
     for pattern in patterns {
         if pattern.is_negative {
             // Negative pattern - if it matches, exclude the file
-            if !pattern.glob.pattern().is_empty() && pattern.glob.r#match(pathname).matches() {
+            if pattern.excludes(pathname) {
                 return false;
             }
         } else {

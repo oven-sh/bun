@@ -13,7 +13,8 @@ use crate::source::read_at;
 use crate::{Error, Problem, Source};
 
 /// With the longest comment, and what a writer of whole blocks adds. As much as `node:zlib` searches.
-const TAIL_LEN: usize = End64Record::LEN + Locator::LEN + EndRecord::LEN + u16::MAX as usize + 4096;
+pub(crate) const TAIL_LEN: usize =
+    End64Record::LEN + Locator::LEN + EndRecord::LEN + u16::MAX as usize + 4096;
 
 /// The end of the input.
 pub(crate) struct Tail<'a> {
@@ -76,6 +77,8 @@ pub(crate) struct End<'a> {
     pub(crate) count: Count,
     pub(crate) comment: &'a [u8],
     pub(crate) is_followed: bool,
+    /// From where on those look for the directory who pass over the Zip64 record.
+    pub(crate) start_without_zip64: Option<u64>,
 }
 
 /// Bytes that look like an end of central directory record.
@@ -118,6 +121,7 @@ impl Candidate {
     /// Whether any way to follow it stays inside an input of `size` bytes.
     pub(crate) fn leads_somewhere(&self, size: u64) -> bool {
         self.locator.is_some()
+            || self.has_zeros()
             || self.adjoining_directory().is_some()
             || u64::from(self.record.directory_offset) < size
     }
@@ -125,18 +129,27 @@ impl Candidate {
     /// Text makes for large numbers, which fit a large input but only lead to a signature by chance.
     pub(crate) fn may_be_text(&self, size: u64) -> bool {
         let least = self.record.directory_len.min(self.record.directory_offset);
-        self.locator.is_none() && least >= 1 << 24 && self.end() != size
+        self.locator.is_none() && !self.has_zeros() && least >= 1 << 24 && self.end() != size
     }
 
-    fn needs_zip64(&self) -> bool {
+    fn short_fields(&self) -> [u16; 4] {
         let record = &self.record;
-        let short = [
+        [
             record.disk,
             record.directory_disk,
             record.count_on_disk,
             record.count,
-        ];
-        short.contains(&SEE_ZIP64_16)
+        ]
+    }
+
+    /// Text has none, and readers that make sure of one disk stop at a record that has.
+    fn has_zeros(&self) -> bool {
+        self.short_fields().contains(&0u16)
+    }
+
+    fn needs_zip64(&self) -> bool {
+        let record = &self.record;
+        self.short_fields().contains(&SEE_ZIP64_16)
             || [record.directory_len, record.directory_offset].contains(&SEE_ZIP64_32)
     }
 }
@@ -179,6 +192,15 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
     };
     let end = follow(source, tail, &last)?;
 
+    // Some take the last locator, wherever it is.
+    if let Some(at) = strings::last_index_of(tail.bytes, Locator::SIGNATURE)
+        && tail.start + (at + Locator::LEN) as u64 != last.position
+        && let Some(stray) = record_at::<Locator>(tail.bytes, at)
+        && has(source, stray.offset, End64Record::SIGNATURE)?
+    {
+        return refuse(Problem::AmbiguousEnd);
+    }
+
     let is_exact = last.end() == tail.end() && end.directory.end == end.start;
     let mut is_convincing = is_exact;
     // Firefox has the directory in front of the entries, and the record behind both.
@@ -197,6 +219,7 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
         };
         let is_content = earlier.position >= end.shift && reach <= end.start;
         let is_rival = match is_content && (is_convincing || overruns) {
+            _ if earlier.position == 0 => earlier.has_zeros(),
             true => ends_this_input(source, &earlier)?,
             false => leads_to_signature(source, &earlier)? || ends_part_of_it(source, &earlier)?,
         };
@@ -265,6 +288,8 @@ fn find_zip64<S: Source + ?Sized>(
             }
             return Ok(Some((record, locator.offset)));
         }
+    } else if has(source, locator.offset, End64Record::SIGNATURE)? {
+        return refuse(Problem::AmbiguousEnd);
     }
 
     // The offset does not count what was put in front of the archive.
@@ -289,10 +314,11 @@ struct Claim {
 }
 
 fn claim_of_zip64(
-    classic: &EndRecord,
+    last: &Candidate,
     locator: &Locator,
     record: &End64Record,
 ) -> Result<Claim, Problem> {
+    let classic = &last.record;
     // Windows says that there are 0 disks.
     if locator.disks > 1
         || locator.disk != 0
@@ -303,7 +329,10 @@ fn claim_of_zip64(
         return Err(Problem::MultiDisk);
     }
     let agrees = |classic: u32, wide: u64| classic == SEE_ZIP64_32 || u64::from(classic) == wide;
-    if (classic.count != SEE_ZIP64_16 && u64::from(classic.count) != record.count)
+    let short_agrees =
+        |(classic, wide): (u16, u64)| classic == SEE_ZIP64_16 || u64::from(classic) == wide;
+    let mut short = (last.short_fields().into_iter()).zip([0, 0, record.count, record.count]);
+    if !short.all(short_agrees)
         || !agrees(classic.directory_len, record.directory_len)
         || !agrees(classic.directory_offset, record.directory_offset)
     {
@@ -341,13 +370,15 @@ fn follow<'a, S: Source + ?Sized>(
     if let Some(locator) = &last.locator {
         let found = find_zip64(source, tail, locator, last.position - Locator::LEN as u64)?;
         // Otherwise it can be the end of the last entry's comment.
-        if found.is_none() && last.needs_zip64() {
+        let can_be_followed =
+            locator.disk == 0 && locator.disks <= 1 && locator.offset < tail.end();
+        if found.is_none() && (last.needs_zip64() || can_be_followed) {
             return refuse(Problem::NoZip64End);
         }
         zip64 = found.map(|found| (locator, found));
     }
     let (claim, start) = match zip64 {
-        Some((locator, (record, start))) => (claim_of_zip64(&last.record, locator, &record), start),
+        Some((locator, (record, start))) => (claim_of_zip64(last, locator, &record), start),
         None => (claim_of_classic(&last.record), last.position),
     };
     let Claim {
@@ -362,8 +393,7 @@ fn follow<'a, S: Source + ?Sized>(
     if count.least(directory_len) > directory_len / CentralRecord::LEN as u64 {
         return refuse(Problem::WrongCount);
     }
-    if shift != 0 && directory_len != 0 && has(source, directory_offset, CentralRecord::SIGNATURE)?
-    {
+    if shift != 0 && has(source, directory_offset, CentralRecord::SIGNATURE)? {
         if has(source, directory_offset + shift, CentralRecord::SIGNATURE)? {
             return refuse(Problem::AmbiguousEnd);
         }
@@ -374,6 +404,17 @@ fn follow<'a, S: Source + ?Sized>(
         return refuse(Problem::AmbiguousEnd);
     }
 
+    let mut start_without_zip64 = None;
+    if let Some((_, (record, start))) = zip64
+        && last.record.directory_len != SEE_ZIP64_32
+    {
+        let rest_start = start + End64Record::START_LEN as u64;
+        if record.rest_len != last.position - Locator::LEN as u64 - rest_start {
+            return refuse(Problem::AmbiguousEnd);
+        }
+        start_without_zip64 = last.adjoining_directory();
+    }
+
     let directory_start = directory_offset + shift;
     Ok(End {
         directory: directory_start..directory_start + directory_len,
@@ -382,5 +423,6 @@ fn follow<'a, S: Source + ?Sized>(
         count,
         comment,
         is_followed: last.end() != tail.end(),
+        start_without_zip64,
     })
 }

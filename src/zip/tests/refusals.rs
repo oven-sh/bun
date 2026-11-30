@@ -148,7 +148,7 @@ fn writing() {
                 member.write_local_header(&mut local)?;
                 member.write_descriptor(&mut descriptor)?;
                 directory.add(&member, size)?;
-                directory.finish(size, comment).map(<[u8]>::len)
+                directory.finish(size, b"", comment).map(<[u8]>::len)
             });
         }
     }

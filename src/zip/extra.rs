@@ -9,7 +9,11 @@ pub(crate) mod id {
     pub(crate) const PKWARE_UNIX: u16 = 0x000d;
     pub(crate) const EXTENDED_TIMESTAMP: u16 = 0x5455;
     pub(crate) const INFO_ZIP_UNIX: u16 = 0x5855;
+    pub(crate) const LIBARCHIVE: u16 = 0x6c78;
     pub(crate) const UNICODE_PATH: u16 = 0x7075;
+    pub(crate) const ASI_UNIX: u16 = 0x756e;
+    pub(crate) const INFO_ZIP_UNIX_2: u16 = 0x7855;
+    pub(crate) const INFO_ZIP_UNIX_3: u16 = 0x7875;
 }
 
 /// An id and a length.
@@ -58,8 +62,9 @@ pub(crate) type Values = Wide<Option<u64>, Option<u32>>;
 #[derive(Default)]
 pub(crate) struct Zip64 {
     pub(crate) values: Values,
-    /// Another offset, if the field can be read in two ways.
+    /// If the field can be read in two ways.
     pub(crate) other_offset: Option<u64>,
+    pub(crate) other_compressed_size: Option<u64>,
 }
 
 fn take_values(mut body: &[u8], present: Wanted, wanted: Wanted) -> Values {
@@ -117,10 +122,11 @@ pub(crate) fn zip64(extra: &[u8], wanted: Wanted) -> Result<Zip64, Problem> {
     for value in found.into_iter().flatten() {
         safe_integer(value)?;
     }
-    let other_offset = (other.local_offset).filter(|&it| Some(it) != values.local_offset);
+    let if_not = |value, other: Option<u64>| other.filter(|_| other != value);
     Ok(Zip64 {
         values,
-        other_offset,
+        other_offset: if_not(values.local_offset, other.local_offset),
+        other_compressed_size: if_not(values.compressed_size, other.compressed_size),
     })
 }
 
@@ -136,33 +142,91 @@ pub(crate) fn write_zip64(out: &mut Vec<u8>, values: [Option<u64>; 3]) -> Result
     }
 }
 
-/// All but Zip64, which depends on where the entry is.
-pub(crate) fn write_kept(out: &mut Vec<u8>, extra: &[u8]) -> Result<(), Problem> {
+/// All but Zip64, which depends on where the entry is, [`unix_modes`], and what `except` has.
+pub(crate) fn write_kept(out: &mut Vec<u8>, extra: &[u8], except: &[u8]) -> Result<(), Problem> {
     fields(extra)
-        .filter(|&(id, _)| id != id::ZIP64)
+        .filter(|&(id, _)| !matches!(id, id::ZIP64 | id::LIBARCHIVE | id::ASI_UNIX))
+        .filter(|&(id, _)| fields(except).all(|(other, _)| id != other))
         .try_for_each(|(id, body)| write(out, id, body))
 }
 
-/// The names in Unicode Path fields that were written for `name` (4.6.9). An empty one says that `name` is UTF-8.
+/// What a local header tells in more detail than the central one.
+pub(crate) fn write_times_and_owners(out: &mut Vec<u8>, extra: &[u8]) -> Result<(), Problem> {
+    const IDS: [u16; 6] = [
+        id::NTFS,
+        id::PKWARE_UNIX,
+        id::EXTENDED_TIMESTAMP,
+        id::INFO_ZIP_UNIX,
+        id::INFO_ZIP_UNIX_2,
+        id::INFO_ZIP_UNIX_3,
+    ];
+    const MAX_LEN: usize = 48;
+    fields(extra)
+        .filter(|(id, body)| IDS.contains(id) && body.len() <= MAX_LEN)
+        .take(IDS.len())
+        .try_for_each(|(id, body)| write(out, id, body))
+}
+
+/// `st_mode`, in fields that few readers know.
+pub(crate) fn unix_modes(extra: &[u8]) -> impl Iterator<Item = u16> {
+    fields(extra).filter_map(|(id, body)| {
+        let at = match id {
+            id::ASI_UNIX => 4,
+            id::LIBARCHIVE => {
+                // They say which of "made by", the internal and the external attributes there are.
+                let flags_len = 1 + body.iter().take_while(|&&it| it & 0x80 != 0).count();
+                let flags = body.first().filter(|&&it| it & 4 != 0)?;
+                flags_len + 2 * (flags & 3).count_ones() as usize + 2
+            }
+            _ => return None,
+        };
+        u16::take(&mut body.get(at..)?)
+    })
+}
+
+/// 4.6.9
+struct UnicodePath<'a> {
+    version: u8,
+    /// An empty one says that the name is UTF-8, and is not counted as one.
+    is_for_name: bool,
+    path: &'a [u8],
+}
+
+fn all_unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = UnicodePath<'a>> {
+    let mut crc32 = None;
+    let fields = fields(extra).filter(|&(id, _)| id == id::UNICODE_PATH);
+    fields.filter_map(move |(_, mut path)| {
+        let (version, written_for) = (u8::take(&mut path)?, u32::take(&mut path)?);
+        let crc32 = *crc32.get_or_insert_with(|| bun_highway::crc32(0, name));
+        Some(UnicodePath {
+            version,
+            is_for_name: written_for == crc32 && !path.is_empty(),
+            path,
+        })
+    })
+}
+
+/// The names in Unicode Path fields that were written for `name`.
 pub(crate) fn unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
     const VERSION: u8 = 1;
-    let mut crc32 = None;
-    fields(extra).filter_map(move |(id, mut body)| {
-        let is_for_name = id == id::UNICODE_PATH
-            && u8::take(&mut body)? == VERSION
-            && u32::take(&mut body)? == *crc32.get_or_insert_with(|| bun_highway::crc32(0, name));
-        (is_for_name && !body.is_empty()).then_some(body)
-    })
+    let known = all_unicode_paths(extra, name).filter(|it| it.version == VERSION && it.is_for_name);
+    known.map(|it| it.path)
 }
 
 /// Whether readers that look for a Unicode Path field all come to the same name.
 pub(crate) fn has_one_name(extra: &[u8], name: &[u8], flags: u16) -> bool {
-    let mut paths = unicode_paths(extra, name);
-    // Some do not look if the name is flagged as UTF-8.
-    let first = if flags & flag::UTF8 != 0 {
-        Some(name)
-    } else {
-        paths.next()
+    let mut all = all_unicode_paths(extra, name).peekable();
+    let Some(first) = all.peek().map(|it| it.path) else {
+        return true;
     };
-    paths.all(|path| Some(path) == first)
+    // Some do not look if the name is flagged as UTF-8.
+    let taken = unicode_paths(extra, name).next();
+    let taken = taken.filter(|_| flags & flag::UTF8 == 0).unwrap_or(name);
+    // Every code page has ASCII, so there is no need for another name.
+    let slash = |&byte: &u8| if byte == b'\\' { b'/' } else { byte };
+    if taken.is_ascii() && !taken.iter().map(slash).eq(name.iter().map(slash)) {
+        return false;
+    }
+    // Some take any version, and some take a field to be written for the one in front of it.
+    all.all(|it| it.path == first && (!it.is_for_name || it.path == taken))
 }

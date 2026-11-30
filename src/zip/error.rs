@@ -40,8 +40,16 @@ pub enum Problem {
     InvalidLocalHeader,
     #[error("has more than one name")]
     AmbiguousName,
+    #[error("has more than one type")]
+    AmbiguousType,
     #[error("has a null byte in its name")]
     NulInName,
+    #[error("has \"..\" behind another part of its name")]
+    NameTurnsBack,
+    #[error("has contents, and does not name a file")]
+    ContentsWithoutFile,
+    #[error("has the path of an entry with another name or type")]
+    SharedPath,
     #[error("local and central compression methods disagree")]
     MethodsDisagree,
     #[error("local and central encryption flags disagree")]
@@ -132,7 +140,11 @@ impl Problem {
             | Self::OutOfBounds
             | Self::InvalidLocalHeader
             | Self::AmbiguousName
+            | Self::AmbiguousType
             | Self::NulInName
+            | Self::NameTurnsBack
+            | Self::ContentsWithoutFile
+            | Self::SharedPath
             | Self::MethodsDisagree
             | Self::EncryptionDisagrees
             | Self::SizesDisagree
@@ -168,7 +180,11 @@ impl Problem {
                     | Self::OutOfBounds
                     | Self::InvalidLocalHeader
                     | Self::AmbiguousName
+                    | Self::AmbiguousType
                     | Self::NulInName
+                    | Self::NameTurnsBack
+                    | Self::ContentsWithoutFile
+                    | Self::SharedPath
             ),
             Kind::UnsupportedFeature => self != Self::MultiDisk,
             Kind::CorruptEntry => true,

@@ -1,6 +1,11 @@
 //! The directory that an archive is extracted to.
 
-use bun_core::strings;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use bun_alloc::AllocError;
+#[cfg(unix)]
+use bun_core::ZStr;
+use bun_core::strings::{self, NormalizationForm};
 use bun_paths::{OSPath, OSPathChar, Path};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
@@ -10,14 +15,52 @@ use crate::Failure;
 #[cfg(windows)]
 use crate::make_path_u16;
 #[cfg(unix)]
-use crate::{DeferredSymlink, directory_mode, is_symlink_target_safe, pack::USUAL_PERMISSIONS};
+use crate::{directory_mode, is_symlink_target_safe, pack::USUAL_PERMISSIONS};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Selected,
+    NotSelected,
+    /// Whatever else selects it.
+    Excluded,
+}
 
 /// Decides by the [`destination_of`] an entry.
-pub type Filter<'a> = &'a dyn Fn(&[u8]) -> bool;
+pub type Filter<'a> = &'a dyn Fn(&[u8]) -> Verdict;
+
+fn with_room(len: usize) -> Result<Vec<u8>, AllocError> {
+    let mut path = Vec::new();
+    path.try_reserve_exact(len).map_err(|_| AllocError)?;
+    Ok(path)
+}
+
+/// The same for paths that a file system may take for the same: it can ignore case, and how characters are composed.
+pub fn folded(path: &[u8]) -> Path {
+    /// No file system has longer names, and marks take long to put in order.
+    const MAX_NAME_LEN: usize = 4 * 255;
+    let is_ignored_by_hfs = |c: &char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let mut folded = Path::new();
+    for name in strings::split(path, b"/") {
+        if name.is_ascii() || name.len() > MAX_NAME_LEN {
+            folded.extend_from_slice(name);
+        } else {
+            let name = strings::normalize(name, NormalizationForm::Nfd);
+            let chars = name.utf8_chunks().flat_map(|chunk| chunk.valid().chars());
+            let chars = chars.filter(|c| !is_ignored_by_hfs(c));
+            for c in (chars.flat_map(char::to_lowercase)).flat_map(char::to_uppercase) {
+                folded.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+        folded.extend_from_slice(b"/");
+    }
+    folded.truncate(folded.len() - 1);
+    folded.as_mut_slice().make_ascii_lowercase();
+    folded
+}
 
 /// Both slashes separate, and `..` stops at the top. With a `/` between the names, and nowhere else.
-pub fn resolved(name: &[u8]) -> Vec<u8> {
-    let mut path = Vec::with_capacity(name.len() + 1);
+pub fn resolved(name: &[u8]) -> Result<Vec<u8>, AllocError> {
+    let mut path = with_room(name.len() + 1)?;
     for part in strings::tokenize_any(name, b"/\\") {
         match part {
             b"." => {}
@@ -30,12 +73,21 @@ pub fn resolved(name: &[u8]) -> Vec<u8> {
             }
         }
     }
-    path
+    Ok(path)
+}
+
+/// Of a name like `PROGRA~1`, which NTFS and FAT give to what has a longer one.
+fn tilde_of_short_name(name: &[u8]) -> Option<usize> {
+    let stem = strings::split(name, b".").next()?;
+    let tilde = strings::last_index_of_char(stem, b'~')?;
+    let number = &stem[tilde + 1..];
+    let is_short = stem.iter().filter(|&&byte| byte & 0xc0 != 0x80).count() <= 8;
+    (is_short && !number.is_empty() && number.iter().all(u8::is_ascii_digit)).then_some(tilde)
 }
 
 /// With `_` where 7-Zip puts it: NT takes some of these names, but what goes through Win32 does not find them.
-fn legal_on_windows(path: &[u8]) -> Vec<u8> {
-    let mut legal = Vec::with_capacity(path.len() + 1);
+fn legal_on_windows(path: &[u8]) -> Result<Vec<u8>, AllocError> {
+    let mut legal = with_room(path.len() + strings::count_char(path, b'/') + 2)?;
     for name in strings::tokenize(path, b"/") {
         let (start, kept) = (legal.len(), strings::trim_right(name, b". ").len());
         legal.extend(name.iter().enumerate().map(|(at, &byte)| {
@@ -44,63 +96,96 @@ fn legal_on_windows(path: &[u8]) -> Vec<u8> {
                 false => byte,
             }
         }));
+        if let Some(tilde) = tilde_of_short_name(&legal[start..]) {
+            legal[start + tilde] = b'_';
+        }
         if bun_paths::portable::names_windows_device(&legal[start..]) {
             legal.insert(start, b'_');
         }
         legal.push(b'/');
     }
     legal.pop();
-    legal
+    Ok(legal)
 }
 
 /// Where an entry is extracted, written with `/`, and with one at the end of a directory. `None` for one to skip.
-pub fn destination_of(name: &[u8], is_directory: bool) -> Option<Vec<u8>> {
-    let mut path = resolved(name);
+pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>, AllocError> {
+    /// To macOS, this is a part of the file that is named in front of it.
+    const RESOURCE_FORK: &[u8] = b"/..namedfork/rsrc";
+    let mut path = resolved(name)?;
     if path.is_empty() {
-        return None;
+        return Ok(None);
     }
     if cfg!(windows) {
-        path = legal_on_windows(&path);
+        path = legal_on_windows(&path)?;
+    }
+    if cfg!(target_os = "macos") && path.ends_with(RESOURCE_FORK) {
+        let dot = path.len() - RESOURCE_FORK.len() + 1;
+        path[dot] = b'_';
     }
     if is_directory {
         path.push(b'/');
     }
-    Some(path)
+    Ok(Some(path))
 }
 
 pub(super) fn path_for(destination: &[u8]) -> bun_sys::Result<OSPath> {
+    /// A system call takes a walk through all of them.
+    const MAX_DEPTH: usize = 256;
     let destination = strings::trim_right(destination, b"/");
-    (OSPath::from(&*bun_paths::to_native(destination)).check_len())
-        .map_err(|_| bun_sys::Error::from_code(E::ENAMETOOLONG, Tag::open).with_path(destination))
+    let path = OSPath::from(&*bun_paths::to_native(destination)).check_len();
+    (path.ok())
+        .filter(|_| strings::count_char(destination, b'/') < MAX_DEPTH)
+        .ok_or_else(|| bun_sys::Error::from_code(E::ENAMETOOLONG, Tag::open).with_path(destination))
+}
+
+/// Tells files apart, whatever they are called.
+pub(super) type Identity = (u64, u64);
+
+/// Not every file system has a number for every file.
+pub(super) fn identity(stat: &Stat) -> Option<Identity> {
+    let number = stat.st_ino as u64;
+    (number != 0 && number != u64::MAX).then_some((stat.st_dev as _, number))
 }
 
 pub(super) fn with_path(err: &bun_sys::Error, path: &OSPath) -> bun_sys::Error {
     err.with_path(&Path::from(path))
 }
 
-pub(super) struct Destination(Dir);
+/// With whether a file has taken the place of something.
+pub(super) struct Destination(Dir, AtomicBool);
 
 impl Destination {
     pub(super) fn make(root: &[u8]) -> bun_sys::Result<Self> {
         let mut root = Path::from(root);
         root.add_current_drive();
         let _ = Fd::cwd().make_path(&root);
-        Dir::open(&root).map(Self)
+        Dir::open(&root).map(|dir| Self(dir, AtomicBool::new(false)))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(bun_sys::iterate_dir(self.0.fd()).next(), Ok(None))
+    }
+
+    pub(super) fn has_made_way(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
     }
 
     fn stat(&self, path: &[OSPathChar]) -> bun_sys::Result<Stat> {
         bun_sys::fstatat(&self.0, &Path::from(path))
     }
 
-    /// Makes the directory that `path` is in. Returns a number that is the same for all that leads there.
-    pub(super) fn make_folder_of(&self, path: &OSPath) -> u64 {
-        let stat = match path.dirname() {
-            None => bun_sys::fstat(self.0.fd()),
-            // If this fails, the file tries again, and gets to tell what is wrong.
-            Some(folder) => (self.stat(folder))
-                .or_else(|_| self.make_parents(path).and_then(|()| self.stat(folder))),
-        };
-        stat.map_or(0, |stat| stat.st_ino as _)
+    /// Not of what has hard links, which has been there before.
+    pub(super) fn identity_of(&self, path: &OSPath) -> Option<Identity> {
+        let stat = bun_sys::lstatat(&self.0, &Path::from(path)).ok();
+        identity(&stat.filter(|it| it.st_nlink <= 1)?)
+    }
+
+    /// If this fails, the file tries again, and gets to tell what is wrong.
+    pub(super) fn make_folder_of(&self, path: &OSPath) {
+        if path.dirname().is_some_and(|it| self.stat(it).is_err()) {
+            let _ = self.make_parents(path);
+        }
     }
 
     /// What is in the way is removed, and not written to: it can have other names, be a pipe, or be the archive.
@@ -110,7 +195,13 @@ impl Destination {
             Ok(stat) if S::ISDIR(stat.st_mode as _) => {
                 Err(bun_sys::Error::from_code(E::EISDIR, Tag::open))
             }
-            _ => self.remove_file(path),
+            _ => {
+                self.1.store(true, Ordering::Relaxed);
+                self.remove_file(path).or_else(|err| match err.get_errno() {
+                    E::ENOENT => Ok(()),
+                    _ => Err(err),
+                })
+            }
         }
     }
 
@@ -129,9 +220,47 @@ const CREATE: i32 = O::WRONLY | O::CREAT | O::EXCL;
 
 #[cfg(unix)]
 impl Destination {
-    fn make_parents(&self, path: &OSPath) -> bun_sys::Result<()> {
-        let parent = bun_paths::dirname(path).unwrap_or_default();
-        beneath::make_path(self.0.fd(), parent, Symlinks::FollowInside)
+    /// `None` if there are none on the way to `folder`.
+    pub(super) fn where_symlinks_lead(&self, folder: &[u8]) -> Option<bun_sys::Result<Vec<u8>>> {
+        if folder.is_empty() {
+            return None;
+        }
+        let opened = beneath::open_dir(self.0.fd(), &Path::from(folder), Symlinks::Refuse);
+        if opened.err()?.get_errno() == E::ENOENT {
+            return None;
+        }
+        let real = beneath::real_path(self.0.fd(), folder);
+        Some(real).filter(|real| !real.as_ref().is_ok_and(|real| real == folder))
+    }
+
+    fn make_parents(&self, path: &[u8]) -> bun_sys::Result<()> {
+        let Some(parent) = bun_paths::dirname(path) else {
+            return Ok(());
+        };
+        let make = |dir, path, symlinks| match beneath::mkdirat(dir, path, 0o755, symlinks) {
+            Err(err) if err.get_errno() == E::EEXIST => Ok(()),
+            made => made,
+        };
+        match make(self.0.fd(), parent, Symlinks::FollowInside) {
+            Err(err) if err.get_errno() == E::ENOENT => {}
+            made => return made,
+        }
+        // Each in the one before, and not from the top again.
+        let (mut above, mut len) = (None, 0);
+        for name in strings::split(parent, b"/") {
+            len += name.len() + 1;
+            let dir = above.as_ref().unwrap_or(&self.0).fd();
+            let open = || beneath::open_dir(dir, &Path::from(name), Symlinks::Refuse);
+            let opened = open().or_else(|err| match err.get_errno() {
+                E::ENOENT => make(dir, name, Symlinks::Refuse).and_then(|()| open()),
+                _ => {
+                    let so_far = Path::from(&parent[..len - 1]);
+                    beneath::open_dir(self.0.fd(), &so_far, Symlinks::FollowInside)
+                }
+            });
+            above = Some(opened?);
+        }
+        Ok(())
     }
 
     pub(super) fn make_directory(&self, path: &OSPath, perm: Option<Mode>) -> bun_sys::Result<()> {
@@ -165,6 +294,10 @@ impl Destination {
 
 #[cfg(windows)]
 impl Destination {
+    pub(super) fn where_symlinks_lead(&self, _: &[u16]) -> Option<bun_sys::Result<Vec<u8>>> {
+        None
+    }
+
     fn make_parents(&self, path: &OSPath) -> bun_sys::Result<()> {
         make_path_u16(self.0.fd(), bun_paths::dirname(path).unwrap_or_default())
     }
@@ -182,70 +315,104 @@ impl Destination {
     }
 }
 
+/// Whether a symlink has to leave it in its place.
+type IsKept<'a> = &'a dyn Fn(&Stat) -> bool;
+
+/// From a path to a target.
+type MayLead<'a> = &'a dyn Fn(&[u8], &[u8]) -> bool;
+
 /// They are made last, so that nothing is extracted through them. On Windows, where that takes a privilege, they are not made.
 #[derive(Default)]
 pub(super) struct DeferredSymlinks {
+    /// A path and a target for each, with a NUL behind both.
     #[cfg(unix)]
-    all: Vec<DeferredSymlink>,
-    #[cfg(unix)]
-    bytes: usize,
+    all: Vec<u8>,
 }
 
 #[cfg(unix)]
 impl DeferredSymlinks {
-    pub(super) fn add(&mut self, path: &OSPath, target: &[u8]) -> Result<(), Failure> {
+    pub(super) fn add(
+        &mut self,
+        path: &OSPath,
+        target: &[u8],
+        may_lead: MayLead<'_>,
+    ) -> Result<(), Failure> {
         /// In bytes of memory. Targets take next to nothing once they are compressed.
         const LIMIT: usize = 128 * 1024 * 1024;
-        if strings::contains_char(target, 0) || !is_symlink_target_safe(path, target) {
+        if strings::contains_char(target, 0)
+            || !is_symlink_target_safe(path, target)
+            || !may_lead(path, target)
+        {
             return Ok(());
         }
-        self.bytes += size_of::<DeferredSymlink>() + path.len() + target.len();
-        if self.bytes > LIMIT {
+        let len = path.len() + target.len() + 2;
+        if self.all.len() + len > LIMIT {
             return Err(Failure::TooManySymlinks);
         }
-        self.all.push(DeferredSymlink::new(path, target));
+        self.all.try_reserve(len)?;
+        for part in [path.as_bytes(), b"\0", target, b"\0"] {
+            self.all.extend_from_slice(part);
+        }
         Ok(())
     }
 
-    /// Returns how many there are now. They do not replace a file that `may_be_extracted`, which `files()` would show.
+    fn iter(&self) -> impl Iterator<Item = (&ZStr, &ZStr)> {
+        let mut rest = self.all.as_slice();
+        let mut take = move || {
+            let first;
+            (first, rest) = rest.split_at(strings::index_of_char_usize(rest, 0)? + 1);
+            Some(ZStr::from_slice_with_nul(first))
+        };
+        core::iter::from_fn(move || Some((take()?, take()?)))
+    }
+
+    /// Whether something is in the place of one.
+    pub(super) fn may_replace(&self, destination: &Destination) -> bool {
+        (self.iter()).any(|(path, _)| bun_sys::lstatat(&destination.0, path).is_ok())
+    }
+
+    /// Returns how many there are now.
     pub(super) fn create(
         &self,
         destination: &Destination,
-        may_be_extracted: impl Fn(&OSPath) -> bool,
+        is_kept: IsKept<'_>,
+        may_lead: MayLead<'_>,
     ) -> u32 {
-        let is_file = |path: &OSPath| {
-            bun_sys::lstatat(&destination.0, path).is_ok_and(|stat| S::ISREG(stat.st_mode as _))
-        };
-        let mut path = OSPath::new();
-        for symlink in &self.all {
-            path.set(symlink.path.as_bytes());
-            let _ = destination.make_parents(&path);
+        let root = destination.0.fd();
+        let may_replace =
+            |path: &ZStr| bun_sys::lstatat(root, path).is_ok_and(|stat| !is_kept(&stat));
+        for (path, _) in self.iter() {
+            let _ = destination.make_parents(path.as_bytes());
         }
-        let is_created = |symlink: &&DeferredSymlink| {
-            path.set(symlink.path.as_bytes());
-            let target = symlink.target.as_zstr();
-            let is_safe = |path: &[u8]| is_symlink_target_safe(path, target.as_bytes());
-            let create =
-                || beneath::symlinkat_where_safe(target, destination.0.fd(), &path, is_safe);
+        let is_created = |&(path, target): &(&ZStr, &ZStr)| {
+            let is_safe = |path: &[u8]| {
+                is_symlink_target_safe(path, target.as_bytes()) && may_lead(path, target.as_bytes())
+            };
+            let create = || beneath::symlinkat_where_safe(target, root, path.as_bytes(), is_safe);
             let created = create().or_else(|err| match err.get_errno() {
-                E::EEXIST if !(is_file(&path) && may_be_extracted(&path)) => {
-                    destination.remove_file(&path).and_then(|()| create())
+                E::EEXIST if may_replace(path) => {
+                    beneath::unlinkat(root, path.as_bytes(), Symlinks::FollowInside)
+                        .and_then(|()| create())
                 }
                 _ => Err(err),
             });
             created.is_ok()
         };
-        self.all.iter().filter(is_created).count() as u32
+        self.iter().filter(is_created).count() as u32
     }
 }
 
 #[cfg(windows)]
 impl DeferredSymlinks {
-    pub(super) fn add(&mut self, _path: &OSPath, _target: &[u8]) -> Result<(), Failure> {
+    pub(super) fn add(&mut self, _: &OSPath, _: &[u8], _: MayLead<'_>) -> Result<(), Failure> {
         Ok(())
     }
 
-    pub(super) fn create(&self, _: &Destination, _: impl Fn(&OSPath) -> bool) -> u32 {
+    pub(super) fn may_replace(&self, _: &Destination) -> bool {
+        false
+    }
+
+    pub(super) fn create(&self, _: &Destination, _: IsKept<'_>, _: MayLead<'_>) -> u32 {
         0
     }
 }

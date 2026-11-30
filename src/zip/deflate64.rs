@@ -171,6 +171,8 @@ pub(crate) struct Deflate64 {
     taken_bits: usize,
     state: State,
     is_last_block: bool,
+    /// A block that uses them takes 10 bits, and to set them takes as long as thousands of those.
+    has_fixed_codes: bool,
     lengths: Code,
     distances: Code,
 }
@@ -185,6 +187,7 @@ impl Deflate64 {
             taken_bits: 0,
             state: State::BlockHeader,
             is_last_block: false,
+            has_fixed_codes: false,
             lengths: Code::EMPTY,
             distances: Code::EMPTY,
         });
@@ -276,7 +279,9 @@ impl Deflate64 {
                 self.state = State::Stored { left };
                 (left ^ complement == 0xffff).ok_or(damaged(Damage::StoredLengths))
             }
+            1 if self.has_fixed_codes => Ok(()),
             1 => {
+                self.has_fixed_codes = true;
                 let lens: [u8; 288] = core::array::from_fn(|symbol| match symbol {
                     144..256 => 9,
                     256..280 => 7,
@@ -295,6 +300,7 @@ impl Deflate64 {
         const ORDER: [u8; 19] = [
             16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
         ];
+        self.has_fixed_codes = false;
         let (lengths, distances) = (257 + bits.take(5), 1 + bits.take(5));
         if lengths > MAX_LENGTH_SYMBOLS {
             return Err(damaged(Damage::TooManySymbols));

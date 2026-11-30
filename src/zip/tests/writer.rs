@@ -43,7 +43,7 @@ fn written(member: &Member<'_>, offset: u64) -> [Vec<u8>; 3] {
     member.write_local_header(&mut local).unwrap();
     member.write_descriptor(&mut descriptor).unwrap();
     directory.add(member, offset).unwrap();
-    let rest = directory.finish(0, b"").unwrap();
+    let rest = directory.finish(0, b"", b"").unwrap();
     [local, descriptor, rest[..rest.len() - 22].to_vec()]
 }
 
@@ -158,8 +158,10 @@ fn too_long() {
     };
     assert_eq!(write(commented), Err(Problem::EntryCommentTooLong));
 
-    assert!(Directory::default().finish(0, fits.as_bytes()).is_ok());
-    let finished = Directory::default().finish(0, too_long.as_bytes()).err();
+    assert!(Directory::default().finish(0, b"", fits.as_bytes()).is_ok());
+    let finished = Directory::default()
+        .finish(0, b"", too_long.as_bytes())
+        .err();
     assert_eq!(finished, Some(Problem::CommentTooLong));
 
     let full = Raw::stored("a", "").with(|it| it.central.extra = field(9, &[0; 65531]));
@@ -207,7 +209,7 @@ fn zip64_where_32_bits_are_too_few() {
 
         let mut directory = Directory::default();
         directory.add(&member, offset).unwrap();
-        let rest = directory.finish(9 * GIB, b"").unwrap().to_vec();
+        let rest = directory.finish(9 * GIB, b"", b"").unwrap().to_vec();
         let source = <Sparse>::new(vec![(offset, local), (9 * GIB, rest)]);
         let contents = located(&source)
             .unwrap()
@@ -316,12 +318,14 @@ fn copy_keeps_what_it_does_not_know() {
     let original = Raw::stored(b"\x94", "").with(|it| {
         (it.made_by, it.disk, it.attributes) = (11 << 8 | 20, u16::MAX, 0x21);
         (it.central.flags, it.central.time, it.central.date) = (DEFERRED | 6, 0xffff, 0);
-        it.central.extra = bytes![first, field(1, &[0; 4]), second, "\x01\0\x09\0-"];
+        let modes = bytes![field(0x6c78, b"-"), field(0x756e, b"-")];
+        it.central.extra = bytes![first, field(1, &[0; 4]), modes, second, "\x01\0\x09\0-"];
         it.comment = b"\x94".to_vec();
     });
     let mut header = original.central_header(99);
     header[36] = 1;
-    let local_extra = bytes![zip64(&[0, 0]), second, "--"];
+    let in_detail = field(0x7875, b"owner and group");
+    let local_extra = bytes![zip64(&[0, 0]), in_detail, "--"];
     let copy = Member {
         local_extra: &local_extra,
         ..member(&header)
@@ -330,7 +334,7 @@ fn copy_keeps_what_it_does_not_know() {
     let expected = original.with(|it| {
         (it.disk, it.central.flags, it.central.extra) = (0, 6, bytes![first, second]);
         it.local = Fields {
-            extra: second.clone(),
+            extra: bytes![in_detail, first],
             ..it.central.clone()
         };
     });
@@ -340,6 +344,25 @@ fn copy_keeps_what_it_does_not_know() {
         written(&copy, 7),
         [expected.local_header(), vec![], central]
     );
+}
+
+#[test]
+fn copy_is_a_symlink_to_all_or_to_none() {
+    let symlink = 0o120777 << 16 | 0x21;
+    let file = field(0x756e, &bytes![0u32, 0o100644u16]);
+    for (made_by, extra, attributes) in [
+        (UNIX, vec![], symlink),
+        (UNIX, file, symlink),
+        (20, vec![], 0x21),
+    ] {
+        let with = |attributes| {
+            let entry = Raw::stored("a", "").with(|it| it.central.extra = extra.clone());
+            entry.with(|it| (it.made_by, it.attributes) = (made_by, attributes))
+        };
+        let header = with(symlink).central_header(0);
+        let expected = with(attributes).central_header(0);
+        assert_eq!(written(&member(&header), 0)[2][38..42], expected[38..42]);
+    }
 }
 
 #[test]
@@ -359,36 +382,59 @@ fn end_records() {
     let (header, most) = (header_of(&new_entry("a")), 0xffff_fffe);
     let mut directory = Directory::default();
     assert_eq!(
-        directory.finish(most, b"-").unwrap(),
+        directory.finish(most, b"", b"-").unwrap(),
         end(0, 0, most as usize, b"-")
     );
     let wide = bytes![
         end64(0, 0, most + 1, b""),
         locator(most + 1),
-        end(0, 0, WIDE as usize, b"-")
+        end(u16::MAX, WIDE as usize, WIDE as usize, b"-")
     ];
     let made_by = (3u16 << 8 | 45).to_le_bytes();
     let made_here = |mut records: Vec<u8>| {
         records[12..14].copy_from_slice(&made_by);
         records
     };
-    assert_eq!(directory.finish(most + 1, b"-").unwrap(), made_here(wide));
+    assert_eq!(
+        directory.finish(most + 1, b"", b"-").unwrap(),
+        made_here(wide)
+    );
 
     (0..65534).for_each(|_| directory.add(&member(&header), 0).unwrap());
     let len = 47 * 65534;
     assert_eq!(
-        directory.finish(5, b"").unwrap()[len..],
+        directory.finish(5, b"", b"").unwrap()[len..],
         end(65534, len, 5, b"")
     );
     for count in [65535, 65536] {
         directory.add(&member(&header), 0).unwrap();
         let len = 47 * count;
-        let classic = end(u16::MAX, len as usize, 5, b"");
+        let classic = end_for_zip64();
         let wide = bytes![end64(count, len, 5, b""), locator(5 + len), classic];
         assert_eq!(
-            directory.finish(5, b"").unwrap()[len as usize..],
+            directory.finish(5, b"", b"").unwrap()[len as usize..],
             made_here(wide)
         );
+    }
+}
+
+#[test]
+fn what_could_be_taken_for_an_end_record() {
+    let has_zip64 = |comment: &[u8], in_front: &[u8]| {
+        let entry = NewEntry {
+            comment,
+            ..new_entry("a")
+        };
+        let mut directory = Directory::default();
+        directory.add(&member(&header_of(&entry)), 0).unwrap();
+        let rest = directory.finish(5, in_front, b"").unwrap();
+        rest.ends_with(&end_for_zip64())
+    };
+    assert!(!has_zip64(b"", b""));
+    for (signature, also_in_front) in [(END, false), (END64, true), (LOCATOR, true)] {
+        let around = bytes!["-", signature, "-"];
+        assert!(has_zip64(&around, b""));
+        assert_eq!(has_zip64(b"", &around), also_in_front);
     }
 }
 
@@ -402,7 +448,7 @@ fn single(entry: &NewEntry<'_>, comment: &[u8]) -> Result<Vec<u8>, Problem> {
     directory.add(&member, 0)?;
     Ok(bytes![
         local,
-        directory.finish(local.len() as u64, comment)?
+        directory.finish(local.len() as u64, b"", comment)?
     ])
 }
 
@@ -420,15 +466,18 @@ fn what_is_written_can_be_read() {
         end(0, 0, 0, b""),
         end(1, size - 22, 1000, b""),
         end(1, 1000, size - 1, b""),
+        end(1, 1000, size, b""),
         wide,
+        locator(0),
     ] {
         assert_eq!(single(&entry, &comment), Err(Problem::EndInComment));
     }
-    for comment in [end(1, size - 21, 1000, b""), end(1, 1000, size, b"")] {
+    let on_disk_1 = |record: Vec<u8>| patched(&record, 18, 0x10001u32);
+    for comment in [end(1, size - 21, 1000, b""), end(1, 1000, size, b"")].map(on_disk_1) {
         assert_eq!(names(&single(&entry, &comment).unwrap()), Ok("a".into()));
     }
 
-    let far = |comment: &[u8]| Directory::default().finish(1 << 31, comment).map(drop);
+    let far = |comment: &[u8]| Directory::default().finish(1 << 31, b"", comment).map(drop);
     assert_eq!(far(&nowhere), Ok(()));
     let exact = patched(&nowhere, nowhere.len() - 20, (nowhere.len() - 22) as u16);
     assert_eq!(far(&exact), Err(Problem::EndInComment));

@@ -38,6 +38,7 @@ pub(crate) mod version {
 }
 
 /// 4.4.15: the low byte has the attributes of MS-DOS.
+pub(crate) const DOS_VOLUME_LABEL: u32 = 0x08;
 pub(crate) const DOS_DIRECTORY: u32 = 0x10;
 
 /// In a field whose value is in a Zip64 record.

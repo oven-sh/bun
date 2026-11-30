@@ -80,6 +80,15 @@ fn sizes_and_checksum() {
 }
 
 #[test]
+fn stream_that_tells_the_sizes() {
+    let empty = |method, flags| {
+        verdict(Raw::stored("a", "").both(|it| (it.method, it.flags) = (method, flags)))
+    };
+    assert_eq!([empty(0, 0), empty(8, 0), empty(0, DEFERRED)], [Ok(()); 3]);
+    assert_eq!(empty(8, DEFERRED), Err(Problem::SizesDisagree));
+}
+
+#[test]
 fn sizes_in_a_zip64_field() {
     let wide = |flags, extra: Vec<u8>| {
         local(|it| (it.flags, it.size, it.compressed_size, it.extra) = (flags, WIDE, WIDE, extra))
@@ -99,7 +108,8 @@ fn sizes_in_a_zip64_field() {
 
     let one = |extra| local(|it| (it.compressed_size, it.extra) = (WIDE, extra));
     assert_eq!(one(zip64(&[5])), Ok(()));
-    assert_eq!(one(zip64(&[9, 5])), Ok(()));
+    assert_eq!(one(zip64(&[5, 5])), Ok(()));
+    assert_eq!(one(zip64(&[9, 5])), Err(Problem::AmbiguousZip64Extra));
 
     for (size, expected) in [
         (0xffff_fffe, disagree),
@@ -145,6 +155,9 @@ fn names() {
         assert_eq!(spelled(made_by, b"\x7f", b"\x80"), disagree);
         assert_eq!(spelled(made_by, b"\x80", b"\x7f"), disagree);
     }
+    let flagged = Raw::stored("ö", "").both(|it| it.flags = UTF8);
+    let flagged = flagged.with(|it| (it.made_by, it.local.name) = (25, "õ".into()));
+    assert_eq!(verdict(flagged), disagree);
     for made_by in [24, 41, UNIX, 11 << 8 | 25] {
         assert_eq!(spelled(made_by, b"\xf6.txt", b"\x94.txt"), disagree);
     }
@@ -179,13 +192,34 @@ fn unicode_paths() {
     };
     assert_eq!(respelled(&same), Ok(()));
     assert_eq!(respelled(&other), disagree);
-    assert_eq!(respelled(&bytes![same, other]), disagree);
     assert_eq!(respelled(&unicode_path(b"\xf6", "ö".as_bytes())), Ok(()));
     assert_eq!(respelled(&unicode_path(b"\xf6", "õ".as_bytes())), disagree);
 
     let ambiguous = Err(Problem::AmbiguousName);
-    let (twice, both) = (bytes![other, stale, other], bytes![same, other]);
+    let (twice, both) = (bytes![other, other], bytes![same, other]);
     assert_eq!(with(none, &twice, &twice), Ok(()));
+    assert_eq!(respelled(&both), ambiguous);
+    let (empty, next) = (unicode_path(name, b""), unicode_path("õ".as_bytes(), b"x"));
+    let version = |version: u8| patched(&other, other.len() - 4, version);
+    for extra in [
+        bytes![stale, other],
+        bytes![other, stale],
+        bytes![other, empty],
+        bytes![other, next],
+        version(0),
+        version(2),
+    ] {
+        assert_eq!(with(none, &extra, &other), ambiguous);
+        assert_eq!(with(none, b"", &extra), ambiguous);
+    }
+    let renamed = |name: &str, path: &str| {
+        let extra = unicode_path(name.as_bytes(), path.as_bytes());
+        verdict(Raw::stored(name, "").both(|it| it.extra = extra.clone()))
+    };
+    assert_eq!([renamed("a", "b"), renamed("ö", "b")], [ambiguous; 2]);
+    assert_eq!([renamed("a\\b", "a/b"), renamed("o", "ö")], [Ok(()); 2]);
+    let unknown = patched(&stale, stale.len() - 4, 2u8);
+    assert_eq!(with(none, &unknown, &unknown), Ok(()));
     assert_eq!(with(none, &both, &same), ambiguous);
     assert_eq!(with(none, b"", &both), ambiguous);
     assert_eq!(with([UTF8, 0], &same, &same), ambiguous);

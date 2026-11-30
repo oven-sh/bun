@@ -1,4 +1,4 @@
-use bun_zip::{DosTime, EntryKind, Header, Modified, decode_comment};
+use bun_zip::{Archive, DosTime, EntryKind, Header, Modified, decode_comment};
 
 use crate::build::*;
 
@@ -94,6 +94,76 @@ fn kinds_and_modes() {
     let renamed = Raw::stored("a", "").both(|it| it.extra = unicode_path(b"a", b"b/"));
     let archive = located(&archive(&[renamed])[..]).unwrap();
     assert_eq!(archive.entry(0).unwrap().kind(), Directory);
+}
+
+#[test]
+fn contents_without_a_file() {
+    let has = |name: &[u8], made_by, attributes, sizes: (u32, usize)| {
+        let entry = Raw::stored(name, vec![0; sizes.1]).both(|it| it.size = sizes.0);
+        let entry = entry.with(|it| (it.made_by, it.attributes) = (made_by, attributes));
+        let archive = Archive::open(&archive(&[entry])[..]).unwrap();
+        archive.entry(0).unwrap().has_contents_without_file()
+    };
+    let by_size = |name: &[u8], made_by, attributes| {
+        [(0, 0), (0, 2), (0, 3), (1, 1)].map(|sizes| has(name, made_by, attributes, sizes))
+    };
+    for name in ["a", "a/b", "a.", "..a", "a/..."] {
+        assert_eq!(by_size(name.as_bytes(), UNIX, 0), [false; 4]);
+    }
+    assert_eq!(by_size(b"a/", UNIX, 0), [false, false, false, true]);
+    assert!(!has(b"a/", UNIX, 0, (0, 30)) && has(b"a/", UNIX, 0, (0, 31)));
+    let to_some = [false, false, true, true];
+    for name in ["", ".", "..", "a/.", "a\\..", "a\\", "ö\\"] {
+        assert_eq!(by_size(name.as_bytes(), UNIX, 0), to_some);
+    }
+    assert_eq!(by_size(b"\x95\\", 0, 0), [false; 4]);
+    assert_eq!(by_size(b"\x95a\\", 0, 0), to_some);
+    for (made_by, attributes) in [(0, 0x10), (0, 0x08), (UNIX, 0x10), (UNIX, 0o40000 << 16)] {
+        assert_eq!(by_size(b"a", made_by, attributes), to_some);
+    }
+    assert_eq!(by_size(b"a", UNIX, 0o100000 << 16 | 0x18), [false; 4]);
+}
+
+#[test]
+fn types_in_other_places() {
+    let (file, symlink, directory) = (0o100644u16, 0o120777u16, 0o40755u16);
+    let with_data = |data: &str, made_by, mode: u16, local: &[u8], central: &[u8]| {
+        let entry = Raw::stored("a", data).with(|it| {
+            (it.made_by, it.attributes) = (made_by, u32::from(mode) << 16);
+            (it.local.extra, it.central.extra) = (local.to_vec(), central.to_vec());
+        });
+        let archive = located(&archive(&[entry])[..]).unwrap();
+        archive.entry(0).unwrap().has_one_type()
+    };
+    let has_one =
+        |made_by, mode, local: &[u8], central: &[u8]| with_data("b", made_by, mode, local, central);
+    for (made_by, expected) in [(UNIX, true), (19 << 8, true), (0, false), (11 << 8, false)] {
+        assert!(has_one(made_by, file, b"", b""));
+        assert_eq!(has_one(made_by, symlink, b"", b""), expected);
+        assert!(!has_one(made_by, directory, b"", b""));
+    }
+    let fields = |mode: u16| {
+        [
+            field(0x756e, &bytes![0u32, mode]),
+            field(0x6c78, &bytes![4u8, 0u16, mode]),
+            field(0x6c78, &bytes![5u8, UNIX, 0u16, mode]),
+            field(0x6c78, &bytes![7u8, UNIX, 0u16, 0u16, mode]),
+            field(0x6c78, &bytes![0x84u8, 0x80u8, 0u8, 0u16, mode]),
+        ]
+    };
+    for (mode, other) in [(file, symlink), (symlink, file), (file, directory)] {
+        for (same, other) in fields(mode).iter().zip(fields(other)) {
+            assert!(has_one(UNIX, mode, same, same));
+            assert!(!has_one(UNIX, mode, &other, b""));
+            assert!(!has_one(UNIX, mode, same, &other));
+            let short = field(0x6c78, &other[4..other.len() - 1]);
+            assert!(has_one(UNIX, mode, &short, b""));
+        }
+    }
+    assert!(with_data("", UNIX, file, &fields(directory)[0], b""));
+    assert!(!with_data("", UNIX, symlink, &fields(directory)[0], b""));
+    let without = field(0x6c78, &bytes![3u8, UNIX, 0u16, 0u16, symlink]);
+    assert!(has_one(UNIX, file, &without, b""));
 }
 
 fn modified(date: u16, local: &[u8], central: &[u8]) -> Modified {

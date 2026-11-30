@@ -10,7 +10,11 @@ fn kinds_and_sentences() {
         (Problem::OutOfBounds, Kind::InvalidArchive),
         (Problem::InvalidLocalHeader, Kind::InvalidArchive),
         (Problem::AmbiguousName, Kind::InvalidArchive),
+        (Problem::AmbiguousType, Kind::InvalidArchive),
         (Problem::NulInName, Kind::InvalidArchive),
+        (Problem::NameTurnsBack, Kind::InvalidArchive),
+        (Problem::ContentsWithoutFile, Kind::InvalidArchive),
+        (Problem::SharedPath, Kind::InvalidArchive),
         (Problem::UnknownMethod(12), Kind::UnsupportedFeature),
         (Problem::WrongCrc32, Kind::CorruptEntry),
     ];

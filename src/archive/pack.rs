@@ -8,7 +8,7 @@ use bun_sys::{Fd, File, Mode};
 use bun_tar::writer::{self, Names, Writer};
 use bun_zip::{Compressor, PART_LEN, Source, Sum};
 
-use crate::input::{FileRange, Input, Result, SharedBytes};
+use crate::input::{FileRange, Input, Result, SharedBytes, View};
 use crate::{Failure, zip};
 
 #[derive(Clone)]
@@ -124,6 +124,18 @@ impl Output {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn view(&mut self) -> Result<View<'_>> {
+        self.flush()?;
+        Ok(match &self.sink {
+            Sink::Memory => View::Memory(&self.buffer),
+            Sink::File { fd, written } => View::File {
+                file: File::borrow(fd),
+                start: 0,
+                size: *written,
+            },
+        })
     }
 
     pub(crate) fn overwrite(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -246,7 +258,7 @@ pub fn to_vec(files: Arc<[NewFile]>, recipe: Recipe) -> Result<Vec<u8>> {
     Ok(pack(files, recipe, Sink::Memory)?.buffer)
 }
 
-/// To a regular file that is empty. Returns how long it is now.
+/// To a regular file that is empty, and open for reading too. Returns how long it is now.
 pub fn to_file(files: Arc<[NewFile]>, recipe: Recipe, file: &File) -> Result<u64> {
     let (fd, written) = (file.fd(), 0);
     Ok(pack(files, recipe, Sink::File { fd, written })?.len())

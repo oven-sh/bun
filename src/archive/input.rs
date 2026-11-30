@@ -99,11 +99,16 @@ impl FileRange {
             let size = size.saturating_sub(start).min(self.max_len);
             return Ok((Input::File { file, start, size }, stat));
         }
-        // What is in /proc and /sys has no size until it is read.
+        // What is in /proc and /sys has no size until it is read, and some of it has no end to speak of.
+        const MAX_LEN: u64 = 64 * PART_LEN as u64;
         let mut all = Vec::new();
         loop {
             let done = all.len() as u64;
-            let len = (self.max_len - done).min(done.max(64)) as usize;
+            if done > MAX_LEN {
+                let too_long = bun_sys::Error::from_code(E::EFBIG, Tag::read);
+                return Err(Failure::Read(self.with_path(&too_long)));
+            }
+            let len = (self.max_len - done).min(done.clamp(64, MAX_LEN / 8)) as usize;
             let read = append_from(&file, start + done, len, &mut all);
             if read.map_err(|error| self.name_in(error))? < len.max(1) {
                 return Ok((Input::Memory(Arc::new(all)), stat));

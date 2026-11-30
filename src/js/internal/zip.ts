@@ -20,7 +20,7 @@ const createMember = $bindgen("node_zip_binding.bind.ts", "createMember");
 const createEncoder = $bindgen("node_zip_binding.bind.ts", "createEncoder");
 const createWriter = $bindgen("node_zip_binding.bind.ts", "createWriter");
 
-const { O_RDONLY, O_RDWR, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = $processBindingConstants.fs;
+const { O_RDONLY, O_RDWR, O_NOCTTY = 0, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = $processBindingConstants.fs;
 const BufferAllocUnsafe = Buffer.allocUnsafe;
 const BufferByteLength = Buffer.byteLength;
 const BufferConcat = Buffer.concat;
@@ -83,6 +83,8 @@ const kFilesAhead = 16;
 const kMaxNeedlessEntries = 16;
 const kEmpty = new $Buffer(0);
 const kToken = Symbol("token");
+/** Until `fstat` has told what it is. */
+const kWhateverItIs = O_NONBLOCK | O_NOCTTY;
 
 let maxContentSize = 256 * 1024 * 1024;
 let hasWarned = false;
@@ -145,10 +147,15 @@ function closeWhenCollected(owner: object, fd: number) {
   unclosedFiles.register(owner, fd, owner);
 }
 
-function beginRead(handle: Handle) {
+function descriptorOf(handle: Handle) {
   if (handle.closing) throw $ERR_INVALID_STATE("cannot read a ZipEntry after its backing ZipFile has been closed");
-  handle.reads++;
   return handle.fd;
+}
+
+function beginRead(handle: Handle) {
+  const fd = descriptorOf(handle);
+  handle.reads++;
+  return fd;
 }
 
 function endRead(handle: Handle) {
@@ -171,14 +178,10 @@ async function readFully(handle: Handle, position: number, length: number) {
 
 function readFullySync(handle: Handle, position: number, length: number) {
   const buffer = BufferAllocUnsafe(length);
-  const fd = beginRead(handle);
-  try {
-    for (let done = 0, read; done < length; done += read) {
-      read = binding.readSync(fd, buffer, done, length - done, position + done);
-      if (read === 0) throw $ERR_ZIP_INVALID_ARCHIVE("unexpected end of file");
-    }
-  } finally {
-    endRead(handle);
+  const fd = descriptorOf(handle);
+  for (let done = 0, read; done < length; done += read) {
+    read = binding.readSync(fd, buffer, done, length - done, position + done);
+    if (read === 0) throw $ERR_ZIP_INVALID_ARCHIVE("unexpected end of file");
   }
   return buffer;
 }
@@ -400,12 +403,7 @@ class ZipEntry {
     const verify = options?.verify !== false;
     const handle = this.#handle;
     if (handle === null) return member.contentOfBytesSync(this.#inMemory(), verify);
-    const fd = beginRead(handle);
-    try {
-      return member.contentOfFileSync(fd, verify);
-    } finally {
-      endRead(handle);
-    }
+    return member.contentOfFileSync(descriptorOf(handle), verify);
   }
 
   contentIterator(options?: ReadOptions) {
@@ -534,6 +532,8 @@ class ZipEntry {
   #adopt(member: Member, data: Buffer) {
     this.#member = member;
     this.#content = member.compressed ?? data;
+    // What another thread reads is pinned by its `ArrayBuffer`, if it has one by then.
+    TypedArrayPrototypeGetBuffer(this.#content);
     return this;
   }
 
@@ -882,7 +882,17 @@ function fileSource(fd: number, size: number) {
 }
 
 function entryWith(stats: $Node.Stats, name: string, isSymlink: boolean) {
-  return newEntry(name, { mode: stats.mode, modified: new Date(MathFloor(stats.mtimeMs)) }, isSymlink);
+  return newEntry(name, { comment: "", mode: stats.mode, modified: new Date(MathFloor(stats.mtimeMs)) }, isSymlink);
+}
+
+async function readUpTo(fd: number, length: number) {
+  const buffer = BufferAllocUnsafe(length);
+  let done = 0;
+  for (let read; done < length; done += read) {
+    read = await binding.read(fd, buffer, done, length - done, done);
+    if (read === 0) break;
+  }
+  return view(buffer, 0, done);
 }
 
 function validateRegularFile(stats: $Node.Stats, path: string) {
@@ -903,25 +913,31 @@ async function entryOfFile(pair: [string, string], followSymlinks: boolean) {
   }
   validateRegularFile(stats, sourcePath);
 
-  const fd = await binding.open(sourcePath, O_RDONLY | O_NONBLOCK | (followSymlinks ? 0 : O_NOFOLLOW));
+  const fd = await binding.open(sourcePath, O_RDONLY | kWhateverItIs | (followSymlinks ? 0 : O_NOFOLLOW));
   let entry: ZipEntry;
-  let data: Buffer;
+  let data = kEmpty;
+  let size: number;
+  let streamed = 0;
   try {
     stats = await binding.fstat(fd);
     validateRegularFile(stats, sourcePath);
     entry = entryWith(stats, name, false);
     if (isDirectoryName(name)) throw $ERR_INVALID_ARG_VALUE("filename", name, "a directory entry cannot be streamed");
-    const { size } = stats;
-    if (size > kReadLength) return stream(entry, fileSource(fd, size), kDeflate, size);
-    // What is in /proc has no size until it is read.
-    if (size === 0 && (await binding.read(fd, BufferAllocUnsafe(8), 0, 8, kReadLength)) !== 0) {
-      return stream(entry, fileSource(fd, (await binding.fstat(fd)).size || Infinity), kDeflate, 0);
+    size = stats.size;
+    if (size > kReadLength) {
+      streamed = size;
+    } else if (size !== 0) {
+      data = await readUpTo(fd, size);
+    } else if ((await readUpTo(fd, 8)).length !== 0) {
+      // What is in /proc has no size until it is read.
+      data = await readUpTo(fd, kReadLength + 8);
+      if (data.length > kReadLength) streamed = (await binding.fstat(fd)).size || Infinity;
     }
-    data = await binding.readFile(fd);
   } catch (error) {
     await binding.close(fd);
     throw error;
   }
+  if (streamed !== 0) return stream(entry, fileSource(fd, streamed), kDeflate, MathMin(size, Number.MAX_SAFE_INTEGER));
   await binding.close(fd);
   return fill(entry, data, kDeflate);
 }
@@ -1084,6 +1100,8 @@ class ZipFile {
     this.#index = index;
     this.#writable = writable;
     this.#directoryOffset = appendOffset!;
+    // It is overwritten first, and what could not be written again would be gone.
+    if (writable) (this.#directory = this.#directoryWith()).finish(appendOffset!, index.rawComment() as Buffer);
     this.#handle = { fd, closing: false, reads: 0, drain: undefined };
     closeWhenCollected(this.#handle, fd);
   }
@@ -1303,14 +1321,17 @@ class ZipFile {
     for (const name of this.#entries.$keys()) $arrayPush(entries, this.#get(name));
     return entries;
   }
+  #withComment(comment: string | undefined) {
+    return { comment: comment ?? (this.#index.rawComment() as Buffer), baseOffset: 0 };
+  }
   compact(comment?: string) {
     this.#assertOpen();
-    return createZipArchive(this.#snapshot(), { comment: comment ?? (this.#index.rawComment() as Buffer) });
+    return createZipArchive(this.#snapshot(), this.#withComment(comment));
   }
   compactSync(comment?: string) {
     this.#assertOpen();
     this.#assertNotBusy();
-    return concatArchiveSync(this.#snapshot(), { comment: comment ?? (this.#index.rawComment() as Buffer) });
+    return concatArchiveSync(this.#snapshot(), this.#withComment(comment));
   }
 
   keys() {
@@ -1399,7 +1420,7 @@ class ZipFile {
   static async open(filename: string, options?: { writable?: boolean }) {
     warn();
     const writable = isToBeWritable(filename, options);
-    const fd = await binding.open(filename, (writable ? O_RDWR : O_RDONLY) | O_NONBLOCK);
+    const fd = await binding.open(filename, (writable ? O_RDWR : O_RDONLY) | kWhateverItIs);
     try {
       return new ZipFile(kToken, fd, await openIndex(fd), writable);
     } catch (error) {
@@ -1410,7 +1431,7 @@ class ZipFile {
   static openSync(filename: string, options?: { writable?: boolean }) {
     warn();
     const writable = isToBeWritable(filename, options);
-    const fd = binding.openSync(filename, (writable ? O_RDWR : O_RDONLY) | O_NONBLOCK);
+    const fd = binding.openSync(filename, (writable ? O_RDWR : O_RDONLY) | kWhateverItIs);
     try {
       return new ZipFile(kToken, fd, openIndexSync(fd), writable);
     } catch (error) {

@@ -10,7 +10,7 @@ fn two() -> [Raw; 2] {
 fn what_an_entry_tells() {
     let entries = two().map(|it| {
         it.with(|it| {
-            it.local.extra = field(0x99, &it.local.name);
+            it.local.extra = field(0x7875, &it.local.name);
             (it.local.flags, it.central.flags) = (2, 4);
         })
     });
@@ -40,7 +40,7 @@ fn what_an_entry_tells() {
     archive.locate(&bytes[..], |_| true).unwrap();
     assert_eq!(archive.entry(1).unwrap().contents(), Ok(contents));
     let extras: Vec<_> = archive.entries().map(|it| it.local_extra()).collect();
-    assert_eq!(extras, [b"\x99\0\x01\0a", b"\x99\0\x01\0b"]);
+    assert_eq!(extras, [b"ux\x01\0a", b"ux\x01\0b"]);
     assert!((before + 1..before + 20).contains(&archive.memory_cost()));
     assert!(before > halves(&entries, 0).1.len() + 5 + 2 * 40);
     let empty = Archive::open(&end(0, 0, 0, b"")[..]).unwrap();
@@ -115,19 +115,25 @@ fn zip64_field_has_what_is_missing() {
         let expected = [0, 1, 2].map(|at| if wanted[at] { values[at] } else { 5 });
         let only: Vec<u64> = expected.into_iter().filter(|&it| it != 5).collect();
         assert_eq!(widened(wanted, zip64(&only)), Ok(expected));
-        assert_eq!(widened(wanted, zip64(&values)), Ok(expected));
+        let of_all = match wanted {
+            [false, true, _] => Err(Problem::AmbiguousZip64Extra),
+            _ => Ok(expected),
+        };
+        assert_eq!(widened(wanted, zip64(&values)), of_all);
         let with_disk = field(1, &bytes![11u64, 22u64, 33u64, 7u32]);
-        assert_eq!(widened(wanted, with_disk), Ok(expected));
+        assert_eq!(widened(wanted, with_disk), of_all);
         let others = bytes![field(2, b"-"), zip64(&only), field(3, b""), zip64(&only)];
         assert_eq!(widened(wanted, others), Ok(expected));
         let padded = [&zip64(&only)[4..], b"-"].concat();
-        assert_eq!(widened(wanted, field(1, &padded)), Ok(expected));
+        let is_clear = wanted != [false, true, true];
+        let of_padded = is_clear.then_some(expected);
+        assert_eq!(widened(wanted, field(1, &padded)).ok(), of_padded);
         if let Some((_, fewer)) = only.split_last() {
             let short = widened(wanted, zip64(fewer));
             assert_eq!(short, Err(Problem::TruncatedZip64Extra));
         }
     }
-    let both_sizes = zip64(&[11, 22]);
+    let both_sizes = zip64(&[9 * GIB, 22]);
     let compressed_size = widened([false, true, false], both_sizes.clone());
     assert_eq!(compressed_size, Ok([5, 22, 5]));
     let offset = widened([false, false, true], both_sizes);
@@ -184,6 +190,15 @@ fn zip64_field_that_can_be_read_in_two_ways() {
     });
     let bytes = archive(&[Raw::stored("a", ""), empty]);
     assert_eq!(names(&bytes), Ok("a b".into()));
+    let empty = Raw::stored("c", "").with(|it| {
+        (it.offset, it.central.extra) = (Some(WIDE), zip64(&[31, 0, 62]));
+    });
+    let bytes = archive(&[Raw::stored("a", ""), Raw::stored("b", ""), empty]);
+    assert_eq!(names(&bytes), Err(Problem::AmbiguousZip64Extra));
+
+    let compressed_size = [false, true, false];
+    assert_eq!(widened(compressed_size, zip64(&[1, 2])), ambiguous);
+    assert_eq!(widened(compressed_size, zip64(&[2, 2])), Ok([5, 2, 5]));
 }
 
 #[test]
@@ -265,6 +280,39 @@ fn directory_is_read_once() {
         let source = <Sparse>::of(&archive(&vec![Raw::stored("a", ""); count]));
         assert_eq!(Archive::open(&source).unwrap().entry_count(), count);
         assert_eq!(source.reads.get(), reads);
+    }
+}
+
+#[test]
+fn directory_is_not_read_beyond_its_headers() {
+    const MIB: usize = 1 << 20;
+    let header = Raw::stored("a", "").with(|it| it.comment = vec![0; 65535]);
+    let header = header.central_header(0);
+    for (headers, most) in [(0, MIB), (15, MIB), (16, 2 * MIB), (40, 4 * MIB)] {
+        let last = end(1, GIB as usize, 0, b"");
+        let source = <Sparse>::new(vec![(0, header.repeat(headers)), (GIB, last)]);
+        let error = Archive::open(&source).err().map(Failure::problem);
+        assert_eq!(error, Some(Problem::CentralSignature));
+        assert!((most..most + MIB / 8).contains(&source.bytes_read.get()));
+    }
+
+    let entries = Vec::from_iter(
+        (0..50).map(|it| Raw::stored(it.to_string(), "").with(|it| it.comment = vec![0; 65535])),
+    );
+    assert!(names(&archive(&entries)).unwrap().ends_with("48 49"));
+}
+
+#[test]
+fn little_of_a_local_header_is_kept() {
+    let kept = |extra: Vec<u8>| {
+        let entry = Raw::stored("a", "").with(|it| it.local.extra = extra);
+        let archive = located(&archive(&[entry])[..]).unwrap();
+        archive.entry(0).unwrap().local_extra().to_vec()
+    };
+    for id in [0x000a, 0x000d, 0x5455, 0x5855, 0x7855, 0x7875] {
+        let (fits, long) = (field(id, &[1; 48]), field(id, &[2; 49]));
+        assert_eq!(kept(bytes![field(0x99, b"-"), long, fits]), fits);
+        assert_eq!(kept(fits.repeat(7)), fits.repeat(6));
     }
 }
 

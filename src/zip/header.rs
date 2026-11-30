@@ -2,9 +2,11 @@
 
 use std::borrow::Cow;
 
-use bun_core::S;
+use bun_core::{S, strings};
 
-use crate::format::{CentralRecord, DOS_DIRECTORY, Field, flag, host, take_bytes};
+use crate::format::{
+    CentralRecord, DOS_DIRECTORY, DOS_VOLUME_LABEL, Field, LocalRecord, flag, host, take_bytes,
+};
 use crate::time::{self, DosTime, Modified};
 use crate::{Problem, extra, text};
 
@@ -84,8 +86,18 @@ impl<'a> Header<'a> {
     pub fn name(&self) -> Result<Cow<'a, [u8]>, Problem> {
         match self.unicode_path() {
             Some(path) => text::decode_utf8(path),
-            None => self.decode(self.name),
+            None => self.fallback_name(),
         }
+    }
+
+    /// Whether all who look at the extra fields come to the same [`name`](Self::name).
+    pub fn has_one_name(&self) -> bool {
+        extra::has_one_name(self.extra, self.name, self.record.flags)
+    }
+
+    /// Like [`name`](Self::name), to those who do not look at the extra fields.
+    pub fn fallback_name(&self) -> Result<Cow<'a, [u8]>, Problem> {
+        self.decode(self.name)
     }
 
     /// UTF-8
@@ -101,12 +113,44 @@ impl<'a> Header<'a> {
         }
     }
 
+    fn is_marked_as_directory_or(&self, dos_attributes: u32) -> bool {
+        match self.unix_mode() & S::IFMT {
+            0 => self.record.external_attributes & (DOS_DIRECTORY | dos_attributes) != 0,
+            file_type => file_type == S::IFDIR,
+        }
+    }
+
+    pub(crate) fn has_one_type(&self, local_extra: &[u8], size: u64) -> bool {
+        let is_symlink = self.unix_mode() & S::IFMT == S::IFLNK;
+        let in_fields = extra::unix_modes(self.extra).chain(extra::unix_modes(local_extra));
+        // Some take the attributes for those of Unix whatever the host is.
+        let mut all = (in_fields.map(u32::from)).chain([self.record.external_attributes >> 16]);
+        all.all(|mode| match mode & S::IFMT {
+            S::IFDIR => size == 0 && !is_symlink,
+            file_type => (file_type == S::IFLNK) == is_symlink,
+        })
+    }
+
+    pub(crate) fn has_contents_without_file(&self, size: u64, compressed_size: u64) -> bool {
+        let name = self.unicode_path().unwrap_or(self.name);
+        let last = match strings::last_index_of_any(name, b"/\\") {
+            // The second half of a character in Shift JIS, GBK or Big5.
+            _ if matches!(name, [.., 0x81..=0xff, b'\\']) && !strings::is_valid_utf8(name) => name,
+            Some(at) => name.split_at(at + 1).1,
+            None => name,
+        };
+        let has_slash = self.name.last() == Some(&b'/');
+        // DEFLATE makes 2 bytes of nothing, and more of anything. With a slash, it would take another entry to be seen.
+        let nothing = if has_slash { LocalRecord::LEN } else { 2 };
+        (size != 0 || compressed_size > nothing as u64)
+            && (has_slash
+                || matches!(last, b"" | b"." | b"..")
+                || self.is_marked_as_directory_or(DOS_VOLUME_LABEL))
+    }
+
     pub(crate) fn kind(&self, size: u64) -> EntryKind {
         let last = self.unicode_path().unwrap_or(self.name).last();
-        let is_marked = match self.unix_mode() & S::IFMT {
-            0 => self.record.external_attributes & DOS_DIRECTORY != 0,
-            file_type => file_type == S::IFDIR,
-        };
+        let is_marked = self.is_marked_as_directory_or(0);
         if last == Some(&b'/') || (size == 0 && (is_marked || last == Some(&b'\\'))) {
             EntryKind::Directory
         } else if self.unix_mode() & S::IFMT == S::IFLNK {

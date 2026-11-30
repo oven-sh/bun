@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { buffer as collect } from "node:stream/consumers";
+import { runInNewContext } from "node:vm";
 import * as zlib from "node:zlib";
 import {
   build,
@@ -36,9 +37,17 @@ const archiveOf = (...entries: unknown[]) => Buffer.concat([...createZipArchiveS
 async function* pieces(data: Buffer, length: number) {
   for (let at = 0; at < data.length; at += length) yield data.subarray(at, at + length);
 }
-async function run(script: string, { cwd, env }: { cwd?: string; env?: Record<string, string> } = {}) {
+// Mounting needs a private user and mount namespace. Skipped where those are turned off, as in most containers.
+const canMount =
+  isLinux &&
+  Bun.which("unshare") !== null &&
+  Bun.spawnSync({ cmd: ["unshare", "-Urm", "true"], stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+async function run(
+  script: string,
+  { cwd, env, through = [] }: { cwd?: string; env?: Record<string, string>; through?: string[] } = {},
+) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "--no-warnings", "-e", script],
+    cmd: [...through, bunExe(), "--no-warnings", "-e", script],
     env: { ...bunEnv, ...env },
     cwd,
     stderr: "pipe",
@@ -225,6 +234,22 @@ describe.concurrent("reading", () => {
     expect(await rejection(iterator.next())).toEqual(code("ERR_INVALID_STATE"));
   });
 
+  test("close() does not wait for a synchronous read that was cut off", () => {
+    using dir = tempDir("zlib-zip-close", { "in.zip": build([{ name: "a", data: counting(MiB), method: 8 }]) });
+    const archive = ZipFile.openSync(join(String(dir), "in.zip"));
+    const context = { archive, entry: archive.getSync("a") };
+    for (const read of ["entry.contentSync()", "archive.compactSync()"]) {
+      expect(() => runInNewContext(`for (;;) ${read}`, context, { timeout: 10 })).toThrow(
+        code("ERR_SCRIPT_EXECUTION_TIMEOUT"),
+      );
+    }
+    archive.closeSync();
+  });
+
+  test.skipIf(!isLinux)("a file that has no size, and no end", async () => {
+    expect(await rejection(ZipFile.open("/proc/self/pagemap"))).toEqual(code("EFBIG"));
+  });
+
   test("only a regular file is opened", async () => {
     using dir = tempDir("zlib-zip-irregular", {});
     expect(() => ZipFile.openSync(String(dir))).toThrow(code("EISDIR"));
@@ -284,6 +309,20 @@ describe.concurrent("memory that is not left alone", () => {
     structuredClone(memory.buffer, { transfer: [memory.buffer] });
     Bun.gc(true);
     expect((await content).equals(counting(MiB))).toBe(true);
+  });
+
+  test("a copy that is transferred while it is read", async () => {
+    const data = Buffer.alloc(60_000, "a");
+    const resizable = new Uint8Array(new ArrayBuffer(data.length, { maxByteLength: data.length })).fill(0x61);
+    for (const entry of [
+      ZipEntry.createSync("a", resizable, { method: "store" }),
+      ZipEntry.createSymlink("a", data.toString()),
+    ]) {
+      const content = entry.content();
+      entry.rawContent.buffer.transfer(0);
+      expect(entry.rawContent).toHaveLength(data.length);
+      expect((await content).equals(data)).toBe(true);
+    }
   });
 
   test("a large entry whose bytes are gone by the time they are written", async () => {
@@ -534,6 +573,21 @@ describe.concurrent("writing", () => {
     expect(new ZipBuffer(build(entries)).toBufferSync()).toEqual(build(entries));
   });
 
+  test("a copy says once what type it is", () => {
+    const symlink = u16(0o120777);
+    const extra = Buffer.concat([field(0x6c78, Buffer.of(4), u16(0), symlink), field(0x756e, u32(0), symlink)]);
+    const entries: Raw[] = [
+      { name: "both", extra },
+      { name: "local", local: { extra } },
+      { name: "dos", host: 0, mode: ((0o120777 << 16) | 1) >>> 0 },
+    ];
+    const archive = new ZipBuffer(build(entries));
+    expect([...archive.values()].map(entry => entry.isFile)).toEqual([true, true, true]);
+    expect(archive.toBufferSync()).toEqual(
+      build([{ name: "both" }, { name: "local" }, { name: "dos", host: 0, mode: 1 }]),
+    );
+  });
+
   test("a lone surrogate in a name", () => {
     const entry = ZipEntry.createSync("a\ud800", text);
     expect([entry.name, ...new ZipBuffer(archiveOf(entry)).keys()]).toEqual(["a\ufffd", "a\ufffd"]);
@@ -754,6 +808,16 @@ describe.concurrent("a writable ZipFile", () => {
     expect(Object.keys(onDisk(join(String(dir), "in.zip")))).toEqual(["a", "b", "whole"]);
   });
 
+  test("needs a directory that it can write again", async () => {
+    const bytes = build([{ name: "a", method: 8, size: 0xffffffff, extra: field(0x7777, Buffer.alloc(0xffff - 4)) }]);
+    using dir = tempDir("zlib-zip-again", { "in.zip": bytes });
+    const path = join(String(dir), "in.zip");
+    expect(() => ZipFile.openSync(path, { writable: true })).toThrow(code("ERR_ZIP_ENTRY_TOO_LARGE"));
+    expect(await rejection(ZipFile.open(path, { writable: true }))).toEqual(code("ERR_ZIP_ENTRY_TOO_LARGE"));
+    using archive = ZipFile.openSync(path);
+    expect([...archive.keys()]).toEqual(["a"]);
+  });
+
   test("needs the directory behind the entries", async () => {
     const usual = build([{ name: "a", data: "a", offset: 4 + 47 }]);
     const end = Buffer.from(usual.subarray(-22));
@@ -844,6 +908,36 @@ describe.concurrent("zipFiles()", () => {
     endless.destroy();
     expect(header.readUInt16LE(6) & 8).toBe(8);
   });
+});
+
+test.concurrent.skipIf(!canMount)("a file that is longer than a number can tell", async () => {
+  using dir = tempDir("zlib-zip-huge", { tmpfs: {} });
+  const script = `
+    const { ZipFile, zipFiles } = require("node:zlib");
+    for await (const header of zipFiles([["tmpfs/huge", "huge"]])) {
+      console.log(header.readUInt32LE(22) === 0xffffffff);
+      break;
+    }
+    console.log(await ZipFile.open("tmpfs/huge").catch(error => error.message));`;
+  const mount = 'mount -t tmpfs tmpfs tmpfs && truncate -s 8P tmpfs/huge && exec "$0" "$@"';
+  expect(await run(script, { cwd: String(dir), through: ["unshare", "-Urm", "/bin/sh", "-c", mount] })).toEqual({
+    stdout: "true\ninvalid ZIP archive: 64-bit field exceeds the safe integer range\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("options that nobody has passed are not looked up in Object.prototype", async () => {
+  using dir = tempDir("zlib-zip-prototype", { "a": "a", "in.zip": build([{ name: "a" }]) });
+  const script = `
+    const { ZipBuffer, ZipFile, zipFiles } = require("node:zlib");
+    const archive = ZipFile.openSync("in.zip");
+    const before = archive.compactSync();
+    Object.prototype.comment = "inherited";
+    Object.prototype.baseOffset = 5;
+    console.log(archive.compactSync().equals(before), Buffer.concat(await archive.compact().toArray()).equals(before));
+    console.log(new ZipBuffer(Buffer.concat(await zipFiles([["a", "a"]]).toArray())).get("a").comment === "");`;
+  expect(await run(script, { cwd: String(dir) })).toEqual({ stdout: "true true\ntrue\n", stderr: "", exitCode: 0 });
 });
 
 test.concurrent.skipIf(!isPosix)("no file is left open", async () => {

@@ -97,7 +97,7 @@ const archive = new Bun.Archive({
 });
 ```
 
-Without `mode`, a `Bun.file()` keeps its permissions on disk, a directory in a zip archive gets `0o755`, and any other entry gets `0o644`.
+Without `mode`, a `Bun.file()` keeps its permissions on disk, a directory in a zip archive gets `0o755`, and any other entry gets `0o644`. Bun stores the lowest nine bits, `0o777`.
 
 ### Writing Archives to Disk
 
@@ -167,7 +167,7 @@ const archiveFromFetch = new Bun.Archive(await response.blob());
 
 Bun reads a file again for each method that you call. A pipe, such as `Bun.stdin`, lasts for one call: pass `await Bun.stdin.bytes()` to call more.
 
-To accept only one format, or to read a zip archive that has other data both in front of it and behind it, set `format`. Every method rejects when the data is not in that format:
+To accept only one format, or to read a zip archive that starts like a tarball or has other data both in front of it and behind it, set `format`. Every method rejects when the data is not in that format:
 
 ```ts
 const upload = new Bun.Archive(await request.blob(), { format: "zip" });
@@ -297,7 +297,7 @@ Common error scenarios:
 For additional security with untrusted archives, you can enumerate and validate paths before extraction:
 
 ```ts
-const archive = new Bun.Archive(untrustedData);
+const archive = new Bun.Archive(untrustedData, { format: "tar" });
 const files = await archive.files();
 
 // Optional: Custom validation for additional checks
@@ -313,8 +313,10 @@ for (const [path] of files) {
 }
 
 // Extract to a controlled destination
-await archive.extract("./safe-output");
+await archive.extract("./safe-output", { glob: ["src/**", "lib/**", "!**/.*", "!**/.*/**"] });
 ```
+
+`files()` returns regular files. Pass the same rules to `extract()` as a `glob` to apply them to directories and symlinks too, and pass the `format` that you expect.
 
 When called with a glob pattern, `files()` returns an empty `Map` if no files match:
 
@@ -415,22 +417,33 @@ When Bun writes a zip archive:
 
 - A file of up to 1 MiB that would not get smaller is stored without compression.
 - Entries are in the order of the object's keys. If the first key is `mimetype`, Bun stores it without compression, as EPUB and OpenDocument require.
-- Paths are UTF-8 and relative. Bun replaces `\` with `/`, removes a leading `/`, and resolves `.` and `..`, so `../a` becomes `a`. On Windows it removes the drive. On Linux and macOS, `C:/a` becomes `C_/a`. The constructor throws if that makes two paths the same.
+- Paths are UTF-8 and relative. Bun replaces `\` with `/`, removes a leading `/`, and resolves `.` and `..`, so `../a` becomes `a`. On Windows it removes the drive. On Linux and macOS, `C:/a` becomes `C_/a`. The constructor throws if that makes two paths the same, or if a path is that of a file and of a directory.
 - The entry of a `File` gets its `lastModified`.
 - Zstandard looks back at most 8 MiB, at any level, and compresses each file on one thread.
-- Bun uses Zip64 only for files and archives of about 4 GiB or more, and for 65,535 entries or more.
+- Bun uses Zip64 for files and archives of about 4 GiB or more, for 65,535 entries or more, and when the last files have Zip64 records in them.
+- Writing rejects if the result could be read as a tarball, or as another zip archive.
 
 Bun reads Zip64, entries with data descriptors, archives with data in front of them (such as self-extracting executables), file names in UTF-8 and CP437, and the compression methods store, Deflate, Deflate64 and Zstandard. It checks each file against its CRC-32. It treats `\` in a path as `/`.
 
-`files()` and `extract()` select the same entries for the same glob: both match it against the path that the entry is extracted to, so `lib/**` matches `./lib/a.ts`. `files()` returns the file under that path, `lib/a.ts`. Both skip an entry whose path is the target directory itself, such as `..`. They check the headers of the entries they select before they decompress anything. Use a glob to leave out entries that Bun cannot read.
+`files()` and `extract()` select the same entries for the same glob: both match it against the path that the entry is extracted to, so `lib/**` matches `./lib/a.ts`. `files()` returns the file under that path, `lib/a.ts`. Both skip an empty entry whose path is the target directory itself, such as `./`. On macOS and Windows, a pattern that starts with `!` ignores case, unless it has a `[` in it. They check the headers of the entries they select before they decompress anything. Use a glob to leave out entries that Bun cannot read.
+
+Both reject an archive that zip tools read in different ways:
+
+- A path has a null byte in it, or `..` behind another name, as in `a/../b`.
+- An entry has a second name in an extra field that differs from the first in more than its characters outside of ASCII.
+- A directory has contents, or the headers of an entry disagree on its type.
+- Two entries have the same path, unless they have the same name, byte for byte, and the same type.
 
 When Bun extracts a zip archive, with or without a glob:
 
 - Bun removes a file or symlink that is in the place of a file or symlink entry, and creates a new one. It does not write to the old file. A file entry does not replace a directory, or a symlink to one.
-- Of several file entries with the same path, the last one wins. Bun skips a symlink entry that has the path of a file or directory entry, or of a directory that an entry is in.
+- Of several entries with the same name, the last one wins. If the file system makes one file of entries with different paths, such as `a` and `A`, Bun removes that file, and `extract()` rejects with `"EEXIST"`.
+- A symlink entry does not replace a directory or an extracted file. If Bun extracts an entry through a symlink that is already there, it replaces no symlink either.
+- With a glob, Bun skips a symlink entry whose target the glob does not select. A pattern that starts with `!` also applies to a symlink entry as if it were a directory, and to the path that existing symlinks lead an entry to.
 - On Linux and macOS, files and new directories get the permissions in the archive, less the umask and the setuid, setgid and sticky bits. The owner can always read, write and enter a new directory.
-- An absolute path becomes relative to the target directory.
-- On Windows, Bun replaces the characters that a name cannot have (`<>:"|?*`, control characters, and dots and spaces at its end) with `_`, and puts `_` in front of the name of a device, such as `nul` or `aux.c`.
+- An absolute path becomes relative to the target directory. A path can have up to 256 names.
+- On Windows, Bun replaces the characters that a name cannot have (`<>:"|?*`, control characters, and dots and spaces at its end) with `_`, and also the `~` of a name like `PROGRA~1`. It puts `_` in front of the name of a device, such as `nul` or `aux.c`.
+- On macOS, `a/..namedfork/rsrc` becomes `a/_.namedfork/rsrc`.
 - Bun does not restore modification times.
 - `extract()` rejects when it cannot create a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry.
 - When `extract()` fails in the middle of a file, it removes that file.
@@ -440,13 +453,13 @@ Errors about the archive itself have one of these codes:
 
 | `code`                        | Cause                                                                                                |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `ERR_ZIP_INVALID_ARCHIVE`     | The archive is truncated or malformed, its entries overlap, or the two headers of an entry disagree  |
+| `ERR_ZIP_INVALID_ARCHIVE`     | The archive is truncated, malformed or ambiguous, or its entries overlap                             |
 | `ERR_ZIP_UNSUPPORTED_FEATURE` | An entry is encrypted or uses another compression method, or the archive is split into several files |
 | `ERR_ZIP_ENTRY_CORRUPT`       | The contents of an entry do not match its size or CRC-32                                             |
 | `ERR_ZIP_ENTRY_TOO_LARGE`     | A path is longer than 65,535 bytes                                                                   |
 | `ERR_ZIP_ARCHIVE_TOO_LARGE`   | The selected entries add up to more than 64 MiB and more than 1,032 times the size of the archive    |
 
-Deflate never goes past that ratio. Zstandard and Deflate64 can, for example for a file that is nearly all zeros.
+Each directory in a path counts as 4 KiB. Deflate never goes past that ratio. Zstandard and Deflate64 can, for example for a file that is nearly all zeros.
 
 To read such a file, to stream a single entry, or to add entries to an existing zip file, use `ZipFile` from [`node:zlib`](/runtime/nodejs-compat#node-zlib).
 

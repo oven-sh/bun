@@ -1,16 +1,17 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bun_tar::Dialect;
 use bun_threading::Guarded;
 use bun_zip::{
-    Compression, Compressor, Directory, DosTime, EntryKind, Header, Member, NewEntry, PART_LEN,
-    Sizes, Source, Sum, ZstdStream, method, size_limit,
+    Archive, Compression, Compressor, Directory, DosTime, EntryKind, Header, Member, NewEntry,
+    PART_LEN, Sizes, Source, Sum, ZstdStream, method, size_limit,
 };
 
-use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::input::{Input, Result, SharedBytes, View};
 use crate::pack::{NewFile, Output, is_directory};
+use crate::{Failure, open_memory};
 
 #[derive(Clone, Copy)]
 pub struct Settings {
@@ -401,6 +402,18 @@ pub(crate) fn write(files: Arc<[NewFile]>, settings: Settings, output: Output) -
         mut directory,
         ..
     } = state.progress.expect("nobody is writing");
-    output.append(directory.finish(output.len(), b"")?)?;
-    Ok(output)
+    let (len, mut buffer) = (output.len(), Vec::new());
+    let lookbehind = len.min(Directory::LOOKBEHIND as u64);
+    let in_front = (output.view()?).read_up_to(len - lookbehind, lookbehind, &mut buffer)?;
+    let rest = directory.finish(len, in_front, b"")?;
+    output.append(rest)?;
+
+    // Names and contents can add up to something that is read in another way.
+    let written = output.view()?;
+    Archive::check_end(&written)?;
+    let first_block = written.read_up_to(0, 512, &mut buffer)?;
+    match open_memory(first_block, Dialect::General) {
+        Err(bun_tar::Error::UnrecognizedFormat) => Ok(output),
+        _ => Err(Failure::TarOrZip),
+    }
 }

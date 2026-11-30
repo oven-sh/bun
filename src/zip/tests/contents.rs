@@ -215,6 +215,27 @@ fn no_more_memory_than_announced() {
 }
 
 #[test]
+fn room_for_what_is_announced_and_no_more() {
+    for len in [(1 << 20) + 1, 3 << 20] {
+        let zeros = vec![0; len];
+        let compressed = deflated(&zeros);
+        let (contents, mut out) = (contents(method::DEFLATE, &compressed, &zeros), Vec::new());
+        let read =
+            Reader::default().read_all(&compressed[..], contents, Checksum::Verify, &mut out);
+        assert!(read.is_ok() && out.capacity() < len + 1000);
+
+        let inflated = Contents {
+            size: 1 << 40,
+            ..contents
+        };
+        let mut out = Vec::new();
+        let read =
+            Reader::default().read_all(&compressed[..], inflated, Checksum::Verify, &mut out);
+        assert!(read.is_err() && out.capacity() < 3 * len);
+    }
+}
+
+#[test]
 fn checksum() {
     let text = Random(1).text(3000);
     for (method, compressed) in each_method(&text) {

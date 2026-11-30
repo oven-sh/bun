@@ -217,6 +217,18 @@ fn many_headers() {
 }
 
 #[test]
+fn fixed_codes_come_back() {
+    let mut writer = Writer::default();
+    writer.fixed(false).literal(1).symbol(256);
+    let header_at = writer.bits;
+    writer.dynamic(&lens(257, [(2, 1), (256, 1)]), &[0]);
+    writer.bytes[header_at / 8] &= !(1 << (header_at % 8));
+    writer.literal(2).symbol(256);
+    writer.fixed(false).literal(3).symbol(256);
+    assert_eq!(writer.fixed(true).literal(4).symbol(256).result(), Ok(()));
+}
+
+#[test]
 fn longest_header_wherever_the_input_pauses() {
     let seven_bits = [0, 5, 8, 9].map(|symbol| (symbol, 7));
     let code = lens(

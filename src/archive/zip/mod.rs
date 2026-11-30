@@ -4,7 +4,7 @@ mod destination;
 mod read;
 mod write;
 
-pub use destination::{Filter, destination_of, resolved};
+pub use destination::{Filter, Verdict, destination_of, folded, resolved};
 pub use read::{ReadFile, count_files, extract, is_embedded, read_files};
 pub use write::Settings;
 pub(crate) use write::write;

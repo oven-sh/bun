@@ -208,12 +208,20 @@ impl Reader {
         reserved.map_err(|refused| Error::from(Problem::from(refused)))?;
         loop {
             let (start, missing) = (out.len(), position.contents.size - position.produced);
-            let room = match missing {
+            let mut room = match missing {
                 // One byte more tells that there is too much.
                 _ if missing <= (end - start) as u64 => missing as usize + 1,
                 _ if start == end => break,
                 _ => end - start,
             };
+            // Left to itself, `out` would grow to up to twice the size. Zstandard can know it better.
+            if !matches!(position.codec, Codec::Zstd) {
+                if out.capacity() - start <= inflate::SPARE_CAPACITY {
+                    let reserved = out.try_reserve_exact(position.room_for(end - start));
+                    reserved.map_err(|refused| Error::from(Problem::from(refused)))?;
+                }
+                room = room.min(out.capacity() - start - inflate::SPARE_CAPACITY + 1);
+            }
             let (used, has_ended) =
                 position.decode(&mut self.decoders, source, &mut self.ahead, out, room)?;
             let progress = position.advance(used, out.split_at(start).1, has_ended);
@@ -244,8 +252,13 @@ impl Position {
     fn room_for(&self, max: usize) -> usize {
         /// A size that promises more is believed as it comes true.
         const PLAUSIBLE_RATIO: u64 = 16;
-        let plausible = (self.contents.compressed_size).saturating_mul(PLAUSIBLE_RATIO);
         let missing = self.contents.size - self.produced;
+        let plausible = match missing / 8 <= self.produced {
+            true => missing,
+            false => (self.contents.compressed_size)
+                .saturating_mul(PLAUSIBLE_RATIO)
+                .max(self.produced),
+        };
         (plausible.min(missing) as usize).min(max) + inflate::SPARE_CAPACITY
     }
 

@@ -68,7 +68,8 @@ fn signature_that_leads_nowhere() {
 
 #[test]
 fn record_in_the_comment_is_not_passed_over_if_it_can_be_followed() {
-    for record in [end(1, 46, 1000, b""), end(1, 1000, 0, b"")] {
+    let outside = end(1, 1000, 1000, b"");
+    for record in [end(1, 46, 1000, b""), end(1, 1000, 0, b""), outside] {
         let bytes = commented(&named("a"), &record);
         assert_eq!(names(&bytes), Err(Problem::DirectoryDoesNotFit));
     }
@@ -162,7 +163,19 @@ fn bytes_around_the_directory() {
     let at = |offset| end(1, directory.len(), offset, b"");
     let (after_gap, before_gap) = (at(front.len() + gap.len()), at(front.len()));
     assert_eq!(names(&bytes![front, gap, directory, after_gap]), ok("a"));
-    assert_eq!(names(&bytes![front, directory, gap, before_gap]), ok("a"));
+    for gap in [&gap[..], b"-"] {
+        assert_eq!(names(&bytes![front, directory, gap, before_gap]), AMBIGUOUS);
+    }
+    let none = end(0, 0, front.len(), b"");
+    assert_eq!(names(&bytes!["-", &front[1..], gap, none]), ok(""));
+    assert_eq!(names(&bytes!["-", &front[1..], directory, none]), AMBIGUOUS);
+    let nothing = end(0, 0, 0, b"");
+    let (front_behind, directory_behind) = halves(&named("a"), nothing.len());
+    let last = end(1, directory.len(), nothing.len() + front.len(), b"");
+    assert_eq!(
+        names(&bytes![nothing, front_behind, directory_behind, last]),
+        AMBIGUOUS
+    );
     assert_eq!(
         names(&bytes![front, directory, directory, before_gap]),
         AMBIGUOUS
@@ -196,6 +209,15 @@ fn directory_in_front_of_the_entries() {
 
     let (rest, directory) = halves(&entries, 4 + len);
     assert_eq!(names(&bytes![0u32, directory, rest, end]), ok("a b"));
+    assert_eq!(
+        names(&bytes![0u32, directory, rest, directory, end]),
+        AMBIGUOUS
+    );
+    let (rest, directory) = halves(&entries, 4 + len + 4);
+    assert_eq!(
+        names(&bytes![0u32, directory, CENTRAL, rest, end]),
+        AMBIGUOUS
+    );
 
     let too_long = entries.map(|it| it.both(|it| it.compressed_size += 1));
     let (rest, directory) = halves(&too_long[..1], 4 + len / 2);
@@ -257,7 +279,13 @@ fn archive_in_an_entry_that_counts_from_the_start_of_the_file() {
     for extension in ["", "extension"] {
         let record = end64(1, len as u64, offset as u64, extension.as_bytes());
         let wide = bytes![front, directory, record, locator, end_for_zip64()];
-        assert_eq!(names(&archive(&[Raw::stored("b.zip", wide)])), AMBIGUOUS);
+        let longer = bytes![front, directory, record, "-", locator, end_for_zip64()];
+        let [wide, longer] = [wide, longer].map(|it| [Raw::stored("b.zip", it)]);
+        assert_eq!(names(&archive(&wide)), AMBIGUOUS);
+        assert_eq!(names(&archive64(&wide, b"")), AMBIGUOUS);
+        assert_eq!(names(&archive64(&longer, b"")), ok("b.zip"));
+        assert!(Archive::check_end(&archive(&wide)[..]).is_err());
+        assert!(Archive::check_end(&archive64(&longer, b"")[..]).is_ok());
     }
     for offset in [0, 55, 56] {
         let tight = bytes![zeros(55), crate::build::locator(start as u64 + offset)];
@@ -270,13 +298,12 @@ fn archive_in_an_entry_that_counts_from_the_start_of_the_file() {
 fn archive_in_an_entry_whose_offsets_fit_another() {
     let start = Raw::stored("a.zip", "").local_header().len();
     let (short, long) = ([Raw::stored("x", "")], [Raw::stored("x", zeros(start))]);
-    for (first, second) in [
-        (archive(&short), archive(&long)),
-        (archive64(&short, b""), archive64(&long, b"")),
-    ] {
-        let entries = [Raw::stored("a.zip", first), Raw::stored("b.zip", second)];
-        assert_eq!(names(&archive(&entries)), ok("a.zip b.zip"));
-    }
+    let both = |first, second| [Raw::stored("a.zip", first), Raw::stored("b.zip", second)];
+    let classic = both(archive(&short), archive(&long));
+    assert_eq!(names(&archive(&classic)), ok("a.zip b.zip"));
+    let wide = both(archive64(&short, b""), archive64(&long, b""));
+    assert_eq!(names(&archive64(&wide, b"")), ok("a.zip b.zip"));
+    assert_eq!(names(&archive(&wide)), AMBIGUOUS);
 
     let (front, directory) = halves(&named("first"), 0);
     let first = bytes![
@@ -373,7 +400,16 @@ fn zip64_record() {
 
 #[test]
 fn locator_without_a_record() {
-    for offset in [0, 1 << 40, u64::MAX] {
+    let with = |locator: Vec<u8>| {
+        archive(&named("a").map(|it| it.with(|it| it.comment = locator.clone())))
+    };
+    let size = with(locator(0)).len() as u64;
+    for offset in [0, size - 1] {
+        assert_eq!(names(&with(locator(offset))), Err(Problem::NoZip64End));
+        assert_eq!(names(&with(patched(&locator(offset), 4, 2u32))), ok("a"));
+        assert_eq!(names(&with(patched(&locator(offset), 16, 1u32))), ok("a"));
+    }
+    for offset in [size, 1 << 40, u64::MAX] {
         let entries = named("a").map(|it| it.with(|it| it.comment = locator(offset)));
         let bytes = archive(&entries);
         assert_eq!(names(&bytes), ok("a"));
@@ -393,13 +429,61 @@ fn locator_without_a_record() {
 }
 
 #[test]
+fn locator_that_leads_to_another_record() {
+    let (wide, other) = (archive64(&named("a"), b""), end64(0, 0, 0, b""));
+    let commented = |comment: &[u8]| bytes![patched(&wide, 2, comment.len() as u16), comment];
+    let forward = patched(&commented(&other), other.len() + 34, wide.len() as u64);
+    assert_eq!(names(&commented(&other)), ok("a"));
+    assert_eq!(names(&forward), AMBIGUOUS);
+
+    let second = |offset| commented(&bytes![other, locator(offset)]);
+    assert_eq!(names(&second(wide.len() as u64)), AMBIGUOUS);
+    assert_eq!(names(&second(wide.len() as u64 + 1)), ok("a"));
+
+    let start = Raw::stored("a", "").local_header().len() as u64;
+    let stored = |offset| archive(&[Raw::stored("a", bytes![other, locator(offset)])]);
+    assert_eq!(names(&stored(start)), AMBIGUOUS);
+    assert_eq!(names(&stored(start + 1)), ok("a"));
+}
+
+#[test]
+fn directory_for_those_who_pass_over_zip64() {
+    let with_both = |comment: &[u8], extension: &[u8]| {
+        let entries = named("a").map(|it| it.with(|it| it.comment = comment.to_vec()));
+        let (front, directory) = halves(&entries, 0);
+        let wide = archive64(&entries, extension);
+        let classic = end(1, directory.len(), front.len(), b"");
+        (bytes![&wide[..wide.len() - 22], classic], wide)
+    };
+    for (at, expected) in [(28, ok("a")), (29, AMBIGUOUS), (30, AMBIGUOUS)] {
+        let (both, wide) = with_both(&bytes![zeros(at), CENTRAL, zeros(80)], b"");
+        assert_eq!(names(&both), expected);
+        assert_eq!(names(&wide), ok("a"));
+    }
+    let (both, _) = with_both(b"", &bytes![CENTRAL, zeros(23)]);
+    assert_eq!(names(&both), AMBIGUOUS);
+    let (both, _) = with_both(b"", &bytes![CENTRAL, zeros(24)]);
+    assert_eq!(names(&both), ok("a"));
+    let (both, _) = with_both(b"", b"");
+    assert_eq!(names(&patched(&both, 94, 45u64)), AMBIGUOUS);
+
+    for len in [30, 40] {
+        let entries = ["a".repeat(len), "b".repeat(len)].map(|name| Raw::stored(name, ""));
+        let (front, directory) = halves(&entries, 0);
+        let wide = archive64(&entries, b"");
+        let classic = end(2, directory.len(), front.len(), b"");
+        assert!(names(&bytes![&wide[..wide.len() - 22], classic]).is_ok());
+    }
+}
+
+#[test]
 fn both_records_say_the_same() {
     let (front, directory) = halves(&named("a"), 0);
     let wide = archive64(&named("a"), b"");
     let classic = end(1, directory.len(), front.len(), b"");
     let both = bytes![&wide[..wide.len() - 22], classic];
     assert_eq!(names(&both), ok("a"));
-    for back in [12, 10, 6] {
+    for back in [18, 16, 14, 12, 10, 6] {
         assert_eq!(
             names(&patched(&both, back, 7u16)),
             Err(Problem::EndsDisagree)
@@ -474,9 +558,11 @@ fn any_read_can_fail() {
     let entries = [wide, long];
     let padded = bytes!["stub", archive(&entries), "-"];
     let extended = bytes!["stub", archive64(&entries, b"-")];
-    let (front, directory) = halves(&entries, 0);
-    let last = end(2, directory.len(), front.len(), b"");
-    let far = bytes![front, directory, zeros(70_000), last];
+    let len = halves(&entries, 0).1.len();
+    let (rest, directory) = halves(&entries[1..], 4 + len);
+    let last = end(1, directory.len(), 4, b"");
+    let gap = zeros(len - directory.len());
+    let far = bytes![0u32, directory, gap, rest, zeros(70_000), last];
     let unrelated = bytes![zeros(200), end(1, 46, 7, b""), archive(&entries)];
     let (front, directory) = halves(&entries, 68);
     let last = end(2, directory.len(), 68 + front.len(), b"");

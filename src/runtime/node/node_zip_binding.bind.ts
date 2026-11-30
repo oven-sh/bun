@@ -3,7 +3,7 @@ import * as table from "../../codegen/builtins/lib.ts";
 
 export default b.module({ rustPath: "crate::node::node_zip_binding" });
 
-const bytes = b.bytes({ from: ["buffer"] });
+const bytes = b.bytes({ from: ["buffer"], shared: "copied" });
 const pinned = b.bytes({ from: ["buffer"], held: "pinned" });
 const offset = b.u64.validateInteger(0, Number.MAX_SAFE_INTEGER);
 const fd = b.i32.validateInteger(0, 0x7fffffff);

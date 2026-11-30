@@ -2,10 +2,14 @@
 
 use core::ops::Range;
 
+use bun_core::strings;
+
 use crate::contents::Contents;
 use crate::end::{self, End, Tail};
 use crate::extra::{self, Wanted};
-use crate::format::{LocalRecord, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, record_at};
+use crate::format::{
+    CentralRecord, LocalRecord, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, method, record_at,
+};
 use crate::header::{EntryKind, Header};
 use crate::source::read_at;
 use crate::time::Modified;
@@ -21,6 +25,7 @@ enum Local {
         /// In `Archive::local_extras`.
         extra_at: usize,
         extra_len: u16,
+        has_one_type: bool,
     },
     /// The entry can be listed, and that is all.
     Refused(Problem),
@@ -92,10 +97,13 @@ impl Archive {
         let (len, mut directory) = ((stop - start) as usize, Vec::new());
         match tail.from(start).and_then(|rest| rest.get(..len)) {
             Some(bytes) => append(&mut directory, bytes).map_err(Error::from)?,
-            None => source.read_into(start, len, &mut directory)?,
+            None => read_headers(source, start, len, &mut directory)?,
         }
         let mut places = read_directory(source, &directory, &end)?;
         set_bounds(&mut places, &directory, &end, source.size())?;
+        if has_other_directory(source, &places, &directory, &end)? {
+            return Err(Error::from(Problem::AmbiguousEnd).into());
+        }
 
         let mut comment = Vec::new();
         append(&mut comment, end.comment).map_err(Error::from)?;
@@ -107,6 +115,12 @@ impl Archive {
             places,
             is_embedded: end.shift != 0 && end.is_followed,
         })
+    }
+
+    /// The first step of [`open`](Self::open).
+    pub fn check_end<S: Source + ?Sized>(source: &S) -> Result<(), S::Error> {
+        let mut buffer = Vec::new();
+        end::find(source, &Tail::read(source, &mut buffer)?).map(drop)
     }
 
     /// Reads the local headers of the entries whose index is `wanted`.
@@ -205,6 +219,61 @@ fn widest(narrow: u32, wide: Option<u64>) -> u64 {
     wide.unwrap_or_else(|| narrow.into())
 }
 
+/// The `len` bytes at `offset`, unless they turn out to be something else on the way.
+fn read_headers<S: Source + ?Sized>(
+    source: &S,
+    offset: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), S::Error> {
+    const FIRST_PIECE_LEN: usize = 1 << 20;
+    let mut checked = 0;
+    while out.len() < len {
+        let done = out.len();
+        let more = (len - done).min(done.max(FIRST_PIECE_LEN));
+        (out.try_reserve_exact(more)).map_err(|it| Error::from(Problem::from(it)))?;
+        source.read_into(offset + done as u64, more, out)?;
+        let mut rest = out.split_at(checked).1;
+        let problem = loop {
+            checked = out.len() - rest.len();
+            if let Err(problem) = Header::take(&mut rest) {
+                break problem;
+            }
+        };
+        if problem == Problem::CentralSignature {
+            return Err(Error::from(problem).into());
+        }
+    }
+    Ok(())
+}
+
+/// Not everybody goes by the offset and the length.
+fn has_other_directory<S: Source + ?Sized>(
+    source: &S,
+    places: &[Place],
+    directory: &[u8],
+    end: &End<'_>,
+) -> Result<bool, S::Error> {
+    let Range { start, end: stop } = end.directory;
+    if stop != end.start
+        && (places.iter().all(|place| place.local_offset < start)
+            || end::has(source, stop, CentralRecord::SIGNATURE)?)
+    {
+        return Ok(true);
+    }
+    let Some(from) = end.start_without_zip64 else {
+        return Ok(false);
+    };
+    let rest = directory.get((from - start) as usize..).unwrap_or_default();
+    match strings::index_of(rest, CentralRecord::SIGNATURE) {
+        Some(at) => {
+            let at = directory.len() - rest.len() + at;
+            Ok((places.binary_search_by_key(&at, |place| place.header_at)).is_err())
+        }
+        None => end::has(source, from, CentralRecord::SIGNATURE),
+    }
+}
+
 fn read_directory<S: Source + ?Sized>(
     source: &S,
     directory: &[u8],
@@ -233,13 +302,16 @@ fn read_directory<S: Source + ?Sized>(
         }
         let compressed_size = widest(record.compressed_size, wide.compressed_size);
         if let Some(offset) = zip64.other_offset
-            && compressed_size != 0
+            && (compressed_size != 0 || offset != 0)
             && end::has(
                 source,
                 offset.saturating_add(end.shift),
                 LocalRecord::SIGNATURE,
             )?
         {
+            return Err(of_entry(Problem::AmbiguousZip64Extra, &header).into());
+        }
+        if (zip64.other_compressed_size).is_some_and(|other| other <= source.size()) {
             return Err(of_entry(Problem::AmbiguousZip64Extra, &header).into());
         }
         places.try_reserve(1).map_err(refused)?;
@@ -310,12 +382,13 @@ fn read_local<S: Source + ?Sized>(
         Err(problem) => return Ok(Local::Refused(problem)),
     }
     let extra_at = extras.len();
-    append(extras, extra).map_err(Error::from)?;
+    extra::write_times_and_owners(extras, extra).map_err(Error::from)?;
     Ok(Local::Found {
         flags: record.flags,
         data_offset: place.local_offset + len as u64,
         extra_at,
-        extra_len: record.extra_len,
+        extra_len: (extras.len() - extra_at) as u16,
+        has_one_type: header.has_one_type(extra, place.size),
     })
 }
 
@@ -342,7 +415,11 @@ fn compare(
         compressed_size: local.compressed_size == SEE_ZIP64_32,
         ..Wanted::default()
     };
-    let wide = extra::zip64(extra, wanted)?.values;
+    let zip64 = extra::zip64(extra, wanted)?;
+    if zip64.other_compressed_size.is_some() {
+        return Err(Problem::AmbiguousZip64Extra);
+    }
+    let wide = zip64.values;
     // A writer that cannot go back fills in what it knows beforehand.
     let is_deferred = local.flags & flag::DESCRIPTOR != 0;
     let agrees = |narrow: u32, wide: Option<u64>, central: u64| match wide {
@@ -358,6 +435,8 @@ fn compare(
     if !(local.crc32 == central.crc32 || has_no_crc32)
         || !agrees(local.size, wide.size, place.size)
         || !agrees(local.compressed_size, wide.compressed_size, compressed_size)
+        // From here, the end of the stream is the only way to the sizes.
+        || (is_deferred && compressed_size == 0 && local.method != method::STORE)
     {
         return Err(Problem::SizesDisagree);
     }
@@ -365,9 +444,7 @@ fn compare(
     if name != header.name && !is_another_spelling(name, header) {
         return Err(Problem::NamesDisagree);
     }
-    if !extra::has_one_name(header.extra, header.name, central.flags)
-        || !extra::has_one_name(extra, name, local.flags)
-    {
+    if !header.has_one_name() || !extra::has_one_name(extra, name, local.flags) {
         return Err(Problem::AmbiguousName);
     }
     // A copy has the name of the central header in front of these fields.
@@ -389,8 +466,9 @@ fn compare(
 
 fn is_another_spelling(local: &[u8], header: &Header<'_>) -> bool {
     // PKZIP for Windows has the code page of DOS in one header and that of Windows in the other.
-    let mixes_code_pages =
-        header.host() == host::FAT && matches!(header.record.made_by & 0xff, 25..=40);
+    let mixes_code_pages = header.host() == host::FAT
+        && matches!(header.record.made_by & 0xff, 25..=40)
+        && header.flags() & flag::UTF8 == 0;
     let is_same = |(&local, &central): (&u8, &u8)| match (local, central) {
         (b'/' | b'\\', b'/' | b'\\') => true,
         (0x80.., 0x80..) if mixes_code_pages => true,
@@ -433,6 +511,16 @@ impl<'a> Entry<'a> {
 
     pub fn kind(&self) -> EntryKind {
         self.header.kind(self.place.size)
+    }
+
+    /// Some extract such contents, and some do not see them.
+    pub fn has_contents_without_file(&self) -> bool {
+        (self.header).has_contents_without_file(self.size(), self.compressed_size())
+    }
+
+    /// Whether no other [`kind`](Self::kind) that matters is noted anywhere. Once it has been [located](Archive::locate).
+    pub fn has_one_type(&self) -> bool {
+        matches!(self.place.local, Local::Found { has_one_type, .. } if has_one_type)
     }
 
     pub fn modified(&self) -> Modified {

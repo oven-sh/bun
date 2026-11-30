@@ -1,12 +1,11 @@
-//! Writes headers. Zip64 is used where 32 bits are too few, and nowhere else: not every reader knows it.
+//! Writes headers. Not every reader knows Zip64, which is used where 32 bits are too few, or something else could be taken for it.
 
-use bun_core::S;
+use bun_core::{S, strings};
 
-use crate::end::Candidate;
+use crate::end::{Candidate, TAIL_LEN};
 use crate::format::{
     CentralRecord, DOS_DIRECTORY, Descriptor, Descriptor64, End64Record, EndRecord, LocalRecord,
-    Locator, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, method, narrow, needs_zip64, record_at,
-    version,
+    Locator, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, method, narrow, needs_zip64, version,
 };
 use crate::header::{EntryKind, Header};
 use crate::time::{self, DosTime};
@@ -101,6 +100,7 @@ impl Sizes {
 pub struct Member<'a> {
     /// Of another archive, or of a [`NewEntry`]. The fields below go before what it says.
     pub header: Header<'a>,
+    /// In the local header, these go before those of `header`.
     pub local_extra: &'a [u8],
     pub method: u16,
     pub crc32: u32,
@@ -142,7 +142,8 @@ impl Member<'_> {
         // 4.5.3: both or none.
         let wide = |size| is_wide.then_some(size);
         extra::write_zip64(&mut extra, [wide(size), wide(compressed_size), None])?;
-        extra::write_kept(&mut extra, self.local_extra)?;
+        extra::write_kept(&mut extra, self.local_extra, b"")?;
+        extra::write_kept(&mut extra, self.header.extra, self.local_extra)?;
         let narrow = |size| if is_wide { SEE_ZIP64_32 } else { size as u32 };
 
         let record = &self.header.record;
@@ -211,7 +212,7 @@ impl Directory {
         let mut extra = Vec::new();
         extra::write_zip64(&mut extra, wide)?;
         let version_needed = member.version_needed(!extra.is_empty() || member.has_wide_sizes());
-        extra::write_kept(&mut extra, member.header.extra)?;
+        extra::write_kept(&mut extra, member.header.extra, b"")?;
 
         let Header {
             record,
@@ -229,6 +230,10 @@ impl Directory {
             size: narrow(member.size),
             extra_len: len_of(&extra, Problem::ExtraTooLong)?,
             disk: 0,
+            external_attributes: match member.header.has_one_type(b"", member.size) {
+                true => record.external_attributes,
+                false => (member.header.unix_mode() << 16) | (record.external_attributes & 0xffff),
+            },
             local_offset: narrow(local_offset),
             ..record
         };
@@ -247,15 +252,27 @@ impl Directory {
         len_of(comment, Problem::CommentTooLong)
     }
 
-    /// The rest of the archive, which goes to `offset`. More entries can take its place.
-    pub fn finish(&mut self, offset: u64, comment: &[u8]) -> Result<&[u8], Problem> {
+    /// How much of what is in front of the directory matters to [`finish`](Self::finish).
+    pub const LOOKBEHIND: usize = TAIL_LEN;
+
+    /// The rest of the archive, which goes to `offset`, behind `in_front` as far as that is known. More entries can take its place.
+    pub fn finish(
+        &mut self,
+        offset: u64,
+        in_front: &[u8],
+        comment: &[u8],
+    ) -> Result<&[u8], Problem> {
         let (bytes, len, count) = (&mut self.bytes, self.len as u64, self.count);
         bytes.truncate(self.len);
-        let short_count = u16::try_from(count).unwrap_or(SEE_ZIP64_16);
-        let before_end = bytes.len().checked_sub(Locator::LEN);
-        let name_passes_for_locator =
-            before_end.is_some_and(|at| record_at::<Locator>(bytes, at).is_some());
-        if short_count == SEE_ZIP64_16 || needs_zip64(len.max(offset)) || name_passes_for_locator {
+        // Readers search in all sorts of ways, and find the real ones first. An archive in an entry has an `EndRecord` too.
+        let searched = bytes.split_at(bytes.len().saturating_sub(TAIL_LEN)).1;
+        let of_zip64 = [End64Record::SIGNATURE, Locator::SIGNATURE];
+        let has_zip64 = count >= SEE_ZIP64_16.into()
+            || needs_zip64(len.max(offset))
+            || strings::contains(searched, EndRecord::SIGNATURE)
+            || (of_zip64.into_iter())
+                .any(|it| strings::contains(searched, it) || strings::contains(in_front, it));
+        if has_zip64 {
             End64Record {
                 rest_len: (End64Record::LEN - End64Record::START_LEN) as u64,
                 made_by: made_on_unix(version::ZIP64),
@@ -276,14 +293,19 @@ impl Directory {
             .write(bytes)?;
         }
 
+        // Some only look for the other record if they have to.
+        let (short_count, short_len, short_offset) = match has_zip64 {
+            true => (SEE_ZIP64_16, SEE_ZIP64_32, SEE_ZIP64_32),
+            false => (count as u16, len as u32, offset as u32),
+        };
         let end_at = bytes.len();
         EndRecord {
             disk: 0,
             directory_disk: 0,
             count_on_disk: short_count,
             count: short_count,
-            directory_len: narrow(len),
-            directory_offset: narrow(offset),
+            directory_len: short_len,
+            directory_offset: short_offset,
             comment_len: Self::check_comment(comment)?,
         }
         .write(bytes)?;
@@ -292,7 +314,9 @@ impl Directory {
         let behind = end_at + EndRecord::SIGNATURE.len();
         let size = offset + bytes.len() as u64;
         let mut candidates = Candidate::all_in(bytes.split_at(behind).1, offset + behind as u64);
-        match candidates.any(|it| it.leads_somewhere(size) && !it.may_be_text(size)) {
+        match candidates.any(|it| it.leads_somewhere(size) && !it.may_be_text(size))
+            || strings::contains(comment, Locator::SIGNATURE)
+        {
             true => Err(Problem::EndInComment),
             false => Ok(bytes),
         }

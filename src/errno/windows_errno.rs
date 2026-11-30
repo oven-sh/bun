@@ -281,6 +281,7 @@ impl E {
     pub const ETXTBSY: E = E::TXTBSY;
     pub const EFBIG: E = E::FBIG;
     pub const ENOSPC: E = E::NOSPC;
+    pub const EDQUOT: E = E::DQUOT;
     pub const ESPIPE: E = E::SPIPE;
     pub const EROFS: E = E::ROFS;
     pub const EMLINK: E = E::MLINK;

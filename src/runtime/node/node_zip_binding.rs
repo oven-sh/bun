@@ -87,6 +87,10 @@ impl ZipIndex {
             max_len: u64::MAX,
         };
         let (input, _) = file.open()?;
+        // What `node:fs` truncates to.
+        if input.view().size() >= 1 << 52 {
+            return Err(Problem::UnsafeInteger.into());
+        }
         Self::read(&input.view()).map_err(|error| file.name_in(error))
     }
 
@@ -102,7 +106,12 @@ impl ZipIndex {
             Ok(name) => Ok(bun_core::String::clone_utf8(&name)),
             Err(problem) => Err(thrown(heap, problem)),
         };
-        self.0.entries().map(name).collect()
+        let mut names = Vec::new();
+        (names.try_reserve_exact(self.0.entry_count())).map_err(|_| bun_alloc::AllocError)?;
+        for entry in self.0.entries() {
+            names.push(name(entry)?);
+        }
+        Ok(names)
     }
 
     pub(crate) fn comment<'a>(
@@ -267,7 +276,7 @@ impl ZipMember {
         let (contents, mut out) = (self.contents(source.in_memory().is_none())?, Vec::new());
         (Reader::default().read_all(&source, contents, checksum, &mut out))
             .map_err(|error| self.name_in(error))?;
-        out.shrink_to_fit();
+        out.try_shrink_to_fit()?;
         Ok(out)
     }
 
@@ -279,7 +288,7 @@ impl ZipMember {
             // Only who has asked for `store` knows to leave `data` alone.
             data.read_into(0, data.len(), &mut out)?;
         }
-        out.shrink_to_fit();
+        out.try_shrink_to_fit()?;
         let bytes = (wanted != method::STORE).then_some(out);
         let compressed_size = bytes.as_deref().unwrap_or(data).len() as u64;
         Ok(Compressed {
@@ -547,7 +556,7 @@ impl Reading {
                 .map_err(|error| self.member.name_in(error))?;
             *state = (progress == Progress::More).then_some(reader);
         }
-        out.shrink_to_fit();
+        out.try_shrink_to_fit()?;
         Ok(out)
     }
 }
@@ -674,7 +683,7 @@ impl Part {
             }
             None => Compressor::default().part(&input, Level::DEFAULT, self.is_last, &mut out)?,
         }
-        out.shrink_to_fit();
+        out.try_shrink_to_fit()?;
         Ok(out)
     }
 }
@@ -734,7 +743,7 @@ impl ZipWriter {
 
     pub(crate) fn finish<'a>(&self, heap: &JsHeap<'a>, offset: u64, comment: &[u8]) -> Buffer<'a> {
         let mut directory = self.directory.replace(Directory::default());
-        let finished = match directory.finish(offset, comment) {
+        let finished = match directory.finish(offset, b"", comment) {
             Ok(bytes) => heap.create_buffer(bytes),
             Err(problem) => Err(thrown(heap, problem)),
         };

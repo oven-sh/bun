@@ -10805,7 +10805,7 @@ declare module "bun" {
      */
     data: BlobPart;
     /**
-     * Unix permissions, such as `0o755`. The `mode` of `fs.stat()` works too: Bun ignores its file type bits.
+     * Unix permissions, such as `0o755`. The `mode` of `fs.stat()` works too: Bun ignores all but its lowest nine bits.
      *
      * Defaults to the permissions on disk for a {@link Bun.file}, to `0o755` for a directory in a zip archive,
      * and to `0o644` otherwise.

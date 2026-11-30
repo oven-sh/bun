@@ -1,6 +1,6 @@
+import type { Problem, ResolutionKind } from "@arethetypeswrong/core";
 import { checkPackage, createPackageFromTarballData } from "@arethetypeswrong/core";
 import { problemAffectsResolutionKind } from "@arethetypeswrong/core/problems";
-import type { Problem, ResolutionKind } from "@arethetypeswrong/core";
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as esbuild from "esbuild";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "fs";

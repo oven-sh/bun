@@ -663,11 +663,12 @@ static JSPromise* sourceAfterFactories(Zig::GlobalObject* globalObject, JSPromis
         bool hasCalledWaitingFactory = AOT::runMocksInGraph(globalObject, module);
         if (scope.exception()) [[unlikely]]
             return source->rejectWithCaughtException(vm, scope);
-        if (!hasCalledWaitingFactory)
-            break;
+        // The visit may have called the factory of a mock over a loaded file, which isn't counted.
         factory = AOT::pendingFactoryInGraph(globalObject, module, state);
         if (scope.exception()) [[unlikely]]
             return source->rejectWithCaughtException(vm, scope);
+        if (!hasCalledWaitingFactory)
+            break;
     }
     if (!factory) {
         auto* record = currentFetchRecord(globalObject, uncheckedDowncast<AbstractModuleRecord>(fetch->getIndexQuickly(0).asCell()), module);

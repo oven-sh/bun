@@ -7240,6 +7240,35 @@ for (const forceWaiterThread of isLinux ? [false, true] : [false]) {
         expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
       });
 
+      test.skipIf(isWindows)("a script waits for another one to exit", async () => {
+        // The third gets the slot of the second, while the first is still running.
+        const postinstall = `
+          if mkdir ../first; then for i in $(seq 100); do [ -d ../third ] && exit 0; sleep 0.1; done; exit 1
+          elif mkdir ../second; then sleep 1
+          else mkdir ../third; fi`;
+        const pkg = { scripts: { postinstall } };
+        using ctx = await setupScriptPackages("hoisted", { a: pkg, b: pkg, c: pkg });
+        await writeFile(
+          ctx.packageJson,
+          JSON.stringify({
+            dependencies: { a: "1.0.0", b: "1.0.0", c: "1.0.0" },
+            trustedDependencies: ["a", "b", "c"],
+          }),
+        );
+
+        await using proc = spawn({
+          cmd: [bunExe(), "install", "--concurrent-scripts=2"],
+          cwd: ctx.packageDir,
+          stdio: ["ignore", "ignore", "ignore"],
+          timeout: 30_000,
+          env: forceWaiterThread ? { ...ctx.env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" } : ctx.env,
+        });
+
+        expect(await proc.exited).toBe(0);
+        expect(existsSync(ctx.installed("third"))).toBeTrue();
+        expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
+      });
+
       test("bun pm trust", async () => {
         using ctx = await setupTest();
         const { packageDir, packageJson, env } = ctx;

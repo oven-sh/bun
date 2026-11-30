@@ -1039,16 +1039,15 @@ impl<'a> PackageInstaller<'a> {
 
     pub(crate) fn complete_remaining_scripts(&mut self, log_level: Options::LogLevel) {
         for entry in core::mem::take(&mut self.pending_lifecycle_scripts) {
-            // .monotonic is okay because this value isn't modified from any other thread.
-            // (Scripts are spawned on this thread.)
-            while LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
-                >= self.manager().options.max_concurrent_lifecycle_scripts
-            {
-                // Don't use `sleep`, which only returns once every script has exited. One script
-                // exiting is enough to make room.
-                self.manager_mut().tick_lifecycle_scripts();
-                self.manager_mut().report_slow_lifecycle_scripts();
-            }
+            // Don't use `sleep`, which only returns once every script has exited. One script
+            // exiting is enough to make room.
+            self.manager_mut().sleep_until(|manager| {
+                manager.report_slow_lifecycle_scripts();
+                // .monotonic is okay because this value isn't modified from any other thread.
+                // (Scripts are spawned on this thread.)
+                LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
+                    < manager.options.max_concurrent_lifecycle_scripts
+            });
 
             self.spawn_scripts(entry, log_level);
         }

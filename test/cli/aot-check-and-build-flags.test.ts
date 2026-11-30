@@ -94,6 +94,33 @@ describe.concurrent("bun check flags that --aot governs", () => {
   });
 });
 
+describe.concurrent.skipIf(!!unsupported)("bun check --aot stops before type checking", () => {
+  const note = "note: Stopped before type checking 1 file. Fix the errors above to see the rest.\n";
+
+  test("when the entry point has a syntax error", async () => {
+    using dir = tempDir("aot-check-syntax-error", {
+      "syntax.ts": `const value: number = 1;\nexport const broken = ;\n`,
+    });
+    const { stdout, stderr, exitCode } = await bun(String(dir), "check", "--no-pretty", "--aot", "syntax.ts");
+    expect(stdout).toContain("syntax.ts(2,");
+    expect(stdout).toContain("TS1109: Expression expected.");
+    expect(stdout).toContain(note);
+    expect(stderr).toEndWith("Found 1 error in 1 file, checked 0 files\n");
+    expect(exitCode).toBe(1);
+  });
+
+  test("when an import cannot be resolved", async () => {
+    using dir = tempDir("aot-check-unresolved-import", {
+      "unresolved.ts": `import "missing";\n`,
+    });
+    const { stdout, stderr, exitCode } = await bun(String(dir), "check", "--no-pretty", "--aot", "unresolved.ts");
+    expect(stdout).toContain('TS100151: Could not resolve: "missing".');
+    expect(stdout).toContain(note);
+    expect(stderr).toEndWith("Found 1 error in 1 file, checked 0 files\n");
+    expect(exitCode).toBe(1);
+  });
+});
+
 test.skipIf(!!unsupported)(
   "an unknown report name is an error of the build that lists the valid names",
   async () => {

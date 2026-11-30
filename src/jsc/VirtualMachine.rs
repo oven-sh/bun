@@ -1621,6 +1621,11 @@ impl VirtualMachine {
         self.event_loop().immediate_task_count() > 0
     }
 
+    /// What keeps the event loop alive beside the handles of the platform's loop.
+    pub fn has_queued_work(&self) -> bool {
+        self.has_queued_work_excluding_immediates() || self.has_immediates()
+    }
+
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
             && (self.is_platform_loop_active() || self.has_queued_work_excluding_immediates())
@@ -1632,9 +1637,7 @@ impl VirtualMachine {
 
     /// `is_event_loop_alive` for `bun test`, which keeps running after an unhandled error.
     pub(crate) fn is_event_loop_alive_despite_errors(&self) -> bool {
-        self.is_platform_loop_active()
-            || self.has_queued_work_excluding_immediates()
-            || self.has_immediates()
+        self.is_platform_loop_active() || self.has_queued_work()
     }
 
     /// Unlike `is_event_loop_alive`, also counts unref'd handles and timers, since they can still run JS.
@@ -1649,7 +1652,7 @@ impl VirtualMachine {
         if bun_spawn::process::WaiterThread::is_watching() {
             return true;
         }
-        if self.has_queued_work_excluding_immediates() || self.has_immediates() {
+        if self.has_queued_work() {
             return true;
         }
         let timers =
@@ -1683,7 +1686,7 @@ impl VirtualMachine {
             .is_some_and(|h| h.num_polls.get() > fires_nothing + refs as i32)
     }
 
-    /// Over-reports: `uv_loop_alive` can't exclude the timers' ref or a `--parallel` worker's pipe to its coordinator.
+    /// Over-reports: it can't exclude the timers' ref or a `--parallel` worker's pipe to its coordinator.
     #[cfg(windows)]
     fn has_handles(&self, _timers_hold_loop_ref: bool, refs: u32) -> bool {
         self.platform_loop_opt()

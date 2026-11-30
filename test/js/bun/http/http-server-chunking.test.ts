@@ -647,120 +647,120 @@ describe.if(isPosix)("HTTP server handles fragmented requests", () => {
   });
 });
 
-/**
- * `tick()` resolves once an in-process receiver has read everything written to loopback before the call.
- * It sends one byte over a spare loopback connection. Loopback delivers in write order, so when that byte
- * arrives, the earlier writes were readable in the same poll. The `setImmediate` then lets the rest of
- * that poll's callbacks run. `setImmediate` alone runs before the next poll, so the writes would coalesce.
- */
-async function loopbackClock() {
-  let arrived = () => {};
-  const listener = Bun.listen({
-    hostname: "127.0.0.1",
-    port: 0,
-    socket: {
-      data() {
-        arrived();
-      },
-    },
-  });
-  const socket = await Bun.connect({
-    hostname: listener.hostname,
-    port: listener.port,
-    socket: { data() {} },
-  });
-  return {
-    async tick() {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      arrived = resolve;
-      socket.write(".");
-      socket.flush();
-      await promise;
-      await new Promise<void>(resolve => setImmediate(resolve));
-    },
-    [Symbol.dispose]() {
-      socket.end();
-      listener.stop();
-    },
-  };
-}
-
-interface SeenRequest {
-  path: string;
-  /** Set when `req.text()` resolved. */
-  body?: string;
-  /** Set when `req.text()` rejected because the parser rejected the body. */
-  error?: string;
-}
-
-/**
- * Sends `segments` over one connection to a Bun.serve that echoes the request body. Resolves when the
- * server closes the connection, which the last request asks for with `Connection: close`.
- *
- * The server reads each segment separately. Once it has answered or hung up, the remaining segments
- * aren't sent, so a server that answers before the end of the trailer section never gets to close.
- */
-async function exchange(segments: readonly string[]) {
-  const seen: SeenRequest[] = [];
-  const handled: Promise<Response>[] = [];
-  await using server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(req) {
-      const request: SeenRequest = { path: new URL(req.url).pathname };
-      seen.push(request);
-      const response = req.text().then(
-        body => {
-          request.body = body;
-          return new Response("Got: " + body);
+describe.if(isPosix)("HTTP server reads the trailer section of a chunked request", () => {
+  /**
+   * `tick()` resolves once an in-process receiver has read everything written to loopback before the call.
+   * It sends one byte over a spare loopback connection. Loopback delivers in write order, so when that byte
+   * arrives, the earlier writes were readable in the same poll. The `setImmediate` then lets the rest of
+   * that poll's callbacks run. `setImmediate` alone runs before the next poll, so the writes would coalesce.
+   */
+  async function loopbackClock() {
+    let arrived = () => {};
+    const listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data() {
+          arrived();
         },
-        (error: Error) => {
-          request.error = `${error.name}: ${error.message}`;
-          // The parser already answered and closed the connection, so the client never sees this 500.
-          return new Response(null, { status: 500 });
-        },
-      );
-      handled.push(response);
-      return response;
-    },
-  });
-
-  let received = "";
-  let closed = false;
-  const { promise: closedPromise, resolve: onClose } = Promise.withResolvers<void>();
-  using clock = await loopbackClock();
-  using socket = await Bun.connect({
-    hostname: server.hostname!,
-    port: server.port!,
-    socket: {
-      data(_socket, chunk) {
-        received += chunk.toString();
       },
-      close() {
-        closed = true;
-        onClose();
+    });
+    const socket = await Bun.connect({
+      hostname: listener.hostname,
+      port: listener.port,
+      socket: { data() {} },
+    });
+    return {
+      async tick() {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        arrived = resolve;
+        socket.write(".");
+        socket.flush();
+        await promise;
+        await new Promise<void>(resolve => setImmediate(resolve));
       },
-      error() {},
-    },
-  });
-
-  for (const segment of segments) {
-    if (received !== "" || closed) break;
-    socket.write(segment);
-    socket.flush();
-    // After the first tick the server has read the segment and written any response.
-    // After the second, that response is in `received`.
-    await clock.tick();
-    await clock.tick();
+      [Symbol.dispose]() {
+        socket.end();
+        listener.stop();
+      },
+    };
   }
 
-  await closedPromise;
-  await Promise.all(handled);
+  interface SeenRequest {
+    path: string;
+    /** Set when `req.text()` resolved. */
+    body?: string;
+    /** Set when `req.text()` rejected because the parser rejected the body. */
+    error?: string;
+  }
 
-  return { statuses: received.match(/HTTP\/1\.1 \d+ [^\r]*/g), seen };
-}
+  /**
+   * Sends `segments` over one connection to a Bun.serve that echoes the request body. Resolves when the
+   * server closes the connection, which the last request asks for with `Connection: close`.
+   *
+   * The server reads each segment separately. Once it has answered or hung up, the remaining segments
+   * aren't sent, so a server that answers before the end of the trailer section never gets to close.
+   */
+  async function exchange(segments: readonly string[]) {
+    const seen: SeenRequest[] = [];
+    const handled: Promise<Response>[] = [];
+    await using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const request: SeenRequest = { path: new URL(req.url).pathname };
+        seen.push(request);
+        const response = req.text().then(
+          body => {
+            request.body = body;
+            return new Response("Got: " + body);
+          },
+          (error: Error) => {
+            request.error = `${error.name}: ${error.message}`;
+            // The parser already answered and closed the connection, so the client never sees this 500.
+            return new Response(null, { status: 500 });
+          },
+        );
+        handled.push(response);
+        return response;
+      },
+    });
 
-describe.if(isPosix)("HTTP server reads the trailer section of a chunked request", () => {
+    let received = "";
+    let closed = false;
+    const { promise: closedPromise, resolve: onClose } = Promise.withResolvers<void>();
+    using clock = await loopbackClock();
+    using socket = await Bun.connect({
+      hostname: server.hostname!,
+      port: server.port!,
+      socket: {
+        data(_socket, chunk) {
+          received += chunk.toString();
+        },
+        close() {
+          closed = true;
+          onClose();
+        },
+        error() {},
+      },
+    });
+
+    for (const segment of segments) {
+      if (received !== "" || closed) break;
+      socket.write(segment);
+      socket.flush();
+      // After the first tick the server has read the segment and written any response.
+      // After the second, that response is in `received`.
+      await clock.tick();
+      await clock.tick();
+    }
+
+    await closedPromise;
+    await Promise.all(handled);
+
+    return { statuses: received.match(/HTTP\/1\.1 \d+ [^\r]*/g), seen };
+  }
+
   // RFC 9112 7.1.2: header lines can follow the last chunk, up to an empty line. Bun.serve discards them.
   // "/next" only runs if the parser found the end of the trailer section.
   const first = "POST /first HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";

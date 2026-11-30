@@ -17,6 +17,7 @@ bun_highway.workspace = true
 bun_removable_features.workspace = true
 
 [dev-dependencies]
+bun_zlib.workspace = true
 bun_highway = { workspace = true, features = ["test_support"] }
 
 [[test]]

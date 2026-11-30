@@ -83,22 +83,6 @@ pub fn inflate_message(
     }
 }
 
-/// Only without context takeover. `None` if it fails, or takes more than `limit` bytes.
-pub fn inflate_message_at_once(
-    payload: &[u8],
-    out: &mut Vec<u8>,
-    limit: usize,
-    max_len: usize,
-) -> Option<Result<(), InflateError>> {
-    let output = bun_deflate::Output::Vec { vec: out, limit };
-    let written = bun_deflate::inflate_message(payload, output).ok()?.written;
-    Some(if written > max_len {
-        Err(InflateError::TooLarge)
-    } else {
-        Ok(())
-    })
-}
-
 /// The compressor of a server.
 pub struct Compressor {
     /// `None` for want of memory.
@@ -188,7 +172,7 @@ impl Decompressor {
         out: &mut Vec<u8>,
         max_len: usize,
     ) -> Result<(), InflateError> {
-        const AT_ONCE: usize = 16 * 1024;
+        const USUAL_LEN: usize = 16 * 1024;
         let inflater = &mut *self.inflater;
         out.clear();
         if !self.no_context_takeover {
@@ -196,12 +180,10 @@ impl Decompressor {
             return inflate_message(inflater, payload, out, max_len)
                 .inspect_err(|_| inflater.reset_and_wait());
         }
-        out.try_reserve(AT_ONCE)
+        out.try_reserve(USUAL_LEN)
             .map_err(|_| InflateError::OutOfMemory)?;
-        inflate_message_at_once(payload, out, AT_ONCE, max_len).unwrap_or_else(|| {
-            let result = inflate_message(inflater, payload, out, max_len);
-            inflater.reset();
-            result
-        })
+        let result = inflate_message(inflater, payload, out, max_len);
+        inflater.reset();
+        result
     }
 }

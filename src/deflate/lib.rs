@@ -1,4 +1,4 @@
-//! One-shot DEFLATE, gzip and zlib, derived from libdeflate 1.26 (LICENSE.md).
+//! The core of `bun_zlib`, and a one-shot compressor with the levels of libdeflate 1.26, from which parts are derived (LICENSE.md).
 #![forbid(unsafe_code)]
 // Streams come from anywhere and a panic aborts the process.
 #![deny(
@@ -9,13 +9,7 @@
     clippy::unreachable
 )]
 #![warn(unused_must_use)]
-#![feature(
-    allocator_ext,
-    core_io_borrowed_buf,
-    hint_prefetch,
-    iter_advance_by,
-    stmt_expr_attributes
-)]
+#![feature(allocator_ext, core_io_borrowed_buf, stmt_expr_attributes)]
 
 /// `core::array::from_fn` for constants.
 macro_rules! table {
@@ -33,12 +27,9 @@ macro_rules! table {
     }};
 }
 
-mod bit_reader;
 mod bit_writer;
 mod block;
 mod compressor;
-mod decode_tables;
-mod decompressor;
 pub mod encoder;
 mod error;
 pub mod format;
@@ -48,13 +39,11 @@ mod output;
 mod zlib;
 
 pub use compressor::{Compressor, Format, Level, compress_bound, compress_to_vec};
-pub use decompressor::{Decompressed, gunzip, inflate, inflate_message};
 pub use error::{Error, Result};
 pub use output::Output;
 
 /// What this thread keeps for the next stream that it decompresses or compresses, up to 210 and 288 KiB.
 pub fn free_spare_memory() {
-    decode_tables::free_spare();
     lanes::free_spare();
     encoder::Scratch::free_spare();
 }

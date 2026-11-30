@@ -66,6 +66,20 @@ unsafe extern "C" fn highway_adler32(adler: u32, bytes: *const u8, len: usize) -
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn highway_copy_and_adler32(
+    adler: u32,
+    bytes: *const u8,
+    copy: *mut u8,
+    len: usize,
+) -> u32 {
+    // SAFETY: the caller passes a slice, and room for it.
+    unsafe {
+        copy.copy_from_nonoverlapping(bytes, len);
+        highway_adler32(adler, bytes, len)
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn highway_index_of_char(bytes: *const u8, len: usize, byte: u8) -> usize {
     // SAFETY: the caller passes a slice, as a pointer and a length.
     let bytes = unsafe { core::slice::from_raw_parts(bytes, len) };

@@ -81,7 +81,7 @@ impl From<bun_deflate::Error> for Error {
     fn from(error: bun_deflate::Error) -> Self {
         match error {
             bun_deflate::Error::Alloc(error) => Self::Alloc(error),
-            _ => Self::Internal,
+            bun_deflate::Error::InsufficientSpace => Self::Internal,
         }
     }
 }

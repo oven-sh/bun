@@ -73,7 +73,7 @@ impl Compressor {
         output: Output<'_>,
     ) -> Result<usize> {
         bun_removable_features::removable_definition!(LibdeflateCompressor, Self::compress);
-        let mut sink = Sink::new(output, 0);
+        let mut sink = Sink::new(output);
         let mut wrap = |header: &[u8], trailer: &[u8]| {
             sink.write(0, header)?;
             let mut stream = Stream::new(&mut sink, header.len());

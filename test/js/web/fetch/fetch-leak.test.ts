@@ -284,7 +284,7 @@ test("fetch() compress option does not leak bodies or compressor state", async (
   //  - all four encodings
   //  - the custom-level path (allocates a temporary libdeflate compressor that
   //    must be freed each call)
-  //  - a small body (HTTP-thread LibdeflateState shared_buffer fast path)
+  //  - a small body (HTTP-thread CompressorState shared_buffer fast path)
   //  - a ~700 KiB body (zlib-streaming slow path → per-request Vec, freed
   //    with the request)
   using server = Bun.serve({
@@ -323,7 +323,7 @@ test("fetch() compress option does not leak bodies or compressor state", async (
       await Promise.all(promises);
     }
 
-    // Warm up: HTTP-thread LibdeflateState (lazy compressor + 512 KiB
+    // Warm up: HTTP-thread CompressorState (lazy compressor + 512 KiB
     // shared_buffer) is allocated once here and stays for the process.
     for (let i = 0; i < 10; i++) await round();
     Bun.gc(true);

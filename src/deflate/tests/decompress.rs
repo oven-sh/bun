@@ -1,10 +1,19 @@
 use crate::lane_kernels::{IS_SUPPORTED, WRITTEN};
-use crate::support::{Random, copy, crc32, with_failing};
+use crate::support::{Random, copy, crc32};
 use bun_deflate::lanes::Sheet;
-use bun_deflate::{Decompressed, Error, Output, Result, gunzip, inflate, inflate_message};
+use bun_zlib::Inflater;
+use bun_zlib::inflate::Container::{self, Gzip, Raw};
+use bun_zlib::inflate::Status;
 use core::mem::MaybeUninit;
+use std::io::BorrowedBuf;
 
-type Decode = fn(&[u8], Output<'_>) -> Result<Decompressed>;
+#[derive(PartialEq, Debug)]
+pub(crate) enum Error {
+    BadData,
+    InsufficientSpace,
+}
+
+type Result<T> = core::result::Result<T, Error>;
 
 const END_OF_BLOCK: usize = 256;
 const PRECODE_ORDER: [usize; 19] = [
@@ -186,7 +195,7 @@ impl Stream {
 
     #[track_caller]
     fn is_accepted(&self) {
-        accepts(inflate, &self.bytes, &self.data);
+        accepts(Raw, &self.bytes, &self.data);
     }
 
     /// Whatever follows.
@@ -194,60 +203,58 @@ impl Stream {
     fn is_refused(&self) {
         for filler in [0, 0x55, 0xFF] {
             refuses(
-                inflate,
+                Raw,
                 &[&self.bytes[..], &[filler; 40]].concat(),
                 self.data.len(),
             );
         }
-        refuses(inflate, &self.bytes, self.data.len());
-        refuses(inflate_message, &self.bytes, self.data.len());
+        refuses(Raw, &self.bytes, self.data.len());
     }
 }
 
 const PREFIX: [u8; 3] = [1, 2, 3];
 
-/// Checks what holds for any call. Returns what was appended.
-#[track_caller]
-fn to_vec(decode: Decode, input: &[u8], spare: usize, limit: usize) -> Result<(usize, Vec<u8>)> {
-    let mut vec = Vec::with_capacity(PREFIX.len() + spare);
-    vec.extend_from_slice(&PREFIX);
-    let (result, allocations) = with_failing(0..0, || {
-        let vec = &mut vec;
-        decode(input, Output::Vec { vec, limit })
-    });
-    let written = result.map_or(0, |result| result.written);
-    assert_eq!(vec.len(), PREFIX.len() + written);
-    assert_eq!(vec[..PREFIX.len()], PREFIX);
-    assert!(vec.capacity() - PREFIX.len() <= spare.max(limit));
-    assert!(allocations <= 20);
-    if result.is_ok() {
-        assert_eq!(allocations == 0, written <= spare);
-        assert!(vec.capacity() <= (PREFIX.len() + spare).max(2 * vec.len()));
+fn is_whole(status: bun_zlib::Result<Status>) -> Result<()> {
+    match status {
+        Ok(Status::StreamEnd) => Ok(()),
+        Ok(Status::NeedsOutput) => Err(Error::InsufficientSpace),
+        _ => Err(Error::BadData),
     }
-    Ok((result?.read, vec.split_off(PREFIX.len())))
 }
 
-fn to_slice(decode: Decode, input: &[u8], room: usize) -> Result<(usize, Vec<u8>)> {
-    let mut output = vec![0xAA; room];
-    let Decompressed { read, written } = decode(input, Output::Slice(&mut output))?;
-    output.truncate(written);
-    Ok((read, output))
+/// Returns how much was read, and what was appended.
+#[track_caller]
+fn to_vec(kind: Container, input: &[u8], spare: usize, limit: usize) -> Result<(usize, Vec<u8>)> {
+    let (mut vec, mut rest) = (Vec::with_capacity(PREFIX.len() + spare), input);
+    vec.extend_from_slice(&PREFIX);
+    let status = Inflater::new(kind).inflate_to_vec(&mut rest, &mut vec, limit);
+    assert_eq!(vec[..PREFIX.len()], PREFIX);
+    assert!(vec.len() - PREFIX.len() <= limit);
+    is_whole(status)?;
+    Ok((input.len() - rest.len(), vec.split_off(PREFIX.len())))
+}
+
+pub(crate) fn to_slice(kind: Container, input: &[u8], room: usize) -> Result<(usize, Vec<u8>)> {
+    let (mut output, mut rest) = (vec![0xAA; room], input);
+    let mut output = BorrowedBuf::from(&mut output[..]);
+    is_whole(Inflater::new(kind).inflate(&mut rest, output.unfilled()))?;
+    Ok((input.len() - rest.len(), output.filled().to_vec()))
 }
 
 /// Into a slice of `limit` bytes, or a `Vec` that has room for `spare`.
 fn results<const N: usize>(
-    decode: Decode,
+    kind: Container,
     input: &[u8],
     rooms: [(Option<usize>, usize); N],
 ) -> impl Iterator<Item = Result<(usize, Vec<u8>)>> {
     rooms.into_iter().map(move |(spare, limit)| match spare {
-        None => to_slice(decode, input, limit),
-        Some(spare) => to_vec(decode, input, spare, limit),
+        None => to_slice(kind, input, limit),
+        Some(spare) => to_vec(kind, input, spare, limit),
     })
 }
 
 #[track_caller]
-fn gives(decode: Decode, input: &[u8], read: usize, data: &[u8]) {
+fn gives(kind: Container, input: &[u8], read: usize, data: &[u8]) {
     let len = data.len();
     let enough = [
         (None, len + 400),
@@ -260,24 +267,24 @@ fn gives(decode: Decode, input: &[u8], read: usize, data: &[u8]) {
         (Some(len + 40000), usize::MAX),
     ];
     let expected = Ok((read, data.to_vec()));
-    assert!(results(decode, input, enough).all(|result| result == expected));
+    assert!(results(kind, input, enough).all(|result| result == expected));
     if let Some(less) = len.checked_sub(1) {
         let too_little = [(None, less), (Some(len + 400), less), (Some(0), less)];
-        let mut results = results(decode, input, too_little);
+        let mut results = results(kind, input, too_little);
         assert!(results.all(|result| result == Err(Error::InsufficientSpace)));
     }
 }
 
 /// Also with something after it.
 #[track_caller]
-fn accepts(decode: Decode, input: &[u8], data: &[u8]) {
-    gives(decode, input, input.len(), data);
-    gives(decode, &[input, &[0xFF; 40]].concat(), input.len(), data);
+fn accepts(kind: Container, input: &[u8], data: &[u8]) {
+    gives(kind, input, input.len(), data);
+    gives(kind, &[input, &[0xFF; 40]].concat(), input.len(), data);
 }
 
 /// `room` is enough to get to what is wrong.
 #[track_caller]
-fn refuses(decode: Decode, input: &[u8], room: usize) {
+fn refuses(kind: Container, input: &[u8], room: usize) {
     let rooms = [
         (None, room + 400),
         (Some(0), room),
@@ -285,7 +292,7 @@ fn refuses(decode: Decode, input: &[u8], room: usize) {
         (Some(0), usize::MAX),
         (Some(room + 20000), usize::MAX),
     ];
-    assert!(results(decode, input, rooms).all(|result| result == Err(Error::BadData)));
+    assert!(results(kind, input, rooms).all(|result| result == Err(Error::BadData)));
 }
 
 /// All kinds of blocks and symbols.
@@ -682,7 +689,7 @@ fn stored_lengths_that_do_not_match() {
     for bit in 8..40 {
         let mut bytes = stream.bytes.clone();
         bytes[bit / 8] ^= 1 << (bit % 8);
-        refuses(inflate, &bytes, 0);
+        refuses(Raw, &bytes, 0);
     }
 }
 
@@ -703,7 +710,7 @@ fn each_truncation() {
     let streams = [final_sample(), sample().stored(true, &[9; 30]).clone()];
     for stream in streams {
         for len in 0..stream.bytes.len() {
-            refuses(inflate, &stream.bytes[..len], stream.data.len() + 3000);
+            refuses(Raw, &stream.bytes[..len], stream.data.len() + 3000);
         }
     }
 }
@@ -721,8 +728,8 @@ fn zeros_after_the_end_of_the_input() {
             let padding = stream.bit_count.wrapping_neg() % 8;
             match first == END_OF_BLOCK && padding != 0 {
                 true => stream.is_accepted(),
-                false if first == 0 => refuses(inflate, &stream.bytes, 500),
-                false => refuses(inflate, &stream.bytes, 30000),
+                false if first == 0 => refuses(Raw, &stream.bytes, 500),
+                false => refuses(Raw, &stream.bytes, 30000),
             }
         }
     }
@@ -736,11 +743,11 @@ fn each_room() {
             true => Err(Error::InsufficientSpace),
             false => Ok((bytes.len(), data.clone())),
         };
-        assert!(to_slice(inflate, &bytes, room) == expected);
+        assert!(to_slice(Raw, &bytes, room) == expected);
         for spare in [0, room / 2, room, room + 1] {
-            assert!(to_vec(inflate, &bytes, spare, room) == expected);
+            assert!(to_vec(Raw, &bytes, spare, room) == expected);
         }
-        assert!(to_vec(inflate, &bytes, room, usize::MAX) == Ok((bytes.len(), data.clone())));
+        assert!(to_vec(Raw, &bytes, room, usize::MAX) == Ok((bytes.len(), data.clone())));
     }
 }
 
@@ -756,7 +763,8 @@ fn capacity_far_ahead_is_left_alone() {
         vec.spare_capacity_mut().fill(MaybeUninit::new(UNUSED));
         vec.extend(prefix);
         let (allocation, limit) = ((vec.as_ptr(), vec.capacity()), usize::MAX);
-        assert!(inflate(&stream.bytes, Output::Vec { vec, limit }).is_ok());
+        let status = Inflater::new(Raw).inflate_to_vec(&mut &stream.bytes[..], vec, limit);
+        assert_eq!(status, Ok(Status::StreamEnd));
         assert!(*vec == [&prefix, &stream.data[..]].concat());
         assert_eq!((vec.as_ptr(), vec.capacity()), allocation);
         let mut far = vec.spare_capacity_mut()[ahead..].iter();
@@ -779,33 +787,7 @@ fn capacity_far_ahead_is_left_alone() {
 
 #[test]
 fn stored_block_that_neither_is_there_nor_fits() {
-    refuses(inflate, &[1, 9, 0, !9, 0xFF, 1, 2, 3], 8);
-}
-
-#[test]
-fn messages() {
-    for count in 0..8 {
-        let mut stream = sample();
-        stream.fixed(false).literals(&[200; 8][..count]).end();
-        let before = stream.bit_count;
-        for is_final in [false, true] {
-            let bytes = &stream.clone().start(is_final, 0).bytes.clone();
-            gives(inflate_message, bytes, bytes.len(), &stream.data);
-            refuses(inflate, bytes, stream.data.len());
-            for more in 1..4 {
-                let longer = [bytes, &[0, 0, 0xFF][..more]].concat();
-                refuses(inflate_message, &longer, stream.data.len());
-            }
-        }
-        if before.wrapping_neg() % 8 < 3 {
-            refuses(inflate_message, &stream.bytes, stream.data.len());
-        }
-    }
-    gives(inflate_message, &[0], 1, b"");
-    refuses(inflate_message, &[], 0);
-    refuses(inflate_message, &[3], 0);
-    let stream = final_sample();
-    accepts(inflate_message, &stream.bytes, &stream.data);
+    refuses(Raw, &[1, 9, 0, !9, 0xFF, 1, 2, 3], 8);
 }
 
 fn gzip(flags: u8, field_len: usize, stream: &Stream) -> Vec<u8> {
@@ -838,21 +820,17 @@ fn gzip_headers() {
         .clone();
     for flags in 0..32 {
         for field_len in [0, 1, 300] {
-            accepts(gunzip, &gzip(flags, field_len, &stream), &stream.data);
+            accepts(Gzip, &gzip(flags, field_len, &stream), &stream.data);
         }
         let file = gzip(flags, 20, &stream);
         for len in 0..file.len() {
-            refuses(gunzip, &file[..len], 100);
+            refuses(Gzip, &file[..len], 100);
         }
     }
-    accepts(
-        gunzip,
-        &gzip(0, 0, Stream::default().fixed(true).end()),
-        b"",
-    );
+    accepts(Gzip, &gzip(0, 0, Stream::default().fixed(true).end()), b"");
     let stream = final_sample();
-    accepts(gunzip, &gzip(0, 0, &stream), &stream.data);
-    refuses(gunzip, &gzip(0, 0, sample().start(true, 0)), 1000);
+    accepts(Gzip, &gzip(0, 0, &stream), &stream.data);
+    refuses(Gzip, &gzip(0, 0, sample().start(true, 0)), 1000);
 }
 
 #[test]
@@ -866,36 +844,10 @@ fn gzip_bits_that_count() {
             changed[bit / 8] ^= 1 << (bit % 8);
             let is_text_flag = flags == 0 && bit == 24;
             match ignored.contains(&bit) || is_text_flag || (padding..padding + 5).contains(&bit) {
-                true => accepts(gunzip, &changed, &stream.data),
-                false => refuses(gunzip, &changed, 400),
+                true => accepts(Gzip, &changed, &stream.data),
+                false => refuses(Gzip, &changed, 400),
             }
         }
-    }
-}
-
-#[test]
-fn allocation_that_fails() {
-    let Stream { bytes, data, .. } = final_sample();
-    // The thread keeps some memory, which it can do without.
-    let mut output = vec![0; data.len()];
-    assert!(
-        with_failing(0..9, || inflate(&bytes, Output::Slice(&mut output)))
-            .0
-            .is_ok()
-    );
-    assert!(to_slice(inflate, &bytes, data.len()) == Ok((bytes.len(), output)));
-    for failing in 0.. {
-        let mut vec = PREFIX.to_vec();
-        let (result, allocations) = with_failing(failing..failing + 1, || {
-            let (vec, limit) = (&mut vec, usize::MAX);
-            inflate(&bytes, Output::Vec { vec, limit })
-        });
-        if failing == allocations {
-            assert_eq!(vec[PREFIX.len()..], data);
-            break;
-        }
-        assert!(matches!(result, Err(Error::Alloc(_))));
-        assert_eq!(vec, PREFIX);
     }
 }
 
@@ -922,14 +874,14 @@ fn long_blocks_with_and_without_lanes() {
         bun_deflate::free_spare_memory();
         IS_SUPPORTED.set(in_lanes);
         WRITTEN.set(0);
-        assert!(to_slice(inflate, &stream.bytes, stream.data.len()).is_ok());
+        assert!(to_slice(Raw, &stream.bytes, stream.data.len()).is_ok());
         assert_eq!(
             WRITTEN.get() > (stream.data.len() - 32768) * 3 / 4,
             in_lanes
         );
         stream.is_accepted();
         for len in (33_000..stream.bytes.len()).step_by(997) {
-            refuses(inflate, &stream.bytes[..len], stream.data.len());
+            refuses(Raw, &stream.bytes[..len], stream.data.len());
         }
     }
 }

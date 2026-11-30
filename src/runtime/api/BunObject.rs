@@ -1572,7 +1572,7 @@ extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
 #[allow(non_snake_case)]
 pub(crate) mod JSZlib {
     use super::*;
-    use bun_deflate::{Error, Format, Level, Output};
+    use bun_deflate::{Error, Format, Level};
 
     type BufferResult<'a> = bindgen::Result<'a, JsLocal<'a, BufferSource>>;
 
@@ -1660,44 +1660,24 @@ pub(crate) mod JSZlib {
         options: &ZlibDecompressionOptions<'a>,
         is_gzip: bool,
     ) -> BufferResult<'a> {
-        let library = Library::from_option(heap, options.library)?;
+        let window_bits = match Library::from_option(heap, options.library)? {
+            Library::Zlib => options.window_bits,
+            Library::Libdeflate => None,
+        };
+        let window_bits = window_bits.map_or(if is_gzip { 31 } else { -15 }, |bits| bits as i32);
 
         let mut out = OutputScratch::for_decoder(compressed);
         let max_output = ArrayBuffer::MAX_SIZE;
-        inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
+        let status = inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
+            .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
+            .and_then(|mut inflater| {
+                inflater.inflate_to_vec(&mut { compressed }, &mut out.0, max_output)
+            })
             .map_err(|err| zlib_error(heap, err))?;
-        match library {
-            Library::Zlib => {
-                let window_bits = options
-                    .window_bits
-                    .map_or(if is_gzip { 31 } else { -15 }, |bits| bits as i32);
-                let status = Inflater::from_zlib_window_bits(window_bits)
-                    .and_then(|mut inflater| {
-                        inflater.inflate_to_vec(&mut { compressed }, &mut out.0, max_output)
-                    })
-                    .map_err(|err| zlib_error(heap, err))?;
-                match status {
-                    inflate::Status::StreamEnd => finish(heap, out),
-                    inflate::Status::NeedsOutput => Err(too_large_error(heap)),
-                    _ => Err(heap.error(format_args!("{ZLIB_ERROR}"))),
-                }
-            }
-            Library::Libdeflate => {
-                let decompress = if is_gzip {
-                    bun_deflate::gunzip
-                } else {
-                    bun_deflate::inflate
-                };
-                let (vec, limit) = (&mut out.0, max_output);
-                match decompress(compressed, Output::Vec { vec, limit }) {
-                    Ok(_) => finish(heap, out),
-                    Err(Error::Alloc(err)) => Err(err.into()),
-                    Err(Error::InsufficientSpace) => Err(too_large_error(heap)),
-                    Err(err) => {
-                        Err(heap.error(format_args!("libdeflate returned an error: {err}")))
-                    }
-                }
-            }
+        match status {
+            inflate::Status::StreamEnd => finish(heap, out),
+            inflate::Status::NeedsOutput => Err(too_large_error(heap)),
+            _ => Err(heap.error(format_args!("{ZLIB_ERROR}"))),
         }
     }
 

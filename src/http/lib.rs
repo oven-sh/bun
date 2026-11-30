@@ -785,7 +785,7 @@ pub struct HTTPClient<'a> {
     pub(crate) unix_socket_path: &'a [u8],
     /// `fetch({ compress })` — when set, the body is compressed lazily at
     /// write time (h1: `send_initial_request_payload`; h2/h3: at attach) so
-    /// the output can borrow `LibdeflateState::shared_buffer`. Persists across
+    /// the output can borrow `CompressorState::shared_buffer`. Persists across
     /// redirects/retries so each hop re-compresses from the original
     /// `state.original_request_body`.
     pub(crate) compress: Option<compress_body::CompressOption>,
@@ -2654,7 +2654,7 @@ impl<'a> HTTPClient<'a> {
     /// `state.request_body` (the send cursor) to the compressed bytes;
     /// `state.original_request_body` stays as the original uncompressed slice
     /// so redirects/retries can re-compress from it. When `into_shared` and
-    /// the bound fits, the cursor borrows `LibdeflateState::shared_buffer` —
+    /// the bound fits, the cursor borrows `CompressorState::shared_buffer` —
     /// callers must [`spill_compressed_body`] before returning to the event
     /// loop with bytes left to send. Idempotent per attempt via
     /// `state.flags.body_compressed`.
@@ -3671,7 +3671,7 @@ impl<'a> HTTPClient<'a> {
             return Ok(false);
         }
         let mut budget = signals::BODY_HIGH_WATER_MARK;
-        // A body that one libdeflate call can inflate waits whole for its consumer.
+        // A body that one pass can inflate waits whole for its consumer.
         if is_final_chunk && self.state.wants_exact_size_inflate() {
             if self.signals.hold_for_consumer() {
                 self.state.flags.decompress_output_pending = true;
@@ -4171,12 +4171,7 @@ impl<'a> HTTPClient<'a> {
             content_length.is_some() && self.state.total_body_received >= content_length.unwrap();
         let is_streaming = self.streams_response_body();
         if is_done || is_streaming || content_length.is_none() {
-            let is_final_chunk = is_done;
-            // A body that arrived whole keeps the libdeflate fast path: it may be held.
-            if !is_final_chunk {
-                self.state.flags.is_libdeflate_fast_path_disabled = true;
-            }
-            let processed = self.process_received_body(is_final_chunk)?;
+            let processed = self.process_received_body(is_done)?;
 
             let total_received = self.state.total_body_received;
             self.report_progress(total_received);
@@ -4219,8 +4214,6 @@ impl<'a> HTTPClient<'a> {
             self.report_progress(buffer_len);
             // streaming chunks
             if self.streams_response_body() {
-                // If we're streaming, we cannot use the libdeflate fast path
-                self.state.flags.is_libdeflate_fast_path_disabled = true;
                 return self.process_received_body(false);
             }
 

@@ -216,7 +216,6 @@ struct Rest {
     tail_len: usize,
     has_few_matches: bool,
     batch: Batch,
-    copy: Vec<u8>,
     usual: Option<Usual>,
     /// Of the block that all this is for.
     id: u64,
@@ -233,7 +232,6 @@ impl Default for Rest {
             has_few_matches: false,
             batch: Batch::default(),
             usual: None,
-            copy: Vec::new(),
             id: 0,
             static_rate: None,
         }
@@ -431,46 +429,6 @@ impl Lanes {
             #[inline(always)]
             |it| decode(it, block, input, bit, sheet),
         )
-    }
-}
-
-impl Lanes {
-    /// The same for the last bytes of `output`, from `written` on, which have none to spare.
-    pub(crate) fn decode_last(
-        &mut self,
-        block: &mut Block,
-        input: &[u8],
-        bit: &mut usize,
-        output: &mut [u8],
-        written: &mut usize,
-    ) -> bool {
-        const REACH: usize = 32 * 1024;
-        let (Some(scratch), Some((before, rest))) =
-            (&mut self.scratch, output.split_at_mut_checked(*written))
-        else {
-            return false;
-        };
-        let (history, room) = (
-            before.len().min(REACH),
-            rest.len().min(1024) + Sheet::SPARE_LEN,
-        );
-        let mut copy = core::mem::take(&mut scratch.rest.copy);
-        copy.clear();
-        if copy
-            .try_reserve_exact(REACH + 1024 + Sheet::SPARE_LEN)
-            .is_err()
-        {
-            return false;
-        }
-        copy.extend_from_slice(before.split_at(before.len() - history).1);
-        let has_ended = Sheet::behind(&mut copy, room, history, REACH, |it| {
-            self.decode(block, input, bit, it)
-        });
-        *written += copy_prefix(rest, copy.get(history..).unwrap_or_default());
-        if let Some(scratch) = &mut self.scratch {
-            scratch.rest.copy = copy;
-        }
-        has_ended
     }
 }
 

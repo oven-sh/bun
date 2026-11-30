@@ -1,12 +1,11 @@
 //! Manages the DEFLATE compression and decompression streams for a WebSocket connection.
 
-use bun_core::{feature_flag, handle_oom};
+use bun_core::handle_oom;
 use bun_zlib::{Deflater, Inflater, deflate, inflate};
 
 pub use bun_websocket::deflate::Params;
 use bun_websocket::deflate::{
     InflateError, MIN_RAW_DEFLATE_WINDOW_BITS, deflate_message, inflate_message,
-    inflate_message_at_once,
 };
 
 /// Parent module references this type as `WebSocketDeflate`.
@@ -24,9 +23,7 @@ pub struct PerMessageDeflate {
     decompress_no_context_takeover: bool,
 }
 
-/// Output space reserved up front for one message. The one-shot
-/// path gets exactly that space, so it is skipped for compressed inputs at
-/// least this large: their output would not fit either.
+/// Output space reserved up front for one message.
 const INFLATE_BUFFER_SIZE: usize = 128 * 1024;
 
 impl PerMessageDeflate {
@@ -69,14 +66,6 @@ impl PerMessageDeflate {
         })
     }
 
-    fn can_use_libdeflate(len: usize) -> bool {
-        if feature_flag::BUN_FEATURE_FLAG_NO_LIBDEFLATE.get() == Some(true) {
-            return false;
-        }
-
-        len < INFLATE_BUFFER_SIZE
-    }
-
     /// Inflate one message onto `out`, failing if it exceeds `max_len` bytes.
     pub(crate) fn decompress(
         &mut self,
@@ -86,14 +75,6 @@ impl PerMessageDeflate {
     ) -> Result<(), InflateError> {
         out.try_reserve_exact(INFLATE_BUFFER_SIZE)
             .map_err(|_| InflateError::OutOfMemory)?;
-
-        if self.decompress_no_context_takeover
-            && Self::can_use_libdeflate(in_buf.len())
-            && let Some(result) =
-                inflate_message_at_once(in_buf, out, out.capacity() - out.len(), max_len)
-        {
-            return result;
-        }
 
         inflate_message(&mut self.inflater, in_buf, out, max_len)?;
         if self.decompress_no_context_takeover {

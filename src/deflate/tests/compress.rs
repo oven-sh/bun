@@ -1,8 +1,8 @@
 use crate::cases::{CASES, Part};
+use crate::decompress::to_slice;
 use crate::support::{Random, adler32, bytes_allocated_by, copy, crc32, with_failing};
-use bun_deflate::{
-    Compressor, Error, Format, Level, Output, compress_bound, compress_to_vec, gunzip, inflate,
-};
+use bun_deflate::{Compressor, Error, Format, Level, Output, compress_bound, compress_to_vec};
+use bun_zlib::inflate::Container;
 
 const FORMATS: [Format; 3] = [Format::Raw, Format::Zlib, Format::Gzip];
 
@@ -63,10 +63,7 @@ fn generate(seed: u32, parts: &[Part]) -> Vec<u8> {
 
 #[track_caller]
 fn inflates_to(stream: &[u8], data: &[u8]) {
-    let mut output = vec![0; data.len()];
-    let result = inflate(stream, Output::Slice(&mut output)).unwrap();
-    assert_eq!((result.read, result.written), (stream.len(), data.len()));
-    assert!(output == data);
+    assert!(to_slice(Container::Raw, stream, data.len()) == Ok((stream.len(), data.to_vec())));
 }
 
 fn cases() -> impl DoubleEndedIterator<Item = (usize, Level, Vec<u8>, (usize, u32))> {
@@ -164,9 +161,7 @@ fn formats_wrap_the_same_stream() {
         inflates_to(&raw, &data);
         assert!(zlib[2..] == [&raw[..], &adler].concat());
         assert!(gzip[10..] == [&raw[..], &crc, &len].concat());
-        let (vec, limit) = (&mut Vec::new(), usize::MAX);
-        assert!(gunzip(&gzip, Output::Vec { vec, limit }).is_ok());
-        assert!(*vec == data);
+        assert!(to_slice(Container::Gzip, &gzip, data.len()).unwrap().1 == data);
     }
 }
 

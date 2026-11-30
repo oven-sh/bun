@@ -658,6 +658,10 @@ pub(super) fn find_reloadable_commonjs_files(
     for entry_point in input.sources.entry_points() {
         is_started[entry_point.file.idx()] = entry_point.kind != EntryPointKind::LoadedByTestRunner;
     }
+    let found_by_load = files.entry_points().iter();
+    for file in found_by_load.skip(input.written_entry_point_count) {
+        is_started[file.idx()] = false;
+    }
     for file in input.run.preloads.iter().chain(&input.run.test_files) {
         is_started[file.idx()] = true;
     }

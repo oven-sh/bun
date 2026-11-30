@@ -64,8 +64,8 @@ pub(super) fn exec(options: &Options) -> ! {
             Global::exit(1);
         }
         Ok(Ok(outcome)) => report_compile_check(ctx, options, &cwd, Ok(outcome)),
-        Ok(Err(CompileFailure::Build { files_checked, .. })) => {
-            report_compile_check(ctx, options, &cwd, Err(files_checked))
+        Ok(Err(CompileFailure::Build | CompileFailure::Graph(_))) => {
+            report_compile_check(ctx, options, &cwd, Err(0))
         }
         Ok(Err(failure)) => run_compiled::print_failure_and_exit(ctx, &failure),
     }
@@ -153,6 +153,14 @@ fn report_compile_check(
     }
     if let Some(outcome) = &outcome {
         report::write_lines(&outcome.report_messages, true, &mut out);
+    } else {
+        out.extend_from_slice(b"note: Stopped before type checking ");
+        out.extend_from_slice(&format::plural(
+            options.command_line.paths.len(),
+            b"file",
+            b"files",
+        ));
+        out.extend_from_slice(b". Fix the errors above to see the rest.\n");
     }
     let _ = Output::writer().write_all(&out);
     if log.errors > 0 {
@@ -209,10 +217,8 @@ fn errors_line(log: &bun_ast::Log, files_checked: u32) -> Vec<u8> {
         line.extend_from_slice(b" in ");
         line.extend_from_slice(&format::plural(files.len(), b"file", b"files"));
     }
-    if files_checked > 0 {
-        line.extend_from_slice(b", checked ");
-        line.extend_from_slice(&format::plural(files_checked as usize, b"file", b"files"));
-    }
+    line.extend_from_slice(b", checked ");
+    line.extend_from_slice(&format::plural(files_checked as usize, b"file", b"files"));
     line
 }
 

@@ -86,10 +86,8 @@ pub(crate) fn compile_to_executable(
     let compiler_called_at = bun_core::time::nano_timestamp();
     let mut build = match build_program(request, bundler, target, module_prefix) {
         Ok(build) => build,
-        Err(failure) => {
-            return Err(CompileFailure::Build {
-                files_checked: reports::count_modules(&failure.statistics),
-            });
+        Err(_) => {
+            return Err(CompileFailure::Build);
         }
     };
     log_part_outside_stages("behind the engine: end of the build");

@@ -877,6 +877,30 @@ JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * g
 
 bool isImportMetaEnvForTests(JSC::JSObject*);
 
+// JSGlobalObject::stackTraceLimit() has no number for an Error.stackTraceLimit of NaN. V8 takes NaN as a limit of 0.
+NEVER_INLINE static bool isStackTraceLimitNaN(JSC::JSGlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    JSC::JSValue limit = globalObject->m_errorStructure.constructor(globalObject)->getDirect(vm, vm.propertyNames->stackTraceLimit);
+    return limit.isNumber() && std::isnan(limit.asNumber());
+}
+
+// With an Error.stackTraceLimit that is no number, V8 installs its `stack` accessor and records nothing, so `stack` reads as undefined:
+// https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/isolate.cc#L1836-L1843
+NEVER_INLINE static void storeStackWithoutCapture(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* target)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto* instance = dynamicDowncast<JSC::ErrorInstance>(target);
+    if (!instance) {
+        storeStackProperty(lexicalGlobalObject, target, jsUndefined());
+        return;
+    }
+    // The frames the error was made with would format a stack when `line` or `column` is read.
+    if (!instance->hasMaterializedErrorInfo())
+        instance->setStackFrames(vm, {});
+    instance->putDirect(vm, vm.propertyNames->stack, jsUndefined(), JSC::PropertyAttribute::DontEnum | 0);
+}
+
 JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     // Every Bun::GlobalScope installs this. In a node:vm context, lexicalGlobalObject is a NodeVMGlobalObject, not a Zig::GlobalObject.
@@ -915,12 +939,18 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             return JSC::JSValue::encode(throwTypeError(lexicalGlobalObject, scope, "Cannot redefine property: stack"_s));
     }
 
-    size_t stackTraceLimit = lexicalGlobalObject->stackTraceLimit().value_or(0);
-    // In a node:vm context, a limit of 0 records no frame, as in V8. A limit that is no number is taken as 0, where V8 stores no `stack` at all:
-    // https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/execution/isolate.cc#L1836-L1843
-    // A Zig::GlobalObject takes the default for both.
-    if (!stackTraceLimit && lexicalGlobalObject->inherits<Zig::GlobalObject>())
-        stackTraceLimit = DEFAULT_ERROR_STACK_TRACE_LIMIT;
+    std::optional<unsigned> limit = lexicalGlobalObject->stackTraceLimit();
+    size_t stackTraceLimit = limit.value_or(0);
+    if (!stackTraceLimit) {
+        // A Zig::GlobalObject takes the default for a limit of 0 and for one that is no number.
+        // A node:vm context does what V8 does: 0 records no frame, and a limit that is no number records no stack.
+        if (lexicalGlobalObject->inherits<Zig::GlobalObject>())
+            stackTraceLimit = DEFAULT_ERROR_STACK_TRACE_LIMIT;
+        else if (!limit && !isStackTraceLimitNaN(lexicalGlobalObject)) {
+            storeStackWithoutCapture(lexicalGlobalObject, errorObject);
+            RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::jsUndefined()));
+        }
+    }
 
     WTF::Vector<JSC::StackFrame> stackTrace;
     if (stackTraceLimit) {

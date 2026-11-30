@@ -2346,6 +2346,11 @@ test.each([
     "Error",
   ],
   [
+    "records no frame with Error.stackTraceLimit at NaN",
+    `Error.stackTraceLimit = NaN; const target = {}; Error.captureStackTrace(target); target.stack`,
+    "Error",
+  ],
+  [
     // depd reads the call sites this way. Node calls the function at the first read of `stack`, Bun at the capture.
     "calls the Error.prepareStackTrace of the context with call sites",
     `var calls = 0; Error.prepareStackTrace = (target, callSites) => { calls++; return callSites; };
@@ -2357,6 +2362,45 @@ test.each([
 ])("Error.captureStackTrace in a node:vm context %s", (_, code, expected) => {
   for (const context of [createContext({}), createContext(constants.DONT_CONTEXTIFY)])
     expect(runInContext(code, context)).toEqual(expected);
+});
+
+// V8 records no stack when Error.stackTraceLimit is no number: `stack` is there and reads as undefined, and
+// Error.prepareStackTrace is not called. The main context takes the default limit there.
+test.each([
+  ["undefined", "Error.stackTraceLimit = undefined;"],
+  ["a string", `Error.stackTraceLimit = "5";`],
+  ["deleted", "delete Error.stackTraceLimit;"],
+])("Error.captureStackTrace in a node:vm context records no stack with Error.stackTraceLimit %s", (_, setLimit) => {
+  const code = `
+    var formatterCalls = 0;
+    Error.prepareStackTrace = () => { formatterCalls++; return "formatted"; };
+    const capturedBefore = new Error("m");
+    Error.captureStackTrace(capturedBefore);
+    const readBefore = new Error("m");
+    readBefore.stack;
+    formatterCalls = 0;
+    ${setLimit}
+    const targets = { plain: {}, error: new Error("m"), capturedBefore, readBefore, globalThis };
+    const result = {};
+    for (const [name, target] of Object.entries(targets)) {
+      Error.captureStackTrace(target);
+      result[name] = ["stack" in target, target.stack, Object.keys(target).includes("stack")];
+    }
+    // The frames the error was made with format no stack when \`line\` is read.
+    targets.error.line;
+    result.afterLineIsRead = targets.error.stack;
+    result.formatterCalls = formatterCalls;
+    result`;
+  const notRecorded = [true, undefined, false];
+  expect(runInContext(code, createContext(constants.DONT_CONTEXTIFY))).toEqual({
+    plain: notRecorded,
+    error: notRecorded,
+    capturedBefore: notRecorded,
+    readBefore: notRecorded,
+    globalThis: notRecorded,
+    afterLineIsRead: undefined,
+    formatterCalls: 0,
+  });
 });
 
 // V8 looks for the caller argument on the stack only when it is a function that is not bound. kafka-node passes

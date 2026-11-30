@@ -118,7 +118,8 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let slots = slots_by_file(files, roles, files_to_lower);
     let products: Vec<Guarded<Option<T>>> =
         files_to_lower.iter().map(|_| Guarded::new(None)).collect();
-    let to_check = files_to_check(loaded, request, &slots, &requested);
+    let (to_check, checked_beside_code) =
+        files_to_check(loaded, request, roles, &slots, &requested);
     let read_by_every_task: Vec<FileId> = to_check
         .iter()
         .copied()
@@ -232,6 +233,7 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
             .program_origins()
             .apply_effects_to_check(diagnostics, checks_dependency_sources),
         incomplete,
+        checked_beside_code,
         #[cfg(test)]
         rounds: report.rounds,
     }
@@ -350,27 +352,44 @@ fn slots_by_file(
     slots
 }
 
+/// The files that report, and those of them that `looks_for_type_errors` alone adds, in the order of their ids.
 fn files_to_check(
     loaded: &LoadedProgram<'_>,
     request: &CompileRequest<'_, '_>,
+    roles: &RoleDecision,
     slots: &[Option<u32>],
     requested: &dyn Fn(FileId) -> Requested,
-) -> Vec<FileId> {
+) -> (Vec<FileId>, Vec<FileId>) {
     let files = loaded.files();
     let is_reached = files.reached_from(files.entry_points().to_vec());
+    let looks_for_type_errors = request.code.looks_for_type_errors;
+    // The program's own TypeScript that it reads only for its types: `bun check` reports its errors, and a build compiles
+    // none of it. A demoted file is `Inferred` here and reports nothing, as when it is compiled.
+    let is_checked_beside_code = |file: FileId| {
+        looks_for_type_errors
+            && !files.is_compiled(file)
+            && roles.role(file) == FileRole::Checked
+            && loaded.origin(file) == FileOrigin::ProgramSource
+    };
     let reports = |file: FileId| {
         is_reached[file.idx()]
             && !can_lose_trust(loaded.origin(file))
             && requested(file) != Requested::Types
-            && is_checked_by_kind(files, file)
+            && (is_checked_by_kind(files, file) || is_checked_beside_code(file))
             && !is_left_out(request, file)
     };
     let file_ids = (0..files.modules.len()).map(|index| FileId(index as u32));
     let mut to_check: Vec<FileId> = file_ids
         .filter(|&file| slots[file.idx()].is_some() || reports(file))
         .collect();
+    let checked_beside_code = match looks_for_type_errors {
+        true => (to_check.iter().copied())
+            .filter(|&file| is_checked_beside_code(file))
+            .collect(),
+        false => Vec::new(),
+    };
     to_check.shared_sort_by_key(|&file| files.rank_of_file(file));
-    to_check
+    (to_check, checked_beside_code)
 }
 
 fn is_checked_by_kind(files: &Files<'_>, file: FileId) -> bool {

@@ -577,7 +577,14 @@ impl Build<'_> {
         let view = loaded.project(project).view();
         self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete);
         let in_parallel = self.parallel_runner();
-        report::count_files(&mut self.statistics, view, roles, &in_parallel);
+        let checked_beside_code = &checked.checked_beside_code[..];
+        report::count_files(
+            &mut self.statistics,
+            view,
+            roles,
+            checked_beside_code,
+            &in_parallel,
+        );
         if self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked {
             let program = loaded.project(project).loaded;
             let compiled_files = program.files().compiled_files().iter();
@@ -618,16 +625,20 @@ impl Build<'_> {
             None => Vec::new(),
         };
         let program = loaded.project(project).loaded;
+        let is_file_of_program = |file: FileId| {
+            parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
+                || checked_beside_code.binary_search(&file).is_ok()
+        };
         let is_own_module = |file: FileId| {
             brings_declarations
                 && program.origin(file) == FileOrigin::ProgramSource
                 && roles.role(file) == FileRole::Checked
                 && !files.hir(file).is_script_for_project
                 && !left_out_bodies.contains_file(file)
-                && parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
+                && is_file_of_program(file)
         };
         let list_own_modules = || {
-            let own = files.compiled_files().iter();
+            let own = files.compiled_files().iter().chain(checked_beside_code);
             let own = own.filter(|&&file| is_own_module(file));
             own.map(|&file| (files.module(file).file_name().to_vec(), file))
                 .collect()

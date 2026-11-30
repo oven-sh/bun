@@ -552,6 +552,30 @@ const wrong: string = 1;
 }
 
 #[test]
+fn type_only_dependency_file_is_not_checked_by_a_check_of_dependencies() {
+    let main_text = r#"import type { Client } from "dep/client.ts";
+export const client: Client = { name: "a" };
+"#;
+    let client_text = "export interface Client { name: string }
+const wrong: string = 1;
+let x;
+let x;
+";
+    let files = [
+        ("main.ts", main_text),
+        ("node_modules/dep/package.json", DEPENDENCY_MANIFEST),
+        ("node_modules/dep/client.ts", client_text),
+    ];
+    with_check_of_dependencies(&files, &["./main.ts"], |program| {
+        let client = program.file("node_modules/dep/client.ts");
+        assert!(!program.files().is_compiled(client));
+        let build = check_only(program);
+        assert_eq!(build.codes(), [0; 0]);
+        assert!(build.program.checked_beside_code.is_empty());
+    });
+}
+
+#[test]
 fn trees_stay_until_lowering() {
     with_program(&FAILING_DEPENDENCY, &["./main.ts"], 1, |program| {
         let files = program.files();

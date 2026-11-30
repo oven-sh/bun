@@ -194,6 +194,7 @@ pub(super) fn check_whole_files(program: &TestProgram<'_, '_>) -> CheckedBuild<(
             lowered: Vec::new(),
             diagnostics: loaded.program_origins().apply_effects(report.diagnostics),
             incomplete: report.incomplete,
+            checked_beside_code: Vec::new(),
             rounds: report.rounds,
         },
     }
@@ -232,12 +233,21 @@ pub(super) fn with_look_for_type_errors<R>(
     entry_points: &[&str],
     then: impl FnOnce(&TestProgram<'_, '_>) -> R,
 ) -> R {
+    with_look_for_type_errors_and_defines(files, entry_points, &[], then)
+}
+
+pub(super) fn with_look_for_type_errors_and_defines<R>(
+    files: &[(&str, &str)],
+    entry_points: &[&str],
+    defines: &[(&str, &str)],
+    then: impl FnOnce(&TestProgram<'_, '_>) -> R,
+) -> R {
     let code = CodeOptions {
         looks_for_type_errors: true,
         ..CodeOptions::bun_run(PROJECT)
     };
     let roots = Roots::Written(entry_points);
-    try_load(&project_disk(files, 1), &code, roots, &[], |loaded| {
+    try_load(&project_disk(files, 1), &code, roots, defines, |loaded| {
         then(loaded.expect("load_program failed"))
     })
 }

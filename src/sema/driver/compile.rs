@@ -303,6 +303,8 @@ pub struct CheckedProgram<T> {
     pub lowered: Vec<(FileId, T)>,
     pub diagnostics: Vec<BuildDiagnostic>,
     pub incomplete: Vec<Incomplete>,
+    /// `looks_for_type_errors`: the program's own TypeScript that reports and is not compiled, in the order of the ids.
+    pub checked_beside_code: Vec<FileId>,
     #[cfg(test)]
     pub rounds: Vec<RoundReport>,
 }

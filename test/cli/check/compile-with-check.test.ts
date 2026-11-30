@@ -9,10 +9,12 @@ afterAll(endChildren);
 
 const files = {
   "wrong.ts": `function never(): number {\n  return "3000";\n}\nexport const port: number = 3000;\n`,
+  "reads-types.ts": `import type { Shape } from "./shape";\nexport const shape: Shape = { side: 1 };\n`,
+  "shape.ts": `export type Shape = { side: number };\nexport const side: number = "one";\n`,
   "build.ts": `const result = await Bun.build({
-  entrypoints: ["./wrong.ts"],
+  entrypoints: [process.argv[2]],
   target: "bun",
-  check: process.argv[2] === "check",
+  check: process.argv[3] === "check",
   compile: { outfile: "./wrong", aot: true },
   throw: false,
 });
@@ -46,17 +48,23 @@ const stopped = {
 };
 
 // A compile looks for type errors in what it compiles. Nothing calls never(), so it is left out of the program, and only `--check` looks at it.
+// Nothing of shape.ts runs either: reads-types.ts imports a type from it, so the compile does not compile it.
 // A compile never hands its files to the bundler, where `--check` is otherwise looked at.
 describe.skipIf(!!unsupported)(
   "a compile that is asked to check the types stops at a type error in what it leaves out",
   () => {
+    const commands = (entry: string) =>
+      [
+        ["bun compile", ["compile", entry, "--outfile", "wrong"], "--check"],
+        ["bun build --compile --aot", ["build", "--compile", "--aot", entry, "--outfile", "wrong"], "--check"],
+        ["Bun.build", ["run", "./build.ts", entry], "check"],
+      ] as const;
     test.concurrent.each([
-      ["bun compile", ["compile", "./wrong.ts", "--outfile", "wrong"], "--check"],
-      ["bun build --compile --aot", ["build", "--compile", "--aot", "./wrong.ts", "--outfile", "wrong"], "--check"],
-      ["Bun.build", ["run", "./build.ts"], "check"],
+      ...commands("./wrong.ts").map(row => ["a function that nothing calls", ...row] as const),
+      ...commands("./reads-types.ts").map(row => ["a file that is read for its types alone", ...row] as const),
     ])(
-      "%s",
-      async (_, command, flag) => {
+      "in %s: %s",
+      async (_, __, command, flag) => {
         expect(await built(...command, flag)).toEqual(stopped);
         expect(await built(...command)).toEqual({ errors: null, exitCode: 0, hasExecutable: true });
       },

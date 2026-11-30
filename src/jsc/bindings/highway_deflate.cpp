@@ -760,7 +760,7 @@ static HWY_NOINLINE size_t Merge(const Reach& reach, size_t end, Scratch& scratc
             const auto scaled = hn::Or(twice, hn::SaturatedSub(hn::Set(du16, 3), hn::Or(lessOne, twice)));
             hn::StoreU(hn::ConvertTo(df, hn::PromoteLowerTo(d32, scaled)), df, scratch.distances + count);
             hn::StoreU(hn::ConvertTo(df, hn::PromoteUpperTo(d32, scaled)), df, scratch.distances + count + lanes32);
-            uint32_t bits = hn::BitsFromMask(d8, hn::Eq(hn::BitCast(d8, equal), hn::Set(d8, 32)));
+            uint32_t bits = hn::BitsFromMask(d8, hn::And(hn::FirstN(d8, 2 * std::min(last - count, lanes16)), hn::Eq(hn::BitCast(d8, equal), hn::Set(d8, 32))));
             do {
                 HWY_UNROLL(2)
                 for (size_t i = 0; i < 2; i++) {
@@ -771,8 +771,6 @@ static HWY_NOINLINE size_t Merge(const Reach& reach, size_t end, Scratch& scratc
             } while (bits != 0);
         }
         count = last;
-        while (unfinished != 0 && scratch.unfinished[unfinished - 1] >= count)
-            unfinished--;
     }
 
     for (size_t round = 0; round < maxOverrun / 32 && unfinished != 0; round++) {

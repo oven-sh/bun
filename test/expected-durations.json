@@ -9368,6 +9368,13 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "integration/rspack/rspack.test.ts": {
+    "default": 1300,
+    "asan": 3100,
+    "musl": 11300,
+    "windows": 4000,
+    "windows-aarch64": 11500
+  },
   "integration/sass/sass.test.ts": {
     "default": 800,
     "asan": 2400,

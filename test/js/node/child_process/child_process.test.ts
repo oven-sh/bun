@@ -955,25 +955,14 @@ it("should call close and exit before process exits", async () => {
 it("it accepts stdio passthrough", async () => {
   const package_dir = tmpdirSync();
 
-  await fs.promises.writeFile(
-    path.join(package_dir, "package.json"),
-    JSON.stringify({
-      "name": "npm-run-all-test",
-      "version": "1.0.0",
-      "type": "module",
-      "scripts": {
-        "all": "run-p echo-hello echo-world",
-        "echo-hello": "echo hello",
-        "echo-world": "echo world",
-      },
-      "devDependencies": {
-        "npm-run-all": "4.1.5",
-      },
-    }),
-  );
+  // fixtures/npm-run-all/bun.lock pins every package of the install, so the install asks the registry for no list
+  // of versions. An install that resolves the newest versions fails while one of them is being published: the
+  // registry lists a version a few minutes before it serves the tarball.
+  await fs.promises.cp(path.join(import.meta.dir, "fixtures", "npm-run-all"), package_dir, { recursive: true });
 
   await using installProc = Bun.spawn({
-    cmd: [bunExe(), "install"],
+    // --frozen-lockfile: if bun.lock stops covering package.json, the install fails. A plain install resolves again.
+    cmd: [bunExe(), "install", "--frozen-lockfile"],
     cwd: package_dir,
     stdio: ["inherit", "pipe", "pipe"],
     env: bunEnv,

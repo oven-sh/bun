@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // @datadog/pprof@5.17.0 ships node-gyp-build prebuilds for linux-{x64,arm64}
@@ -10,15 +11,14 @@ const hasPrebuild = !(isWindows && process.arch === "arm64");
 
 describe.skipIf(!hasPrebuild)("@datadog/pprof", () => {
   test("TimeProfiler start/stop returns a populated profile", async () => {
+    // fixture/bun.lock pins every package of the install, so the install asks the
+    // registry for no list of versions. An install that resolves the newest versions
+    // fails while one of them is being published: the registry lists a version a few
+    // minutes before it serves the tarball.
+    const fixture = join(import.meta.dir, "fixture");
     using dir = tempDir("datadog-pprof", {
-      "package.json": JSON.stringify({
-        name: "datadog-pprof-fixture",
-        version: "0.0.0",
-        dependencies: {
-          "@datadog/pprof": "5.17.0",
-        },
-        trustedDependencies: ["@datadog/pprof"],
-      }),
+      "package.json": readFileSync(join(fixture, "package.json")),
+      "bun.lock": readFileSync(join(fixture, "bun.lock")),
       "index.js": /* js */ `
         const { time } = require("@datadog/pprof");
 
@@ -52,7 +52,8 @@ describe.skipIf(!hasPrebuild)("@datadog/pprof", () => {
 
     {
       await using install = Bun.spawn({
-        cmd: [bunExe(), "install"],
+        // --frozen-lockfile: if bun.lock stops covering package.json, the install fails. A plain install resolves again.
+        cmd: [bunExe(), "install", "--frozen-lockfile"],
         env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",

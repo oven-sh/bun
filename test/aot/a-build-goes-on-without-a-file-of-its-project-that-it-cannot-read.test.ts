@@ -1,7 +1,8 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { chmodSync, readFileSync } from "node:fs";
+import { chmodSync } from "node:fs";
 import { join } from "node:path";
+import { without } from "./harness/capabilities";
 import { test } from "./supported";
 
 // A tsconfig.json without "include" takes in every file under its folder, and a build reads them for what they may declare for
@@ -35,23 +36,7 @@ async function buildWithUnreadable(main: string, configuration = {}) {
 }
 
 // Root reads every file, and Windows has no such permission: there src/sema/driver/compile/tests/load.rs is the test.
-function permissionsCount() {
-  if (isWindows) return false;
-  using dir = tempDir("aot-unreadable-control", { "closed.ts": beside });
-  const path = join(String(dir), "closed.ts");
-  chmodSync(path, 0);
-  try {
-    readFileSync(path);
-    return false;
-  } catch {
-    return true;
-  } finally {
-    chmodSync(path, 0o644);
-  }
-}
-const isRefused = permissionsCount();
-
-test.skipIf(!isRefused).each([
+test.skipIf(!!without("an unprivileged user") || isWindows).each([
   ["no include", {}],
   ["an include", { include: ["./*.ts"] }],
 ])("nothing in the program refers to the file, found by %s", async (_, configuration) => {
@@ -64,7 +49,7 @@ test.skipIf(!isRefused).each([
   expect(stderr).not.toContain("error:");
 });
 
-test.skipIf(!isRefused).each([
+test.skipIf(!!without("an unprivileged user") || isWindows).each([
   ["an import for its effects", `import "./beside";\n`, {}],
   ["an import of a type", `import type { Beside } from "./beside";\nexport const all: Beside[] = [];\n`, {}],
   ["a reference", `/// <reference path="./beside.ts" />\nexport {};\n`, {}],

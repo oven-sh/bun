@@ -17,8 +17,6 @@ use crate::webcore::blob::{SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
 #[cfg(windows)]
 use bun_io::{self as aio, IntrusiveUvFs as _};
-#[cfg(windows)]
-use bun_jsc::JSPromise;
 #[cfg(not(windows))]
 use bun_jsc::SystemError;
 use bun_jsc::{self as jsc, JSValue};
@@ -819,11 +817,11 @@ impl CopyFileWindows {
         }
     }
 
-    fn throw(mut self: Box<Self>, err: bun_sys::Error) {
+    fn throw(self: Box<Self>, err: bun_sys::Error) {
         let _context = jsc::virtual_machine::VirtualMachine::get().enter_context(self.context);
         let global_this = self.event_loop.global_ref();
-        // A GC cell: not tied to `self`, which is dropped before it is settled.
-        let promise = JSPromise::opaque_mut(self.promise.swap());
+        let promise = self.promise.value();
+        let promise = promise.as_promise().unwrap();
         let err_instance = err.to_js_with_async_stack(global_this, promise);
 
         let _guard = self.event_loop.enter_scope();
@@ -889,7 +887,7 @@ impl CopyFileWindows {
         self.resolve_promise(written);
     }
 
-    fn resolve_promise(mut self: Box<Self>, written: usize) {
+    fn resolve_promise(self: Box<Self>, written: usize) {
         if let PathOrFileDescriptor::Path(path) =
             &self.destination_file_store.data.as_file().pathlike
         {
@@ -897,8 +895,8 @@ impl CopyFileWindows {
         }
         let _context = jsc::virtual_machine::VirtualMachine::get().enter_context(self.context);
         let global_this = self.event_loop.global_ref();
-        // A GC cell: not tied to `self`, which is dropped before it is settled.
-        let promise = JSPromise::opaque_mut(self.promise.swap());
+        let promise = self.promise.value();
+        let promise = promise.as_promise().unwrap();
         let _guard = self.event_loop.enter_scope();
 
         drop(self);

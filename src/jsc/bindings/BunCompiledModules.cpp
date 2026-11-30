@@ -1225,6 +1225,7 @@ void didDeleteRequireCacheEntry(Zig::GlobalObject* globalObject, const String& k
     RETURN_IF_EXCEPTION(scope, );
     if (module && AOT::isLoadInFlight(globalObject, *module))
         return;
+    globalObject->onLoadPlugins.requirersOfCompiledFiles.remove(key);
     RELEASE_AND_RETURN(scope, didDeleteModuleMockKey(globalObject, key));
 }
 

@@ -558,6 +558,7 @@ public:
 #if ENABLE(AOT)
     bool wasCalledUnderRequire { false };
     bool isAwaitedByGeneratedModule { false };
+    uint32_t creationOrder { 0 };
 #endif
     ModuleMockFunction function;
     // The factory's promise is pending and will patch the already-loaded module when it settles.
@@ -6323,6 +6324,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     if (!mock->isFromPreload)
         globalObject->onLoadPlugins.mockingModules.add(callerPath(vm, callframe));
 #if ENABLE(AOT)
+    mock->creationOrder = vm.hasCompiledCode() ? ++globalObject->onLoadPlugins.moduleMockCount : 0;
     mock->isOfHook = mock->isFromPreload && vm.hasCompiledCode() && JSC::AOT::hasBegunTestFile(globalObject);
     std::optional<size_t> remembered;
     if (vm.hasCompiledCode() && !mock->isFromPreload)
@@ -7748,6 +7750,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue resetModules(JSC::JSGlobalOb
             again->originalExportsOfEvictedModule.setMayBeNull(vm, again, mock->originalExportsOfEvictedModule.get());
             again->patchOrder = mock->patchOrder;
 #if ENABLE(AOT)
+            again->creationOrder = mock->creationOrder;
             again->lostCommonJSExportsToReset = true;
             for (auto& waiting : globalObject->onLoadPlugins.pendingCompiledMocks) {
                 if (waiting.second.get() != mock)
@@ -8042,6 +8045,16 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
         }
     }
     Vector<JSModuleMock*> lastPatchFirst;
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        lastPatchFirst.reserveInitialCapacity(mocks.size());
+        for (size_t i = 0; i < mocks.size(); ++i)
+            lastPatchFirst.append(uncheckedDowncast<JSModuleMock>(mocks.at(i)));
+        std::stable_sort(lastPatchFirst.begin(), lastPatchFirst.end(), [](const JSModuleMock* mock, const JSModuleMock* other) {
+            return mock->patchOrder == other->patchOrder ? mock->creationOrder > other->creationOrder : mock->patchOrder > other->patchOrder;
+        });
+    } else
+#endif
     for (size_t i = 0; i < mocks.size(); ++i) {
         auto* mock = uncheckedDowncast<JSModuleMock>(mocks.at(i));
         size_t index = lastPatchFirst.size();

@@ -117,6 +117,9 @@ public:
         Vector<RunningModuleMock> runningModuleMocks = {};
         // Numbers the import() calls of compiled code and the factory calls, in order.
         uint32_t moduleMockSequenceNumber = 0;
+#if ENABLE(AOT)
+        uint32_t moduleMockCount = 0;
+#endif
         // See waitForTurn().
         struct WaitingModuleMock {
             JSC::Strong<JSC::JSObject> mock;

@@ -266,14 +266,8 @@ pub struct ThreadSafeRefCount<T: ThreadSafeRefCounted> {
 
 impl<T: ThreadSafeRefCounted> ThreadSafeRefCount<T> {
     pub fn init() -> Self {
-        Self::init_exact_refs(1)
-    }
-
-    /// Caller will have to call `deref()` exactly `count` times to destroy.
-    fn init_exact_refs(count: u32) -> Self {
-        debug_assert!(count > 0);
         Self {
-            raw_count: AtomicU32::new(count),
+            raw_count: AtomicU32::new(1),
             #[cfg(debug_assertions)]
             debug: DebugData::empty(),
             _phantom: PhantomData,
@@ -319,38 +313,6 @@ impl<T: ThreadSafeRefCounted> ThreadSafeRefCount<T> {
             count.debug.deinit();
             // SAFETY: last ref dropped
             unsafe { T::destructor(self_) };
-        }
-    }
-
-    /// Decrement the refcount WITHOUT running `T::destructor`; returns `true`
-    /// on the 1→0 transition (caller now exclusively owns `*self_` and MUST
-    /// destroy it exactly once).
-    ///
-    /// Prefer [`deref`](Self::deref). Use `release` only when destruction must
-    /// be deferred or routed elsewhere (e.g. bouncing the final drop back to
-    /// the owning thread's event loop).
-    ///
-    /// # Safety
-    /// `self_` must point to a live `T`.
-    pub unsafe fn release(self_: *mut T) -> bool {
-        // SAFETY: caller contract
-        let count = unsafe { &*T::get_ref_count(self_) };
-        count.assert_valid();
-        let old_count = count.raw_count.fetch_sub(1, Ordering::SeqCst);
-        bun_core::scoped_log!(
-            ref_count,
-            "0x{:x} deref {} -> {}",
-            self_ as usize,
-            old_count,
-            old_count - 1,
-        );
-        debug_assert!(old_count > 0);
-        if old_count == 1 {
-            #[cfg(debug_assertions)]
-            count.debug.deinit();
-            true
-        } else {
-            false
         }
     }
 
@@ -524,15 +486,6 @@ impl<T: AnyRefCounted> RefPtr<T> {
         }
     }
 
-    /// Take a new ref on the pointee of a [`ThisPtr`](crate::ThisPtr). Safe:
-    /// the `ThisPtr` invariant is that its pointee is live. This is the guard
-    /// to hold across a re-entrant call that may otherwise drop the last ref.
-    #[inline]
-    pub fn from_this(this: crate::ThisPtr<T>) -> Self {
-        // SAFETY: `ThisPtr::new` invariant — pointee is live.
-        unsafe { Self::init_ref(this.as_ptr()) }
-    }
-
     /// Take ownership of a ref the caller already holds on `*raw_ptr`, without
     /// incrementing. Inverse of [`into_raw`](Self::into_raw) (`Arc::from_raw`
     /// semantics).
@@ -562,22 +515,6 @@ impl<T: AnyRefCounted> RefPtr<T> {
         core::mem::ManuallyDrop::new(self).0
     }
 
-    /// A [`ThisPtr`](crate::ThisPtr) to the pointee, valid while this (or
-    /// another) ref is alive.
-    #[inline]
-    pub fn this_ptr(&self) -> crate::ThisPtr<T> {
-        // SAFETY: we own a ref, so the pointee is live.
-        unsafe { crate::ThisPtr::new(self.0.as_ptr()) }
-    }
-
-    /// [`into_raw`](Self::into_raw) for the `ThisPtr`-shaped dispatch entry
-    /// points: the callee takes over this ref.
-    #[inline]
-    pub fn into_this_ptr(self) -> crate::ThisPtr<T> {
-        // SAFETY: `into_raw` transfers our live ref; the pointee is non-null.
-        unsafe { crate::ThisPtr::new(self.into_raw()) }
-    }
-
     /// The pointee's address without affecting the refcount (`Arc::as_ptr`).
     /// It carries the allocation's own provenance, so it may be threaded back
     /// through APIs that eventually free it, provided a ref is held meanwhile.
@@ -594,6 +531,31 @@ impl<T: AnyRefCounted> RefPtr<T> {
     #[inline]
     pub fn as_non_null(&self) -> NonNull<T> {
         self.0
+    }
+}
+
+impl<T: AnyRefCounted + ThreadSafeRefCounted> RefPtr<T> {
+    /// Returns the last ref, for a `T` that has to be destroyed on another thread.
+    pub fn drop_unless_last(self) -> Option<Self> {
+        let this = self.into_non_null();
+        // SAFETY: live until the ref that `self` held is given up, and afterwards if there was no other.
+        let count = unsafe { &*T::get_ref_count(this.as_ptr()) };
+        count.assert_valid();
+        let old_count = count.raw_count.fetch_sub(1, Ordering::SeqCst);
+        bun_core::scoped_log!(
+            ref_count,
+            "0x{:x} deref {} -> {}",
+            this.addr(),
+            old_count,
+            old_count - 1,
+        );
+        debug_assert!(old_count > 0);
+        if old_count != 1 {
+            return None;
+        }
+        // Relaxed: no other thread has a ref.
+        count.raw_count.store(1, Ordering::Relaxed);
+        Some(Self(this))
     }
 }
 
@@ -834,6 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn ref_ptr_cloned_from_a_cell_outlives_the_cell() {
+        use crate::RefPtrCellExt as _;
+        let _serial = serial();
+        let before = drops();
+        // SAFETY: `Thing::new` gives up its one ref.
+        let cell = Cell::new(Some(unsafe { RefPtr::from_raw(Thing::new(5)) }));
+        let thing = cell.cloned().unwrap();
+        cell.set(None);
+        assert!(cell.cloned().is_none());
+        assert_eq!((*thing.payload, drops()), (5, before));
+        drop(thing);
+        assert_eq!(drops(), before + 1);
+    }
+
+    #[test]
     fn ref_ptr_from_raw_consumes_caller_ref() {
         let _serial = serial();
         let before = drops();
@@ -845,6 +822,7 @@ mod tests {
 
     // ── ThreadSafeRefCount (atomic, cross-thread) ─────────────────────────
 
+    #[derive(crate::ThreadSafeRefCounted)]
     struct Shared {
         ref_count: ThreadSafeRefCount<Shared>,
         payload: Box<u32>,
@@ -853,13 +831,6 @@ mod tests {
     impl Drop for Shared {
         fn drop(&mut self) {
             DROPS.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    impl ThreadSafeRefCounted for Shared {
-        unsafe fn get_ref_count(this: *mut Self) -> *mut ThreadSafeRefCount<Self> {
-            // SAFETY: caller contract — pure field projection, no read.
-            unsafe { &raw mut (*this).ref_count }
         }
     }
 
@@ -904,22 +875,18 @@ mod tests {
     }
 
     #[test]
-    fn thread_safe_release_defers_destruction() {
+    fn drop_unless_last_defers_destruction() {
         let _serial = serial();
         let before = drops();
-        let s = bun_core::heap::into_raw(Box::new(Shared {
-            ref_count: ThreadSafeRefCount::init_exact_refs(2),
+        let first = RefPtr::new(Shared {
+            ref_count: ThreadSafeRefCount::init(),
             payload: Box::new(8),
-        }));
-        // SAFETY: `s` is live with two refs.
-        unsafe {
-            assert!(!ThreadSafeRefCount::<Shared>::release(s));
-            assert_eq!(drops(), before);
-            // 1 → 0: `release` reports sole ownership but runs no destructor.
-            assert!(ThreadSafeRefCount::<Shared>::release(s));
-            assert_eq!(drops(), before);
-            drop(bun_core::heap::take(s));
-        }
+        });
+        assert!(first.clone().drop_unless_last().is_none());
+        let last = first.drop_unless_last().unwrap();
+        assert_eq!(*last.payload, 8);
+        assert_eq!(drops(), before);
+        drop(last);
         assert_eq!(drops(), before + 1);
     }
 

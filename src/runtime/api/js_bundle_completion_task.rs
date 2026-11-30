@@ -20,9 +20,9 @@ use bun_jsc::bun_string_jsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSPromise, JSValue, JsPtr, LogJsc as _};
 use bun_options_types::WindowsOptions;
 use bun_options_types::schema::api;
-use bun_paths::resolve_path::{join_abs_string, platform};
-use bun_paths::{self as paths, SEP};
+use bun_paths::{self as paths};
 use bun_ptr::BackRef;
+use bun_resolver::resolve_keeping_sep;
 use bun_standalone_graph::StandaloneModuleGraph::{
     CompileErrorReason, CompileResult, Flags as StandaloneFlags, RuntimeOptions,
     target_base_public_path, to_executable,
@@ -114,7 +114,8 @@ struct CallerOfTheBuild {
 impl CallerOfTheBuild {
     fn tombstone_plugins(&self) {
         if let Some(plugins) = self.plugins {
-            Plugin::opaque_ref(plugins.as_ptr()).tombstone();
+            // SAFETY: `BundleJs.owner` keeps them, or its route keeps its server, whose plugins both callers of `Route::on_plugins_resolved` pass.
+            unsafe { plugins.as_ref() }.tombstone();
         }
     }
 }
@@ -155,9 +156,6 @@ impl JSBundleCompletionTask {
             BuildOwner::Promise { plugins, .. } => plugins.as_ref().map(OwnedPlugin::as_non_null),
             BuildOwner::Route { plugins, .. } => *plugins,
         };
-        if let Some(plugins) = plugins {
-            Plugin::opaque_ref(plugins.as_ptr()).freeze_filters();
-        }
         let js = bun_core::heap::alloc_nn(BundleJs {
             global_this: BackRef::new(global_this),
             owner,
@@ -177,6 +175,9 @@ impl JSBundleCompletionTask {
             jsc::AbortHandle::arm_owner(js.as_ptr(), vm.root_context());
             if let Some(caller) = vm.as_graph_context(vm.context_of(context)) {
                 jsc::AbortHandle::arm_owner(&raw mut (*js.as_ptr()).caller, caller);
+            }
+            if let Some(plugins) = plugins {
+                plugins.as_ref().freeze_filters();
             }
             (JsPtr::new(js), plugins.map(|plugins| JsPtr::new(plugins)))
         };
@@ -220,22 +221,14 @@ fn executable_path(config: &JSBundlerConfig, compile: &CompileOptions) -> Box<[u
     let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
     let outdir_slice = &config.outdir.list;
     let outfile_slice = &compile.outfile.list;
-    let joined: &[u8] = if !outdir_slice.is_empty() {
-        join_abs_string::<platform::Auto>(top_level_dir, &[outdir_slice, outfile_slice])
-    } else if paths::is_absolute(outfile_slice) {
-        outfile_slice
-    } else {
-        // For relative paths, ensure we make them absolute relative to the current working directory
-        join_abs_string::<platform::Auto>(top_level_dir, &[outfile_slice])
+    let mut joined = match outdir_slice.is_empty() && paths::is_absolute(outfile_slice) {
+        true => paths::Path::from(outfile_slice),
+        false => resolve_keeping_sep(&[top_level_dir, outdir_slice, outfile_slice]),
     };
     if compile.compile_target.os == OperatingSystem::Windows && !joined.ends_with(b".exe") {
-        let mut v = Vec::with_capacity(joined.len() + 4);
-        v.extend_from_slice(joined);
-        v.extend_from_slice(b".exe");
-        v.into_boxed_slice()
-    } else {
-        Box::from(joined)
+        joined.extend_from_slice(b".exe");
     }
+    joined.as_bytes().into()
 }
 
 /// Without `.exe`, as in the CLI.
@@ -303,11 +296,8 @@ impl JSBundleCompletionTask {
                 check_command::warn_about_skipped_typed_files(option, &mut self.log);
             }
             let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
-            let outdir = join_abs_string::<platform::Auto>(
-                working_directory,
-                &[&config.dir.list, &config.outdir.list],
-            )
-            .to_vec();
+            let outdir =
+                paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
             if declarations.writes_typed_files {
                 let tsconfig = &config.tsconfig_override.list;
                 let request = compile_command::TypedOutputs {
@@ -333,7 +323,7 @@ impl JSBundleCompletionTask {
                     format_args!(
                         "{} writing declaration files to {}",
                         bstr::BStr::new(error.name()),
-                        bstr::BStr::new(&outdir)
+                        bstr::BStr::new(outdir.as_bytes())
                     ),
                 );
                 self.result = Err(bun_bundler::Error::BuildFailed);
@@ -345,7 +335,7 @@ impl JSBundleCompletionTask {
     /// BundlePlugin.ts; false means the caller should resolve immediately.
     fn run_on_end_callbacks(
         global_this: &JSGlobalObject,
-        plugin: &mut Plugin,
+        plugin: &Plugin,
         promise: &JSPromise,
         build_result: JSValue,
         rejection: jsc::JsResult<JSValue>,
@@ -354,13 +344,10 @@ impl JSBundleCompletionTask {
         Ok(value != JSValue::UNDEFINED)
     }
 
-    fn plugins_mut(&mut self) -> Option<&mut Plugin> {
-        self.plugins.map(|p| Plugin::opaque_mut(p.as_ptr()))
-    }
-
     fn to_js_error(
         &mut self,
-        promise: &mut JSPromise,
+        promise: &JSPromise,
+        plugins: Option<&Plugin>,
         global_this: &JSGlobalObject,
     ) -> jsc::JsResult<()> {
         let throw_on_error = self.config.throw_on_error;
@@ -376,17 +363,13 @@ impl JSBundleCompletionTask {
             Err(e) => return promise.reject(global_this, Err(e)),
         };
 
-        let did_handle_callbacks = if self.plugins.is_some() {
-            // Compute `rejection` before borrowing the plugin so `&self.log`
-            // does not overlap the `&mut self` taken by `plugins_mut()`.
+        let did_handle_callbacks = if let Some(plugin) = plugins {
             let rejection = if throw_on_error {
                 self.log
                     .to_js_aggregate_error(global_this, format_args!("Bundle failed"))
             } else {
                 Ok(JSValue::UNDEFINED)
             };
-            // Checked `is_some` above; accessor encapsulates the deref.
-            let plugin = self.plugins_mut().unwrap();
             match Self::run_on_end_callbacks(global_this, plugin, promise, build_result, rejection)
             {
                 Ok(b) => b,
@@ -605,22 +588,19 @@ impl JSBundleCompletionTask {
                     let sourcemap_full_path: Box<[u8]> = if dirname.is_empty() || dirname == b"." {
                         Box::from(map_basename)
                     } else {
-                        let mut v = Vec::with_capacity(dirname.len() + 1 + map_basename.len());
-                        v.extend_from_slice(dirname);
-                        v.push(SEP);
-                        v.extend_from_slice(map_basename);
-                        v.into_boxed_slice()
+                        let mut path = paths::Path::from(dirname);
+                        path.push(map_basename);
+                        path.as_bytes().into()
                     };
 
                     // Write the sourcemap file to disk next to the executable
-                    let mut pathbuf = bun_paths::path_buffer_pool::get();
                     let write_path: &[u8] = if cfg!(windows) {
                         &sourcemap_full_path
                     } else {
                         map_basename
                     };
                     let write_result = NodeFS::write_file_with_path_buffer(
-                        &mut pathbuf,
+                        &mut bun_paths::Path::new(),
                         &fs_args::WriteFile {
                             flag: FileSystemFlags::W,
                             mode: node_fs::DEFAULT_PERMISSION,
@@ -691,8 +671,8 @@ impl JSBundleCompletionTask {
                 }
                 Ok(())
             }
-            BuildOwner::Promise { promise, .. } if deliver => {
-                self.settle(promise.swap(), &global_this)
+            BuildOwner::Promise { promise, plugins } if deliver => {
+                self.settle(promise.swap(), plugins.as_deref(), &global_this)
             }
             BuildOwner::Promise { .. } => Ok(()),
         }
@@ -700,7 +680,8 @@ impl JSBundleCompletionTask {
 
     fn settle(
         &mut self,
-        promise: &mut JSPromise,
+        promise: &JSPromise,
+        plugins: Option<&Plugin>,
         global_this: &JSGlobalObject,
     ) -> bun_event_loop::JsResult<()> {
         if let Ok(build) = &mut self.result
@@ -728,7 +709,7 @@ impl JSBundleCompletionTask {
         }
 
         match &mut self.result {
-            Err(_) => return self.to_js_error(promise, global_this),
+            Err(_) => return self.to_js_error(promise, plugins, global_this),
             Ok(build) => {
                 let output_files = &mut build.output_files;
                 let output_files_js =
@@ -746,8 +727,6 @@ impl JSBundleCompletionTask {
                 // computation reads `self.config`. Snapshot the config slices
                 // once outside the loop so the per-file `&mut` doesn't overlap
                 // `&self.config`.
-                let outdir_is_abs = !self.config.outdir.is_empty()
-                    && bun_paths::is_absolute(&self.config.outdir.list);
                 let outdir = self.config.outdir.list.clone();
                 let dir = self.config.dir.list.clone();
                 let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
@@ -755,17 +734,8 @@ impl JSBundleCompletionTask {
                 let mut to_assign_on_sourcemap = JSValue::ZERO;
                 for (i, output_file) in output_files.iter_mut().enumerate() {
                     let path: Box<[u8]> = if !outdir.is_empty() {
-                        if outdir_is_abs {
-                            Box::from(join_abs_string::<platform::Auto>(
-                                &outdir,
-                                &[&output_file.dest_path],
-                            ))
-                        } else {
-                            Box::from(join_abs_string::<platform::Auto>(
-                                top_level_dir,
-                                &[&dir, &outdir, &output_file.dest_path],
-                            ))
-                        }
+                        let parts = [top_level_dir, &dir, &outdir, &output_file.dest_path];
+                        paths::Path::resolve(&parts).as_bytes().into()
                     } else {
                         output_file.dest_path.clone()
                     };
@@ -818,7 +788,7 @@ impl JSBundleCompletionTask {
                     );
                 }
 
-                let did_handle_callbacks = if let Some(plugin) = self.plugins_mut() {
+                let did_handle_callbacks = if let Some(plugin) = plugins {
                     match Self::run_on_end_callbacks(
                         global_this,
                         plugin,
@@ -1185,10 +1155,7 @@ impl JSBundleCompletionTask {
                     false => config.dir.list.as_slice(),
                 };
                 let path = config.tsconfig_override.list.as_slice();
-                let mut spill = Vec::new();
-                Box::from(bun_paths::resolve_path::join_abs_string_spill::<
-                    bun_paths::platform::Auto,
-                >(cwd, &mut spill, &[path]))
+                resolve_keeping_sep(&[cwd, path]).as_bytes().into()
             }),
             ..Default::default()
         }

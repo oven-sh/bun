@@ -85,20 +85,9 @@ pub use bun_jsc::system_error::verify_error_to_js;
 fn boringssl_err_to_js(global: &JSGlobalObject, err_code: u32) -> JSValue {
     bun_boringssl_sys::ERR_clear_error();
 
-    const PREFIX: &[u8] = b"BoringSSL ";
-    let mut outbuf = [0u8; 128 + 1 + PREFIX.len()];
-    outbuf[..PREFIX.len()].copy_from_slice(PREFIX);
-    let message_buf = &mut outbuf[PREFIX.len()..];
-    // SAFETY: `message_buf` is a valid writable buffer of `message_buf.len()` bytes.
-    unsafe {
-        bun_boringssl_sys::ERR_error_string_n(
-            err_code,
-            message_buf.as_mut_ptr().cast::<core::ffi::c_char>(),
-            message_buf.len(),
-        );
-    }
-    let error_message: &[u8] = bun_core::slice_to_nul(&outbuf[..]);
-    if error_message.len() == PREFIX.len() {
+    let mut outbuf = [0u8; 128 + 1];
+    let error_message = bun_boringssl_sys::error_string(err_code, &mut outbuf);
+    if error_message.is_empty() {
         return global
             .err(
                 ErrorCode::BORINGSSL,
@@ -109,7 +98,7 @@ fn boringssl_err_to_js(global: &JSGlobalObject, err_code: u32) -> JSValue {
     global
         .err(
             ErrorCode::BORINGSSL,
-            format_args!("{}", bstr::BStr::new(error_message)),
+            format_args!("BoringSSL {}", bstr::BStr::new(error_message)),
         )
         .to_js()
 }
@@ -235,12 +224,12 @@ pub(crate) trait VirtualMachineSqlExt {
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
     /// See [`Self::postgres_socket_group`].
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
 }
 impl VirtualMachineSqlExt for VirtualMachine {
     #[inline]
@@ -255,7 +244,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .postgres_group::<SSL>(loop_)
@@ -264,7 +253,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .mysql_group::<SSL>(loop_)
@@ -287,18 +276,18 @@ pub use bun_event_loop::EventLoopTimer::{
 };
 
 /// A connection that writes what one turn of JS queued on it in one flush, at the end of the turn.
-pub(crate) trait AutoFlush: Sized {
+pub(crate) trait AutoFlush: bun_ptr::AnyRefCounted {
     fn vm(&self) -> &VirtualMachine;
     fn auto_flush_registered(&self) -> &Cell<bool>;
     /// Connected, without backpressure, and with something to write.
     fn can_flush(&self) -> bool;
     /// Returns what it left in `auto_flush_registered`: whether to run again after the next turn.
-    fn on_auto_flush(&self) -> bool;
+    fn on_auto_flush(self: bun_ptr::RefPtr<Self>) -> bool;
 
     fn register_auto_flusher(&self) {
         extern "C" fn run<T: AutoFlush>(ctx: *mut c_void) -> bool {
-            let this = NonNull::new(ctx.cast::<T>()).expect("auto-flush ctx non-null");
-            bun_ptr::ParentRef::from(this).on_auto_flush()
+            // SAFETY: a connection unregisters itself before it is freed.
+            unsafe { bun_ptr::RefPtr::init_ref(ctx.cast::<T>()) }.on_auto_flush()
         }
         if !self.auto_flush_registered().get() && self.can_flush() {
             let tasks = &self.vm().event_loop().deferred_tasks;
@@ -368,7 +357,7 @@ pub mod api {
             /// itself). Returns `Default` for the empty/`tls:true` config.
             pub(crate) fn as_usockets_for_client_verification(
                 &self,
-            ) -> bun_uws::us_bun_socket_context_options_t {
+            ) -> bun_uws::us_bun_socket_context_options_t<'_> {
                 match &self.0 {
                     None => bun_uws::us_bun_socket_context_options_t {
                         request_cert: 1,

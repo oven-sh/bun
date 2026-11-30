@@ -1049,7 +1049,7 @@ async function measureGrowth(
   executable: string,
   cwd: string,
   env: Record<string, string | undefined>,
-): Promise<{ growth: number; measured?: string; message?: string; output?: Output }> {
+): Promise<{ growth: number; measured?: string; stage?: string; message?: string; output?: Output }> {
   const { sizes } = growth!;
   const isCounted = countsInstructions || opensCounterOfItsOwn();
   // A count has no noise to speak of, and an eighth of the work says the same.
@@ -1126,7 +1126,7 @@ async function measureGrowthOfBuild(
   cwd: string,
   env: Record<string, string | undefined>,
   command: (entry: string, outfile: string) => string[],
-): Promise<{ growth?: number; measured?: string; message?: string; output?: Output }> {
+): Promise<{ growth?: number; measured?: string; stage?: string; message?: string; output?: Output }> {
   const { sizes, passes, power, roomOfPeakMB: room = roomOfPeakMB } = growth!;
   const counted = `${executable}.instructions`;
   const taken: number[] = [];
@@ -1166,11 +1166,18 @@ async function measureGrowthOfBuild(
       let held: number | undefined = 0;
       if (!isWindows) {
         const alone = await withSlot(() =>
-          startBelowSmallProcess(cmd, folder, environmentOfMeasuredBuilds, timeLimit(cmd, 8)),
+          startBelowSmallProcess(cmd, folder, environmentOfMeasuredBuilds, timeLimit(cmd, 8), true),
         );
         held = mostResidentTold(alone.output, build.output);
+        // No `// Todo: it grows` stands for this: nothing was read of how the build grows.
         if (held === undefined)
-          return { message: `nothing told what a build of its program of the size ${size} held`, output: alone.output };
+          return {
+            stage: "compile",
+            message:
+              `the build of its program of the size ${size} whose peak is read did not end as the build before it: ` +
+              `the process that started it told ${JSON.stringify(alone.output.stdout.trim())} and ended with ${describeEnd(alone.output)}`,
+            output: alone.output,
+          };
       }
       peaks.push(held);
       bytes.push(written.output.stdout.length);
@@ -1215,11 +1222,18 @@ async function measureGrowthOfBuild(
 /**
  * A run or a build below a process that holds little and prints how it ended and what it held at most. Linux counts for a child what the process that
  * starts it holds, until the child runs its program: a driver that held 334 MB was told so of /bin/true.
+ * `saysWhy`: what it writes to stderr comes through, for one whose end has to be explained.
  */
-const startBelowSmallProcess: typeof start = (cmd, cwd, env, seconds) => {
-  const script = `const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, stdio: ["ignore", "ignore", "ignore"] });
+const startBelowSmallProcess = (
+  cmd: string[],
+  cwd: string,
+  env: Record<string, string | undefined>,
+  seconds?: number,
+  saysWhy = false,
+) => {
+  const script = `const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, stdio: ["ignore", "ignore", "${saysWhy ? "inherit" : "ignore"}"] });
     await child.exited;
-    console.log(child.exitCode + " " + child.resourceUsage().maxRSS);`;
+    console.log((child.signalCode ?? child.exitCode) + " " + child.resourceUsage().maxRSS);`;
   return start([process.execPath, "-e", script], cwd, env, seconds);
 };
 
@@ -1430,7 +1444,7 @@ async function run(program: Program): Promise<void> {
             )
           : await measureGrowth(program, executable, cwd, { ...envOfRuns, ...program.envOfExecutable })
         : undefined;
-    if (grown?.message) return fail(program, "growth", grown.message, grown.output ?? compiled.output);
+    if (grown?.message) return fail(program, grown.stage ?? "growth", grown.message, grown.output ?? compiled.output);
     const passes = {
       state: "pass",
       ...(grown && { growth: grown.growth, measured: grown.measured }),

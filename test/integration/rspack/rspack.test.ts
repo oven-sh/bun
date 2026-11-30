@@ -14,10 +14,16 @@ async function run(cmd: string[], cwd: string) {
 // crashed with "Segmentation fault at address 0x0" in the middle of a build.
 // test/napi/napi.test.ts checks the hint itself, without a package install.
 //
-// `app/` is what `bun create rsbuild@1 app --template solid-ts` generates, with
-// every version pinned by `app/bun.lock`. Stay on rsbuild 1.x: in 2.x,
-// @rspack/binding-win32-arm64-msvc bundles mimalloc v3, and two static mimalloc
-// instances in one process segfault in ntdll during ExitProcess on Windows arm64.
+// `app/` is what `bun create rsbuild@1 app --template solid-ts` generates. `app/bun.lock`
+// pins every version, so the install asks the registry for no packument. An install
+// that resolves `latest` fails while one of its packages is being published: the
+// registry lists a new version a few minutes before it serves the tarball.
+// `--frozen-lockfile` fails the install if the lockfile stops covering package.json,
+// where a plain install would resolve again.
+//
+// Stay on rsbuild 1.x: in 2.x, @rspack/binding-win32-arm64-msvc bundles mimalloc v3,
+// and two static mimalloc instances in one process segfault in ntdll during
+// ExitProcess on Windows arm64.
 test(
   "rsbuild build exits cleanly",
   async () => {

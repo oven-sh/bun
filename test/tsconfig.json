@@ -72,6 +72,7 @@
     "integration/expo-app/hooks",
     "integration/next-pages/src",
     "integration/next-pages/tailwind.config.ts",
+    "integration/rspack/app",
     "integration/vite-build/the-test-app",
     "js/third_party/astro/fixtures",
     "js/third_party/next-auth/fixture",

@@ -15,7 +15,7 @@ use crate::byte_sets::{
 
 /// 2 fewer than `UWS_HTTP_MAX_HEADERS_COUNT` in HttpParser.h.
 pub(super) const MAX_FIELDS: usize = 198;
-const MAX_TRAILER_FIELDS: usize = 199;
+pub(super) const MAX_TRAILER_FIELDS: usize = 199;
 pub(super) const BLANKS: &[u8] = b" \t";
 
 #[derive(Clone, Copy)]
@@ -330,23 +330,38 @@ fn skip_scheme(target: &[u8]) -> Option<&[u8]> {
 
 /// The first fields of a trailer section, which ends in an empty line. None if one is malformed.
 pub fn parse_trailers(section: &[u8], has_lenient_values: bool) -> Vec<Field<'_>> {
+    let mut fields = Vec::new();
+    let is_valid = for_each_trailer(section, has_lenient_values, |field| {
+        if fields.len() < MAX_TRAILER_FIELDS {
+            fields.push(field);
+        }
+    });
+    if is_valid { fields } else { Vec::new() }
+}
+
+/// False if a field is malformed.
+pub(super) fn for_each_trailer<'a>(
+    section: &'a [u8],
+    has_lenient_values: bool,
+    mut on_field: impl FnMut(Field<'a>),
+) -> bool {
     let values = match has_lenient_values {
         true => &RELAXED_CONTENT,
         false => &CONTENT,
     };
-    let (mut fields, mut rest) = (Vec::new(), section);
-    while fields.len() < MAX_TRAILER_FIELDS && !rest.starts_with(b"\r\n") {
+    let mut rest = section;
+    while !rest.starts_with(b"\r\n") {
         let (name @ [_, ..], [b':', value @ ..]) = split_run(rest, &TOKEN) else {
-            return Vec::new();
+            return false;
         };
         let (value, [b'\r', b'\n', next @ ..]) = split_run(value, values) else {
-            return Vec::new();
+            return false;
         };
         let value = strings::trim(value, BLANKS);
-        fields.push(Field { name, value });
+        on_field(Field { name, value });
         rest = next;
     }
-    fields
+    true
 }
 
 /// By llhttp's grammar of `Connection`, where a control character ends the list.

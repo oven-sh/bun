@@ -246,6 +246,8 @@ Set `http1: false` to refuse HTTP/1.x clients. Over TLS, clients that offer ALPN
 
 `server.upgrade()` only works on HTTP/1.1 requests. WebSockets over HTTP/2, server push, and response trailers (needed by gRPC) are not supported.
 
+A chunked HTTP/1.1 request body can end with a trailer section. Bun reads and discards it, so the trailer fields are not available on the `Request`.
+
 ---
 
 ## idleTimeout

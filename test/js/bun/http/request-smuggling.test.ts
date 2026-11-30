@@ -894,11 +894,11 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
     });
   });
 
-  // TE.TE desync: the last-chunk "0\r\n" must be followed by a strict "\r\n"
-  // (end-of-body). Consuming arbitrary bytes there lets an attacker smuggle a
-  // second request while an upstream proxy parses the same bytes as a valid
-  // trailer line. See https://github.com/oven-sh/bun/issues/29732.
-  test("rejects arbitrary bytes in place of final CRLF after zero-chunk", async () => {
+  // TE.TE desync (https://github.com/oven-sh/bun/issues/29732): skipping two
+  // unchecked bytes after "0\r\n" would drop "X:" and run the rest as a second
+  // request. Those bytes are the first request's trailer section (RFC 9112
+  // 7.1.2), which ends at an empty line.
+  test("doesn't dispatch a request line inside a chunked body's trailer section", async () => {
     const urls: string[] = [];
     await using server = Bun.serve({
       port: 0,
@@ -913,41 +913,41 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
 
     const client = net.connect(server.port!, "127.0.0.1");
 
-    // The bytes "X:" replace the required "\r\n" after the zero-chunk.
-    // A vulnerable server consumes "X:" as the terminator and then parses
-    // "POST /admin HTTP/1.1" as a second (smuggled) request.
+    // The first request can't send "Connection: close", because Bun drops
+    // everything after such a request and the test would pass for the wrong
+    // reason. "/after" is the control: it shows that a request right after the
+    // trailer section does run.
     const smuggleAttempt =
       "POST / HTTP/1.1\r\n" +
       "Host: localhost\r\n" +
       "Transfer-Encoding: chunked\r\n" +
       "\r\n" +
       "0\r\n" +
-      "X:POST /admin HTTP/1.1\r\n" +
+      "X:GET /admin HTTP/1.1\r\n" +
       "Host: localhost\r\n" +
-      "Content-Length: 5\r\n" +
       "\r\n" +
-      "admin";
+      "GET /after HTTP/1.1\r\n" +
+      "Host: localhost\r\n" +
+      "Connection: close\r\n" +
+      "\r\n";
 
-    await new Promise<void>((resolve, reject) => {
-      let responseData = "";
+    const responseData = await new Promise<string>((resolve, reject) => {
+      let data = "";
       client.on("error", reject);
-      client.on("data", data => {
-        responseData += data.toString();
+      client.on("data", chunk => {
+        data += chunk.toString();
       });
-      client.on("close", () => {
-        expect(responseData).toContain("HTTP/1.1 400");
-        // The smuggled second request must never reach the handler.
-        expect(urls).not.toContain("/admin");
-        // No ADMIN-ACCESS body should have been produced.
-        expect(responseData).not.toContain("ADMIN-ACCESS");
-        resolve();
-      });
+      client.on("close", () => resolve(data));
       client.write(smuggleAttempt);
     });
+
+    expect({ urls, adminBody: responseData.includes("ADMIN-ACCESS") }).toEqual({
+      urls: ["/", "/after"],
+      adminBody: false,
+    });
   });
 
-  test("rejects zero-chunk terminator with wrong first byte", async () => {
-    // First byte of the terminator must be '\r'. Anything else must be rejected.
+  test("rejects a bare LF in the trailer section", async () => {
     await using server = Bun.serve({
       port: 0,
       fetch() {
@@ -958,7 +958,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
     const client = net.connect(server.port!, "127.0.0.1");
 
     const maliciousRequest =
-      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "A\n"; // 'A' instead of '\r'
+      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "A\n";
 
     await new Promise<void>((resolve, reject) => {
       let responseData = "";
@@ -974,8 +974,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
     });
   });
 
-  test("rejects zero-chunk terminator with CR but wrong second byte", async () => {
-    // Second byte of the terminator must be '\n'. Anything else must be rejected.
+  test("rejects a CR without LF in the trailer section", async () => {
     await using server = Bun.serve({
       port: 0,
       fetch() {
@@ -986,7 +985,7 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
     const client = net.connect(server.port!, "127.0.0.1");
 
     const maliciousRequest =
-      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "\rA"; // '\r' followed by 'A' instead of '\n'
+      "POST / HTTP/1.1\r\n" + "Host: localhost\r\n" + "Transfer-Encoding: chunked\r\n" + "\r\n" + "0\r\n" + "\rA";
 
     await new Promise<void>((resolve, reject) => {
       let responseData = "";
@@ -999,6 +998,52 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
         resolve();
       });
       client.write(maliciousRequest);
+    });
+  });
+
+  test.each([
+    ["a line without a colon", "justtext\r\n"],
+    ["a request line", "GET /admin HTTP/1.1\r\nHost: localhost\r\n"],
+    ["a space in a field name", "X T: 1\r\n"],
+    ["a space before the colon", "X-T : 1\r\n"],
+    ["an empty field name", ": v\r\n"],
+    ["a control byte in a value", "X-T: a\x01b\r\n"],
+    ["a NUL in a value", "X-T: a\0b\r\n"],
+    ["a DEL in a value", "X-T: a\x7fb\r\n"],
+    ["a folded line", "X-T: 1\r\n folded\r\n"],
+    ["Transfer-Encoding", "Transfer-Encoding: chunked\r\n"],
+    ["Content-Length", "Content-Length: 5\r\n"],
+    ["a malformed line behind 200 fields", "X-T: 1\r\n".repeat(200) + "justtext\r\n"],
+    ["Content-Length behind 200 fields", "X-T: 1\r\n".repeat(200) + "Content-Length: 5\r\n"],
+  ])("rejects a trailer section with %s", async (_name, trailers) => {
+    const urls: string[] = [];
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        urls.push(new URL(req.url).pathname);
+        await req.text();
+        return new Response("OK");
+      },
+    });
+
+    const client = net.connect(server.port!, "127.0.0.1");
+    const responseData = await new Promise<string>((resolve, reject) => {
+      let data = "";
+      client.on("error", reject);
+      client.on("data", chunk => {
+        data += chunk.toString();
+      });
+      client.on("close", () => resolve(data));
+      client.write(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" +
+          trailers +
+          "\r\nGET /after HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      );
+    });
+
+    expect({ statuses: responseData.match(/HTTP\/1\.1 \d+/g), urls }).toEqual({
+      statuses: ["HTTP/1.1 400"],
+      urls: ["/"],
     });
   });
 
@@ -1046,14 +1091,8 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
   test("accepts zero-chunk with correct CRLF terminator split across segments", async () => {
     // Control for the fragmentation test above: a valid split must still work.
     //
-    // Tricky bit: the parser emits the FIN chunk as soon as it sees the
-    // zero-chunk size line (`0\r\n`) — before the terminator bytes are
-    // consumed. That means the server can respond to request 1 based on just
-    // the first segment. To prove the `\n` in the second segment *does* get
-    // validated (rather than being ignored or causing an error), we pipeline
-    // a second request after it: if the drop-trailer loop rejected the `\n`
-    // as malformed, the state would go to STATE_IS_ERROR, the connection
-    // would be torn down, and the pipelined GET would never complete.
+    // The pipelined GET only completes if the parser accepted the `\n` in the
+    // second segment.
     const seen: string[] = [];
     await using server = Bun.serve({
       port: 0,
@@ -1099,6 +1138,54 @@ describe("SPILL.TERM - invalid chunk terminators", () => {
     expect(responseData).toContain("HTTP/1.1 200");
     expect(responseData).not.toContain("HTTP/1.1 400");
     expect(seen).toEqual(["POST /", "GET /done"]);
+  });
+
+  // The request of https://github.com/oven-sh/bun/issues/29732, byte for byte.
+  // "X:POST /admin HTTP/1.1", "Host" and "Content-Length" are trailer fields of
+  // the first request, and Content-Length is not allowed there.
+  test("rejects Content-Length in the trailer section and doesn't dispatch what follows", async () => {
+    const urls: string[] = [];
+    await using server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        urls.push(new URL(req.url).pathname);
+        if (new URL(req.url).pathname === "/admin") {
+          return new Response("ADMIN-ACCESS");
+        }
+        return new Response("OK");
+      },
+    });
+
+    const client = net.connect(server.port!, "127.0.0.1");
+
+    const smuggleAttempt =
+      "POST / HTTP/1.1\r\n" +
+      "Host: localhost\r\n" +
+      "Transfer-Encoding: chunked\r\n" +
+      "\r\n" +
+      "0\r\n" +
+      "X:POST /admin HTTP/1.1\r\n" +
+      "Host: localhost\r\n" +
+      "Content-Length: 5\r\n" +
+      "\r\n" +
+      "admin";
+
+    const responseData = await new Promise<string>((resolve, reject) => {
+      let data = "";
+      client.on("error", reject);
+      client.on("data", chunk => {
+        data += chunk.toString();
+      });
+      client.on("close", () => resolve(data));
+      client.write(smuggleAttempt);
+    });
+
+    expect(responseData).toContain("HTTP/1.1 400");
+    // The smuggled second request must never reach the handler.
+    expect({ urls, adminBody: responseData.includes("ADMIN-ACCESS") }).toEqual({
+      urls: ["/"],
+      adminBody: false,
+    });
   });
 });
 

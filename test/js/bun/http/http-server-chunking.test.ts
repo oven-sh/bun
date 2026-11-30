@@ -646,3 +646,165 @@ describe.if(isPosix)("HTTP server handles fragmented requests", () => {
     server.stop();
   });
 });
+
+/**
+ * `tick()` resolves once an in-process receiver has read everything written to loopback before the call.
+ * It sends one byte over a spare loopback connection. Loopback delivers in write order, so when that byte
+ * arrives, the earlier writes were readable in the same poll. The `setImmediate` then lets the rest of
+ * that poll's callbacks run. `setImmediate` alone runs before the next poll, so the writes would coalesce.
+ */
+async function loopbackClock() {
+  let arrived = () => {};
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data() {
+        arrived();
+      },
+    },
+  });
+  const socket = await Bun.connect({
+    hostname: listener.hostname,
+    port: listener.port,
+    socket: { data() {} },
+  });
+  return {
+    async tick() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      arrived = resolve;
+      socket.write(".");
+      socket.flush();
+      await promise;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    },
+    [Symbol.dispose]() {
+      socket.end();
+      listener.stop();
+    },
+  };
+}
+
+interface SeenRequest {
+  path: string;
+  /** Set when `req.text()` resolved. */
+  body?: string;
+  /** Set when `req.text()` rejected because the parser rejected the body. */
+  error?: string;
+}
+
+/**
+ * Sends `segments` over one connection to a Bun.serve that echoes the request body. Resolves when the
+ * server closes the connection, which the last request asks for with `Connection: close`.
+ *
+ * The server reads each segment separately. Once it has answered or hung up, the remaining segments
+ * aren't sent, so a server that answers before the end of the trailer section never gets to close.
+ */
+async function exchange(segments: readonly string[]) {
+  const seen: SeenRequest[] = [];
+  const handled: Promise<Response>[] = [];
+  await using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const request: SeenRequest = { path: new URL(req.url).pathname };
+      seen.push(request);
+      const response = req.text().then(
+        body => {
+          request.body = body;
+          return new Response("Got: " + body);
+        },
+        (error: Error) => {
+          request.error = `${error.name}: ${error.message}`;
+          // The parser already answered and closed the connection, so the client never sees this 500.
+          return new Response(null, { status: 500 });
+        },
+      );
+      handled.push(response);
+      return response;
+    },
+  });
+
+  let received = "";
+  let closed = false;
+  const { promise: closedPromise, resolve: onClose } = Promise.withResolvers<void>();
+  using clock = await loopbackClock();
+  using socket = await Bun.connect({
+    hostname: server.hostname!,
+    port: server.port!,
+    socket: {
+      data(_socket, chunk) {
+        received += chunk.toString();
+      },
+      close() {
+        closed = true;
+        onClose();
+      },
+      error() {},
+    },
+  });
+
+  for (const segment of segments) {
+    if (received !== "" || closed) break;
+    socket.write(segment);
+    socket.flush();
+    // After the first tick the server has read the segment and written any response.
+    // After the second, that response is in `received`.
+    await clock.tick();
+    await clock.tick();
+  }
+
+  await closedPromise;
+  await Promise.all(handled);
+
+  return { statuses: received.match(/HTTP\/1\.1 \d+ [^\r]*/g), seen };
+}
+
+describe.if(isPosix)("HTTP server reads the trailer section of a chunked request", () => {
+  // RFC 9112 7.1.2: header lines can follow the last chunk, up to an empty line. Bun.serve discards them.
+  // "/next" only runs if the parser found the end of the trailer section.
+  const first = "POST /first HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+  const next = "GET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+  test.concurrent.each([
+    { name: "in one read", segments: [first + "0\r\nX-Trail: one\r\nX-More: two\r\n\r\n" + next] },
+    {
+      name: "split inside a field name",
+      segments: [first + "0\r\nX", "-Trail: one\r\nX-More: two\r\n\r\n" + next],
+    },
+    {
+      name: "split after each line",
+      segments: [first + "0\r\n", "X-Trail: one\r\n", "X-More: two\r\n", "\r\n" + next],
+    },
+    {
+      name: "split after a field line's CR",
+      segments: [first + "0\r\nX-Trail: one\r", "\nX-More: two\r\n\r\n" + next],
+    },
+    { name: "split after the empty line's CR", segments: [first + "0\r\nX-Trail: one\r\n\r", "\n" + next] },
+    { name: "after a last chunk with an extension", segments: [first + "0;ext=v\r\nX-Trail: one\r\n\r\n" + next] },
+  ])("accepts a trailer section $name", async ({ segments }) => {
+    expect(await exchange(segments)).toEqual({
+      statuses: ["HTTP/1.1 200 OK", "HTTP/1.1 200 OK"],
+      seen: [
+        { path: "/first", body: "hello" },
+        { path: "/next", body: "" },
+      ],
+    });
+  });
+
+  // The header size limit (16 KiB by default) also bounds the trailer section.
+  const last = "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+  const bigTrailer = Buffer.alloc(17 * 1024, "X-T: " + Buffer.alloc(200, "v").toString() + "\r\n").toString();
+  test.concurrent.each([
+    { name: "in one read", segments: [last + "0\r\n" + bigTrailer + "\r\n"] },
+    {
+      // Each half is under the limit, so the count has to carry over to the second read.
+      name: "across two reads",
+      segments: [last + "0\r\n" + bigTrailer.slice(0, 8 * 1024), bigTrailer.slice(8 * 1024) + "\r\n"],
+    },
+  ])("answers 431 to a trailer section over the header size limit, $name", async ({ segments }) => {
+    expect(await exchange(segments)).toEqual({
+      statuses: ["HTTP/1.1 431 Request Header Fields Too Large"],
+      seen: [{ path: "/", error: "AbortError: The connection was closed." }],
+    });
+  });
+});

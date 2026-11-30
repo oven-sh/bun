@@ -791,56 +791,47 @@ fn chunks() {
 
 #[test]
 fn trailers() {
-    const NONE_ALLOWED: &str = ")!InvalidChunkedEncoding";
+    const NO_LF: &str = "!ChunkTerminatorExpected";
     for (body, serve, node, insecure) in [
-        (&b"0\r\n"[..], ")..body", "..body", "..body"),
-        (b"0\r\n\r", ")..body", "..body", "..body"),
-        (b"0\r\na: b\r\n", NONE_ALLOWED, "..body", "..body"),
+        (&b"0\r\n"[..], "..body", "..body", "..body"),
+        (b"0\r\n\r", "..body", "..body", "..body"),
+        (b"0\r\na: b\r\n", "..body", "..body", "..body"),
         (
             b"0\r\na: b\r\nC:\t d \r\n\r\nGET / HTTP/1.1\r\n\r\n",
-            NONE_ALLOWED,
+            ")(GET / 1.1 [])",
             " [a=b C=d])(GET / 1.1 [])",
             " [a=b C=d])(GET / 1.1 [])",
         ),
         (
-            b"0\r\nContent-Length: 1\r\n\r\n",
-            NONE_ALLOWED,
+            b"0\r\nContent-Length: 1\r\nTransfer-Encoding: a\r\n\r\n",
             "!ContentLengthInTrailers",
-            " [Content-Length=1])",
+            "!ContentLengthInTrailers",
+            " [Content-Length=1 Transfer-Encoding=a])",
         ),
         (
             b"0\r\na: b\r\nTransfer-Encoding: a\r\n\r\n",
-            NONE_ALLOWED,
+            "!InvalidTransferEncoding",
             "!InvalidTransferEncoding",
             " [a=b Transfer-Encoding=a])",
         ),
         (
             b"0\r\na: b\r\n: c\r\n\r\n",
-            NONE_ALLOWED,
             "!InvalidField",
-            "!InvalidField",
-        ),
-        (
-            b"0\r\na: b\rc\r\n\r\n",
-            NONE_ALLOWED,
             "!InvalidField",
             "!InvalidField",
         ),
-        (
-            b"0\r\n\rx\r\n\r\n",
-            NONE_ALLOWED,
-            "!InvalidField",
-            "!InvalidField",
-        ),
+        (b"0\r\na: b\rc", NO_LF, NO_LF, NO_LF),
+        (b"0\r\n\rx", NO_LF, NO_LF, NO_LF),
+        (b"0\r\n\r\r", NO_LF, NO_LF, NO_LF),
         (
             b"0\r\n\n",
-            NONE_ALLOWED,
+            "!InvalidChunkedEncoding",
             "!InvalidChunkedEncoding",
             "!InvalidChunkedEncoding",
         ),
         (
             b"0\r\na: b\n",
-            NONE_ALLOWED,
+            "!InvalidChunkedEncoding",
             "!InvalidChunkedEncoding",
             "!InvalidChunkedEncoding",
         ),
@@ -848,6 +839,18 @@ fn trailers() {
         for (setup, expected) in [(SERVE, serve), (NODE, node), (INSECURE, insecure)] {
             let log = setup.parse(&chunked(body));
             assert_eq!(log, [CHUNKED, expected].concat(), "{}", show(body));
+        }
+    }
+
+    // Behind the fields that are passed on.
+    for (last, expected) in [
+        ("c", "!InvalidField"),
+        ("Content-Length: 1", "!ContentLengthInTrailers"),
+    ] {
+        let body = format!("0\r\n{}{last}\r\n\r\n", "a: b\r\n".repeat(200));
+        for setup in [SERVE, NODE] {
+            let log = setup.feed(&[&chunked(body.as_bytes())]);
+            assert_eq!(log, [CHUNKED, expected].concat());
         }
     }
 
@@ -931,12 +934,10 @@ fn limits() {
         assert_eq!(by_default.end(&of_len(101)[..100]), TOO_LARGE);
         assert_eq!(by_default.end(&[of_len(100), of_len(100)].concat()), ")");
 
-        if setup.is_node {
-            let of_len =
-                |len: usize| chunked(&[b"0\r\na:", &*vec![b' '; len - 6], b"\r\n\r\n"].concat());
-            assert_eq!(by_default.end(&of_len(100)), ")");
-            assert_eq!(by_default.end(&of_len(101)), "!TrailersTooLarge");
-        }
+        let of_len =
+            |len: usize| chunked(&[b"0\r\na:", &*vec![b' '; len - 6], b"\r\n\r\n"].concat());
+        assert_eq!(by_default.end(&of_len(100)), ")");
+        assert_eq!(by_default.end(&of_len(101)), "!TrailersTooLarge");
     }
 }
 
@@ -1012,8 +1013,7 @@ fn stopped() {
         let log = after_body.parse(&post("Content-Length: 1\r\n", b"ab"));
         assert_eq!(log, "(POST / 1.1 [Content-Length=1] {a})+b");
         let log = after_body.parse(&chunked(b"0\r\n\r\nab"));
-        let rest = if setup.is_node { ")+ab" } else { r")+\r\nab" };
-        assert_eq!(log, [CHUNKED, rest].concat());
+        assert_eq!(log, [CHUNKED, ")+ab"].concat());
     }
 
     let until_eof = Setup {
@@ -1044,4 +1044,29 @@ fn responses() {
         let expected = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n");
         assert_eq!(error.response(), expected.as_bytes());
     }
+}
+
+#[test]
+fn trailers_buffer() {
+    for setup in [SERVE, NODE] {
+        let leaves_them = Setup {
+            takes_trailers: false,
+            ..setup
+        };
+        // Nothing is kept for the empty line after the last chunk.
+        let mut server = leaves_them.server();
+        leaves_them.read(&mut server, &chunked(b"1\r\na\r\n0\r\n\r\n"));
+        assert_eq!(server.log, [CHUNKED, " {a})"].concat());
+        assert_eq!(server.parser.unwrap().take_trailers().capacity(), 0);
+    }
+
+    // `Bun.serve()` has no use for the fields.
+    let leaves_them = Setup {
+        takes_trailers: false,
+        ..SERVE
+    };
+    let mut server = leaves_them.server();
+    leaves_them.read(&mut server, &chunked(b"0\r\na: b\r\n\r\n"));
+    assert_eq!(server.log, [CHUNKED, ")"].concat());
+    assert_eq!(server.parser.unwrap().take_trailers().capacity(), 0);
 }

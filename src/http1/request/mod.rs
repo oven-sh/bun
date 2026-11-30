@@ -12,7 +12,7 @@ use bun_core::strings::eql_case_insensitive_ascii_check_length as eql_ignoring_c
 pub use error::RequestError;
 use framing::{Framing, parse_content_length};
 pub use head::{Field, Request, parse_trailers};
-use head::{MAX_FIELDS, Stop};
+use head::{MAX_FIELDS, MAX_TRAILER_FIELDS, Stop, for_each_trailer};
 
 /// Room for what `max_header_size` does not count: the method, the version, colons and line ends.
 const MAX_FRAMING_LEN: u64 = (MAX_FIELDS as u64 + 2) * 4 + 64;
@@ -63,8 +63,6 @@ enum Body {
     ChunkExtension,
     ChunkSizeLf,
     ChunkData,
-    LastCr,
-    LastLf,
     Trailers,
     AfterTrailers,
     Tunnel,
@@ -122,25 +120,26 @@ impl RequestParser {
         if self.trailers.len() <= 2 {
             return Ok(());
         }
-        let fields = parse_trailers(&self.trailers, options.has_lenient_values);
-        if fields.is_empty() {
+        let (mut count, mut framing) = (0, Ok(()));
+        let is_valid = for_each_trailer(&self.trailers, options.has_lenient_values, |field| {
+            count += 1;
+            if eql_ignoring_case(field.name, b"content-length") {
+                framing = framing.and(Err(RequestError::ContentLengthInTrailers));
+            } else if eql_ignoring_case(field.name, b"transfer-encoding") {
+                framing = framing.and(Err(RequestError::InvalidTransferEncoding));
+            }
+        });
+        if !is_valid {
             return Err(RequestError::InvalidField);
         }
-        if options.max_headers_count != 0 && fields.len() > options.max_headers_count as usize {
+        let max_count = options.max_headers_count as usize;
+        if max_count != 0 && MAX_TRAILER_FIELDS.min(count) > max_count {
             return Err(RequestError::TrailersTooLarge);
         }
-        if options.has_lenient_transfer_encoding {
-            return Ok(());
+        match options.has_lenient_transfer_encoding {
+            true => Ok(()),
+            false => framing,
         }
-        fields.iter().try_for_each(|field| {
-            if eql_ignoring_case(field.name, b"content-length") {
-                Err(RequestError::ContentLengthInTrailers)
-            } else if eql_ignoring_case(field.name, b"transfer-encoding") {
-                Err(RequestError::InvalidTransferEncoding)
-            } else {
-                Ok(())
-            }
-        })
     }
 }
 
@@ -375,7 +374,7 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
         }
         loop {
             let parser = connection.parser();
-            let chunk = parser.next_chunk::<IS_NODE>(&mut rest, self.max_head_len);
+            let chunk = parser.next_chunk(&mut rest, self.max_head_len);
             if parser.extension_len > MAX_EXTENSION_LEN {
                 return Err(RequestError::ChunkExtensionsTooLarge.into());
             }
@@ -386,8 +385,11 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
                 };
             };
             let is_last = data.is_empty();
-            if IS_NODE && is_last {
+            if is_last {
                 parser.check_trailers(self.options)?;
+                if !IS_NODE {
+                    parser.trailers = Vec::new();
+                }
             }
             connection = connection
                 .on_body(data, is_last)

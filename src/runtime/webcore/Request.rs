@@ -1115,14 +1115,12 @@ impl Request {
                 }
             }
 
-            // WebIDL dictionary members: present iff the member is not undefined. A native
-            // Request or Response claimed the headers above, so that getter is not called.
+            // WebIDL dictionary members: present iff the member is not undefined.
             if !fields.contains(Fields::Headers) {
                 if let Some(headers_) =
                     value.fast_get(cx.global(), bun_jsc::BuiltinName::Headers)?
                 {
-                    // Empty headers are present too: they leave `req.headers` as `None` (the
-                    // empty list) and keep the input's headers from being copied.
+                    // Empty headers are present too: `None` is the empty list.
                     req.headers
                         .set(HeadersRef::from_init_value(cx.global(), headers_)?);
                     fields.insert(Fields::Headers);

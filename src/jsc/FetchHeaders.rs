@@ -138,8 +138,7 @@ impl HeadersRef {
         })
     }
 
-    /// The `headers` member of a `RequestInit` or `ResponseInit`: a copy of a `Headers`
-    /// object, or a conversion of any other `HeadersInit`. Empty headers give `None`.
+    /// Converts the `headers` member of a `RequestInit` or `ResponseInit`. Empty headers give `None`.
     pub fn from_init_value(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Self>> {
         if let Some(orig) = FetchHeaders::cast(value) {
             // `orig` is a live `WebCore::FetchHeaders*` borrowed from JS; `FetchHeaders` is an opaque ZST FFI handle (S008) — safe deref.

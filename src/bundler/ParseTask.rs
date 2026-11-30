@@ -416,21 +416,47 @@ export var __require = /* @__PURE__ */ (x =>
 // a `<link rel=modulepreload>` for every chunk it statically imports, so the
 // whole graph downloads in parallel instead of one module depth per round trip.
 //
-// A node that is a bare path is a style sheet: a chunk that an `import()`
-// loads lists the sheets it needs, and each gets a `<link rel=stylesheet>`
-// the first time. Such an `import()` passes itself as `load`: `__preload`
-// calls it when those links have loaded, and rejects if one fails (the next
-// `import()` links that sheet again). `__chunkSeen` holds the promise of a
-// sheet that a `load` waits for. An index `~i` in the entry's node says that
-// the page's own sheet already holds sheet `i`.
+// `__preloadCss` / `__chunksCss` are the two for a bundle that has style sheets
+// (`LinkerContext::load` picks). There, a node that is a bare path is a style
+// sheet: a chunk that an `import()` loads lists the sheets it needs, and each
+// gets a `<link rel=stylesheet>` the first time. Such an `import()` passes
+// itself as `load`: `__preloadCss` calls it when those links have loaded, and
+// rejects if one fails (the next `import()` links that sheet again).
+// `__chunkSeen` holds the promise of a sheet that a `load` waits for. An index
+// `~i` in the entry's node says that the page's own sheet already holds sheet `i`.
 //
 // An `import()` can run before the entry chunk's body registers the graph (at
-// the top level of a chunk the entry imports): `__chunks` preloads it then. If
-// it loaded an entry point, that entry's own graph must not answer for it: the
-// page is not that entry's page.
+// the top level of a chunk the entry imports): `__chunksCss` preloads it then.
+// If it loaded an entry point, that entry's own graph must not answer for it:
+// the page is not that entry's page.
 // Globals go through `globalThis` so bundling does not reserve their names.
 const RUNTIME_PRELOAD_BROWSER: &str = "
-var __chunkGraphs, __chunkSeen, __chunkNonce, __chunkLater;
+var __chunkGraphs, __chunkSeen, __chunkNonce;
+export var __preload = (id, seenOnly) => {
+  for (var [base, graph, ids] of __chunkGraphs || [])
+    for (var stack = [id], g = globalThis, d = g.document, head, j, node, k, link; (j = stack.pop()); )
+      if (!__chunkSeen[j] && (node = graph[j])) {
+        __chunkSeen[j] = 1;
+        for (k = 1; k < node.length; k++) stack.push(ids[node[k]]);
+        if (!seenOnly && j !== id && (head = d && d.head)) {
+          if (__chunkNonce === void 0)
+            __chunkNonce = ((k = d.querySelector('meta[property=csp-nonce]')) && (k.nonce || k.getAttribute('nonce'))) || '';
+          link = d.createElement('link');
+          link.rel = 'modulepreload';
+          link.crossOrigin = '';
+          if (__chunkNonce) link.nonce = __chunkNonce;
+          link.href = new g.URL(node[0], base);
+          head.appendChild(link);
+        }
+      }
+};
+export var __chunks = (base, ids, nodes, entry) => {
+  for (var graph = {}, i = 0; i < ids.length; i++) graph[ids[i]] = nodes[i];
+  (__chunkGraphs ||= []).push([base, graph, ids]);
+  __chunkSeen ||= {};
+  __preload(ids[entry], 1);
+};
+var __chunkLater;
 var __chunkLoaded = (g, link, id) =>
   new g.Promise((resolve, reject) => {
     link.onload = resolve;
@@ -439,7 +465,7 @@ var __chunkLoaded = (g, link, id) =>
       reject(new g.Error('Failed to load ' + link.href));
     };
   });
-export var __preload = (id, seenOnly, load) => {
+export var __preloadCss = (id, seenOnly, load) => {
   var g = globalThis, d = g.document, wait = [], known, stack, head, j, node, k, link, css;
   for (var [base, graph, ids] of __chunkGraphs || [])
     for (stack = [id], known ||= graph[id]; (j = stack.pop()); )
@@ -469,13 +495,13 @@ export var __preload = (id, seenOnly, load) => {
   known || (__chunkLater ||= new g.Set()).add(id);
   return load && (wait.length ? g.Promise.all(wait).then(load) : load());
 };
-export var __chunks = (base, ids, nodes, entry) => {
+export var __chunksCss = (base, ids, nodes, entry) => {
   for (var graph = {}, i = 0; i < ids.length; i++) graph[ids[i]] = nodes[i];
   (__chunkGraphs ||= []).push([base, graph, ids]);
   __chunkSeen ||= {};
   if (__chunkLater && __chunkLater.has(ids[entry])) delete graph[ids[entry]];
-  else __preload(ids[entry], 1);
-  for (i of [...(__chunkLater || [])]) __chunkLater.delete(i), __preload(i);
+  else __preloadCss(ids[entry], 1);
+  for (i of [...(__chunkLater || [])]) __chunkLater.delete(i), __preloadCss(i);
 };
 ";
 

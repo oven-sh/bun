@@ -4403,6 +4403,8 @@ describe("bundler", () => {
       const entry = api.readFile("/out/entry.js");
       expect(entry).toMatch(/^__chunks\(import\.meta\.url,\s*\[/m);
       expect(entry.match(/__preload\("(\w+)"\), import\("\.\/[^"]+-\1\.js"\)/g)).toHaveLength(8);
+      // the helper that links style sheets is for bundles that have style sheets
+      expect(entry).not.toMatch(/stylesheet|__preloadCss|__chunksCss/);
       // one chunk per aK: the chain really is 6 deep
       for (let i = 1; i < 6; i++) {
         expect(api.readFile("/out/" + chunkContaining(api, `"a${i}"`))).not.toContain(`"a${i + 1}"`);
@@ -4772,10 +4774,11 @@ describe("bundler", () => {
     },
     run: { file: "/test.js", stdout: `["abc123"]` },
   });
-  // Browser ESM: `__preload` also links the style sheets of the chunk that a
-  // split `import()` loads, so the entry point's sheet holds only what the
-  // entry point imports statically. Each sheet prints as the class names in it
-  // (a CSS module's without the hash). A link loads in the next microtask.
+  // Browser ESM, in a bundle with style sheets: `__preloadCss` also links the
+  // style sheets of the chunk that a split `import()` loads, so the entry
+  // point's sheet holds only what the entry point imports statically. Each
+  // sheet prints as the class names in it (a CSS module's without the hash).
+  // A link loads in the next microtask.
   const lazyCssShim = /* js */ `
     const { readFileSync } = await import("node:fs");
     globalThis.links = [];
@@ -5395,8 +5398,8 @@ describe("bundler", () => {
     },
     onAfterBundle(api) {
       const entry = api.readFile("/out/entry.js");
-      expect(entry).toMatch(/__preload\("(\w+)", 0, \(\) => import\("\.\/styled-\1\.js"\)\)/);
-      expect(entry).toMatch(/\(__preload\("(\w+)"\), import\("\.\/plain-\1\.js"\)\)/);
+      expect(entry).toMatch(/__preloadCss\("(\w+)", 0, \(\) => import\("\.\/styled-\1\.js"\)\)/);
+      expect(entry).toMatch(/\(__preloadCss\("(\w+)"\), import\("\.\/plain-\1\.js"\)\)/);
     },
     run: [
       { file: "/test.js", stdout: `styled styled ["plain.js","sheets: 1","styled.js"]` },

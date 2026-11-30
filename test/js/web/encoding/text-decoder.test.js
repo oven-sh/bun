@@ -1152,6 +1152,40 @@ describe("UTF-8 without a code point above U+00FF becomes an 8-bit string", () =
     }
   });
 
+  // Runs of eight ASCII bytes are copied at once, so each place in such a run counts.
+  it("a short text with a byte that is not ASCII at any place", () => {
+    const fatal = new TextDecoder("utf-8", { fatal: true });
+    const ascii = "abcdefghijklmnop";
+    for (let before = 0; before <= ascii.length; before++) {
+      const start = "é" + ascii.slice(0, before);
+      const text = start + "é" + ascii;
+      const streaming = new TextDecoder().decode(utf8(text), { stream: true });
+      for (const valid of [Buffer.from(text).toString(), fatal.decode(utf8(text)), streaming]) {
+        expect(valid).toBeLatin1String();
+        expect(valid).toBe(text);
+      }
+      const wide = start + "Ā" + ascii;
+      expect(Buffer.from(wide).toString()).toBe(wide);
+      expect(fatal.decode(utf8(wide))).toBe(wide);
+      for (const [invalid, replaced] of [
+        [[0xc2], "\ufffd"],
+        [[0xc3], "\ufffd"],
+        [[0xc4], "\ufffd"],
+        [[0xff], "\ufffd"],
+        // A continuation byte does not make these a sequence.
+        [[0x80, 0x80], "\ufffd\ufffd"],
+        [[0xbf, 0x80], "\ufffd\ufffd"],
+        [[0xc0, 0x80], "\ufffd\ufffd"],
+        [[0xc1, 0xbf], "\ufffd\ufffd"],
+      ]) {
+        const bytes = Uint8Array.from([...utf8(start), ...invalid, ...utf8(ascii)]);
+        expect(Buffer.from(bytes).toString()).toBe(start + replaced + ascii);
+        expect(new TextDecoder().decode(bytes)).toBe(start + replaced + ascii);
+        expect(() => fatal.decode(bytes)).toThrow(TypeError);
+      }
+    }
+  });
+
   it("a chunk that ends in a lead byte behind only ASCII", () => {
     const decoder = new TextDecoder();
     const first = decoder.decode(Uint8Array.of(0x61, 0x62, 0xc3), { stream: true });

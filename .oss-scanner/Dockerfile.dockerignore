@@ -1,0 +1,5 @@
+# Used in place of the repository's .dockerignore, which leaves out .git and test fixtures that are checked in.
+/build
+/node_modules
+/test/node_modules
+/vendor

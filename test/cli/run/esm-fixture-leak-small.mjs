@@ -1,9 +1,11 @@
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const dest = require.resolve("./leak-fixture-small-ast.js");
-// ASAN's quarantine retains freed allocations (default 256 MB) so RSS deltas
-// run far higher under bun-asan; widen the threshold to avoid false positives.
+// An import takes about 0.3 ms on the x64-asan CI agents: 100,000 imports are half of the test's 60 s there, and all
+// of it on an agent twice as slow. The test runs this file without ASAN's quarantine (with it the reading is 200 MB).
+// The reading is then 32 MB from 20,000 imports on, and 72 MB when each of 40,000 imports leaks 768 bytes.
 const isASAN = process.execPath.includes("bun-asan");
+const count = isASAN ? 40000 : 100000;
 const rss = process.memoryUsage.rss;
 
 if (typeof Bun !== "undefined") Bun.gc(true);
@@ -14,7 +16,7 @@ for (let i = 0; i < 5; i++) {
 if (typeof Bun !== "undefined") Bun.gc(true);
 const baseline = rss();
 
-for (let i = 0; i < 100000; i++) {
+for (let i = 0; i < count; i++) {
   delete require.cache[dest];
   await import(dest);
 }
@@ -24,6 +26,8 @@ setTimeout(() => {
   let diff = rss() - baseline;
   diff = (diff / 1024 / 1024) | 0;
   console.log({ leaked: diff + " MB" });
+  // The test shows stderr, so the reading of a run that passes is in its log.
+  console.error("esm-fixture-leak-small.mjs:", diff, "MB after", count, "imports");
   // This test seems to be more flaky on slow filesystems.
   // This used to be 40 MB, but the original version of Bun which this triggered on would reach 120 MB
   // so we can increase it to 100 and still catch the leak.
@@ -36,7 +40,7 @@ setTimeout(() => {
   // {
   //   leaked: "38 MB",
   // }
-  if (diff >= (isASAN ? 500 : 100)) {
+  if (diff >= (isASAN ? 64 : 100)) {
     console.log("\n--fail--\n");
     process.exit(1);
   } else {

@@ -386,6 +386,9 @@ describe("fs.watch", () => {
       let files = 0;
       let awaited: string | undefined;
       let onAwaited = () => {};
+      // `settle` runs inside listeners, where a throw reaches no test: `delivered` rejects instead.
+      const failed = Promise.withResolvers<never>();
+      failed.promise.catch(() => {});
       const watcher = fs.watch(dir, (_event, filename) => {
         if (filename === awaited) onAwaited();
       });
@@ -396,7 +399,7 @@ describe("fs.watch", () => {
           const before = Atomics.load(seen, 0);
           touch(path.join(dir, `sentinel-${files++}`));
           if (Atomics.wait(seen, 0, before, 30_000) === "timed-out") {
-            throw new Error("the worker did not get the event for the sentinel");
+            failed.reject(new Error("the worker did not get the event for the sentinel"));
           }
         },
         /** Resolves once the listeners of this thread got every event for the records written so far. */
@@ -405,7 +408,7 @@ describe("fs.watch", () => {
           awaited = `end-${files++}`;
           onAwaited = resolve;
           touch(path.join(dir, awaited));
-          return promise;
+          return Promise.race([promise, failed.promise]);
         },
         async close() {
           watcher.close();
@@ -649,6 +652,9 @@ describe("fs.watch", () => {
         using dir = tempDir("fs-promises-watch-repeat", { "t": "", "u": "" });
         const p = (name: string) => path.join(String(dir), name);
         const iterator = fs.promises.watch(String(dir), { encoding })[Symbol.asyncIterator]();
+        // The queue must not go through a method that a script can replace.
+        const equals = Buffer.prototype.equals;
+        Buffer.prototype.equals = () => false;
         try {
           // The listener of the iterator gets each event before the next write.
           for (const name of ["t", "t", "u"]) {
@@ -658,6 +664,7 @@ describe("fs.watch", () => {
           const given = [await iterator.next(), await iterator.next()];
           expect(given.map(result => String(result.value?.filename))).toEqual(["t", "u"]);
         } finally {
+          Buffer.prototype.equals = equals;
           await iterator.return?.();
         }
       },

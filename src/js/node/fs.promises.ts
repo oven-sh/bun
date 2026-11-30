@@ -27,6 +27,7 @@ const kTransfer = Symbol("kTransfer");
 const kTransferList = Symbol("kTransferList");
 const kDeserialize = Symbol("kDeserialize");
 const kEmptyObject = ObjectFreeze(Object.create(null));
+const BufferPrototypeEquals = Buffer.prototype.equals;
 const kFlag = Symbol("kFlag");
 const kLocked = Symbol("kLocked");
 const kCloseSync = Symbol("kCloseSync");
@@ -100,7 +101,7 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
         if (
           typeof filename === "string"
             ? filename === queuedChange
-            : typeof queuedChange !== "string" && filename.equals(queuedChange)
+            : typeof queuedChange !== "string" && BufferPrototypeEquals.$call(filename, queuedChange)
         ) {
           return;
         }

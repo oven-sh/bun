@@ -55,11 +55,7 @@ async function checkBuildOutput(dir: string) {
   expect(files.some(f => f.endsWith(".css"))).toBe(true);
 }
 
-// The registry of the build cases. They must not take their versions from registry.npmjs.org: npm lists a new version
-// some minutes before it serves the tarball, and an install that resolves in those minutes fails with a 404.
-// pinned-packages.json is what npm answered for each package that the cases install, with only the versions that an
-// install took on the day that pin-packages.ts wrote it. It has no tarball URLs, so bun asks this registry for
-// `<name>/-/<file>.tgz`, and the registry redirects that request to npm.
+// npm lists a version before it serves the tarball, so these are pinned: https://github.com/oven-sh/bun/pull/49757
 const pinnedPackages: Record<string, object> = JSON.parse(
   readFileSync(path.join(import.meta.dir, "pinned-packages.json"), "utf8"),
 );
@@ -73,14 +69,11 @@ const pinnedRegistry = Bun.serve({
       : new Response(null, { status: 404 });
   },
 });
-// For a build case whose `bun create` ends before its server is up. When the cause is a package or a range that
-// `bun create` installs now and the registry does not have, bun's own message names neither file.
 function withPinnedHint(error: Error): never {
   error.message += "\n\nIf bun asked for a package or a range that pinned-packages.json lacks, run pin-packages.ts.";
   throw error;
 }
-// The four cases have one cache, and it is not the user's: bun's cache keeps the packages of each registry URL
-// apart, and this URL has another port in every run.
+// bun's cache keeps the packages of each registry URL apart, and this URL has a new port in every run.
 const pinnedCache = tempDir("create-jsx-cache", {});
 const pinnedEnv = { BUN_CONFIG_REGISTRY: pinnedRegistry.url.href, BUN_INSTALL_CACHE_DIR: String(pinnedCache) };
 afterAll(() => {

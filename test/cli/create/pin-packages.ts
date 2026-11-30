@@ -1,14 +1,7 @@
-// Writes pinned-packages.json, the registry of the build cases in create-jsx.test.ts: what registry.npmjs.org answers
-// today for each package that those cases install, with only the versions that an install takes today.
-//
-//   bun test/cli/create/pin-packages.ts
-//
-// When `bun create` installs another package or another range, give `installed` the same change and run this file.
-// Then run the test: it downloads every pinned tarball.
+// Writes pinned-packages.json for the build cases of create-jsx.test.ts: `bun test/cli/create/pin-packages.ts`.
 import { join } from "node:path";
 
-// What `bun create` passes to its two installs (src/runtime/cli/create/SourceFileProjectGenerator.rs) for
-// ./react-spa-no-tailwind/index.jsx and for ./tailwind.tsx.
+// A copy of what src/runtime/cli/create/SourceFileProjectGenerator.rs installs for the two projects of those cases.
 const installed = [
   "classnames",
   "tailwindcss",
@@ -36,7 +29,6 @@ interface Packument {
 }
 
 const packuments = new Map<string, Packument>();
-// For each package, the versions to keep and the tags that a range named.
 const pinned = new Map<string, { versions: Set<string>; tags: Record<string, string> }>();
 
 async function packument(name: string) {
@@ -51,9 +43,7 @@ async function packument(name: string) {
   return found;
 }
 
-// The version that an install takes for `range`: the one that a tag names, else `latest` when it is in the range,
-// else the newest one in the range. `*` is the range of a spec without one, and `latest` is in it as a prerelease
-// too. A deprecated version counts only when every version in the range is deprecated.
+// The version that an install takes: `find_best_version` and `find_any_version` in src/install/npm.rs.
 function choose({ "dist-tags": tags, versions }: Packument, range: string): string | undefined {
   if (tags[range] !== undefined) return tags[range];
   const inRange = Object.keys(versions)
@@ -65,7 +55,6 @@ function choose({ "dist-tags": tags, versions }: Packument, range: string): stri
   return latestIsInRange && !versions[tags.latest].deprecated ? tags.latest : (current[0] ?? inRange[0]);
 }
 
-// Pins the version that an install takes for `range`, and what that version needs.
 async function pin(name: string, range: string) {
   const found = await packument(name);
   const version = choose(found, range);
@@ -100,10 +89,7 @@ for (const name of [...pinned.keys()].sort()) {
     "dist-tags": { latest: versions.at(-1), ...pinned.get(name)!.tags },
     versions: Object.fromEntries(
       versions.map(version => {
-        // An install of the package does not read its `devDependencies`. Of `dist` only the hash stays. bun.lock
-        // leaves out the URL of a tarball at registry.npmjs.org, and the install that loads it builds the URL from
-        // its own registry. So the registry of the test has to answer `<name>/-/<file>.tgz` in any case. It
-        // redirects to registry.npmjs.org, and an install that finds no URL here asks it too.
+        // Without `dist.tarball` an install asks its own registry for the tarball. That of the test redirects to npm.
         const { devDependencies, dist, ...rest } = packuments.get(name)!.versions[version];
         return [version, { ...rest, dist: { integrity: dist.integrity } }];
       }),

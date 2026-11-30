@@ -6127,7 +6127,7 @@ void BunPlugin::OnLoad::forgetBodyMock(size_t index)
     auto count = modulesWithBodyMocks.find(mock.module);
     if (!--count->value)
         modulesWithBodyMocks.remove(count);
-    mock = { };
+    mock = {};
     ++forgottenBodyMockCount;
 }
 

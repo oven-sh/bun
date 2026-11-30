@@ -119,6 +119,18 @@ const jsFixtures = [
   "dfg-exception-try-catch-in-constructor-with-inlined-throw.js",
   "dfg-call-class-constructor.js",
   "dfg-osr-entry-should-not-use-callframe-argument.js",
+  "dfg-get-by-val-constant-symbol-key.js",
+  // Comparison
+  "loose-equality-boolean-fast-path.js",
+  "loose-equality-boolean-literal.js",
+  "relational-compare-to-primitive-order.js",
+  "relational-compare-to-primitive-strings.js",
+  // Keyed access
+  "get-by-val-megamorphic-string-base.js",
+  "array-profile-hole-store-that-converts-indexing-type.js",
+  // Bytecode
+  "bytecode-basic-block-successors.js",
+  "bytecode-basic-block-successors-many-blocks.js",
   // Allocation sinking / OSR / LICM
   "varargs-inlined-simple-exit.js",
   "loop-unrolling.js",

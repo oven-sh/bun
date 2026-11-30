@@ -1948,6 +1948,12 @@
     "aot/the-requirer-of-a-file-that-was-released.test.ts",
     "aot/what-a-mock-of-a-preload-is-linked-to-is-told-where-a-test-file-mocks-again.test.ts",
     "aot/what-a-preload-loaded-below-a-mocked-module-is-named-where-a-test-file-mocks-again.test.ts",
-    "aot/what-a-preload-ran-is-the-original-of-its-hooks-mock-in-the-next-test-file.test.ts"
+    "aot/what-a-preload-ran-is-the-original-of-its-hooks-mock-in-the-next-test-file.test.ts",
+    "aot/a-file-above-the-kept-original-of-a-mock-is-told.test.ts",
+    "aot/a-file-that-a-hook-ran-behind-a-mock-is-kept-where-the-test-file-asked-first.test.ts",
+    "aot/a-require-beside-a-mock-runs-a-file-that-was-let-go.test.ts",
+    "aot/the-main-module-after-an-entry-of-require-cache.test.ts",
+    "aot/the-main-module-of-a-run-of-commonjs-test-files.test.ts",
+    "aot/the-parent-of-a-restored-module.test.ts"
   ]
 }

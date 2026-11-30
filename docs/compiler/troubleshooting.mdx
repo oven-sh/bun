@@ -25,7 +25,7 @@ error: TS2322: Type 'string' is not assignable to type 'number'.
 
 `bun run` never checks your types, so a project can carry type errors for years. [`bun compile` relies on them](/compiler/aot#type-errors-stop-the-build).
 
-`bun check --aot ./port.ts` lists every error the build would report, and builds nothing. Fix them, or put `// @ts-expect-error` above a line that you can't fix yet. `"noCheck": true` in `tsconfig.json` turns all of them off, as it does for `tsc`.
+`bun check --aot ./port.ts` lists every error the build would report, and builds nothing. If another error stops the build before all types are checked, a note [says how many files are left](/runtime/check#bun-compile). Fix them, or put `// @ts-expect-error` above a line that you can't fix yet. `"noCheck": true` in `tsconfig.json` turns all of them off, as it does for `tsc`.
 
 The errors are TypeScript 7's, whichever version of `typescript` you have installed. [Coming from TypeScript 5](/runtime/check#coming-from-typescript-5) lists what changed.
 

@@ -6479,6 +6479,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             JSC::AOT::didRequireOwnOriginal(globalObject, *loaded.compiledModule);
         bool wasOriginalRunForStatement = JSC::AOT::wasOriginalRunForStatement(globalObject, *loaded.compiledModule);
         isPreviousMockKeyEmpty = JSC::AOT::tryEvictRequirerOfOriginal(globalObject, *loaded.compiledModule);
+        RETURN_IF_EXCEPTION(scope, {});
         if (isPreviousMockKeyEmpty && wasOriginalRunForStatement) {
             previous->earlyOriginalLoad.clear();
             evictModulesAndTheirImporters(globalObject, Vector<String> { originalModuleKey(specifier) });

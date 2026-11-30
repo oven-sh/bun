@@ -766,7 +766,6 @@ fn auto_tick(vm: &VirtualMachine) {
     // ── addons' uv_idle_t / uv_prepare_t ────────────────────────────────
     // Run them before reading `has_pending_immediate` because their callbacks can queue work.
     let uv_idle_started = state.uv_loop.before_poll(vm);
-    let timer_epoch = state.timer.epoch();
 
     // Call `ctx.timer.getTimeout(..)` ONLY inside
     // `if (loop.isActive())` — `get_timeout` has side effects (pops + fires
@@ -810,7 +809,7 @@ fn auto_tick(vm: &VirtualMachine) {
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
-    state.timer.drain_timers(vm, timer_epoch);
+    state.timer.drain_timers(vm);
 
     vm.on_after_event_loop();
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
@@ -851,7 +850,6 @@ fn auto_tick_active(vm: &VirtualMachine) {
     state.timer.update_date_header_timer_if_necessary(loop_, vm);
 
     let uv_idle_started = state.uv_loop.before_poll(vm);
-    let timer_epoch = state.timer.epoch();
 
     {
         let has_pending_immediate = has_yielded_tasks
@@ -882,7 +880,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     }
 
     state.uv_loop.after_poll(vm);
-    state.timer.drain_timers(vm, timer_epoch);
+    state.timer.drain_timers(vm);
 
     vm.on_after_event_loop();
 }

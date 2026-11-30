@@ -135,6 +135,7 @@ impl Channel {
                 return false;
             };
             pipe.enable_read_ahead();
+            // As on POSIX: the link is no work of the tests, and the worker holds the loop itself while it waits for a command.
             pipe.update_ref(false);
             vm.rare_data().has_test_coordinator_pipe.set(true);
             // `pipe` closes it.

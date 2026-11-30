@@ -947,10 +947,6 @@ impl EventLoop {
         !self.has_pending_tasks() && self.immediate_task_count() == 0
     }
 
-    pub fn is_idle(&self) -> bool {
-        self.is_drained() && !self.has_yield_tasks()
-    }
-
     /// Note (§Dispatch): `task` is an erased
     /// `*mut bun_runtime::timer::ImmediateObject` — see [`RunImmediateFn`].
     pub fn enqueue_immediate_task(&self, task: *mut ()) {

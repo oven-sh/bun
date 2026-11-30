@@ -1,7 +1,7 @@
 import { spawnSync } from "bun";
-import { timerInternals } from "bun:internal-for-testing";
+import { getEventLoopStats, timerInternals } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -13,6 +13,9 @@ import {
   tempDirWithFiles,
   withoutAsanQuarantine,
 } from "harness";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { connect, createServer } from "node:net";
 import path from "node:path";
 
 it("setTimeout", async () => {
@@ -1001,12 +1004,53 @@ it("timer heap clock is monotonic, not wall-clock", () => {
 
 describe("a delay of 0", () => {
   it("does not wait for Node's minimum of 1 ms in bun test", async () => {
-    let fired = false;
-    const timer = setTimeout(() => (fired = true), 350);
-    // With the minimum these take 400 ms or more.
-    for (let i = 0; i < 400; i++) await new Promise(resolve => setTimeout(resolve, 0));
-    clearTimeout(timer);
-    expect(fired).toBe(false);
+    // The fastest, not the sum: a busy machine stretches some of them, and the minimum stretches all of them.
+    let fastest = Infinity;
+    for (let i = 0; i < 100; i++) {
+      const start = performance.now();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      fastest = Math.min(fastest, performance.now() - start);
+    }
+    expect(fastest).toBeLessThan(1);
+  });
+
+  // Tests start a request or a write, wait for a few delays of 0, and expect it to have ended by then.
+  it.each([
+    [
+      "a listening server",
+      async () => {
+        const server = createServer().listen(0, "127.0.0.1");
+        await once(server, "listening");
+        return () => once(server.close(), "close");
+      },
+    ],
+    [
+      "a request",
+      async () => {
+        const server = Bun.serve({ port: 0, fetch: () => new Promise(() => {}) });
+        const controller = new AbortController();
+        fetch(server.url, { signal: controller.signal }).catch(() => {});
+        return () => (controller.abort(), server.stop(true));
+      },
+    ],
+    [
+      "a child process",
+      async () => {
+        const child = spawn(bunExe(), ["-e", "process.stdin.resume()"], {
+          env: bunEnv,
+          stdio: ["pipe", "ignore", "ignore"],
+        });
+        await once(child, "spawn");
+        return () => (child.kill(), once(child, "exit"));
+      },
+    ],
+  ])("waits for Node's minimum of 1 ms while %s keeps the event loop alive", async (_, start) => {
+    const stop = await start();
+    const begin = performance.now();
+    for (let i = 0; i < 50; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    const elapsed = performance.now() - begin;
+    await stop();
+    expect(elapsed).toBeGreaterThanOrEqual(49);
   });
 
   it("still lets what was queued before it run first", async () => {
@@ -1027,70 +1071,110 @@ describe("a delay of 0", () => {
     expect(seen).toEqual(["message", "immediate", "timer"]);
   });
 
-  describe.each(["an immediate", "a socket callback"])("set in %s", origin => {
-    const rounds = 20;
-
-    // `run` gets a function that says whether 1 ms has passed. From then on the timer is due like any other.
-    async function repeat(run) {
-      let onData;
-      using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: () => onData() } });
-      using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
-      const enter = origin === "an immediate" ? setImmediate : callback => ((onData = callback), client.write("x"));
-      const orders = [];
-      for (let i = 0; i < rounds; i++) {
-        const order = await new Promise(resolve =>
-          enter(() => {
-            const start = performance.now();
-            resolve(run(() => performance.now() - start >= 0.9));
-          }),
+  // React's scheduler works in immediates, and Testing Library awaits a delay of 0 to let it finish.
+  it.each([
+    ["an immediate", run => void setImmediate(run)],
+    [
+      "a socket's callback",
+      run => {
+        const server = createServer(socket => socket.end("x")).listen(0, "127.0.0.1", () =>
+          connect(server.address().port, "127.0.0.1").once("data", run),
         );
-        if (order) orders.push(order);
-      }
-      return orders;
+        return () => server.close();
+      },
+    ],
+    ["a child process's exit", run => void spawn(bunExe(), ["--version"], { env: bunEnv }).once("exit", run)],
+  ])("set in %s, it still lets what was queued before it run first", async (_, from) => {
+    const seen = [];
+    const { port1, port2 } = new MessageChannel();
+    const { promise, resolve } = Promise.withResolvers();
+    const see = name => seen.push(name) === 3 && resolve();
+    let waited;
+    port1.onmessage = () => see("message");
+    const close = from(() => {
+      port2.postMessage(0);
+      setImmediate(see, "immediate");
+      const start = performance.now();
+      setTimeout(() => {
+        waited = performance.now() - start;
+        see("timer");
+      }, 0);
+    });
+    await promise;
+    port1.close();
+    close?.();
+    // After its 1 ms the timer is due, as in Node. A slow machine may take that long to get to the timers.
+    if (waited < 1) expect(seen).toEqual(["message", "immediate", "timer"]);
+    else expect(seen.toSorted()).toEqual(["immediate", "message", "timer"]);
+  });
+
+  it("set in an immediate, it does not wait", async () => {
+    let fastest = Infinity;
+    for (let i = 0; i < 100; i++) {
+      const start = await new Promise(resolve => setImmediate(() => setTimeout(resolve, 0, performance.now())));
+      fastest = Math.min(fastest, performance.now() - start);
     }
+    expect(fastest).toBeLessThan(1);
+  });
 
-    it.each(["an immediate", "a message"])("does not run early while %s is queued", async queued => {
-      const { port1, port2 } = new MessageChannel();
-      using _ = { [Symbol.dispose]: () => port1.close() };
-      const enqueue =
-        queued === "an immediate" ? setImmediate : callback => ((port1.onmessage = callback), port2.postMessage(0));
-      const orders = await repeat(async isDue => {
-        let ran = false;
-        const other = new Promise(resolve => enqueue(() => resolve((ran = true))));
-        const timer = new Promise(resolve => setTimeout(() => resolve(!ran && !isDue() && "timer first"), 0));
-        return (await Promise.all([timer, other]))[0];
-      });
-      expect(orders).toEqual([]);
-    });
+  it("set in an immediate, it does not wait, and still runs after the next immediate", async () => {
+    const orders = new Set();
+    let fastest = Infinity;
+    for (let i = 0; i < 100; i++) {
+      await new Promise(resolve =>
+        setImmediate(() => {
+          const order = [];
+          const see = name => order.push(name) === 2 && (orders.add(order.join(" < ")), resolve());
+          const start = performance.now();
+          setTimeout(() => {
+            const waited = performance.now() - start;
+            fastest = Math.min(fastest, waited);
+            see(waited < 1 ? "timer" : "due timer");
+          }, 0);
+          setImmediate(see, "immediate");
+        }),
+      );
+    }
+    // After its 1 ms the timer is due, on a slow machine also before the immediate.
+    expect(orders).not.toContain("timer < immediate");
+    expect(fastest).toBeLessThan(1);
+  });
 
-    // In these two, a timer of the runtime that is due within the same millisecond holds it back now and then.
-    it("runs with the timers that were set with it", async () => {
-      const orders = await repeat(async isDue => {
-        const { promise: immediate, resolve: onImmediate } = Promise.withResolvers();
-        let ran = false;
-        let wasDue;
-        setTimeout(() => {
-          wasDue = isDue();
-          setImmediate(() => onImmediate((ran = true)));
-        }, 0);
-        const timer = new Promise(resolve => setTimeout(() => resolve(ran && !wasDue && "immediate first"), 0));
-        return (await Promise.all([timer, immediate]))[0];
-      });
-      expect(orders.length).toBeLessThan(rounds / 2);
-    });
+  it("runs with the timers that were set with it, before an immediate that the first of them queues", async () => {
+    const seen = [];
+    const { promise, resolve } = Promise.withResolvers();
+    setTimeout(() => {
+      seen.push("first");
+      setTimeout(() => (seen.push("set by the first"), resolve()), 0);
+      setImmediate(() => seen.push("immediate"));
+    }, 0);
+    setTimeout(() => seen.push("second"), 0);
+    setTimeout(() => seen.push("third"), 0);
+    await promise;
+    expect(seen).toEqual(["first", "second", "third", "immediate", "set by the first"]);
+  });
 
-    it("runs in the turn that an async step of the fake timers waits for", async () => {
-      const orders = await repeat(async () => {
-        let ran = false;
-        vi.useFakeTimers({ toFake: ["Date"] });
-        using _ = { [Symbol.dispose]: () => vi.useRealTimers() };
-        setImmediate(() => setImmediate(() => {}));
-        setTimeout(() => (ran = true), 0);
-        await vi.advanceTimersByTimeAsync(0);
-        return !ran && "step first";
-      });
-      expect(orders.length).toBeLessThan(rounds / 2);
-    });
+  it("sleeps until the deadline that _idleStart has moved", async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    const begin = performance.now();
+    const before = getEventLoopStats().iteration;
+    setTimeout(resolve, 0)._idleStart += 20;
+    await promise;
+    // `_idleStart` is in whole milliseconds. A loop that polls for the deadline turns thousands of times.
+    expect(performance.now() - begin).toBeGreaterThanOrEqual(19);
+    expect(getEventLoopStats().iteration - before).toBeLessThan(50);
+  });
+
+  it("runs with the timer whose _idleStart it was given, as Next.js groups timers", async () => {
+    const seen = [];
+    const { promise, resolve } = Promise.withResolvers();
+    const first = setTimeout(() => {
+      seen.push("first");
+      setImmediate(() => (seen.push("immediate"), resolve()));
+    }, 0);
+    setTimeout(() => seen.push("second"), 0)._idleStart = first._idleStart;
+    await promise;
+    expect(seen).toEqual(["first", "second", "immediate"]);
   });
 
   it("keeps its place among the timers, as in Node", async () => {

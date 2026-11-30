@@ -7,7 +7,7 @@ use bun_io::heap::HeapNode as _;
 use bun_jsc::JsCell;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
-use core::cell::{Cell, LazyCell, UnsafeCell};
+use core::cell::{Cell, UnsafeCell};
 use std::rc::Rc;
 
 pub(crate) use bun_event_loop::EventLoopTimer::{
@@ -273,9 +273,11 @@ pub(crate) mod wtf_timer;
 pub(crate) use wtf_timer::WTFTimer;
 
 struct Drain {
-    /// Not read while the heap is empty.
-    now: Option<Timespec>,
+    /// The clock is not read while the heap is empty.
+    started: Option<Timespec>,
+    now: Timespec,
     epoch: u32,
+    is_idle: bool,
     is_past_delay: bool,
 }
 
@@ -523,7 +525,7 @@ impl All {
         // Real clock: both heaps hold opt-out-of-fake-timers nodes armed in
         // real-time units; the mocked clock made internal pacing spin on re-arm.
         let now = *maybe_now.get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime));
-        if next.greater(&now) && !self.is_due_when_idle() {
+        if next.greater(&now) && !(self.is_due_when_idle() && self.is_idle(vm)) {
             *spec = next.duration(&now);
             if let Some(us) = quic_next_tick_us {
                 if us >= 0 {
@@ -546,6 +548,14 @@ impl All {
         }
     }
 
+    /// Whether the event loop would only sleep until the next timer: nothing is queued, and nothing but timers and immediates
+    /// keeps it alive. A read, a request or a child process that is under way may well end within 1 ms, and tests count on that.
+    fn is_idle(&self, vm: &VirtualMachine) -> bool {
+        let own = u32::from(self.active_timer_count.get() > 0)
+            + u32::from(self.immediate_ref_count.get() > 0);
+        !vm.has_queued_work() && vm.uws_loop().active_count() <= own
+    }
+
     /// Whether the first timer does not wait for its deadline. See `EventLoopTimer::is_due_when_idle`.
     fn is_due_when_idle(&self) -> bool {
         self.timers.peek().is_some_and(|first| {
@@ -555,25 +565,33 @@ impl All {
     }
 
     /// Pop the next due timer.
-    fn next(
-        &self,
-        drain: &mut Drain,
-        is_due_early: impl Fn(&EventLoopTimer) -> bool,
-    ) -> Option<*mut EventLoopTimer> {
+    fn next(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
-        // Real clock: this heap is the opt-out-of-fake-timers set.
-        let now = (drain.now).get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime));
-        if first.next.get().greater(now) && !is_due_early(first) {
-            return None;
+        let started = *drain.started.get_or_insert_with(|| {
+            // Real clock: this heap is the opt-out-of-fake-timers set.
+            drain.now = Timespec::now(TimespecMockMode::ForceRealTime);
+            drain.now
+        });
+        let deadline = first.next.get();
+        if deadline.greater(&drain.now) {
+            // All that were set before this drain run in it, as in Node. What its callbacks set is due later than 1 ms after
+            // its start, so it waits for the next turn of the event loop.
+            if !drain.is_idle
+                || !first.is_due_when_idle.get()
+                || deadline.greater(&started.add_ms(1))
+            {
+                return None;
+            }
+            drain.now = deadline;
         }
         // Armed by this drain, which would not end for as long as `now` is ahead of the clock.
-        let armed_count = self.epoch().wrapping_sub(drain.epoch);
-        if self.epoch().wrapping_sub(first.epoch.get()) < armed_count {
+        let epoch = self.epoch.get();
+        if epoch.wrapping_sub(first.epoch.get()) < epoch.wrapping_sub(drain.epoch) {
             return None;
         }
         if !drain.is_past_delay && first.tag != EventLoopTimerTag::UvTimer {
-            if self.is_delayed(first, now) && !first.is_due_when_idle.get() {
+            if self.is_delayed(first, &started) && !first.is_due_when_idle.get() {
                 return None;
             }
             drain.is_past_delay = true;
@@ -582,38 +600,21 @@ impl All {
         self.timers.delete_min()
     }
 
-    pub(crate) fn epoch(&self) -> u32 {
-        self.epoch.get()
-    }
-
-    /// `polled_epoch` is `epoch()` before the poll.
-    pub(crate) fn drain_timers(&self, vm: &VirtualMachine, polled_epoch: u32) {
+    pub(crate) fn drain_timers(&self, vm: &VirtualMachine) {
         let mut wtf_now: Option<Timespec> = None;
         let _ = self.drain_due_wtf_timers(&mut wtf_now, vm);
 
-        let epoch = self.epoch();
         let mut drain = Drain {
-            now: None,
-            epoch,
+            started: None,
+            now: Timespec { sec: 0, nsec: 0 },
+            epoch: self.epoch.get(),
+            // An immediate or a task that the poll's callbacks queued runs before a timer that still has 1 ms to wait, as in Node.
+            is_idle: self.zero_delay_is_due_when_idle.get() && self.is_idle(vm),
             is_past_delay: false,
         };
-        // Read once, so that what the first of them queues does not hold back the others.
-        let last_early_epoch = LazyCell::new(|| {
-            if self.fake_timers.is_waiting_for_turn() {
-                return Some(epoch);
-            }
-            vm.event_loop().is_idle().then_some(polled_epoch)
-        });
-        let is_due_early = |timer: &EventLoopTimer| {
-            timer.is_due_when_idle.get()
-                && last_early_epoch
-                    .is_some_and(|last| last.wrapping_sub(timer.epoch.get()) < u32::MAX / 2)
-        };
-        while let Some(t) = self.next(&mut drain, is_due_early)
-            && let Some(now) = &drain.now
-        {
+        while let Some(t) = self.next(&mut drain) {
             // SAFETY: `t` was just popped from the intrusive heap and is live.
-            let fired = unsafe { crate::dispatch::fire_timer(t, now, vm) };
+            let fired = unsafe { crate::dispatch::fire_timer(t, &drain.now, vm) };
             if fold_timer(vm, fired).is_err() {
                 break;
             }

@@ -1096,11 +1096,6 @@ impl FakeTimers {
         promise_value
     }
 
-    /// A step runs after this turn of the real event loop, however busy the turn is.
-    pub(crate) fn is_waiting_for_turn(&self) -> bool {
-        self.auto_step_posted.get() || self.is_auto_step_paused()
-    }
-
     /// `None` if `useRealTimers()` already settled the drive.
     fn with_drive<R>(&self, id: u32, f: impl FnOnce(&mut AsyncDrive) -> R) -> Option<R> {
         self.drives.with_taken(|drives| AsyncDrive::find(drives, id).map(f))
@@ -1772,12 +1767,12 @@ pub(crate) fn get_timer_count<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, usiz
 }
 
 pub(crate) fn clear_all_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
-    let global = cx.global();
-    error_unless_fake_timers(global)?;
+    // As in Jest and Vitest: a shared `afterEach` also calls this after a test that faked no timers.
+    if is_active() {
+        timer_all().fake_timers.clear();
+    }
 
-    timer_all().fake_timers.clear();
-
-    Ok(chainable_this(global, this_value))
+    Ok(chainable_this(cx.global(), this_value))
 }
 
 pub(crate) fn is_fake_timers() -> bool {

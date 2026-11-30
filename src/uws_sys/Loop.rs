@@ -192,11 +192,7 @@ impl Loop {
     }
 
     pub fn is_active(&self) -> bool {
-        #[cfg(windows)]
-        if self.port().has_loop_refs() || self.port().has_abandoned_requests() {
-            return true;
-        }
-        self.active.get() > 0
+        self.active_count() > 0
     }
 
     /// `num_polls`, plus the port's pending callbacks on Windows.
@@ -205,6 +201,15 @@ impl Loop {
         return self.num_polls.get() + self.port().callback_count() as i32;
         #[cfg(not(windows))]
         return self.num_polls.get();
+    }
+
+    /// How many things keep the loop alive. The port counts as one.
+    pub fn active_count(&self) -> u32 {
+        #[cfg(windows)]
+        if self.port().has_loop_refs() || self.port().has_abandoned_requests() {
+            return self.active.get() + 1;
+        }
+        self.active.get()
     }
 
     // This exists as a method so that we can stick a debugger in here

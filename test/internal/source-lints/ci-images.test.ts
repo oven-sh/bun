@@ -4,12 +4,13 @@
 import { expect, test } from "bun:test";
 import { tempDir } from "harness";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   generateImage,
   hashFiles,
   imageKey,
   images,
+  locations,
   macosMachines,
   pins,
   recordedTool,
@@ -132,6 +133,33 @@ test("the packages an Alpine bake records", () => {
     `[ -n "$(cat "$scratch/packages")" ] || { echo 'bootstrap: the package manager listed no packages' >&2; exit 1; }`,
     `cat "$scratch/packages" | LC_ALL=C sort | sed 's/^/package /' >> /etc/bun-image.txt`,
   ]);
+});
+
+// .buildkite/ci.ts runs a verify-baseline step on a Linux image of the target's
+// architecture, whichever distro it picks, under the emulator at
+// `locations.qemuUser`. The step downloads no emulator, so every Linux bake has
+// to put the emulator of its own architecture there.
+test("every Linux bake installs the pinned qemu-user where a verify-baseline step runs it", () => {
+  using dir = tempDir("ci-images", {});
+  const linux = images.filter(image => image.os === "linux");
+  expect(linux.filter(image => !tools(image).some(tool => tool.name === "qemu-user")).map(imageKey)).toEqual([]);
+  const { version, sha256 } = pins.qemuUser;
+  for (const image of linux) {
+    const cpu = { x64: "x86_64", aarch64: "aarch64" }[image.arch];
+    const emulator = `qemu-linux-${cpu}-${version}/bin/qemu-${cpu}`;
+    const installed = locations.qemuUser[image.arch];
+    expect(recordSection(image, String(dir), "qemu-user")).toEqual([
+      "# ---- qemu-user",
+      "scratch=$(mktemp -d -p /var/tmp)",
+      `mkdir -p ${dirname(installed)}`,
+      `curl --fail --silent --show-error --location --retry 3 --output "$scratch/archive.tar.xz" https://github.com/ziglang/qemu-static/releases/download/${version}/qemu-linux-${cpu}-${version}.tar.xz`,
+      `echo "${sha256[image.arch]}  $scratch/archive.tar.xz" | sha256sum -c - > /dev/null`,
+      `mkdir -p "$scratch/unpacked"`,
+      `tar -xJf "$scratch/archive.tar.xz" -C "$scratch/unpacked" ${emulator}`,
+      `install -m 755 "$scratch/unpacked/${emulator}" ${installed}`,
+      'rm -rf "$scratch"',
+    ]);
+  }
 });
 
 test("the record a Windows bake writes", () => {

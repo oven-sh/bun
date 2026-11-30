@@ -8,13 +8,13 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 
 use crate::array_buffer::MarkedArrayBuffer_deallocator;
 use crate::{
-    AnyPromise, ArrayBuffer, BuiltinName, JSArrayIterator, JSGlobalObject, JSInternalPromise,
-    JSObject, JSPromise, JSString, JSStringView, JSType, JsClass, JsError, JsResult,
-    StringJsc as _, WrapperGuard, ZigException, bun_string_jsc, host_fn,
+    AnyPromise, ArrayBuffer, BuiltinName, JSArrayIterator, JSGlobalObject, JSObject, JSPromise,
+    JSString, JSStringView, JSType, JsClass, JsError, JsResult, StringJsc as _, WrapperGuard,
+    ZigException, bun_string_jsc, host_fn,
 };
 
 const DOUBLE_ENCODE_OFFSET: i64 = 1 << 49;
@@ -66,7 +66,7 @@ impl JSValue {
         self.0
     }
     #[inline]
-    pub(crate) const fn from_raw(raw: i64) -> JSValue {
+    const fn from_raw(raw: i64) -> JSValue {
         JSValue(raw as usize, PhantomData)
     }
 
@@ -368,17 +368,15 @@ impl JSValue {
     /// `JSValue.isException(vm)` — true if this value is a
     /// `JSC::Exception` cell.
     #[inline]
-    pub fn is_exception(self, vm: *mut crate::VM) -> bool {
-        // `VM` is an `opaque_ffi!` ZST handle; `opaque_ref` is the centralised
-        // zero-byte deref proof, so no `unsafe` is needed at this call site.
-        JSC__JSValue__isException(self, crate::VM::opaque_ref(vm))
+    pub fn is_exception(self, vm: &crate::VM) -> bool {
+        JSC__JSValue__isException(self, vm)
     }
     /// `JSValue.asException(vm)` — cast to `*mut Exception`
     /// if `is_exception`, else null. The returned pointer borrows the GC cell;
     /// callers must keep `self` alive (the only callsite —
     /// `runErrorHandler` — holds it on the stack).
     #[inline]
-    pub fn as_exception(self, vm: *mut crate::VM) -> Option<*mut crate::Exception> {
+    pub fn as_exception(self, vm: &crate::VM) -> Option<*mut crate::Exception> {
         if self.is_exception(vm) {
             // SAFETY: `is_exception` proved the cell is a `JSC::Exception`;
             // the encoded value is the cell pointer.
@@ -430,6 +428,26 @@ impl JSValue {
             self.js_type()
         }
     }
+}
+
+macro_rules! cell_casts {
+    ($($v:vis fn $f:ident($t:ident) -> $T:ty;)*) => {
+        impl JSValue {$(
+            $v fn $f(&self) -> Option<&$T> {
+                // SAFETY: only a cell of class `$T` or a subclass has the type `$t`, and the value of a cell is its address.
+                (self.js_type() == JSType::$t).then(|| unsafe { &*(self.0 as *const $T) })
+            }
+        )*}
+    };
+}
+
+cell_casts! {
+    pub fn as_string(String) -> JSString;
+    pub fn as_promise(JSPromise) -> JSPromise;
+    pub(crate) fn as_big_int(HeapBigInt) -> crate::JSBigInt;
+    pub(crate) fn as_map(Map) -> crate::JSMap;
+    pub(crate) fn as_getter_setter(GetterSetter) -> crate::getter_setter::GetterSetter;
+    pub(crate) fn as_custom_getter_setter(CustomGetterSetter) -> crate::CustomGetterSetter;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -755,22 +773,24 @@ impl JSValue {
     #[track_caller]
     pub fn to_js_string<'a>(self, global: &'a JSGlobalObject) -> JsResult<&'a JSString> {
         crate::call_null_is_throw(global, || JSC__JSValue__toStringOrNull(self, global))
-            .map(|p| JSString::opaque_ref(p.as_ptr()))
     }
     /// [`to_js_string`] plus a borrowed view of its characters, in one FFI
     /// call. The returned guard keeps the characters' owner cell alive while in scope.
     #[track_caller]
     pub fn to_js_string_view<'a>(self, global: &'a JSGlobalObject) -> JsResult<JSStringView<'a>> {
         let mut view = bun_core::StringView::EMPTY;
-        let mut owner: *const JSString = core::ptr::null();
-        crate::call_null_is_throw(global, || {
-            JSC__JSValue__toJSStringView(self, global, &mut view, &mut owner)
-        })
-        .map(|p| JSStringView {
-            cell: JSString::opaque_ref(p.as_ptr()),
-            owner: JSString::opaque_ref(owner),
-            view,
-        })
+        let mut owner = MaybeUninit::uninit();
+        // SAFETY: C++ writes `owner` unless it throws. The guard holds both cells, which roots them while it is on the stack.
+        unsafe {
+            crate::call_null_is_throw(global, || {
+                JSC__JSValue__toJSStringView(self, global, &mut view, &mut owner)
+            })
+            .map(|cell| JSStringView {
+                cell,
+                owner: owner.assume_init(),
+                view,
+            })
+        }
     }
     pub fn to_bun_string(self, global: &JSGlobalObject) -> JsResult<bun_core::String> {
         bun_core::String::from_js(self, global)
@@ -795,10 +815,6 @@ impl JSValue {
     ) -> JsResult<E> {
         E::from_js_value(self, global, property_name)
     }
-    pub fn as_string(self) -> &'static JSString {
-        debug_assert!(self.is_string_literal());
-        JSString::opaque_ref(JSC__JSValue__asString(self))
-    }
     /// JS `typeof`, or `"array"` for arrays.
     pub fn type_name<'a>(self, global: &'a JSGlobalObject) -> bun_core::StringView<'a> {
         if self.js_type().is_array() {
@@ -810,10 +826,11 @@ impl JSValue {
     /// Never throws; the backing cell is GC-rooted by the VM's SmallStrings
     /// table.
     pub fn js_type_string<'a>(self, global: &'a JSGlobalObject) -> bun_core::StringView<'a> {
-        let cell = JSString::opaque_ref::<'a>(JSC__jsTypeStringForValue(global, self));
+        let cell = JSC__jsTypeStringForValue(global, self);
         crate::validation_scope!(scope, global);
-        let mut owner: *const JSString = cell;
-        let view = crate::js_string::JSC__JSString__view(cell, global, &mut owner);
+        let mut owner = cell;
+        // SAFETY: a small string is no rope, so it is the owner, and the VM roots it.
+        let view = unsafe { crate::js_string::JSC__JSString__view(cell, global, &mut owner) };
         scope.assert_no_exception();
         view
     }
@@ -869,32 +886,8 @@ impl JSValue {
     pub fn as_direct<T: JsClass>(&self) -> Option<WrapperGuard<'_, T>> {
         T::from_js_direct(self)
     }
-    /// `JSValue.asPromise()` — downcast to `JSPromise` (matches `JSInternalPromise` too).
-    /// Returns a raw pointer; conjuring a
-    /// `&'static mut` here would permit aliased `&mut` UB across two calls on
-    /// the same value (PORTING.md §Forbidden).
-    pub fn as_promise(self) -> Option<*mut JSPromise> {
-        if !self.is_cell() {
-            return None;
-        }
-        let p = JSC__JSValue__asPromise(self);
-        if p.is_null() { None } else { Some(p) }
-    }
-    pub fn as_any_promise(self) -> Option<AnyPromise> {
-        if !self.is_cell() {
-            return None;
-        }
-        // Check internal FIRST (JSInternalPromise extends JSPromise,
-        // so `asPromise` would also match it and misclassify).
-        let p = JSC__JSValue__asInternalPromise(self);
-        if !p.is_null() {
-            return Some(AnyPromise::Internal(p));
-        }
-        let p = JSC__JSValue__asPromise(self);
-        if !p.is_null() {
-            return Some(AnyPromise::Normal(p));
-        }
-        None
+    pub fn as_any_promise(&self) -> Option<AnyPromise<'_>> {
+        self.as_promise().map(AnyPromise)
     }
     /// `JSValue.attachAsyncStackFromPromise(global, promise)` — append the
     /// promise's await-chain frames to this error's stack.
@@ -902,7 +895,7 @@ impl JSValue {
     /// `this` is the error value (must be a `JSError` or `Exception` cell);
     /// no-op otherwise — see `AsyncStackTrace.cpp:Bun__attachAsyncStackFromPromise`.
     pub fn attach_async_stack_from_promise(self, global: &JSGlobalObject, promise: &JSPromise) {
-        Bun__attachAsyncStackFromPromise(global, self, promise)
+        Bun__attachAsyncStackFromPromise(global, self, Some(promise))
     }
     pub fn get_unix_timestamp(self) -> f64 {
         JSC__JSValue__getUnixTimestamp(self)
@@ -1281,12 +1274,12 @@ impl JSValue {
             )
         })
     }
-    pub fn get_object(self) -> Option<*mut JSObject> {
+    pub fn get_object(&self) -> Option<&JSObject> {
         if !self.is_object() {
             return None;
         }
-        // Cell-tagged JSValues *are* the cell pointer (NotCellMask bits are zero).
-        Some(self.0 as *mut JSObject)
+        // SAFETY: cell-tagged JSValues *are* the cell pointer (NotCellMask bits are zero).
+        Some(unsafe { &*(self.0 as *const JSObject) })
     }
     pub fn get_index(self, global: &JSGlobalObject, i: u32) -> JsResult<JSValue> {
         JSObject::get_index(self, global, i)
@@ -1980,15 +1973,18 @@ unsafe extern "C" {
         key: JSValue,
         value: JSValue,
     );
-    safe fn JSC__JSValue__toStringOrNull(this: JSValue, global: &JSGlobalObject) -> *mut JSString;
-    safe fn JSC__JSValue__toJSStringView<'a>(
+    safe fn JSC__JSValue__toStringOrNull(
+        this: JSValue,
+        global: &JSGlobalObject,
+    ) -> Option<&JSString>;
+    /// SAFETY: `owner` is kept alive for as long as the view is used.
+    fn JSC__JSValue__toJSStringView<'a>(
         this: JSValue,
         global: &'a JSGlobalObject,
         view: &mut bun_core::StringView<'a>,
-        owner: &mut *const JSString,
-    ) -> *mut JSString;
-    safe fn JSC__JSValue__asString(this: JSValue) -> *mut JSString;
-    safe fn JSC__jsTypeStringForValue(global: &JSGlobalObject, value: JSValue) -> *mut JSString;
+        owner: &mut MaybeUninit<&'a JSString>,
+    ) -> Option<&'a JSString>;
+    safe fn JSC__jsTypeStringForValue(global: &JSGlobalObject, value: JSValue) -> &JSString;
     safe fn JSC__JSValue__asArrayBuffer(
         this: JSValue,
         global: &JSGlobalObject,
@@ -1996,12 +1992,10 @@ unsafe extern "C" {
     ) -> bool;
     /// 0 = nothing to pin, 1 = pinned an ArrayBuffer (unpin later), 2 = held a bufferless view (nothing to unpin).
     safe fn JSC__JSValue__pinArrayBuffer(this: JSValue) -> u8;
-    safe fn JSC__JSValue__asPromise(this: JSValue) -> *mut JSPromise;
-    safe fn JSC__JSValue__asInternalPromise(this: JSValue) -> *mut JSInternalPromise;
     safe fn Bun__attachAsyncStackFromPromise(
         global: &JSGlobalObject,
         err: JSValue,
-        promise: &JSPromise,
+        promise: Option<&JSPromise>,
     );
     safe fn JSC__JSValue__isAnyError(this: JSValue) -> bool;
     // safe: `JSValue` is a by-value scalar; `&mut *const u8` / `&mut usize` are
@@ -2095,16 +2089,16 @@ struct SerializedScriptValueExternal {
     handle: *mut c_void,
 }
 
-/// Callback signature for [`JSValue::for_each`] / [`JSValue::for_each_with_context`].
-pub type ForEachCallback =
-    extern "C" fn(vm: *mut crate::VM, global: &JSGlobalObject, ctx: *mut c_void, next: JSValue);
+/// Callback signature for [`JSValue::for_each`].
+pub type ForEachCallback<Ctx> =
+    extern "C" fn(vm: *mut crate::VM, global: &JSGlobalObject, ctx: &mut Ctx, next: JSValue);
 
 /// Callback signature for [`JSValue::for_each_property`] /
 /// [`JSValue::for_each_property_non_indexed`].
 /// C++ passes the address of a stack `EncodedSlice` as `key`.
-pub(crate) type ForEachPropertyCallback = extern "C" fn(
+pub(crate) type ForEachPropertyCallback<Ctx> = extern "C" fn(
     global: &JSGlobalObject,
-    ctx: *mut c_void,
+    ctx: &mut Ctx,
     key: &bun_core::EncodedSlice,
     value: JSValue,
     is_symbol: bool,
@@ -2181,8 +2175,8 @@ impl JSValue {
         }
     }
     /// `JSValue.toObject` — ECMA `ToObject`; throws on null/undefined.
-    pub fn to_object(self, global: &JSGlobalObject) -> JsResult<*mut JSObject> {
-        Ok(crate::call_null_is_throw(global, || JSC__JSValue__toObject(self, global))?.as_ptr())
+    pub fn to_object(self, global: &JSGlobalObject) -> JsResult<&JSObject> {
+        crate::call_null_is_throw(global, || JSC__JSValue__toObject(self, global))
     }
     /// `JSValue.unwrapBoxedPrimitive` — unwraps Number,
     /// Boolean, String, and BigInt objects to their primitive forms.
@@ -2250,11 +2244,12 @@ impl JSValue {
         self,
         global: &JSGlobalObject,
         property_name: impl AsRef<[u8]>,
-    ) -> JsResult<Option<*mut JSObject>> {
+    ) -> JsResult<Option<&JSObject>> {
         let property_name = property_name.as_ref();
         match self.get_own_truthy(global, property_name)? {
             Some(v) => match v.get_object() {
-                Some(obj) => Ok(Some(obj)),
+                // SAFETY: a live cell, which the reference keeps alive from the stack.
+                Some(obj) => Ok(Some(unsafe { bun_ptr::detach_lifetime_ref(obj) })),
                 None => Err(global.throw_invalid_arguments(format_args!(
                     "{} must be an object",
                     bstr::BStr::new(property_name),
@@ -2314,14 +2309,16 @@ impl JSValue {
         host_fn::from_js_host_call_generic(global, || JSC__JSValue__isIterable(self, global))
     }
     /// `JSValue.forEach` — invoke `callback` for each iterable element.
-    pub fn for_each(
+    pub fn for_each<Ctx>(
         self,
         global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachCallback,
+        ctx: &mut Ctx,
+        callback: ForEachCallback<Ctx>,
     ) -> JsResult<()> {
-        host_fn::from_js_host_call_generic(global, || {
-            JSC__JSValue__forEach(self, global, ctx, callback)
+        let ctx = core::ptr::from_mut(ctx).cast();
+        // SAFETY: C++ calls `callback` by this signature and with `ctx`, one call at a time, and keeps neither.
+        host_fn::from_js_host_call_generic(global, || unsafe {
+            JSC__JSValue__forEach(self, global, ctx, callback as *const c_void)
         })
     }
     /// `for (const item of self) each(item)`, up to the first `Err`. Only a pending exception ends the loop itself.
@@ -2337,11 +2334,9 @@ impl JSValue {
         extern "C" fn next<F: FnMut(JSValue) -> JsResult<()>>(
             _: *mut crate::VM,
             _: &JSGlobalObject,
-            iteration: *mut c_void,
+            iteration: &mut Iteration<F>,
             item: JSValue,
         ) {
-            // SAFETY: `iteration` is the `Iteration` below, which outlives the `for_each` call.
-            let iteration = unsafe { &mut *iteration.cast::<Iteration<F>>() };
             if iteration.result.is_ok() {
                 iteration.result = (iteration.each)(item);
             }
@@ -2350,159 +2345,70 @@ impl JSValue {
             each,
             result: Ok(()),
         };
-        self.for_each(global, (&raw mut iteration).cast(), next::<F>)?;
+        self.for_each(global, &mut iteration, next)?;
         iteration.result
     }
-    /// `JSValue.forEachWithContext` — typed-ctx wrapper (callers pass
-    /// `*mut c_void` directly).
-    #[inline]
-    pub(crate) fn for_each_with_context(
-        self,
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachCallback,
-    ) -> JsResult<()> {
-        self.for_each(global, ctx, callback)
-    }
+}
+
+macro_rules! for_each_property_methods {
+    ($($(#[$meta:meta])* $vis:vis fn $name:ident = $import:ident -> $result:ty;)+) => {
+        impl JSValue {$(
+            $(#[$meta])*
+            $vis fn $name<Ctx>(
+                self,
+                global: &JSGlobalObject,
+                ctx: &mut Ctx,
+                callback: ForEachPropertyCallback<Ctx>,
+            ) -> JsResult<$result> {
+                unsafe extern "C" {
+                    fn $import(
+                        this: JSValue,
+                        global: &JSGlobalObject,
+                        ctx: *mut c_void,
+                        callback: *const c_void,
+                    ) -> $result;
+                }
+                let ctx = core::ptr::from_mut(ctx).cast();
+                crate::top_scope!(scope, global);
+                // SAFETY: C++ calls `callback` by this signature and with `ctx`, one call at a time, and keeps neither.
+                let result = unsafe { $import(self, global, ctx, callback as *const c_void) };
+                scope.return_if_exception().map(|()| result)
+            }
+        )+}
+    };
+}
+
+for_each_property_methods! {
     /// `JSValue.forEachProperty` — enumerate own props,
     /// invoking `callback` per (key, value, is_symbol, is_private_symbol).
     ///
     /// Seats the exception scope and calls the FFI directly so the deep
     /// `print_as` recursion does not pay an extra closure frame per object level.
     #[inline(always)]
-    pub(crate) fn for_each_property(
-        self,
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachPropertyCallback,
-    ) -> JsResult<()> {
-        unsafe extern "C" {
-            // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle
-            // (`&` is ABI-identical to non-null `*const`); `ctx` is an opaque
-            // round-trip pointer C++ only forwards to `callback` (same contract
-            // as `JSC__JSValue__forEach` above).
-            safe fn JSC__JSValue__forEachProperty(
-                this: JSValue,
-                global: &JSGlobalObject,
-                ctx: *mut c_void,
-                callback: ForEachPropertyCallback,
-            );
-        }
-        crate::top_scope!(scope, global);
-        JSC__JSValue__forEachProperty(self, global, ctx, callback);
-        scope.return_if_exception()
-    }
+    pub(crate) fn for_each_property = JSC__JSValue__forEachProperty -> ();
     /// Like `for_each_property`, but passes what an own getter returns, or the accessor itself if the getter throws.
     #[inline(always)]
-    pub(crate) fn for_each_property_calling_own_getters(
-        self,
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachPropertyCallback,
-    ) -> JsResult<()> {
-        unsafe extern "C" {
-            // safe: same contract as `JSC__JSValue__forEachProperty` above.
-            safe fn JSC__JSValue__forEachPropertyCallingOwnGetters(
-                this: JSValue,
-                global: &JSGlobalObject,
-                ctx: *mut c_void,
-                callback: ForEachPropertyCallback,
-            );
-        }
-        crate::top_scope!(scope, global);
-        JSC__JSValue__forEachPropertyCallingOwnGetters(self, global, ctx, callback);
-        scope.return_if_exception()
-    }
+    pub(crate) fn for_each_property_calling_own_getters = JSC__JSValue__forEachPropertyCallingOwnGetters -> ();
     /// `JSValue.forEachPropertyNonIndexed` — like
     /// [`for_each_property`](Self::for_each_property) but skips array-index
     /// keys.
-    pub(crate) fn for_each_property_non_indexed(
-        self,
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachPropertyCallback,
-    ) -> JsResult<()> {
-        unsafe extern "C" {
-            // safe: same contract as `JSC__JSValue__forEachProperty` above.
-            safe fn JSC__JSValue__forEachPropertyNonIndexed(
-                this: JSValue,
-                global: &JSGlobalObject,
-                ctx: *mut c_void,
-                callback: ForEachPropertyCallback,
-            );
-        }
-        crate::top_scope!(scope, global);
-        JSC__JSValue__forEachPropertyNonIndexed(self, global, ctx, callback);
-        scope.return_if_exception()
-    }
+    pub(crate) fn for_each_property_non_indexed = JSC__JSValue__forEachPropertyNonIndexed -> ();
     /// `JSValue.forEachPropertyOrdered` — like
     /// [`for_each_property`](Self::for_each_property) but visits keys in
     /// stable enumeration order (used by `console.log` with
     /// `ordered_properties`).
     #[inline(always)]
-    pub(crate) fn for_each_property_ordered(
-        self,
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachPropertyCallback,
-    ) -> JsResult<()> {
-        unsafe extern "C" {
-            // safe: same contract as `JSC__JSValue__forEachProperty` above.
-            safe fn JSC__JSValue__forEachPropertyOrdered(
-                this: JSValue,
-                global: &JSGlobalObject,
-                ctx: *mut c_void,
-                callback: ForEachPropertyCallback,
-            );
-        }
-        crate::top_scope!(scope, global);
-        JSC__JSValue__forEachPropertyOrdered(self, global, ctx, callback);
-        scope.return_if_exception()
-    }
+    pub(crate) fn for_each_property_ordered = JSC__JSValue__forEachPropertyOrdered -> ();
     /// Like `for_each_property_ordered`, but passes what a getter returns, or the accessor itself if the getter throws.
     /// Returns true if `for_each_property_ordered_with_non_enumerable` is sure to visit the same properties.
     #[inline(always)]
-    pub fn for_each_property_ordered_calling_getters(
-        self,
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachPropertyCallback,
-    ) -> JsResult<bool> {
-        unsafe extern "C" {
-            // safe: same contract as `JSC__JSValue__forEachProperty` above.
-            safe fn JSC__JSValue__forEachPropertyOrderedCallingGetters(
-                this: JSValue,
-                global: &JSGlobalObject,
-                ctx: *mut c_void,
-                callback: ForEachPropertyCallback,
-            ) -> bool;
-        }
-        crate::top_scope!(scope, global);
-        let is_same =
-            JSC__JSValue__forEachPropertyOrderedCallingGetters(self, global, ctx, callback);
-        scope.return_if_exception().map(|()| is_same)
-    }
+    pub fn for_each_property_ordered_calling_getters = JSC__JSValue__forEachPropertyOrderedCallingGetters -> bool;
     /// Also visits own non-enumerable properties, to reproduce what older versions of `bun:test` printed.
     #[inline(always)]
-    pub fn for_each_property_ordered_with_non_enumerable(
-        self,
-        global: &JSGlobalObject,
-        ctx: *mut c_void,
-        callback: ForEachPropertyCallback,
-    ) -> JsResult<()> {
-        unsafe extern "C" {
-            // safe: same contract as `JSC__JSValue__forEachProperty` above.
-            safe fn JSC__JSValue__forEachPropertyOrderedWithNonEnumerable(
-                this: JSValue,
-                global: &JSGlobalObject,
-                ctx: *mut c_void,
-                callback: ForEachPropertyCallback,
-            );
-        }
-        crate::top_scope!(scope, global);
-        JSC__JSValue__forEachPropertyOrderedWithNonEnumerable(self, global, ctx, callback);
-        scope.return_if_exception()
-    }
+    pub fn for_each_property_ordered_with_non_enumerable = JSC__JSValue__forEachPropertyOrderedWithNonEnumerable -> ();
+}
+
+impl JSValue {
     /// `JSValue.isBuffer` — `instanceof Buffer` check via
     /// the C++ `JSBuffer__isBuffer` shim. Accepts any JSValue; the C++ side
     /// handles non-cells (returns false), so no precondition is asserted.
@@ -2674,7 +2580,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
     ) -> bool;
     safe fn Bun__JSValue__toNumber(this: JSValue, global: &JSGlobalObject) -> f64;
-    safe fn JSC__JSValue__toObject(this: JSValue, global: &JSGlobalObject) -> *mut JSObject;
+    safe fn JSC__JSValue__toObject(this: JSValue, global: &JSGlobalObject) -> Option<&JSObject>;
     safe fn JSC__JSValue__unwrapBoxedPrimitive(global: &JSGlobalObject, this: JSValue) -> JSValue;
     safe fn JSC__JSValue__getPrototype(this: JSValue, global: &JSGlobalObject) -> JSValue;
     safe fn JSC__JSValue__getName(
@@ -2694,11 +2600,11 @@ unsafe extern "C" {
         name: &bun_core::String,
     ) -> JSValue;
     safe fn JSC__JSValue__isIterable(this: JSValue, global: &JSGlobalObject) -> bool;
-    safe fn JSC__JSValue__forEach(
+    fn JSC__JSValue__forEach(
         this: JSValue,
         global: &JSGlobalObject,
         ctx: *mut c_void,
-        callback: ForEachCallback,
+        callback: *const c_void,
     );
     safe fn Bun__ProxyObject__getInternalField(this: JSValue, field: u32) -> JSValue;
     safe fn Bun__JSValue__getProxyTarget(this: JSValue) -> JSValue;

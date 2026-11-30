@@ -128,9 +128,7 @@ fn program_line_is_last() {
 
 #[test]
 fn dependencies_alone_get_one_line() {
-    let expected = [
-        "3.1% of property accesses in packages run at full speed (210 of 6,774).\n",
-    ];
+    let expected = ["3.1% of property accesses in packages run at full speed (210 of 6,774).\n"];
     assert_eq!(
         speed_lines(&[(DEPENDENCY, [6564, 0, 210])]),
         expected.concat()

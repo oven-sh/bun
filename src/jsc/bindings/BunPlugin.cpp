@@ -8085,13 +8085,13 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
         });
     } else
 #endif
-    for (size_t i = 0; i < mocks.size(); ++i) {
-        auto* mock = uncheckedDowncast<JSModuleMock>(mocks.at(i));
-        size_t index = lastPatchFirst.size();
-        while (index && lastPatchFirst[index - 1]->patchOrder < mock->patchOrder)
-            --index;
-        lastPatchFirst.insert(index, mock);
-    }
+        for (size_t i = 0; i < mocks.size(); ++i) {
+            auto* mock = uncheckedDowncast<JSModuleMock>(mocks.at(i));
+            size_t index = lastPatchFirst.size();
+            while (index && lastPatchFirst[index - 1]->patchOrder < mock->patchOrder)
+                --index;
+            lastPatchFirst.insert(index, mock);
+        }
 #if ENABLE(AOT)
     Vector<std::tuple<String, bool, bool, bool>, 4> endedMockFiles;
     // What `bun test` keeps registered at the end of the file: stashed modules are restored after the evictions, and patched modules are not evicted.

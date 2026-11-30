@@ -15,15 +15,29 @@ const mocks = {
 };
 const others = {
   "nothing": ["", ""],
-  "a mock.module() that nobody calls": [`const later = () => mock.module("./desk.mjs", () => ({ total: () => "never" }));\n`, ""],
+  "a mock.module() that nobody calls": [
+    `const later = () => mock.module("./desk.mjs", () => ({ total: () => "never" }));\n`,
+    "",
+  ],
   "a mock.module() behind the reads": ["", `mock.module("./desk.mjs", () => ({ total: () => "later" }));`],
-  "a mock.module() of the importer that nobody calls": [`const later = () => mock.module("./invoice.mjs", () => ({ total: () => "never" }));\n`, ""],
+  "a mock.module() of the importer that nobody calls": [
+    `const later = () => mock.module("./invoice.mjs", () => ({ total: () => "never" }));\n`,
+    "",
+  ],
 };
 const toldIn = (text: string) => text.split("\n").filter(line => line.startsWith("TOLD"));
 const isNamed = (text: string) => /^ {2}tariff\.cjs(\?actual)?[:,] .*\bran$/m.test(text);
 
 async function compare(files: Record<string, string>, flags: string[]) {
-  using dir = tempDir("aot-named-below", { "package.json": "{}\n", "tariff.cjs": tariff, "invoice.mjs": invoice, "desk.mjs": desk, "fresh.mjs": fresh, "setup.mjs": setup, ...files });
+  using dir = tempDir("aot-named-below", {
+    "package.json": "{}\n",
+    "tariff.cjs": tariff,
+    "invoice.mjs": invoice,
+    "desk.mjs": desk,
+    "fresh.mjs": fresh,
+    "setup.mjs": setup,
+    ...files,
+  });
   const args = [...flags, "--preload", "./setup.mjs", "./a.test.mjs"];
   const [plain, compiled] = await Promise.all([
     run([bunExe(), "test", ...args], String(dir), bunEnv),

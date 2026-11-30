@@ -8,8 +8,14 @@ const head = `import { afterEach, beforeAll, beforeEach, mock, test, vi } from "
 const rates = `globalThis.times = (globalThis.times ?? 0) + 1;\nconsole.log("SAID ran rates.cjs", globalThis.times);\nexports.price = "written " + globalThis.times;\n`;
 const bill = `import { price } from "./rates.cjs";\nconsole.log("SAID ran bill.mjs", price);\nexport const rate = () => price;\n`;
 const setups = {
-  "the preload's own import": [`import { price } from "./rates.cjs";\nconsole.log("SAID preload", price);\n`, "./rates.cjs"],
-  "a module that the preload imports": [`import { rate } from "./bill.mjs";\nconsole.log("SAID preload", rate());\n`, "./bill.mjs"],
+  "the preload's own import": [
+    `import { price } from "./rates.cjs";\nconsole.log("SAID preload", price);\n`,
+    "./rates.cjs",
+  ],
+  "a module that the preload imports": [
+    `import { rate } from "./bill.mjs";\nconsole.log("SAID preload", rate());\n`,
+    "./bill.mjs",
+  ],
 };
 const mocks = {
   "vi.doMock()": ["", `vi.doMock("./rates.cjs", () => ({ price: "second" }));`],

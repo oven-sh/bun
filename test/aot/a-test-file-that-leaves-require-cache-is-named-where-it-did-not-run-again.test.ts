@@ -47,10 +47,7 @@ test("ticket", () => {
           run([bunExe(), "test", "--aot", ...flags, ...files], String(dir), bunEnv),
         ]);
         const turns = flags.includes("--rerun-each=2") ? 2 : 1;
-        expect(saidIn(plain.stdout)).toEqual([
-          ...Array(turns).fill("harbor first"),
-          ...Array(turns).fill("ticket 1"),
-        ]);
+        expect(saidIn(plain.stdout)).toEqual([...Array(turns).fill("harbor first"), ...Array(turns).fill("ticket 1")]);
         expect({ exitCode: compiled.exitCode, lines: saidIn(compiled.stdout).length }).toEqual({
           exitCode: plain.exitCode,
           lines: 2 * turns,

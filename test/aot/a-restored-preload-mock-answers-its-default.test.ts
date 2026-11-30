@@ -32,7 +32,11 @@ test("require() gets the default of a preload mock back behind vi.doUnmock()", a
     `,
   });
   const seenWith = async (...flags: string[]) => {
-    const { stdout, exitCode } = await run([bunExe(), "test", ...flags, "--preload", "./setup.ts", "./a.test.ts"], String(dir), bunEnv);
+    const { stdout, exitCode } = await run(
+      [bunExe(), "test", ...flags, "--preload", "./setup.ts", "./a.test.ts"],
+      String(dir),
+      bunEnv,
+    );
     return { lines: stdout.split("\n").filter(line => /^(first|beside|mocked|after) /.test(line)), exitCode };
   };
   const [plain, compiled] = await Promise.all([seenWith(), seenWith("--aot")]);

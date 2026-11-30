@@ -58,7 +58,12 @@ ${Array.from({ length: imports }, (_, index) => `    import("./root${index}.mjs"
       `${other}import { v } from "./m${imports - 1}.mjs";\nimport { u } from "./user.mjs";\nexport const top = () => v + u;`;
   }
   using dir = tempDir("mocks-beside-imports-that-wait", files);
-  const { stdout, stderr, exitCode } = await run([bunExe(), "test", "--aot", "./a.test.mjs"], String(dir), bunEnv, 50_000);
+  const { stdout, stderr, exitCode } = await run(
+    [bunExe(), "test", "--aot", "./a.test.mjs"],
+    String(dir),
+    bunEnv,
+    50_000,
+  );
   expect({
     said: stdout.split("\n").filter(line => line.startsWith("SAID")),
     stderr: exitCode === 0 ? "" : stderr,

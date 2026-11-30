@@ -6,8 +6,7 @@ import { test } from "./supported";
 
 const main = `import * as x from "./file.cjs";\nconsole.log("main", Object.keys(x).join());\nsetTimeout(() => console.log("timer"), 1);\n`;
 const file = `console.log("file", require("./outside.cjs").v);\n`;
-const outside = (tick: string) =>
-  `console.log("outside");\nexports.v = 1;\nprocess.nextTick(() => {\n  ${tick}\n});\n`;
+const outside = (tick: string) => `console.log("outside");\nexports.v = 1;\nprocess.nextTick(() => {\n  ${tick}\n});\n`;
 
 const programs: Record<string, Record<string, string>> = {
   "the tick only logs": { "main.mjs": main, "file.cjs": file, "outside.cjs": outside(`console.log("tick");`) },

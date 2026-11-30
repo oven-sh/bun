@@ -20,7 +20,8 @@ const files = {
   "total.mjs": `import { price } from "./price.mjs";\nif (globalThis.fails) throw new Error("no total");\nexport const total = () => "total " + price();\n`,
 };
 const first = `  lay("one.cjs");\n  lay("two.cjs");\n  ask("one.cjs");\n  delete require.cache[at("total.mjs")];\n`;
-const second = (mocks: string) => `  globalThis.fails = true;\n  ask("two.cjs");\n  globalThis.fails = false;\n  ${mocks}\n  loaded("one.cjs");\n  ask("one.cjs");\n  ask("two.cjs");\n`;
+const second = (mocks: string) =>
+  `  globalThis.fails = true;\n  ask("two.cjs");\n  globalThis.fails = false;\n  ${mocks}\n  loaded("one.cjs");\n  ask("one.cjs");\n  ask("two.cjs");\n`;
 const saidIn = (text: string) => text.split("\n").filter(line => line.startsWith("SAID"));
 
 async function runBoth(more: Record<string, string>) {

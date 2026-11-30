@@ -42,7 +42,10 @@ for (const [what, factory] of Object.entries(factories)) {
   }
 }
 
-for (const [what, factory] of Object.entries({ ...factories, "a factory that returns at once": `() => ({ price: "now", say: () => "now" })` })) {
+for (const [what, factory] of Object.entries({
+  ...factories,
+  "a factory that returns at once": `() => ({ price: "now", say: () => "now" })`,
+})) {
   for (const flags of [["--rerun-each=3"], ["--rerun-each=3", "--isolate"]]) {
     test([what, "ended with doUnmock(), and a hook of beforeEach()", ...flags].join(", "), async () => {
       const { plain, compiled } = await runBoth(

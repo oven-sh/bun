@@ -26,7 +26,8 @@ async function compare(files: Record<string, string>) {
     run([bunExe(), "test", "--aot", ...args], String(dir), bunEnv),
   ]);
   expect(heardIn(plain.stdout)).toContain("HEARD actual tea 1");
-  if (heardIn(compiled.stdout).join("\n") !== heardIn(plain.stdout).join("\n")) expect(compiled.stderr).toContain("kettle.cjs");
+  if (heardIn(compiled.stdout).join("\n") !== heardIn(plain.stdout).join("\n"))
+    expect(compiled.stderr).toContain("kettle.cjs");
   expect(compiled.exitCode).toBe(plain.exitCode);
 }
 

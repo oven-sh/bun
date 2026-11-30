@@ -2700,7 +2700,7 @@ static bool isLoadedByPlugin(Zig::GlobalObject* globalObject, const String& key)
 JSC_DECLARE_HOST_FUNCTION(jsFunctionGiveTurnsToModuleMocks);
 
 // Ranks again once all of `fetches` have settled, or from the next microtask if there are none.
-__attribute__((minsize)) static void rerankAfter(Zig::GlobalObject* globalObject, Vector<JSC::JSPromise*>& fetches)
+__attribute__((minsize)) static void rerankAfter(Zig::GlobalObject* globalObject, JSC::MarkedVector<JSC::JSPromise*>& fetches)
 {
     auto& vm = JSC::getVM(globalObject);
     if (fetches.isEmpty()) {
@@ -2762,12 +2762,12 @@ __attribute__((noinline, minsize)) static void rankWaitingModuleMocks(Zig::Globa
     // What a running factory has requested for comes first, the latest first: the mocks it leads to are called in its order, as in Vitest.
     Vector<UniquedStringImpl*> loads;
     Vector<String> finished;
-    Vector<JSC::JSPromise*> fetches;
+    JSC::MarkedVector<JSC::JSPromise*> fetches;
     // If a factory imports a module that's still being read, we can't tell yet whether that module imports the mock, so the factory gets a private copy.
     // To avoid that, don't start a factory while any load is reading a file. Don't wait for onLoad() callbacks, which may depend on the test's progress.
     bool isReadingFile = false;
 #if ENABLE(AOT)
-    Vector<JSC::JSPromise*> heldFetches;
+    JSC::MarkedVector<JSC::JSPromise*> heldFetches;
 #endif
     auto addFetch = [&](const String& key, JSC::JSPromise* fetch) {
 #if ENABLE(AOT)
@@ -5768,7 +5768,7 @@ JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, cons
         return nullptr;
     // Nothing waits for a factory that a require() started. Once its mock is gone, no load adopts it.
     size_t& setAside = globalObject->onLoadPlugins.stashedFactoryCount;
-    Vector<JSModuleMock*, 1> noLongerRunning;
+    JSC::MarkedVector<JSModuleMock*, 1> noLongerRunning;
     factories.removeAllMatching([&](const auto& factory) {
         auto* mock = uncheckedDowncast<JSModuleMock>(factory.mock.get());
         if (factory.isWaitedFor && factory.patched->status() != JSC::JSPromise::Status::Pending)

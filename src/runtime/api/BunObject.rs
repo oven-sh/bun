@@ -982,10 +982,10 @@ pub(crate) fn index_of_line(buffer: &[u8], offset: f64) -> f64 {
     // The cast saturates: NaN and a negative offset are 0.
     let offset = offset as usize;
     // 0x0A never appears inside a multi-byte UTF-8 sequence.
-    // SAFETY: readable. `index_of_char` asserts that the byte it found is still there, and another thread can write a shared buffer.
-    match buffer.get(offset..).and_then(|rest| unsafe {
-        bun_highway::index_of_char_raw(rest.as_ptr(), rest.len(), b'\n')
-    }) {
+    match buffer
+        .get(offset..)
+        .and_then(|rest| bun_highway::index_of_char_shared(rest, b'\n'))
+    {
         Some(i) => (offset + i) as f64,
         None => -1.0,
     }
@@ -1363,7 +1363,7 @@ fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSVa
         JSValue::UNDEFINED,
         JSValue::UNDEFINED,
     ) {
-        Ok(p) => p,
+        Ok((p, _)) => p,
         Err(jsc::JsError::Thrown) => return JSValue::ZERO,
         Err(err) => {
             let _ =

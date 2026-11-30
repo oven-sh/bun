@@ -219,6 +219,10 @@ public:
             mocksOutsideRegistry.clear();
             filesMockedOutsideRegistry.clearAll();
             bodyMocks.clear();
+            bodyMocksByFile.clear();
+            bodyMocksByImporter.clear();
+            forgottenBodyMockCount = 0;
+            ++bodyMockEpoch;
             modulesWithBodyMocks.clear();
 #endif
         }
@@ -294,10 +298,22 @@ public:
             WTF::Vector<uint32_t, 2> importersByCall;
             // The call threw. Unless the body caught it, later imports of the body's module fail with the same error.
             bool threw { false };
+
+            bool isForgotten() const { return file.isNull(); }
         };
         WTF::Vector<BodyMock> bodyMocks;
-        // Each `module` of them, once.
-        WTF::Vector<uint32_t, 8> modulesWithBodyMocks;
+        using BodyMockIndices = WTF::Vector<size_t, 2>;
+        WTF::UncheckedKeyHashMap<WTF::String, BodyMockIndices> bodyMocksByFile;
+        WTF::UncheckedKeyHashMap<uint32_t, BodyMockIndices, WTF::DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> bodyMocksByImporter;
+        size_t forgottenBodyMockCount { 0 };
+        // Changes when the numbers of bodyMocks do.
+        uint64_t bodyMockEpoch { 0 };
+        size_t addBodyMock(BodyMock&&);
+        void forgetBodyMock(size_t index);
+        void indexBodyMock(size_t index);
+        void removeForgottenBodyMocks();
+        // Each `module` of them, and how many of them have it.
+        WTF::UncheckedKeyHashMap<uint32_t, size_t, WTF::DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> modulesWithBodyMocks;
         // During a replay: the file whose body made the call, and the frame of the call.
         WTF::String replayingFile;
         const void* replayFrame { nullptr };

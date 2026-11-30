@@ -13,6 +13,7 @@ const ArrayPrototypePush = Array.prototype.push;
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectDefineProperties = Object.defineProperties;
 const ObjectFreeze = Object.freeze;
+const ReflectDefineProperty = Reflect.defineProperty;
 const TypedArrayPrototypeFill = Uint8Array.prototype.fill;
 const ArrayPrototypeForEach = Array.prototype.forEach;
 const NumberIsNaN = Number.isNaN;
@@ -982,7 +983,7 @@ ObjectDefineProperty(NativeZlib.prototype, "jsref", {
 });
 
 function materialize<T>(name: string, value: T): T {
-  Reflect.defineProperty(zlib, name, { __proto__: null, value } as PropertyDescriptor);
+  ReflectDefineProperty(zlib, name, { __proto__: null, value } as PropertyDescriptor);
   return value;
 }
 

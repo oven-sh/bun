@@ -16,7 +16,7 @@ fn what_an_entry_tells() {
     });
     let bytes = archive(&entries);
     let mut archive = Archive::open(&bytes[..]).unwrap();
-    assert!(archive.len() == 2 && !archive.is_empty() && archive.entry(2).is_none());
+    assert!(archive.entry_count() == 2 && archive.entry(2).is_none());
     assert_eq!(archive.append_offset(), Some(82));
 
     archive.locate(&bytes[..], |index| index == 1).unwrap();
@@ -43,7 +43,8 @@ fn what_an_entry_tells() {
     assert_eq!(extras, [b"\x99\0\x01\0a", b"\x99\0\x01\0b"]);
     assert!((before + 1..before + 20).contains(&archive.memory_cost()));
     assert!(before > halves(&entries, 0).1.len() + 5 + 2 * 40);
-    assert!(Archive::open(&end(0, 0, 0, b"")[..]).unwrap().is_empty());
+    let empty = Archive::open(&end(0, 0, 0, b"")[..]).unwrap();
+    assert_eq!(empty.entry_count(), 0);
 }
 
 #[test]
@@ -262,7 +263,7 @@ fn local_headers_that_are_near_are_read_at_once() {
 fn directory_is_read_once() {
     for (count, reads) in [(1, 1), (2000, 2)] {
         let source = <Sparse>::of(&archive(&vec![Raw::stored("a", ""); count]));
-        assert_eq!(Archive::open(&source).unwrap().len(), count);
+        assert_eq!(Archive::open(&source).unwrap().entry_count(), count);
         assert_eq!(source.reads.get(), reads);
     }
 }

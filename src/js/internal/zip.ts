@@ -45,6 +45,7 @@ type Source = (AsyncIterable<Uint8Array> | Iterable<Uint8Array>) & {
   [Symbol.asyncDispose]?(): unknown;
 };
 type Entries = (AsyncIterable<ZipEntry> & Partial<Iterable<ZipEntry>>) | Iterable<ZipEntry>;
+type Visitor<Value, Archive> = (this: unknown, value: Value, name: string, archive: Archive) => void;
 interface EntryOptions {
   comment?: string;
   mode?: number;
@@ -526,8 +527,8 @@ class ZipEntry {
     this.#dispose();
   }
 
-  [SymbolAsyncDispose]() {
-    return this.#disposeAsync();
+  async [SymbolAsyncDispose]() {
+    await this.#disposeAsync();
   }
 
   #adopt(member: Member, data: Buffer) {
@@ -1028,7 +1029,7 @@ class ZipBuffer {
   get [Symbol.toStringTag]() {
     return "ZipBuffer";
   }
-  forEach(callback: Function, thisArg?: unknown) {
+  forEach(callback: Visitor<ZipEntry, ZipBuffer>, thisArg?: unknown) {
     validateFunction(callback, "callback");
     for (const name of this.#entries.$keys()) {
       callback.$call(thisArg === undefined ? this : thisArg, this.#get(name), name, this);
@@ -1067,6 +1068,7 @@ class ZipFile {
   #directoryOffset: number;
   /** Has what `#entries` has. */
   #directory: Writer | undefined;
+  #isToBeRestored = false;
   #closed: Promise<void> | undefined;
   #queue: Promise<unknown> = Promise.$resolve();
   #pendingOperations = 0;
@@ -1179,6 +1181,7 @@ class ZipFile {
     await binding.ftruncate(this.#handle.fd, offset + bytes.length);
     this.#directory = directory;
     this.#directoryOffset = offset;
+    this.#isToBeRestored = false;
   }
   #writeDirectorySync(directory: Writer, offset: number) {
     const bytes = directory.finish(offset, this.#index.rawComment()) as Buffer;
@@ -1186,14 +1189,17 @@ class ZipFile {
     binding.ftruncateSync(this.#handle.fd, offset + bytes.length);
     this.#directory = directory;
     this.#directoryOffset = offset;
+    this.#isToBeRestored = false;
   }
-  // What made it necessary is the error to report.
+  // What made it necessary is the error to report. If this fails, `close()` tries again, and reports that.
   async #restore() {
+    this.#isToBeRestored = true;
     try {
       await this.#writeDirectory(this.#directoryWith(), this.#directoryOffset);
     } catch {}
   }
   #restoreSync() {
+    this.#isToBeRestored = true;
     try {
       this.#writeDirectorySync(this.#directoryWith(), this.#directoryOffset);
     } catch {}
@@ -1336,13 +1342,13 @@ class ZipFile {
   get [Symbol.toStringTag]() {
     return "ZipFile";
   }
-  forEach(callback: Function, thisArg?: unknown) {
+  forEach(callback: Visitor<Promise<ZipEntry>, ZipFile>, thisArg?: unknown) {
     validateFunction(callback, "callback");
     for (const name of this.keys()) {
       callback.$call(thisArg === undefined ? this : thisArg, this.get(name), name, this);
     }
   }
-  forEachSync(callback: Function, thisArg?: unknown) {
+  forEachSync(callback: Visitor<ZipEntry, ZipFile>, thisArg?: unknown) {
     validateFunction(callback, "callback");
     for (const name of this.keys()) {
       callback.$call(thisArg === undefined ? this : thisArg, this.getSync(name), name, this);
@@ -1363,7 +1369,11 @@ class ZipFile {
     return (this.#closed = this.#enqueue(async () => {
       handle.closing = true;
       if (handle.reads > 0) await new Promise<void>(resolve => (handle.drain = resolve));
-      await binding.close(this.#release());
+      try {
+        if (this.#isToBeRestored) await this.#writeDirectory(this.#directoryWith(), this.#directoryOffset);
+      } finally {
+        await binding.close(this.#release());
+      }
     }));
   }
   closeSync() {
@@ -1373,7 +1383,11 @@ class ZipFile {
       throw $ERR_INVALID_STATE("cannot synchronously close a ZipFile while an asynchronous read is still in flight");
     }
     this.#handle.closing = true;
-    binding.closeSync(this.#release());
+    try {
+      if (this.#isToBeRestored) this.#writeDirectorySync(this.#directoryWith(), this.#directoryOffset);
+    } finally {
+      binding.closeSync(this.#release());
+    }
   }
   async [SymbolAsyncDispose]() {
     await this.close();

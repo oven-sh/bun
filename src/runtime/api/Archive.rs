@@ -1232,7 +1232,7 @@ impl NewArchiveFile<'_> {
     }
 
     /// Without holding the archive in memory, and without touching the path before it is complete. `None` if that cannot be done.
-    fn stream(&self, write: impl FnOnce(&File) -> Fallible<u64>) -> Fallible<Option<u64>> {
+    fn stream(&self, write: &dyn Fn(&File) -> Fallible<u64>) -> Fallible<Option<u64>> {
         let name = Path::from(bun_paths::basename(self.path));
         if name.is_empty() || !self.path.ends_with(&name) || self.is_regular() == Some(false) {
             return Ok(None);
@@ -1420,7 +1420,7 @@ impl Task {
     fn write(&self, file: &NewArchiveFile<'_>) -> Fallible<Outcome> {
         let streamed = match &self.contents {
             Contents::Loose { files, recipe } => {
-                file.stream(|draft| pack::to_file(Arc::clone(files), *recipe, draft))?
+                file.stream(&|draft| pack::to_file(Arc::clone(files), *recipe, draft))?
             }
             Contents::Packed {
                 data,
@@ -1431,7 +1431,7 @@ impl Task {
                 && let Some(opened) = Opened::new(data, *known)? =>
             {
                 opened.check_claim()?;
-                file.stream(|draft| opened.input.copy_to(draft))?
+                file.stream(&|draft| opened.input.copy_to(draft))?
             }
             Contents::Packed { .. } => None,
         };

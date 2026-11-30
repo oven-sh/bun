@@ -217,8 +217,8 @@ impl ZipMember {
         }
     }
 
-    fn name_in(&self, error: impl Into<Failure>) -> Failure {
-        match (error.into(), self.member().header.name()) {
+    fn name_in(&self, error: Failure) -> Failure {
+        match (error, self.member().header.name()) {
             (Failure::Zip(error), Ok(name)) => Failure::Zip(error.of(&name)),
             (error, _) => error,
         }
@@ -226,7 +226,7 @@ impl ZipMember {
 
     fn contents(&self, is_in_file: bool) -> Result<Contents, Failure> {
         match self.refused {
-            Some(problem) => Err(self.name_in(problem)),
+            Some(problem) => Err(self.name_in(problem.into())),
             None if is_in_file => Ok(self.contents),
             None => Ok(Contents {
                 offset: 0,
@@ -274,7 +274,7 @@ impl ZipMember {
     fn compressed(&self, data: &[u8], wanted: u16) -> Result<Compressed, Failure> {
         let mut out = Vec::new();
         let method = (Compressor::default().whole(data, compression(wanted), &mut out))
-            .map_err(|problem| self.name_in(problem))?;
+            .map_err(|problem| self.name_in(problem.into()))?;
         if method != wanted {
             // Only who has asked for `store` knows to leave `data` alone.
             data.read_into(0, data.len(), &mut out)?;
@@ -294,7 +294,7 @@ impl ZipMember {
         write: impl FnOnce(&Member<'_>, &mut Vec<u8>) -> Result<(), Problem>,
     ) -> bindgen::Result<'a, Vec<u8>> {
         let mut out = Vec::new();
-        write(&self.member(), &mut out).map_err(|it| thrown(heap, self.name_in(it)))?;
+        write(&self.member(), &mut out).map_err(|it| thrown(heap, self.name_in(it.into())))?;
         Ok(out)
     }
 
@@ -407,7 +407,7 @@ impl ZipMember {
         let contents = (self.contents(is_in_file)).map_err(|error| thrown(heap, error))?;
         let mut reader = Box::<Reader>::default();
         (reader.start(contents, checksum(verify)))
-            .map_err(|problem| thrown(heap, self.name_in(problem)))?;
+            .map_err(|problem| thrown(heap, self.name_in(problem.into())))?;
         let reading = Reading {
             member: self.clone(),
             reader: Guarded::init(Some(reader)),
@@ -693,7 +693,7 @@ impl ZipWriter {
     ) -> bindgen::Result<'a, ()> {
         (self.directory)
             .with_mut(|directory| directory.add(&member.member(), local_offset))
-            .map_err(|problem| thrown(heap, member.name_in(problem)))
+            .map_err(|problem| thrown(heap, member.name_in(problem.into())))
     }
 
     pub(crate) fn keep<'a>(

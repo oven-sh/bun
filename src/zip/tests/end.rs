@@ -91,7 +91,7 @@ fn text_in_the_comment_of_a_large_archive() {
         let mut pieces = Vec::from_iter(elsewhere.map(|at| (at, CENTRAL.to_vec())));
         pieces.push((START, bytes![front, directory, end, behind]));
         let archive = Archive::open(&<Sparse>::new(pieces));
-        archive.map(|it| it.len()).map_err(Failure::problem)
+        archive.map(|it| it.entry_count()).map_err(Failure::problem)
     };
     let text = bytes![END, " is followed by text here"];
     assert_eq!(open(&text, "", None), Ok(1));
@@ -456,7 +456,7 @@ fn count_that_does_not_fit() {
     let entries = vec![Raw::stored("a", ""); 65537];
     for count in [65535, 65536, 65537] {
         let bytes = archive(&entries[..count]);
-        assert_eq!(Archive::open(&bytes[..]).unwrap().len(), count);
+        assert_eq!(Archive::open(&bytes[..]).unwrap().entry_count(), count);
     }
     let wide = patched(&archive64(&entries, b""), 74, &bytes![1u64, 1u64]);
     let error = Archive::open(&wide[..]).err().unwrap();

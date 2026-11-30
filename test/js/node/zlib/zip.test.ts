@@ -96,7 +96,10 @@ test("the exports are loaded when they are asked for", async () => {
   const script = `
     const zlib = require("node:zlib");
     const kind = () => Object.keys(Object.getOwnPropertyDescriptor(zlib, "ZipFile")).join();
+    const { defineProperty } = Reflect;
+    Reflect.defineProperty = null;
     console.log(kind(), zlib.ZipFile === zlib.ZipFile, kind());
+    Reflect.defineProperty = defineProperty;
     require("node:test").mock.method(zlib, "zipFiles", () => "mocked");
     Object.freeze(zlib);
     console.log(typeof zlib.ZipEntry, zlib.zipFiles());`;
@@ -405,15 +408,16 @@ describe.concurrent("a streamed entry", () => {
     expect(source.destroyed).toBe(true);
   });
 
-  test.each([{ comment: 1 }, { baseOffset: -1 }, { comment: Buffer.alloc(65536) }])(
-    "lets go of its source if the options are %#: wrong",
-    async options => {
-      const [all, allSync] = [sources(), sources()];
-      await rejection(collect(createZipArchive(entriesOf(all), options)));
-      expect(() => [...createZipArchiveSync(entriesOf(allSync), options)]).toThrow();
-      expect([...all, ...allSync].map(source => source.destroyed)).toEqual(Array(6).fill(true));
-    },
-  );
+  test.each([
+    ["ERR_INVALID_ARG_TYPE", { comment: 1 }],
+    ["ERR_OUT_OF_RANGE", { baseOffset: -1 }],
+    ["ERR_ZIP_ARCHIVE_TOO_LARGE", { comment: Buffer.alloc(65536) }],
+  ])("lets go of its source if the options are refused with %s", async (expected, options) => {
+    const [all, allSync] = [sources(), sources()];
+    expect(await rejection(collect(createZipArchive(entriesOf(all), options)))).toEqual(code(expected));
+    expect(() => [...createZipArchiveSync(entriesOf(allSync), options)]).toThrow(code(expected));
+    expect([...all, ...allSync].map(source => source.destroyed)).toEqual(Array(6).fill(true));
+  });
 });
 
 describe.concurrent("writing", () => {
@@ -680,6 +684,47 @@ describe.concurrent("a writable ZipFile", () => {
     const line = (name: string) => `${name} failed true a,b\n`;
     expect(await run(script, { cwd: String(dir) })).toEqual({
       stdout: ["delete", "deleteSync", "add", "add", "add", "addSync", "addSync", "addSync"].map(line).join(""),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["add", "close"],
+    ["addSync", "closeSync"],
+    ["delete", "closeSync"],
+    ["deleteSync", "close"],
+  ])("is put back when it is closed, if %s() could not, or %s() says so", async (change, close) => {
+    using dir = tempDir("zlib-zip-restore", { "in.zip": original });
+    const script = `
+      const fs = require("node:fs");
+      const { ZipFile } = require("node:zlib");
+      const before = fs.readFileSync("in.zip");
+      const { writeSync } = fs;
+      let failures, used;
+      fs.writeSync = (fd, buffer, offset, length, position) => {
+        used = fd;
+        if (failures-- <= 0) return writeSync(fd, buffer, offset, length, position);
+        writeSync(fd, Buffer.alloc(10), 0, 10, position);
+        throw new Error("failed with " + failures + " to go");
+      };
+      fs.write = (fd, ...rest) => {
+        const callback = rest.pop();
+        try {
+          process.nextTick(callback, null, fs.writeSync(fd, ...rest));
+        } catch (error) {
+          process.nextTick(callback, error);
+        }
+      };
+      const outcome = run => (async () => run())().then(() => "done", error => error.code ?? error.message);
+      for (failures of [2, 3]) {
+        const archive = ZipFile.openSync("in.zip", { writable: true });
+        console.log(await outcome(() => archive.${change}("a", Buffer.from("new"))));
+        console.log(await outcome(() => archive.${close}()), await outcome(() => fs.fstatSync(used)));
+        console.log(fs.readFileSync("in.zip").equals(before));
+      }`;
+    expect(await run(script, { cwd: String(dir) })).toEqual({
+      stdout: "failed with 1 to go\ndone EBADF\ntrue\nfailed with 2 to go\nfailed with 0 to go EBADF\nfalse\n",
       stderr: "",
       exitCode: 0,
     });

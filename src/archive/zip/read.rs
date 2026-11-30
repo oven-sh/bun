@@ -37,7 +37,7 @@ fn choose<T>(
     mut pick: impl FnMut(&Entry<'_>, &[u8]) -> Result<Option<T>>,
 ) -> Result<Vec<Chosen<T>>> {
     let mut picked = Vec::new();
-    let mut is_picked = DynamicBitSet::init_empty(archive.len())?;
+    let mut is_picked = DynamicBitSet::init_empty(archive.entry_count())?;
     for (index, entry) in archive.entries().enumerate() {
         let name = entry.header.name()?;
         let Some(with) = pick(&entry, &name)? else {

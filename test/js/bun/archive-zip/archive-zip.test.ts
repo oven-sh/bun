@@ -924,10 +924,22 @@ describe.each([
     });
 
     test.concurrent.skipIf(!isPosix)("a pipe", async () => {
+      using dir = tempDir("archive-input", { in: Buffer.from(await made) });
+      const script = `console.log([...(await new Bun.Archive(Bun.stdin).files()).keys()].join())`;
+      expect(await run(["/bin/sh", "-c", 'cat in | "$0" -e "$1"', bunExe(), script], String(dir))).toEqual({
+        stdout: "a.txt,sub/b.txt\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent.skipIf(!isPosix)("a named pipe whose writer waits for it to be opened", async () => {
       using dir = tempDir("archive-input", {});
       const fifo = join(String(dir), "fifo");
       mkfifo(fifo);
-      const [read] = await Promise.all([texts(new Bun.Archive(Bun.file(fifo))), writeFile(fifo, await made)]);
+      // On macOS, Bun.file() is not told of the end of a named pipe.
+      const slice = Bun.file(fifo).slice(0, (await made).length);
+      const [read] = await Promise.all([texts(new Bun.Archive(slice)), writeFile(fifo, await made)]);
       expect(read).toEqual({ "a.txt": text, "sub/b.txt": "b" });
     });
 

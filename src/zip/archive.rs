@@ -150,12 +150,8 @@ impl Archive {
         Ok(())
     }
 
-    pub fn len(&self) -> usize {
+    pub fn entry_count(&self) -> usize {
         self.places.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.places.is_empty()
     }
 
     fn entry_at<'a>(&'a self, place: &'a Place) -> Option<Entry<'a>> {

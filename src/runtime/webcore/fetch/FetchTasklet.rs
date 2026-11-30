@@ -282,6 +282,13 @@ impl HTTPRequestBody {
     }
 
     pub(crate) fn from_js(cx: &bun_jsc::JsThread<'_>, value: JSValue) -> JsResult<HTTPRequestBody> {
+        if let Some(string) = value.as_string()
+            && let Some(bytes) = string.rope_to_utf8(cx.global())
+        {
+            return Ok(HTTPRequestBody::AnyBlob(AnyBlob::InternalBlob(
+                InternalBlob::from_string_bytes(bytes),
+            )));
+        }
         if let Some(form_data) = jsc::DOMFormData::from_js(&value) {
             return match Blob::from_dom_form_data(cx.global(), &form_data) {
                 Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),

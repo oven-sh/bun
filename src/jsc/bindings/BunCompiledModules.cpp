@@ -1800,8 +1800,12 @@ static void didDiscardModuleEvaluation(JSGlobalObject* realm, JSObject* object, 
         if (parent)
             module->m_overriddenParent.set(vm, module, parent);
     }
-    if (willEvaluateAgain)
-        module->compiledModule = JSCommonJSModule::noCompiledModule;
+    if (!willEvaluateAgain)
+        return;
+    // Whoever required a mock is a requirer of the file also once the mock has ended.
+    if (auto compiled = compiledModuleOf(module); compiled && AOT::hasActiveMock(realm, *compiled))
+        module->compiledModuleLoadedInto = compiled->index();
+    module->compiledModule = JSCommonJSModule::noCompiledModule;
 }
 
 String pathInExecutable(const String& path)

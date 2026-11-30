@@ -17,8 +17,11 @@ let stubEnv: NodeJS.Dict<string>;
 // snapshots are stable everywhere.
 let initEnv: NodeJS.Dict<string>;
 
-// Only for a case that runs what the packages hold: the real packages, from the npm registry.
-const npmEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+// Only for a case that runs what the packages hold: the real packages, from the npm registry. That registry lists a
+// new version some minutes before it serves the tarball, and it lists the packages of one release one by one. The
+// global bunfig.toml of these installs keeps every version of the last day out, so none is in the middle of its publish.
+let npmConfig: ReturnType<typeof tempDir> | undefined;
+let npmEnv: NodeJS.Dict<string>;
 
 beforeAll(async () => {
   type Manifest = Partial<Record<"dependencies" | "devDependencies" | "peerDependencies", Record<string, string>>>;
@@ -74,10 +77,14 @@ beforeAll(async () => {
   stubCache = tempDir("bun-init-stub-cache", {});
   stubEnv = { ...bunEnv, BUN_CONFIG_REGISTRY: stubs.url, BUN_INSTALL_CACHE_DIR: String(stubCache) };
   initEnv = { ...stubEnv, BUN_AGENT_RULE_DISABLED: "1" };
+
+  npmConfig = tempDir("bun-init-npm-config", { ".bunfig.toml": "[install]\nminimumReleaseAge = 86400\n" });
+  npmEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1", XDG_CONFIG_HOME: String(npmConfig) };
 });
 
 afterAll(() => {
-  using _ = stubCache;
+  using _cache = stubCache;
+  using _config = npmConfig;
   // Throws the first error that the registry had while it answered a request.
   stubs.stop();
 });
@@ -523,6 +530,21 @@ function expectInstalledFromStubs(project: string) {
       expect(fs.readFileSync(path.join(temp, "app/README.md"), "utf8")).toInclude("`bun lint`");
     },
   );
+
+  // The stubs are versions of this minute, so an install with `npmEnv` must refuse them.
+  test("bun init with the packages of npm takes no version of the last day", async () => {
+    await using temp = tempDir("bun-init-age-gate", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "init", "-y"],
+      cwd: temp,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...npmEnv, BUN_CONFIG_REGISTRY: stubs.url, BUN_INSTALL_CACHE_DIR: String(stubCache) },
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toMatchObject({
+      stderr: expect.stringContaining("all versions blocked by minimum-release-age: 86400 seconds"),
+    });
+  });
 
   // Every template declares `typescript: "^7"`, so the `bun install` that
   // `bun init` runs installs TypeScript 7. Typecheck and build with that

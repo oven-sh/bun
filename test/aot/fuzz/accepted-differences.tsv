@@ -47,6 +47,7 @@ build error .*Invalid regular expression	plain Bun	an invalid regular expression
 plain Bun died of [\s\S]*\n[\s\S]*bun:ffi	runner	bun:ffi trusts the addresses it is given: a program that constructs one of its classes without an address has no defined behavior to compare	both
 different output [^\n]*\bargv\b[^\n]* compiled "[^\n]*\bargv\b[^\n]*\$bunfs	runner	the whole process object is printed, in any form, with the executable's path
 different output [^\n]*plain "[^\n]*\bclass \{" compiled "[^\n]*\bclass \{ ?\}	language	a class's source text, used as a key: the source in a compiled program, the transpiler's output in plain Bun
+different output plain "([^\n]*\bclass (?:extends [\w$.]+ )?\{)(?:\\\\n[^\n]*)?" compiled "\1(?!\\\\n|")	language	the source text of a class without a name, equal in both up to its `{`: there the source goes on in the line in a compiled program, and the transpiler's output in plain Bun begins a new line, which JSON.stringify prints as \n (one-key-all-operations)
 build error [^\n]*Cannot assign to '[^']+' because it is an import	language	an assignment to an import: plain Bun throws when it runs, a build rejects the file
 different output plain "(true|false)" compiled "caught \w+"\n[\s\S]*instanceof RangeError	language	the recursion depth at which the stack overflows is unspecified, and a mutation prints a line at each level	both
 plain Bun died of [^\n]*\n[\s\S]*\.length = 4294967295	runner	a mutation sets an array's length to four billion and something iterates over all of it: no run finishes	both

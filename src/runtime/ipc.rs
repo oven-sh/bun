@@ -832,10 +832,17 @@ pub(crate) struct WindowsWrite {
 }
 
 #[cfg(windows)]
+struct WriteInFlight {
+    /// libuv's until `windows_on_write_complete`.
+    request: *mut WindowsWrite,
+    /// To the handle that is being written.
+    early_reply: Option<AckNack>,
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 pub(crate) struct WindowsState {
-    /// libuv's until `windows_on_write_complete`.
-    pub(crate) windows_write: Option<*mut WindowsWrite>,
+    windows_write: Option<WriteInFlight>,
     pub(crate) try_close_after_write: bool,
 }
 
@@ -1131,14 +1138,12 @@ impl SendQueue {
         log!("SendQueue#_socketClosed");
         #[cfg(windows)]
         {
-            let windows_write = self.windows.get().windows_write;
-            if let Some(windows_write) = windows_write {
+            if let Some(write) = self.windows.with_mut(|w| w.windows_write.take()) {
                 // SAFETY: libuv holds it until `windows_on_write_complete`,
                 // which frees it. We only clear the backref so
                 // the callback doesn't touch a dead `SendQueue`.
-                unsafe { (*windows_write).owner = None };
+                unsafe { (*write.request).owner = None };
             }
-            self.windows.with_mut(|w| w.windows_write = None);
         }
         self.keep_alive.disable();
         let was_open = self.socket_is_open();
@@ -1332,6 +1337,16 @@ impl SendQueue {
             Some(item) => Some(item.handle.is_some()),
         });
         let Some(has_handle) = waiting else {
+            // Windows wakes the peer before it reports the write, so the reply can be read first.
+            // On POSIX `write` reports at once.
+            #[cfg(windows)]
+            if (self.queue.get().front()).is_some_and(|first| first.handle.is_some()) {
+                self.windows.with_mut(|w| {
+                    if let Some(write) = &mut w.windows_write {
+                        write.early_reply = Some(ack_nack);
+                    }
+                });
+            }
             log!("onAckNack: ack received but not waiting for ack");
             return;
         };
@@ -1769,7 +1784,12 @@ impl SendQueue {
                 return false;
             }
             // write request is queued. it will call _onWriteComplete when it completes.
-            (self.windows).with_mut(|w| w.windows_write = Some(write_req.into_raw()));
+            self.windows.with_mut(|w| {
+                w.windows_write = Some(WriteInFlight {
+                    request: write_req.into_raw(),
+                    early_reply: None,
+                });
+            });
             false
         }
         #[cfg(not(windows))]
@@ -1829,7 +1849,7 @@ impl SendQueue {
         // socket_closed if not); every method takes `&self`.
         let this = unsafe { &*this };
         let _alive = this.hold_owner();
-        this.windows.with_mut(|w| w.windows_write = None);
+        let write = this.windows.with_mut(|w| w.windows_write.take());
         this.with_pipe(|pipe| pipe.unref()); // write complete; unref
         let n = if status.to_error(bun_sys::Tag::write).is_some() {
             -1
@@ -1837,10 +1857,16 @@ impl SendQueue {
             i32::try_from(write_len).expect("int cast")
         };
         let global = this.get_global_this();
-        if this.on_write_complete(n) {
-            this.continue_send(&global, ContinueSendReason::OnWritable);
-        } else {
+        if !this.on_write_complete(n) {
             this.update_ref(&global);
+        } else if let Some(reply) = write.and_then(|write| write.early_reply)
+            && this.waiting_for_ack.get().is_some()
+            // A pipe that waits to be closed takes no more replies.
+            && !this.windows.get().try_close_after_write
+        {
+            this.on_ack_nack(&global, reply);
+        } else {
+            this.continue_send(&global, ContinueSendReason::OnWritable);
         }
 
         if this.windows.get().try_close_after_write {

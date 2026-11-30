@@ -6338,7 +6338,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 #if ENABLE(AOT)
     mock->standsBesideVariant = previous && previous->standsBesideVariant;
     if (vm.hasCompiledCode()) {
-        JSC::AOT::releaseImportersBesideVariants(globalObject, specifier, loaded.compiledModule);
+        JSC::AOT::releaseImportersBesideVariants(globalObject, specifier, loaded.compiledModule, mock->isOfVitest() && previous && !previous->isFromPreload);
         RETURN_IF_EXCEPTION(scope, {});
     }
     if (previous && previous->isFromPreload && previous->state == JSModuleMock::State::Running && !previous->wasFactoryStartedByRequire && !mock->isFromPreload && vm.hasCompiledCode() && Bun__AOT__runsTestFilesAgain()) [[unlikely]]

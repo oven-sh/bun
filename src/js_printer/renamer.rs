@@ -20,7 +20,7 @@ use enum_map::EnumMap;
 /// arena-backed lifetime-erased slice wrapper that centralises the raw deref
 /// (one `unsafe` in `StoreStr::slice`), so the renamer's name-table reads stay
 /// safe. Phase B may later thread `'bump` and rewrite to `&'bump [u8]`.
-type NameStr = bun_ast::StoreStr;
+pub type NameStr = bun_ast::StoreStr;
 
 #[inline]
 const fn name_str_empty() -> NameStr {
@@ -650,7 +650,7 @@ trait NameScopes {
         let id = self.id_of(name);
         let use_ = self.find(id);
         if let NameUse::Unused = use_ {
-            let unchanged = !normalized || strings::eql_long(name, input_name.slice(), true);
+            let unchanged = !normalized || strings::eql_long(name, input_name.slice());
             let name = if unchanged {
                 input_name
             } else {
@@ -1014,7 +1014,7 @@ pub struct NestedRenamer<'r> {
     /// The AST scope being named and its serial number (from `ROOT_SCOPE + 1`).
     scope: u32,
     next_scope: u32,
-    ast_scope: *const js_ast::Scope,
+    ast_scope: &'r js_ast::Scope,
     arena: &'r bun_alloc::Arena,
 }
 
@@ -1077,9 +1077,7 @@ impl<'r> NameScopes for NestedRenamer<'r> {
         }
     }
     fn sees(&self, owner: Ref) -> bool {
-        // SAFETY: `ast_scope` is the live scope `assign_names_recursive` is
-        // visiting.
-        self.uses.sees(owner, unsafe { &*self.ast_scope })
+        self.uses.sees(owner, self.ast_scope)
     }
 }
 
@@ -1113,9 +1111,29 @@ impl<'r> NestedRenamer<'r> {
             undo: Vec::new(),
             scope: ROOT_SCOPE,
             next_scope: ROOT_SCOPE + 1,
-            ast_scope: core::ptr::null(),
+            ast_scope: const { &js_ast::Scope::EMPTY },
             arena,
         }
+    }
+
+    /// Reserves `name` for this file. Call it before `assign_names_recursive`.
+    pub fn reserve(&mut self, name: NameStr) {
+        debug_assert_eq!(self.scope, ROOT_SCOPE);
+        let id = match self.id_of(name.slice()) {
+            Some(id) => id,
+            None => self.intern(name),
+        };
+        if self.slot(id).scope != NO_SCOPE {
+            return;
+        }
+        self.set_slot(
+            id,
+            NameSlot {
+                scope: ROOT_SCOPE,
+                count: 1,
+                owner: Ref::NONE,
+            },
+        );
     }
 
     pub fn into_names(self) -> NestedNames {
@@ -1155,7 +1173,7 @@ impl<'r> NestedRenamer<'r> {
     }
 
     /// Names `scope` and everything below it.
-    pub fn assign_names_recursive(&mut self, scope: &js_ast::Scope, sorted: &mut Vec<u32>) {
+    pub fn assign_names_recursive(&mut self, scope: &'r js_ast::Scope, sorted: &mut Vec<u32>) {
         let parent = (self.scope, self.ast_scope);
         let undo_mark = self.undo.len();
         let slots_mark = self.slots.len();
@@ -1449,13 +1467,22 @@ pub fn compute_reserved_names_for_scope(
     symbols: &symbol::Map,
     names: &mut StringHashMap<u32>,
 ) {
+    for_each_reserved_name_in_scope(scope, symbols, &mut |name| {
+        names.put(name.slice(), 1).expect("unreachable");
+    });
+}
+
+/// Calls `f` with every name that `scope` must keep.
+pub fn for_each_reserved_name_in_scope(
+    scope: &js_ast::Scope,
+    symbols: &symbol::Map,
+    f: &mut impl FnMut(NameStr),
+) {
     for member in scope.members.values() {
         let symbol: &Symbol = symbols.get_const(member.ref_).unwrap();
         if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
             // SAFETY: `original_name` is an AST-arena slice.
-            names
-                .put(symbol.original_name.slice(), 1)
-                .expect("unreachable");
+            f(symbol.original_name);
         }
     }
 
@@ -1463,9 +1490,7 @@ pub fn compute_reserved_names_for_scope(
         let symbol: &Symbol = symbols.get_const(*ref_).unwrap();
         if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
             // SAFETY: `original_name` is an AST-arena slice.
-            names
-                .put(symbol.original_name.slice(), 1)
-                .expect("unreachable");
+            f(symbol.original_name);
         }
     }
 
@@ -1474,7 +1499,7 @@ pub fn compute_reserved_names_for_scope(
         for child in scope.children.slice() {
             // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
             if child.contains_direct_eval || child.contains_with {
-                compute_reserved_names_for_scope(child, symbols, names);
+                for_each_reserved_name_in_scope(child, symbols, f);
             }
         }
     }

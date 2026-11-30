@@ -1,3 +1,4 @@
+use core::mem::ManuallyDrop;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
@@ -9,11 +10,13 @@ use bun_http::{
     self as http, AsyncHTTP, HTTPClientResult, HTTPClientResultCallback, HTTPVerboseLevel,
     HeaderBuilder, async_http::Options as AsyncHTTPOptions,
 };
+use bun_ptr::Unique;
 use bun_url::{PercentEncoding, URL};
 use std::io::Write as _;
 
 use crate::extract_tarball;
 use crate::npm::{self as npm, PackageManifest};
+use crate::package_manager::INBOX;
 use crate::{ExtractTarball, PackageManager, TarballStream, Task};
 
 struct FilenameStoreAppender<'a>(&'a FilenameStore);
@@ -46,11 +49,6 @@ pub struct NetworkTask {
     pub(crate) header_buf: Box<[u8]>,
     pub(crate) retried: u16,
     pub(crate) response_buffer: MutableString,
-    // BACKREF: PackageManager owns this task via `preallocated_network_tasks`.
-    // ParentRef constructed via `from_raw_mut` so `as_mut_ptr` retains write
-    // provenance for `notify` (`wake_raw`) and `reset_streaming_for_retry`
-    // (`TarballStream::init`).
-    pub(crate) package_manager: bun_ptr::ParentRef<PackageManager, bun_ptr::Mut>,
     pub(crate) callback: Callback,
     pub(crate) next: bun_threading::Link<NetworkTask>,
 
@@ -64,7 +62,7 @@ pub struct NetworkTask {
     pub(crate) streaming_extract_task: *mut Task,
     /// Set by the HTTP thread the first time it commits this request to
     /// the streaming path. Once true, `notify` never pushes this task to
-    /// `async_network_task_queue` — the extract Task published by
+    /// `INBOX.network_tasks` — the extract Task published by
     /// `TarballStream.finish()` owns the NetworkTask's lifetime instead
     /// (its `resolve_tasks` handler returns it to the pool). Also read by
     /// the main-thread fallback / retry paths in `run_tasks` to assert
@@ -74,15 +72,10 @@ pub struct NetworkTask {
     pub(crate) signal_store: http::signals::Store,
 }
 
-// SAFETY: `next` is the sole intrusive link and is only ever read/written via
-// these accessors by `UnboundedQueue<NetworkTask>`.
-unsafe impl bun_threading::Linked for NetworkTask {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(NetworkTask, next: bun_threading::Link<Self>);
+
+// SAFETY: the raw pointers lead to this task and to its extract task, which nothing uses without it.
+unsafe impl Send for NetworkTask {}
 
 /// What the response is for. A git clone or checkout is never a network task.
 pub enum Callback {
@@ -90,6 +83,7 @@ pub enum Callback {
         loaded_manifest: Option<PackageManifest>,
         name: strings::StringOrTinyString,
         is_extended_manifest: bool,
+        registry: npm::registry::ManifestCacheKey,
     },
     Extract(ExtractTarball),
     LocalTarball,
@@ -99,7 +93,7 @@ pub enum Callback {
 pub struct DedupeMapEntry {
     pub(crate) is_required: bool,
     /// Set once the download/extract for this task id has terminally failed so a
-    /// later `enqueue_*_for_download` can observe the failure instead of
+    /// later `enqueue_download` can observe the failure instead of
     /// re-scheduling the entire network task (and its retry cycle) a second time.
     pub(crate) failed: bool,
     pub(crate) manifest: ManifestOrigin,
@@ -219,7 +213,7 @@ impl NetworkTask {
                         // exactly one of the extract Task (to
                         // `resolve_tasks`) or, when the connection failed
                         // mid-body, this NetworkTask (to
-                        // `async_network_task_queue`).
+                        // `network_tasks`).
                         // SAFETY: `this` is live; the HTTP thread is its sole writer here.
                         unsafe { (*this).streaming_committed = true };
                         // SAFETY: `stream` is the live heap-allocated
@@ -255,7 +249,7 @@ impl NetworkTask {
                     // of that Task returns this NetworkTask to
                     // `preallocated_network_tasks` (poisoning it under
                     // ASAN). The NetworkTask is therefore *not* pushed to
-                    // `async_network_task_queue` here; the extract Task
+                    // `network_tasks` here; the extract Task
                     // owns its lifetime from now on.
                     return;
                 }
@@ -274,6 +268,9 @@ impl NetworkTask {
             // streaming support.
         }
 
+        // SAFETY: the request is over, and no stream was started.
+        let mut this = unsafe { Unique::from_raw(this) };
+
         // Stash this callback's body bytes into our own accumulation buffer
         // before `without_borrowed_body` drops `result.body`. Covers the
         // non-streaming manifest path and the tarball fall-through above.
@@ -282,45 +279,17 @@ impl NetworkTask {
             // clear stale bytes from a prior retry. The streaming fall-through
             // already `.take()`d metadata and reset above, so this is a no-op
             // there and accumulated chunks are preserved.
-            // SAFETY: `this` is live; the HTTP thread is its sole writer here.
-            unsafe { (*this).response_buffer.reset() };
+            this.response_buffer.reset();
         }
-        // SAFETY: `this` is live; the HTTP thread is its sole writer here.
-        unsafe { result.body_into(&mut (*this).response_buffer.list) };
+        result.body_into(&mut this.response_buffer.list);
 
-        // BACKREF — PackageManager owns this task and outlives it. `notify`
-        // runs on the HTTP thread, so we never materialize a `&mut
-        // PackageManager` here (the main thread may hold one concurrently);
-        // field access goes through `addr_of!` and the cross-thread
-        // `wake_raw` path, mirroring `TarballStream::finish` /
-        // `isolated_install::Installer::Task::callback`.
-        //
-        // SAFETY: `this` is live and non-null; `package_manager` is the
-        // owning-manager BACKREF, valid for the task's lifetime.
-        let pm = unsafe { (*this).package_manager.as_mut_ptr() };
-        // SAFETY: `this` is non-null (raw receiver from the callback).
-        let this_ptr = unsafe { ptr::NonNull::new_unchecked(this) };
-        // The wake happens at the end of the fn (no
-        // early returns past this point).
-
-        // SAFETY: the HTTP thread is the sole writer for this call; nothing
-        // exclusive to `*this` outlives this block, which ends before the
-        // cross-thread push below.
-        unsafe {
-            // Preserve metadata captured on an earlier streaming callback; the
-            // final `result` won't have it.
-            let saved_metadata = (*this).response.metadata.take();
-            (*this).response = result.without_borrowed_body();
-            if (*this).response.metadata.is_none() {
-                (*this).response.metadata = saved_metadata;
-            }
+        // The final `result` lacks the metadata of an earlier streaming callback.
+        if result.metadata.is_none() {
+            result.metadata = this.response.metadata.take();
         }
-        // SAFETY: `pm` is a live BACKREF; `async_network_task_queue` is
-        // internally synchronized (`UnboundedQueue::push` takes `&self`).
-        unsafe {
-            (*ptr::addr_of!((*pm).async_network_task_queue)).push(this_ptr);
-            PackageManager::wake_raw(pm);
-        }
+        this.response = result.without_borrowed_body();
+        INBOX.network_tasks.push(this);
+        INBOX.wake();
     }
 }
 
@@ -438,6 +407,7 @@ impl NetworkTask {
     /// `needs_extended` means the caller can't use the abbreviated document.
     pub(crate) fn for_manifest(
         &mut self,
+        pm: &PackageManager,
         name: &[u8],
         scope: &npm::registry::Scope,
         loaded_manifest: Option<&PackageManifest>,
@@ -445,6 +415,7 @@ impl NetworkTask {
         needs_extended: bool,
     ) -> Result<(), ForManifestError> {
         let request = self.manifest_request(
+            pm,
             name,
             scope,
             loaded_manifest,
@@ -458,6 +429,7 @@ impl NetworkTask {
     /// The full document could not be downloaded and only `libc` is lost without it.
     pub(crate) fn retry_with_abbreviated_manifest(
         &mut self,
+        pm: &PackageManager,
         scope: &npm::registry::Scope,
         is_optional: bool,
     ) -> Result<(), ForManifestError> {
@@ -475,6 +447,7 @@ impl NetworkTask {
             core::mem::take(&mut self.header_buf),
         );
         let request = self.manifest_request(
+            pm,
             name.slice(),
             scope,
             loaded_manifest.as_ref(),
@@ -487,15 +460,13 @@ impl NetworkTask {
 
     fn manifest_request(
         &mut self,
+        pm: &PackageManager,
         name: &[u8],
         scope: &npm::registry::Scope,
         loaded_manifest: Option<&PackageManifest>,
         is_optional: bool,
         needs_extended: bool,
     ) -> Result<Box<AsyncHTTP<'static>>, ForManifestError> {
-        let pm = self.package_manager;
-        // SAFETY: `pm.log` is the long-lived `*mut Log` the package manager
-        // was constructed with.
         let log = pm.log_mut();
 
         self.url_buf = 'blk: {
@@ -704,6 +675,7 @@ impl NetworkTask {
             name: stored_string(name),
             loaded_manifest: loaded_manifest.cloned(),
             is_extended_manifest: needs_extended,
+            registry: scope.manifest_cache_key(),
         };
 
         // Incase the ETag causes invalidation, we fallback to the last modified date.
@@ -720,11 +692,12 @@ impl NetworkTask {
         Ok(request)
     }
 
-    pub(crate) fn get_completion_callback(&mut self) -> HTTPClientResultCallback {
+    fn get_completion_callback(&mut self) -> HTTPClientResultCallback {
         HTTPClientResultCallback::new::<NetworkTask>(self, Self::notify)
     }
 
-    pub(crate) fn take_request(&mut self) -> Box<AsyncHTTP<'static>> {
+    /// The request's callback has the task from now on.
+    pub(crate) fn into_request(mut self: Unique<Self>) -> Box<AsyncHTTP<'static>> {
         self.http.take().expect("not in flight")
     }
 }
@@ -739,7 +712,7 @@ pub enum ForTarballError {
     /// package); callers treat it like `AlreadyFailed`.
     #[error("TarballFailedToDownload")]
     Offline,
-    /// Returned by `enqueue_*_for_download` when the dedupe map already records
+    /// Returned by `enqueue_install_task` when the dedupe map already records
     /// a terminal failure for this task id. Callers handle it silently (the
     /// original failure was already reported) and advance their own bookkeeping.
     #[error("TarballFailedToDownload")]
@@ -769,14 +742,20 @@ impl bun_core::output::ErrName for ForTarballError {
 }
 
 impl NetworkTask {
+    pub(crate) fn tarball(&self) -> &ExtractTarball {
+        let Callback::Extract(tarball) = &self.callback else {
+            unreachable!("not a tarball task")
+        };
+        tarball
+    }
+
     pub(crate) fn for_tarball(
         &mut self,
+        pm: &PackageManager,
         tarball_: ExtractTarball,
         scope: &npm::registry::Scope,
         authorization: Authorization,
     ) -> Result<(), ForTarballError> {
-        let pm = self.package_manager;
-
         let tarball_url = tarball_.url.slice();
         let built_from_registry_url = tarball_url.is_empty();
         self.url_buf = if built_from_registry_url {
@@ -887,7 +866,7 @@ impl NetworkTask {
             // Tell the HTTP client to invoke `notify` for every body chunk
             // instead of buffering the whole response. `notify` pushes each
             // chunk into `tarball_stream`, which schedules a drain task on
-            // `thread_pool`; the drain task runs the decoder until it is
+            // `THREAD_POOL`; the drain task runs the decoder until it is
             // out of input, then returns so the
             // worker can be reused for other install work. The next chunk
             // reschedules it and the decoder — whose state lives on the heap
@@ -967,47 +946,24 @@ impl NetworkTask {
         if let Some(stream) = self.tarball_stream.as_deref_mut() {
             stream.reset_for_retry();
         } else if !self.streaming_extract_task.is_null() {
-            let manager = self.package_manager.as_mut_ptr();
             let this: *mut NetworkTask = self;
-            self.tarball_stream = Some(TarballStream::init(
-                self.streaming_extract_task,
-                this,
-                manager,
-            ));
+            self.tarball_stream = Some(TarballStream::init(self.streaming_extract_task, this));
         }
         self.response = HTTPClientResult::default();
     }
 
-    /// Initialize a freshly-vended pool slot in place — a full struct overwrite
-    /// that resets every other field to its struct default. The slot may be
-    /// uninitialized heap memory (from `HiveArrayFallback::claim()`'s
-    /// `Box::new_uninit()` fallback) or stale (reused hive slot whose prior
-    /// contents ARE now dropped on `put` since 1e76047), so each field is
-    /// written via `addr_of_mut!().write()` without dropping the previous
-    /// value — the slot is freshly poisoned/uninit from `claim()`.
-    ///
-    /// `callback` and `response_buffer` get placeholders that `for_manifest`/`for_tarball` replace.
-    ///
-    /// # Safety
-    /// `slot` must be the unique handle to a `HiveArrayFallback<NetworkTask>`
-    /// slot returned by `claim()`; its prior contents are treated as garbage
-    /// (no destructors run).
-    pub(crate) unsafe fn write_init(
-        slot: *mut NetworkTask,
+    /// In a slot of `manager.preallocated_network_tasks`. Written in place, because it is large.
+    pub(crate) fn create(
+        manager: &mut PackageManager,
         task_id: crate::package_manager_task::Id,
-        package_manager: *mut PackageManager,
-    ) {
+    ) -> Unique<Self> {
         use core::ptr::addr_of_mut;
-        // SAFETY: caller contract (see fn `# Safety`) — `slot` is the unique
-        // handle to a freshly-vended `HiveArrayFallback` slot whose prior
-        // contents are garbage; every field is written without dropping.
+        let slot = ManuallyDrop::new(manager.preallocated_network_tasks.claim())
+            .addr()
+            .as_ptr();
+        // SAFETY: a new slot, which stays until `put`. The manager is never freed. Every field is written.
         unsafe {
             addr_of_mut!((*slot).task_id).write(task_id);
-            // SAFETY: `package_manager` is the live owner of this task; write
-            // provenance is required for the `as_mut_ptr()` in `notify` and
-            // `reset_streaming_for_retry`, so callers pass `*mut` (not `*const`).
-            addr_of_mut!((*slot).package_manager)
-                .write(bun_ptr::ParentRef::from_raw_mut(package_manager));
             // Struct-default fields.
             addr_of_mut!((*slot).http).write(None);
             addr_of_mut!((*slot).response).write(HTTPClientResult::default());
@@ -1023,6 +979,7 @@ impl NetworkTask {
             // plain `=` in `for_manifest`/`for_tarball` drops a valid value.
             addr_of_mut!((*slot).response_buffer).write(MutableString::init_empty());
             addr_of_mut!((*slot).callback).write(Callback::LocalTarball);
+            Unique::from_raw(slot)
         }
     }
 }

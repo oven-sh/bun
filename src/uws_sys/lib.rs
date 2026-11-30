@@ -7,6 +7,7 @@
     // wrapper is `unsafe fn` or not.
     clippy::not_unsafe_ptr_arg_deref
 )]
+#![feature(arbitrary_self_types)]
 #![warn(unused_must_use)]
 //! Low-level FFI bindings for uSockets / uWebSockets as used by Bun.
 //!
@@ -52,7 +53,7 @@ impl us_bun_verify_error_t {
     /// `error` of [`Self::peer_disconnected`]. Not an X509 code.
     pub const PEER_DISCONNECTED: core::ffi::c_int = -46;
 
-    /// The peer left before the handshake finished, like `ssl_trigger_handshake_econnreset` in openssl.c.
+    /// The peer left before the handshake finished, like `ssl_trigger_handshake_econnreset` in openssl.cpp.
     pub const fn peer_disconnected() -> Self {
         Self {
             error_no: Self::PEER_DISCONNECTED,
@@ -143,49 +144,29 @@ impl create_bun_socket_error_t {
     }
 }
 
-/// WebSocket frame opcode (`uWS::OpCode`).
-///
-/// Spec is `enum(i32) { ..., _ }` — non-exhaustive, so any `i32` from C++ is a
-/// valid bit pattern. This type crosses the FFI boundary *into* Rust via
-/// `uws_websocket_message_handler`, so it must not be an exhaustive
-/// `#[repr(i32)]` enum (an out-of-range discriminant would be instant UB).
-#[repr(transparent)]
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
-pub struct Opcode(pub i32);
+pub use bun_websocket::frame::Opcode;
 
-impl Opcode {
-    pub const Text: Opcode = Opcode(1);
-    pub const Binary: Opcode = Opcode(2);
-    pub const Ping: Opcode = Opcode(9);
-    pub const Pong: Opcode = Opcode(10);
-    // Upper-case aliases for callers that use the screaming-snake names
-    // (`uWS::OpCode::TEXT` etc.). Same bit values; both spellings are accepted
-    // so the merge of `bun_uws::Opcode` into this type doesn't ripple.
-    pub const BINARY: Opcode = Opcode(2);
-}
-
-/// `uWS::WebSocket::SendStatus`.
-#[repr(u32)]
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+/// From best to worst.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub enum SendStatus {
-    Backpressure = 0,
-    Success = 1,
-    Dropped = 2,
+    Success,
+    Backpressure,
+    Dropped,
 }
 
 /// `bun.timespec` — `us_loop_run_bun_tick` takes `*const timespec`.
 pub use bun_core::Timespec;
 
-// Opaque FFI handles (Nomicon pattern) — what higher tiers reach for when the
-// real module body isn't needed. See `bun_core::opaque_extern!` doc for the
-// `UnsafeCell<[u8;0]>` / `!Freeze` rationale; with UnsafeCell the reference is
-// ABI-identical to a non-null pointer, which lets us declare value-typed shims
-// as `safe fn` and drop per-call-site `unsafe { }`.
-bun_core::opaque_extern!(pub UpgradedDuplex, pub WindowsNamedPipe);
+bun_opaque::opaque_handle! {
+    /// `bun_runtime`'s, which frees it from a task once it has closed.
+    pub struct UpgradedDuplex;
+    /// As [`UpgradedDuplex`].
+    pub struct WindowsNamedPipe;
+}
 
 pub mod socket_transfer {
     use super::LIBUS_SOCKET_DESCRIPTOR;
-    use core::ffi::{c_char, c_int, c_uint, c_void};
+    use core::ffi::{c_int, c_uint, c_void};
     unsafe extern "C" {
         pub safe fn bsd_socket_export_size() -> c_int;
         pub fn bsd_socket_export(
@@ -195,12 +176,12 @@ pub mod socket_transfer {
         ) -> c_int;
         pub fn bsd_socket_import(info: *mut c_void, err: *mut c_int) -> LIBUS_SOCKET_DESCRIPTOR;
         pub safe fn bsd_close_socket(fd: LIBUS_SOCKET_DESCRIPTOR);
-        pub fn bsd_create_bound_socket(
-            host: *const c_char,
+        pub safe fn bsd_create_bound_socket(
+            host: bun_core::CStrRef<'_>,
             port: c_int,
             options: c_int,
-            out_port: *mut c_int,
-            error: *mut c_int,
+            out_port: &mut c_int,
+            error: &mut c_int,
         ) -> LIBUS_SOCKET_DESCRIPTOR;
     }
 }
@@ -213,10 +194,7 @@ pub mod socket_transfer {
 // This is the same link-time-dispatch pattern as other `*_sys` crates use for
 // their C backends — only here the "backend" is Rust in a higher tier.
 // Signatures must stay in sync with `src/runtime/socket/UpgradedDuplex.rs`.
-// SAFETY (safe fn): `UpgradedDuplex` is an `opaque_extern!` ZST handle (`!Freeze`
-// via `UnsafeCell`), so `&`/`&mut` carry no `readonly`/`noalias` and are
-// ABI-identical to non-null `*const`/`*mut`. Shims taking only the handle +
-// scalars are `safe fn`; the two `(ptr,len)` slice writers stay `unsafe fn`.
+// Shims taking only the handle + scalars are `safe fn`; the two `(ptr,len)` slice writers stay `unsafe fn`.
 unsafe extern "C" {
     safe fn UpgradedDuplex__ssl_error(this: &UpgradedDuplex) -> us_bun_verify_error_t;
     safe fn UpgradedDuplex__is_established(this: &UpgradedDuplex) -> bool;
@@ -227,20 +205,16 @@ unsafe extern "C" {
     safe fn UpgradedDuplex__latest_session(
         this: &UpgradedDuplex,
     ) -> *mut bun_boringssl_sys::SSL_SESSION;
-    safe fn UpgradedDuplex__set_timeout(this: &mut UpgradedDuplex, seconds: core::ffi::c_uint);
-    safe fn UpgradedDuplex__flush(this: &mut UpgradedDuplex);
-    fn UpgradedDuplex__encode_and_write(
-        this: *mut UpgradedDuplex,
-        ptr: *const u8,
-        len: usize,
-    ) -> i32;
-    fn UpgradedDuplex__raw_write(this: *mut UpgradedDuplex, ptr: *const u8, len: usize) -> i32;
-    safe fn UpgradedDuplex__shutdown(this: &mut UpgradedDuplex);
-    safe fn UpgradedDuplex__shutdown_read(this: &mut UpgradedDuplex);
-    safe fn UpgradedDuplex__close(this: &mut UpgradedDuplex);
-    safe fn UpgradedDuplex__abandon_js_side(this: &mut UpgradedDuplex);
-    safe fn UpgradedDuplex__pause_stream(this: &mut UpgradedDuplex) -> bool;
-    safe fn UpgradedDuplex__resume_stream(this: &mut UpgradedDuplex) -> bool;
+    safe fn UpgradedDuplex__set_timeout(this: &UpgradedDuplex, seconds: core::ffi::c_uint);
+    safe fn UpgradedDuplex__flush(this: &UpgradedDuplex);
+    fn UpgradedDuplex__encode_and_write(this: &UpgradedDuplex, ptr: *const u8, len: usize) -> i32;
+    fn UpgradedDuplex__raw_write(this: &UpgradedDuplex, ptr: *const u8, len: usize) -> i32;
+    safe fn UpgradedDuplex__shutdown(this: &UpgradedDuplex);
+    safe fn UpgradedDuplex__shutdown_read(this: &UpgradedDuplex);
+    safe fn UpgradedDuplex__close(this: &UpgradedDuplex);
+    safe fn UpgradedDuplex__abandon_js_side(this: &UpgradedDuplex);
+    safe fn UpgradedDuplex__pause_stream(this: &UpgradedDuplex) -> bool;
+    safe fn UpgradedDuplex__resume_stream(this: &UpgradedDuplex) -> bool;
 }
 impl UpgradedDuplex {
     #[inline]
@@ -273,49 +247,47 @@ impl UpgradedDuplex {
         UpgradedDuplex__latest_session(self)
     }
     #[inline]
-    pub(crate) fn set_timeout(&mut self, seconds: core::ffi::c_uint) {
+    pub(crate) fn set_timeout(&self, seconds: core::ffi::c_uint) {
         UpgradedDuplex__set_timeout(self, seconds)
     }
     #[inline]
-    pub(crate) fn flush(&mut self) {
+    pub(crate) fn flush(&self) {
         UpgradedDuplex__flush(self)
     }
     #[inline]
-    pub(crate) fn encode_and_write(&mut self, data: &[u8]) -> i32 {
-        // SAFETY: `&mut self` coerces to a non-null `*mut UpgradedDuplex` valid for
-        // the call, and `(data.as_ptr(), data.len())` is a valid readable region
+    pub(crate) fn encode_and_write(&self, data: &[u8]) -> i32 {
+        // SAFETY: `(data.as_ptr(), data.len())` is a valid readable region
         // borrowed for the call's duration; the callee only reads from it.
         unsafe { UpgradedDuplex__encode_and_write(self, data.as_ptr(), data.len()) }
     }
     #[inline]
-    pub(crate) fn raw_write(&mut self, data: &[u8]) -> i32 {
-        // SAFETY: `&mut self` coerces to a non-null `*mut UpgradedDuplex` valid for
-        // the call, and `(data.as_ptr(), data.len())` is a valid readable region
+    pub(crate) fn raw_write(&self, data: &[u8]) -> i32 {
+        // SAFETY: `(data.as_ptr(), data.len())` is a valid readable region
         // borrowed for the call's duration; the callee only reads from it.
         unsafe { UpgradedDuplex__raw_write(self, data.as_ptr(), data.len()) }
     }
     #[inline]
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&self) {
         UpgradedDuplex__shutdown(self)
     }
     #[inline]
-    pub(crate) fn shutdown_read(&mut self) {
+    pub(crate) fn shutdown_read(&self) {
         UpgradedDuplex__shutdown_read(self)
     }
     #[inline]
-    pub(crate) fn close(&mut self) {
+    pub(crate) fn close(&self) {
         UpgradedDuplex__close(self)
     }
     #[inline]
-    pub(crate) fn abandon_js_side(&mut self) {
+    pub(crate) fn abandon_js_side(&self) {
         UpgradedDuplex__abandon_js_side(self)
     }
     #[inline]
-    pub(crate) fn pause_stream(&mut self) -> bool {
+    pub(crate) fn pause_stream(&self) -> bool {
         UpgradedDuplex__pause_stream(self)
     }
     #[inline]
-    pub(crate) fn resume_stream(&mut self) -> bool {
+    pub(crate) fn resume_stream(&self) -> bool {
         UpgradedDuplex__resume_stream(self)
     }
 }
@@ -336,19 +308,19 @@ unsafe extern "C" {
     safe fn WindowsNamedPipe__latest_session(
         this: &WindowsNamedPipe,
     ) -> *mut bun_boringssl_sys::SSL_SESSION;
-    safe fn WindowsNamedPipe__set_timeout(this: &mut WindowsNamedPipe, seconds: core::ffi::c_uint);
-    safe fn WindowsNamedPipe__flush(this: &mut WindowsNamedPipe);
+    safe fn WindowsNamedPipe__set_timeout(this: &WindowsNamedPipe, seconds: core::ffi::c_uint);
+    safe fn WindowsNamedPipe__flush(this: &WindowsNamedPipe);
     fn WindowsNamedPipe__encode_and_write(
-        this: *mut WindowsNamedPipe,
+        this: &WindowsNamedPipe,
         ptr: *const u8,
         len: usize,
     ) -> i32;
-    fn WindowsNamedPipe__raw_write(this: *mut WindowsNamedPipe, ptr: *const u8, len: usize) -> i32;
-    safe fn WindowsNamedPipe__shutdown(this: &mut WindowsNamedPipe);
-    safe fn WindowsNamedPipe__shutdown_read(this: &mut WindowsNamedPipe);
-    safe fn WindowsNamedPipe__close(this: &mut WindowsNamedPipe);
-    safe fn WindowsNamedPipe__pause_stream(this: &mut WindowsNamedPipe) -> bool;
-    safe fn WindowsNamedPipe__resume_stream(this: &mut WindowsNamedPipe) -> bool;
+    fn WindowsNamedPipe__raw_write(this: &WindowsNamedPipe, ptr: *const u8, len: usize) -> i32;
+    safe fn WindowsNamedPipe__shutdown(this: &WindowsNamedPipe);
+    safe fn WindowsNamedPipe__shutdown_read(this: &WindowsNamedPipe);
+    safe fn WindowsNamedPipe__close(this: &WindowsNamedPipe);
+    safe fn WindowsNamedPipe__pause_stream(this: &WindowsNamedPipe) -> bool;
+    safe fn WindowsNamedPipe__resume_stream(this: &WindowsNamedPipe) -> bool;
 }
 #[cfg(windows)]
 impl WindowsNamedPipe {
@@ -382,39 +354,39 @@ impl WindowsNamedPipe {
         WindowsNamedPipe__latest_session(self)
     }
     #[inline]
-    pub(crate) fn set_timeout(&mut self, seconds: core::ffi::c_uint) {
+    pub(crate) fn set_timeout(&self, seconds: core::ffi::c_uint) {
         WindowsNamedPipe__set_timeout(self, seconds)
     }
     #[inline]
-    pub(crate) fn flush(&mut self) {
+    pub(crate) fn flush(&self) {
         WindowsNamedPipe__flush(self)
     }
     #[inline]
-    pub(crate) fn encode_and_write(&mut self, data: &[u8]) -> i32 {
+    pub(crate) fn encode_and_write(&self, data: &[u8]) -> i32 {
         unsafe { WindowsNamedPipe__encode_and_write(self, data.as_ptr(), data.len()) }
     }
     #[inline]
-    pub(crate) fn raw_write(&mut self, data: &[u8]) -> i32 {
+    pub(crate) fn raw_write(&self, data: &[u8]) -> i32 {
         unsafe { WindowsNamedPipe__raw_write(self, data.as_ptr(), data.len()) }
     }
     #[inline]
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&self) {
         WindowsNamedPipe__shutdown(self)
     }
     #[inline]
-    pub(crate) fn shutdown_read(&mut self) {
+    pub(crate) fn shutdown_read(&self) {
         WindowsNamedPipe__shutdown_read(self)
     }
     #[inline]
-    pub(crate) fn close(&mut self) {
+    pub(crate) fn close(&self) {
         WindowsNamedPipe__close(self)
     }
     #[inline]
-    pub(crate) fn pause_stream(&mut self) -> bool {
+    pub(crate) fn pause_stream(&self) -> bool {
         WindowsNamedPipe__pause_stream(self)
     }
     #[inline]
-    pub(crate) fn resume_stream(&mut self) -> bool {
+    pub(crate) fn resume_stream(&self) -> bool {
         WindowsNamedPipe__resume_stream(self)
     }
 }
@@ -436,6 +408,8 @@ pub mod connecting_socket;
 pub mod h2;
 #[path = "h3.rs"]
 pub mod h3;
+mod hpack;
+mod http1;
 #[path = "InternalLoopData.rs"]
 pub mod internal_loop_data;
 #[path = "ListenSocket.rs"]
@@ -454,6 +428,8 @@ pub mod socket_context;
 pub mod socket_group;
 #[path = "SocketKind.rs"]
 pub mod socket_kind;
+#[path = "SocketOwner.rs"]
+mod socket_owner;
 #[path = "thunk.rs"]
 pub mod thunk;
 // libuv only — use `bun_event_loop::EventLoopTimer` elsewhere.
@@ -475,6 +451,7 @@ pub mod socket;
 #[cfg(socket_fault_injection)]
 pub mod fault_inject {
     use core::ffi::c_int;
+    use core::sync::atomic::{AtomicI32, Ordering};
 
     pub const RECV: c_int = 0;
     pub const SEND: c_int = 1;
@@ -496,6 +473,8 @@ pub mod fault_inject {
     pub const SESSION_BUFFER: c_int = 12;
     /// Not a syscall: one `SSL_write` call in `us_internal_ssl_writev`.
     pub const SSL_WRITE: c_int = 13;
+    /// Not a syscall: the room for a chunk in the buffer of a `ByteStream`.
+    pub const BYTE_STREAM_BUFFER: c_int = 14;
 
     pub const ACTION_NONE: c_int = 0;
     pub const ACTION_ERRNO: c_int = 1;
@@ -516,12 +495,22 @@ pub mod fault_inject {
     unsafe extern "C" {
         pub fn us_fault_set(syscall: c_int, rule: *const UsFaultRule);
         pub safe fn us_fault_clear_all();
-        pub fn us_fault_hit(syscall: c_int, fd: c_int, out: *mut isize, clamp: *mut c_int)
-        -> c_int;
+        safe static us_fault_armed: AtomicI32;
+        safe fn us_fault_hit(
+            syscall: c_int,
+            fd: c_int,
+            out: &mut isize,
+            clamp: &mut c_int,
+        ) -> c_int;
+    }
+
+    /// `US_FAULT_CHECK` for a hook that has no descriptor.
+    pub fn fails(hook: c_int) -> bool {
+        us_fault_armed.load(Ordering::Acquire) != 0 && us_fault_hit(hook, -1, &mut 0, &mut 0) != 0
     }
 }
 pub use socket::{
-    AnySocket, ConnectError, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
+    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
 };
 
 // ───────────────────────────── re-exports ────────────────────────────────────
@@ -539,14 +528,16 @@ pub use connecting_socket::ConnectingSocket;
 pub use listen_socket::{ListenSocket, OwnedListenSocket};
 pub use request::{AnyRequest, Request};
 pub use response::c::uws_res;
-pub use response::{AnyResponse, SocketAddress, WebSocketUpgradeContext};
+pub use response::{AnyResponse, SocketAddress};
 pub use socket_context::BunSocketContextOptions;
-pub use socket_group::ConnectResult;
-pub use socket_group::SocketGroup;
+pub use socket_group::{ConnectTarget, InitializedGroup, ListenTarget, SocketGroup};
+pub use socket_owner::{
+    AnySocketCell, SocketCell, SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
+    register_vtable,
+};
 pub use us_socket::{CloseCode, QueuedInput, UsIoVec, us_socket_stream_buffer_t, us_socket_t};
-pub use web_socket::{AnyWebSocket, RawWebSocket, WebSocketBehavior};
+pub use web_socket::{AnyWebSocket, WebSocketBehavior, WebSocketUpgradeContext};
 
 /// Legacy aliases for `App<SSL>` / `Response<SSL>`.
 pub type NewApp<const SSL: bool> = app::App<SSL>;
 pub type NewAppResponse<const SSL: bool> = response::Response<SSL>;
-pub type Socket = us_socket::us_socket_t;

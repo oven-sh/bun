@@ -227,11 +227,10 @@ impl SecureContext {
 
         let cached = cpp::Bun__SecureContextCache__get(global, key);
         if !cached.is_empty() {
-            if let Some(existing) = Self::from_js(cached) {
+            if let Some(existing) = Self::from_js(&cached) {
                 // 64-bit key collision is ~2⁻⁶⁴ but a false hit hands the wrong
                 // cert to a connection. Full-digest compare is 32 bytes; cheap.
-                // SAFETY: the struct is stored inline in the wrapper, which `cached` keeps alive.
-                if unsafe { (*existing).digest.get() } == d {
+                if existing.digest.get() == d {
                     return Ok(cached);
                 }
             }
@@ -339,14 +338,7 @@ impl SecureContext {
         hasher.update(bytes);
         hasher.r#final(&mut folded);
         self.digest.set(folded);
-        // SAFETY: `self.ctx` is live; the call copies the 32 bytes.
-        unsafe {
-            boringssl::SSL_CTX_set_session_id_context(
-                self.ctx.as_ptr(),
-                folded.as_ptr(),
-                folded.len(),
-            );
-        }
+        self.ctx.set_session_id_context(&folded);
         Ok(())
     }
 

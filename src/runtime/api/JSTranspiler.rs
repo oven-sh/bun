@@ -776,7 +776,7 @@ impl TransformTask {
         }
     }
 
-    fn then(&mut self, promise: &mut JSPromise, global: &JSGlobalObject) -> JsResult<()> {
+    fn then(&mut self, promise: &JSPromise, global: &JSGlobalObject) -> JsResult<()> {
         // The job drops this `TransformTask` (running its `Drop`: transpiler
         // deref etc.) right after `then` returns.
         if self.log.has_any() || self.err.is_some() {
@@ -806,7 +806,7 @@ impl TransformTask {
         self.finish(promise, global)
     }
 
-    fn finish(&mut self, promise: &mut JSPromise, global: &JSGlobalObject) -> JsResult<()> {
+    fn finish(&mut self, promise: &JSPromise, global: &JSGlobalObject) -> JsResult<()> {
         promise.settle(
             global,
             core::mem::take(&mut self.output_code).into_js(global),
@@ -872,7 +872,7 @@ impl JSTranspiler {
     pub(crate) fn constructor(
         cx: &mut JsScope<'_>,
         config_arg: Option<&TranspilerOptions<'_>>,
-    ) -> JsResult<*mut JSTranspiler> {
+    ) -> JsResult<bun_ptr::RefPtr<JSTranspiler>> {
         let global = cx.global();
         // NOTE: a non-POD field cannot be left uninitialized in a live Box
         // (zeroed()/assume_init() on Transpiler is UB), so build `config` + `transpiler` on the
@@ -989,7 +989,7 @@ impl JSTranspiler {
         transpiler.options.react_fast_refresh = false;
         transpiler.options.repl_mode = config.repl_mode;
 
-        Ok(bun_core::heap::into_raw(this))
+        Ok(this.into())
     }
 }
 

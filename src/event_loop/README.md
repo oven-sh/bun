@@ -10,7 +10,7 @@ Bun's event loop is built on top of **uSockets** (a cross-platform event loop ba
 
 ### 1. Task Queue (`src/jsc/Task.rs`)
 
-A tagged pointer union containing various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
+A tag and a one-word payload, for various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
 
 ### 2. Immediate Tasks (`event_loop.rs:14-15`)
 
@@ -272,7 +272,7 @@ When I/O becomes ready (socket readable/writable, file descriptor ready):
 3. The callback may:
    - Directly execute JavaScript (must use `EventLoop.enter()/exit()`)
    - Enqueue a task to the concurrent task queue for later processing
-   - Update internal state and return (e.g., `FilePoll.onUpdate()`)
+   - Update internal state and return (e.g., a `BufferedReader` filling its buffer)
 4. If JavaScript is called via `enter()/exit()`, microtasks are drained when `entered_event_loop_count` reaches 0
 
 **Important**: I/O callbacks don't automatically get the microtask draining behavior - they must explicitly wrap JS calls in `enter()/exit()` or use `runCallback()` to ensure proper microtask handling. This is why some I/O operations enqueue tasks to the concurrent queue instead of running JavaScript directly.

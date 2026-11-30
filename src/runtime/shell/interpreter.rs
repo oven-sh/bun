@@ -26,12 +26,12 @@
 //! own data up via `interp.as_<state>(this)` / `interp.as_<state>_mut(this)`.
 
 use bun_collections::VecExt;
+use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
-use bun_jsc::{JsCell, JsCellRefExt as _, JsRef};
+use bun_jsc::{HasJsRef as _, JsCell, JsCellRefExt as _, JsRef};
 use bun_ptr::AliasableBox;
 use core::cell::Cell;
 use core::fmt;
-use core::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
 use bun_sys::{self, Fd, File};
@@ -247,13 +247,6 @@ pub enum StateKind {
     Subshell,
 }
 
-/// Zero-sized witness that an output stream needs IO (see `Builtin::needs_io`).
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub(crate) enum OutputNeedsIOSafeGuard {
-    OutputNeedsIo,
-}
-
 /// The shell promise's `reject` function and the error to call it with. Kept on the stack, where the GC sees it.
 pub(crate) type Rejection = (crate::jsc::JSValue, crate::jsc::JSValue);
 
@@ -291,9 +284,8 @@ pub(crate) struct Interpreter {
 
     pub(crate) async_commands_executing: Cell<u32>,
 
-    // JSC_BORROW: always borrowed, never owned. Stored raw because the struct
-    // is heap-allocated and outlives any single &JSGlobalObject borrow scope.
-    pub global_this: Cell<*mut crate::jsc::JSGlobalObject>,
+    /// `None` on the mini event loop.
+    global_this: Option<crate::jsc::GlobalRef>,
 
     pub(crate) flags: Cell<InterpreterFlags>,
     pub(crate) exit_code: Cell<Option<ExitCode>>,
@@ -479,37 +471,29 @@ impl Interpreter {
         // on Windows `MAX_PATH_BYTES` is ~96 KiB and `init` runs from
         // JS-triggered paths that may already be deep on the stack.
         let mut pathbuf = bun_paths::path_buffer_pool::get();
-        let cwd_len = match bun_sys::getcwd(&mut pathbuf[..]) {
-            Ok(n) => n,
+        let cwd_z = match bun_sys::getcwd_z(&mut pathbuf) {
+            Ok(cwd) => cwd,
             Err(e) => return Err(ShellErr::new_sys(&e)),
         };
-        // NUL-terminate for `open()`; downstream `cwd()` strips the trailing 0.
-        pathbuf[cwd_len] = 0;
-        let cwd_z = bun_core::ZStr::from_buf(pathbuf.as_slice(), cwd_len);
 
         let cwd_fd = match bun_sys::open(cwd_z, bun_sys::O::DIRECTORY | bun_sys::O::RDONLY, 0) {
             Ok(fd) => OwnedFd(fd),
             Err(e) => return Err(ShellErr::new_sys(&e)),
         };
 
-        let mut cwd_arr = Vec::with_capacity(cwd_len + 1);
-        cwd_arr.extend_from_slice(&pathbuf[..cwd_len + 1]);
-        debug_assert_eq!(*cwd_arr.last().unwrap(), 0);
+        // Downstream `cwd()` strips the trailing 0.
+        let cwd_arr = cwd_z.as_bytes_with_nul().to_vec();
 
         // ── stdin ──────────────────────────────────────────────────────────
         log!("Duping stdin");
         let stdin_fd_res = if bun_core::output::stdio::is_stdin_null() {
             #[cfg(unix)]
             {
-                bun_sys::open(
-                    bun_core::ZStr::from_static(b"/dev/null\0"),
-                    bun_sys::O::RDONLY,
-                    0,
-                )
+                File::open(bun_core::zstr!("/dev/null"), bun_sys::O::RDONLY, 0)
             }
             #[cfg(windows)]
             {
-                bun_sys::open(bun_core::ZStr::from_static(b"NUL\0"), bun_sys::O::RDONLY, 0)
+                File::open(bun_core::zstr!("NUL"), bun_sys::O::RDONLY, 0)
             }
         } else {
             shell_dup(Fd::stdin())
@@ -549,7 +533,7 @@ impl Interpreter {
             keep_alive: bun_io::JsKeepAlive::default(),
             context: Cell::new(None),
             async_commands_executing: Cell::new(0),
-            global_this: Cell::new(core::ptr::null_mut()),
+            global_this: None,
             flags: Cell::new(InterpreterFlags::default()),
             // Starts at `None` so `async_cmd_done` only finishes once
             // `on_root_child_done` has recorded the real exit code.
@@ -1049,21 +1033,9 @@ impl Interpreter {
         self.estimated_size_for_gc
     }
 
-    /// Safe accessor for the set-once `global_this: Cell<*mut JSGlobalObject>`
-    /// backref. `None` on the mini-event-loop path (never set); `Some` once
-    /// `create_shell_interpreter` populates it. Single `unsafe` deref site —
-    /// callers (`throw`, `finish_internal`) read through this instead of
-    /// open-coding the raw `&*self.global_this.get()` deref.
     #[inline]
     pub(crate) fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
-        let g = self.global_this.get();
-        if g.is_null() {
-            return None;
-        }
-        // `JSGlobalObject` is an `opaque_ffi!` ZST — `opaque_ref` is the safe
-        // deref. `global_this` is set exactly once by `create_shell_interpreter`
-        // from a live `&JSGlobalObject`; the global is process-lifetime.
-        Some(crate::jsc::JSGlobalObject::opaque_ref(g))
+        self.global_this.as_deref()
     }
 
     /// The `idx`th JS object interpolated into the script.
@@ -1113,39 +1085,29 @@ impl Interpreter {
 
         // ── dup stdout ─────────────────────────────────────────────────────
         log!("Duping stdout");
-        let stdout = File::from_fd(if bun_core::output::stdio::is_stdout_null() {
+        let stdout = if bun_core::output::stdio::is_stdout_null() {
             open_null_device()?
         } else {
             shell_dup(Fd::stdout())?
-        });
+        };
 
         // ── dup stderr ─────────────────────────────────────────────────────
         log!("Duping stderr");
-        let stderr_fd = if bun_core::output::stdio::is_stderr_null() {
+        let stderr = if bun_core::output::stdio::is_stderr_null() {
             open_null_device()?
         } else {
             shell_dup(Fd::stderr())?
         };
 
-        let stdout_fd = stdout.into_raw();
-        let stdout_writer = IOWriter::init(
-            stdout_fd,
-            crate::shell::io_writer::Flags {
-                pollable: is_pollable(stdout_fd),
+        let [stdout_writer, stderr_writer] = [stdout, stderr].map(|file| {
+            let flags = crate::shell::io_writer::Flags {
+                pollable: is_pollable(file.fd()),
                 ..Default::default()
-            },
-            event_loop,
-        );
-        stdout_writer.set_interp(self);
-        let stderr_writer = IOWriter::init(
-            stderr_fd,
-            crate::shell::io_writer::Flags {
-                pollable: is_pollable(stderr_fd),
-                ..Default::default()
-            },
-            event_loop,
-        );
-        stderr_writer.set_interp(self);
+            };
+            let writer = IOWriter::init(file, flags, event_loop);
+            writer.set_interp(self);
+            writer
+        });
 
         // On the JS event loop, hook captured buffers so the JS
         // `Bun.$` API can read stdout/stderr after completion. The mini path
@@ -1204,7 +1166,7 @@ impl Interpreter {
                 } else if let Some(resolve) = js::resolve_get_cached(this_jsvalue) {
                     let loop_ = self.event_loop;
                     // `global_this` is `Some` on the `EventLoopHandle::Js` path
-                    // (set by `create_shell_interpreter`); see `global_this_ref`.
+                    // (set by `create_shell_interpreter`).
                     let global_this = self
                         .global_this_ref()
                         .expect("global_this set on Js event-loop path");
@@ -1537,11 +1499,7 @@ fn io_to_js_value(
     buf: *mut Vec<u8>,
 ) -> bun_jsc::JsResult<crate::jsc::JSValue> {
     // SAFETY: `buf` points into a live `ShellExecEnv` (root or borrowed).
-    let bytelist = core::mem::take(unsafe { &mut *buf });
-    // The moved-out `Vec<u8>` storage is handed to JSC directly; the
-    // `Vec<u8>` value itself is `mem::forget`-ed since JSC now owns the bytes.
-    let mut bytelist = core::mem::ManuallyDrop::new(bytelist);
-    crate::jsc::JSValue::create_buffer(global_this, bytelist.slice_mut())
+    crate::jsc::JSValue::create_buffer(global_this, core::mem::take(unsafe { &mut *buf }))
 }
 
 /// On the mini event
@@ -1755,17 +1713,8 @@ impl ShellExecEnv {
     /// `cd -`.
     #[inline]
     pub(crate) fn change_prev_cwd(&mut self) -> bun_sys::Result<()> {
-        // Note: reshaped for borrowck — `prev_cwd()` borrows `self`, so
-        // copy into a stack buffer before the `&mut self` call. Bounded by the
-        // ENAMETOOLONG check inside `change_cwd_impl` (same 4 KiB).
-        // Use a `[4096]u8` buffer on every platform; do NOT use
-        // `bun_paths::PathBuffer` here — on Windows that is ~96 KiB of
-        // zero-filled stack, and `change_cwd_impl` stacks another on top.
-        let mut buf = [0u8; 4096];
-        let prev = self.prev_cwd();
-        let n = prev.len();
-        buf[..n].copy_from_slice(prev);
-        self.change_cwd_impl(&buf[..n], false)
+        let prev = bun_paths::Path::from(self.prev_cwd());
+        self.change_cwd_impl(&prev, false)
     }
 
     /// Thin `in_init = false` wrapper. Accepts the un-terminated slice and
@@ -1784,60 +1733,27 @@ impl ShellExecEnv {
         new_cwd_: &[u8],
         in_init: bool,
     ) -> bun_sys::Result<()> {
-        let is_abs = bun_paths::is_absolute(new_cwd_);
-
-        // Bounds-check against a `[4096]u8` buffer on *every* platform. Do NOT
-        // use `bun_paths::PathBuffer` here: on Windows that is `MAX_PATH_BYTES
-        // = 32767*3+1` ≈ 96 KiB of zero-filled stack per `cd`, and the
-        // `>= buf.len()` check would change the ENAMETOOLONG bound.
-        let mut buf = [0u8; 4096];
-        let required_len = if is_abs {
-            new_cwd_.len()
-        } else {
-            self.cwd().len() + 1 + new_cwd_.len()
+        let new_cwd = match bun_paths::is_absolute(new_cwd_) {
+            true => bun_paths::Path::from(new_cwd_),
+            false => {
+                let mut resolved = bun_paths::Path::join(&[self.cwd(), new_cwd_]);
+                resolved.truncate(bun_paths::without_trailing_sep(&resolved).len());
+                // `shell_get_path` can put `/a` and `\a` on different drives.
+                match bun_paths::root(self.cwd()) {
+                    b"/" => resolved.into_portable(),
+                    _ => resolved,
+                }
+            }
         };
-        if required_len >= buf.len() {
-            return Err(bun_sys::Error::from_code_int(
-                bun_sys::E::ENAMETOOLONG as _,
+        // The same limit on every platform.
+        const MAX_CWD_BYTES: usize = 4096;
+        if new_cwd.len() >= MAX_CWD_BYTES {
+            return Err(bun_sys::Error::from_code(
+                bun_sys::E::ENAMETOOLONG,
                 bun_sys::Tag::chdir,
             ));
         }
-
-        // Build NUL-terminated `new_cwd` in `buf`.
-        let new_cwd_len: usize = if is_abs {
-            buf[..new_cwd_.len()].copy_from_slice(new_cwd_);
-            buf[new_cwd_.len()] = 0;
-            new_cwd_.len()
-        } else {
-            // `join_z_buf` normalizes `.`/`..` so the stored `$PWD`/`$OLDPWD`
-            // strings reflect the resolved path (not `<cwd>/..`).
-            // Note: reshaped for borrowck — capture only the joined length
-            // so the borrow on `buf` is released before stripping below.
-            let mut n = {
-                let existing_cwd = self.cwd();
-                bun_paths::resolve_path::join_z_buf::<bun_paths::platform::Auto>(
-                    &mut buf[..],
-                    &[existing_cwd, new_cwd_],
-                )
-                .as_bytes()
-                .len()
-            };
-            // remove trailing separator (Windows checks `\\` first then falls
-            // through to `/`; POSIX only `/`).
-            #[cfg(windows)]
-            if n > 1 && buf[n - 1] == b'\\' {
-                n -= 1;
-            } else if n > 1 && buf[n - 1] == b'/' {
-                n -= 1;
-            }
-            #[cfg(not(windows))]
-            if n > 1 && buf[n - 1] == b'/' {
-                n -= 1;
-            }
-            buf[n] = 0;
-            n
-        };
-        let new_cwd_z = bun_core::ZStr::from_buf(&buf[..], new_cwd_len);
+        let new_cwd_z: &bun_core::ZStr = &new_cwd;
 
         self.cwd_fd = OwnedFd(shell_openat(
             self.cwd_fd.fd(),
@@ -1851,7 +1767,7 @@ impl ShellExecEnv {
 
         self.__cwd.clear();
         // include trailing NUL.
-        self.__cwd.extend_from_slice(&buf[..new_cwd_len + 1]);
+        self.__cwd.extend_from_slice(new_cwd_z.as_bytes_with_nul());
 
         debug_assert_eq!(*self.__cwd.last().unwrap(), 0);
         debug_assert_eq!(*self.__prev_cwd.last().unwrap(), 0);
@@ -1940,19 +1856,15 @@ pub(crate) use crate::shell::states::assigns::AssignCtx;
 /// start so we have *something* to dup into the shell's root IO. Must be
 /// writable: `setup_io_before_run` installs the result as the stdout/stderr
 /// `IOWriter` target (and `init` uses it for stdin), so `RDWR` covers both.
-fn open_null_device() -> bun_sys::Result<Fd> {
+fn open_null_device() -> bun_sys::Result<File> {
     #[cfg(unix)]
     {
-        bun_sys::open(
-            bun_core::ZStr::from_static(b"/dev/null\0"),
-            bun_sys::O::RDWR,
-            0,
-        )
+        File::open(bun_core::zstr!("/dev/null"), bun_sys::O::RDWR, 0)
     }
     #[cfg(windows)]
     {
         // Windows NUL is bidirectional regardless of the open flags.
-        bun_sys::open(bun_core::ZStr::from_static(b"nul\0"), bun_sys::O::RDWR, 0)
+        File::open(bun_core::zstr!("nul"), bun_sys::O::RDWR, 0)
     }
 }
 
@@ -2027,20 +1939,11 @@ impl Drop for OwnedFd {
 }
 
 /// Same as `bun_sys::dup` on POSIX; on Windows the duped handle is converted
-/// to a libuv-owned fd via `makeLibUVOwnedForSyscall(.dup, .close_on_fail)` so
+/// to a libuv-owned fd via `make_lib_uv_owned_for_syscall` so
 /// the IOWriter/IOReader uv-based async write/read paths receive a uv fd
 /// instead of a raw NT handle.
-pub(crate) fn shell_dup(fd: Fd) -> bun_sys::Result<Fd> {
-    #[cfg(windows)]
-    {
-        use bun_sys::FdExt;
-        bun_sys::dup(fd)?
-            .make_lib_uv_owned_for_syscall(bun_sys::Tag::dup, bun_sys::ErrorCase::CloseOnFail)
-    }
-    #[cfg(not(windows))]
-    {
-        bun_sys::dup(fd)
-    }
+pub(crate) fn shell_dup(fd: Fd) -> bun_sys::Result<File> {
+    File::from_fd(bun_sys::dup(fd)?).make_lib_uv_owned_for_syscall(bun_sys::Tag::dup)
 }
 
 /// Joins `parts` into an owned, normalized path. Fails with `ENAMETOOLONG` if the result is
@@ -2049,13 +1952,11 @@ pub(crate) fn shell_join_path(
     syscall: bun_sys::Tag,
     parts: &[&[u8]],
 ) -> bun_sys::Result<bun_core::ZBox> {
-    let mut spill = Vec::new();
-    let joined =
-        bun_paths::resolve_path::join_spill::<bun_paths::platform::Auto>(&mut spill, parts);
+    let joined = bun_paths::Path::join(parts);
     if joined.len() >= bun_paths::MAX_PATH_BYTES {
-        return Err(bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, syscall).with_path(joined));
+        return Err(bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, syscall).with_path(&joined));
     }
-    Ok(bun_core::ZBox::from_bytes(joined))
+    Ok(joined.to_zbox())
 }
 
 /// Resolves a builtin's path `operand` against the shell's `cwd`.
@@ -2064,7 +1965,7 @@ pub(crate) fn shell_resolve_operand(
     cwd: &[u8],
     operand: &[u8],
 ) -> bun_sys::Result<bun_core::ZBox> {
-    if bun_paths::Platform::AUTO.is_absolute(operand) {
+    if bun_paths::is_absolute(operand) {
         shell_join_path(syscall, &[operand])
     } else {
         shell_join_path(syscall, &[cwd, operand])
@@ -2075,55 +1976,39 @@ pub(crate) fn shell_resolve_operand(
 /// `dirfd`'s drive root, `/dev/null` maps to `NUL`, and relative paths are
 /// joined against `dirfd`'s real path. Returns a NUL-terminated slice that
 /// either borrows `buf` or is `to` itself. Fails with `ENAMETOOLONG` (tagged
-/// with `syscall` and `to`) if the rewritten path is too long for `buf`.
+/// with `syscall` and `to`) if the rewritten path is too long.
 #[cfg(windows)]
 fn shell_get_path<'a>(
     dirfd: Fd,
     to: &'a bun_core::ZStr,
-    buf: &'a mut bun_paths::PathBuffer,
+    buf: &'a mut bun_paths::Path,
     syscall: bun_sys::Tag,
 ) -> bun_sys::Result<&'a bun_core::ZStr> {
     if to.as_bytes() == b"/dev/null" {
         return Ok(crate::shell::shell_body::WINDOWS_DEV_NULL);
     }
-    let name_too_long =
-        || bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, syscall).with_path(to.as_bytes());
-    if bun_paths::Platform::Posix.is_absolute(to.as_bytes()) {
-        let source_root_len = {
-            let dirpath = bun_sys::get_fd_path(dirfd, buf).map_err(|e| e.with_fd(dirfd))?;
-            bun_paths::resolve_path::windows_filesystem_root(dirpath).len()
-        };
-        // `dirpath` already occupies `buf[0..]` and the root is its prefix, so
-        // no copy is needed. Splice `to[1..]` after the root.
-        let to_tail = &to.as_bytes()[1..];
-        let end = source_root_len + to_tail.len();
-        if end >= buf.len() {
-            return Err(name_too_long());
-        }
-        buf[source_root_len..end].copy_from_slice(to_tail);
-        buf[end] = 0;
-        return Ok(bun_core::ZStr::from_buf(buf.as_slice(), end));
-    }
-    if bun_paths::Platform::Windows.is_absolute(to.as_bytes()) {
+    if bun_paths::is_fully_qualified(to) && !to.starts_with(b"/") {
         return Ok(to);
     }
-    // Relative path. Join outside `buf` because `join_z_buf` doesn't bounds-check,
-    // then copy the normalized result into `buf` if there's room.
-    let mut spill = Vec::new();
-    let joined = {
-        let dirpath = bun_sys::get_fd_path(dirfd, buf).map_err(|e| e.with_fd(dirfd))?;
-        bun_paths::resolve_path::join_spill::<bun_paths::platform::Auto>(
-            &mut spill,
-            &[dirpath, to.as_bytes()],
-        )
+    let mut dir_buf = bun_paths::path_buffer_pool::get();
+    let dirpath = |buf| bun_sys::get_fd_path(dirfd, buf).map_err(|e| e.with_fd(dirfd));
+    let base: &[u8] = match to.first() {
+        // On the current drive, as for `cp`, `mkdir` and `touch`.
+        Some(b'\\') => b"",
+        Some(b'/') => bun_paths::volume(dirpath(&mut dir_buf)?),
+        _ => dirpath(&mut dir_buf)?,
     };
-    let len = joined.len();
-    if len >= buf.len() {
-        return Err(name_too_long());
-    }
-    buf[..len].copy_from_slice(joined);
-    buf[len] = 0;
-    Ok(bun_core::ZStr::from_buf(buf.as_slice(), len))
+    let mut path = bun_paths::Path::join(&[base, to.as_bytes()]);
+    path.add_current_drive();
+    *buf = path.check_len().map_err(|_| {
+        bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, syscall).with_path(to.as_bytes())
+    })?;
+    Ok(buf)
+}
+
+/// On Windows `//a/b` is below the root of the drive for `shell_get_path`, and a share for the system.
+pub(crate) fn names_two_files(path: &[u8]) -> bool {
+    cfg!(windows) && path.starts_with(b"/") && bun_paths::is_fully_qualified(path)
 }
 
 /// Windows: rewrite the path via `shell_get_path` then `bun_sys::stat`, tagging
@@ -2133,7 +2018,7 @@ fn shell_get_path<'a>(
 pub(crate) fn shell_statat(dir: Fd, path_: &bun_core::ZStr) -> bun_sys::Result<bun_sys::Stat> {
     #[cfg(windows)]
     {
-        let mut buf = bun_paths::path_buffer_pool::get();
+        let mut buf = bun_paths::Path::new();
         let p = shell_get_path(dir, path_, &mut buf, bun_sys::Tag::fstatat)?;
         return bun_sys::stat(p).map_err(|e| e.with_path(path_.as_bytes()));
     }
@@ -2147,7 +2032,7 @@ pub(crate) fn shell_statat(dir: Fd, path_: &bun_core::ZStr) -> bun_sys::Result<b
 pub(crate) fn shell_lstatat(dir: Fd, path_: &bun_core::ZStr) -> bun_sys::Result<bun_sys::Stat> {
     #[cfg(windows)]
     {
-        let mut buf = bun_paths::path_buffer_pool::get();
+        let mut buf = bun_paths::Path::new();
         let p = shell_get_path(dir, path_, &mut buf, bun_sys::Tag::fstatat)?;
         return bun_sys::lstat(p).map_err(|e| e.with_path(path_.as_bytes()));
     }
@@ -2170,10 +2055,9 @@ pub(crate) fn shell_openat(
 ) -> bun_sys::Result<Fd> {
     #[cfg(windows)]
     {
-        use bun_sys::FdExt;
         if flags & bun_sys::O::DIRECTORY != 0 {
-            if bun_paths::Platform::Posix.is_absolute(path.as_bytes()) {
-                let mut buf = bun_paths::path_buffer_pool::get();
+            if bun_paths::has_leading_sep(path.as_bytes()) {
+                let mut buf = bun_paths::Path::new();
                 let p = shell_get_path(dir, path, &mut buf, bun_sys::Tag::open)?;
                 return bun_sys::open_dir_at_windows_a(
                     dir,
@@ -2184,11 +2068,10 @@ pub(crate) fn shell_openat(
                         ..Default::default()
                     },
                 )
+                .map(bun_sys::File::from_fd)
                 .map_err(|e| e.with_path(path.as_bytes()))?
-                .make_lib_uv_owned_for_syscall(
-                    bun_sys::Tag::open,
-                    bun_sys::ErrorCase::CloseOnFail,
-                );
+                .make_lib_uv_owned_for_syscall(bun_sys::Tag::open)
+                .map(bun_sys::File::into_raw);
             }
             return bun_sys::open_dir_at_windows_a(
                 dir,
@@ -2199,10 +2082,12 @@ pub(crate) fn shell_openat(
                     ..Default::default()
                 },
             )
+            .map(bun_sys::File::from_fd)
             .map_err(|e| e.with_path(path.as_bytes()))?
-            .make_lib_uv_owned_for_syscall(bun_sys::Tag::open, bun_sys::ErrorCase::CloseOnFail);
+            .make_lib_uv_owned_for_syscall(bun_sys::Tag::open)
+            .map(bun_sys::File::into_raw);
         }
-        let mut buf = bun_paths::path_buffer_pool::get();
+        let mut buf = bun_paths::Path::new();
         let p = shell_get_path(dir, path, &mut buf, bun_sys::Tag::open)?;
         // No `makeLibUVOwnedForSyscall` here: `bun_sys::open` on Windows
         // routes through `sys_uv` and already yields a uv-owned fd.
@@ -2215,318 +2100,37 @@ pub(crate) fn shell_openat(
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Builtin flag-parsing infra
-// ────────────────────────────────────────────────────────────────────────────
-
-/// Custom parse error for invalid options.
-///
-/// Payload slices borrow from the builtin's argv (NUL-terminated `Vec<u8>` in
-/// `Cmd::args`) or are `'static` literals.
-pub(crate) enum ParseError<'a> {
-    IllegalOption(&'a [u8]),
-    Unsupported(&'a [u8]),
-    ShowUsage,
-}
-
-impl<'a> ParseError<'a> {
-    /// The option-name payload.
-    #[inline]
-    pub(crate) fn opt(&self) -> &'a [u8] {
-        match *self {
-            ParseError::IllegalOption(s) | ParseError::Unsupported(s) => s,
-            ParseError::ShowUsage => b"",
-        }
-    }
-}
-
-pub(crate) enum ParseFlagResult<'a> {
-    ContinueParsing,
-    Done,
-    IllegalOption(&'a [u8]),
-    Unsupported(&'a [u8]),
-}
-
-/// Per-builtin opts type implements this to plug into `FlagParser::parse_flags`.
-pub(crate) trait FlagParser {
-    /// Handle a `--long` flag. Return `None` to fall through to short parsing.
-    fn parse_long<'a>(&mut self, flag: &'a [u8]) -> Option<ParseFlagResult<'a>>;
-    /// Handle one byte of a `-abc` cluster. Return `None` to keep iterating.
-    fn parse_short<'a>(
-        &mut self,
-        ch: u8,
-        smallflags: &'a [u8],
-        i: usize,
-    ) -> Option<ParseFlagResult<'a>>;
-}
-
-/// Returns the trailing non-flag args (`args[idx..]`) on success.
-pub(crate) fn parse_flags<'a, O: FlagParser>(
-    opts: &mut O,
-    args: &'a [*const core::ffi::c_char],
-) -> Result<Option<&'a [*const core::ffi::c_char]>, ParseError<'a>> {
-    if args.is_empty() {
-        return Ok(None);
-    }
-    let mut idx = 0usize;
-    while idx < args.len() {
-        // SAFETY: argv entries are NUL-terminated C strings (see Builtin::init) that stay
-        // put until the node is freed; every caller is done with `'a` inside the builtin's `start`.
-        let flag = unsafe { bun_core::ffi::cstr(args[idx]) }.to_bytes();
-        match parse_one_flag(opts, flag) {
-            ParseFlagResult::Done => return Ok(Some(&args[idx..])),
-            ParseFlagResult::ContinueParsing => {}
-            ParseFlagResult::IllegalOption(s) => return Err(ParseError::IllegalOption(s)),
-            ParseFlagResult::Unsupported(s) => return Err(ParseError::Unsupported(s)),
-        }
-        idx += 1;
-    }
-    Err(ParseError::ShowUsage)
-}
-
-fn parse_one_flag<'a, O: FlagParser>(opts: &mut O, flag: &'a [u8]) -> ParseFlagResult<'a> {
-    if flag.is_empty() || flag[0] != b'-' {
-        return ParseFlagResult::Done;
-    }
-    if flag.len() == 1 {
-        return ParseFlagResult::IllegalOption(b"-");
-    }
-    if flag.len() > 2 && flag[1] == b'-' {
-        if let Some(r) = opts.parse_long(flag) {
-            return r;
-        }
-    }
-    let small_flags = &flag[1..];
-    for (i, &ch) in small_flags.iter().enumerate() {
-        if let Some(r) = opts.parse_short(ch, small_flags, i) {
-            return r;
-        }
-    }
-    ParseFlagResult::ContinueParsing
-}
-
-// ────────────────────────────────────────────────────────────────────────────
-// OutputTask
-// ────────────────────────────────────────────────────────────────────────────
-
-/// Owned bytes a builtin's async sub-task
-/// produced off-thread, queued for stdout once back on the main thread.
-pub(crate) enum OutputSrc {
-    /// Owned, freed on drop.
-    Arrlist(Vec<u8>),
-}
-
-impl OutputSrc {
-    pub(crate) fn slice(&self) -> &[u8] {
-        match self {
-            OutputSrc::Arrlist(v) => v.as_slice(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutputTaskState {
-    WaitingWriteErr,
-    WaitingWriteOut,
-    Done,
-}
-
-/// Vtable trait the parent builtin implements. All hooks
-/// take `(&mut Interpreter, NodeId)` (NodeId style — the parent builtin lives
-/// inside the interpreter's node arena).
-///
-/// `child` is the `OutputTask` itself: `write_*` keep it until the IOWriter
-/// chunk completes (`Break`), or hand it back after a synchronous write (`Continue`).
-pub(crate) trait OutputTaskVTable: Sized {
-    fn write_err(
-        interp: &Interpreter,
-        cmd: NodeId,
-        child: Box<OutputTask<Self>>,
-        errbuf: &[u8],
-    ) -> ControlFlow<Yield, Box<OutputTask<Self>>>;
-    fn on_write_err(interp: &Interpreter, cmd: NodeId);
-    fn write_out(
-        interp: &Interpreter,
-        cmd: NodeId,
-        child: Box<OutputTask<Self>>,
-    ) -> ControlFlow<Yield, Box<OutputTask<Self>>>;
-    fn on_write_out(interp: &Interpreter, cmd: NodeId);
-    fn on_done(interp: &Interpreter, cmd: NodeId) -> Yield;
-}
-
-/// A task that can write to stdout and/or stderr.
-///
-/// Owned by the running frame, or by the builtin while an IOWriter chunk is
-/// in flight; freed by `deinit`.
-pub(crate) struct OutputTask<P: OutputTaskVTable> {
-    /// Owning Cmd node (the builtin's `cmd` id).
-    pub(crate) parent: NodeId,
-    pub(crate) output: OutputSrc,
-    pub(crate) state: OutputTaskState,
-    _marker: core::marker::PhantomData<P>,
-}
-
-impl<P: OutputTaskVTable> OutputTask<P> {
-    pub(crate) fn new(parent: NodeId, output: OutputSrc) -> Box<Self> {
-        Box::new(OutputTask {
-            parent,
-            output,
-            state: OutputTaskState::WaitingWriteErr,
-            _marker: core::marker::PhantomData,
-        })
-    }
-
-    /// Takes the freshly-constructed task by `Box` (callers always pair `new`
-    /// → `start`) and drives the first state transition. The box is dropped by
-    /// [`Self::deinit`] when the task reaches `Done`.
-    pub(crate) fn start(mut me: Box<Self>, interp: &Interpreter, errbuf: Option<&[u8]>) -> Yield {
-        log!(
-            "OutputTask(0x{:x}) start errbuf={:?}",
-            std::ptr::from_ref(&*me) as usize,
-            errbuf.map(|b| b.len())
-        );
-        me.state = OutputTaskState::WaitingWriteErr;
-        if let Some(err) = errbuf {
-            return match P::write_err(interp, me.parent, me, err) {
-                ControlFlow::Break(y) => y,
-                ControlFlow::Continue(me) => Self::next(me, interp),
-            };
-        }
-        me.state = OutputTaskState::WaitingWriteOut;
-        let mut me = match P::write_out(interp, me.parent, me) {
-            ControlFlow::Break(y) => return y,
-            ControlFlow::Continue(me) => me,
-        };
-        P::on_write_out(interp, me.parent);
-        me.state = OutputTaskState::Done;
-        Self::deinit(me, interp)
-    }
-
-    pub(crate) fn next(mut me: Box<Self>, interp: &Interpreter) -> Yield {
-        match me.state {
-            OutputTaskState::WaitingWriteErr => {
-                P::on_write_err(interp, me.parent);
-                me.state = OutputTaskState::WaitingWriteOut;
-                let mut me = match P::write_out(interp, me.parent, me) {
-                    ControlFlow::Break(y) => return y,
-                    ControlFlow::Continue(me) => me,
-                };
-                P::on_write_out(interp, me.parent);
-                me.state = OutputTaskState::Done;
-                Self::deinit(me, interp)
-            }
-            OutputTaskState::WaitingWriteOut => {
-                P::on_write_out(interp, me.parent);
-                me.state = OutputTaskState::Done;
-                Self::deinit(me, interp)
-            }
-            OutputTaskState::Done => panic!("Invalid state"),
-        }
-    }
-
-    pub(crate) fn on_io_writer_chunk(
-        me: Box<Self>,
-        interp: &Interpreter,
-        _written: usize,
-        _err: Option<bun_sys::SystemError>,
-    ) -> Yield {
-        log!(
-            "OutputTask(0x{:x}) onIOWriterChunk",
-            std::ptr::from_ref(&*me) as usize
-        );
-        Self::next(me, interp)
-    }
-
-    /// Frees, then fires `on_done`.
-    fn deinit(me: Box<Self>, interp: &Interpreter) -> Yield {
-        debug_assert!(me.state == OutputTaskState::Done);
-        log!(
-            "OutputTask(0x{:x}) deinit",
-            std::ptr::from_ref(&*me) as usize
-        );
-        let parent = me.parent;
-        drop(me);
-        P::on_done(interp, parent)
-    }
-}
-
-// ────────────────────────────────────────────────────────────────────────────
 // ShellTask
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Thread-pool task wrapper used by [`PoolTask`] and the mv/rm/cp builtins.
-///
-/// A trait the per-builtin task struct implements. The container-of chain
-/// (WorkPoolTask → ShellTask → Ctx) is built from `core::mem::offset_of!` in
-/// [`ShellTaskCtx::TASK_OFFSET`] + the `#[repr(C)]` first-field guarantee on
-/// [`ShellTask::task`].
-///
-/// `Taskable` is a supertrait so [`ShellTask::on_finish`] can build the
-/// JS-side `ConcurrentTask`.
-/// Its `Taskable::context` is `ContextId::NONE`: a step is what its interpreter is waiting for, and the
-/// interpreter checks its own context before anything reaches script (`Interpreter::interrupted`,
-/// `finish`, `fail`).
-pub(crate) trait ShellTaskCtx: Sized + bun_event_loop::Taskable {
-    /// Byte offset of the embedded `task: ShellTask` field within `Self`.
-    /// Implementors define this as `core::mem::offset_of!(Self, task)`.
-    const TASK_OFFSET: usize;
-    /// Worker-thread body. Takes `&mut Self`: the trampoline recovers the
-    /// heap allocation from the intrusive task node and forms the unique
-    /// borrow once; no impl re-enters or frees `self` here (that happens in
-    /// `run_from_main_thread`).
-    fn run_from_thread_pool(this: &mut Self);
-    fn run_from_main_thread(this: *mut Self, interp: &Interpreter);
-
-    /// Recover `*mut Self` from the intrusive `*mut WorkPoolTask` that the
-    /// thread pool hands the callback. `WorkPoolTask` is the first
-    /// `#[repr(C)]` field of [`ShellTask`], so the `WorkPoolTask*` and
-    /// `ShellTask*` coincide; one `byte_sub(TASK_OFFSET)` walks back to the
-    /// outer `Self`.
-    ///
-    /// Provided so the two opt-out builtins (`cp`/`rm`, which install a
-    /// custom `work_pool_callback` and bypass [`shell_task_trampoline`]) can
-    /// reuse the exact recovery the generic trampoline performs, instead of
-    /// each open-coding the `byte_sub` walk.
-    ///
-    /// # Safety
-    /// `task` must point at the [`WorkPoolTask`] node embedded in a live
-    /// `Self` allocation at `Self::TASK_OFFSET` (i.e. the `task.task` field
-    /// of the `ShellTask` field), with provenance covering the whole `Self`.
-    #[inline(always)]
-    unsafe fn from_work_task(task: *mut WorkPoolTask) -> *mut Self {
-        // SAFETY: caller contract — `task` is the first `#[repr(C)]` field of
-        // `ShellTask`, embedded in `Self` at `TASK_OFFSET`.
-        unsafe { bun_core::container_of::<Self, _>(task, Self::TASK_OFFSET) }
-    }
-}
-
 pub(crate) type WorkPoolTask = bun_threading::work_pool::Task;
 
-#[repr(C)]
+/// How [`PoolTask`] and the rm/cp builtins get back from the thread pool.
+///
+/// Their context is `ContextId::NONE`: a step is what its interpreter is waiting for, and the
+/// interpreter checks its own context before anything reaches script (`Interpreter::interrupted`,
+/// `finish`, `fail`).
 pub(crate) struct ShellTask {
-    /// Intrusive thread-pool node. MUST be the first field so the
-    /// `*mut WorkPoolTask` → `*mut ShellTask` cast in the trampoline is a
-    /// no-op`).
-    pub task: WorkPoolTask,
-    pub(crate) event_loop: EventLoopHandle,
+    event_loop: bun_io::EventLoopCtx,
     /// How the pool thread bounces the task back to its owning loop; held only
-    /// while the task is out on the pool (`arm` until `on_finish`). For a JS
+    /// while the task is out on the pool. For a JS
     /// loop this is the ticket its VM waits for: the context lives in
     /// interpreter state a JS wrapper may own.
-    pub(crate) poster: Option<bun_jsc::ConcurrentPoster>,
-    pub(crate) keep_alive: bun_io::KeepAlive,
-    /// Back-ref to the owning [`Interpreter`]. The high-tier dispatch
-    /// (`runtime::dispatch::run_task`) recovers `&mut Interpreter` from this
-    /// field.
-    pub(crate) interp: *mut Interpreter,
-    /// Intrusive concurrent-task node for the worker→main bounce. JS arm holds
-    /// a [`ConcurrentTask`](bun_event_loop::ConcurrentTask::ConcurrentTask),
-    /// mini arm holds an `AnyTaskWithExtraContext`.
+    pub(super) poster: Option<bun_jsc::ConcurrentPoster>,
+    keep_alive: bun_io::KeepAlive,
+    /// Does not finish before its tasks have reported.
+    pub(super) interp: *mut Interpreter,
+    /// Intrusive node for the worker→main bounce.
     pub(crate) concurrent_task: bun_event_loop::EventLoopTask,
 }
 
+// SAFETY: pool threads write the node, copy `event_loop` and `interp`, and post through `poster`. The task
+// is run and dropped on its loop's thread.
+unsafe impl Send for ShellTask {}
+
 impl Drop for ShellTask {
     fn drop(&mut self) {
-        self.keep_alive.unref(self.event_loop.as_event_loop_ctx());
+        self.keep_alive.unref(self.event_loop);
     }
 }
 
@@ -2537,10 +2141,6 @@ impl ShellTask {
     #[track_caller]
     fn new_child(parent: &ShellTask) -> Self {
         ShellTask {
-            task: WorkPoolTask {
-                node: Default::default(),
-                callback: shell_task_unset_callback,
-            },
             // Spelled out so `#[track_caller]` names this site, not `Option::clone`.
             #[allow(clippy::manual_map)]
             poster: match &parent.poster {
@@ -2550,132 +2150,39 @@ impl ShellTask {
             event_loop: parent.event_loop,
             keep_alive: Default::default(),
             interp: parent.interp,
-            concurrent_task: bun_event_loop::EventLoopTask::from_event_loop(parent.event_loop),
+            concurrent_task: Default::default(),
         }
     }
 
-    pub(crate) fn new(interp: &Interpreter) -> Self {
-        let event_loop = interp.event_loop;
+    #[track_caller]
+    fn new_no_ref(interp: &Interpreter) -> Self {
         ShellTask {
-            task: WorkPoolTask {
-                node: Default::default(),
-                // Real callback is installed by `schedule::<C>()`; this only
-                // fires if a caller forgets the `<C>` (debug-asserted there).
-                callback: shell_task_unset_callback,
-            },
-            poster: None,
-            event_loop,
+            poster: Some(bun_jsc::ConcurrentPoster::from_event_loop_handle(
+                &interp.event_loop,
+            )),
+            event_loop: interp.event_loop.as_event_loop_ctx(),
             keep_alive: Default::default(),
             interp: interp.as_ctx_ptr(),
-            concurrent_task: bun_event_loop::EventLoopTask::from_event_loop(event_loop),
+            concurrent_task: Default::default(),
         }
     }
 
-    /// Installs the per-`C`
-    /// trampoline and hands the intrusive task to the global [`WorkPool`].
-    ///
-    /// SAFETY: `ctx` must be a live heap allocation that embeds this
-    /// `ShellTask` at `C::TASK_OFFSET` and outlives the worker-thread call.
-    pub(crate) unsafe fn schedule<C: ShellTaskCtx>(ctx: *mut C) {
-        log!("ShellTask schedule");
-        // SAFETY: caller contract — `ctx` embeds `ShellTask` at `TASK_OFFSET`.
-        unsafe {
-            let this = ctx.byte_add(C::TASK_OFFSET).cast::<ShellTask>();
-            (*this)
-                .keep_alive
-                .ref_((*this).event_loop.as_event_loop_ctx());
-            Self::schedule_no_ref::<C>(ctx);
-        }
-    }
-
-    /// Install the per-`C` trampoline and hand the intrusive task to
-    /// [`WorkPool`] WITHOUT a `keep_alive.ref` — for tasks scheduled
-    /// recursively from a worker thread where no JS-thread VM thread-local
-    /// exists (e.g. `ls`).
-    ///
-    /// SAFETY: same as [`Self::schedule`].
-    unsafe fn schedule_no_ref<C: ShellTaskCtx>(ctx: *mut C) {
-        use bun_threading::work_pool::WorkPool;
-        // SAFETY: caller contract — `ctx` embeds `ShellTask` at `TASK_OFFSET`.
-        // Stay on raw pointers: once `WorkPool::schedule` returns the worker
-        // thread may already be touching `*this`, so we must not hold a live
-        // `&mut ShellTask` across that call.
-        unsafe {
-            let this = ctx.byte_add(C::TASK_OFFSET).cast::<ShellTask>();
-            (*this).task.callback = shell_task_trampoline::<C>;
-            (*this).arm();
-            WorkPool::schedule(&raw mut (*this).task);
-        }
-    }
-
-    /// About to leave the owning thread: take the poster (for a JS loop, a
-    /// ticket on its VM) unless a pool-thread parent already handed one down
-    /// (`new_child`). Owning thread otherwise.
+    /// For a task that is about to leave its loop's thread: takes the ticket and the keep-alive.
     #[track_caller]
-    pub(crate) fn arm(&mut self) {
-        if self.poster.is_none() {
-            self.poster = Some(bun_jsc::ConcurrentPoster::from_event_loop_handle(
-                &self.event_loop,
-            ));
-        }
+    pub(super) fn new(interp: &Interpreter) -> Self {
+        let task = Self::new_no_ref(interp);
+        task.keep_alive.ref_(task.event_loop);
+        task
     }
 
-    /// Called from the worker
-    /// thread once `C::run_from_thread_pool` returns; enqueues the embedded
-    /// concurrent task so the main thread re-enters via
-    /// [`run_from_main_thread`](Self::run_from_main_thread).
-    ///
-    /// # Safety
-    /// `ctx` must be the same live heap allocation passed to
-    /// [`schedule`](Self::schedule); not touched again on the worker thread
-    /// after this returns.
-    pub(crate) unsafe fn on_finish<C: ShellTaskCtx>(ctx: *mut C) {
-        use bun_event_loop::EventLoopTask;
-        log!("ShellTask onFinish");
-        // SAFETY: caller contract — `ctx` embeds `ShellTask` at `TASK_OFFSET`.
-        // Stay on raw pointers: once `enqueue_task_concurrent` returns, the
-        // main thread may already be touching `*this`, so no live `&mut`
-        // into it may span that call. `this` is live and exclusively owned by
-        // this thread until the enqueue below.
-        unsafe {
-            let this = ctx.byte_add(C::TASK_OFFSET).cast::<ShellTask>();
-            // Moved out: the owning thread may free `*this` once it is queued.
-            let poster = (*this)
-                .poster
-                .take()
-                .expect("shell task on the pool is armed");
-            match &mut (*this).concurrent_task {
-                EventLoopTask::Js(ct) => {
-                    // Tag resolved via `C: Taskable`.
-                    poster.post_js_intrusive(core::ptr::NonNull::from(ct.from(ctx)));
-                }
-                EventLoopTask::Mini(at) => {
-                    // Pass the monomorphised callback explicitly.
-                    let at = at.from(this, shell_task_run_from_main_thread_mini::<C>);
-                    poster.post_mini(core::ptr::NonNull::new(at).expect("intrusive task"));
-                }
-            }
-            drop(poster);
-        }
-    }
-
-    /// # Safety
-    /// `ctx` must be a live heap allocation that embeds a `ShellTask` at
-    /// `C::TASK_OFFSET` whose `interp` back-ref is valid; called on the main
-    /// thread after the worker bounce-back.
-    pub(crate) unsafe fn run_from_main_thread<C: ShellTaskCtx>(ctx: *mut C) {
-        log!("ShellTask runFromJS");
-        // SAFETY: caller contract — `ctx` embeds `ShellTask` at `TASK_OFFSET`.
-        unsafe {
-            let this = ctx.byte_add(C::TASK_OFFSET).cast::<ShellTask>();
-            let interp = &*(*this).interp;
-            C::run_from_main_thread(ctx, interp);
-        }
+    /// Moved out: the owning thread may free the task once it is queued.
+    pub(super) fn take_poster(&mut self) -> bun_jsc::ConcurrentPoster {
+        self.poster.take().expect("held on the pool")
     }
 }
 
 /// What a [`PoolTask`] takes to the pool and back.
-pub(crate) trait ShellWork: Send {
+pub(crate) trait ShellWork: Send + 'static {
     const TAG: bun_event_loop::TaskTag;
     fn run_from_thread_pool(&mut self, task: &ShellTask);
     fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield;
@@ -2683,87 +2190,64 @@ pub(crate) trait ShellWork: Send {
 
 /// Owned by the pool, then by the queue of the interpreter's loop.
 pub(crate) struct PoolTask<W> {
+    work_task: WorkPoolTask,
     task: ShellTask,
     work: W,
 }
 
+bun_threading::intrusive_work_task!([W] PoolTask<W>, work_task);
+
 impl<W: ShellWork> PoolTask<W> {
     pub(crate) fn schedule(interp: &Interpreter, work: W) {
-        let task = ShellTask::new(interp);
-        // SAFETY: freed once it is back.
-        unsafe { ShellTask::schedule(bun_core::heap::alloc(Self { task, work })) };
+        Self::schedule_task(ShellTask::new(interp), work);
     }
 
     pub(crate) fn schedule_no_ref(interp: &Interpreter, work: W) {
-        Self::schedule_task_no_ref(ShellTask::new(interp), work);
+        Self::schedule_task(ShellTask::new_no_ref(interp), work);
     }
 
     #[track_caller]
     pub(crate) fn schedule_child(parent: &ShellTask, work: W) {
-        Self::schedule_task_no_ref(ShellTask::new_child(parent), work);
+        Self::schedule_task(ShellTask::new_child(parent), work);
     }
 
-    fn schedule_task_no_ref(task: ShellTask, work: W) {
-        // SAFETY: freed once it is back.
-        unsafe { ShellTask::schedule_no_ref(bun_core::heap::alloc(Self { task, work })) };
+    fn schedule_task(task: ShellTask, work: W) {
+        log!("ShellTask schedule");
+        bun_threading::work_pool::WorkPool::schedule_new(Self {
+            work_task: WorkPoolTask::default(),
+            task,
+            work,
+        });
     }
 }
 
-impl<W: ShellWork> bun_event_loop::Taskable for PoolTask<W> {
-    const TAG: bun_event_loop::TaskTag = W::TAG;
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract.
-        unsafe { bun_core::heap::destroy(this) };
+impl<W: ShellWork> bun_threading::work_pool::OwnedTask for PoolTask<W> {
+    fn run(mut self: Box<Self>) {
+        self.work.run_from_thread_pool(&self.task);
+        log!("ShellTask onFinish");
+        let poster = self.task.take_poster();
+        poster.post_intrusive(self, |this| &mut this.task.concurrent_task);
     }
-    /// See [`ShellTaskCtx`]: a step of a shell script always runs.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+}
+
+impl<W: ShellWork> bun_event_loop::BoxedTask for PoolTask<W> {
+    const TAG: bun_event_loop::TaskTag = W::TAG;
+    fn release_unrun(self: Box<Self>) {}
+    /// See [`ShellTask`]: a step of a shell script always runs.
+    fn context(&self) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
 
-impl<W: ShellWork> ShellTaskCtx for PoolTask<W> {
-    const TASK_OFFSET: usize = core::mem::offset_of!(Self, task);
-    fn run_from_thread_pool(this: &mut Self) {
-        this.work.run_from_thread_pool(&this.task);
-    }
-    fn run_from_main_thread(this: *mut Self, interp: &Interpreter) {
-        // SAFETY: the box that was scheduled, which the queue has let go of.
-        let mut this = unsafe { bun_core::heap::take(this) };
-        let next = this.work.run_from_main_thread(interp);
-        drop(this);
+impl<W: ShellWork> MiniTask for PoolTask<W> {
+    fn run_from_main_thread(mut self: Box<Self>) {
+        log!("ShellTask runFromJS");
+        // SAFETY: see the field; this is its thread.
+        let interp = unsafe { &*self.task.interp };
+        let next = self.work.run_from_main_thread(interp);
+        drop(self);
         next.run(interp);
     }
-}
-
-/// Recover `*Ctx` from the
-/// intrusive `*WorkPoolTask`, run the user body, then post back to main.
-unsafe fn shell_task_trampoline<C: ShellTaskCtx>(task: *mut WorkPoolTask) {
-    // SAFETY: `task` is the first `#[repr(C)]` field of `ShellTask`, which is
-    // embedded in `C` at `TASK_OFFSET`. `ctx`
-    // remains the live heap allocation handed to `schedule`.
-    unsafe {
-        let ctx = C::from_work_task(task);
-        // The worker thread is the sole accessor until `on_finish` publishes
-        // the task back; the `&mut` ends before that call.
-        C::run_from_thread_pool(&mut *ctx);
-        ShellTask::on_finish::<C>(ctx);
-    }
-}
-
-/// Mini-loop `AnyTaskWithExtraContext` callback shape (`fn(*mut T, *mut ())`).
-fn shell_task_run_from_main_thread_mini<C: ShellTaskCtx>(this: *mut ShellTask, _: *mut ()) {
-    // SAFETY: `this` is the `ShellTask` embedded in a live `C` at `TASK_OFFSET`;
-    // mini-loop dispatch runs on the main thread.
-    unsafe {
-        ShellTask::run_from_main_thread::<C>(bun_core::container_of::<C, _>(this, C::TASK_OFFSET))
-    };
-}
-
-// Body never dereferences the pointer; a safe `fn` item coerces to the
-// `WorkPoolTask::callback` field type at the assignment site.
-#[cold]
-fn shell_task_unset_callback(_: *mut WorkPoolTask) {
-    debug_assert!(false, "ShellTask scheduled without schedule::<C>()");
 }
 
 #[cold]
@@ -2820,9 +2304,7 @@ pub(crate) fn create_shell_interpreter<'a>(
     };
 
     interpreter.update_flags(|f| f.set_quiet(quiet));
-    interpreter
-        .global_this
-        .set(std::ptr::from_ref::<crate::jsc::JSGlobalObject>(global).cast_mut());
+    interpreter.global_this = Some(global.into());
     interpreter.estimated_size_for_gc = interpreter.memory_cost();
 
     let this_value = interpreter.into_js(&cx.heap);
@@ -2833,9 +2315,8 @@ pub(crate) fn create_shell_interpreter<'a>(
     if let Some(jsobjs) = parsed_shell_script::js::jsobjs_get_cached(parsed_shell_script_js) {
         js::jsobjs_set_cached(js_value, global, jsobjs);
     }
-    // SAFETY: the payload of `this_value`.
-    let interp = unsafe { this_value.payload_ptr().as_ref() };
-    interp.this_value.set(JsRef::init_weak(js_value));
+    let interp = Interpreter::wrapped_by(this_value);
+    this_value.set_js_ref_weak();
     interp.keep_alive.ref_(global.bun_vm().loop_ctx());
     bun_analytics::features::shell.fetch_add(1, Ordering::Relaxed);
     Ok(this_value)

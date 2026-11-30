@@ -18,59 +18,65 @@
 //! - Shell command execution with proper I/O handling
 //! - Any Bun subsystem that needs event-driven architecture without JS overhead
 
-use core::cell::{Cell, OnceCell, UnsafeCell};
+#[cfg(not(windows))]
+use core::cell::OnceCell;
+use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use bun_collections::linear_fifo::{DynamicBuffer, LinearFifo};
 use bun_dotenv::{self as dotenv, Loader as DotEnvLoader};
+#[cfg(not(windows))]
 use bun_io::file_poll::Store as FilePollStore;
+use bun_ptr::Unique;
 use bun_threading::UnboundedQueue;
 use bun_uws::Loop as UwsLoop;
 
-use crate::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, New};
+use crate::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 // MOVE-IN: EventLoopHandle relocated from bun_jsc — see AnyEventLoop.rs.
 use crate::EventLoopHandle;
 
 /// Intrusive MPSC queue over `AnyTaskWithExtraContext` linked via its `.next` field.
-type ConcurrentTaskQueue = UnboundedQueue<AnyTaskWithExtraContext>;
+type ConcurrentTaskQueue = UnboundedQueue<Unique<AnyTaskWithExtraContext>>;
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<AnyTaskWithExtraContext>`.
-unsafe impl bun_threading::Linked for AnyTaskWithExtraContext {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(AnyTaskWithExtraContext, next: bun_threading::Link<Self>);
 
-/// FIFO of raw task pointers (tasks are intrusive nodes; the queue does not own them).
+/// FIFO of the nodes of queued tasks.
 type Queue = LinearFifo<*mut AnyTaskWithExtraContext, DynamicBuffer<*mut AnyTaskWithExtraContext>>;
+
+/// The part of a [`MiniEventLoop`] that other threads use.
+pub struct Inbox {
+    tasks: ConcurrentTaskQueue,
+    uws_loop: AtomicPtr<UwsLoop>,
+}
 
 /// Shared borrows only: what a tick runs reaches the loop again, and other threads post to it.
 pub struct MiniEventLoop {
     /// No borrow spans a task.
     tasks: UnsafeCell<Queue>,
-    concurrent_tasks: ConcurrentTaskQueue,
+    pub inbox: Inbox,
     pub loop_: &'static UwsLoop,
-    file_polls: OnceCell<Box<UnsafeCell<FilePollStore>>>,
+    #[cfg(not(windows))]
+    file_polls: OnceCell<Box<FilePollStore>>,
     /// `NonNull` so that [`EventLoopHandle::env`] can hand out a `*mut` with mutable provenance.
     env: Option<NonNull<DotEnvLoader>>,
     // Opaque ctx assigned externally; only read/cleared here.
+    #[cfg(not(windows))]
     after_event_loop_callback_ctx: Cell<Option<NonNull<c_void>>>,
+    #[cfg(not(windows))]
     after_event_loop_callback: Cell<Option<unsafe extern "C" fn(*mut c_void)>>,
+    #[cfg(not(windows))]
     pipe_read_scratch: Box<bun_io::PipeReadScratch>,
 }
 
 thread_local! {
-    /// What `init_global` made. `GLOBAL` can be the package manager's loop before that.
-    static OWN: Cell<Option<&'static MiniEventLoop>> = const { Cell::new(None) };
-    pub static GLOBAL: Cell<Option<&'static MiniEventLoop>> = const { Cell::new(None) };
+    static GLOBAL: Cell<Option<&'static MiniEventLoop>> = const { Cell::new(None) };
 }
 
 /// Returns this thread's loop. `env` only counts for the call that makes it.
 pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEventLoop {
-    if let Some(global) = OWN.get() {
+    if let Some(global) = GLOBAL.get() {
         return global;
     }
     let mut global = MiniEventLoop::init();
@@ -78,7 +84,7 @@ pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEvent
     // The process-global loader is stored as `AtomicPtr<Loader>`.
     global.env = env
         .map(NonNull::from)
-        .or_else(|| NonNull::new(dotenv::INSTANCE.load(core::sync::atomic::Ordering::Acquire)));
+        .or_else(|| NonNull::new(dotenv::INSTANCE.load(Ordering::Acquire)));
     if global.env.is_none() {
         // Thread-lifetime singleton.
         global.env = Some(bun_core::heap::into_raw_nn(Box::new(DotEnvLoader::init())));
@@ -88,7 +94,6 @@ pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEvent
     EventLoopHandle::init_mini(global).set_as_parent_of(global.loop_);
 
     GLOBAL.set(Some(global));
-    OWN.set(Some(global));
     global
 }
 
@@ -113,6 +118,7 @@ impl MiniEventLoop {
     }
 
     pub fn on_after_event_loop(&self) {
+        #[cfg(not(windows))]
         if let Some(cb) = self.after_event_loop_callback.get() {
             self.after_event_loop_callback.set(None);
             let ctx = self.after_event_loop_callback_ctx.take();
@@ -122,21 +128,29 @@ impl MiniEventLoop {
         }
     }
 
-    fn file_polls_ptr(&self) -> *mut FilePollStore {
+    #[cfg(not(windows))]
+    fn file_polls(&self) -> &FilePollStore {
         self.file_polls
-            .get_or_init(|| Box::new(UnsafeCell::new(FilePollStore::init())))
-            .get()
+            .get_or_init(|| Box::new(FilePollStore::init()))
     }
 
     pub(crate) fn init() -> MiniEventLoop {
+        let loop_: &UwsLoop = UwsLoop::get();
         MiniEventLoop {
             tasks: UnsafeCell::new(Queue::init()),
-            concurrent_tasks: ConcurrentTaskQueue::default(),
-            loop_: UwsLoop::get(),
+            inbox: Inbox {
+                tasks: ConcurrentTaskQueue::default(),
+                uws_loop: AtomicPtr::new(core::ptr::from_ref(loop_).cast_mut()),
+            },
+            loop_,
+            #[cfg(not(windows))]
             file_polls: OnceCell::new(),
             env: None,
+            #[cfg(not(windows))]
             after_event_loop_callback_ctx: Cell::new(None),
+            #[cfg(not(windows))]
             after_event_loop_callback: Cell::new(None),
+            #[cfg(not(windows))]
             pipe_read_scratch: Box::new(bun_io::PipeReadScratch::new()),
         }
     }
@@ -145,13 +159,12 @@ impl MiniEventLoop {
     fn tick_concurrent(&self) -> usize {
         // SAFETY: no task runs in this borrow.
         let tasks = unsafe { &mut *self.tasks.get() };
-        let concurrent = self.concurrent_tasks.pop_batch();
-        let count = concurrent.count;
+        let concurrent = self.inbox.tasks.pop_batch();
+        let count = concurrent.len();
         if count == 0 {
             return tasks.readable_length();
         }
 
-        let mut iter = concurrent.iterator();
         // `ensure_unused_capacity` early-returns without realigning when
         // capacity is already sufficient, and `writable_slice(0)` only yields
         // the first contiguous segment `buf[head+count..]` — so an empty fifo
@@ -165,12 +178,8 @@ impl MiniEventLoop {
         let mut written: usize = 0;
         {
             let mut writable = tasks.writable_with_size(count).expect("unreachable");
-            loop {
-                let task = iter.next();
-                if task.is_null() {
-                    break;
-                }
-                writable[0] = task;
+            for task in concurrent {
+                writable[0] = task.into_raw();
                 writable = &mut writable[1..];
                 written += 1;
                 if writable.is_empty() {
@@ -223,36 +232,62 @@ impl MiniEventLoop {
         self.on_after_event_loop();
     }
 
-    /// `task` must outlive the queued work item; ownership of the intrusive
-    /// node stays with the caller until the callback runs.
-    pub fn enqueue_task_concurrent(&self, task: NonNull<AnyTaskWithExtraContext>) {
-        self.concurrent_tasks.push(task);
-        self.loop_.wakeup();
-    }
-
     /// The caller supplies `field_offset = core::mem::offset_of!(C, <field>)` of the
     /// embedded `AnyTaskWithExtraContext`.
     ///
     /// # Safety
     /// `field_offset == offset_of!(C, <field>)` where `<field>: AnyTaskWithExtraContext`,
     /// and `ctx` is non-null and outlives the queued task (intrusive node; ownership stays
-    /// with caller).
+    /// with caller). The field is in no queue, and nothing uses it until `callback` is called.
     pub unsafe fn enqueue_task_concurrent_with_extra_ctx<C, P>(
         &self,
         ctx: *mut C,
         callback: fn(*mut C, *mut P),
         field_offset: usize,
     ) {
-        // SAFETY: caller contract — see fn `# Safety`.
-        let task = unsafe { ctx.byte_add(field_offset).cast::<AnyTaskWithExtraContext>() };
-        // SAFETY: `task` points at a properly aligned `AnyTaskWithExtraContext` field of `*ctx`.
-        unsafe { task.write(New::<C, P>::init(ctx, callback)) };
+        // SAFETY: fn contract. The two `fn` types differ in their pointees alone.
+        unsafe {
+            let task = ctx.byte_add(field_offset).cast::<AnyTaskWithExtraContext>();
+            task.write(AnyTaskWithExtraContext {
+                ctx: NonNull::new(ctx.cast()),
+                callback: bun_ptr::cast_fn_ptr::<fn(*mut C, *mut P), fn(*mut (), *mut ())>(
+                    callback,
+                ),
+                next: bun_threading::Link::new(),
+            });
+            self.inbox.enqueue_task_concurrent(Unique::from_raw(task));
+        }
+    }
+}
 
-        // SAFETY: `task` was just initialized above and is non-null (derived from `ctx`).
-        self.concurrent_tasks
-            .push(unsafe { NonNull::new_unchecked(task) });
+impl Inbox {
+    /// For a task that `node` returns a field of.
+    pub fn post_intrusive<T: MiniTask>(
+        &self,
+        task: Box<T>,
+        node: impl FnOnce(&mut T) -> &mut AnyTaskWithExtraContext,
+    ) {
+        let task = bun_core::heap::into_raw_nn(task);
+        // SAFETY: nothing else can reach the box before the callback takes it back.
+        let mut node = unsafe { Unique::from_raw(node(&mut *task.as_ptr())) };
+        *node = AnyTaskWithExtraContext {
+            ctx: Some(task.cast()),
+            callback: |task, _| {
+                // SAFETY: this is `ctx`, the box given up above, and a queued node runs once.
+                unsafe { bun_core::heap::take(task.cast::<T>()) }.run_from_main_thread();
+            },
+            next: bun_threading::Link::new(),
+        };
+        self.enqueue_task_concurrent(node);
+    }
 
-        self.loop_.wakeup();
+    fn enqueue_task_concurrent(&self, task: Unique<AnyTaskWithExtraContext>) {
+        // Read first: the push lets a bundle finish and drop `self`.
+        let uws_loop = self.uws_loop.load(Ordering::Relaxed);
+        self.tasks.push(task);
+        // SAFETY: the main and bundle threads never call `free_thread_loop`. `Loop` is `!Sync`, but
+        // any thread may wake it.
+        unsafe { bun_uws::us_wakeup_loop(uws_loop) };
     }
 }
 
@@ -265,7 +300,7 @@ impl MiniEventLoop {
 bun_io::link_impl_EventLoopCtx! {
     Mini for MiniEventLoop => |this| {
         loop_() => (*this).loop_,
-        file_polls_ptr() => (*this).file_polls_ptr(),
+        file_polls_ptr() => (*this).file_polls(),
         // Mini has no pending_unref_counter; the upstream deliberately panics.
         increment_pending_unref_counter() => panic!("FIXME TODO"),
         after_event_loop_callback() => (*this).after_event_loop_callback.get(),
@@ -278,11 +313,10 @@ bun_io::link_impl_EventLoopCtx! {
 }
 
 impl MiniEventLoop {
-    /// The returned ctx must not outlive `self`.
     #[inline]
-    pub fn as_event_loop_ctx(&self) -> bun_io::EventLoopCtx {
+    pub fn as_event_loop_ctx(&'static self) -> bun_io::EventLoopCtx {
         let this = core::ptr::from_ref(self).cast_mut();
-        // SAFETY: a mini loop outlives what polls or counts on it. Dispatch takes shared borrows only.
+        // SAFETY: `self` is `'static`. Dispatch takes shared borrows only.
         unsafe { bun_io::EventLoopCtx::new(bun_io::EventLoopCtxKind::Mini, this) }
     }
 }
@@ -290,6 +324,6 @@ impl MiniEventLoop {
 impl Drop for MiniEventLoop {
     fn drop(&mut self) {
         // `tasks.deinit()` is implicit via Queue's Drop.
-        debug_assert!(self.concurrent_tasks.is_empty());
+        debug_assert!(self.inbox.tasks.is_empty());
     }
 }

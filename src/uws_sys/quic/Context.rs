@@ -7,7 +7,7 @@ use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use crate::Loop;
 use crate::quic::{OwnedPendingConnect, Socket, Stream};
 
-bun_opaque::opaque_ffi! { pub struct Context; }
+bun_opaque::opaque_handle! { pub struct Context; }
 
 unsafe extern "C" {
     fn us_create_quic_client_context(
@@ -15,7 +15,7 @@ unsafe extern "C" {
         ext_size: c_uint,
         conn_ext: c_uint,
         stream_ext: c_uint,
-    ) -> *mut Context;
+    ) -> Option<&'static mut Context>;
 
     fn us_quic_socket_context_connect(
         ctx: *mut Context,
@@ -28,38 +28,31 @@ unsafe extern "C" {
         user: *mut c_void,
     ) -> c_int;
 
-    // `Context` is an `opaque_ffi!` ZST: shims that take only it and a callback are `safe fn`.
     safe fn us_quic_socket_context_on_hsk_done(
         ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Socket, c_int),
+        cb: extern "C" fn(&mut Socket, c_int),
     );
-    safe fn us_quic_socket_context_on_goaway(
-        ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Socket),
-    );
-    safe fn us_quic_socket_context_on_close(
-        ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Socket),
-    );
+    safe fn us_quic_socket_context_on_goaway(ctx: &mut Context, cb: extern "C" fn(&mut Socket));
+    safe fn us_quic_socket_context_on_close(ctx: &mut Context, cb: extern "C" fn(&mut Socket));
     safe fn us_quic_socket_context_on_stream_open(
         ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Stream, c_int),
+        cb: extern "C" fn(&mut Stream, c_int),
     );
     safe fn us_quic_socket_context_on_stream_headers(
         ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Stream),
+        cb: extern "C" fn(&mut Stream),
     );
     safe fn us_quic_socket_context_on_stream_data(
         ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Stream, *const u8, c_uint, c_int),
+        cb: unsafe extern "C" fn(&mut Stream, *const u8, c_uint, c_int),
     );
     safe fn us_quic_socket_context_on_stream_writable(
         ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Stream),
+        cb: extern "C" fn(&mut Stream),
     );
     safe fn us_quic_socket_context_on_stream_close(
         ctx: &mut Context,
-        cb: unsafe extern "C" fn(*mut Stream),
+        cb: extern "C" fn(&mut Stream),
     );
 }
 
@@ -73,18 +66,12 @@ pub enum ConnectResult {
 }
 
 impl Context {
-    /// # Safety
-    /// `global_init` has run.
     #[inline]
-    pub unsafe fn create_client(
-        loop_: &'static Loop,
-        ext_size: c_uint,
-        conn_ext: c_uint,
-        stream_ext: c_uint,
-    ) -> Option<*mut Context> {
-        // SAFETY: thin FFI forward; all args are POD, return is nullable.
-        let p = unsafe { us_create_quic_client_context(loop_, ext_size, conn_ext, stream_ext) };
-        if p.is_null() { None } else { Some(p) }
+    pub fn create_client() -> Option<&'static mut Context> {
+        // The slot of `Socket::ext` and `Stream::ext`.
+        const EXT: c_uint = size_of::<*mut c_void>() as c_uint;
+        // SAFETY: the context keeps the loop, which is `'static`. Nothing frees a client context.
+        unsafe { us_create_quic_client_context(Loop::get(), 0, EXT, EXT) }
     }
 
     pub fn connect(
@@ -118,38 +105,38 @@ impl Context {
     }
 
     #[inline]
-    pub fn on_hsk_done(&mut self, cb: unsafe extern "C" fn(*mut Socket, c_int)) {
+    pub fn on_hsk_done(&mut self, cb: extern "C" fn(&mut Socket, c_int)) {
         us_quic_socket_context_on_hsk_done(self, cb)
     }
     #[inline]
-    pub fn on_goaway(&mut self, cb: unsafe extern "C" fn(*mut Socket)) {
+    pub fn on_goaway(&mut self, cb: extern "C" fn(&mut Socket)) {
         us_quic_socket_context_on_goaway(self, cb)
     }
     #[inline]
-    pub fn on_close(&mut self, cb: unsafe extern "C" fn(*mut Socket)) {
+    pub fn on_close(&mut self, cb: extern "C" fn(&mut Socket)) {
         us_quic_socket_context_on_close(self, cb)
     }
     #[inline]
-    pub fn on_stream_open(&mut self, cb: unsafe extern "C" fn(*mut Stream, c_int)) {
+    pub fn on_stream_open(&mut self, cb: extern "C" fn(&mut Stream, c_int)) {
         us_quic_socket_context_on_stream_open(self, cb)
     }
     #[inline]
-    pub fn on_stream_headers(&mut self, cb: unsafe extern "C" fn(*mut Stream)) {
+    pub fn on_stream_headers(&mut self, cb: extern "C" fn(&mut Stream)) {
         us_quic_socket_context_on_stream_headers(self, cb)
     }
     #[inline]
     pub fn on_stream_data(
         &mut self,
-        cb: unsafe extern "C" fn(*mut Stream, *const u8, c_uint, c_int),
+        cb: unsafe extern "C" fn(&mut Stream, *const u8, c_uint, c_int),
     ) {
         us_quic_socket_context_on_stream_data(self, cb)
     }
     #[inline]
-    pub fn on_stream_writable(&mut self, cb: unsafe extern "C" fn(*mut Stream)) {
+    pub fn on_stream_writable(&mut self, cb: extern "C" fn(&mut Stream)) {
         us_quic_socket_context_on_stream_writable(self, cb)
     }
     #[inline]
-    pub fn on_stream_close(&mut self, cb: unsafe extern "C" fn(*mut Stream)) {
+    pub fn on_stream_close(&mut self, cb: extern "C" fn(&mut Stream)) {
         us_quic_socket_context_on_stream_close(self, cb)
     }
 }

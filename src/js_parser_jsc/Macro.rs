@@ -1,6 +1,5 @@
 use bun_collections::VecExt;
 use core::cell::Cell;
-use core::ffi::c_void;
 
 use bun_ast::DisableStoreReset;
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, ToJSError};
@@ -186,11 +185,6 @@ fn call_macro(
 
 // `bun_js_parser` cannot name `Transpiler` or JSC types, so it calls these, which are resolved at link time.
 
-#[unsafe(no_mangle)]
-fn __bun_macro_drop_source_code_printer() {
-    bun_jsc::virtual_machine::drop_source_code_printer_if_macro_owned();
-}
-
 /// Exposed for `bun_bundler::ThreadPool::Worker::drop` (which has no
 /// `bun_jsc` dependency) to sweep the per-worker macro VM. See [`collect_macro_vm_garbage`].
 ///
@@ -283,12 +277,7 @@ fn load_macro(
     specifier: &[u8],
     hash: i32,
 ) -> crate::Result<()> {
-    // Covers `configure_defines` (new-VM path) and `load_macro_entry_point`
-    // (which runs the macro module's top-level JS via `wait_for_promise`) so
-    // a top-level `Bun.Transpiler#transformSync` doesn't see
-    // `macro_guard_depth == 0` and free the printer mid-load. Drops on every
-    // exit (success, `?`, Rejected) so depth/state can't leak; the caller's
-    // own `MacroModeGuard` re-enables for the actual macro call.
+    // Covers `configure_defines` and the macro module's top-level code.
     let _mode_guard = MacroModeGuard::new(vm);
     vm.event_loop().ensure_waker();
     if is_new_vm {
@@ -298,16 +287,12 @@ fn load_macro(
     let loaded_result =
         vm.load_macro_entry_point(input_specifier, function_name, specifier, hash)?;
 
-    // SAFETY: `loaded_result` is a live heap-allocated `JSInternalPromise`
-    // returned by `loadAndEvaluateModule`.
-    let unwrapped =
-        unsafe { (*loaded_result).unwrap(vm.jsc_vm(), jsc::PromiseUnwrapMode::LeaveUnhandled) };
+    let unwrapped = loaded_result.unwrap(vm.jsc_vm(), jsc::PromiseUnwrapMode::LeaveUnhandled);
     if let jsc::PromiseResult::Rejected(result) = unwrapped {
         vm.run_with_api_lock(|| {
-            // SAFETY: `vm.global` is the live per-thread global; `loaded_result`
-            // is a live promise cell.
-            let (global, promise) = unsafe { (&*vm.global.get(), (*loaded_result).to_js()) };
-            vm.unhandled_rejection(global, result, promise);
+            // SAFETY: `vm.global` is the live per-thread global.
+            let global = unsafe { &*vm.global.get() };
+            vm.unhandled_rejection(global, result, loaded_result.to_js());
         });
         return Err(crate::Error::MacroLoadError);
     }
@@ -519,7 +504,7 @@ impl<'a> Run<'a> {
             T::Private => {
                 self.is_top_level = false;
 
-                let mut blob_: Option<*const WebCore::Blob> = None;
+                let mut blob_ = None;
 
                 if value.js_type() == jsc::JSType::DOMWrapper {
                     // LAYERING: `Response`/`Request` (and their `BodyMixin::
@@ -531,21 +516,16 @@ impl<'a> Run<'a> {
                     let hooks = runtime_hooks().expect("RuntimeHooks not installed");
                     if let Some(body_blob) = (hooks.body_mixin_get_blob)(value, self.global)? {
                         return self.run(body_blob);
-                    } else if let Some(resp) = value.as_::<WebCore::Blob>() {
+                    } else if let Some(resp) = value.as_class_ref::<WebCore::Blob>() {
                         blob_ = Some(resp);
-                    } else if value.as_::<ResolveMessage>().is_some()
-                        || value.as_::<BuildMessage>().is_some()
-                    {
+                    } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
                         let _ = self.vm.uncaught_exception(self.global, value, false);
                         return Err(MacroError::MacroFailed);
                     }
                 }
 
                 if let Some(blob) = blob_ {
-                    // SAFETY: `value` owns `blob` and is live. `expr_from_blob` runs no script
-                    // and copies what it keeps.
-                    let (bytes, ct) =
-                        unsafe { ((*blob).shared_view(), (*blob).content_type_slice()) };
+                    let (bytes, ct) = (blob.shared_view(), blob.content_type_slice());
                     return expr_from_blob(bytes, self.bump, ct, self.log, self.caller.loc)
                         .map_err(|_| MacroError::MacroFailed);
                 }
@@ -621,14 +601,10 @@ impl<'a> Run<'a> {
                 );
                 *_entry.value_ptr = expr;
 
-                // SAFETY: tag ensures `value` is an object.
                 let obj = value.get_object().expect("unreachable");
-                // SAFETY: `obj` is a live JSC heap cell; `'a` is bounded by the
-                // surrounding stack frame.
-                let obj_ref = unsafe { &*obj };
                 let object_iter = JSPropertyIterator::init(
                     self.global,
-                    obj_ref,
+                    obj,
                     JSPropertyIteratorOptions::new(false, true),
                 )?;
                 // `object_iter` dropped at scope exit (was `defer object_iter.deinit()`)
@@ -721,11 +697,7 @@ impl<'a> Run<'a> {
                 if rejected
                     || promise_result.is_error()
                     || promise_result.is_aggregate_error(self.global)
-                    // `JSGlobalObject::vm()` returns `&VM`;
-                    // `is_exception` takes `*mut VM` (FFI passthrough). The
-                    // C++ side never writes through it.
-                    || promise_result
-                        .is_exception(std::ptr::from_ref::<jsc::VM>(self.global.vm()).cast_mut())
+                    || promise_result.is_exception(self.global.vm())
                 {
                     vm.unhandled_rejection(self.global, promise_result, promise.as_value());
                     return Err(MacroError::MacroFailed);
@@ -848,67 +820,8 @@ impl Runner {
             js_args.args[last] = javascript_object;
         }
 
-        // The `extern "C" fn()` trampoline (no userdata) reaches the call args +
-        // result through a threadlocal `*mut c_void` pointing at a stack `CallData`
-        // — `CallArgs` is a tuple of borrowed refs that cannot live in a `thread_local!`.
-        thread_local! {
-            static CALL_STATE: Cell<*mut c_void> = const { Cell::new(core::ptr::null_mut()) };
-        }
-
-        struct CallData<'c> {
-            vm: &'c VirtualMachine,
-            log: &'c mut Log,
-            bump: &'c bun_alloc::Arena,
-            caller: Expr,
-            js_args: &'c [JSValue],
-            source: &'c Source<'c>,
-            id: i32,
-            result: Result<Expr, MacroError>,
-        }
-
-        extern "C" fn call() {
-            CALL_STATE.with(|s| {
-                // SAFETY: set immediately before Bun__startMacro below; cleared after.
-                let state = unsafe { &mut *s.get().cast::<CallData<'_>>() };
-                state.result = Run::run_async(
-                    state.vm,
-                    state.log,
-                    state.bump,
-                    state.caller,
-                    state.js_args,
-                    state.source,
-                    state.id,
-                );
-            });
-        }
-
-        let mut data = CallData {
-            vm,
-            log,
-            bump,
-            caller,
-            js_args: &js_args.args,
-            source,
-            id,
-            result: Err(MacroError::MacroFailed),
-        };
-
-        jsc::mark_binding();
-        CALL_STATE.with(|s| s.set((&raw mut data).cast::<c_void>()));
-        // SAFETY: `call` only reads CALL_STATE which we just set. The raw
-        // `vm.global: *JSGlobalObject` field is read via raw-ptr field access
-        // (NOT the `&`-returning `.global()` accessor) so the `*mut` provenance
-        // is preserved across FFI.
-        unsafe {
-            Bun__startMacro(call as *const c_void, vm.global.get().cast::<c_void>());
-        }
-        CALL_STATE.with(|s| s.set(core::ptr::null_mut()));
-        data.result
+        Run::run_async(vm, log, bump, caller, &js_args.args, source, id)
     }
-}
-
-unsafe extern "C" {
-    fn Bun__startMacro(function: *const c_void, global: *mut c_void);
 }
 
 /// Lives here, not on `bun_ast::Expr`, because it parses JSON via `bun_parsers`

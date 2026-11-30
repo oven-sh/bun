@@ -5,6 +5,7 @@ use bun_ast::server_component_boundary;
 use bun_collections::MultiArrayList;
 use enum_map::EnumMap;
 
+use crate::DeferredBatchTask::DeferredBatch;
 use crate::IndexStringMap::IndexStringMap;
 use crate::PathToSourceIndexMap::PathToSourceIndexMap;
 use crate::options;
@@ -56,7 +57,7 @@ pub struct Graph<'a> {
     pub(crate) deferred_pending: u32,
 
     /// Which deferred batch is being collected: bumped each time `drain_deferred_tasks` moves the parked
-    /// units back, so a `Load` can tell whether its own unit is still parked. Bundle thread only.
+    /// units back, so a `Load` can tell whether its own unit is still parked. Only the bundle thread writes it.
     pub(crate) defer_epoch: u32,
     /// The VM that owns the plugins is shutting down: `dispatch()` hands it nothing further (what it
     /// holds comes back answered as cancelled) and the pass fails at its next checkpoint.
@@ -88,6 +89,9 @@ pub struct Graph<'a> {
     ///
     /// Helps skip a loop.
     pub(crate) has_any_secondary_paths: bool,
+
+    /// Do any input_files have a key_loader? Helps skip a loop.
+    pub(crate) has_any_key_loaders: bool,
 }
 
 /// By source index. The `Vec` ends at the last CSS file; an index past it reads as `None`.
@@ -125,6 +129,8 @@ pub struct InputFile<'a> {
     pub unique_key_for_additional_file: Box<[u8], AstAlloc>,
     pub content_hash_for_additional_file: u64,
     pub flags: InputFileFlags,
+    /// The loader part of this module's `PathToSourceIndexMap` key. See `ModuleMap`.
+    pub key_loader: Option<options::Loader>,
 }
 
 impl Default for InputFile<'_> {
@@ -138,6 +144,7 @@ impl Default for InputFile<'_> {
             unique_key_for_additional_file: AstAlloc::vec().into_boxed_slice(),
             content_hash_for_additional_file: 0,
             flags: InputFileFlags::default(),
+            key_loader: None,
         }
     }
 }
@@ -155,6 +162,7 @@ bun_collections::multi_array_columns! {
         unique_key_for_additional_file: Box<[u8], AstAlloc>,
         content_hash_for_additional_file: u64,
         flags: InputFileFlags,
+        key_loader: Option<options::Loader>,
     }
 }
 
@@ -190,6 +198,7 @@ impl<'a> Graph<'a> {
             kit_referenced_server_data: false,
             kit_referenced_client_data: false,
             has_any_secondary_paths: false,
+            has_any_key_loaders: false,
         }
     }
 }
@@ -224,7 +233,8 @@ impl BundleV2<'_> {
             self.graph.pending_items += self.graph.deferred_pending + 1;
             self.graph.deferred_pending = 0;
             self.graph.defer_epoch += 1;
-            self.drain_defer_task.schedule();
+            // SAFETY: counted above, and a pass with pending items neither ends nor drains.
+            unsafe { DeferredBatch::schedule(self) };
 
             return true;
         }

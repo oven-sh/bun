@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicU16;
 mod expr_flags;
 mod module_syntax;
 mod runtime_syntax;
+mod stretch;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +30,7 @@ pub use runtime_syntax::{
     find_runtime_constructor, find_super_call_statement, find_transpiled_mark, has_runtime_member,
     is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, parameter_properties,
 };
+pub use stretch::Stretch;
 
 macro_rules! define_id {
     ($($name:ident),* $(,)?) => {$(
@@ -576,11 +578,7 @@ impl<'s, T> Fixed<'s, T> {
     }
 
     fn owning(list: ArenaBox<'s, [T]>) -> Self {
-        // SAFETY: a box is never null.
-        Fixed::new(
-            unsafe { NonNull::new_unchecked(list.into_raw()) },
-            FixedOwner::Arena,
-        )
+        Fixed::new(list.into_non_null(), FixedOwner::Arena)
     }
 
     #[inline]
@@ -636,6 +634,10 @@ impl<'s> ListBlock<'s> {
             return ListBlock::default();
         }
         if let Some((first, chunk)) = arena.alloc_block(size) {
+            // SAFETY: the block is that long, and new.
+            bun_alloc::prefault::<u8>(unsafe {
+                std::slice::from_raw_parts_mut(first.as_ptr().cast(), size)
+            });
             return ListBlock {
                 first: first.as_ptr().cast(),
                 size,
@@ -644,9 +646,10 @@ impl<'s> ListBlock<'s> {
                 arena: PhantomData,
             };
         }
-        let words = Box::<[u128], _>::new_uninit_slice_in(size / ListBlock::ALIGNMENT, arena);
+        let mut words = Box::<[u128], _>::new_uninit_slice_in(size / ListBlock::ALIGNMENT, arena);
+        crate::util::prefault(&mut words);
         ListBlock {
-            first: ArenaBox::from_box(words).into_raw().cast(),
+            first: ArenaBox::from_box(words).into_non_null().as_ptr().cast(),
             size,
             used: 0,
             chunk: std::ptr::null_mut(),
@@ -2931,6 +2934,13 @@ pub struct FunctionWrittenByLoader {
     pub end_in_text: u32,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ReplacedEvaluation {
+    pub expression: ExprId,
+    pub is_new: bool,
+    pub arguments: IdList<Atom>,
+}
+
 /// `call` evaluates `arguments`, as far as the build can tell, which gives `function`. The functions of a call follow its
 /// written arguments. Their texts follow the written text of the file. Set by the loader.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -3031,6 +3041,7 @@ pub struct FileIn<S: Storage> {
     pub exports_that_others_touch: S::Few<Atom>,
     pub texts_written_by_loader: S::Few<TextWrittenByLoader>,
     pub functions_written_by_loader: S::Few<FunctionWrittenByLoader>,
+    pub replaced_evaluations: S::Few<ReplacedEvaluation>,
     /// Sorted by call and by start.
     pub known_evaluations: S::Few<KnownEvaluation>,
     pub settled_evals: S::Few<CallId>,
@@ -3542,6 +3553,18 @@ impl<S: Storage> FileIn<S> {
         written.any(|it| it.function == function) && self.replaces_evaluation(self[function].start)
     }
 
+    pub fn replaced_evaluation(&self, expression: ExprId) -> Option<&ReplacedEvaluation> {
+        let mut all = self.replaced_evaluations.iter();
+        all.find(|it| it.expression == expression)
+    }
+
+    pub fn replaced_evaluation_of(&self, function: FnId) -> Option<&ReplacedEvaluation> {
+        let mut all = self.replaced_evaluations.iter();
+        all.find(
+            |it| matches!(self[it.expression].kind, ExprKind::Fn(written) if written == function),
+        )
+    }
+
     /// Where the call is that evaluates what is at `pos`, or enters the copy there. `pos` itself in the text that was read.
     pub fn position_of_evaluation(&self, pos: u32) -> u32 {
         if let Some(copied) = self.copied_factory_at(pos) {
@@ -3900,6 +3923,7 @@ macro_rules! file_in_storage {
             exports_that_others_touch: $few!($this.exports_that_others_touch),
             texts_written_by_loader: $few!($this.texts_written_by_loader),
             functions_written_by_loader: $few!($this.functions_written_by_loader),
+            replaced_evaluations: $few!($this.replaced_evaluations),
             known_evaluations: $few!($this.known_evaluations),
             settled_evals: $few!($this.settled_evals),
             copied_factories: $few!($this.copied_factories),
@@ -4058,6 +4082,7 @@ impl FileBuilder {
             exports_that_others_touch,
             texts_written_by_loader,
             functions_written_by_loader,
+            replaced_evaluations,
             known_evaluations,
             settled_evals,
             copied_factories,
@@ -4172,6 +4197,7 @@ impl FileBuilder {
         exports_that_others_touch.clear();
         texts_written_by_loader.clear();
         functions_written_by_loader.clear();
+        replaced_evaluations.clear();
         known_evaluations.clear();
         settled_evals.clear();
         copied_factories.clear();

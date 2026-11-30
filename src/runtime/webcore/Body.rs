@@ -150,10 +150,7 @@ impl Body {
 pub struct PendingValue {
     pub(crate) promise: Option<jsc::Strong>,
     pub(crate) readable: webcore::readable_stream::Strong,
-    // writable: webcore::Sink
-
-    // A raw pointer: `Value::Locked` lives in the heap payload of a Request/Response.
-    pub global: *const JSGlobalObject,
+    pub(crate) global: jsc::GlobalRef,
     pub task: Option<NonNull<c_void>>,
 
     /// runs after the data is available.
@@ -181,20 +178,9 @@ pub struct PendingValue {
 impl PendingValue {
     pub(crate) fn new(global: &JSGlobalObject) -> Self {
         Self {
-            global: std::ptr::from_ref(global),
-            ..Default::default()
-        }
-    }
-}
-
-impl Default for PendingValue {
-    /// Callers using `..Default::default()` must initialize `global`
-    /// explicitly. Null here is the only viable default.
-    fn default() -> Self {
-        Self {
             promise: None,
             readable: webcore::readable_stream::Strong::default(),
-            global: core::ptr::null(),
+            global: global.into(),
             task: None,
             on_receive_value: None,
             on_start_buffering: None,
@@ -205,9 +191,7 @@ impl Default for PendingValue {
             action: Action::None,
         }
     }
-}
 
-impl PendingValue {
     /// Once `readable` is set the live handle is `NewSource.producer`; these
     /// hooks go stale when the producer (e.g. `FetchTasklet`) is freed.
     fn detach_producer(&mut self) {
@@ -222,19 +206,23 @@ impl PendingValue {
         self.producer = streams::SourceHandle::None;
     }
 
+    fn new_source<'a>(
+        &self,
+        cx: &'a bun_jsc::JsThread<'_>,
+        drain_result: DrainResult,
+    ) -> bun_jsc::WrapperGuard<'a, webcore::byte_stream::Source> {
+        let source = bun_ptr::RefPtr::new(webcore::byte_stream::Source {
+            context: ByteStream::from_drain_result(drain_result),
+            producer: core::cell::Cell::new(self.producer),
+            global_this: core::cell::Cell::new(Some(cx.global().into())),
+            ..Default::default()
+        });
+        webcore::byte_stream::Source::wrap(source, cx)
+    }
+
     /// `.text()` and friends, `Bun.write`, or a server's render-wait already reads this body.
     pub(crate) fn has_consumer(&self) -> bool {
         self.promise.is_some() || !self.action.is_none() || self.on_receive_value.is_some()
-    }
-
-    /// Safe `&JSGlobalObject` accessor for the JSC_BORROW `global` back-pointer.
-    #[inline]
-    pub(crate) fn global(&self) -> &JSGlobalObject {
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST handle, so the
-        // `*const → &` deref is safe via `bun_opaque::opaque_deref`
-        // (const-asserted ZST/align-1; panics on the impossible null —
-        // `self.global` is set from a live `&JSGlobalObject` at construction).
-        bun_opaque::opaque_deref(self.global)
     }
 
     /// For Http Client requests
@@ -295,10 +283,9 @@ impl PendingValue {
     }
 
     fn to_any_blob_allow_promise(&mut self) -> Option<AnyBlob> {
-        let global = self.global();
         let mut stream = self.readable.get()?;
 
-        if let Some(blob) = stream.to_any_blob(global) {
+        if let Some(blob) = stream.to_any_blob(&self.global) {
             self.readable = Default::default();
             return Some(blob);
         }
@@ -544,7 +531,7 @@ impl Value {
     /// Downcast a `JSValue` to the `Body.Value` it owns, if any.
     ///
     /// `Body.Value` is not itself a JS class — it lives inside a `Request` or
-    /// `Response` wrapper — so the generic `JSValue::as_::<T: JsClass>()` path
+    /// `Response` wrapper — so the generic `JSValue::as_class_ref::<T: JsClass>()` path
     /// cannot be used. Instead, try both wrapper classes and return the inner
     /// body pointer.
     ///
@@ -759,30 +746,14 @@ impl Value {
             return ReadableStream::empty(cx.global());
         }
 
-        // Ownership of the heap `NewSource` transfers to the JS wrapper in
-        // `to_readable_stream()` below (freed by the GC finalizer).
-        let reader = webcore::readable_stream::NewSource::<ByteStream>::new_mut(
-            webcore::readable_stream::NewSource {
-                // `ByteStream::default()` is the post-setup state.
-                context: ByteStream::default(),
-                global_this: core::cell::Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
-                ..Default::default()
-            },
-        );
-
-        reader.producer.set(locked.producer);
-
-        reader.context.setup();
-        reader.context.apply_drain_result(drain_result);
-
-        let context_ptr: *mut ByteStream = &raw mut reader.context;
+        let reader = locked.new_source(cx, drain_result);
         let stream_value = if text_mode {
-            reader.to_text_readable_stream(cx)?
+            ReadableStream::from_native_text(cx.global(), reader.to_js())?
         } else {
-            reader.to_readable_stream(cx)?
+            ReadableStream::from_native(cx.global(), reader.to_js())?
         };
         let readable = ReadableStream {
-            ptr: webcore::readable_stream::Source::Bytes(context_ptr),
+            ptr: webcore::readable_stream::Source::Bytes(reader.as_ptr().cast()),
             value: stream_value,
         };
         locked.readable = webcore::readable_stream::Strong::init(readable, cx.global());
@@ -836,24 +807,18 @@ impl Value {
             }
         }
 
-        if let Some(form_data) = DOMFormData::from_js(value) {
-            return Ok(Value::Blob(Blob::from_dom_form_data(
-                global_this,
-                form_data,
-            )));
+        if let Some(form) = DOMFormData::from_js(&value) {
+            return Ok(Value::Blob(Blob::from_dom_form_data(global_this, &form)));
         }
 
-        if let Some(search_params) = URLSearchParams::from_js(value) {
+        if let Some(params) = URLSearchParams::from_js(&value) {
             return Ok(Value::Blob(Blob::from_url_search_params(
                 global_this,
-                search_params,
+                &params,
             )));
         }
 
         if js_type == jsc::JSType::DOMWrapper {
-            // `as_class_ref` is the safe shared-borrow downcast (one audited
-            // unsafe in `JSValue`); `dupe_with_content_type` / `encode_for_body`
-            // both take `&self`.
             if let Some(blob) = value.as_class_ref::<Blob>() {
                 return Ok(Value::Blob(
                     // We must preserve "type" so that DOMFormData and the "type" field are preserved.
@@ -866,12 +831,7 @@ impl Value {
                 // with the right MIME type. The off-thread path is still
                 // available via `await image.blob()`.
                 let (encoded, mime) = image.encode_for_body(global_this, value)?;
-                // Blob.Store owns a `Vec`, so dupe out of the
-                // codec's allocator here. The hot path (`.bytes()`) hands the
-                // codec buffer to JS without this copy.
-                let owned = encoded.to_vec();
-                drop(encoded);
-                let blob = Blob::init(owned, global_this);
+                let blob = Blob::init(encoded, global_this);
                 blob.content_type
                     .set(blob::BlobContentType::Static(mime.as_bytes()));
                 blob.content_type_was_set.set(true);
@@ -930,9 +890,7 @@ impl Value {
                         // BACKREF: `Source::bytes()` payload is live for the
                         // ReadableStream JS wrapper's lifetime.
                         let blob = new.use_as_any_blob_allow_non_utf8_string();
-                        bytes.on_data(streams::Result::TemporaryAndDone(bun_ptr::RawSlice::new(
-                            blob.slice(),
-                        )));
+                        bytes.on_data(streams::Result::TemporaryAndDone(blob.slice()));
                     });
 
                 if fed.is_some() {
@@ -949,7 +907,8 @@ impl Value {
             }
 
             if let Some(root) = locked.promise.take() {
-                let promise = root.get().as_any_promise().unwrap();
+                let promise = root.get();
+                let promise = promise.as_any_promise().unwrap();
 
                 match &mut locked.action {
                     // These ones must use promise.wrap() to handle exceptions thrown while calling .toJS() on the value.
@@ -1047,7 +1006,7 @@ impl Value {
                 new_blob
             }
             // A zero-length body is spent by a read like any other (`use_as_any_blob` agrees).
-            // `Blob::default()` leaves `global_this` null which matches the
+            // `Blob::default()` leaves `global_this` `None` which matches the
             // don't-care contract here.
             Value::Empty => {
                 *self = Value::Used;
@@ -1204,30 +1163,15 @@ impl Value {
             return Ok(None);
         }
 
-        // Ownership of the heap `NewSource` transfers to the JS wrapper in
-        // `to_readable_stream()` below (freed by the GC finalizer).
-        let reader = webcore::readable_stream::NewSource::<ByteStream>::new_mut(
-            webcore::readable_stream::NewSource {
-                context: ByteStream::default(),
-                global_this: core::cell::Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
-                ..Default::default()
-            },
-        );
-
-        reader.context.setup();
-        reader.context.apply_drain_result(drain_result);
-
         // reshaped for borrowck — re-borrow locked after the early *self = Null path above.
         let Value::Locked(locked) = self else {
             unreachable!()
         };
 
-        reader.producer.set(locked.producer);
-
-        let context_ptr: *mut ByteStream = &raw mut reader.context;
+        let reader = locked.new_source(cx, drain_result);
         let readable = ReadableStream {
-            ptr: webcore::readable_stream::Source::Bytes(context_ptr),
-            value: reader.to_readable_stream(cx)?,
+            ptr: webcore::readable_stream::Source::Bytes(reader.as_ptr().cast()),
+            value: ReadableStream::from_native(cx.global(), reader.to_js())?,
         };
         locked.readable = webcore::readable_stream::Strong::init(readable, cx.global());
 

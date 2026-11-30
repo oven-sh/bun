@@ -232,8 +232,7 @@ const buildPlatforms: Platform[] = [
   // as macOS above. There is no native Windows build lane: the Windows fleet
   // only runs tests, signing, and baseline verification, against these
   // artifacts (see testPlatforms), and these are the Windows artifacts the
-  // release ships. x64 uses ThinLTO + cross-language LTO by default; arm64
-  // stays non-LTO (no windows-arm64-lto WebKit prebuilt, see config.ts).
+  // release ships.
   { os: "windows", arch: "x64", crossCompile: true, distro: "debian", release: "13" },
   { os: "windows", arch: "aarch64", crossCompile: true, distro: "debian", release: "13" },
 ];
@@ -472,12 +471,8 @@ function getBuildAgent(platform: Platform): Ec2Agent {
   // Every build lane runs on the single debian-13 aarch64 host image
   // (buildHostPlatform) and cross-compiles to its target; the target's
   // os/arch only affect build args, not agent tags or image-name.
-  const { os, arch, abi, profile } = platform;
-  // Lanes without C/C++ LTO (see ltoDefault in scripts/build/config.ts) get 32 vCPUs. That was sized when rustc ran a
-  // fat LTO inside cargo beside the C++ compile (~20s lost to the overlap on 16); not re-measured since the link runs
-  // the Rust LTO.
-  const nonLto =
-    profile === "asan" || abi === "android" || os === "freebsd" || (os === "windows" && arch === "aarch64");
+  // Lanes without LTO (see ltoDefault in scripts/build/config.ts) get 32 vCPUs.
+  const nonLto = platform.profile === "asan";
   return getEc2Agent(buildHostPlatform, {
     // Replaces the c8g.4xlarge (C++) + r8g.2xlarge (cargo + ThinLTO link; r8g.4xlarge for asan) pair.
     instanceType: nonLto ? "r8g.8xlarge" : "r8g.4xlarge",
@@ -583,10 +578,10 @@ function getBuildCommand(target: Target, options: PipelineOptions): string {
  * deps + C++ + Rust + link on one agent.
  */
 function getBuildBunStep(platform: Platform, options: PipelineOptions): CommandStep {
-  const { arch } = platform;
-  // Best-effort nasm for x64 (BoringSSL win-x64, libjpeg-turbo SIMD); images bake it, and the build's own error is clearer.
+  const { os, arch } = platform;
+  // Best-effort nasm for BoringSSL's win-x64 assembly; images bake it, and the build's own error is clearer.
   const nasmSetup =
-    arch === "x64"
+    os === "windows" && arch === "x64"
       ? [
           "which nasm || (apt-get update -qq && apt-get install -y -qq nasm) || dnf install -y -q nasm || yum install -y -q nasm || brew install nasm || true",
         ]
@@ -644,22 +639,6 @@ function needsBaselineVerification(platform: Platform): boolean {
   return false;
 }
 
-// Ubuntu 20.04's qemu 4.2 mis-emulates concurrent atomics in same-arch user mode; after #34009
-// (mimalloc per-thread heaps) the SIMD baseline test segfaults/deadlocks in `_mi_theap_init`
-// ~10-20% of x64 runs and ~5% of aarch64 runs. qemu 9.1 is 40/40 green. Static-pie binaries.
-const PINNED_QEMU = {
-  x64: {
-    url: "https://github.com/ziglang/qemu-static/releases/download/9.1.0/qemu-linux-x86_64-9.1.0.tar.xz",
-    sha256: "1ac92f632417d981810fda891e4a1b20f2d71f50f9ec705532afa8162b449c70",
-    binary: "qemu-linux-x86_64-9.1.0/bin/qemu-x86_64",
-  },
-  aarch64: {
-    url: "https://github.com/ziglang/qemu-static/releases/download/9.1.0/qemu-linux-aarch64-9.1.0.tar.xz",
-    sha256: "5a82a96ac74932a802fb5753673beff27359faea8736286477b0bf2c268fd06d",
-    binary: "qemu-linux-aarch64-9.1.0/bin/qemu-aarch64",
-  },
-};
-
 /**
  * Returns the emulator binary name for the given platform.
  * Linux uses QEMU user-mode; Windows uses Intel SDE.
@@ -670,8 +649,8 @@ function getEmulatorBinary(platform: Platform): string {
   // downloadmirror.intel.com sits behind a bot challenge
   // that blocks non-browser clients, so it cannot be downloaded at job time.
   if (os === "windows") return `${locations.intelSde}\\sde.exe`;
-  // Fetched into the checkout root by the setup command below (see PINNED_QEMU).
-  return `./${PINNED_QEMU[arch].binary}`;
+  // Baked into every Linux image (the `qemuUser` tool): a download in the step failed whenever github.com did.
+  return locations.qemuUser[arch];
 }
 
 function hasWebKitChanges(options: PipelineOptions): boolean {
@@ -728,20 +707,11 @@ function getVerifyBaselineStep(platform: Platform, options: PipelineOptions): Co
           `buildkite-agent artifact download '${profileDir}.zip' . --step ${targetKey}-build-bun`,
           `unzip -o '${profileDir}.zip'`,
           `chmod +x ${profileDir}/${profileExe}`,
-          // Linux lanes pin a known-good qemu (see PINNED_QEMU). sha256 check makes a
-          // truncated/hijacked download a hard failure before anything runs under it.
-          ...(abi === "android"
-            ? [] // --skip-emulation: no emulator needed
-            : [
-                `curl -fsSL --retry 5 --connect-timeout 15 --max-time 120 -o ./qemu.tar.xz '${PINNED_QEMU[platform.arch].url}'`,
-                `echo '${PINNED_QEMU[platform.arch].sha256}  ./qemu.tar.xz' | sha256sum -c -`,
-                `tar -xJf ./qemu.tar.xz '${PINNED_QEMU[platform.arch].binary}'`,
-              ]),
         ];
 
   // verify-baseline is not a build lane: it stays on a host whose arch matches
-  // the TARGET so PINNED_QEMU's host-arch-specific static binaries keep working
-  // (the link agent is now always arm64 and can't run the x86_64-host qemu).
+  // the TARGET, because an image has the qemu-user of its own arch only
+  // (the link agent is now always arm64 and has no qemu-x86_64).
   const host = getVerifyBaselineHost(platform);
   const agents =
     os === "windows"

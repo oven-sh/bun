@@ -2,17 +2,20 @@
 //! `AnyServer` dispatch, `AnyRoute`, and per-file submodules.
 
 use core::any::Any;
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::Ordering;
 
+use bun_core::scoped::ScopedFlag as _;
 use bun_io::KeepAlive;
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
 use bun_uws_sys::app::c as uws_app_c;
 
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult};
-use bun_ptr::AsCtxPtr;
+use bun_ptr::{AsCtxPtr, OptionCellExt as _};
+
+use crate::webcore::Request;
 
 // ─── httplog ─────────────────────────────────────────────────────────────────
 // Output.scoped(.Server, .visible) — debug-build no-op until bun_output wires.
@@ -185,6 +188,8 @@ bitflags::bitflags! {
     #[derive(Default, Clone, Copy)]
     pub struct ServerFlags: u8 {
         const TERMINATED                  = 1 << 1;
+        /// `schedule_deinit` left `app.close()` to its task.
+        const CLOSE_SCHEDULED             = 1 << 2;
     }
 }
 
@@ -206,14 +211,14 @@ bun_jsc::impl_abort_handle_owner!(
 );
 
 #[derive(bun_ptr::RefCounted)]
-#[ref_count(destroy = Self::schedule_deinit)]
+#[ref_count(destroy_box = Self::schedule_deinit)]
 pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     /// The JS wrapper holds one ref, `open_ref` another.
     ref_count: bun_ptr::RefCount<Self>,
     /// Held until the server is drained: uWS and in-flight requests hold raw pointers to it.
-    open_ref: JsCell<Option<bun_ptr::RefPtr<Self>>>,
+    open_ref: Cell<Option<bun_ptr::RefPtr<Self>>>,
     app: JsCell<Option<uws_sys::app::OwnedApp<SSL>>>,
-    listener: JsCell<Option<uws_sys::app::OwnedListenSocket<SSL>>>,
+    listener: JsCell<Option<uws_sys::OwnedListenSocket>>,
     h3_app: JsCell<Option<uws_sys::h3::OwnedApp<SSL>>>,
     /// Attached to `app` when `config.http2`; serves connections that
     /// negotiate "h2" (ALPN) or open with the cleartext preface.
@@ -230,7 +235,7 @@ pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     // LIFETIMES.tsv = STATIC → `&'static VirtualMachine`. `BackRef` for safe
     // `Deref` while keeping the struct `'static` (process-lifetime VM).
     pub(crate) vm: bun_ptr::BackRef<jsc::VirtualMachine>,
-    pub global_this: *const jsc::JSGlobalObject,
+    global_this: jsc::GlobalRef,
     /// Packed tagged-pointer wire-format `AnyServer` for this
     /// server (`u49` heap addr | `u15` variant tag), computed once in
     /// [`Self::init`]. The C++ `node:http` request path needs it on every
@@ -372,86 +377,65 @@ fn any_response_from<const SSL: bool>(resp: *mut uws_sys::NewAppResponse<SSL>) -
 pub(crate) type ServerRequestContext<const SSL: bool, const DEBUG: bool> =
     request_context::RequestContext<NewServer<SSL, DEBUG>, SSL, DEBUG, false>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CreateJsRequest {
-    Yes,
-    /// `Bun__ServerRouteList__callRoute` makes the wrapper, which takes over the ref.
-    No,
-    Bake,
-}
+type ServerDispatch<const SSL: bool, const DEBUG: bool> =
+    request_context::Dispatch<NewServer<SSL, DEBUG>, SSL, DEBUG, false>;
 
 /// A `Request` while the uWS callback that lent it a `uws::Request` is on the stack.
-pub(crate) struct DispatchedRequest {
-    /// The wrapper, which owns `native`'s ref. Zero until there is one.
-    pub(crate) js: JSValue,
-    pub(crate) native: bun_ptr::ThisPtr<crate::webcore::Request>,
+pub(crate) struct DispatchedRequest<'a>(pub(super) jsc::WrapperGuard<'a, Request>);
+
+impl<'a> core::ops::Deref for DispatchedRequest<'a> {
+    type Target = jsc::WrapperGuard<'a, Request>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-impl DispatchedRequest {
-    fn new(
-        request: bun_ptr::RefPtr<crate::webcore::Request>,
-        create_js_request: CreateJsRequest,
+impl DispatchedRequest<'_> {
+    /// `call` makes the wrapper, stores it in its second argument and returns what the handler returned.
+    fn call_route(
+        request: bun_ptr::RefPtr<Request>,
         global: &jsc::JSGlobalObject,
-    ) -> Option<Self> {
-        let native = request.this_ptr();
-        let js = match create_js_request {
-            CreateJsRequest::Yes => crate::webcore::Request::to_js(request, global),
-            CreateJsRequest::Bake => {
-                match crate::webcore::Request::to_js_for_bake(request, global) {
-                    Ok(v) => v,
-                    Err(jsc::JsError::OutOfMemory) => bun_core::out_of_memory(),
-                    Err(_) => return None,
-                }
-            }
-            CreateJsRequest::No => {
-                let _ = request.into_raw();
-                JSValue::ZERO
-            }
-        };
-        Some(Self { js, native })
+        call: impl FnOnce(bun_ptr::RefPtr<Request>, &mut JSValue) -> JSValue,
+    ) -> (Self, JSValue) {
+        let (native, mut js) = (request.as_non_null(), JSValue::ZERO);
+        let response_value = jsc::from_js_host_call(global, || call(request, &mut js))
+            .unwrap_or_else(|err| global.take_exception(err));
+        // SAFETY: `js` holds the ref.
+        let this = Self(unsafe { jsc::WrapperGuard::from_parts(js, native) });
+        (this, response_value)
     }
 }
 
-impl Drop for DispatchedRequest {
+impl Drop for DispatchedRequest<'_> {
     fn drop(&mut self) {
-        self.native.request_context.get().detach_request();
-        self.js.ensure_still_alive();
+        self.request_context.get().detach_request();
     }
 }
 
-/// Bundle of the JS-side `Request`, the heap
-/// `webcore::Request`, and the per-request `RequestContext`. Only the HTTP/1
-/// instantiation is materialized; H3
-/// callers never `save()` and the H3 dispatch
-/// path is private to `set_routes`.
-pub(crate) struct PreparedRequest<const SSL: bool, const DEBUG: bool> {
-    pub(crate) request: DispatchedRequest,
-    pub ctx: request_context::Dispatch<NewServer<SSL, DEBUG>, SSL, DEBUG, false>,
-}
-
-impl<const SSL: bool, const DEBUG: bool> PreparedRequest<SSL, DEBUG> {
+impl DispatchedRequest<'_> {
     /// Used by DevServer to defer calling
     /// the JS handler until the bundle is actually ready.
-    pub(crate) fn save(
+    fn save<const SSL: bool, const DEBUG: bool>(
         self,
+        dispatch: &ServerDispatch<SSL, DEBUG>,
         global: &jsc::JSGlobalObject,
         req: &mut uws_sys::Request,
         resp: *mut uws_sys::NewAppResponse<SSL>,
     ) -> SavedRequest {
-        let ctx = AnyRequestContext::init(&raw const *self.ctx);
+        let ctx = AnyRequestContext::init(&raw const **dispatch);
         // Before `to_async`, which releases the context of a request that is already aborted.
         let ctx = any_request_context::AnyRequestContextRef::new(ctx);
         // By saving a request, all information from `req` must be
         // copied since the provided uws.Request will be re-used for
         // future requests (stack allocated).
-        self.ctx.to_async(
+        dispatch.to_async(
             std::ptr::from_mut::<uws_sys::Request>(req).cast::<c_void>(),
-            &self.request.native,
+            &self,
         );
 
         SavedRequest {
-            js_request: jsc::Strong::create(self.request.js, global),
-            request: self.request.native,
+            js_request: jsc::Strong::create(self.to_js(), global),
+            request: bun_ptr::BackRef::new(&self),
             ctx,
             response: any_response_from::<SSL>(resp),
         }
@@ -463,13 +447,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     // ── raw-field accessors ──────────────────────────────────────────────────
 
-    /// `global_this` is a STATIC backref (LIFETIMES.tsv) set in `init()`;
-    /// non-null and outlives the server. S008: `JSGlobalObject` is an
-    /// `opaque_ffi!` ZST, so the `*const → &` deref is safe via
-    /// `bun_opaque::opaque_deref` (const-asserted ZST/align-1).
     #[inline(always)]
     pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
-        bun_opaque::opaque_deref(self.global_this)
+        &self.global_this
     }
 
     /// `vm` is a STATIC backref (LIFETIMES.tsv) set in `init()` from
@@ -503,7 +483,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     }
 
     /// uWS filter: `+2` at TCP accept (before any TLS handshake), `-2` on
-    /// `HttpContext::onClose` / `HttpResponse::upgrade()` — see
+    /// `HttpContext::onClose` / `HttpResponse::destroyForUpgrade()` — see
     /// `AsyncSocketData::filteredAccept`. Feeds [`Self::active_connection_count`].
     /// `-3` / `+3`: a node:http tunnel becomes idle / has bytes to send again. `-4`: it closes idle.
     extern "C" fn on_connection_filter(
@@ -567,10 +547,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             server_config::Address::Tcp { port, hostname } => {
                 let mut port = *port;
                 if let Some(listener) = self.listener() {
-                    // S012: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-                    port = bun_opaque::opaque_deref_mut(listener)
-                        .get_local_port()
-                        .unwrap_or(port);
+                    port = listener.get_local_port().unwrap_or(port);
                 } else if Self::HAS_H3 {
                     if let Some(h3l) = self.h3_listener.get() {
                         // S012: `h3::ListenSocket` is an `opaque_ffi!` ZST — safe deref.
@@ -653,7 +630,7 @@ pub(crate) fn protect_handler_shadows(config: &ServerConfig) -> [bun_jsc::js_val
 /// wrapper's WriteBarrier slot". If `*shadow` is unset (empty/undefined/null),
 /// normalize it to `ZERO` and clear the slot; otherwise apply the
 /// async-context wrap and write the wrapped fn into both the slot and
-/// `*shadow`. Every call site already holds a live wrapper (`ptr_to_js` on
+/// `*shadow`. Every call site already holds a live wrapper (the new one on
 /// serve, `this` on reload / setOnClientError), so `server_js`
 /// is always valid. Keeping the is-empty check, the wrap step, and the
 /// shadow↔slot pairing in one helper is what stops the serve / reload / ws /
@@ -762,7 +739,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     }
 
     /// The body ignores both arguments so a single non-generic shim suffices.
-    fn on_timeout_for_idle_warn(_: *mut c_void, _: &mut uws_sys::NewAppResponse<SSL>) {
+    fn on_timeout_for_idle_warn(_: *mut c_void, _: uws::AnyResponse) {
         if DEBUG && !Self::did_send_idletimeout_warning_once().load(Ordering::Relaxed) {
             if !crate::cli::Command::get().debug.silent {
                 Self::did_send_idletimeout_warning_once().store(true, Ordering::Relaxed);
@@ -798,9 +775,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         &self,
         req: &mut uws_sys::Request,
         resp: *mut uws_sys::NewAppResponse<SSL>,
-        create_js_request: CreateJsRequest,
         method: Option<bun_http_types::Method::Method>,
-    ) -> Option<PreparedRequest<SSL, DEBUG>> {
+    ) -> Option<(bun_ptr::RefPtr<Request>, ServerDispatch<SSL, DEBUG>)> {
         jsc::mark_binding!();
         // S008: `Response<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
         let resp_ref = bun_opaque::opaque_deref_mut(resp);
@@ -812,11 +788,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // (RFC 9114 §4.2 transfer-encoding check is H3-only — skipped here.)
 
         // Resolve once, reuse for both `has_request_body()` here and the
-        // forward to `RequestContext::create` below. With `Method::which` now
-        // a length-gated match (316a83f) the
-        // second call is cheap, but the resolved value is also what `create`
-        // wants — passing `None` made it parse a second time.
+        // forward to `RequestContext::create` below.
         let method = method.or_else(|| bun_http_types::Method::Method::which(req.method()));
+        let resolved_method = method.unwrap_or(bun_http_types::Method::Method::GET);
 
         let request_body_length: Option<usize> = 'len: {
             if method
@@ -860,19 +834,16 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             );
         }
 
-        let ctx_slot = self.request_pool.claim();
-        let ctx = ctx_slot.addr().as_ptr();
-        // SAFETY: `claim` hands out an uninitialized slot.
-        let ctx_uninit = unsafe { &mut *ctx.cast::<core::mem::MaybeUninit<_>>() };
-        ServerRequestContext::<SSL, DEBUG>::create(
-            ctx_uninit,
+        let ctx = ServerRequestContext::<SSL, DEBUG>::create(
+            self.request_pool.claim(),
             self,
             std::ptr::from_mut::<uws_sys::Request>(req).cast::<c_void>(),
             any_response_from::<SSL>(resp),
-            method,
-        );
-        // SAFETY: fully initialized by `create()`.
-        let ctx_ref = request_context::Dispatch::new(unsafe { ctx_slot.assume_init().as_ref() });
+            resolved_method,
+        )
+        .as_ptr();
+        // SAFETY: `create()` just made it, and it holds its base ref.
+        let ctx_ref = request_context::Dispatch::new(unsafe { &*ctx });
 
         self.vm()
             .jsc_vm()
@@ -933,7 +904,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     *body_value =
                         crate::webcore::body::Value::Locked(crate::webcore::body::PendingValue {
                             task: Some(core::ptr::NonNull::new(ctx).unwrap().cast::<c_void>()),
-                            global: std::ptr::from_ref(global),
                             on_start_buffering: Some(
                                 ServerRequestContext::<SSL, DEBUG>::on_start_buffering_callback,
                             ),
@@ -946,14 +916,14 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
                                 AnyRequestContext::init(ctx),
                             ),
-                            ..Default::default()
+                            ..crate::webcore::body::PendingValue::new(global)
                         });
                 }
                 ctx_ref.flags.set_is_waiting_for_request_body(true);
 
                 resp_ref.on_data(
                     |u: *mut ServerRequestContext<SSL, DEBUG>,
-                     _: &mut uws_sys::NewAppResponse<SSL>,
+                     _: uws_sys::AnyResponse,
                      chunk: &[u8],
                      last: bool| {
                         ServerRequestContext::<SSL, DEBUG>::on_buffered_body_chunk(u, chunk, last)
@@ -963,10 +933,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             }
         }
 
-        Some(PreparedRequest {
-            request: DispatchedRequest::new(request, create_js_request, global)?,
-            ctx: ctx_ref,
-        })
+        Some((request, ctx_ref))
     }
 
     /// Invoke the user's route handler for a
@@ -989,54 +956,53 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             server_body::respond_stopped_503(bun_opaque::opaque_deref_mut(resp));
             return;
         };
-        let prepared: PreparedRequest<SSL, DEBUG> = match &req {
+        let global = self.global_this();
+        let (request, ctx) = match &req {
             SavedRequestUnion::Stack(r) => {
                 // reshaped for borrowck — decouple the inner
                 // `&mut uws::Request` lifetime from the `req` match guard.
                 let r = std::ptr::from_ref::<uws::Request>(*r).cast_mut();
-                match self.prepare_js_request_context(
+                let Some((request, ctx)) = self.prepare_js_request_context(
                     // S008: `uws::Request` is an `opaque_ffi!` ZST — safe deref.
                     bun_opaque::opaque_deref_mut(r),
                     resp,
-                    CreateJsRequest::Bake,
                     None,
-                ) {
-                    Some(p) => p,
-                    None => return,
-                }
+                ) else {
+                    return;
+                };
+                (DispatchedRequest(request.wrap_for_bake(global)), ctx)
             }
-            SavedRequestUnion::Saved(data) => PreparedRequest {
-                request: DispatchedRequest {
-                    js: data.js_request.get(),
-                    native: data.request,
-                },
+            SavedRequestUnion::Saved(data) => (
+                // SAFETY: `save` wrapped `request` in `js_request`.
+                DispatchedRequest(unsafe {
+                    jsc::WrapperGuard::from_parts(data.js_request.get(), data.request.into())
+                }),
                 // SAFETY: `data.ctx` holds a ref.
-                ctx: request_context::Dispatch::new(unsafe {
+                request_context::Dispatch::new(unsafe {
                     &*data
                         .ctx
                         .get::<ServerRequestContext<SSL, DEBUG>>()
                         .expect("ctx tag mismatch")
                 }),
-            },
+            ),
         };
-        let PreparedRequest { request, ctx } = prepared;
 
         debug_assert!(!callback.is_empty());
         // PERF: stable Rust forbids `ARG_COUNT + 1` in const-generic array lengths.
         // The conservative GC scan reaches the heap allocation as well as the
         // stack, so a small Vec is sound.
         let mut args: Vec<JSValue> = Vec::with_capacity(ARG_COUNT + 1);
-        args.push(request.js);
+        args.push(request.to_js());
         args.extend_from_slice(&extra_args);
 
         let _entered = self.vm().enter_event_loop_scope_without_checkpoint();
-        let global = self.global_this();
         let response_value = match callback.call(global, server_js, &args) {
             Ok(v) => v,
             Err(err) => global.take_exception(err),
         };
 
-        let Some(ctx) = ServerRequestContext::respond(ctx, self, request.js, response_value) else {
+        let Some(ctx) = ServerRequestContext::respond(ctx, self, request.to_js(), response_value)
+        else {
             return;
         };
 
@@ -1048,7 +1014,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     std::ptr::from_ref::<uws::Request>(r)
                         .cast_mut()
                         .cast::<c_void>(),
-                    &request.native,
+                    &request,
                 );
             }
             SavedRequestUnion::Saved(_) => {} // info already copied
@@ -1061,12 +1027,13 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     /// the async path.
     fn handle_request(
         &self,
-        prepared: PreparedRequest<SSL, DEBUG>,
+        request: &DispatchedRequest<'_>,
+        ctx: ServerDispatch<SSL, DEBUG>,
         req: &mut uws_sys::Request,
         response_value: JSValue,
     ) {
-        let PreparedRequest { request, ctx } = prepared;
-        let Some(ctx) = ServerRequestContext::respond(ctx, self, request.js, response_value) else {
+        let Some(ctx) = ServerRequestContext::respond(ctx, self, request.to_js(), response_value)
+        else {
             return;
         };
 
@@ -1075,7 +1042,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // requests (stack allocated).
         ctx.to_async(
             std::ptr::from_mut::<uws_sys::Request>(req).cast::<c_void>(),
-            &request.native,
+            request,
         );
     }
 
@@ -1091,8 +1058,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             server_body::respond_stopped_503(bun_opaque::opaque_deref_mut(resp));
             return;
         };
-        let Some(prepared) = self.prepare_js_request_context(req, resp, CreateJsRequest::Yes, None)
-        else {
+        let Some((request, ctx)) = self.prepare_js_request_context(req, resp, None) else {
             return;
         };
 
@@ -1103,13 +1069,13 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         debug_assert!(!on_request.is_empty());
 
         let global = self.global_this();
-        let response_value =
-            match on_request.call(global, js_value, &[prepared.request.js, js_value]) {
-                Ok(v) => v,
-                Err(err) => global.take_exception(err),
-            };
+        let request = DispatchedRequest(request.wrap(global));
+        let response_value = match on_request.call(global, js_value, &[request.to_js(), js_value]) {
+            Ok(v) => v,
+            Err(err) => global.take_exception(err),
+        };
 
-        self.handle_request(prepared, req, response_value);
+        self.handle_request(&request, ctx, req, response_value);
     }
 
     /// Dispatch a per-route handler
@@ -1136,12 +1102,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             return;
         };
 
-        let Some(mut prepared) = server.prepare_js_request_context(
-            req,
-            resp,
-            CreateJsRequest::No,
-            user_route.route.method.specific(),
-        ) else {
+        let Some((request, ctx)) =
+            server.prepare_js_request_context(req, resp, user_route.route.method.specific())
+        else {
             return;
         };
 
@@ -1151,20 +1114,20 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let global = server.global_this();
         let server_request_list =
             Self::js_route_list_get_cached(server_js).expect("routeList cached value missing");
-        let response_value = bun_jsc::host_fn::from_js_host_call(global, || {
-            Bun__ServerRouteList__callRoute(
-                global,
-                index,
-                prepared.request.native.as_ptr(),
-                server_js,
-                server_request_list,
-                &mut prepared.request.js,
-                core::ptr::from_mut(req).cast::<c_void>(),
-            )
-        })
-        .unwrap_or_else(|err| global.take_exception(err));
+        let (request, response_value) =
+            DispatchedRequest::call_route(request, global, |request, js_request| {
+                Bun__ServerRouteList__callRoute(
+                    global,
+                    index,
+                    request,
+                    server_js,
+                    server_request_list,
+                    js_request,
+                    core::ptr::from_mut(req).cast::<c_void>(),
+                )
+            });
 
-        server.handle_request(prepared, req, response_value);
+        server.handle_request(&request, ctx, req, response_value);
     }
 
     /// Invoke the JS-side
@@ -1423,12 +1386,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     // `js_gc_route_list_set` and the per-callback slot setters live with the
     // `slot_setter!` invocations below.
 
-    /// Wrap an already-heap-allocated server pointer in its JS object.
-    /// The caller's ref transfers to the C++ wrapper (dropped after `finalize`).
-    pub(crate) fn ptr_to_js(this: *mut Self, global: &JSGlobalObject) -> JSValue {
-        server_js_cached!(SSL, DEBUG, to_js(this.cast(), global))
-    }
-
     // `on_reload_from_zig` body lives in `server_body.rs` (`impl NewServer { … }`);
     // same crate, separate file, alongside `reload`/`reload_static_routes`.
 
@@ -1607,10 +1564,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 });
                 self.flags.set(self.flags.get() | ServerFlags::TERMINATED);
                 if let Some(app) = self.app() {
-                    self.deinit_running.set(true);
+                    let _running = self.deinit_running.raise_for_scope();
                     // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
                     bun_opaque::opaque_deref_mut(app).close();
-                    self.deinit_running.set(false);
                 }
                 self.config.with_mut(|config| {
                     if let Some(ws) = config.websocket.as_mut() {
@@ -1628,10 +1584,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // zero ref'd handles, so unrefing here wedged server.close() teardown.
 
         if !SSL {
-            let fd = bun_opaque::opaque_deref_mut(listener.as_ptr())
-                .socket()
-                .fd();
-            self.vm().remove_listening_socket_for_watch_mode(fd);
+            (self.vm()).remove_listening_socket_for_watch_mode(listener.fd());
         }
         self.notify_inspector_server_stopped();
 
@@ -1661,10 +1614,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             // reaps it — verified against Node v26.
             if !self.config.get().is_node_http_server {
                 if let Some(app) = self.app() {
-                    self.deinit_running.set(true);
+                    let _running = self.deinit_running.raise_for_scope();
                     // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
                     let _closed = bun_opaque::opaque_deref_mut(app).close_idle_connections(true);
-                    self.deinit_running.set(false);
                 }
             }
         } else if !self.flags.get().contains(ServerFlags::TERMINATED) {
@@ -1679,10 +1631,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             // dispatch `deinit_if_we_can` under this frame. Hold the re-entrance
             // guard across the drain so that nested call early-returns —
             // `stop()` runs `deinit_if_we_can` itself right after this returns.
-            self.deinit_running.set(true);
-            // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
-            bun_opaque::opaque_deref_mut(self.app().unwrap()).close();
-            self.deinit_running.set(false);
+            {
+                let _running = self.deinit_running.raise_for_scope();
+                // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
+                bun_opaque::opaque_deref_mut(self.app().unwrap()).close();
+            }
             // Only clear after the drain — `on_close` defers reach
             // `on_websocket_closed` through `handler.server`, so wiping it
             // earlier would strand the live-socket count and the idle pass
@@ -1706,11 +1659,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         self.deinit_if_we_can();
     }
 
-    fn hold_open_ref(&self) {
-        if !self.is_drained() && self.open_ref.get().is_none() {
-            // SAFETY: `self` is the live heap allocation.
-            let open_ref = unsafe { bun_ptr::RefPtr::init_ref(self.as_ctx_ptr()) };
-            self.open_ref.set(Some(open_ref));
+    fn hold_open_ref(self: &bun_ptr::RefPtr<Self>) {
+        if !self.is_drained() && self.open_ref.is_none() {
+            self.open_ref.set(Some(self.clone()));
         }
     }
 
@@ -1725,8 +1676,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         if self.deinit_running.get() {
             return;
         }
-        self.deinit_running.set(true);
-        // Cleared inline at the tail (no early returns below).
+        let _running = self.deinit_running.raise_for_scope();
 
         httplog!(
             "deinitIfWeCan. requests={}, listener={}, connections={}, websockets={}, all_closed_promise={}, has_js_deinited={}",
@@ -1808,53 +1758,52 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             // Under `deinit_running`, so that `schedule_deinit` never frees `self` in this frame.
             self.open_ref.set(None);
         }
-        self.deinit_running.set(false);
     }
 
     /// The last ref is gone: the JS wrapper is collected and the server is drained.
-    fn schedule_deinit(this: *mut Self) {
+    fn schedule_deinit(server: bun_ptr::AliasableBox<Self>) {
         httplog!("scheduleDeinit");
-        // SAFETY: `this` stays allocated until it is freed below, or by the task.
-        let server = unsafe { &*this };
+        let terminated = server.flags.get().contains(ServerFlags::TERMINATED);
 
         if server.vm().is_shutting_down() {
             // No more ticks. `TERMINATED` means `app.close()` already ran, so destroying it can't orphan a keep-alive socket.
-            if server.flags.get().contains(ServerFlags::TERMINATED) && !server.deinit_running.get()
-            {
-                // SAFETY: the box from `init`, and the last ref is gone.
-                unsafe { bun_core::heap::destroy(this) };
+            if !terminated || server.deinit_running.get() {
+                server.into_raw();
             }
             return;
         }
 
-        if !server.flags.get().contains(ServerFlags::TERMINATED) {
+        if !terminated {
             // App.close can cause finalizers to run.
             // scheduleDeinit can be called inside a finalizer.
-            // Therefore, we split it into two tasks.
+            // Therefore, the task does it.
             server
                 .flags
-                .set(server.flags.get() | ServerFlags::TERMINATED);
-            let app = server.app().unwrap();
-            server
-                .vm()
-                .enqueue_task(bun_event_loop::Task::init(app.cast::<AppCloseTask<SSL>>()));
+                .update(|f| f | ServerFlags::TERMINATED | ServerFlags::CLOSE_SCHEDULED);
         }
 
-        server.vm().enqueue_task(bun_event_loop::Task::init(
-            this.cast::<ServerDeinitTask<SSL, DEBUG>>(),
-        ));
+        let vm = server.vm;
+        vm.enqueue_task(bun_event_loop::Task::new::<Self>(server));
     }
 
-    pub(crate) fn on_listen(&self, listener: Option<uws_sys::app::OwnedListenSocket<SSL>>) {
+    /// `schedule_deinit`'s task, which then frees the server.
+    pub(crate) fn run_scheduled_close(&self) {
+        if self.flags.get().contains(ServerFlags::CLOSE_SCHEDULED) {
+            // S008: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
+            bun_opaque::opaque_deref_mut(self.app().unwrap()).close();
+            // Microtasks that the close queued run before the server is freed.
+            self.vm().drain_microtasks();
+        }
+    }
+
+    pub(crate) fn on_listen(&self, listener: Option<uws_sys::OwnedListenSocket>) {
         let Some(listener) = listener else {
             return self.on_listen_failed();
         };
-        let socket = listener.as_ptr();
+        let fd = (!SSL).then(|| listener.fd());
         self.listener.set(Some(listener));
         self.vm().event_loop_handle.set(Some(bun_io::Loop::get()));
-        if !SSL {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            let fd = bun_opaque::opaque_deref_mut(socket).socket().fd();
+        if let Some(fd) = fd {
             self.vm().add_listening_socket_for_watch_mode(fd);
         }
     }
@@ -1887,12 +1836,12 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // `bun_analytics`. No-op until it is.
     }
 
-    pub(crate) fn app(&self) -> Option<*mut uws_sys::NewApp<SSL>> {
+    fn app(&self) -> Option<*mut uws_sys::NewApp<SSL>> {
         self.app.get().as_ref().map(|app| app.as_ptr())
     }
 
-    pub(crate) fn listener(&self) -> Option<*mut uws_sys::app::ListenSocket<SSL>> {
-        self.listener.get().as_ref().map(|socket| socket.as_ptr())
+    pub(crate) fn listener(&self) -> Option<&uws_sys::ListenSocket> {
+        self.listener.get().as_deref()
     }
 
     pub(crate) fn h2_app(&self) -> Option<*mut uws_sys::h2::App> {
@@ -1922,10 +1871,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             .into_boxed_slice();
         // `base_url` drops on Err automatically.
 
-        let owner = bun_ptr::AliasableBox::new(Self {
+        let mut owner = bun_ptr::AliasableBox::new(Self {
             ref_count: bun_ptr::RefCount::init(),
-            open_ref: JsCell::new(None),
-            global_this: std::ptr::from_ref(global),
+            open_ref: Cell::new(None),
+            global_this: global.into(),
             // Set below, once the server has its final (stable) heap address.
             any_server_packed: 0,
             method_name_cache: [const { core::cell::Cell::new(JSValue::ZERO) }; N_HTTP_METHODS],
@@ -1961,25 +1910,20 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             ws_package_handler: JsCell::new(None),
             _pin: core::marker::PhantomPinned,
         });
-        let server = owner.as_ptr();
 
         // The packed `AnyServer` is a pure function of the (now-stable) heap
         // address and the const variant tag; cache it so the per-request
         // `node:http` prologue is a plain field load instead of a tag match +
         // `TaggedPtr::init`.
-        // SAFETY: `server` is the freshly-boxed `*mut Self`; uniquely owned here.
-        unsafe {
-            (*server).any_server_packed = AnyServer::from(server.cast_const()).to_packed() as usize;
-        }
+        owner.any_server_packed = AnyServer::from(owner.as_ptr().cast_const()).to_packed() as usize;
 
         // The bake options (`root`, and the arena the transpilers live in) are in
-        // `(*server).config.bake` for the server's lifetime. Initialise
+        // `owner.config.bake` for the server's lifetime. Initialise
         // DevServer AFTER the server box exists so the `Options::arena` borrow
         // points into the heap-allocated config rather than the caller's
         // (since-moved) stack slot. On Err, dropping `owner` frees the
         // half-built server.
-        // SAFETY: `server` is the freshly-boxed `*mut Self`; uniquely owned here.
-        let config = unsafe { (*server).config.get_mut() };
+        let config = owner.config.as_mut();
         if let Some(bake_options) = &mut config.bake {
             let broadcast = config.broadcast_console_log_from_browser_to_server_for_bake;
             let dev = crate::bake::DevServer::init(crate::bake::DevServer::Options {
@@ -1991,8 +1935,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 bundler_options: core::mem::take(&mut bake_options.bundler_options),
                 broadcast_console_log_from_browser_to_server: broadcast,
             })?;
-            // SAFETY: `server` is uniquely owned here.
-            unsafe { (*server).dev_server.set(Some(dev)) };
+            owner.dev_server.set(Some(dev));
         }
 
         if SSL {
@@ -2061,7 +2004,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             // `len` elements; C++ copies paths/callbacks into the returned JS
             // object so the borrows end at return.
             route_list_value = Bun__ServerRouteList__create(
-                self.global_this,
+                self.global_this(),
                 callbacks.as_mut_ptr(),
                 paths.as_mut_ptr(),
                 len,
@@ -2074,12 +2017,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // --- 2. WebSocket handler app reference ---
         self.config.with_mut(|config| {
             if let Some(websocket) = config.websocket.as_mut() {
-                websocket.handler.app = Some(std::ptr::from_mut(app).cast::<c_void>());
+                websocket.handler.app = Some(bun_ptr::BackRef::new(app.web_sockets()));
                 websocket.handler.server = Some(any_server);
-                websocket
-                    .handler
-                    .flags
-                    .set(web_socket_server_context::HandlerFlags::SSL, SSL);
             }
         });
 
@@ -2092,7 +2031,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let user_routes = self.user_routes.get();
 
         for user_route in user_routes {
-            let ud: *mut c_void = user_route.as_ctx_ptr().cast();
+            let ud: *mut c_void = core::ptr::from_ref(user_route).cast_mut().cast();
             let path = user_route.route.path.as_bytes();
             let is_star_path = path == b"/*";
             if is_star_path {
@@ -2126,11 +2065,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         if is_star_path {
                             has_any_ws_route_for_star_path = true;
                         }
-                        app.ws(
+                        app.ws::<Self, ServerWebSocket>(
                             path,
                             ud,
                             1, // id 1 means is a user route
-                            ServerWebSocket::behavior::<Self, SSL>(&websocket.to_behavior()),
+                            websocket.to_behavior(),
                             self_ptr.cast::<c_void>(),
                         );
                     }
@@ -2157,11 +2096,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     if let Some(websocket) = websocket_ptr {
                         // Websocket upgrade is a GET request
                         if method_val == http_method::Method::GET {
-                            app.ws(
+                            app.ws::<Self, ServerWebSocket>(
                                 path,
                                 ud,
                                 1, // id 1 means is a user route
-                                ServerWebSocket::behavior::<Self, SSL>(&websocket.to_behavior()),
+                                websocket.to_behavior(),
                                 self_ptr.cast::<c_void>(),
                             );
                         }
@@ -2233,7 +2172,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     server_config::apply_static_route::<SSL, StaticRoute>(
                         any_server,
                         app,
-                        r.this_ptr(),
+                        r,
                         &entry.path,
                         entry.method,
                         path_has_user_head_route,
@@ -2242,7 +2181,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         server_config::apply_static_route_mux::<StaticRoute, _>(
                             any_server,
                             mux,
-                            r.this_ptr(),
+                            r,
                             &entry.path,
                             entry.method,
                             path_has_user_head_route,
@@ -2253,7 +2192,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     server_config::apply_static_route::<SSL, FileRoute>(
                         any_server,
                         app,
-                        r.this_ptr(),
+                        r,
                         &entry.path,
                         entry.method,
                         path_has_user_head_route,
@@ -2262,7 +2201,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         server_config::apply_static_route_mux::<FileRoute, _>(
                             any_server,
                             mux,
-                            r.this_ptr(),
+                            r,
                             &entry.path,
                             entry.method,
                             path_has_user_head_route,
@@ -2273,7 +2212,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     server_config::apply_static_route::<SSL, DirectoryRoute>(
                         any_server,
                         app,
-                        r.this_ptr(),
+                        r,
                         &entry.path,
                         entry.method,
                         path_has_user_head_route,
@@ -2282,7 +2221,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         server_config::apply_static_route_mux::<DirectoryRoute, _>(
                             any_server,
                             mux,
-                            r.this_ptr(),
+                            r,
                             &entry.path,
                             entry.method,
                             path_has_user_head_route,
@@ -2293,7 +2232,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     server_config::apply_static_route::<SSL, html_bundle::Route>(
                         any_server,
                         app,
-                        r.this_ptr(),
+                        r,
                         &entry.path,
                         entry.method,
                         path_has_user_head_route,
@@ -2302,7 +2241,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         server_config::apply_static_route_mux::<html_bundle::Route, _>(
                             any_server,
                             mux,
-                            r.this_ptr(),
+                            r,
                             &entry.path,
                             entry.method,
                             path_has_user_head_route,
@@ -2313,9 +2252,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         // from `self.dev_server` above; no other `&mut` to it
                         // is live in this loop.
                         bun_core::handle_oom(
-                            unsafe { &mut *dev }
-                                .html_router
-                                .put(&entry.path, r.this_ptr().into()),
+                            unsafe { &mut *dev }.html_router.put(&entry.path, r.clone()),
                         );
                     }
                     needs_plugins = true;
@@ -2363,7 +2300,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             // SAFETY: `dev` is the live `*mut DevServer` snapshotted from
             // `self.dev_server` above; no other `&mut` to it is live.
             has_dev_server_for_star_path =
-                bun_core::handle_oom(unsafe { &mut *dev }.set_routes::<SSL, DEBUG>(self));
+                bun_core::handle_oom(unsafe { &mut *dev }.set_routes(self, app));
             if has_dev_server_for_star_path {
                 // Assume dev server "/*" covers all methods if it exists
                 star_methods_covered_by_user = http_method::Set::all();
@@ -2374,11 +2311,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // not provided will respond with 403.
         if !has_any_ws_route_for_star_path {
             if let Some(websocket) = websocket_ptr {
-                app.ws(
+                app.ws::<Self, ServerWebSocket>(
                     b"/*",
                     self_ptr.cast(),
                     0, // id 0 means is a fallback route and ctx is the server
-                    ServerWebSocket::behavior::<Self, SSL>(&websocket.to_behavior()),
+                    websocket.to_behavior(),
                     self_ptr.cast::<c_void>(),
                 );
             }
@@ -2540,7 +2477,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     /// Create the uws `App<SSL>` (and optional H2/H3 apps), register routes via
     /// `set_routes()`, and bind the listen socket. A failure leaves an exception pending.
-    pub(crate) fn listen(owner: &bun_ptr::AliasableBox<Self>) -> JSValue {
+    pub(crate) fn listen(
+        owner: bun_ptr::AliasableBox<Self>,
+    ) -> Option<(bun_ptr::RefPtr<Self>, JSValue)> {
         httplog!("listen");
         let this = owner.as_ptr();
         let this_ref = bun_ptr::BackRef::from(owner.as_non_null());
@@ -2557,10 +2496,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 let hostname = hostname.as_bytes();
                 if !bun_dns::is_valid_hostname(bun_core::ip_address::strip_ipv6_brackets(hostname))
                 {
-                    let _ = global.throw_value(crate::dns_jsc::cares_jsc::not_a_hostname_error(
+                    let _ = global.throw_value(crate::dns_jsc::answer_jsc::not_a_hostname_error(
                         global, hostname,
                     ));
-                    return JSValue::ZERO;
+                    return None;
                 }
             }
             server_config::Address::Tcp { hostname: None, .. }
@@ -2583,7 +2522,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 let _ = global.throw(format_args!(
                     "Failed to create HTTPS server: missing tls config"
                 ));
-                return JSValue::ZERO;
+                return None;
             };
 
             let owned = match uws_sys::app::OwnedApp::<SSL>::new(&ssl_options) {
@@ -2592,7 +2531,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     if !global.has_exception() && !throw_ssl_error_if_necessary(global) {
                         let _ = global.throw(format_args!("Failed to create HTTP server"));
                     }
-                    return JSValue::ZERO;
+                    return None;
                 }
             };
             app = owned.as_ptr();
@@ -2606,14 +2545,14 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         if !global.has_exception() {
                             let _ = global.throw(format_args!("Failed to create HTTP/3 server"));
                         }
-                        return JSValue::ZERO;
+                        return None;
                     }
                 };
                 this_ref.h3_app.set(h3);
                 this_ref.init_mux_request_pool();
             }
             if !this_ref.attach_http2(app) {
-                return JSValue::ZERO;
+                return None;
             }
 
             route_list_value = this_ref.set_routes();
@@ -2638,10 +2577,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             bstr::BStr::new(server_name.to_bytes())
                         ));
                     }
-                    return JSValue::ZERO;
+                    return None;
                 }
                 if throw_ssl_error_if_necessary(global) {
-                    return JSValue::ZERO;
+                    return None;
                 }
             }
 
@@ -2669,7 +2608,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                                     bstr::BStr::new(sni_name.to_bytes())
                                 ));
                             }
-                            return JSValue::ZERO;
+                            return None;
                         }
                     }
                 }
@@ -2684,10 +2623,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             bstr::BStr::new(sni_name.to_bytes())
                         ));
                     }
-                    return JSValue::ZERO;
+                    return None;
                 }
                 if throw_ssl_error_if_necessary(global) {
-                    return JSValue::ZERO;
+                    return None;
                 }
             }
         } else {
@@ -2697,13 +2636,13 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     if !global.has_exception() {
                         let _ = global.throw(format_args!("Failed to create HTTP server"));
                     }
-                    return JSValue::ZERO;
+                    return None;
                 }
             };
             app = owned.as_ptr();
             this_ref.app.set(Some(owned));
             if !this_ref.attach_http2(app) {
-                return JSValue::ZERO;
+                return None;
             }
             route_list_value = this_ref.set_routes();
         }
@@ -2779,11 +2718,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                         if let Some(h3_app) = this_ref.h3_app() {
                             // Same UDP port as the TCP listener so Alt-Svc works.
                             let h3_port: u16 = match this_ref.listener() {
-                                // SAFETY: ls is a live uws ListenSocket FFI handle
-                                // (just set by on_listen).
-                                Some(ls) => bun_opaque::opaque_deref_mut(ls)
-                                    .get_local_port()
-                                    .unwrap_or(port),
+                                Some(ls) => ls.get_local_port().unwrap_or(port),
                                 None => port,
                             };
                             // S008: `h3::App` is an `opaque_ffi!` ZST — safe deref.
@@ -2846,10 +2781,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         }
 
         if global.has_exception() {
-            return JSValue::ZERO;
+            return None;
         }
 
-        this_ref.hold_open_ref();
+        let server = bun_ptr::RefPtr::from(owner);
+        server.hold_open_ref();
         this_ref.ref_();
 
         // NOTE: the "starting an HTTP server is a good time to GC" nudge runs
@@ -2857,7 +2793,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // callbacks are rooted in the wrapper's WriteBarrier slots; see
         // `gc_hint_after_listen` below.
 
-        route_list_value
+        Some((server, route_list_value))
     }
 
     /// The server-just-started GC nudge, split out of `listen()` so
@@ -2960,35 +2896,23 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             return Err(global.throw_invalid_arguments(format_args!("handlers must be an object")));
         }
         let mut handler = WebSocketServerHandler::from_js(global, handlers)?;
-        handler.app = Some(app.cast::<c_void>());
+        handler.app = Some(bun_ptr::BackRef::new(
+            bun_opaque::opaque_deref_mut(app).web_sockets(),
+        ));
         handler.server = Some(AnyServer::from(std::ptr::from_ref::<Self>(self)));
-        handler
-            .flags
-            .set(web_socket_server_context::HandlerFlags::SSL, SSL);
         Self::js_gc_ws_package_handlers_set(server_js, global, handlers);
         self.ws_package_handler.set(Some(Box::new(handler)));
         Ok(())
     }
 
-    /// The uWS context for `ws` sockets with these options. The app creates it on first use and owns it.
+    /// The context for `ws` sockets with these options. The app creates it on first use and owns it.
     fn ws_package_context(
         &self,
-        max_payload_length: u32,
-        auto_pong: bool,
-        skip_utf8_validation: bool,
-        compression: bool,
-    ) -> Option<core::ptr::NonNull<uws::WebSocketUpgradeContext>> {
+        behavior: uws::WebSocketBehavior,
+    ) -> Option<bun_ptr::BackRef<uws::WebSocketUpgradeContext>> {
         // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
-        core::ptr::NonNull::new(
-            bun_opaque::opaque_deref_mut(self.app()?).ws_package_context(
-                &server_web_socket::WsPackageSocket::behavior::<SSL>(
-                    max_payload_length,
-                    auto_pong,
-                    skip_utf8_validation,
-                    compression,
-                ),
-            ),
-        )
+        let web_sockets = bun_opaque::opaque_deref_mut(self.app()?).web_sockets();
+        Some(web_sockets.context::<server_web_socket::WsPackageSocket>(core::ptr::null(), behavior))
     }
 
     /// Mirror all 7 `Handler.on_*` shadows into the wrapper's `m_wsOn*`
@@ -2996,7 +2920,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     /// `Handler::from_js` so the wrapped fn is rooted the moment it exists).
     /// Writes all slots unconditionally — `JSValue::ZERO` clears, so a reload
     /// that omits a callback drops the previous root. Same contract as
-    /// [`wrap_handler_slot`]; called after `ptr_to_js` in `serve()` and after
+    /// [`wrap_handler_slot`]; called after `wrap` in `serve()` and after
     /// the websocket-context swap in `on_reload_from_zig`; dispatch keeps
     /// reading the shadow.
     pub(crate) fn write_ws_handler_slots(&self, server_js: JSValue, global: &JSGlobalObject) {
@@ -3047,7 +2971,7 @@ mod trampoline {
         // SAFETY: user_data is the `*mut NewServer<..>` passed to listen_with_config.
         let server = unsafe { &*user_data.cast::<NewServer<SSL, DEBUG>>() };
         // SAFETY: the server is stopped, which drops this, within the tick that closes its group.
-        server.on_listen(unsafe { uws_sys::app::OwnedListenSocket::from_raw(socket) });
+        server.on_listen(unsafe { uws_sys::OwnedListenSocket::from_raw(socket) });
     }
 
     pub(super) extern "C" fn on_listen_unix<const SSL: bool, const DEBUG: bool>(
@@ -3475,15 +3399,15 @@ impl AnyServer {
     /// `None` if `value` is not what `Bun.serve` returns. `value` keeps the server alive.
     pub(crate) fn from_js(value: JSValue) -> Option<AnyServer> {
         if let Some(server) = value.as_class_ref::<HTTPServer>() {
-            Some(Self::from(std::ptr::from_ref(server)))
+            Some(Self::from(server.as_ptr()))
         } else if let Some(server) = value.as_class_ref::<HTTPSServer>() {
-            Some(Self::from(std::ptr::from_ref(server)))
+            Some(Self::from(server.as_ptr()))
         } else if let Some(server) = value.as_class_ref::<DebugHTTPServer>() {
-            Some(Self::from(std::ptr::from_ref(server)))
+            Some(Self::from(server.as_ptr()))
         } else {
             value
                 .as_class_ref::<DebugHTTPSServer>()
-                .map(|server| Self::from(std::ptr::from_ref(server)))
+                .map(|server| Self::from(server.as_ptr()))
         }
     }
 
@@ -3525,8 +3449,7 @@ impl AnyServer {
     }
 
     /// Shared borrow of the per-process `JSGlobalObject`. Routes through
-    /// [`NewServer::global_this`] (same SAFETY contract: never-null backref,
-    /// never moved or freed while any `NewServer` exists).
+    /// [`NewServer::global_this`].
     #[inline]
     pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
         any_server_dispatch!(self, |s| s.global_this())
@@ -3586,17 +3509,9 @@ impl AnyServer {
     /// See [`NewServer::ws_package_context`].
     pub(crate) fn ws_package_context(
         &self,
-        max_payload_length: u32,
-        auto_pong: bool,
-        skip_utf8_validation: bool,
-        compression: bool,
-    ) -> Option<core::ptr::NonNull<uws::WebSocketUpgradeContext>> {
-        any_server_dispatch!(self, |s| s.ws_package_context(
-            max_payload_length,
-            auto_pong,
-            skip_utf8_validation,
-            compression
-        ))
+        behavior: uws::WebSocketBehavior,
+    ) -> Option<bun_ptr::BackRef<uws::WebSocketUpgradeContext>> {
+        any_server_dispatch!(self, |s| s.ws_package_context(behavior))
     }
 
     pub(crate) fn h3_alt_svc(&self) -> Option<&[u8]> {
@@ -3664,7 +3579,9 @@ impl AnyServer {
         any_server_dispatch!(self, |s| match s.app() {
             // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` via
             // `bun_opaque::opaque_deref_mut` (const-asserted ZST/align-1).
-            Some(app) => bun_opaque::opaque_deref_mut(app).num_subscribers(topic),
+            Some(app) => bun_opaque::opaque_deref_mut(app)
+                .web_sockets()
+                .num_subscribers(topic),
             // Defensive 0
             // here for the post-stop window; assert in debug to catch misuse.
             None => {
@@ -3684,8 +3601,9 @@ impl AnyServer {
         any_server_dispatch!(self, |s| match s.app() {
             // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` via
             // `bun_opaque::opaque_deref_mut` (const-asserted ZST/align-1).
-            Some(app) =>
-                bun_opaque::opaque_deref_mut(app).publish(topic, message, opcode, compress),
+            Some(app) => bun_opaque::opaque_deref_mut(app)
+                .web_sockets()
+                .publish(topic, message, opcode, compress),
             // Defensive for the post-stop window; assert in debug to catch misuse.
             None => {
                 debug_assert!(false, "publish on server with no app");
@@ -3706,11 +3624,10 @@ impl AnyServer {
     ) -> jsc::JsResult<Option<SavedRequest>> {
         let req: &mut uws_sys::Request = req;
         Ok(any_server_dispatch_resp!(self, resp, |s, r| {
-            let Some(p) = s.prepare_js_request_context(req, r, CreateJsRequest::Bake, method)
-            else {
+            let Some((request, ctx)) = s.prepare_js_request_context(req, r, method) else {
                 return Ok(None);
             };
-            Some(p.save(global, req, r))
+            Some(DispatchedRequest(request.wrap_for_bake(global)).save(&ctx, global, req, r))
         }))
     }
 
@@ -3742,7 +3659,7 @@ impl AnyServer {
     /// - `Pending` if `callback` was stored. It will call `on_plugins_resolved` or `on_plugins_rejected` later.
     pub(crate) fn get_or_load_plugins(
         &self,
-        callback: ServePluginsCallback,
+        callback: ServePluginsCallback<'_>,
     ) -> GetOrStartLoadResult<'_> {
         any_server_dispatch!(self, |s| s.get_or_load_plugins(callback))
     }
@@ -3800,41 +3717,39 @@ pub(crate) mod http_server_agent {
 
     use bun_core::StringView;
     use bun_jsc::debugger::DebuggerId;
-    use bun_jsc::http_server_agent::{HTTPServerAgent, InspectorHTTPServerAgent, Route, RouteType};
+    use bun_jsc::http_server_agent::{HTTPServerAgent, Route, RouteType};
 
     /// Assign the server a fresh inspector id and tell the C++ inspector
     /// agent (if attached) that it started, passing its URL and start time.
     pub(crate) fn notify_server_started(this: &HTTPServerAgent, instance: AnyServer) {
-        let Some(agent) = this.agent.get() else {
+        let Some(agent) = this.agent() else {
             return;
         };
+        // SAFETY: nothing below runs JavaScript or the event loop.
+        let agent = unsafe { agent.as_ref() };
         this.next_server_id
             .set(DebuggerId::init(this.next_server_id.get().get() + 1));
         instance.set_inspector_server_id(this.next_server_id.get());
         let url = bun_core::handle_oom(instance.get_url_as_string());
 
-        // SAFETY: `agent` is a non-null C++ InspectorHTTPServerAgent handle
-        // (set via `Bun__HTTPServerAgent__setEnabled`).
-        unsafe {
-            InspectorHTTPServerAgent::notify_server_started(
-                agent.as_ptr(),
-                this.next_server_id.get(),
-                instance.vm().hot_reload_counter.get() as i32,
-                &url,
-                bun_core::time::milli_timestamp() as f64,
-                instance.ptr.cast(),
-            );
-        }
+        agent.notify_server_started(
+            this.next_server_id.get(),
+            instance.vm().hot_reload_counter.get() as i32,
+            &url,
+            bun_core::time::milli_timestamp() as f64,
+            instance.ptr.addr(),
+        );
     }
 
     /// Tell the C++ inspector agent (if attached) that the server stopped,
     /// stamped with the current time.
     pub(crate) fn notify_server_stopped(this: &HTTPServerAgent, server: AnyServer) {
-        let Some(agent) = this.agent.get() else {
+        let Some(agent) = this.agent() else {
             return;
         };
-        InspectorHTTPServerAgent::notify_server_stopped(
-            agent.as_ptr(),
+        // SAFETY: nothing below runs JavaScript or the event loop.
+        let agent = unsafe { agent.as_ref() };
+        agent.notify_server_stopped(
             server.inspector_server_id(),
             bun_core::time::milli_timestamp() as f64,
         );
@@ -3846,9 +3761,11 @@ pub(crate) mod http_server_agent {
         this: &HTTPServerAgent,
         server: AnyServer,
     ) -> Result<(), bun_alloc::AllocError> {
-        let Some(agent) = this.agent.get() else {
+        let Some(agent) = this.agent() else {
             return Ok(());
         };
+        // SAFETY: nothing below runs JavaScript or the event loop.
+        let agent = unsafe { agent.as_ref() };
         let config = server.config();
         let mut routes: Vec<Route<'_>> = Vec::new();
         let mut max_id: u32 = 0;
@@ -3888,8 +3805,7 @@ pub(crate) mod http_server_agent {
             });
         }
 
-        InspectorHTTPServerAgent::notify_server_routes_updated(
-            agent.as_ptr(),
+        agent.notify_server_routes_updated(
             server.inspector_server_id(),
             server.vm().hot_reload_counter.get() as i32,
             &mut routes,
@@ -3901,7 +3817,8 @@ pub(crate) mod http_server_agent {
 // ─── SavedRequest ────────────────────────────────────────────────────────────
 pub(crate) struct SavedRequest {
     pub(crate) js_request: jsc::Strong,
-    pub(crate) request: bun_ptr::ThisPtr<crate::webcore::Request>,
+    /// What `js_request` wraps.
+    pub(crate) request: bun_ptr::BackRef<crate::webcore::Request>,
     pub(crate) ctx: any_request_context::AnyRequestContextRef,
     pub(crate) response: uws::AnyResponse,
 }
@@ -3913,64 +3830,28 @@ pub(crate) enum SavedRequestUnion<'a> {
     Saved(&'a SavedRequest),
 }
 
-// ─── schedule_deinit's tasks ─────────────────────────────────────────────────
-/// `schedule_deinit`'s first task, `app.close()`: same pointer as the app, one tag per `SSL`.
-#[repr(transparent)]
-pub(crate) struct AppCloseTask<const SSL: bool>(uws_sys::NewApp<SSL>);
-
-impl<const SSL: bool> bun_event_loop::Taskable for AppCloseTask<SSL> {
-    const TAG: bun_event_loop::TaskTag = if SSL {
-        bun_event_loop::task_tag::HTTPSAppClose
-    } else {
-        bun_event_loop::task_tag::HTTPAppClose
-    };
-    /// The app goes with its server.
-    unsafe fn release_unrun(_: *mut Self) {}
-    /// Enters no context.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
-        bun_event_loop::ContextId::NONE
-    }
-}
-
-impl<const SSL: bool> AppCloseTask<SSL> {
-    pub(crate) fn run(this: *mut Self) {
-        // S008: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
-        bun_opaque::opaque_deref_mut(this.cast::<uws_sys::NewApp<SSL>>()).close();
-    }
-}
-
-/// `schedule_deinit`'s second task, the free: same pointer as the server, one tag per
-/// monomorphization.
-#[repr(transparent)]
-pub(crate) struct ServerDeinitTask<const SSL: bool, const DEBUG: bool>(NewServer<SSL, DEBUG>);
-
-impl<const SSL: bool, const DEBUG: bool> bun_event_loop::Taskable for ServerDeinitTask<SSL, DEBUG> {
+// ─── schedule_deinit's task ──────────────────────────────────────────────────
+impl<const SSL: bool, const DEBUG: bool> bun_event_loop::Taskable for NewServer<SSL, DEBUG> {
     const TAG: bun_event_loop::TaskTag = match (SSL, DEBUG) {
         (false, false) => bun_event_loop::task_tag::HTTPServerDeinit,
         (true, false) => bun_event_loop::task_tag::HTTPSServerDeinit,
         (false, true) => bun_event_loop::task_tag::DebugHTTPServerDeinit,
         (true, true) => bun_event_loop::task_tag::DebugHTTPSServerDeinit,
     };
+    type Payload = bun_ptr::AliasableBox<Self>;
     /// Frees nothing: a server whose deinit is still queued when its VM stops stays allocated.
-    unsafe fn release_unrun(_: *mut Self) {}
-    /// Enters no context.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
-        bun_event_loop::ContextId::NONE
+    fn release_unrun(server: Self::Payload) {
+        server.into_raw();
     }
-}
-
-impl<const SSL: bool, const DEBUG: bool> ServerDeinitTask<SSL, DEBUG> {
-    /// # Safety
-    /// `this` is the unique owning server pointer `schedule_deinit` queued.
-    pub(crate) unsafe fn run(this: *mut Self) {
-        // SAFETY: caller contract.
-        unsafe { bun_core::heap::destroy(this) };
+    /// Enters no context.
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
     }
 }
 
 // ─── ServerAllConnectionsClosedTask ──────────────────────────────────────────
 pub(crate) struct ServerAllConnectionsClosedTask {
-    pub(crate) global_object: *const jsc::JSGlobalObject,
+    pub(crate) global_object: jsc::GlobalRef,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) tracker: jsc::AsyncTaskTracker,
     /// The context of the script that made the server: `stop()`'s promise (and node:http's
@@ -3998,10 +3879,7 @@ impl ServerAllConnectionsClosedTask {
     pub(crate) fn run_from_js_thread(&mut self) -> JsResult<()> {
         httplog!("ServerAllConnectionsClosedTask runFromJSThread");
 
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST handle — safe
-        // `*const → &` via `opaque_deref` (set from the live per-VM global in
-        // `schedule()`; the task is only dispatched on that VM's JS thread).
-        let global_object: &jsc::JSGlobalObject = bun_opaque::opaque_deref(self.global_object);
+        let global_object = &*self.global_object;
         let _dispatch = self.tracker.dispatch(global_object);
 
         self.promise.resolve(global_object, JSValue::UNDEFINED)

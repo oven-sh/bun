@@ -3,6 +3,7 @@
 #include "BunDebugger.h"
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
+#include "EventLoopKeepAlive.h"
 #include "ZigGlobalObject.h"
 
 #include <JavaScriptCore/InspectorFrontendChannel.h>
@@ -21,8 +22,6 @@
 #include "InspectorTestReporterAgent.h"
 #include "InspectorBunFrontendDevServerAgent.h"
 #include "InspectorHTTPServerAgent.h"
-
-extern "C" void Bun__tickWhilePaused(bool*);
 
 namespace Bun {
 using namespace JSC;
@@ -103,7 +102,7 @@ public:
         : Inspector::FrontendChannel()
         , globalObject(globalObject)
         , scriptExecutionContextIdentifier(scriptExecutionContext.identifier())
-        , unrefOnDisconnect(shouldRefEventLoop)
+        , shouldRefEventLoop(shouldRefEventLoop)
     {
     }
 
@@ -125,9 +124,7 @@ public:
     {
         this->status = ConnectionStatus::Connected;
         auto* globalObject = context.jsGlobalObject();
-        if (this->unrefOnDisconnect) {
-            Bun__VmHandle__refKeepAlive(WebCore::clientData(JSC::getVM(globalObject))->vmHandle, BunLoopKind::Regular, 1);
-        }
+        this->keepAlive.setActive(this->shouldRefEventLoop);
         globalObject->setInspectable(true);
         auto& inspector = globalObject->inspectorDebuggable();
         inspector.setInspectable(true);
@@ -211,10 +208,7 @@ public:
                 connection->inspector().disconnect(connection.get());
             }
 
-            if (connection->unrefOnDisconnect) {
-                connection->unrefOnDisconnect = false;
-                Bun__VmHandle__refKeepAlive(WebCore::clientData(context.vm())->vmHandle, BunLoopKind::Regular, -1);
-            }
+            connection->keepAlive.setActive(false);
 
             {
                 Locker<Lock> locker(inspectorConnectionsLock);
@@ -476,7 +470,9 @@ public:
 
     std::atomic<ConnectionStatus> status = ConnectionStatus::Pending;
 
-    bool unrefOnDisconnect = false;
+    const bool shouldRefEventLoop;
+    // The inspected context's thread only. inspectorConnections holds the connection while it is active.
+    EventLoopKeepAlive keepAlive;
 
     bool hasEverConnected = false;
 };
@@ -589,7 +585,6 @@ extern "C" unsigned int Bun__createJSDebugger(Zig::GlobalObject* globalObject)
 
     return static_cast<unsigned int>(globalObject->scriptExecutionContext()->identifier());
 }
-extern "C" void Bun__tickWhilePaused(bool*);
 
 extern "C" void Bun__ensureDebugger(ScriptExecutionContextIdentifier scriptId, bool pauseOnStart)
 {

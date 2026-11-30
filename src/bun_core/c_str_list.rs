@@ -4,7 +4,7 @@ use core::ffi::{CStr, c_char};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
-use crate::ZStr;
+use crate::{SensitiveCString, ZStr};
 
 /// A `&'a CStr` that is one pointer wide.
 #[repr(transparent)]
@@ -29,8 +29,9 @@ impl<'a> CStrRef<'a> {
     /// Calls `strlen`.
     #[inline]
     pub fn to_cstr(self) -> &'a CStr {
-        // SAFETY: a `CStr` and a `ZStr` end with a NUL, and the other constructors check or write
-        // it. The bytes are borrowed for `'a`, which `CStringList` shortens to a borrow of itself.
+        // SAFETY: a `CStr`, a `ZStr` and a `SensitiveCString` end with a NUL, and the other
+        // constructors check or write it. The bytes are borrowed for `'a`, which `CStringList`
+        // shortens to a borrow of itself. An `extern` signature vouches for those that C passes.
         unsafe { CStr::from_ptr(self.as_ptr()) }
     }
 }
@@ -52,6 +53,12 @@ impl<'a> From<&'a ZStr> for CStrRef<'a> {
     }
 }
 
+impl<'a> From<&'a SensitiveCString> for CStrRef<'a> {
+    fn from(string: &'a SensitiveCString) -> Self {
+        Self(string.as_non_null(), PhantomData)
+    }
+}
+
 /// Ends with `None`, which C reads as a null pointer.
 #[derive(Clone, Copy)]
 pub struct CStrList<'a>(&'a [Option<CStrRef<'a>>]);
@@ -59,7 +66,7 @@ pub struct CStrList<'a>(&'a [Option<CStrRef<'a>>]);
 impl<'a> CStrList<'a> {
     /// Panics unless `items` ends with `None`.
     #[inline]
-    pub fn new(items: &'a [Option<CStrRef<'a>>]) -> Self {
+    pub const fn new(items: &'a [Option<CStrRef<'a>>]) -> Self {
         assert!(matches!(items.last(), Some(None)));
         Self(items)
     }
@@ -74,6 +81,13 @@ impl<'a> CStrList<'a> {
     #[inline]
     pub fn first(self) -> Option<CStrRef<'a>> {
         self.0[0]
+    }
+
+    /// Without the `None`.
+    #[cfg(windows)]
+    #[inline]
+    pub fn unterminated(self) -> &'a [Option<CStrRef<'a>>] {
+        &self.0[..self.0.len() - 1]
     }
 
     #[inline]
@@ -155,7 +169,7 @@ mod tests {
 
     #[test]
     fn from_unterminated_adds_the_null() {
-        let mut items = vec![Some(c"a".into()), Some(ZStr::from_static(b"bc\0").into())];
+        let mut items = vec![Some(c"a".into()), Some(crate::zstr!("bc").into())];
         let list = CStrList::from_unterminated(&mut items);
         assert_eq!(read(list.0), [Some(&b"a"[..]), Some(b"bc"), None]);
         assert!(CStrList::new(&items).first().is_some());

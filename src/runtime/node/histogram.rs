@@ -181,7 +181,7 @@ pub(crate) fn create_interval<'a>(heap: &JsHeap<'a>, resolution: f64) -> JsWrapp
 }
 
 pub(crate) fn is_histogram(value: JsLocal<'_>) -> bool {
-    value.to_js().as_class_ref::<Histogram>().is_some()
+    value.to_js().is::<Histogram>()
 }
 
 /// `Histogram`
@@ -218,8 +218,7 @@ impl Histogram {
         let percentiles = self.read(|histogram| histogram.percentiles());
         let global = cx.global();
         let value = JSMap::create(global);
-        if let Some(map) = JSMap::from_js(value) {
-            let map = JSMap::opaque_mut(map.as_ptr());
+        if let Some(map) = JSMap::from_js(&value) {
             for (percentile, at) in percentiles {
                 map.set(
                     global,
@@ -303,7 +302,7 @@ impl Histogram {
         let big_int = if val.is_number() {
             None
         } else {
-            JSBigInt::from_js(val)
+            JSBigInt::from_js(&val)
         };
         let value = if let Some(big_int) = big_int {
             if !val.is_big_int_in_int64_range(1, i64::MAX) {
@@ -412,7 +411,7 @@ struct InFlight {
 /// `histogram` is a `Histogram`.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Histogram__retainForStructuredClone(histogram: JSValue) -> u64 {
-    let recordable = js_RecordableHistogram::from_js(histogram).is_some();
+    let recordable = js_RecordableHistogram::from_js(&histogram).is_some();
     let Some(histogram) = histogram.as_class_ref::<Histogram>() else {
         return 0;
     };

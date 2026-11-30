@@ -47,12 +47,11 @@ pub(crate) mod ssl_wrapper {
 
     /// Thin wrapper over `SSLWrapper::init_from_options` so callers in this
     /// tier can keep passing `&SSLConfig` directly.
-    pub(crate) fn init<T: Copy>(
+    pub(crate) fn init(
         ssl_options: &crate::server::server_config::SSLConfig,
         is_client: bool,
-        handlers: Handlers<T>,
-    ) -> Result<SSLWrapper<T>, crate::Error> {
-        SSLWrapper::<T>::init_from_options(&ssl_options.as_usockets(), is_client, handlers)
+    ) -> Result<SSLWrapper, crate::Error> {
+        SSLWrapper::init_from_options(&ssl_options.as_usockets(), is_client)
             .map_err(crate::Error::from)
     }
 }
@@ -83,9 +82,9 @@ pub(crate) use ssl_config::{
 pub(crate) use handlers::{Handlers, SocketConfig};
 pub(crate) use listener::Listener;
 pub(crate) use socket_address::SocketAddress;
-pub(crate) use socket_body::DuplexUpgradeContext;
+pub(crate) use socket_body::{DuplexUpgradeContext, DuplexUpgradeContextFree};
 pub(crate) use socket_body::{
-    Flags as SocketFlags, NativeCallbacks, NativeRef, NewSocket, SocketMode, TCPSocket, TLSSocket,
+    Flags as SocketFlags, NativeCallbacks, NewSocket, SocketMode, TCPSocket, TLSSocket,
     server_ctx_rejects_unauthorized, server_ctx_requests_cert,
 };
 

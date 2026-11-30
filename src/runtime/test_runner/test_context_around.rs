@@ -11,6 +11,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_jsc::{
     JSFunction, JSGlobalObject, JSPromise, JSValue, JsClass as _, JsResult, StringJsc as _,
+    WrapperGuard,
 };
 
 use super::bun_test::{
@@ -86,8 +87,8 @@ fn named_error(
     Ok(error)
 }
 
-fn pending<'a>(promise: Option<JSValue>) -> Option<&'a mut JSPromise> {
-    let promise = JSPromise::opaque_mut(promise?.as_promise()?);
+fn pending(promise: &JSValue) -> Option<&JSPromise> {
+    let promise = promise.as_promise()?;
     (promise.status() == PromiseStatus::Pending).then_some(promise)
 }
 
@@ -120,13 +121,11 @@ impl AroundHook {
         )
     }
 
-    fn of<'a>(value: JSValue) -> Option<&'a AroundHook> {
-        // SAFETY: the wrapper owns the payload, and every caller keeps `value` alive while it uses the borrow.
-        AroundHook::from_js(value).map(|this| unsafe { &*this })
-    }
-
-    fn of_call<'a>(global: &JSGlobalObject, this_value: JsLocal<'a>) -> JsResult<&'a AroundHook> {
-        Self::of(this_value.to_js()).ok_or_else(|| {
+    fn of_call<'a>(
+        global: &JSGlobalObject,
+        this_value: JsLocal<'a>,
+    ) -> JsResult<WrapperGuard<'a, AroundHook>> {
+        this_value.as_class_ref().ok_or_else(|| {
             global.throw_type_error(format_args!("Expected this to be an around hook"))
         })
     }
@@ -223,13 +222,14 @@ impl AroundHook {
                     ),
                 )?,
             };
-            return match pending(js::ready_get_cached(this_value)) {
+            return match js::ready_get_cached(this_value).as_ref().and_then(pending) {
                 Some(ready) => ready.reject(global, Ok(error)),
                 None => Ok(()),
             };
         }
         // Only set once the hook has called `runTest()`.
-        let Some(done) = pending(js::done_get_cached(this_value)) else {
+        let done = js::done_get_cached(this_value);
+        let Some(done) = done.as_ref().and_then(pending) else {
             return Ok(());
         };
         match result {
@@ -258,7 +258,7 @@ pub(crate) fn set_up(
         context.to_js(),
         suite.to_js(),
     );
-    let Some(this) = AroundHook::of(this_value) else {
+    let Some(this) = AroundHook::from_js(&this_value) else {
         return Err(global.throw_type_error(format_args!(
             "Expected the first argument to be an around hook"
         )));
@@ -344,7 +344,7 @@ pub(crate) fn run(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSV
     let release = JSPromise::create(global).to_js();
     js::release_set_cached(this_value, global, release);
     js::done_set_cached(this_value, global, JSPromise::create(global).to_js());
-    if let Some(ready) = pending(js::ready_get_cached(this_value)) {
+    if let Some(ready) = js::ready_get_cached(this_value).as_ref().and_then(pending) {
         ready.resolve(global, JSValue::UNDEFINED)?;
     }
     Ok(release)
@@ -359,7 +359,7 @@ pub(crate) fn tear_down(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResu
         let outer = js::outer_async_context_get_cached(this_value).unwrap_or_default();
         test_context::js::async_context_set_cached(context, global, outer);
     }
-    if let Some(release) = pending(js::release_get_cached(this_value)) {
+    if let Some(release) = js::release_get_cached(this_value).as_ref().and_then(pending) {
         release.resolve(global, JSValue::UNDEFINED)?;
     }
     Ok(js::done_get_cached(this_value).unwrap_or(JSValue::UNDEFINED))

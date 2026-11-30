@@ -35,10 +35,7 @@ impl PosixSignalHandle {
     /// Called by the main thread, the ring's single consumer.
     pub(crate) fn drain(&self, event_loop: &EventLoop) {
         while let Some(signal) = self.ring.dequeue() {
-            // `Task` is a plain `{ tag, ptr }` pair (no bitfield packing), so build it
-            // directly — `bun_runtime::dispatch::run_task` unpacks `task.ptr as usize as u8`.
-            let task = Task::init(signal as usize as *mut PosixSignalTask);
-            event_loop.enqueue_task(task);
+            event_loop.enqueue_task(Task::new::<PosixSignalTask>(signal));
         }
     }
 }
@@ -95,10 +92,11 @@ pub struct PosixSignalTask;
 
 impl Taskable for PosixSignalTask {
     const TAG: bun_event_loop::TaskTag = task_tag::PosixSignalTask;
-    /// `this` packs the signal number; nothing is owned.
-    unsafe fn release_unrun(_: *mut Self) {}
+    /// The signal number.
+    type Payload = u8;
+    fn release_unrun(_: u8) {}
     /// A signal is the process's: `process.on(<signal>)` listeners of the realm.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context(_: &u8) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -157,7 +155,7 @@ fn send_unseen_signals_again() {
 
 /// JS listener count for the configured watch kill signal, mirrored here so
 /// the watcher thread can decide between the immediate execve reload and the
-/// event-loop reload that runs those handlers first (see `Task::enqueue`).
+/// event-loop reload that runs those handlers first (see `HotReloader::reload`).
 static WATCH_KILL_SIGNAL_LISTENERS: AtomicU32 = AtomicU32::new(0);
 
 /// JS listener count for SIGINT, mirrored for the async-signal-safe fast exit

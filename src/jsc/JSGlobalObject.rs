@@ -1,4 +1,4 @@
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::fmt::Arguments;
 
 use crate::EncodedSliceJsc as _;
@@ -25,7 +25,7 @@ use bun_core::{String as BunString, StringView};
 // sound under Stacked Borrows. Rust never reads or writes these bytes
 // directly; all access is via FFI.
 // ──────────────────────────────────────────────────────────────────────────────
-bun_opaque::opaque_ffi! { pub struct JSGlobalObject; }
+bun_opaque::opaque_handle! { pub struct JSGlobalObject; }
 
 /// VM-lifetime handle to a `JSGlobalObject`, stored as a raw pointer.
 ///
@@ -48,12 +48,6 @@ impl GlobalRef {
     #[inline(always)]
     pub fn new(global: &JSGlobalObject) -> Self {
         Self(bun_ptr::BackRef::new(global))
-    }
-
-    /// Raw FFI pointer (mut, matching `JSGlobalObject::as_ptr`).
-    #[inline(always)]
-    pub fn as_ptr(self) -> *mut JSGlobalObject {
-        self.0.as_ptr()
     }
 }
 
@@ -229,22 +223,18 @@ impl JSGlobalObject {
     fn ms_to_gregorian_date_time_impl(&self, ms: f64, local: bool) -> GregorianDateTime {
         crate::mark_binding();
         let mut dt = GregorianDateTime::default();
-        // SAFETY: FFI — &self is a valid JSGlobalObject*; out-param pointers are to live
-        // stack locals (`dt` fields) and remain valid for the duration of the call.
-        unsafe {
-            crate::cpp::raw::Bun__msToGregorianDateTime(
-                self.as_ptr(),
-                ms,
-                local,
-                &raw mut dt.year,
-                &raw mut dt.month,
-                &raw mut dt.day,
-                &raw mut dt.hour,
-                &raw mut dt.minute,
-                &raw mut dt.second,
-                &raw mut dt.weekday,
-            );
-        }
+        crate::cpp::Bun__msToGregorianDateTime(
+            self,
+            ms,
+            local,
+            &mut dt.year,
+            &mut dt.month,
+            &mut dt.day,
+            &mut dt.hour,
+            &mut dt.minute,
+            &mut dt.second,
+            &mut dt.weekday,
+        );
         dt
     }
 
@@ -291,29 +281,24 @@ impl JSGlobalObject {
         tz_id: u32,
     ) -> f64 {
         crate::mark_binding();
-        // SAFETY: FFI — &self is a valid JSGlobalObject*.
-        unsafe {
-            crate::cpp::raw::Bun__gregorianDateTimeToMSInZone(
-                self.as_ptr(),
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                millisecond,
-                tz_id,
-            )
-        }
+        crate::cpp::Bun__gregorianDateTimeToMSInZone(
+            self,
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millisecond,
+            tz_id,
+        )
     }
 
     /// Resolve an IANA time-zone name to a `TimeZoneID` suitable for
     /// `*_in_zone`. Returns `None` if the name is not recognised.
     pub fn resolve_time_zone_id(name: &[u8]) -> Option<u32> {
         crate::mark_binding();
-        // SAFETY: FFI — `name` is a valid byte slice; len matches. The C++ side reads
-        // only `len` bytes and does not retain the pointer.
-        let id = unsafe { crate::cpp::raw::Bun__resolveTimeZoneID(name.as_ptr(), name.len()) };
+        let id = crate::cpp::Bun__resolveTimeZoneID(name);
         if id == u32::MAX { None } else { Some(id) }
     }
 
@@ -522,17 +507,7 @@ impl JSGlobalObject {
         bun_boringssl::c::ERR_clear_error();
         if err != 0 {
             let mut buf = [0u8; 256];
-            // SAFETY: FFI — `buf` is a 256-byte stack buffer; `len` matches its capacity;
-            // ERR_error_string_n NUL-terminates within `len` bytes.
-            unsafe {
-                bun_boringssl::c::ERR_error_string_n(
-                    err,
-                    buf.as_mut_ptr().cast::<c_char>(),
-                    buf.len(),
-                )
-            };
-            // Slice up to the NUL terminator.
-            let msg = bun_core::slice_to_nul(&buf);
+            let msg = bun_boringssl::c::error_string(err, &mut buf);
             return self
                 .err(
                     JscError::CRYPTO_INVALID_SCRYPT_PARAMS,
@@ -807,19 +782,13 @@ impl JSGlobalObject {
         }
     }
 
-    pub fn throw_sys_error(&self, opts: &SysErrOptions, message: Arguments<'_>) -> JsError {
+    pub fn throw_sys_error(&self, code: NodeErrorCode, message: Arguments<'_>) -> JsError {
         let err = self.create_error_instance(message);
         err.put(
             self,
             b"code",
-            EncodedSlice::latin1(<&'static str>::from(opts.code).as_bytes()).to_js(self),
+            EncodedSlice::latin1(<&'static str>::from(code).as_bytes()).to_js(self),
         );
-        if let Some(name) = opts.name {
-            err.put(self, b"name", EncodedSlice::latin1(name).to_js(self));
-        }
-        if let Some(errno) = opts.errno {
-            err.put(self, b"errno", JSValue::from(errno));
-        }
         self.throw_value(err)
     }
 
@@ -1019,15 +988,6 @@ impl JSGlobalObject {
     }
 
     pub fn vm(&self) -> &VM {
-        // JSC guarantees the VM outlives the global object; `VM` is an opaque
-        // ZST handle so the deref is the centralised `opaque_ref` proof.
-        VM::opaque_ref(JSC__JSGlobalObject__vm(self))
-    }
-
-    /// Raw `*mut JSC::VM` for FFI predicates that take a VM pointer
-    /// (e.g. [`JSValue::as_exception`]). C++ does not write through it.
-    #[inline]
-    pub fn vm_ptr(&self) -> *mut VM {
         JSC__JSGlobalObject__vm(self)
     }
 
@@ -1242,7 +1202,7 @@ impl JSGlobalObject {
     /// Throw an error from within the Bun runtime.
     ///
     /// The set of errors accepted by `err()` is defined in `ErrorCode.ts`.
-    pub fn err<'a>(&'a self, code: JscError, args: Arguments<'a>) -> ErrorBuilder<'a, Self> {
+    pub fn err<'a>(&'a self, code: JscError, args: Arguments<'a>) -> ErrorBuilder<'a> {
         ErrorBuilder {
             global: self,
             code,
@@ -1250,11 +1210,8 @@ impl JSGlobalObject {
         }
     }
 
-    pub(crate) fn create_for_test_isolation(
-        old_global: &JSGlobalObject,
-        console: *mut c_void,
-    ) -> *mut JSGlobalObject {
-        Zig__GlobalObject__createForTestIsolation(old_global, console)
+    pub(crate) fn create_for_test_isolation(old_global: &JSGlobalObject) -> *mut JSGlobalObject {
+        Zig__GlobalObject__createForTestIsolation(old_global)
     }
 
     pub fn to_type_error(&self, code: JscError, args: Arguments<'_>) -> JSValue {
@@ -1276,14 +1233,6 @@ impl JSGlobalObject {
 // see one nominal type (the previous local duplicate diverged from lib.rs).
 pub use crate::GregorianDateTime;
 
-// No `Default` derive — `code` has no default (only `errno`/`name` are
-// optional). Callers must always supply `code`.
-pub struct SysErrOptions {
-    pub code: NodeErrorCode,
-    pub errno: Option<i32>,
-    pub name: Option<&'static [u8]>,
-}
-
 // Unified with the crate-root definitions (lib.rs) — re-exported here so
 // `bun_jsc::js_global_object::{IntegerRange, ValidateObjectOpts}` keep
 // resolving for any caller that named them via this path. The previous local
@@ -1294,7 +1243,7 @@ pub use crate::{IntegerRange, ValidateObjectOpts};
 /// `bun.webcore.ScriptExecutionContext.Identifier` (ported here, not in
 /// `bun_runtime`, because `JSGlobalObject::script_execution_context_identifier`
 /// must return it without a forward dep). `bun_runtime::webcore` re-exports
-/// this and layers `global_object()` / `bun_vm()` accessors on top.
+/// this.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct ScriptExecutionContextIdentifier(pub u32);
@@ -1525,7 +1474,7 @@ unsafe extern "C" {
     safe fn ZigGlobalObject__makeNapiEnvForFFI(this: &JSGlobalObject) -> *mut c_void;
 
     safe fn JSC__JSGlobalObject__bunVM(this: &JSGlobalObject) -> *mut c_void;
-    safe fn JSC__JSGlobalObject__vm(this: &JSGlobalObject) -> *mut VM;
+    safe fn JSC__JSGlobalObject__vm(this: &JSGlobalObject) -> &VM;
     safe fn JSC__JSGlobalObject__deleteModuleRegistryEntry(
         this: &JSGlobalObject,
         name_: &EncodedSlice,
@@ -1538,31 +1487,20 @@ unsafe extern "C" {
     safe fn JSGlobalObject__tryTakeException(this: &JSGlobalObject) -> JSValue;
 
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
-    // ABI-identical to non-null `*const`); `console` is an opaque pointer C++
-    // stores into the new global (never dereferenced as Rust data here).
+    // ABI-identical to non-null `*const`).
     safe fn Zig__GlobalObject__createForTestIsolation(
         old_global: &JSGlobalObject,
-        console: *mut c_void,
     ) -> *mut JSGlobalObject;
 }
 
 impl ScriptExecutionContextIdentifier {
-    /// Returns `None` if the context referred to by `self` no longer exists.
-    pub(crate) fn global_object(self) -> Option<GlobalRef> {
-        // FFI call returns a valid pointer or null; the JSGlobalObject is owned
-        // by the VM and outlives any ScriptExecutionContext id pointing at it.
-        // `JSGlobalObject` is an opaque ZST handle so the deref is the
-        // centralised `opaque_ref` proof.
-        let p = ScriptExecutionContextIdentifier__getGlobalObject(self.0);
-        (!p.is_null()).then(|| GlobalRef::from(JSGlobalObject::opaque_ref(p)))
-    }
-
+    /// Whether the context referred to by `self` still exists.
     pub fn valid(self) -> bool {
-        self.global_object().is_some()
+        !ScriptExecutionContextIdentifier__getGlobalObject(self.0).is_null()
     }
 }
 
 unsafe extern "C" {
-    // safe: by-value `u32` in, raw nullable pointer out (caller checks before deref).
+    // safe: by-value `u32` in, raw nullable pointer out.
     safe fn ScriptExecutionContextIdentifier__getGlobalObject(id: u32) -> *mut JSGlobalObject;
 }

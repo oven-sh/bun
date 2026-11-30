@@ -470,6 +470,11 @@ export function reflects() {
   const unnamed = true && function () {};
   return unnamed.name || String(() => true && unnamed).includes("true") || 1;
 }
+export function returns() {
+  const named = () => {};
+  return named;
+}
+export const readsName = () => returns().name || 1;
 export function countDown(v) {
   function down(n, step = 1) {
     if (n <= 0) return 0;

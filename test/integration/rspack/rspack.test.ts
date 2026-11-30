@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, tempDir } from "harness";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
@@ -36,6 +36,7 @@ test(
     expect(existsSync(join(cwd, "dist", "index.html"))).toBe(true);
   },
   // The install downloads 89 tarballs (49 MB) from the npm registry. This is the
-  // bound scripts/runner.node.ts gives each test of an integration file.
-  150_000 * (isASAN || isDebug ? 3 : 1),
+  // bound scripts/runner.node.ts gives each test of an integration file. It is
+  // repeated here for a direct `bun bd test`, which has the 5 s default.
+  150_000 * (isASAN ? 3 : 1),
 );

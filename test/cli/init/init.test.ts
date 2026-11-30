@@ -19,7 +19,9 @@ let initEnv: NodeJS.Dict<string>;
 
 // Only for a case that runs what the packages hold: the real packages, from the npm registry. That registry lists a
 // new version some minutes before it serves the tarball, and it lists the packages of one release one by one. The
-// global bunfig.toml of these installs keeps every version of the last day out, so none is in the middle of its publish.
+// global bunfig.toml of these installs keeps every version of the last hour out, so none is in the middle of its
+// publish. A longer time keeps more out: with a day, a package that has a release each day loses several versions.
+const npmMinimumReleaseAge = 3600;
 let npmConfig: ReturnType<typeof tempDir> | undefined;
 let npmEnv: NodeJS.Dict<string>;
 
@@ -78,7 +80,9 @@ beforeAll(async () => {
   stubEnv = { ...bunEnv, BUN_CONFIG_REGISTRY: stubs.url, BUN_INSTALL_CACHE_DIR: String(stubCache) };
   initEnv = { ...stubEnv, BUN_AGENT_RULE_DISABLED: "1" };
 
-  npmConfig = tempDir("bun-init-npm-config", { ".bunfig.toml": "[install]\nminimumReleaseAge = 86400\n" });
+  npmConfig = tempDir("bun-init-npm-config", {
+    ".bunfig.toml": `[install]\nminimumReleaseAge = ${npmMinimumReleaseAge}\n`,
+  });
   npmEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1", XDG_CONFIG_HOME: String(npmConfig) };
 });
 
@@ -532,7 +536,7 @@ function expectInstalledFromStubs(project: string) {
   );
 
   // The stubs are versions of this minute, so an install with `npmEnv` must refuse them.
-  test("bun init with the packages of npm takes no version of the last day", async () => {
+  test("bun init with the packages of npm takes no version of the last hour", async () => {
     await using temp = tempDir("bun-init-age-gate", {});
     await using proc = Bun.spawn({
       cmd: [bunExe(), "init", "-y"],
@@ -542,7 +546,7 @@ function expectInstalledFromStubs(project: string) {
     });
     const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr }).toMatchObject({
-      stderr: expect.stringContaining("all versions blocked by minimum-release-age: 86400 seconds"),
+      stderr: expect.stringContaining(`all versions blocked by minimum-release-age: ${npmMinimumReleaseAge} seconds`),
     });
   });
 

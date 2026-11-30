@@ -761,6 +761,43 @@ describe.if(isPosix)("HTTP server reads the trailer section of a chunked request
     return { statuses: received.match(/HTTP\/1\.1 \d+ [^\r]*/g), seen };
   }
 
+  test.concurrent("writes separated by a loopbackClock() tick arrive as separate reads", async () => {
+    // If the writes coalesced, the split-segment cases below would still pass, but on unsplit input.
+    // The kernel promises no order between two connections, so a round may coalesce. Most must not.
+    const rounds = 10;
+    let reads: string[] = [];
+    using listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(_socket, chunk) {
+          reads.push(chunk.toString());
+        },
+      },
+    });
+    using clock = await loopbackClock();
+    using socket = await Bun.connect({
+      hostname: listener.hostname,
+      port: listener.port,
+      socket: { data() {} },
+    });
+
+    let split = 0;
+    for (let round = 0; round < rounds; round++) {
+      reads = [];
+      for (const segment of ["first", "second", "third"]) {
+        socket.write(segment);
+        socket.flush();
+        await clock.tick();
+      }
+      // A late segment must not count for the next round.
+      while (reads.join("") !== "firstsecondthird") await clock.tick();
+      if (reads.length === 3) split++;
+    }
+
+    expect(split).toBeGreaterThan(rounds / 2);
+  });
+
   // RFC 9112 7.1.2: header lines can follow the last chunk, up to an empty line. Bun.serve discards them.
   // "/next" only runs if the parser found the end of the trailer section.
   const first = "POST /first HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
@@ -791,8 +828,24 @@ describe.if(isPosix)("HTTP server reads the trailer section of a chunked request
     });
   });
 
-  // The header size limit (16 KiB by default) also bounds the trailer section.
   const last = "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+  // A pending `req.text()` rejects with this when the parser closes the connection.
+  const BODY_REJECTED = "AbortError: The connection was closed.";
+  test.concurrent.each([
+    { name: "a bare LF in the trailer section", segments: [last + "5\r\nhello\r\n0\r\nX-T: 9\n\r\n"] },
+    { name: "a CR without LF in the trailer section", segments: [last + "5\r\nhello\r\n0\r\nX-T: 9\rZ\r\n\r\n"] },
+    {
+      name: "a trailer line without a colon, split across reads",
+      segments: [last + "5\r\nhello\r\n0\r\nX-T: 9\r\njust", "text\r", "\n\r", "\n"],
+    },
+  ])("answers 400 to $name", async ({ segments }) => {
+    expect(await exchange(segments)).toEqual({
+      statuses: ["HTTP/1.1 400 Bad Request"],
+      seen: [{ path: "/", error: BODY_REJECTED }],
+    });
+  });
+
+  // The header size limit (16 KiB by default) also bounds the trailer section.
   const bigTrailer = Buffer.alloc(17 * 1024, "X-T: " + Buffer.alloc(200, "v").toString() + "\r\n").toString();
   test.concurrent.each([
     { name: "in one read", segments: [last + "0\r\n" + bigTrailer + "\r\n"] },
@@ -804,7 +857,7 @@ describe.if(isPosix)("HTTP server reads the trailer section of a chunked request
   ])("answers 431 to a trailer section over the header size limit, $name", async ({ segments }) => {
     expect(await exchange(segments)).toEqual({
       statuses: ["HTTP/1.1 431 Request Header Fields Too Large"],
-      seen: [{ path: "/", error: "AbortError: The connection was closed." }],
+      seen: [{ path: "/", error: BODY_REJECTED }],
     });
   });
 });

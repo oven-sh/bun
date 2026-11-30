@@ -9,7 +9,7 @@ impl RequestParser {
 
     /// Takes the next data from `input`. It is empty at the end of the body.
     ///
-    /// Inlined, as when it took `IS_NODE`: out of line, it costs 17 instructions more for each chunk.
+    /// Inlined into each `continue_body`, which calls it once for each chunk.
     #[inline(always)]
     pub(super) fn next_chunk<'a>(
         &mut self,

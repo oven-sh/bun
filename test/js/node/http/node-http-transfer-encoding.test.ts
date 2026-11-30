@@ -826,14 +826,19 @@ test("insecureHTTPParser accepts a CTL byte in a trailer value like node", async
 // RFC 9110 6.5.1: framing fields (Content-Length, Transfer-Encoding) are forbidden
 // in trailers. llhttp runs trailers through the same header state machine and the
 // already-set F_CHUNKED collides, so node rejects both before the body completes.
-for (const { field, value, code } of [
+// `req.rawTrailers` keeps the first 199 fields. A framing field behind them is rejected too.
+const manyTrailers = "a: b\r\n".repeat(200);
+for (const { field, value, code, before = "" } of [
   { field: "Content-Length", value: "5", code: "HPE_INVALID_CONTENT_LENGTH" },
   { field: "content-length", value: "5", code: "HPE_INVALID_CONTENT_LENGTH" },
   { field: "Transfer-Encoding", value: "chunked", code: "HPE_INVALID_TRANSFER_ENCODING" },
   { field: "Transfer-Encoding", value: "gzip", code: "HPE_INVALID_TRANSFER_ENCODING" },
   { field: "transfer-encoding", value: "chunked", code: "HPE_INVALID_TRANSFER_ENCODING" },
+  { field: "Content-Length", value: "5", code: "HPE_INVALID_CONTENT_LENGTH", before: manyTrailers },
+  { field: "Transfer-Encoding", value: "chunked", code: "HPE_INVALID_TRANSFER_ENCODING", before: manyTrailers },
 ]) {
-  test(`${field}: ${value} in trailer section fires clientError ${code}`, async () => {
+  const where = before ? "behind 200 fields of the trailer section" : "in trailer section";
+  test(`${field}: ${value} ${where} fires clientError ${code}`, async () => {
     const { promise, resolve } = Promise.withResolvers<{ err?: any; trailers?: any }>();
     await using server = createServer((req, res) => {
       req.resume();
@@ -852,7 +857,7 @@ for (const { field, value, code } of [
     const socket = connect(port, "127.0.0.1", () => {
       socket.write(
         "POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" +
-          `5\r\nHELLO\r\n0\r\n${field}: ${value}\r\n\r\n`,
+          `5\r\nHELLO\r\n0\r\n${before}${field}: ${value}\r\n\r\n`,
       );
     });
     socket.on("error", () => {});

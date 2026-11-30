@@ -925,8 +925,11 @@ pub struct FileRecording<'a> {
     recording: Option<(&'a TestInputRecorder, Box<[u8]>, Counts)>,
 }
 
-/// At the start of `TestCommand::run`, before the test file is resolved.
-#[inline(always)]
+/// At the start of `TestCommand::run`, before the test file is resolved. Not inlined: it runs once
+/// per file, and inlined into `TestCommand::run` it left one earlier file's global alive under
+/// `--isolate` on a macOS debug build, likely through a stale stack slot found by conservative
+/// scanning (the leaked-handles tests in `isolation.test.ts`).
+#[inline(never)]
 pub fn will_run_file<'a>(
     vm: &'a VirtualMachine,
     file_name: &[u8],

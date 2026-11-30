@@ -130,7 +130,7 @@ if (isASAN)
   "an executable without what loads native code",
   () => {
     test.skipIf(!isLinux || isMusl)(
-      "a word of the data is a place only where the address of the import is taken",
+      "a word of the data is a place only where it holds the address that the linker gave the import",
       async () => {
         const { file } = await build([]);
         const free = (file.indexOf(Buffer.alloc(24), 1 << 20) + 15) & ~7;
@@ -142,8 +142,10 @@ if (isASAN)
             return placesThatCall(changed, [name]).length - before;
           });
         };
-        // Bun takes the address of dlopen. It only calls execve.
-        expect(newPlaces("dlopen")).toEqual([1, 1]);
+        // Bun takes the address of dlopen, so the linker gave it one: that of its stub, which comes after its slot. It
+        // only calls execve.
+        const stub = addressesOf(file, "dlopen")[1]!;
+        expect(newPlaces("dlopen")).toEqual([0, stub % 65536 === 0 ? 0 : 1]);
         expect(newPlaces("execve")).toEqual([0, 0]);
       },
     );
@@ -250,4 +252,97 @@ test.each([
   file.fill(0, text, text + 16).write(code, text, "hex");
   file.write(distances, functionStarts, "hex");
   expect(placesThatCall(file, ["posix_spawn"]).map(({ address }) => address)).toEqual([base + text + place]);
+});
+
+// An ELF file for x64 of 680 bytes, linked for one address: a stub and a slot for dlopen, code that calls the stub, and
+// room for 128 bytes of constants. Where something takes the address of dlopen, the linker gives the symbol the stub's.
+function elfWithOneStub(stub: number, isTaken: boolean) {
+  const file = Buffer.alloc(0x2a8);
+  const base = 0x200000;
+  const [symbols, strings, relocations, constants, code, dynamic, slotAt] = [
+    0x120, 0x150, 0x158, 0x180, 0x200, 0x240, 0x2a0,
+  ];
+  const [codeAddress, dataAddress] = [stub - 0x20, stub + 0x2000];
+  const slot = dataAddress + slotAt - dynamic;
+  const u64 = (value: number, at: number) => file.writeBigUInt64LE(BigInt(value), at);
+  // The header: 64 bits, x86-64, ET_EXEC, and four program headers of 56 bytes behind it.
+  file.write("7f454c46020101", 0, "hex");
+  [2, 62].forEach((word, index) => file.writeUInt16LE(word, 16 + index * 2));
+  u64(0x40, 0x20);
+  [56, 4].forEach((word, index) => file.writeUInt16LE(word, 0x36 + index * 2));
+  // A program header: the bytes of the file from `start` to `end`, mapped at `address`. Type 1 is PT_LOAD, 2 is
+  // PT_DYNAMIC. Flags 4 are read, 5 read and execute, 6 read and write.
+  let at = 0x40;
+  const segment = (type: number, flags: number, start: number, end: number, address: number) => {
+    file.writeUInt32LE(type, at);
+    file.writeUInt32LE(flags, at + 4);
+    u64(start, at + 8);
+    u64(address, at + 16);
+    u64(end - start, at + 32);
+    at += 56;
+  };
+  segment(1, 4, 0, code, base);
+  segment(1, 5, code, dynamic, codeAddress);
+  segment(1, 6, dynamic, file.length, dataAddress);
+  segment(2, 6, dynamic, slotAt, dataAddress);
+  // .dynsym, .dynstr, .rela.plt: symbol 1 is dlopen, a function that another file defines, and the slot is for it
+  // (R_X86_64_JUMP_SLOT).
+  file.writeUInt32LE(1, symbols + 24);
+  file[symbols + 24 + 4] = 0x12;
+  if (isTaken) u64(stub, symbols + 24 + 8);
+  file.write("dlopen", strings + 1, "latin1");
+  u64(slot, relocations);
+  [7, 1].forEach((word, index) => file.writeUInt32LE(word, relocations + 8 + index * 4));
+  // .dynamic: DT_SYMTAB, DT_STRTAB, DT_STRSZ, DT_JMPREL, DT_PLTRELSZ, each with its value.
+  const tags = [6, base + symbols, 5, base + strings, 10, 8, 23, base + relocations, 2, 24];
+  tags.forEach((word, index) => u64(word, dynamic + index * 8));
+  // xor eax, eax; call stub; ret. The stub, 32 bytes behind: jmp [slot]; push 0; jmp. The slot holds the address of
+  // the push, as it does before the first call.
+  file.write("31c0e819000000c3", code, "hex");
+  file.write("ff25", code + 0x20, "hex");
+  file.writeInt32LE(slot - (stub + 6), code + 0x22);
+  file.write("6800000000e900000000", code + 0x26, "hex");
+  u64(stub + 6, slotAt);
+  return { file, call: codeAddress + 3, stub, slot, base, constants };
+}
+
+test.each([
+  // Indexes in the trie of ICU's character properties, as they lay at 0xff0db8 in an executable whose stub of dlopen
+  // was at 0x83d0000.
+  [
+    "an index of a trie",
+    0x083d0000,
+    "3d083d083d083d083d083d083d083d0800003d08000000003d083d083d083d083d083d083d080000",
+  ],
+  // Two of JavaScriptCore's options. Each has two texts with their lengths, then its type, its availability and its
+  // offset among the options.
+  [
+    "the offset of an option",
+    0x07ec0000,
+    "8cc4f500000000003a000000000000000000ec07000000004609f500000000001a00000000000000",
+  ],
+])("in an ELF file %s that reads as the address of a stub is no place", (_, stub, numbers) => {
+  const { file, call, constants } = elfWithOneStub(stub, true);
+  file.write(numbers, constants, "hex");
+  expect(file.readBigUInt64LE(constants + 16)).toBe(BigInt(stub));
+  expect(placesThatCall(file, ["dlopen"]).map(place => place.address)).toEqual([call]);
+});
+
+test("in an ELF file a word of the data is a place only where it holds the address that the linker gave the import", () => {
+  const placesWhere = (isTaken: boolean, holds: "stub" | "slot") => {
+    const elf = elfWithOneStub(0x083d0010, isTaken);
+    elf.file.writeBigUInt64LE(BigInt(elf[holds]), elf.constants);
+    return placesThatCall(elf.file, ["dlopen"]).map(({ address }) =>
+      address === elf.call ? "the call" : address === elf.base + elf.constants ? "the word" : address,
+    );
+  };
+  expect({
+    stubWhoseAddressIsTaken: placesWhere(true, "stub"),
+    slotOfIt: placesWhere(true, "slot"),
+    stubThatIsOnlyCalled: placesWhere(false, "stub"),
+  }).toEqual({
+    stubWhoseAddressIsTaken: ["the word", "the call"],
+    slotOfIt: ["the call"],
+    stubThatIsOnlyCalled: ["the call"],
+  });
 });

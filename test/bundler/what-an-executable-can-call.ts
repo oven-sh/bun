@@ -19,8 +19,8 @@ interface Image {
   segments: Segment[];
   importAt: Map<number, string>;
   stubs: Set<number>;
-  // The imports to which a word of the data may point, or undefined where the file does not say.
-  addressIsTaken?: Set<string>;
+  // The value of each import's symbol, where the linker gave it one: the address that a word of the data holds to point to the import.
+  pointerTo: Map<number, string>;
   ownTables: [number, number][];
   // The addresses at which functions begin, in order, or none where the file does not say.
   functionStarts: number[];
@@ -43,7 +43,7 @@ function readMachO(file: Uint8Array): Image {
     const end = file.indexOf(0, at);
     return Buffer.from(file.subarray(at, end < 0 || end > at + most ? at + most : end)).toString("latin1");
   };
-  const image: Image = { file, view, isArm64: u32(4) === 0x0100000c, segments: [], importAt: new Map(), stubs: new Set(), ownTables: [], functionStarts: [] };
+  const image: Image = { file, view, isArm64: u32(4) === 0x0100000c, segments: [], importAt: new Map(), stubs: new Set(), pointerTo: new Map(), ownTables: [], functionStarts: [] };
   const pointers: { address: number; size: number; first: number; each: number; isStub: boolean }[] = [];
   let symbols = 0;
   let strings = 0;
@@ -110,7 +110,7 @@ function readElf(file: Uint8Array): Image {
     const segment = segments.find(each => address >= each.address && address < each.address + (each.end - each.offset));
     return segment && segment.offset + (address - segment.address);
   };
-  const elf: Image = { file, view, isArm64, segments, importAt: new Map(), stubs: new Set(), addressIsTaken: new Set(), ownTables: [], functionStarts: [] };
+  const elf: Image = { file, view, isArm64, segments, importAt: new Map(), stubs: new Set(), pointerTo: new Map(), ownTables: [], functionStarts: [] };
   if (!dynamic) return elf;
   const tags = new Map<number, number>();
   for (let at = dynamic[0]; at < dynamic[1]; at += 16) if (!tags.has(u64(at))) tags.set(u64(at), u64(at + 8));
@@ -134,7 +134,8 @@ function readElf(file: Uint8Array): Image {
       if (symbol === 0 || u16(symbols + symbol * 24 + 6) !== 0) continue;
       if (type === jumpSlot[kind] || type === globalData[kind] || type === absolute[kind]) elf.importAt.set(u64(at), nameOf(symbol));
       // Where something takes the address of an import, all have to get the same one: the linker writes the stub's address there, and into the symbol for the loader.
-      if (u64(symbols + symbol * 24 + 8) !== 0) elf.addressIsTaken!.add(nameOf(symbol));
+      const value = u64(symbols + symbol * 24 + 8);
+      if (value !== 0) elf.pointerTo.set(value, nameOf(symbol));
     }
   }
   for (const { offset, end, address, isExecutable } of segments) {
@@ -195,10 +196,13 @@ function placesIn(elf: Image, wanted: (name: string) => boolean): Place[] {
     const base = address - offset;
     if (!isExecutable) {
       for (let at = (offset + 7) & ~7; at + 8 <= end; at += 8) {
-        if (view.getUint32(at + 4, true) !== 0 || isInOwnTable(base + at)) continue;
-        // A number may equal the address of a slot or a stub. It is a pointer only to an import whose address is taken.
-        const name = nameAt(view.getUint32(at, true));
-        if (name !== undefined && elf.addressIsTaken?.has(name) !== false) found(name, base + at);
+        const value = view.getUint32(at, true);
+        // The file does not list the pointers in its data, and a number may equal an address. Where a word points to an import, the linker
+        // wrote the value of the import's symbol, so no other address counts. A multiple of 65536 does not count either: 16 bits between
+        // zeros read as one, and tables of numbers hold many.
+        if (view.getUint32(at + 4, true) !== 0 || value % 65536 === 0) continue;
+        const name = elf.pointerTo.get(value);
+        if (name !== undefined && wanted(name) && !isInOwnTable(base + at)) found(name, base + at);
       }
       continue;
     }

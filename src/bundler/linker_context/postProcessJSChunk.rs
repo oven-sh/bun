@@ -98,6 +98,80 @@ fn module_preload_registration(
     Ok(code)
 }
 
+/// A statement that never runs, which Node scans for the names that `import` gets from a CommonJS file
+/// (https://github.com/nodejs/cjs-module-lexer): `0 && (module.exports = { a: null, ...require("ext") });`
+fn cjs_export_names_annotation(
+    c: &LinkerContext,
+    source_index: IndexInt,
+    ast: &crate::BundledAst,
+) -> Vec<u8> {
+    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[source_index as usize];
+    let mut names: Vec<&[u8]> = aliases.iter().map(|alias| &**alias).collect();
+    if ast.exports_kind.is_dynamic() {
+        let path = c.get_source(source_index).path.text;
+        let declared = c.parse_graph().declared_exports.iter();
+        let declared = declared.filter(|it| *it.entry_point == *path);
+        names.extend(declared.flat_map(|it| &it.names).map(|name| &**name));
+    }
+    names.sort_unstable();
+    names.dedup();
+    // Node adds these two itself. A scanned `module.exports` aborts Node 23.0 to 23.9.
+    names.retain(|name| *name != b"default" && *name != b"module.exports");
+
+    let pick = |minified: &'static [u8], spaced: &'static [u8]| match c.options.minify_whitespace {
+        true => minified,
+        false => spaced,
+    };
+    let quote = |text: &[u8]| {
+        let mut quoted = MutableString::default();
+        bun_core::handle_oom(js_printer::quote_for_json(text, &mut quoted, false));
+        quoted.list
+    };
+    // cjs-module-lexer stops at an identifier that is newer than its Unicode tables.
+    let is_bare =
+        |name: &[u8]| strings::is_all_ascii(name) && js_ast::lexer_tables::is_identifier(name);
+
+    let (open, members, close): (_, Vec<Vec<u8>>, _) =
+        if ast.exports_kind == js_ast::ExportsKind::Cjs {
+            // At `module.exports =`, Node forgets the `require()` calls that it has found to follow.
+            let value = pick(b"=null", b" = null");
+            let assignments = names.iter().map(|&name| match is_bare(name) {
+                true => [b"exports.", name, value].concat(),
+                false => [b"exports[", &quote(name)[..], b"]", value].concat(),
+            });
+            (pick(b"0&&(", b"0 && ("), assignments.collect(), &b")"[..])
+        } else {
+            // Not esbuild's shorthand: Node 24.14 stops at `get`, and Bun rejects `await`.
+            let value = pick(b":null", b": null");
+            let properties = names.iter().map(|&name| match is_bare(name) {
+                true => [name, value].concat(),
+                false => [&quote(name)[..], value].concat(),
+            });
+            // A disabled path prints as a stub.
+            let external_stars = (ast.export_star_import_records.iter())
+                .map(|&index| &ast.import_records.as_slice()[index as usize])
+                .filter(|record| record.source_index.is_invalid() && !record.path.is_disabled)
+                .map(|record| [b"...require(", &quote(record.path.text)[..], b")"].concat());
+            (
+                pick(b"0&&(module.exports={", b"0 && (module.exports = { "),
+                properties.chain(external_stars).collect(),
+                pick(b"})", b" })"),
+            )
+        };
+    if members.is_empty() {
+        return Vec::new();
+    }
+    let comment = b"// Annotate the CommonJS export names for ESM import in node:\n";
+    [
+        pick(b"", comment),
+        open,
+        &members.join(pick(b",", b", ")),
+        close,
+        pick(b";", b";\n"),
+    ]
+    .concat()
+}
+
 /// This runs after we've already populated the compile results
 pub(crate) fn post_process_js_chunk(
     ctx: GenerateChunkCtx,
@@ -818,6 +892,7 @@ pub(crate) fn generate_entry_point_tail_js(
 ) -> CompileResult {
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index as usize];
     let mut stmts: Vec<Stmt> = Vec::new();
+    let mut annotation: Vec<u8> = Vec::new();
     let ast = c.graph.ast.get(source_index as usize);
 
     match c.options.output_format {
@@ -1221,12 +1296,11 @@ pub(crate) fn generate_entry_point_tail_js(
                 _ => {}
             }
 
-            // TODO:
-            // If we are generating CommonJS for node, encode the known export names in
-            // a form that node can understand them. This relies on the specific behavior
-            // of this parser, which the node project uses to detect named exports in
-            // CommonJS files: https://github.com/guybedford/cjs-module-lexer. Think of
-            // this code as an annotation for that parser.
+            // Node cannot load a chunk that has the `@bun-cjs` wrapper.
+            let is_bun = c.graph.ast.items_target()[source_index as usize].is_bun();
+            if (c.options.target.is_node() || c.options.is_library) && !is_bun {
+                annotation = cjs_export_names_annotation(c, source_index, &ast);
+            }
         }
     }
 
@@ -1234,7 +1308,7 @@ pub(crate) fn generate_entry_point_tail_js(
         return CompileResult::Javascript {
             source_index,
             result: PrintResult::Result(js_printer::PrintResultSuccess {
-                code: Box::default(),
+                code: annotation.into_boxed_slice(),
                 source_map: None,
             }),
             module_info: None,
@@ -1259,20 +1333,27 @@ pub(crate) fn generate_entry_point_tail_js(
         ..Default::default()
     };
 
+    let mut result = js_printer::print::<false>(
+        arena,
+        c.resolver.opts.target,
+        &ast.as_printer_view(),
+        c.get_source(source_index),
+        print_options,
+        ast.import_records.as_slice(),
+        &[Part {
+            stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
+            ..Default::default()
+        }],
+        r,
+    );
+    if !annotation.is_empty()
+        && let PrintResult::Result(printed) = &mut result
+    {
+        printed.code = [&*printed.code, &*annotation].concat().into_boxed_slice();
+    }
+
     CompileResult::Javascript {
-        result: js_printer::print::<false>(
-            arena,
-            c.resolver.opts.target,
-            &ast.as_printer_view(),
-            c.get_source(source_index),
-            print_options,
-            ast.import_records.as_slice(),
-            &[Part {
-                stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
-                ..Default::default()
-            }],
-            r,
-        ),
+        result,
         source_index,
         // The exports were recorded straight into the chunk's ModuleInfo above.
         module_info: None,

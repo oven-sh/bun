@@ -2252,7 +2252,7 @@ pub mod bv2_impl {
 
         /// `BundleOptions::type_check`. Every file is parsed, so the pool is idle and the text of
         /// each file is in the graph.
-        fn type_check(&self) -> Result<(), Error> {
+        fn type_check(&mut self) -> Result<(), Error> {
             let Some(type_check) = self.transpiler.options.type_check else {
                 return Ok(());
             };
@@ -2312,6 +2312,7 @@ pub mod bv2_impl {
                 loaders: &self.transpiler.options.loaders,
                 entry_points: &mut entry_points,
                 sources: &mut sources,
+                declared_exports: &mut self.graph.declared_exports,
             };
             if type_check(checked, self.transpiler.log_mut()) {
                 return Ok(());

@@ -430,6 +430,13 @@ To build a CommonJS module, set `format` to `"cjs"`. When you choose `"cjs"`, th
   </Tab>
 </Tabs>
 
+Node.js reads the named exports of a CommonJS file from its text, before it runs the file. The bundle ends with a statement that names them and never runs, so `import { add } from "./out/index.js"` works in Node.js.
+
+```js title="out/index.js" icon="/icons/javascript.svg"
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = { add: null, version: null });
+```
+
 #### format: "iife" - IIFE
 
 To build an IIFE bundle, set `format` to `"iife"`. Bun wraps the bundle in an immediately invoked function expression and does not support exposing its exports under a global name.
@@ -1340,6 +1347,8 @@ Writes the types of a library beside its JavaScript, without running `tsc`. Bun 
 | `index.aot.ts` | `index.js` with the types of your sources put back | One for each entry point | [`bun compile`](/compiler/aot) |
 
 Each `.d.ts` file is where its source file is relative to [`root`](#root). Where one imports another, Bun writes the file name that Node.js would need, so `"./area"` becomes `"./area.js"`. TypeScript finds `area.d.ts` under that name with every `moduleResolution`. Files in `node_modules` get no `.d.ts` file.
+
+Bun writes a declaration file for everything else the types reach. A `.d.ts` file you wrote by hand is copied in. A module that has no types of its own, such as an imported JSON or CSS file, gets one that describes it. Bun leaves out a `.d.ts` that nothing imports, and a side-effect import of something the package doesn't ship, such as `import "./polyfill"`.
 
 Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun compile --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
 

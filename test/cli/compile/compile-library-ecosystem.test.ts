@@ -1,3 +1,6 @@
+import { checkPackage, createPackageFromTarballData } from "@arethetypeswrong/core";
+import { problemAffectsResolutionKind } from "@arethetypeswrong/core/problems";
+import type { Problem, ResolutionKind } from "@arethetypeswrong/core";
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as esbuild from "esbuild";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
@@ -197,8 +200,9 @@ function once<T>(name: string, install: (dir: string) => Promise<T>): () => Prom
 
 async function install(dir: string, maker: Maker) {
   const made = await maker.make(join(dir, "library"));
-  await add(dir, await pack(dir, made));
-  return { dir, made, app: join(dir, "app"), installed: join(dir, "app/node_modules/@acme/shapes") };
+  const tarball = await pack(dir, made);
+  await add(dir, tarball);
+  return { dir, made, tarball, app: join(dir, "app"), installed: join(dir, "app/node_modules/@acme/shapes") };
 }
 
 const JAVASCRIPT_CONDITIONS = ["import", "require", "node", "browser", "module", "default"];
@@ -259,6 +263,53 @@ function problemsOf(folder: string) {
     }
   }
   return problems;
+}
+
+/** The resolutions each profile of `@arethetypeswrong/cli` reports. */
+const PROFILES = {
+  strict: ["node10", "node16-cjs", "node16-esm", "bundler"],
+  "esm-only": ["node16-esm", "bundler"],
+} as const satisfies Record<string, readonly ResolutionKind[]>;
+
+/**
+ * What Are the Types Wrong says about a packed package, as `@arethetypeswrong/cli` prints it. A package that only
+ * writes ES modules is read under its `esm-only` profile, which leaves out the resolutions that such a package does
+ * not claim to support.
+ */
+async function typeProblems(tarball: string) {
+  const packed = createPackageFromTarballData(await Bun.file(tarball).bytes());
+  const analysis = await checkPackage(packed);
+  if (!analysis.types) return ["the package has no types"];
+  const manifest = `/node_modules/${packed.packageName}/package.json`;
+  const isEsmOnly = JSON.parse(packed.readFile(manifest)).type === "module";
+  const shown = PROFILES[isEsmOnly ? "esm-only" : "strict"];
+  const affects = (problem: Problem, kinds: readonly ResolutionKind[]) =>
+    kinds.some(kind => problemAffectsResolutionKind(problem, kind, analysis));
+  const file = (path?: string) => path?.replace(/^\/node_modules\/(@[^/]+\/)?[^/]+\//, "");
+  return (
+    (analysis.problems ?? [])
+      // A problem that no resolution reports at all is kept, so that nothing goes unreported.
+      .filter(problem => affects(problem, shown) || !affects(problem, PROFILES.strict))
+      .map(problem => {
+        switch (problem.kind) {
+          case "NoResolution":
+          case "UntypedResolution":
+          case "FallbackCondition":
+          case "CJSResolvesToESM":
+            return `${problem.kind}: ${problem.entrypoint} under ${problem.resolutionKind}`;
+          case "InternalResolutionError":
+            return `${problem.kind}: ${file(problem.fileName)} imports ${problem.moduleSpecifier} under ${problem.resolutionOption}`;
+          case "NamedExports":
+            return `${problem.kind}: ${file(problem.typesFileName)} is missing ${problem.missing.join(", ")}`;
+          case "UnexpectedModuleSyntax":
+          case "CJSOnlyExportsDefault":
+            return `${problem.kind}: ${file(problem.fileName)}`;
+          default:
+            return `${problem.kind}: ${file(problem.typesFileName)} and ${file(problem.implementationFileName)}`;
+        }
+      })
+      .sort()
+  );
 }
 
 const webpackScript = (webpack: string) => `require(${JSON.stringify(webpack)})(
@@ -336,6 +387,29 @@ test("the rules find what is wrong with a package", () => {
   ]);
 });
 
+test("Are the Types Wrong finds what is wrong with a package", async () => {
+  using dir = tempDir("library-attw-fires", {
+    "package.json": JSON.stringify({
+      name: "wrong",
+      version: "1.0.0",
+      type: "commonjs",
+      main: "./index.js",
+      types: "./index.d.ts",
+      exports: { ".": { types: "./index.d.ts", default: "./index.js" }, "./package.json": "./package.json" },
+    }),
+    // The declaration file says it exports `greet`, which Node cannot see in the JavaScript because nothing names it
+    // there, and it imports a file that the package does not have.
+    "index.js": `function install(exported) {\n  exported.greet = () => "hello";\n}\ninstall(module.exports);\n`,
+    "index.d.ts": `import type { Options } from "./options";\nexport declare function greet(options: Options): string;\n`,
+  });
+  expect(await typeProblems(await pack(String(dir), String(dir)))).toEqual([
+    `InternalResolutionError: index.d.ts imports ./options under bundler`,
+    `InternalResolutionError: index.d.ts imports ./options under node10`,
+    `InternalResolutionError: index.d.ts imports ./options under node16`,
+    `NamedExports: index.d.ts is missing greet`,
+  ]);
+});
+
 const webpack = (() => {
   try {
     return require.resolve("webpack");
@@ -380,9 +454,10 @@ describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
       expect(files.map(file => file.path).sort()).toEqual(published);
     });
 
-    test("package.json and the declaration files pass the rules of publint and arethetypeswrong", async () => {
-      const { installed: folder } = await installed();
+    test("package.json and the declaration files pass the rules of publint and Are the Types Wrong", async () => {
+      const { installed: folder, tarball } = await installed();
       expect(problemsOf(folder)).toEqual([]);
+      expect(await typeProblems(tarball)).toEqual([]);
       expect(json(join(folder, "package.json")).exports).toEqual({
         ".": conditions(maker.folder + "index"),
         "./version": conditions(maker.folder + "version"),
@@ -614,14 +689,16 @@ describe.concurrent("a package from bun compile --library --format=cjs", () => {
     const library = join(dir, "library");
     const built = await bun(library, "compile", "--library", "--format=cjs", "src/index.ts", "src/version.ts");
     expect(built.exitCode).toBe(0);
-    await add(dir, await pack(dir, join(library, "dist")));
-    return { app: join(dir, "app"), installed: join(dir, "app/node_modules/@acme/shapes") };
+    const tarball = await pack(dir, join(library, "dist"));
+    await add(dir, tarball);
+    return { app: join(dir, "app"), tarball, installed: join(dir, "app/node_modules/@acme/shapes") };
   }
   const installed = once("library-cjs", installCommonJS);
 
   test("passes the rules", async () => {
-    const { installed: folder } = await installed();
+    const { installed: folder, tarball } = await installed();
     expect(problemsOf(folder)).toEqual([]);
+    expect(await typeProblems(tarball)).toEqual([]);
     expect(json(join(folder, "package.json")).type).toBe("commonjs");
   });
 
@@ -652,7 +729,7 @@ describe.concurrent("a package from bun compile --library --format=cjs", () => {
     expect(await run(app, [node!, "default.mjs"])).toEqual({ stdout: "0 ruler\n", stderr: "", exitCode: 0 });
   });
 
-  test.todoIf(!!node)("Node.js imports its exports by name", async () => {
+  test.skipIf(!node)("Node.js imports its exports by name", async () => {
     const { app } = await installed();
     expect(await run(app, [node!, "app.mjs"])).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
   });
@@ -664,16 +741,18 @@ describe.concurrent("a package from bun compile --library --splitting", () => {
     const entryPoints = ["src/index.ts", "src/version.ts", "src/area.ts"];
     const built = await bun(library, "compile", "--library", "--splitting", ...entryPoints);
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    await add(dir, await pack(dir, join(library, "dist")));
+    const tarball = await pack(dir, join(library, "dist"));
+    await add(dir, tarball);
     const installed = join(dir, "app/node_modules/@acme/shapes");
     const [chunk] = filesIn(installed).filter(path => /^index-\w+\.js$/.test(path));
-    return { app: join(dir, "app"), installed, chunk: chunk.slice(0, -".js".length) };
+    return { app: join(dir, "app"), tarball, installed, chunk: chunk.slice(0, -".js".length) };
   }
   const installed = once("library-split", installSplit);
 
   test("passes the rules", async () => {
-    const { installed: folder, chunk } = await installed();
+    const { installed: folder, tarball, chunk } = await installed();
     expect(problemsOf(folder)).toEqual([]);
+    expect(await typeProblems(tarball)).toEqual([]);
     expect(readFileSync(join(folder, "index.js"), "utf8")).toContain(`from "./${chunk}.js"`);
     expect(readFileSync(join(folder, "index.aot.ts"), "utf8")).toContain(`from "./${chunk}.aot.ts"`);
   });

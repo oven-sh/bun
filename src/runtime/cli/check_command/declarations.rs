@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use bstr::BStr;
-use bun_bundler::options::TypeChecked;
+use bun_bundler::options::{DeclaredExports, TypeChecked};
 use bun_sema::check::Checker;
 use bun_sema::program::FileId;
+use bun_sema_driver::declaration_imports::{Import, Target, resolve_imports};
 use bun_sema_driver::host::{Provided, check_entry_point_dirs, from_native, to_native};
 use bun_sema_driver::typed_files::{ModuleTypes, tsconfig_of_package};
 use bun_sema_driver::{Category, PlanOptions, Report, Request, ScriptKind, format};
@@ -22,15 +23,34 @@ pub(super) const LIBS_WITHOUT_CONFIGURATION: [&[u8]; 2] =
 pub(crate) struct DeclarationFile {
     pub(crate) source: Vec<u8>,
     pub(crate) text: Vec<u8>,
+    /// Where each module specifier of `text` leads. The build spells them for the place it writes the file.
+    pub(crate) imports: Vec<Import>,
+    /// The file is one of the project's own declaration files, which the build only writes if something imports it.
+    pub(crate) is_source: bool,
+}
+
+/// The declaration file for a module that has none of its own, such as a JSON file.
+pub(crate) struct DescribedModule {
+    pub(crate) text: Vec<u8>,
+    /// Where each module specifier of `text` leads, as [`DeclarationFile::imports`].
+    pub(crate) imports: Vec<Import>,
 }
 
 // `BundleOptions::type_check` only answers whether the build goes on, so what it emits waits here.
 static EMITTED_FILES: Guarded<Vec<DeclarationFile>> = Guarded::new(Vec::new());
 
+/// What describes each module that has no declaration file of its own, by the module's path.
+static DESCRIBED_MODULES: Guarded<BTreeMap<Vec<u8>, DescribedModule>> =
+    Guarded::new(BTreeMap::new());
+
 static MODULE_TYPES: Guarded<Vec<ModuleTypes>> = Guarded::new(Vec::new());
 
 pub(crate) fn take_declaration_files() -> Vec<DeclarationFile> {
     std::mem::take(&mut *EMITTED_FILES.lock())
+}
+
+pub(crate) fn take_described_modules() -> BTreeMap<Vec<u8>, DescribedModule> {
+    std::mem::take(&mut *DESCRIBED_MODULES.lock())
 }
 
 pub(crate) fn take_module_types() -> Vec<ModuleTypes> {
@@ -45,6 +65,7 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
         loaders,
         entry_points,
         sources,
+        declared_exports,
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
     let mut script_kinds: Vec<(Vec<u8>, ScriptKind)> = Vec::new();
@@ -79,13 +100,37 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
         conditions,
     });
 
-    let emitted: Guarded<BTreeMap<Vec<u8>, Vec<u8>>> = Guarded::new(BTreeMap::new());
+    let emitted: Guarded<BTreeMap<Vec<u8>, Emitted>> = Guarded::new(BTreeMap::new());
+    let described: Guarded<BTreeMap<Vec<u8>, DescribedModule>> = Guarded::new(BTreeMap::new());
+    let exports: Guarded<Vec<DeclaredExports>> = Guarded::new(Vec::new());
     // A task of the checker can run again: the last time counts.
     let module_types = NotedModuleTypes::default();
     let emit = |checker: &mut Checker<'_, '_>, file: FileId| {
         module_types.note(checker, file);
-        let text = checker.emit_declaration_file(file);
-        let source = checker.p.files.module(file).file_name();
+        // A declaration file of the project is written as it is, for the files that import it.
+        let text = match checker.emit_declaration_file(file) {
+            Some(text) => Some((text, false)),
+            None => checker.file_text(file).map(|text| (text.to_vec(), true)),
+        };
+        let text = text.map(|(text, is_source)| Emitted {
+            imports: bundler_targets(resolve_imports(checker, file, &text)),
+            text,
+            is_source,
+        });
+        if let Some(emitted) = &text {
+            describe_modules(checker, &emitted.imports, &described);
+        }
+        let source = checker.file_path(file);
+        let native = bundler_path(source);
+        if text.is_some() && entry_paths.contains(&native) {
+            let names = checker.declared_value_exports(file);
+            let mut exports = exports.lock();
+            exports.retain(|known| *known.entry_point != native[..]);
+            exports.push(DeclaredExports {
+                entry_point: native.into_boxed_slice(),
+                names: names.into_iter().map(Vec::into_boxed_slice).collect(),
+            });
+        }
         let mut emitted = emitted.lock();
         match text {
             Some(text) => emitted.insert(source.to_vec(), text),
@@ -129,19 +174,63 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
     let emitted = std::mem::take(&mut *emitted.lock());
     let mut module_types = module_types.take();
     for module in &mut module_types {
-        if let Some(text) = emitted.get(&module.path[..]) {
-            module.emitted_declarations = text[..].into();
+        if let Some(emitted) = emitted.get(&module.path[..]).filter(|it| !it.is_source) {
+            module.emitted_declarations = emitted.text[..].into();
         }
     }
     *MODULE_TYPES.lock() = module_types;
+    *DESCRIBED_MODULES.lock() = std::mem::take(&mut *described.lock());
+    *declared_exports = std::mem::take(&mut *exports.lock());
     *EMITTED_FILES.lock() = emitted
         .into_iter()
-        .map(|(source, text)| DeclarationFile {
+        .map(|(source, emitted)| DeclarationFile {
             source: bundler_path(&source),
-            text,
+            text: emitted.text,
+            imports: emitted.imports,
+            is_source: emitted.is_source,
         })
         .collect();
     true
+}
+
+struct Emitted {
+    text: Vec<u8>,
+    imports: Vec<Import>,
+    is_source: bool,
+}
+
+/// The checker spells a path its own way, and the build knows the file by the path the bundler read it at.
+fn bundler_targets(mut imports: Vec<Import>) -> Vec<Import> {
+    for import in &mut imports {
+        match &mut import.target {
+            Target::Source(source) | Target::Ambient(source) => *source = bundler_path(source),
+            Target::Described { source, .. } => *source = bundler_path(source),
+            Target::Package(_) | Target::Unresolved => {}
+        }
+    }
+    imports
+}
+
+/// Writes the declaration file of each imported module that has none of its own, such as a JSON file. Any number
+/// of files import the same module, and the text is the same whichever of them describes it.
+fn describe_modules(
+    checker: &mut Checker<'_, '_>,
+    imports: &[Import],
+    described: &Guarded<BTreeMap<Vec<u8>, DescribedModule>>,
+) {
+    for import in imports {
+        let Target::Described { source, module } = &import.target else {
+            continue;
+        };
+        if described.lock().contains_key(source) {
+            continue;
+        }
+        let text = checker.describe_module(*module);
+        // What the description names, it names from the file that declares the module.
+        let imports = bundler_targets(resolve_imports(checker, module.file, &text));
+        let module = DescribedModule { text, imports };
+        described.lock().insert(source.clone(), module);
+    }
 }
 
 pub(super) fn bundler_path(path: &[u8]) -> Vec<u8> {

@@ -1295,6 +1295,16 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// For the check to fill, if it emits declaration files.
+    pub declared_exports: &'i mut Vec<DeclaredExports>,
+}
+
+/// The names that `import` gets from the declaration file of an entry point. The linker names them in its output
+/// where the entry point's own exports are only known at run time.
+pub struct DeclaredExports {
+    /// One of `TypeChecked::entry_points`.
+    pub entry_point: Box<[u8]>,
+    pub names: Vec<Box<[u8]>>,
 }
 
 /// `BundleOptions::type_check`. Errors are added to `log`, or reported in another way. Returns

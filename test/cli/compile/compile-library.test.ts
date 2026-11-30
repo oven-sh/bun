@@ -97,6 +97,8 @@ const conditions = (stem: string) => ({
   default: `./${stem}.js`,
 });
 const untypedConditions = (stem: string) => ({ types: `./${stem}.d.ts`, default: `./${stem}.js` });
+const NO_TYPED_FILES_WITHOUT_ESM =
+  "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --format other than esm yet\n";
 const NO_TYPED_FILES_WITHOUT_BUNDLING =
   "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --no-bundle yet\n";
 
@@ -345,6 +347,116 @@ describe.concurrent("bun compile --library", () => {
     expect(written.main).toBe("./index.js");
   });
 
+  test("the declaration files name the files they import, and the package has every one of them", async () => {
+    using dir = tempDir("library-declaration-imports", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `/// <reference path="./globals.d.ts" preserve="true" />
+import type { Options } from "./options";
+import data from "./data.json";
+import "./style.css";
+export { make } from "./make";
+export type { Options };
+export type Data = typeof data;
+export const name: string = data.name;
+export const size: GlobalSize = 1;
+`,
+      "src/css.d.ts": `declare module "*.css";
+`,
+      // A declaration file that the project wrote by hand, which imports another one.
+      "src/options.d.ts": `import type { Unit } from "./unit";
+export interface Options { unit: Unit }
+`,
+      "src/unit.d.ts": `export type Unit = "cm" | "in";
+`,
+      "src/globals.d.ts": `declare type GlobalSize = number;
+`,
+      "src/make.ts": `import type { Options } from "./options";
+export function make(options: Options): string {
+  return options.unit;
+}
+`,
+      "src/data.json": JSON.stringify({ name: "shapes" }),
+      "src/style.css": "a { color: red }\n",
+    });
+    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const dist = join(String(dir), "dist");
+    expect(filesIn(dist)).toEqual([
+      "data.json.d.cts",
+      "globals.d.ts",
+      "index.aot.ts",
+      "index.css",
+      "index.d.ts",
+      "index.js",
+      "make.d.ts",
+      "options.d.ts",
+      "package.json",
+      "style.css.d.cts",
+      "unit.d.ts",
+    ]);
+    const read = (name: string) => readFileSync(join(dist, name), "utf8");
+    // A reference names a declaration file; an import names the JavaScript file beside one.
+    expect(read("index.d.ts")).toBe(`/// <reference path="./globals.d.ts" preserve="true" />
+import type { Options } from "./options.js";
+import data from "./data.json.cjs";
+import "./style.css.cjs";
+export { make } from "./make.js";
+export type { Options };
+export type Data = typeof data;
+export declare const name: string;
+export declare const size: GlobalSize;
+`);
+    expect(read("options.d.ts")).toBe(`import type { Unit } from "./unit.js";
+export interface Options { unit: Unit }
+`);
+    expect(read("data.json.d.cts")).toBe(`declare const value: {
+    name: string;
+};
+export = value;
+`);
+    expect(json(join(dist, "package.json")).files).toContain("data.json.d.cts");
+  });
+
+  test("a declaration file that nothing imports is left out", async () => {
+    using dir = tempDir("library-declaration-unused", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export const size: number = 1;
+`,
+      "src/unused.d.ts": `export type Unused = number;
+`,
+    });
+    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(filesIn(join(String(dir), "dist"))).toEqual(["index.aot.ts", "index.d.ts", "index.js", "package.json"]);
+  });
+
+  test("--format=cjs: the JavaScript names the exports that only the declaration file knows", async () => {
+    using dir = tempDir("library-commonjs-export-names", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, module: "commonjs", moduleResolution: "bundler" },
+      }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      // `module.exports = twice` leaves `factor` where nothing in the JavaScript names it.
+      "src/index.ts": `function twice(n: number): number {
+  return n * 2;
+}
+namespace twice {
+  export const factor = 2;
+}
+export = twice;
+`,
+    });
+    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/index.ts");
+    expect(built.stderr).toBe(NO_TYPED_FILES_WITHOUT_ESM);
+    expect(built.exitCode).toBe(0);
+    const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
+    expect(javascript).toEndWith(
+      `module.exports = twice;\n// Annotate the CommonJS export names for ESM import in node:\n0 && (exports.factor = null);\n`,
+    );
+  });
+
   test("a source outside the root directory has no place for its declaration file", async () => {
     using dir = tempDir("library-outside-the-root", {
       "tsconfig.json": tsconfig,
@@ -365,6 +477,24 @@ describe.concurrent("bun compile --library", () => {
       "./package.json": "./package.json",
     });
     expect(existsSync(join(String(dir), "dist/shared/value.d.ts"))).toBe(true);
+  });
+
+  test("a hand-written .d.ts beside a source of the same name has nowhere to go", async () => {
+    using dir = tempDir("library-two-in-one-place", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `/// <reference path="./shapes.d.ts" preserve="true" />
+import { area } from "./shapes";
+export const size: Shape = area(2);
+`,
+      "src/shapes.ts": `export function area(n: number): number {\n  return n * n;\n}\n`,
+      "src/shapes.d.ts": `declare type Shape = number;\n`,
+    });
+    const refused = await bun(String(dir), "compile", "--library", "src/index.ts");
+    expect(refused.stderr).toBe(
+      `error: cannot write the declaration file shapes.d.ts for both ${join(String(dir), "src/shapes.d.ts")} and ${join(String(dir), "src/shapes.ts")}. Rename one of them\n`,
+    );
+    expect(refused.exitCode).toBe(1);
   });
 
   test("dependencies and peerDependencies stay imports, devDependencies are bundled", async () => {
@@ -536,6 +666,7 @@ describe.concurrent("bun compile --library", () => {
     [["--aot"], () => "error: --library cannot be used with --aot\n"],
     [["--trim"], () => "error: --library cannot be used with --trim\n"],
     [["--format=iife"], () => "error: --library only supports --format=esm and --format=cjs\n"],
+    [["--format=cjs", "--no-bundle"], () => "error: --library cannot write --format=cjs without bundling\n"],
     [
       ["--target=bun-linux-x64"],
       () => "error: --library only supports --target=bun, --target=node and --target=browser\n",

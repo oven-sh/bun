@@ -203,6 +203,7 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
+                declared_exports: &mut Vec::new(),
             };
             if !type_check(checked, log_ref) {
                 log_ref.print(Output::error_writer())?;
@@ -771,6 +772,7 @@ impl BuildCommand {
         if ctx.bundler_options.dts {
             if let Err(error) = super::compile_command::add_declaration_files(
                 crate::cli::check_command::take_declaration_files(),
+                crate::cli::check_command::take_described_modules(),
                 src_root_dir,
                 !ctx.bundler_options.transform_only,
                 &mut output_files,

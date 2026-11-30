@@ -38,6 +38,9 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 
 mod commonjs;
+mod publish;
+
+pub use publish::DeclaredImport;
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -794,6 +797,22 @@ impl<'p, 's> Checker<'p, 's> {
         self.transform_declarations(file, true)
     }
 
+    /// The `path` of the reference to `target` in the declaration file of `file`.
+    fn emitted_reference_path(&self, file: FileId, target: FileId) -> Vec<u8> {
+        let files = self.files();
+        let decl_file_name = match files.module(target).facts.kind {
+            FileKind::Declaration => files.module(target).file_name().to_vec(),
+            _ => files.declaration_file_path(target),
+        };
+        let output_file_path = files.declaration_file_path(file);
+        // `GetRelativePathToDirectoryOrUrl`
+        get_relative_path_from_directory(
+            parent_directory(&output_file_path),
+            &decl_file_name,
+            files.is_case_sensitive,
+        )
+    }
+
     fn transform_declarations(&mut self, file: FileId, writes: bool) -> Option<Vec<u8>> {
         let files = self.files();
         let module = files.module(file);
@@ -928,8 +947,8 @@ pub(super) struct EmitResolverLinks {
     /// the duration of one symbol chain lookup from there. An entry without a symbol was created by
     /// `instantiateSymbol`.
     fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
-    /// `specifierCache`
-    specifiers: FxHashMap<(Sym, FileId, ResolutionMode), Vec<u8>>,
+    /// `specifierCache`, and the file that the specifier was generated for.
+    specifiers: FxHashMap<(Sym, FileId, ResolutionMode), (Vec<u8>, Option<FileId>)>,
 }
 
 /// `symbolTableAliasCache`. Unlike `EmitResolverLinks`, it's the same for every file.
@@ -3034,18 +3053,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     let Some(file) = files.source_file_from_reference(self.file(), &name) else {
                         continue;
                     };
-                    let decl_file_name = match files.module(file).facts.kind {
-                        FileKind::Declaration => files.module(file).file_name().to_vec(),
-                        _ => files.declaration_file_path(file),
-                    };
-                    let output_file_path = files.declaration_file_path(self.file());
-                    let output_file_path = parent_directory(&output_file_path);
-                    // `GetRelativePathToDirectoryOrUrl`
-                    name = get_relative_path_from_directory(
-                        output_file_path,
-                        &decl_file_name,
-                        files.is_case_sensitive,
-                    );
+                    name = self.c.emitted_reference_path(self.file(), file);
                 }
                 let mode: &[u8] = match mode {
                     ResolutionMode::None => b"",
@@ -6991,7 +6999,7 @@ impl<'p, 's> Checker<'p, 's> {
                 .specifiers
                 .get(&(symbol, importing, resolution_mode))
         {
-            return known.clone();
+            return known.0.clone();
         }
         let decls = self.decls_of(symbol);
         // `isAmbientModuleSymbolName(symbol.Name)`
@@ -7019,21 +7027,23 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => {}
             }
         }
-        let specifier = match (ambient_name, specifier, target) {
+        let (specifier, target) = match (ambient_name, specifier, target) {
             // Without a file, `StripQuotes(symbol.Name)`.
-            (Some(name), _, None) => self.atoms().bytes(name).to_vec(),
-            (_, Some(name), _) => name,
+            (Some(name), _, None) => (self.atoms().bytes(name).to_vec(), None),
+            (_, Some(name), _) => (name, None),
             (_, None, target) => match target.or_else(|| self.source_file_of_module(symbol)) {
                 Some(target) => {
                     let prefers_js = resolution_mode == ResolutionMode::Import;
-                    self.get_module_specifiers(target, importing, mode, prefers_js)
+                    let specifier = self.get_module_specifiers(target, importing, mode, prefers_js);
+                    (specifier, Some(target))
                 }
-                None => Vec::new(),
+                None => (Vec::new(), None),
             },
         };
-        self.emit_resolver_links
-            .specifiers
-            .insert((symbol, importing, resolution_mode), specifier.clone());
+        self.emit_resolver_links.specifiers.insert(
+            (symbol, importing, resolution_mode),
+            (specifier.clone(), target),
+        );
         specifier
     }
 

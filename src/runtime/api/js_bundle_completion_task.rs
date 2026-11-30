@@ -269,6 +269,7 @@ impl JSBundleCompletionTask {
         bun_removable_features::removable_body!(Check, Abort, {
             use crate::cli::{check_command, compile_command};
             let emitted = check_command::take_declaration_files();
+            let described = check_command::take_described_modules();
             let Ok(build) = &mut self.result else {
                 drop(check_command::take_module_types());
                 return;
@@ -277,6 +278,7 @@ impl JSBundleCompletionTask {
             let config = &self.config;
             if let Err(error) = compile_command::add_declaration_files(
                 emitted,
+                described,
                 &config.rootdir.list,
                 true,
                 output_files,

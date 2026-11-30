@@ -28,6 +28,7 @@ pub struct Graph<'a> {
     pub entry_points: Vec<Index>,
     /// Maps entry point source indices to their original specifiers (for virtual entries resolved by plugins)
     pub(crate) entry_point_original_names: IndexStringMap,
+    pub(crate) declared_exports: Vec<options::DeclaredExports>,
     /// Every source index has an associated InputFile
     pub input_files: MultiArrayList<InputFile<'a>>,
     /// Every source index has an associated Ast
@@ -184,6 +185,7 @@ impl<'a> Graph<'a> {
             heap,
             entry_points: Vec::new(),
             entry_point_original_names: IndexStringMap::default(),
+            declared_exports: Vec::new(),
             input_files: MultiArrayList::default(),
             ast: MultiArrayList::default(),
             pending_items: 0,

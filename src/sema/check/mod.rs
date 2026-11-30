@@ -108,6 +108,7 @@ use crate::util::{FxHashMap, List};
 use aot::DiagnosticClass;
 use bun_threading::Guarded;
 use errors_aliases::SpecifierSite;
+pub use errors_declaration_emit::DeclaredImport;
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_type_nodes::array_element_type_node;
 use errors_type_nodes::has_parse_diagnostics;

@@ -437,7 +437,7 @@ mod windows_impl {
 
 /// Reports a finished write to its promise.
 pub(super) fn settle(
-    promise: &mut JSPromise,
+    promise: &JSPromise,
     global_this: &JSGlobalObject,
     count: Result<SizeType, Box<SystemError>>,
 ) -> jsc::JsResult<()> {

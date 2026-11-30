@@ -78,7 +78,7 @@ impl Caller<'_, '_> {
         &mut self,
         manager: &mut PackageManager,
         task_id: Task::Id,
-        dependency_id: DependencyID,
+        subject: Task::Subject,
         name: &[u8],
         resolution: &bun_install::Resolution,
         err: crate::Error,
@@ -89,8 +89,7 @@ impl Caller<'_, '_> {
         let is_required = if err.note_if_out_of_memory() {
             true
         } else if self.is_linker() {
-            let package_id = manager.lockfile.buffers.resolutions[dependency_id as usize];
-            manager.is_package_required(dependency_id, package_id)
+            manager.is_package_required(subject.dependency(), subject.package(&manager.lockfile))
         } else {
             manager.is_network_task_required(task_id)
         };
@@ -676,7 +675,7 @@ pub(crate) fn run_tasks(
                     let Some(is_required) = caller.dispatch_tarball_error(
                         manager,
                         task.task_id,
-                        extract.dependency_id,
+                        extract.subject,
                         extract.name.slice(),
                         &extract.resolution,
                         err,
@@ -701,7 +700,7 @@ pub(crate) fn run_tasks(
                         manager,
                         task.task_id,
                         extract.name.slice(),
-                        Some(extract.dependency_id),
+                        Some(extract.subject),
                         is_required,
                     );
 
@@ -715,7 +714,7 @@ pub(crate) fn run_tasks(
                     let Some(is_required) = caller.dispatch_tarball_error(
                         manager,
                         task.task_id,
-                        extract.dependency_id,
+                        extract.subject,
                         extract.name.slice(),
                         &extract.resolution,
                         match metadata.status_code() {
@@ -759,7 +758,7 @@ pub(crate) fn run_tasks(
                         manager,
                         task.task_id,
                         extract.name.slice(),
-                        Some(extract.dependency_id),
+                        Some(extract.subject),
                         // The manifest just listed this version, so an error status for its tarball
                         // counts as no response. It says nothing about the package's other
                         // versions.
@@ -876,8 +875,8 @@ pub(crate) fn run_tasks(
                 source,
                 data,
             } => {
-                let dependency_id = tarball.dependency_id;
-                let mut package_id = manager.lockfile.buffers.resolutions[dependency_id as usize];
+                let subject = tarball.subject;
+                let mut package_id = subject.package(&manager.lockfile);
                 let alias = tarball.name.slice();
                 let resolution = &tarball.resolution;
 
@@ -892,13 +891,7 @@ pub(crate) fn run_tasks(
                     };
                     // A linker's task for a local tarball is not in the map, so it gets no mark.
                     let Some(is_required) = caller.dispatch_tarball_error(
-                        manager,
-                        task.id,
-                        dependency_id,
-                        alias,
-                        resolution,
-                        err,
-                        fail_url,
+                        manager, task.id, subject, alias, resolution, err, fail_url,
                     ) else {
                         continue;
                     };
@@ -910,7 +903,7 @@ pub(crate) fn run_tasks(
                         err.name(),
                         bun_core::fmt::for_terminal(bstr::BStr::new(alias)),
                     );
-                    fail_update_requests(manager, task.id, alias, Some(dependency_id), false);
+                    fail_update_requests(manager, task.id, alias, Some(subject), false);
 
                     // Resolve phase: drain the
                     // `task_queue` entry too so a later install-phase
@@ -926,10 +919,7 @@ pub(crate) fn run_tasks(
                 if let Caller::HoistedLinker(installer) = &mut caller {
                     installer.fix_cached_lockfile_package_slices();
                     installer.install_enqueued_packages_after_extraction(
-                        task.id,
-                        dependency_id,
-                        data,
-                        log_level,
+                        task.id, subject, data, log_level,
                     );
                 } else if let Caller::IsolatedLinker(installer) = &mut caller {
                     installer.on_package_extracted(task.id, data);
@@ -1067,7 +1057,10 @@ pub(crate) fn run_tasks(
                             manager,
                             checkout_id,
                             repo_fd,
-                            dep_id,
+                            Task::Subject::Package {
+                                id: package_id,
+                                reached_by: dep_id,
+                            },
                             dep_name_handle,
                             &res,
                             resolved,
@@ -1173,7 +1166,7 @@ pub(crate) fn run_tasks(
 
                     installer.install_enqueued_packages_after_extraction(
                         task.id,
-                        git_checkout.dependency_id,
+                        git_checkout.subject,
                         data,
                         log_level,
                     );
@@ -1488,7 +1481,7 @@ pub(crate) fn fail_update_requests(
     this: &mut PackageManager,
     task_id: Task::Id,
     package_name: &[u8],
-    tarball_dependency_id: Option<DependencyID>,
+    tarball: Option<Task::Subject>,
     unanswered: bool,
 ) {
     if this.subcommand == Subcommand::Remove {
@@ -1504,7 +1497,8 @@ pub(crate) fn fail_update_requests(
     let waiters = this.task_queue.get(&task_id).map_or(&[][..], Vec::as_slice);
     // An npm tarball task has no waiters: the dependencies it was for already resolved to its package.
     // A dependency that is refreshed still has the package of bun.lock, which the task was not for.
-    let package_id = tarball_dependency_id
+    let package_id = tarball
+        .map(Task::Subject::dependency)
         .filter(|&id| !lockfile.is_refreshing(id))
         .and_then(|id| resolutions.get(id as usize).copied())
         .filter(|&package_id| package_id != INVALID_PACKAGE_ID);
@@ -1581,7 +1575,7 @@ pub fn generate_network_task_for_tarball(
     task_id: Task::Id,
     github_url: Option<&[u8]>,
     is_required: bool,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     package: &Package,
 ) -> Result<Option<Unique<NetworkTask>>, ForTarballError> {
     // Only reached when the tarball is not already extracted in the cache.
@@ -1635,11 +1629,11 @@ pub fn generate_network_task_for_tarball(
         name: stored_string(pkg_name),
         resolution: package.resolution,
         temp_dir,
-        dependency_id,
+        subject,
         skip_verify: false,
         in_trusted_dependencies: this.lockfile.in_trusted_dependencies(pkg_name),
         integrity: package.meta.integrity,
-        stays_unpinned: package.meta.id != bun_install::invalid_package_id && !this.pins_tarballs(),
+        stays_unpinned: subject.stays_unpinned(this),
         url: stored_string(url),
         // Copied here: extract workers must not read lockfile buffers.
         github_resolved: if package.resolution.tag == bun_install::ResolutionTag::Github

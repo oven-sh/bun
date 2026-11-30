@@ -2409,7 +2409,7 @@ mod _async_tasks {
             self.note_written();
             let success = (*self.result.get_mut()).is_ok();
             let promise_value = self.promise.value();
-            let promise = self.promise.get();
+            let promise = promise_value.as_promise().unwrap();
             let result = match core::mem::replace(self.result.get_mut(), Ok(())) {
                 Err(err) => match err.to_js_with_async_stack(global_object, promise) {
                     Ok(v) => v,
@@ -2424,13 +2424,11 @@ mod _async_tasks {
 
             let _dispatch = self.tracker.dispatch(global_object);
 
-            // Raw: the drop releases the `Strong` this was borrowed from before the resolve/reject.
-            let promise: *mut bun_jsc::JSPromise = promise;
             drop(self);
             if success {
-                bun_jsc::JSPromise::opaque_mut(promise).resolve(global_object, result)?;
+                promise.resolve(global_object, result)?;
             } else {
-                bun_jsc::JSPromise::opaque_mut(promise).reject(global_object, Ok(result))?;
+                promise.reject(global_object, Ok(result))?;
             }
             Ok(())
         }
@@ -4368,7 +4366,7 @@ pub(crate) mod args {
                     Some(-1),
                     Some(bun_jsc::MAX_SAFE_INTEGER),
                 )?
-            } else if let Some(position) = bun_jsc::JSBigInt::from_js(position_value) {
+            } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
                 // const maxPosition = 2n ** 63n - 1n - BigInt(length)
                 let max_position = i64::MAX - length_int;
                 if position.order(-1i64) == core::cmp::Ordering::Less
@@ -7048,19 +7046,16 @@ impl NodeFS {
         };
         let mut heap_buffer: Vec<u8> = Vec::new();
         let pre_stat_max = args.max_size.map_or(usize::MAX, |v| v as usize);
-        let mut pre_stat_buf = match &mut scratch {
-            Some(scratch) => {
-                let scratch = scratch.as_mut_slice();
-                let len = scratch.len().min(pre_stat_max);
-                BorrowedBuf::from(&mut scratch[..len])
-            }
+        let pre_stat_buf = match &mut scratch {
+            Some(scratch) => scratch.empty_buffer(),
             None => {
                 let _ = heap_buffer.try_reserve_exact(256 * 1024);
-                let spare = heap_buffer.spare_capacity_mut();
-                let len = spare.len().min(pre_stat_max);
-                BorrowedBuf::from(&mut spare[..len])
+                &mut heap_buffer
             }
         };
+        let spare = pre_stat_buf.spare_capacity_mut();
+        let len = spare.len().min(pre_stat_max);
+        let mut pre_stat_buf = BorrowedBuf::from(&mut spare[..len]);
         while pre_stat_buf.len() < pre_stat_buf.capacity() {
             if read_descriptor(file.fd(), pre_stat_buf.unfilled())? == 0 {
                 did_succeed = true;

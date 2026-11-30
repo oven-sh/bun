@@ -14,7 +14,8 @@ use crate::npm;
 use crate::package_manager::INBOX;
 use crate::package_manager::directories::TemporaryDirectory;
 use crate::{
-    DependencyID, ExtractData, ExtractTarball, NetworkTask, PackageManager, PatchTask, Resolution,
+    DependencyID, ExtractData, ExtractTarball, Lockfile, NetworkTask, PackageID, PackageManager,
+    PatchTask, Resolution,
 };
 
 pub struct Task {
@@ -54,12 +55,19 @@ impl Id {
         self.0
     }
 
-    pub(crate) fn for_npm_package(package_name: &[u8], package_version: semver::Version) -> Id {
+    pub(crate) fn for_npm_package(package_name: &[u8], version: semver::Version) -> Id {
         let mut hasher = Wyhash11::init(0);
         hasher.update(b"npm-package:");
         hasher.update(package_name);
         hasher.update(b"@");
-        hasher.update(bun_core::bytes_of(&package_version));
+        // Not the bytes of `version`: the offset of a long tag moves when the lockfile is cleaned.
+        hasher.update(bun_core::bytes_of(&[
+            version.major,
+            version.minor,
+            version.patch,
+            version.tag.pre.hash,
+            version.tag.build.hash,
+        ]));
         Id(hasher.final_())
     }
 
@@ -417,9 +425,38 @@ pub(crate) struct GitCommitRequest {
     pub(crate) committish: StringOrTinyString,
 }
 
+/// What a fetch is for.
+#[derive(Clone, Copy)]
+pub enum Subject {
+    /// A URL, a file or a repository. What arrives becomes the package of the dependency.
+    Dependency(DependencyID),
+    /// A package that the lockfile has, and one dependency that reaches it.
+    Package {
+        id: PackageID,
+        reached_by: DependencyID,
+    },
+}
+
+impl Subject {
+    pub(crate) fn dependency(self) -> DependencyID {
+        match self {
+            Subject::Dependency(id) | Subject::Package { reached_by: id, .. } => id,
+        }
+    }
+
+    /// What the dependency resolves to now. For a peer in the isolated linker, not always `id`.
+    pub(crate) fn package(self, lockfile: &Lockfile) -> PackageID {
+        lockfile.buffers.resolutions[self.dependency() as usize]
+    }
+
+    pub(crate) fn stays_unpinned(self, manager: &PackageManager) -> bool {
+        matches!(self, Subject::Package { .. }) && !manager.pins_tarballs()
+    }
+}
+
 pub(crate) struct GitCheckoutRequest {
     pub(crate) repo_dir: Fd,
-    pub(crate) dependency_id: DependencyID,
+    pub(crate) subject: Subject,
     pub(crate) name: StringOrTinyString,
     pub(crate) url: StringOrTinyString,
     pub(crate) resolved: StringOrTinyString,

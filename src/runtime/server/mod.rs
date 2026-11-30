@@ -235,7 +235,7 @@ pub(crate) struct NewServer<const SSL: bool, const DEBUG: bool> {
     // LIFETIMES.tsv = STATIC → `&'static VirtualMachine`. `BackRef` for safe
     // `Deref` while keeping the struct `'static` (process-lifetime VM).
     pub(crate) vm: bun_ptr::BackRef<jsc::VirtualMachine>,
-    pub global_this: *const jsc::JSGlobalObject,
+    global_this: jsc::GlobalRef,
     /// Packed tagged-pointer wire-format `AnyServer` for this
     /// server (`u49` heap addr | `u15` variant tag), computed once in
     /// [`Self::init`]. The C++ `node:http` request path needs it on every
@@ -447,13 +447,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     // ── raw-field accessors ──────────────────────────────────────────────────
 
-    /// `global_this` is a STATIC backref (LIFETIMES.tsv) set in `init()`;
-    /// non-null and outlives the server. S008: `JSGlobalObject` is an
-    /// `opaque_ffi!` ZST, so the `*const → &` deref is safe via
-    /// `bun_opaque::opaque_deref` (const-asserted ZST/align-1).
     #[inline(always)]
     pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
-        bun_opaque::opaque_deref(self.global_this)
+        &self.global_this
     }
 
     /// `vm` is a STATIC backref (LIFETIMES.tsv) set in `init()` from
@@ -908,7 +904,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                     *body_value =
                         crate::webcore::body::Value::Locked(crate::webcore::body::PendingValue {
                             task: Some(core::ptr::NonNull::new(ctx).unwrap().cast::<c_void>()),
-                            global: std::ptr::from_ref(global),
                             on_start_buffering: Some(
                                 ServerRequestContext::<SSL, DEBUG>::on_start_buffering_callback,
                             ),
@@ -921,7 +916,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
                                 AnyRequestContext::init(ctx),
                             ),
-                            ..Default::default()
+                            ..crate::webcore::body::PendingValue::new(global)
                         });
                 }
                 ctx_ref.flags.set_is_waiting_for_request_body(true);
@@ -1879,7 +1874,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let mut owner = bun_ptr::AliasableBox::new(Self {
             ref_count: bun_ptr::RefCount::init(),
             open_ref: Cell::new(None),
-            global_this: std::ptr::from_ref(global),
+            global_this: global.into(),
             // Set below, once the server has its final (stable) heap address.
             any_server_packed: 0,
             method_name_cache: [const { core::cell::Cell::new(JSValue::ZERO) }; N_HTTP_METHODS],
@@ -2009,7 +2004,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             // `len` elements; C++ copies paths/callbacks into the returned JS
             // object so the borrows end at return.
             route_list_value = Bun__ServerRouteList__create(
-                self.global_this,
+                self.global_this(),
                 callbacks.as_mut_ptr(),
                 paths.as_mut_ptr(),
                 len,
@@ -3454,8 +3449,7 @@ impl AnyServer {
     }
 
     /// Shared borrow of the per-process `JSGlobalObject`. Routes through
-    /// [`NewServer::global_this`] (same SAFETY contract: never-null backref,
-    /// never moved or freed while any `NewServer` exists).
+    /// [`NewServer::global_this`].
     #[inline]
     pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
         any_server_dispatch!(self, |s| s.global_this())
@@ -3723,41 +3717,39 @@ pub(crate) mod http_server_agent {
 
     use bun_core::StringView;
     use bun_jsc::debugger::DebuggerId;
-    use bun_jsc::http_server_agent::{HTTPServerAgent, InspectorHTTPServerAgent, Route, RouteType};
+    use bun_jsc::http_server_agent::{HTTPServerAgent, Route, RouteType};
 
     /// Assign the server a fresh inspector id and tell the C++ inspector
     /// agent (if attached) that it started, passing its URL and start time.
     pub(crate) fn notify_server_started(this: &HTTPServerAgent, instance: AnyServer) {
-        let Some(agent) = this.agent.get() else {
+        let Some(agent) = this.agent() else {
             return;
         };
+        // SAFETY: nothing below runs JavaScript or the event loop.
+        let agent = unsafe { agent.as_ref() };
         this.next_server_id
             .set(DebuggerId::init(this.next_server_id.get().get() + 1));
         instance.set_inspector_server_id(this.next_server_id.get());
         let url = bun_core::handle_oom(instance.get_url_as_string());
 
-        // SAFETY: `agent` is a non-null C++ InspectorHTTPServerAgent handle
-        // (set via `Bun__HTTPServerAgent__setEnabled`).
-        unsafe {
-            InspectorHTTPServerAgent::notify_server_started(
-                agent.as_ptr(),
-                this.next_server_id.get(),
-                instance.vm().hot_reload_counter.get() as i32,
-                &url,
-                bun_core::time::milli_timestamp() as f64,
-                instance.ptr.cast(),
-            );
-        }
+        agent.notify_server_started(
+            this.next_server_id.get(),
+            instance.vm().hot_reload_counter.get() as i32,
+            &url,
+            bun_core::time::milli_timestamp() as f64,
+            instance.ptr.addr(),
+        );
     }
 
     /// Tell the C++ inspector agent (if attached) that the server stopped,
     /// stamped with the current time.
     pub(crate) fn notify_server_stopped(this: &HTTPServerAgent, server: AnyServer) {
-        let Some(agent) = this.agent.get() else {
+        let Some(agent) = this.agent() else {
             return;
         };
-        InspectorHTTPServerAgent::notify_server_stopped(
-            agent.as_ptr(),
+        // SAFETY: nothing below runs JavaScript or the event loop.
+        let agent = unsafe { agent.as_ref() };
+        agent.notify_server_stopped(
             server.inspector_server_id(),
             bun_core::time::milli_timestamp() as f64,
         );
@@ -3769,9 +3761,11 @@ pub(crate) mod http_server_agent {
         this: &HTTPServerAgent,
         server: AnyServer,
     ) -> Result<(), bun_alloc::AllocError> {
-        let Some(agent) = this.agent.get() else {
+        let Some(agent) = this.agent() else {
             return Ok(());
         };
+        // SAFETY: nothing below runs JavaScript or the event loop.
+        let agent = unsafe { agent.as_ref() };
         let config = server.config();
         let mut routes: Vec<Route<'_>> = Vec::new();
         let mut max_id: u32 = 0;
@@ -3811,8 +3805,7 @@ pub(crate) mod http_server_agent {
             });
         }
 
-        InspectorHTTPServerAgent::notify_server_routes_updated(
-            agent.as_ptr(),
+        agent.notify_server_routes_updated(
             server.inspector_server_id(),
             server.vm().hot_reload_counter.get() as i32,
             &mut routes,
@@ -3858,7 +3851,7 @@ impl<const SSL: bool, const DEBUG: bool> bun_event_loop::Taskable for NewServer<
 
 // ─── ServerAllConnectionsClosedTask ──────────────────────────────────────────
 pub(crate) struct ServerAllConnectionsClosedTask {
-    pub(crate) global_object: *const jsc::JSGlobalObject,
+    pub(crate) global_object: jsc::GlobalRef,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) tracker: jsc::AsyncTaskTracker,
     /// The context of the script that made the server: `stop()`'s promise (and node:http's
@@ -3886,10 +3879,7 @@ impl ServerAllConnectionsClosedTask {
     pub(crate) fn run_from_js_thread(&mut self) -> JsResult<()> {
         httplog!("ServerAllConnectionsClosedTask runFromJSThread");
 
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST handle — safe
-        // `*const → &` via `opaque_deref` (set from the live per-VM global in
-        // `schedule()`; the task is only dispatched on that VM's JS thread).
-        let global_object: &jsc::JSGlobalObject = bun_opaque::opaque_deref(self.global_object);
+        let global_object = &*self.global_object;
         let _dispatch = self.tracker.dispatch(global_object);
 
         self.promise.resolve(global_object, JSValue::UNDEFINED)

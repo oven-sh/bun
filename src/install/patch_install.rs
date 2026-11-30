@@ -344,7 +344,10 @@ impl PatchTask {
                         task_id,
                         None,
                         is_required,
-                        dep_id,
+                        crate::package_manager_task::Subject::Package {
+                            id: pkg_id,
+                            reached_by: dep_id,
+                        },
                         &pkg,
                     ) {
                         // --offline and not cached: already reported / skipped; nothing to patch

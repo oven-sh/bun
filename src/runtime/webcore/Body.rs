@@ -150,10 +150,7 @@ impl Body {
 pub struct PendingValue {
     pub(crate) promise: Option<jsc::Strong>,
     pub(crate) readable: webcore::readable_stream::Strong,
-    // writable: webcore::Sink
-
-    // A raw pointer: `Value::Locked` lives in the heap payload of a Request/Response.
-    pub global: *const JSGlobalObject,
+    pub(crate) global: jsc::GlobalRef,
     pub task: Option<NonNull<c_void>>,
 
     /// runs after the data is available.
@@ -181,20 +178,9 @@ pub struct PendingValue {
 impl PendingValue {
     pub(crate) fn new(global: &JSGlobalObject) -> Self {
         Self {
-            global: std::ptr::from_ref(global),
-            ..Default::default()
-        }
-    }
-}
-
-impl Default for PendingValue {
-    /// Callers using `..Default::default()` must initialize `global`
-    /// explicitly. Null here is the only viable default.
-    fn default() -> Self {
-        Self {
             promise: None,
             readable: webcore::readable_stream::Strong::default(),
-            global: core::ptr::null(),
+            global: global.into(),
             task: None,
             on_receive_value: None,
             on_start_buffering: None,
@@ -205,9 +191,7 @@ impl Default for PendingValue {
             action: Action::None,
         }
     }
-}
 
-impl PendingValue {
     /// Once `readable` is set the live handle is `NewSource.producer`; these
     /// hooks go stale when the producer (e.g. `FetchTasklet`) is freed.
     fn detach_producer(&mut self) {
@@ -230,7 +214,7 @@ impl PendingValue {
         let source = bun_ptr::RefPtr::new(webcore::byte_stream::Source {
             context: ByteStream::from_drain_result(drain_result),
             producer: core::cell::Cell::new(self.producer),
-            global_this: core::cell::Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
+            global_this: core::cell::Cell::new(Some(cx.global().into())),
             ..Default::default()
         });
         webcore::byte_stream::Source::wrap(source, cx)
@@ -239,16 +223,6 @@ impl PendingValue {
     /// `.text()` and friends, `Bun.write`, or a server's render-wait already reads this body.
     pub(crate) fn has_consumer(&self) -> bool {
         self.promise.is_some() || !self.action.is_none() || self.on_receive_value.is_some()
-    }
-
-    /// Safe `&JSGlobalObject` accessor for the JSC_BORROW `global` back-pointer.
-    #[inline]
-    pub(crate) fn global(&self) -> &JSGlobalObject {
-        // S008: `JSGlobalObject` is an `opaque_ffi!` ZST handle, so the
-        // `*const → &` deref is safe via `bun_opaque::opaque_deref`
-        // (const-asserted ZST/align-1; panics on the impossible null —
-        // `self.global` is set from a live `&JSGlobalObject` at construction).
-        bun_opaque::opaque_deref(self.global)
     }
 
     /// For Http Client requests
@@ -309,10 +283,9 @@ impl PendingValue {
     }
 
     fn to_any_blob_allow_promise(&mut self) -> Option<AnyBlob> {
-        let global = self.global();
         let mut stream = self.readable.get()?;
 
-        if let Some(blob) = stream.to_any_blob(global) {
+        if let Some(blob) = stream.to_any_blob(&self.global) {
             self.readable = Default::default();
             return Some(blob);
         }
@@ -934,7 +907,8 @@ impl Value {
             }
 
             if let Some(root) = locked.promise.take() {
-                let promise = root.get().as_any_promise().unwrap();
+                let promise = root.get();
+                let promise = promise.as_any_promise().unwrap();
 
                 match &mut locked.action {
                     // These ones must use promise.wrap() to handle exceptions thrown while calling .toJS() on the value.
@@ -1032,7 +1006,7 @@ impl Value {
                 new_blob
             }
             // A zero-length body is spent by a read like any other (`use_as_any_blob` agrees).
-            // `Blob::default()` leaves `global_this` null which matches the
+            // `Blob::default()` leaves `global_this` `None` which matches the
             // don't-care contract here.
             Value::Empty => {
                 *self = Value::Used;

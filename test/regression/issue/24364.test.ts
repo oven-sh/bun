@@ -5,8 +5,10 @@ import { dirname, join } from "node:path";
 import { tsc } from "../../cli/check/differential";
 
 // Nothing comes from npm: an install fails while npm lists a new version and does not serve its tarball yet.
-// `tsc` is the TypeScript 7 of test/package.json, a native executable. Not every platform has one.
-test.skipIf(!tsc)("react-tailwind template passes tsc --noEmit", async () => {
+test("react-tailwind template passes tsc --noEmit", async () => {
+  // `tsc` is the native TypeScript 7 of test/package.json. A skip without it would hide a broken install of test/.
+  if (!tsc) throw new Error("test/node_modules has no TypeScript 7 executable for this platform");
+
   // Read template files from source
   // `src/cli` is a committed symlink → `runtime/cli`; Windows git agents
   // (no SeCreateSymbolicLinkPrivilege / core.symlinks=false) write a
@@ -43,7 +45,7 @@ export { plugin as default, isWindows };
   );
 
   await using proc = Bun.spawn({
-    cmd: [tsc!, "--noEmit"],
+    cmd: [tsc, "--noEmit"],
     cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",

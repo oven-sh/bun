@@ -753,9 +753,6 @@ impl VMHolder {
         // the signal may prove non-fatal, and latching here would no-op the real exit's persist.
         // https://github.com/nodejs/node/blob/main/src/env.cc (AtExit(FlushCompileCache))
         crate::node_compile_cache::persist_now();
-        if signal_ends_process {
-            vm.finish_writes();
-        }
         // Written once, and writing it ends the recording: only before a signal that is sure to end the process, not
         // one a program sends itself along the way (SIGTSTP on Ctrl-Z, SIGWINCH, one that is being ignored, ...).
         if signal_ends_process && vm.is_main_thread() {
@@ -2052,26 +2049,6 @@ impl VirtualMachine {
         }
     }
 
-    fn run_deferred_tasks(&self) {
-        if !self.is_inside_deferred_task_queue.get() {
-            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
-            self.event_loop().deferred_tasks.run();
-        }
-    }
-
-    /// Completes in-flight writes on Windows, for a thread whose loop will not run another iteration.
-    pub fn finish_writes(&self) {
-        #[cfg(windows)]
-        {
-            self.run_deferred_tasks();
-            let port = self.uws_loop().port();
-            // A worker keeps waiting while the writes make progress. The main thread waits once.
-            while port.wait_for_pending_writes() == bun_iocp::WriteProgress::Partial
-                && !self.is_main_thread()
-            {}
-        }
-    }
-
     pub fn on_exit(&self) {
         // Decide once whether the exit sequence may run script. It can be
         // entered with an exception pending: `process.exit()` from inside a
@@ -2100,11 +2077,13 @@ impl VirtualMachine {
         ExitHandler::dispatch_on_exit(self);
 
         // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
-        self.run_deferred_tasks();
+        if !self.is_inside_deferred_task_queue.get() {
+            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
+            self.event_loop().deferred_tasks.run();
+        }
 
         // The loop won't tick again, so flush now.
         uws::Loop::get().flush_pending_writes();
-        self.finish_writes();
 
         self.is_shutting_down.set(true);
 
@@ -4197,7 +4176,6 @@ impl VirtualMachine {
         // node's child does via AtExit(FlushCompileCache) on every restart.
         crate::node_compile_cache::persist_now();
         bun_core::Output::flush();
-        self.finish_writes();
         bun_removable_features::removable_body!(HotReload, Abort, {
             bun_core::reload_process(should_clear_terminal, may_return);
         });

@@ -3,7 +3,6 @@ use core::convert::Infallible;
 use bun_core::env_var::feature_flag;
 use bun_core::vec::append_with;
 use bun_core::{ZStr, strings};
-use bun_iocp::PendingWrite;
 use bun_jsc::job::{CancelTokens, OwnedJob, Running};
 use bun_jsc::{JSPromiseStrong, JSValue, Job, JsResult, JsThread, SystemError};
 use bun_ptr::RefPtr;
@@ -18,7 +17,6 @@ use crate::webcore::blob::{MAX_SIZE, SizeType, Store};
 pub(crate) struct CopyFile {
     source: Target,
     destination: Target,
-    pending_write: Option<PendingWrite>,
     max_length: SizeType,
     mkdirp_if_not_exists: bool,
     destination_mode: Option<Mode>,
@@ -36,26 +34,16 @@ impl OwnedJob for CopyFile {
 
     fn run(mut job: Running<Self>) {
         let this = job.off();
-        let pending_write = this.pending_write.take();
         if let Some(result) = this.try_copy_file() {
             this.result = result;
             return job.finish();
         }
         let transfer = this.open();
-        let (source_can_block, destination_can_block) =
-            transfer.as_ref().map_or((false, false), |transfer| {
-                (transfer.source_can_block, transfer.destination_can_block)
-            });
-        // The exit does not wait for a source that may never reach EOF.
-        let pending_write = pending_write.filter(|_| !source_can_block);
-        run_and_finish(
-            job,
-            source_can_block || destination_can_block,
-            |this, io| {
-                let _pending_write = pending_write;
-                this.result = transfer.and_then(|transfer| transfer.run(io));
-            },
-        );
+        let can_block = (transfer.as_ref())
+            .is_ok_and(|transfer| transfer.source_can_block || transfer.destination_can_block);
+        run_and_finish(job, can_block, |this, io| {
+            this.result = transfer.and_then(|transfer| transfer.run(io));
+        });
     }
 
     fn resume(_: Running<Self>, with: Infallible) {
@@ -96,7 +84,6 @@ impl CopyFile {
         let copy = CopyFile {
             source,
             destination,
-            pending_write: Some(cx.vm().uws_loop().port().add_pending_write()),
             max_length,
             mkdirp_if_not_exists,
             destination_mode,

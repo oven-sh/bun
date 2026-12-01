@@ -1394,8 +1394,6 @@ mod _async_tasks {
     pub(crate) struct AsyncFSTask<R, A, const F: NodeFSFunctionEnum> {
         pub(crate) result: Maybe<R>,
         pub args: ThreadIsolated<A>,
-        #[cfg(windows)]
-        pending_write: Option<bun_iocp::PendingWrite>,
     }
     // SAFETY: results are plain data / owned buffers / WTF strings built off
     // thread for hand-off (`ret::*`); `ThreadIsolated<A>` is Send by its contract.
@@ -1536,8 +1534,6 @@ mod _async_tasks {
             let this = job.off();
             let mut node_fs = NodeFS::default();
             this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
-            #[cfg(windows)]
-            this.pending_write.take();
             job.finish();
         }
 
@@ -1620,8 +1616,6 @@ mod _async_tasks {
                     // Sentinel — overwritten by `run` before any read. `Maybe<R>`
                     // may be niche-optimised; never construct an all-zero `Result`.
                     result: Err(sys::Error::default()),
-                    #[cfg(windows)]
-                    pending_write: Self::IS_WRITE.then(|| vm.uws_loop().port().add_pending_write()),
                 },
                 AsyncFSJs {
                     completion,

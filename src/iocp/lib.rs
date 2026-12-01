@@ -19,8 +19,6 @@ mod tests;
 mod timer;
 
 pub use afd::{Readiness, ReadinessHandler, SocketRegistration};
-pub use port::{
-    Event, ExitHandler, ExitRegistration, LoopRef, PendingWrite, Port, Waker, WriteProgress,
-};
+pub use port::{Event, ExitHandler, ExitRegistration, LoopRef, Port, Waker};
 pub use read_to_end::read_to_end;
 pub use request::{Completer, Completion, Handle, OverlappedFile, Request};

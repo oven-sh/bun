@@ -83,8 +83,6 @@ struct Slot {
     /// How much of the spare capacity of `buffer` the kernel may fill.
     read_capacity: Cell<usize>,
     shared_buffer: Cell<Option<Rc<dyn AsRef<[u8]>>>>,
-    /// The kernel cancels such a write when the issuing thread exits, before it closes any file.
-    is_thread_bound_write: Cell<bool>,
     is_hangup: Cell<bool>,
     event: OnceCell<OwnedHandle>,
     notifier: Notifier,
@@ -122,9 +120,9 @@ impl Slot {
 pub(crate) struct Requests {
     slab: RefCell<Slab<Slot>>,
     callback_count: Cell<usize>,
-    /// Slots in `State::PendingIo` without a callback.
+    /// Slots in `State::PendingIo` without a callback or a file.
     abandoned_count: Cell<usize>,
-    /// Slots in `State::PendingResult` without a callback.
+    /// The other pending slots without a callback.
     detached_count: Cell<usize>,
 }
 
@@ -166,11 +164,16 @@ impl Requests {
         if !is_complete {
             return;
         }
-        let completion = slot.take_completion();
         let callback = self.take_callback(&slot);
         if callback.is_none() && slot.state.get() == State::PendingIo {
-            self.abandoned_count.update(|count| count - 1);
+            let pending_count = if slot.file.is_some() {
+                &self.detached_count
+            } else {
+                &self.abandoned_count
+            };
+            pending_count.update(|count| count - 1);
         }
+        let completion = slot.take_completion();
         self.slab.borrow_mut().release(token);
         match callback.filter(|_| !port.is_shutdown()) {
             Some(Callback::Io(done)) => done(completion),
@@ -244,16 +247,6 @@ impl Requests {
 
     pub(crate) fn has_detached(&self) -> bool {
         self.detached_count.get() > 0
-    }
-
-    pub(crate) fn thread_bound_write_count(&self) -> usize {
-        let slab = self.slab.borrow();
-        let pending_writes = slab.iter().filter(|(_, slot)| {
-            slot.state.get() == State::PendingIo
-                && slot.is_thread_bound_write.get()
-                && slot.status.get().0 == NTSTATUS::PENDING
-        });
-        pending_writes.count()
     }
 
     #[cfg(test)]
@@ -355,11 +348,12 @@ impl Request {
         (request, completer)
     }
 
-    /// Drops the callback. If `true`, [`Port::shutdown`] waits for the [`Completer`] without a time limit.
+    /// Drops the callback. If `true`, [`Port::shutdown`] waits for the request without a time limit.
     pub fn detach(self) -> bool {
         let requests = &self.port.requests;
         let slot = requests.get(self.token);
-        let slot = slot.filter(|slot| slot.state.get() == State::PendingResult);
+        let slot =
+            slot.filter(|slot| matches!(slot.state.get(), State::PendingResult | State::PendingIo));
         let callback = slot.and_then(|slot| requests.take_callback(&slot));
         requests
             .detached_count
@@ -528,6 +522,11 @@ impl OverlappedFile {
             notification_method: Cell::new(notification_method),
             max_write_len: Cell::new(MAX_REQUEST_LEN),
         }
+    }
+
+    /// Turns `new_shared` into `new_exclusive`. Call it before the first request.
+    pub fn set_exclusive(&self) {
+        self.notification_method.set(NotificationMethod::Undecided);
     }
 
     pub fn port(&self) -> &Rc<Port> {
@@ -864,8 +863,6 @@ impl OverlappedFile {
             }
         }
         slot.file.set(Some(Arc::clone(&self.handle)));
-        slot.is_thread_bound_write
-            .set(event.is_some() && matches!(operation, Operation::Write));
         Ok(Request::new(port, token, &slot, state, Callback::Io(done)))
     }
 }

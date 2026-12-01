@@ -236,7 +236,6 @@ describe.skipIf(!isWindows)("Bun.write(destination, bytes)", () => {
     );
     worker.once("exit", () => pipe.close(pipe.writeFd));
     let received = 0;
-    // The 64 reads take longer than the 500 ms that an exit waits for.
     for (let bytesRead = -1; bytesRead !== 0; await Bun.sleep(12)) {
       ({ bytesRead } = await promisify(fs.read)(pipe.readFd, Buffer.alloc(4096), 0, 4096, null));
       received += bytesRead;
@@ -572,7 +571,7 @@ test.skipIf(!isWindows)("relative paths resolve against the cwd at call time", a
   expect(await proc.exited).toBe(0);
 });
 
-describe.concurrent("unawaited writes complete before the process exits", () => {
+describe.concurrent("unawaited writes at exit", () => {
   async function run(script: string, stdoutKind: "pipe" | "file") {
     using dir = tempDir("write-then-exit", {});
     const stdoutPath = join(String(dir), "stdout");
@@ -600,38 +599,7 @@ describe.concurrent("unawaited writes complete before the process exits", () => 
       const script = `for (const text of "abc") Bun.write(1, text); Bun.write("file", "d"); ${exitStatement};`;
       expect(await run(script, stdoutKind)).toEqual({ stdout: "abc", file: "d", exitCode });
     });
-
-    test
-      .skipIf(!isWindows)
-      .each([
-        `fs.write(1, "a", () => {})`,
-        `fs.writev(1, [Buffer.from("a")], () => {})`,
-        `fs.writeFile(1, "a", () => {})`,
-        `fs.appendFile(1, "a", () => {})`,
-      ])("%s, then process.exit()", async call => {
-      expect(await run(`${call}; process.exit(7);`, stdoutKind)).toEqual({ stdout: "a", file: undefined, exitCode: 7 });
-    });
   });
-
-  // The data fits the pipe's buffer, so the write does not depend on the reader.
-  test.skipIf(!isWindows).each(["Buffer.alloc(1 << 15)", `Bun.file("source")`])(
-    "Bun.write(named pipe path, %s), then process.exit()",
-    async data => {
-      using dir = tempDir("bun-write-exit-named-pipe", { source: Buffer.alloc(1 << 15) });
-      const pipePath = `\\\\.\\pipe\\bun-write-${crypto.randomUUID()}`;
-      await using server = net.createServer();
-      await once(server.listen(pipePath), "listening");
-      const connection = once(server, "connection");
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "-e", `Bun.write(${JSON.stringify(pipePath)}, ${data}); process.exit(7);`],
-        env: bunEnv,
-        cwd: String(dir),
-        stderr: "inherit",
-      });
-      expect(Buffer.concat(await Array.fromAsync((await connection)[0])).length).toBe(1 << 15);
-      expect(await proc.exited).toBe(7);
-    },
-  );
 
   test.skipIf(!isWindows)("several writers on an extra stdio pipe, then process.exit()", async () => {
     const script = `for (const text of "abcdefghijklmnop") {

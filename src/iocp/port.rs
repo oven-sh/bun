@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bun_core::{Timespec, TimespecMockMode};
 use bun_ptr::CellExt as _;
-use bun_threading::{Condition, Guarded};
+use bun_threading::Guarded;
 use bun_windows_sys::Win32Error;
 
 use crate::afd::{Readiness, Sockets};
@@ -42,8 +42,6 @@ pub(crate) struct Shared {
     is_wake_pending: AtomicBool,
     is_parked: AtomicBool,
     completer_results: Guarded<Vec<(Token, Box<dyn Any + Send>)>>,
-    pending_write_count: Guarded<usize>,
-    writes_drained: Condition,
 }
 
 impl Shared {
@@ -72,28 +70,6 @@ impl Waker {
             sys::post_packet(&self.0.handle, key::WAKE, 0);
         }
     }
-}
-
-/// Counts a write on another thread as pending until it is dropped.
-pub struct PendingWrite(Arc<Shared>);
-
-impl Drop for PendingWrite {
-    fn drop(&mut self) {
-        let mut count = self.0.pending_write_count.lock();
-        *count -= 1;
-        if *count == 0 {
-            self.0.writes_drained.notify_one();
-        }
-    }
-}
-
-/// The result of [`Port::wait_for_pending_writes`].
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum WriteProgress {
-    Drained,
-    /// Some writes finished before the timeout.
-    Partial,
-    Stalled,
 }
 
 /// What [`Port::dispatch`] passes to its caller.
@@ -145,8 +121,6 @@ impl Port {
                 is_wake_pending: AtomicBool::new(false),
                 is_parked: AtomicBool::new(false),
                 completer_results: Guarded::default(),
-                pending_write_count: Guarded::default(),
-                writes_drained: Condition::new(),
             }),
             sockets: Sockets::new(),
             requests: Requests::new(),
@@ -173,11 +147,6 @@ impl Port {
         Waker(Arc::clone(&self.shared))
     }
 
-    pub fn add_pending_write(&self) -> PendingWrite {
-        *self.shared.pending_write_count.lock() += 1;
-        PendingWrite(Arc::clone(&self.shared))
-    }
-
     fn exit_handlers(&self) -> Vec<Rc<dyn ExitHandler>> {
         let handlers = self.exit_handlers.borrow();
         let upgrade = |handler: &Option<Weak<_>>| handler.as_ref()?.upgrade();
@@ -197,31 +166,6 @@ impl Port {
                 slot.take();
             }
             handlers.into_iter().rev().for_each(ExitHandler::stop);
-        }
-    }
-
-    /// For a thread that is about to exit.
-    pub fn wait_for_pending_writes(&self) -> WriteProgress {
-        const TIMEOUT_NS: u64 = 500_000_000;
-        let deadline_ns = now_ns() + TIMEOUT_NS;
-        let initial_count =
-            *self.shared.pending_write_count.lock() + self.requests.thread_bound_write_count();
-        while self.requests.thread_bound_write_count() > 0 && now_ns() < deadline_ns {
-            let remaining_ns = deadline_ns.saturating_sub(now_ns());
-            self.prefetch_packets(Timeout::Relative(remaining_ns.div_ceil(100) as i64));
-        }
-        let mut count = self.shared.pending_write_count.lock();
-        while *count > 0 && now_ns() < deadline_ns {
-            let remaining_ns = deadline_ns.saturating_sub(now_ns());
-            let _ = self
-                .shared
-                .writes_drained
-                .timed_wait_guarded(&mut count, remaining_ns);
-        }
-        match *count + self.requests.thread_bound_write_count() {
-            0 => WriteProgress::Drained,
-            final_count if final_count < initial_count => WriteProgress::Partial,
-            _ => WriteProgress::Stalled,
         }
     }
 

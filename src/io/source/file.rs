@@ -99,14 +99,13 @@ impl File {
         let fd = Arc::clone(&self.0.fd);
         let is_cancelled = Arc::new(AtomicBool::new(false));
         let is_job_cancelled = Arc::clone(&is_cancelled);
-        let pending_write_guard = self.0.state.port.add_pending_write();
         blocking::spawn(move || {
             let result = if is_job_cancelled.load(Ordering::SeqCst) {
                 Err(sys::Error::from_code(E::ECANCELED, Tag::write))
             } else {
                 sys::File::borrow(&fd.fd).write_all(&buffer)
             };
-            drop((pending_write_guard, fd));
+            drop(fd);
             completer.complete((buffer, result));
         });
         self.0.inflight_write.set(Some((request, is_cancelled)));

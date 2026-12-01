@@ -659,6 +659,14 @@ describe.concurrent.skipIf(!isWindows).each([
     expect(await run("read", readyScript + readScript)).toEqual({ stdout: "270004\n", stderr: "", exitCode: 0 });
   });
 
+  test.skipIf("nowait" in flags || "remote" in flags)("is written to the end by a Worker that exits", async () => {
+    const worker = `Bun.$\`echo -n \${Buffer.alloc(1 << 20, "x").toString()}\`.then(() => {});
+      process.on("exit", () => require("fs").writeFileSync("ready", ""));
+      process.exit(0);`;
+    const script = `new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true });`;
+    expect(await run("write", script)).toEqual({ stdout: `${1 << 20}\n`, stderr: "", exitCode: 0 });
+  });
+
   test.skipIf("message" in flags || "nowait" in flags).each([
     ["Bun.stdin.bytes()", `console.log((await Bun.stdin.bytes()).length);`],
     ["Bun.write()", `console.log(await Bun.write("copy", Bun.stdin));`],

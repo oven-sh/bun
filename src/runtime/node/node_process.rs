@@ -95,7 +95,6 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
                 );
                 bun_jsc::node_compile_cache::persist_now();
                 bun_core::Output::flush();
-                vm.finish_writes();
                 bun_core::reload_process(should_clear_terminal, false);
             });
         }

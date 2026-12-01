@@ -2,7 +2,6 @@ use core::convert::Infallible;
 use core::ops::Range;
 
 use bun_core::Stdio;
-use bun_iocp::PendingWrite;
 use bun_jsc::job::{CancelTokens, OwnedJob, Running};
 use bun_jsc::{
     JSGlobalObject, JSPromise, JSPromiseStrong, JSValue, Job, JsResult, JsThread, SysErrorJsc as _,
@@ -27,7 +26,6 @@ pub(crate) struct WriteFile {
     target: Target,
     /// Set if `target` is open already.
     file: Option<JobFile>,
-    pending_write: Option<PendingWrite>,
     result: sys::Result<()>,
 }
 
@@ -49,7 +47,6 @@ impl OwnedJob for WriteFile {
         run_and_finish(job, can_block, move |this, io| {
             let bytes = &this.source.shared_view()[this.range.clone()];
             this.result = file.and_then(|file| file.write_all(bytes, can_block.then_some(io)));
-            this.pending_write.take();
         });
     }
 
@@ -100,7 +97,6 @@ impl WriteFile {
             mkdirp,
             target,
             file,
-            pending_write: Some(cx.vm().uws_loop().port().add_pending_write()),
             result: Ok(()),
         };
         let promise = JSPromiseStrong::init(cx.global());

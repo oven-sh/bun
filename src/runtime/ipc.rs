@@ -1885,6 +1885,7 @@ impl SendQueue {
             ));
         }
         let pipe = Pipe::open_duplex(VirtualMachine::get().uws_loop().port(), pipe_fd)?;
+        pipe.set_exclusive();
         pipe.enable_read_ahead();
         if let Some(pid) = pipe.peer_process_id().or_else(w::parent_process_id)
             && let Some(process) = w::open_parent_process(pid)

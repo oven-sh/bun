@@ -746,26 +746,27 @@ it.skipIf(!isWindows)("a large IPC write is received in full when the sender is 
   expect({ waitResult, lengths }).toEqual({ waitResult: 0, lengths: [1, 2_000_000] });
 });
 
-// Not concurrent: an exiting child waits only briefly for the parent to drain its pending write.
-describe.skipIf(!isWindows).each(["json", "advanced"] as const)("large IPC messages in %s mode", serialization => {
-  it.each([
-    ["exits", "process.exit(0)"],
-    ["throws", "throw new Error()"],
-    ["kills itself", "process.kill(process.pid, 'SIGKILL')"],
-  ])("delivers a large message sent right before the child %s", async (_, exitStatement) => {
-    const lengths: number[] = [];
-    const { promise, resolve } = Promise.withResolvers<void>();
-    await using child = spawn({
-      cmd: [bunExe(), "-e", `process.send(Buffer.alloc(2_000_000, "x").toString()); ${exitStatement}`],
-      env: bunEnv,
-      stdio: ["ignore", "ignore", "ignore"],
-      serialization,
-      ipc: message => void lengths.push(message.length),
-      onDisconnect: () => resolve(),
-    });
-    await Promise.all([promise, child.exited]);
-    expect(lengths).toEqual([2_000_000]);
+// A write on an unbound pipe is cancelled earlier in the exit, which loses large messages that the parent is reading.
+it.skipIf(!isWindows)("the child binds its end of the channel to a completion port", async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  await using child = spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { dlopen } = require("bun:ffi");
+       const { uv_get_osfhandle } = dlopen(process.execPath, { uv_get_osfhandle: { args: ["i32"], returns: "u64" } }).symbols;
+       const { CreateIoCompletionPort } = dlopen("kernel32.dll", {
+         CreateIoCompletionPort: { args: ["u64", "u64", "u64", "u32"], returns: "u64" },
+       }).symbols;
+       process.send("first", () => process.send({ canBind: CreateIoCompletionPort(uv_get_osfhandle(3), 0n, 0n, 0) !== 0n }));`,
+    ],
+    env: bunEnv,
+    stdio: ["ignore", "inherit", "inherit"],
+    ipc: message => message !== "first" && resolve(message),
+    onDisconnect: () => resolve("disconnected"),
   });
+  expect(await promise).toEqual({ canBind: false });
+  expect(await child.exited).toBe(0);
 });
 
 describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in %s mode", serialization => {

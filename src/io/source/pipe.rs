@@ -199,6 +199,13 @@ impl Pipe {
         pipe
     }
 
+    /// For an end with no other user. At exit, a pending write then lasts until the handle is closed, not until its thread ends.
+    pub fn set_exclusive(&self) {
+        if let Some(IoMode::Overlapped(file)) = self.0.io_mode.get() {
+            file.set_exclusive();
+        }
+    }
+
     /// For an end with no other reader.
     pub fn enable_read_ahead(&self) {
         self.0.is_input_shared.set(false);
@@ -312,12 +319,14 @@ impl Pipe {
     pub(super) fn stop_writing(&self) {
         self.0.state.set_writing(false);
         if let Some(inflight) = self.0.inflight_write.take()
-            && let Some(mut cancel_guard) = inflight.cancel_guard
+            && self.0.device.is_some()
             && self.0.state.port.is_thread_exiting()
             && inflight.request.detach()
         {
-            // The blocking thread finishes the write.
-            cancel_guard.0 = CancelToken::default();
+            // The pipe outlives the thread, so the write is finished.
+            if let Some(mut cancel_guard) = inflight.cancel_guard {
+                cancel_guard.0 = CancelToken::default();
+            }
             return;
         }
         self.0.maybe_start_read(ConsumeMode::WaitReadable);
@@ -749,13 +758,11 @@ impl Inner {
         let handle = Arc::clone(&self.handle);
         let worker_token = CancelToken::default();
         let cancel_guard = Some(CancelOnDrop(worker_token.clone()));
-        let pending_write_guard = self.state.port.add_pending_write();
         // A synchronous handle serializes I/O, so the write would block behind the pending read.
         self.cancel_read();
         blocking::spawn(move || {
             let result = write_synchronous(&handle, &buffer[offset..], &worker_token);
             drop(handle);
-            drop(pending_write_guard);
             completer.complete(match result {
                 Ok(()) => WriteEvent::Wrote(buffer),
                 Err(err) => WriteEvent::Err(err),

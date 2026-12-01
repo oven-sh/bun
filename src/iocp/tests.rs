@@ -20,7 +20,7 @@ use crate::port::key;
 use crate::sys;
 use crate::{
     Completer, Completion, Event, ExitHandler, ExitRegistration, Handle, LoopRef, OverlappedFile,
-    Port, Readiness, ReadinessHandler, Request, SocketRegistration, WriteProgress,
+    Port, Readiness, ReadinessHandler, Request, SocketRegistration,
 };
 
 thread_local! {
@@ -1317,51 +1317,20 @@ fn shutdown_waits_for_a_detached_request_without_a_limit() {
 }
 
 #[test]
-fn wait_for_pending_writes_reports_partial_progress() {
+fn shutdown_waits_for_a_detached_write_without_a_limit() {
     let port = Port::new().unwrap();
-    assert_eq!(port.wait_for_pending_writes(), WriteProgress::Drained);
-
-    let finish_after_delay = |write| {
-        blocking::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            drop(write);
-        });
-    };
-    finish_after_delay(port.add_pending_write());
-    assert_eq!(port.wait_for_pending_writes(), WriteProgress::Drained);
-
-    let _stuck_write = port.add_pending_write();
-    finish_after_delay(port.add_pending_write());
-    assert_eq!(port.wait_for_pending_writes(), WriteProgress::Partial);
-    CLOCK_STEP.set(Duration::from_secs(1));
-    assert_eq!(port.wait_for_pending_writes(), WriteProgress::Stalled);
-}
-
-#[test]
-fn wait_for_pending_writes_covers_thread_bound_writes() {
-    let port = Port::new().unwrap();
-    let (bound_file, _peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-    let _write = bound_file.write(vec![0; 200_000], 0, |_| unreachable!());
-    assert_eq!(port.requests.thread_bound_write_count(), 0);
-
     let (file, peer) = create_pipe(&port, OverlappedFile::new_shared);
-    let _read = start_read(&file, &Rc::default());
-    assert_eq!(port.requests.thread_bound_write_count(), 0);
-    let result = Rc::default();
-    let _write = file.write(vec![0; 200_000], 0, store_completion(&result));
+    let write = file.write(vec![0; 200_000], 0, |_| unreachable!());
+    assert!(write.is_ok_and(Request::detach));
     let reader = std::thread::spawn(move || {
-        assert_eq!(peer.read(&mut vec![0; 200_000]).unwrap(), 200_000);
-        peer
+        std::thread::sleep(Duration::from_millis(20));
+        peer.read(&mut vec![0; 200_000]).unwrap()
     });
-    assert_eq!(port.wait_for_pending_writes(), WriteProgress::Drained);
-    assert!(port.requests.thread_bound_write_count() == 0 && result.borrow().is_none());
-    run_until(&port, || result.borrow().is_some());
-
-    let _peer = reader.join().unwrap();
-    let _stuck_write = file.write(vec![0; 200_000], 0, |_| unreachable!());
-    CLOCK_STEP.set(Duration::from_millis(200));
-    assert_eq!(port.wait_for_pending_writes(), WriteProgress::Stalled);
-    assert_eq!(port.requests.thread_bound_write_count(), 1);
+    CLOCK_STEP.set(Duration::from_secs(60));
+    port.shutdown();
+    assert_eq!(port.requests.used_slot_count(), 0);
+    assert!(!port.has_abandoned_requests());
+    assert_eq!(reader.join().unwrap(), 200_000);
 }
 
 #[test]

@@ -15,7 +15,7 @@ const INVISIBLE: &[(u32, u32)] = &[
     (0x13430, 0x1343f), (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a), (0xe0000, 0xe0fff),
 ];
 
-/// Extended_Pictographic, roughly above the BMP.
+/// Extended_Pictographic of Unicode 17, roughly above the BMP.
 #[rustfmt::skip]
 const EMOJI: &[(u32, u32)] = &[
     (0xa9, 0xa9), (0xae, 0xae), (0x203c, 0x203c), (0x2049, 0x2049), (0x2122, 0x2122),
@@ -40,6 +40,30 @@ const EMOJI: &[(u32, u32)] = &[
     (0x1f7e0, 0x1f7f0), (0x1f90c, 0x1f9ff), (0x1fa70, 0x1faff),
 ];
 
+/// Canonical_Combining_Class=Virama up to U+1BFF.
+#[rustfmt::skip]
+const VIRAMA: &[(u32, u32)] = &[
+    (0x94d, 0x94d), (0x9cd, 0x9cd), (0xa4d, 0xa4d), (0xacd, 0xacd), (0xb4d, 0xb4d), (0xbcd, 0xbcd),
+    (0xc4d, 0xc4d), (0xccd, 0xccd), (0xd3b, 0xd3c), (0xd4d, 0xd4d), (0xdca, 0xdca), (0xe3a, 0xe3a),
+    (0xeba, 0xeba), (0xf84, 0xf84), (0x1039, 0x103a), (0x1714, 0x1715), (0x1734, 0x1734),
+    (0x17d2, 0x17d2), (0x1a60, 0x1a60), (0x1b44, 0x1b44), (0x1baa, 0x1bab), (0x1bf2, 0x1bf3),
+];
+
+/// Joining_Type=D in the Arabic block.
+#[rustfmt::skip]
+const JOINS_NEXT: &[(u32, u32)] = &[
+    (0x620, 0x620), (0x626, 0x626), (0x628, 0x628), (0x62a, 0x62e), (0x633, 0x63f), (0x641, 0x647),
+    (0x649, 0x64a), (0x66e, 0x66f), (0x678, 0x687), (0x69a, 0x6bf), (0x6c1, 0x6c2), (0x6cc, 0x6cc),
+    (0x6ce, 0x6ce), (0x6d0, 0x6d1), (0x6fa, 0x6fc), (0x6ff, 0x6ff),
+];
+
+/// Joining_Type=D or R in the Arabic block.
+#[rustfmt::skip]
+const JOINS_PREVIOUS: &[(u32, u32)] = &[
+    (0x620, 0x620), (0x622, 0x63f), (0x641, 0x64a), (0x66e, 0x66f), (0x671, 0x673), (0x675, 0x6d3),
+    (0x6d5, 0x6d5), (0x6ee, 0x6ef), (0x6fa, 0x6fc), (0x6ff, 0x6ff),
+];
+
 /// `ranges` are in order and have both ends.
 fn is_in(ranges: &[(u32, u32)], point: u32) -> bool {
     let at = ranges.partition_point(|range| range.1 < point);
@@ -56,13 +80,15 @@ fn point_before(text: &[u8], end: usize) -> (u32, usize) {
     }
 }
 
-/// Of U+FE0F or U+200D.
-fn is_part_of_emoji(point: u32, text: &[u8], place: &Range<usize>) -> bool {
+/// If a selector or a joiner changes how its neighbours look. For letters, as in RFC 5892, appendix A.
+fn changes_shape(point: u32, text: &[u8], place: &Range<usize>) -> bool {
     let (before, start) = point_before(text, place.start);
     let (after, _) = strings::wtf8_codepoint_at(text, place.end);
     match (before, point, after) {
         (0x23 | 0x2a | 0x30..=0x39, 0xfe0f, 0x20e3) => true,
-        (_, 0xfe0f, _) => is_in(EMOJI, before),
+        (_, 0xfe0e | 0xfe0f, _) => is_in(EMOJI, before),
+        _ if is_in(VIRAMA, before) => true,
+        (_, 0x200c, _) => is_in(JOINS_NEXT, before) && is_in(JOINS_PREVIOUS, after),
         (0xfe0f, ..) => is_in(EMOJI, point_before(text, start).0) && is_in(EMOJI, after),
         _ => is_in(EMOJI, before) && is_in(EMOJI, after),
     }
@@ -72,7 +98,7 @@ fn is_unseen(point: u32, text: &[u8], place: &Range<usize>) -> bool {
     match point {
         // Controls, the two line separators, and the bidirectional controls of Trojan Source.
         0..=0x9f | 0x2028..=0x202e | 0x2066..=0x2069 => true,
-        0xfe0f | 0x200d => !is_part_of_emoji(point, text, place),
+        0xfe0e | 0xfe0f | 0x200c | 0x200d => !changes_shape(point, text, place),
         _ => is_in(INVISIBLE, point),
     }
 }

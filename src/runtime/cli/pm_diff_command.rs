@@ -1923,9 +1923,14 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         return;
     }
 
+    let shown_path = if style.escape {
+        defang
+    } else {
+        defang_controls
+    };
     let path_width = changes
         .iter()
-        .map(|c| defang(c.path).len())
+        .map(|c| shown_path(c.path).len())
         .max()
         .unwrap_or(0)
         .min(60);
@@ -1942,11 +1947,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             _ => "M",
         };
         if flags.name_only {
-            let path = if style.escape {
-                defang(c.path)
-            } else {
-                defang_controls(c.path)
-            };
+            let path = shown_path(c.path);
             Output::print(format_args!("{status} {}\n", BStr::new(&path)));
             continue;
         }
@@ -1961,7 +1962,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
                 }
             };
             let (bar_add, bar_del) = ("+".repeat(scale(c.added)), "-".repeat(scale(c.removed)));
-            let padded = format!("{:<width$}", BStr::new(&defang(c.path)), width = path_width);
+            let padded = format!("{:<path_width$}", BStr::new(&shown_path(c.path)));
             let sep = if style.pretty { "│" } else { "|" };
             let invisible = c.invisible_label();
             if let Semantic::FormattingOnly

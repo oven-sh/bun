@@ -2409,9 +2409,11 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
     ["a second selector", `❤\uFE0F\uFE0F`, "❤\uFE0F‹U+FE0F›"],
     ["a joiner that joins nothing", `✅\u200D ا\u200C é\u200Dé`, "✅‹U+200D› ا‹U+200C› é‹U+200D›é"],
     ["a non-joiner between emoji", `👩\u200C💻`, "👩‹U+200C›💻"],
-    ["a joiner between letters", `ا\u200Cد क\u200Dष`, "ا‹U+200C›د क‹U+200D›ष"],
+    ["a joiner that leaves letters as they are", `ا\u200Cد क\u200Dष ی\u200Dخ`, "ا‹U+200C›د क‹U+200D›ष ی‹U+200D›خ"],
+    ["a second joiner", `ی\u200C\u200Cخ क्\u200D\u200Dष`, "ی‹U+200C›‹U+200C›خ क्\u200D‹U+200D›ष"],
+    ["parts of words", `می\u200Cخواهم क्\u200Dष क्\u200Cष`, null],
     ["blanks", `\u2800\uFFFC\u{13430}`, "‹U+2800›‹U+FFFC›‹U+13430›"],
-    ["parts of emoji", `❤\uFE0F\u200D🔥 👩🏽\u200D💻 1\uFE0F\u20E3`, null],
+    ["parts of emoji", `❤\uFE0F\u200D🔥 👩🏽\u200D💻 1\uFE0F\u20E3 ✔\uFE0E`, null],
   ])("invisible characters are drawn: %s", async (_, added, drawn) => {
     const { text, exitCode } = await pretty({ "a/x.js": `f();\n`, "b/x.js": `f();\nf("${added}");\n` });
     expect(changed(text)).toEqual([`+ f("${drawn ?? added}");`]);
@@ -2422,6 +2424,7 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
   test.each([
     ["a selector", "😀", "😀\uFE0F", "😀", "😀‹U+FE0F›"],
     ["a joiner", "👩💻", "👩\u200D💻", "👩💻", "👩‹U+200D›💻"],
+    ["a joiner in a word", "میخ", "می\u200Cخ", "میخ", "می‹U+200C›خ"],
     ["what follows a selector", "1\uFE0F\u20E3", "1\uFE0F!", "1‹U+FE0F›\u20E3", "1‹U+FE0F›!"],
   ])("two lines that differ in %s do not look the same", async (_, a, b, shownA, shownB) => {
     const { text, exitCode } = await pretty({ "a/x.txt": `key ${a}\n`, "b/x.txt": `key ${b}\n` });
@@ -2514,10 +2517,10 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("piped --name-only keeps invisible characters in names", async () => {
+  test.each(["--name-only", "--stat"])("piped %s keeps invisible characters in names", async flag => {
     using dir = tempDir("pm-diff-names", { "a/x": "", "b/x": "", "b/a\u00ADb.txt": "" });
-    const { stdout, exitCode } = await diff(["./a", "./b", "--name-only"], String(dir));
-    expect(stdout).toContain("A a\u00ADb.txt\n");
+    const { stdout, exitCode } = await diff(["./a", "./b", flag], String(dir));
+    expect(stdout).toContain(" a\u00ADb.txt");
     expect(exitCode).toBe(0);
   });
 

@@ -1960,15 +1960,14 @@ async function probePipeline() {
     env: {
       DISK_PROBE_GROUP: key,
       DISK_PROBE_HOSTS: String(hosts),
-      DISK_PROBE_PYTHON: "1",
-      DISK_PROBE_HOLD_MINUTES: "0",
+      DISK_PROBE_HOLD_MINUTES: "8",
     },
     command: "node scripts/darwin-disk-probe.mjs",
   });
   const pipeline = {
     steps: [
       probe("26-6-2", ":darwin: aarch64 bare 26.6.2 - disk probe", "26.6.2", 1, 1),
-      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 2),
+      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 4),
     ],
   };
   const contentPath = join(process.cwd(), ".buildkite", "ci.json");

@@ -201,6 +201,15 @@ sh(
   { timeout: 180_000 },
 );
 sh(
+  "What an earlier run of this probe left in the bytecode cache",
+  `left="$HOME/Library/Caches/com.apple.python/tmp"
+   ls -ld "$left" "$left"/disk-probe-gyp-* 2>&1 | head -30
+   du -sk "$left" 2>&1
+   rm -rf "$left"/disk-probe-gyp-*
+   rmdir "$left" 2>&1
+   ls -ld "$left" 2>&1`,
+);
+sh(
   "What cannot be read: entries and dates of the folders themselves",
   `for folder in /System/Volumes/Data/.fseventsd /System/Volumes/Data/.Spotlight-V100 /System/Volumes/Data/.TemporaryItems /private/var/db/fseventsd \
      /private/var/dirs_cleaner /private/var/root /private/var/audit /private/var/install /private/var/ma /private/var/OOPJit \
@@ -238,6 +247,15 @@ sh(
    grep -H -m1 -E '^(Writes|CPU):' fseventsd_* mds_stores_* mds_2* coresymbolicationd_* logd_* syspolicyd_* ReportCrash_* 2>/dev/null | cut -c1-260
    echo "== crash reports by day: reports, and different executables by the UUID in the first line"
    awk 'FNR == 1 { match(FILENAME, /20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-/); day = substr(FILENAME, RSTART, 10); uuid = $0; sub(/^.*"slice_uuid":"/, "", uuid); sub(/".*$/, "", uuid); print day, uuid; nextfile }' *.ips 2>/dev/null | sort | awk '{reports[$1] += 1; if (!seen[$0]++) different[$1] += 1} END {for (d in reports) print d, reports[d], different[d]}' | sort | tail -45
+   echo "== crash reports: time in the name, UUID, name of the executable: by day, then by name, then the last 3 days"
+   awk 'FNR == 1 { match(FILENAME, /20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/); stamp = substr(FILENAME, RSTART, 17); uuid = $0; sub(/^.*"slice_uuid":"/, "", uuid); sub(/".*$/, "", uuid); app = $0; sub(/^.*"app_name":"/, "", app); sub(/".*$/, "", app); print stamp, uuid, app; nextfile }' *.ips 2>/dev/null | sort > /tmp/disk-probe-reports.txt
+   echo "day reports different-UUIDs of-them-seen-on-an-earlier-day"
+   awk '{ day = substr($1, 1, 10); reports[day] += 1; if (!((day " " $2) in today)) { today[day " " $2] = 1; different[day] += 1; if (($2 in first) && first[$2] != day) again[day] += 1 } if (!($2 in first)) first[$2] = day } END { for (d in reports) print d, reports[d], different[d], again[d] + 0 }' /tmp/disk-probe-reports.txt | sort | tail -40
+   echo "name reports different-UUIDs"
+   awk '{ reports[$3] += 1; if (!(($3 " " $2) in seen)) { seen[$3 " " $2] = 1; different[$3] += 1 } } END { for (n in reports) print n, reports[n], different[n] }' /tmp/disk-probe-reports.txt | sort -k3,3nr | head -25
+   echo "all: $(wc -l < /tmp/disk-probe-reports.txt) reports, $(awk '{print $2}' /tmp/disk-probe-reports.txt | sort -u | wc -l) different UUIDs"
+   awk -v from="$(date -v-2d '+%Y-%m-%d')" 'substr($1, 1, 10) >= from' /tmp/disk-probe-reports.txt | tail -220
+   rm -f /tmp/disk-probe-reports.txt
    echo "== crash reports by the name of the process (all)"; ls | grep -E '\\.ips$' | sed -E 's/-20[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{6}.*//' | sort | uniq -c | sort -rn | head -60
    echo "== the newest shutdown stall"; ls -t | grep -i stall | head -1 | while read -r report; do head -40 "$report" | cut -c1-220; done`,
   { most: 700 },

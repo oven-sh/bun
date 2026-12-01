@@ -836,6 +836,7 @@ struct Walk {
         w.tags[at] = tag;
         literal_price = by_literal, match_price = by_match & -(1 << kTagBits);
         price = Min(match_price, literal_price);
+        HWY_DASSERT(static_cast<uint32_t>(price[0]) < kNever / 8 * 7);
     }
 
     HWY_INLINE void Step(Work& w, uint8_t literal)
@@ -1380,6 +1381,7 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
         const uint64_t valid = Load<uint64_t>(w.valid + (end - 1) / 8 - 7) << (-end & 7) >> 7;
         lane.at = end - 58 + (63 ^ __builtin_clzll(2 * valid + 1));
         lane.distance = w.first[lane.at] | -!valid;
+        HWY_DASSERT(!valid || (lane.at >= floor && lane.distance - 1 < r.max_distance));
         __builtin_prefetch(source(lane.at, lane.distance));
     };
     const auto step_slowly = [&](Lane& lane) HWY_ATTR -> ptrdiff_t {

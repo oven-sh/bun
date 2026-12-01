@@ -15,7 +15,7 @@ import {
   toHaveBins,
 } from "harness";
 import { connect, createServer, type AddressInfo } from "net";
-import { join } from "path";
+import { dirname, join } from "path";
 import { pathToFileURL } from "url";
 import { constants, gzipSync } from "zlib";
 import {
@@ -1592,6 +1592,13 @@ describe.concurrent("a failed download that several dependencies share", () => {
         { name: "widget", version: "2.0.0" },
         { name: "needs", version: "1.0.0", dependencies: { kit: "1.0.0", widget: "1.0.0" } },
         { name: "likes", version: "1.0.0", optionalDependencies: { kit: "1.0.0", widget: "1.0.0" } },
+        { name: "strict", version: "1.0.0", peerDependencies: { widget: "*" } },
+        {
+          name: "lends",
+          version: "1.0.0",
+          dependencies: { strict: "1.0.0" },
+          optionalDependencies: { kit: "1.0.0", widget: "1.0.0" },
+        },
       ];
       // widget cannot move to the root, which has react 18.
       const members = {
@@ -1632,6 +1639,17 @@ describe.concurrent("a failed download that several dependencies share", () => {
         p.loseTarball("widget", "1.0.0");
         expect(await p.install(root, "--frozen-lockfile")).toMatchObject(expected);
         expect(p.errorLines().filter(line => !/widget[@-]1\.0\.0/.test(line))).toEqual([]);
+      });
+
+      it("is a warning when a required peer finds the widget of the root instead", async () => {
+        using p = await project(linker, packages);
+        const root = { dependencies: { lends: "1.0.0", widget: "2.0.0" } };
+        expect(await p.install(root)).toEqual(installed);
+        p.loseTarball("widget", "1.0.0");
+        expect(await p.install(root, "--frozen-lockfile")).toMatchObject(leftOut);
+        const find = (from: string, name: string) => dirname(Bun.resolveSync(`${name}/package.json`, from));
+        const widget = ["lends", "strict", "widget"].reduce(find, p.dir);
+        expect(await file(join(widget, "package.json")).json()).toMatchObject({ version: "2.0.0" });
       });
 
       it("fails the request that names it by an alias", async () => {

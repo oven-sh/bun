@@ -588,11 +588,32 @@ impl MachoFile {
             TemplateInFile::Absent => 0..0,
             TemplateInFile::Copied | TemplateInFile::Cloned => self.bytes_of_template(),
         };
-        let output = FileOutput::new(file, held, template == TemplateInFile::Cloned);
+        // TEMPORARY, the probe branch only: BUN_PROBE_HELD picks how what a clone holds gets into memory.
+        // Not set: the signer reads it. "skip": nothing does. "advise": one F_RDADVISE behind the writes.
+        // "advise+pread": one F_RDADVISE, then the signer reads it.
+        let probe = std::env::var("BUN_PROBE_HELD").unwrap_or_default();
+        let is_clone = template == TemplateInFile::Cloned;
+        let advise = |when: &str| {
+            #[cfg(target_os = "macos")]
+            if is_clone && probe == when && !held.is_empty() {
+                let advisory = libc::radvisory {
+                    ra_offset: held.start as libc::off_t,
+                    ra_count: (held.end - held.start) as core::ffi::c_int,
+                };
+                // SAFETY: `advisory` is a valid `struct radvisory` for the call, and the descriptor is open.
+                unsafe { libc::fcntl(file.handle().native(), libc::F_RDADVISE, &advisory) };
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = when;
+        };
+        let reads = is_clone && probe != "skip" && probe != "advise";
+        let output = FileOutput::new(file, held.clone(), reads);
+        advise("advise+pread");
         let data = if self.should_sign() {
             let mut signer = MachoSigner::init(core::mem::take(&mut self.data))?;
             let signed = signer.sign(Some(&output))?;
             output.write(&signer.data[signed..], signed);
+            advise("advise");
             signer.data
         } else {
             let mut data = core::mem::take(&mut self.data);

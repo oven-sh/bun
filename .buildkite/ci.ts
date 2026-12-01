@@ -1945,20 +1945,22 @@ async function main() {
   }
 }
 
-// TEMPORARY, not for merge: this branch runs only a probe on the bare arm64 macOS agents. The Bun is that of a build of main.
+// TEMPORARY, not for merge: this branch builds bun for darwin aarch64 and runs only a probe on the bare arm64 macOS agents.
 async function probePipeline() {
-  // Build 144864 of main, eb0ed8adb7b.
-  const artifactsOf = "01a230d5-0767-436e-b296-96aa6f4bd94e";
+  const target = buildPlatforms.find(platform => platform.os === "darwin" && platform.arch === "aarch64")!;
+  const build = getBuildBunStep(target, { canary: true });
   const pipeline = {
     steps: [
+      build,
       {
         key: "probe-darwin-aarch64",
         label: ":darwin: aarch64 bare - probe",
+        depends_on: [build.key],
         agents: { queue: "test-darwin", os: "darwin", arch: "aarch64", ephemeral: false },
         parallelism: 4,
         timeout_in_minutes: 20,
         retry: { automatic: false },
-        command: `./scripts/runner.node.mjs --step=darwin-aarch64-build-bun --build-id=${artifactsOf}`,
+        command: `./scripts/runner.node.mjs --step=${build.key}`,
       },
     ],
   };

@@ -478,7 +478,7 @@ static HWY_NOINLINE void HashSome(const Batch& batch, Table table, Scratch& scra
         hn::Store(hn::SaturatedAdd(hn::LoadU(d8, bytes + at - 32), hn::And(hn::LoadU(d8, bytes + at - 31), hn::Set(d8, 15))), d8, scratch.ranks + at);
     const hn::Full128<uint16_t> eight;
     auto first = hn::Zero(eight);
-    size_t count = 0;
+    size_t count = scratch.samples[0] = 0;
     scratch.groups[0] = scratch.groups[1] = { 0, origin - 1 };
     uint64_t lowest = 0, leading = 0;
     // Long grams are for few different bytes, which tie by chance.

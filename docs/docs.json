@@ -379,6 +379,22 @@
         ]
       },
       {
+        "tab": "Git Hooks",
+        "icon": "git-branch",
+        "groups": [
+          {
+            "group": "Getting Started",
+            "icon": "circle-play",
+            "pages": ["/hooks/index"]
+          },
+          {
+            "group": "Migrate",
+            "icon": "arrow-right",
+            "pages": ["/guides/hooks/migrate-from-husky", "/guides/hooks/migrate-from-lefthook"]
+          }
+        ]
+      },
+      {
         "tab": "Guides",
         "icon": "map",
         "groups": [

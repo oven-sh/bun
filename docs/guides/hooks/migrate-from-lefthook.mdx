@@ -1,0 +1,50 @@
+---
+title: Migrate from Lefthook to Bun's git hooks
+sidebarTitle: Migrate from Lefthook
+mode: center
+---
+
+Bun installs git hooks from `bunfig.toml` when you run `bun install`, so you can drop Lefthook.
+
+Move each hook of `lefthook.yml` to a key of `[hooks]`. Its commands become an array, which runs in order and stops at the first failure.
+
+```yaml lefthook.yml icon="file-code"
+pre-commit:
+  commands:
+    lint:
+      glob: "*.{js,ts}"
+      run: bunx eslint --fix {staged_files}
+      stage_fixed: true
+    format:
+      run: bunx prettier --write {staged_files}
+      stage_fixed: true
+pre-push:
+  commands:
+    test:
+      run: bun test
+```
+
+```toml bunfig.toml icon="settings"
+[hooks]
+pre-commit = ["bun lint --staged --fix", "bun fmt --staged"]
+pre-push = "bun test"
+```
+
+`bun lint --staged` and `bun fmt --staged` pick the staged files themselves, so `glob` and `{staged_files}` aren't needed, and `bun fmt --staged` stages what it formats, like `stage_fixed`.
+
+Bun runs a hook's commands one after another. `parallel: true`, `lefthook-local.yml` and remote configs have no equivalent.
+
+---
+
+Remove Lefthook's scripts from git's hooks directory, then remove the package and its config.
+
+```bash terminal icon="terminal"
+bunx lefthook uninstall
+bun remove lefthook
+rm lefthook.yml
+bun install
+```
+
+`bun install` keeps a hook that Bun didn't write and warns about it. If you skipped `lefthook uninstall`, run `bun hooks install --force` to replace Lefthook's scripts.
+
+`LEFTHOOK=0` becomes `BUN_HOOKS=0`.

@@ -257,11 +257,11 @@ With an oxlint config, `--tsconfig` does what it does in oxlint. It sets the `ts
 
 ## Git hooks
 
-`--staged` lints only the files you're about to commit, so you don't need `lint-staged`.
+`--staged` lints only the files you're about to commit, so you don't need `lint-staged`. Add it to [`[hooks]`](/hooks) and `bun install` sets up the hook.
 
-```sh .git/hooks/pre-commit icon="terminal"
-#!/bin/sh
-bun lint --staged --fix
+```toml bunfig.toml icon="settings"
+[hooks]
+pre-commit = "bun lint --staged --fix"
 ```
 
 If a file has both staged and unstaged changes, Bun lints the staged version, which is what the commit gets. `--fix` doesn't write such a file, because staging it again would commit the rest. If it has something to fix, Bun names the file and exits with code `2`.

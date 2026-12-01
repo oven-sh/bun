@@ -1,0 +1,50 @@
+---
+title: Migrate from Husky to Bun's git hooks
+sidebarTitle: Migrate from Husky
+mode: center
+---
+
+Bun installs git hooks from `bunfig.toml` when you run `bun install`, so you can drop Husky and its `prepare` script.
+
+Move each file in `.husky/` to a key of `[hooks]`. A file with several lines becomes an array.
+
+```sh .husky/pre-commit icon="terminal"
+bunx lint-staged
+bun test
+```
+
+```toml bunfig.toml icon="settings"
+[hooks]
+pre-commit = ["bun lint --staged --fix", "bun fmt --staged", "bun test"]
+```
+
+`bun lint --staged` and `bun fmt --staged` replace `lint-staged`. Keep `bunx lint-staged` if it runs other tools.
+
+---
+
+Remove Husky and its `prepare` script.
+
+```json package.json icon="file-json"
+{
+  "scripts": {
+    "prepare": "husky" // [!code --]
+  },
+  "devDependencies": {
+    "husky": "^9.0.0" // [!code --]
+  }
+}
+```
+
+---
+
+Husky points git at `.husky/_` with `core.hooksPath`. Unset it, delete `.husky/`, and install the hooks.
+
+```bash terminal icon="terminal"
+git config --unset core.hooksPath
+rm -rf .husky
+bun install
+```
+
+Each teammate runs the same `git config --unset core.hooksPath` once. Until then, `bun install` writes the scripts into `.husky/_` and warns about Husky's own scripts there.
+
+`HUSKY=0` becomes `BUN_HOOKS=0`.

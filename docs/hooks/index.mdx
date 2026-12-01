@@ -1,0 +1,68 @@
+---
+title: "Git hooks"
+description: "Run commands before a commit or a push, configured in bunfig.toml"
+---
+
+Bun installs and runs your git hooks. There's nothing to install and no `prepare` script, so you don't need Husky, Lefthook or simple-git-hooks.
+
+## Configure hooks
+
+List the hooks in `bunfig.toml`. Each one is a command, or an array of commands that run in order.
+
+```toml bunfig.toml icon="settings"
+[hooks]
+pre-commit = "bun lint --staged --fix && bun fmt --staged"
+pre-push = ["bun check", "bun test"]
+```
+
+Then run `bun install`. It writes a small script into git's hooks directory for each hook, and everyone who clones the project gets them the same way.
+
+```txt
+Installed git hooks in .git/hooks: pre-commit, pre-push
+```
+
+A key that isn't the name of a [git hook](https://git-scm.com/docs/githooks) is an error.
+
+## How hooks run
+
+A hook's commands run like `package.json` scripts: with the same shell as `bun run` and with `node_modules/.bin` in `PATH`. They start in the directory of `bunfig.toml`, even if it's in a subdirectory of the repository.
+
+The first command that fails stops the hook, and git gets its exit code. For `pre-commit` and `pre-push` that stops the commit or the push.
+
+Git passes some hooks arguments, like the path of the message file to `commit-msg`. Bun adds them to the end of each command.
+
+```toml bunfig.toml icon="settings"
+[hooks]
+commit-msg = "bunx commitlint --edit"
+```
+
+With `--staged`, `bun lint` and `bun fmt` look only at the files you're about to commit, so you don't need `lint-staged` either. See [`bun lint`](/lint#git-hooks) and [`bun fmt`](/format#git-hooks).
+
+## Skip hooks
+
+`git commit --no-verify` and `git push --no-verify` skip the hooks, as always. To skip them everywhere, for example in CI, set `BUN_HOOKS=0`. Bun then doesn't run hooks and `bun install` doesn't install them.
+
+```bash terminal icon="terminal"
+BUN_HOOKS=0 git commit -m "wip"
+```
+
+## `bun hooks`
+
+`bun install` is all most projects need. `bun hooks` does the same steps by hand.
+
+```bash terminal icon="terminal"
+bun hooks install          # write the scripts for [hooks]
+bun hooks uninstall        # remove the scripts Bun wrote
+bun hooks run pre-commit   # run a hook's commands, as git does
+```
+
+Bun only replaces or removes the scripts it wrote. If a hook already has a script from another tool, Bun keeps it and prints a warning. Move its commands to `[hooks]`, then run `bun hooks install --force` to replace it.
+
+When you remove a hook from `[hooks]`, the next `bun install` removes its script.
+
+If `package.json` has a `hooks` script, `bun hooks` runs that script. The scripts that Bun writes call the built-in command either way.
+
+## Migrate from Husky or Lefthook
+
+- [Migrate from Husky](/guides/hooks/migrate-from-husky)
+- [Migrate from Lefthook](/guides/hooks/migrate-from-lefthook)

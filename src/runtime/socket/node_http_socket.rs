@@ -107,7 +107,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
         if !unsent.is_empty() {
             self.buffered_data_for_node_net
-                .with_mut(|queued| queued.append_slice(unsent));
+                .with_mut(|queued| bun_core::handle_oom(queued.append_slice(unsent)));
             fold(self.on_writable());
         }
     }

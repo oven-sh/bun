@@ -549,23 +549,103 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
     });
   });
 
+  it.concurrent.each(["net", "tls"])("a socket write whose rest cannot be kept (%s)", async transport => {
+    const results = await runCapped(
+      { key: Buffer.from(tls.key), cert: Buffer.from(tls.cert) },
+      /* js */ `
+        import { once } from "node:events";
+        import { connect, createServer } from "node:${transport}";
+        const { promise, resolve } = Promise.withResolvers();
+        const server = createServer({ key: inputs.key, cert: inputs.cert }, socket => {
+          socket.on("error", error => resolve(error.code));
+          socket.write(Buffer.alloc(32 * 1024 * 1024));
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const client = connect({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {}).pause();
+        results.write = await promise;
+        client.destroy();
+        server.close();
+      `,
+    );
+    expect(results).toEqual({ write: "ENOMEM" });
+  });
+
+  it.concurrent.each(["tcp", "tls"])("a socket end(data) whose rest cannot be kept (%s)", async transport => {
+    const results = await runCapped(
+      { key: Buffer.from(tls.key), cert: Buffer.from(tls.cert) },
+      /* js */ `
+        const isTls = ${transport === "tls"};
+        const closed = Promise.withResolvers();
+        const peerClosed = Promise.withResolvers();
+        const end = socket => {
+          results.end = socket.end(Buffer.alloc(32 * 1024 * 1024));
+          results.countsAll = socket.bytesWritten >= 32 * 1024 * 1024;
+        };
+        using server = Bun.listen({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls: isTls && { key: inputs.key, cert: inputs.cert },
+          socket: { data() {}, [isTls ? "handshake" : "open"]: end, close: (_, error) => closed.resolve(error?.code) },
+        });
+        await Bun.connect({
+          port: server.port,
+          hostname: "127.0.0.1",
+          tls: isTls && { rejectUnauthorized: false },
+          socket: { data() {}, close: (_, error) => peerClosed.resolve(error?.code) },
+        });
+        results.close = await closed.promise;
+        results.peerClose = await peerClosed.promise;
+      `,
+    );
+    expect(results).toEqual({ end: -1, countsAll: false, close: "ENOMEM", peerClose: "ECONNRESET" });
+  });
+
+  it.concurrent.each([
+    ["no body", ""],
+    ["a body that came later", "hello"],
+  ])("a write whose rest cannot be kept, on the socket of an upgrade request with %s", async (_, body) => {
+    const results = await runCapped(
+      {},
+      /* js */ `
+        import { once } from "node:events";
+        import { createServer } from "node:http";
+        import { connect } from "node:net";
+        const { promise, resolve } = Promise.withResolvers();
+        const server = createServer().on("upgrade", (request, socket) => {
+          let code;
+          socket.on("error", error => (code = error.code)).on("close", () => resolve(code));
+          request.resume().on("end", () => setImmediate(() => socket.write(Buffer.alloc(32 * 1024 * 1024))));
+          client.write("${body}");
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const client = connect(server.address().port, "127.0.0.1").on("error", () => {}).pause();
+        client.write("POST / HTTP/1.1\\r\\nHost: a\\r\\nConnection: Upgrade\\r\\nUpgrade: a\\r\\nContent-Length: ${body.length}\\r\\n\\r\\n");
+        results.write = await promise;
+        client.destroy();
+        server.close();
+      `,
+    );
+    expect(results).toEqual({ write: "ENOMEM" });
+  });
+
   it.concurrent("response bodies without a length", async () => {
     const results = await runCapped(
       { zstd: zstdCompressSync(Buffer.alloc(11 * MiB)) },
       /* js */ `
         import { once } from "node:events";
         import { createServer } from "node:net";
-        const plain = Buffer.alloc(11 * 1024 * 1024);
+        import { Readable } from "node:stream";
+        const pieces = Array(11).fill(Buffer.alloc(1024 * 1024));
         const server = createServer(socket =>
           socket.on("error", () => {}).once("data", request => {
             if (request.includes("/chunked")) {
-              socket.write("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n" + plain.length.toString(16) + "\\r\\n");
-              return socket.write(plain);
+              socket.write("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n" + (11 * 1024 * 1024).toString(16) + "\\r\\n");
+              return Readable.from(pieces).pipe(socket, { end: false });
             }
             const isPlain = request.includes("/plain");
             const status = request.includes("/error") ? "500 Error" : "200 OK";
             socket.write("HTTP/1.1 " + status + "\\r\\n" + (isPlain ? "" : "Content-Encoding: zstd\\r\\n") + "\\r\\n");
-            if (isPlain) socket.write(plain);
+            if (isPlain) Readable.from(pieces).pipe(socket, { end: false });
             else socket.end(inputs.zstd);
           }),
         );

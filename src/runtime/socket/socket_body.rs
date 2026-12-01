@@ -2401,7 +2401,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         );
         Ok(match result {
             WriteResult::Fail => return Err(jsc::JsError::Thrown),
-            WriteResult::SendFailed(_) => JSValue::js_number_from_int32(-1),
+            WriteResult::SendFailed(_) | WriteResult::OutOfMemory => {
+                JSValue::js_number_from_int32(-1)
+            }
             WriteResult::Success { wrote, .. } => JSValue::js_number(wrote as f64),
         })
     }
@@ -2580,6 +2582,10 @@ impl<const SSL: bool> NewSocket<SSL> {
                 self.fail_queued_writes(send_error, PendingWrites::fail);
                 return Ok(JSValue::FALSE);
             }
+            WriteResult::OutOfMemory => {
+                let status = uv_status(sys::SystemErrno::ENOMEM);
+                return Ok(JSValue::js_number_from_int32(status));
+            }
             WriteResult::Success { wrote, total } => (wrote, total),
         };
         if usize::try_from(wrote.max(0)).expect("int cast") == total
@@ -2639,9 +2645,13 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.takes_writes() {
             return WriteResult::Success { wrote: -1, total };
         }
+        if (self.buffered_data_for_node_net)
+            .with_mut(|b| b.append_slice(buffer.slice()))
+            .is_err()
+        {
+            return WriteResult::OutOfMemory;
+        }
         self.count_written(buffer.slice().len());
-        self.buffered_data_for_node_net
-            .with_mut(|b| b.append_slice(buffer.slice()));
         let fatal_errno = self.send_queue();
         if fatal_errno != 0 {
             return WriteResult::SendFailed(fatal_errno);
@@ -2854,9 +2864,14 @@ impl<const SSL: bool> NewSocket<SSL> {
         if fatal_errno != 0 {
             return WriteResult::SendFailed(fatal_errno);
         }
-        if sent < bytes.len() {
-            self.buffered_data_for_node_net
-                .with_mut(|b| b.append_slice(&bytes[sent..]));
+        if sent < bytes.len()
+            && (self.buffered_data_for_node_net)
+                .with_mut(|b| b.append_slice(&bytes[sent..]))
+                .is_err()
+        {
+            self.bytes_written
+                .update(|written| written - (bytes.len() - sent) as u64);
+            return WriteResult::OutOfMemory;
         }
         WriteResult::Success {
             wrote: isize::try_from(sent).expect("int cast"),
@@ -2995,6 +3010,12 @@ impl<const SSL: bool> NewSocket<SSL> {
             WriteResult::Fail => return Err(jsc::JsError::Thrown),
             WriteResult::SendFailed(send_error) => {
                 self.fail_queued_writes(send_error, PendingWrites::fail);
+                JSValue::js_number(-1.0)
+            }
+            WriteResult::OutOfMemory => {
+                self.buffered_data_for_node_net
+                    .with_mut(|b| b.fail(sys::SystemErrno::ENOMEM));
+                self.close_and_detach(uws::CloseCode::Failure);
                 JSValue::js_number(-1.0)
             }
             WriteResult::Success { wrote, total } => {
@@ -3328,6 +3349,8 @@ enum WriteResult {
     Fail,
     /// The send failed for good, with this errno in uSockets' numbering.
     SendFailed(c_int),
+    /// What the socket didn't take can't be queued.
+    OutOfMemory,
     /// `wrote` is -1 if the socket takes no writes.
     Success {
         wrote: isize,

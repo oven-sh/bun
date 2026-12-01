@@ -7421,7 +7421,7 @@ declare module "bun" {
      * @param data Optional final data to write before closing. Same types as `write()`.
      * @param byteOffset Optional offset for buffer data.
      * @param byteLength Optional length for buffer data.
-     * @returns The byte length of the final chunk. Returns `-1` if the socket was already closed or shutting down.
+     * @returns The byte length of the final chunk. Returns `-1` if the socket was already closed or shutting down, or if sending or queueing the chunk failed.
      * @example
      * ```ts
      * // send some data and close the write side

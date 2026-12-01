@@ -2679,7 +2679,8 @@ Socket.prototype._write = function _write(chunk, encoding, callback) {
     // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L158-L159
     // Node still holds the descriptor of a peer that hung up, so its write fails with EPIPE.
     const err = new ErrnoException(this[kHungUp] && status === uv().UV_EBADF ? uv().UV_EPIPE : status, "write");
-    if (endsWithoutError(this)) process.nextTick(callback, err);
+    // The connection has not failed where memory ran out.
+    if (status !== uv().UV_ENOMEM && endsWithoutError(this)) process.nextTick(callback, err);
     else callback(err);
   } else if (this.encrypted && !this[kSharesWrites]) {
     // A TLS write is never done in the same call in Node, so writableLength counts it until the next tick (test-tls-buffersize.js).

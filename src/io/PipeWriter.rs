@@ -1180,6 +1180,16 @@ impl StreamBuffer {
         Ok(())
     }
 
+    /// `write` aborts without memory.
+    pub fn try_write(&mut self, buffer: &[u8]) -> Result<(), OOM> {
+        self.compact();
+        self.list
+            .try_reserve(buffer.len())
+            .map_err(|_| bun_core::AllocError)?;
+        self.list.extend_from_slice(buffer);
+        Ok(())
+    }
+
     pub fn wrote(&mut self, amount: usize) {
         self.cursor += amount;
     }

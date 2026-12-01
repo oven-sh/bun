@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 396cd36da25d8fc1e90c7878772c782b306500a6f1254c1bfa61953ae15cc9a7.
+// Written against that file with the SHA-256 ccb807faf27d84017f5c1be6b6d10965273c283914ab10e76facefe78f1e5418.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -2794,7 +2794,12 @@ class UpgradeStream extends Duplex {
 // A socket that uWS handed over closes with no 'error' when its connection fails, and so does the stream that stands for it.
 function afterSocketWrite(stream: UpgradeStream, callback: $Node.ErrorCallback, err?: Error | null) {
   const socket = stream[kSocket];
-  if (err && (socket as $Node.HttpServerSocket)[kHandleClosed] !== undefined) stream.destroy();
+  if (
+    err &&
+    (err as NodeJS.ErrnoException).code !== "ENOMEM" &&
+    (socket as $Node.HttpServerSocket)[kHandleClosed] !== undefined
+  )
+    stream.destroy();
   callback(err);
 }
 
@@ -3798,7 +3803,7 @@ if (IS_COMPILED_AHEAD_OF_TIME) {
   prepareHoldersBeforeLookupsUnder(kChunkedBuffer, showListsOfItsOwn);
   prepareHoldersBeforeLookupsUnder(kPendingCallbacks, showListsOfItsOwn);
 }
-const nop = () => {};
+const nop: typeof http.nop = http.nop;
 const {
   addListener: eventEmitterOn,
   emit: eventEmitterEmit,

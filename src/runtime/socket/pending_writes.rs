@@ -41,8 +41,8 @@ impl PendingWrites {
     }
 
     #[inline]
-    pub(crate) fn append_slice(&mut self, bytes: &[u8]) {
-        bun_core::handle_oom(self.bytes.write(bytes));
+    pub(crate) fn append_slice(&mut self, bytes: &[u8]) -> Result<(), bun_alloc::AllocError> {
+        self.bytes.try_write(bytes)
     }
 
     /// Drops the first `n` bytes, which the socket took. An emptied queue frees its allocation.

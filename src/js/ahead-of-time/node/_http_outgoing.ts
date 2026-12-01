@@ -138,7 +138,7 @@ const kBytesWritten: typeof http.kBytesWritten = http.kBytesWritten;
 const kEndCallbacks = Symbol("kEndCallbacks");
 const kLenientValidation: typeof http.kLenientValidation = http.kLenientValidation;
 
-const nop = () => {};
+const nop: typeof http.nop = http.nop;
 
 // isCookieField performs a case-insensitive comparison of a provided string
 // against the word "cookie." As of V8 6.6 this is faster than handrolling or

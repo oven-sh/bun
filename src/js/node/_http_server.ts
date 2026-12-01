@@ -2048,7 +2048,7 @@ class UpgradeStream extends Duplex {
 // A socket that uWS handed over closes with no 'error' when its connection fails, and so does the stream that stands for it.
 function afterSocketWrite(stream, callback, err) {
   const socket = stream[kSocket];
-  if (err && socket[kHandleClosed] !== undefined) stream.destroy();
+  if (err && err.code !== "ENOMEM" && socket[kHandleClosed] !== undefined) stream.destroy();
   callback(err);
 }
 

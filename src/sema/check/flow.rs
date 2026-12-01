@@ -6689,7 +6689,7 @@ impl<'p, 's> Checker<'p, 's> {
                 Flow::Switch { stmt, from, .. } => {
                     if let StmtKind::Switch { expr, cases } = hir[stmt].kind {
                         // Every node of a `switch` has the same subjects. Its first node is its lowest, and the rows
-                        // are written for that one alone: a node for each clause would write each clause's rows.
+                        // are written for that one alone: each of n clauses would write the rows of all n again.
                         let of_switch = match noted_switches.get(&stmt) {
                             Some(&(of_switch, of_start)) => {
                                 debug_assert_eq!(of_start, start);

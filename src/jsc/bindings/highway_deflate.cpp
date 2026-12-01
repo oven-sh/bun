@@ -478,7 +478,7 @@ static HWY_NOINLINE void HashSome(const Batch& batch, Table table, Scratch& scra
         hn::Store(hn::SaturatedAdd(hn::LoadU(d8, bytes + at - 32), hn::And(hn::LoadU(d8, bytes + at - 31), hn::Set(d8, 15))), d8, scratch.ranks + at);
     const hn::Full128<uint16_t> eight;
     auto first = hn::Zero(eight);
-    size_t count = 0;
+    size_t count = scratch.samples[0] = 0;
     scratch.groups[0] = scratch.groups[1] = { 0, origin - 1 };
     uint64_t lowest = 0, leading = 0;
     // Long grams are for few different bytes, which tie by chance.
@@ -827,6 +827,7 @@ static HWY_NOINLINE size_t Choose(const Batch& batch, size_t count, size_t end, 
                 }
                 overlaps = !hn::AllFalse(d16, isInside);
             }
+            HWY_DASSERT(hn::AllTrue(d16, hn::Lt(hn::Sub(indices, endsIn), hn::Set(d16, kept - 2 * group))));
             hn::Store(hn::And(hn::BitCast(du16, endsIn), hn::Set(du16, kept - 1)), du16, to.endsIn + i);
             indices = hn::Add(indices, hn::Set(d16, lanes16));
 
@@ -1432,7 +1433,7 @@ static HWY_NOINLINE void ParseThoroughly(const Batch& batch, const Reach& reach,
         Hash<true, true, false>(batch, batch.tables[i], Fold(batch, batch.tables[i].gramLen, scratch), found);
         if (batch.links && i + 2 == batch.tableCount)
             Link(batch, found);
-        found[reach.from - 1] = 0;
+        found[std::min(reach.from - 1, hashed)] = 0;
         std::fill_n(found + hashed, atOnce, 0);
         Sift(reach.from, hashed, found, longer, ladder.news[i], ladder.firstNews[i]);
     }

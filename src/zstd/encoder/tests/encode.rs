@@ -6,6 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use bun_highway::zstd::COUNT_MIN;
+use bun_highway::zstd_stages::{Effort, SCRATCH_LEN, Searcher};
 use bun_zstd_decoder::{Dictionary, Error, Output, Result, Status, XxHash64, decompress};
 use bun_zstd_encoder::EndDirective::{Continue, End, Flush};
 use bun_zstd_encoder::{DEFAULT_LEVEL, Encoder, Spare, compress, compress_bound};
@@ -297,6 +298,34 @@ fn kernels_do_not_change_the_output() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn the_searcher_checks_what_it_is_given() {
+    for short_len in 0..=u8::MAX {
+        let effort = Effort {
+            is_single: false,
+            is_narrow: false,
+            short_len,
+            cut: 0,
+            narrow_from: 0,
+            all_from: 0,
+            second_from: 0,
+            repeats_from: 0,
+            records_from: 0,
+        };
+        let mut scratch = vec![0; SCRATCH_LEN];
+        let searcher = Searcher {
+            bytes: &[0; 64],
+            index: 0,
+            max_distance: 64,
+            efforts: &[effort; 2],
+            tables: [&mut [0; 4], &mut [0; 4]],
+            scratch: &mut scratch,
+        };
+        assert_eq!(searcher.index(0).is_some(), (4..=6).contains(&short_len));
+        assert!(scratch.is_empty());
+    }
 }
 
 /// The blocks for the first part gain little each. The codes that all share are long for the last part.

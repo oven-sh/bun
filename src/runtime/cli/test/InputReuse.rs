@@ -474,14 +474,14 @@ impl Why {
     }
 }
 
-/// A file whose record held under `check`, with the outcome its record has.
+/// A file whose record held that runs under `check` or `sample`, with the outcome its record has.
 struct WouldReuse {
     file: Interned,
     recorded: [u32; 6],
 }
 
 thread_local! {
-    /// Files `check` runs although their record held, until the run ends. Test files run on one thread.
+    /// Files `check` or `sample` runs although their record held, until the run ends. Test files run on one thread.
     /// With when the run started, in nanoseconds since the epoch: the states written since are this run's.
     static CHECKING: core::cell::RefCell<Option<(Vec<WouldReuse>, u64)>> = const { core::cell::RefCell::new(None) };
 }
@@ -643,7 +643,7 @@ pub(crate) fn take_reusable(
         );
     }
     // Under `sample`, the summary and the check say what was reused and what was checked.
-    if mode != Mode::Reuse && sample.is_none() {
+    if !matches!(mode, Mode::Reuse | Mode::Sample(_)) {
         pretty_error!(
             "<r><d>reuse: {} of {} files {}; {} paths hashed, {} questions asked, {} looks repeated, in {} ms<r>\n",
             held,
@@ -765,9 +765,9 @@ pub(crate) fn validate_again(
 }
 
 /// At the end of a recording run, in the process that started it: merges this run's records into the
-/// store. After a `check` run, then compares each file whose record held with the record this run
-/// wrote for it, prints a line per file whose outcome differs and a summary line, and returns how many
-/// differ. `None` when this run was not a `check`.
+/// store. After a `check` or `sample` run, then compares each file whose record held and that ran
+/// with the record this run wrote for it, prints a line per file whose outcome differs and a summary
+/// line, and returns how many differ. `None` when this run was neither.
 pub(crate) fn finish_run(vm: &VirtualMachine) -> Option<usize> {
     let dir = recorder::record_dir(vm)?;
     recorder::close_segment(vm);
@@ -783,7 +783,7 @@ pub(crate) fn finish_run(vm: &VirtualMachine) -> Option<usize> {
 
 /// Under `sample`, whether a file whose record holds runs anyway, to check it: about one in `count`
 /// does, by a hash of the key and the file's path as records write it, so another checkout with the
-/// same key picks the same files and another key picks others.
+/// same key picks the same files under the record root and another key picks others.
 fn sampled(vm: &VirtualMachine, key: u64, count: NonZeroU32, file: Interned) -> bool {
     recorder::written_path(vm, file.as_bytes())
         .is_some_and(|path| bun_wyhash::Wyhash::hash(key, &path) % u64::from(count.get()) == 0)

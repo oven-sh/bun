@@ -3730,8 +3730,8 @@ impl TestCommand {
         if vm.hot_reload.get() == jsc::virtual_machine::HotReload::Watch {
             vm.run_with_api_lock(|| Self::run_event_loop_for_watch(vm));
         }
-        // This run's records go into the store. `--reuse=check`: a file whose record held
-        // but whose outcome now differs fails the run.
+        // This run's records go into the store. `--reuse=check` and `--reuse=sample=N`: a file whose
+        // record held but whose outcome now differs fails the run.
         if InputReuse::finish_run(vm).is_some_and(|mismatches| mismatches > 0) {
             vm.exit_handler.exit_code.set(1);
         }

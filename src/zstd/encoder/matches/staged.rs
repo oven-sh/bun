@@ -30,7 +30,7 @@ impl Memory {
     /// Makes `kept` the index of the next byte.
     #[cold]
     fn lower_indices(&mut self, kept: usize) {
-        let by = (self.next - kept) as u32;
+        let by = (self.next - kept).min(1 << INDEX_BITS) as u32;
         for entry in &mut self.entries {
             let is_kept = *entry % (1 << INDEX_BITS) >= by;
             *entry = if is_kept { entry.wrapping_sub(by) } else { 0 };

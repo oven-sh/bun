@@ -6592,8 +6592,8 @@ impl<'p, 's> Checker<'p, 's> {
         let mut starts = refilled(&mut memo.start_of, nodes, 0u32);
         let mut named = std::mem::take(&mut memo.named);
         named.clear();
-        // What a `switch` is about, and the `start_of` of its nodes.
-        let mut noted_switches: FxHashMap<StmtId, (NodeSubjects, u32)> = FxHashMap::default();
+        // What a `switch` is about, by the `start_of` of its nodes.
+        let mut noted_switches: FxHashMap<(StmtId, u32), NodeSubjects> = FxHashMap::default();
         let mut longest = 0;
         for (i, &node) in bound.flow.iter().enumerate() {
             let before = node.antecedents(&bound.flow_edges);
@@ -6690,9 +6690,8 @@ impl<'p, 's> Checker<'p, 's> {
                     if let StmtKind::Switch { expr, cases } = hir[stmt].kind {
                         // Every node of a `switch` has the same subjects. Its first node is its lowest, and the rows
                         // are written for that one alone: each of n clauses would write the rows of all n again.
-                        let of_switch = match noted_switches.get(&stmt) {
-                            Some(&(of_switch, of_start)) => {
-                                debug_assert_eq!(of_start, start);
+                        let of_switch = match noted_switches.get(&(stmt, start)) {
+                            Some(&of_switch) => {
                                 about.about.subjects.extend(of_switch.subjects);
                                 of_switch
                             }
@@ -6707,7 +6706,7 @@ impl<'p, 's> Checker<'p, 's> {
                                         self.note_test_in(trees, hir[case].test, 0, about);
                                     }
                                 }
-                                noted_switches.insert(stmt, (about.about, start));
+                                noted_switches.insert((stmt, start), about.about);
                                 about.about
                             }
                         };

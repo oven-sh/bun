@@ -1665,7 +1665,7 @@ static HWY_NOINLINE size_t PickMarked(Work& w, uint8_t spacing, uint32_t all, si
     uint16_t* picked = w.picked;
     U16x8 place = static_cast<uint16_t>(from);
     for (size_t i = 0; from + i < to; i += 32) {
-        uint32_t bits = BitsOf<char, 32>(Load<Lanes<int8_t, 32>>(w.levels + i) > static_cast<int8_t>(spacing - 1)) & (Load<uint32_t>(w.valid + (from + i) / 8) | all);
+        uint32_t bits = BitsOf<char, 32>(Load<Lanes<int8_t, 32>>(w.levels + i) > static_cast<int8_t>(spacing - 1)) & (all ? all : Load<uint32_t>(w.valid + (from + i) / 8));
         for (size_t j = 0; j < 4; j++, bits >>= 8, place += 8)
             AppendSetBits(picked, bits, place);
     }

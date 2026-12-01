@@ -1291,18 +1291,19 @@ fn is_unverified_dependency(view: ProgramView<'_, '_>, roles: &RoleDecision, fil
         && !view.files().matches_own_project_checks(file)
 }
 
-/// Called once the errors that stop no build are dropped. A file that `DependencyFilesNotVerified` counts is left out
-/// here, so that the last lines leave it out once: without the syntax error its types are not checked either.
+/// Called once the errors that stop no build are dropped.
 fn type_check_of(
     view: ProgramView<'_, '_>,
     roles: &RoleDecision,
     checked: &CheckedProgram<Option<LoweredUnit>>,
     counts_unverified_dependencies: bool,
 ) -> TypeCheck {
+    let is_counted_as_unverified = |file: FileId| {
+        counts_unverified_dependencies && is_unverified_dependency(view, roles, file)
+    };
     let with_syntax_errors = checked.files_with_syntax_errors.iter().copied();
     let modules = with_syntax_errors.filter(|&file| {
-        report::counts_as_module(view, roles, file)
-            && !(counts_unverified_dependencies && is_unverified_dependency(view, roles, file))
+        report::counts_as_module(view, roles, file) && !is_counted_as_unverified(file)
     });
     let stops_build = |&file: &FileId| {
         let mut reported = roles.diagnostics.iter().chain(&checked.diagnostics);

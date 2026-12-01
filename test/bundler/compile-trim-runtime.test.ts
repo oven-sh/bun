@@ -188,7 +188,8 @@ test("--trim-without suggests a name that it takes", async () => {
   });
 });
 
-// size_is_rounded_to_tenths in src/aot/report/build_rows/tests.rs holds the build to the same two sizes.
+// This test runs no code of Bun. It holds `megabytes` to the two sizes to which size_is_rounded_to_tenths in
+// src/aot/report/build_rows/tests.rs holds the build.
 test("the expected size rounds a half up, as the build does", () => {
   expect([78_549_999, 78_550_000].map(megabytes)).toEqual(["78.5", "78.6"]);
 });

@@ -522,17 +522,29 @@ pub(super) fn from_bun_check_without_configuration<T: Send + Sync>(
 
 macro_rules! delegate_host_to_disk {
     () => {
+        delegate_reads_to_disk!();
+        delegate_host_without_reads_to_disk!();
+    };
+}
+
+macro_rules! delegate_reads_to_disk {
+    () => {
         fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
             self.0.read(path)
         }
         fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
             self.0.read_source(path)
         }
-        fn origin(&self, path: &[u8]) -> usize {
-            self.0.origin(path)
-        }
         fn take_unreadable(&self) -> Vec<Vec<u8>> {
             self.0.take_unreadable()
+        }
+    };
+}
+
+macro_rules! delegate_host_without_reads_to_disk {
+    () => {
+        fn origin(&self, path: &[u8]) -> usize {
+            self.0.origin(path)
         }
         fn is_file(&self, path: &[u8]) -> bool {
             self.0.is_file(path)
@@ -656,6 +668,36 @@ impl CodeHost for ClaimsNodeFs<'_> {
             _ => HostResolution::Unclaimed,
         }
     }
+}
+
+pub(super) struct CannotRead<'a>(&'a host::Disk, Vec<u8>, Guarded<Vec<Vec<u8>>>);
+
+impl<'a> CannotRead<'a> {
+    pub(super) fn new(disk: &'a host::Disk, path: &str) -> CannotRead<'a> {
+        let path = inside(PROJECT, path.as_bytes());
+        CannotRead(disk, path, Guarded::new(Vec::new()))
+    }
+}
+
+impl Host for CannotRead<'_> {
+    delegate_host_without_reads_to_disk!();
+
+    fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        (path != self.1).then(|| self.0.read(path)).flatten()
+    }
+    fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
+        self.read(path).unwrap_or_else(|| {
+            self.2.lock().push(path.to_vec());
+            Cow::default()
+        })
+    }
+    fn take_unreadable(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.2.lock())
+    }
+}
+
+impl CodeHost for CannotRead<'_> {
+    delegate_parsers_to_disk!();
 }
 
 pub(super) struct LacksBunTypes<'a>(pub &'a host::Disk);

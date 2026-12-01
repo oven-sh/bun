@@ -344,6 +344,7 @@ impl Checker<'_, '_> {
         file: FileId,
         pat: PatId,
         default: ExprId,
+        type_of_name: Option<TypeId>,
     ) {
         if default.is_none() || self.is_in_parameter_without_body(file, pat) {
             return;
@@ -369,7 +370,10 @@ impl Checker<'_, '_> {
             && !matches!(hir[pat].kind, PatKind::Missing)
             && !(strict && Self::is_pattern_without_names(hir, pat))
         {
-            let target = self.type_of_pat(file, pat);
+            let target = match type_of_name {
+                Some(ty) => ty,
+                None => self.type_of_pat(file, pat),
+            };
             let at = (file, hir[pat].pos, self.end_of_pat(file, pat));
             self.check_initializer(file, default, target, at);
         }

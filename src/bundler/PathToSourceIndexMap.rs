@@ -273,10 +273,11 @@ impl<V: Copy + Default> ModuleMap<V> {
         self.get_or_put_keyed(path, ModuleKey::default())
     }
 
+    /// Forgets the modules of `path` under every key loader. A module under a query stays: another import made it.
     pub(crate) fn remove_path(&mut self, path: &impl PathLike) -> bool {
         let namespace = path.path_namespace();
         if is_file_namespace(namespace) {
-            return self.remove(path.path_text());
+            return self.files.remove(path.path_text());
         }
         self.namespaces
             .as_mut()

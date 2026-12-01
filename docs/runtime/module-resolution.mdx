@@ -387,7 +387,7 @@ const worker = new ResizeWorker({ name: "resize" });
 
 These work in `bun run` and `bun test`.
 
-`bun build` resolves an import path with a query string to the file without the query, unless a file has the whole name. There, `?raw` and `?url` are `with { type: "text" }` and `with { type: "file" }`: `?url` gives the path of the file's copy in the output directory. `?worker`, `?sharedworker`, `?init` and `?inline` are build errors, because `bun build` doesn't bundle them yet. With any other query, such as `./counter.ts?v=2`, the file is bundled once more as a separate module, the same as when `bun run` loads it.
+`bun build` resolves an import path with a query string to the file without the query, unless a file has the whole name. There, `?raw` and `?url` are `with { type: "text" }` and `with { type: "file" }`: `?url` gives the path of the file's copy in the output directory. `?worker`, `?sharedworker`, `?init` on a `.wasm` file and `?inline` on an asset or a `.css` file are build errors, because `bun build` doesn't bundle them yet. With any other query, such as `./counter.ts?v=2`, the file is bundled once more as a separate module, the same as when `bun run` loads it.
 
 That is for an `import` or `require()` in a script. In a stylesheet and in an HTML tag, a query or a `#fragment` is a part of a URL: `@import "./a.css?v=1"` and `url("./icon.svg?raw")` name the files `a.css` and `icon.svg` and nothing more. `<script src="./app.ts?v=2">` is a module of its own and runs as a script, whatever the query is.
 

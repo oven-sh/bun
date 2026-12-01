@@ -3717,7 +3717,9 @@ pub mod bv2_impl {
                     if !record.source_index.is_valid()
                         && record.tag == bun_ast::ImportRecordTag::None
                     {
-                        let path: &[u8] = record.path.text;
+                        // `pkg?x` resolves only when `pkg` is installed.
+                        let path: &[u8] = super::query_of_specifier(record.path.text)
+                            .map_or(record.path.text, |(without_query, _)| without_query);
                         // Record the package name only: `lodash/debounce` is part of `lodash`.
                         if let Some(name) = bun_resolver::package_json::Package::parse_name(path)
                             && name != own_name

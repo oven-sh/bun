@@ -391,7 +391,7 @@ describe("bundler files option", () => {
       "b.css": `.imported { color: red; }`,
       "x.svg": `<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`,
       // Too large for a data: URL.
-      "big.svg": `<svg xmlns="http://www.w3.org/2000/svg">${"<rect width='1' height='1'/>".repeat(6000)}</svg>`,
+      "big.svg": `<svg xmlns="http://www.w3.org/2000/svg">${Buffer.alloc(28 * 6000, "<rect width='1' height='1'/>")}</svg>`,
     };
     using dir = tempDir(
       "bundler-files-css-suffix",

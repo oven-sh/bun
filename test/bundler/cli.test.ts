@@ -1270,7 +1270,7 @@ test.skipIf(!isLinux || !cc)("bun build works without getrandom() and /dev/urand
 });
 
 // Each import with a query resolves twice: as written, then without the query. A change of the file reaches both of its modules.
-test.skipIf(isWindows)("--watch rebuilds the modules of imports with a query", async () => {
+test("--watch rebuilds the modules of imports with a query", async () => {
   using dir = tempDir("build-watch-import-query", {
     "entry.ts": `
       import { x } from "./x.js";
@@ -1290,23 +1290,21 @@ test.skipIf(isWindows)("--watch rebuilds the modules of imports with a query", a
     stderr: "inherit",
   });
   const lines = forEachLine(proc.stdout);
-  async function built() {
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  // One write can be more than one change for the watcher: waits for the build that has `x` twice and `text` once.
+  async function built(x: string, text: string) {
     while (true) {
       const { value, done } = await lines.next();
       if (done) throw new Error("bun build --watch ended");
-      if (value.includes("Bundled")) return Bun.file(path.join(String(dir), "dist", "entry.js")).text();
+      if (!value.includes("Bundled")) continue;
+      const output = await Bun.file(path.join(String(dir), "dist", "entry.js")).text();
+      if (count(output, x) === 2 && count(output, text) === 1) return;
     }
   }
-  const count = (text: string, part: string) => text.split(part).length - 1;
 
-  const first = await built();
-  expect([count(first, "first x"), count(first, "first text")]).toEqual([2, 1]);
-
+  await built("first x", "first text");
   await Bun.write(path.join(String(dir), "s.txt"), "second text");
-  const second = await built();
-  expect([count(second, "first x"), count(second, "second text")]).toEqual([2, 1]);
-
+  await built("first x", "second text");
   await Bun.write(path.join(String(dir), "x.js"), `export const x = "second x";`);
-  const third = await built();
-  expect([count(third, "second x"), count(third, "second text")]).toEqual([2, 1]);
+  await built("second x", "second text");
 });

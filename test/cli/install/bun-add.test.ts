@@ -382,10 +382,16 @@ it("bun add --analyze follows an import with a query, and goes past a suffix tha
       import "./helper.ts?v=1";
       import Worker from "./worker.ts?worker";
       import "bar/sub";
+      import "with-a-query?x";
+      import "@scope/with-a-query?x";
       console.log(Worker);
       `,
     ),
-  ).toEqual({ added: ["bar", "baz"], errors: [], exitCode: 0 });
+  ).toEqual({
+    added: ["@scope/with-a-query", "bar", "baz", "with-a-query"],
+    errors: [],
+    exitCode: 0,
+  });
 });
 
 it("bun add --analyze does not add the package that the rest of a bun: specifier names", async () => {

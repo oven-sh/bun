@@ -15,12 +15,13 @@ class SourceProvider;
 #include <JavaScriptCore/CoverageCounters.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSTypeInfo.h>
+#include <JavaScriptCore/SourceCode.h>
 #include <JavaScriptCore/SourceProvider.h>
 #include <JavaScriptCore/Structure.h>
 
 namespace Bun {
 
-// Puts the text in the report of `bun test --coverage`.
+// Puts the text in the report of `bun test --coverage` once anything is counted.
 class CountedText {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(CountedText);
 
@@ -32,6 +33,13 @@ private:
     const std::unique_ptr<bun_CountedText> m_text;
     JSC::CoverageCounters m_counters;
 };
+
+// A module can run without getting to a place.
+inline void countStartOfModule(const JSC::SourceCode& code)
+{
+    if (auto* counters = code.provider()->coverageCounters()) [[unlikely]]
+        ++counters->counts.back();
+}
 
 } // namespace Bun
 

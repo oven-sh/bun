@@ -461,7 +461,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCheckCoverageCounters, (JSC::JSGlobalObject * lexical
 
     MarkedArgumentBuffer result;
     result.append(jsString(vm, provider->source().toString()));
-    result.append(jsNumber(provider->coverageCounters()->counts.size()));
+    result.append(jsNumber(provider->coverageCounters()->counts.size() - 1));
     result.append(jsNumber(provider->coverageCounters()->places.size()));
     for (auto& place : places)
         result.append(jsNumber(place.offset));

@@ -595,6 +595,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         } else {
             self.lower_member_reads(inner);
         }
+        if !has_dead_zone {
+            self.count_links_in(inner);
+        }
         self.emit_constant(constant)
     }
 

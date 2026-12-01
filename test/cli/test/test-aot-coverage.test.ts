@@ -279,6 +279,8 @@ export class NeverStored {
   @column
   name = "n";
   [column.name] = 1;
+  @column.bind(null ?? 1)
+  takes(@inject.bind(null ?? 1) value: number) {}
 }
 
 export class Filled {
@@ -335,6 +337,9 @@ export class NeverMade {
   method() {
     return 1;
   }
+  @log.bind(null ?? 1)
+  [Symbol?.iterator!]() {}
+  static read = [["a"?.length] as const];
 }
 
 export class Kept {
@@ -451,6 +456,15 @@ export function unread() {
 export const constants = v => [v?.[true ? "a" : "b"], !(true && 1), (v, 0) && v, 0 ? 1 : v ? 2 : 3];
 export const inside = v => [(true && null)?.a, v && !(true && 1), !(true && !(true && 1))];
 export const links = v => [v?.toFixed(true ? 1 : 2), v?.toFixed[true ? "a" : "b"]];
+export const reads = v => [!"a"?.length, !{ a: null }?.a?.b, !"a"?.[null ?? 0], [["a"?.length]], ![{ a: "a"?.length }]?.[0]?.a, \`\${"a"?.length}\`, void v?.a];
+export const unreached = (v, none) => [!null?.["a"?.length], !(0 && "a"?.length), ![/* @__PURE__ */ none?.a(), 1][1]];
+export function readsInLoop(v) {
+  const TEXT = "a";
+  for (; v < 2; v += 1 * "a"?.length, v += 0 * TEXT?.length);
+  return TEXT + "a"?.length;
+}
+export const keys = () => [class { [ON ? "a" : "b"]() {} }, { get [ON ? "a" : "b"]() {} }, ({ [ON ? "a" : "b"]: a }) => a];
+export const symbols = (v, { [Symbol?.iterator]: a } = []) => [{ [Symbol?.iterator]: a }, v?.[Symbol?.iterator]];
 export const dead = v => (v, 0) && import("./missing.js");
 export function resolves(v, name = "os") {
   try {
@@ -475,6 +489,16 @@ export function returns() {
   return named;
 }
 export const readsName = () => returns().name || 1;
+export function bindsThis(v) {
+  class Held {
+    value;
+    read = () => this.value;
+    constructor(value) {
+      this.value = value;
+    }
+  }
+  return new Held(v).read();
+}
 export function countDown(v) {
   function down(n, step = 1) {
     if (n <= 0) return 0;
@@ -627,6 +651,26 @@ test('a file that nothing uses is listed though the package says "sideEffects": 
   const [plain, compiled] = await Promise.all([report([], "", project), report(["--aot"], "", project)]);
   expect(plain.lcov).toContain("FNDA:0,unused");
   expect(compiled).toEqual(plain);
+});
+
+test.each([".", "node", "node_modules/pu"])('"sideEffects": false holds for a dependency, from %s', async folder => {
+  using dir = tempDir("aot-coverage-dependency", {
+    "node_modules/pure/package.json": withoutSideEffects["package.json"],
+    "node_modules/pure/index.js": `export { used } from "./used.js"; export { unused } from "./unused.js";`,
+    "node_modules/pure/used.js": `export const used = "used";`,
+    "node_modules/pure/unused.js": `export const unused = console.log("unused");`,
+    [`${folder}/a.test.js`]: `import { used } from "pure"; console.log(used);`,
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "test", "--aot", "--coverage"],
+    env: bunEnv,
+    cwd: join(String(dir), folder),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout.trim().split("\n").slice(1)).toEqual(["used"]);
+  expect(exitCode).toBe(0);
 });
 
 test("what a build knows is counted as it is written", async () => {

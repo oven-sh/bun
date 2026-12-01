@@ -2110,7 +2110,7 @@ describe.concurrent("what is counted", () => {
         const OBJECT = object();
         const { list: LIST } = object();
         const all = (v?: unknown) => [«2»v ?? «1»OBJECT, «2»v ?? «1»OBJECT.a, «2»v ?? «1»LIST, v ? «1»DEFINED : «1»DEFINED.a];
-        all(), all(1);
+        all(), «1»all(1) && «1»DOTTED["a"];
       `,
       "branches/define.ts": `globalThis.a = LONG, v => [«0»v ?? «0»1, «0»v ?? «0»1, «0»v ?? «0»1];`,
       "branches/json.ts": `import { json } from "../macro.ts" with { type: "macro" };\nglobalThis.a = json(), v => [«0»v ?? «0»1, «0»v ?? «0»1, «0»v ?? «0»1];`,
@@ -2120,7 +2120,7 @@ describe.concurrent("what is counted", () => {
     const macro = `
       export const object = () => ({ a: 1, list: [2, 3] });
       export const json = () => Response.json(${long});`;
-    const flags = ["--define", `DEFINED={"a":[{}]}`, "--define", `LONG=${long}`];
+    const flags = ["--define", `DEFINED={"a":[{}]}`, "--define", `LONG=${long}`, "--define", "DOTTED.a=1"];
     // A macro that returns a Response leaks.
     return check(programs, { "macro.ts": macro, "a.test.ts": imports(programs) }, { flags, env: withoutLeakCheck });
   });
@@ -2156,7 +2156,7 @@ describe.concurrent("what is counted", () => {
         function Component({ item }) {
           const members = [«1»item || «0»React.none, «1»item && «1»React["none"], «1»React.none«0»?.a ?? «1»item];
           const title = item ? «1»void 0 : «0»(React).none!;
-          let assigned = [(item).a«0»?.b, item«1»?.["a"]];
+          let assigned = [(item).a«0»?.b, item«1»?.["a"], «1»item && «1»item["a"]];
           Object(«1»item || («0»assigned = 1), («1»assigned = item) || «0»item, «1»item || «0»React.none());
           Object(<p title={(() => ({ data: true ? «1»1 : /* v8 ignore next */ 2 }))()} />);
           return <p title={title}>{members}{assigned}{«1»React.none ?? «1»item}</p>;
@@ -2205,6 +2205,7 @@ describe.concurrent("what is counted", () => {
 test.concurrent("the code that runs does not change", async () => {
   using dir = tempDir("cov-same-code", {
     "lib.js": `
+      export const brackets = (() => { const KEY = "b"; return String(a => [a["b"], a[KEY], a["b" + "c"]]); })();
       export const named = [(() => { let a; a ??= () => {}; return a.name; })(), (({ b = class {} }) => b.name)({})];
       export const text = String(function (a = 1) { return a ? a?.b : a && 2; });
       export const countDown = n => (n ? countDown(n - 1) : "no stack overflow");
@@ -2218,6 +2219,20 @@ test.concurrent("the code that runs does not change", async () => {
   expect(plain.stdout).toContain("no stack overflow");
   expect(covered.stdout).toBe(plain.stdout);
   expect(covered.exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  ["--coverage", "defined"],
+  ["--coverage --inspect=127.0.0.1:0", "written"],
+])("a define is applied to brackets as in a file that is not covered: %s", async (flags, value) => {
+  using dir = tempDir("cov-define", {
+    "bunfig.toml": bunfig(),
+    "lib.js": `exports.name = config["name"];`,
+    "a.test.js": `globalThis.config = { name: "written" };\nconsole.log(require("./lib.js").name, config["name"]);`,
+  });
+  const { stdout, exitCode } = await bun(String(dir), ["test", `--define=config.name="defined"`, ...flags.split(" ")]);
+  expect(stdout).toEndWith(`\n${value} ${value}\n`);
+  expect(exitCode).toBe(0);
 });
 
 test.concurrent("the last tier of the JIT waits for code that is very hot", async () => {
@@ -3054,6 +3069,23 @@ describe.concurrent("coverageInclude", () => {
     expect(exitCode).toBe(1);
   });
 
+  test.each(["", "hot.js", "types.d.ts", "a.svelte"])("an import that does not begin to run: %j", async name => {
+    using dir = tempDir("cov-include", {
+      "src/hot.js": "import.meta.hot.accept(globalThis.a ?? 1);",
+      "src/types.d.ts": "export declare const a: 1;",
+      "src/a.svelte": "",
+      "throws.js": "throw 1;",
+      "both.js": `import "./throws.js";` + (name && `import "./src/${name}";`),
+      "a.test.js": `
+        const contents = ${JSON.stringify(code)};
+        Bun.plugin({ setup: build => void build.onLoad({ filter: /svelte$/ }, () => ({ contents, loader: "js" })) });
+        await import("./both.js").catch(() => {});`,
+    });
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=src"]);
+    expect(rowsOf(stderr).slice(1)).toEqual(["src/hot.js|100.00|0.00|0.00|0.00|1"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("warns about a pattern that matches nothing and a file that cannot be parsed", async () => {
     using dir = tempDir("cov-include", {
       "broken.ts": "const = ;",
@@ -3094,6 +3126,47 @@ test.concurrent("what is no source file is not listed", async () => {
   const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
   expect(rowsOf(stderr).slice(1)).toEqual(["lib.ts|100.00|100.00|100.00|100.00|"]);
   expect(exitCode).toBe(0);
+});
+
+describe.concurrent("a file is listed once it begins to run", () => {
+  const ran = (name: string) => `${name}|100.00|100.00|100.00|100.00|`;
+  const lib = "lib.js|0.00|0.00|100.00|100.00|1";
+  const all = [ran("all.js"), ran("empty.mjs"), lib, ran("types.mts")];
+  const inWorker = (...args: string[]) =>
+    `new Promise(resolve => new (require("worker_threads").Worker)(${args}).on("exit", resolve))`;
+
+  test.each<[string, string, string[]]>([
+    [`import("./all.js")`, "--coverage", all],
+    [`require("./all.js")`, "--coverage", all],
+    [inWorker(`"./all.js"`), "--coverage", all],
+    [inWorker(`'import("./all.js")'`, "{ eval: true }"), "--coverage", all],
+    [`import("./behind-throw.js")`, "--coverage", [ran("throws.js")]],
+    [`import("./behind-throw.js")`, "--coverage --parallel=2", [ran("throws.js")]],
+    [`import("./behind-throw.js")`, "--coverage-include=lib.js", [lib]],
+    [`import("./not-linked.js")`, "--coverage", []],
+    [`import("./defers.js")`, "--coverage", [ran("defers.js")]],
+    [`import("./hoists.js")`, "--coverage", [ran("calls.js"), "hoists.js|100.00|50.00|0.00|100.00|3"]],
+  ])("%s, %s", async (load, flags, rows) => {
+    using dir = tempDir("cov-begins", {
+      "bunfig.toml": bunfig(),
+      "all.js": `import "./empty.mjs"; import "./lib.js"; import "./types.mts";`,
+      "empty.mjs": "",
+      "lib.js": "export function f() {}",
+      "types.mts": "type T = 1;",
+      "throws.js": "throw 1;",
+      "behind-throw.js": `import "./throws.js"; import "./all.js";`,
+      "not-linked.js": `export { missing } from "./all.js";`,
+      "defers.js": `import defer * as all from "./all.js"; export { all };`,
+      "hoists.js": `import "./calls.js";\nexport function f() {}\nf();`,
+      "calls.js": `import { f } from "./hoists.js"; throw f();`,
+      "a.test.js": `try { await ${load}; } catch {}`,
+      "b.test.js": "",
+    });
+    const { stderr, exitCode } = await bun(String(dir), ["test", ...flags.split(" ")]);
+    // A build with assertions reports its own modules.
+    expect(rowsOf(stderr).filter(it => !/^(Allfiles|node:|internal:)/.test(it))).toEqual(rows);
+    expect(exitCode).toBe(0);
+  });
 });
 
 test.concurrent.each(["istanbul", "c8", "v8"])("%s ignore file", async tool => {
@@ -3416,6 +3489,33 @@ describe.concurrent("the files that are listed for what a test builds", () => {
       rows: [picked("a.js")],
       exitCode: 0,
     });
+  });
+
+  test.each<[string, string, string[]]>([
+    ["esm", "out/a.js", ["a.js|0.00|0.00|100.00|100.00|1"]],
+    ["cjs", "out/a.js", ["a.js|0.00|0.00|100.00|100.00|1"]],
+    ["esm", "out/not-linked.js", []],
+  ])("as %s, and of which nothing runs when it loads %s", async (format, loaded, rows) => {
+    const steps = `
+      await build(["a.js"], { outdir: "out", format: "${format}" });
+      await Bun.write("out/not-linked.js", "export { missing } from './a.js';");
+      try { load("${loaded}"); } catch {}`;
+    expect(await rowsAfter(steps, { "a.js": "export function untested() {}" })).toEqual({ rows, exitCode: 0 });
+  });
+
+  test.each(["--coverage", "--coverage-include=*.js"])("%s, and imports behind a file that throws", async flag => {
+    const steps = `
+      await build(["a.js"], { outdir: "out" }), load("out/a.js");
+      try { load("behind-throw.js"); } catch {}`;
+    const files = {
+      "a.js": `export { used } from "./shaken.js";`,
+      "shaken.js": `export const used = 1, unused = null ?? 2;`,
+      "throws.js": "throw 1;",
+      "behind-throw.js": `import "./throws.js"; import "./shaken.js";`,
+    };
+    const { rows, exitCode } = await rowsAfter(steps, files, [flag]);
+    expect(rows).toContain(ran("shaken.js"));
+    expect(exitCode).toBe(0);
   });
 
   test.each([

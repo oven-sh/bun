@@ -38,6 +38,8 @@ test/cli/test/coverage.test.ts: what is counted > from a bundle with --sourcemap
 test/cli/test/coverage.test.ts: what is counted > from a bundle with --sourcemap=linked
 # A preload that starts with file:// stops the build of a compiled run with TS100160.
 test/cli/test/coverage.test.ts: a preload is listed if test files are: "[test]\ncoverageSkipTestFiles = true\n" ["--preload=file://./setup.ts"]
+# --aot refuses --inspect, as docs/compiler/debugging.mdx says.
+test/cli/test/coverage.test.ts: a define is applied to brackets as in a file that is not covered: --coverage --inspect=127.0.0.1:0
 # A file with a syntax error is not compiled.
 test/cli/test/coverage.test.ts: what is counted > a file that runs though TypeScript reports a syntax error
 # These cannot pass: they look into the transpiler cache, and a compiled file is not transpiled.

@@ -324,9 +324,9 @@ class Derived extends («1»Fields ?? «0»Object) {}
   // The transpiler prints something else in their place.
   "replaced.ts": `
 const M = 2;
-enum Mode { A, B = «1»M || «0»3 }
+enum Mode { A, B = «1»M || «0»3, C = "c" }
 function inlined(v: any, o: any, t = «3»M) {
-  const L = 3;
+  const L = 3, KEY = "a";
   let r: any = «3»v ?? «1»L;
   r = «3»v || «2»Mode.A;
   r = v ? «1»L : «2»M;
@@ -334,6 +334,7 @@ function inlined(v: any, o: any, t = «3»M) {
   r = «3»L && «3»v;
   r = «3»!(«3»v || «2»o) ?? «0»L;
   r = o«2»?.[L];
+  r = [o«2»?.[KEY], o«2»?.[Mode.C], o«2»?.["a" + "b"], «3»o && «2»o[KEY]];
   r = (o«2»?.toString as any)«2»?.name;
   r ??= «1»L;
   r = (/* istanbul ignore next */ <any>o?.[v || L])«0»?.name;

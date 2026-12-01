@@ -36,7 +36,7 @@ type Sources = Vec<(Arc<Text>, u32)>;
 struct Running {
     sources: Sources,
     unplaced: Vec<u32>,
-    /// By the thread that adds to them.
+    /// By the thread that adds to them. The last of each is for `Bun::countStartOfModule`.
     counts: Vec<(u64, Arc<[AtomicU64]>)>,
 }
 
@@ -50,7 +50,7 @@ impl Running {
             *found.0 = thread;
             return Arc::clone(found.1);
         }
-        let counts: Arc<[AtomicU64]> = (0..counters).map(|_| AtomicU64::new(0)).collect();
+        let counts: Arc<[AtomicU64]> = (0..=counters).map(|_| AtomicU64::new(0)).collect();
         self.counts.push((thread, Arc::clone(&counts)));
         counts
     }
@@ -59,6 +59,11 @@ impl Running {
         for (_, counts) in &self.counts {
             // A worker can still be adding to them, in no order with anything else.
             let mut counts: Vec<u64> = counts.iter().map(|it| it.load(Ordering::Relaxed)).collect();
+            // Which files are fetched before an import fails depends on time.
+            if counts.iter().all(|&it| it == 0) {
+                continue;
+            }
+            counts.pop();
             for &counter in &self.unplaced {
                 counts[counter as usize] = UNKNOWN;
             }

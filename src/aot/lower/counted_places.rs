@@ -1,8 +1,8 @@
 use bun_ast::Loader;
 use bun_ast::coverage::{Event, Placement};
 use bun_code_coverage::{Target, describe_compiled_file, find_anchors, mark_nodes};
-use bun_sema::fold::{Decision, Decisions, FoldedValue};
-use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, Node, NodeData, StmtId};
+use bun_sema::fold::{Decision, Decisions, FoldedValue, TreeNode, push_children};
+use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, Node, NodeData, Part, StmtId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -126,10 +126,17 @@ impl FoldedOperators<'_, '_> {
         let hir = self.hir;
         let (mut part, mut node) = (Node::NONE, hir.node(operator));
         loop {
-            if let Some(function) = hir.function_of(node).some() {
+            let is_key_or_decorator = matches!(
+                hir.data(part),
+                NodeData::Part(Part::Name, _) | NodeData::Modifier(_)
+            );
+            if let Some(function) = hir.function_of(node).some()
+                && !is_key_or_decorator
+            {
                 return Some(Target::Function(function));
             }
             match hir.data(node) {
+                NodeData::Param(_) if is_key_or_decorator => node = hir.parent(node),
                 NodeData::Expr(e) if self.decisions.is_dead_expr(e) => return None,
                 NodeData::Expr(e) => {
                     if let Some(base) = self.find_optional_base(e, part) {
@@ -274,6 +281,35 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 Chain::Continue => {}
             }
             link = hir.skip_type_assertions(base);
+        }
+    }
+
+    /// `known` is not lowered: `!"a"?.length`
+    pub(in crate::lower) fn count_links_in(&mut self, known: ExprId) {
+        let (hir, decisions) = (self.file.hir, self.file.decisions());
+        let is_known = |e: ExprId| {
+            matches!(hir[e].kind, ExprKind::Array(_) | ExprKind::Object(_))
+                || matches!(decisions.constant(hir, e), FoldedValue::Constant(_))
+        };
+        let mut found = Vec::from_iter(self.file.counts_executions().then_some(known));
+        let mut parts = Vec::new();
+        while let Some(e) = found.pop().map(|it| hir.skip_type_assertions(it)) {
+            let link = as_link(hir, e);
+            found.extend(link.map(|it| it.0));
+            if decisions.is_short_circuited_link(e) {
+                continue;
+            }
+            if let Some((base, Chain::Start)) = link {
+                self.count_rest_of_chain(base);
+            }
+            push_children(hir, TreeNode::Expr(e), &mut parts);
+            for part in parts.drain(..).skip(link.is_some().into()) {
+                if let TreeNode::Expr(part) = part
+                    && is_known(hir.skip_type_assertions(part))
+                {
+                    found.push(part);
+                }
+            }
         }
     }
 

@@ -323,7 +323,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .file
             .scopes
             .placement(BindingRef::Slot(scope, ScopeSlot::This));
-        if holds_itself || placement.is_some_and(|it| it.storage != Storage::Local) {
+        // In a counted build the values that are evaluated first can name it.
+        if holds_itself
+            || self.file.counts_executions()
+            || placement.is_some_and(|it| it.storage != Storage::Local)
+        {
             return ObjectAtBirth::Allocated(self.emit_allocation(class));
         }
         let prototype = self.emit_construct_prototype(class);

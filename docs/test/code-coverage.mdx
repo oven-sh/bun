@@ -46,7 +46,7 @@ coverageInclude = ["src/**/*.{ts,tsx}", "!src/generated"]
 bun test --coverage-include="src/**/*.{ts,tsx}" --coverage-include="!src/generated"
 ```
 
-Each entry is a glob pattern, a folder or a file, relative to the working directory. A pattern can end in the name of a folder, like `packages/*/src`, and it can lead out of the working directory, like `../shared`. An entry that starts with `!` excludes files, wherever it is in the list. Wildcards don't follow symlinks and don't look for files in `coverageDir`. A file that takes a [plugin](/runtime/plugins) to load, such as `.svelte`, is listed only if a test loads it. This option corresponds to Jest's `collectCoverageFrom` and Vitest's `coverage.include`.
+Each entry is a glob pattern, a folder or a file, relative to the working directory. A pattern can end in the name of a folder, like `packages/*/src`, and it can lead out of the working directory, like `../shared`. An entry that starts with `!` excludes files, wherever it is in the list. Wildcards don't follow symlinks and don't look for files in `coverageDir`. A file that has no extension, or that takes a [plugin](/runtime/plugins) to load, such as `.svelte`, is listed only if a test loads it. This option corresponds to Jest's `collectCoverageFrom` and Vitest's `coverage.include`.
 
 ### Report Changed Files
 
@@ -507,7 +507,7 @@ Coverage is only one metric. Also consider:
 
 ### Coverage Not Showing for Some Files
 
-By default, the report lists only the files in the working directory that your tests load. Set [`coverageInclude`](#report-files-that-no-test-loads) to list the others too.
+By default, the report lists only the files in the working directory that your tests load. A file doesn't count as loaded if it never starts to run, for example because an earlier import throws. Set [`coverageInclude`](#report-files-that-no-test-loads) to list the others too.
 
 ### False Coverage Reports
 

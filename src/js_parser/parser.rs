@@ -228,6 +228,8 @@ pub mod Runtime {
 
         /// The file is printed with `js_printer::Options::coverage`.
         pub code_coverage: bool,
+        /// If it were not for `code_coverage`.
+        pub would_minify_syntax: bool,
 
         /// This is a list of packages which even when require() is used, we will
         /// instead convert to ESM import statements.
@@ -312,6 +314,7 @@ pub mod Runtime {
                 replace_exports: ReplaceableExportMap::default(),
                 dont_bundle_twice: false,
                 code_coverage: false,
+                would_minify_syntax: false,
                 unwrap_commonjs_packages: &[],
                 commonjs_at_runtime: false,
                 lists_loads: false,
@@ -363,7 +366,7 @@ pub mod Runtime {
                 self.allow_runtime,
                 self.inlining,
                 self.commonjs_named_exports,
-                self.minify_syntax,
+                self.minify_syntax || self.would_minify_syntax,
                 self.minify_identifiers,
                 self.minify_keep_names,
                 self.dead_code_elimination,

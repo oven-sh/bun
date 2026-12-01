@@ -381,6 +381,7 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
 
     initializeModuleObject();
     RETURN_IF_EXCEPTION(scope, false);
+    countStartOfModule(code);
 
     MarkedArgumentBuffer args;
     auto exports = moduleObject->exportsObject();

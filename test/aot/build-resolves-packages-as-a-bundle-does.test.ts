@@ -18,6 +18,20 @@ const both = {
 });`,
 };
 
+function packageAndChain(name: string, length: number) {
+  const files: Record<string, string> = {
+    [`node_modules/${name}/package.json`]: `{ "name": "${name}", "version": "1.0.0", "main": "./main.mjs", "module": "./module.mjs" }`,
+    [`node_modules/${name}/main.mjs`]: `import text from "./words.txt" with { type: "text" };
+(globalThis.seen ??= []).push(text === "words" ? "text" : "path");`,
+    [`node_modules/${name}/module.mjs`]: `(globalThis.seen ??= []).push("module");`,
+    [`node_modules/${name}/words.txt`]: "words",
+    [`${name}${length}.mjs`]: `import path from "./node_modules/${name}/words.txt" with { type: "file" };
+(globalThis.seen ??= []).push(path === "words" ? "text" : "path");`,
+  };
+  for (let at = 1; at < length; at++) files[`${name}${at}.mjs`] = `import "./${name}${at + 1}.mjs";`;
+  return files;
+}
+
 buildBothWays("compile/aot/which file of a package", {
   'import of a package with "main" and "module"': {
     files: {
@@ -75,6 +89,25 @@ console.log(which(), whichFile(), required());`,
       ...both,
     },
     differs: { stdout: "main module main\n" },
+  },
+  // The first load of a file decides its type. The "main" imports the file sooner than the end of the chain does. A build without `aot` gives each import its own type.
+  'a file that the "main" of a package imports as text, and the end of a chain of files as a path': {
+    files: {
+      "main.ts": `import "./imports.mjs";`,
+      "imports.mjs": `import "./requires.mjs";
+import "one";
+import "./one1.mjs";
+import "./two1.mjs";
+import "two";
+import "./three1.mjs";
+import "three";
+console.log(...globalThis.seen);`,
+      "requires.mjs": `globalThis.required = () => [require("one"), require("two"), require("three")];`,
+      ...packageAndChain("one", 5),
+      ...packageAndChain("two", 5),
+      ...packageAndChain("three", 4),
+    },
+    differs: { stdout: "text text text text text text\n" },
   },
   'a package with "module" alone, and one with "main" alone': {
     files: {

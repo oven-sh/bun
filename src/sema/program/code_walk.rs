@@ -2153,6 +2153,7 @@ fn import_what_is_required<'r>(
                     *loaded = required;
                     *target = CodeTarget {
                         increases_depth: target.increases_depth,
+                        is_loaded_with_importer: target.is_loaded_with_importer,
                         is_name_followed: target.is_name_followed,
                         required: None,
                         ..required_target

@@ -263,6 +263,22 @@ public static class MachineState {
     return done;
   }
 
+  // New memory in one piece: every page written, kept for a while, and given back at once, as a program that ends
+  // gives back what it had. Gives the milliseconds the writing took.
+  public static int WriteKeepAndGiveBack(int megabytes, int milliseconds) {
+    var clock = Stopwatch.StartNew();
+    IntPtr pages = VirtualAlloc(IntPtr.Zero, (UIntPtr)((ulong)megabytes * Megabyte), Commit, ReadWrite);
+    if (pages == IntPtr.Zero) return -1;
+    for (int megabyte = 0; megabyte < megabytes; megabyte++) {
+      IntPtr at = pages + megabyte * Megabyte;
+      for (int page = 0; page < Megabyte; page += Page) Marshal.WriteByte(at, page, 1);
+    }
+    int took = (int)clock.ElapsedMilliseconds;
+    Thread.Sleep(milliseconds);
+    VirtualFree(pages, UIntPtr.Zero, Release);
+    return took;
+  }
+
   // Protect on several threads at once, a page each. Gives the turns of all of them together.
   public static int ProtectTogether(int threads, int count, int limit) {
     int done = 0;
@@ -782,7 +798,14 @@ if ($Watch -gt 0) {
     & powercfg /setactive scheme_current | Out-Null
   }
   $until = [datetime]::UtcNow.AddSeconds($Watch)
+  $line = 0
   while ([datetime]::UtcNow -lt $until) {
+    $line++
+    # On the machines with nothing else at work: what does it cost the system to get a gigabyte back?
+    if ($quiet -and $line -in 6, 16, 26) {
+      $wrote = [MachineState]::WriteKeepAndGiveBack(1024, 3000)
+      "           1024 MB of new memory written in $wrote ms, kept for 3 s and given back"
+    }
     $turns = @{}
     $code = Cost { $turns.Code = [MachineState]::WriteCode(2000, 300) }
     $protect = Cost { $turns.Protect = [MachineState]::Protect(2000, 300) }

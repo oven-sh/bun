@@ -316,14 +316,21 @@ impl Pipe {
         Ok(None)
     }
 
+    fn is_stdout_or_stderr(&self) -> bool {
+        let mut devices = [Fd::stdout(), Fd::stderr()]
+            .into_iter()
+            .filter_map(w::find_device);
+        (self.0.device.as_ref()).is_some_and(|device| devices.any(|it| Arc::ptr_eq(device, &it)))
+    }
+
+    /// A thread that exits finishes a write to a synchronous pipe, or to the output of the process.
     pub(super) fn stop_writing(&self) {
         self.0.state.set_writing(false);
         if let Some(inflight) = self.0.inflight_write.take()
-            && self.0.device.is_some()
             && self.0.state.port.is_thread_exiting()
+            && (inflight.cancel_guard.is_some() || self.is_stdout_or_stderr())
             && inflight.request.detach()
         {
-            // The pipe outlives the thread, so the write is finished.
             if let Some(mut cancel_guard) = inflight.cancel_guard {
                 cancel_guard.0 = CancelToken::default();
             }

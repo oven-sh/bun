@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, nodeExe, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, nodeExe, tempDir, tls } from "harness";
 
 const node = nodeExe();
 
@@ -996,10 +996,11 @@ const server = require("node:net").createServer().listen(0, "127.0.0.1", () => p
       if (error.code !== "EAGAIN") throw error;
     }
   }
-  process.send("server", server);
+  // Nothing can be written before the parent reads.
+  process.send("server", server, () => fs.existsSync("full") || (console.log("lost"), process.exit()));
   process.disconnect();
   process.on("disconnect", () => server.close());
-  fs.writeFileSync("full", "");
+  setImmediate(setImmediate, () => fs.writeFileSync("full", ""));
 }));
 process.on("exit", () => fs.writeFileSync("full", ""));
 `,
@@ -1012,7 +1013,9 @@ process.on("exit", () => fs.writeFileSync("full", ""));
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "server\n", stderr: "", exitCode: 0 });
+    // Not as node on macOS, which takes EMSGSIZE for a failure and then waits for an ack that cannot come.
+    const log = runtime === "node" && isMacOS ? "lost\n" : "server\n";
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: log, stderr: "", exitCode: 0 });
   });
 
   // The child never reads the channel. Windows waits for the write in progress before it closes a pipe.

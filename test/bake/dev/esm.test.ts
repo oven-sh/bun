@@ -877,26 +877,57 @@ devTest("a top-level try block keeps its own let and const", {
   },
 });
 // The functions of a module are outside the closure of its body. On the
-// server JavaScriptCore could run `using` as it is, but then only the body
-// would see the binding.
+// server `using` is not lowered, so the body keeps the declaration and the
+// functions read a `var` that holds the same value.
 devTest("a function reads a top-level using declaration on the server", {
   framework: minimalFramework,
   files: {
     "db.ts": `
       const log = [];
-      function open() { return { get() { return 'row'; }, [Symbol.dispose]() { log.push('disposed'); } }; }
-      using db = open();
-      export function query() { return db.get() + ' ' + log.join(); }
+      function open(name) {
+        log.push('open ' + name);
+        return { get() { return name; }, [Symbol.dispose]() { log.push('dispose ' + name); } };
+      }
+      using db = open('db'), second = open(db.get() + '2');
+      class Repo { get() { return db.get() + ' ' + second.get(); } }
+      export function query() { return new Repo().get(); }
+      export default function () { return log.join(); }
+      export { db as resource };
     `,
     "routes/index.ts": `
-      import { query } from '../db';
+      import events, { query, resource } from '../db';
       export default function (req, meta) {
-        return new Response(query());
+        return new Response([query(), resource.get(), events()].join(' | '));
       }
     `,
   },
   async test(dev) {
-    await dev.fetch("/").equals("row disposed");
+    await dev.fetch("/").equals("db db2 | db | open db,open db2,dispose db2,dispose db");
+  },
+});
+// A direct `eval` can assign each top-level name, so the closure that declares
+// the module does not take the initializers, and the exports are getters.
+devTest("a module with a direct eval exports the values that its body assigns", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { VERSION, describe, run, counter } from './evaluated';
+      const before = [VERSION, describe(), counter].join();
+      run('counter = 2; VERSION = "2.0"');
+      console.log(before + ' ' + [VERSION, describe(), counter].join());
+    `,
+    "evaluated.js": `
+      export let VERSION = "1.0";
+      export let counter = 1;
+      export function describe() { return VERSION; }
+      export function run(code) { return eval(code); }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("1.0,1.0,1 2.0,2.0,2");
   },
 });
 // A class decorator can return another class. The statement after the class

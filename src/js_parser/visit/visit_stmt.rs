@@ -1239,6 +1239,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
         data.decls.truncate(new_len);
 
+        if data.kind.is_using()
+            && p.options.features.hot_module_reloading
+            && !p.options.features.lower_using
+            && p.current_scope == p.module_scope
+        {
+            p.alias_top_level_using(stmts, data, stmt.loc);
+            return Ok(());
+        }
+
         // Handle being exported inside a namespace
         if data.is_export && p.enclosing_namespace_arg_ref.is_some() {
             for d in data.decls.slice() {

@@ -89,7 +89,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 
                             // if the symbol is not used, we don't need to preserve
                             // a binding in this scope. we can move it to the exports object.
-                            if symbol.use_count_estimate == 0 && value.can_be_moved() {
+                            if is_unused(p, id_ref) && value.can_be_moved() {
                                 self.exports.push(HmrExport::Property(G::Property {
                                     key: Some(Expr::init(
                                         // SAFETY: arena-owned name slice valid for the parse.
@@ -150,19 +150,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     js_ast::StmtOrExpr::Stmt(s) => match s.data {
                         js_ast::StmtData::SClass(c) => {
                             c.class.can_be_moved()
-                                && (if let Some(name) = c.class.class_name {
-                                    p.symbols[name.ref_.inner_index() as usize].use_count_estimate
-                                        == 0
-                                } else {
-                                    true
-                                })
+                                && c.class
+                                    .class_name
+                                    .is_none_or(|name| is_unused(p, name.ref_))
                         }
                         js_ast::StmtData::SFunction(f) => {
-                            if let Some(name) = f.func.name {
-                                p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
-                            } else {
-                                true
-                            }
+                            f.func.name.is_none_or(|name| is_unused(p, name.ref_))
                         }
                         _ => unreachable!(),
                     },
@@ -871,6 +864,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         self.last_part.tag = bun_ast::PartTag::None;
         Ok(())
     }
+}
+
+/// Nothing in the module reads the name. A direct `eval` can.
+fn is_unused<const TS: bool, const SCAN: bool>(p: &P<'_, TS, SCAN>, ref_: Ref) -> bool {
+    p.symbols[ref_.inner_index() as usize].use_count_estimate == 0
+        && !p.module_scope().contains_direct_eval
 }
 
 fn import_identifier(ref_: Ref, loc: bun_ast::Loc) -> Expr {

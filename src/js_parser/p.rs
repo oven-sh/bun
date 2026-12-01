@@ -8907,6 +8907,32 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let bundling = self.options.bundle;
 
+        // A direct eval at module scope can assign every top-level variable and
+        // reach every top-level name. Nested scopes are pinned in `pop_scope`;
+        // the module scope never pops. When the bundler wraps this file in a
+        // CommonJS closure those names stay private to it, so pin them too. A
+        // flat ESM file's top-level names share the chunk's scope with other
+        // files', so they stay renameable (as in esbuild) and eval may not see
+        // them. Import bindings are left out: the linker merges them into the
+        // exporting file's symbol, which would pin that name in every chunk
+        // that references it.
+        if self.module_scope().contains_direct_eval {
+            let pin = bundling && exports_kind == js_ast::ExportsKind::Cjs;
+            let module_scope = self.module_scope_ref();
+            for member in module_scope.members.values() {
+                let kind = self.symbols[member.ref_.inner_index() as usize].kind;
+                if kind == js_ast::symbol::Kind::Import {
+                    continue;
+                }
+                if kind != js_ast::symbol::Kind::Unbound {
+                    self.record_assignment(member.ref_);
+                }
+                if pin {
+                    self.symbols[member.ref_.inner_index() as usize].set_must_not_be_renamed(true);
+                }
+            }
+        }
+
         // When bundling with HMR, we need every module to be just a
         // single part, as we later wrap each module into a function,
         // which requires a single part. Otherwise, you'll end up with
@@ -9031,32 +9057,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         self.register_dynamic_import_items();
-
-        // A direct eval at module scope can assign every top-level variable and
-        // reach every top-level name. Nested scopes are pinned in `pop_scope`;
-        // the module scope never pops. When the bundler wraps this file in a
-        // CommonJS closure those names stay private to it, so pin them too. A
-        // flat ESM file's top-level names share the chunk's scope with other
-        // files', so they stay renameable (as in esbuild) and eval may not see
-        // them. Import bindings are left out: the linker merges them into the
-        // exporting file's symbol, which would pin that name in every chunk
-        // that references it.
-        if self.module_scope().contains_direct_eval {
-            let pin = bundling && exports_kind == js_ast::ExportsKind::Cjs;
-            let module_scope = self.module_scope_ref();
-            for member in module_scope.members.values() {
-                let kind = self.symbols[member.ref_.inner_index() as usize].kind;
-                if kind == js_ast::symbol::Kind::Import {
-                    continue;
-                }
-                if kind != js_ast::symbol::Kind::Unbound {
-                    self.record_assignment(member.ref_);
-                }
-                if pin {
-                    self.symbols[member.ref_.inner_index() as usize].set_must_not_be_renamed(true);
-                }
-            }
-        }
 
         if self.options.features.lists_loads && !self.options.features.remove_cjs_module_wrapper {
             let is_wrapped = wrap_mode == WrapMode::BunCommonjs;

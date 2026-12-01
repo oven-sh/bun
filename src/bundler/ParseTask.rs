@@ -2275,11 +2275,12 @@ pub mod parse_worker {
             .bundler_feature_flags
             .as_deref()
             .map(|s| Box::new(bun_core::handle_oom(s.clone())));
+        // JavaScriptCore implements `using` / `await using` natively, so when
+        // targeting Bun there is no need to lower them.
+        opts.features.lower_using = !target.is_bun();
+        opts.features.ascii_only = target.is_bun();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();
-        // JavaScriptCore runs `using` natively. The dev server needs the lowered `var`: its functions are outside the module body.
-        opts.features.lower_using = !target.is_bun() || opts.features.hot_module_reloading;
-        opts.features.ascii_only = target.is_bun();
         opts.features.auto_polyfill_require =
             output_format == options::Format::Esm && !opts.features.hot_module_reloading;
         opts.features.react_fast_refresh =

@@ -114,6 +114,53 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
+    /// Dev server, native `using x = v`: `using tmp = v; var x = tmp;`, as the functions outside the body closure read `x`.
+    pub(crate) fn alias_top_level_using(
+        &mut self,
+        stmts: &mut bun_alloc::ArenaVec<'a, js_ast::Stmt>,
+        data: &S::Local,
+        loc: bun_ast::Loc,
+    ) {
+        for decl in data.decls.slice() {
+            let js_ast::b::B::BIdentifier(id) = decl.binding.data else {
+                unreachable!("a `using` declaration binds identifiers")
+            };
+            let name = self.symbols[id.r#ref.inner_index() as usize]
+                .original_name
+                .slice();
+            let resource = self.generate_temp_ref(Some(name));
+            bun_core::handle_oom(self.declared_symbols.append(js_ast::DeclaredSymbol {
+                ref_: resource,
+                is_top_level: true,
+            }));
+            self.record_usage(resource);
+            let resource_binding =
+                self.b(js_ast::b::Identifier { r#ref: resource }, decl.binding.loc);
+            stmts.push(self.s(
+                S::Local {
+                    kind: data.kind,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: resource_binding,
+                        value: decl.value,
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
+            stmts.push(self.s(
+                S::Local {
+                    kind: js_ast::s::Kind::KVar,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: decl.binding,
+                        value: Some(Expr::init_identifier(resource, decl.binding.loc)),
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
+        }
+    }
+
     /// Dev server: a module `var` in a nested statement counts as a write (see `ExportHoist::is_only_write`).
     fn record_nested_var_writes(&mut self, decls: &[G::Decl], mode: RelocateVarsMode) {
         if !self.options.features.hot_module_reloading {

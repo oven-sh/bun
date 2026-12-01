@@ -760,6 +760,9 @@ pub(crate) mod command {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
+            if starts_with_flag && super::script_or_command::passes_library_on(first_arg_name) {
+                return Tag::AutoCommand;
+            }
             return Tag::BuildCommand;
         }
         if x == RootCommandMatcher::case(b"discord") {
@@ -1451,6 +1454,8 @@ pub(crate) mod command {
             Some((name, _)) => matches!(name, b"--config" | b"-c" | b"--cwd"),
             None => matches!(arg, b"--config" | b"--cwd" | b"--help" | b"--silent"),
         };
+        // `command` says what is wrong with the value.
+        let knows = |arg: &[u8]| arg.starts_with(b"--no-script=") || knows(arg);
         let at = super::script_or_command::place_of_command(command).unwrap_or(argv.len());
         let mut args: Vec<_> = (argv.iter().take(at).skip(1))
             .filter(|arg| arg.as_bytes().starts_with(b"-"))

@@ -1924,7 +1924,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.bundler_options.ignore_dce_annotations = args.flag(b"--ignore-dce-annotations");
 
     if is_build {
-        parse_build_command_options(cmd, &args, &mut opts, ctx, &mut diag);
+        parse_build_command_options(cmd, &args, &unknown_long_flags, &mut opts, ctx, &mut diag);
     }
 
     if opts.entry_points.is_empty() {
@@ -1932,6 +1932,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         match cmd {
             CommandTag::BuildCommand | CommandTag::CompileCommand => {
+                if cmd == CommandTag::CompileCommand || ctx.bundler_options.library {
+                    let before = cli::script_or_command::count_before_command(args.positionals());
+                    entry_points = &entry_points[before..];
+                }
                 if !entry_points.is_empty()
                     && (&*entry_points[0] == b"build"
                         || &*entry_points[0] == b"bun"
@@ -2495,6 +2499,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
 fn parse_build_command_options(
     cmd: CommandTag,
     args: &clap::Args<clap::Help>,
+    unknown_long_flags: &[clap::UnknownLongFlag<'_>],
     opts: &mut api::TransformOptions,
     ctx: Context<'_>,
     diag: &mut clap::Diagnostic,
@@ -2516,16 +2521,20 @@ fn parse_build_command_options(
             ("--compile", args.flag(b"--compile")),
             ("--aot", args.flag(b"--aot")),
             ("--trim", args.flag(b"--trim")),
+            ("--bytecode", args.flag(b"--bytecode")),
             ("--app", args.flag(b"--app")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
             Global::exit(1);
         }
-        if let Some(flag) = cli::script_or_command::flag_about_scripts() {
+        if let Some(flag) = unknown_long_flags.iter().find(|flag| {
+            !flag.is_from_bun_options
+                && cli::script_or_command::is_long_flag_about_scripts(flag.name)
+        }) {
             Output::err_generic(
-                "--library builds one package, so it cannot be used with {}. To run \"build\" scripts, use bun run",
-                (BStr::new(flag),),
+                "--library builds one package, so it cannot be used with --{}. To run \"build\" scripts, use bun run",
+                (BStr::new(flag.name),),
             );
             Global::exit(1);
         }

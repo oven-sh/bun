@@ -82,7 +82,6 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
-import { probeFirstStart } from "./darwin-first-start-probe.ts";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -1055,11 +1054,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   const installPaths = isQuiet ? [] : [cwd, testsPath];
   // TODO: remove windows exclusion here
   const installRemap = async (bun: string) => isCI && !isWindows && installCiRemapServer(bun).catch(console.warn);
-  // TEMPORARY: nothing else runs on the machine while the probe measures.
-  const { promise: probed, resolve: probeIsDone } = Promise.withResolvers<void>();
-  const earlyInstalls = earlyBun.then(async bun => {
+  const earlyInstalls = earlyBun.then(bun => {
     if (!bun) return undefined;
-    await probed;
     const remapInstalled = installRemap(bun);
     const results = remapInstalled.then(async () => {
       const results: TestResult[] = [];
@@ -1090,18 +1086,6 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
 
   const revision = getRevision(execPath);
   !isQuiet && console.log("Revision:", revision);
-
-  // TEMPORARY: removed before this branch merges.
-  if (isMacOS && isCI) {
-    startGroup("First start of a new executable (temporary probe)");
-    console.log(
-      await Promise.race([
-        probeFirstStart((await earlyBun) ?? execPath, execPath).catch(error => `the probe failed: ${error}`),
-        setTimeoutPromise(240_000, "the probe did not end in 240 s", { ref: false }),
-      ]),
-    );
-  }
-  probeIsDone();
 
   // Setup that only tests need runs in the background of the slower steps below.
   let early = await earlyInstalls;
@@ -2758,10 +2742,7 @@ async function spawnBunTest(
     // setup (napi node-gyp compiles) or many subprocess spawns don't hit
     // the file wall before any individual test times out. Kept below the
     // per-test multiplier so the overall shard stays inside the job timeout.
-    // A bare macOS agent takes 2 to 4 seconds for the first start of each new
-    // executable, one executable at a time, and bundler_compile.test.ts
-    // starts 85 of them: the same headroom there.
-    timeout: isReallyTest ? Math.ceil(timeout * (isAsan || startsManyNewExecutablesOnMacOS(testPath) ? 2 : 1)) : 30_000,
+    timeout: isReallyTest ? Math.ceil(timeout * (isAsan ? 2 : 1)) : 30_000,
     env,
     stdout: opts.stdout ?? pipeTestStdout(process.stdout),
     stderr: opts.stderr ?? pipeTestStdout(process.stderr),
@@ -2791,9 +2772,6 @@ async function spawnBunTest(
     duration,
   };
 }
-
-const startsManyNewExecutablesOnMacOS = (testPath: string) =>
-  isMacOS && /bundler[\\/]bundler_compile\.test\./.test(testPath);
 
 function getTestTimeout(testPath: string): number {
   if (

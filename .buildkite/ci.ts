@@ -248,9 +248,9 @@ const testPlatforms: Platform[] = [
   // artifacts from the `darwin-<arch>-build-bun` steps (the only darwin build
   // lanes — see buildPlatforms).
   // These three version-specific lanes run on main, release branches and opt-in (see
-  // darwinTestsEnabled). PR builds instead get one aarch64 lane that any mac
-  // agent of that arch can take (prDarwinTestPlatforms), so the whole arm64
-  // pool serves one PR lane and the whole x64 pool the other.
+  // darwinTestsEnabled). PR builds instead get one aarch64 lane that any tart
+  // agent can take (prDarwinTestPlatforms, getTestAgent), and one x64 lane
+  // that any Intel agent can take.
   { os: "darwin", arch: "aarch64", release: "26", tier: "latest" },
   { os: "darwin", arch: "aarch64", release: "14", tier: "previous" },
   { os: "darwin", arch: "x64", release: "14", tier: "latest" },
@@ -488,11 +488,16 @@ function getTestAgent(platform: Platform): Agent {
     // (anything older). x64 is NOT tier-targeted — single entry, any Intel
     // box — because the tier split bottlenecked the smaller pool and Intel
     // can't run latest anyway.
+    // A bare agent has Gatekeeper on: macOS assesses each new executable
+    // before its first start, one at a time, 2 to 4 seconds for a copy of
+    // Bun. The guests of the tart agents (scripts/darwin-ci) have it off, so
+    // the arm64 steps ask for one. Every Intel agent is bare.
     return {
       queue: tier === "beta" ? darwinBetaQueue : `test-${os}`,
       os,
       arch,
       ...(arch === "aarch64" && tier ? { "release-tier": tier } : {}),
+      ...(arch === "aarch64" && tier !== "beta" ? { tart: true } : {}),
     };
   }
 
@@ -1155,6 +1160,8 @@ interface QueueAgent {
   os?: Os;
   arch?: Arch;
   "release-tier"?: Tier;
+  /** An agent of a tart host: it runs each test job in a guest (scripts/darwin-ci). */
+  tart?: true;
 }
 
 /**
@@ -1781,7 +1788,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   // Tests run on main too so the canary release step below can gate on them.
   // The asan and hardened profiles are PR-only (see includeEveryProfile above),
   // so their test lanes are dropped on main along with their builds.
-  // Untiered: any arm64 mac agent, whatever macOS it runs, can take it.
+  // Untiered: any arm64 tart agent, whatever macOS its guests run, can take it.
   const prDarwinTestPlatforms: Platform[] = [
     { os: "darwin", arch: "aarch64", release: "any" },
     { os: "darwin", arch: "x64", release: "any" },

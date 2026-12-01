@@ -493,7 +493,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[cold]
     #[inline(never)]
-    fn mapping_by_levels(
+    pub(super) fn mapping_by_levels(
         &mut self,
         first: MapperId,
         second: MapperId,

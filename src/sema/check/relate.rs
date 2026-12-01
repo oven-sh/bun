@@ -7566,6 +7566,10 @@ impl<'p, 's> Checker<'p, 's> {
         // A type has an inherited property from an instantiation of its base type. Which one that is depends only on
         // what becomes of the base type's type arguments.
         if own_a == own_b && own_a != MapperId::IDENTITY {
+            // As in `compose_for_member`.
+            if (a.0.flags | b.0.flags).contains(PropFlags::HAS_DEEP_MAPPER) {
+                return self.mapping_by_levels(own_a, a.1) == self.mapping_by_levels(own_a, b.1);
+            }
             let arguments = self.types().mapping(own_a);
             return (arguments.iter())
                 .all(|pair| self.instantiate(pair.1, a.1) == self.instantiate(pair.1, b.1));

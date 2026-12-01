@@ -408,6 +408,13 @@ impl Options {
     /// `getParseFileRedirect`: if the file at `path` is a source of a referenced project, returns
     /// the `OutputDts` that's read instead.
     pub fn parse_file_redirect(&self, path: &[u8]) -> Option<&[u8]> {
+        let file = self.referenced_source(path)?;
+        let output = file.output_dts.as_slice();
+        Some(output).filter(|output| !output.is_empty() && !file.stands_for_output)
+    }
+
+    /// `GetProjectReferenceFromSource(path).OutputDts`
+    pub fn output_dts_of_source(&self, path: &[u8]) -> Option<&[u8]> {
         let output = self.referenced_source(path)?.output_dts.as_slice();
         Some(output).filter(|output| !output.is_empty())
     }
@@ -472,6 +479,8 @@ pub struct ProjectFile {
     pub source: Vec<u8>,
     /// `OutputDts`. Empty if no declaration file is emitted for the file.
     pub output_dts: Vec<u8>,
+    /// The source is read in place of `output_dts`.
+    pub stands_for_output: bool,
 }
 
 /// The files of every project in a build that another project references. All programs share it,

@@ -255,7 +255,7 @@ Like your editor, Bun reads the sources of the projects in `references` instead 
 
 - A type can be more exact in a source. For example, `private` members keep their types.
 - A file whose `.d.ts` cannot be written is not an error, and a `const enum` is not ambient.
-- The sources see the global declarations of the named files' project.
+- The sources see the global declarations of the named files' project. For example, `setTimeout` returns `NodeJS.Timeout` in a source if only that project has `@types/node`.
 - The globals of a package or of another project count if an imported source imports them, and do not count if only another file of the referenced project does.
 
 Bun still checks a referenced project in full, with the projects it depends on, if it has any of these:

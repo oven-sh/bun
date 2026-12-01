@@ -3622,8 +3622,10 @@ fn check_with_references(
         && !(reports_references || reads_sources)
         && let Some(root) = root_index
     {
+        let with_outputs = (0..projects.len()).filter(|&it| it != root);
+        let with_outputs = with_outputs.filter_map(|it| Some((&roots[it], outputs[it].as_ref()?)));
         let project = &projects[root].project;
-        let mut reader = SourceReader::new(host, request, project, &roots, &outputs);
+        let mut reader = SourceReader::new(host, request, project, &roots, with_outputs.collect());
         is_inferred.fill(true);
         for index in (0..projects.len()).rev().filter(|&it| it != root) {
             if is_inferred[index] && !reader.infers_output_of(&projects[index].project) {
@@ -3727,7 +3729,6 @@ fn check_with_references(
         true => name,
         false => to_path(&name, false).into_owned(),
     };
-    let has_output = |index: usize| !reads_sources && !is_inferred[index];
     let expected_of = |is_among: &dyn Fn(usize) -> bool| {
         let mut expected = Expected::default();
         for (index, sources) in roots.iter().enumerate().filter(|it| is_among(it.0)) {
@@ -3745,9 +3746,6 @@ fn check_with_references(
         expected
     };
     let expected = expected_of(&|_| !reads_sources);
-    let expected_by_root = is_inferred
-        .contains(&true)
-        .then(|| expected_of(&has_output));
     // `ParseInputOutputNames`, `getOutputDeclarationAndSourceFileNames`, for what a program references, directly or
     // indirectly.
     let mut is_reached = vec![false; count];
@@ -3760,27 +3758,35 @@ fn check_with_references(
             pending.extend(&references[index]);
         }
     }
-    let mut project_files = ProjectFiles::default();
-    for index in (0..count).filter(|&index| is_reached[index]) {
-        for (source, path) in roots[index].iter().zip(&root_paths[index]) {
-            let output_dts = match has_output(index) {
-                true => output_declaration_file_name(source, output_of(index)),
-                false => None,
-            };
-            if let Some(output_dts) = &output_dts {
-                let output_path = to_path(output_dts, is_case_sensitive).into_owned();
-                let sources = project_files.outputs.entry(output_path).or_default();
-                sources.push(path.clone());
+    let project_files_of = |stands_for_output: &dyn Fn(usize) -> bool| {
+        let mut project_files = ProjectFiles::default();
+        for index in (0..count).filter(|&index| is_reached[index]) {
+            for (source, path) in roots[index].iter().zip(&root_paths[index]) {
+                let output_dts = match reads_sources && !is_inferred[index] {
+                    true => None,
+                    false => output_declaration_file_name(source, output_of(index)),
+                };
+                if let Some(output_dts) = &output_dts {
+                    let output_path = to_path(output_dts, is_case_sensitive).into_owned();
+                    let sources = project_files.outputs.entry(output_path).or_default();
+                    sources.push(path.clone());
+                }
+                let per_project = project_files.sources.entry(path.clone()).or_default();
+                per_project.push(ProjectFile {
+                    project: index as u32,
+                    source: source.clone(),
+                    output_dts: output_dts.unwrap_or_default(),
+                    stands_for_output: stands_for_output(index),
+                });
             }
-            let per_project = project_files.sources.entry(path.clone()).or_default();
-            per_project.push(ProjectFile {
-                project: index as u32,
-                source: source.clone(),
-                output_dts: output_dts.unwrap_or_default(),
-            });
         }
-    }
-    let project_files = Arc::new(project_files);
+        Arc::new(project_files)
+    };
+    let project_files = match is_single_program && is_inferred.contains(&true) {
+        // See `for_root`.
+        true => Arc::default(),
+        false => project_files_of(&|_| false),
+    };
     let inputs: Vec<(config::Project, Vec<ConfigError>)> = (projects.into_iter())
         .zip(about_references)
         .map(|(referenced, about)| (referenced.project, about))
@@ -3798,7 +3804,7 @@ fn check_with_references(
     let build = |index: usize,
                  built_before: usize,
                  is_last: bool,
-                 is_awaited: bool|
+                 is_awaited: &[bool]|
      -> Result<Option<Report>, Vec<usize>> {
         let (mut project, mut about_references) = inputs[index].clone();
         if project.files.is_empty() && project.has_references {
@@ -3816,7 +3822,7 @@ fn check_with_references(
                 ..Default::default()
             }));
         }
-        if is_excluded[index] && !is_awaited {
+        if is_excluded[index] && !is_awaited[index] {
             return Ok(None);
         }
         project.errors.append(&mut about_references);
@@ -3833,12 +3839,20 @@ fn check_with_references(
                 pending.extend(references[i].iter().rev());
             }
         }
+        // What another project has read the output of is built for `root` too, or it would have two of each type.
+        let reads_sources_of = |i: usize| is_inferred[i] && !is_awaited[i];
+        let for_root = (Some(index) == root_index && is_inferred.contains(&true)).then(|| {
+            let expected = expected_of(&|i| !reads_sources && !reads_sources_of(i));
+            (expected, project_files_of(&reads_sources_of))
+        });
+        let (expected, project_files) = match &for_root {
+            Some((expected, project_files)) => (expected, project_files),
+            None => (&expected, &project_files),
+        };
         let host = WithOutputs {
             disk: host,
             emitted: &emitted,
-            expected: (expected_by_root.as_ref())
-                .filter(|_| Some(index) == root_index)
-                .unwrap_or(&expected),
+            expected,
             index,
             built_before,
             first_origin,
@@ -3852,7 +3866,7 @@ fn check_with_references(
             .map(|&i| options_of_projects[i].clone())
             .collect();
         if !referenced.is_empty() {
-            project.options.project_files = Some(Arc::clone(&project_files));
+            project.options.project_files = Some(Arc::clone(project_files));
             let numbered = (0..).zip(&referenced).map(|(at, &i)| (i as u32, at));
             project.options.referenced_projects = numbered.collect();
         }
@@ -3860,18 +3874,18 @@ fn check_with_references(
             let outputs = referenced.iter().filter_map(|&i| outputs[i].clone());
             project.options.referenced_outputs = outputs.collect();
         }
-        if referenced.iter().any(|&i| is_inferred[i]) {
-            let inferred = referenced.iter().filter(|&&i| is_inferred[i]);
+        if for_root.is_some() {
+            let inferred = referenced.iter().filter(|&&i| reads_sources_of(i));
             let inferred = inferred.filter_map(|&i| outputs[i].clone());
             let options = &mut project.options;
             options.referenced_outputs = inferred.collect();
             options.own_roots.get_or_insert(project.files.len());
-            let theirs = options.referenced_options.iter_mut().zip(&referenced);
-            for (it, _) in theirs.filter(|it| is_inferred[*it.1]) {
-                it.referenced_outputs
-                    .clone_from(&options.referenced_outputs);
-                let conditions = request.conditions.iter().map(|it| it.to_vec());
-                it.custom_conditions.extend(conditions);
+            for (it, &i) in options.referenced_options.iter_mut().zip(&referenced) {
+                (it.referenced_outputs).clone_from(&options.referenced_outputs);
+                if reads_sources_of(i) {
+                    let conditions = request.conditions.iter().map(|it| it.to_vec());
+                    it.custom_conditions.extend(conditions);
+                }
             }
         }
         let own: FxHashSet<&[u8]> = root_paths[index].iter().map(Vec::as_slice).collect();
@@ -4003,24 +4017,24 @@ fn check_with_references(
             state.running += 1;
             let built_before = state.built;
             let is_last = state.left == 0 && state.running == 1;
-            let is_awaited = state.is_awaited[index];
+            let is_awaited = state.is_awaited.clone();
             drop(state);
             let has_scripts_elsewhere = |it: &Guarded<Option<Report>>| {
                 (it.lock().as_ref()).is_some_and(|it| !it.scripts_elsewhere.is_empty())
             };
             let is_last = is_last && !reports.iter().any(has_scripts_elsewhere);
-            let built = build(index, built_before, is_last, is_awaited);
+            let built = build(index, built_before, is_last, &is_awaited);
             state = builds.lock();
             let now = &mut *state;
             now.running -= 1;
             match built {
-                Ok(_) if now.is_awaited[index] != is_awaited => {
+                Ok(_) if now.is_awaited[index] != is_awaited[index] => {
                     now.left += 1;
                     now.ready.insert(index);
                 }
                 Ok(report) => {
                     *reports[index].lock() = report;
-                    if is_inferred[index] && !is_awaited {
+                    if is_inferred[index] && !is_awaited[index] {
                         now.is_passed[index] = true;
                     } else {
                         emitted.built_after[index].store(now.built, Ordering::Relaxed);
@@ -4196,6 +4210,9 @@ impl GlobalScope {
     }
 }
 
+/// The root files of a project, its output directory and the source directory which that mirrors.
+type FilesAndOutput<'a> = (&'a Vec<Vec<u8>>, &'a (Vec<u8>, Vec<u8>));
+
 /// A project that may read the sources of the projects it references.
 struct SourceReader<'a> {
     host: &'a dyn Host,
@@ -4206,8 +4223,9 @@ struct SourceReader<'a> {
     includes_libs: FxHashMap<Vec<Vec<u8>>, bool>,
     /// The root files of all projects.
     listed: FxHashMap<&'a [u8], usize>,
-    /// The output directories, each with the source directory it mirrors.
-    outputs: &'a [Option<(Vec<u8>, Vec<u8>)>],
+    references: Vec<FilesAndOutput<'a>>,
+    /// The declaration files that `references` emit.
+    output_files: OnceLock<FxHashSet<Vec<u8>>>,
 }
 
 impl<'a> SourceReader<'a> {
@@ -4216,7 +4234,7 @@ impl<'a> SourceReader<'a> {
         request: &Request,
         project: &'a config::Project,
         roots: &'a [Vec<Vec<u8>>],
-        outputs: &'a [Option<(Vec<u8>, Vec<u8>)>],
+        references: Vec<FilesAndOutput<'a>>,
     ) -> Self {
         let files = project.files.iter();
         let declarations: Vec<&Vec<u8>> = files.filter(|it| is_declaration_file_name(it)).collect();
@@ -4229,7 +4247,8 @@ impl<'a> SourceReader<'a> {
             libraries: None,
             includes_libs: FxHashMap::from_iter([(scope.libs.clone(), true)]),
             listed: roots.iter().flatten().map(|it| (&it[..], 0)).collect(),
-            outputs,
+            references,
+            output_files: OnceLock::new(),
             scope,
         }
     }
@@ -4331,15 +4350,15 @@ impl<'a> SourceReader<'a> {
         names.dedup_by(|a, b| a.0 == b.0);
         let is_case_sensitive = host.is_case_sensitive();
         let is_output = |file: &[u8]| {
-            let mut outputs = self.outputs.iter().flatten();
-            outputs.any(|(output_dir, root_dir)| {
-                contains_path(output_dir, file, is_case_sensitive) && {
-                    let name =
-                        get_relative_path_from_directory(output_dir, file, is_case_sensitive);
-                    let stem = name.strip_suffix(b".d.ts").unwrap_or(&name);
-                    find_listed_file(&self.listed, &join(root_dir, stem)).is_some()
-                }
-            })
+            let find = || {
+                let projects = self.references.iter();
+                let names = projects.flat_map(|&(files, (output_dir, root_dir))| {
+                    let output = Some((&output_dir[..], &root_dir[..], is_case_sensitive));
+                    (files.iter()).filter_map(move |it| output_declaration_file_name(it, output))
+                });
+                names.collect()
+            };
+            self.output_files.get_or_init(find).contains(file)
         };
         let resolving = Session::new();
         let resolver = Resolver::new(&resolving, host, options);

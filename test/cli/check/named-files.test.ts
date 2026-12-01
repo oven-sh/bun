@@ -616,6 +616,27 @@ describe.concurrent("--no-follow-imports with references", () => {
       },
       [isShown("27")],
     ],
+    [
+      "an outdated .d.mts file on disk",
+      {
+        "lib/src/one.mts": "export const value = 29;\n",
+        "lib/src/used.ts": `export * from "../out/one.mjs";\n`,
+        "lib/out/one.d.mts": "export declare const value = 0;\n",
+      },
+      [isShown("29")],
+    ],
+    [
+      "a type that is named through the exports of a package",
+      {
+        "app/package.json": JSON.stringify({ name: "app", dependencies: { lib: "*" } }),
+        "app/src/a.ts": `import { make } from "lib/two";\nexport const shown: never = make();\nexport const named = make();\n`,
+        "lib/package.json": JSON.stringify({ name: "lib", exports: { "./*": { types: "./out/*.d.ts" } } }),
+        "lib/src/one.ts": "export class Box { private a = 1 }\n",
+        "lib/src/two.ts": `import { Box } from "./one";\nexport const make = () => new Box();\n`,
+      },
+      [isShown("Box")],
+      { "node_modules/lib": "lib" },
+    ],
   ])("reads the sources: %s", async (_, files, errors, links = {}) => {
     const result = await run({ ...defaults, ...files }, undefined, links);
     expect(result).toEqual({ errors, whole: result.errors, built: [], exitCodes: [1, 1] });
@@ -968,6 +989,16 @@ describe.concurrent("--no-follow-imports with references", () => {
       { "lib/src/used.ts": `export * from "../../shared/s";\n`, "shared/s.ts": "export const value = 42;\n" },
       [isShown("42")],
     ],
+    [
+      "a file in the output directory with the name of a source that emits another",
+      {
+        ...usesGlobal,
+        "lib/src/one.mts": "export {};\n",
+        "lib/src/other.ts": `export type { T } from "../out/one";\n`,
+        "lib/out/one.d.ts": "export type T = 1;\ndeclare global { const fromGlobal: 44 }\n",
+      },
+      [isShown("44")],
+    ],
   ])("builds the references: %s", async (_, files, errors) => {
     const result = await run({ ...defaults, ...files });
     expect(result).toEqual({
@@ -1064,9 +1095,51 @@ describe.concurrent("--no-follow-imports with references", () => {
         "lib/src/used.ts": `${imports}\nexport const value = base;\n`,
       },
       "5",
-      ["lib"],
+      ["base", "lib"],
       { "lib/node_modules/base": "base" },
     ]),
+    [
+      "the references of what a built project reads without a reference",
+      {
+        ...installed("node_modules/@types/env", "declare const fromGlobal: 7;\n"),
+        "app/tsconfig.json": project(["base", "lib"], { types: ["env"] }),
+        "core/tsconfig.json": project([], { types: ["env"] }),
+        "core/src/one.ts": "export const core = fromGlobal;\n",
+        "base/tsconfig.json": project(["core"]),
+        "base/src/one.ts": `import { core } from "../../core/src/one";\nexport const base = [core][0];\n`,
+        "lib/tsconfig.json": project([], { strict: false }),
+        "lib/src/used.ts": `import { base } from "../../base/out/one";\nexport const value = base;\n`,
+      },
+      "7",
+      ["base", "lib"],
+    ],
+    [
+      "not a later project that a built one re-exports from",
+      {
+        "app/tsconfig.json": project(["lib", "base"]),
+        "base/tsconfig.json": project([]),
+        "base/src/one.ts": "export const base = 8;\n",
+        "lib/tsconfig.json": project([], { strict: false }),
+        "lib/src/used.ts": `export { base as value } from "../../base/out/one";\n`,
+      },
+      "8",
+      ["lib"],
+    ],
+    [
+      "what a built project reads for the named files too",
+      {
+        "app/tsconfig.json": project(["base", "lib"]),
+        "app/src/a.ts": `${shows("../../lib/src/used")}import { Box } from "base";\nexport const box: Box = value;\n`,
+        "base/tsconfig.json": project([]),
+        "base/package.json": linked("base", "./out/one.d.ts"),
+        "base/src/one.ts": "export class Box { private a = 1 }\n",
+        "lib/tsconfig.json": project([], { strict: false }),
+        "lib/src/used.ts": `import { Box } from "base";\nexport const value = new Box();\n`,
+      },
+      "Box",
+      ["base", "lib"],
+      { "node_modules/base": "base" },
+    ],
     [
       "not what a built project does not import",
       {
@@ -1103,6 +1176,16 @@ describe.concurrent("--no-follow-imports with references", () => {
           "lib/node_modules/dep",
           "export declare const dep: 1;\ndeclare global { function parseInt(text: string): 0 }\n",
         ),
+      },
+      [isShown("0")],
+      [isShown("number")],
+    ],
+    [
+      "an overload that only the project has",
+      {
+        ...installed("node_modules/@types/env", "declare function parseInt(text: string): 0;\n"),
+        "app/tsconfig.json": project(["lib"], { types: ["env"] }),
+        "lib/src/used.ts": `export const value = parseInt("1");\n`,
       },
       [isShown("0")],
       [isShown("number")],

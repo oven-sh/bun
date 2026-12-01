@@ -6901,7 +6901,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `referenceRedirect` in `GetEachFileNameOfModule`
     fn reference_redirect(&self, path: &[u8]) -> Option<Vec<u8>> {
-        let output_dts = self.files().options.parse_file_redirect(path)?;
+        let output_dts = self.files().options.output_dts_of_source(path)?;
         Some(output_dts.to_vec())
     }
 

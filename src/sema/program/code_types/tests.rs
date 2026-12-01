@@ -142,6 +142,7 @@ fn options_with_referenced_project() -> Options {
         project: 0,
         source: REFERENCED_SOURCE.into(),
         output_dts: Vec::new(),
+        stands_for_output: false,
     };
     let sources = [(REFERENCED_SOURCE.as_bytes().to_vec(), vec![file])];
     let referenced = Options {

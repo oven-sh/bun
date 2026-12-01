@@ -2922,6 +2922,12 @@ impl<'p, 's> Checker<'p, 's> {
             .filter(|&pushed_at| self.is_flow_loop_visible(pushed_at))
     }
 
+    /// The same for the outermost loop of `flowLoopStack`.
+    pub(super) fn first_flow_loop_pushed_at(&self) -> Option<usize> {
+        let mut pushed = self.flow_loops.iter().map(|pushed| pushed.5);
+        pushed.find(|&pushed_at| self.is_flow_loop_visible(pushed_at))
+    }
+
     /// Returns `stack`'s depth when the top of `flowLoopStack` was pushed, if that was after
     /// `stack[since]` was entered. Otherwise its depth when `isExhaustiveSwitchStatement` set the
     /// innermost `ExhaustiveStateComputing`. That function continues with an empty `flowLoopStack`

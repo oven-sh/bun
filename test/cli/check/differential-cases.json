@@ -18913,5 +18913,14 @@
       "c.ts": "declare const anyv: any;\nexport function f() {\n  let a;\n  let d = [];\n  for (;;) {\n    d = anyv[[...d].map(v => a).length];\n    d = ((p) => 1)(d);\n    if (a === d) break;\n  }\n}\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
+  },
+  "calls-entered-before-a-loop-below-a-name-that-is-assigned-meanwhile": {
+    "files": {
+      "a.ts": "interface L { pick(x: string): number; pick(x: number): string; pick(x: unknown): L }\ndeclare const l: L;\ndeclare function over(x: string): number;\ndeclare function over(x: number): string;\ndeclare function which(x: 1): 1;\ndeclare function which(x: 2): 2;\ndeclare function need<T extends { k: number }>(x: T): T;\nexport function f1() { let a: string | number = \"s\"; for (let i = 9; i--; ) { a = need(a); a = which(a); var t1 = a.concat([a]); a = over(t1); } }\n",
+      "b.ts": "interface C { k: 3 }\ndeclare const c: boolean;\ndeclare function genK<T extends { k: 2 | 3 }>(x: T, f?: (a: T) => void): T;\ndeclare function anyB(value: any): C;\ndeclare function two(x: any): string; declare function two(x: any, y: any): number;\nexport function f1() { let a; do { a = genK(a, p => { const _: never = p; }); const t1 = two(a); [a] = [anyB(t1)]; } while (c); return a; }\n",
+      "c.ts": "declare function over(x: string): number; declare function over(x: number): string; declare function over(x: unknown): boolean;\ndeclare function cbk(v: string, f: (x: string) => string): string; declare function cbk(v: number, f: (x: number) => number): number;\nexport function f() { let a: string | number = \"s\"; for (const i of [1, 2]) { a = cbk(a, x => x); const t0 = over(a); if (i) a = t0; } return a; }\n",
+      "d.ts": "declare const n: number; declare const anyv: any;\ndeclare function over(x: string): number; declare function over(x: number): string; declare function over(x: unknown): boolean;\ndeclare function pipe<T, R>(v: T, f: (v: T) => R): R;\nexport function f0() {\n  let d: { v: number } | string | null = null;\n  for (let i = 0; i < n; i++) {\n    d = pipe(d, e => e);\n    d = d;\n    var t1 = over(anyv(d));\n    if (i) d = t1;\n  }\n  const z: never = d;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
   }
 }

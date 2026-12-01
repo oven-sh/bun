@@ -4407,9 +4407,9 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn note_unassigned_type(&mut self) {
-        if !self.is_in_flow_loop() {
+        let Some(first_loop_at) = self.first_flow_loop_pushed_at() else {
             return;
-        }
+        };
         let is_stored = |at: usize| match self.stack[at] {
             Query::Expr(file, e) => {
                 !self.frames[at].is_quick_type
@@ -4420,8 +4420,10 @@ impl<'p, 's> Checker<'p, 's> {
             _ => true,
         };
         let innermost = (0..self.stack.len()).rposition(is_stored);
-        let from = innermost.map_or(0, |at| at + 1);
-        if from == self.stack.len() {
+        // What was entered before the first loop ends when `flowLoopStack` is empty again, and tsgo stores it then: the
+        // call of the statement that the walk is at gets its signature.
+        let from = innermost.map_or(0, |at| at + 1).max(first_loop_at);
+        if from >= self.stack.len() {
             return;
         }
         self.taints += 1;

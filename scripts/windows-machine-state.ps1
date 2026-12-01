@@ -519,6 +519,9 @@ Show "Hypervisor" {
 }
 
 Show "Processors" {
+  (& powercfg /getactivescheme) -join " "
+  (& powercfg /qh scheme_current 54533251-82be-4824-96c1-47b60b740d00 5d76a2ca-e8c0-402f-a133-2158492d58ad |
+    Where-Object { $_ -match "Setting Index|Subgroup GUID|Power Setting GUID" } | ForEach-Object { $_.Trim() }) -join "; "
   $processor = Get-CimInstance Win32_Processor | Select-Object -First 1
   "$($processor.Name): $($processor.NumberOfLogicalProcessors) logical, " +
   "$($processor.CurrentClockSpeed) of $($processor.MaxClockSpeed) MHz"
@@ -750,6 +753,15 @@ if ($Watch -gt 0) {
   & $others | Out-Null
   Trace "a page-protection loop at the usual speed" { [MachineState]::Protect(200000, 2000) }
   $traced = 0
+  $switched = 0
+  # 1: an idle processor spins; 0: it waits for an interrupt, which is the default.
+  $idleStates = {
+    param($off)
+    $setting = "scheme_current", "54533251-82be-4824-96c1-47b60b740d00", "5d76a2ca-e8c0-402f-a133-2158492d58ad", $off
+    & powercfg /setacvalueindex @setting | Out-Null
+    & powercfg /setdcvalueindex @setting | Out-Null
+    & powercfg /setactive scheme_current | Out-Null
+  }
   $until = [datetime]::UtcNow.AddSeconds($Watch)
   while ([datetime]::UtcNow -lt $until) {
     $turns = @{}
@@ -768,10 +780,27 @@ if ($Watch -gt 0) {
     "  $([datetime]::UtcNow.ToString('HH:mm:ss')) code $(& $each $code $turns.Code) (protect $(& $each $protect $turns.Protect), " +
     "flush $(& $each $flush $turns.Flush)) map $(& $each $map $turns.Map) first $(& $each $first $turns.First) " +
     "memory $(& $each $memory $turns.Memory) cmd $onAll, on one processor: cmd $onOne protect $(& $each $pinned $turns.Pinned)"
-    if ($traced -lt 2 -and $turns.Protect -and $protect.Clock * 1000 / $turns.Protect -gt 100) {
-      $traced++
-      Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 3000) }
-      Trace "a slow loop of new memory" { [MachineState]::WriteNewMemory(20000, 3000) }
+    if ($turns.Protect -and $protect.Clock * 1000 / $turns.Protect -gt 100) {
+      # Does the slowness go when the processors of this machine no longer go idle? The power setting "processor idle
+      # disable" makes an idle processor spin. It is switched on and off in turn, and the loop is timed after each.
+      if ($switched -lt 6) {
+        $switched++
+        $readings = foreach ($off in 1, 0, 1, 0, 1, 0) {
+          & $idleStates $off
+          Start-Sleep -Milliseconds 700
+          $twice = foreach ($i in 1, 2) {
+            $again = Cost { $turns.Again = [MachineState]::Protect(2000, 300) }
+            & $each $again $turns.Again
+          }
+          "$(if ($off) { 'not idle' } else { 'idle' }): $($twice -join ' ')"
+        }
+        "           with the processors $($readings -join ' | ')"
+      }
+      if ($traced -lt 2) {
+        $traced++
+        Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 3000) }
+        Trace "a slow loop of new memory" { [MachineState]::WriteNewMemory(20000, 3000) }
+      }
     }
     if ($churn) {
       # What a test does: programs that start and end, and memory that is taken and given back.

@@ -5277,8 +5277,9 @@ impl<'p, 's> Checker<'p, 's> {
         // any other non-cacheable frame. It's also requested from places where the loop isn't visible, where a result
         // that follows from a loop isn't a hit. Every use would then recompute it, and nested uses cost uses ^ depth.
         let flow = frame.incomplete_flow && self.is_in_flow_loop();
-        // The result of a check that was cut short isn't remembered.
-        if flow
+        // The result of a check that was cut short isn't remembered. What read a name that was assigned meanwhile is:
+        // `note_unassigned_type` taints it without `incomplete_flow`.
+        if (flow || frame.has_read_unassigned_type)
             && matches!(q, Query::Expr(..) | Query::Call(..))
             && let Some(check) = self.check_in_flow_loop
             && check.interruptions == self.interruptions()

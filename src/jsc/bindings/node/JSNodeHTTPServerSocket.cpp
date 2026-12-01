@@ -783,6 +783,10 @@ static bool closeBehindPendingShutdown(us_socket_t* socket)
     if (!(httpResponseData->state & uWS::HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN) || !reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket)->hasFullyDrained()) {
         return false;
     }
+    if (httpResponseData->state & uWS::HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED) {
+        // That writable event is over, and it was the last.
+        return us_socket_ssl_close_waits_for_spill(socket);
+    }
     httpResponseData->state &= ~uWS::HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN;
     httpResponseData->state |= uWS::HttpResponseData<SSL>::HTTP_NODE_CLOSE_AFTER_DRAIN;
     return true;
@@ -854,7 +858,7 @@ void JSNodeHTTPServerSocket::onReadParsed()
 }
 
 // Every read restarts the socket's inactivity timer, and no listener hears of this one.
-void JSNodeHTTPServerSocket::onPartialHead()
+void JSNodeHTTPServerSocket::onUnheardRead()
 {
     auto* globalObject = defaultGlobalObject(this->globalObject());
     auto* duplex = m_duplex.get();

@@ -328,6 +328,56 @@ describe.skipIf(isWindows).each(["http", "https"] as const)(
       await exchange.socketClosed;
       expect(await exchange.read()).toBeLessThan(size);
     });
+
+    test.concurrent("destroy() after the FIN that waited for the response closes the connection", async () => {
+      let closed = false;
+      using exchange = await respond(async (req, client) => {
+        req.socket.end();
+        await once(client.resume(), "end");
+        req.socket.destroy();
+        // Only a closed descriptor answers with a reset.
+        for (const deadline = Date.now() + 20_000; !client.destroyed && Date.now() < deadline;) {
+          await new Promise(resolve => client.write("x", () => setImmediate(resolve)));
+        }
+        closed = client.destroyed;
+      });
+      await exchange.socketClosed;
+      expect(closed).toBe(true);
+    });
+
+    test.concurrent.each([
+      ["nothing has read", () => {}],
+      [
+        "a loop stopped reading",
+        async (req: IncomingMessage) => {
+          for await (const _ of req) break;
+        },
+      ],
+    ])("an upload behind that FIN, which %s, restarts the socket's timer", async (_name, read) => {
+      const server = protocol === "https" ? https.createServer(tlsCert) : http.createServer();
+      server.keepAliveTimeout = 0;
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const to = { port: (server.address() as net.AddressInfo).port, host: "127.0.0.1", allowHalfOpen: true };
+      const client = protocol === "https" ? tls.connect({ ...to, ca: tlsCert.cert }) : net.connect(to);
+      try {
+        const { promise, resolve, reject } = Promise.withResolvers<void>();
+        client.on("error", reject).write("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nx");
+        const [req, res] = (await once(server, "request")) as [IncomingMessage, ServerResponse];
+        const { socket } = req;
+        socket.on("close", () => reject(new Error("closed")));
+        await read(req);
+        res.end(Buffer.alloc(size, "a"));
+        socket.end();
+        await once(client.resume(), "end");
+        (socket as any)._unrefTimer = resolve;
+        client.write("x");
+        await promise;
+      } finally {
+        client.destroy();
+        server.closeAllConnections();
+        server.close();
+      }
+    });
   },
 );
 

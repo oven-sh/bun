@@ -711,6 +711,8 @@ int us_socket_rejected_send_error(us_socket_r s) nonnull_fn_decl;
 unsigned int us_socket_ssl_spill_pending(us_socket_r s) nonnull_fn_decl;
 /* Whether some of that ciphertext was thrown away before the kernel took it, which happens when the connection ends. */
 int us_socket_ssl_spill_dropped(us_socket_r s) nonnull_fn_decl;
+/* us_socket_close() waits, with a deadline, for ciphertext to leave. A second forceful close drops it. */
+int us_socket_ssl_close_waits_for_spill(us_socket_r s) nonnull_fn_decl;
 
 struct us_socket_t *us_socket_close(us_socket_r s, int code, void *reason) __attribute__((nonnull(1)));
 /* Closes before it returns. A TLS socket first sends what the kernel takes now: its unsent ciphertext, then close_notify. */

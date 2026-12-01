@@ -356,6 +356,14 @@ private:
 
         if constexpr (IsNodeHttp) {
             ((HttpResponseData<SSL, true> *) httpResponseData)->bytesRead += (unsigned int) length;
+            /* The FIN waited for the response, so the kernel can still hold its end. A timeout that closes under these bytes resets it. */
+            constexpr uint32_t finFollowedDrain = HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN | HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED;
+            if ((httpResponseData->state & finFollowedDrain) == finFollowedDrain && httpResponseData->socketData) [[unlikely]] {
+                httpContextData->nodeHttpHooks->onUnheardRead(httpResponseData->socketData);
+                if (us_socket_is_closed(s)) {
+                    return s;
+                }
+            }
         }
 
         /* Do not accept any data while in shutdown state. node:http is half-open: the socket of 'connect' or 'upgrade' and the body of the request in flight still read after socket.end(). */
@@ -480,6 +488,13 @@ private:
             /* node:http parses on behind a complete response that closes the connection, like llhttp, and stops at the next request. */
             if constexpr (IsNodeHttp) {
                 if (httpResponseData->isDrainingBeforeClose()) [[unlikely]] {
+                    return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
+                }
+                /* TLS holds the FIN of socket.end() back behind unsent ciphertext. As behind the FIN, no request follows: no onWritable would end its pause. */
+                if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED) && !us_socket_is_shut_down((us_socket_t *) s)) [[unlikely]] {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED;
+                    ((HttpResponseData<SSL, true> *) httpResponseData)->lastMessageStartMs = 0;
+                    httpResponseData->isIdle = !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0;
                     return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
                 }
             }
@@ -819,7 +834,7 @@ private:
                     nodeHttpResponseData->headersCompleted = false;
                 }
                 if (httpResponseData->hasBufferedPartialRequestHeaders() && httpResponseData->socketData) [[unlikely]] {
-                    httpContextData->nodeHttpHooks->onPartialHead(httpResponseData->socketData);
+                    httpContextData->nodeHttpHooks->onUnheardRead(httpResponseData->socketData);
                     if (isClosedOrUpgraded((us_socket_t *) returnedData)) {
                         ((AsyncSocket<SSL> *) returnedData)->uncork();
                         return (us_socket_t *) returnedData;

@@ -332,8 +332,11 @@ public:
         if (idle && HttpContext<SSL>::fromSocket((us_socket_t *) this)->isNodeHttp()) {
             /* node:http: a connection that still receives a request (a body, or the head of the next one) is not idle, also after its
              * response ended (Node.js: last_message_start_). In the request handler the parser has not entered a chunked body yet, so the armed body handler tells. */
-            const bool messageOpen = ((HttpResponseData<SSL, true> *) data)->lastMessageStartMs != 0;
-            idle = !(messageOpen && data->inStream != nullptr) && !data->hasIncompleteRequestBody() && !data->hasBufferedPartialRequestHeaders();
+            auto *nodeHttpData = (HttpResponseData<SSL, true> *) data;
+            const bool messageOpen = nodeHttpData->lastMessageStartMs != 0;
+            /* The parser still counts the body of a head that onData refused. */
+            const bool refusedHead = !messageOpen && (data->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED) && nodeHttpData->parseError == HTTP_PARSER_ERROR_NONE;
+            idle = refusedHead || (!(messageOpen && data->inStream != nullptr) && !data->hasIncompleteRequestBody() && !data->hasBufferedPartialRequestHeaders());
             if (idle && messageOpen && !Super::hasFullyDrained()) {
                 /* The handler of this request still runs and its response has unsent bytes: close when they are out. */
                 data->state |= HttpResponseData<SSL>::HTTP_CLOSE_WHEN_IDLE;

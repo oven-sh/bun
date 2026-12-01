@@ -362,6 +362,104 @@ describe.skipIf(skip)("node:http pipelining under stalled sends", () => {
   );
 });
 
+describe.skipIf(skip).each(["http", "https"])("%s: the end of the response is unsent", protocol => {
+  const behind = "GET /behind HTTP/1.1\r\nHost: a\r\n\r\n";
+  test.concurrent.each([
+    ["end", "a request in the same read", behind, ""],
+    ["end", "a request in a later read", "", behind],
+    ["destroySoon", "a request in the same read", behind, ""],
+    ["destroySoon", "a request in a later read", "", behind],
+  ])("at socket.%s(), with %s", async (method, _, sameRead, laterRead) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        /* js */ `
+        const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+        const isTls = ${protocol === "https"};
+        const events = [];
+        let received = "";
+        const server = require("node:${protocol}").createServer(isTls ? { key: process.env.KEY, cert: process.env.CERT } : {});
+        server.on("request", (req, res) => {
+          events.push(req.url);
+          if (req.url === "/behind") return;
+          const { socket } = req;
+          socket.on("close", () => (events.push("close"), server.close()));
+          res.on("finish", () => events.push("finish"));
+          fault.set({ syscall: "send", action: "zero", repeat: -1, fd: socket._handle.fd });
+          res.end("whole");
+          socket.${method}();
+          client.write(${JSON.stringify(laterRead)});
+          const expected = ahead.length + ${sameRead.length + laterRead.length};
+          (function sendOnceRead() {
+            if (socket.bytesRead < expected) setImmediate(sendOnceRead);
+            else fault.clear();
+          })();
+        });
+        const ahead = "GET /ahead HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n";
+        let client;
+        server.listen(0, "127.0.0.1", () => {
+          const to = { port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false };
+          client = require(isTls ? "node:tls" : "node:net").connect(to).on("data", chunk => (received += chunk));
+          client.on("error", error => events.push(error.code));
+          client.write(ahead + ${JSON.stringify(sameRead)});
+        });
+        process.on("exit", () => console.log(events.join(), received.split("\\r\\n\\r\\n")[1]));
+        `,
+      ],
+      env: { ...bunEnv, KEY: certs.key, CERT: certs.cert },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "/ahead,finish,close whole\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+});
+
+test.skipIf(skip).concurrent.each([
+  ["no body", "GET /behind HTTP/1.1\r\nHost: a\r\n\r\n"],
+  ["a body", "POST /behind HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n"],
+])("https: server.close() closes a socket that ended ahead of a request with %s", async (_, behind) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      /* js */ `
+      const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+      const ahead = "GET /ahead HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n";
+      const server = require("node:https").createServer({ key: process.env.KEY, cert: process.env.CERT }, (req, res) => {
+        const { socket } = req;
+        fault.set({ syscall: "send", action: "zero", repeat: -1, fd: socket._handle.fd });
+        res.end("whole");
+        socket.end();
+        client.write(${JSON.stringify(behind)});
+        (function closeOnceRead() {
+          if (socket.bytesRead < ahead.length + ${behind.length}) return setImmediate(closeOnceRead);
+          server.close(() => console.log("closed"));
+          fault.clear();
+        })();
+      });
+      let client;
+      server.listen(0, "127.0.0.1", () => {
+        let received = "";
+        const to = { port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false, allowHalfOpen: true };
+        client = require("node:tls").connect(to).on("data", chunk => (received += chunk));
+        client.on("end", () => client.unref());
+        process.on("exit", () => console.log(received.split("\\r\\n\\r\\n")[1]));
+        client.write(ahead);
+      });
+      `,
+    ],
+    env: { ...bunEnv, KEY: certs.key, CERT: certs.cert },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "closed\nwhole\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
 describe.skipIf(skip)("node:http seeded backpressure fuzz", () => {
   const seed = Number(process.env.BUN_SOCKET_FUZZ_SEED ?? 0x5e1d) >>> 0 || 1;
   function makePrng(s: number) {

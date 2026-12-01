@@ -82,6 +82,17 @@ function modulesInARow(size: number, first: string, next: (index: number) => str
   return files;
 }
 
+/** `levels` modules, each of which imports a CommonJS file that requires the next module. The last CommonJS file is `lowest`, and the last module reads `read` from it. */
+const levelsAbove = (levels: number, lowest: string, read: string) => ({
+  "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+  ...Object.fromEntries(
+    upTo(levels, index => [`e${index}.mjs`, `import below from "./r${index}.cjs";\nexport const level = ${index + 1 < levels ? "below.level" : read};\n`]),
+  ),
+  ...Object.fromEntries(
+    upTo(levels, index => [`r${index}.cjs`, index + 1 < levels ? `module.exports = { level: require("./e${index + 1}.mjs").level + 1 };\n` : lowest]),
+  ),
+});
+
 const aFloat64Array = (size: number) =>
   `const list = new Float64Array(${size + 1});\nfor (let i = 0; i < list.length; i++) list[i] = i % 3 ? i % 5 : i % 5 + 0.5;\n`;
 
@@ -8513,6 +8524,39 @@ export {};
       "main.js": `export const f = ({ a0 = 1${upTo(size, index => `, p${index}: { a${index + 1} = ${index}, inner: { c${index} = ${index} } = {} } = {}`).join("")} } = {}) => [a0, a1];\nconsole.log(f({}).length);\n`,
     }),
   })),
+  // The lowest module reads what its file does not have, or spreads what is no list. A type error for that is made at the end of a file's check, and no check reports one for these
+  // files. A question of the compiler that found it stored nothing that was in progress, so each level evaluated the levels below it again: 200 levels took 155 G instructions, and
+  // 0.4 G without the error. One level is there at size 0, so the error is in every size.
+  ...(
+    [
+      ["a require() that throws", `throw new Error("nothing here");\n`, "below.level"],
+      ["a spread of a number", `module.exports = 1;\n`, "[...below].length"],
+    ] as const
+  ).map(
+    ([lowest, text, read]): Shape => ({
+      name: `modules that each import a CommonJS file which requires the next module, above ${lowest}`,
+      counted: "levels",
+      size: 25,
+      entry: "main.cjs",
+      write: size => levelsAbove(size + 1, text, read),
+    }),
+  ),
+  {
+    // The same, and the module that reads from the file that throws is the last file of the program: each module imports the next one first.
+    name: "modules that each import the next module and a CommonJS file which requires the module before, the first above a require() that throws",
+    counted: "levels",
+    size: 25,
+    entry: "main.cjs",
+    write: size => ({
+      "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : ""}import below from "./r${index}.cjs";\nexport const level = below.level;\n`]),
+      ),
+      ...Object.fromEntries(
+        upTo(size + 1, index => [`r${index}.cjs`, index > 0 ? `module.exports = { level: require("./e${index - 1}.mjs").level + 1 };\n` : `throw new Error("nothing here");\n`]),
+      ),
+    }),
+  },
 ];
 
 if (import.meta.main) {

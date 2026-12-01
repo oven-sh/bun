@@ -795,6 +795,7 @@ impl Checker<'_, '_> {
         } else if self.is_type_checked
             && self.task.file != Some(callback.file)
             && self.reports_semantic_errors(callback.file)
+            && self.is_error_still_reported_in(callback.file)
         {
             // `Emit` runs after every file's check. Here it runs after that of the task's file, and the check of
             // `callback.file` may still come. Nothing is stored, so it evaluates this itself and calls the callback.

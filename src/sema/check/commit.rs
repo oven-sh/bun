@@ -132,7 +132,8 @@ pub(super) struct Commits<'s> {
     /// Indexed by file: the number of the first commit by a task that was checking another file and found an error while
     /// evaluating something about this file. 0 if there's none. See `View::hides`.
     first_with_error: &'s [AtomicU32],
-    /// One bit per file. Set until the file's type errors have been collected. See `Checker::needs_argument_check`.
+    /// One bit per file. Set until the file's type errors have been collected. See
+    /// `Checker::is_error_still_reported_in`.
     pending_checks: &'s [AtomicU32],
     /// `tables_written_immediately`
     immediate_tables: u128,

@@ -2,8 +2,10 @@ use super::support::{TestProgram, check, with_program};
 use crate::Report;
 use crate::compile::FileWork;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
+use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
 use bun_sema::check::{Checker, Requested};
-use bun_sema::program::{FileId, Files, ReadingTask};
+use bun_sema::hir::ExprId;
+use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
 use bun_sema::util::SharedSort;
 use bun_threading::{Condvar, Guarded};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -657,5 +659,113 @@ fn task_numbers_differ_between_passes() {
             assert_eq!(count_reported(&second, main, 2322), 1, "{threads} threads");
             assert_eq!(first.diagnostics.len(), second.diagnostics.len());
         });
+    }
+}
+
+struct NoNamedValues;
+
+impl NamedValues for NoNamedValues {
+    fn find_named_value(&self, _: FileId, _: ExprId) -> Option<NamedValue> {
+        None
+    }
+}
+
+/// A pass that checks the files for which `is_checked` returns true and asks for the type of every expression of each
+/// file, as lowering does.
+fn ask_for_every_type<'s>(
+    program: &TestProgram<'_, 's>,
+    is_checked: &(dyn Fn(FileId) -> bool + Sync),
+) -> Report {
+    let all = program.files();
+    let roles = vec![FileRole::Checked; all.modules.len()];
+    let inputs = QueryInputs {
+        roles: &roles,
+        checked_elsewhere: &[],
+        builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+        named_values: &NoNamedValues,
+        alias_mentions: None,
+        max_inference_nodes: 0,
+        limits: Default::default(),
+    };
+    let requested = |file: FileId| match is_checked(file) {
+        true => Requested::All,
+        false => Requested::EarlyErrors,
+    };
+    run_pass(program, LOWERING_PASS, &requested, &|checker, file| {
+        checker.with_queries(file, &inputs, |queries| {
+            for index in 0..queries.hir().exprs.len() {
+                let _ = queries.expression_type(ExprId(index as u32));
+            }
+        })
+    })
+}
+
+const MISSING_PROPERTY: (&str, u32) = ("o.missing", 2339);
+const NOT_ITERABLE: (&str, u32) = ("[...o]", 2488);
+
+/// `count` files, each of which exports the `level` of the file below it. The lowest has `wrong`, the error of which
+/// is deferred to the end of a file's check. With `is_lowest_last` that file imports the others, so it is the last in
+/// program order.
+fn levels_above_a_deferred_error(
+    count: usize,
+    wrong: &str,
+    is_lowest_last: bool,
+) -> Vec<(String, String)> {
+    let highest = count - 1;
+    let others = match is_lowest_last {
+        true => format!("import \"./level{highest}\";\n"),
+        false => String::new(),
+    };
+    let lowest =
+        format!("{others}declare const o: {{ x: number }};\nexport const level = {wrong};\n");
+    let level = |index: usize| {
+        let below = index - 1;
+        format!(
+            "import {{ level as below }} from \"./level{below}\";\nexport const level = below;\n"
+        )
+    };
+    let above = (1..count).map(|index| (format!("level{index}.ts"), level(index)));
+    // With no `Iterable` a spread of what is no array is not a deferred error.
+    let iterable = "interface Iterable<T, TReturn = any, TNext = any> {}\n".to_owned();
+    [
+        ("iterable.d.ts".to_owned(), iterable),
+        ("level0.ts".to_owned(), lowest),
+    ]
+    .into_iter()
+    .chain(above)
+    .collect()
+}
+
+fn queries_to_lower_levels(count: usize, wrong: &str, is_lowest_last: bool) -> usize {
+    let levels = levels_above_a_deferred_error(count, wrong, is_lowest_last);
+    let files: Vec<(&str, &str)> = levels.iter().map(|it| (&it.0[..], &it.1[..])).collect();
+    let entry = match is_lowest_last {
+        true => "./level0.ts".to_owned(),
+        false => format!("./level{}.ts", count - 1),
+    };
+    with_program(&files, &[&entry[..]], 1, |program| {
+        let files = program.files();
+        let rank_of = |path: &str| files.rank_of_file(program.file(path));
+        let is_last = rank_of("level0.ts") > rank_of("level1.ts");
+        assert_eq!(is_last, is_lowest_last);
+        let report = ask_for_every_type(program, &|_| false);
+        assert!(report.diagnostics.is_empty());
+        report.queries
+    })
+}
+
+/// The error is in a file that no task checks, so nobody calls its callback. Each file above it asks about the one
+/// below, and finds what the lowering of that file stored.
+#[test]
+fn a_deferred_error_that_nobody_reports_is_evaluated_once() {
+    for (wrong, _) in [MISSING_PROPERTY, NOT_ITERABLE] {
+        for is_lowest_last in [false, true] {
+            let [few, many] =
+                [20, 40].map(|count| queries_to_lower_levels(count, wrong, is_lowest_last));
+            assert!(
+                many * 2 < few * 5,
+                "{wrong}, lowest last: {is_lowest_last}: {few} queries for 20 levels, {many} for 40"
+            );
+        }
     }
 }

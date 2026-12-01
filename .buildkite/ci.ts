@@ -1963,7 +1963,7 @@ async function probePipeline() {
   const pipeline = {
     steps: [
       probe("26-6-2", ":darwin: aarch64 bare 26.6.2 - disk probe", "26.6.2", 1, 1),
-      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 5),
+      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 4),
     ],
   };
   const contentPath = join(process.cwd(), ".buildkite", "ci.json");

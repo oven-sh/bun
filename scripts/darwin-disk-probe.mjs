@@ -3,8 +3,20 @@
 // it changes nothing on the machine but its own files in /tmp. It runs under Node.js and imports nothing but Node.
 
 import { spawnSync } from "node:child_process";
-import { lstatSync, opendirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  opendirSync,
+  openSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, hostname } from "node:os";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 
 const DAY = 86_400_000;
@@ -64,7 +76,7 @@ const hostGroup = process.env.DISK_PROBE_GROUP || "local";
 const expectedHosts = Number(process.env.DISK_PROBE_HOSTS || "1");
 if (isBuildkite && metaData("exists", `disk-probe-claimed-${host}`).status === 0) {
   group(`${host} is measured already: this job only waits for the other hosts of ${hostGroup}`, true);
-  const deadline = Date.now() + Number(process.env.DISK_PROBE_HOLD_MINUTES || "25") * 60_000;
+  const deadline = Date.now() + Number(process.env.DISK_PROBE_HOLD_MINUTES || "10") * 60_000;
   const prefix = `disk-probe-done-${hostGroup}-`;
   for (;;) {
     const keys = (metaData("keys").stdout ?? "").split("\n").filter(key => key.startsWith(prefix));
@@ -197,6 +209,8 @@ sh(
      "$HOME/Library/IntelligencePlatform" "$HOME/Library/Daemon Containers" "$HOME/Library/Containers" "$HOME/Library/Group Containers"; do
      ls -ldTOe "$folder" 2>&1
    done
+   echo "== folders that a cleanup could empty: owner and flags"
+   ls -ldTOe /System/Volumes/Data/.fseventsd /private/var/db/uuidtext /private/var/db/uuidtext/4C /private/var/db/diagnostics /Library/Logs/DiagnosticReports "$HOME/Library/Caches/com.apple.python" 2>&1
    echo "== files with known names inside them"
    for file in /System/Volumes/Data/.fseventsd/fseventsd-uuid /System/Volumes/Data/.Spotlight-V100/Store-V2 /System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist \
      /System/Library/Caches/com.apple.coresymbolicationd/data /private/var/root/Library /private/var/root/Library/Caches /private/var/root/Library/Logs; do
@@ -217,33 +231,30 @@ sh(
      report=$(ls -t | grep -E "^\${process}_.*\\.diag$" | head -1)
      echo "== $report"; head -42 "$report" | cut -c1-220
    done
+   echo "== what each report of these daemons says"
+   grep -H -m1 -E '^(Writes|CPU):' fseventsd_* mds_stores_* mds_2* coresymbolicationd_* logd_* syspolicyd_* ReportCrash_* 2>/dev/null | cut -c1-260
    echo "== crash reports by day: reports, and different executables by the UUID in the first line"
    awk 'FNR == 1 { match(FILENAME, /20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-/); day = substr(FILENAME, RSTART, 10); uuid = $0; sub(/^.*"slice_uuid":"/, "", uuid); sub(/".*$/, "", uuid); print day, uuid; nextfile }' *.ips 2>/dev/null | sort | awk '{reports[$1] += 1; if (!seen[$0]++) different[$1] += 1} END {for (d in reports) print d, reports[d], different[d]}' | sort | tail -45
    echo "== crash reports by the name of the process (all)"; ls | grep -E '\\.ips$' | sed -E 's/-20[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{6}.*//' | sort | uniq -c | sort -rn | head -60
    echo "== the newest shutdown stall"; ls -t | grep -i stall | head -1 | while read -r report; do head -40 "$report" | cut -c1-220; done`,
   { most: 700 },
 );
-sh(
-  "Spotlight: what is indexed",
-  `mdutil -s -a 2>&1; mdutil -L /System/Volumes/Data 2>&1 | head -20
-   for folder in / "$HOME/Library/Services/buildkite-agent/builds" /private/tmp "$HOME/Library/Caches/com.apple.python" "$HOME/Library/Caches" /opt/rust /Library/Logs/DiagnosticReports /private/var/db/uuidtext; do
-     echo "$(mdfind -count -onlyin "$folder" 'kMDItemFSName == "*"' 2>&1) entries of the index are in $folder"
-   done`,
-  { timeout: 120_000 },
-);
+sh("Spotlight: what is indexed", `mdutil -s -a 2>&1; mdutil -L /System/Volumes/Data 2>&1 | head -20`, {
+  timeout: 120_000,
+});
 sh(
   "The system log: the first 15 minutes after the start, and the last 30 minutes, of the daemons that keep records of files",
-  `boot=$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\\1/')
+  `boot=$(sysctl -n kern.boottime | sed -E 's/^[^0-9]*([0-9]+).*/\\1/')
    from=$(date -r "$boot" '+%Y-%m-%d %H:%M:%S'); to=$(date -r "$((boot + 900))" '+%Y-%m-%d %H:%M:%S')
    which='process == "fseventsd" OR process == "dirs_cleaner" OR process == "dirhelper" OR process == "deleted" OR process == "coresymbolicationd" OR process == "mds" OR process == "mds_stores"'
    echo "== from $from to $to"
    log show --start "$from" --end "$to" --style compact --predicate "$which" 2>&1 | cut -c1-300 > /tmp/disk-probe-log-start.txt
-   echo "lines: $(wc -l < /tmp/disk-probe-log-start.txt)"; awk '{print $4}' /tmp/disk-probe-log-start.txt | sed -E 's/[\\[:].*//' | sort | uniq -c | sort -rn | head -12
+   echo "lines: $(wc -l < /tmp/disk-probe-log-start.txt)"; awk '{print $4}' /tmp/disk-probe-log-start.txt | cut -d'[' -f1 | sort | uniq -c | sort -rn | head -12
    grep -E 'fseventsd|dirs_cleaner|dirhelper|deleted' /tmp/disk-probe-log-start.txt | head -150
    grep -i -E 'purg|rebuild|reindex|corrupt|low disk|free space|out of sync|destroy|journal|compact|vacuum' /tmp/disk-probe-log-start.txt | grep -v -E 'fseventsd|dirs_cleaner|dirhelper|deleted' | head -80
    echo "== the last 30 minutes"
    log show --last 30m --style compact --predicate "$which" 2>&1 | cut -c1-300 > /tmp/disk-probe-log-last.txt
-   echo "lines: $(wc -l < /tmp/disk-probe-log-last.txt)"; awk '{print $4}' /tmp/disk-probe-log-last.txt | sed -E 's/[\\[:].*//' | sort | uniq -c | sort -rn | head -12
+   echo "lines: $(wc -l < /tmp/disk-probe-log-last.txt)"; awk '{print $4}' /tmp/disk-probe-log-last.txt | cut -d'[' -f1 | sort | uniq -c | sort -rn | head -12
    grep -E 'fseventsd|dirs_cleaner|dirhelper|deleted|coresymbolicationd' /tmp/disk-probe-log-last.txt | tail -60
    grep -i -E 'purg|rebuild|reindex|corrupt|low disk|free space|out of sync|destroy|journal|compact|vacuum' /tmp/disk-probe-log-last.txt | tail -60
    rm -f /tmp/disk-probe-log-start.txt /tmp/disk-probe-log-last.txt
@@ -305,10 +316,11 @@ function walk(path, name, dev) {
     if (denied.length < 3000) {
       let about = "";
       try {
-        // On APFS the link count of a folder is the number of its entries, plus two.
+        // On APFS the size of a folder is 32 bytes for each of its entries, and for two more.
         const stat = lstatSync(path);
-        about = `${String(stat.nlink - 2).padStart(8)} entries, changed ${day(stat.mtimeMs)}, created ${day(stat.birthtimeMs)}, uid ${stat.uid}, mode ${(stat.mode & 0o7777).toString(8)}`;
-        deniedEntries += Math.max(0, stat.nlink - 2);
+        const entriesInIt = Math.max(0, Math.round(stat.size / 32) - 2);
+        about = `${String(entriesInIt).padStart(8)} entries, changed ${day(stat.mtimeMs)}, created ${day(stat.birthtimeMs)}, uid ${stat.uid}, mode ${(stat.mode & 0o7777).toString(8)}`;
+        deniedEntries += entriesInIt;
       } catch {}
       denied.push(`${error.code.padEnd(6)} ${about}  ${path.slice(root.length) || "/"}`);
     }
@@ -404,6 +416,84 @@ function walk(path, name, dev) {
     });
   }
   return node;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What a number of file events costs. The probe creates empty files with random names in its own folder of the
+// per-user temporary folder and removes them, 20000 at a time. No file is left, so what the volume has lost after
+// it is what the system wrote about the events. The FSEvents log is a folder that only root can list, but the size
+// of the folder itself says how many files it has.
+
+const fseventsLog = "/System/Volumes/Data/.fseventsd";
+const logFiles = () => {
+  try {
+    return Math.round(lstatSync(fseventsLog).size / 32) - 2;
+  } catch {
+    return NaN;
+  }
+};
+const usedKiB = () => {
+  const { stdout } = spawnSync("/bin/df", ["-k", "/System/Volumes/Data"], { encoding: "utf8" });
+  return Number(/^\S+\s+\d+\s+(\d+)/m.exec((stdout ?? "").split("\n")[1] ?? "")?.[1] ?? NaN);
+};
+const pause = seconds => spawnSync("/bin/sleep", [String(seconds)]);
+const reading = label => {
+  spawnSync("/bin/sync");
+  const at = { label, time: Date.now(), files: logFiles(), used: usedKiB() };
+  console.log(
+    `${new Date(at.time).toISOString()}  ${label.padEnd(34)} FSEvents log files: ${at.files}   used: ${at.used} KiB`,
+  );
+  return at;
+};
+const between = (a, b) =>
+  `${b.files - a.files} new FSEvents log files, ${((b.used - a.used) / 1024).toFixed(1)} MiB more used, in ${((b.time - a.time) / 1000).toFixed(0)} s`;
+
+group("What file events cost: empty files with random names, created and removed", true);
+try {
+  const folder = mkdtempSync(
+    join(
+      spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).stdout.trim() || "/tmp",
+      "disk-probe-events-",
+    ),
+  );
+  console.log(`folder: ${folder}`);
+  const first = reading("start");
+  pause(30);
+  const idle = reading("after 30 s in which nothing runs");
+  console.log(`  idle: ${between(first, idle)}`);
+  const most = Number(process.env.DISK_PROBE_EVENTS || "1500000");
+  const began = Date.now();
+  let made = 0;
+  while (made < most && Date.now() - began < 150_000 && !(usedKiB() - idle.used >= 300 * 1024)) {
+    const inner = join(folder, randomBytes(8).toString("hex"), randomBytes(8).toString("hex"));
+    mkdirSync(inner, { recursive: true });
+    const names = [];
+    for (let i = 0; i < 20_000; i++) {
+      const name = join(inner, `${randomBytes(16).toString("hex")}.js`);
+      closeSync(openSync(name, "w"));
+      names.push(name);
+    }
+    for (const name of names) unlinkSync(name);
+    rmSync(join(inner, ".."), { recursive: true, force: true });
+    made += names.length;
+  }
+  rmSync(folder, { recursive: true, force: true });
+  const done = reading(`after ${made} files`);
+  pause(15);
+  const settled = reading("15 s later");
+  pause(30);
+  const later = reading("30 s later");
+  console.log(`  the files: ${between(idle, settled)}`);
+  console.log(`  the 30 s after them: ${between(settled, later)}`);
+  const files = later.files - idle.files;
+  if (files > 0) {
+    console.log(
+      `  for each new FSEvents log file: ${((later.used - idle.used) / files).toFixed(0)} KiB, and ${Math.round(made / files)} of the files that the probe made`,
+    );
+  }
+  void done;
+} catch (error) {
+  console.log(`the experiment failed: ${error?.stack ?? error}`);
 }
 
 group("The walk of the Data volume", true);

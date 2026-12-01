@@ -156,3 +156,52 @@ test("parseJunitFileSuites reads the report bun test --parallel --reporter=junit
   });
   expect(exitCode).toBe(1);
 });
+
+// The runner links every test that it reports as failed or flaky.
+test.concurrent.each([
+  ["https://github.com/owner/suite", "https://github.com/owner/suite/blob/<commit>/test/a.test.ts#L3"],
+  ["https://example.com/owner/suite", "undefined"],
+])("getFileUrl, for a test of a suite that checkoutVendor took from %s", async (repository, expected) => {
+  const scripts = join(import.meta.dir, "..", "..", "scripts");
+  using dir = tempDir("runner-vendor", {
+    "gitconfig": "[user]\nname = name\nemail = name@example.com\n",
+    "upstream/test/a.test.ts": "",
+    "report.ts": `
+      import { execFileSync } from "node:child_process";
+      import { getFileUrl } from ${JSON.stringify(join(scripts, "buildkite.ts"))};
+      import { checkoutVendor } from ${JSON.stringify(join(scripts, "vendor-checkout.ts"))};
+
+      const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).trim();
+      git("-C", "upstream", "init");
+      git("-C", "upstream", "add", ".");
+      git("-C", "upstream", "commit", "-m", "suite");
+      const commit = git("-C", "upstream", "rev-parse", "HEAD");
+
+      const repository = ${JSON.stringify(repository)};
+      const offline = args => (args.includes("fetch") ? args.with(args.indexOf(repository), "../../upstream") : args);
+      // The second finds the checkout of the first, as on a machine that is kept between jobs.
+      for (let i = 0; i < 2; i++) {
+        await checkoutVendor({ repository, commit, vendorPath: "vendor/suite" }, async (...args) => {
+          git(...offline(args));
+        });
+        console.log(String(getFileUrl("vendor/suite/test/a.test.ts", 3)).replace(commit, "<commit>"));
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "report.ts"],
+    cwd: String(dir),
+    env: {
+      ...bunEnv,
+      GIT_ALLOW_PROTOCOL: "file",
+      GIT_CONFIG_COUNT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: join(String(dir), "gitconfig"),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: `${expected}\n${expected}\n`, stderr: "" });
+  expect(exitCode).toBe(0);
+});

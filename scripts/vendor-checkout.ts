@@ -18,6 +18,8 @@ export async function checkoutVendor(
     throw new Error(`expected the full hash of a commit of ${repository}, got ${JSON.stringify(commit)}`);
   }
   await git("init", "--quiet", vendorPath);
+  // getFileUrl() links to the files of the checkout with it.
+  await git("-C", vendorPath, "config", "remote.origin.url", repository);
   await git("-C", vendorPath, "fetch", "--depth", "1", repository, commit);
   await git("-C", vendorPath, "checkout", "--force", "--detach", commit);
 }

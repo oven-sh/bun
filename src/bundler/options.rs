@@ -1515,8 +1515,7 @@ pub struct BundleOptions<'a> {
     /// in its package.json is automatically a barrel candidate.
     pub optimize_imports: Option<&'a StringSet>,
 
-    /// `alias`, `--alias`. `BundleV2` substitutes import records and entry points with it. The resolver does not have it:
-    /// the runtime, the dev server and macros resolve without it.
+    /// `alias`, `--alias`. `BundleV2` applies it, and the resolver does not have it: the runtime and macros resolve without it.
     pub alias: Option<&'a bun_options_types::AliasMap>,
 }
 

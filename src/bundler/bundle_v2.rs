@@ -2875,8 +2875,7 @@ pub mod bv2_impl {
             Ok(())
         }
 
-        /// esbuild's rule for `alias` and an entry point: one that names a file is that file, and any other one is a
-        /// specifier like that of an import.
+        /// esbuild's rule: an entry point that names a file is that file, and `alias` applies to any other one.
         fn aliased_entry_point(&self, entry_point: &[u8]) -> Option<&'a [u8]> {
             let found = self.transpiler.options.alias?.find(entry_point)?;
             if self
@@ -5751,10 +5750,7 @@ pub mod bv2_impl {
                 rewrite_jest_for_tests,
             },
         ) {
-            // When bundling node builtins, remove the "node:" prefix.
-            // This supports special use cases where the bundle is put
-            // into a non-node module resolver that doesn't support
-            // node's prefix. https://github.com/oven-sh/bun/issues/18545
+            // Without the "node:" prefix, for a module resolver that does not know it: https://github.com/oven-sh/bun/issues/18545
             import_record.path.text = if replacement.node_builtin && !replacement.node_only_prefix {
                 &replacement.path.as_bytes()[5..]
             } else {
@@ -6004,8 +6000,7 @@ pub mod bv2_impl {
                     continue;
                 }
 
-                // By default, we treat .sqlite files as external. The path of an aliased one is not a path from the
-                // output file: it resolves, like a database that its extension names.
+                // By default, we treat .sqlite files as external. An aliased one resolves: its path is no path from the output file.
                 if import_record.loader == Some(Loader::Sqlite)
                     && !alias.is_some_and(|map| {
                         self.alias_match(map, loader, source, import_record)

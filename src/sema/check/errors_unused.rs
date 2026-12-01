@@ -1130,6 +1130,7 @@ impl Unused<'_, '_> {
                     StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_)
                 )
                 && let ExprKind::Ident(name) = hir[e].kind
+                && !is_parenthesized(hir, e)
                 && bound.parent_of_stmt(s).allows_export_assignment(hir)
             {
                 self.note_name(scope, name, SymFlags::all());

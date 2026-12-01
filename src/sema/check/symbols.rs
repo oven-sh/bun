@@ -444,16 +444,25 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Ok(stored) => {
                 let assigned = self.p.symbol_types.insert(&self.task, sym, ty, stored);
-                // A resolution inside this one assigned another type, which every later request gets. Each pass of
-                // `resolveCall` checks the arguments again, so an argument that's being checked with `ty` isn't cached.
-                if assigned != ty && !flags.contains(SymFlags::ALIAS) {
-                    self.note_checked_again_with_assigned_type(match value_declaration {
-                        Some((_, Decl::Var(_))) => CheckedAgain::Variable,
-                        _ => CheckedAgain::Property,
-                    });
+                if assigned != ty {
+                    self.note_unassigned_type();
+                    // A resolution inside this one assigned another type, which every later request gets. Each pass of
+                    // `resolveCall` checks the arguments again, so an argument that's being checked with `ty` isn't cached.
+                    if !flags.contains(SymFlags::ALIAS) {
+                        self.note_checked_again_with_assigned_type(match value_declaration {
+                            Some((_, Decl::Var(_))) => CheckedAgain::Variable,
+                            _ => CheckedAgain::Property,
+                        });
+                    }
                 }
             }
-            Err(open) => self.cache_provisionally(Query::Symbol(sym), u64::from(ty.0), open),
+            Err(open) => {
+                self.cache_provisionally(Query::Symbol(sym), u64::from(ty.0), open);
+                let assigned = self.p.symbol_types.get(&self.task, &sym);
+                if assigned.is_some_and(|assigned| assigned != ty) {
+                    self.note_unassigned_type();
+                }
+            }
         }
         ty
     }
@@ -2433,7 +2442,8 @@ impl<'p, 's> Checker<'p, 's> {
         Prop {
             name: prop.name,
             // `createSymbolWithType`
-            flags: PropFlags::OPTIONAL | (prop.flags & PropFlags::READONLY),
+            flags: PropFlags::OPTIONAL
+                | prop.flags & (PropFlags::READONLY | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY),
             source: Self::copy_of(missing, &[prop], true, self.arena),
             mapper: MapperId::IDENTITY,
             name_type: self.name_type_of_copy(TypeId::UNRESOLVED, prop),
@@ -2990,6 +3000,7 @@ impl<'p, 's> Checker<'p, 's> {
             } else {
                 self.quick_type_of_expr(file, e)
             };
+            self.check_callee_in_flow_loop(file, e);
             self.quick_initializers.pop();
             let _ = self.leave(Query::Expr(file, e));
             let checked_inside = (self.initializers_checked_inside.iter())
@@ -3046,6 +3057,21 @@ impl<'p, 's> Checker<'p, 's> {
         self.mode_of_recheck = mode_outside;
         self.type_only_node = outside;
         ty
+    }
+
+    /// `getQuickTypeOfExpression` checks the callee of `e`.
+    fn check_callee_in_flow_loop(&mut self, file: FileId, e: ExprId) {
+        let hir = self.hir(file);
+        match hir[e].kind {
+            ExprKind::Await(awaited) => self.check_callee_in_flow_loop(file, awaited),
+            ExprKind::Call(call) | ExprKind::New(call)
+                if !matches!(hir[hir[call].callee].kind, ExprKind::Super) =>
+            {
+                let before = self.before_check_in_flow_loop();
+                self.check_expression_in_flow_loop(file, hir[call].callee, before);
+            }
+            _ => {}
+        }
     }
 
     /// Call before `type_of_expr(e)`. Returns the arguments for `check_expression_in_flow_loop`, which visits `e` a
@@ -4237,11 +4263,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `anyType` for `isResolvingReturnTypeOfSignature`. If a comparison is waiting for a return type, it is still in
     /// progress, and `r.relation.set` stores its result over the result of this one. `relations` retains the first
-    /// entry, so this one isn't stored.
+    /// entry, so this one isn't stored there. See `keep_any_return_comparison`.
     #[cold]
     fn any_for_return_type_in_resolution(&mut self) -> TypeId {
         let height = self.stack.len();
         if self.non_circular_returns.iter().any(|&at| at < height) {
+            self.any_returns_in_resolution += 1;
             self.mark_tainted_from(self.frames.len());
         }
         TypeId::ANY

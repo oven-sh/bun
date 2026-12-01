@@ -224,6 +224,25 @@ describe.concurrent("bundler", () => {
     },
   });
 
+  // An import that stays an `import` keeps its "\\", like one written with the substitution.
+  itAliased("ExternalAsImport", {
+    files: {
+      "/entry.js": /* js */ `
+        import written from "pkg/sub\\\\path.js";
+        import aliased from "al/other\\\\path.js";
+        console.log(written, aliased);
+      `,
+    },
+    alias: { al: "pkg" },
+    external: ["pkg"],
+    format: "esm",
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).toContain(String.raw`from "pkg/sub\\path.js"`);
+      expect(out).toContain(String.raw`from "pkg/other\\path.js"`);
+    },
+  });
+
   // A failed import that the code handles stays as written: nothing is at the substitution.
   itAliased("HandledFailureKeepsPathAsWritten", {
     files: {

@@ -6445,7 +6445,10 @@ pub mod bv2_impl {
                         )
                     {
                         import_record.path = resolve_result.path_pair.primary;
-                    } else if aliased && import_record.kind == ImportKind::Stmt {
+                    } else if aliased
+                        && import_record.kind == ImportKind::Stmt
+                        && !(self.transpiler.options.output_format).keep_es6_import_export_syntax()
+                    {
                         // The linker does this for a specifier as written, when the import becomes a `require()`.
                         import_record.path.text =
                             crate::linker_context::scan_imports_and_exports::specifier_for_require(

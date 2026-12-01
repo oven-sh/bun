@@ -458,18 +458,25 @@ function Trace([string] $What, [scriptblock] $Loop) {
   }
 }
 
-$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 2 } else { 0 }
-$quiet = $arm -eq 1
+# What is stopped on the machine, by the index of the job: nothing, everything below, the programs that update software,
+# or the ones that look after memory and the disk.
+$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 4 } else { 0 }
 $churn = [bool] $Arms
-if ($Arms) {
-  "== Tried on this machine: $(if ($quiet) { 'background services and tasks stopped' } else { 'nothing stopped' }), " +
-  "$(if ($churn) { 'programs started and memory used between the lines' } else { 'idle between the lines' })"
+$updaters = @{
+  Services = "edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService", "InstallService", "UsoSvc", "BITS", "DoSvc",
+  "WaaSMedicSvc", "TrustedInstaller", "LicenseManager", "TokenBroker", "wlidsvc", "AppXSvc", "ClipSVC"
+  Tasks    = "\\UpdateOrchestrator\\|\\InstallService\\|\\WindowsUpdate\\|\\WaaSMedic\\|\\AppxDeploymentClient\\|\\Store\\|" +
+  "\\PushToInstall\\|\\License Manager\\|\\Clip\\|\\Servicing\\|\\Flighting\\|\\Setup\\|MicrosoftEdgeUpdate"
 }
-if ($quiet) {
-  $stopped = "edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService", "SysMain", "InstallService", "DoSvc", "UsoSvc",
-  "BITS", "TrustedInstaller", "StorSvc", "MapsBroker", "CDPSvc", "WerSvc", "DPS", "TokenBroker", "wlidsvc",
-  "LicenseManager", "AppXSvc", "ClipSVC", "sppsvc", "WaaSMedicSvc", "wscsvc", "SecurityHealthService", "InventorySvc"
-  $refused = foreach ($name in $stopped) {
+$keepers = @{
+  Services = "SysMain", "StorSvc", "MapsBroker", "CDPSvc", "WerSvc", "DPS", "sppsvc", "wscsvc", "SecurityHealthService",
+  "InventorySvc"
+  Tasks    = "."
+}
+$stopped = switch ($arm) { 1 { "everything", @($updaters, $keepers) } 2 { "the updaters", @($updaters) } 3 { "the rest", @($keepers) } default { "nothing", @() } }
+if ($Arms) { "== Tried on this machine: $($stopped[0]) stopped, programs started and memory used between the lines" }
+foreach ($group in $stopped[1]) {
+  $refused = foreach ($name in $group.Services) {
     try {
       Set-Service $name -StartupType Disabled -ErrorAction Stop
       Stop-Service $name -Force -NoWait -ErrorAction Stop
@@ -477,13 +484,16 @@ if ($quiet) {
   }
   "  services that could not be stopped or disabled: $($refused -join ' ')"
   try {
+    # The tasks of the updaters by their folders; for the rest, every other task of Windows.
     $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -like "\Microsoft\*" -or $_.TaskName -like "MicrosoftEdgeUpdate*" } |
-        Sort-Object { $_.TaskName -notlike "MicrosoftEdgeUpdate*" })
+        Where-Object { $path = $_.TaskPath + $_.TaskName; ($path -match $updaters.Tasks) -eq ($group -eq $updaters) })
     $kept = 0
     foreach ($task in $tasks) { try { $task | Disable-ScheduledTask -ErrorAction Stop | Out-Null } catch { $kept++ } }
     "  $($tasks.Count) scheduled tasks disabled, but for $kept"
   } catch { "  scheduled tasks: $($_.Exception.Message)" }
-  Get-Process MicrosoftEdgeUpdate, setup, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  if ($group -eq $updaters) {
+    Get-Process MicrosoftEdgeUpdate, setup, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  }
 }
 
 $started = try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } catch { (Get-Date).AddDays(-1) }

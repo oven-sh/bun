@@ -1845,10 +1845,9 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
               key: `${step.key}-${image}-wave-${wave}`,
               label: `${step.label} (${image} image, wave ${wave})`,
               command: machineSample.watch,
-              agents:
-                image === "main"
-                  ? { ...step.agents, "image-name": machineSample.mainImages[target.arch] }
-                  : step.agents,
+              ...(image === "main"
+                ? { agents: { ...step.agents, "image-name": machineSample.mainImages[target.arch] } as Ec2Agent }
+                : {}),
               depends_on: wave ? [`${step.key}-new-wave-${wave - 1}`, `${step.key}-main-wave-${wave - 1}`] : [],
               allow_dependency_failure: true,
             })),

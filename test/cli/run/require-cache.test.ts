@@ -6,7 +6,9 @@ import {
   isASAN,
   isBroken,
   isCI,
+  isDebug,
   isIntelMacOS,
+  isLinux,
   isMacOS,
   isMusl,
   isWindows,
@@ -14,6 +16,69 @@ import {
   withoutAsanQuarantine,
 } from "harness";
 import { join } from "path";
+
+// What each leak test below does on a debug build. One load of their larger modules takes 0.3 to 1.4 s there, so the
+// loops that the other builds run would take 96 to 237 s, and RSS moves by up to 12 MB with nothing leaking. No CI
+// lane is a debug build. So a child loads the module a few times, and three things are checked:
+// - every load evaluated the module again, and every delete took it out of require.cache;
+// - the loads left no module cells behind;
+// - with ASAN on Linux, where this was measured: a child that loads the module `many` times holds no more memory at
+//   its exit than a child that loads it `few` times. `atexit=1` prints what the sanitizer's allocator gave out and
+//   took back, and `Malloc=1` sends JavaScriptCore's memory through it. A leak of 4 MiB over the `many - few` loads
+//   always shows. The leak that each test was written for is 5 MiB or more over them.
+async function expectNoLeakOnDebug(
+  kind: "require" | "import",
+  // A file next to this one, or the files of a directory whose index.js is the module.
+  source: string | { "index.js": string },
+  [few, many]: [number, number],
+  ...flags: string[]
+) {
+  using dir = typeof source === "string" ? undefined : tempDir("require-cache-debug", source);
+  const target = dir ? join(String(dir), "index.js") : join(import.meta.dir, source);
+  const exact = isASAN && isLinux;
+  const env = {
+    ...bunEnv,
+    // `bun test` does not kill the children of a test that times out in a concurrent group.
+    BUN_FEATURE_FLAG_NO_ORPHANS: "1",
+    ...(exact && {
+      Malloc: "1",
+      // It would free the string, and whatever a module left behind that the VM still points to.
+      BUN_DESTRUCT_VM_ON_EXIT: undefined,
+      // LeakSanitizer is not the judge: it sees only what nothing points to any more.
+      ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=0:atexit=1`,
+    }),
+  };
+  // Runs one child and returns how many MiB it held at its exit.
+  async function run(loads: number, ...held: string[]) {
+    const fixture = join(import.meta.dir, "require-cache-reload-loop-fixture.cjs");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, fixture, kind, target, String(loads), ...held],
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // The statistics are the last thing on stderr.
+    const [said, statistics = ""] = stderr.split("AddressSanitizer exit stats:");
+    const live = /Stats: (\d+)M malloced.*?Stats: (\d+)M freed/s.exec(statistics);
+    expect({ stdout, stderr: said, exitCode, statistics: live !== null }).toEqual({
+      stdout: JSON.stringify({ loads, fresh: loads, cached: loads, evicted: loads, cells: {} }) + "\n",
+      stderr: "",
+      exitCode: 0,
+      statistics: exact,
+    });
+    return live ? Number(live[1]) - Number(live[2]) : 0;
+  }
+  if (!exact) {
+    await run(many);
+    return;
+  }
+  // The first child also holds a string: a reading that cannot see JavaScriptCore's memory does not show it.
+  const heldMiB = 4;
+  const [afterMany, afterFew] = await Promise.all([run(many, String(heldMiB * 1024 * 1024)), run(few)]);
+  // Each of the four numbers is cut to whole MiB, so the difference is less than 2 MiB off.
+  expect(afterMany - afterFew).toBeWithin(heldMiB - 1, heldMiB + 3);
+}
 
 describe.concurrent("require.cache", () => {
   test("require.cache is not an empty object literal when inspected", () => {
@@ -152,6 +217,8 @@ describe.concurrent("require.cache", () => {
       for (let i = 0; i < 10000; i++) {
         text += `exports.superDuperExtraCrazyLongNameWowSuchNameLongYouveNeverSeenANameThisLongForACommonJSModuleExport${i} = 1;\n`;
       }
+      // v1.1.21 kept 1.8 MB for each load.
+      if (isDebug) return expectNoLeakOnDebug("require", { "index.js": text }, [3, 7], "--smol");
 
       console.log("Text length:", text.length);
 
@@ -221,6 +288,8 @@ describe.concurrent("require.cache", () => {
         text += `i();\n`;
       }
       text += "exports.forceCommonJS = true;\n";
+      // v1.1.21 kept 0.7 MB for each load.
+      if (isDebug) return expectNoLeakOnDebug("import", { "index.js": text }, [3, 11], "--smol");
 
       console.log("Text length:", text.length);
 
@@ -273,6 +342,8 @@ describe.concurrent("require.cache", () => {
       for (let i = 0; i < 10000; i++) {
         text += `export const superDuperExtraCrazyLongNameWowSuchNameLongYouveNeverSeenANameThisLongForACommonJSModuleExport${i} = 1;\n`;
       }
+      // v1.1.21 kept 1.4 MB for each load.
+      if (isDebug) return expectNoLeakOnDebug("import", { "index.js": text }, [3, 7], "--smol");
 
       await using dir = tempDir("require-cache-bug-leak-4", {
         "index.js": text,
@@ -332,6 +403,8 @@ describe.concurrent("require.cache", () => {
           text += `i();\n`;
         }
         text += "exports.forceCommonJS = true;\n";
+        // v1.1.21 kept 0.7 MB for each load.
+        if (isDebug) return expectNoLeakOnDebug("require", { "index.js": text }, [3, 11], "--smol");
 
         console.log("Text length:", text.length);
 
@@ -389,6 +462,8 @@ describe.concurrent("require.cache", () => {
 
   describe("files transpiled and loaded don't leak the AST", () => {
     test("via require()", async () => {
+      // v1.0.0 kept 20 MB for each load.
+      if (isDebug) return expectNoLeakOnDebug("require", "require-cache-bug-leak-fixture-large-ast.js", [3, 7]);
       await using proc = Bun.spawn({
         cmd: [bunExe(), "run", join(import.meta.dir, "require-cache-bug-leak-fixture.js")],
         env: bunEnv,
@@ -402,6 +477,8 @@ describe.concurrent("require.cache", () => {
     }, 20000);
 
     test("via import()", async () => {
+      // v1.0.0 kept 0.8 MB for each load.
+      if (isDebug) return expectNoLeakOnDebug("import", "esm-leak-fixture-large-ast.mjs", [3, 11]);
       await using proc = Bun.spawn({
         cmd: [bunExe(), "run", join(import.meta.dir, "esm-bug-leak-fixture.mjs")],
         env: bunEnv,
@@ -585,6 +662,8 @@ describe.concurrent("require.cache", () => {
   // These tests are extra slow in debug builds
   describe("files transpiled and loaded don't leak file paths", () => {
     test("via require()", async () => {
+      // v1.0.0 kept 11 KB for each load.
+      if (isDebug) return expectNoLeakOnDebug("require", "leak-fixture-small-ast.js", [202, 1002], "--smol");
       await using proc = Bun.spawn({
         cmd: [bunExe(), "--smol", "run", join(import.meta.dir, "cjs-fixture-leak-small.js")],
         env: withoutAsanQuarantine(bunEnv),
@@ -600,6 +679,8 @@ describe.concurrent("require.cache", () => {
     test(
       "via import()",
       async () => {
+        // v1.0.0 kept 1 KB for each load.
+        if (isDebug) return expectNoLeakOnDebug("import", "leak-fixture-small-ast.js", [202, 5402], "--smol");
         await using proc = Bun.spawn({
           cmd: [bunExe(), "--smol", "run", join(import.meta.dir, "esm-fixture-leak-small.mjs")],
           env: withoutAsanQuarantine(bunEnv),

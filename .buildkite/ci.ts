@@ -860,7 +860,7 @@ const machineSample = {
   waves: { aarch64: 1, x64: 1 },
   /** What a job runs in place of the tests: the state of the machine, then five minutes of what a page of code costs. */
   watch:
-    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 1500 -Arms (Get-Command node).Source (Get-Command bun).Source"',
+    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 300 -Arms (Get-Command node).Source (Get-Command bun).Source"',
 };
 
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {

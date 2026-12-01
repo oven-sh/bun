@@ -507,18 +507,60 @@ $arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 2 } else { 0 }
 $churn = [bool] $Arms
 $offServices = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
 $startupProgram = @'
+# Installed by the windows-system tool. The bake runs it, and so does every start of the machine: Windows sets
+# some of these services back in a machine it makes from the image, and the Edge updater's tasks run it
+# whatever its services are set to. Each run adds a line to disable-services.log beside this file.
 $ErrorActionPreference = "Stop"
-foreach ($name in "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem") {
-  if (Get-Service $name -ErrorAction SilentlyContinue) {
-    Set-Service -Name $name -StartupType Disabled
-    Stop-Service -Name $name -Force -NoWait
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$names = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
+# A Windows edition that lacks one of them has nothing to disable.
+$services = { @(Get-Service $names -ErrorAction SilentlyContinue) }
+$tasks = { @(Get-ScheduledTask -TaskName "MicrosoftEdgeUpdateTask*" -ErrorAction SilentlyContinue) }
+$state = {
+  @(& $services | ForEach-Object { "$($_.Name) $($_.Status)/$($_.StartType)" }) +
+  @(& $tasks | ForEach-Object { "$($_.TaskName) $($_.State)" })
+}
+$found = & $state
+$changed = @()
+$refused = @()
+# A change that Windows refuses does not keep the others from being made.
+function Change([string] $what, [scriptblock] $change) {
+  try { & $change; $script:changed += $what } catch { $script:refused += "$what ($($_.Exception.Message))" }
+}
+foreach ($service in & $services | Where-Object StartType -ne "Disabled") {
+  Change "disabled $($service.Name)" { Set-Service -Name $service.Name -StartupType Disabled }
+}
+foreach ($task in & $tasks | Where-Object State -ne "Disabled") {
+  Change "disabled $($task.TaskName)" { $task | Disable-ScheduledTask | Out-Null }
+  if ($task.State -eq "Running") { Change "stopped $($task.TaskName)" { $task | Stop-ScheduledTask } }
+}
+foreach ($process in Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue) {
+  Change "ended MicrosoftEdgeUpdate.exe ($($process.Id))" { $process | Stop-Process -Force }
+}
+# A service that is still starting refuses to stop. Each is asked until it has stopped, for 30 seconds at most.
+$asked = @()
+$why = @{}
+$until = (Get-Date).AddSeconds(30)
+while ($true) {
+  $running = @(& $services | Where-Object Status -ne "Stopped")
+  if (-not $running -or (Get-Date) -ge $until) { break }
+  foreach ($service in $running | Where-Object Status -ne "StopPending") {
+    try {
+      Stop-Service -Name $service.Name -Force -NoWait
+      if ($asked -notcontains $service.Name) { $asked += $service.Name; $changed += "stopped $($service.Name)" }
+    } catch { $why[$service.Name] = $_.Exception.Message }
   }
+  Start-Sleep -Milliseconds 500
 }
-foreach ($task in Get-ScheduledTask -TaskName "MicrosoftEdgeUpdateTask*" -ErrorAction SilentlyContinue) {
-  $task | Disable-ScheduledTask | Out-Null
-  $task | Stop-ScheduledTask
-}
-Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue | Stop-Process -Force
+foreach ($service in $running) { $refused += "stopped $($service.Name) ($($why[$service.Name]))" }
+$now = & $state
+$holds = -not ($now | Where-Object { $_ -notmatch " (Stopped/)?Disabled$" })
+$line = "$((Get-Date).ToUniversalTime().ToString('s'))Z found: $($found -join ', '); changed: $($changed -join ', '); " +
+  "refused: $($refused -join ', '); now: $($now -join ', '); holds: $holds; " +
+  "$($clock.ElapsedMilliseconds) ms, $([int] (Get-Process -Id $PID).TotalProcessorTime.TotalMilliseconds) ms of CPU"
+Add-Content -LiteralPath (Join-Path $PSScriptRoot "disable-services.log") -Value $line
+$line
+if (-not $holds) { exit 1 }
 '@
 $offState = {
   $services = foreach ($name in $offServices) {
@@ -536,24 +578,29 @@ if ($Arms) {
   "  before:"
   & $offState
   if ($arm) {
-    $file = Join-Path ([IO.Path]::GetTempPath()) "startup-program.ps1"
+    $folder = Join-Path ([IO.Path]::GetTempPath()) "startup-program"
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    $file = Join-Path $folder "disable-services.ps1"
     Set-Content -LiteralPath $file -Value $startupProgram
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $start = [Diagnostics.ProcessStartInfo]::new("powershell.exe")
-    foreach ($argument in "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $file) { $start.ArgumentList.Add($argument) }
-    $start.UseShellExecute = $false
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::Start($start)
-    $errors = $process.StandardError.ReadToEndAsync()
-    $output = $process.StandardOutput.ReadToEnd()
-    $process.WaitForExit()
-    "  the program: exit code $($process.ExitCode), $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s, " +
-    "$([math]::Round($process.TotalProcessorTime.TotalSeconds, 1)) s of CPU"
-    foreach ($line in @($output -split "`n") + @($errors.Result -split "`n") | Where-Object { $_.Trim() }) { "    $($line.TrimEnd())" }
-    Start-Sleep -Seconds 3
-    "  after:"
-    & $offState
+    # Twice: the second run finds what the first one left.
+    foreach ($run in "the program", "the program again") {
+      $clock = [Diagnostics.Stopwatch]::StartNew()
+      $start = [Diagnostics.ProcessStartInfo]::new("powershell.exe")
+      foreach ($argument in "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $file) { $start.ArgumentList.Add($argument) }
+      $start.UseShellExecute = $false
+      $start.RedirectStandardOutput = $true
+      $start.RedirectStandardError = $true
+      $process = [Diagnostics.Process]::Start($start)
+      $errors = $process.StandardError.ReadToEndAsync()
+      $output = $process.StandardOutput.ReadToEnd()
+      $process.WaitForExit()
+      "  ${run}: exit code $($process.ExitCode), $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s, " +
+      "$([math]::Round($process.TotalProcessorTime.TotalSeconds, 1)) s of CPU"
+      foreach ($line in @($output -split "`n") + @($errors.Result -split "`n") | Where-Object { $_.Trim() }) { "    $($line.TrimEnd())" }
+      Start-Sleep -Seconds 3
+      "  after:"
+      & $offState
+    }
   }
 }
 

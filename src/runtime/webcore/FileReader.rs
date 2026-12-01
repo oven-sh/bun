@@ -393,9 +393,7 @@ impl FileReader {
         if self.started.get() {
             return None;
         }
-        self.parent_const()
-            .global_this
-            .set(Some(bun_ptr::BackRef::new(global)));
+        self.parent_const().global_this.set(Some(global.into()));
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
@@ -472,7 +470,7 @@ impl FileReader {
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
     pub(crate) fn error_native_consumer(&self, reason: jsc::JSValue) {
         let _pin = self.ref_guard();
-        let global = self.parent_const().global_this();
+        let global = &*self.parent_const().global_this();
         let err = streams::StreamError::JSValue(jsc::strong::Optional::create(reason, global));
         let sink = *self.sink.get();
         if sink.is_some() {
@@ -583,7 +581,7 @@ impl FileReader {
     /// Settles the parked JS read with `chunk` (invariant: a parked read means `buffered` was already drained into it).
     fn resolve_pending_read(&self, chunk: Chunk<'_>, has_more: bool) -> bool {
         let was_done = self.reader.is_done();
-        let global = self.parent_const().global_this();
+        let global = &*self.parent_const().global_this();
         let mut pending_array_buffer = self
             .pending_value
             .get()
@@ -874,7 +872,7 @@ impl readable_stream::SourceContext for FileReader {
         }
 
         let buffer_len = buffer.len();
-        let global = self.parent_const().global_this();
+        let global = &*self.parent_const().global_this();
         self.pending_value.with_mut(|p| p.set(global, array));
         #[cfg(windows)]
         if self.flowing.get() {

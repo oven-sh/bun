@@ -187,6 +187,11 @@ impl PosixLoop {
         self.active.get() > 0
     }
 
+    /// How many things keep the loop alive.
+    pub fn active_count(&self) -> u32 {
+        self.active.get()
+    }
+
     // This exists as a method so that we can stick a debugger in here
     pub fn add_active(&self, value: u32) {
         let active = self.active.get();
@@ -284,17 +289,6 @@ impl PosixLoop {
         unsafe { c::us_loop_run_bun_tick(self, timespec, now_ns) };
     }
 
-    /// Free everything queued on `loop->data.closed_head` /
-    /// `closed_connecting_head`. Normally `loop_post()` does this once per
-    /// tick; at process/Worker teardown the loop has stopped, so
-    /// `closeAllSocketGroups()` must drain it explicitly or every just-closed
-    /// `us_socket_t` (libc-allocated) shows up as an LSAN leak.
-    pub fn drain_closed_sockets(&self) {
-        // SAFETY: nothing up the stack is dispatching this loop's events, so nothing still holds a
-        // closed socket: both callers run at teardown, once the loop has stopped.
-        unsafe { c::us_internal_free_closed_sockets(self) };
-    }
-
     /// `us_socket_group_close_all()` on every group currently linked to this
     /// loop — covers Listener/App-owned groups that `RareData`'s static field
     /// list doesn't enumerate. Returns whether any group was linked.
@@ -383,6 +377,11 @@ impl WindowsLoop {
         self.uv().is_active()
     }
 
+    /// How many things keep the loop alive.
+    pub fn active_count(&self) -> u32 {
+        self.uv().active_count()
+    }
+
     /// The one method that other threads may call.
     pub fn wakeup(&self) {
         // SAFETY: self is a valid loop pointer
@@ -466,12 +465,6 @@ impl WindowsLoop {
         self.dec();
     }
 
-    pub fn drain_closed_sockets(&self) {
-        // SAFETY: nothing up the stack is dispatching this loop's events, so nothing still holds a
-        // closed socket: both callers run at teardown, once the loop has stopped.
-        unsafe { c::us_internal_free_closed_sockets(self) };
-    }
-
     pub fn close_all_groups(&self) -> bool {
         // SAFETY: `self` is this thread's live loop. The walk reads its successor after the close
         // handlers ran, so none may free another group. The one caller runs at teardown, with the
@@ -509,8 +502,7 @@ impl core::ops::Deref for ThreadLoop {
 
 impl ThreadLoop {
     pub fn update_date(&self) {
-        // SAFETY: this thread's live loop, with the `LoopData` that holds the date.
-        unsafe { c::uws_loop_date_header_timer_update(self) };
+        c::uws_loop_date_header_timer_update(self);
     }
 
     /// Runs the uWS pre handler, which flushes queued `publish()` batches and leftover corks.
@@ -552,16 +544,20 @@ mod c {
             timeout_ms: Option<&Timespec>,
             now_ns: u64,
         );
-        pub(super) fn us_internal_free_closed_sockets(loop_: &Loop);
+        /// What `loop_post` does once per tick, for a loop that has stopped.
+        ///
+        /// SAFETY: no frame that holds a closed socket resumes.
+        pub fn us_internal_free_closed_sockets(loop_: &Loop);
         pub(super) fn us_loop_close_all_groups(loop_: &Loop) -> c_int;
         #[cfg(not(windows))]
         pub(super) safe fn uws_get_loop() -> *mut ThreadLoop;
         #[cfg(windows)]
         pub(super) fn uws_get_loop_with_native(native: *mut c_void) -> *mut ThreadLoop;
-        pub(super) fn uws_loop_date_header_timer_update(loop_: &ThreadLoop);
+        pub(super) safe fn uws_loop_date_header_timer_update(loop_: &ThreadLoop);
         pub(super) fn uws_loop_flush_pending_writes(loop_: &ThreadLoop);
     }
 }
+pub use c::us_internal_free_closed_sockets;
 // Raw, for callers on another thread that hold only a pointer (e.g. bun_http's
 // `HTTPThread::wakeup`, bun_io's `WindowsWaker`): `Loop` is `!Sync`.
 pub use c::us_wakeup_loop;

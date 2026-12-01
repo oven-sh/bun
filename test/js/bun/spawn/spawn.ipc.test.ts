@@ -804,6 +804,74 @@ describe.concurrent("the send queue", () => {
     );
     expect(result).toEqual({ stdout: ["new roots 0", "called 1000 in order true"], stderr: "", exitCode: 0 });
   });
+
+  // Windows wakes the reader of a pipe before it reports the write. On POSIX the write returns its result.
+  it.skipIf(!isWindows)("keeps the ack of a child that runs before the write is reported", async () => {
+    const result = await runPair(
+      `
+        const { SetProcessAffinityMask } = require("bun:ffi").dlopen("kernel32.dll", {
+          SetProcessAffinityMask: { args: ["i64", "u64"], returns: "i32" },
+        }).symbols;
+        // One processor, which the child inherits.
+        let mask = 1n;
+        while (!SetProcessAffinityMask(-1n, mask)) if ((mask <<= 1n) >> 64n) throw new Error("no processor");
+        const server = await listen();
+        let reply = Promise.withResolvers();
+        const child = spawnChild({ ipc: message => reply.resolve(message), onDisconnect: () => process.exit(1) });
+        await reply.promise;
+        let [sent, acked] = [0, 0];
+        while (sent === acked && sent < 20) {
+          await turn();
+          reply = Promise.withResolvers();
+          sent++;
+          child.send("handle", server, () => acked++);
+          // It follows the ack.
+          await reply.promise;
+          await turn();
+        }
+        console.log("sent", sent, "acked", acked);
+        process.exit(0);
+      `,
+      `
+        const os = require("node:os");
+        os.setPriority(os.constants.priority.PRIORITY_HIGH);
+        process.on("message", (message, handle) => handle.close(() => process.send("closed")));
+        process.send("ready");
+      `,
+    );
+    expect(result).toEqual({ stdout: ["sent 20 acked 20"], stderr: "", exitCode: 0 });
+  });
+
+  it("keeps an ack that is read while the callback of another write runs the event loop", async () => {
+    const result = await runPair(
+      `
+        const server = await listen();
+        const closed = Promise.withResolvers();
+        const start = () =>
+          new Promise(resolve => {
+            const child = spawnChild({
+              ipc: message => (message === "ready" ? resolve(child) : closed.resolve()),
+              onDisconnect: () => process.exit(1),
+            });
+          });
+        const [other, child] = await Promise.all([start(), start()]);
+        await turn();
+        other.send("first", async () => {
+          fs.writeFileSync("go", "");
+          runEventLoopUntil(closed.promise);
+          await turn();
+          console.log("done");
+          process.exit(0);
+        });
+        child.send("handle", server, () => console.log("acked"));
+      `,
+      `
+        process.on("message", (message, handle) => handle?.close(() => process.send("closed")));
+        process.send("ready", () => until("go"));
+      `,
+    );
+    expect(result).toEqual({ stdout: ["acked", "done"], stderr: "", exitCode: 0 });
+  });
 });
 
 // The child uses descriptor 3 directly.

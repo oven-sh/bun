@@ -13,6 +13,9 @@
 //! types (`Box`, `Rc`, `Arc`, `Cow`) and `bun_collections` (`TaggedPtr`,
 //! `TaggedPtrUnion`). This crate hosts the intrusive/FFI-crossing variants.
 
+#[cfg(test)]
+extern crate self as bun_ptr;
+
 mod cell_ext;
 pub use cell_ext::{CellExt, OptionCellExt, RefPtrCellExt, VecCellExt};
 
@@ -29,6 +32,9 @@ pub use bun_core::{RawSlice, cast_fn_ptr};
 
 mod aliasable_box;
 pub use aliasable_box::AliasableBox;
+
+mod intrusive_ptr;
+pub use intrusive_ptr::{IntrusivePtr, Unique};
 
 pub mod raw_ref_count;
 pub mod weak_ptr;

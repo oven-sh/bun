@@ -107,6 +107,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     symbols: &c.graph.symbols,
                     initialized: Some(Default::default()),
                 };
+                hoist.declare_functions(stmts.inside_wrapper_suffix.as_slice());
                 let mut body: Vec<Stmt> = Vec::with_capacity(stmts.inside_wrapper_suffix.len());
                 for &stmt in stmts.inside_wrapper_suffix.iter() {
                     let stmt = match stmt.data {
@@ -896,6 +897,21 @@ impl ExportHoist<'_> {
         )
     }
 
+    /// A function is outside the closure of the body, and a `var` can have
+    /// its name. The initializer of that `var` is then a second write.
+    fn declare_functions(&mut self, stmts: &[Stmt]) {
+        let Some(initialized) = &mut self.initialized else {
+            return;
+        };
+        for stmt in stmts {
+            if let StmtData::SFunction(function) = stmt.data
+                && let Some(name) = function.func.name
+            {
+                initialized.insert(self.symbols.follow(name.ref_), ());
+            }
+        }
+    }
+
     /// Whether the initializer of `binding` can leave the closure, if its
     /// value can. Keep in sync with `ConvertESMExportsForHmr::resolve_local_exports`.
     fn is_only_write(&mut self, binding: Binding) -> bool {
@@ -968,15 +984,16 @@ impl ExportHoist<'_> {
         value
     }
 
-    /// Declares outside the closure what a statement under `stmt` declares
-    /// for the whole module: the visit pass leaves a `var` where it is if its
-    /// parent has no block scope, and it puts the top-level statements of a
-    /// module with `using` in a `try`. Only the dev server
+    /// Declares outside the closure each `var` that a statement under `stmt`
+    /// declares for the whole module: the visit pass leaves a `var` where it
+    /// is if its parent has no block scope, and it puts the top-level
+    /// statements of a module with `using` in a `try`, as `var`s. A `let` or
+    /// `const` there is of a block that the module wrote. Only the dev server
     /// needs this, as its functions are outside the closure of the body.
     fn hoist_nested_locals(&mut self, stmt: Stmt) -> Stmt {
         let arena = self.arena;
         match stmt.data {
-            StmtData::SLocal(local) if !local.kind.is_using() => {
+            StmtData::SLocal(local) if local.kind == S::Kind::KVar => {
                 let value = self.hoist_local(&local, false);
                 if value.is_empty() {
                     Stmt::empty()

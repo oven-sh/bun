@@ -605,9 +605,17 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         }
 
         let mut found: Vec<Ref> = Vec::new();
-        // The outer closure takes the first initializer of a name, if it can be moved.
+        // The outer closure takes the first initializer of a name, if it can be
+        // moved. It holds the functions too, and a `var` can have the name of one.
         let mut initialized: HashMap<Ref, ()> = HashMap::default();
         let stmts = core::mem::take(&mut self.stmts);
+        for stmt in &stmts {
+            if let js_ast::StmtData::SFunction(func) = stmt.data
+                && let Some(name) = func.func.name
+            {
+                initialized.insert(root(&p.symbols, name.ref_), ());
+            }
+        }
         self.stmts.reserve(stmts.len() + locals.len());
         for stmt in stmts {
             self.stmts.push(stmt);

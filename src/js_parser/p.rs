@@ -2097,6 +2097,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
+    /// A class decorator can replace the class, so the statement after the
+    /// class assigns its name. The dev server exports a name that is assigned
+    /// again through a getter.
+    pub(crate) fn record_decorated_class(&mut self, class_ref: Ref) {
+        if self.options.features.hot_module_reloading {
+            self.record_assignment(class_ref);
+        }
+    }
+
     /// Marks the root of the link chain, the symbol `symbol::Map::follow`
     /// returns. A block `var n` hoisted onto a parameter `n` is a linked ref
     /// of the same variable.
@@ -7668,6 +7677,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let lhs = self.new_expr(E::Identifier::init(class_ref), class_name.loc);
                     let rhs = self.call_runtime(stmt.loc, b"__legacyDecorateClassTS", args);
                     stmts.push(Stmt::assign(lhs, rhs));
+                    self.record_decorated_class(class_ref);
 
                     self.record_usage(class_ref);
                     self.record_usage(class_ref);

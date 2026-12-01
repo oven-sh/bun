@@ -229,6 +229,32 @@ devTest("export star with direct export precedence", {
     await c.expectMessage("PASS");
   },
 });
+devTest("export star does not forward 'default'", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "lib.ts": `
+      export default "DEFAULT";
+      export const x = 1;
+    `,
+    "lib.cjs": `
+      module.exports = { y: 2 };
+    `,
+    "barrel.ts": `
+      export * from './lib';
+      export * from './lib.cjs';
+    `,
+    "index.ts": `
+      import * as barrel from './barrel';
+      console.log(Object.keys(barrel).sort().join() + ' ' + barrel.x + barrel.y);
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client();
+    await c.expectMessage("x,y 12");
+  },
+});
 devTest("export star chain (barrel -> barrel -> lib) preserves live bindings", {
   files: {
     "index.html": emptyHtmlFile({
@@ -794,6 +820,110 @@ devTest("a top-level name that is written more than once keeps the order of the 
     await c.expectMessage("a0a1b0b1 0 0 0 2,0,0,0,1");
   },
 });
+devTest("a top-level function and a var of the same name", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { seen, f, g } from './merged';
+      console.log([seen, f, typeof g].join(' '));
+    `,
+    "merged.js": `
+      function f() { return 'function'; }
+      export const seen = f();
+      var f = 2;
+      export { f };
+      function g() {}
+      var g = () => {};
+      export { g };
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("function 2 function");
+  },
+});
+// A `let` or `const` in a block of the module stays in that block.
+devTest("a top-level try block keeps its own let and const", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { x, read, inner } from './blocks';
+      console.log([x, read(), inner].join(' '));
+    `,
+    "blocks.ts": `
+      export const x = Number('1');
+      export let inner;
+      try {
+        const x = 2;
+        let y = x + 1;
+        inner = y;
+      } catch {
+        const x = 4;
+        inner = x;
+      } finally {
+        const x = 5;
+      }
+      const y = 'module';
+      export function read() { return x + y; }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("1 1module 3");
+  },
+});
+// The functions of a module are outside the closure of its body. On the
+// server JavaScriptCore could run `using` as it is, but then only the body
+// would see the binding.
+devTest("a function reads a top-level using declaration on the server", {
+  framework: minimalFramework,
+  files: {
+    "db.ts": `
+      const log = [];
+      function open() { return { get() { return 'row'; }, [Symbol.dispose]() { log.push('disposed'); } }; }
+      using db = open();
+      export function query() { return db.get() + ' ' + log.join(); }
+    `,
+    "routes/index.ts": `
+      import { query } from '../db';
+      export default function (req, meta) {
+        return new Response(query());
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("row disposed");
+  },
+});
+// A class decorator can return another class. The statement after the class
+// assigns it to the name, and importers read that one.
+devTest("an exported class that its decorator replaces", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import Default, { Named } from './decorated';
+      console.log(new Named().kind + ' ' + new Default().kind);
+    `,
+    "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
+    "decorated.ts": `
+      function replace(value: any) {
+        return class extends value { kind = 'decorated ' + this.kind; };
+      }
+      @replace export class Named { kind = 'named'; }
+      @replace export default class Other { kind = 'default'; }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("decorated named decorated default");
+  },
+});
 devTest("an exported class, function or arrow without a name takes the name of its binding", {
   files: {
     "index.html": emptyHtmlFile({
@@ -1094,6 +1224,35 @@ devTest("import cycle: a CommonJS module that two modules of the cycle import", 
   async test(dev) {
     await using c = await dev.client("/");
     await c.expectMessage("a sees 42");
+  },
+});
+// `c.cjs` runs when `a.ts` loads its imports. It requires `a.ts`, so the
+// cycle is linked while `module.exports` of `c.cjs` is not final.
+devTest("import cycle: a CommonJS module that requires a module of the cycle while it runs", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './a';
+    `,
+    "a.ts": `
+      import { value } from './c.cjs';
+      import './b';
+      export function readC() { return value; }
+    `,
+    "b.ts": `
+      import { readC } from './a';
+      console.log('b sees ' + readC());
+    `,
+    "c.cjs": `
+      const a = require('./a');
+      module.exports = { value: typeof a.readC + ' 42' };
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("b sees function 42");
   },
 });
 // The body of `b.ts` throws while `a.ts` waits for it. The next load runs

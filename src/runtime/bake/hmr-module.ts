@@ -38,11 +38,14 @@ let refreshRuntime: any;
 let lazyDynamicImportWithOptions: null | Function = null;
 
 const enum State {
-  /** Its dependencies load. A CommonJS module is in this state while it runs. */
+  /** The loader is in the imports of an ES module, or a CommonJS module runs. The module is
+   * on the stack of the load, so a module that imports it closes an import cycle. */
   Pending,
   Stale,
   Loaded,
   Error,
+  /** An ES module waits for an import that has a top-level await. */
+  Waiting,
   /** The body of an ES module started, and did not complete. */
   Evaluating,
 }
@@ -56,8 +59,8 @@ const enum ESMProps {
 
 /** The getters that `defineStarExports` made. To read one only reads a binding of another module. */
 const starGetters = new WeakSet<() => any>();
-/** `link` left an import of a CommonJS module unbound, because that module has not run yet. */
-let hasUnboundCommonJSImport = false;
+/** The CommonJS modules that did not complete when `link` bound the imports of a module to them. */
+const unboundCommonJS = new Set<HMRModule>();
 
 /** Given an Id, return the module namespace object.
  * For use in other functions in the HMR runtime.
@@ -69,7 +72,7 @@ export async function loadExports<T>(id: Id): Promise<T> {
 
 /**
  * Returns a module's export names without evaluating it, or `null` if that requires evaluation.
- * `export * from` forwards `default` too: see `defineStarExports`.
+ * `export * from` does not forward `default`: see `defineStarExports`.
  */
 export function staticExportNames(id: Id): string[] | null {
   const names = new Set<string>();
@@ -81,7 +84,9 @@ export function staticExportNames(id: Id): string[] | null {
     visited.add(current);
     const unloaded = unloadedModuleRegistry[current];
     if (!Array.isArray(unloaded)) return null;
-    for (const name of unloaded[ESMProps.exports]) names.add(name);
+    for (const name of unloaded[ESMProps.exports]) {
+      if (current === id || name !== "default") names.add(name);
+    }
     queue.push(...unloaded[ESMProps.stars]);
   }
   return [...names];
@@ -374,7 +379,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     }
     mod.exports = null; // the ES view of the `module.exports` of an earlier run
     mod.state = State.Loaded;
-    if (hasUnboundCommonJSImport) bindLinkedImporters(mod);
+    if (unboundCommonJS.size > 0 && unboundCommonJS.delete(mod)) bindLinkedImporters(mod);
   } else {
     // ESM
     if (IS_BUN_DEVELOPMENT) assertUnloadedESM(loadOrEsmModule);
@@ -442,7 +447,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     }
     mod.exports = null; // the ES view of the `module.exports` of an earlier run
     mod.state = State.Loaded;
-    if (hasUnboundCommonJSImport) bindLinkedImporters(mod);
+    if (unboundCommonJS.size > 0 && unboundCommonJS.delete(mod)) bindLinkedImporters(mod);
     return mod;
   } else {
     // ESM
@@ -465,19 +470,21 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
 
     // Running evaluate synchronously when there are no promises is
     // not a performance optimization but a behavioral correctness issue.
-    return isAsync
-      ? Promise.all(list).then(
-          list => evaluate(mod, loadOrEsmModule, list),
-          e => {
-            abandon(mod);
-            throw e;
-          },
-        )
-      : evaluate(
-          mod,
-          loadOrEsmModule,
-          list as HMRModule[], // no promises as by assert above
-        );
+    if (!isAsync) {
+      return evaluate(
+        mod,
+        loadOrEsmModule,
+        list as HMRModule[], // no promises as by assert above
+      );
+    }
+    mod.state = State.Waiting;
+    return Promise.all(list).then(
+      list => evaluate(mod, loadOrEsmModule, list),
+      e => {
+        abandon(mod);
+        throw e;
+      },
+    );
   }
 }
 
@@ -508,7 +515,7 @@ function defineReexports(namespace: any, reexports: (string | number | null)[], 
     const from = imports[reexports[i + 1] as number];
     const name = reexports[i + 2] as string | null;
     Object.defineProperty(namespace, reexports[i] as string, {
-      get: name === null ? () => getEsmExports(from) : () => getEsmExports(from)[name],
+      get: name === null ? () => getEsmExports(from) : () => getEsmExports(from)?.[name],
       enumerable: true,
       configurable: true,
     });
@@ -559,18 +566,20 @@ function link(root: HMRModule) {
     for (let i = 0; i < imports.length; i++) {
       const dep = imports[i];
       if (dep.esm) {
-        // `null` for a module that threw. The loader throws again when it gets there.
+        // `null` for a module that threw, or that waits for a top-level await.
         if (dep.exports !== null) updateImport[i](dep.exports);
-      } else if (dep.state === State.Stale) {
-        hasUnboundCommonJSImport = true;
-      } else {
+      } else if (dep.state === State.Loaded) {
         updateImport[i](getEsmExports(dep));
+      } else {
+        // It did not run, or it runs now and its `module.exports` can still change.
+        unboundCommonJS.add(dep);
+        if (dep.state === State.Pending) updateImport[i](toESM(dep.cjs.exports));
       }
     }
   }
 }
 
-/** Binds a CommonJS module that completed to the importers that `link` instantiated before it ran. */
+/** Binds a CommonJS module that completed to the importers that `link` instantiated before that. */
 function bindLinkedImporters(mod: HMRModule) {
   for (const importer of mod.importers) {
     if (importer.execute === null || !importer.updateImport) continue;
@@ -624,7 +633,7 @@ function failEvaluation(mod: HMRModule, e: unknown): never {
   mod.failure = e;
   mod.execute = null;
   // Importers read the namespace of the evaluation before this one, if there is one.
-  if (mod.exports === mod.namespace) mod.exports = null;
+  if (mod.exports === mod.namespace) mod.exports = mod.cjs = null;
   throw e;
 }
 
@@ -640,7 +649,7 @@ function unlink(root: HMRModule) {
   let mod: HMRModule | undefined;
   while ((mod = queue.pop())) {
     mod.execute = null;
-    if (mod.exports === mod.namespace) mod.exports = null;
+    if (mod.exports === mod.namespace) mod.exports = mod.cjs = null;
     for (const dep of mod.imports as HMRModule[]) {
       if (dep.state === State.Stale && dep.execute !== null) queue.push(dep);
     }
@@ -654,7 +663,8 @@ const noValues: any[] = [];
  * Implements `export * from`: defines each name that the star imports of `mod` give and that
  * its namespace object does not have. The names of an ES module come from the export lists of
  * the registry, so this works before that module runs. The names of a CommonJS module exist
- * once it ran. A getter keeps the binding live.
+ * once it ran. A getter keeps the binding live. `default` is not such a name, as in
+ * ECMAScript and in `__reExport` of `bun build`.
  */
 function defineStarExports(mod: HMRModule, unloaded: UnloadedESM) {
   const { namespace } = mod;
@@ -696,7 +706,7 @@ function defineStarExports(mod: HMRModule, unloaded: UnloadedESM) {
       continue;
     }
     for (const name of Object.keys(source)) {
-      if (names?.has(name)) continue;
+      if (name === "default" || names?.has(name)) continue;
       define(name, starModule ? () => getEsmExports(starModule)[name] : () => source[name]);
     }
   }
@@ -743,7 +753,7 @@ function resolveStarNames(id: Id, stack: Id[], memo: Map<Id, StarNames>): StarNa
   }
   stack.pop();
   for (const name of unloaded[ESMProps.exports]) {
-    result.names.set(name, id);
+    if (name !== "default") result.names.set(name, id);
   }
   if (!result.cut) memo.set(id, result);
   return result;

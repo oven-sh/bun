@@ -769,6 +769,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             .expect("a class statement has a name");
         let decorated = self.use_ref(decorators.decorated, name.loc);
         let rebind = self.assign_to(name.ref_, decorated, name.loc);
+        self.record_decorated_class(name.ref_);
         out.push(self.expr_stmt(decorators.evaluate, stmt.loc));
         out.push(stmt);
         out.push(self.expr_stmt(rebind, stmt.loc));

@@ -335,6 +335,8 @@ impl<V: Copy + Default> ModuleMap<V> {
         })
     }
 
+    // The lookup of every import record: only the test of the query is added to `Table::get`.
+    #[inline(always)]
     pub(crate) fn get_keyed(&self, path: &impl PathLike, key: ModuleKey<'_>) -> Option<V> {
         self.of_query(key.query)?
             .table(path.path_namespace())?

@@ -613,7 +613,17 @@ struct Builder<'s> {
 /// isn't late-bindable. See `Checker::declared_names`.
 pub(super) struct DeclaredNames {
     symbol: Sym,
-    names: Vec<(FileId, MemberId, ExprId, Option<Atom>)>,
+    /// The names by the file and the expression between the brackets, in that order.
+    names: Vec<(FileId, ExprId, Option<Atom>)>,
+}
+
+impl DeclaredNames {
+    fn get(&self, file: FileId, e: ExprId) -> Option<Option<Atom>> {
+        let at = self
+            .names
+            .binary_search_by_key(&(file, e), |it| (it.0, it.1));
+        at.ok().map(|at| self.names[at].2)
+    }
 }
 
 impl<'s> Builder<'s> {
@@ -1171,9 +1181,6 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.task.hold_back();
             self.close_cycle(0);
-            if self.is_stack_low() {
-                return self.provisional_shape(Shape::new_in(self.arena));
-            }
             self.resolving_members_again = Some(key);
             let mut shape = build(self);
             self.resolving_members_again = None;
@@ -1213,9 +1220,6 @@ impl<'p, 's> Checker<'p, 's> {
             || binding == MemberBinding::Late && self.is_late_binding(key)
         {
             self.note_members_in_place_of(key);
-            if self.is_stack_low() {
-                return self.provisional_shape(Shape::new_in(self.arena));
-            }
             self.resolving_members_again = Some(key);
             let shape = meanwhile(self);
             self.resolving_members_again = None;
@@ -2198,10 +2202,13 @@ impl<'p, 's> Checker<'p, 's> {
                 | MemberKind::Method
                 | MemberKind::Getter
                 | MemberKind::Setter => {
-                    let name = match b.declared_names {
-                        Some(at) if is_dynamic => self.name_among_declared_names(at, file, m),
-                        _ => self.declared_member_name(file, member.key),
+                    let known = match (b.declared_names, member.key) {
+                        (Some(at), PropKey::Computed(e)) if is_dynamic => {
+                            self.declared_names[at].get(file, e)
+                        }
+                        _ => None,
                     };
+                    let name = known.unwrap_or_else(|| self.declared_member_name(file, member.key));
                     let Some(name) = name else {
                         b.computed_names.push((file, m));
                         // `getMembersOfSymbol`: the instance member table also contains the type
@@ -3323,7 +3330,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && is_dynamic_name(hir, e)
                     && self.is_declaration_of_symbol(sym, file, decl)
                 {
-                    names.push((file, m, e, self.declared_member_name(file, member.key)));
+                    names.push((file, e, self.declared_member_name(file, member.key)));
                 }
             }
         }
@@ -3344,22 +3351,13 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         e: ExprId,
     ) -> Option<Option<Atom>> {
-        let mut names = self.declared_names.iter().rev().flat_map(|it| &it.names);
-        let found = names.find(|it| (it.0, it.2) == (file, e))?.3;
+        let mut in_progress = self.declared_names.iter().rev();
+        let found = in_progress.find_map(|it| it.get(file, e))?;
         if !self.declared_index_infos_in_progress.is_empty() {
             self.task.hold_back();
             self.close_cycle(0);
         }
         Some(found)
-    }
-
-    /// The name of `m` in the entry `at` of `declared_names`.
-    fn name_among_declared_names(&mut self, at: usize, file: FileId, m: MemberId) -> Option<Atom> {
-        let names = &self.declared_names[at].names;
-        match names.binary_search_by_key(&(file, m), |it| (it.0, it.1)) {
-            Ok(i) => names[i].3,
-            Err(_) => self.declared_member_name(file, self.hir(file)[m].key),
-        }
     }
 
     /// `getNamedMembers`: sorts `props` into the order in which TypeScript stores a resolved type's

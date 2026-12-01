@@ -7,8 +7,8 @@ export type MachineReading = { microsecondsPerPageTurn: number; host: string | u
 
 /**
  * PowerShell 7. Prints the microseconds one page turn takes (a page made writable, written, and made executable
- * again), then the name of the physical host if the machine is a Hyper-V guest, as an Azure machine is. It times
- * five rounds and gives the fastest, so a machine that is only busy does not read as a slow one.
+ * again), as the mean of up to 2000 turns, then the name of the physical host if the machine is a Hyper-V guest, as
+ * an Azure machine is.
  */
 export const pageTurnProgram = String.raw`
 $ErrorActionPreference = "Stop"
@@ -24,22 +24,19 @@ public static class PageTurns {
   public static double Microseconds() {
     IntPtr page = VirtualAlloc(IntPtr.Zero, (UIntPtr)4096, Commit, ReadWrite);
     if (page == IntPtr.Zero) throw new InvalidOperationException("VirtualAlloc failed");
-    double fastest = double.MaxValue;
     uint before;
-    for (int round = 0; round < 5; round++) {
-      int turns = 0;
-      var clock = Stopwatch.StartNew();
-      // A slow machine does not get through a round: 100 milliseconds of it are enough.
-      while (turns < 400 && clock.ElapsedMilliseconds < 100) {
-        VirtualProtect(page, (UIntPtr)4096, ReadWrite, out before);
-        Marshal.WriteInt32(page, turns);
-        VirtualProtect(page, (UIntPtr)4096, ExecuteRead, out before);
-        turns++;
-      }
-      fastest = Math.Min(fastest, clock.Elapsed.TotalMilliseconds * 1000 / turns);
+    int turns = 0;
+    var clock = Stopwatch.StartNew();
+    // A usual machine is through 2000 turns in 20 milliseconds. A slow one is cut off.
+    while (turns < 2000 && clock.ElapsedMilliseconds < 300) {
+      VirtualProtect(page, (UIntPtr)4096, ReadWrite, out before);
+      Marshal.WriteInt32(page, turns);
+      VirtualProtect(page, (UIntPtr)4096, ExecuteRead, out before);
+      turns++;
     }
+    clock.Stop();
     VirtualFree(page, UIntPtr.Zero, Release);
-    return fastest;
+    return clock.Elapsed.TotalMilliseconds * 1000 / turns;
   }
 }
 '@
@@ -60,4 +57,39 @@ export function parseMachineReading(printed: string): MachineReading | undefined
   const match = /^page turn: (\d+(?:\.\d+)?) host: ?(\S*)$/m.exec(printed.replaceAll("\r", ""));
   if (!match) return undefined;
   return { microsecondsPerPageTurn: Number(match[1]), host: match[2] || undefined };
+}
+
+/**
+ * Of 29,000 readings on 622 Windows 11 machines, 999 of 1000 were under 30 microseconds where the machine was not
+ * slow, with 7.5 at the median. Where it was slow, they were 100 to 3600.
+ */
+export const slowFromMicroseconds = 100;
+
+export function describeMachineReading({ microsecondsPerPageTurn, host }: MachineReading): string {
+  return `a page turn takes ${microsecondsPerPageTurn} microseconds${host ? ` on host ${host}` : ""}`;
+}
+
+/**
+ * The machine of a job, read once. `timedOut()` is called for each file that times out, and the first call starts
+ * the reading. `note()` is what the annotation of a failure says from then on: nothing, unless the machine is slow.
+ */
+export function slowMachine(read: () => Promise<MachineReading>, log: (line: string) => void) {
+  let note: Promise<string | undefined> | undefined;
+  const said = "This machine, read when a file first timed out:";
+  return {
+    timedOut(): void {
+      note ??= read().then(
+        reading => {
+          log(`${said} ${describeMachineReading(reading)} (slow from ${slowFromMicroseconds})`);
+          const slow = reading.microsecondsPerPageTurn >= slowFromMicroseconds;
+          return slow ? `slow machine: ${describeMachineReading(reading)}` : undefined;
+        },
+        error => {
+          log(`${said} no reading (${error instanceof Error ? error.message : error})`);
+          return undefined;
+        },
+      );
+    },
+    note: (): Promise<string | undefined> => note ?? Promise.resolve(undefined),
+  };
 }

@@ -854,17 +854,21 @@ interface TestOptions {
  */
 const machineSample = {
   buildId: "01a22e8e-3345-42da-9308-32cb73df5a4d",
-  tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "aot/parallel/strings/", "js/bun/util/which.test.ts"],
+  /** A file that never ends: the runner times it out and reads the machine (scripts/ci-slow-machine.ts). */
+  tests: ["internal/sampling-never-ends"],
   shards: { aarch64: 3, x64: 2 },
   /** The jobs of a wave start when those of the wave before have ended. */
-  waves: { aarch64: 6, x64: 1 },
+  waves: { aarch64: 3, x64: 1 },
   /** The images of main, which the machines of half of the jobs are made from. The other half has this branch's. */
   mainImages: { aarch64: "windows-aarch64-987cea1d6e58c359", x64: "windows-x64-f99df73bda9d92ea" },
   /** Main's image for aarch64 under another name, baked by an earlier commit of this branch: no machine of it was made ahead. */
   controlImages: { aarch64: "windows-aarch64-d64b80aaaa2f3db0" },
-  /** What a job runs in place of the tests: the state of the machine, then five minutes of what a page of code costs. */
-  watch:
-    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 300 -Arms (Get-Command node).Source (Get-Command bun).Source"',
+  /**
+   * What a job runs: the state of the machine, two minutes of what a page of code costs, then the runner on the one
+   * file that never ends. The job passes whatever the runner's exit code is.
+   */
+  watch: (runner: string) =>
+    `pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 120 -Arms (Get-Command node).Source (Get-Command bun).Source; ${runner} --retries=0; exit 0"`,
 };
 
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {
@@ -1849,7 +1853,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
               ...step,
               key: `${step.key}-${image}-wave-${wave}`,
               label: `${step.label} (${image} image, wave ${wave})`,
-              command: machineSample.watch,
+              command: machineSample.watch(step.command as string),
               ...(image === "new"
                 ? {}
                 : {

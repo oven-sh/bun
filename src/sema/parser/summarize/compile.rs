@@ -13,6 +13,8 @@ pub struct CompileParseOptions<'a> {
     pub experimental_decorators: bool,
     pub every_file_is_a_module: bool,
     pub reads_jsdoc: bool,
+    /// The octal forms of JavaScript are accepted in TypeScript, as `bun run` does.
+    pub accepts_legacy_octal: bool,
     pub ignores_pure_comments: bool,
 }
 
@@ -72,6 +74,7 @@ pub fn with_file_as_written<R>(
         experimental_decorators: false,
         every_file_is_a_module: true,
         reads_jsdoc: false,
+        accepts_legacy_octal: true,
         ignores_pure_comments: true,
     });
     how.dialect.module_or_script = true;
@@ -101,6 +104,7 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
         attach_comments: false,
         compiles: true,
         reads_as_bun_run: true,
+        accepts_legacy_octal: options.accepts_legacy_octal,
         ignores_pure_comments: options.ignores_pure_comments,
         keeps_comma_statements: false,
         skips_function_blocks: false,

@@ -2245,6 +2245,7 @@ static HWY_NOINLINE void WriteCode(uint32_t* counts, size_t size, size_t flatten
     alignas(32) uint32_t keys[kCommandSymbols + 32];
     alignas(32) uint16_t symbols[kCommandSymbols + 16], words[kCommandSymbols];
     alignas(32) int16_t lengths[kCommandSymbols + 16];
+    memset(codes, 0, size * sizeof *codes);
     size_t used = 0;
     for (size_t first = 0; first < size; first += 32) {
         uint32_t zeros = 0, sums[4];
@@ -2328,7 +2329,7 @@ static HWY_NOINLINE void WriteCode(uint32_t* counts, size_t size, size_t flatten
     }
     std::fill_n(keys + used, 16, 0);
     uint8_t token_lengths[18] = {};
-    uint64_t token_codes[32];
+    uint64_t token_codes[32] = {};
     if (used == 1) {
         token_lengths[symbols[0]] = 1;
         token_codes[symbols[0]] = symbols[0] == 16 ? 2 : 0;
@@ -2354,7 +2355,6 @@ static HWY_NOINLINE void WriteCode(uint32_t* counts, size_t size, size_t flatten
             writer.Flush();
     }
     writer.Flush();
-    token_codes[31] = 0;
     for (size_t i = 0; i < count; i += 6) {
         for (size_t j = i; j < i + 6; ++j)
             writer.Add(token_codes[tokens[j] % 32] + (uint64_t { tokens[j] } >> 5 << 61));
@@ -2418,6 +2418,7 @@ static HWY_NOINLINE size_t Cluster(WriteScratch& scratch, size_t max_trees, int3
         live_count += totals[live_count] != 0;
     }
     // In 16ths of a bit.
+    live_count += !live_count;
     const auto set_bits = [&](const uint16_t* counts, int32_t sum) HWY_ATTR {
         const auto whole = hn::Set(d16, log(4 * sum + 32) / 16 + 127 * 16);
         const auto bulge = hn::Dup128VecFromValues(DU8(), 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1);
@@ -2757,7 +2758,7 @@ static HWY_INLINE size_t Write(const Settings& settings, const Memory& memory, S
         const uint32_t first = 16 + settings.direct_codes, slots = DistanceSlots(settings, state);
         memset(distance_bits, 0, 136);
         for (uint32_t i = first, bits = 1; i < slots; i += 2 << postfix)
-            memset(distance_bits + i, bits++, 16);
+            memset(distance_bits + i, bits++ % 64, 16);
         WriteCode(counts.distances, slots, symbols & ~31u, settings.distance_symbol_bits[state.kind], distance_bits, scratch.distance_codes, writer);
     }
     scratch.distance_codes[kNoDistance] = -uint64_t { kNoDistance };

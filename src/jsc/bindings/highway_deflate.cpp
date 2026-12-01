@@ -800,6 +800,9 @@ static HWY_NOINLINE size_t Choose(const Batch& batch, size_t count, size_t end, 
     } prepared[2];
     // With a match but for its length, then without it.
     alignas(64) int32_t saved[2 * kept];
+    // No match spans so many others, but this way nothing depends on that.
+    for (size_t i = kept - 2 * group; i < count; i += lanes16)
+        hn::Store(hn::Min(hn::Load(du16, scratch.ends + i), hn::Sub(hn::Load(du16, scratch.starts + i - (kept - 2 * group)), hn::Set(du16, 1))), du16, scratch.ends + i);
     for (size_t i = count; i < count + group; i += lanes16) {
         hn::StoreU(hn::Zero(du16), du16, scratch.ends + i);
         hn::StoreU(hn::Set(du16, 1), du16, scratch.starts + i);

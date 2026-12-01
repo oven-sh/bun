@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1d85975727192d9fc9f98c5e72eb5eb5c4e2f491424ab845526af24bf1e7ce1d.
+// Written against that file with the SHA-256 13c76005c55dc840c7be85e48b445e5ecb7f3ad61d8041161391767d387e5fc4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -519,6 +519,7 @@ interface UVErrnos {
   UV_ECANCELED: number;
   UV_EISCONN: number;
   UV_ENOBUFS: number;
+  UV_ENOMEM: number;
   UV_ETIMEDOUT: number;
 }
 let uvBinding: UVErrnos | undefined;
@@ -733,6 +734,8 @@ function failWrite(self: $Node.Socket, negErrno: number, callback: WriteCallback
 // The TLS engine ended the write side only. It reads what the peer sent, then closes, and the write fails with that close.
 function holdRejectedWrite(self: $Node.Socket, handle: SocketHandle, negErrno: number, callback: WriteCallback) {
   if (!self.encrypted || self[kclosed]) return false;
+  // The engine has not ended anything where memory ran out.
+  if (negErrno === uv().UV_ENOMEM) return false;
   if (self[kupgraded] && !(self[kupgraded] instanceof Socket)) return false;
   self._pendingData = null;
   self[kwriteCallback] = callback;

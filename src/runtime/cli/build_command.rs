@@ -781,6 +781,7 @@ impl BuildCommand {
             match super::compile_command::add_declaration_files(
                 crate::cli::check_command::take_declaration_files(),
                 src_root_dir,
+                Some(&ctx.bundler_options.outdir),
                 !ctx.bundler_options.transform_only,
                 ctx.bundler_options.output_format,
                 &mut output_files,

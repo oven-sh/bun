@@ -580,7 +580,7 @@ export = twice;
         "src/area.d.ts": `declare type Size = number;\n`,
       },
       {
-        "area-2.d.ts": `declare type Size = number;\n`,
+        "area-2.d.ts": `declare type Size = number;\n// Generated from ../src/area.d.ts\n`,
         "area.d.ts": `export declare const area: number;\n`,
         "index.d.ts": `/// <reference path="./area-2.d.ts" preserve="true" />\nexport { area } from "./area.js";\nexport declare const size: Size;\n`,
       },
@@ -631,7 +631,7 @@ export = twice;
       {
         "index.d.ts": `import "./theme.js";\nexport type { Options } from "./options.js";\nexport declare const one = 1;\n`,
         "options.d.ts": `import "./options.js";\ninterface Options { a: number }\n`,
-        "theme.d.ts": `export {};\ndeclare global {\n    interface Themed {\n    }\n}\n`,
+        "theme.d.ts": `export {};\ndeclare global {\n    interface Themed {\n    }\n}\n// Generated from ../src/theme.ts\n`,
       },
     ],
     [
@@ -648,7 +648,7 @@ export = twice;
       },
       {
         "_.svg.d.ts": `/** Where it is. */\ndeclare const src: string;\nexport default src;\nexport const Component: () => null;\n`,
-        "a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n`,
+        "a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n// Generated from ../src/a.d.ts\n`,
         "index.d.ts": `/// <reference path="./a.d.ts" preserve="true" />\nexport { default as url, type Component } from "./_.svg.js";\n`,
       },
     ],
@@ -708,7 +708,7 @@ export = twice;
         "node_modules/host/client.d.ts": `declare module "v:*" {\n  interface Routes {}\n}\n`,
       },
       {
-        "index.d.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n    interface Routes {\n        a: 1;\n    }\n}\n`,
+        "index.d.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n    interface Routes {\n        a: 1;\n    }\n}\n// Generated from ../src/index.ts\n`,
       },
     ],
     [
@@ -731,7 +731,7 @@ export = twice;
         "src/v.d.ts": `declare module "v:*" {\n  interface A { a: 1 }\n}\n`,
       },
       {
-        "index.d.ts": `export type { A } from "./v__-2.js";\nexport type { A as B } from "./v__.js";\ndeclare module "./v__-2.js" {\n    interface A {\n        b: 2;\n    }\n}\n`,
+        "index.d.ts": `export type { A } from "./v__-2.js";\nexport type { A as B } from "./v__.js";\ndeclare module "./v__-2.js" {\n    interface A {\n        b: 2;\n    }\n}\n// Generated from ../src/index.ts\n`,
         "v__-2.d.ts": `export interface A { a: 1 }\nexport {};\n`,
         "v__.d.ts": `export interface A { a: 1 }\nexport {};\n`,
       },
@@ -803,7 +803,7 @@ export = twice;
         "src/old.js": `const old = 1;\nclass Old {}\nglobalThis.both = [old, Old];\n`,
         "src/old.d.ts": `declare const old: number;\ndeclare class Old {}\n`,
       },
-      { "old.d.ts": `declare const old: number;\ndeclare class Old {}\n` },
+      { "old.d.ts": `declare const old: number;\ndeclare class Old {}\n// Generated from ../src/old.d.ts\n` },
     ],
     [
       "a .d.ts that only has globals does not count for the module beside it",
@@ -1398,11 +1398,11 @@ export = twice;
       expect(await bun(String(dir), ...args)).toEqual({ stdout: "", stderr: buildsOnePackage(flag), exitCode: 1 });
     });
 
-    test("a folder named build is not the command", async () => {
+    test.each(["--library", "--other"])("a folder named build is not the command with %s", async flag => {
       const files = { "build/server.ts": `console.log(process.argv.at(-1));\n` };
       using dir = tempDir("library-folder", files);
-      expect(await bun(String(dir), "--cwd", "build", "server.ts", "--library")).toEqual({
-        stdout: "--library\n",
+      expect(await bun(String(dir), "--cwd", "build", "server.ts", flag)).toEqual({
+        stdout: `${flag}\n`,
         stderr: "",
         exitCode: 0,
       });
@@ -1441,10 +1441,10 @@ export = twice;
   });
 
   test.each([
-    [["build", "--library"], {}],
-    [["build", "--library", "src/index.ts"], {}],
-    [["build", "--library", "src/index.ts", "--no-aot"], {}],
-    [["build", "--library", "src/index.ts"], { compile: "echo the script" }],
+    [["compile", "--library"], {}],
+    [["compile", "--library", "src/index.ts"], {}],
+    [["compile", "--library", "src/index.ts", "--no-aot"], {}],
+    [["compile", "--library", "src/index.ts"], { compile: "echo the script" }],
     [["--library", "compile", "src/index.ts"], { compile: "echo the script" }],
   ])("%j with the scripts %j says to run bun build", async (args, scripts) => {
     const files = { ...sources, "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", scripts }) };

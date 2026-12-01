@@ -243,7 +243,7 @@ export { greet } from "./greet.js";
       "tsconfig.json": project["tsconfig.json"],
       "src/index.ts": `/// <reference path="./globals.d.ts" preserve="true" />\nexport type { a } from "./a.svg";\nexport const read = () => size;\n`,
       "src/globals.d.ts": `declare const size: number;\ninterface Size { a: 1 }\ndeclare module "*.svg" {\n  function a(): Size;\n}\n`,
-      [`${earlier}/globals.d.ts`]: `declare const size: string;\ninterface Size { b: 2 }\ndeclare module "*.svg" {\n  function a(): 1;\n}\n`,
+      [`${earlier}/globals.d.ts`]: `declare const size: string;\ninterface Size { b: 2 }\ndeclare module "*.svg" {\n  function a(): 1;\n}\n// Generated from ../../src/globals.d.ts\n`,
     });
     const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out/esm", "--dts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
@@ -251,6 +251,125 @@ export { greet } from "./greet.js";
     expect(readFileSync(join(String(dir), "out/esm/_.svg.d.ts"), "utf8")).toBe(
       `export function a(): Size;\ndeclare interface Size { a: 1 }\nexport {};\n`,
     );
+  });
+
+  const noTypedFiles =
+    "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet\n";
+
+  const rebuilt = {
+    "tsconfig.json": project["tsconfig.json"],
+    "package.json": JSON.stringify({ name: "shapes", exports: "./out/index.js", dependencies: { dependency: "*" } }),
+    "node_modules/dependency/package.json": JSON.stringify({ name: "dependency", version: "1.0.0" }),
+    "node_modules/dependency/index.d.ts": `export interface A {\n  [key: number]: 1;\n}\n`,
+    "src/index.ts": `import "dependency";
+declare module "dependency" {
+  interface A {
+    [key: string]: 1;
+  }
+}
+declare global {
+  interface Sizes {
+    [name: string]: number;
+  }
+  interface Date {
+    [name: number]: 1;
+  }
+  namespace Intl {
+    const extra: number;
+  }
+  const VERSION: string;
+  class Widget {}
+  type Size = number;
+  enum Side {
+    Left,
+  }
+}
+export interface Shape {}
+`,
+  };
+
+  test.each([
+    [".", "out", "out", {}],
+    [".", "out", "out", { "out/tsconfig.json": "{}" }],
+    [".", "out/esm", "out/cjs", {}],
+    [".", "esm", "cjs", {}],
+    [".", "src", "src", {}],
+    ["out", ".", ".", { "out/kept.txt": "" }],
+  ])("in %s, builds into %s and then into %s with the globals it published", async (cwd, first, second, files) => {
+    using dir = tempDir("build-dts-again", { ...rebuilt, ...files });
+    for (const outdir of [first, second]) {
+      const args = [join(String(dir), "src/index.ts"), "--outdir", outdir, "--dts", "--packages=external"];
+      const built = await bun(join(String(dir), cwd), "build", ...args);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
+  });
+
+  test("builds again when the name of the package leads to the globals it published", async () => {
+    using dir = tempDir("build-dts-again-by-name", {
+      ...rebuilt,
+      "src/plugin.ts": `export type { Shape } from "shapes";\n`,
+    });
+    const flags = ["--outdir", "out", "--dts", "--packages=external", "--minify"];
+    expect((await bun(String(dir), "build", "./src/index.ts", ...flags)).stderr).toBe(noTypedFiles);
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toEndWith(
+      "\n// Generated from ../src/index.ts\n",
+    );
+    const built = await bun(String(dir), "build", "./src/index.ts", "./src/plugin.ts", ...flags);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+  });
+
+  test.each(["../src/index.ts", "../src/removed.ts"])("what only the copy of %s has does not count", async source => {
+    using dir = tempDir("build-dts-stale-copy", {
+      "tsconfig.json": project["tsconfig.json"],
+      "package.json": JSON.stringify({ name: "shapes", exports: "./out/index.js" }),
+      "src/index.ts": `import type {} from "shapes";
+declare global {
+  interface Size<T> {
+    a: T;
+  }
+}
+export const size: Size<1> = { a: 1 };
+`,
+      "out/index.d.ts": `declare global {
+  interface Size {
+    b: 2;
+  }
+  interface Removed {}
+}
+export declare const removed: Removed;
+// Generated from ${source}
+`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--minify");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+  });
+
+  test.each([
+    ["by hand", ""],
+    ["for another project", "// Generated from ../other/env.d.ts\n"],
+  ])("a global counts that a file in outdir declares which was written %s", async (_, lastLine) => {
+    using dir = tempDir("build-dts-global-in-outdir", {
+      "tsconfig.json": JSON.stringify({ ...JSON.parse(project["tsconfig.json"]), exclude: ["other"] }),
+      "src/index.ts": `declare global {\n  interface Env {\n    a: 1;\n  }\n}\nexport const both = (env: Env): number => env.a + env.b;\n`,
+      "other/env.d.ts": `interface Env {\n  b: 2;\n}\n`,
+      "out/env.d.ts": `interface Env {\n  b: 2;\n}\n${lastLine}`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--minify");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+  });
+
+  test.each([
+    ["packages/a", "../b/index.ts", "out"],
+    [".", "packages/b/index.ts", "packages/a/out"],
+  ])("in %s, the folders above outdir are not taken for the output of a build", async (cwd, entryPoint, outdir) => {
+    using dir = tempDir("build-dts-outside", {
+      "tsconfig.json": project["tsconfig.json"],
+      "packages/a/env.d.ts": `declare const size: string;\n`,
+      "packages/b/index.ts": `declare global {\n  const size: number;\n}\nexport const one: number = 1;\n`,
+    });
+    const built = await bun(join(String(dir), cwd), "build", entryPoint, "--outdir", outdir, "--dts");
+    expect(built.stderr).toContain("TS2451");
+    expect(built.exitCode).toBe(1);
   });
 
   test("a hand-written .d.ts counts for the script of a page", async () => {
@@ -285,9 +404,7 @@ export { greet } from "./greet.js";
   test("--minify: the declaration files, and a warning about the rest", async () => {
     using dir = tempDir("build-dts-minify", project);
     const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--minify");
-    expect(built.stderr).toBe(
-      "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet\n",
-    );
+    expect(built.stderr).toBe(noTypedFiles);
     expect(built.exitCode).toBe(0);
     expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
   });

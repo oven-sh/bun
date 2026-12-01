@@ -3,6 +3,7 @@ use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
 use bun_paths::Path;
 use bun_sema_driver::typed_files::javascript_path_beside;
 
+use super::declarations::name_source;
 use crate::cli::check_command::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, take_module_types,
     typed_files_for_build, warn_unless_package_states,
@@ -86,7 +87,7 @@ pub(crate) fn add_typed_files(
         })
         .collect();
     let modules = take_module_types();
-    let typed_files = typed_files_for_build(
+    let mut typed_files = typed_files_for_build(
         &TypedFilesRequest {
             cwd: request.working_directory,
             tsconfig: request.tsconfig,
@@ -98,6 +99,17 @@ pub(crate) fn add_typed_files(
         },
         log,
     );
+    for typed in &mut typed_files.files {
+        let javascript = javascript_path_beside(&typed.path);
+        let own = (written.iter()).filter(|it| javascript.as_ref() == Some(&it.path));
+        let source = own.chain(&written).find_map(|it| it.entry_point);
+        let declares_globals = [&b"declare global"[..], b"declare module"]
+            .iter()
+            .any(|it| bun_core::strings::contains(&typed.text, it));
+        if let Some(source) = source.filter(|_| declares_globals) {
+            name_source(&mut typed.text, &typed.path, source);
+        }
+    }
     drop(javascript);
     drop(written);
     if request.drops_source_maps {

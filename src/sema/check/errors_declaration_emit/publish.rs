@@ -47,6 +47,10 @@ impl<'p, 's> Checker<'p, 's> {
         is_own.then(|| &self.hir(file).text[..])
     }
 
+    pub fn is_earlier_output(&self, file: FileId) -> bool {
+        self.files().is_earlier_output(file)
+    }
+
     /// `is_from_external_library`, which is false for a file that `files`, `include` or a `/// <reference path>` names.
     fn is_installed(&self, file: FileId) -> bool {
         let files = self.files();
@@ -271,12 +275,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// A declaration file for a `DeclaredImport::Json` or a `DeclaredImport::Pattern`, in parts. The specifiers of a part
     /// are those of its file. `None`: each block is a scope, and in one file a name would mean something else.
-    /// `may_be_copy`: an earlier build can have written the file at this path.
-    pub fn describe_module(
-        &mut self,
-        module: Sym,
-        may_be_copy: &dyn Fn(&[u8]) -> bool,
-    ) -> Option<Vec<(FileId, Vec<u8>)>> {
+    pub fn describe_module(&mut self, module: Sym) -> Option<Vec<(FileId, Vec<u8>)>> {
         let files = self.files();
         let is_json = files.module(module.file).facts.kind == FileKind::Json;
         if is_json || files.is_shorthand_ambient_module_symbol(module) {
@@ -292,7 +291,6 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(vec![(module.file, text)]);
         }
         let mut blocks: Vec<_> = self.pattern_blocks(module).collect();
-        self.drop_copies(&mut blocks, |it| it.0, may_be_copy);
         let has_export_assignment = |&&(file, block, _): &&(FileId, ModuleId, &[u8])| {
             let hir = files.hir(file);
             (hir.ids(hir[block].body)).any(|it| matches!(hir[it].kind, StmtKind::ExportAssign(_)))
@@ -355,7 +353,7 @@ impl<'p, 's> Checker<'p, 's> {
                 dropped.extend(taken);
             }
         }
-        self.add_globals_named_by(&mut copied, &declared, may_be_copy);
+        self.add_globals_named_by(&mut copied, &declared);
         let means_the_same = |block: Option<usize>, name: Atom| {
             let own = (dropped.iter()).find(|it| Some(it.block) == block && it.name == name);
             let mut others =
@@ -389,18 +387,6 @@ impl<'p, 's> Checker<'p, 's> {
             parts.push((module.file, b"export {};\n".to_vec()));
         }
         Some(parts)
-    }
-
-    fn drop_copies<T>(
-        &self,
-        declarations: &mut Vec<T>,
-        file_of: impl Fn(&T) -> FileId,
-        may_be_copy: &dyn Fn(&[u8]) -> bool,
-    ) {
-        let is_source = |it: &T| !may_be_copy(self.file_path(file_of(it)));
-        if declarations.iter().any(is_source) {
-            declarations.retain(is_source);
-        }
     }
 
     fn names_declared_by(
@@ -448,12 +434,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Adds the declarations of the globals that `copied` names, which aren't published: those of the project, and of
     /// the file that names them.
-    fn add_globals_named_by(
-        &self,
-        copied: &mut Vec<Copied>,
-        declared: &[Declared],
-        may_be_copy: &dyn Fn(&[u8]) -> bool,
-    ) {
+    fn add_globals_named_by(&self, copied: &mut Vec<Copied>, declared: &[Declared]) {
         let files = self.files();
         let mut seen: Vec<Atom> = Vec::new();
         let mut next = 0;
@@ -483,11 +464,10 @@ impl<'p, 's> Checker<'p, 's> {
                     Some((of, self.ambient_statement_of(of, decl)?))
                 };
                 if !declared.iter().any(is_hidden_by)
-                    && let Some(mut statements) = (files.decls_of(global).iter())
+                    && let Some(statements) = (files.decls_of(global).iter())
                         .map(statement_of)
                         .collect::<Option<Vec<_>>>()
                 {
-                    self.drop_copies(&mut statements, |it| it.0, may_be_copy);
                     for (file, statement) in statements {
                         if !(copied.iter()).any(|it| (it.file, it.statement) == (file, statement)) {
                             copied.push(Copied {

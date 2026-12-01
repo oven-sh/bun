@@ -35,6 +35,7 @@ pub(crate) struct DeclarationFile {
     pub(crate) imports: Vec<Import>,
     pub(crate) has_export_assignment: bool,
     pub(crate) is_module: bool,
+    pub(crate) declares_globals: bool,
     pub(crate) is_in_bundle: bool,
     pub(crate) origin: Origin,
 }
@@ -118,21 +119,11 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
     };
     let command_line = bun_sema_driver::parse_command_line(&[&flags, libs].concat(), cwd);
 
-    // An earlier build has copied declaration files there, or beside it: `dist/esm` and `dist/cjs`.
-    let has_no_entry_point = |directory: &&[u8]| {
-        (entry_points.iter()).all(|it| bun_paths::strip_prefix(&it.source, directory).is_none())
-    };
-    let outputs = Path::resolve(&[cwd, outdir]);
-    let outputs = bun_paths::ancestors::<u8>(&outputs).take_while(has_no_entry_point);
-    let outputs = outputs.last().filter(|_| !outdir.is_empty());
-    let is_among_outputs = |path: &[u8]| {
-        outputs.is_some_and(|it| bun_paths::strip_prefix(&bundler_path(path), it).is_some())
-    };
+    let output_directories = find_output_directories(cwd, outdir, &entry_points);
     let outdir = Outdir::open(cwd, outdir);
     let build = Build {
         is_external,
         is_in_outdir: &|path| outdir.path_of(&bundler_path(path)).is_some(),
-        is_among_outputs: &is_among_outputs,
     };
 
     // A task of the checker can run again: the last time counts.
@@ -140,10 +131,14 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
     let check = |project: Option<&[u8]>, roots: &[Vec<u8>], types: Option<&NotedModuleTypes>| {
         // Their project can be another one, with other options.
         let finished: BTreeSet<Vec<u8>> = emitted.lock().keys().cloned().collect();
+        let earlier_outputs: Guarded<BTreeSet<Vec<u8>>> = Guarded::new(BTreeSet::new());
         let emit = |checker: &mut Checker<'_, '_>, file: FileId| {
             let source = checker.file_path(file);
             if finished.contains(source) {
                 return;
+            }
+            if checker.is_earlier_output(file) {
+                earlier_outputs.lock().insert(source.to_vec());
             }
             if let Some(module_types) = types {
                 module_types.note(checker, file);
@@ -179,7 +174,7 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
         };
         let provided = Provided {
             already_read: already_read(cwd, &mut sources.iter().copied()),
-            loaded_last: outputs.map(from_native).into_iter().collect(),
+            output_directories: output_directories.clone(),
             ..Default::default()
         };
         let provided = with_pages(cwd, provided);
@@ -189,12 +184,12 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
         report.diagnostics.retain(|it| {
             let others = (it.related.iter()).filter(|it| ALSO_DECLARED.contains(&it.code));
             let (twins, rest): (Vec<_>, Vec<_>) = others.partition(|other| {
-                are_beside(&it.path, &other.path)
-                    || are_beside(&other.path, &it.path)
-                    || is_among_outputs(&other.path) && !is_among_outputs(&it.path)
+                are_beside(&it.path, &other.path) || are_beside(&other.path, &it.path)
             });
             !finished.contains(&it.path) && (twins.is_empty() || !rest.is_empty())
         });
+        let earlier_outputs = earlier_outputs.lock();
+        (report.diagnostics).retain(|it| !earlier_outputs.contains(&it.path));
         let emitted = emitted.lock();
         report.diagnostics.retain(|it| {
             let beside = declaration_file_beside(&it.path).and_then(|it| emitted.get(&it));
@@ -264,6 +259,24 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
 struct EntryPoint {
     as_written: Vec<u8>,
     source: Vec<u8>,
+}
+
+/// `outdir`, or the folder that has it and the output of other builds: `dist` for `dist/esm` and `dist/cjs`.
+fn find_output_directories(cwd: &[u8], outdir: &[u8], entry_points: &[EntryPoint]) -> Vec<Vec<u8>> {
+    if outdir.is_empty() {
+        return Vec::new();
+    }
+    let may_only_have_outputs = |directory: &&[u8]| {
+        let is_outside = |path: &[u8]| bun_paths::strip_prefix(path, directory).is_none();
+        is_outside(cwd) && entry_points.iter().all(|it| is_outside(&it.source))
+    };
+    let written = Path::resolve(&[cwd, outdir]);
+    let above = bun_paths::ancestors::<u8>(&written).skip(1);
+    let outermost = above.take_while(may_only_have_outputs).last();
+    let real = real_directory(&written);
+    let real = real.iter().map(|it| from_native(it));
+    real.chain([from_native(outermost.unwrap_or(&written))])
+        .collect()
 }
 
 /// By its real path. `None`: nothing is in it.
@@ -338,6 +351,7 @@ fn emit_file(
             imports: with_bundler_paths(imports.list),
             has_export_assignment: imports.has_export_assignment,
             is_module: imports.is_module,
+            declares_globals: imports.declares_globals,
             is_in_bundle: false,
             origin,
         },
@@ -400,6 +414,7 @@ fn describe_modules(
             imports: with_bundler_paths(imports),
             has_export_assignment: false,
             is_module: true,
+            declares_globals: false,
             is_in_bundle: false,
             origin,
         });

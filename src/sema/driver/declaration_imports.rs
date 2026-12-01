@@ -8,7 +8,7 @@ use bun_sema::hir::{
     File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind, StmtId, StmtKind,
 };
 use bun_sema::program::{FileId, Sym};
-use bun_sema::resolve::{Dialect, ScriptKind, join, parent_directory};
+use bun_sema::resolve::{Dialect, ScriptKind, is_relative, join, parent_directory};
 use bun_sema::session::Session;
 
 /// What a module specifier or a `/// <reference path>` of a declaration file names.
@@ -59,6 +59,8 @@ pub struct Imports {
     /// `export =`, which is an error in an ECMAScript declaration file (TS1203).
     pub has_export_assignment: bool,
     pub is_module: bool,
+    /// Files that don't import it see what it declares.
+    pub declares_globals: bool,
 }
 
 /// How [`write_imports`] spells one [`Import`].
@@ -76,8 +78,6 @@ pub struct Build<'a> {
     pub is_external: &'a (dyn Fn(&[u8]) -> Option<bool> + Sync),
     /// True for a path in the directory that the build writes to.
     pub is_in_outdir: &'a (dyn Fn(&[u8]) -> bool + Sync),
-    /// True for a path in a directory that can have what earlier builds wrote, and that has no entry point.
-    pub is_among_outputs: &'a (dyn Fn(&[u8]) -> bool + Sync),
 }
 
 /// The imports of `text`, which is the declaration file emitted for `file`, or that file's own text if it is one.
@@ -98,7 +98,7 @@ pub fn describe_module(
     build: Build<'_>,
 ) -> Option<(Vec<u8>, Vec<Import>)> {
     let (mut text, mut imports) = (Vec::new(), Vec::new());
-    for (file, part) in checker.describe_module(module, build.is_among_outputs)? {
+    for (file, part) in checker.describe_module(module)? {
         let offset = text.len() as u32;
         let of_part = resolve_imports_in(Some(source), checker, file, &part, build);
         imports.extend(of_part.list.into_iter().map(|import| Import {
@@ -234,10 +234,18 @@ fn resolve_imports_in(
         });
     }
     list.sort_unstable_by_key(|import| import.start);
+    let is_seen_everywhere = |name: ModuleName| match name {
+        ModuleName::Ident(_) => false,
+        ModuleName::String(name) => !is_relative(atoms.bytes(name)),
+        ModuleName::Global => true,
+    };
     Imports {
         list,
         has_export_assignment,
         is_module: parsed.has_module_syntax,
+        declares_globals: !parsed.has_module_syntax
+            || parsed.modules.iter().any(|it| is_seen_everywhere(it.name))
+            || top_level().any(|it| matches!(parsed[it].kind, StmtKind::ExportAsNamespace(_))),
     }
 }
 

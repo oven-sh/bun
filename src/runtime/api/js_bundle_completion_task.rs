@@ -275,9 +275,13 @@ impl JSBundleCompletionTask {
             };
             let output_files = &mut build.output_files;
             let config = &self.config;
+            let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
+            let outdir =
+                paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
             if let Err(error) = compile_command::add_declaration_files(
                 emitted,
                 &config.rootdir.list,
+                (!config.outdir.list.is_empty()).then_some(&outdir),
                 true,
                 config.format,
                 output_files,
@@ -296,9 +300,6 @@ impl JSBundleCompletionTask {
             if let Some(option) = declarations.typed_files_skipped_for {
                 check_command::warn_about_skipped_typed_files(option, &mut self.log);
             }
-            let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
-            let outdir =
-                paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
             if declarations.writes_typed_files {
                 let tsconfig = &config.tsconfig_override.list;
                 let request = compile_command::TypedOutputs {

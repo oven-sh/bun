@@ -5,6 +5,7 @@ use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind, write_saniti
 use bun_core::strings;
 use bun_options_types::Format;
 use bun_paths::Path;
+use bun_sema::program::GENERATED_FROM;
 use bun_sema::resolve::{get_declaration_file_extension, is_declaration_file_name};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
@@ -73,6 +74,7 @@ struct Placed {
 pub(crate) fn add_declaration_files(
     declarations: Vec<DeclarationFile>,
     root_directory: &[u8],
+    outdir: Option<&[u8]>,
     is_bundled: bool,
     format: Format,
     output_files: &mut Vec<OutputFile>,
@@ -128,13 +130,33 @@ pub(crate) fn add_declaration_files(
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
     let added = placed.iter().map(|Placed { path, file, .. }| {
-        let text = write_imports(&file.text, &file.imports, &|import| {
+        let mut text = write_imports(&file.text, &file.imports, &|import| {
             written_import(import, path, &paths)
         });
+        if let Some(outdir) = outdir.filter(|_| file.declares_globals) {
+            name_source(
+                &mut text,
+                &Path::resolve(&[cwd, outdir, path]),
+                &file.source,
+            );
+        }
         declaration_output_file(path.clone(), text)
     });
     output_files.extend(added);
     Ok(kept.into_iter().collect())
+}
+
+/// `tsconfig.json` can include `outdir`, and then the next build finds each global twice.
+pub(super) fn name_source(text: &mut Vec<u8>, written_at: &[u8], source: &[u8]) {
+    let directory = bun_paths::dirname(written_at).unwrap_or_default();
+    let source = Path::relative(directory, source).into_portable();
+    if strings::index_of_any(&source, b"\r\n").is_some() {
+        return;
+    }
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    text.extend_from_slice(&[GENERATED_FROM, &source, b"\n"].concat());
 }
 
 fn prefer_hand_written(placed: &mut [Placed], entry_points: &BTreeSet<Vec<u8>>) {

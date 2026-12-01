@@ -14,6 +14,7 @@ mod code_order;
 mod code_test_host;
 mod code_types;
 mod code_walk;
+mod earlier_outputs;
 mod explain_files;
 mod projects;
 mod retire;
@@ -22,6 +23,7 @@ pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
 pub use self::code_imports::may_name_type_at_run_time;
 pub use self::code_load::CompileInputs;
+pub use self::earlier_outputs::GENERATED_FROM;
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
 
@@ -745,6 +747,7 @@ pub struct Files<'s> {
     merged_members: ArenaHashMap<'s, Sym, SymbolMap<'s>>,
     /// The files that declare one of `rejected_merges`. Filled by `link`.
     files_with_rejected_merges: ArenaHashSet<'s, FileId>,
+    earlier_outputs: ArenaHashSet<'s, FileId>,
     /// `symbol.Parent` of a transient symbol, where `mergeSymbolTable` has set it to a symbol of
     /// another file.
     parents_in_other_files: ArenaHashMap<'s, Sym, Sym>,
@@ -7229,6 +7232,7 @@ impl<'s> Files<'s> {
             rejected_merges: ArenaVec::new_in(arena),
             augmentations_of_non_modules: ArenaVec::new_in(arena),
             files_with_rejected_merges: set_in(arena),
+            earlier_outputs: set_in(arena),
             circular_at_merge: ArenaVec::new_in(arena),
             resolved_at_merge: ArenaVec::new_in(arena),
             module_links_at_merge: Guarded::new(ArenaVec::new_in(arena)),
@@ -7322,6 +7326,7 @@ impl<'s> Files<'s> {
                 pending.extend(&summary.targets[..summary.targets_of_declarations]);
             }
         }
+        files.set_earlier_outputs_aside(host, &mut declaring);
         steps.end("errors of the program, order of declarations");
         host.parallel_while(side_jobs.len(), &|at| side_jobs[at](), &mut || {
             let last_resort = match options.declarations_of_last_resort.is_empty() {

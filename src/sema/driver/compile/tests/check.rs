@@ -677,8 +677,6 @@ export function first(list: string[]): string {
     });
 }
 
-// A define removes code from the files that are compiled. A file that is not compiled is checked whole, also where only
-// a type or an `import()` in removed code names it. A `require()` in removed code names no file.
 #[test]
 fn a_define_removes_nothing_from_a_file_that_is_not_compiled() {
     let tool = (

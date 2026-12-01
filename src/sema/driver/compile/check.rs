@@ -360,9 +360,6 @@ fn requested_of(
 }
 
 /// `looks_for_type_errors`: the program's own TypeScript that reports and is not compiled, in the order of the ids.
-/// `bun check` reports the errors of a file that the program reads only for its types, and a build compiles none of it.
-/// A demoted file is `Inferred` in `roles` and reports nothing, as when it is compiled. A file that only the files of a
-/// guess lead to warns, as they do.
 pub fn find_files_checked_beside_code(
     loaded: &LoadedProgram<'_>,
     request: &CompileRequest<'_, '_>,

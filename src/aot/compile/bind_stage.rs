@@ -1462,8 +1462,7 @@ impl Build<'_> {
         }
     }
 
-    /// The files of guesses that the program doesn't name in a type either. Where the build looks for type errors, also
-    /// the files that are not compiled and that those alone name in a type: they report as the files of guesses do.
+    /// The files of guesses that the program doesn't name in a type either, and what is checked beside the code for them alone.
     fn find_files_without_type_references(
         &self,
         files: &Files<'_>,

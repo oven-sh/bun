@@ -518,8 +518,11 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let reported_from = (frame.reported_from as usize).min(self.reported.len());
         self.log_reported_of(first, reported_from);
+        // Bit 128 is no event: what it reported moves to `first` above.
         let is_below = |entry: &Provisional| {
-            entry.own_serial > frame.serial && entry.from == u32::MAX && entry.event_bits == 0
+            entry.own_serial > frame.serial
+                && entry.from == u32::MAX
+                && entry.event_bits & !128 == 0
         };
         let below = (self.provisional.iter()).filter(|(_, entry)| is_below(entry));
         let below: Vec<(Query, TypeId)> = below

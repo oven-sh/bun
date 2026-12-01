@@ -684,10 +684,10 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 let serial = returned.serial;
                 let reported = self.take_reported_from(from);
-                // Bits 1 and 16: it depends on nothing but cycles.
+                // Bits 1 and 16: it depends on nothing but cycles. Bit 128 is about what it reported.
                 let return_types = self.provisional.iter().filter_map(|(&q, it)| match q {
                     Query::Return(of, func)
-                        if it.own_serial > serial && it.event_bits & !17 == 0 =>
+                        if it.own_serial > serial && it.event_bits & !(17 | 128) == 0 =>
                     {
                         Some(((of, func), TypeId(it.raw as u32)))
                     }

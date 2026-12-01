@@ -18887,5 +18887,23 @@
       "a.ts": "declare function box<A extends any[], R>(o: { f: (...args: A) => R; args: A }): R;\ndeclare const c: boolean;\nfunction h(this: unknown, p: string | number) {\n    return p;\n}\nlet s: string | number = 1;\nouter: for (;;) {\n    for (;;) {\n        s = h.apply(null, ([s]));\n        if (c) continue outer;\n        if (!c) break outer;\n    }\n}\nlet t: string | number = 1;\nouter: for (;;) {\n    for (;;) {\n        t = h.apply(null, c ? [t] : [t]);\n        if (c) continue outer;\n        if (!c) break outer;\n    }\n}\nlet u: string | number = 1;\nouter: for (;;) {\n    for (;;) {\n        u = box({ f: h, args: [u] });\n        if (c) continue outer;\n        if (!c) break outer;\n    }\n}\nconst sentinel: number = \"\";\nexport {};\n",
       "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
     }
+  },
+  "return-type-from-inside-a-cycle-whose-own-resolution-reported": {
+    "files": {
+      "m0.ts": "import { x60 } from \"./m6\";\ndeclare const thenable: { then(x: number): void };\nexport async function* x00() { yield thenable; return x60; }\nexport declare function ret<R>(g: AsyncGenerator<any, R, any>): R;\n",
+      "m1.ts": "import { x32 } from \"./m3\";\nimport { x60 } from \"./m6\";\nimport { x00 } from \"./m0\";\nexport const x11 = x32.mount(x60).decorate(\"d3\", x00());\n",
+      "m3.ts": "import { App } from \"./mw\";\nimport { x00, ret } from \"./m0\";\nimport { x11 } from \"./m1\";\nconst w35: { zz: 1 } = ret(x00());\nexport const x32 = new App().mount(x11);\n",
+      "m4.ts": "import { App } from \"./mw\";\nimport { x11 } from \"./m1\";\nexport const x41 = new App().mount(x11);\n",
+      "m6.ts": "import { App } from \"./mw\";\nimport { x41 } from \"./m4\";\nexport const x60 = new App().mount(x41);\n",
+      "mw.ts": "export declare class App<C = {}, Routes = {}> {\n  decorate<K extends string, V>(k: K, v: V): App<C & {}>;\n  mount<C2, R2>(o: App<C2, R2>): App<C & C2, Routes & R2>;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "types-resolved-below-a-getter-in-a-cycle-one-of-which-reported": {
+    "files": {
+      "m0.ts": "import { h1 } from \"./m1\";\nexport declare function compose<A, B, C>(f: (a: A) => B, g: (b: B) => C): (a: A) => C;\nexport const d0 = compose((x: number) => d0(1), y => { let a1 = [h1.g(1)]; return [a1] as const; });\n",
+      "m1.ts": "import { compose, d0 } from \"./m0\";\nexport const h1 = {\n  get g() {\n    return compose((x: number) => d0(1), y => {\n      async function* helper() { yield { then() {} }; return d0(1); }\n      const q: never = helper();\n      return [helper()];\n    });\n  },\n};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
   }
 }

@@ -916,6 +916,9 @@ impl<'s> Program<'s> {
             instantiated_symbol_links: Default::default(),
             late_binding: Vec::new(),
             late_binding_by_symbol: Vec::new(),
+            declared_names: Vec::new(),
+            resolving_members_again: None,
+            symbol_names_in_progress: Vec::new(),
             permanently_early_bound: Default::default(),
             declared_members_in_progress: Vec::new(),
             reporting_nonexistent: Vec::new(),
@@ -2355,6 +2358,13 @@ pub struct Checker<'p, 's> {
     /// The containers (with true for the exports) for which `getLateBoundSymbol` itself is calling
     /// `getMembersOfSymbol` or `getExportsOfSymbol`.
     late_binding_by_symbol: Vec<(Sym, bool)>,
+    /// The classes and interfaces whose `declaredMembers` are in place and whose members are being resolved. A request in
+    /// the meantime resolves the members again, but it doesn't bind their names again.
+    declared_names: Vec<shape::DeclaredNames>,
+    /// The type whose members are about to be resolved again, for such a request.
+    resolving_members_again: Option<TypeId>,
+    /// The names `[Symbol.x]` that are being looked up in the type of the global `Symbol`.
+    symbol_names_in_progress: Vec<(FileId, ExprId)>,
     /// The `resolveDeclaredMembers` calls that are inside `getMembersOfSymbol`. Each assigns
     /// `declaredMembers` once the names are bound. See `gets_early_symbols_permanently`.
     declared_members_in_progress: Vec<shape::Declaring>,

@@ -605,6 +605,15 @@ struct Builder<'s> {
     has_non_property_symbols: bool,
     /// The call of `resolveDeclaredMembers` that collects them.
     declaring: Option<Declaring>,
+    /// The entry of `Checker::declared_names` with the names of the members whose names are dynamic.
+    declared_names: Option<usize>,
+}
+
+/// The names `getMembersOfSymbol(symbol)` gave the members of a class or interface whose names are dynamic. `None` if it
+/// isn't late-bindable. See `Checker::declared_names`.
+pub(super) struct DeclaredNames {
+    symbol: Sym,
+    names: Vec<(FileId, MemberId, ExprId, Option<Atom>)>,
 }
 
 impl<'s> Builder<'s> {
@@ -615,6 +624,7 @@ impl<'s> Builder<'s> {
             computed_names: Vec::new(),
             has_non_property_symbols: false,
             declaring: None,
+            declared_names: None,
         }
     }
     /// A builder that adds to `shape`.
@@ -1161,7 +1171,12 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.task.hold_back();
             self.close_cycle(0);
+            if self.is_stack_low() {
+                return self.provisional_shape(Shape::new_in(self.arena));
+            }
+            self.resolving_members_again = Some(key);
             let mut shape = build(self);
+            self.resolving_members_again = None;
             // `resolveAnonymousTypeMembers` computes the index signatures of the static side of a
             // class before its signatures.
             if let TypeData::Anon {
@@ -1198,7 +1213,12 @@ impl<'p, 's> Checker<'p, 's> {
             || binding == MemberBinding::Late && self.is_late_binding(key)
         {
             self.note_members_in_place_of(key);
+            if self.is_stack_low() {
+                return self.provisional_shape(Shape::new_in(self.arena));
+            }
+            self.resolving_members_again = Some(key);
             let shape = meanwhile(self);
+            self.resolving_members_again = None;
             return self.provisional_shape(shape);
         }
         if let Some(built) = self.provisionally_cached_shape(Query::Shape(key)) {
@@ -1339,6 +1359,7 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         under: MapperId,
     ) -> Shape<'s> {
+        self.resolving_members_again = None;
         let dropped = self.save_drops_reported();
         let (binding, bases) = (MemberBinding::Late, BaseMembers::Inherited);
         let shape = self.build_declared_shape(sym, under, binding, bases, None, Some(ty));
@@ -1991,11 +2012,24 @@ impl<'p, 's> Checker<'p, 's> {
             && self.bound(file).symbol_of_expr(obj).is_none()
             && let Some(global) = self.files().global(known::Symbol, SymFlags::VALUE)
         {
-            let constructor = self.type_of_symbol(global);
-            if let Some(ty) = self.type_of_property(constructor, name)
-                && let Some(found) = self.property_name_of_type(ty)
-            {
-                return Some(found);
+            if let Some(found) = self.name_of_declared_member_in_progress(file, e) {
+                return found;
+            }
+            // If `Symbol` has no such property, this requests the members of `Function` and `Object`, which may be what
+            // the name is a member of.
+            if self.symbol_names_in_progress.contains(&(file, e)) {
+                self.task.hold_back();
+                self.close_cycle(0);
+            } else {
+                self.symbol_names_in_progress.push((file, e));
+                let constructor = self.type_of_symbol(global);
+                let ty = self.type_of_property(constructor, name);
+                self.symbol_names_in_progress.pop();
+                if let Some(ty) = ty
+                    && let Some(found) = self.property_name_of_type(ty)
+                {
+                    return Some(found);
+                }
             }
         }
         let ty = self.check_computed_property_name(file, e);
@@ -2164,7 +2198,11 @@ impl<'p, 's> Checker<'p, 's> {
                 | MemberKind::Method
                 | MemberKind::Getter
                 | MemberKind::Setter => {
-                    let Some(name) = self.declared_member_name(file, member.key) else {
+                    let name = match b.declared_names {
+                        Some(at) if is_dynamic => self.name_among_declared_names(at, file, m),
+                        _ => self.declared_member_name(file, member.key),
+                    };
+                    let Some(name) = name else {
                         b.computed_names.push((file, m));
                         // `getMembersOfSymbol`: the instance member table also contains the type
                         // parameters.
@@ -3164,6 +3202,9 @@ impl<'p, 's> Checker<'p, 's> {
         in_place: Option<TypeId>,
         resolving: Option<TypeId>,
     ) -> Shape<'s> {
+        let is_again = self.resolving_members_again.take().is_some_and(
+            |key| matches!(*self.data(key), TypeData::Ref { target, .. } if target == sym),
+        );
         let mut b = Builder::new_in(self.arena);
         let declaring = Declaring {
             symbol: sym,
@@ -3172,15 +3213,24 @@ impl<'p, 's> Checker<'p, 's> {
         b.declaring = Some(declaring);
         let binding = self.binding_of_side(sym, false, binding);
         let is_late = binding == MemberBinding::Late;
+        // `declaredMembersResolved`: `declaredMembers` is in place, so no name is bound again.
+        if is_late && is_again {
+            b.declared_names = (self.declared_names.iter()).rposition(|it| it.symbol == sym);
+        }
         let may_pass_by_lists_above = self.class_members_by_name.is_on
             && is_late
             && under == MapperId::IDENTITY
             && base_members == BaseMembers::Inherited
             && self.resolves_no_members();
-        if is_late {
+        let binds_names = is_late && b.declared_names.is_none();
+        if binds_names {
             self.declared_members_in_progress.push(declaring);
         }
-        let reads_names = is_late && self.begin_late_binding(sym, false);
+        let reads_names = binds_names && self.begin_late_binding(sym, false);
+        if binds_names {
+            b.declared_names = self.bind_declared_names(sym);
+        }
+        let has_declared_names = binds_names && b.declared_names.is_some();
         for (file, decl) in self.files().decls_of(sym) {
             let Some(members) = decl.members_of_class_or_interface(self.hir(file)) else {
                 continue;
@@ -3196,7 +3246,7 @@ impl<'p, 's> Checker<'p, 's> {
         if reads_names {
             self.late_binding.pop();
         }
-        if is_late {
+        if binds_names {
             self.declared_members_in_progress.pop();
         }
         self.add_index_signatures_of_computed_names(&mut b);
@@ -3236,6 +3286,9 @@ impl<'p, 's> Checker<'p, 's> {
         if in_place.is_some() {
             self.inheriting.pop();
         }
+        if has_declared_names {
+            self.declared_names.pop();
+        }
         // `getNamedMembers`: the members declared here, then the inherited ones, each in the order
         // of `compareSymbols`.
         let ranges = if own < b.shape.props.len() {
@@ -3245,6 +3298,68 @@ impl<'p, 's> Checker<'p, 's> {
         };
         self.get_named_members(&mut b.shape.props, |i| i < own, &ranges);
         b.shape
+    }
+
+    /// Adds an entry for `sym` to `declared_names`, unless no member of its instance side has a dynamic name.
+    fn bind_declared_names(&mut self, sym: Sym) -> Option<usize> {
+        let mut names = Vec::new();
+        for (file, decl) in self.files().decls_of(sym) {
+            let hir = self.hir(file);
+            let Some(members) = decl.members_of_class_or_interface(hir) else {
+                continue;
+            };
+            for m in members.iter() {
+                let member = &hir[m];
+                let is_named = matches!(
+                    member.kind,
+                    MemberKind::Property
+                        | MemberKind::Method
+                        | MemberKind::Getter
+                        | MemberKind::Setter
+                );
+                if is_named
+                    && !member.flags.contains(Flags::STATIC)
+                    && let PropKey::Computed(e) = member.key
+                    && is_dynamic_name(hir, e)
+                    && self.is_declaration_of_symbol(sym, file, decl)
+                {
+                    names.push((file, m, e, self.declared_member_name(file, member.key)));
+                }
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        names.sort_unstable_by_key(|it| (it.0, it.1));
+        self.declared_names
+            .push(DeclaredNames { symbol: sym, names });
+        Some(self.declared_names.len() - 1)
+    }
+
+    /// The name `[e]` of a member of a class or interface whose members are being resolved. Looking it up again may request
+    /// those members.
+    #[inline]
+    fn name_of_declared_member_in_progress(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+    ) -> Option<Option<Atom>> {
+        let mut names = self.declared_names.iter().rev().flat_map(|it| &it.names);
+        let found = names.find(|it| (it.0, it.2) == (file, e))?.3;
+        if !self.declared_index_infos_in_progress.is_empty() {
+            self.task.hold_back();
+            self.close_cycle(0);
+        }
+        Some(found)
+    }
+
+    /// The name of `m` in the entry `at` of `declared_names`.
+    fn name_among_declared_names(&mut self, at: usize, file: FileId, m: MemberId) -> Option<Atom> {
+        let names = &self.declared_names[at].names;
+        match names.binary_search_by_key(&(file, m), |it| (it.0, it.1)) {
+            Ok(i) => names[i].3,
+            Err(_) => self.declared_member_name(file, self.hir(file)[m].key),
+        }
     }
 
     /// `getNamedMembers`: sorts `props` into the order in which TypeScript stores a resolved type's

@@ -10,7 +10,7 @@ use crate::SocketAddress;
 use crate::response::{State, WriteResult};
 use crate::thunk;
 use crate::{AnyRequest, AnyResponse};
-use bun_ptr::ThisPtr;
+use bun_ptr::{AnyRefCounted, RefPtr};
 
 pub use crate::h3::Request;
 
@@ -157,21 +157,16 @@ impl Response {
 
     pub(crate) fn on_writable<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(&mut UD, u64, &mut Response) -> bool + Copy + 'static,
+        H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(r: *mut Response, off: u64, p: *mut c_void) -> bool
+        extern "C" fn cb<UD, H>(r: &mut Response, off: u64, p: *mut c_void) -> bool
         where
-            H: Fn(&mut UD, u64, &mut Response) -> bool + Copy + 'static,
+            H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
         {
-            // SAFETY: uWS callback contract — `r` live, `p` is the registered `*mut UD`.
-            unsafe {
-                let Some(ud) = thunk::user_mut::<UD>(p) else {
-                    return true;
-                };
-                thunk::zst::<H>()(ud, off, thunk::handle_mut(r))
+            if p.is_null() {
+                return true;
             }
+            thunk::zst::<H>()(p.cast::<UD>(), off, AnyResponse::H2(r))
         }
         c::uws_h2_res_on_writable(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -180,21 +175,16 @@ impl Response {
     }
     pub(crate) fn on_aborted<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(&mut UD, &mut Response) + Copy + 'static,
+        H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(r: *mut Response, p: *mut c_void)
+        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
         where
-            H: Fn(&mut UD, &mut Response) + Copy + 'static,
+            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
         {
-            // SAFETY: uWS callback contract — `r` live, `p` is the registered `*mut UD`.
-            unsafe {
-                let Some(ud) = thunk::user_mut::<UD>(p) else {
-                    return;
-                };
-                thunk::zst::<H>()(ud, thunk::handle_mut(r));
+            if p.is_null() {
+                return;
             }
+            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r))
         }
         c::uws_h2_res_on_aborted(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -203,21 +193,16 @@ impl Response {
     }
     pub fn on_timeout<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(&mut UD, &mut Response) + Copy + 'static,
+        H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
-        // Safe fn item: nested local thunk, only coerced to the C-ABI
-        // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(r: *mut Response, p: *mut c_void)
+        extern "C" fn cb<UD, H>(r: &mut Response, p: *mut c_void)
         where
-            H: Fn(&mut UD, &mut Response) + Copy + 'static,
+            H: Fn(*mut UD, AnyResponse) + Copy + 'static,
         {
-            // SAFETY: uWS callback contract — `r` live, `p` is the registered `*mut UD`.
-            unsafe {
-                let Some(ud) = thunk::user_mut::<UD>(p) else {
-                    return;
-                };
-                thunk::zst::<H>()(ud, thunk::handle_mut(r));
+            if p.is_null() {
+                return;
             }
+            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r))
         }
         c::uws_h2_res_on_timeout(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -226,32 +211,25 @@ impl Response {
     }
     pub(crate) fn on_data<UD, H>(&mut self, _handler: H, ud: *mut UD)
     where
-        H: Fn(&mut UD, &mut Response, &[u8], bool) + Copy + 'static,
+        H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
     {
         // Safe fn item: nested local thunk, only coerced to the C-ABI
         // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
         extern "C" fn cb<UD, H>(
-            r: *mut Response,
+            r: &mut Response,
             chunk_ptr: *const u8,
             len: usize,
             last: bool,
             p: *mut c_void,
         ) where
-            H: Fn(&mut UD, &mut Response, &[u8], bool) + Copy + 'static,
+            H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
         {
-            // SAFETY: uWS callback contract — `r` live, `chunk_ptr[..len]` valid,
-            // `p` is the registered `*mut UD`.
-            unsafe {
-                let Some(ud) = thunk::user_mut::<UD>(p) else {
-                    return;
-                };
-                thunk::zst::<H>()(
-                    ud,
-                    thunk::handle_mut(r),
-                    thunk::c_slice(chunk_ptr, len),
-                    last,
-                );
+            if p.is_null() {
+                return;
             }
+            // SAFETY: uWS callback contract — `chunk_ptr[..len]` is valid for the call.
+            let chunk = unsafe { thunk::c_slice(chunk_ptr, len) };
+            thunk::zst::<H>()(p.cast::<UD>(), AnyResponse::H2(r), chunk, last);
         }
         c::uws_h2_res_on_data(self, Some(cb::<UD, H>), ud.cast())
     }
@@ -400,37 +378,48 @@ impl App {
     {
         // Safe fn item: nested local thunk, only coerced to the C-ABI
         // fn-pointer type passed to C; body wraps its raw-ptr ops explicitly.
-        extern "C" fn cb<UD, H>(res: *mut Response, req: *mut Request, p: *mut c_void)
+        extern "C" fn cb<UD, H>(res: &mut Response, req: &mut Request, p: *mut c_void)
         where
             H: Fn(&UD, &mut Request, &mut Response) + Copy + 'static,
         {
-            // SAFETY: uWS callback contract — `res`/`req` live disjoint handles,
-            // `p` is the registered `*mut UD` (non-null by route registration).
-            unsafe {
-                let Some(ud) = p.cast::<UD>().as_ref() else {
-                    return;
-                };
-                thunk::zst::<H>()(ud, thunk::handle_mut(req), thunk::handle_mut(res));
-            }
+            // SAFETY: uWS callback contract — `p` is the registered `*mut UD`
+            // (non-null by route registration).
+            let Some(ud) = (unsafe { p.cast::<UD>().as_ref() }) else {
+                return;
+            };
+            thunk::zst::<H>()(ud, req, res);
         }
         Self::route_raw(which, this, pattern, Some(cb::<UD, H>), ud.cast());
     }
 
     /// `route` for an intrusively-refcounted `U` as the route userdata; see
-    /// [`method_this`](Self::method_this).
-    fn route_this<U: 'static, H>(which: RouteKind, this: &mut App, pattern: &[u8], ud: ThisPtr<U>)
-    where
-        H: Fn(ThisPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
+    /// [`method_ref`](Self::method_ref).
+    fn route_ref<U: AnyRefCounted + 'static, H>(
+        which: RouteKind,
+        this: &mut App,
+        pattern: &[u8],
+        owner: &RefPtr<U>,
+    ) where
+        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
     {
-        extern "C" fn cb<U: 'static, H>(res: *mut Response, req: *mut Request, p: *mut c_void)
-        where
-            H: Fn(ThisPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
+        extern "C" fn cb<U: AnyRefCounted + 'static, H>(
+            res: &mut Response,
+            req: &mut Request,
+            p: *mut c_void,
+        ) where
+            H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
         {
-            // SAFETY: `p` is the `ThisPtr` registered with this thunk; the registrant holds a ref on it while the route is registered.
-            let this = unsafe { ThisPtr::new(p.cast::<U>()) };
-            thunk::zst::<H>()(this, AnyRequest::H3(req), AnyResponse::H2(res));
+            // SAFETY: `p` is the pointer registered with this thunk; the registrant holds a ref on it while the route is registered.
+            let owner = unsafe { RefPtr::init_ref(p.cast::<U>()) };
+            thunk::zst::<H>()(owner, AnyRequest::H3(req), AnyResponse::H2(res));
         }
-        Self::route_raw(which, this, pattern, Some(cb::<U, H>), ud.as_ptr().cast());
+        Self::route_raw(
+            which,
+            this,
+            pattern,
+            Some(cb::<U, H>),
+            owner.as_ptr().cast(),
+        );
     }
 
     fn route_raw(
@@ -477,28 +466,28 @@ impl App {
     }
 
     /// [`method`](Self::method) with an intrusively-refcounted `U` as the
-    /// route userdata. The registrant keeps a ref on `this` for as long as the
-    /// route is registered, so the trampoline can hand the handler a `ThisPtr`.
-    pub fn method_this<U: 'static, H>(
+    /// route userdata. The registrant keeps a ref on `owner` for as long as the
+    /// route is registered, so the trampoline can hand the handler a ref of its own.
+    pub fn method_ref<U: AnyRefCounted + 'static, H>(
         &mut self,
         m: bun_http_types::Method::Method,
         p: &[u8],
         _h: H,
-        this: ThisPtr<U>,
+        owner: &RefPtr<U>,
     ) where
-        H: Fn(ThisPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
+        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
     {
         if let Some(kind) = RouteKind::from_method(m) {
-            Self::route_this::<U, H>(kind, self, p, this);
+            Self::route_ref::<U, H>(kind, self, p, owner);
         }
     }
 
-    /// [`any`](Self::any) counterpart of [`method_this`](Self::method_this).
-    pub fn any_this<U: 'static, H>(&mut self, p: &[u8], _h: H, this: ThisPtr<U>)
+    /// [`any`](Self::any) counterpart of [`method_ref`](Self::method_ref).
+    pub fn any_ref<U: AnyRefCounted + 'static, H>(&mut self, p: &[u8], _h: H, owner: &RefPtr<U>)
     where
-        H: Fn(ThisPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
+        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
     {
-        Self::route_this::<U, H>(RouteKind::Any, self, p, this);
+        Self::route_ref::<U, H>(RouteKind::Any, self, p, owner);
     }
 }
 
@@ -510,7 +499,7 @@ mod c {
     use super::*;
 
     pub(super) type Handler =
-        Option<unsafe extern "C" fn(*mut Response, *mut Request, *mut c_void)>;
+        Option<unsafe extern "C" fn(&mut Response, &mut Request, *mut c_void)>;
 
     // Opaque handles in this module are `#[repr(C)]` with `UnsafeCell<[u8; 0]>`,
     // so `&T`/`&mut T` are ABI-identical to a non-null pointer. Shims whose
@@ -648,23 +637,23 @@ mod c {
         // itself) — no preconditions on this call. Mirrors `uws_res_on_*`.
         pub(super) safe fn uws_h2_res_on_writable(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, u64, *mut c_void) -> bool>,
+            cb: Option<extern "C" fn(&mut Response, u64, *mut c_void) -> bool>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_clear_on_writable(res: &mut Response);
         pub(super) safe fn uws_h2_res_on_aborted(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, *mut c_void)>,
+            cb: Option<extern "C" fn(&mut Response, *mut c_void)>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_on_timeout(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, *mut c_void)>,
+            cb: Option<extern "C" fn(&mut Response, *mut c_void)>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_on_data(
             res: &mut Response,
-            cb: Option<unsafe extern "C" fn(*mut Response, *const u8, usize, bool, *mut c_void)>,
+            cb: Option<unsafe extern "C" fn(&mut Response, *const u8, usize, bool, *mut c_void)>,
             ud: *mut c_void,
         );
         // safe: cork is synchronous — `ud` is passed straight back to `cb`

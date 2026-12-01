@@ -30,7 +30,7 @@ use bun_alloc::ArenaVecExt as _;
 use bun_ast::expr::Data;
 use bun_ast::{self as ast, E, Expr, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
-use bun_core::vec::BorrowedBuf;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_core::{StackCheck, strings};
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
@@ -111,15 +111,14 @@ impl XML {
         options: Options,
     ) -> crate::Result<Expr> {
         source.check_parseable_len(log, "XML document")?;
-        let mut tape = Tape::new_in(bump, core::mem::size_of_val(contents));
-        // SAFETY: see `Tape::object_from`.
-        unsafe { tape.tape.as_mut() }.encoding = if U::WIDE {
+        let encoding = if U::WIDE {
             E::StrEncoding::Utf16
         } else if options.encoding == InputEncoding::Latin1 {
             E::StrEncoding::Latin1
         } else {
             E::StrEncoding::Utf8
         };
+        let tape = Tape::new_in(bump, core::mem::size_of_val(contents), encoding);
         let result = if options.compact {
             Parser::new(source, contents, log, bump, options, CompactSink::new(tape))
                 .parse_document()
@@ -181,9 +180,9 @@ pub trait Unit: Copy + Eq + Ord + core::hash::Hash + Default + 'static {
     fn structural_index_chunk(
         chunk: &[Self],
         base_offset: usize,
-        out: &mut [core::mem::MaybeUninit<u32>],
+        out: BorrowedCursor<'_, u32>,
         state: &mut [u64; 3],
-    ) -> usize;
+    );
     /// The fixed keys of the two output shapes, in this unit type.
     const KEY_TEXT: &'static [Self];
     const KEY_NAME: &'static [Self];
@@ -222,9 +221,9 @@ impl Unit for u8 {
     fn structural_index_chunk(
         chunk: &[Self],
         base_offset: usize,
-        out: &mut [core::mem::MaybeUninit<u32>],
+        out: BorrowedCursor<'_, u32>,
         state: &mut [u64; 3],
-    ) -> usize {
+    ) {
         bun_highway::xml_structural_index_chunk(chunk, base_offset, out, state)
     }
     const KEY_TEXT: &'static [Self] = b"#text";
@@ -282,9 +281,9 @@ impl Unit for u16 {
     fn structural_index_chunk(
         chunk: &[Self],
         base_offset: usize,
-        out: &mut [core::mem::MaybeUninit<u32>],
+        out: BorrowedCursor<'_, u32>,
         state: &mut [u64; 3],
-    ) -> usize {
+    ) {
         bun_highway::xml_structural_index16_chunk(chunk, base_offset, out, state)
     }
     const KEY_TEXT: &'static [Self] = utf16!(b"#text");
@@ -2497,9 +2496,10 @@ struct Tape<'a> {
 }
 
 impl<'a> Tape<'a> {
-    fn new_in(bump: &'a Bump, source_len: usize) -> Self {
+    fn new_in(bump: &'a Bump, source_len: usize, encoding: E::StrEncoding) -> Self {
         let alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(bump));
         let tape = bump.alloc(E::JsonTape::empty_in(alloc));
+        tape.encoding = encoding;
         // A first guess so typical documents do not regrow the tape (each
         // growth step copies it); bounded so a huge text-heavy input does
         // not reserve memory it will never use.

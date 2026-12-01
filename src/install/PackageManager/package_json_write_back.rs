@@ -2,8 +2,6 @@ use bun_collections::bit_set::Range as BitRange;
 use bun_collections::{DynamicBitSet, index_sort};
 use bun_core::{Global, Output};
 use bun_install_types::DependencyGroup;
-use bun_paths::path_buffer_pool;
-use bun_paths::resolve_path::{join_abs_string_buf, platform};
 
 use crate::bun_fs::FileSystem;
 use crate::dependency::DependencyExt as _;
@@ -15,7 +13,8 @@ use crate::{DependencyID, Features, PackageID, PackageNameHash, invalid_package_
 
 use super::add_catalog;
 use super::add_remove_with_filter::{
-    WorkspaceTarget, fetch_entry, fetch_entry_root, store_entry, write_target,
+    WorkspaceTarget, fetch_entry, fetch_entry_root, store_entry, workspace_package_json_path,
+    write_target,
 };
 use super::options::Do;
 use super::package_json_editor::{self as PackageJSONEditor, Declared, EditOptions};
@@ -93,10 +92,12 @@ pub fn write_migrated(manager: &mut PackageManager) {
         return;
     }
     for file in &migrated {
+        let top_level_dir = FileSystem::get().top_level_dir();
+        let relative = bun_paths::Path::relative(top_level_dir, &file.target.package_json_path);
         bun_core::pretty_errorln!(
             "<d>{} in <r><green>{}<r>",
             file.edits.join(", "),
-            bstr::BStr::new(FileSystem::get().relative_to(&file.target.package_json_path)),
+            bstr::BStr::new(relative.as_bytes()),
         );
     }
 }
@@ -287,7 +288,6 @@ fn edit_update_targets(
     edited: &mut Vec<EditedPackageJson>,
     exact: bool,
 ) -> crate::Result<()> {
-    let top_level = FileSystem::get().top_level_dir();
     let mut selected: Vec<WorkspaceTarget> = Vec::new();
     {
         let lockfile: &Lockfile = &manager.lockfile;
@@ -295,7 +295,6 @@ fn edit_update_targets(
         let resolutions = lockfile.packages.items_resolution();
         let name_hashes = lockfile.packages.items_name_hash();
         let names = lockfile.packages.items_name();
-        let mut path_buf = path_buffer_pool::get();
         for pkg_id in 0..resolutions.len() {
             let res = resolutions[pkg_id];
             let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.tag {
@@ -313,12 +312,7 @@ fn edit_update_targets(
             selected.push(WorkspaceTarget {
                 name: Box::from(name),
                 name_hash,
-                package_json_path: join_abs_string_buf::<platform::Auto>(
-                    top_level,
-                    &mut path_buf.0,
-                    &[rel, b"package.json"],
-                )
-                .into(),
+                package_json_path: workspace_package_json_path(rel),
             });
         }
     }
@@ -548,14 +542,6 @@ fn sync_lockfile(
 
         let known = &mut manager.known_npm_aliases;
         let (mut builder, lf) = manager.lockfile.string_builder_split();
-        for &(_, si) in &changed {
-            scratch_deps[si].count(sbuf, &mut builder);
-        }
-        if sync_maps {
-            scratch.overrides.count(sbuf, &mut builder);
-            scratch.catalogs.count(sbuf, &mut builder);
-        }
-        builder.allocate()?;
         let rows = row.mut_(lf.dependencies.as_mut_slice());
         for &(ti, si) in &changed {
             rows[ti] = scratch_deps[si].clone_in(known, sbuf, &mut builder)?;
@@ -564,7 +550,6 @@ fn sync_lockfile(
             *lf.overrides = scratch.overrides.clone(known, sbuf, &mut builder)?;
             *lf.catalogs = scratch.catalogs.clone(known, sbuf, &mut builder)?;
         }
-        builder.clamp();
         rewritten.extend(changed.iter().map(|&(ti, _)| row.off + ti as DependencyID));
     }
     // `steer_used_catalogs_to_latest` ran, also when the root is not edited.
@@ -574,19 +559,13 @@ fn sync_lockfile(
     {
         let known = &mut manager.known_npm_aliases;
         let (mut builder, lf) = manager.lockfile.string_builder_split();
-        scratch.catalogs.count(sbuf, &mut builder);
-        builder.allocate()?;
         *lf.catalogs = scratch.catalogs.clone(known, sbuf, &mut builder)?;
-        builder.clamp();
     }
     // A `$name` of the root can name a literal that only a member declares.
     if overrides_changed && edited.iter().all(|e| e.target.name_hash.is_some()) {
         let known = &mut manager.known_npm_aliases;
         let (mut builder, lf) = manager.lockfile.string_builder_split();
-        scratch.overrides.count(sbuf, &mut builder);
-        builder.allocate()?;
         *lf.overrides = scratch.overrides.clone(known, sbuf, &mut builder)?;
-        builder.clamp();
     }
     // An override can decide a rewritten row, so the rows are bound once the overrides are synced.
     let link_workspace_packages = manager.options.link_workspace_packages;

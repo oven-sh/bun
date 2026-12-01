@@ -71,6 +71,9 @@ pub struct InternalLoopData {
     num_unresumable_sockets: Cell<c_int>,
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
+    connect_next_tick_ns: Cell<i64>,
+    #[cfg(windows)]
+    connect_timer: Cell<*mut Timer>,
 }
 
 impl InternalLoopData {
@@ -106,6 +109,14 @@ impl InternalLoopData {
     pub fn set_parent_raw(&self, tag: c_char, ptr: *mut c_void) {
         self.parent_tag.set(tag);
         self.parent_ptr.set(ptr);
+    }
+
+    /// For a handler that may run outside of a tick. It can close sockets, then tick the loop.
+    pub(crate) fn keeping_closed_sockets<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.tick_depth.update(|depth| depth + 1);
+        let result = f();
+        self.tick_depth.update(|depth| depth - 1);
+        result
     }
 
     #[inline]

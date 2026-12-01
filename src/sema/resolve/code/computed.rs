@@ -3,6 +3,7 @@ use super::manifest::ExportsEntry;
 use super::search::{is_in_node_modules, join_unrooted};
 use super::*;
 use crate::fold::slice_in;
+use crate::resolve::parent_directory;
 
 const URL_PREFIXES: [&[u8]; 4] = [b"http://", b"https://", b"//", b"data:"];
 const HOST_SCHEMES: [&[u8]; 2] = [b"node:", b"bun:"];
@@ -100,7 +101,7 @@ impl<'h> Resolver<'h> {
             false => self.code_options().working_directory.as_slice(),
         };
         is_path(request.specifier)
-            && self.is_in_package_left_outside(request, own_folder, dirname::<Posix>(path))
+            && self.is_in_package_left_outside(request, own_folder, parent_directory(path))
     }
 
     fn is_in_package_left_outside(
@@ -698,7 +699,17 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
                 host.note_file_left_out(&self.request, file.path, needs_extension);
                 return Ok(());
             }
-            CodeResolution::File(file) => ComputedCandidate::File(file),
+            CodeResolution::File(file) => {
+                let host = self.resolver.code_host();
+                if self.start_names_nothing
+                    && !ends_in_extension(self.request.suffix)
+                    && file.host_module.is_none()
+                    && self.request.site.type_attribute.is_some()
+                {
+                    host.note_typed_file(&self.request, file.path);
+                }
+                ComputedCandidate::File(file)
+            }
             CodeResolution::HostModule(module) => ComputedCandidate::HostModule(module),
             CodeResolution::External {
                 specifier,

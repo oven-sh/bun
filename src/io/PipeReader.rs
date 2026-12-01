@@ -7,7 +7,9 @@ use core::ops::ControlFlow;
 
 #[cfg(unix)]
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
-use bun_sys::{self as sys, Fd};
+#[cfg(unix)]
+use bun_sys::Fd;
+use bun_sys::{self as sys, MaybeOwnedFile};
 
 use crate::max_buf::MaxBuf;
 use crate::pipes::{Chunk, ReadState};
@@ -104,13 +106,13 @@ impl BufferedReader {
     pub fn start_file_offset(
         &self,
         ev: EventLoopHandle,
-        fd: Fd,
+        file: MaybeOwnedFile,
         poll: bool,
         offset: usize,
     ) -> sys::Result<ReadResult> {
         self.offset.set(offset);
         self.update_flags(|f| f.insert(ReaderFlags::USE_PREAD));
-        self.start(ev, fd, poll)
+        self.start(ev, file, poll)
     }
 
     pub fn buffer(&mut self) -> &mut Vec<u8> {
@@ -196,7 +198,6 @@ bitflags::bitflags! {
         const SOCKET                   = 1 << 3;
         const RECEIVED_EOF             = 1 << 4;
         const CLOSED_WITHOUT_REPORTING = 1 << 5;
-        const CLOSE_HANDLE             = 1 << 6; // default true
         const MEMFD                    = 1 << 7;
         const USE_PREAD                = 1 << 8;
         const IS_PAUSED                = 1 << 9;
@@ -209,7 +210,7 @@ bitflags::bitflags! {
 #[cfg(unix)]
 impl PosixFlags {
     pub(crate) const fn new() -> Self {
-        Self::from_bits_truncate(PosixFlags::CLOSE_HANDLE.bits() | PosixFlags::KEEP_ALIVE.bits())
+        PosixFlags::KEEP_ALIVE
     }
 }
 
@@ -260,15 +261,14 @@ impl PosixBufferedReader {
 
     /// Both keep their owner. The caller drains the buffer.
     pub fn from(&self, other: &PosixBufferedReader) {
-        self.release_handle();
         self.handle.take_from(&other.handle);
         self.rwf_unsupported.set(other.rwf_unsupported.get());
         self.take_state_from(other);
     }
 
-    pub fn start_memfd(&self, fd: Fd) {
+    pub fn start_memfd(&self, memfd: sys::File) {
         self.update_flags(|f| f.insert(PosixFlags::MEMFD));
-        self.handle.set_fd(fd);
+        self.handle.set_file(memfd.into());
     }
 
     fn get_file_type(&self) -> FileType {
@@ -289,9 +289,7 @@ impl PosixBufferedReader {
     }
 
     pub fn close(&self) -> ReadResult {
-        if self.has_flag(PosixFlags::CLOSED_WITHOUT_REPORTING)
-            || (self.has_flag(PosixFlags::CLOSE_HANDLE) && !self.handle.is_closed())
-        {
+        if self.has_flag(PosixFlags::CLOSED_WITHOUT_REPORTING) || self.handle.owns_file() {
             return self.done();
         }
         ReadResult::Pending
@@ -310,16 +308,12 @@ impl PosixBufferedReader {
         if !self.handle.is_closed() {
             debug_assert!(!self.has_flag(PosixFlags::CLOSED_WITHOUT_REPORTING));
             self.update_flags(|f| f.insert(PosixFlags::CLOSED_WITHOUT_REPORTING));
-            if self.has_flag(PosixFlags::CLOSE_HANDLE) {
-                self.handle.close();
-            }
+            self.handle.close_if_owned();
         }
     }
 
-    /// The fd stays open without `CLOSE_HANDLE`.
     pub fn release_handle(&self) {
-        self.handle
-            .close_impl(self.has_flag(PosixFlags::CLOSE_HANDLE));
+        self.handle.close();
     }
 
     pub fn get_fd(&self) -> Fd {
@@ -362,9 +356,7 @@ impl PosixBufferedReader {
     }
 
     fn done(&self) -> ReadResult {
-        if self.has_flag(PosixFlags::CLOSE_HANDLE) {
-            self.handle.close();
-        }
+        self.handle.close_if_owned();
         self.update_flags(|f| f.remove(PosixFlags::CLOSED_WITHOUT_REPORTING));
         if self.handle.is_closed() {
             debug_assert!(!self.has_flag(PosixFlags::IS_DONE));
@@ -389,11 +381,10 @@ impl PosixBufferedReader {
             return ReadResult::Pending;
         }
         if !self.handle.has_poll() {
-            let fd = self.get_fd();
-            if fd == Fd::INVALID || !self.has_flag(PosixFlags::POLLABLE) {
+            if self.handle.is_closed() || !self.has_flag(PosixFlags::POLLABLE) {
                 return ReadResult::Pending;
             }
-            self.handle.set_poll(ev, fd);
+            self.handle.add_poll(ev);
         }
 
         // Re-applied on every arm: `pause()` unregisters, which drops it.
@@ -408,18 +399,22 @@ impl PosixBufferedReader {
         }
     }
 
-    /// Always takes `fd`: a poll that cannot be armed is a read that failed. `Err` is for Windows.
-    pub fn start(&self, ev: EventLoopHandle, fd: Fd, is_pollable: bool) -> sys::Result<ReadResult> {
+    /// A poll that cannot be armed is a read that failed. `Err` is for Windows.
+    pub fn start(
+        &self,
+        ev: EventLoopHandle,
+        file: MaybeOwnedFile,
+        is_pollable: bool,
+    ) -> sys::Result<ReadResult> {
         if !is_pollable {
             self.buffer.with_taken(Vec::clear);
             self.update_flags(|f| f.remove(PosixFlags::IS_DONE));
-            self.handle.close();
-            self.handle.set_fd(fd);
+            self.handle.set_file(file);
             return sys::Result::Ok(ReadResult::Pending);
         }
         self.update_flags(|f| f.insert(PosixFlags::POLLABLE));
-        if self.get_fd() != fd {
-            self.handle.set_fd(fd);
+        if file.is_owned() || self.get_fd() != file.fd() {
+            self.handle.set_file(file);
         }
         // With nothing left to read the fd is never waited on: like a non-pollable source, the owner's first read request ends the reader.
         if self.limit.reached() {
@@ -570,26 +565,23 @@ impl PosixBufferedReader {
         self.read_once(file_type, fd, BorrowedBuf::from(&mut buf[..len]).unfilled())
     }
 
-    /// Reads into `scratch` until it is worth delivering; returns bytes filled and why it stopped (`None`: deliver and keep going).
-    fn fill_scratch(
-        &self,
-        file_type: FileType,
-        fd: Fd,
-        scratch: &mut [u8],
-    ) -> (usize, Option<Stop>) {
-        let mut filled = 0;
-        while scratch.len() - filled > 16 * 1024 && filled < scratch.len() / 2 {
-            match self.read_once_into(file_type, fd, &mut scratch[filled..]) {
-                ReadOnce::Read(n, stop) => {
-                    filled += n;
+    /// Reads into the empty `scratch` until it is worth delivering; returns why it stopped (`None`: deliver and keep going).
+    fn fill_scratch(&self, file_type: FileType, fd: Fd, scratch: &mut Vec<u8>) -> Option<Stop> {
+        let capacity = scratch.capacity();
+        while capacity - scratch.len() > 16 * 1024 && scratch.len() < capacity / 2 {
+            let read = bun_core::vec::append_with(scratch, self.clamp_len(usize::MAX), |spare| {
+                self.read_once(file_type, fd, spare)
+            });
+            match read {
+                ReadOnce::Read(_, stop) => {
                     if stop.is_some() || file_type == FileType::Pipe {
-                        return (filled, stop);
+                        return stop;
                     }
                 }
-                ReadOnce::Stop(stop) => return (filled, Some(stop)),
+                ReadOnce::Stop(stop) => return Some(stop),
             }
         }
-        (filled, None)
+        None
     }
 
     /// Reads into `buffer` until it is worth delivering (streaming) or exhausted (buffering).
@@ -702,10 +694,9 @@ impl<'a> ReadLoop<'a> {
         let mut from_scratch: &[u8] = &[];
         match &mut self.scratch {
             Some(scratch) if buffer.is_empty() && (streaming || buffer.capacity() == 0) => {
-                let scratch = scratch.as_mut_slice();
-                let filled;
-                (filled, self.stop) = reader.fill_scratch(self.file_type, self.fd, scratch);
-                from_scratch = &scratch[..filled];
+                let scratch = scratch.empty_buffer();
+                self.stop = reader.fill_scratch(self.file_type, self.fd, scratch);
+                from_scratch = scratch;
             }
             _ => self.stop = reader.fill_buffer(self.file_type, self.fd, &mut buffer, streaming),
         }
@@ -792,13 +783,6 @@ enum ReadOnce {
     Stop(Stop),
 }
 
-#[cfg(unix)]
-impl Drop for PosixBufferedReader {
-    fn drop(&mut self) {
-        self.release_handle();
-    }
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // WindowsBufferedReader
 // ──────────────────────────────────────────────────────────────────────────
@@ -826,7 +810,6 @@ bitflags::bitflags! {
         const NONBLOCKING              = 1 << 2;
         const RECEIVED_EOF             = 1 << 3;
         const CLOSED_WITHOUT_REPORTING = 1 << 4;
-        const CLOSE_HANDLE             = 1 << 5; // default true
         const IS_PAUSED                = 1 << 6; // default true
         const HAS_INFLIGHT_READ        = 1 << 7;
         const USE_PREAD                = 1 << 8;
@@ -838,7 +821,7 @@ bitflags::bitflags! {
 #[cfg(windows)]
 impl WindowsFlags {
     pub(crate) const fn new() -> Self {
-        Self::from_bits_truncate(WindowsFlags::CLOSE_HANDLE.bits() | WindowsFlags::IS_PAUSED.bits())
+        WindowsFlags::IS_PAUSED
     }
 }
 
@@ -922,11 +905,6 @@ impl WindowsBufferedReader {
         // Ownership of the handle (or listed file) moves with the source.
         self.source.set(other.source.take());
         self.set_source_owner();
-    }
-
-    pub fn get_fd(&self) -> Fd {
-        self.with_source(|source| source.get_fd())
-            .unwrap_or(Fd::INVALID)
     }
 
     pub fn watch(&self, _: EventLoopHandle) -> ReadResult {
@@ -1017,8 +995,13 @@ impl WindowsBufferedReader {
         unsafe { Completion::Ended(this.close()).dispatch(this.owner.get()) };
     }
 
-    pub fn start(&self, ev: EventLoopHandle, fd: Fd, _: bool) -> sys::Result<ReadResult> {
-        self.set_source(Source::open(ev.loop_(), fd)?);
+    pub fn start(
+        &self,
+        ev: EventLoopHandle,
+        file: MaybeOwnedFile,
+        _: bool,
+    ) -> sys::Result<ReadResult> {
+        self.set_source(Source::open(ev.loop_(), file)?);
         self.start_with_current_pipe()?;
         sys::Result::Ok(ReadResult::Pending)
     }
@@ -1269,8 +1252,6 @@ impl WindowsBufferedReader {
         match source {
             Source::SyncFile(file) | Source::File(file) => {
                 uv::open_handles::remove_file(file.as_ptr().cast());
-                file.close_on_drop
-                    .set(self.has_flag(WindowsFlags::CLOSE_HANDLE));
                 file.stop();
             }
             Source::Tty(tty) => {

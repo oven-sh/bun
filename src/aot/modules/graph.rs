@@ -240,6 +240,24 @@ impl ModuleGraph {
         &self.row(file).requests
     }
 
+    /// The loader binds some statements of test files at run time: those are no requests.
+    pub fn requests_transitively(&self, importer: FileId, target: FileId) -> bool {
+        let mut left = vec![importer];
+        let mut is_reached: FxHashSet<FileId> = FxHashSet::default();
+        while let Some(file) = left.pop() {
+            if file == target {
+                return true;
+            }
+            if let Some(row) = self.find_row(file).filter(|_| is_reached.insert(file)) {
+                left.extend(row.requests.iter().filter_map(|it| match it.target {
+                    ModuleRef::File(file) | ModuleRef::Facade(file) => Some(file),
+                    _ => None,
+                }));
+            }
+        }
+        false
+    }
+
     pub fn commonjs(&self) -> &CommonJsExports {
         &self.commonjs_exports
     }
@@ -788,6 +806,24 @@ impl ModuleGraph {
 
     pub fn is_module_form(&self, file: FileId) -> bool {
         self.module_forms.binary_search(&file).is_ok()
+    }
+
+    /// Whether import() of the code may answer with what require() has loaded under a type.
+    pub fn may_typed_form_answer_import(&self, module: ModuleRef) -> bool {
+        let ModuleRef::File(imported) = module else {
+            return false;
+        };
+        let is_data = |file: FileId| {
+            self.find_row(file)
+                .is_some_and(|row| row.interop.kind == ModuleKind::Data)
+        };
+        let all = &self.forms_require_checks_first;
+        let file = match self.is_module_form(imported) {
+            true => (all.iter().find(|it| it.1 == imported)).map_or(imported, |it| it.0),
+            false => imported,
+        };
+        let forms = self.forms_require_checks_first(ModuleRef::File(file));
+        !is_data(file) && forms.iter().any(|it| is_data(it.1))
     }
 
     pub fn is_every_export_asked_for(&self, module: ModuleRef) -> bool {

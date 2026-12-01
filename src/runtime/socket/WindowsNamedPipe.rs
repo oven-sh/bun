@@ -178,7 +178,7 @@ impl WindowsNamedPipe {
     /// that way), which runs that task. A callback that uses `self` after it
     /// dispatched to a handler holds this guard, so the free waits until the
     /// callback is done. `inflight_write_ref` does the same around an in-flight write,
-    /// and `connect`/`open` around the connect.
+    /// and `connect_ref` around the connect.
     ///
     /// Only for paths that cannot run after `on_close` released the
     /// connection's ref (reads stop and the wrapper goes away in
@@ -435,7 +435,6 @@ impl WindowsNamedPipe {
         ssl_ctx: Option<&boringssl::OwnedSslCtx>,
     ) -> bun_sys::Result<()> {
         debug_assert!(self.pipe.get().is_some());
-        let _keep_alive = self.keep_alive();
         self.update_flags(|f| f.set(Flags::DISCONNECTED, true));
 
         if let Some(tls) = ssl_ctx {
@@ -486,7 +485,6 @@ impl WindowsNamedPipe {
         self.init_pipe()?;
         self.try_pipe(bun_sys::Tag::open, |pipe| pipe.open(fd.uv()))?;
 
-        let _keep_alive = self.keep_alive();
         self.on_connect(uv::ReturnCode::ZERO);
         bun_sys::Result::Ok(())
     }
@@ -520,7 +518,7 @@ impl WindowsNamedPipe {
     }
 
     /// Set up the in-process SSL wrapper for `connect`/`open`. Prefers a prebuilt
-    /// `SSL_CTX` (moved into `wrapper`) so a memoised `tls.createSecureContext`
+    /// `SSL_CTX` so a memoised `tls.createSecureContext`
     /// reaches this path with its CA bundle intact; on this branch `[buntls]`
     /// returns `{secureContext}` and no longer spreads `{ca,cert,key}`, so the
     /// `SSLConfig` fallback alone would build a CTX with an empty trust store
@@ -692,9 +690,7 @@ impl WindowsNamedPipe {
     }
 
     pub(crate) fn ssl(&self) -> Option<*mut boringssl::SSL> {
-        self.wrapper_ref()
-            .and_then(|w| w.ssl.get())
-            .map(|p| p.as_ptr())
+        Some(self.wrapper_ref()?.ssl()?.as_ptr())
     }
 
     #[bun_uws::uws_callback(export = "WindowsNamedPipe__ssl_error", no_catch)]
@@ -767,30 +763,23 @@ impl Drop for WindowsNamedPipe {
 // raw pointer. All other `WindowsNamedPipe__*` symbols are emitted by
 // `#[uws_callback(export = …)]` on the inherent methods above.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn WindowsNamedPipe__set_inline_reject(this: *const c_void) {
-    // SAFETY: `this` is a live `*const WindowsNamedPipe` from the bun_uws opaque handle.
-    if let Some(wrapper) = unsafe { (*this.cast::<WindowsNamedPipe>()).wrapper_ref() } {
+pub(crate) extern "C" fn WindowsNamedPipe__set_inline_reject(this: &WindowsNamedPipe) {
+    if let Some(wrapper) = this.wrapper_ref() {
         wrapper.set_inline_reject();
     }
 }
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn WindowsNamedPipe__latest_session(
-    this: *const c_void,
+    this: &WindowsNamedPipe,
 ) -> *mut bun_boringssl_sys::SSL_SESSION {
-    // SAFETY: `this` is a live `*const WindowsNamedPipe` from the bun_uws opaque handle.
-    unsafe { (*this.cast::<WindowsNamedPipe>()).wrapper_ref() }
+    this.wrapper_ref()
         .map_or(core::ptr::null_mut(), |wrapper| wrapper.latest_session())
 }
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn WindowsNamedPipe__ssl(this: *const c_void) -> *mut boringssl::SSL {
-    // SAFETY: `this` is a live `*const WindowsNamedPipe` from the bun_uws opaque handle.
-    unsafe {
-        (*this.cast::<WindowsNamedPipe>())
-            .ssl()
-            .unwrap_or(core::ptr::null_mut())
-    }
+pub(crate) extern "C" fn WindowsNamedPipe__ssl(this: &WindowsNamedPipe) -> *mut boringssl::SSL {
+    this.ssl().unwrap_or(core::ptr::null_mut())
 }
 
 impl WriteHandler for WindowsNamedPipe {

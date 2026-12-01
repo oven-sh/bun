@@ -22,6 +22,7 @@
 #![cfg_attr(any(not(windows), debug_assertions), feature(core_intrinsics))]
 // `stopped_builds::end_build_where_allocation_fails`.
 #![feature(alloc_error_hook)]
+#![cfg_attr(windows, feature(maybe_uninit_fill))]
 #![allow(internal_features)]
 #![warn(unused_must_use)]
 #[path = "CPUFeatures.rs"]
@@ -2685,10 +2686,7 @@ mod draft {
                     address: addr.wrapping_sub(base_address) as i32,
 
                     object: if name != image_path.as_slice() {
-                        // GetModuleFileNameW output never has a trailing separator
-                        // or bare drive prefix, so `basename_windows`'s
-                        // stripping is a no-op on this domain.
-                        let basename = bun_paths::basename_windows(name);
+                        let basename = bun_paths::basename(name);
                         Some(Box::<[u8]>::from(
                             &*strings::convert_utf16_to_utf8_in_buffer(name_bytes, basename),
                         ))
@@ -2996,28 +2994,9 @@ mod draft {
             {
                 return;
             }
-            {
-                // `unused_capacity_slice` is `&mut [MaybeUninit<u16>]`;
-                // `from_raw_parts_mut::<u16>` over that storage would assert the
-                // bytes are already initialized (library-UB even though
-                // `convert_utf8_to_utf16_in_buffer` only writes). Zero-fill the
-                // spare slots first so the `&mut [u16]` we hand to simdutf is over
-                // initialized memory. Cold crash-reporter path — the extra memset
-                // is irrelevant.
-                let spare = cmd_line.unused_capacity_slice();
-                for slot in spare.iter_mut() {
-                    slot.write(0);
-                }
-                let cap = spare.len();
-                // SAFETY: every `MaybeUninit<u16>` in `spare` was just written
-                // above; `dst..dst+cap` is now `cap` initialized `u16`s inside one
-                // allocation.
-                let init = unsafe {
-                    core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u16>(), cap)
-                };
-                let encoded_len = strings::convert_utf8_to_utf16_in_buffer(init, url).len();
-                let _ = cmd_line.resize(cmd_line.len() + encoded_len);
-            }
+            let spare = cmd_line.unused_capacity_slice().write_filled(0);
+            let encoded_len = strings::convert_utf8_to_utf16_in_buffer(spare, url).len();
+            let _ = cmd_line.resize(cmd_line.len() + encoded_len);
             if cmd_line
                 .append_slice(bun_core::w!("/ack'|out-null}catch{}\""))
                 .is_err()
@@ -3036,20 +3015,22 @@ mod draft {
             target_os = "freebsd"
         ))]
         {
-            let mut buf = bun_core::PathBuffer::ZEROED;
-            let mut buf2 = bun_core::PathBuffer::ZEROED;
             let Some(path_env) = env_var::PATH::get() else {
                 return;
             };
-            let Ok(cwd) = bun_core::getcwd(&mut buf2) else {
+            let mut cwd_buf = bun_core::PathBuffer::ZEROED;
+            if bun_core::getcwd(&mut cwd_buf).is_err() {
                 return;
-            };
-            // Reshaped for borrowck — capture cwd bytes by value (it
-            // borrows buf2, not buf, so no actual overlap; copy len for clarity).
-            let cwd_bytes = cwd.as_bytes();
-            let Some(curl) = bun_which::which(&mut buf, path_env, cwd_bytes, b"curl") else {
+            }
+            // No heap: this can run in a signal handler.
+            let mut curl = bun_paths::StackPath::<{ bun_paths::MAX_PATH_BYTES }>::new();
+            if !bun_core::strings::tokenize(path_env, b":").any(|dir| {
+                curl.set(dir).is_ok()
+                    && curl.push(b"curl").is_ok()
+                    && bun_sys::is_executable_file_path(&curl)
+            }) {
                 return;
-            };
+            }
             let mut cmd_line = BoundedArray::<u8, 4096>::default();
             if cmd_line.append_slice(url).is_err() {
                 return;
@@ -3299,11 +3280,9 @@ mod draft {
         argv.push({
             #[cfg(windows)]
             {
-                // `to_utf8_alloc` is infallible (Vec<u8>); OOM aborts.
-                let image_path = strings::to_utf8_alloc(bun_sys::windows::exe_path_w());
-                let mut s = image_path[0..image_path.len() - 3].to_vec();
-                s.extend_from_slice(b"pdb");
-                s
+                let mut pdb = bun_paths::Path::from(bun_sys::windows::exe_path_w());
+                pdb.set_extension(b".pdb");
+                pdb.to_vec()
             }
             #[cfg(not(windows))]
             {
@@ -3521,13 +3500,11 @@ mod draft {
         compile_unit_name: &[u8],
         tty_config: TtyConfig,
     ) -> crate::Result<()> {
-        // `Environment::BASE_PATH` is `&[u8]`, which `const_format::concatcp!` cannot
-        // ingest. The constant is tiny and this path is debug-only — build it once
-        // at runtime in a stack BoundedArray (no heap, async-signal-safe).
-        let mut base_path_buf = BoundedArray::<u8, { bun_paths::MAX_PATH_BYTES }>::default();
-        let _ = base_path_buf.append_slice(Environment::BASE_PATH);
-        let _ = base_path_buf.append_slice(bun_paths::SEP_STR.as_bytes());
-        let base_path: &[u8] = base_path_buf.const_slice();
+        // No heap: this can run in a signal handler.
+        let mut base_path = bun_paths::StackPath::<1024>::new();
+        let _ = base_path.set(Environment::BASE_PATH);
+        let _ = base_path.push_trailing_sep();
+        let base_path: &[u8] = &base_path;
         {
             if let Some(sl) = source_location {
                 if sl.file_name.starts_with(base_path) {

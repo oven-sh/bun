@@ -2097,9 +2097,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
-    /// A class decorator can replace the class, so the statement after the
-    /// class assigns its name. The dev server exports a name that is assigned
-    /// again through a getter.
+    /// The rebind after a decorated class is an assignment, so the dev server exports the name through a getter.
     pub(crate) fn record_decorated_class(&mut self, class_ref: Ref) {
         if self.options.features.hot_module_reloading {
             self.record_assignment(class_ref);

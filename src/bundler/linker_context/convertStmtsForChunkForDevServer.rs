@@ -24,24 +24,7 @@ use crate::linker_context_mod::{LinkerContext, StmtList, StmtListWhich};
 /// that the HMR runtime can decode. This encoding is low on JS objects and
 /// indentation.
 ///
-/// An ES module is two closures, so that the HMR runtime can link it the way
-/// the ECMAScript module link does. The outer closure declares the module: the
-/// import variables, every top-level binding, the functions, and the namespace
-/// object. It returns the body. The runtime calls the outer closure of every
-/// module of an import cycle and binds their imports before it calls any
-/// body, so a module that is read while it loads gives its namespace object
-/// and its functions, not `null`. `generateCodeForFileInChunkJS` moves the
-/// declarations out of the body.
-///
-/// `hmr.imports` holds the namespace objects if the imports were evaluated
-/// before this module, which is the case outside an import cycle. If not, it is
-/// empty, and the runtime binds each import through `hmr.updateImport`.
-///
-/// `hmr.reexports` lists the exports that are bindings of an import: the name,
-/// the index of the import, and the name in that module or `null` for its
-/// namespace object. The runtime defines these properties, so a re-export
-/// costs no function in the module text.
-///
+/// The closure declares the module and returns its body, so the runtime can link an import cycle before a body runs.
 /// 1 ┃ "module/esm": [ [
 ///   ┃   'module_1', 1, "add",
 ///   ┃   'module_2', 2, "mul", "div",
@@ -76,8 +59,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
     let mut esm_decls: bun_alloc::ArenaVec<'bump, ArrayBinding> = bun_alloc::ArenaVec::new_in(bump);
     let mut esm_callbacks: Vec<Expr> = Vec::new();
     let symbols = &c.graph.symbols;
-    // The namespace variable of each import, to its place in `hmr.imports`.
-    // `None` for an import that the barrel optimization left out.
+    // The place of each import in `hmr.imports`, or `None` if the barrel optimization left it out.
     let mut import_indices: HashMap<bun_ast::Ref, Option<u32>> = HashMap::default();
     let mut namespace_stmt: Option<Stmt> = None;
 
@@ -363,8 +345,7 @@ pub(crate) struct NamespaceStmts {
     pub reexports: Option<Stmt>,
 }
 
-/// The object of the `hmr.namespace = { ... }` or `var namespace = hmr.namespace = { ... }`
-/// statement of `ConvertESMExportsForHmr::finalize`.
+/// The object of the `[var namespace =] hmr.namespace = { ... }` statement of `ConvertESMExportsForHmr::finalize`.
 fn namespace_assignment(
     stmt: &Stmt,
     hmr_api_ref: bun_ast::Ref,
@@ -401,11 +382,7 @@ fn namespace_assignment(
     }
 }
 
-/// Moves the exports that are bindings of an import from the namespace object
-/// to the table of `hmr.reexports`. `ConvertESMExportsForHmr` gave each the
-/// import identifier as its value. An import that the barrel optimization left
-/// out is an empty object, so the property can stay a read of it. An import of
-/// a built-in module is not in `hmr.imports`: the property becomes a getter.
+/// Moves each export whose value is an import identifier to the `hmr.reexports` table, or makes it a getter (built-in).
 fn take_reexports(
     symbols: &bun_ast::symbol::Map,
     stmt: Stmt,

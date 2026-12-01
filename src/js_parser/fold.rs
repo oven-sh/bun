@@ -114,9 +114,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
-    /// The dev server moves the initializer of a top-level declaration out of
-    /// the module body, if nothing else writes the name. A `var` of the module
-    /// in a nested statement is another write.
+    /// Dev server: a module `var` in a nested statement counts as a write (see `ExportHoist::is_only_write`).
     fn record_nested_var_writes(&mut self, decls: &[G::Decl], mode: RelocateVarsMode) {
         if !self.options.features.hot_module_reloading {
             return;

@@ -8,39 +8,19 @@ use crate::p::P;
 use crate::parser::{ReactRefresh, Ref};
 use bun_ast::{self as js_ast, B, Binding, E, Expr, G, S, Stmt};
 
-/// Lowers the exports of an ES module for the dev server.
-///
-/// The linker prints the module as two closures (`convertStmtsForChunkForDevServer`).
-/// The outer one declares: it holds the hoisted functions, a `var` for every
-/// top-level binding, and `hmr.namespace = { ... }`. It returns the module body.
-/// The HMR runtime runs the outer closure of every module of an import cycle
-/// before any body, so the namespace object built here can only read what the
-/// outer closure has initialized:
-///
-/// - a function declaration, a class or a value that `can_be_moved()`: the property holds it.
-/// - a binding that is assigned again: a getter.
-/// - a binding of an import: the property holds the import identifier. The
-///   linker takes it out of the object and puts it in `hmr.reexports`, a table
-///   from which the runtime defines the property. So a re-export is no function.
-/// - any other local: the object has no property yet. The body adds it where
-///   it initializes the local: `x = namespace.x = value`.
-///
-/// `export * from` has no property. The runtime resolves it from the list of
-/// star imports of the module.
+/// Builds `hmr.namespace = { ... }` for the closure that declares a dev server module (`convertStmtsForChunkForDevServer`).
 pub(crate) struct ConvertESMExportsForHmr<'a> {
     pub last_part: &'a mut js_ast::Part,
     pub imports_seen: StringArrayHashMap<ImportRef>,
     pub exports: Vec<HmrExport>,
     pub stmts: Vec<Stmt>,
-    /// The local that holds the namespace object for the stores of the body.
-    /// `Ref::NONE` until a store needs it.
+    /// The local that holds the namespace object for the stores of the body, once one needs it.
     pub namespace_ref: Ref,
 }
 
 pub(crate) enum HmrExport {
     Property(G::Property),
-    /// A local that nothing assigns after its declaration. `finalize` finds
-    /// the declaration and decides between the value and a store in the body.
+    /// A local that nothing assigns after its declaration: a property, or a store in the body.
     Local {
         key: Expr,
         ref_: Ref,
@@ -200,9 +180,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 
                 match &st.value {
                     js_ast::StmtOrExpr::Expr(value) => {
-                        // `export default local` of a local that is assigned once
-                        // is that local, so the namespace can hold it as early as
-                        // the declaration allows.
                         if let js_ast::ExprData::EIdentifier(id) = value.data {
                             let symbol = &p.symbols[id.ref_.inner_index() as usize];
                             if symbol.kind != js_ast::symbol::Kind::Unbound
@@ -567,10 +544,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         ))
     }
 
-    /// Decides how each `HmrExport::Local` reaches the namespace, and adds the
-    /// stores to the body. Keep in sync with the hoist of
-    /// `generateCodeForFileInChunkJS`, which decides what the outer closure
-    /// initializes.
+    /// Sets the state of each `HmrExport::Local` and adds the stores. Keep in sync with `ExportHoist` in the linker.
     fn resolve_local_exports<'p, const TS: bool, const SCAN: bool>(
         &mut self,
         p: &mut P<'p, TS, SCAN>,
@@ -605,8 +579,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         }
 
         let mut found: Vec<Ref> = Vec::new();
-        // The outer closure takes the first initializer of a name, if it can be
-        // moved. It holds the functions too, and a `var` can have the name of one.
+        // Names that the declare closure initializes: the first movable initializer, and each function.
         let mut initialized: HashMap<Ref, ()> = HashMap::default();
         let stmts = core::mem::take(&mut self.stmts);
         for stmt in &stmts {
@@ -753,8 +726,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                                 ..Default::default()
                             },
                             LocalExport::Stored => continue,
-                            // A `var` that the visit pass moved out of a
-                            // nested statement, for example.
+                            // For example a `var` that the visit pass moved out of a nested statement.
                             LocalExport::Unknown => getter(p.arena, key, id, key.loc),
                         }
                     }
@@ -769,8 +741,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 bun_ast::Loc::EMPTY,
             );
 
-            // `hmr.namespace = ...`, or `var namespace = hmr.namespace = ...`
-            // if the body stores in it.
+            // `hmr.namespace = ...`, with `var namespace =` in front if the body stores in it.
             let assign = Expr::assign(
                 Expr::init(
                     E::Dot {
@@ -922,8 +893,7 @@ fn is_anonymous_definition(value: &Expr) -> bool {
     }
 }
 
-/// `get key() { return value }`: a live binding. It has no setter, as a
-/// namespace is read-only.
+/// `get key() { return value }`: a live binding.
 fn getter(arena: &bun_alloc::Arena, key: Expr, value: Expr, loc: bun_ast::Loc) -> G::Property {
     let body_stmts = arena.alloc_slice_copy(&[Stmt::alloc(S::Return { value: Some(value) }, loc)]);
     G::Property {

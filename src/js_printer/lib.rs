@@ -7046,8 +7046,7 @@ pub(crate) mod __gated_printer {
                 let mut had_any_stars = false;
                 for &star in ast.export_star_import_records {
                     let record = self.import_record(star as usize);
-                    // The runtime defines the names of each entry, so a module
-                    // that the barrel optimization left out has none.
+                    // The runtime defines names from this list, so not for a module the barrel optimization left out.
                     if record.path.is_disabled
                         || record.flags.contains(ImportRecordFlags::IS_UNUSED)
                     {
@@ -7066,8 +7065,7 @@ pub(crate) mod __gated_printer {
                 }
                 self.print(b"], ");
 
-                // Print the closure that declares the module. It returns the
-                // body, which is an async function if the module has a top-level await.
+                // Print the closure that declares the module and returns its body.
                 self.print_fn_args(
                     Some(func.open_parens_loc),
                     slice_of(func.args),
@@ -7087,8 +7085,7 @@ pub(crate) mod __gated_printer {
                     self.print_semicolon_if_needed();
                     self.print_indent();
                     self.print(b"return ");
-                    // In parentheses: V8 then compiles the body together with
-                    // this closure, and does not parse it a second time.
+                    // In parentheses, so that V8 compiles the body with this closure and does not parse it twice.
                     self.print_expr(body, Level::Assign, ExprFlag::none());
                     self.print_semicolon_after_statement();
                 } else {

@@ -89,9 +89,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 }
             }
 
-            // An ES module declares in the closure the runtime calls, and
-            // returns its body: see `convert_stmts_for_chunk_for_dev_server`.
-            // A lazy export prints as a CommonJS module.
+            // See `convert_stmts_for_chunk_for_dev_server`. A lazy export prints as a CommonJS module.
             let declares = ast.exports_kind == bun_ast::ExportsKind::Esm
                 && !ast.flags.contains(AstFlags::HAS_LAZY_EXPORT);
             debug_assert!(declares || namespace.assign.is_none());
@@ -656,8 +654,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     for i in 0..stmts.all_stmts.len() {
                         match hoist.hoist_stmt(stmts.all_stmts[i]) {
                             Hoisted::Inside(stmt) => {
-                                // `inner_stmts` aliases `stmts.all_stmts.items` which is not
-                                // resized in this loop; `end <= i < len`.
+                                // `inner_stmts` aliases `stmts.all_stmts`, not resized here; `end <= i < len`.
                                 inner_stmts.slice_mut()[end] = stmt;
                                 end += 1;
                             }
@@ -822,19 +819,13 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     )
 }
 
-/// Moves the top-level declarations of an ES module out of the closure that
-/// holds its body, so that code outside the closure can reach them before the
-/// body runs. Keep in sync with `needs_wrapper_ref` and
-/// `ConvertESMExportsForHmr::resolve_local_exports` in the parser.
+/// Moves top-level declarations out of the body closure. Keep in sync with `needs_wrapper_ref` and `resolve_local_exports`.
 struct ExportHoist<'a> {
     /// One `var` statement outside the closure declares these.
     decls: Vec<G::Decl>,
     arena: &'a Bump,
     symbols: &'a bun_ast::symbol::Map,
-    /// `Some` for the dev server: the names whose initializer was seen. There
-    /// the functions of the module are outside the closure too, and they run
-    /// before it. So an initializer moves out only if it is the one write of
-    /// its name: `var i = 0` twice, or `x = 5; var x = 0`, keep their order.
+    /// Dev server only: names with an initializer seen. An initializer moves out only if it is the one write of its name.
     initialized: Option<bun_collections::HashMap<Ref, ()>>,
 }
 
@@ -856,9 +847,7 @@ impl ExportHoist<'_> {
         Expr::init_identifier(ref_, loc)
     }
 
-    /// The pattern without the locals the linker bound to exports
-    /// (`const { a } = await import(…)`): assigning one would
-    /// overwrite the export.
+    /// The pattern without the locals the linker bound to exports (`const { a } = await import(…)`).
     fn without_bound_items(&self, binding: Binding) -> Binding {
         // The dev server binds no import to a local.
         if self.initialized.is_some() {
@@ -897,8 +886,7 @@ impl ExportHoist<'_> {
         )
     }
 
-    /// A function is outside the closure of the body, and a `var` can have
-    /// its name. The initializer of that `var` is then a second write.
+    /// A `var` with the name of a function declaration is a second write of that name.
     fn declare_functions(&mut self, stmts: &[Stmt]) {
         let Some(initialized) = &mut self.initialized else {
             return;
@@ -912,8 +900,7 @@ impl ExportHoist<'_> {
         }
     }
 
-    /// Whether the initializer of `binding` can leave the closure, if its
-    /// value can. Keep in sync with `ConvertESMExportsForHmr::resolve_local_exports`.
+    /// Whether the initializer of `binding` can leave the closure. Keep in sync with `resolve_local_exports`.
     fn is_only_write(&mut self, binding: Binding) -> bool {
         let Some(initialized) = &mut self.initialized else {
             return matches!(binding.data, B::B::BIdentifier(_));
@@ -945,10 +932,7 @@ impl ExportHoist<'_> {
         }
     }
 
-    /// Declares the names of `local` outside the closure. Returns the
-    /// assignments that stay in it, or an empty expression. A value that
-    /// `can_be_moved()` leaves with its name if `is_top_level`: a nested
-    /// statement does not always run.
+    /// Declares the names of `local` outside the closure, and returns the assignments that stay in it.
     fn hoist_local(&mut self, local: &S::Local, is_top_level: bool) -> Expr {
         let arena = self.arena;
         let mut value = Expr::EMPTY;
@@ -962,8 +946,7 @@ impl ExportHoist<'_> {
                         value: decl.value,
                     });
                 } else {
-                    // A pattern runs getters or the iterator, so it stays inside the wrapper
-                    // ie `var { append } = { append() {} }` => `var append; __esm(() => ({ append } = { append() {} }))`
+                    // A pattern stays inside: `var { a } = { a() {} }` => `var a; __esm(() => ({ a } = { a() {} }))`
                     let binding = Binding::to_expr(
                         &self.without_bound_items(decl.binding),
                         arena,
@@ -984,12 +967,7 @@ impl ExportHoist<'_> {
         value
     }
 
-    /// Declares outside the closure each `var` that a statement under `stmt`
-    /// declares for the whole module: the visit pass leaves a `var` where it
-    /// is if its parent has no block scope, and it puts the top-level
-    /// statements of a module with `using` in a `try`, as `var`s. A `let` or
-    /// `const` there is of a block that the module wrote. Only the dev server
-    /// needs this, as its functions are outside the closure of the body.
+    /// Dev server only: declares outside the closure each `var` under `stmt` (braceless `if`, the `try` of lowered `using`).
     fn hoist_nested_locals(&mut self, stmt: Stmt) -> Stmt {
         let arena = self.arena;
         match stmt.data {
@@ -1070,10 +1048,7 @@ impl ExportHoist<'_> {
     fn hoist_stmt(&mut self, stmt: Stmt) -> Hoisted {
         match stmt.data {
             StmtData::SLocal(local) => {
-                // "using" / "await using" declarations have disposal
-                // side-effects tied to the scope they appear in, so
-                // they must stay inside the closure rather than being
-                // hoisted to `var` + assignment.
+                // The disposal of a `using` declaration belongs to its scope, so it stays inside the closure.
                 if local.kind.is_using() {
                     return Hoisted::Inside(stmt);
                 }
@@ -1087,9 +1062,7 @@ impl ExportHoist<'_> {
             }
             StmtData::SFunction(_) => Hoisted::Outside(stmt),
             StmtData::SClass(mut class) => {
-                // `class` is `StoreRef<S::Class>` — an arena-owned pointer.
-                // `&mut class.class` (via DerefMut) yields a `&mut G::Class` into arena
-                // memory, so wrapping it in a StoreRef for `EClass` is sound.
+                // `class` is an arena-owned `StoreRef<S::Class>`, so a StoreRef to its `G::Class` is sound.
                 if class.class.can_be_moved() {
                     return Hoisted::Outside(stmt);
                 }

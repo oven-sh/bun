@@ -325,11 +325,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                         // convertStmt: strip `export`, then visitBindingToExport
                         // for each decl. AstBuilder only emits `B.Identifier`
                         // bindings with `kind != .import` and
-                        // `has_been_assigned_to == false`, so the `.Local` arm
-                        // of visitRefToExport applies. The namespace object
-                        // holds a value that `can_be_moved()`, as the closure
-                        // around the body initializes it. The body adds any
-                        // other one after its declaration.
+                        // `has_been_assigned_to == false`, so the `.Local` arm of visitRefToExport applies.
                         st.is_export = false;
                         hmr_stmts.push(*stmt);
                         for i in 0..st.decls.len_u32() as usize {

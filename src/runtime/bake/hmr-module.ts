@@ -38,8 +38,7 @@ let refreshRuntime: any;
 let lazyDynamicImportWithOptions: null | Function = null;
 
 const enum State {
-  /** The loader is in the imports of an ES module, or a CommonJS module runs. The module is
-   * on the stack of the load, so a module that imports it closes an import cycle. */
+  /** On the stack of a load: the loader is in the imports of an ES module, or a CommonJS module runs. */
   Pending,
   Stale,
   Loaded,
@@ -113,9 +112,7 @@ export class HMRModule {
   state: State = State.Pending;
   /** The ESM namespace object that importers read. `null` if not yet initialized. */
   exports: any = null;
-  /** The namespace object that the load function of an ES module assigned last. It is `exports`
-   * from then on if the module has no earlier evaluation. If it has one, importers read that
-   * one until the body completes. */
+  /** The namespace object of the evaluation that runs. It becomes `exports` at the latest when the body completes. */
   namespace: any = null;
   /** The body of an ES module whose load function ran. `null` once the body starts. */
   execute: (() => Promise<void> | void) | null = null;
@@ -126,18 +123,14 @@ export class HMRModule {
    *  should throw the same error */
   failure: unknown = null;
   /** Two purposes:
-   * 1. HMRModule[] - The modules that an ES module imports. indexOf is used to go from HMRModule -> updater function
-   * 2. any[] - The namespace objects of those modules, while the load function runs. It reads them.
-   *    Empty if `link` calls the load function: then `updateImport` binds the imports.
+   * 1. HMRModule[] - List of parsed imports. indexOf is used to go from HMRModule -> updater function
+   * 2. any[] - List of module namespace objects. Read by the ESM module's load function. Empty if `link` calls it.
    * Unused for CJS
    */
   imports: HMRModule[] | any[] | null = null;
-  /** Assigned by the load function of an ES module that binds an import: one function
-   * for each import, which takes the namespace object. */
+  /** Assigned by the load function of an ES module: for each import, a function that binds its namespace object. */
   updateImport: ((exports: any) => void)[] | null = null;
-  /** Assigned by the load function of an ES module that exports a binding of an import. Three
-   * entries for each: the name, the index of the import, and the name in that module or `null`
-   * for its namespace object. */
+  /** Assigned by the load function. For each export of an import: name, import index, imported name or `null` (namespace). */
   reexports: (string | number | null)[] | null = null;
   /** When calling `import.meta.hot.dispose` */
   onDispose: HotDisposeFunction[] | null = null;
@@ -488,12 +481,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
   }
 }
 
-/**
- * Calls the load function of an ES module. It declares what the module holds before its body
- * runs: the variables of the imports, the hoisted functions, and the namespace object. It
- * gives back the body. `values` are the namespace objects of `imports`, or nothing if the
- * caller binds the imports through `updateImport`.
- */
+/** Calls the load function, which declares the module and gives back its body. `values` is empty if the caller binds the imports. */
 function instantiate(mod: HMRModule, unloaded: UnloadedESM, imports: HMRModule[], values: any[]) {
   mod.namespace = mod.updateImport = null;
   mod.imports = values;
@@ -522,13 +510,7 @@ function defineReexports(namespace: any, reexports: (string | number | null)[], 
   }
 }
 
-/**
- * Instantiates each ES module that `root` reaches through its imports and that waits for its
- * evaluation, then binds the imports of each. The loader calls this when a module imports one
- * that still loads: an import cycle. A body in the cycle that runs first then reads the
- * namespace object and the functions of the modules that run after it, as it does in an
- * ECMAScript module graph and in the output of `bun build`.
- */
+/** For an import cycle: instantiates each ES module that `root` reaches and that did not run, then binds their imports. */
 function link(root: HMRModule) {
   const linked: HMRModule[] = [];
   const queue = [root];
@@ -659,19 +641,11 @@ function unlink(root: HMRModule) {
 function noBody() {}
 const noValues: any[] = [];
 
-/**
- * Implements `export * from`: defines each name that the star imports of `mod` give and that
- * its namespace object does not have. The names of an ES module come from the export lists of
- * the registry, so this works before that module runs. The names of a CommonJS module exist
- * once it ran. A getter keeps the binding live. `default` is not such a name, as in
- * ECMAScript and in `__reExport` of `bun build`.
- */
+/** Implements `export * from` with getters. The names of a CommonJS module exist once it ran. `default` is not forwarded. */
 function defineStarExports(mod: HMRModule, unloaded: UnloadedESM) {
   const { namespace } = mod;
   const stars = unloaded[ESMProps.stars];
-  // What the module exports itself, and what an earlier call defined. The body adds some
-  // of its exports later, so the export list gives the names. A later star import replaces
-  // the name of an earlier one, like the object spread that this function replaced.
+  // Own exports (the body adds some later) and names of an earlier call win. A later star import replaces an earlier one.
   const kept = new Set(unloaded[ESMProps.exports]);
   for (const name of Object.keys(namespace)) kept.add(name);
   const define = (name: string, get: () => any) => {
@@ -684,8 +658,7 @@ function defineStarExports(mod: HMRModule, unloaded: UnloadedESM) {
     const unloadedStar = unloadedModuleRegistry[star];
     let names: StarNames["names"] | undefined;
     if (Array.isArray(unloadedStar)) {
-      // The getter reads the module that declares the name, not the one that forwards it.
-      // Two modules that `export *` each other would make getters that call each other.
+      // Read the module that declares the name: getters of two modules that `export *` each other would recurse.
       const resolved = resolveStarNames(star, [mod.id], memo);
       names = resolved.names;
       for (const [name, ownerId] of names) {
@@ -717,16 +690,11 @@ interface StarNames {
   names: Map<string, Id>;
   /** A module on the way is not an ES module: its names exist only after it runs. */
   sawDynamic: boolean;
-  /** A circle through a module other than the root cut the walk short, so the result
-   * depends on the path and `memo` does not keep it. */
+  /** A circle through a module other than the root cut the walk short: `memo` does not keep the result. */
   cut: boolean;
 }
 
-/**
- * Maps each name that the ES module `id` provides to the module that declares it. An own name
- * wins over a star import, and a later star import wins over an earlier one. `stack` holds the
- * modules whose star imports are being resolved, so a circle of `export *` stops where it closes.
- */
+/** Maps each name that ES module `id` provides to the module that declares it. `stack` stops a circle of `export *`. */
 function resolveStarNames(id: Id, stack: Id[], memo: Map<Id, StarNames>): StarNames {
   const cached = memo.get(id);
   if (cached) return cached;

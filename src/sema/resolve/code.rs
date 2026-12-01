@@ -201,7 +201,7 @@ pub(super) struct CodeState<'h> {
     aot_package_directories: Memo<&'h [u8], Option<&'h [u8]>>,
     /// `package_module_type` of the files of a directory.
     package_module_types: Memo<&'h [u8], DeclaredModuleType>,
-    required_files: bun_threading::Guarded<FxHashMap<&'h [u8], &'h [u8]>>,
+    required_files: bun_threading::Guarded<FxHashSet<(&'h [u8], &'h [u8])>>,
     files_found_with_side_effects: bun_threading::Guarded<FxHashSet<&'h [u8]>>,
     configs: ConfigCaches<'h>,
 }
@@ -245,15 +245,15 @@ impl<'h> Resolver<'h> {
     #[cfg(test)]
     fn file_required_in_place_of(&self, path: &[u8]) -> Option<&'h [u8]> {
         let required_files = self.code_state().required_files.lock();
-        required_files.get(path).copied()
+        let found = required_files.iter().filter(|it| it.0 == path);
+        found.map(|it| it.1).min()
     }
 
     pub fn files_required_in_place_of_others(&self) -> Vec<(&'h [u8], &'h [u8])> {
         let required_files = self.code_state().required_files.lock();
-        let entries = required_files.iter();
-        entries
-            .map(|(&imported, &required)| (imported, required))
-            .collect()
+        let mut files: Vec<_> = required_files.iter().copied().collect();
+        files.shared_sort_unstable();
+        files
     }
 
     pub fn is_found_with_side_effects(&self, path: &[u8]) -> bool {

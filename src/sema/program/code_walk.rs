@@ -429,6 +429,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
         if let Some(&index) = state.index_of.get(&lookup_key) {
             let known = &mut state.files[index as usize].target;
             known.host_module = known.host_module.or(target.host_module);
+            known.has_loader_attribute |= target.has_loader_attribute;
             return index;
         }
         let index = state.files.len() as u32;
@@ -2090,10 +2091,37 @@ fn find_files_required_in_place_of_others<'r>(
         if is_of_program[required as usize]
             && state.files[index as usize].target.key.path == imported
         {
-            replacements.insert(index, required);
+            replacements.entry(index).or_insert(required);
         }
     }
     replacements
+}
+
+fn find_first_loads<'r>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    state: &WalkState<'_, 'r>,
+) -> Vec<Option<CodeTarget<'r>>> {
+    let mut first_loads: Vec<Option<CodeTarget<'r>>> = vec![None; state.files.len()];
+    let mut to_visit = VecDeque::new();
+    for entry_point in context.entry_points() {
+        let key = context.canonical_key(entry_point.key);
+        if let Some(&index) = state.index_of.get(&key)
+            && first_loads[index as usize].is_none()
+        {
+            first_loads[index as usize] = Some(entry_point);
+            to_visit.push_back(index);
+        }
+    }
+    while let Some(index) = to_visit.pop_front() {
+        let file = &state.files[index as usize];
+        for (&loaded, &target) in file.targets.iter().zip(file.code_targets()) {
+            if loaded != NOT_LOADED && first_loads[loaded as usize].is_none() {
+                first_loads[loaded as usize] = Some(target);
+                to_visit.push_back(loaded);
+            }
+        }
+    }
+    first_loads
 }
 
 fn import_what_is_required<'r>(
@@ -2104,7 +2132,15 @@ fn import_what_is_required<'r>(
     if replacements.is_empty() {
         return;
     }
-    let target_of = |file: u32| state.files[file as usize].target;
+    let first_loads = find_first_loads(context, state);
+    let target_of = |file: u32| {
+        let found = state.files[file as usize].target;
+        CodeTarget {
+            key: found.key,
+            host_module: found.host_module,
+            ..first_loads[file as usize].unwrap_or(found)
+        }
+    };
     let replacements: FxHashMap<u32, (u32, CodeTarget<'r>)> = (replacements.into_iter())
         .map(|(imported, required)| (imported, (required, target_of(required))))
         .collect();

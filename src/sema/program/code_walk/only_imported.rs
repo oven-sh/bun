@@ -622,7 +622,7 @@ fn find_requires_of_unknown_names<'f>(
             }
         }
     }
-    found.sort_by_key(|it| (!it.attributes.is_empty(), it.requirer));
+    found.shared_sort_by_key(|it| (!it.attributes.is_empty(), it.requirer));
     found
 }
 

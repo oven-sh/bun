@@ -100,7 +100,7 @@ impl<'h> Resolver<'h> {
                 if let Some(required) = required.filter(|required| *required != path) {
                     let (imported, required) = (self.keep(&path), self.keep(&required));
                     let mut required_files = self.code_state().required_files.lock();
-                    required_files.entry(imported).or_insert(required);
+                    required_files.insert((imported, required));
                 }
                 return CodeResolution::File(self.code_file(&path, None));
             }

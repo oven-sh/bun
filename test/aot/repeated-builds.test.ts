@@ -41,6 +41,8 @@ const programs: { path: string; builds: number; flags?: string[]; absent?: strin
   // Which files are found first depends on the threads: the two that require unknown names, and the four that they may load.
   twoFilesRequire,
   { ...twoFilesRequire, flags: [buildFlags.obfuscate] },
+  // Which load of a file is found first depends on the threads, and which of two packages that share a file.
+  { path: "repeated-builds/packages-with-main-and-module/main.mjs", builds: 3 },
   // Programs large enough that the flow analysis spreads them over its lanes, too large for a slow build and for Windows. Each says how many builds it needs.
   ...readdirSync(join(import.meta.dir, "repeated-builds"))
     .filter(name => name.endsWith(".txt") && !isSlowBun && !isWindows)

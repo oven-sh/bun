@@ -74,22 +74,34 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
+/* The sooner of the sweep and the staggered-connect deadlines, or -1. */
+static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
+    long long next = loop->data.sweep_next_tick_ns;
+    long long connect = loop->data.connect_next_tick_ns;
+    if (connect >= 0 && (next < 0 || connect < next)) next = connect;
+    return next;
+}
+
 long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
-    if (loop->data.sweep_next_tick_ns < 0) {
+    long long next = us_internal_next_tick_ns(loop);
+    if (next < 0) {
         return -1;
     }
-    /* Its own reading, deliberately: this bounds the poll so the sweep is not
+    /* Its own reading, deliberately: this bounds the poll so neither deadline is
      * starved, and a caller's older reading would round the deadline up. */
-    long long diff = loop->data.sweep_next_tick_ns - (long long) us_internal_monotonic_ns();
+    long long diff = next - (long long) us_internal_monotonic_ns();
     return diff > 0 ? diff : 0;
 }
 
 void us_internal_sweep_if_due(struct us_loop_t *loop) {
-    if (loop->data.sweep_next_tick_ns < 0) {
+    if (us_internal_next_tick_ns(loop) < 0) {
         return;
     }
     long long now = (long long) us_internal_monotonic_ns();
-    if (now < loop->data.sweep_next_tick_ns) {
+    if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
+        us_internal_connect_sweep(loop);
+    }
+    if (loop->data.sweep_next_tick_ns < 0 || now < loop->data.sweep_next_tick_ns) {
         return;
     }
     /* Re-arm first: a timeout handler may unlink the last socket and disarm. */
@@ -97,11 +109,17 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
     us_internal_timer_sweep(loop);
 }
 
+void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns) {
+    long long cur = loop->data.connect_next_tick_ns;
+    if (cur < 0 || ns < cur) loop->data.connect_next_tick_ns = ns;
+}
+
 /* -1 if the wakeup async cannot be created; nothing is left allocated in loop->data. */
 int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct us_loop_t *loop),
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     // We allocate with calloc, so we only need to initialize the specific fields in use.
     loop->data.sweep_next_tick_ns = -1;
+    loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
     loop->data.recv_buf = us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
     loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
@@ -457,7 +475,7 @@ void us_internal_loop_post(struct us_loop_t *loop) {
     loop->data.post_cb(loop);
 }
 
-/* Bound `timeout` by the socket-timeout sweep deadline (NULL == forever). */
+/* Bound `timeout` by the sweep and staggered-connect deadlines (NULL == forever). */
 static const struct timespec *us_internal_clamp_to_sweep(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
     long long ns = us_internal_sweep_timeout_ns(loop);
     if (ns < 0) {

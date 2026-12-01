@@ -188,6 +188,11 @@ test("--trim-without suggests a name that it takes", async () => {
   });
 });
 
+// size_is_rounded_to_tenths in src/aot/report/build_rows/tests.rs holds the build to the same two sizes.
+test("the expected size rounds a half up, as the build does", () => {
+  expect([78_549_999, 78_550_000].map(megabytes)).toEqual(["78.5", "78.6"]);
+});
+
 (canTrim ? describe.concurrent : describe.skip)("--trim", () => {
   test("--trim-without rejects an unknown feature name", async () => {
     const built = await run(

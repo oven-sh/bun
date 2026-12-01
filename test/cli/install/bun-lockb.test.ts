@@ -702,6 +702,24 @@ async function run(cwd: string, ...args: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+// Older versions wrote them. Without them, saving a file that did not change would change it.
+it.each([
+  [">=1.2.3 <4.5.6", 14, (string: string) => ({ overrides: { a: string, b: string } })],
+  [">=2.3.4 <5.6.7", 14, (string: string) => ({ workspaces: { packages: [], catalog: { a: string, b: string } } })],
+  // The last string. A u64 of zero ends the buffers.
+  ["repeated.patch", 14 + 8, (string: string) => ({ patchedDependencies: { "a@1.0.0": string, "b@1.0.0": string } })],
+])("has a zero for each byte of a string that is repeated: %s", async (string, zeros, fields) => {
+  using dir = tempDir("lockb-repeated-string", {
+    "package.json": JSON.stringify({ name: "p", dependencies: { library: "file:./library" }, ...fields(string) }),
+    "library/package.json": JSON.stringify({ name: "library", version: "1.0.0" }),
+    "repeated.patch": "unused",
+    "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+  });
+  expect(await run(String(dir), "install")).toMatchObject({ exitCode: 0 });
+  const lockb = readFileSync(join(String(dir), "bun.lockb"), "latin1");
+  expect(lockb.split(string)[1].search(/[^\0]/)).toBe(zeros);
+});
+
 // Older versions wrote backslashes on Windows, and hashed them.
 it("the hash covers a backslash in the row of a folder until the file is saved", async () => {
   const packageJson = (postinstall: string) =>

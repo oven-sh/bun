@@ -10,7 +10,7 @@ use core::mem::{self, MaybeUninit};
 use core::net::{IpAddr, Ipv4Addr};
 
 use bun_core::ip_address::{self, IpText};
-use bun_core::{String as BunString, ZStr, strings};
+use bun_core::{CStrRef, String as BunString, strings};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{CommonString, JSGlobalObject, JSString, JSValue, JsError, JsResult, StringJsc};
@@ -516,13 +516,6 @@ impl SocketAddress {
         self._addr.as_sin6().map(|s| s.flowinfo)
     }
 
-    pub(crate) fn socklen(&self) -> inet::socklen_t {
-        match self._addr.family() {
-            AF::INET => mem::size_of::<inet::sockaddr_in>() as inet::socklen_t,
-            AF::INET6 => mem::size_of::<inet::sockaddr_in6>() as inet::socklen_t,
-        }
-    }
-
     pub(crate) fn to_json(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         // `jsc.JSObject.create` requires a `PojoFields` impl, so use a local
         // struct.
@@ -555,7 +548,7 @@ impl SocketAddress {
             port: JSValue::js_number(f64::from(self.port())),
             flowlabel: JSValue::js_number(f64::from(self.get_flowlabel())),
         };
-        Ok(bun_jsc::JSObject::create(&pojo, global)?.to_js())
+        bun_jsc::JSObject::create(&pojo, global)
     }
 }
 
@@ -639,10 +632,10 @@ impl AF {
         }
     }
 
-    pub(crate) fn upper(self) -> &'static ZStr {
+    pub(crate) fn upper(self) -> &'static str {
         match self {
-            AF::INET => bun_core::zstr!("IPv4"),
-            AF::INET6 => bun_core::zstr!("IPv6"),
+            AF::INET => "IPv4",
+            AF::INET6 => "IPv6",
         }
     }
 }
@@ -795,21 +788,17 @@ const _: () = {
     assert!(mem::offset_of!(sockaddr_in, port) == mem::offset_of!(sockaddr_in6, port));
 };
 
-/// Fills `out` with `host`:`port` when `host` is numeric (inet_aton shorthand and `%zone` included) and returns 1, or 0 when it is a name — the one parse behind uSockets' connect paths, so a literal never reaches the resolver; `host` must be NUL-terminated and `out` writable.
+/// Fills `out` with `host`:`port` when `host` is numeric (inet_aton shorthand and `%zone` included) and returns 1, or 0 when it is a name — the one parse behind uSockets' connect paths, so a literal never reaches the resolver.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__parseIpAddress(
-    host: *const core::ffi::c_char,
+pub(crate) extern "C" fn Bun__parseIpAddress(
+    host: Option<CStrRef<'_>>,
     port: u16,
     out: Option<&mut MaybeUninit<bun_sys::posix::sockaddr_storage>>,
 ) -> c_int {
-    if host.is_null() {
-        return 0;
-    }
-    let Some(out) = out else {
+    let (Some(host), Some(out)) = (host, out) else {
         return 0;
     };
-    // SAFETY: caller contract — `host` is a NUL-terminated C string.
-    let bytes = unsafe { core::ffi::CStr::from_ptr(host) }.to_bytes();
+    let bytes = host.to_cstr().to_bytes();
     let Some(ip) = bun_core::ip_address::to_ip_address(bytes) else {
         return 0;
     };
@@ -867,7 +856,7 @@ pub(crate) mod inet {
     use bun_sys::windows::ws2_32 as ws2;
     pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
     pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
-    pub(crate) use ws2::{AF_INET, AF_INET6, socklen_t};
+    pub(crate) use ws2::{AF_INET, AF_INET6};
 }
 
 #[cfg(not(windows))]
@@ -877,5 +866,4 @@ pub(crate) mod inet {
     pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
     pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
     pub(crate) use bun_sys::posix::AF::{INET as AF_INET, INET6 as AF_INET6};
-    pub(crate) use libc::socklen_t;
 }

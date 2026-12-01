@@ -1,6 +1,5 @@
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::collections::VecDeque;
 use std::sync::LazyLock;
@@ -14,14 +13,15 @@ use bun_collections::linear_fifo::{DynamicBuffer, StaticBuffer};
 use bun_collections::{
     ArrayHashMap, HashMap, HiveArrayFallback, LinearFifo, StringArrayHashMap, index_sort,
 };
-use bun_core::ZBox;
 use bun_core::{Global, Output};
+use bun_core::{SensitiveCString, ZBox};
 use bun_core::{ZStr, strings};
 use bun_dotenv as dot_env;
 use bun_event_loop::{self, EventLoopHandle};
 use bun_http as http;
 use bun_ini as ini;
 use bun_paths::{DELIMITER, Path, without_trailing_sep};
+use bun_ptr::Unique;
 use bun_semver as Semver;
 use bun_sys::{self, Fd};
 use bun_threading::{ThreadPool, UnboundedQueue, thread_pool};
@@ -248,8 +248,7 @@ pub use self::progress_strings::ProgressStrings;
 pub use self::patch_package::PatchCommitResult;
 
 pub use self::run_tasks::{
-    flush_dependency_queue, flush_network_queue, generate_network_task_for_tarball,
-    get_network_task, schedule_tasks,
+    flush_dependency_queue, flush_network_queue, generate_network_task_for_tarball, schedule_tasks,
 };
 
 pub use self::update_package_json_and_install::{
@@ -268,7 +267,7 @@ pub(crate) type TaskDependencyQueue =
 
 type PreallocatedTaskStore = HiveArrayFallback<Task::Task, 64>;
 type PreallocatedNetworkTasks = HiveArrayFallback<NetworkTask, 128>;
-type ResolveTaskQueue = UnboundedQueue<Task::Task /* , .next */>;
+type ResolveTaskQueue = UnboundedQueue<Unique<Task::Task>>;
 
 type RepositoryMap = HashMap<Task::Id, Fd /* , IdentityContext<Task::Id>, 80 */>;
 /// Git-commit task id -> the SHA it resolved, for the waiters that re-enter.
@@ -284,10 +283,10 @@ pub(crate) type FolderResolutionMap = HashMap<FolderResolutionKey, FolderResolut
 pub(crate) type NpmAliasMap =
     HashMap<PackageNameHash, Box<[u8]> /* , IdentityContext<u64>, 80 */>;
 
-type NetworkQueue = LinearFifo<*mut NetworkTask, StaticBuffer<*mut NetworkTask, 32>>;
+type NetworkQueue = LinearFifo<Unique<NetworkTask>, StaticBuffer<Unique<NetworkTask>, 32>>;
 
-pub type PatchTaskQueue = UnboundedQueue<PatchTask /* , .next */>;
-pub type AsyncNetworkTaskQueue = UnboundedQueue<NetworkTask /* , .next */>;
+pub type PatchTaskQueue = UnboundedQueue<Box<PatchTask>>;
+pub type AsyncNetworkTaskQueue = UnboundedQueue<Unique<NetworkTask>>;
 
 pub(crate) type SuccessFn = fn(&mut PackageManager, DependencyID, PackageID);
 
@@ -547,7 +546,7 @@ pub struct PackageManager {
     pub(crate) git_repositories: RepositoryMap,
     pub(crate) git_commits: GitCommitMap,
     /// Git tasks queued by `enqueue_git_task` and not yet started.
-    pub(crate) git_tasks: VecDeque<NonNull<Task::Task>>,
+    pub(crate) git_tasks: VecDeque<Unique<Task::Task>>,
     /// Git tasks whose `git_runner::GitSubprocess` is alive.
     pub(crate) running_git_tasks: AtomicU32,
     /// Set by the first git task.
@@ -970,10 +969,9 @@ mod holder {
         std::sync::OnceLock::new();
 
     /// Process-lifetime storage for `http::http_thread::InitOpts.ca` C-strings
-    /// (never freed). The HTTP thread
-    /// reads these asynchronously after `init()` returns, so they must outlive
-    /// the local that builds them.
-    pub(super) static CA: std::sync::OnceLock<Vec<bun_core::ZBox>> = std::sync::OnceLock::new();
+    /// (never freed).
+    pub(super) static CA: std::sync::OnceLock<Vec<bun_core::SensitiveCString>> =
+        std::sync::OnceLock::new();
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1976,7 +1974,6 @@ fn find_workspace_root_above<'a>(
                 names,
                 &json_source,
                 prop.loc,
-                None,
                 Package::WorkspaceMap::MissingWorkspace::Skip,
             );
             drop(log);
@@ -2431,21 +2428,17 @@ pub fn init(
         subcommand,
         root_package_json_name_at_time_of_init,
     );
-    // The per-field placement above fully initialized the singleton; the
-    // `&mut PackageManager` validity invariant now holds.
-    {
-        // SAFETY: singleton fully initialized; main thread, no workers yet.
-        let manager = unsafe { &mut *manager_ptr };
-        // So that uSockets timers / lifecycle subprocess waiters can find the mini event loop on tick.
-        let event_loop = manager.event_loop;
-        event_loop.set_as_parent_of(event_loop.r#loop());
-    }
+    // SAFETY: just allocated, fully initialized and never freed. Below, only calls that never
+    // return reach it through `get()`.
+    let manager = unsafe { &mut *manager_ptr };
+    // So that uSockets timers / lifecycle subprocess waiters can find the mini event loop on tick.
+    let event_loop = manager.event_loop;
+    event_loop.set_as_parent_of(event_loop.r#loop());
     {
         // make sure folder packages can find the root package without creating a new one
         let normalized =
             bun_paths::Path::join(&[root_package_json_path.as_bytes()]).into_portable();
-        // SAFETY: singleton fully initialized; main thread, no workers yet.
-        unsafe { &mut *manager_ptr }.folders.put(
+        manager.folders.put(
             FolderResolutionKey::new(FolderResolutionKind::Folder, &normalized),
             FolderResolutionEntry {
                 abs_path: normalized.as_bytes().into(),
@@ -2455,8 +2448,6 @@ pub fn init(
     }
 
     {
-        // SAFETY: as above; scoped reborrow for the options/manifest-cache block.
-        let manager = unsafe { &mut *manager_ptr };
         // `options.load` applies BUN_CONFIG_MAX_HTTP_REQUESTS on top of this default.
         http::async_http::MAX_SIMULTANEOUS_REQUESTS.store(
             if env.has_http_proxy() {
@@ -2509,26 +2500,7 @@ pub fn init(
         }
     }
 
-    // Singleton fully initialized; main thread, no workers yet. Wrapped once as
-    // `ParentRef` so the two read-only `options` projections below go through
-    // safe `Deref` instead of per-site raw deref. Safe `From<NonNull>`
-    // construction — `manager_ptr` is the live singleton address.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        NonNull::new(manager_ptr).expect("manager singleton non-null"),
-    );
-    let mut ca: Vec<ZBox> = Vec::new();
-    {
-        let options = &mgr_ref.options;
-        if !options.ca.is_empty() {
-            ca = Vec::with_capacity(options.ca.len());
-            debug_assert_eq!(ca.capacity(), options.ca.len());
-            for s in options.ca.iter() {
-                ca.push(ZBox::from_bytes(s));
-            }
-        }
-    }
-
-    let abs_ca_file_name = ZBox::from_bytes(mgr_ref.options.ca_file_name);
+    let abs_ca_file_name = ZBox::from_bytes(manager.options.ca_file_name);
     // The path is still relative if joining it to its directory did not fit in a path buffer.
     if !abs_ca_file_name.is_empty() && !bun_paths::is_absolute(abs_ca_file_name.as_bytes()) {
         Output::err(
@@ -2539,18 +2511,9 @@ pub fn init(
         Global::crash();
     }
 
-    // `InitOpts.ca: Vec<*const c_void>` (erased `[*:0]const u8`). The HTTP
-    // thread reads these asynchronously after `init` returns, so park the
-    // owning `ZBox`es in `holder::CA` for process lifetime (never freed)
-    // and project the pointers from there.
-    let ca_ptrs: Vec<*const c_void> = if ca.is_empty() {
-        Vec::new()
-    } else {
-        let _ = holder::CA.set(ca);
-        holder::CA
-            .get()
-            .map(|v| v.iter().map(|z| z.as_ptr().cast::<c_void>()).collect())
-            .unwrap_or_default()
+    let ca: &'static [SensitiveCString] = match &*manager.options.ca {
+        [] => &[],
+        ca => holder::CA.get_or_init(|| ca.iter().map(|s| SensitiveCString::new(s)).collect()),
     };
     // `InitOpts.abs_ca_file_name: &'static ZStr` — process-lifetime config
     // string. Park it in
@@ -2563,13 +2526,13 @@ pub fn init(
         holder::ABS_CA_FILE_NAME.get_or_init(|| abs_ca_file_name)
     };
     http::http_thread::init(&http::http_thread::InitOpts {
-        ca: ca_ptrs,
+        ca,
         abs_ca_file_name: abs_ca_file_name_static,
         on_init_error: http_thread_on_init_error,
         ..Default::default()
     });
 
-    let timestamp_for_manifest_cache_control: u32 = 'brk: {
+    manager.timestamp_for_manifest_cache_control = 'brk: {
         if cfg!(debug_assertions) {
             if let Some(cache_control) = env.get(b"BUN_CONFIG_MANIFEST_CACHE_CONTROL_TIMESTAMP") {
                 // env-var bytes are not guaranteed UTF-8; parse on bytes directly
@@ -2582,10 +2545,6 @@ pub fn init(
         (u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32 // @truncate
     };
 
-    // SAFETY: fully initialized and never freed. `init()` gets here once per process, so this is
-    // the only `&'static mut`.
-    let manager = unsafe { &mut *manager_ptr };
-    manager.timestamp_for_manifest_cache_control = timestamp_for_manifest_cache_control;
     Ok((manager, original_cwd_clone))
 }
 

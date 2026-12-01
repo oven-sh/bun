@@ -259,18 +259,6 @@ impl<T: VersionInt> VersionType<T> {
         }
     }
 
-    pub fn count<B>(&self, buf: &[u8], builder: &mut B)
-    where
-        B: crate::StringBuilder,
-    {
-        if self.tag.has_pre() && !self.tag.pre.is_inline() {
-            builder.count(self.tag.pre.slice(buf));
-        }
-        if self.tag.has_build() && !self.tag.build.is_inline() {
-            builder.count(self.tag.build.slice(buf));
-        }
-    }
-
     pub fn append<B>(&self, buf: &[u8], builder: &mut B) -> Self
     where
         B: crate::StringBuilder,

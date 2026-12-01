@@ -82,6 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
+import { reportPressure, watchPressure } from "./ci-pressure.ts";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -962,7 +963,7 @@ function createLimit(concurrency: number): Limit {
 
 async function runTests(downloaded: Promise<string> | undefined, printed: Promise<void> | void): Promise<TestResult[]> {
   assertExpectedPlatform();
-  const reportPressure = watchPressure();
+  watchPressure(runnerStartedAt);
 
   const parallelism = options.parallel ? availableParallelism() : 1;
   const parallelSafeCap = isMacOS ? 4 : Infinity;
@@ -3028,54 +3029,6 @@ async function startCiRemapServer(execPath: string, installsEnded: Promise<void>
   }
 }
 
-/**
- * Samples /proc/pressure and returns a function that prints when the shard stalled on the disk or on memory. Each pair is the
- * share of the last ten seconds in which some task stalled, and in which all runnable tasks did.
- */
-function watchPressure(): () => void {
-  if (!isCI || !isLinux) return () => {};
-  const stalls: string[] = [];
-  const sharesOf = (resource: string) =>
-    Array.from(readFileSync(`/proc/pressure/${resource}`, "utf8").matchAll(/ avg10=([\d.]+)/g), ([, share]) =>
-      Number(share),
-    );
-  // Sectors of 512 bytes that whole disks have read and written since the machine started.
-  const sectors = () => {
-    const counts = { read: 0, written: 0 };
-    const disks = / (?:nvme\d+n\d+|(?:s|v|xv)d[a-z]+) \d+ \d+ (\d+) \d+ \d+ \d+ (\d+) /g;
-    for (const [, read, written] of readFileSync("/proc/diskstats", "utf8").matchAll(disks)) {
-      counts.read += Number(read);
-      counts.written += Number(written);
-    }
-    return counts;
-  };
-  let before: ReturnType<typeof sectors> | undefined;
-  const timer = setInterval(() => {
-    try {
-      const now = sectors();
-      before ??= now;
-      // Per second, over the two seconds since the last look.
-      const [read, written] = [now.read - before.read, now.written - before.written].map(n => Math.round(n / 4096));
-      before = now;
-      const [disk, memory] = [sharesOf("io"), sharesOf("memory")];
-      if (!(disk[0]! >= 40 || memory[0]! >= 10)) return;
-      const meminfo = readFileSync("/proc/meminfo", "utf8");
-      const megabytes = (name: string) =>
-        Math.round(Number(new RegExp(`^${name}: +(\\d+)`, "m").exec(meminfo)?.[1]) / 1024);
-      stalls.push(
-        `${Math.round((Date.now() - runnerStartedAt) / 1000)} s: disk ${disk.join(" | ")}% at ${read} MB/s read, ${written} written, memory ${memory.join(" | ")}%; MB dirty ${megabytes("Dirty")}, writeback ${megabytes("Writeback")}, cached ${megabytes("Cached")}, available ${megabytes("MemAvailable")}`,
-      );
-    } catch {
-      clearInterval(timer);
-    }
-  }, 2000);
-  timer.unref();
-  return () => {
-    clearInterval(timer);
-    startGroup("Disk and memory pressure", () => console.log(stalls.join("\n") || "none"));
-  };
-}
-
 function isJavaScript(path: string): boolean {
   return /\.(c|m)?(j|t)sx?$/.test(basename(path));
 }
@@ -3936,6 +3889,8 @@ function isAlwaysFailure(error: string | undefined): boolean {
 function onExit(signal: NodeJS.Signals): void {
   const label = `${getAnsi("red")}Received ${signal}, exiting...${getAnsi("reset")}`;
   startGroup(label, () => {
+    // First: the agent kills this process 10 seconds after its SIGTERM, and the command below may take 30.
+    reportPressure();
     markBuildkiteStepReported();
     process.exit(getExitCode("cancel"));
   });

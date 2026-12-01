@@ -7,9 +7,9 @@ Two modes:
 - `tart`: for Apple Silicon hosts with memory to spare. The host runs only
   `buildkite-agent` and [Tart](https://tart.run); every test job runs in a
   fresh macOS guest cloned from a baked image and deleted afterwards.
-- `bare`: for Intel hosts (Tart cannot virtualize macOS on Intel) and small
-  Apple Silicon hosts. The bun toolchain and `scripts/agent.ts` service run
-  on the host itself.
+- `bare`: for Intel hosts (Tart cannot virtualize macOS on Intel). The bun
+  toolchain and `scripts/agent.ts` service run on the host itself. A small
+  Apple Silicon host can run this mode too, but it gets no test step (below).
 
 Agents tag themselves `os=darwin arch=... release=<macOS major> release-tier=...`
 and `.buildkite/ci.ts` selects on those. In tart mode `release` is the

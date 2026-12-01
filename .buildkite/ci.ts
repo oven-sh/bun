@@ -483,11 +483,12 @@ function getTestAgent(platform: Platform): Agent {
   const { os, arch, profile, tier } = platform;
 
   if (os === "darwin") {
-    // `release-tier` is emitted by scripts/agent.ts based on the box's macOS
-    // major version. arm64 splits into `latest` (current macOS) + `previous`
-    // (anything older). x64 is NOT tier-targeted — single entry, any Intel
-    // box — because the tier split bottlenecked the smaller pool and Intel
-    // can't run latest anyway.
+    // `release-tier` follows the macOS major version: of the guests for a
+    // tart agent (scripts/darwin-ci/lib/agent.ts), of the box for a bare one
+    // (scripts/agent.ts). arm64 splits into `latest` (current macOS) +
+    // `previous` (anything older). x64 is NOT tier-targeted — single entry,
+    // any Intel box — because the tier split bottlenecked the smaller pool
+    // and Intel can't run latest anyway.
     // A bare arm64 agent has System Integrity Protection on. There Gatekeeper
     // assesses each new executable before its first start, one at a time:
     // 2 to 4 seconds for a copy of Bun. The guests of the tart agents

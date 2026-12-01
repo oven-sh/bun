@@ -647,11 +647,22 @@ impl RunCommand {
                     match err {
                         win::Win32Error::ALREADY_EXISTS => {
                             // As in the POSIX EEXIST branch: a rebuilt bun is a different file.
+                            //
+                            // Resolve the entry to its target before comparing file
+                            // identity. The entry is not always a hard link: it is a
+                            // symlink whenever the image is one (e.g. a winget
+                            // `Links\bun.exe`), and `O_NOFOLLOW`
+                            // (`FILE_OPEN_REPARSE_POINT`) would then stat the link
+                            // itself, never match the image, and send us down the
+                            // delete-and-recreate path below for a link that is
+                            // already correct. In a nested `bun run` the entry is the
+                            // running executable, so deleting it leaves the process
+                            // with no `self_exe_path()` to spawn and the run dies.
                             let keep = image_stat.as_ref().is_none_or(|image| {
                                 bun_sys::openat_windows(
                                     bun_sys::Fd::cwd(),
                                     &link_path,
-                                    bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
+                                    bun_sys::O::RDONLY,
                                     0,
                                 )
                                 .map(bun_sys::File::from_fd)

@@ -1492,10 +1492,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.relation_too_complex |= entry & COMPLEXITY_OVERFLOW != 0;
             return entry & SUCCEEDED != 0;
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0 && !is_trial {
             let (key, _) = self.relation_key(source, target, relation, state, false);
             if let Some(&(under, is_related)) = self.relations_cut_short.get(&key)
@@ -3114,10 +3111,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.take_shared_variances(sym, variances);
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0
             && let Some((under, known)) = self.variances_cut_short.get(&sym)
             && *under == outermost

@@ -894,6 +894,8 @@ impl<'s> Program<'s> {
             last_enter: EnterOutcome::Entered,
             resolution_start: 0,
             eager: Vec::new(),
+            early_parameters: Vec::new(),
+            cut_parameters: 0,
             loop_values: Vec::new(),
             unmarked_rejections: 0,
             non_circular_returns: Vec::new(),
@@ -1995,11 +1997,11 @@ pub struct Checker<'p, 's> {
     /// true if `limits` changed. While the mapper is active, no path to the limit is taken twice
     /// (`activeTypeMappersCaches`). The next caller hits the limit itself. An entry stored while no mapper was active has
     /// the number 0 and serves every caller until the end of the file.
-    instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, bool)>,
+    instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, Option<u64>)>,
     /// The same for `mapped_constraint`: tsgo assigns `constraintType` at any depth, and each level of `Partial<Partial<..>>`
     /// requests that of the next one twice. If `limits` changed, the number is that of the outermost activation, and
     /// otherwise 0.
-    mapped_constraints_up_to_a_limit: FxHashMap<(FileId, TypeNodeId, MapperId), (u32, TypeId)>,
+    mapped_constraints_up_to_a_limit: FxHashMap<(FileId, TypeNodeId, MapperId), (u32, TypeId, u64)>,
     /// The same for the results of `check_type_related_to` and of `variances_of` during which `cuts` changed.
     relations_cut_short: FxHashMap<relate::Key, (u64, bool)>,
     /// `enumRelation`, keyed by the source and target symbols.
@@ -2412,6 +2414,10 @@ pub struct Checker<'p, 's> {
     /// there, or not yet. A cycle through such a point may be an artifact of this resolver, so the
     /// result is unresolved rather than an error.
     eager: Vec<usize>,
+    /// The entries of `eager` that represent the type of a parameter, read before TypeScript requests it.
+    early_parameters: Vec<usize>,
+    /// How many parameters of the list being computed reached a limit early.
+    cut_parameters: u32,
     /// The entries of `eager` that represent the value assigned on the back edge of a loop in
     /// progress. TypeScript requests that value there as well. See `is_cycle_of_initializers`.
     loop_values: Vec<usize>,
@@ -4259,6 +4265,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call when a result that was cut short has been read. Records the same marks as recomputing
     /// it would, so that results computed from it are recorded in turn.
     fn cut_short_again(&mut self) {
+        if !self.is_comparing_for_query && !self.early_parameters.is_empty() {
+            self.note_gave_up();
+            return self.mark_tainted_by_limit();
+        }
         self.times_cut_short.set(self.times_cut_short.get() + 1);
         // Every other cut discards the task.
         if self.is_comparing_for_query {
@@ -4563,8 +4573,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.eager.is_empty() && self.instantiation_count >= 5_000_000 {
                 self.ran_out_of_stack.set(true);
             }
-            self.note_limit();
-            self.mark_tainted_from(0);
+            self.mark_tainted_by_limit();
             return false;
         };
         // Past the limit of 5,000,000, every further instantiation in the statement reports the same error.
@@ -4757,6 +4766,47 @@ impl<'p, 's> Checker<'p, 's> {
     fn mark_tainted_from(&mut self, from: usize) {
         self.taints += 1;
         self.mark_tainted_by_pattern_from(from);
+    }
+
+    /// A limit was hit where nothing can be reported. A caller that needs the type of a parameter requests it again
+    /// where TypeScript does, so what's below an early read of one doesn't depend on the limit.
+    pub(super) fn mark_tainted_by_limit(&mut self) {
+        self.note_limit();
+        let Some(&from) = self.early_parameters.last() else {
+            return self.mark_tainted_from(0);
+        };
+        let outer = std::mem::replace(&mut self.lowest_taint, usize::MAX);
+        self.mark_tainted_from(from);
+        self.lowest_taint = outer.min(from + 1);
+    }
+
+    fn begin_early_parameter(&mut self) -> (u64, u64, usize) {
+        self.eager.push(self.stack.len());
+        self.early_parameters.push(self.stack.len());
+        let outer = std::mem::replace(&mut self.lowest_taint, usize::MAX);
+        (self.limits, self.limit_at, outer)
+    }
+
+    fn end_early_parameter(&mut self, (limits, limit_at, outer): (u64, u64, usize)) {
+        self.eager.pop();
+        self.early_parameters.pop();
+        if self.limits != limits && self.lowest_taint > self.stack.len() {
+            (self.limits, self.limit_at) = (limits, limit_at);
+            self.cut_parameters += 1;
+        }
+        self.lowest_taint = self.lowest_taint.min(outer);
+    }
+
+    /// Identifies the outermost query in progress, or the outermost of the innermost early read of a parameter's type.
+    /// What was cut short under it is valid until it ends.
+    pub(super) fn serial_of_outermost(&self) -> u64 {
+        let early = self
+            .early_parameters
+            .last()
+            .and_then(|&at| self.frames.get(at));
+        early
+            .or(self.frames.first())
+            .map_or(0, |frame| frame.serial)
     }
 
     /// `mark_tainted_from` for the case where an identifier declared in a pattern in
@@ -5060,6 +5110,12 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 16 != 0 && !self.is_behind_barrier(entry.from as usize) {
             return None;
         }
+        // A limit that an early read of a parameter's type hit isn't one for other callers.
+        let has_limit = entry.event_bits & 2 != 0 && !matches!(entry.from, 0 | u32::MAX);
+        let early = self.early_parameters.last().copied();
+        if has_limit && early.is_none_or(|at| at < entry.from as usize) {
+            return None;
+        }
         // The same test as in `enter`.
         if entry.from == u32::MAX
             && (self.inference_contexts.is_empty() || !self.is_innermost_tainted())
@@ -5070,8 +5126,11 @@ impl<'p, 's> Checker<'p, 's> {
             self.rejected_at = self.work;
         }
         // The counters that guard the other memo tables change if they changed then.
+        let is_early_limit =
+            has_limit && early == Some(entry.from as usize) && entry.event_bits & 5 == 0;
         match (entry.from, entry.event_bits & 4) {
             (u32::MAX, _) => {}
+            _ if is_early_limit => self.mark_tainted_by_limit(),
             (from, 0) => self.mark_tainted_from(from as usize),
             (from, _) => self.taint_from(from as usize),
         }
@@ -5081,7 +5140,7 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 32 != 0 {
             self.note_members_in_place();
         }
-        if entry.event_bits & 2 != 0 {
+        if entry.event_bits & 2 != 0 && !is_early_limit {
             self.note_limit();
         }
         if entry.event_bits & 64 != 0 {

@@ -185,7 +185,7 @@ struct WalkState<'s, 'r> {
     has_exported_requires: bool,
     importers_of_requires: ImportersOfRequires,
     has_exported_file_changers: bool,
-    names_looked_up: NamesLookedUp,
+    names_looked_up: NamesLookedUp<'r>,
     unfinished: Vec<u32>,
     askers_of_data_files: Vec<u32>,
     askers_of_other_files: Vec<u32>,
@@ -2073,7 +2073,7 @@ fn erase_sites_nothing_asked_for(state: &mut WalkState<'_, '_>) {
 fn find_files_required_in_place_of_others<'r>(
     context: &CodeLoadContext<'_, '_, 'r>,
     state: &WalkState<'_, 'r>,
-) -> FxHashMap<u32, u32> {
+) -> FxHashMap<&'r [u8], u32> {
     let index_of = |path: &[u8]| {
         let path = to_path(path, context.is_case_sensitive);
         let key = LoadKey {
@@ -2084,14 +2084,9 @@ fn find_files_required_in_place_of_others<'r>(
     };
     let mut replacements = FxHashMap::default();
     let is_of_program = find_files_of_program(context, state);
-    for (imported, required) in context.resolver.files_required_in_place_of_others() {
-        let Some((index, required)) = index_of(imported).zip(index_of(required)) else {
-            continue;
-        };
-        if is_of_program[required as usize]
-            && state.files[index as usize].target.key.path == imported
-        {
-            replacements.entry(index).or_insert(required);
+    for required in context.resolver.files_required_in_place_of_others() {
+        if let Some(index) = index_of(required).filter(|&it| is_of_program[it as usize]) {
+            replacements.insert(required, index);
         }
     }
     replacements
@@ -2141,8 +2136,8 @@ fn import_what_is_required<'r>(
             ..first_loads[file as usize].unwrap_or(found)
         }
     };
-    let replacements: FxHashMap<u32, (u32, CodeTarget<'r>)> = (replacements.into_iter())
-        .map(|(imported, required)| (imported, (required, target_of(required))))
+    let replacements: FxHashMap<&[u8], (u32, CodeTarget<'r>)> = (replacements.into_iter())
+        .map(|(path, required)| (path, (required, target_of(required))))
         .collect();
     let shares = state.files.chunks_mut(FILES_OF_ONE_SHARE);
     let shares: Vec<Guarded<&mut [WalkedFile<'_, 'r>]>> = shares.map(Guarded::new).collect();
@@ -2152,11 +2147,14 @@ fn import_what_is_required<'r>(
                 continue;
             };
             for (loaded, target) in file.targets.iter_mut().zip(&mut parsed.code.targets) {
-                if let Some(&(required, required_target)) = replacements.get(loaded) {
+                let replacement = (target.required).and_then(|it| replacements.get(it));
+                let replacement = replacement.filter(|_| *loaded != NOT_LOADED);
+                if let Some(&(required, required_target)) = replacement {
                     *loaded = required;
                     *target = CodeTarget {
                         increases_depth: target.increases_depth,
                         is_name_followed: target.is_name_followed,
+                        required: None,
                         ..required_target
                     };
                 }

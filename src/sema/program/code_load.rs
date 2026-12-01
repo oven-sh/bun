@@ -324,6 +324,7 @@ pub(super) struct LoadKey<'r> {
 pub(super) struct CodeTarget<'r> {
     pub(super) key: LoadKey<'r>,
     pub(super) host_module: Option<HostModuleId>,
+    pub(super) required: Option<&'r [u8]>,
     pub(super) increases_depth: bool,
     pub(super) has_loader_attribute: bool,
     pub(super) is_linked_by_bundler: bool,
@@ -339,6 +340,7 @@ impl<'r> CodeTarget<'r> {
         CodeTarget {
             key: LoadKey { path, loader },
             host_module: None,
+            required: None,
             increases_depth: false,
             has_loader_attribute: false,
             is_linked_by_bundler: false,

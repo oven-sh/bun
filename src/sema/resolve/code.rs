@@ -137,6 +137,7 @@ pub enum ExternalKind {
 pub struct CodeFile<'h> {
     pub path: &'h [u8],
     pub host_module: Option<HostModuleId>,
+    pub required: Option<&'h [u8]>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -201,7 +202,7 @@ pub(super) struct CodeState<'h> {
     aot_package_directories: Memo<&'h [u8], Option<&'h [u8]>>,
     /// `package_module_type` of the files of a directory.
     package_module_types: Memo<&'h [u8], DeclaredModuleType>,
-    required_files: bun_threading::Guarded<FxHashSet<(&'h [u8], &'h [u8])>>,
+    required_files: bun_threading::Guarded<FxHashSet<&'h [u8]>>,
     files_found_with_side_effects: bun_threading::Guarded<FxHashSet<&'h [u8]>>,
     configs: ConfigCaches<'h>,
 }
@@ -242,18 +243,9 @@ impl<'h> Resolver<'h> {
             .expect("the code question needs `Resolver::for_compile`")
     }
 
-    #[cfg(test)]
-    fn file_required_in_place_of(&self, path: &[u8]) -> Option<&'h [u8]> {
+    pub fn files_required_in_place_of_others(&self) -> Vec<&'h [u8]> {
         let required_files = self.code_state().required_files.lock();
-        let found = required_files.iter().filter(|it| it.0 == path);
-        found.map(|it| it.1).min()
-    }
-
-    pub fn files_required_in_place_of_others(&self) -> Vec<(&'h [u8], &'h [u8])> {
-        let required_files = self.code_state().required_files.lock();
-        let mut files: Vec<_> = required_files.iter().copied().collect();
-        files.shared_sort_unstable();
-        files
+        required_files.iter().copied().collect()
     }
 
     pub fn is_found_with_side_effects(&self, path: &[u8]) -> bool {

@@ -1065,6 +1065,7 @@ pub(super) fn add_both_module_forms<'r>(
                 let file = CodeFile {
                     path,
                     host_module: None,
+                    required: None,
                 };
                 let requirer_path = state.files[requirer as usize].target.key.path;
                 context.note_file_required_by_unknown_name(requirer_path, file);

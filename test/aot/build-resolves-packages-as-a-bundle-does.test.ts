@@ -46,6 +46,36 @@ console.log(which(), required());`,
     },
     prints: "main main\n",
   },
+  // A build without `aot` gives both imports the "main" of one of the packages. `bun main.ts` gives each its own.
+  'two packages with one file in "module", and something requires both': {
+    files: {
+      "main.ts": `import "./imports.mjs";`,
+      "imports.mjs": `import { name as one } from "one";
+import { name as two } from "two";
+import { required } from "./required.cjs";
+console.log(one, two, (await import("two")).name, ...required());`,
+      "required.cjs": `exports.required = () => [require("one").name, require("two").name];`,
+      "node_modules/one/package.json": `{ "name": "one", "version": "1.0.0", "main": "./main.js", "module": "../shared.mjs" }`,
+      "node_modules/one/main.js": `exports.name = "one";`,
+      "node_modules/two/package.json": `{ "name": "two", "version": "1.0.0", "main": "./main.js", "module": "../shared.mjs" }`,
+      "node_modules/two/main.js": `exports.name = "two";`,
+      "node_modules/shared.mjs": `export const name = "shared";`,
+    },
+    differs: { stdout: "one two two one two\n" },
+  },
+  // The path of a file is that file. A build without `aot` gives the import of the package the same file.
+  'an import of a package, and an import of the file in its "module"': {
+    files: {
+      "main.ts": `import "./imports.mjs";`,
+      "imports.mjs": `import { which } from "both";
+import { which as whichFile } from "./node_modules/both/lib/esm/main.js";
+import { required } from "./required.cjs";
+console.log(which(), whichFile(), required());`,
+      "required.cjs": `exports.required = () => require("both").which();`,
+      ...both,
+    },
+    differs: { stdout: "main module main\n" },
+  },
   'a package with "module" alone, and one with "main" alone': {
     files: {
       "main.ts": `import { a } from "only-module";

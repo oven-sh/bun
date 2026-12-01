@@ -266,7 +266,8 @@ impl Model {
         let tagged = usize::from(tagged) % (LITERAL_CONTEXTS * LITERAL_SYMBOLS);
         self.literal_counts.as_flattened_mut()[tagged] += 1;
         self.literal_totals[tagged / LITERAL_SYMBOLS] += 1;
-        self.any_literals[tagged % LITERAL_SYMBOLS] += 8;
+        let any = &mut self.any_literals[tagged % LITERAL_SYMBOLS];
+        *any = any.saturating_add(8);
     }
 
     #[inline(always)]
@@ -342,7 +343,7 @@ impl Model {
         }
         for (prior, count) in self.literal_priors.iter_mut().zip(&mut self.any_literals) {
             *prior = ((u32::from(*prior) * u32::from(scale)) >> 16) as u16;
-            *count -= (*count + 3) >> 2 & faded;
+            *count -= count.saturating_add(3) >> 2 & faded;
         }
         self.new_literals = 0;
         self.literals_due = (total as usize / 32).clamp(24, 512);

@@ -1012,6 +1012,28 @@ pub mod bv2_impl {
                     specifier: &[u8],
                     kind: ImportKind,
                 ) -> Option<bun_resolver::Result<'b>> {
+                    self.resolve_from(arena, source_file, b"..", specifier, kind)
+                }
+
+                /// `resolve` for a specifier that `dir` resolves, not a file in it.
+                pub(crate) fn resolve_in_dir<'b>(
+                    &self,
+                    arena: &'b bun_alloc::Arena,
+                    dir: &[u8],
+                    specifier: &[u8],
+                    kind: ImportKind,
+                ) -> Option<bun_resolver::Result<'b>> {
+                    self.resolve_from(arena, dir, b".", specifier, kind)
+                }
+
+                fn resolve_from<'b>(
+                    &self,
+                    arena: &'b bun_alloc::Arena,
+                    from: &[u8],
+                    to_dir: &[u8],
+                    specifier: &[u8],
+                    kind: ImportKind,
+                ) -> Option<bun_resolver::Result<'b>> {
                     if self.map.is_empty() {
                         return None;
                     }
@@ -1027,12 +1049,12 @@ pub mod bv2_impl {
                         return None;
                     }
                     // A key keeps the root it was written with: `/a` on Windows, `C:/a` on POSIX.
-                    let base = match bun_paths::portable::is_absolute(source_file) {
+                    let base = match bun_paths::portable::is_absolute(from) {
                         true => b"",
                         false => bun_resolver::fs::FileSystem::get().top_level_dir(),
                     };
                     let specifier = bun_resolver::path_of_specifier(specifier, kind);
-                    let parts = [base, source_file, b"..", &specifier];
+                    let parts = [base, from, to_dir, &specifier];
                     let mut joined = bun_paths::Path::resolve(&parts);
                     joined.copy_trailing_sep_from(&specifier);
                     let (key, _) = self.get_key_value(&joined)?;
@@ -2853,16 +2875,137 @@ pub mod bv2_impl {
             Ok(())
         }
 
+        /// esbuild's rule for `alias` and an entry point: one that names a file is that file, and any other one is a
+        /// specifier like that of an import.
+        fn aliased_entry_point(&self, entry_point: &[u8]) -> Option<&'a [u8]> {
+            let found = self.transpiler.options.alias?.find(entry_point)?;
+            if self
+                .file_map
+                .is_some_and(|files| files.contains(entry_point))
+            {
+                return None;
+            }
+            let top_level_dir = Fs::FileSystem::get().top_level_dir();
+            match is_file(&bun_paths::Path::resolve(&[top_level_dir, entry_point])) {
+                true => None,
+                false => Some(aliased_specifier(found, self.arena())),
+            }
+        }
+
+        /// What `alias` has for the record of an import. A record that a pass has resolved has another path.
+        #[inline(never)]
+        fn alias_match(
+            &self,
+            map: &'a bun_options_types::AliasMap,
+            loader: Loader,
+            source: &bun_ast::Source<'_>,
+            record: &ImportRecord<'a>,
+        ) -> Option<bun_options_types::AliasMatch<'a, 'a>> {
+            if record.path.text != record.original_path {
+                return None;
+            }
+            let found = map.find(record.path.text)?;
+            // In an HTML file a name is a relative URL first.
+            if loader == Loader::Html && self.names_file_beside(source, record) {
+                return None;
+            }
+            Some(found)
+        }
+
+        /// Puts the specifier that `alias` has for it in the record of an import.
+        #[inline(never)]
+        fn apply_alias(
+            &self,
+            map: &'a bun_options_types::AliasMap,
+            loader: Loader,
+            source: &bun_ast::Source<'_>,
+            target: options::Target,
+            record: &mut ImportRecord<'a>,
+        ) -> Aliased {
+            let Some(found) = self.alias_match(map, loader, source, record) else {
+                return Aliased::No;
+            };
+            record.path.text = aliased_specifier(found, self.arena());
+            let rewrite_jest_for_tests = self.transpiler.options.rewrite_jest_for_tests;
+            match target.is_bun() && import_bun_builtin(record, rewrite_jest_for_tests) {
+                true => Aliased::ToBunBuiltin,
+                false => Aliased::Yes,
+            }
+        }
+
+        /// The runtime resolves the import of a macro, and it has no `alias`.
+        #[cold]
+        #[inline(never)]
+        fn warn_of_macro_that_alias_matches(
+            &mut self,
+            map: &bun_options_types::AliasMap,
+            source: &bun_ast::Source<'_>,
+            target: options::Target,
+            record: &ImportRecord<'_>,
+        ) {
+            if record.path.namespace != bun_js_parser::Macro::NAMESPACE
+                || map.find(record.path.text).is_none()
+            {
+                return;
+            }
+            self.log_for_resolution_failures(source.path.text, target.bake_graph())
+                .add_range_warning_fmt(
+                    Some(source),
+                    record.range,
+                    format_args!(
+                        "\"{}\" matches an alias, but the import of a macro is not aliased",
+                        bstr::BStr::new(record.path.text)
+                    ),
+                );
+        }
+
+        /// Whether what an HTML file refers to is a file in its directory, on disk or in `files`.
+        fn names_file_beside(
+            &self,
+            source: &bun_ast::Source<'_>,
+            record: &ImportRecord<'_>,
+        ) -> bool {
+            let specifier = record.path.text;
+            // A `?query` or a `#fragment` is no part of the name of the file.
+            let name = match strings::index_of_any(specifier, b"?#") {
+                Some(suffix) if suffix > 0 => &specifier[..suffix],
+                _ => specifier,
+            };
+            [specifier, name].iter().any(|text| {
+                let in_memory = self.file_map.is_some_and(|files| {
+                    files
+                        .resolve(self.arena(), source.path.text, text, record.kind)
+                        .is_some()
+                });
+                let path = _resolver::path_of_specifier(text, record.kind);
+                in_memory
+                    || is_file(&bun_paths::Path::resolve(&[
+                        source.path.source_dir(),
+                        &path,
+                    ]))
+            })
+        }
+
         /// An entry point that no onResolve plugin resolves.
         fn enqueue_unmatched_entry_point(
             &mut self,
             entry_point: &[u8],
         ) -> Result<EntryPointModule, Error> {
+            let written = entry_point;
+            let aliased = self.aliased_entry_point(entry_point);
+            let entry_point = aliased.unwrap_or(entry_point);
+
             // Check FileMap first for in-memory entry points
             if let Some(file_map) = self.file_map {
-                if let Some(file_map_result) =
-                    file_map.resolve(self.arena(), b"", entry_point, ImportKind::EntryPointBuild)
-                {
+                let kind = ImportKind::EntryPointBuild;
+                let in_memory = match aliased {
+                    Some(_) => {
+                        let top_level_dir = Fs::FileSystem::get().top_level_dir();
+                        file_map.resolve_in_dir(self.arena(), top_level_dir, entry_point, kind)
+                    }
+                    None => file_map.resolve(self.arena(), b"", entry_point, kind),
+                };
+                if let Some(file_map_result) = in_memory {
                     let target = match file_map_result.path_const() {
                         Some(path) => self.target_of_entry_point(path),
                         None => self.transpiler.options.target,
@@ -2874,7 +3017,12 @@ pub mod bv2_impl {
             let dot_slash = OnceCell::new();
             let resolved = match self.transpiler.resolve_entry_point(entry_point, &dot_slash) {
                 Ok(r) => r,
-                Err(_) => return Ok(EntryPointModule::None),
+                Err(_) => {
+                    if aliased.is_some() {
+                        note_alias(self.transpiler.log_mut(), written, entry_point);
+                    }
+                    return Ok(EntryPointModule::None);
+                }
             };
 
             let target = match resolved.path_const() {
@@ -5583,6 +5731,130 @@ pub mod bv2_impl {
         pub(crate) plugin_answer: PluginAnswer<'r, 'a>,
     }
 
+    fn is_file(path: &bun_core::ZStr) -> bool {
+        matches!(
+            bun_sys::exists_at_type(bun_sys::Fd::cwd(), path),
+            Ok(bun_sys::ExistsAtType::File)
+        )
+    }
+
+    /// `--target=bun`: a record that names a builtin of Bun stays an import of it.
+    #[inline(always)]
+    fn import_bun_builtin(
+        import_record: &mut ImportRecord<'_>,
+        rewrite_jest_for_tests: bool,
+    ) -> bool {
+        if let Some(replacement) = bun_resolve_builtins::HardcodedModule::Alias::get(
+            import_record.path.text,
+            Target::Bun,
+            bun_resolve_builtins::HardcodedModule::Cfg {
+                rewrite_jest_for_tests,
+            },
+        ) {
+            // When bundling node builtins, remove the "node:" prefix.
+            // This supports special use cases where the bundle is put
+            // into a non-node module resolver that doesn't support
+            // node's prefix. https://github.com/oven-sh/bun/issues/18545
+            import_record.path.text = if replacement.node_builtin && !replacement.node_only_prefix {
+                &replacement.path.as_bytes()[5..]
+            } else {
+                replacement.path.as_bytes()
+            };
+            import_record.tag = replacement.tag;
+            import_record.source_index = Index::INVALID;
+            import_record
+                .flags
+                .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
+            return true;
+        }
+
+        if import_record.path.text.starts_with(b"bun:") {
+            if let Some(builtin) =
+                bun_resolve_builtins::HardcodedModule::Alias::bun_prefixed_builtin(
+                    import_record.path.text,
+                )
+            {
+                import_record.path = bun_paths::fs::Path::init(builtin);
+            }
+            import_record.source_index = Index::INVALID;
+            import_record
+                .flags
+                .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
+
+            // don't link bun
+            return true;
+        }
+        false
+    }
+
+    /// What `BundleV2::apply_alias` did with the record of an import.
+    enum Aliased {
+        No,
+        /// The resolver gets the new specifier, and it looks from the working directory.
+        Yes,
+        /// `--target=bun`: the record is an import of a builtin now.
+        ToBunBuiltin,
+    }
+
+    /// `Resolver::bust_dir_cache_from_specifier` for a specifier that the working directory resolves.
+    #[cold]
+    fn bust_dir_cache_of_alias(
+        resolver: &mut _resolver::Resolver<'_>,
+        specifier: &[u8],
+        kind: ImportKind,
+    ) -> bool {
+        if is_package_path(specifier) {
+            return false;
+        }
+        let path = _resolver::path_of_specifier(specifier, kind);
+        let from_working_directory =
+            bun_paths::Path::resolve(&[Fs::FileSystem::get().top_level_dir(), &path]);
+        resolver.bust_dir_cache_from_specifier(b"", &from_working_directory, kind)
+    }
+
+    /// ` (originally "x")` after the specifier that `alias` put in the place of `x`.
+    struct Originally<'a>(Option<&'a [u8]>);
+
+    impl core::fmt::Display for Originally<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self.0 {
+                Some(written) => write!(f, " (originally \"{}\")", bstr::BStr::new(written)),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Adds to the last message of `log` why the resolver looked for `substitution`, and from where.
+    fn note_alias(log: &mut bun_ast::Log, written: &[u8], substitution: &[u8]) {
+        let Some(message) = log.msgs.last_mut() else {
+            return;
+        };
+        let text = format!(
+            "\"alias\" replaced \"{}\" with \"{}\". An alias resolves from the current working directory",
+            bstr::BStr::new(written),
+            bstr::BStr::new(substitution),
+        );
+        let note = bun_ast::range_data(None, bun_ast::Range::NONE, text.into_bytes());
+        let mut notes = core::mem::take(&mut message.notes).into_vec();
+        notes.push(note);
+        message.notes = notes.into_boxed_slice();
+    }
+
+    /// The specifier that the resolver gets in place of the one `alias` matched.
+    fn aliased_specifier<'a>(
+        found: bun_options_types::AliasMatch<'a, '_>,
+        arena: &'a bun_alloc::Arena,
+    ) -> &'a [u8] {
+        if found.tail.is_empty() {
+            return found.substitution;
+        }
+        let text = arena.alloc_slice_fill_default(found.substitution.len() + found.tail.len());
+        let (substitution, tail) = text.split_at_mut(found.substitution.len());
+        substitution.copy_from_slice(found.substitution);
+        tail.copy_from_slice(found.tail);
+        text
+    }
+
     /// `only_records`: barrel un-deferral passes the ascending indices of the records
     /// it just un-deferred. A missing `source_index` does not mean a record is still
     /// unresolved (external, failed, or waiting for an onResolve plugin).
@@ -5645,6 +5917,13 @@ pub mod bv2_impl {
 
             let mut last_error: Option<Error> = None;
             let for_dev_server = self.dev_server.is_some();
+            let alias = self.transpiler.options.alias;
+            // Like esbuild: a substitution resolves from the working directory, whatever file imports it.
+            let resolve_dir = |aliased: bool| match aliased {
+                true => Fs::FileSystem::get().top_level_dir(),
+                false => source_dir,
+            };
+            let rewrite_jest_for_tests = self.transpiler.options.rewrite_jest_for_tests;
 
             'outer: for (i, import_record) in ctx.import_records.iter_mut().enumerate() {
                 if !only_selected_record(only_records, i) {
@@ -5664,6 +5943,14 @@ pub mod bv2_impl {
                 // Don't resolve pre-resolved imports
                 || import_record.source_index.is_valid()
                 {
+                    if let Some(map) = alias {
+                        self.warn_of_macro_that_alias_matches(
+                            map,
+                            source,
+                            ctx.target,
+                            import_record,
+                        );
+                    }
                     continue;
                 }
 
@@ -5706,52 +5993,24 @@ pub mod bv2_impl {
                     continue;
                 }
 
-                if ctx.target.is_bun() {
-                    if let Some(replacement) = bun_resolve_builtins::HardcodedModule::Alias::get(
-                        import_record.path.text,
-                        Target::Bun,
-                        bun_resolve_builtins::HardcodedModule::Cfg {
-                            rewrite_jest_for_tests: self.transpiler.options.rewrite_jest_for_tests,
-                        },
-                    ) {
-                        // When bundling node builtins, remove the "node:" prefix.
-                        // This supports special use cases where the bundle is put
-                        // into a non-node module resolver that doesn't support
-                        // node's prefix. https://github.com/oven-sh/bun/issues/18545
-                        import_record.path.text =
-                            if replacement.node_builtin && !replacement.node_only_prefix {
-                                &replacement.path.as_bytes()[5..]
-                            } else {
-                                replacement.path.as_bytes()
-                            };
-                        import_record.tag = replacement.tag;
-                        import_record.source_index = Index::INVALID;
-                        import_record
-                            .flags
-                            .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
-                        continue;
-                    }
-
-                    if import_record.path.text.starts_with(b"bun:") {
-                        if let Some(builtin) =
-                            bun_resolve_builtins::HardcodedModule::Alias::bun_prefixed_builtin(
-                                import_record.path.text,
-                            )
-                        {
-                            import_record.path = bun_paths::fs::Path::init(builtin);
-                        }
-                        import_record.source_index = Index::INVALID;
-                        import_record
-                            .flags
-                            .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
-
-                        // don't link bun
-                        continue;
-                    }
+                // A name that `alias` matches is no builtin of Bun: its substitution can be one, below.
+                if ctx.target.is_bun()
+                    && !alias.is_some_and(|map| {
+                        self.alias_match(map, loader, source, import_record)
+                            .is_some()
+                    })
+                    && import_bun_builtin(import_record, rewrite_jest_for_tests)
+                {
+                    continue;
                 }
 
                 // By default, we treat .sqlite files as external.
                 if import_record.loader == Some(Loader::Sqlite) {
+                    if let Some(map) = alias
+                        && let Some(found) = self.alias_match(map, loader, source, import_record)
+                    {
+                        import_record.path.text = aliased_specifier(found, heap);
+                    }
                     import_record
                         .flags
                         .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
@@ -5773,6 +6032,18 @@ pub mod bv2_impl {
                     &ctx.plugin_answer,
                 ) {
                     continue;
+                }
+
+                // The plugins saw the specifier as written, and the module that one of them named stands.
+                let mut aliased = false;
+                if let Some(map) = alias
+                    && !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
+                {
+                    match self.apply_alias(map, loader, source, ctx.target, import_record) {
+                        Aliased::No => {}
+                        Aliased::Yes => aliased = true,
+                        Aliased::ToBunBuiltin => continue,
+                    }
                 }
 
                 // `bake_graph` is the imported file's graph. Resolution failures are logged under the importer's graph.
@@ -5815,12 +6086,19 @@ pub mod bv2_impl {
                 if let Some(file_map) = self.file_map
                     && !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                 {
-                    if let Some(_file_map_result) = file_map.resolve(
-                        heap,
-                        source.path.text,
-                        import_record.path.text,
-                        import_record.kind,
-                    ) {
+                    let specifier = import_record.path.text;
+                    let in_memory = match aliased {
+                        true => file_map.resolve_in_dir(
+                            heap,
+                            resolve_dir(aliased),
+                            specifier,
+                            import_record.kind,
+                        ),
+                        false => {
+                            file_map.resolve(heap, source.path.text, specifier, import_record.kind)
+                        }
+                    };
+                    if let Some(_file_map_result) = in_memory {
                         let mut file_map_result = _file_map_result;
                         let mut path_primary = file_map_result.path_pair.primary;
                         let path_loader = Fs::Path::init(path_primary.text)
@@ -5926,7 +6204,7 @@ pub mod bv2_impl {
                             .transpiler_for_target(target)
                             .resolver
                             .resolve_with_framework(
-                                source_dir,
+                                resolve_dir(aliased),
                                 import_record.path.text,
                                 import_record.kind,
                             ),
@@ -5958,16 +6236,22 @@ pub mod bv2_impl {
                                             bstr::BStr::new(&source.path.text),
                                             bstr::BStr::new(&import_record.path.text)
                                         );
+                                        let kind = import_record.kind;
+                                        let specifier = import_record.path.text;
+                                        let resolver =
+                                            &mut self.transpiler_for_target(target).resolver;
                                         // Only re-query if we previously had something cached.
-                                        if self
-                                            .transpiler_for_target(target)
-                                            .resolver
-                                            .bust_dir_cache_from_specifier(
+                                        let busted = match aliased {
+                                            true => {
+                                                bust_dir_cache_of_alias(resolver, specifier, kind)
+                                            }
+                                            false => resolver.bust_dir_cache_from_specifier(
                                                 source.path.text,
-                                                import_record.path.text,
-                                                import_record.kind,
-                                            )
-                                        {
+                                                specifier,
+                                                kind,
+                                            ),
+                                        };
+                                        if busted {
                                             had_busted_dir_cache = true;
                                             continue 'inner;
                                         }
@@ -6006,6 +6290,13 @@ pub mod bv2_impl {
                                     && !self.transpiler.options.ignore_module_resolution_errors
                                 {
                                     last_error = Some(err.into());
+                                    let originally =
+                                        Originally(aliased.then_some(import_record.original_path));
+                                    // What the file has at the range of the message.
+                                    let written = match aliased {
+                                        true => import_record.original_path,
+                                        false => import_record.path.text,
+                                    };
                                     if is_package_path(import_record.path.text) {
                                         if ctx.target == Target::Browser
                                             && options::is_node_builtin(import_record.path.text)
@@ -6015,18 +6306,19 @@ pub mod bv2_impl {
                                                 Some(source),
                                                 import_record.range,
                                                 format_args!(
-                                                    "Browser build cannot {} Node.js builtin: \"{}\"{}",
+                                                    "Browser build cannot {} Node.js builtin: \"{}\"{}{}",
                                                     bstr::BStr::new(
                                                         import_record.kind.error_label()
                                                     ),
                                                     bstr::BStr::new(&import_record.path.text),
+                                                    originally,
                                                     if self.dev_server.is_none() {
                                                         ". To use Node.js builtins, set target to 'node' or 'bun'"
                                                     } else {
                                                         ""
                                                     },
                                                 ),
-                                                import_record.path.text,
+                                                written,
                                                 import_record.kind,
                                             );
                                         } else if !ctx.target.is_bun()
@@ -6038,18 +6330,19 @@ pub mod bv2_impl {
                                                 Some(source),
                                                 import_record.range,
                                                 format_args!(
-                                                    "Browser build cannot {} Bun builtin: \"{}\"{}",
+                                                    "Browser build cannot {} Bun builtin: \"{}\"{}{}",
                                                     bstr::BStr::new(
                                                         import_record.kind.error_label()
                                                     ),
                                                     bstr::BStr::new(&import_record.path.text),
+                                                    originally,
                                                     if self.dev_server.is_none() {
                                                         ". When bundling for Bun, set target to 'bun'"
                                                     } else {
                                                         ""
                                                     },
                                                 ),
-                                                import_record.path.text,
+                                                written,
                                                 import_record.kind,
                                             );
                                         } else {
@@ -6058,10 +6351,11 @@ pub mod bv2_impl {
                                                 Some(source),
                                                 import_record.range,
                                                 format_args!(
-                                                    "Could not resolve: \"{}\". Maybe you need to \"bun install\"?",
-                                                    bstr::BStr::new(&import_record.path.text)
+                                                    "Could not resolve: \"{}\"{}. Maybe you need to \"bun install\"?",
+                                                    bstr::BStr::new(&import_record.path.text),
+                                                    originally,
                                                 ),
-                                                import_record.path.text,
+                                                written,
                                                 import_record.kind,
                                             );
                                         }
@@ -6078,12 +6372,19 @@ pub mod bv2_impl {
                                             Some(source),
                                             import_record.range,
                                             format_args!(
-                                                "Could not resolve: \"{}\"",
-                                                bstr::BStr::new(specifier_to_use)
+                                                "Could not resolve: \"{}\"{}",
+                                                bstr::BStr::new(specifier_to_use),
+                                                originally,
                                             ),
-                                            specifier_to_use,
+                                            match aliased {
+                                                true => written,
+                                                false => specifier_to_use,
+                                            },
                                             import_record.kind,
                                         );
+                                    }
+                                    if aliased {
+                                        note_alias(log, written, import_record.path.text);
                                     }
                                 }
                             } else {
@@ -6103,6 +6404,14 @@ pub mod bv2_impl {
                                 if !ours || report {
                                     last_error = Some(err.into());
                                 }
+                                if ours && report && aliased {
+                                    let written = import_record.original_path;
+                                    note_alias(log, written, import_record.path.text);
+                                }
+                            }
+                            // Nothing is at the substitution: what the file has stays in the output.
+                            if aliased {
+                                import_record.path.text = import_record.original_path;
                             }
                             continue 'outer;
                         }
@@ -6128,6 +6437,13 @@ pub mod bv2_impl {
                         )
                     {
                         import_record.path = resolve_result.path_pair.primary;
+                    } else if aliased && import_record.kind == ImportKind::Stmt {
+                        // The linker does this for a specifier as written, when the import becomes a `require()`.
+                        import_record.path.text =
+                            crate::linker_context::scan_imports_and_exports::specifier_for_require(
+                                import_record.path.text,
+                                heap,
+                            );
                     }
                     import_record.flags.set(
                         bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,

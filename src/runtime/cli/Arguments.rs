@@ -814,6 +814,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "-e, --external <STR>...          Exclude module from transpilation (can use * wildcards). ex: -e react"
         ),
         parse_param!(
+            "--alias <STR>...                 Substitute a package name, or a prefix of one, when bundling. A relative value resolves from the current directory. ex: --alias react=preact/compat"
+        ),
+        parse_param!(
             "--allow-unresolved <STR>...      Allow unresolved dynamic import()/require() specifiers matching these glob patterns. Use '\\<empty\\>' for opaque specifiers. Default is '*' (allow all)."
         ),
         parse_param!(
@@ -1225,6 +1228,17 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
     if !unknown_long_flags.is_empty() {
         compile_options::reject_unknown_flags(cmd, &unknown_long_flags);
+        // esbuild's spelling. An unknown flag is skipped, and the build would go on with no alias.
+        if is_build
+            && let Some(flag) =
+                (unknown_long_flags.iter()).find(|flag| flag.name.starts_with(b"alias:"))
+        {
+            Output::err_generic(
+                "unknown flag --{}. Write it as --alias name=substitution",
+                format_args!("{}", BStr::new(flag.name)),
+            );
+            Global::exit(1);
+        }
     }
 
     if cmd == CommandTag::AutoCommand {
@@ -2485,6 +2499,46 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 }
 
+/// `--alias name=substitution`. `bun build` alone has the flag: what does not bundle does not read the map.
+fn parse_alias_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
+    let entries = args.options(b"--alias");
+    if entries.is_empty() {
+        return;
+    }
+    // The type checker and `--app` resolve by themselves, and `--no-bundle` resolves nothing.
+    let options = &ctx.bundler_options;
+    let unsupported = [
+        ("--no-bundle", options.transform_only),
+        ("--check", options.check),
+        ("--library", options.library),
+        ("--dts", options.dts),
+        ("--app", options.bake),
+    ];
+    if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
+        Output::err_generic("--alias cannot be used with {}", format_args!("{}", flag));
+        Global::exit(1);
+    }
+
+    let mut pairs: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some((name, substitution)) = strings::split_once_char(entry, b'=') else {
+            Output::err_generic(
+                "--alias expects name=substitution, received \"{}\"",
+                format_args!("{}", BStr::new(entry)),
+            );
+            Global::exit(1);
+        };
+        pairs.push((name.into(), substitution.into()));
+    }
+    match bun_options_types::AliasMap::new(pairs) {
+        Ok(map) => ctx.bundler_options.alias = map.map(|map| &*cli::cli_arena().alloc(map)),
+        Err(err) => {
+            Output::err_generic("{}", format_args!("{}", err));
+            Global::exit(1);
+        }
+    }
+}
+
 /// Cold path: `bun build` option-group parsing — bundler flags, `--app` (Bake),
 /// `--compile` / `CompileTarget`, sourcemap / format / minify, Windows executable
 /// metadata, etc. Split out of [`parse`] for the same reason as
@@ -2610,6 +2664,8 @@ fn parse_build_command_options(
     if !args.options(b"--external").is_empty() {
         opts.external = slice_to_owned(args.options(b"--external"));
     }
+
+    parse_alias_options(args, ctx);
 
     if args.flag(b"--reject-unresolved") && !args.options(b"--allow-unresolved").is_empty() {
         bun_core::pretty_errorln!(

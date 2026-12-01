@@ -1048,6 +1048,7 @@ impl JSBundleCompletionTask {
         if config.optimize_imports.count() > 0 {
             transpiler.options.optimize_imports = Some(&config.optimize_imports);
         }
+        transpiler.options.alias = config.alias.as_ref();
 
         if transpiler.options.compile_mode.is_executable() {
             // Emitting DCE annotations is nonsensical in --compile.

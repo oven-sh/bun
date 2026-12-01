@@ -156,6 +156,12 @@ fn set_framework(options: &mut BundleOptions<'_>) {
     options.framework = Some(Arc::new(framework));
 }
 
+fn set_alias(options: &mut BundleOptions<'_>) {
+    let pairs = [(Box::from(&b"a"[..]), Box::from(&b"./b.js"[..]))];
+    let map = bun_options_types::AliasMap::new(pairs).expect("valid");
+    options.alias = map.map(|map| &*Box::leak(Box::new(map)));
+}
+
 fn set_root_and_compile_name(options: &mut BundleOptions<'_>) {
     options.root_dir = Box::from(&b"src"[..]);
     options.compile_entry_point_name = Box::from(&b"app"[..]);
@@ -188,7 +194,7 @@ fn default_options_convert() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn unsupported_values_report_argument() {
-    let cases: [(Configure, &str); 22] = [
+    let cases: [(Configure, &str); 23] = [
         (
             |o| o.banner = Cow::Borrowed(b"let a;"),
             "--banner with code",
@@ -226,6 +232,7 @@ fn unsupported_values_report_argument() {
             |o| o.react_compiler_parse_test_pragmas = true,
             "reactCompilerParseTestPragmas",
         ),
+        (set_alias, "--alias"),
         (set_framework, "a development server"),
         (|o| o.hot_module_reloading = true, "a development server"),
         (

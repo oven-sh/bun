@@ -42,7 +42,10 @@ impl From<ScanImportsAndExportsError> for crate::linker_context_mod::LinkError {
 }
 
 /// Unlike `import`, `require()` does not read `\` as `/` everywhere the bundle may run.
-fn specifier_for_require<'a>(specifier: &'a [u8], arena: &'a bun_alloc::Arena) -> &'a [u8] {
+pub(crate) fn specifier_for_require<'a>(
+    specifier: &'a [u8],
+    arena: &'a bun_alloc::Arena,
+) -> &'a [u8] {
     let end = strings::index_of_char_usize(specifier, b'?').unwrap_or(specifier.len());
     let name = Package::parse_name(specifier).unwrap_or_default();
     // An absolute path, a key of package.json "imports", the name of a package and a URL stay.

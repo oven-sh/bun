@@ -304,6 +304,7 @@ impl BuildCommand {
             } else {
                 options::AllowUnresolved::All
             };
+        this_transpiler.options.alias = ctx.bundler_options.alias;
         this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
         this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
         this_transpiler.options.module_preload = ctx.bundler_options.module_preload;

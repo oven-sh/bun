@@ -1514,6 +1514,10 @@ pub struct BundleOptions<'a> {
     /// that are actually imported. Also, any file with sideEffects: false
     /// in its package.json is automatically a barrel candidate.
     pub optimize_imports: Option<&'a StringSet>,
+
+    /// `alias`, `--alias`. `BundleV2` substitutes import records and entry points with it. The resolver does not have it:
+    /// the runtime, the dev server and macros resolve without it.
+    pub alias: Option<&'a bun_options_types::AliasMap>,
 }
 
 // B-3 UNIFIED: was a local dup of `bun_options_types::bundle_enums::ForceNodeEnv`
@@ -1700,6 +1704,7 @@ impl<'a> BundleOptions<'a> {
             force_node_env: self.force_node_env,
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
             optimize_imports: self.optimize_imports,
+            alias: self.alias,
         }
     }
 
@@ -1957,6 +1962,7 @@ impl<'a> BundleOptions<'a> {
             force_node_env: ForceNodeEnv::Unspecified,
             ignore_module_resolution_errors: false,
             optimize_imports: None,
+            alias: None,
         };
 
         {

@@ -3379,6 +3379,42 @@ declare module "bun" {
     // manifest?: boolean; // whether to return manifest
     external?: string[];
     /**
+     * Replace a package name, or a prefix of one, in import paths before the
+     * bundler resolves them. The rules are those of esbuild's `alias`.
+     *
+     * - A key matches an import path that is equal to it, or that starts with
+     *   it and a `/`. The rest of the path is kept. The longest key wins.
+     * - A key is a package path such as `"react"`, `"@scope/pkg"` or `"@app"`.
+     *   It has no wildcards, and it cannot start with `.` or `/`.
+     * - A value that starts with `./` or `../` is a path from the current
+     *   working directory, not from the file that has the import. Any other
+     *   value that is not an absolute path is a package. It is resolved from
+     *   the working directory, with the `exports` conditions of the build.
+     * - A path that an alias made is not matched again.
+     *
+     * `onResolve` plugins see the import path first. After them, the alias
+     * applies before {@link external}, builtin modules and `paths` in
+     * `tsconfig.json`. Macro imports are not changed. In an HTML file, a path
+     * that names a file beside the page is that file.
+     *
+     * `alias` cannot be used with `check`, `dts` or `compile.aot`.
+     *
+     * Equivalent to `--alias key=value` in `bun build`.
+     *
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ["./src/index.tsx"],
+     *   outdir: "./dist",
+     *   alias: {
+     *     react: "preact/compat",
+     *     "@core": "../../packages/core/src",
+     *   },
+     * });
+     * ```
+     */
+    alias?: Record<string, string>;
+    /**
      * Control whether dynamic `import()`, `require()`, or `require.resolve()` specifiers (non-literal
      * arguments like `` `./locales/${lang}.json` ``) are allowed to pass through
      * to runtime without being bundled.

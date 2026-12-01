@@ -16,6 +16,7 @@ use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
+use bun_options_types::AliasMap;
 use bun_options_types::aot_options::AotOptions;
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::schema::api; // bun.schema.api
@@ -95,6 +96,41 @@ pub(crate) mod js_bundler {
         Ok(this)
     }
 
+    fn alias_map_from_js(
+        global_this: &JSGlobalObject,
+        alias: JSValue,
+    ) -> JsResult<Option<AliasMap>> {
+        let object = match alias.get_object() {
+            Some(object) if !alias.is_array() => object,
+            _ => {
+                return Err(
+                    global_this.throw_invalid_arguments(format_args!("alias must be an object"))
+                );
+            }
+        };
+        let iter = jsc::JSPropertyIterator::init(
+            global_this,
+            object,
+            jsc::JSPropertyIteratorOptions {
+                skip_empty_name: false,
+                include_value: true,
+                ..Default::default()
+            },
+        )?;
+
+        let mut pairs: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::with_capacity(iter.len);
+        while let Some((name, substitution)) = iter.next()? {
+            if !substitution.is_string() {
+                return Err(global_this
+                    .throw_invalid_arguments(format_args!("alias \"{}\" must be a string", name)));
+            }
+            let substitution = substitution.to_utf8(global_this)?;
+            pairs.push((name.to_owned_slice().into(), substitution.slice().into()));
+        }
+        AliasMap::new(pairs)
+            .map_err(|err| global_this.throw_invalid_arguments(format_args!("{}", err)))
+    }
+
     pub(crate) struct Config {
         pub(crate) target: Target,
         pub(crate) entry_points: StringSet,
@@ -159,6 +195,8 @@ pub(crate) mod js_bundler {
         /// Named imports from these packages will only load the submodules
         /// that are actually used instead of parsing all re-exported submodules.
         pub(crate) optimize_imports: StringSet,
+        /// `alias`: see `BundleOptions::alias`.
+        pub(crate) alias: Option<AliasMap>,
     }
 
     impl Default for Config {
@@ -223,6 +261,7 @@ pub(crate) mod js_bundler {
                 files: FileMap::default(),
                 metafile: false,
                 optimize_imports: StringSet::default(),
+                alias: None,
             }
         }
     }
@@ -1317,6 +1356,10 @@ pub(crate) mod js_bundler {
                 this.files = file_map_from_js(global_this, files_obj)?;
             }
 
+            if let Some(alias) = config.get_own_truthy(global_this, "alias")? {
+                this.alias = alias_map_from_js(global_this, alias)?;
+            }
+
             if let Some(flag) =
                 config.get_boolean_loose(global_this, "deprecatedNamespaceObjectSetters")?
             {
@@ -1783,6 +1826,17 @@ pub(crate) mod js_bundler {
             if this.dts && this.compile.is_some() {
                 return Err(global_this
                     .throw_invalid_arguments(format_args!("dts cannot be used with compile")));
+            }
+
+            // The type checker resolves by itself, and it does not read `alias`.
+            if this.alias.is_some()
+                && let Some(option) = [(this.dts, "dts"), (this.check, "check")]
+                    .iter()
+                    .find_map(|(is_set, option)| is_set.then_some(*option))
+            {
+                return Err(global_this.throw_invalid_arguments(format_args!(
+                    "alias cannot be used with {option}. Use \"paths\" in tsconfig.json for a build that checks types"
+                )));
             }
 
             // ESM bytecode requires compile because module_info (import/export metadata)

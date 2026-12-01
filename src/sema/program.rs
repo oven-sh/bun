@@ -4423,7 +4423,7 @@ pub(crate) fn mode_for_usage_location(
 /// is emitted as under `module: emit_module_kind`, if its name or its package determines that. The
 /// meta data depend on the options of the program, which are those of `resolver`. The module kind
 /// is that of the project the file belongs to (`getCompilerOptionsForFile`).
-fn implied_node_format_for_emit(
+pub fn implied_node_format_for_emit(
     resolver: &Resolver,
     path: &[u8],
     is_lib: bool,
@@ -5516,7 +5516,8 @@ fn output_path_errors(
         while let Some(file) = pending.pop() {
             let module = &modules[file.idx()];
             if !std::mem::replace(&mut is_reached[file.idx()], true)
-                && !options.is_source_of_referenced_project(module.file_name())
+                && (module.facts.kind == FileKind::Declaration
+                    || !options.is_source_of_referenced_project(module.file_name()))
             {
                 pending.extend(module.edges);
             }

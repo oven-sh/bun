@@ -3806,9 +3806,6 @@ impl<'h> Resolver<'h> {
                 continue;
             }
             let relative = get_relative_path_from_directory(output_dir, path, is_case_sensitive);
-            if strings::contains(&relative, b"node_modules/") {
-                continue;
-            }
             let extension = known_extension(&relative);
             let sources: &[&[u8]] = match extension {
                 b".d.ts" => &[b".ts", b".tsx"],

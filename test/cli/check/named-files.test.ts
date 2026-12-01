@@ -453,20 +453,6 @@ describe.concurrent("--no-follow-imports with references", () => {
       { "app/node_modules/lib": "lib", "lib/node_modules/base": "base" },
     ],
     [
-      "a linked package without outDir",
-      {
-        "app/src/a.ts": shows("lib"),
-        "lib/tsconfig.json": project([], { outDir: undefined }),
-        "lib/package.json": linked("lib", "./src/types.d.ts"),
-        "lib/src/types.ts": `export { value } from "dep";\n`,
-        "lib/node_modules/dep/package.json": linked("dep", "./index.d.ts"),
-        "lib/node_modules/dep/index.d.ts": "export declare const value = 5;\n",
-        "lib/node_modules/dep/index.ts": "export const value = 0;\n",
-      },
-      [isShown("5")],
-      { "app/node_modules/lib": "lib" },
-    ],
-    [
       "an outdated declaration file on disk",
       {
         "app/src/a.ts": shows("../../lib/out/used"),
@@ -581,6 +567,40 @@ describe.concurrent("--no-follow-imports with references", () => {
         "lib/src/used.ts": `import json from "../package.json";\nexport const value = json.version;\n`,
       },
       [isShown("string")],
+    ],
+    [
+      "the output of a file below node_modules",
+      {
+        "app/src/a.ts": shows("../../lib/out/node_modules/used"),
+        "lib/tsconfig.json": project([], {}, { files: ["src/node_modules/used.ts"] }),
+        "lib/src/node_modules/used.ts": "export const value = 24;\n",
+      },
+      [isShown("24")],
+    ],
+    [
+      "words that declare nothing",
+      {
+        "lib/src/module.ts": "export type M = 25;\n",
+        "lib/src/types.d.ts": `
+          /** See the global {@link Kind}. */
+          export type Kind = "module" | "global";
+          export type { M } from "./module";
+          export interface Submodule { a: 1 }
+        `,
+        "lib/src/used.ts": `import type { M } from "./types";\nexport const value = [25 as M][0];\n`,
+      },
+      [isShown("25")],
+    ],
+    [
+      "an import for side effects of a file with a directive for the same types",
+      {
+        ...usesGlobal,
+        ...installed("node_modules/@types/env", "declare const fromGlobal: 26;\n"),
+        ...installed("node_modules/setup", `/// <reference types="env" />\nexport {}\n//# sourceMappingURL=a.map\n`),
+        "app/tsconfig.json": project(["lib"], { types: ["env"] }),
+        "lib/src/other.ts": `import "setup";\nimport "./used";\n`,
+      },
+      [isShown("26")],
     ],
   ])("reads the sources: %s", async (_, files, errors, links = {}) => {
     const result = await run({ ...defaults, ...files }, undefined, links);
@@ -806,7 +826,7 @@ describe.concurrent("--no-follow-imports with references", () => {
     [
       "a name for a module in the global scope",
       {
-        "lib/src/umd.d.ts": "export type Value = 32;\nexport as namespace Umd;\n",
+        "lib/src/umd.d.ts": "export type Value = 32;\nexport as  namespace Umd;\n",
         "lib/src/used.ts": "export const value = [32 as Umd.Value][0];\n",
       },
       [isShown("32")],
@@ -830,6 +850,75 @@ describe.concurrent("--no-follow-imports with references", () => {
         "lib/src/used.ts": `import { value as own } from "./style.css";\nexport const value = own;\n`,
       },
       [isShown("33")],
+    ],
+    [
+      "an import for side effects of a file with a directive",
+      {
+        ...usesGlobal,
+        ...installed("node_modules/@types/env", "declare const fromGlobal: 34;\n"),
+        ...installed("node_modules/setup", `/// <reference types="env" />\nexport {};\n`),
+        "lib/src/other.ts": `import "setup";\n`,
+      },
+      [isShown("34")],
+    ],
+    [
+      "a global without declare",
+      { ...usesGlobal, "lib/src/env.d.ts": "export {};\nglobal { const fromGlobal: 35 }\n" },
+      [isShown("35")],
+    ],
+    [
+      "an augmentation without declare",
+      {
+        ...installed("node_modules/dep", "export interface Options {}\nexport declare const options: Options;\n"),
+        "lib/src/env.d.ts": `import type {} from "dep";\nmodule "dep" { interface Options { added: 36 } }\n`,
+        "lib/src/used.ts": `import { options } from "dep";\nexport const value = options.added;\n`,
+      },
+      [isShown("36")],
+    ],
+    [
+      "no outDir",
+      {
+        "app/src/a.ts": shows("../../lib/src/types"),
+        "lib/tsconfig.json": project([], { outDir: undefined }),
+        "lib/src/types.ts": `export { value } from "dep";\n`,
+        "lib/node_modules/dep/package.json": linked("dep", "./index.d.ts"),
+        "lib/node_modules/dep/index.d.ts": "export declare const value = 5;\n",
+        "lib/node_modules/dep/index.ts": "export const value = 0;\n",
+      },
+      [isShown("5")],
+    ],
+    ...[`<reference\ttypes="env" />`, `<Reference types="env" />`].map(
+      (it): [string, Record<string, string>, unknown[]] => [
+        `the directive ${it}`,
+        {
+          ...usesGlobal,
+          ...installed("node_modules/@types/env", "declare const fromGlobal: 37;\n"),
+          "lib/src/env.d.ts": `/// ${it}\n`,
+        },
+        [isShown("37")],
+      ],
+    ),
+    [
+      "a relative import for side effects",
+      {
+        ...usesGlobal,
+        "lib/src/other.ts": `import /* globals */ "../types/env";\n`,
+        "lib/types/env.d.ts": "export {};\ndeclare global { const fromGlobal: 38 }\n",
+      },
+      [isShown("38")],
+    ],
+    [
+      "an import for side effects in CommonJS",
+      {
+        ...usesGlobal,
+        "app/tsconfig.json": project(["lib"], { module: "nodenext" }),
+        "lib/tsconfig.json": project([], { module: "nodenext" }),
+        "lib/src/other.ts": `import "setup";\n`,
+        "node_modules/setup/package.json": JSON.stringify({ exports: { import: "./a.d.mts", require: "./a.d.cts" } }),
+        "node_modules/setup/a.d.mts": "export {};\n",
+        "node_modules/setup/a.d.cts": "export {};\ndeclare global { const fromGlobal: 39 }\n",
+      },
+      [isShown("39")],
     ],
   ])("builds the references: %s", async (_, files, errors) => {
     const result = await run({ ...defaults, ...files });
@@ -946,6 +1035,19 @@ describe.concurrent("--no-follow-imports with references", () => {
     ],
   ])("differs from a build: %s", async (_, files, errors, whole) => {
     expect(await run({ ...defaults, ...files })).toEqual({ errors, whole, built: [], exitCodes: [1, 1] });
+  });
+
+  test("a source behind a declaration file of a reference is outside the project", async () => {
+    const { errors, whole, built } = await run({
+      ...defaults,
+      "app/tsconfig.json": project(["lib"], { skipLibCheck: false }),
+      "app/src/a.ts": `export * from "../../lib/src/types";\n`,
+      "lib/src/types.d.ts": `export * from "../../shared/x";\n`,
+      "shared/x.d.ts": `export * from "./s";\n`,
+      "shared/s.ts": "export const s = 1;\n",
+    });
+    expect({ errors, built }).toEqual({ errors: whole, built: [] });
+    expect(errors.map(it => it.match(/TS\d+/)?.[0])).toEqual(["TS6059", "TS6307"]);
   });
 
   test("a file of a reference is checked in its own project", async () => {

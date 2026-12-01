@@ -39,7 +39,7 @@ use bun_sema::messages;
 use bun_sema::program::{
     COMPARE_PATHS_CASE_SENSITIVE, FileId, Files, GlobalName, Run,
     declaration_emit_output_file_path, find_automatic_types, find_libraries, has_libraries,
-    own_emit_output_file_path,
+    implied_node_format_for_emit, own_emit_output_file_path,
 };
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
@@ -3850,13 +3850,8 @@ fn check_with_references(
             project.options.referenced_outputs = outputs.collect();
         }
         if referenced.iter().any(|&i| is_inferred[i]) {
-            let beside_sources = |i: usize| {
-                let directory = parent_directory(&inputs[i].0.config_path);
-                (directory.to_vec(), directory.to_vec())
-            };
             let inferred = referenced.iter().filter(|&&i| is_inferred[i]);
-            let inferred =
-                inferred.map(|&i| outputs[i].clone().unwrap_or_else(|| beside_sources(i)));
+            let inferred = inferred.filter_map(|&i| outputs[i].clone());
             let options = &mut project.options;
             options.referenced_outputs = inferred.collect();
             options.own_roots.get_or_insert(project.files.len());
@@ -4099,49 +4094,61 @@ impl GlobalScope {
             has_more: automatic.contains(&None),
             files: automatic.into_iter().flatten().collect(),
         });
-        let options = options.for_parsing();
+        let format_of =
+            |file: &[u8]| implied_node_format_for_emit(&resolver, file, false, options.module);
+        let for_parsing = options.for_parsing();
+        let add_references = |file: &[u8], text: &[u8]| {
+            if !strings::contains(text, b"///") {
+                return;
+            }
+            let session = Session::new();
+            let atoms = Interner::new_in(&session);
+            let hir = host.parse(session.arena(), file, text, &atoms, for_parsing);
+            for &(kind, name, _, mode) in hir.references.iter() {
+                let name = atoms.bytes(name);
+                let found = match kind {
+                    ReferenceKind::Lib => {
+                        scope.lock().libs.push(lib_name(name));
+                        continue;
+                    }
+                    ReferenceKind::Path => Some(path_from_folder(parent_directory(file), name)),
+                    ReferenceKind::Types => {
+                        let mode = match mode {
+                            ResolutionMode::None => format_of(file),
+                            mode => mode,
+                        };
+                        let found = resolver.resolve_type_reference_and_id(name, file, mode, None);
+                        found.map(|it| it.0)
+                    }
+                };
+                let mut scope = scope.lock();
+                scope.has_more |= found.is_none();
+                scope.files.extend(found);
+            }
+        };
         host.parallel(files.len(), &|at| {
             let file = &files[at][..];
             let Some(text) = host.read(file) else {
                 return;
             };
             for_each_side_effect_import(&text, &|name| {
-                if let Some(found) =
-                    resolver.resolve_module_name(name, file, ResolutionMode::Import)
+                let mode = options.default_mode(format_of(file));
+                if let Some(found) = resolver.resolve_module_name(name, file, mode)
                     && !is_javascript(found.file_name)
                     && let Some(text) = host.read(found.file_name)
-                    && skip_trivia(&text).trim_ascii_end() != b"export {};"
                 {
-                    scope.lock().files.insert(found.file_name.to_vec());
+                    match is_empty_module(&text) {
+                        true => add_references(found.file_name, &text),
+                        false => _ = scope.lock().files.insert(found.file_name.to_vec()),
+                    }
                 }
             });
-            if strings::contains(&text, b"<reference ") {
-                let session = Session::new();
-                let atoms = Interner::new_in(&session);
-                let hir = host.parse(session.arena(), file, &text, &atoms, options);
-                for &(kind, name, _, mode) in hir.references.iter() {
-                    let name = atoms.bytes(name);
-                    let found = match kind {
-                        ReferenceKind::Lib => {
-                            scope.lock().libs.push(lib_name(name));
-                            continue;
-                        }
-                        ReferenceKind::Path => Some(path_from_folder(parent_directory(file), name)),
-                        ReferenceKind::Types => resolver
-                            .resolve_type_reference_and_id(name, file, mode, None)
-                            .map(|it| it.0),
-                    };
-                    let mut scope = scope.lock();
-                    scope.has_more |= found.is_none();
-                    scope.files.extend(found);
-                }
-            }
+            add_references(file, &text);
             let is_declaration = is_declaration_file_name(file);
-            if declares_global_or_module(&text)
-                || is_declaration && strings::contains(&text, b"as namespace")
+            if declares_global_or_module(&text, is_declaration)
                 || (is_declaration || options.module_detection != ModuleDetection::Force)
                     && !skip_trivia(&text).is_empty()
-                    && is_script(host, file, &text, options)
+                    && is_script(host, file, &text, for_parsing)
             {
                 scope.lock().has_more = true;
             }
@@ -4229,6 +4236,7 @@ impl<'a> SourceReader<'a> {
             || imports_more
             || own.max_node_module_js_depth != it.max_node_module_js_depth
             || own.module_detection != it.module_detection
+            || it.out_dir.is_empty() && it.declaration_dir.is_empty()
             || it.no_lib
             || it.no_emit
             || it.no_emit_on_error
@@ -4496,39 +4504,72 @@ fn text_may_declare_a_global(
     imports: &dyn Fn(&[u8]),
 ) -> bool {
     // `/// <reference lib="webworker" />`
-    if strings::contains(text, b"<reference ") || declares_global_or_module(text) {
+    if strings::contains(text, b"<reference ") || declares_global_or_module(text, false) {
         return true;
     }
-    for_each_side_effect_import(text, imports);
+    for_each_side_effect_import(text, &|name| {
+        if !is_relative(name) {
+            imports(name);
+        }
+    });
     options.module_detection != ModuleDetection::Force && is_script(host, path, text, options)
 }
 
-/// `declare global`, and `declare module "x"`, which in a module adds to the module x.
-fn declares_global_or_module(text: &[u8]) -> bool {
-    for word in [&b"global"[..], b"module"] {
+/// `declare global`, and `declare module "x"`, which in a module adds to the module x. `is_ambient`: also without
+/// `declare`, and `export as namespace N`.
+fn declares_global_or_module(text: &[u8], is_ambient: bool) -> bool {
+    let starts_statement = |before: &[u8]| {
+        let before = before.trim_end_with(|c| c == ' ' || c == '\t');
+        matches!(
+            before,
+            [] | [.., b'\n' | b'\r' | b';' | b'{' | b'}'] | [.., b'*', b'/']
+        )
+    };
+    let has = |word: &[u8], is_it: &dyn Fn(&[u8], &[u8]) -> bool| {
         let mut from = 0;
         while let Some(found) = strings::index_of(&text[from..], word) {
-            if ends_with_declare(&text[..from + found]) {
+            let before = &text[..from + found];
+            from += found + word.len();
+            if is_it(before, &text[from..]) {
                 return true;
             }
-            from += found + word.len();
         }
-    }
-    false
+        false
+    };
+    let declares = |before: &[u8], after: &[u8]| {
+        ends_with_declare(before)
+            || is_ambient
+                && starts_statement(before)
+                && matches!(skip_trivia(after), [b'{' | b'"' | b'\'', ..])
+    };
+    let exports_as_namespace = |_: &[u8], after: &[u8]| {
+        let after = strip_word(skip_trivia(after), b"as");
+        after.is_some_and(|it| strip_word(skip_trivia(it), b"namespace").is_some())
+    };
+    has(b"global", &declares)
+        || has(b"module", &declares)
+        || is_ambient && has(b"export", &exports_as_namespace)
 }
 
-/// Calls `imports` with the name of each package in an `import "name"`.
+/// Calls `imports` with the name in each `import "name"`.
 fn for_each_side_effect_import(text: &[u8], imports: &dyn Fn(&[u8])) {
     let mut from = 0;
     while let Some(found) = strings::index_of(&text[from..], b"import") {
         from += found + b"import".len();
-        if let [quote @ (b'"' | b'\''), name @ ..] = text[from..].trim_ascii_start()
+        if let [quote @ (b'"' | b'\''), name @ ..] = skip_trivia(&text[from..])
             && let Some(end) = strings::index_of_char_usize(name, *quote)
-            && !is_relative(&name[..end])
         {
             imports(&name[..end]);
         }
     }
+}
+
+/// `export {};`
+fn is_empty_module(text: &[u8]) -> bool {
+    let rest = [&b"export"[..], b"{", b"}"]
+        .into_iter()
+        .try_fold(text, |rest, token| skip_trivia(rest).strip_prefix(token));
+    rest.is_some_and(|rest| skip_trivia(rest.strip_prefix(b";").unwrap_or(rest)).is_empty())
 }
 
 /// True if neither an `import` nor an `export` makes the file a module, nor a `require` if it's JavaScript.

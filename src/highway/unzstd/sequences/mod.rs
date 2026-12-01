@@ -609,7 +609,8 @@ impl<'a> Reader<'a> {
             src,
             states: [state(0) as usize, state(1) as usize, state(2) as usize],
             bits_left,
-            left: count,
+            // So that positions do not wrap around.
+            left: count.min(u32::MAX as usize),
         }
     }
 

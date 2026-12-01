@@ -185,6 +185,13 @@ fn arguments_out_of_range_do_no_harm() {
         groups.run((&[0; 99], 0), &[], Tape::slice(&mut [0; 999]), 999);
         assert_eq!(groups.positions().1, 9 + 64 * 3 + groups.positions().0);
     }
+    let endless = Reader::new([&tables; 3], (&[], 0), usize::MAX, [1; 3]);
+    assert!(
+        Sequences::new(endless, 0)
+            .unread()
+            .checked_mul(1 << 22)
+            .is_some()
+    );
     let table = huffman_table(&[1, 1]).0;
     for (bits, len) in [([[0], [8]], usize::MAX), ([[usize::MAX], [8]], 9)] {
         assert!(!table.decode_streams(&[0; 16], bits, (Tape::slice(&mut [0; 16]), 1), len, 0));

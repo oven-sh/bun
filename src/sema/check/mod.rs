@@ -4402,6 +4402,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Returns `UNRESOLVED` where the recursion here isn't evidence of recursion in tsgo: after a
     /// rejection, and more than 60 levels of `instantiate` deep under a conditional type.
     pub(super) fn excessively_deep(&mut self) -> TypeId {
+        self.note_gave_up();
         if !self.is_limit_in_tsgo() {
             return TypeId::UNRESOLVED;
         }
@@ -4414,14 +4415,15 @@ impl<'p, 's> Checker<'p, 's> {
     /// `root.instantiations` and reports nothing.
     pub(super) fn too_many_tail_calls(&mut self) -> TypeId {
         if !self.is_limit_in_tsgo() {
+            self.note_gave_up();
             return TypeId::UNRESOLVED;
         }
-        self.report_at_current_node(2589);
+        self.note_limit_for_every_caller();
+        self.report_limit_at_current_node(2589);
         TypeId::ERROR
     }
 
     fn is_limit_in_tsgo(&mut self) -> bool {
-        self.note_gave_up();
         // Only the call right after a rejected `enter` sees the rejection.
         match std::mem::replace(&mut self.last_enter, EnterOutcome::Entered) {
             EnterOutcome::Rejected => false,
@@ -4531,6 +4533,30 @@ impl<'p, 's> Checker<'p, 's> {
     fn report_at_current_node(&mut self, code: u32) -> bool {
         self.note_gave_up();
         self.report_limit_at_current_node(code)
+    }
+
+    /// Call in front of `report_limit_at_current_node` at a limit that every evaluation of the type reaches, whatever was
+    /// computed before. Only the node to report at depends on which file gets there first. So the task is trusted if every
+    /// earlier file is final, and the file doesn't wait for the last round.
+    #[cold]
+    fn note_limit_for_every_caller(&mut self) {
+        if self.span_to_report_limit_at().is_none() {
+            return self.note_gave_up();
+        }
+        self.note_state_was_read();
+        self.task.commit_only_between_files();
+        self.task.discard_unless_first(|| false);
+    }
+
+    /// `error_at_current_node(2590)` for a cross product of unions.
+    #[cold]
+    pub(super) fn refuse_cross_product(&mut self) {
+        // `error_at_current_node` doesn't let these queries store their results.
+        if self.frames.iter().any(|frame| frame.entry_depth > 0) {
+            return self.error_at_current_node(2590);
+        }
+        self.note_limit_for_every_caller();
+        self.report_limit_at_current_node(2590);
     }
 
     /// `error_at_current_node(2590)` for the intersection of two unions, neither of which has primitive types alone.
@@ -5175,7 +5201,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// comparison limit (2859), for lack of native stack, or at a depth at which a query is rejected. The
     /// result then isn't a function of the question alone. How far from the limit a computation begins, and
     /// how much of it is left to do, depends on what was computed before, which for a task that sees commits
-    /// includes what it found there. Such a task is discarded. The one exception is `refuse_cross_product_of_two_unions`.
+    /// includes what it found there. Such a task is discarded. The exceptions are `refuse_cross_product_of_two_unions` and
+    /// `note_limit_for_every_caller`.
     #[cold]
     #[inline(never)]
     pub(super) fn note_gave_up(&self) {

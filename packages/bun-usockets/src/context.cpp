@@ -687,8 +687,7 @@ struct us_socket_t *us_socket_group_connect_unix(struct us_socket_group_t *group
 }
 
 /* An address that there was no memory to try has not refused the connection. */
-static void note_untried_address(struct us_connecting_socket_t *c) {
-    int error = LIBUS_ERR;
+static void note_untried_address(struct us_connecting_socket_t *c, int error) {
 #ifdef _WIN32
     if (error == WSAENOBUFS) {
 #else
@@ -707,14 +706,14 @@ static int start_one(struct us_connecting_socket_t *c, struct addrinfo *ai) {
     /* The deferred-DNS path does not carry a local binding. */
     us_fd_t connect_socket_fd = bsd_create_connect_socket(&addr, NULL, c->options);
     if (!connect_socket_fd) {
-        note_untried_address(c);
+        note_untried_address(c, LIBUS_ERR);
         return 0;
     }
     bsd_socket_nodelay(connect_socket_fd.get(), 1);
     struct us_socket_t *s = (struct us_socket_t *) us_internal_start_poll(loop, std::move(connect_socket_fd), POLL_TYPE_SEMI_SOCKET,
                                                                           sizeof(struct us_socket_t) + c->socket_ext_size, LIBUS_SOCKET_WRITABLE);
     if (!s) {
-        note_untried_address(c);
+        note_untried_address(c, LIBUS_ERR);
         return 0;
     }
     us_internal_init_connect_socket(s, group, c->kind, c->options);
@@ -915,6 +914,7 @@ void us_internal_socket_after_open(struct us_socket_t *s, int error) {
     #endif
     if (error) {
         if (c) {
+            note_untried_address(c, error);
             for (struct us_socket_t **next = &c->connecting_head; *next; next = &(*next)->connect_next) {
                 if (*next == s) {
                     *next = s->connect_next;

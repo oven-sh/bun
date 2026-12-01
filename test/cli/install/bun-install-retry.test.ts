@@ -1759,6 +1759,10 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ...(await after(app, ["install", "--no-save"], "node_modules")),
     args: ["install", "--offline"],
   });
+  const fromLocalhost = (port: string, env?: object) => ({
+    ...project({}, `http://localhost:${port}/bar.tgz`),
+    env: { BUN_CONFIG_HTTP_RETRY_COUNT: "0", no_proxy: "localhost", ...env },
+  });
   const member = (at: string) => ({
     [at + "/package.json"]: manifestOf("a", { optionalDependencies: { bar: "^1.0.0" } }),
   });
@@ -2003,10 +2007,9 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     },
     "the cache, beside a link, isolated": besideLink,
     "an address": () => project({}, "http://127.0.0.1:PORT/bar.tgz"),
-    "two addresses": () => ({
-      ...project({}, "http://localhost:PORT/bar.tgz"),
-      env: { BUN_CONFIG_HTTP_RETRY_COUNT: "0" },
-    }),
+    "two addresses": () => fromLocalhost("PORT"),
+    "two addresses that refuse": () => fromLocalhost("1"),
+    "two addresses that refuse, tried at once": () => fromLocalhost("1", { BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS: "0" }),
     "a name": () => project({}, "http://bar.invalid/bar.tgz"),
     "a file that is in the cache": async () => {
       const app = await after(await fromFile(), ["install", "--no-save"], "node_modules");
@@ -2120,6 +2123,9 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       "recv",
       ["error: ENOMEM downloading tarball bar@http://localhost:PORT/bar.tgz"],
     ],
+    ["two addresses that refuse", "ENOMEM socket * -1", "recv"],
+    ["two addresses that refuse", "ENOBUFS sockopt *", "recv"],
+    ["two addresses that refuse, tried at once", "ENOMEM socket * -1", "recv"],
     [
       "a name",
       "ENOMEM open /etc/resolv.conf",

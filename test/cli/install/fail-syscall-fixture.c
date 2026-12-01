@@ -39,6 +39,7 @@ static const struct {
     {"recv", __NR_recvfrom},
     {"rename", __NR_renameat, PATH, 1},
     {"socket", __NR_socket},
+    {"sockopt", __NR_getsockopt},
     {"stat", __NR_newfstatat, PATH, 1},
     {"symlink", __NR_symlinkat, PATH, 2},
     {"vfork", __NR_clone},

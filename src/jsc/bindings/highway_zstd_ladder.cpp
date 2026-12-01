@@ -540,7 +540,7 @@ static HWY_INLINE size_t IndexAll(const Request& r, const Ladder& ladder, Rung& 
     const size_t count = std::max(from, std::min(to, r.end + 1 - rung.len)) - from;
     index(r, ladder.index, rung, table, rung.len == 3 ? kShortestLog + 1 : ladder.index_bits, reach, from, from + count, found, valid);
     std::fill(found + count, found + (to + 8 - from), 0);
-    valid[count / 8 + 1] = 0;
+    Store(valid + count / 8 + 1, uint64_t { 0 });
     size_t hits = 0;
     for (size_t i = 0; i + 64 <= count; i += 64)
         hits += std::popcount(Load<uint64_t>(valid + i / 8));
@@ -556,6 +556,7 @@ static HWY_NOINLINE void Mark(const Chunk& c, size_t from, size_t to)
 {
     using I8x32 = Lanes<int8_t, 32>;
     uint8_t* ranks = c.w.ranks;
+    Store(ranks + (to - from + 8), U8x32(0));
     for (size_t i = 0; from + i < to + 8; i += 32) {
         const uint8_t* at = c.r.prefix + from + i;
         uint8_t padded[33];
@@ -619,6 +620,7 @@ static HWY_INLINE void IndexSome(const Chunk& c, const Ladder& ladder, const Run
     const size_t read = std::max(rung.len, 8u), end = std::min(to, std::max(c.r.end + 1, read) - read);
     while (count && c.origin + (places[count - 1] & kPlace) >= end)
         count--;
+    HWY_DASSERT(count + kPrefetched <= kSpan && std::is_sorted(places, places + count, [](T a, T b) { return (a & kPlace) < (b & kPlace); }));
     if (stores && rung.log <= kCachedLog)
         return HashSome<true>(c, ladder, rung, table, places, count);
     HashSome<false>(c, ladder, rung, table, places, count);
@@ -660,6 +662,7 @@ static HWY_NOINLINE size_t Pick(const Chunk& c, uint32_t reach, uint32_t spacing
     for (; i + 8 <= count; i += 8)
         pick(i, 0xFF);
     pick(i, (1u << (count - i)) - 1);
+    HWY_DASSERT(count + kPrefetched <= kSpan);
     is_open = -(hits * 2 >= count);
     misses = count - hits, count = climbers;
     return seeds;
@@ -690,6 +693,8 @@ static HWY_NOINLINE size_t Measure(Chunk& c, size_t count, bool stops)
     const auto source = [=, prefix = r.prefix](const uint8_t* at, size_t distance) HWY_ATTR {
         return at - distance + (kHasOlder ? Either<ptrdiff_t>(static_cast<size_t>(at - prefix) < distance, gap, 0) : 0);
     };
+    for (uint32_t* list : { keys, w.graph.seeds, w.graph.distances })
+        memset(list + count, 0, kSoon * sizeof(*list));
     for (size_t i = 0; i < count; i++) {
         if (kPrefetches)
             __builtin_prefetch(source(bytes + (w.graph.seeds[i + kSoon] >> 16), w.graph.distances[i + kSoon]) + kBack);
@@ -706,8 +711,6 @@ static HWY_NOINLINE size_t Measure(Chunk& c, size_t count, bool stops)
         Store(keys + i, (((len - start + static_cast<uint32_t>(kBack + 1)) << 24) - Load<U32x8>(w.graph.distances + i)) & ~As<U32x8>(is_special));
         AppendSetBits(unfinished, BitsOf<int, 8>((start == 0) | (len == kForth)), number);
     }
-    while (unfinished != w.tags && unfinished[-1] >= count)
-        unfinished--;
     size_t stop = ~size_t { 0 }, long_distance = 0, long_end = 0;
     for (const uint16_t* it = w.tags; it != unfinished; it++) {
         const size_t i = *it, at = c.origin + (w.graph.seeds[i] >> 16), distance = w.graph.distances[i];
@@ -724,8 +727,10 @@ static HWY_NOINLINE size_t Measure(Chunk& c, size_t count, bool stops)
         }
     }
     uint32_t* painted = w.graph.painted[0];
-    for (size_t i = 0; i < count; i++)
+    for (size_t i = 0; i < count; i++) {
+        HWY_DASSERT(lanes[i] < 3 * kSpan && lanes[i] % kSpan + kBack >= c.start - c.origin && lanes[i] % kSpan + (keys[i] >> 24) <= r.end - c.origin);
         painted[lanes[i]] = std::max(painted[lanes[i]], keys[i]);
+    }
     for (size_t i = 0; i < count; i++)
         c.best = std::max(c.best, keys[i]);
     return stop;
@@ -749,6 +754,7 @@ static HWY_NOINLINE void Spread(const Chunk& c, size_t from, size_t to)
     const auto shorter = [](U32x8 keys, U32x8 by) HWY_ATTR { return As<U32x8>(__builtin_elementwise_sub_sat(As<U8x32>(keys), As<U8x32>(by << 24))); };
     const U32x8 zero = 0, iota = { 1, 2, 3, 4, 5, 6, 7, 8 };
     U32x8 carried[kClasses] = {};
+    memset(g.longest + to, 0, 16 * sizeof(*g.longest));
     for (size_t i = from; i < to; i += 8) {
         U32x8 negated[3] = {}, fresh = 0;
         I32x8 longest = 0;
@@ -824,6 +830,7 @@ struct Walk {
     {
         const size_t tag = static_cast<uint32_t>(by_match[0]);
         Node* node = w.graph.nodes + at;
+        HWY_DASSERT(at + kLongest < kSpan && (tag >> 3 & kLongest) <= at);
         match_state = After(reinterpret_cast<Node*>(reinterpret_cast<uint8_t*>(node) - (tag << 2 & kLongest << 5)), tag & 7);
         const I32x4 is_match = by_literal > by_match;
         node->state = is_match ? match_state : literal_state;
@@ -831,6 +838,7 @@ struct Walk {
         w.tags[at] = tag;
         literal_price = by_literal, match_price = by_match & -(1 << kTagBits);
         price = Min(match_price, literal_price);
+        HWY_DASSERT(static_cast<uint32_t>(price[0]) < kNever / 8 * 7);
     }
 
     HWY_INLINE void Step(Work& w, uint8_t literal)
@@ -1005,6 +1013,7 @@ struct Writer {
     {
         const size_t kept = count <= r.room ? count : 0;
         const auto out = kept ? r.found : discarded;
+        HWY_DASSERT(count <= kSpan / 3);
         r.found += kept, r.room -= kept;
         auto [recent, second, third] = r.repeats;
         int32_t end = anchor - origin, unmatched = 0;
@@ -1012,6 +1021,7 @@ struct Writer {
             const int32_t start = std::max(starts[i], end);
             const uint32_t literals = start - end, distance = distances[i], has_literals = literals != 0;
             end = ends[i];
+            HWY_DASSERT(start + 3 <= end && origin + end <= r.end && distance - 1 < std::min<size_t>(origin + start + r.older_len, r.max_distance));
             out[i][0] = literals, out[i][1] = end - start - 3, unmatched += literals;
             const bool is_recent = distance == (recent & -has_literals);
             uint32_t value = Either(distance == third, 2 + has_literals, distance + 3);
@@ -1059,6 +1069,7 @@ static HWY_NOINLINE size_t Retrace(const Chunk& c, Writer& writer, size_t from, 
         end -= at > firm;
         g.path_ends[--first] = at, g.path_distances[first] = distance;
         g.path_starts[first] = at -= c.w.tags[at] >> 3 & kLongest;
+        HWY_DASSERT(at >= from && at + 3 <= static_cast<size_t>(g.path_ends[first]));
         const uint8_t* bytes = c.r.prefix + (c.origin + at);
         if (HWY_UNLIKELY(distance > c.origin + at) ? OlderMatchLen(c.r, c.origin + at, distance, 3) != 3 : HWY_UNLIKELY((Load<uint32_t>(bytes) ^ Load<uint32_t>(bytes - distance)) << 8))
             end = std::max(end, ++first);
@@ -1372,6 +1383,7 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
         const uint64_t valid = Load<uint64_t>(w.valid + (end - 1) / 8 - 7) << (-end & 7) >> 7;
         lane.at = end - 58 + (63 ^ __builtin_clzll(2 * valid + 1));
         lane.distance = w.first[lane.at] | -!valid;
+        HWY_DASSERT(!valid || (lane.at >= floor && lane.distance - 1 < r.max_distance));
         __builtin_prefetch(source(lane.at, lane.distance));
     };
     const auto step_slowly = [&](Lane& lane) HWY_ATTR -> ptrdiff_t {
@@ -1384,7 +1396,7 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
     Lane* live = lanes;
     size_t shares = 0;
     for (ptrdiff_t end = to; end > from; end -= share, shares++) {
-        *live = { 0, 0, uint32_t(to - end), int16_t(std::max(from, end - share)), int16_t(shares) };
+        *live = { 0, 0, uint32_t(to - end + 8 * shares), int16_t(std::max(from, end - share)), int16_t(shares) };
         ptrdiff_t start = end;
         while (start > live->limit && (aim(*live, start), live->at > last))
             start = step_slowly(*live);
@@ -1428,7 +1440,9 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
     uint16_t* unsure = w.tags;
     Store(l.starts, I16x16(INT16_MAX));
     for (size_t number = 0; number < shares; number++) {
-        size_t first = number * share;
+        size_t first = number * (share + 8);
+        HWY_DASSERT(ends[number] <= first + share);
+        Store(l.found_same + ends[number], U32x8(0));
         while (first < ends[number] && std::max<int16_t>(l.found_starts[first], floor) >= (starts - 1)[count])
             first++;
         U16x8 place = static_cast<uint16_t>(count);
@@ -1441,13 +1455,15 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
             AppendSetBits(unsure, BitsOf<int, 8>(len == kSure), place);
         }
         count += ends[number] - first;
-        while (unsure != w.tags && unsure[-1] >= count)
-            unsure--;
     }
+    Store(starts + count, I16x16(0)), Store(l.ends + count, I16x16(0)), Store(l.repeat_ends + count, I16x16(0));
+    memset(l.distances + count, 0, 16 * sizeof(*l.distances)), memset(l.same + count, 0, 16 * sizeof(*l.same));
     for (const uint16_t* it = w.tags; it != unsure; it++) {
         const ptrdiff_t distance = l.distances[*it], end = l.ends[*it] += MatchLen(r, c.origin + l.ends[*it], distance, ceiling - l.ends[*it]);
         l.same[*it] = HWY_LIKELY(end <= last && distance <= end + margin) ? ~Differences(bytes + end, bytes + end - distance) : 0;
     }
+    for (size_t i = 0; HWY_IS_DEBUG_BUILD && i < count; i++)
+        HWY_DASSERT(floor <= starts[i] && starts[i] < (starts - 1)[i] && starts[i] <= l.ends[i] && l.ends[i] <= ceiling);
     return count;
 }
 
@@ -1523,6 +1539,8 @@ static HWY_NOINLINE int32_t Choose(const Chunk& c, size_t count, size_t floor, s
             const int32_t price = l.repeat_price[i] + l.rest[end] - l.rest[start];
             best = std::min(best, std::min(before[other] + l.rest[l.repeat_ends[i]], inside[other]) + price);
         }
+        HWY_DASSERT(last <= i && end < to + 128 && (!kRepeats || (l.repeat_last[i] <= i && l.repeat_ends[i] < to + 128)));
+        HWY_DASSERT(best < int32_t { kNever } && ((best & kNone) == kNone || (best & kNone) < i));
         l.next[i] = best;
         const int32_t price = (best & -(1 << kLinkBits)) + l.own[i], gain = price - l.rest[starts[i]] + first_literal;
         inside[i] = price;
@@ -1544,6 +1562,7 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, int32_t end, size_t cou
     for (int32_t* list : { starts, ends, distances })
         memcpy(list + kSpan, list, count * sizeof(*list));
     const int32_t enough = l.mostly_repeats ? 8 : 16;
+    HWY_DASSERT(count + 8 <= kSpan);
     int32_t covered = end + 3;
     size_t kept = 0;
     for (size_t i = kSpan; i < kSpan + count; i++) {
@@ -1575,6 +1594,7 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, int32_t end, size_t cou
         third = Either(is_recent | (static_cast<uint32_t>(distance) == second), third, second), second = Either(is_recent, second, recent);
         if (kept && start <= end && is_recent)
             start = starts[--kept], stop = std::max(stop, end);
+        HWY_DASSERT(kept < kSpan);
         starts[kept] = start, ends[kept] = end = stop, distances[kept++] = recent = distance;
     }
     return kept;

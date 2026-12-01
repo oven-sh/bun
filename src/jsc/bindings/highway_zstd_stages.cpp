@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <functional>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -478,6 +479,7 @@ template<uint32_t kLen> static HWY_NOINLINE void Exchange(const Chunk& c, Table 
         at[kDistances] = std::exchange(entries[hash >> shift], entry) - entry;
     };
     uint32_t* at = c.scratch;
+    HWY_DASSERT(std::is_sorted(at + kPositions, at + kPositions + count, std::less_equal<>()) && (!count || at[kPositions + count - 1] - c.index < c.end));
     for (uint32_t* end = at + count / 4 * 4; at != end; at = Opaque(at + 4))
         one(at), one(at + 1), one(at + 2), one(at + 3);
     for (size_t i = 0; i < count % 4; i++)
@@ -586,6 +588,8 @@ template<uint32_t kBack> static HWY_INLINE size_t Measure(const Chunk& c, uint32
     count = Filter<kBack>(c, max_distance, count);
     (c.IsAtEdge() ? Compare<kBack, true> : Compare<kBack, false>)(c, count);
     Span<kBack>(c, count);
+    for (const uint32_t* at = c.scratch; HWY_IS_DEBUG_BUILD && at != c.scratch + count; at++)
+        HWY_DASSERT(LowHalf(at + kSpans) <= HighHalf(at + kSpans) && HighHalf(at + kSpans) <= c.limit && at[kOffsets] - 1 < c.base + LowHalf(at + kSpans));
     return count;
 }
 
@@ -684,8 +688,10 @@ template<Share kShare> static HWY_NOINLINE size_t ListOpen(const Chunk& c, uint3
     }
     uint8_t* borders = c.Bytes<uint8_t>(kSpans);
     memset(borders, 0, c.end + 64);
-    for (size_t i = 0; i < count; i++)
+    for (size_t i = 0; i < count; i++) {
+        HWY_DASSERT(stops[i] + (i + 1 < count) < starts[i + 1]);
         borders[starts[i]] = 128, borders[stops[i] + size_t { 1 }] = 64;
+    }
     borders[starts[count]] |= 128, borders[stops[count] + 1] = 64;
 
     uint32_t* words = c.scratch + kMasks;
@@ -796,6 +802,7 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, const Sink& sink, int32
         // Through memory, which is quicker than taking vectors apart.
         asm volatile("" : : : "memory");
         for (size_t lane = 0; lane < 8; lane++) {
+            HWY_DASSERT(notes[lane] + 32 <= c.limit && c.base + int32_t(notes[8 + lane]) <= c.base + notes[lane] && c.base + int32_t(notes[16 + lane]) <= c.base + notes[lane]);
             const auto window = Load<I8x32>(bytes + notes[lane]);
             notes[32 + lane] = Signs(Same(window, Load<I8x32>(bytes + int32_t(notes[8 + lane]))));
             notes[40 + lane] = Signs(Same(window, Load<I8x32>(bytes + int32_t(notes[16 + lane]))));
@@ -936,6 +943,9 @@ template<size_t kFromSpans, size_t kFromOffsets> static HWY_NOINLINE uint32_t Nu
     scratch[kFromSpans - 1] = Less(anchor, c.base) << 16;
     Store(end + kFromSpans, U32x8(end[kFromSpans - 1] & 0xFFFF0000));
     Store(end + kFromOffsets, U32x8(end[kFromOffsets - 1]));
+    HWY_DASSERT(count + 8 + 3 <= kFewer);
+    for (const uint32_t* at = scratch + kFromSpans; HWY_IS_DEBUG_BUILD && at != end + kFromSpans; at++)
+        HWY_DASSERT(std::max(LowHalf(at), HighHalf(at - 1)) + kMatchMin <= HighHalf(at));
     U32x8 earlier = { anchor < c.base };
     I32x8 repeating = 0;
     for (uint32_t* at = scratch; at < end; at = Opaque(at + 8), earlier = 0) {

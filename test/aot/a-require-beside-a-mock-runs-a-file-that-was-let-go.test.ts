@@ -33,7 +33,11 @@ test("require() beside a waiting mock runs a file whose run the mock let go", as
     `,
   });
   const seenWith = async (...flags: string[]) => {
-    const { stdout, exitCode } = await run([bunExe(), "test", ...flags, "--preload", "./setup.ts", "./a.test.ts"], String(dir), bunEnv);
+    const { stdout, exitCode } = await run(
+      [bunExe(), "test", ...flags, "--preload", "./setup.ts", "./a.test.ts"],
+      String(dir),
+      bunEnv,
+    );
     return { lines: stdout.split("\n").filter(line => /^(setup|ran|static|required) /.test(line)), exitCode };
   };
   const [plain, compiled] = await Promise.all([seenWith(), seenWith("--aot")]);

@@ -6,11 +6,14 @@ import { test } from "./supported";
 // Reading require.cache[path] of an imported ES module makes an entry, so no later CommonJS file is the first one.
 const projects = {
   "an entry that reading require.cache has made": {
-    "a.test.mjs": "import { test } from \"bun:test\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\ntest(\"a\", async () => {\n  await import(\"./quick.mjs\");\n  console.log(\"SAID a\", typeof require.cache[require.resolve(\"./quick.mjs\")]);\n});\n",
-    "b.test.cjs": "const { test } = require(\"bun:test\");\ntest(\"b\", () => {\n  console.log(\"SAID b\", require(\"./helper.cjs\").parent);\n});\n",
-    "helper.cjs": "exports.parent = module.parent && module.parent.id === \".\" ? \"the main module\" : \"another module\";\n",
-    "package.json": "{ \"name\": \"entry\", \"private\": true }\n",
-    "quick.mjs": "export const pace = \"quick\";\n",
+    "a.test.mjs":
+      'import { test } from "bun:test";\nimport { createRequire } from "node:module";\nconst require = createRequire(import.meta.url);\ntest("a", async () => {\n  await import("./quick.mjs");\n  console.log("SAID a", typeof require.cache[require.resolve("./quick.mjs")]);\n});\n',
+    "b.test.cjs":
+      'const { test } = require("bun:test");\ntest("b", () => {\n  console.log("SAID b", require("./helper.cjs").parent);\n});\n',
+    "helper.cjs":
+      'exports.parent = module.parent && module.parent.id === "." ? "the main module" : "another module";\n',
+    "package.json": '{ "name": "entry", "private": true }\n',
+    "quick.mjs": 'export const pace = "quick";\n',
   },
 };
 const saidIn = (text: string) => text.split("\n").filter(line => line.startsWith("SAID"));

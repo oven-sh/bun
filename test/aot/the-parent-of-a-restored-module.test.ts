@@ -5,12 +5,14 @@ import { test } from "./supported";
 
 const projects = {
   "require() has asked for": {
-    "a.test.cjs": "const { jest, test } = require(\"bun:test\");\nconst { basename } = require(\"node:path\");\nconst parentOf = path => {\n  const entry = require.cache[require.resolve(path)];\n  return entry && (entry.parent ? basename(entry.parent.id) : String(entry.parent));\n};\ntest(\"a\", () => {\n  console.log(\"SAID a\", require(\"./quick.mjs\").pace, parentOf(\"./quick.mjs\"));\n  jest.resetModules();\n});\n",
-    "b.test.cjs": "const { jest, test } = require(\"bun:test\");\nconst { basename } = require(\"node:path\");\nconst parentOf = path => {\n  const entry = require.cache[require.resolve(path)];\n  return entry && (entry.parent ? basename(entry.parent.id) : String(entry.parent));\n};\ntest(\"b\", () => {\n  console.log(\"SAID b\", parentOf(\"./quick.mjs\"));\n});\n",
-    "before.mjs": "import \"./quick.mjs\";\n",
-    "bunfig.toml": "[test]\npreload = [\"./before.mjs\"]\n",
-    "package.json": "{ \"name\": \"restored\", \"private\": true }\n",
-    "quick.mjs": "export const pace = \"quick\";\n",
+    "a.test.cjs":
+      'const { jest, test } = require("bun:test");\nconst { basename } = require("node:path");\nconst parentOf = path => {\n  const entry = require.cache[require.resolve(path)];\n  return entry && (entry.parent ? basename(entry.parent.id) : String(entry.parent));\n};\ntest("a", () => {\n  console.log("SAID a", require("./quick.mjs").pace, parentOf("./quick.mjs"));\n  jest.resetModules();\n});\n',
+    "b.test.cjs":
+      'const { jest, test } = require("bun:test");\nconst { basename } = require("node:path");\nconst parentOf = path => {\n  const entry = require.cache[require.resolve(path)];\n  return entry && (entry.parent ? basename(entry.parent.id) : String(entry.parent));\n};\ntest("b", () => {\n  console.log("SAID b", parentOf("./quick.mjs"));\n});\n',
+    "before.mjs": 'import "./quick.mjs";\n',
+    "bunfig.toml": '[test]\npreload = ["./before.mjs"]\n',
+    "package.json": '{ "name": "restored", "private": true }\n',
+    "quick.mjs": 'export const pace = "quick";\n',
   },
 };
 const saidIn = (text: string) => text.split("\n").filter(line => line.startsWith("SAID"));

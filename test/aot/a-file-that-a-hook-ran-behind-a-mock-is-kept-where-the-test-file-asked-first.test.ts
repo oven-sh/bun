@@ -17,7 +17,12 @@ const testFile = (load: string) =>
   `${head}vi.mock("./rates.cjs", () => ({ price: "now", say: () => "now" }));\ntest("one", async () => {\n  console.log("SAID ask", ${load}.say());\n  vi.doUnmock("./rates.cjs");\n});\ntest("two", async () => {\n  console.log("SAID again", ${load}.say());\n});\n`;
 
 async function runBoth(setup: string, testFiles: Record<string, string>, flags: string[]) {
-  using dir = tempDir("aot-kept", { "package.json": "{}\n", "rates.cjs": rates, "setup.ts": head + setup, ...testFiles });
+  using dir = tempDir("aot-kept", {
+    "package.json": "{}\n",
+    "rates.cjs": rates,
+    "setup.ts": head + setup,
+    ...testFiles,
+  });
   const args = [...flags, "--preload", "./setup.ts", ...Object.keys(testFiles).map(file => `./${file}`)];
   const [plain, compiled] = await Promise.all([
     run([bunExe(), "test", ...args], String(dir), bunEnv),
@@ -32,7 +37,11 @@ async function runBoth(setup: string, testFiles: Record<string, string>, flags: 
 for (const flags of [["--rerun-each=2"], ["--rerun-each=3"], ["--rerun-each=3", "--isolate"]]) {
   for (const [what, load] of Object.entries(loads)) {
     test([what, "in front of doUnmock() and behind it, and a hook of afterEach()", ...flags].join(", "), async () => {
-      const compiled = await runBoth(`afterEach(() => { require("./rates.cjs"); });\n`, { "a.test.ts": testFile(load) }, flags);
+      const compiled = await runBoth(
+        `afterEach(() => { require("./rates.cjs"); });\n`,
+        { "a.test.ts": testFile(load) },
+        flags,
+      );
       expect(compiled.stderr).not.toContain("didn't run again");
     });
   }

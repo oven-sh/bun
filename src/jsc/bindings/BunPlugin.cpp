@@ -595,6 +595,8 @@ public:
     bool wasInstalledOnPreloadMock { false };
     bool didStashPreloadMock { false };
     bool patchesPreloadMock { false };
+    // The mock of the preload has patched the ES module under it, which the end of a Vitest mock leaves alone in `bun test`.
+    bool endsPatchOfPreload { false };
     // For a compiled file with several variants: whether `bun test` has saved originals for this mock.
     bool foundVariants { false };
     // Only require() has loaded the data file that it was laid over, so an import finds the mock alone.
@@ -4522,6 +4524,8 @@ static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, co
     unmockModule(globalObject, mock, specifier, evict, alsoEndsInPlainRun ? laterMock : nullptr);
     RETURN_IF_EXCEPTION(scope, );
 #if ENABLE(AOT)
+    if (alsoEndsInPlainRun && mock->endsPatchOfPreload) [[unlikely]]
+        Bun::recordRepeatedFileRun(globalObject, specifier, "the end of a mock undid the mock of a preload under it"_s);
     // `bun test` makes no pass if a patching mock replaces a waiting one.
     evict.endsEvaluatedFileMock &= alsoEndsInPlainRun;
     if (!alsoEndsInPlainRun)
@@ -6655,6 +6659,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             endedMockModule = std::nullopt;
         endedMockTestFile = previous->firstLoadTestFile;
     }
+#endif
+#if ENABLE(AOT)
+    if (auto* ofPreload = keepsLoadedModule && !isInNodeModules(specifier) && loaded.compiledModule && JSC::AOT::isESModule(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload && previous && previous->isFromPreload ? previous : nullptr)
+        mock->endsPatchOfPreload = ofPreload->state == JSModuleMock::State::Settled && !ofPreload->unevaluatedCompiledModule && !ofPreload->spy;
 #endif
     if (keepsLoadedModule && previous && !previous->isFromPreload) {
 #if ENABLE(AOT)

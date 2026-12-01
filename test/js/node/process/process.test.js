@@ -4,6 +4,7 @@ import { memoryUsage as jscMemoryUsage } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { familySync } from "detect-libc";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isRoot, isWindows, tempDir, tmpdirSync } from "harness";
+import { symlinkSync } from "node:fs";
 import { constants as zlibConstants } from "node:zlib";
 import { basename, join, resolve } from "path";
 import { getHeapStatistics } from "v8";
@@ -1347,6 +1348,93 @@ describe.concurrent(() => {
     expect(maxRSS() + slack).toBeGreaterThan(rss());
   });
 
+  // On Linux the resident set size is field 24 of /proc/self/stat, and field 2 is the name of the executable
+  // as it is.
+  it.skipIf(!isLinux)("the resident set size does not depend on the name of the executable", async () => {
+    using dir = tempDir("process-rss-comm", {});
+    const exe = join(String(dir), "a) b");
+    symlinkSync(bunExe(), exe);
+    await using proc = Bun.spawn({
+      cmd: [
+        exe,
+        "-e",
+        `const { readFileSync } = require("fs");
+         const vmRSS = () => /^VmRSS:\\s+(\\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"))[1] * 1024;
+         const readers = {
+           "process.memoryUsage.rss()": () => process.memoryUsage.rss(),
+           "process.memoryUsage().rss": () => process.memoryUsage().rss,
+           "bun:jsc memoryUsage().current": () => require("bun:jsc").memoryUsage().current,
+           "process.report": () => process.report.getReport().resourceUsage.rss,
+         };
+         const ratios = { comm: readFileSync("/proc/self/comm", "utf8") };
+         for (const name in readers) ratios[name] = readers[name]() / vmRSS();
+         console.log(JSON.stringify(ratios));`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    const { comm, ...ratios } = JSON.parse(stdout);
+    expect(comm).toBe("a) b\n");
+    // The process allocates between the two reads of each pair. A reader that took another field is off by
+    // far more: the virtual size in bytes read as a page count is about a million times too large.
+    for (const [name, ratio] of Object.entries(ratios)) {
+      expect(ratio, name).toBeGreaterThan(0.5);
+      expect(ratio, name).toBeLessThan(2);
+    }
+    expect(exitCode).toBe(0);
+  });
+
+  // Leaves in `errors` what process.memoryUsage() and process.memoryUsage.rss() throw.
+  const collectMemoryUsageErrors = `
+    const thrown = read => {
+      try {
+        return { returned: read() };
+      } catch ({ constructor, message, errno, code, syscall }) {
+        return { constructor: constructor.name, message, errno, code, syscall };
+      }
+    };
+    const errors = [thrown(() => process.memoryUsage()), thrown(() => process.memoryUsage.rss())];
+  `;
+  // Node v26: UVException(status, "uv_resident_set_memory").
+  const residentSetMemoryError = (errno, code, description) => ({
+    constructor: "Error",
+    message: `${code}: ${description}, uv_resident_set_memory`,
+    errno,
+    code,
+    syscall: "uv_resident_set_memory",
+  });
+
+  it.skipIf(!isLinux)(
+    "process.memoryUsage() throws what Node throws when /proc/self/stat cannot be opened",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          "sh",
+          "-c",
+          'ulimit -n 64 && exec "$0" -e "$1"',
+          bunExe(),
+          `const { openSync, closeSync } = require("fs");
+         const held = [];
+         try {
+           for (;;) held.push(openSync("/dev/null", "r"));
+         } catch {}
+         ${collectMemoryUsageErrors}
+         held.forEach(closeSync);
+         console.log(JSON.stringify(errors));`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      const error = residentSetMemoryError(-24, "EMFILE", "too many open files");
+      expect(JSON.parse(stdout)).toEqual([error, error]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
   it("process.report's JavaScript stack names frames as error.stack does", () => {
     // The report and the error are made at the same place, and nothing here is in tail position.
     const seen = {};
@@ -1918,6 +2006,40 @@ console.log(load());
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: `1 ${GiB}\n`, stderr: "", exitCode: 0 });
+  });
+
+  // Here no system call fails, so errno has nothing to do with the status.
+  it.skipIf(!canMount()).each([
+    ["is empty", ""],
+    ["has no ')'", "1 (bun S 0 1 1\n"],
+    ["ends before the resident set size", "1 (bun) S 0 1 1 0 -1 4194304\n"],
+    ["has no number for the resident set size", `1 (bun) S${Buffer.alloc(19 * 2, " 0")} 4096 x 0\n`],
+  ])("process.memoryUsage() throws EINVAL when /proc/self/stat %s", async (_, stat) => {
+    using dir = tempDir("process-rss-stat", { stat });
+    await using proc = Bun.spawn({
+      cmd: [
+        ...unshare,
+        "sh",
+        "-c",
+        'mount --bind "$1/stat" /proc/$$/stat && exec "$2" -e "$3"',
+        "sh",
+        String(dir),
+        bunExe(),
+        // An earlier failure leaves its errno behind.
+        `try {
+           require("fs").readFileSync("/does/not/exist");
+         } catch {}
+         ${collectMemoryUsageErrors}
+         console.log(JSON.stringify(errors));`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    const error = residentSetMemoryError(-22, "EINVAL", "invalid argument");
+    expect(JSON.parse(stdout)).toEqual([error, error]);
+    expect(exitCode).toBe(0);
   });
 
   it("process.report", () => {

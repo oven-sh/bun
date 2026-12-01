@@ -5259,64 +5259,54 @@ extern "C" int getRSS(size_t* rss)
     // Same as libuv since https://github.com/libuv/libuv/pull/5217 (Node on libuv <= 1.52.1 reports resident_size).
     task_vm_info_data_t info = {};
     if (!readTaskVMInfo(info))
-        return -1;
+        return -EINVAL;
     *rss = static_cast<size_t>(info.phys_footprint);
     return 0;
 #elif defined(__linux__)
-    // Taken from libuv.
+    // uv_resident_set_memory() since https://github.com/libuv/libuv/pull/4353 (libuv 1.49.0): comm can hold
+    // ')' and ' ', so the fields are counted from the last ')'.
     char buf[1024];
-    const char* s;
     ssize_t n;
-    long val;
     int opened;
-    int i;
 
     do
-        opened = open("/proc/self/stat", O_RDONLY);
+        opened = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
     while (opened == -1 && errno == EINTR);
 
     OwnedFd fd { opened };
     if (!fd)
-        return errno;
+        return -errno;
 
     do
         n = read(fd.get(), buf, sizeof(buf) - 1);
     while (n == -1 && errno == EINTR);
 
     if (n == -1)
-        return errno;
+        return -errno;
     buf[n] = '\0';
 
-    s = strchr(buf, ' ');
-    if (s == NULL)
-        goto err;
+    const char* s = strrchr(buf, ')');
+    if (!s)
+        return -EINVAL;
 
-    s += 1;
-    if (*s != '(')
-        goto err;
-
-    s = strchr(s, ')');
-    if (s == NULL)
-        goto err;
-
-    for (i = 1; i <= 22; i++) {
+    // rss is field 24, and comm is field 2.
+    for (int i = 1; i <= 22; i++) {
         s = strchr(s + 1, ' ');
-        if (s == NULL)
-            goto err;
+        if (!s)
+            return -EINVAL;
     }
+    s++;
 
-    errno = 0;
-    val = strtol(s, NULL, 10);
-    if (errno != 0)
-        goto err;
-    if (val < 0)
-        goto err;
+    // libuv tests errno after strtol() here. A signal handler that returns with errno set makes that test fail.
+    const char* digits = s;
+    size_t pages = 0;
+    for (; isASCIIDigit(*s); s++)
+        pages = pages * 10 + static_cast<size_t>(*s - '0');
+    if (s == digits)
+        return -EINVAL;
 
-    *rss = val * getpagesize();
+    *rss = pages * static_cast<size_t>(getpagesize());
     return 0;
-
-err:
-    return EINVAL;
 #elif defined(__FreeBSD__)
     // ru_maxrss is the high-water mark, not current RSS. Match Node/libuv:
     // sysctl({KERN_PROC_PID, getpid()}) → kinfo_proc.ki_rssize.
@@ -5324,7 +5314,7 @@ err:
     struct kinfo_proc kinfo;
     size_t len = sizeof(kinfo);
     if (sysctl(mib, 4, &kinfo, &len, nullptr, 0) != 0)
-        return errno;
+        return -errno;
     *rss = static_cast<size_t>(kinfo.ki_rssize) * static_cast<size_t>(getpagesize());
     return 0;
 #elif OS(WINDOWS)
@@ -5341,7 +5331,7 @@ extern "C" int getPeakRSS(size_t* peak)
     // Not Node's ru_maxrss (peak resident_size): with compressed memory that can be lower than getRSS().
     task_vm_info_data_t info = {};
     if (!readTaskVMInfo(info))
-        return -1;
+        return -EINVAL;
     *peak = static_cast<size_t>(info.ledger_phys_footprint_peak);
     return 0;
 #elif OS(WINDOWS)
@@ -5355,11 +5345,20 @@ extern "C" int getPeakRSS(size_t* peak)
 #else
     struct rusage rusage;
     if (getrusage(RUSAGE_SELF, &rusage) != 0)
-        return errno;
+        return -errno;
     // ru_maxrss is kilobytes on Linux and FreeBSD.
     *peak = static_cast<size_t>(rusage.ru_maxrss) * 1024;
     return 0;
 #endif
+}
+
+static bool readRSSOrThrow(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, size_t& rss)
+{
+    int status = getRSS(&rss);
+    if (status == 0) [[likely]]
+        return true;
+    scope.throwException(globalObject, JSValue::decode(Bun__Process__createResidentSetMemoryError(globalObject, status)));
+    return false;
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionMemoryUsage, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -5369,10 +5368,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionMemoryUsage, (JSC::JSGlobalObject * glo
     auto* process = getProcessObject(globalObject, callFrame->thisValue());
 
     size_t current_rss = 0;
-    if (getRSS(&current_rss) != 0) {
-        throwSystemError(throwScope, globalObject, "Failed to get memory usage"_s, "memoryUsage"_s, errno);
+    if (!readRSSOrThrow(throwScope, globalObject, current_rss))
         return {};
-    }
 
     JSC::JSObject* result = JSC::constructEmptyObject(vm, process->memoryUsageStructure());
 
@@ -5421,10 +5418,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionMemoryUsageRSS, (JSC::JSGlobalObject * 
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     size_t current_rss = 0;
-    if (getRSS(&current_rss) != 0) {
-        throwSystemError(throwScope, globalObject, "Failed to get memory usage"_s, "memoryUsage"_s, errno);
+    if (!readRSSOrThrow(throwScope, globalObject, current_rss))
         return {};
-    }
 
     RELEASE_AND_RETURN(throwScope, JSValue::encode(jsNumber(current_rss)));
 }

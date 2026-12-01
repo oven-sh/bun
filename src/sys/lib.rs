@@ -1275,6 +1275,7 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const getifaddrs: Tag = Tag(116);
     pub(crate) const socket: Tag = Tag(117);
+    pub const uv_resident_set_memory: Tag = Tag(118);
     // `inotify_init1`/`inotify_add_watch` fold under the generic `.watch`
     // tag; `INotifyWatcher.rs` spells it `.inotify`. Alias to `.watch`
     // so the JS-facing `err.syscall == "watch"` string stays node-compatible.
@@ -1282,7 +1283,7 @@ impl Tag {
     /// The tag name — spelling is frozen (JS-facing
     /// `err.syscall` string; node-compat code matches on it).
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 118] = [
+        const NAMES: [&str; 119] = [
             "TODO",
             "dup",
             "access",
@@ -1402,6 +1403,7 @@ impl Tag {
             "getsockname",
             "getifaddrs",
             "socket",
+            "uv_resident_set_memory",
         ];
         NAMES.get(self.0 as usize).copied().unwrap_or("unknown")
     }
@@ -4358,7 +4360,7 @@ pub use bun_core::Timespec;
 pub use bun_core::time;
 
 unsafe extern "C" {
-    // safe: the out-param is a valid `&mut usize`; C++ only writes it and returns a status code.
+    // safe: the out-param is a valid `&mut usize`; C++ only writes it and returns 0 or a negative libuv error code.
     safe fn getRSS(rss: &mut usize) -> ::core::ffi::c_int;
     safe fn getPeakRSS(peak: &mut usize) -> ::core::ffi::c_int;
 }

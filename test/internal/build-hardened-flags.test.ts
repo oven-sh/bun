@@ -319,6 +319,7 @@ test("the kernels of Brotli, DEFLATE and zstd, which never call back into JavaSc
   ];
   expect(filesWithIt(on)).toEqual([
     "src/jsc/bindings/highway_brotli_quick.cpp",
+    "src/jsc/bindings/highway_inflate.cpp",
     "src/jsc/bindings/highway_deflate.cpp",
     "src/jsc/bindings/highway_zstd_stages.cpp",
     "src/jsc/bindings/highway_zstd.cpp",

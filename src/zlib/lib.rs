@@ -25,7 +25,6 @@ pub mod inflate;
 pub mod one_shot;
 mod vec;
 
-pub use bun_deflate::free_spare_memory;
 pub use deflate::Deflater;
 pub use error::{Damage, Error, Result};
 pub use format::GZIP_ID;

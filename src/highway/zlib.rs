@@ -31,7 +31,7 @@ fn prefetch<T>(span: &Span<T>, offset: usize) {
 /// If `to` starts `distance` bytes behind the start of `from` and those are initialized, so are the first `len` of `to`
 /// afterwards, up to `MAX_LEN`: the kernel repeats them, or `len` is no more, or each chunk ends in front of its copy.
 #[inline(always)]
-fn copy_cells<T: Copy>(
+pub(crate) fn copy_cells<T: Copy>(
     from: &Span<T>,
     to: &Span<T>,
     distance: usize,

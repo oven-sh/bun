@@ -17,3 +17,7 @@ workspace = true
 bstr.workspace = true
 bun_pod.workspace = true
 
+
+[[test]]
+name = "unzstd"
+path = "unzstd/tests.rs"

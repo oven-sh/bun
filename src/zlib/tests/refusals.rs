@@ -3,12 +3,13 @@ use std::cell::Cell;
 use std::fmt::Debug;
 
 use bun_core::vec::BorrowedBuf;
+use bun_deflate::lanes::Lengths;
 use bun_zlib::deflate::{self, Flush, compress};
-use bun_zlib::free_spare_memory;
-use bun_zlib::inflate::{Container, SPARE_CAPACITY, Status};
+use bun_zlib::inflate::{Container, SPARE_CAPACITY, Status, free_spare_memory};
 use bun_zlib::{Deflater, Error, Inflater, Result};
 
 use crate::deflate::{options, raw};
+use crate::lane_kernels::IS_SUPPORTED;
 use crate::samples::Random;
 use crate::writer::Writer;
 
@@ -50,6 +51,14 @@ static ALLOCATOR: Refusing = Refusing;
 fn bytes_in_use() -> usize {
     free_spare_memory();
     BYTES_IN_USE.get()
+}
+
+/// For what stands in for code that does not allocate.
+pub(crate) fn uncounted<T>(run: impl FnOnce() -> T) -> T {
+    let grants = GRANTS.take();
+    let result = run();
+    GRANTS.set(grants);
+    result
 }
 
 /// Each allocation alone, and with all that follow. One that cannot be refused ends the process.
@@ -277,7 +286,15 @@ fn stored_and_fixed_blocks_wait_without_tables() {
     stream.literals(&random.bytes(20)).copy(258, 512);
     let stream = stream.end_block().finish();
     let expected = crate::plain::inflate(&stream, &[]).bytes;
-    for (cut, tables) in [(100, TABLES), (35, 0), (10, 0)] {
+    for (cut, in_lanes, tables) in [
+        (100, false, TABLES),
+        (100, true, size_of::<Lengths>()),
+        (35, false, 0),
+        (35, true, 0),
+        (10, false, 0),
+        (10, true, 0),
+    ] {
+        IS_SUPPORTED.set(in_lanes);
         let (head, tail) = stream.split_at(stream.len() - cut);
         let mut inflater = Inflater::with_window_bits(Container::Raw, 9).unwrap();
         let mut out = Vec::with_capacity(9999);
@@ -403,6 +420,7 @@ fn also_in_the_middle_of_a_match() {
 
 #[test]
 fn reset_and_wait_keeps_nothing_after_a_refusal() {
+    IS_SUPPORTED.set(false);
     let stream = raw(&Random::new(6).mixed(50_000, 512), 6, 8);
     for grants in 0..3 {
         let (mut inflater, mut out) = (Inflater::new(Container::Raw), Vec::with_capacity(50_001));

@@ -271,26 +271,21 @@ mod _impl {
     }
 
     impl CompressionContext for Context {
-        fn swaps_memory(&self) -> bool {
-            self.is_encoder()
-        }
-
-        fn can_do_all_work(&self, _: usize) -> bool {
-            self.is_encoder()
-        }
-
         fn do_all_work(
             &mut self,
             input: &[u8],
             out: &mut Vec<u8>,
-            _: usize,
+            max: usize,
         ) -> Option<Result<usize, Error>> {
             match self.state.as_mut()? {
                 State::Encoder(encoder) => {
                     self.encoded = encoder.compress_whole(input, out).is_ok();
                     Some(self.write_result().map(|_| 0))
                 }
-                State::Decoder(_) => None,
+                State::Decoder(decoder) => {
+                    let read = decoder.decompress_whole(input, out, max)?;
+                    Some(Ok(input.len() - read))
+                }
             }
         }
 
@@ -312,8 +307,10 @@ mod _impl {
         }
 
         fn swap_memory(&mut self, spare: &mut SpareCodecMemory) {
-            if let Some(State::Encoder(it)) = &mut self.state {
-                it.swap_memory(&mut spare.brotli_encoder);
+            match &mut self.state {
+                None => {}
+                Some(State::Encoder(it)) => it.swap_memory(&mut spare.brotli_encoder),
+                Some(State::Decoder(it)) => it.swap_tables(&mut spare.brotli_decoder),
             }
         }
 

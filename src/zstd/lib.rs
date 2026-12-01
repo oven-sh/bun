@@ -104,8 +104,7 @@ pub fn decompress_alloc_with(spare: &mut SpareTables, src: &[u8]) -> Result<Vec<
             return decompress_sized(spare, src, size as usize, None);
         }
         ContentSize::Known(_) => with_capacity(MAX_PREALLOCATE_SIZE)?,
-        // A frame's output is rarely smaller than its input.
-        ContentSize::Unknown => with_capacity(src.len().clamp(4096, MAX_PREALLOCATE_SIZE))?,
+        ContentSize::Unknown => Vec::new(),
     };
     let mut stream = StreamingDecoder::new();
     stream.decoder.swap_tables(spare);

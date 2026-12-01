@@ -145,6 +145,16 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
+/// For what stands in for code that does not allocate.
+pub(crate) fn uncounted<R>(body: impl FnOnce() -> R) -> R {
+    let before = (ALLOCATIONS.get(), FAILING.take(), FAILED_SIZE.take());
+    let result = body();
+    ALLOCATIONS.set(before.0);
+    FAILING.set(before.1);
+    FAILED_SIZE.set(before.2);
+    result
+}
+
 /// Runs `body`, in which the allocations that are `failing` do, and so does asking again. Also returns how many it asked for.
 pub(crate) fn with_failing<R>(failing: Range<usize>, body: impl FnOnce() -> R) -> (R, usize) {
     ALLOCATIONS.set(0);

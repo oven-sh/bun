@@ -831,12 +831,8 @@ bun::N_AVX3_DL::ZstdWriteCodes  [AVX, AVX2, AVX512BW, AVX512DQ, AVX512F, AVX512V
 
 # ----------------------------------------------------------------------------
 # Bun Brotli (src/brotli).
-# Gate: with_bmi2! (src/highway/lib.rs) via is_x86_feature_detected!("bmi2"). (8 symbols)
+# Gate: with_bmi2! (src/highway/lib.rs) via is_x86_feature_detected!("bmi2"). (4 symbols)
 # ----------------------------------------------------------------------------
-bun_brotli::decoder::commands::read_many_literals::bmi2      [BMI2]
-bun_brotli::decoder::commands::run_fast_in_contexts::bmi2    [BMI2]
-bun_brotli::decoder::commands::run_fast_in_one_tree::bmi2    [BMI2]
-bun_brotli::decoder::prefix_code::read_symbol_lengths::bmi2  [BMI2]
 bun_brotli::encoder::bit_stream::write_indexed::bmi2         [BMI2]
 bun_brotli::encoder::bit_stream::write_literals::bmi2        [BMI2]
 bun_brotli::encoder::fragment::write_items::bmi2             [BMI2]
@@ -945,9 +941,30 @@ bun::deflate::N_AVX2::Write                    [AVX, AVX2, BMI1, BMI2, LZCNT]
 
 
 # ----------------------------------------------------------------------------
-# What with_avx2() (src/highway/lib.rs) runs.
-# Gate: is_x86_feature_detected! in its only caller. (1 symbol)
+# Bun DEFLATE decoder (src/jsc/bindings/highway_inflate.cpp).
+# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (7 symbols)
 # ----------------------------------------------------------------------------
+bun::N_AVX2::InflateBuild     [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::InflateGuess     [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::InflateLiterals  [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::InflateLookUp    [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::InflateSeek      [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::InflateWrite     [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::Publish          [AVX, AVX2, BMI1, BMI2, LZCNT]
+
+
+# ----------------------------------------------------------------------------
+# Bun decoders (src/highway/{brotli_decoder,inflate,unzstd}) and what with_avx2() runs.
+# Gate: is_x86_feature_detected! in their only callers. (9 symbols)
+# ----------------------------------------------------------------------------
+_RNvNt<rust-hash>11bun_highway14brotli_decoder5enter                    [AVX, AVX2, BMI1, BMI2]
+bun_highway::brotli_decoder::SymbolLists::read_lengths                  [AVX, BMI1, BMI2]
+bun_highway::inflate::avx2<generic-args>                                [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun_highway::unzstd::checksum::with_avx2                                [AVX, AVX2]
+bun_highway::unzstd::literals::HuffmanTable::decode_8<generic-args>     [BMI1, BMI2]
+bun_highway::unzstd::literals::HuffmanTable::decode_some<generic-args>  [BMI1, BMI2]
+bun_highway::unzstd::sequences::kernel::overlap<generic-args>           [AVX, AVX2, BMI1, BMI2]
+bun_highway::unzstd::sequences::kernel::run::with_avx2                  [AVX, AVX2, BMI1, BMI2]
 bun_highway::with_avx2::avx2<generic-args>                              [AVX, AVX2, BMI1, BMI2, LZCNT]
 
 

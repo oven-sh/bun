@@ -2051,6 +2051,12 @@ export const fileOverrides: FileOverride[] = [
     desc: "Same as highway_json.cpp below: the kernels run over every byte of what is in a gzip or zlib stream.",
   },
   {
+    file: "src/jsc/bindings/highway_inflate.cpp",
+    extraFlags: ["-fno-lto", "-fno-whole-program-vtables", "-mbranches-within-32B-boundaries"],
+    when: c => c.x64 && !c.windows,
+    desc: "Skylake to Cascade Lake decode a jump across 32 bytes each time anew (JCC erratum): 3-10%. LTO would drop the option.",
+  },
+  {
     file: "src/jsc/bindings/highway_jpeg.cpp",
     extraFlags: ["-O2"],
     when: c => c.debug,
@@ -2096,7 +2102,7 @@ export const fileOverrides: FileOverride[] = [
     file: "src/jsc/bindings/highway_deflate.cpp",
     extraFlags: ["-fno-lto", "-fno-whole-program-vtables", "-mbranches-within-32B-boundaries"],
     when: c => c.x64 && !c.windows,
-    desc: "Skylake to Cascade Lake decode a jump across 32 bytes each time anew (JCC erratum): 1-4%. LTO would drop the option.",
+    desc: "Same as highway_inflate.cpp: 1-4%.",
   },
   {
     file: "src/jsc/bindings/highway_zlib.cpp",
@@ -2160,6 +2166,24 @@ export const fileOverrides: FileOverride[] = [
   },
   {
     file: "src/jsc/bindings/highway_zstd_ladder.cpp",
+    extraFlags: ["-fstack-clash-protection"],
+    when: c => c.x64 && (c.linux || c.freebsd),
+    desc: "Same as highway_zstd.cpp.",
+  },
+  {
+    file: "src/jsc/bindings/highway_inflate.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte that is inflated.",
+  },
+  {
+    file: "src/jsc/bindings/highway_inflate.cpp",
+    extraFlags: ["-fsanitize=safe-stack"],
+    when: usesSafeStack,
+    desc: "Same as highway_zstd.cpp.",
+  },
+  {
+    file: "src/jsc/bindings/highway_inflate.cpp",
     extraFlags: ["-fstack-clash-protection"],
     when: c => c.x64 && (c.linux || c.freebsd),
     desc: "Same as highway_zstd.cpp.",

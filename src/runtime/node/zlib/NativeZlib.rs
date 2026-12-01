@@ -412,9 +412,7 @@ fn inflate_all(
 }
 
 impl CompressionContext for Context {
-    fn swaps_memory(&self) -> bool {
-        false
-    }
+    const SWAPS_MEMORY: bool = false;
 
     fn can_do_all_work(&self, _: usize) -> bool {
         match self.is_encoder() {

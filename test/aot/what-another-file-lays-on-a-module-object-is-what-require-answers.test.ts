@@ -4,8 +4,8 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { run } from "./harness/run";
 import { raiseDefaultTimeout } from "./harness/default-timeout";
+import { run } from "./harness/run";
 
 raiseDefaultTimeout(240_000);
 

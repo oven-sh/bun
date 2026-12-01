@@ -372,6 +372,21 @@ it("bun add --analyze leaves out builtins, paths and aliases, with or without a 
   ).toEqual({ added: ["bar"], errors: [], exitCode: 0 });
 });
 
+it("bun add --analyze goes past an import with a suffix that the bundler has no module for", async () => {
+  await writeFile(join(package_dir, "worker.ts"), `postMessage(1);`);
+  expect(
+    await analyze(
+      "add",
+      `
+      import Worker from "./worker.ts?worker";
+      import source from "./worker.ts?raw";
+      import "bar/sub";
+      console.log(Worker, source);
+      `,
+    ),
+  ).toEqual({ added: ["bar"], errors: [], exitCode: 0 });
+});
+
 it("bun add --analyze does not add the package that the rest of a bun: specifier names", async () => {
   const urls: string[] = [];
   // "#!/usr/bin/env bun" makes this a file for bun.

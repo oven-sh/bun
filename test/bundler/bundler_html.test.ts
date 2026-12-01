@@ -228,6 +228,35 @@ export const padZero = (num) => String(num).padStart(2, '0');`,
     },
   });
 
+  // As in a browser, a script URL with a query is a module of its own.
+  itBundled("html/script-src-with-query", {
+    outdir: "out/",
+    files: {
+      "/in/index.html": `
+<!DOCTYPE html>
+<html>
+  <head>
+    <script type="module" src="./main.js?v=2"></script>
+    <script type="module" src="./main.js"></script>
+  </head>
+  <body></body>
+</html>`,
+      "/in/main.js": `
+import text from "./note.txt?raw";
+console.log("main runs", text);`,
+      "/in/note.txt": `note`,
+    },
+    entryPoints: ["/in/index.html"],
+    onAfterBundle(api) {
+      const htmlContent = api.readFile("out/index.html");
+      expect(htmlContent).not.toContain("main.js");
+      const jsMatch = htmlContent.match(/src="(.*\.js)"/);
+      const jsBundle = api.readFile("out/" + jsMatch![1]);
+      expect(jsBundle.split(`console.log("main runs"`).length - 1).toBe(2);
+      expect(jsBundle.split(`"note"`).length + jsBundle.split("`note`").length - 2).toBe(1);
+    },
+  });
+
   // A script that is also an entry point still runs in its place on the page.
   itBundled("html/script-that-is-also-an-entry-point", {
     outdir: "out/",

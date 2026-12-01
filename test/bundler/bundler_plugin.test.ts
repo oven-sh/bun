@@ -240,6 +240,46 @@ describe("bundler", () => {
     },
   });
 
+  // onResolve gets the specifier as written. An import that no plugin handles resolves like it
+  // does without plugins, and a path that a plugin returns is not cut at its "?".
+  {
+    const seen: string[] = [];
+    itBundled("plugin/ResolveFallsThroughWithQuery", {
+      files: {
+        "index.ts": /* ts */ `
+          import text from "./a.txt?raw";
+          import source from "./lib.ts?raw";
+          import { value } from "./lib.ts?v=1";
+          import virtual from "virtual:a?raw";
+          console.log(JSON.stringify([text, source, value, virtual]));
+        `,
+        "a.txt": "hello",
+        "lib.ts": "export const value = 42;",
+      },
+      plugins(builder) {
+        builder.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path, namespace: "virtual" }));
+        builder.onResolve({ filter: /.*/ }, args => {
+          seen.push(args.path);
+          return undefined;
+        });
+        builder.onLoad({ filter: /.*/, namespace: "virtual" }, args => ({
+          contents: `export default ${JSON.stringify(args.path)};`,
+          loader: "js",
+        }));
+      },
+      onAfterBundle() {
+        expect(seen.filter(path => path.includes("?")).sort()).toEqual([
+          "./a.txt?raw",
+          "./lib.ts?raw",
+          "./lib.ts?v=1",
+        ]);
+      },
+      run: {
+        stdout: '["hello","export const value = 42;",42,"virtual:a?raw"]',
+      },
+    });
+  }
+
   for (const value of [null, undefined, true, 1, "string", {} as never]) {
     const str = JSON.stringify(value) ?? "undefined";
     itBundled(`plugin/ResolveEntryPointReturns${str.charAt(0).toUpperCase() + str.slice(1)}`, {

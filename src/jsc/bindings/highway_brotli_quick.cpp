@@ -2418,8 +2418,8 @@ static HWY_NOINLINE size_t Cluster(WriteScratch& scratch, size_t max_trees, int3
         live[live_count] = context;
         live_count += totals[live_count] != 0;
     }
-    // In 16ths of a bit.
     live_count += !live_count;
+    // In 16ths of a bit.
     const auto set_bits = [&](const uint16_t* counts, int32_t sum) HWY_ATTR {
         const auto whole = hn::Set(d16, log(4 * sum + 32) / 16 + 127 * 16);
         const auto bulge = hn::Dup128VecFromValues(DU8(), 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1);

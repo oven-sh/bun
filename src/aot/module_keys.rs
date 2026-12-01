@@ -146,6 +146,15 @@ pub fn path_without_form(path: &[u8]) -> Option<&[u8]> {
     Some(&path[..mark])
 }
 
+pub fn is_path_of_form(path: &[u8], file_name: &[u8], query: &[u8], loader: Loader) -> bool {
+    path_without_form(path).is_some_and(|file| {
+        let suffix = &path[file.len()..];
+        suffix[1..] == *loader_name(loader).as_bytes()
+            && !file_name.ends_with(suffix)
+            && file.ends_with(query)
+    })
+}
+
 pub fn parses_text_as_data(loader: Loader) -> bool {
     matches!(
         loader,

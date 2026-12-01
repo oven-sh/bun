@@ -3187,6 +3187,10 @@
     "default": 1100,
     "asan": 4400
   },
+  "aot/import-meta-of-typed-import.test.ts": {
+    "default": 2600,
+    "asan": 10400
+  },
   "aot/a-name-that-a-declaration-file-does-not-export.test.ts": {
     "default": 700,
     "asan": 2800

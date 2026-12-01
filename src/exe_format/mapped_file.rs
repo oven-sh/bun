@@ -21,8 +21,17 @@ impl MappedFile {
     /// `room` is told the size of the file and says how many bytes `grow` can add behind its end.
     #[cfg(not(windows))]
     pub fn open_with_room(path: &ZStr, room: impl FnOnce(usize) -> usize) -> Option<MappedFile> {
-        use bun_sys::{Fd, Mmap};
         let file = bun_sys::File::open(path, bun_sys::O::RDONLY | bun_sys::O::CLOEXEC, 0).ok()?;
+        MappedFile::of_file_with_room(file, room)
+    }
+
+    /// As `open_with_room`, of a file that is open for reading.
+    #[cfg(not(windows))]
+    pub fn of_file_with_room(
+        file: bun_sys::File,
+        room: impl FnOnce(usize) -> usize,
+    ) -> Option<MappedFile> {
+        use bun_sys::{Fd, Mmap};
         let length = file.get_end_pos().ok().filter(|length| *length > 0)?;
         let room = room(length);
         let access = libc::PROT_READ | libc::PROT_WRITE;

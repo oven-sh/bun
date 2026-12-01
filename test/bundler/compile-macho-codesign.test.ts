@@ -1,7 +1,8 @@
 // https://github.com/oven-sh/bun/issues/32159 — the ad-hoc signer must hash the last partial page unpadded and end the file at the signature.
 
+import { dlopen } from "bun:ffi";
 import { expect, test } from "bun:test";
-import { readFileSync } from "fs";
+import { closeSync, constants, copyFileSync, fstatSync, openSync, readFileSync } from "fs";
 import { bunEnv, bunExe, isArm64, isMacOS, tempDir } from "harness";
 import { createHash } from "node:crypto";
 import { join } from "path";
@@ -283,6 +284,71 @@ test.skipIf(!isMacOS || !isArm64)(
     expect(stderr).toBe("");
     expect(stdout).toBe("");
     expect(exitCode).toBe(0);
+  },
+  60_000,
+);
+
+// The part of a file's pages that the system has in memory, from 0 to 1.
+function partInFileCache(path: string): number {
+  const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+    getpagesize: { args: [], returns: "int" },
+    mmap: { args: ["ptr", "usize", "int", "int", "int", "i64"], returns: "ptr" },
+    mincore: { args: ["ptr", "usize", "ptr"], returns: "int" },
+    munmap: { args: ["ptr", "usize"], returns: "int" },
+  });
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const PROT_READ = 1;
+    const MAP_SHARED = 1;
+    const address = libc.symbols.mmap(null, size, PROT_READ, MAP_SHARED, fd, 0);
+    const pages = new Uint8Array(Math.ceil(size / libc.symbols.getpagesize()));
+    const result = libc.symbols.mincore(address, size, pages);
+    libc.symbols.munmap(address, size);
+    if (result !== 0) throw new Error(`mincore of ${path} failed`);
+    return pages.filter(state => state & 1).length / pages.length;
+  } finally {
+    closeSync(fd);
+    libc.close();
+  }
+}
+
+// The build clones bun where the file system can. What only a clone holds is on disk and not in memory. Where that is
+// not so, the test below can not tell a build that reads the clone from one that does not.
+function cloneOfBunIsOutOfFileCache(): boolean {
+  using dir = tempDir("compile-macho-clone-of-bun", {});
+  const clone = join(String(dir), "clone");
+  try {
+    copyFileSync(bunExe(), clone, constants.COPYFILE_FICLONE_FORCE);
+    return partInFileCache(clone) < 0.5;
+  } catch {
+    return false;
+  }
+}
+
+// macOS checks every page of a signed executable before its first start, with one uncached read for each. A page that is
+// not in memory is a read from disk: more than a second for 130 MiB.
+test.skipIf(!isMacOS || !isArm64 || !cloneOfBunIsOutOfFileCache())(
+  "a natively compiled executable is in the file cache when the build ends",
+  async () => {
+    using dir = tempDir("compile-macho-file-cache", {
+      "entry.ts": `console.log("hi");`,
+    });
+    const cwd = String(dir);
+    const out = join(cwd, "out-cached");
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", join(cwd, "entry.ts"), "--outfile", out],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+
+    expect(partInFileCache(out)).toBeGreaterThan(0.9);
   },
   60_000,
 );

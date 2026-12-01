@@ -2089,6 +2089,15 @@ struct SerializedScriptValueExternal {
     handle: *mut c_void,
 }
 
+/// The elements that [`JSValue::for_each_present_element`] visits.
+#[derive(Clone, Copy)]
+pub(crate) enum PresentElements {
+    /// The enumerable ones: the indexes that `Object.keys` lists.
+    Enumerable,
+    /// Each one that a read of its index finds on the array itself.
+    All,
+}
+
 /// Callback signature for [`JSValue::for_each`].
 pub type ForEachCallback<Ctx> =
     extern "C" fn(vm: *mut crate::VM, global: &JSGlobalObject, ctx: &mut Ctx, next: JSValue);
@@ -2446,6 +2455,53 @@ impl JSValue {
             u64::MAX => None,
             index => Some(index as u32),
         }
+    }
+    /// `each(index, element)` for each element that a `JSArray` holds, in index order and up to the first `Err`. A hole is not visited, and `length` is read once: an element that `each` adds past it is not visited.
+    pub(crate) fn for_each_present_element<F: FnMut(u32, JSValue) -> JsResult<()>>(
+        self,
+        global: &JSGlobalObject,
+        elements: PresentElements,
+        each: F,
+    ) -> JsResult<()> {
+        debug_assert!(self.is_cell() && self.js_type().is_array());
+        struct Walk<F> {
+            each: F,
+            result: JsResult<()>,
+        }
+        extern "C" fn next<F: FnMut(u32, JSValue) -> JsResult<()>>(
+            walk: &mut Walk<F>,
+            index: u32,
+            element: JSValue,
+        ) -> bool {
+            walk.result = (walk.each)(index, element);
+            walk.result.is_ok()
+        }
+        unsafe extern "C" {
+            fn Bun__JSArray__forEachPresentElement(
+                this: JSValue,
+                global: &JSGlobalObject,
+                include_non_enumerable: bool,
+                walk: *mut c_void,
+                next: *const c_void,
+            );
+        }
+        let mut walk = Walk {
+            each,
+            result: Ok(()),
+        };
+        let next: extern "C" fn(&mut Walk<F>, u32, JSValue) -> bool = next::<F>;
+        let ctx = core::ptr::from_mut(&mut walk).cast();
+        // SAFETY: C++ calls `next` by this signature and with `ctx`, one call at a time, and keeps neither.
+        host_fn::from_js_host_call_generic(global, || unsafe {
+            Bun__JSArray__forEachPresentElement(
+                self,
+                global,
+                matches!(elements, PresentElements::All),
+                ctx,
+                next as *const c_void,
+            )
+        })?;
+        walk.result
     }
     /// `JSValue.getNameProperty` — the value's `.name` (function/class
     /// name). Empty for empty/`undefined`/`null`.

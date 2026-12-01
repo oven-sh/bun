@@ -78,10 +78,15 @@ fn short_with_value(flag: &[u8]) -> Option<u8> {
     }
 }
 
+/// `--filter` for `--filter=pattern`.
+fn name_of(flag: &[u8]) -> &[u8] {
+    bun_core::strings::split_once_char(flag, b'=').map_or(flag, |it| it.0)
+}
+
 /// Whether `flag` is `--eval` or `--print`.
 fn evaluates(flag: &[u8]) -> bool {
-    let name = bun_core::strings::split_once_char(flag, b'=').map_or(flag, |it| it.0);
-    matches!(name, b"--eval" | b"--print") || matches!(short_with_value(flag), Some(b'e' | b'p'))
+    matches!(name_of(flag), b"--eval" | b"--print")
+        || matches!(short_with_value(flag), Some(b'e' | b'p'))
 }
 
 /// Whether `bun <command> <flag>` is a valid command line.
@@ -133,38 +138,91 @@ pub(crate) fn arguments_before(command: &[u8]) -> Vec<&'static [u8]> {
     args
 }
 
+/// How many of `positionals`, which are arguments of this process, stand before the command. In
+/// `bun --preload a.ts compile`, the parser of `compile` doesn't know that `a.ts` is the value of a flag.
+pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
+    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+    let command = place_of_first_word(&args).map(|at| args[at]);
+    let is_command = |it: &&[u8]| command.is_some_and(|command| core::ptr::eq(command, *it));
+    positionals.iter().position(is_command).unwrap_or(0)
+}
+
 /// `bun --cwd <dir> lint`: the command, which comes after the flags of `bun` and their values.
 #[cold]
 #[inline(never)]
 pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
     let args: Vec<&'static [u8]> = bun_core::argv().into_iter().collect();
     let is_command = |arg: &&[u8]| matches!(*arg, b"check" | b"lint" | b"fmt" | b"compile");
-    let mut own = args.iter().take_while(|arg| **arg != b"--");
-    let has_library = own.any(|arg| *arg == b"--library");
-    if !has_library && !args.iter().any(is_command) {
+    if !args.iter().any(|arg| is_command(arg) || *arg == b"build") {
         return None;
     }
-    let (before, rest) = args.split_at(place_of_first_word(&args)?);
-    let word = rest.first()?;
+    let word = args.get(place_of_first_word(&args)?)?;
     // `bun --cwd <dir> build` runs a script.
-    let builds_library =
-        has_library && *word == b"build" && !before.iter().any(|arg| is_about_scripts(arg));
-    (is_command(word) || builds_library).then_some(*word)
+    (is_command(word) || (*word == b"build" && has_library(&args))).then_some(*word)
+}
+
+/// `args` up to `--`, without the values of flags of `bun` and `bun build`.
+fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
+    let of_build = |long: &[u8]| {
+        let mut flags = super::arguments::BUILD_ONLY_PARAMS.iter();
+        flags
+            .find(|it| it.names.matches_long(long))
+            .is_some_and(|it| {
+                matches!(
+                    it.takes_value,
+                    bun_clap::Values::One | bun_clap::Values::Many
+                )
+            })
+    };
+    let mut args = args.iter().copied();
+    core::iter::from_fn(move || {
+        let arg = args.next().filter(|arg| *arg != b"--")?;
+        if has_value_in_next_argument(arg) || arg.strip_prefix(b"--").is_some_and(of_build) {
+            args.next();
+        }
+        Some(arg)
+    })
+}
+
+fn has_library(args: &[&[u8]]) -> bool {
+    without_values(args).any(|arg| name_of(arg) == b"--library")
+}
+
+/// Whether `--library` is for what `bun` runs, although `word` reads like the command. In
+/// `bun --filter=<pattern> build --library` it's the name of a script, as in `bun --filter <pattern> build`, and in
+/// `bun --cwd build server.ts --library` it's a directory.
+#[cold]
+#[inline(never)]
+pub(crate) fn passes_library_on(word: &[u8]) -> bool {
+    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+    let Some(at) = place_of_command(word) else {
+        return has_library(&args);
+    };
+    let (before, after) = args.split_at(at);
+    let typed = before.get(1 + bun_core::bun_options_argc()..);
+    let typed = || without_values(typed.unwrap_or_default());
+    let chooses_packages = |flag: &[u8]| {
+        matches!(name_of(flag), b"--filter" | b"--workspaces")
+            || short_with_value(flag) == Some(b'F')
+    };
+    // These take what follows for more scripts.
+    let runs_several = |flag: &[u8]| matches!(flag, b"--parallel" | b"--sequential");
+    has_library(after) && typed().any(chooses_packages) && !typed().any(runs_several)
 }
 
 /// Scripts of several packages, whatever this one has, or none.
-fn is_about_scripts(arg: &[u8]) -> bool {
-    matches!(
-        arg,
-        b"--workspaces" | b"--parallel" | b"--sequential" | b"--if-present"
-    ) || arg.starts_with(b"--filter")
-        || short_with_value(arg) == Some(b'F')
+fn is_about_scripts(flag: &[u8]) -> bool {
+    match name_of(flag).strip_prefix(b"--") {
+        Some(long) => is_long_flag_about_scripts(long),
+        None => short_with_value(flag) == Some(b'F'),
+    }
 }
 
-/// A flag of `bun run` that says whose scripts to run, among the arguments of this process.
-pub(crate) fn flag_about_scripts() -> Option<&'static [u8]> {
-    let mut args = bun_core::argv().into_iter().take_while(|arg| *arg != b"--");
-    args.find(|arg| is_about_scripts(arg))
+pub(crate) fn is_long_flag_about_scripts(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"filter" | b"workspaces" | b"parallel" | b"sequential" | b"if-present"
+    )
 }
 
 /// Whether `arg` asks `bun <command>` about itself, so it isn't passed to the project's own `command`.
@@ -175,8 +233,7 @@ pub(crate) fn flag_about_scripts() -> Option<&'static [u8]> {
 /// `--no-script` is for tools that run these commands in projects they know nothing about.
 /// `bun compile --library` says to run `bun build --library`, and a script can ignore the flag and exit with code 0.
 fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
-    let name = bun_core::strings::split_once_char(arg, b'=').map_or(arg, |it| it.0);
-    match name {
+    match name_of(arg) {
         b"--help" | b"-h" | b"--no-script" => true,
         b"--help-all" | b"--doctor" => command != b"check" && command != b"compile",
         b"--aot" => command == b"check",
@@ -198,7 +255,7 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
     let (before, of_command) = args.split_at(at);
     // `bun --no-script lint`: the flags of these commands count before them too.
     let asks = |arg: &&[u8]| {
-        matches!(*arg, b"--no-script" | b"--library") && asks_the_command(command, arg)
+        matches!(name_of(arg), b"--no-script" | b"--library") && asks_the_command(command, arg)
     };
     if before.iter().any(asks) {
         return false;

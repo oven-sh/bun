@@ -128,17 +128,31 @@ fn real_path(path: &[u8]) -> Vec<u8> {
     path.to_vec()
 }
 
-fn is_inside(ancestor: &[u8], path: &[u8]) -> bool {
-    bun_paths::strip_prefix(path, ancestor).is_some_and(|below| !below.is_empty())
+struct Outdir {
+    real_path: Vec<u8>,
 }
 
-fn check_outdir(project: &Project, outdir: &[u8]) -> Result<(), LibraryError> {
-    if bun_paths::strip_prefix(&real_path(&project.directory), &real_path(outdir)).is_some() {
-        return Err(LibraryError::OutdirHoldsProject {
-            outdir: outdir.to_vec(),
-        });
+impl Outdir {
+    fn find(
+        working_directory: &[u8],
+        written: &[u8],
+        project: &Project,
+    ) -> Result<Outdir, LibraryError> {
+        let path = absolute_path(working_directory, written);
+        let outdir = Outdir {
+            real_path: real_path(&path),
+        };
+        match outdir.is_on_the_way_to(&project.directory) {
+            true => Err(LibraryError::OutdirHoldsProject { outdir: path }),
+            false => Ok(outdir),
+        }
     }
-    Ok(())
+
+    /// Whether `path` ends in this folder or leaves it again by a link.
+    fn is_on_the_way_to(&self, path: &[u8]) -> bool {
+        bun_paths::ancestors::<u8>(path)
+            .any(|it| bun_paths::strip_prefix(&real_path(it), &self.real_path).is_some())
+    }
 }
 
 fn find_default_entry_points(
@@ -146,8 +160,7 @@ fn find_default_entry_points(
     outdir: &[u8],
 ) -> Result<Vec<Box<[u8]>>, LibraryError> {
     let project = Project::find(working_directory);
-    let outdir = absolute_path(working_directory, outdir);
-    check_outdir(&project, &outdir)?;
+    let outdir = Outdir::find(working_directory, outdir, &project)?;
     let arena = Arena::new();
     let package_json = project.parse_package_json(&arena)?;
     let found = entry_points::find_entry_points(&project.directory, package_json.as_ref(), &outdir);
@@ -165,12 +178,9 @@ fn find_external_packages(
     entry_points: &[Box<[u8]>],
 ) -> Result<Vec<Box<[u8]>>, LibraryError> {
     let project = Project::find(working_directory);
-    let outdir = absolute_path(working_directory, outdir);
-    check_outdir(&project, &outdir)?;
-    let outdir = real_path(&outdir);
+    let outdir = Outdir::find(working_directory, outdir, &project)?;
     let is_overwritten = |entry_point: &[u8]| {
-        let entry_point = absolute_path(working_directory, entry_point);
-        is_inside(&outdir, &real_path(&entry_point))
+        outdir.is_on_the_way_to(&absolute_path(working_directory, entry_point))
     };
     if let Some(entry_point) = entry_points.iter().find(|it| is_overwritten(it)) {
         return Err(LibraryError::EntryPointInsideOutdir {
@@ -200,6 +210,13 @@ fn find_external_packages(
 #[cold]
 pub(crate) fn configure_library(ctx: &mut ContextData) {
     let working_directory = ctx.args.absolute_working_dir.as_deref().unwrap_or_default();
+    // After a link, `..` leads to another folder for the system than for the checks.
+    if bun_paths::components(&ctx.bundler_options.outdir).any(|it| it == b"..") {
+        let outdir = absolute_path(working_directory, &ctx.bundler_options.outdir);
+        let outdir = Path::relative(working_directory, &outdir);
+        let outdir: &[u8] = if outdir.is_empty() { b"." } else { &outdir };
+        ctx.bundler_options.outdir = outdir.into();
+    }
     if ctx.args.entry_points.is_empty() {
         let found = find_default_entry_points(working_directory, &ctx.bundler_options.outdir);
         ctx.args.entry_points = found.unwrap_or_else(|error| error.exit());

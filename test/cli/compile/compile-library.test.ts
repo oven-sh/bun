@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { cpSync, existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join } from "path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { dirname, extname, join } from "path";
 
 async function run(cwd: string, cmd: string[]) {
   await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, NO_COLOR: "1" }, stdout: "pipe", stderr: "pipe" });
@@ -10,7 +10,8 @@ async function run(cwd: string, cmd: string[]) {
 }
 
 const bun = (cwd: string, ...args: string[]) => run(cwd, [bunExe(), ...args]);
-const json = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+const text = (path: string) => readFileSync(path, "utf8");
+const json = (path: string) => JSON.parse(text(path));
 const filesIn = (folder: string) =>
   readdirSync(folder, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile())
@@ -539,8 +540,10 @@ describe.concurrent("bun build --library", () => {
     [["--aot"], () => "error: --library cannot be used with --aot\n"],
     [["--compile", "--aot"], () => "error: --library cannot be used with --compile\n"],
     [["--trim"], () => "error: --library cannot be used with --trim\n"],
+    [["--bytecode"], () => "error: --library cannot be used with --bytecode\n"],
     [["--app"], () => "error: --library cannot be used with --app\n"],
-    [["--filter=a"], () => buildsOnePackage("--filter=a")],
+    [["--filter=a"], () => buildsOnePackage("--filter")],
+    [["--filter", "a"], () => buildsOnePackage("--filter")],
     [["--workspaces"], () => buildsOnePackage("--workspaces")],
     [["--format=iife"], () => "error: --library only supports --format=esm and --format=cjs\n"],
     [
@@ -576,6 +579,73 @@ describe.concurrent("bun build --library", () => {
     expect(readdirSync(join(String(dir), "src")).sort()).toEqual(["area.ts", "extra.ts", "index.ts"]);
   });
 
+  describe("with links in --outdir", () => {
+    const files = {
+      "package.json": JSON.stringify({ name: "linked", version: "1.0.0", type: "module" }),
+      "src/index.js": `export const linked = 1; // the source\n`,
+      "dist/kept.txt": "",
+    };
+    const link = (dir: string, links: Record<string, string>) => {
+      for (const [path, target] of Object.entries(links)) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        symlinkSync(join(dir, target), join(dir, path), extname(target) ? "file" : "junction");
+      }
+    };
+
+    test.each([
+      [["dist/index.js"], { "dist/index.js": "src/index.js" }],
+      [["dist/index.js", "--outdir=out"], { "dist/index.js": "src/index.js", out: "dist" }],
+      [["out/index.js"], { "dist/index.js": "src/index.js", out: "dist" }],
+      [["out/lib/index.js"], { "dist/lib": "src", out: "dist" }],
+      [["./dist"], { "dist/index.js": "src/index.js" }],
+    ])("%j with the links %j is refused", async (args, links) => {
+      using dir = tempDir("library-link-out", files);
+      link(String(dir), links);
+      expect(await bun(String(dir), "build", "--library", ...args)).toEqual({
+        stdout: "",
+        stderr: `error: the entry point ${args[0]} is inside --outdir, where it would be overwritten. Choose another --outdir\n`,
+        exitCode: 1,
+      });
+      expect(text(join(String(dir), "src/index.js"))).toBe(files["src/index.js"]);
+    });
+
+    test(".. after a link in --outdir does not lead to the sources", async () => {
+      using dir = tempDir("library-link-parent", { ...files, "other/kept.txt": "" });
+      link(String(dir), { "dist/link": "other" });
+      const built = await bun(String(dir), "build", "--library", "src/index.js", "--outdir=dist/link/../src");
+      expect(built.stderr).toBe("");
+      expect(built.exitCode).toBe(0);
+      expect(filesIn(join(String(dir), "src"))).toEqual(["index.js"]);
+      expect(text(join(String(dir), "src/index.js"))).toBe(files["src/index.js"]);
+      expect(filesIn(join(String(dir), "dist/src"))).toEqual(["index.d.ts", "index.js", "package.json"]);
+    });
+
+    test("a file in the folder that --outdir links to is not the default entry point", async () => {
+      using dir = tempDir("library-link-default", {
+        ...files,
+        "package.json": JSON.stringify({ name: "linked", version: "1.0.0", type: "module", main: "dist/index.js" }),
+        "dist/index.js": `export const old = 1;\n`,
+      });
+      link(String(dir), { out: "dist" });
+      const built = await bun(String(dir), "build", "--library", "--outdir=out");
+      expect(built.stderr).toBe("");
+      expect(built.exitCode).toBe(0);
+      expect(text(join(String(dir), "dist/index.js"))).toContain("linked");
+    });
+  });
+
+  test.each([
+    [["--banner", "--filter"]],
+    [["--footer", "--workspaces"]],
+    [["--public-path", "-Fa"]],
+    [["--external", "--if-present"]],
+  ])("the value in %j is not a flag of bun run", async flags => {
+    using dir = tempDir("library-flag-value", { ...sources, "package.json": JSON.stringify(packageJson) });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", ...flags);
+    expect(built.stderr).toBe("");
+    expect(built.exitCode).toBe(0);
+  });
+
   describe("in a workspace whose packages have a build script", () => {
     const workspace = {
       "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
@@ -583,7 +653,7 @@ describe.concurrent("bun build --library", () => {
       "packages/one/package.json": JSON.stringify({
         name: "one",
         version: "1.0.0",
-        scripts: { build: "echo scripted" },
+        scripts: { build: "echo scripted", compile: "echo scripted" },
       }),
       "packages/one/index.ts": `export const one: number = 1;\n`,
     };
@@ -593,6 +663,9 @@ describe.concurrent("bun build --library", () => {
       [["--cwd=packages/one", "build", "--library"]],
       [["--library", "--cwd", "packages/one", "build"]],
       [["build", "--cwd", "packages/one", "--library"]],
+      [["--preload", "./index.ts", "--cwd", "packages/one", "build", "--library"]],
+      [["--preload=./index.ts", "--cwd=packages/one", "build", "--library"]],
+      [["--feature", "--filter", "--cwd", "packages/one", "build", "--library"]],
     ])("%j builds the package", async args => {
       using dir = tempDir("library-cwd", workspace);
       const built = await bun(String(dir), ...args);
@@ -602,26 +675,76 @@ describe.concurrent("bun build --library", () => {
     });
 
     test.each([
-      [["--cwd", "packages/one", "build"]],
-      [["--cwd", "packages/one", "build", "--", "--library"]],
-      [["--cwd=packages/one", "run", "build", "--library"]],
-      [["--filter", "one", "build", "--library"]],
-      [["-F", "one", "build", "--library"]],
-    ])("%j runs the script", async args => {
+      [["--cwd", "packages/one", "build"], "scripted\n"],
+      [["--cwd", "packages/one", "build", "--", "--library"], "scripted --library\n"],
+      [["--cwd", "packages/one", "build", "--banner", "--library"], "scripted --banner --library\n"],
+      [["--cwd=packages/one", "run", "build", "--library"], "scripted --library\n"],
+      [["--filter", "one", "build", "--library"], "scripted --library\n"],
+      [["--filter=one", "build", "--library"], "scripted --library\n"],
+      [["-F", "one", "build", "--library"], "scripted --library\n"],
+      [["-Fone", "build", "--library"], "scripted --library\n"],
+      [["--workspaces", "build", "--library"], "scripted --library\n"],
+      [["--filter=one", "--if-present", "build", "--library"], "scripted --library\n"],
+    ])("%j runs the script", async (args, printed) => {
       using dir = tempDir("library-script", workspace);
       const ran = await bun(String(dir), ...args);
-      expect(ran.stdout).toContain("scripted");
+      expect(ran.stdout).toContain(printed);
       expect(ran.exitCode).toBe(0);
       expect(filesIn(String(dir))).toEqual(Object.keys(workspace).sort());
     });
 
-    test.each(["--filter=one", "--workspaces"])("%s before build is refused", async flag => {
+    test.each([
+      [["--library", "--filter=one", "build"], "--filter"],
+      [["--library", "--filter", "one", "build"], "--filter"],
+      [["--if-present", "build", "--library"], "--if-present"],
+      [["--cwd", "packages/one", "--if-present", "build", "--library"], "--if-present"],
+      [["--parallel", "build", "--library"], "--parallel"],
+      [["--sequential", "build", "--library"], "--sequential"],
+      [["--parallel", "--filter", "one", "build", "--library"], "--parallel"],
+    ])("%j is refused", async (args, flag) => {
       using dir = tempDir("library-filter", workspace);
-      expect(await bun(String(dir), flag, "build", "--library")).toEqual({
-        stdout: "",
-        stderr: buildsOnePackage(flag),
-        exitCode: 1,
+      expect(await bun(String(dir), ...args)).toEqual({ stdout: "", stderr: buildsOnePackage(flag), exitCode: 1 });
+    });
+
+    test("a folder named build is not the command", async () => {
+      const files = { "build/server.ts": `console.log(process.argv.at(-1));\n` };
+      using dir = tempDir("library-folder", files);
+      expect(await bun(String(dir), "--cwd", "build", "server.ts", "--library")).toEqual({
+        stdout: "--library\n",
+        stderr: "",
+        exitCode: 0,
       });
+      expect(filesIn(String(dir))).toEqual(Object.keys(files));
+    });
+
+    test.each([
+      [["--cwd", "packages/one", "build", "--library=yes"]],
+      [["--cwd=packages/one", "build", "--library=yes"]],
+      [["--cwd", "packages/one", "--library=yes", "compile"]],
+      [["--cwd", "packages/one", "compile", "--library=yes"]],
+      [["--cwd", "packages/one", "--no-script=yes", "compile"]],
+    ])("%j does not run the script", async args => {
+      using dir = tempDir("library-value", workspace);
+      const refused = await bun(String(dir), ...args);
+      expect(refused.stdout).not.toContain("scripted");
+      expect(refused.stderr).toContain("does not take a value");
+      expect(refused.exitCode).toBe(1);
+    });
+
+    test("flags of bun run in BUN_OPTIONS are ignored", async () => {
+      using dir = tempDir("library-bun-options", workspace);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--library"],
+        env: { ...bunEnv, BUN_OPTIONS: "--if-present" },
+        cwd: join(String(dir), "packages/one"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).not.toContain("scripted");
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+      expect(json(join(String(dir), "packages/one/dist/package.json")).name).toBe("one");
     });
   });
 
@@ -642,18 +765,37 @@ describe.concurrent("bun build --library", () => {
     expect(filesIn(String(dir))).toEqual(Object.keys(files).sort());
   });
 
+  test("the value of a flag that only bun has is not an entry point of bun compile", async () => {
+    using dir = tempDir("library-compile-value", { "index.ts": `console.log("compiled");\n` });
+    const built = await bun(
+      String(dir),
+      "--preload",
+      "./missing.ts",
+      "compile",
+      "--no-aot",
+      "index.ts",
+      "--outfile=app",
+    );
+    expect(built.stderr).toBe("");
+    expect(built.exitCode).toBe(0);
+    expect(await run(String(dir), [join(String(dir), isWindows ? "app.exe" : "app")])).toEqual({
+      stdout: "compiled\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("a project without an entry point gets the usage of bun build", async () => {
     using dir = tempDir("library-no-entry-point", { "package.json": JSON.stringify({ name: "empty" }) });
     const built = await bun(String(dir), "build", "--library");
-    expect(built.stderr.replaceAll(String(dir), "<dir>")).toMatchInlineSnapshot(`
+    expect(normalizeBunSnapshot(built.stderr, dir)).toMatchInlineSnapshot(`
       "error: No entry point. There is no "exports", "module" or "main" in package.json that is a source file, and no index.ts, index.tsx, index.mts or index.js in <dir> or in its src folder
 
       Usage:
         $ bun build --library <entrypoint> [...flags]
 
       To see full documentation:
-        $ bun build --help
-      "
+        $ bun build --help"
     `);
     expect(built.exitCode).toBe(1);
   });
@@ -669,7 +811,8 @@ describe.concurrent("bun build --library", () => {
   test("is in the help of bun build", async () => {
     using dir = tempDir("library-help", {});
     const { stdout, exitCode } = await bun(String(dir), "build", "--help");
-    expect(stdout.split("\n").filter(line => line.includes("--library"))).toMatchInlineSnapshot(`
+    const lines = normalizeBunSnapshot(stdout, dir).split("\n");
+    expect(lines.filter(line => line.includes("--library"))).toMatchInlineSnapshot(`
       [
         "      --library                                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: "dist")",
         "  bun build --library ./src/index.ts",

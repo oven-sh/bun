@@ -321,6 +321,15 @@ note: package.json has a "${command}" script, so bun ${command} runs that script
       expect(await whatRan({}, [command, "--no-script", ...flags, "a.ts"])).toBe("the command");
     });
 
+    test("with a value is the same error before and after the command", async () => {
+      const [before, after] = await Promise.all([
+        bun(script, ["--no-script=1", command, "a.ts"]),
+        bun(script, [command, "--no-script=1", "a.ts"]),
+      ]);
+      expect(after.stderr).toStartWith("error: ");
+      expect(before).toEqual(after);
+    });
+
     test("is a file name after --", async () => {
       const [here, elsewhere] = await Promise.all([
         runIn(script, command, "--", "--no-script"),

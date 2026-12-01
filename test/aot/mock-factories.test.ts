@@ -151,7 +151,7 @@ async function said(dir: string, ...flagsAndFiles: string[]) {
 const dir = tempDir("aot-mock-factories", files);
 afterAll(() => dir[Symbol.dispose]());
 test("what each case prints", async () => {
-  const [plain, compiled] = [await said(String(dir), "./t"), await said(String(dir), "--aot", "./t")];
+  const [plain, compiled] = await Promise.all([said(String(dir), "./t"), said(String(dir), "--aot", "./t")]);
   expect(plain.size).toBe(numberOfCases);
   const report = [...plain]
     .filter(([name, expected]) => compiled.get(name) !== expected)

@@ -1,4 +1,4 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { bunEnv, bunExe, Heap, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
 import fs from "node:fs";
 import net from "node:net";
@@ -5513,6 +5513,152 @@ describe.concurrent.skipIf(isWindows)("BUN_TEST_INPUT_REUSE skips test files who
     }).toEqual({ first: 0, marks: ["changed-during-run"], bReused: false });
     expect(again.stderr).toContain("reuse: b.test.ts runs: mark changed-during-run");
   });
+});
+
+// The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,
+// `--reuse` says it is unavailable and every file runs.
+describe.concurrent.skipIf(isWindows)("native code a test file loads by a path is an input of its record", () => {
+  const record = { ...bunEnv, BUN_TEST_INPUT_RECORD_DIR: "records", BUN_TEST_PARALLEL_SCALE_MS: "0" };
+  const reuse = { ...record, BUN_TEST_INPUT_REUSE: "explain" };
+  const reusedFiles = (stderr: string) => [...stderr.matchAll(/^(\S+): reused, /gm)].map(m => m[1]).sort();
+  const explained = (stderr: string) =>
+    [...stderr.matchAll(/^reuse: (\S+) runs: (.+)$/gm)].map(m => `${m[1]}: ${m[2]}`).sort();
+  const body = (name: string, statements: string) => `
+    import { dlopen } from "bun:ffi";
+    import { expect, test } from "bun:test";
+    import { join } from "node:path";
+    test("${name}", () => {
+      ${statements}
+    });
+  `;
+  const modes = [["--isolate"], ["--parallel=2"], ["--isolate=modules"]];
+
+  // Two builds each of an addon that needs no header (Bun takes what napi_register_module_v1()
+  // returns as the exports) and of a library with one function.
+  const compiler = Bun.which("cc");
+  const built: Record<string, Buffer> = {};
+  beforeAll(async () => {
+    if (!compiler) return;
+    using dir = tempDir("input-reuse-native-build", {
+      "addon.c": `
+        const char *version(void) { return VERSION; }
+        void *napi_register_module_v1(void *env, void *exports) { return exports; }
+      `,
+      "lib.c": `int version(void) { return VERSION; }`,
+    });
+    for (const [out, define, source] of [
+      ["addon1", `-DVERSION="one"`, "addon.c"],
+      ["addon2", `-DVERSION="two"`, "addon.c"],
+      ["lib1", "-DVERSION=1", "lib.c"],
+      ["lib2", "-DVERSION=2", "lib.c"],
+    ]) {
+      await using proc = Bun.spawn({
+        cmd: [compiler, "-shared", "-fPIC", define, "-o", out, source],
+        cwd: String(dir),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      built[out] = fs.readFileSync(join(String(dir), out));
+    }
+  });
+
+  // With a global that test files share, require() calls process.dlopen() for the first of them only.
+  test.skipIf(!compiler).each(modes)(
+    "a native addon is an input, and one named without a directory is a mark %j",
+    async (...flags) => {
+      const requires = `expect(require(["./native/", "addon.node"].join(""))).toBeObject();`;
+      using dir = tempDir("input-reuse-addon", {
+        "package.json": `{ "name": "addon" }`,
+        "native/addon.node": built.addon1,
+        "dlopen.test.ts": body(
+          "dlopen",
+          `const module = { exports: {} };
+           process.dlopen(module, join(import.meta.dir, "native", "addon.node"));
+           expect(module.exports).toBeObject();`,
+        ),
+        "require.test.ts": body("require", requires),
+        "again.test.ts": body("again", requires),
+        "bare.test.ts": body(
+          "bare",
+          `expect(() => process.dlopen({ exports: {} }, "addon-of-no-directory.node")).toThrow();`,
+        ),
+        "plain.test.ts": body("plain", `expect(1).toBe(1);`),
+      });
+      const all = ["dlopen", "require", "again", "bare", "plain"].map(name => `./${name}.test.ts`);
+      const first = await runTests(String(dir), flags, all, record);
+      const unchanged = await runTests(String(dir), flags, all, reuse);
+      fs.writeFileSync(join(String(dir), "native", "addon.node"), built.addon2);
+      const rebuilt = await runTests(String(dir), flags, all, reuse);
+      expect({
+        first: first.exitCode,
+        unchanged: [reusedFiles(unchanged.stderr), explained(unchanged.stderr)],
+        rebuilt: [reusedFiles(rebuilt.stderr), explained(rebuilt.stderr), rebuilt.exitCode],
+      }).toEqual({
+        first: 0,
+        unchanged: [
+          ["again.test.ts", "dlopen.test.ts", "plain.test.ts", "require.test.ts"],
+          ["bare.test.ts: mark native-addon"],
+        ],
+        rebuilt: [
+          ["plain.test.ts"],
+          [
+            "again.test.ts: changed native/addon.node",
+            "bare.test.ts: mark native-addon",
+            "dlopen.test.ts: own-read content native/addon.node",
+            "require.test.ts: changed native/addon.node",
+          ],
+          0,
+        ],
+      });
+    },
+  );
+
+  test.skipIf(!compiler).each(modes)(
+    "a library that dlopen() of bun:ffi opens is an input, and one the loader has to find is a mark %j",
+    async (...flags) => {
+      const opens = (name: string) =>
+        `expect(dlopen(${name}, { version: { args: [], returns: "int" } }).symbols.version()).toBeGreaterThan(0)`;
+      using dir = tempDir("input-reuse-ffi", {
+        "package.json": `{ "name": "ffi" }`,
+        "native/lib.so": built.lib1,
+        // Not found by the loader, then by Bun in the directory it runs in.
+        "lib-of-no-directory.so": built.lib1,
+        "absolute.test.ts": body("absolute", opens(`join(import.meta.dir, "native", "lib.so")`)),
+        "relative.test.ts": body("relative", opens(`"./native/lib.so"`)),
+        "bare.test.ts": body("bare", opens(`"lib-of-no-directory.so"`)),
+        "missing.test.ts": body("missing", `expect(() => ${opens(`"./native/missing.so"`)}).toThrow();`),
+        "plain.test.ts": body("plain", `expect(1).toBe(1);`),
+      });
+      const all = ["absolute", "relative", "bare", "missing", "plain"].map(name => `./${name}.test.ts`);
+      const first = await runTests(String(dir), flags, all, record);
+      const unchanged = await runTests(String(dir), flags, all, reuse);
+      fs.writeFileSync(join(String(dir), "native", "lib.so"), built.lib2);
+      const rebuilt = await runTests(String(dir), flags, all, reuse);
+      expect({
+        first: first.exitCode,
+        unchanged: [reusedFiles(unchanged.stderr), explained(unchanged.stderr)],
+        rebuilt: [reusedFiles(rebuilt.stderr), explained(rebuilt.stderr), rebuilt.exitCode],
+      }).toEqual({
+        first: 0,
+        unchanged: [
+          ["absolute.test.ts", "plain.test.ts", "relative.test.ts"],
+          ["bare.test.ts: mark ffi", "missing.test.ts: mark ffi"],
+        ],
+        rebuilt: [
+          ["plain.test.ts"],
+          [
+            "absolute.test.ts: own-read content native/lib.so",
+            "bare.test.ts: mark ffi",
+            "missing.test.ts: mark ffi",
+            "relative.test.ts: own-read content native/lib.so",
+          ],
+          0,
+        ],
+      });
+    },
+  );
 });
 
 // The recorder's store relies on flock, so recording and reuse are Unix only: on Windows,

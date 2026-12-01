@@ -1487,7 +1487,6 @@ impl FFI {
         let object_value = symbols.to_js();
         jsc::mark_binding();
         let vm = jsc::VirtualMachineRef::get();
-        bun_jsc::test_input_recorder::mark(global.bun_vm(), b"ffi");
 
         if object_value.is_empty_or_undefined_or_null() {
             return Ok(invalid_options_arg(global));
@@ -1540,8 +1539,11 @@ impl FFI {
 
         throw_if_disabled(global)?;
         let dylib: bun_sys::DynLib = 'brk: {
-            // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
-            let open = |path: &[u8]| unsafe { bun_sys::DynLib::open(path) };
+            let open = |path: &[u8]| {
+                bun_jsc::test_input_recorder::own_load(global.bun_vm(), path, b"ffi");
+                // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
+                unsafe { bun_sys::DynLib::open(path) }
+            };
             // First try using the name directly
             match open(name) {
                 Ok(d) => break 'brk d,

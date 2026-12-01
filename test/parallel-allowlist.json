@@ -1961,6 +1961,8 @@
     "aot/a-factory-that-imports-what-a-run-time-name-imports.test.ts",
     "aot/a-factory-that-imports-what-the-test-imports-twice.test.ts",
     "aot/a-file-kept-above-a-mocked-data-file-is-named.test.ts",
-    "aot/an-import-by-name-waits-for-a-pending-factory.test.ts"
+    "aot/an-import-by-name-waits-for-a-pending-factory.test.ts",
+    "aot/the-actual-file-after-a-mock-over-a-hooks-mock.test.ts",
+    "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts"
   ]
 }

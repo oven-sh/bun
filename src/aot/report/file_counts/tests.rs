@@ -253,12 +253,10 @@ fn runtime_project_adds_neither_text_nor_demotions() {
 fn files_of_a_stopped_build_are_the_modules_that_a_whole_build_counts() {
     let count_modules = |view: ProgramView<'_, '_>| {
         let statistics = count(view, &role_decision(view, &[]));
-        let modules = [
-            StatisticId::SourceFilesChecked,
-            StatisticId::SourceFilesInferred,
-            StatisticId::SourceFilesData,
-        ];
-        modules.map(|id| statistics.get(id)).iter().sum::<u64>()
+        MODULE_STATISTICS
+            .map(|id| statistics.get(id))
+            .iter()
+            .sum::<u64>()
     };
     let files = [
         (

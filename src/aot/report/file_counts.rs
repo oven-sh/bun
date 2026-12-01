@@ -5,7 +5,7 @@ use bun_sema_driver::{LoadedProgram, RoleDecision};
 
 use crate::diagnostics::ProgramView;
 use crate::ir::parallel::{InParallel, for_each_mut};
-use crate::statistics::{StatisticId, Statistics};
+use crate::statistics::{MODULE_STATISTICS, StatisticId, Statistics};
 
 fn statistic_of(origin: FileOrigin, role: FileRole, is_data: bool) -> StatisticId {
     match (origin, role, is_data) {
@@ -28,25 +28,21 @@ fn statistic_of_file(view: ProgramView<'_, '_>, roles: &RoleDecision, file: File
     statistic_of(view.origin(file), role, view.sources.is_data(file))
 }
 
-/// Whether the last lines of the build count the files of this statistic: checked, inferred or data.
-fn is_of_modules(statistic: StatisticId) -> bool {
-    statistic != StatisticId::SourceFilesTypesOnly && statistic != StatisticId::SourceFilesRuntime
-}
-
 pub(crate) fn counts_as_module(
     view: ProgramView<'_, '_>,
     roles: &RoleDecision,
     file: FileId,
 ) -> bool {
-    is_of_modules(statistic_of_file(view, roles, file))
+    MODULE_STATISTICS.contains(&statistic_of_file(view, roles, file))
 }
 
 /// The files that `count_files` counts as modules, for a build that stops before the roles are decided.
 pub(crate) fn count_module_files(loaded: &LoadedProgram<'_>) -> u32 {
     let files = loaded.files();
     let compiled = files.compiled_files().iter();
-    let modules = compiled
-        .filter(|&&file| is_of_modules(statistic_of(loaded.origin(file), files.role(file), false)));
+    let modules = compiled.filter(|&&file| {
+        MODULE_STATISTICS.contains(&statistic_of(loaded.origin(file), files.role(file), false))
+    });
     u32::try_from(modules.count()).unwrap_or(u32::MAX)
 }
 

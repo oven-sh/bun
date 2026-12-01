@@ -1,16 +1,19 @@
 #[cfg(test)]
 mod limit_values;
+#[cfg(test)]
+mod module_files;
 
 use core::time::Duration;
 use std::time::Instant;
 
 #[cfg(not(test))]
-use bun_aot_interface::statistics::limit_values;
+use bun_aot_interface::statistics::{limit_values, module_files};
 use bun_core::current_work::{self, set_step_of_build};
 use bun_core::file_steps;
 use bun_threading::Guarded;
 
 pub use self::limit_values::{HOST_ARCHITECTURE, LimitValues, limit_of_queries};
+pub use self::module_files::MODULE_STATISTICS;
 pub use crate::ir::generated::{Architecture, LimitId, Stage, StatisticId, StatisticStage};
 
 #[derive(Clone, Debug)]

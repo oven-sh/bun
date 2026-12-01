@@ -3,7 +3,7 @@ use core::time::Duration;
 
 use bun_aot::compile::TypeCheck;
 use bun_aot::report::{self, ReportEntry, ReportInput};
-use bun_aot::statistics::{Stage, StatisticId, Statistics};
+use bun_aot::statistics::{MODULE_STATISTICS, Stage, StatisticId, Statistics};
 use bun_bundler::aot::{AotBuild, MetafileOutput, write_metafile};
 use bun_bundler::linker_context::metafile_builder::generate_markdown;
 use bun_core::{Output, ZBox};
@@ -16,11 +16,6 @@ use super::{CheckedFiles, CompileFailure, CompileOutcome};
 
 /// The checker runs while the program is lowered, so the two share one time.
 const CHECK_STAGES: RangeInclusive<Stage> = Stage::BindModules..=Stage::Lower;
-const MODULE_STATISTICS: [StatisticId; 3] = [
-    StatisticId::SourceFilesChecked,
-    StatisticId::SourceFilesInferred,
-    StatisticId::SourceFilesData,
-];
 const UNREAD_EDGES_LINE: &[u8] =
     b"trim: couldn't read the feature dependency table, so dependencies between features are ignored";
 

@@ -1,7 +1,10 @@
 #[path = "../statistics/limit_values.rs"]
 pub mod limit_values;
+#[path = "../statistics/module_files.rs"]
+pub mod module_files;
 
 pub use self::limit_values::{HOST_ARCHITECTURE, LimitValues, limit_of_queries};
+pub use self::module_files::MODULE_STATISTICS;
 use crate::Opaque;
 pub use crate::ir::generated::{Architecture, LimitId, Stage, StatisticId};
 use crate::linked;

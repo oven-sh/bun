@@ -15,13 +15,13 @@ Agents tag themselves `os=darwin arch=... release=<macOS major> release-tier=...
 and `.buildkite/ci.ts` selects on those. In tart mode `release` is the
 guest's macOS version, and a guest cannot be newer than its host.
 
-A bare host has the defaults of macOS: Gatekeeper assesses each new
-executable before its first start, one executable at a time. That is 2 to 4
-seconds for a copy of bun, and the tests start thousands of them. The base
-image of the guests has Gatekeeper and System Integrity Protection off, and
-a guest starts one in 40 ms. `bake` refuses a base image that has Gatekeeper
-on. So `.buildkite/ci.ts` asks for `tart=true` on the arm64 test steps, and a
-bare Apple Silicon host gets none.
+A bare host has the defaults of macOS. With System Integrity Protection on,
+Gatekeeper assesses each new executable before its first start, one
+executable at a time. That is 2 to 4 seconds for a copy of bun, and the tests
+start thousands of them. The base image of the guests has System Integrity
+Protection off, and a guest starts one in 40 ms. `bake` refuses a base image
+that has it on. So `.buildkite/ci.ts` asks for `tart=true` on the arm64 test
+steps, and a bare Apple Silicon host gets none.
 
 ## Layout
 

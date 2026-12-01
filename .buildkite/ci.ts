@@ -488,10 +488,11 @@ function getTestAgent(platform: Platform): Agent {
     // (anything older). x64 is NOT tier-targeted — single entry, any Intel
     // box — because the tier split bottlenecked the smaller pool and Intel
     // can't run latest anyway.
-    // A bare agent has Gatekeeper on: macOS assesses each new executable
-    // before its first start, one at a time, 2 to 4 seconds for a copy of
-    // Bun. The guests of the tart agents (scripts/darwin-ci) have it off, so
-    // the arm64 steps ask for one. Every Intel agent is bare.
+    // A bare arm64 agent has System Integrity Protection on. There Gatekeeper
+    // assesses each new executable before its first start, one at a time:
+    // 2 to 4 seconds for a copy of Bun. The guests of the tart agents
+    // (scripts/darwin-ci) have it off, so the arm64 steps ask for one. Every
+    // Intel agent is bare.
     return {
       queue: tier === "beta" ? darwinBetaQueue : `test-${os}`,
       os,

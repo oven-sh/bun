@@ -5,15 +5,15 @@ set -euo pipefail
 exec </dev/null
 agent_version=$1 toolchain=$2
 
-# The tests start thousands of new executables. Where Gatekeeper is on, macOS assesses each one before its first start,
-# one at a time: seconds for a copy of bun. The base image has it off, and .buildkite/ci.ts sends the arm64 tests to
-# the guests for that reason.
-gatekeeper=$(spctl --status 2>&1 || true)
-printf '  %-10s %s\n' gatekeeper "$gatekeeper"
-case $gatekeeper in
-  *"assessments disabled"*) ;;
+# The tests start thousands of new executables. Where System Integrity Protection is on, Gatekeeper assesses each one
+# before its first start, one at a time: seconds for a copy of bun. The base image has it off, and .buildkite/ci.ts
+# sends the arm64 tests to the guests for that reason.
+protection=$(csrutil status 2>&1 || true)
+printf '  %-10s %s\n' csrutil "$protection"
+case $protection in
+  *"status: disabled"*) ;;
   *)
-    echo "the base image does not have Gatekeeper off: see scripts/darwin-ci/README.md"
+    echo "the base image does not have System Integrity Protection off: see scripts/darwin-ci/README.md"
     exit 1
     ;;
 esac

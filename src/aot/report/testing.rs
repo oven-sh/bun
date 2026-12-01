@@ -1,7 +1,13 @@
+use std::borrow::Cow;
+
 use bun_options_types::aot_options::AotOptions;
+use bun_sema::atom::Interner;
+use bun_sema::hir::FnId;
+use bun_sema::session::Session;
+use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 use bun_trim::{UsedFeatures, UsedLocales};
 
-use super::{ModuleOrigin, ModuleSource, ReportInput, SourceTexts};
+use super::{ModuleOrigin, ModuleSource, Outline, ReportInput, SourceTexts};
 use crate::engine::testing::ResultRecords;
 use crate::engine::{
     FunctionNameRecord, LayoutNameRecord, Position, SourceLocation, TextRange, Witness,
@@ -62,16 +68,39 @@ fn texts() -> SourceTexts {
         source(DEPENDENCY_PATH, DEPENDENCY_TEXT, ModuleOrigin::Dependency),
         source(RUNTIME_PATH, b"", ModuleOrigin::Runtime),
     ]);
-    texts.set_module_bodies(vec![Some(FunctionId::from_word(BODY_OF_PROGRAM))]);
+    texts.set_module_bodies(vec![FunctionId::from_word(BODY_OF_PROGRAM)]);
     let module = |module| Some(ModuleId::from_word(module));
     let classes = [
-        (&b"Response"[..], module(RUNTIME)),
-        (b"Item", module(PROGRAM)),
+        (&b"Item"[..], module(PROGRAM)),
+        (b"Order", module(RUNTIME)),
+        (b"Order", module(DEPENDENCY)),
+        (b"Response", module(RUNTIME)),
         (b"Window", None),
         (b"", module(RUNTIME)),
     ];
-    texts.set_runtime_classes(classes.into_iter());
+    for (name, module) in classes {
+        texts.add_layout(name, module, [&b"size"[..]].into_iter());
+    }
+    let outlines = [PROGRAM_TEXT, DEPENDENCY_TEXT].map(|text| Some(outline_of(text, &[])));
+    texts.set_outlines(outlines.into());
     texts
+}
+
+pub(super) fn outline_of(text: impl AsRef<[u8]>, inner_modules: &[FnId]) -> Outline {
+    let text = text.as_ref();
+    let session = Session::new();
+    let atoms = Interner::new_in(&session);
+    let options = CompileParseOptions {
+        path: b"/p/a.ts",
+        script_kind: None,
+        experimental_decorators: false,
+        every_file_is_a_module: true,
+        reads_jsdoc: false,
+        ignores_pure_comments: false,
+    };
+    let mut hir = parse_for_compile(session.arena(), &options, text, &atoms);
+    hir.text = Cow::Owned(text.into());
+    Outline::of(&hir, inner_modules)
 }
 
 fn append_name(text: &mut Vec<u8>, name: &[u8]) -> TextRange {

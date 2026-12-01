@@ -1,6 +1,9 @@
+use bun_core::identifier::is_identifier_part;
+
 use super::ReportInput;
+use super::outline::Outline;
 use super::source_texts::{ModuleOrigin, SourceTexts};
-use crate::engine::{EngineResult, FunctionNameRecord, TextRange};
+use crate::engine::{EngineResult, FunctionNameRecord, Position, TextRange};
 use crate::ir::ids::{FunctionId, LayoutId, ModuleId};
 
 #[derive(Copy, Clone)]
@@ -33,12 +36,27 @@ impl<'a> Names<'a> {
     }
 
     pub(super) fn is_module_body(&self, function: FunctionId) -> bool {
-        let module = self.function_module(function);
-        module.and_then(|module| self.texts.module_body(module)) == Some(function)
+        self.texts.is_module_body(function)
     }
 
-    pub(super) fn is_runtime_class(&self, name: &[u8]) -> bool {
-        self.texts.is_runtime_class(name)
+    /// The layout that an operation expects tells classes of one name apart.
+    pub(super) fn class_origin(
+        &self,
+        name: &[u8],
+        expected: Option<LayoutId>,
+    ) -> Option<ModuleOrigin> {
+        match expected.filter(|&layout| self.layout_name(layout) == name) {
+            Some(layout) => self.texts.layout_origin(layout),
+            None => self.texts.class_origin(name),
+        }
+    }
+
+    pub(super) fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {
+        self.texts.layout_origin(layout)
+    }
+
+    pub(super) fn is_field_name(&self, name: &[u8]) -> bool {
+        self.texts.is_field_name(name)
     }
 
     pub(super) fn layout_name(&self, layout: LayoutId) -> &'a [u8] {
@@ -59,6 +77,36 @@ impl<'a> Names<'a> {
 
     pub(super) fn module_origin(&self, module: ModuleId) -> ModuleOrigin {
         self.texts.origin(module)
+    }
+
+    pub(super) fn outline_says(
+        &self,
+        question: impl Fn(&Outline, u32) -> bool,
+        position: Option<Position>,
+    ) -> bool {
+        position.is_some_and(|position| {
+            let outline = self.outline(position.module);
+            outline.is_some_and(|outline| question(outline, position.offset))
+        })
+    }
+
+    pub(super) fn outline(&self, module: ModuleId) -> Option<&'a Outline> {
+        self.texts.outline(module)
+    }
+
+    pub(super) fn is_written_at(&self, name: &[u8], position: Position) -> bool {
+        let text = self.texts.get(position.module).and_then(|it| it.text());
+        let rest = text.and_then(|text| text.get(position.offset as usize..));
+        let behind = rest.and_then(|rest| rest.strip_prefix(name));
+        behind.is_some_and(|it| !it.first().is_some_and(|&it| is_identifier_part(it.into())))
+    }
+
+    /// The name of the member that an access reports at `position`, and whether it's called.
+    pub(super) fn member_at(&self, position: Position) -> Option<(&'a [u8], bool)> {
+        let member = self.outline(position.module)?.member_at(position.offset)?;
+        let name = member.name.start as usize..member.name.end as usize;
+        let text = self.texts.get(position.module)?.text()?;
+        Some((text.get(name)?, member.is_called))
     }
 
     fn function_record(&self, function: FunctionId) -> Option<&'a FunctionNameRecord> {

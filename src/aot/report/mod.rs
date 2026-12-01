@@ -15,6 +15,7 @@ mod levels;
 mod message;
 mod model;
 mod names;
+mod outline;
 mod positions;
 mod runtime_use;
 mod source_texts;
@@ -37,6 +38,7 @@ pub use self::levels::{
 pub use self::message::{
     ReportMessage, is_json_report, is_message_report, write_lines, write_messages,
 };
+pub use self::outline::Outline;
 pub use self::source_texts::{
     FunctionSources, ModuleLocator, ModuleOrigin, ModuleSource, SourceTexts,
 };

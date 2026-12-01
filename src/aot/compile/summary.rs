@@ -12,6 +12,7 @@ use crate::load::{
 use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
 use crate::report::{FunctionSources, ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
+use bun_core::strings;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::hir::ExprKind;
@@ -390,10 +391,18 @@ fn find_module_origin(view: ProgramView<'_, '_>, file: ProgramFile) -> ModuleOri
         ProjectId::Application => file.file,
         ProjectId::Runtime => return ModuleOrigin::Runtime,
     };
+    let module = view.files().module(file);
+    // A package of the workspace is only linked into `node_modules`. So are `a@1.0.0@@@1` and `@G@1a2b` in Bun's cache.
+    let parts: [&[u8]; 3] = [b"/node_modules/", b"@@@", b"/@G@"];
+    let is_in_path = |part| strings::contains(module.file_name(), part);
+    let origin_of_library = match parts.into_iter().any(is_in_path) {
+        true => ModuleOrigin::Dependency,
+        false => ModuleOrigin::Program,
+    };
     match view.origin(file) {
-        FileOrigin::DependencySource | FileOrigin::DependencyJavaScript => ModuleOrigin::Dependency,
-        FileOrigin::Declarations => match view.files().module(file).is_from_external_library {
-            true => ModuleOrigin::Dependency,
+        FileOrigin::DependencySource | FileOrigin::DependencyJavaScript => origin_of_library,
+        FileOrigin::Declarations => match module.is_from_external_library {
+            true => origin_of_library,
             false => ModuleOrigin::Program,
         },
         FileOrigin::Runtime => ModuleOrigin::Runtime,

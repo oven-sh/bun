@@ -43,7 +43,13 @@ fn topics() -> Vec<Topic> {
     let origins = reasons.filter(|&reason| says_more_than_cause(reason));
     let causes = UnprovenCause::ALL.map(Topic::Cause).into_iter();
     let topics = causes.chain(origins.map(Topic::Origin));
-    topics.chain([Topic::Inheritance]).collect()
+    let others = [
+        Topic::Inheritance,
+        Topic::DynamicImport,
+        Topic::DataFile,
+        Topic::CommonJsExports,
+    ];
+    topics.chain(others).collect()
 }
 
 #[test]

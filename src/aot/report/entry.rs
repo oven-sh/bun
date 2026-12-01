@@ -280,6 +280,13 @@ mod tests {
     }
 
     #[test]
+    fn entry_without_place_has_no_empty_line() {
+        let mut entry = ReportEntry::at(ExplainSet::TEXT, b"cause".to_vec(), None);
+        entry.add_note(NoteLabel::Fix, b"change".to_vec(), None);
+        assert_eq!(printed(&[entry]), "note: cause\n fix: change\n");
+    }
+
+    #[test]
     fn only_message_reports_are_printed_as_messages() {
         let entries = [
             ReportEntry::line(ExplainSet::TEXT, b"a".to_vec()),
@@ -291,12 +298,20 @@ mod tests {
     }
 
     #[test]
-    fn log_message_has_labels_in_the_text_of_its_notes() {
-        let message = messages_of(&[warning()]).remove(0).into_log_message();
-        let notes = message.notes.iter();
-        let texts: Vec<BString> = notes.map(|note| BString::from(&note.text[..])).collect();
+    fn log_message_has_labels_in_its_texts() {
+        let entries = [
+            warning(),
+            ReportEntry::at(ExplainSet::TEXT, b"cause".to_vec(), None),
+            ReportEntry::line(ExplainSet::TEXT, b"heading".to_vec()),
+            ReportEntry::at(ExplainSet::JSON, b"{}".to_vec(), None),
+        ];
+        let messages = messages_of(&entries).into_iter();
+        let messages: Vec<_> = messages.map(ReportMessage::into_log_message).collect();
+        let text_of = |data: &Data| BString::from(&data.text[..]);
+        let headlines: Vec<_> = messages.iter().map(|it| text_of(&it.data)).collect();
+        assert_eq!(headlines, ["warn: cause", "note: cause", "heading", "{}"]);
         assert_eq!(
-            texts,
+            messages[0].notes.iter().map(text_of).collect::<Vec<_>>(),
             [
                 "entry",
                 "slow: read",

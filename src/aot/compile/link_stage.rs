@@ -25,6 +25,10 @@ use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 
 impl Build<'_> {
+    pub(super) fn explains_causes(&self) -> bool {
+        (self.options.aot.explain).intersects(ExplainSet::TEXT | ExplainSet::JSON)
+    }
+
     pub(crate) fn take_unreached_runtime_files(&mut self) -> Vec<FileId> {
         core::mem::take(&mut self.unreached_runtime_files)
     }
@@ -110,6 +114,7 @@ impl Build<'_> {
         let mut steps = StepClock::new(Stage::LinkAndEmit);
         let views = loaded.projects.as_ref().map(|_, project| project.view());
         let runs_tests = self.options.aot.runs_tests;
+        let module_bodies = self.explains_causes().then(|| functions.module_bodies());
         let hands_code_over_beside_program = self.hands_code_over_beside_program;
         let (mut texts, (functions, added)) = run_steps_beside(
             &beside,
@@ -294,14 +299,20 @@ impl Build<'_> {
             },
         );
         texts.set_written_names(core::mem::take(&mut self.written_function_names));
-        // Only `--explain` and `--explain=json` read these.
-        let explain = self.options.aot.explain;
-        if explain.intersects(ExplainSet::TEXT | ExplainSet::JSON) {
-            texts.set_module_bodies(program.modules.iter().map(|module| module.body).collect());
-            texts.set_runtime_classes(
-                (program.layouts.iter())
-                    .filter_map(|layout| Some((program.strings.get(layout.name?), layout.module))),
-            );
+        if let Some(module_bodies) = module_bodies {
+            texts.set_module_bodies(module_bodies);
+            let outlines = modules.iter().map(|module| match module {
+                ProgramModule::File(file) => self.outlines.remove(file),
+                _ => None,
+            });
+            texts.set_outlines(outlines.collect());
+            for layout in &program.layouts {
+                let name = layout.name.map(|name| program.strings.get(name));
+                let keys = layout.fields.iter().filter_map(|field| field.key);
+                let fields = keys.filter_map(|key| program.property_keys.get(key).text);
+                let fields = fields.map(|name| program.strings.get(name));
+                texts.add_layout(name.unwrap_or_default(), layout.module, fields);
+            }
         }
         let (entry_points, folders, listed_modules) = added;
         let (functions, functions_without_code) = functions;

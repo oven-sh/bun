@@ -15,13 +15,13 @@ use crate::load::data_modules::parse_json;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::runtime_types;
 use crate::load::sources::{may_replace_evaluators, parsed_source};
-use crate::load::{PerProject, ProjectId, Sources};
+use crate::load::{PerProject, ProgramFile, ProjectId, Sources};
 use crate::lower::{
     FileInputs, KnownHelpersLowered, LibraryFunctions, LoweredFile, LoweringInputs,
     LoweringOptions, NamesCreatedOnExports, SaidTypes, lower_file, lower_file_that_throws,
 };
 use crate::modules::{Library, LinkedProject, ModuleGraph, ModuleKind};
-use crate::report;
+use crate::report::{self, Outline};
 use crate::statistics::{Stage, StatisticId, instructions_of_all_threads, logs_stages};
 use bun_ast::runtime::ReactCompilerMode;
 use bun_core::current_work;
@@ -62,6 +62,7 @@ pub(crate) struct LoweredUnit {
     pub known_helpers: KnownHelpersLowered,
     pub function_sources_reparsed: u64,
     pub written_function_names: Vec<u8>,
+    pub outline: Option<Outline>,
     pub thrown_at_load: Option<Vec<u8>>,
 }
 
@@ -115,6 +116,7 @@ struct ProjectToLower<'a, 'b, 's> {
     threads: NonZeroUsize,
     counts_instructions: bool,
     instructions_of_lowering: AtomicU64,
+    makes_outlines: bool,
 }
 
 impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
@@ -139,6 +141,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             threads,
             counts_instructions,
             instructions_of_lowering: AtomicU64::new(0),
+            makes_outlines: false,
         }
     }
 
@@ -199,8 +202,24 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
         }
         let path = self.loaded.loaded.files().module(file).file_name();
         current_work::working_on(current_work::Step::Lower, path, || {
-            self.lower_or_refuse(checker, file, parts)
+            let mut lowered = self.lower_or_refuse(checker, file, parts)?;
+            if self.makes_outlines
+                && let Some(lowered) = &mut lowered
+            {
+                lowered.outline = Some(self.outline_of(file));
+            }
+            Some(lowered)
         })
+    }
+
+    fn outline_of(&self, file: FileId) -> Outline {
+        match self.loaded.sources.is_data(file) {
+            true => Outline::of_data(),
+            false => {
+                let hir = self.loaded.loaded.files().hir(file);
+                Outline::of(hir, self.keys.graph.inner_modules(file))
+            }
+        }
     }
 
     fn lower_or_refuse(
@@ -512,15 +531,18 @@ impl Build<'_> {
             &decided.application.roles,
             left_out.application,
             |inputs| {
-                let of_application = ProjectToLower::new(
-                    loaded,
-                    bound,
-                    decided,
-                    application,
-                    inputs,
-                    threads,
-                    counts_instructions,
-                );
+                let of_application = ProjectToLower {
+                    makes_outlines: self.explains_causes(),
+                    ..ProjectToLower::new(
+                        loaded,
+                        bound,
+                        decided,
+                        application,
+                        inputs,
+                        threads,
+                        counts_instructions,
+                    )
+                };
                 self.with_inputs_for_reached_code(
                     loaded,
                     bound,
@@ -679,6 +701,9 @@ impl Build<'_> {
             );
             self.written_function_names
                 .extend_from_slice(&lowered.written_function_names);
+            if let Some(outline) = lowered.outline {
+                self.outlines.insert(ProgramFile { project, file }, outline);
+            }
             lowered_units.push(lowered.unit);
         }
         extend_from_boxes(units, lowered_units, &in_parallel);
@@ -1365,6 +1390,7 @@ fn finish_lowered_file(
         known_helpers,
         function_sources_reparsed,
         written_function_names,
+        outline: None,
         thrown_at_load: None,
     }
 }

@@ -16,6 +16,8 @@ interface Program {
   /** Left out where it depends on what the optimizer removes. */
   hasTyped?: boolean;
   hasUntyped: boolean;
+  /** What the first entry is. Code that needs no fix has none. */
+  firstEntry?: "warn" | "note";
 }
 
 /** How each property access was compiled. Every access is counted in exactly one of the three. */
@@ -93,6 +95,7 @@ console.log(visits, visitor);
   },
   "parsed data that reaches a type": {
     hasUntyped: true,
+    firstEntry: "warn",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock } from "./stock";
@@ -104,6 +107,7 @@ ${ends}`,
   },
   "parsed data cast to a type": {
     hasUntyped: true,
+    firstEntry: "warn",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock, type Item } from "./stock";
@@ -116,6 +120,7 @@ ${ends}`,
   "parsed data checked and built anew: only its own properties are looked up": {
     hasTyped: true,
     hasUntyped: true,
+    firstEntry: "note",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock, type Item } from "./stock";
@@ -149,6 +154,7 @@ console.log(code);
   },
   "objects of types that are imported from bun": {
     hasUntyped: true,
+    firstEntry: "note",
     files: {
       "main.ts": `import type { BunRequest } from "bun";
 export function session(request: BunRequest): string | null {
@@ -160,6 +166,7 @@ console.log(session, process.env.PORT);
   },
   "a server": {
     hasUntyped: true,
+    firstEntry: "note",
     files: {
       "main.ts": `interface Todo {
   id: number;
@@ -191,7 +198,7 @@ export default greeting;
 
 const nothingToExplain = "Nothing to fix. The compiler found no slow code.";
 const summaryLine = /^[\d.]+% of property accesses in (your code|packages) run at full speed /;
-const entryLine = /^(warn|note): [A-Z]/;
+const entryLine = /^(warn|note): /;
 const placeInProgram = /^ +at (.*[\\/])?(main\.ts|stock\.ts|helper\.js):\d+:\d+$/;
 const buildTimeout = 300_000;
 
@@ -229,7 +236,7 @@ describe.concurrent("typed percentage", () => {
     "%s",
     name =>
       slot(async () => {
-        const { files, ...expected } = programs[name]!;
+        const { files, firstEntry, ...expected } = programs[name]!;
         const numbers = await numbersOf(files);
         const typed = numbers.accesses.free;
         expect({ hasTyped: typed > 0, hasUntyped: typed < countAccesses(numbers.accesses) }).toMatchObject(expected);
@@ -239,13 +246,15 @@ describe.concurrent("typed percentage", () => {
         const { lines, summary } = await check(files, "--explain");
         expect(summary).toEqual(summaryOf(numbers));
         expect(lines.includes(nothingToExplain)).toBe(!expected.hasUntyped);
-        const said = lines.filter(line => line !== "" && !line.includes("No type errors"));
-        expect(said.at(-1)).toMatch(/^(No warnings|Nothing to fix|\d+ warnings?)/);
-        // Only a program with untyped code gets an entry, and the entry stands at a line of that program. The rest of its
-        // untyped code may need no fix, which the report counts instead of showing it.
-        const hasEntry = said.some(line => entryLine.test(line));
-        if (hasEntry) expect(expected.hasUntyped).toBe(true);
-        expect(lines.some(line => placeInProgram.test(line))).toBe(hasEntry);
+        expect({
+          firstEntry: lines.find(line => entryLine.test(line))?.match(entryLine)![1],
+          hasEntryInProgram: lines.some(line => placeInProgram.test(line)),
+          accountsForUntypedCode: lines.some(line => line.startsWith("Not shown: ")) || firstEntry !== undefined,
+        }).toEqual({
+          firstEntry,
+          hasEntryInProgram: firstEntry !== undefined,
+          accountsForUntypedCode: expected.hasUntyped,
+        });
       }),
     buildTimeout,
   );

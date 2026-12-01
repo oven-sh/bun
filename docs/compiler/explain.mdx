@@ -44,7 +44,7 @@ warn: The compiler can't tell what JSON.parse() returns
 slow: This read needs an extra check on every iteration of a loop
    at main.ts:11:36
 
- fix: Copy what you need into an object of your own, like { id: Number(value.id) }. For a list, copy each item with [...list].map()
+ fix: Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()
 docs: https://bun.com/docs/compiler/explain#builtin-result
 
 
@@ -74,15 +74,17 @@ The report now ends with `Nothing to fix`. The two reads of `saved` are still lo
 
 ## What comes first, and what's left out
 
-Warnings come first, starting with the one whose fix speeds up the most operations in loops. The compiler doesn't measure anything, so it can't tell which loop runs most. To find out, [take a profile](/compiler/debugging#profiles).
+Warnings come first, starting with the one whose fix speeds up the most operations in loops. The compiler doesn't measure anything, so it can't tell which loop runs most, or how much of a loop's time the slow line takes. To find out, [take a profile](/compiler/debugging#profiles).
 
 The report shows up to 20 entries, and up to 5 that only the author of a package can change. It leaves out code that needs no fix:
 
 - Code at the top level of a file, outside of loops. It runs once.
-- Calls of functions that belong to Bun or Node.js, like `request.json()`.
-- Checks that cost little outside of loops.
+- Calls that the compiler can't follow, like `request.json()`, and objects of Bun's own classes.
+- Checks that cost little where they are.
 
-A `Not shown:` line counts all of these.
+A line of your code gets one entry, because one change tends to fix all of it. Only a warning about something else, or a bug in Bun, gets an entry of its own.
+
+A `Not shown:` line counts every entry that the report leaves out.
 
 ## JSON
 
@@ -100,7 +102,7 @@ A `Not shown:` line counts all of these.
 
 ## What is counted
 
-The report ends with the share of your property accesses that run at full speed. Code in `node_modules` gets a line of its own.
+The report ends with the share of your property accesses that run at full speed. Code in `node_modules` gets a line of its own. The packages of your workspace count as your code.
 
 ```txt
 3.1% of property accesses in packages run at full speed (210 of 6,774).
@@ -131,7 +133,7 @@ Don't aim for 100%. Each access counts once, however often it runs. Properties o
 | `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)                |
 | `--explain=allocations` | Where objects are allocated                                  |
 
-You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`.
+You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
 
 ## What each one means
 
@@ -141,7 +143,7 @@ The `docs:` line of an entry links to one of these sections.
 
 A built-in function like `JSON.parse` returns an object that the compiler knows nothing about, whatever type you declare. Reads from it are lookups. If it ends up among your own objects, each read from those needs a check as well.
 
-Copy what you need into an object of your own. To validate the data too, take it as `unknown` and check each field.
+Copy what you need into an object of your own. If it goes among instances of a class, create an instance. To validate the data too, take it as `unknown` and check each field.
 
 ```ts
 function readItem(value: unknown): Item {
@@ -166,19 +168,38 @@ const rows = [...parsed].map(row => ({ size: Number(row.size) })); // [!code ++]
 
 The copy has to read each value once, so a note remains for that line. If your code reads each value only once anyway, a copy gains nothing.
 
+If the slow line is an operator such as `+` or `<`, convert the value instead.
+
+```ts
+total += stats.size; // [!code --]
+total += Number(stats.size); // [!code ++]
+```
+
 ### call-result
 
 The compiler can't see the function, so it doesn't know what comes back. That's the case for rows from a database, and for code that loads at run time. The fix is the same as for [`builtin-result`](#builtin-result).
 
+### data-file
+
+The value comes from a JSON, TOML or YAML file that you import. The compiler doesn't follow the lists in it. The fix is the same as for [`builtin-result`](#builtin-result).
+
+```ts
+import config from "./config.json";
+const rows = config.rows; // [!code --]
+const rows = [...config.rows].map(row => ({ price: Number(row.price) })); // [!code ++]
+```
+
 ### property-read
 
-The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. Read it once and convert it there.
+The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. If it doesn't change, read it once and convert it there. For a list, convert each item: `[...process.argv].map(String)`.
 
 ```ts
 for (let i = 0; i < 10; i++) total += Number(process.env.STEP); // [!code --]
 const step = Number(process.env.STEP); // [!code ++]
 for (let i = 0; i < 10; i++) total += step; // [!code ++]
 ```
+
+A read like `object[name]` can return any property. Use a `Map`, as for [`computed-name`](#computed-name).
 
 ### builtin-property
 
@@ -191,12 +212,19 @@ The compiler doesn't know the shape of the object, and can't point to the line w
 | The object                                                                                   | What to do                                                 |
 | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | Comes from `JSON.parse`, `response.json()`, `eval` or a module loaded at run time            | [Copy what you need](#builtin-result) into your own object |
+| Comes from `Array.from(list, convert)`                                                       | Use `[...list].map(convert)`                               |
+| Comes from an array that's filled by index, like `list[i] = value`                           | Fill the array with `push()`                               |
+| Is an instance of a class in some places and an object literal in others                     | Create all of them with the class                          |
 | Comes from Bun or Node.js, like `process.env` or `fs.statSync()`                             | Read what you need outside your loops                      |
 | Is an array, a string or a function that's used as an object type, like `{ length: number }` | Pass an object literal or a class instance                 |
 
 ### unknown-callee
 
-The compiler can't tell which function a call reaches, so the call is indirect. There's nothing to fix if the function belongs to Bun or Node.js. If it comes from a dynamic `import()` or `require()`, use a static `import`. Only `--explain=json` lists these.
+The compiler can't tell which function a call reaches, so the call is indirect. There's nothing to fix if the function belongs to Bun or Node.js. Otherwise import it with a static `import`. Only `--explain=json` lists these.
+
+### dynamic-import
+
+The module comes from `import()`, or from a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.
 
 ### lost-track
 
@@ -204,7 +232,16 @@ An operator such as `+`, `<` or `===` runs on a value whose type the compiler do
 
 ### outside-caller
 
-You pass a function to code that the compiler can't see, and that code can call it with any values. Check the arguments once, at the start of the function, with `typeof` or `instanceof`.
+You pass a function to code that the compiler can't see, and that code can call it with any values. Read what you need from the arguments once, at the start of the function, and convert it.
+
+```ts
+function keep(key: string, held: any) {
+  nodes.push(held); // [!code --]
+  nodes.push(new Leaf(Number(held.size))); // [!code ++]
+  return held;
+}
+JSON.stringify(data, keep);
+```
 
 ### exposed-object
 
@@ -216,6 +253,8 @@ handler({ ...account }); // [!code --]
 handler({ balance: account.balance }); // [!code ++]
 ```
 
+If the entry points at the class, look for the calls that get one of its objects. `console.log()` can be one of them.
+
 A cast of parsed data to one of your types has the same effect. Take the data as `unknown` or `any`, and copy it.
 
 ```ts
@@ -224,20 +263,31 @@ const parsed = (await response.json()) as any[]; // [!code ++]
 const users: User[] = [...parsed].map(user => ({ id: Number(user.id), name: String(user.name) }));
 ```
 
+A direct `eval` sees every object in its scope. Read the fields that you need before the loop.
+
 ### exposed-variable
 
-Code that the compiler can't see, like a string passed to `eval`, can assign to the variable. Make it a `const`, or copy it into one and use that.
+Code that the compiler can't see, like a string passed to `eval`, can assign to the variable. Make it a `const`.
+
+### commonjs-exports
+
+Code that the compiler can't see has access to the `module` object of a CommonJS file, so `module.exports` can become anything. Make the file an ES module.
+
+```js
+module.exports = { step }; // [!code --]
+export { step }; // [!code ++]
+```
 
 ### caught-exception
 
-Any value can be thrown, so a `catch` can get any value. Check it first.
+Any value can be thrown, so a `catch` can get any value. A read from it costs little next to the `throw`. If it ends up among your own objects, each read from those needs a check, so keep it apart.
 
 ```ts
 try {
-  run();
-} catch (error) {
-  total += (error as Failure).code; // [!code --]
-  if (error instanceof Failure) total += error.code; // [!code ++]
+  items.push(load());
+} catch (error: any) {
+  items.push(error); // [!code --]
+  errors.push(error); // [!code ++]
 }
 ```
 
@@ -254,7 +304,7 @@ class Item {
 
 ### other-builtin
 
-A place that holds your own objects also gets a built-in value, like an array or a `Map`. Keep it in a variable or a field of its own.
+A place that holds your own objects also gets a built-in value, like an array or a `Map`. Keep it in a variable or a field of its own, and don't add fields to it.
 
 ### other-function
 
@@ -281,6 +331,8 @@ delete session.token; // [!code --]
 session.token = undefined; // [!code ++]
 ```
 
+If a package changes your object, pass it only the values that it needs, as for [`exposed-object`](#exposed-object).
+
 ### missing-field
 
 Only some objects of this type have the field. Set it on every path of the constructor, or in every object literal.
@@ -303,9 +355,11 @@ counts[word] = (counts[word] ?? 0) + 1; // [!code --]
 counts.set(word, (counts.get(word) ?? 0) + 1); // [!code ++]
 ```
 
+The same goes for `handlers[name]()`, `cache[key] = object` and `delete cache[key]`.
+
 ### inheritance
 
-The class extends a built-in class like `Array` or `Error`, so its fields have no fixed place. Hold the built-in object in a field instead. For an error class, leave it.
+The class extends a built-in class like `Array`, `Error` or `EventEmitter`, so its fields have no fixed place. Hold the built-in object in a field instead. For an error class, leave it.
 
 ```ts
 class Stack extends Array<number> {} // [!code --]
@@ -316,11 +370,11 @@ class Stack {
 
 ### checked-element
 
-The index may be past the end of the array, or the array may have holes. The check costs little. A `for...of` loop, or a loop from 0 to the length, doesn't need it.
+The index may be past the end of the array, or the array may have holes. The check costs little. Fill the array with `push()`, and loop over it with `for...of` or from 0 to its length.
 
 ### checked-result
 
-A built-in function like `pop()` almost always returns what you expect, but the compiler can't prove it. The check costs little. A loop, an index or plain assignments don't need it.
+A built-in function like `pop()` or `find()` almost always returns what you expect, but the compiler can't prove it. The check costs little. A loop, an index or plain assignments don't need it.
 
 ### checked-keys
 

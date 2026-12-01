@@ -21,6 +21,9 @@ pub(super) enum Topic {
     Origin(TypeOriginReason),
     /// `super()` reads the `__proto__` of a class.
     Inheritance,
+    DynamicImport,
+    DataFile,
+    CommonJsExports,
 }
 
 pub(super) struct Wording {
@@ -54,6 +57,9 @@ pub(super) fn topic_code(topic: Topic) -> &'static str {
         Topic::Cause(cause) => cause_code(cause),
         Topic::Origin(reason) => origin_code(reason),
         Topic::Inheritance => "inheritance",
+        Topic::DynamicImport => "dynamic-import",
+        Topic::DataFile => "data-file",
+        Topic::CommonJsExports => "commonjs-exports",
     }
 }
 
@@ -66,6 +72,21 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
             unnamed: "The compiler can't tell which fields this inherits",
             fix: "Hold the built-in object in a field instead of extending its class. For an error class, leave it",
         },
+        Topic::DynamicImport => Wording {
+            named: None,
+            unnamed: "The compiler can't tell what this module exports, because it's loaded at run time",
+            fix: "If you know the path, use a static import",
+        },
+        Topic::DataFile => Wording {
+            named: None,
+            unnamed: "The compiler can't tell what this file holds",
+            ..origin_wording(TypeOriginReason::BuiltinResult)
+        },
+        Topic::CommonJsExports => Wording {
+            named: None,
+            unnamed: "Code that the compiler can't see can change what this CommonJS file exports",
+            fix: "Make it an ES module, with export in place of module.exports",
+        },
     }
 }
 
@@ -77,7 +98,7 @@ fn cause_wording(cause: UnprovenCause) -> Wording {
         ),
         UnprovenCause::UnknownObject => (
             "The compiler can't tell what kind of object this is",
-            "Follow the value back to where it comes into your code. There, copy what you need into an object of your own. For a list, copy each item with [...list].map()",
+            "Follow the object back to where it comes from. Copy data from outside with { id: Number(value.id) } or [...list].map(), fill arrays with push(), and don't mix instances of a class with literals",
         ),
         UnprovenCause::UnknownCallee => (
             "The compiler can't tell which function gets called",
@@ -103,7 +124,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::BuiltinResult => (
             Some(("The compiler can't tell what ", " returns")),
             "The compiler can't tell what kind of value this is",
-            "Copy what you need into an object of your own, like { id: Number(value.id) }. For a list, copy each item with [...list].map()",
+            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()",
         ),
         TypeOriginReason::CallResult => (
             Some((
@@ -111,12 +132,12 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
                 ", so it can't tell what it returns",
             )),
             "The compiler can't tell what kind of value this is",
-            "Copy what you need into an object of your own, like { id: Number(value.id) }. For a list, copy each item with [...list].map()",
+            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()",
         ),
         TypeOriginReason::PropertyRead => (
             Some(("The compiler can't tell what ", " holds")),
             "The compiler can't tell what kind of value is read here",
-            "Read it once and convert it there, like Number(value), String(value) or [...list]",
+            "If it doesn't change, read it once and convert it there, like Number(value), String(value) or [...list].map(String)",
         ),
         TypeOriginReason::OutsideCaller => (
             Some((
@@ -124,7 +145,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
                 ", so its arguments can be anything",
             )),
             "Code that the compiler can't see calls this function, so its arguments can be anything",
-            "Check the arguments once, at the start of the function, with typeof or instanceof",
+            "Read what you need from the arguments once, at the start of the function, and convert it, like Number(value)",
         ),
         TypeOriginReason::ExposedObject => (
             Some((
@@ -132,7 +153,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
                 " objects",
             )),
             "Code that the compiler can't see can change the fields of these objects",
-            "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it. Don't cast parsed data to this type",
+            "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it. Don't cast parsed data to this type. If eval() is what sees it, read the fields before the loop",
         ),
         TypeOriginReason::ExposedVariable => (
             Some((
@@ -140,12 +161,12 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
                 "",
             )),
             "Code that the compiler can't see, like eval(), can assign anything to this variable",
-            "Make it a const, or copy it into one and use that",
+            "Make it a const",
         ),
         TypeOriginReason::CaughtException => (
             None,
             "A caught error can be anything",
-            "Check it first, like error instanceof MyError",
+            "Keep it apart from your own objects, in a variable or a list of its own",
         ),
         TypeOriginReason::OtherValue => (
             Some(("Objects get mixed with values that aren't objects in ", "")),
@@ -163,7 +184,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::OtherBuiltin => (
             None,
             "A built-in value, like an array or a Map, isn't laid out like your own objects",
-            "Keep it apart from your own objects, in a variable or a field of its own",
+            "Keep it in a variable or a field of its own. Don't mix it with your own objects or add fields to it",
         ),
         TypeOriginReason::OtherFunction => (
             Some(("The function ", " gets mixed with objects")),
@@ -196,7 +217,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::CheckedElement => (
             None,
             "The compiler can't prove that this element exists",
-            "Loop with for...of, or from 0 to the length, over an array without holes",
+            "Fill the array with push(), and loop over it with for...of or from 0 to its length",
         ),
         TypeOriginReason::CheckedResult => (
             Some(("In rare cases, ", " can return anything")),
@@ -220,7 +241,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         ),
         TypeOriginReason::BuiltinProperty => (
             None,
-            "This value is built in, so the compiler can't lay out its properties",
+            "This is a built-in value, so the compiler can't speed up access to its properties",
             "If the result is the same on each iteration, read it before the loop. Otherwise leave it",
         ),
     };
@@ -231,11 +252,24 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
     }
 }
 
+/// An operator needs the type of its operand, not an object of a known kind.
+pub(super) fn fix_for_operand(topic: Topic) -> Option<&'static str> {
+    use TypeOriginReason::{BuiltinResult, CallResult, PropertyRead};
+    matches!(
+        topic,
+        Topic::DataFile | Topic::Origin(BuiltinResult | CallResult | PropertyRead)
+    )
+    .then_some(
+        "Convert the value before you use it, like Number(value), String(value) or [...list].map(String)",
+    )
+}
+
 /// The fix gains little, doesn't always apply, or makes the code worse to read.
 pub(super) fn is_optional(topic: Topic) -> bool {
     matches!(
         topic,
         Topic::Inheritance
+            | Topic::DynamicImport
             | Topic::Origin(
                 TypeOriginReason::BuiltinProperty
                     | TypeOriginReason::CheckedElement
@@ -251,7 +285,8 @@ pub(super) fn is_optional(topic: Topic) -> bool {
 pub(super) fn comes_from_outside(topic: Topic) -> bool {
     matches!(
         topic,
-        Topic::Cause(UnprovenCause::UnknownObject)
+        Topic::DataFile
+            | Topic::Cause(UnprovenCause::UnknownObject)
             | Topic::Origin(
                 TypeOriginReason::BuiltinResult
                     | TypeOriginReason::CallResult

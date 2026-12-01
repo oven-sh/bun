@@ -1,10 +1,36 @@
 use bun_sema::bind::Parent;
 use bun_sema::hir::{
-    BinOp, Call, CallId, ExprId, ExprKind, PatId, PatKind, StmtId, StmtKind, end_of_expr,
+    BinOp, Call, CallId, ExprId, ExprKind, File, PatId, PatKind, StmtId, StmtKind, end_of_expr,
 };
 
 use crate::builtins::BuiltinId;
 use crate::lower::FileLowering;
+
+/// Where an access to a member of `expression`, or a call of it, is reported.
+pub(crate) fn last_token_position(
+    hir: &File<'_>,
+    expression: ExprId,
+    ends_at_callee: impl Fn(ExprId, CallId) -> bool,
+) -> u32 {
+    let mut last = hir.skip_type_assertions(expression);
+    loop {
+        let next = match hir[last].kind {
+            ExprKind::Dot { .. } => return hir.name_pos(last),
+            ExprKind::Index { index, .. } => index,
+            ExprKind::New(site) if ends_at_callee(last, site) => hir[site].callee,
+            ExprKind::Call(site) | ExprKind::New(site) => match hir[site].close_pos {
+                u32::MAX => hir[site].callee,
+                close => return close,
+            },
+            ExprKind::Binary { right, .. } => right,
+            ExprKind::Cond { branches, .. } => hir.branches(branches).no,
+            ExprKind::Assign { value, .. } => value,
+            ExprKind::Await(operand) | ExprKind::Unary { operand, .. } => operand,
+            _ => return hir[last].pos,
+        };
+        last = hir.skip_type_assertions(next);
+    }
+}
 
 impl FileLowering<'_, '_, '_, '_> {
     /// The engine reads a string that the program evaluates as it is. `bun run` prints the rest of the file anew.
@@ -39,29 +65,10 @@ impl FileLowering<'_, '_, '_, '_> {
         if self.is_in_known_evaluation(expression) {
             return end_of_expr(hir, expression);
         }
-        let mut last = self.skip_type_syntax(expression);
-        loop {
-            let next = match hir[last].kind {
-                ExprKind::Dot { .. } => return hir.name_pos(last),
-                ExprKind::Index { index, .. } => index,
-                ExprKind::New(site)
-                    if self.is_printed_without_parentheses(last, site)
-                        && !self.is_printed_as_call(hir[site]) =>
-                {
-                    hir[site].callee
-                }
-                ExprKind::Call(site) | ExprKind::New(site) => match hir[site].close_pos {
-                    u32::MAX => hir[site].callee,
-                    close => return close,
-                },
-                ExprKind::Binary { right, .. } => right,
-                ExprKind::Cond { branches, .. } => hir.branches(branches).no,
-                ExprKind::Assign { value, .. } => value,
-                ExprKind::Await(operand) | ExprKind::Unary { operand, .. } => operand,
-                _ => return hir[last].pos,
-            };
-            last = self.skip_type_syntax(next);
-        }
+        last_token_position(hir, expression, |construction, site| {
+            self.is_printed_without_parentheses(construction, site)
+                && !self.is_printed_as_call(hir[site])
+        })
     }
 
     pub(in crate::lower) fn call_position(&self, site: Call) -> u32 {

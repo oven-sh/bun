@@ -42,13 +42,20 @@ pub struct ReportMessage {
 }
 
 impl ReportMessage {
-    /// A log knows one kind of note, so any other label becomes the start of the text.
+    /// A log of a build has one level and one kind of note, so a label becomes the start of the text.
     pub fn into_log_message(self) -> Msg {
+        let prepend = |label: Label, data: &mut Data| {
+            data.text = [label.word.trim_ascii_start(), b": ", &data.text]
+                .concat()
+                .into();
+        };
         let mut message = self.message;
+        if is_message_report(self.kind) && !self.is_plain {
+            prepend(message.kind.label(), &mut message.data);
+        }
         for (note, label) in message.notes.iter_mut().zip(self.note_labels) {
             if label != NoteLabel::Note {
-                let word = label.label().word.trim_ascii_start();
-                note.text = [word, b": ", &note.text].concat().into();
+                prepend(label.label(), note);
             }
         }
         message

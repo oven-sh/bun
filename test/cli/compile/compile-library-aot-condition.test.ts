@@ -68,9 +68,7 @@ async function compileAheadOfTime(app: string, entry: string) {
     `--metafile=${meta}`,
   ];
   const built = await slot(() => bun(app, "build", ...flags));
-  // A `warn:` line of `--explain` names a slow line of the program. A warning of the build carries a code.
-  const said = built.stderr.match(/^error: .*$|^warn: .*\bTS\d+\b.*$/gm);
-  expect({ said, exitCode: built.exitCode }).toEqual({
+  expect({ said: built.stderr.match(/^(?:warn|error): .*$/gm), exitCode: built.exitCode }).toEqual({
     said: null,
     exitCode: 0,
   });

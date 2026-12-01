@@ -4,10 +4,11 @@ use bun_sema::messages::Category;
 use bun_sema_driver::{self as driver, TextLocator};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::outline::Outline;
 use crate::diagnostics::{SourcePosition, new_driver_diagnostic};
 use crate::engine::Position;
 use crate::ir::StringTable;
-use crate::ir::ids::{FunctionId, Id, ModuleId};
+use crate::ir::ids::{FunctionId, Id, LayoutId, ModuleId};
 use crate::load::read_file_bytes;
 use std::cell::UnsafeCell;
 use std::ops::Range;
@@ -193,8 +194,11 @@ pub struct SourceTexts {
     modules: Vec<Option<ModuleSource>>,
     function_sources: Arc<FunctionSources>,
     written_names: Vec<u8>,
-    module_bodies: Vec<Option<FunctionId>>,
-    runtime_classes: FxHashSet<Box<[u8]>>,
+    module_bodies: Vec<FunctionId>,
+    outlines: Vec<Option<Outline>>,
+    layout_origins: Vec<Option<ModuleOrigin>>,
+    class_origins: FxHashMap<Box<[u8]>, Option<ModuleOrigin>>,
+    field_names: FxHashSet<Box<[u8]>>,
 }
 
 impl SourceTexts {
@@ -204,7 +208,10 @@ impl SourceTexts {
             function_sources: Arc::default(),
             written_names: Vec::new(),
             module_bodies: Vec::new(),
-            runtime_classes: FxHashSet::default(),
+            outlines: Vec::new(),
+            layout_origins: Vec::new(),
+            class_origins: FxHashMap::default(),
+            field_names: FxHashSet::default(),
         }
     }
 
@@ -232,38 +239,54 @@ impl SourceTexts {
         core::iter::from_fn(|| Some((parts.next()?, parts.next()?))).collect()
     }
 
-    pub fn set_module_bodies(&mut self, bodies: Vec<Option<FunctionId>>) {
+    pub fn set_module_bodies(&mut self, bodies: Vec<FunctionId>) {
+        debug_assert!(bodies.is_sorted());
         self.module_bodies = bodies;
     }
 
-    /// The function that holds the top-level code of `module`.
-    pub fn module_body(&self, module: ModuleId) -> Option<FunctionId> {
-        *self.module_bodies.get(module.index())?
+    pub fn is_module_body(&self, function: FunctionId) -> bool {
+        self.module_bodies.binary_search(&function).is_ok()
     }
 
-    /// A name that the program or a package gives to a class too doesn't count.
-    pub fn set_runtime_classes<'a>(
+    /// One for each module.
+    pub fn set_outlines(&mut self, outlines: Vec<Option<Outline>>) {
+        self.outlines = outlines;
+    }
+
+    pub(super) fn outline(&self, module: ModuleId) -> Option<&Outline> {
+        self.outlines.get(module.index())?.as_ref()
+    }
+
+    /// The layouts come in the order of their ids.
+    pub fn add_layout<'a>(
         &mut self,
-        classes: impl Iterator<Item = (&'a [u8], Option<ModuleId>)>,
+        name: &[u8],
+        module: Option<ModuleId>,
+        fields: impl Iterator<Item = &'a [u8]>,
     ) {
-        let is_of_runtime = |module: Option<ModuleId>| {
-            module.is_some_and(|module| self.origin(module) == ModuleOrigin::Runtime)
-        };
-        let named = classes.filter(|&(name, _)| !name.is_empty());
-        let (of_runtime, others): (Vec<_>, Vec<_>) =
-            named.partition(|&(_, module)| is_of_runtime(module));
-        let mut names: FxHashSet<Box<[u8]>> = of_runtime
-            .into_iter()
-            .map(|(name, _)| name.into())
-            .collect();
-        for (name, _) in others {
-            names.remove(name);
+        let origin = module.map(|module| self.origin(module));
+        self.layout_origins.push(origin);
+        if !name.is_empty() {
+            let shared = self.class_origins.entry(name.into()).or_insert(origin);
+            *shared = shared.filter(|_| *shared == origin);
         }
-        self.runtime_classes = names;
+        if origin.is_some_and(|origin| origin != ModuleOrigin::Runtime) {
+            self.field_names.extend(fields.map(Box::from));
+        }
     }
 
-    pub fn is_runtime_class(&self, name: &[u8]) -> bool {
-        self.runtime_classes.contains(name)
+    pub fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {
+        *self.layout_origins.get(layout.index())?
+    }
+
+    /// Where all the classes of that name come from.
+    pub fn class_origin(&self, name: &[u8]) -> Option<ModuleOrigin> {
+        *self.class_origins.get(name)?
+    }
+
+    /// An object of the program or of a package has a field of that name.
+    pub fn is_field_name(&self, name: &[u8]) -> bool {
+        self.field_names.contains(name)
     }
 
     pub fn get(&self, module: ModuleId) -> Option<&ModuleSource> {

@@ -7,6 +7,7 @@ import {
   isLinux,
   isWindows,
   joinP,
+  nodeExe,
   tempDir,
   tempDirWithFiles,
   tls as tlsCerts,
@@ -1644,7 +1645,7 @@ test.concurrent("a Worker thread that sets up node:cluster does not take the mes
 });
 
 // The peer is unblocked when a close that does not wait is done. Windows goes on writing after the write in progress.
-test.concurrent.skipIf(isWindows).each([
+const queuedHandleSides = [
   {
     side: "primary",
     primary: `
@@ -1674,17 +1675,26 @@ test.concurrent.skipIf(isWindows).each([
       });
     `,
   },
-])("one worker accepts a connection if the $side disconnects with a queued handle", async ({ primary, worker }) => {
+];
+// Not as node, whose close waits, and whose primary never gives a connection without an answer to another worker.
+test.concurrent.skipIf(isWindows).each(
+  [
+    { runtime: "bun", exe: bunExe(), by: 2 },
+    { runtime: "node", exe: nodeExe(), by: 1 },
+  ].flatMap(runtime => (runtime.exe ? queuedHandleSides.map(side => ({ ...runtime, ...side })) : [])),
+)("one worker accepts a connection if the $side disconnects with a queued handle ($runtime)", async row => {
+  const { primary, worker, exe, by } = row;
   using dir = tempDir("cluster-queued-handle", {
-    "index.js": `
-      const cluster = require("node:cluster");
-      const { once } = require("node:events");
-      const fs = require("node:fs");
-      const net = require("node:net");
+    "index.mjs": `
+      import cluster from "node:cluster";
+      import { subscribe } from "node:diagnostics_channel";
+      import { once } from "node:events";
+      import fs from "node:fs";
+      import net from "node:net";
       const unblock = () => fs.writeFileSync("go", "");
       const block = () => {
         const deadline = Date.now() + 120_000;
-        while (!fs.existsSync("go") && Date.now() < deadline) Bun.sleepSync(1);
+        while (!fs.existsSync("go") && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
       };
       // For a peer that is blocked.
       const fill = async channel => {
@@ -1705,14 +1715,19 @@ test.concurrent.skipIf(isWindows).each([
         const gone = Promise.all([once(first, "disconnect"), once(first, "exit")]);
         const ask = (worker, message) => (worker.send(message), once(worker, "message"));
         const accepted = new Promise(resolve => {
-          require("node:diagnostics_channel").subscribe("net.server.socket", () => setImmediate(resolve));
+          // The primary of bun publishes the socket, the primary of node calls send().
+          subscribe("net.server.socket", () => setImmediate(resolve));
+          const { send } = first.process;
+          first.process.send = function (message) {
+            if (message.act === "newconn") setImmediate(resolve);
+            return send.apply(this, arguments);
+          };
         });
         const request = () =>
           new Promise(resolve => {
-            let reply = "";
-            const socket = net.connect(port, "127.0.0.1").setEncoding("utf8");
-            socket.on("data", data => (reply += data)).on("error", () => {});
-            socket.on("close", () => resolve("reply " + reply));
+            // Not the end of the socket: the primary of node keeps its copy if the worker cannot answer.
+            const socket = net.connect(port, "127.0.0.1").on("error", () => {});
+            socket.on("data", data => resolve("reply " + data)).on("close", () => resolve("no reply"));
           });
         ${primary}
         console.log(await reply);
@@ -1723,6 +1738,8 @@ test.concurrent.skipIf(isWindows).each([
         process.exit(0);
       } else {
         const id = String(cluster.worker.id);
+        // In node, the answer to the primary can find the channel closed: EPIPE.
+        cluster.worker.on("error", () => {});
         net.createServer(socket => (fs.appendFileSync("accepted", id), socket.end(id))).listen(0, "127.0.0.1");
         process.on("message", message => {
           if (message === "sync") process.send("synced");
@@ -1732,12 +1749,12 @@ test.concurrent.skipIf(isWindows).each([
     `,
   });
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "--no-orphans", "index.js"],
-    env: bunEnv,
+    cmd: [exe!, "index.mjs"],
+    env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
     cwd: String(dir),
     stdout: "pipe",
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "reply 2\naccepted by 2\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: `reply ${by}\naccepted by ${by}\n`, stderr: "", exitCode: 0 });
 });

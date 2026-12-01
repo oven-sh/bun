@@ -815,7 +815,8 @@ process.on('message', (m, sock) => {
   });
 });
 
-describe("process.send(message, handle), then disconnect()", () => {
+const runtimes = [["bun", bunExe()], ...(node ? [["node", node]] : [])];
+describe.each(runtimes)("%s: process.send(message, handle), then disconnect()", (runtime, exe) => {
   // node: a sent socket is detached from the sender's net.Socket (no 'end'/'close' there when the
   // receiver finishes with it), and disconnect() waits for the messages queued behind an un-acked
   // handle to be delivered. https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js
@@ -856,7 +857,7 @@ process.on('disconnect', () => process.exit(sawQueued ? 0 : 3));
 `,
       });
       await using proc = Bun.spawn({
-        cmd: [bunExe(), "parent.js"],
+        cmd: [exe, "parent.js"],
         env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",
@@ -908,7 +909,7 @@ const server = net.createServer().listen(0, '127.0.0.1', () => {
 `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "parent.js"],
+      cmd: [exe, "parent.js"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
@@ -964,7 +965,7 @@ if (isChild === ${from === "child"}) {
 `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "index.js"],
+      cmd: [exe, "index.js"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
@@ -983,7 +984,7 @@ if (isChild === ${from === "child"}) {
 const child = require("node:child_process").fork("child.js");
 child.on("message", (message, handle) => handle?.close(() => console.log(message)));
 const deadline = Date.now() + 120_000;
-while (!require("node:fs").existsSync("full") && Date.now() < deadline) Bun.sleepSync(1);
+while (!require("node:fs").existsSync("full") && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 `,
       "child.js": `
 const fs = require("node:fs");
@@ -997,15 +998,15 @@ const server = require("node:net").createServer().listen(0, "127.0.0.1", () => p
   }
   process.send("server", server);
   process.disconnect();
-  server.close();
+  process.on("disconnect", () => server.close());
   fs.writeFileSync("full", "");
 }));
 process.on("exit", () => fs.writeFileSync("full", ""));
 `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "--no-orphans", "parent.js"],
-      env: bunEnv,
+      cmd: [exe, "parent.js"],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
@@ -1016,14 +1017,21 @@ process.on("exit", () => fs.writeFileSync("full", ""));
 
   // The child never reads the channel. Windows waits for the write in progress before it closes a pipe.
   test.concurrent.each([
-    { ends: "when the peer is killed", handle: "server", turns: 10, log: "kill\ndisconnect\n" },
+    {
+      ends: "when the peer is killed",
+      handle: "server",
+      turns: 10,
+      // Not as node, which calls disconnect() a second time at the end of the channel.
+      log: { bun: "kill\ndisconnect\n", node: "kill\nERR_IPC_DISCONNECTED\n" }[runtime],
+    },
     ...(isWindows ? [] : [{ ends: "at once without a handle", handle: undefined, turns: 0, log: "disconnect\n" }]),
   ])("the wait ends $ends", async ({ handle, turns, log }) => {
     using dir = tempDir("ipc-handle-queued-disconnect-ends", {
       "parent.js": `
 const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
   const child = require("node:child_process").fork("child.js", { stdio: ["pipe", "inherit", "inherit", "ipc"] });
-  child.on("disconnect", () => { console.log("disconnect"); child.kill("SIGKILL"); server.close(); });
+  const end = event => { console.log(event); child.kill("SIGKILL"); server.close(); };
+  child.on("disconnect", () => end("disconnect")).on("error", error => end(error.code));
   child.send(Buffer.alloc(2 << 20, "x").toString());
   child.send("a", ${handle});
   child.disconnect();
@@ -1038,7 +1046,7 @@ const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
       "child.js": `require("node:fs").readSync(0, Buffer.alloc(1));`,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "parent.js"],
+      cmd: [exe, "parent.js"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",

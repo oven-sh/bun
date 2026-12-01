@@ -680,6 +680,8 @@ mod tests {
         assert!(index(MIN_BEFORE..1000));
         assert!(!index(MIN_BEFORE - 1..1000));
         assert!(!index(MIN_BEFORE..1001));
+        let past = input(0, 1001 + PADDING_AFTER);
+        assert!(!returns(|| resumed(0, 0).index(&past, MIN_BEFORE..1000)));
         let parse = |input, limit, end| returns(|| resumed(50, limit).parse(&input, end));
         assert!(parse(input(50, 50), 1000, 1000));
         assert!(!parse(input(50, 0), 999, 1000));

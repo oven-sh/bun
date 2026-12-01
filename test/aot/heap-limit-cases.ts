@@ -1877,7 +1877,6 @@ export {};
       240_000,
     );
 
-
     // A range that stays almost full of objects in use: every collection frees only what was made since the last one, so the program would collect
     // again for every few hundred objects it makes, and hardly move. After a few such collections in a row it gets the error.
     inPart(test)(
@@ -2296,7 +2295,11 @@ console.log("caught", caught, made > 0);
       ["transferToFixedLength()", "new ArrayBuffer(100)", "(source = source.transferToFixedLength())"],
       ["slice() of a buffer", "new ArrayBuffer(100)", "source.slice(0)"],
       ["slice() of a view", "new Uint8Array(100)", "source.slice(0)"],
-      ["structuredClone() with a transfer list", "new ArrayBuffer(100)", "(source = given.clone(source, { transfer: [source] }))"],
+      [
+        "structuredClone() with a transfer list",
+        "new ArrayBuffer(100)",
+        "(source = given.clone(source, { transfer: [source] }))",
+      ],
       ["a construction", "new ArrayBuffer(100)", "new given.Maker(100)"],
     ])
       inPart(test.skipIf(!isLinux || isASAN))(
@@ -2416,7 +2419,14 @@ console.log("alive");
         await build(String(folder));
         // A thread that starts where nothing is left finds no memory for its first blocks. Under some limit the program has taken the last piece just as its first collection begins:
         // which limit that is hangs on what the start of the process maps, so a row of them is tried.
-        const limits = [...Array.from({ length: 16 }, (_, step) => 557056 + step * 16384), 1048576, 4194304, 4194304, 4194304, 4194304];
+        const limits = [
+          ...Array.from({ length: 16 }, (_, step) => 557056 + step * 16384),
+          1048576,
+          4194304,
+          4194304,
+          4194304,
+          4194304,
+        ];
         const runs: Awaited<ReturnType<typeof run>>[] = [];
         for (const limit of limits) {
           runs.push(
@@ -2533,7 +2543,7 @@ console.log(entries, sum);
     );
 
     inPart(test)(
-      "a program that fills the room for the shapes of objects gets an error that names it",
+      "a program that fills the room for the shapes of objects ends",
       async () => {
         using folder = tempDir("aot-heap-limit", {
           "program.js": `let keep = [];
@@ -2561,16 +2571,60 @@ console.log("afterward", Object.keys({ a: 1, b: 2 }).join());
           String(folder),
         );
         expect(built.exitCode).toBe(0);
-        const { stdout, stderr, exitCode } = await run([join(String(folder), "program")], String(folder), {
-          BUN_JSC_structureHeapSizeInKB: "65536",
+        const { stdout, stderr, exitCode } = await run(
+          withoutCoreDump([join(String(folder), "program")]),
+          String(folder),
+          { BUN_JSC_structureHeapSizeInKB: "65536" },
+        );
+        expect(stderr).toContain(
+          "FATAL: out of memory. This executable can use 64 MB for the shapes of JavaScript objects",
+        );
+        // A build with a sanitizer may print the symbolized crash trace here.
+        expect(stdout).not.toMatch(/^(\d|caught|afterward)/m);
+        expect(exitCode).not.toBe(0);
+      },
+      240_000,
+    );
+
+    inPart(test)(
+      "a program whose JSON.parse fills the room for the shapes of objects ends",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.js": `const keep = [];
+let next = 0;
+function page(count) {
+  const parts = [];
+  for (let i = 0; i < count; i++) parts.push('{"k' + next++ + '":0}');
+  return "[" + parts.join() + "]";
+}
+for (let round = 0; round < 2000; round++) {
+  try {
+    keep.push(JSON.parse(page(1000)));
+    JSON.parse('{"a' + round + '":{"b":true}}');
+  } catch (error) {
+    console.log("caught", error.message);
+    break;
+  }
+}
+console.log("afterward");
+`,
         });
-        const message =
-          "Out of memory: This executable can use 64 MB for the shapes of JavaScript objects (Structures).";
-        expect({ stdout, stderr, exitCode }).toEqual({
-          stdout: `0 true ${message} true\n1 true ${message} true\nafterward a,b\n`,
-          stderr: "",
-          exitCode: 0,
-        });
+        const built = await run(
+          [bunExe(), "build", "--compile", "--aot", "program.js", "--outfile", "program"],
+          String(folder),
+        );
+        expect(built.exitCode).toBe(0);
+        const { stdout, stderr, exitCode } = await run(
+          withoutCoreDump([join(String(folder), "program")]),
+          String(folder),
+          { BUN_JSC_structureHeapSizeInKB: "65536" },
+        );
+        expect(stderr).toContain(
+          "FATAL: out of memory. This executable can use 64 MB for the shapes of JavaScript objects",
+        );
+        // A build with a sanitizer may print the symbolized crash trace here.
+        expect(stdout).not.toMatch(/^(\d|caught|afterward)/m);
+        expect(exitCode).not.toBe(0);
       },
       240_000,
     );

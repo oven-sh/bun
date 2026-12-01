@@ -1,5 +1,6 @@
 // A type alias that only its function sees is written out in a declaration file, and where it's found again in itself its name is an error (TS4060): an object type,
-// a function type and a mapped type alike. An `@typedef` isn't a type alias there: it's cut short. The errors are those of TypeScript 7.0.2.
+// a function type and a mapped type alike. An `@typedef` isn't a type alias there: where it's found again in itself the type can't be written out (TS5088). The errors
+// are those of TypeScript 7.1.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -38,10 +39,12 @@ test.concurrent.each([
   [
     "an object type",
     inFunction("  /** @typedef {{ v: 1, n?: T }} T */", "  /** @type {T} */", "  const y = { v: x };"),
+    ["2,17 TS5088"],
   ],
   [
     "an object type in parentheses",
     inFunction("  /** @typedef {({ v: 1, n?: T })} T */", "  /** @type {T} */", "  const y = { v: x };"),
+    ["2,17 TS5088"],
   ],
   [
     "a list of properties",
@@ -54,6 +57,7 @@ test.concurrent.each([
       "  /** @type {T} */",
       "  const y = { v: x };",
     ),
+    ["2,17 TS5088"],
   ],
   [
     "two that are found in each other",
@@ -63,18 +67,21 @@ test.concurrent.each([
       "  /** @type {T} */",
       "  const y = { v: x, n: [] };",
     ),
+    ["2,17 TS5088"],
   ],
   [
     "in methods",
     "export class C {\n  m() {\n    /** @typedef {{ v: 1, n?: T }} T */\n    /** @type {T} */\n    const y = { v: 1 };\n    return y;\n  }\n}\n" +
       "export const o = { q() { /** @typedef {{ z?: Z }} Z */ /** @type {Z} */ const z = {}; return z; } };\n",
+    ["2,3 TS5088"],
   ],
   [
     "what doesn't come back to itself",
     inFunction("  /** @typedef {{ v: 1, n?: number }} T */", "  /** @type {T} */", "  const y = { v: x };"),
+    [],
   ],
-])("%s", async (_, program) => {
-  expect(await check("a.js", program)).toEqual([]);
+] as [string, string, string[]][])("%s", async (_, program, errors) => {
+  expect(await check("a.js", program)).toEqual(errors);
 });
 
 test.concurrent.each([

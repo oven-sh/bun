@@ -7,8 +7,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
 use bun_core::vec::BorrowedBuf;
-use bun_zlib::inflate::{Container, SPARE_CAPACITY, Status, has_zlib_header, reserve_for};
-use bun_zlib::{Error, Inflater, free_spare_memory};
+use bun_zlib::inflate::{
+    Container, SPARE_CAPACITY, Status, free_spare_memory, has_zlib_header, reserve_for,
+};
+use bun_zlib::{Error, Inflater};
 use fuzz_compression::allocator::{fill_new_memory, place_new_memory, unguarded, with_refusals};
 use fuzz_compression::deflate::{Random, data, near, streams, threads, zlib};
 use fuzz_compression::race::{self, Rhythm};

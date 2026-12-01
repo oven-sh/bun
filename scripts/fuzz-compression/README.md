@@ -41,13 +41,14 @@ assertions and overflow checks.
 | `plain`                | The same without guidance, for Valgrind, mutants and coverage                |
 | `lto`, `arm64`, `m1`   | Cross-language LTO as shipped, arm64, and the features of Apple's CPUs       |
 | `guard`                | A page that faults behind each allocation, for assembly                      |
-| `asan`, `msan`, `tsan` | Sanitizers                                                                   |
+| `asan`, `msan`, `tsan` | Sanitizers. `msan` runs portable code in place of the decoders' assembly     |
 | `race`                 | The input changes right before loads, repeatably                             |
 | `gaps`                 | `asan`: gaps between the arrays in scratch memory. `msan`: forgets leftovers |
 | `weak`                 | Hashes collide, tags pass                                                    |
 | `chance`               | Chance decides in place of heuristics in zstd's searches                     |
 | `small`                | What takes gigabytes in Brotli and zstd comes early                          |
 | `roundtrip`            | The check of `BUN_INTERNAL_CHECK_COMPRESSION`                                |
+| `asm`                  | Guidance by branches in assembly. Prints how many were reached               |
 | `coverage`             | For `llvm-cov`                                                               |
 
 Some of them change a copy of the code (`patches.ts`). The build fails if a

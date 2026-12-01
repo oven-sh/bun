@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod allocator;
+#[cfg(counted_assembly)]
+mod assembly;
 pub mod brotli;
 pub mod deflate;
 #[cfg(guard_pages)]
@@ -38,6 +40,8 @@ static CASE_LEN: AtomicUsize = AtomicUsize::new(0);
 pub fn run_case(bytes: &[u8], run: fn(Choices<'_>)) {
     CASE_LEN.store(bytes.len(), Ordering::Relaxed);
     run(Choices::new(bytes));
+    #[cfg(counted_assembly)]
+    assembly::note_counters();
 }
 
 /// Takes options from the end of a test case, so that a compressed file is a test case.
@@ -115,16 +119,16 @@ pub fn assert_written(bytes: &[u8]) {
     }
 }
 
-/// AddressSanitizer is to report any access. For patches.ts, like the next two.
+/// AddressSanitizer is to report any access. Also for patches.ts, like the next two.
 #[unsafe(no_mangle)]
-extern "C" fn fuzz_forbid(start: *const u8, len: usize) {
+pub extern "C" fn fuzz_forbid(start: *const u8, len: usize) {
     if cfg!(sanitize = "address") {
         poison(start, len);
     }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn fuzz_allow(start: *const u8, len: usize) {
+pub extern "C" fn fuzz_allow(start: *const u8, len: usize) {
     if cfg!(sanitize = "address") {
         unpoison(start, len);
     }

@@ -270,16 +270,12 @@ fn encode(
         return is_complete.then_some(listener.stream);
     }
     assert!(announced_window_bits(&listener.stream) <= options.window_bits());
-    let (mut decoder, mut rest) = (
-        Decoder::with_dictionary(&dictionary).unwrap(),
-        &listener.stream[..],
-    );
+    let (mut decoder, mut out) = (Decoder::with_dictionary(&dictionary).unwrap(), Vec::new());
     decoder.set_parameter(1, options.is_large().into());
-    let mut out = Vec::with_capacity(listener.sent.len());
-    let status = append_with(&mut out, usize::MAX, |out| {
-        decoder.decompress(&mut rest, out)
-    });
-    assert!(status == Ok(DecodeStatus::Finished) && rest.is_empty());
+    assert!(
+        decoder.decompress_whole(&listener.stream, &mut out, usize::MAX)
+            == Some(listener.stream.len())
+    );
     assert!(out == listener.sent);
     Some(listener.stream)
 }

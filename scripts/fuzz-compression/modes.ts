@@ -8,7 +8,7 @@ export const libraries = resolve(process.env.FUZZ_LIBRARIES ?? join(out, "librar
 const encoders = ["brotli", "deflate", "zstd"];
 const decoders = encoders.map(it => (it === "deflate" ? "inflate" : `un${it}`));
 const kernels = (codecs: string[]) => codecs.map(it => `${it}_kernels`);
-const all = [...encoders, ...decoders, ...kernels(encoders), ...kernels(["inflate", "unzstd"]), "zstd_blocks"];
+const all = [...encoders, ...decoders, ...kernels(encoders), ...kernels(decoders), "zstd_blocks"];
 const searching = [...encoders, ...kernels(encoders)];
 const racing = [...encoders, ...decoders, "brotli_kernels", "zstd_kernels"];
 
@@ -25,7 +25,7 @@ export const fuzzed: Record<string, string[]> = {
   "arm64-guard": all,
   "arm64-guard-release": all,
   "asan-gaps": searching,
-  "msan-gaps": searching,
+  "msan-gaps": [...searching, "inflate"],
   "guard-weak": searching,
   "guard-weak-chance": ["zstd", "zstd_kernels"],
   "asan-gaps-weak-chance": searching,
@@ -38,6 +38,8 @@ export const fuzzed: Record<string, string[]> = {
   "msan-gaps-race": racing,
   "guard-race": racing,
   "arm64-guard-race": racing,
+  "guard-release-asm": ["unbrotli", "unbrotli_kernels", "unzstd", "unzstd_kernels", "zstd_blocks"],
+  "arm64-guard-release-asm": ["unbrotli", "unbrotli_kernels"],
   "roundtrip": encoders,
   "plain-guard-lto": all,
 };

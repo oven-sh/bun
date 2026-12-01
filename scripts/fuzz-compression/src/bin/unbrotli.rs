@@ -1,7 +1,7 @@
 #![no_main]
 
 use bun_brotli::DecodeStatus::{self, Finished, NeedsInput, NeedsOutput};
-use bun_brotli::{DecodeError, Decoder, Error, StreamingDecoder};
+use bun_brotli::{DecodeError, Decoder, Error, SpareTables, StreamingDecoder};
 use bun_core::vec::append_with;
 use fuzz_compression::allocator::{
     fill_new_memory_with, place_new_memory, unguarded, with_allocations,
@@ -55,14 +55,14 @@ fn run(mut choices: Choices<'_>) {
     let all: Vec<_> = (0..streams)
         .map(|_| (Options::new(&mut choices), choices.len(10)))
         .collect();
-    let mut rest = choices.rest();
+    let (mut rest, mut spare) = (choices.rest(), SpareTables::default());
     for (index, (options, len)) in (1..).zip(all) {
         let len = if index == streams {
             rest.len()
         } else {
             rest.len().min(len)
         };
-        decode(rest.split_off(..len).unwrap(), options);
+        decode(rest.split_off(..len).unwrap(), options, &mut spare);
     }
 }
 
@@ -74,7 +74,7 @@ struct Case<'a> {
     expected: (Outcome, Vec<u8>, usize),
 }
 
-fn decode(program: &[u8], mut options: Options) {
+fn decode(program: &[u8], mut options: Options, spare: &mut SpareTables) {
     if options.driver % 4 == 3 {
         (options.dictionary_len, options.parameters) = (0, [0; 2]);
     }
@@ -134,6 +134,7 @@ fn decode(program: &[u8], mut options: Options) {
             .all(|(key, value)| decoder.set_parameter(key, value))
     );
     assert!(!decoder.set_parameter(2, 0));
+    decoder.swap_tables(spare);
     let mut case = Case {
         stream: &stream,
         dictionary: &dictionary,
@@ -141,7 +142,10 @@ fn decode(program: &[u8], mut options: Options) {
         expected,
     };
     let out = match case.options.driver % 4 {
-        0 | 1 => case.in_steps(&mut decoder),
+        0 => case.in_steps(&mut decoder, spare),
+        1 => case
+            .whole(&mut decoder)
+            .unwrap_or_else(|| case.in_steps(&mut decoder, spare)),
         2 => case.appending(|input, out, max, _| drain(&mut decoder, input, out, max)),
         _ => {
             let mut body = StreamingDecoder::default();
@@ -150,6 +154,7 @@ fn decode(program: &[u8], mut options: Options) {
             })
         }
     };
+    decoder.swap_tables(spare);
     assert!(!is_sealed || !out.contains(&UNUSED_BYTE));
     print_hash(&out);
 }
@@ -184,11 +189,7 @@ fn outcome(result: Result<DecodeStatus, DecodeError>) -> Outcome {
 fn drain(decoder: &mut Decoder, input: &mut &[u8], out: &mut Vec<u8>, max: usize) -> Outcome {
     loop {
         let before = (input.len(), out.len());
-        let room = max.saturating_sub(out.len());
-        if out.try_reserve(room.min(4096)).is_err() {
-            return OUT_OF_MEMORY;
-        }
-        let status = outcome(append_with(out, room, |out| decoder.decompress(input, out)))?;
+        let status = outcome(decoder.decompress_appending(input, out, max))?;
         if status != NeedsOutput && !decoder.has_more_output() {
             return Ok(status);
         }
@@ -284,7 +285,7 @@ impl Case<'_> {
     }
 
     /// As the streams of `node:zlib` do. Each call does the same as the reference's.
-    fn in_steps(&mut self, decoder: &mut Decoder) -> Vec<u8> {
+    fn in_steps(&mut self, decoder: &mut Decoder, spare: &mut SpareTables) -> Vec<u8> {
         let (stream, dictionary) = (&self.stream.bytes[..], self.dictionary);
         let mut reference = reference::Decoder::new(dictionary, self.options.parameters);
         let (mut all, mut expected, mut read) = (Vec::new(), Vec::new(), 0);
@@ -322,6 +323,9 @@ impl Case<'_> {
                 assert!(
                     result != Ok(NeedsOutput) || out.len() == room && decoder.has_more_output()
                 );
+                if self.options.driver >= 128 {
+                    decoder.swap_tables(spare);
+                }
                 match result {
                     _ if all.len() > *MAX_LEN => return all,
                     Ok(NeedsInput | NeedsOutput) if decoder.has_more_output() => {}
@@ -336,8 +340,38 @@ impl Case<'_> {
         );
         assert!(out.is_empty() && rest.len() == stream.len() - read);
         assert!(last == Ok(NeedsInput) || !decoder.set_parameter(0, 0));
+        assert!(
+            read == 0 && last.is_ok() || decoder.decompress_whole(stream, &mut out, 9).is_none()
+        );
         self.check_end(last, &all, read);
         all
+    }
+
+    fn whole(&mut self, decoder: &mut Decoder) -> Option<Vec<u8>> {
+        let (input, mut out) = (exact(&self.stream.bytes), self.vector());
+        let near = self
+            .expected
+            .1
+            .len()
+            .saturating_add_signed(isize::from(self.options.driver / 4 % 4) - 1);
+        let max = if self.options.driver % 32 < 16 {
+            near
+        } else {
+            self.options.max.min(*MAX_LEN)
+        };
+        let read = self.call(&input, 0, || {
+            decoder.decompress_whole(&input, &mut out, max)
+        });
+        let (before, out) = out.split_at(self.options.len_and_room[0]);
+        assert!(before.iter().all(|&it| it == UNUSED_BYTE));
+        let Some(read) = read else {
+            let fits = self.expected.0 == Ok(Finished) && self.expected.1.len() <= max;
+            assert!(!fits || *race::IS_ON || self.options.allocations == 0);
+            return None;
+        };
+        assert!(out.len() <= max);
+        self.check_end(Ok(Finished), out, read);
+        Some(unguarded(|| out.to_vec()))
     }
 
     fn appending(

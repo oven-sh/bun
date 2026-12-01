@@ -128,7 +128,15 @@ export const small: Patches[] = [
     "scripts/fuzz-compression/src/bin/brotli.rs": [["if self.is_large() {", "if self.quality() >= 10 { 14 } else $&"]],
     "src/highway/brotli_quick.rs": [["MAX_META_BLOCK_SIZE: usize = 1 << 24", "MAX_META_BLOCK_SIZE: usize = 20000"]],
     [kernels("brotli_quick")]: [["kFar = 1 << 17", "kFar = 1 << 13"]],
-    "src/brotli/decoder/*.rs": [["GROWTH: usize = 64 * 1024", "GROWTH: usize = 1024"]],
+    "src/brotli/decoder/*.rs": [
+      ["GROWTH: usize = 64 * 1024", "GROWTH: usize = 1024"],
+      ["checked_sub(1 << 30)", "checked_sub(self.window_size)"],
+      ["PILED_UP: usize = 256 * 1024", "PILED_UP: usize = 8 * 1024"],
+    ],
+    "src/highway/brotli_decoder.rs": [
+      ["LARGE_WINDOW: usize = 1 << 17", "LARGE_WINDOW: usize = 1 << 11"],
+      ["BATCH: usize = 1024", "BATCH: usize = 9"],
+    ],
     "src/zstd/encoder/**/*.rs": [
       ["self.window.would_overflow(loaded_len + (16 << 20))", "true"],
       ["self.window.next = FIRST_INDEX;", `self.window.next = INDEX_MAX - loaded_len as u32 - ${soon("tuning")};`],
@@ -246,6 +254,23 @@ export const gaps: Patches[] = [
       ],
       ["return BUN_HWY_DISPATCH(MakeCodes)", "fuzz_forget(dynamic, sizeof(Dynamic)); $&"],
     ],
+    [kernels("inflate")]: [
+      [
+        /return (BUN_HWY_DISPATCH\(InflateBuild\).*)/,
+        `const char* const links = reinterpret_cast<char*>(entries) + kLinks;
+        fuzz_forget(draft, 16 * kLanes * kRows), fuzz_forget(entries, 65536);
+        fuzz_forget(links, 16384), fuzz_forget(links + 16386, 16382);
+        const uint32_t result = $1
+        memset(draft, 0, 16 * kLanes * kRows);
+        for (size_t lane = 0; lane < kLanes; lane++) fuzz_forget(draft + 4 * lane * kRows, 8 * kRows);
+        return result;`,
+      ],
+      [
+        "BUN_HWY_DISPATCH(InflateLookUp)",
+        `for (size_t lane = 0; lane < kLanes && to == entries + (kLinks + 32768) / 4; lane++)
+          fuzz_forget(to + 4 * lane * kRows, 8 * kRows);\n$&`,
+      ],
+    ],
     [kernels("zstd_ladder")]: [
       withGaps("Links"),
       withGaps("Graph"),
@@ -273,6 +298,49 @@ export const roundtrip: Patches[] = [
     "src/bun_core/round_trip.rs": [
       ["cfg!(any(bun_debug, bun_asan))", "true"],
       ["BUN_INTERNAL_CHECK_COMPRESSION.get() != Some(true)", "[BUN_INTERNAL_CHECK_COMPRESSION.get()].is_empty()"],
+    ],
+  },
+];
+
+/** MemorySanitizer does not see what assembly stores. */
+export const msan: Patches[] = [
+  {
+    "src/highway/brotli_decoder.rs": [["miri => false", "all() => false"]],
+    "src/highway/unzstd/**/*.rs": [[/\bmiri\b/g, "all()"]],
+    [kernels("inflate")]: [
+      ["#if HWY_ARCH_X86_64\n\n// The index goes", "#if 0\n//"],
+      ['asm volatile("" : "+x"(v.raw));', ""],
+    ],
+  },
+];
+
+const counter = (count: string) => `.pushsection __libfuzzer_extra_counters, "aw"\n97: .quad 0\n.popsection\n${count}`;
+/** For both ways of what is conditional, and behind the labels of handlers. */
+function counted(jump: string, jumpIf: string, jumps: RegExp, selects: RegExp, count: string): Patch[] {
+  const either = (test: string, taken: string) => `${test}98f\n${count}\n${jump} 96f\n98:\n${count}\n${taken}\n96:\n`;
+  return [
+    [jumps, (_, test, target) => either(test, `${jump} ${target}`)],
+    [selects, (all, condition) => either(`${jumpIf}${condition} `, "") + all],
+    [/^ *\\[LV]\\\(\)(?!handlers).*:$/gm, `$&\n${count}`],
+  ];
+}
+const x64 = counted("jmp", "j", /^ *(j(?!mp)\w+ )(.*)$/gm, /^ *cmov(\w+) /gm, counter("mov byte ptr [rip + 97b], 1"));
+const arm64 = counted(
+  "b",
+  "b.",
+  /^ *(b\.\w+ |[ct]bn?z .*, )(\S+)$/gm,
+  /^ *(?:csel|ccmp) .*, (\w+)$/gm,
+  counter("stp x0, x1, [sp, #-16]!\nmov w1, #1\nadrp x0, 97b\nstrb w1, [x0, :lo12:97b]\nldp x0, x1, [sp], #16"),
+);
+export const asm: Patches[] = [
+  {
+    "src/highway/brotli_*_x64.s": x64,
+    "src/highway/brotli_decoder_arm64.s": arm64,
+    "src/highway/brotli_decoder_*.s": [[/^ *\.rept \(\\start.*$/gm, ".org \\V\\()handlers+\\start, 0\n.rept 0"]],
+    "src/highway/brotli_decoder.rs": [["starts[i] + sizes[i]", "starts[i] + 3 * sizes[i] + 512"]],
+    // Behind labels and conditional jumps, where it only goes on to use the carry flag.
+    "src/highway/unzstd/**/{checksum,literals,x86_64}.rs": [
+      [/^ +(concat!\()?"(j(?!mp)|\d.*:").*$/gm, `$& ${JSON.stringify(counter("inc byte ptr [rip + 97b]"))},`],
     ],
   },
 ];

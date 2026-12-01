@@ -50,6 +50,7 @@ const partsOf = (has: (part: string) => boolean): Record<string, Part> => ({
   msan: sanitizer("memory", {
     clang: ["-fsanitize-memory-track-origins"],
     rustc: ["-Zsanitizer-memory-track-origins", "--cfg=memory_sanitizer"],
+    patches: patches.msan,
   }),
   tsan: sanitizer("thread", { rustc: ["--cfg=thread_sanitizer"] }),
   race: {
@@ -67,6 +68,7 @@ const partsOf = (has: (part: string) => boolean): Record<string, Part> => ({
   arm64: {},
   m1: { clang: ["-march=armv8.4-a+crypto+sha3+fp16", "-mtune=apple-m1"] },
   roundtrip: { rustc: ["--cfg=round_trips"], patches: patches.roundtrip },
+  asm: { rustc: ["--cfg=counted_assembly"], patches: patches.asm },
   gaps: { patches: patches.gaps },
   weak: { patches: patches.weak },
   chance: { patches: patches.chance },
@@ -76,7 +78,7 @@ const tested = ["brotli", "deflate", "highway", "zlib", "zstd", "zstd_decoder", 
 /** They pass numbers that only get past the wrappers without overflow checks. */
 const wrapping = ["deflate_kernels", "inflate_kernels"];
 /** To them, a panic is no failure. */
-const unwinding = ["brotli_kernels"];
+const unwinding = ["brotli_kernels", "unbrotli_kernels"];
 
 const here = "scripts/fuzz-compression";
 const scan = (pattern: string, cwd = root) => [...new Glob(pattern).scanSync({ cwd, onlyFiles: false })].sort();
@@ -155,7 +157,7 @@ async function build(mode: string, targets: string[]) {
     ...[`-I${tree}/vendor/highway`, `-I${tree}/src/jsc/bindings`],
   ];
   const sources = [
-    ...scan("src/jsc/bindings/highway_{zlib,zstd,brotli,checksums,deflate}*.cpp"),
+    ...scan("src/jsc/bindings/highway_{zlib,zstd,brotli,checksums,deflate,inflate}*.cpp"),
     ...["abort", "targets", "per_target"].map(it => `vendor/highway/hwy/${it}.cc`),
   ];
   const headers = read("src/jsc/bindings/highway_dispatch.h") + read("scripts/build/deps/highway.ts");

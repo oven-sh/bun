@@ -18,7 +18,7 @@ bun_zstd = { path = "../../src/zstd" }
 bun_zstd_decoder = { path = "../../src/zstd/decoder" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(guard_pages, memory_sanitizer, racing_loads, round_trips, thread_sanitizer, unguided)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(counted_assembly, guard_pages, memory_sanitizer, racing_loads, round_trips, thread_sanitizer, unguided)"] }
 
 [profile.release]
 debug = "line-tables-only"

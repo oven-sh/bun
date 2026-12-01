@@ -96,7 +96,8 @@ fn run(mut choices: Choices<'_>) {
             0..3 => case.at_once_into_slice(),
             3..5 => case.at_once_into_vec(),
             5..9 => case.in_step_with_reference(),
-            9..12 => case.growing(),
+            9..11 => case.growing(),
+            11 => case.whole(),
             _ if !dictionary.is_empty() => case.with_prefix(),
             12 | 13 => case.body(),
             14 => case.allocated(),
@@ -171,7 +172,7 @@ impl Case<'_> {
                         Some(&dictionary),
                     )
                 }
-                1 => _ = decoder.step_growing(input, &mut grown, room),
+                1 => _ = decoder.decompress_whole(input, &mut grown, room),
                 2 if input.len() < 999 => {
                     grown = bun_zstd::decompress_alloc(input).unwrap_or_default()
                 }
@@ -206,6 +207,9 @@ impl Case<'_> {
             )
             .is_err()
         );
+        assert!(decoder.decompress_whole(rest, &mut out, max).is_none() && out.len() <= max);
+        out.clear();
+        decoder.reset_session();
         while let room @ 1.. = max - out.len()
             && let (consumed, Ok(_)) = decoder.step_growing(rest, &mut out, room)
             && consumed != rest.len()
@@ -547,6 +551,43 @@ impl Case<'_> {
             if loses_tables {
                 ours.swap_tables(&mut self.spare);
             }
+        }
+    }
+
+    fn whole(&mut self) {
+        let (mut ours, _, window_max) = self.decoders();
+        let (max, capacity) = (self.room(), self.noise.below(2) * self.room());
+        let mut out = self.vec(capacity);
+        let (start, expected) = (out.len(), &self.expected);
+        let result = with_allocations(&mut self.granted, || {
+            ours.decompress_whole(self.input, &mut out, max)
+        });
+        let is_fine = expected.flaw.is_none()
+            && expected.content.len() <= max
+            && expected.largest_window <= window_max;
+        assert!(out.len() - start <= max);
+        if result.is_none() {
+            assert!(
+                !is_fine || expected.exceeds_window || self.input.is_empty() || self.granted == 0
+            );
+            // It leaves nothing behind.
+            let mut fresh = Box::new(Decoder::new());
+            fresh.load_dictionary(self.dictionary).unwrap();
+            ours.reset_session();
+            let [a, b] = [ours, fresh].map(|mut it| {
+                it.set_parameter(WINDOW_LOG_MAX, 20).unwrap();
+                it.step(self.input, &mut Output::slice(&mut vec![0; max]))
+            });
+            return assert!(
+                a.1.is_err() == b.1.is_err() || expected.exceeds_window && b.1.is_err()
+            );
+        }
+        assert!(is_fine && out[start..] == expected.content);
+        let (mut rest, mut little) = (self.input, vec![0; 1 + max / 64]);
+        while expected.exceeds_window && !rest.is_empty() {
+            let (consumed, status) = ours.step(rest, &mut Output::slice(&mut little));
+            status.unwrap();
+            rest = &rest[consumed..];
         }
     }
 

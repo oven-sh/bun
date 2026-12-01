@@ -299,7 +299,9 @@ describe.concurrent("require.cache", () => {
           const diff = after - baseline;
           console.log("RSS diff", (diff / 1024 / 1024) | 0, "MB");
           console.log("RSS", (diff / 1024 / 1024) | 0, "MB");
-          if (diff > 64 * 1024 * 1024) {
+          // An ASAN build runs 60 loads here, and one leaked output source per load adds 67 MB. With no leak the
+          // reading is -5 to 4 MB, and up to 18 MB when the first 40 loads are starved of CPU.
+          if (diff > ${isASAN ? 40 : 64} * 1024 * 1024) {
             // Bun v1.1.21 reported 423 MB here on macoS arm64.
             // Bun v1.1.22 reported 4 MB here on macoS arm64.
             throw new Error("Memory leak detected");

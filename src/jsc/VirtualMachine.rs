@@ -526,6 +526,7 @@ unsafe extern "C" {
     safe fn Zig__GlobalObject__retireDerivedRealmsForTestIsolation(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__destructOnExit(global: &JSGlobalObject);
     safe fn WebWorker__teardownJSCVM(global: &JSGlobalObject);
+    safe fn Bun__Libpas__decommitFreeMemory();
 }
 
 bun_core::define_scoped_log!(teardown_log, Worker, hidden);
@@ -1701,11 +1702,13 @@ impl VirtualMachine {
     }
 
     /// `Bun.gc(force)` and `gc()`. Whoever asks for a synchronous collection reads the footprint next: what the collection
-    /// freed goes back to the OS now, not whenever the allocator's purge delay has passed.
+    /// freed goes back to the OS now, not whenever the allocator's purge delay has passed. That is what mimalloc and
+    /// JavaScriptCore's allocator hold. What was freed into an ASAN build's own allocator stays in its quarantine.
     pub fn garbage_collect_from_js(&self, sync: bool) -> usize {
         let size = self.garbage_collect(sync);
         if sync {
             bun_core::Global::mimalloc_cleanup(true);
+            Bun__Libpas__decommitFreeMemory();
         }
         size
     }

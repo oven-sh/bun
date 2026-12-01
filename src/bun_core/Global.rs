@@ -9,7 +9,6 @@ use crate::env;
 use crate::env::version_string;
 use crate::output as Output;
 
-use crate::USE_MIMALLOC;
 // MOVE_DOWN: bun_core::ZStr → bun_core (move-in pass).
 use crate::ZStr;
 
@@ -812,12 +811,11 @@ pub struct AllocatorConfiguration {
     pub long_running: bool,
 }
 
+/// On every build: where mimalloc is not the global allocator (ASAN), the arenas are still mimalloc heaps.
 #[inline]
 pub fn mimalloc_cleanup(force: bool) {
-    if USE_MIMALLOC {
-        // `mi_collect` is declared `safe fn` in `bun_mimalloc_sys` (no preconditions).
-        bun_alloc::mimalloc::mi_collect(force);
-    }
+    // `mi_collect` is declared `safe fn` in `bun_mimalloc_sys` (no preconditions).
+    bun_alloc::mimalloc::mi_collect(force);
 }
 // Versions are now handled by build-generated header (bun_dependency_versions.h)
 

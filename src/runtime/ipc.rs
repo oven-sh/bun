@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 
 use bun_jsc::JsCell;
 use bun_ptr::{Attached, Detach, RefPtr};
+#[cfg(not(windows))]
+use bun_uws_sys::thunk::ExtSlot;
 
 use crate::json_line_buffer::JSONLineBuffer;
 #[cfg(windows)]
@@ -17,7 +19,6 @@ use bun_io::StreamBuffer;
 use bun_jsc as jsc;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_value::Protected;
-#[cfg(windows)]
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     JSGlobalObject, JSObject, JSValue, JsError, JsResult, SerializedFlags, StringJsc as _, Task,
@@ -469,7 +470,7 @@ mod json {
             // SAFETY: `json_data` and the flag outlive `s`, and the check below panics if anything kept a ref past `s`.
             // .dead if `json_data` exceeds max length
             let s = unsafe {
-                BunString::create_external::<&Cell<bool>>(
+                BunString::create_external(
                     json_data,
                     &was_ascii_string_freed,
                     json_ipc_data_string_free_cb,
@@ -611,7 +612,7 @@ pub(crate) fn get_nack_packet(mode: Mode) -> &'static [u8] {
 
 // `bun_uws::SocketHandler<SSL>` is an alias for `NewSocketHandler<SSL>`
 // (uws_sys/socket.rs); `<false>` is the non-SSL handler.
-pub(crate) type Socket = bun_uws::SocketHandler<false>;
+pub(crate) type Socket<'a> = bun_uws::SocketHandler<'a, false>;
 
 pub(crate) struct Handle {
     #[cfg(windows)]
@@ -817,10 +818,17 @@ pub(crate) struct WindowsWrite {
 }
 
 #[cfg(windows)]
+struct WriteInFlight {
+    /// libuv's until `windows_on_write_complete`.
+    request: *mut WindowsWrite,
+    /// To the handle that is being written.
+    early_reply: Option<AckNack>,
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 pub(crate) struct WindowsState {
-    /// libuv's until `windows_on_write_complete`.
-    pub(crate) windows_write: Option<*mut WindowsWrite>,
+    windows_write: Option<WriteInFlight>,
     pub(crate) try_close_after_write: bool,
 }
 
@@ -868,7 +876,10 @@ pub(crate) struct SendQueue {
     #[cfg(not(windows))]
     pub(crate) incoming_fd: Cell<Option<CloseOnDrop>>,
 
-    pub socket: JsCell<SocketUnion>,
+    #[cfg(windows)]
+    socket: JsCell<SocketUnion>,
+    #[cfg(not(windows))]
+    socket: bun_uws::SocketCell<false>,
     pub(crate) owner: Cell<Option<SendQueueOwner>>,
 
     pub(crate) deferred_scheduled: Cell<bool>,
@@ -901,14 +912,12 @@ impl SendQueueOwner {
     }
 
     #[inline]
-    fn global_this(self) -> *const JSGlobalObject {
-        match self {
+    fn global_this(self) -> bun_jsc::GlobalRef {
+        bun_jsc::GlobalRef::from(match self {
             // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
-            SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }.global_this.as_ptr(),
-            SendQueueOwner::Instance => {
-                core::ptr::from_ref(bun_jsc::virtual_machine::VirtualMachine::get().global())
-            }
-        }
+            SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }.global_this(),
+            SendQueueOwner::Instance => bun_jsc::virtual_machine::VirtualMachine::get().global(),
+        })
     }
 
     fn handle_ipc_close(self) {
@@ -956,13 +965,9 @@ pub(crate) enum SendQueueOwnerKind {
 }
 
 #[cfg(windows)]
-pub(crate) type SocketType = uv::Owned<uv::Pipe>;
-#[cfg(not(windows))]
-pub(crate) type SocketType = Socket;
-
-pub(crate) enum SocketUnion {
+enum SocketUnion {
     Uninitialized,
-    Open(SocketType),
+    Open(uv::Owned<uv::Pipe>),
     Closed,
 }
 
@@ -986,11 +991,7 @@ impl SendQueue {
         Some(jsc::EnsureStillAlive(self.owner_ref()?.this_jsvalue()))
     }
 
-    pub(crate) fn new(
-        mode: Mode,
-        owner: Option<SendQueueOwner>,
-        socket: SocketUnion,
-    ) -> Attached<SendQueue> {
+    pub(crate) fn new(mode: Mode, owner: Option<SendQueueOwner>) -> Attached<SendQueue> {
         log!("SendQueue#init");
         let this = RefPtr::new(Self {
             ref_count: Cell::new(1),
@@ -1006,7 +1007,10 @@ impl SendQueue {
             incoming: JsCell::new(IncomingBuffer::init(mode)),
             #[cfg(not(windows))]
             incoming_fd: Cell::new(None),
-            socket: JsCell::new(socket),
+            #[cfg(windows)]
+            socket: JsCell::new(SocketUnion::Uninitialized),
+            #[cfg(not(windows))]
+            socket: Default::default(),
             owner: Cell::new(owner),
             deferred_scheduled: Cell::new(false),
             pending_close: Cell::new(false),
@@ -1023,11 +1027,33 @@ impl SendQueue {
         this.into()
     }
 
+    /// `None` if the loop does not take `fd`.
+    #[cfg(not(windows))]
+    pub(crate) fn open(
+        mode: Mode,
+        owner: Option<SendQueueOwner>,
+        vm: &VirtualMachine,
+        fd: Fd,
+    ) -> Option<Attached<SendQueue>> {
+        let group = vm.rare_data().spawn_ipc_group(vm.uws_loop());
+        let (kind, fd) = (bun_uws::SocketKind::SpawnIpc, fd.native());
+        let target = bun_uws::ConnectTarget::Fd { fd, ipc: true };
+        let this = Self::new(mode, owner);
+        // SAFETY: a queue is on the heap and closes its socket before it drops. `on_close` lets go of the socket.
+        unsafe {
+            let ext = ExtSlot::<Self>::new(&this);
+            let socket = group.connect_with_ext(kind, None, target, 0, ext).ok()?;
+            this.socket.set(bun_uws::SocketCell::new(socket));
+        }
+        Some(this)
+    }
+
     #[inline]
     fn root_ptr(&self) -> *mut SendQueue {
         self.root.get().expect("SendQueue::new sets root").as_ptr()
     }
 
+    #[cfg(windows)]
     #[inline]
     pub(crate) fn as_ctx_ptr(&self) -> *mut SendQueue {
         self.root_ptr()
@@ -1035,7 +1061,10 @@ impl SendQueue {
 
     #[inline]
     fn socket_is_open(&self) -> bool {
-        matches!(*self.socket.get(), SocketUnion::Open(_))
+        #[cfg(windows)]
+        return matches!(*self.socket.get(), SocketUnion::Open(_));
+        #[cfg(not(windows))]
+        return !self.socket.get().is_detached();
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -1083,18 +1112,19 @@ impl SendQueue {
         log!("SendQueue#_socketClosed");
         #[cfg(windows)]
         {
-            let windows_write = self.windows.get().windows_write;
-            if let Some(windows_write) = windows_write {
+            if let Some(write) = self.windows.with_mut(|w| w.windows_write.take()) {
                 // SAFETY: libuv holds it until `windows_on_write_complete`,
                 // which frees it. We only clear the backref so
                 // the callback doesn't touch a dead `SendQueue`.
-                unsafe { (*windows_write).owner = None };
+                unsafe { (*write.request).owner = None };
             }
-            self.windows.with_mut(|w| w.windows_write = None);
         }
         self.keep_alive.disable();
         let was_open = self.socket_is_open();
+        #[cfg(windows)]
         self.socket.set(SocketUnion::Closed);
+        #[cfg(not(windows))]
+        self.socket.detach();
         // Only enqueue the close notification for the open→closed transition.
         // `closeSocket` (via `SendQueue.deinit` during the owner's finalizer)
         // can reach this path again with the socket already `.closed`; the
@@ -1115,7 +1145,7 @@ impl SendQueue {
         self.get_global_this()
             .bun_vm()
             .event_loop()
-            .enqueue_task(Task::from_ref::<Self>(queue));
+            .enqueue_task(Task::new::<Self>(queue));
     }
 
     /// `task_tag::SendQueueDeferred` dispatch, under the task's ref: drain the pending flags.
@@ -1126,7 +1156,7 @@ impl SendQueue {
             log!("SendQueue#closeSocketTask");
             #[cfg(not(windows))]
             if self.read_before_close.get()
-                && let SocketUnion::Open(socket) = *self.socket.get()
+                && let Some(socket) = self.get_socket()
             {
                 // `pending_close` is still set, so a callback finds the channel disconnected.
                 socket.read_now();
@@ -1165,6 +1195,7 @@ impl SendQueue {
     pub(crate) fn close_socket_next_tick(&self, next_tick: bool) {
         log!("SendQueue#closeSocketNextTick");
         if !self.socket_is_open() {
+            #[cfg(windows)]
             self.socket.set(SocketUnion::Closed);
             return;
         }
@@ -1269,6 +1300,16 @@ impl SendQueue {
             Some(item) => Some(item.handle.is_some()),
         });
         let Some(has_handle) = waiting else {
+            // Windows wakes the peer before it reports the write, so the reply can be read first.
+            // On POSIX `write` reports at once.
+            #[cfg(windows)]
+            if (self.queue.get().front()).is_some_and(|first| first.handle.is_some()) {
+                self.windows.with_mut(|w| {
+                    if let Some(write) = &mut w.windows_write {
+                        write.early_reply = Some(ack_nack);
+                    }
+                });
+            }
             log!("onAckNack: ack received but not waiting for ack");
             return;
         };
@@ -1624,11 +1665,8 @@ impl SendQueue {
     }
 
     #[cfg(not(windows))]
-    fn get_socket(&self) -> Option<SocketType> {
-        match *self.socket.get() {
-            SocketUnion::Open(s) => Some(s),
-            _ => None,
-        }
+    pub(crate) fn get_socket(&self) -> Option<Socket<'_>> {
+        self.socket_is_open().then(|| self.socket.get())
     }
 
     #[cfg(windows)]
@@ -1698,7 +1736,12 @@ impl SendQueue {
                 return false;
             }
             // write request is queued. it will call _onWriteComplete when it completes.
-            (self.windows).with_mut(|w| w.windows_write = Some(write_req.into_raw()));
+            self.windows.with_mut(|w| {
+                w.windows_write = Some(WriteInFlight {
+                    request: write_req.into_raw(),
+                    early_reply: None,
+                });
+            });
             false
         }
         #[cfg(not(windows))]
@@ -1739,7 +1782,7 @@ impl SendQueue {
         // socket_closed if not); every method takes `&self`.
         let this = unsafe { &*this };
         let _alive = this.hold_owner();
-        this.windows.with_mut(|w| w.windows_write = None);
+        let write = this.windows.with_mut(|w| w.windows_write.take());
         this.with_pipe(|pipe| pipe.unref()); // write complete; unref
         let n = if status.to_error(bun_sys::Tag::write).is_some() {
             -1
@@ -1747,10 +1790,16 @@ impl SendQueue {
             i32::try_from(write_len).expect("int cast")
         };
         let global = this.get_global_this();
-        if this.on_write_complete(n) {
-            this.continue_send(&global, ContinueSendReason::OnWritable);
-        } else {
+        if !this.on_write_complete(n) {
             this.update_ref(&global);
+        } else if let Some(reply) = write.and_then(|write| write.early_reply)
+            && this.waiting_for_ack.get().is_some()
+            // A pipe that waits to be closed takes no more replies.
+            && !this.windows.get().try_close_after_write
+        {
+            this.on_ack_nack(&global, reply);
+        } else {
+            this.continue_send(&global, ContinueSendReason::OnWritable);
         }
 
         if this.windows.get().try_close_after_write {
@@ -1760,7 +1809,7 @@ impl SendQueue {
     }
     fn get_global_this(&self) -> bun_jsc::GlobalRef {
         let owner = self.owner_ref().expect("SendQueue used after detach");
-        bun_jsc::GlobalRef::from(JSGlobalObject::opaque_ref(owner.global_this()))
+        owner.global_this()
     }
 
     /// # Safety
@@ -1827,12 +1876,12 @@ unsafe impl uv::StreamReader for SendQueue {
     }
 }
 
-impl bun_event_loop::RefTask for SendQueue {
+impl bun_event_loop::Taskable for SendQueue {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::SendQueueDeferred;
-    type Ref = RefPtr<Self>;
-    fn release_unrun(_: Self::Ref) {}
+    type Payload = RefPtr<Self>;
+    fn release_unrun(_: Self::Payload) {}
     /// The channel's own close hop.
-    fn context(_: &Self::Ref) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -2275,12 +2324,7 @@ pub(crate) mod IPCHandlers {
     pub(crate) mod PosixSocket {
         use super::*;
 
-        pub(crate) fn on_close(
-            send_queue: &SendQueue,
-            _: Socket,
-            _: c_int,
-            _: Option<*mut c_void>,
-        ) {
+        pub(crate) fn on_close(send_queue: &SendQueue, _: Socket, _: c_int) {
             // uSockets has already freed the underlying socket
             log!("NewSocketIPCHandler#onClose\n");
             send_queue.socket_closed();
@@ -2317,11 +2361,6 @@ pub(crate) mod IPCHandlers {
             let _scope = global_this.bun_vm().enter_event_loop_scope();
             log!("IPC call continueSend() from onWritable");
             send_queue.continue_send(&global_this, ContinueSendReason::OnWritable);
-        }
-
-        pub(crate) fn on_timeout(_: &SendQueue, _: Socket) {
-            log!("onTimeout");
-            // unref if needed
         }
 
         pub(crate) fn on_end(send_queue: &SendQueue, _: Socket) {

@@ -150,7 +150,7 @@ or bytes that really are Latin-1; `utf16(units)`.
 `String::to_encoded_slice()` borrows any `String` as one;
 `EncodedSlice::to_utf8() -> Utf8Bytes<'a>`; `bun_jsc::EncodedSliceJsc` adds
 `to_js`, `to_error_instance` / `to_syntax_error_instance`, `to_json_object`, and
-`to_external_value` / `external` (hand a globally-allocated buffer to JSC).
+`try_to_external_value` / `external` (hand a globally-allocated buffer to JSC).
 
 Bytes → JS string: `bun_string_jsc::create_utf8_for_js(global, bytes)?`
 (copies; ASCII stays 8-bit). An owned `Vec<u8>` that JS should adopt:
@@ -488,7 +488,8 @@ non-transferring path UAFs at GC.
 a property key (`Identifier::fromString`) atomizes a non-atom impl _in place_
 into the current thread's atom table, and the last `deref()` of an atom removes
 it from the _current_ thread's table (`RELEASE_ASSERT(wasRemoved)`). The lazily
-computed hash/flags word is also unsynchronized. Rules:
+computed hash/flags word is updated atomically only while the impl has more than
+one reference (`StringImpl::setMutableFlags()`). Rules:
 
 - Handing a value to one other thread (work pool, HTTP thread):
   `String::thread_isolated_copy()`, `ThreadIsolated<T>`, or own bytes

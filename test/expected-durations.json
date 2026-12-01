@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/many-mocks-whose-factories-import-their-importers.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/the-children-after-a-delete-from-require-cache.test.ts": {
     "default": 60000,
     "asan": 240000

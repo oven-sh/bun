@@ -1956,6 +1956,7 @@
     "aot/the-main-module-of-a-run-of-commonjs-test-files.test.ts",
     "aot/the-parent-of-a-restored-module.test.ts",
     "aot/the-children-after-a-delete-from-require-cache.test.ts",
-    "aot/the-mocks-that-a-load-comes-to.test.ts"
+    "aot/the-mocks-that-a-load-comes-to.test.ts",
+    "aot/many-mocks-whose-factories-import-their-importers.test.ts"
   ]
 }

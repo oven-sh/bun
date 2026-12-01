@@ -4,6 +4,7 @@ import {
   bunEnv,
   bunExe,
   isASAN,
+  isCI,
   isDebug,
   isLinux,
   isWindows,
@@ -69,8 +70,9 @@ async function lint(
 const oxlintrc = (config: object) =>
   JSON.stringify({ categories: { correctness: "off" }, ignorePatterns: ["plugin.mjs"], ...config });
 
-// Each thread that lints a file starts a VM, which takes seconds in a debug build.
-const timeout = isDebug || isASAN ? 120_000 : 10_000;
+// Each thread that lints a file starts a VM, which takes seconds in a debug build. On CI a release build has the limit
+// that scripts/runner.node.ts passes: a machine there can be several times as slow as the others for a whole job.
+const timeout = isDebug || isASAN ? 120_000 : isCI ? undefined : 10_000;
 
 // Same as under ESLint 10.12.0.
 test.concurrent(

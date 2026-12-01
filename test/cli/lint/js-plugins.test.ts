@@ -4,7 +4,6 @@ import {
   bunEnv,
   bunExe,
   isASAN,
-  isCI,
   isDebug,
   isLinux,
   isWindows,
@@ -70,9 +69,8 @@ async function lint(
 const oxlintrc = (config: object) =>
   JSON.stringify({ categories: { correctness: "off" }, ignorePatterns: ["plugin.mjs"], ...config });
 
-// Each thread that lints a file starts a VM, which takes seconds in a debug build. On CI a release build has the limit
-// that scripts/runner.node.ts passes: a machine there can be several times as slow as the others for a whole job.
-const timeout = isDebug || isASAN ? 120_000 : isCI ? undefined : 10_000;
+// Each thread that lints a file starts a VM, which takes seconds in a debug build.
+const timeout = isDebug || isASAN ? 120_000 : 10_000;
 
 // Same as under ESLint 10.12.0.
 test.concurrent(
@@ -784,18 +782,26 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
       timeout,
     );
 
-    test(
-      "isn't printed in quiet or machine-readable output, if the run passes, or if no such rule ran",
-      async () => {
-        for (const flags of [["--quiet"], ["--silent"], ["-f", "json"], ["-f", "unix"], ["-f", "github"]]) {
-          expect([flags, await notes(pluginN, { rules }, ...flags)]).toEqual([flags, []]);
-        }
-        expect(await notes(pluginN, { rules: { "n/no-path-concat": "warn" } })).toEqual([]);
-        expect(await notes(pluginN, { rules: { "n/only-there": "error" } })).toEqual([]);
-        expect(await notes(pluginN, { rules: { "n/no-path-concat": "off", "node/no-path-concat": "error" } })).toEqual(
-          [],
-        );
-        expect(await notes(pluginN, { jsPlugins: [], rules })).toEqual([]);
+    test.each(["--quiet", "--silent", "-f json", "-f unix", "-f github"])(
+      "isn't printed in quiet or machine-readable output: %s",
+      async flags => {
+        expect(await notes(pluginN, { rules }, ...flags.split(" "))).toEqual([]);
+      },
+      timeout,
+    );
+
+    test.each([
+      ["the run passes", { rules: { "n/no-path-concat": "warn" } }],
+      ["no such rule ran: the plugin's rule isn't built in", { rules: { "n/only-there": "error" } }],
+      [
+        "no such rule ran: the plugin's rule is off",
+        { rules: { "n/no-path-concat": "off", "node/no-path-concat": "error" } },
+      ],
+      ["no such rule ran: there is no JavaScript plugin", { jsPlugins: [], rules }],
+    ])(
+      "isn't printed if %s",
+      async (_, more) => {
+        expect(await notes(pluginN, more)).toEqual([]);
       },
       timeout,
     );
@@ -1335,9 +1341,9 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
     timeout,
   );
 
-  test(
-    "with more files than threads, every file gets exactly its own reports",
-    async () => {
+  test.each(isDebug || isASAN ? ["3"] : ["1", "3", "16"])(
+    "with more files than threads, every file gets exactly its own reports: --threads %s",
+    async threads => {
       const files: Record<string, string> = {
         ".oxlintrc.json": oxlintrc({ jsPlugins: ["./plugin.mjs"], rules: { "demo/no-foo": "error" } }),
         "plugin.mjs": noFoo,
@@ -1345,18 +1351,16 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
       // File number `i` has `i % 5` of them.
       for (let i = 0; i < 300; i++)
         files[`src/${i}.ts`] = `export const x: number = ${i};\n` + "foo();\n".repeat(i % 5);
-      for (const threads of isDebug || isASAN ? ["3"] : ["1", "3", "16"]) {
-        const { raw, exitCode } = await lint(files, ["-f", "json", "--threads", threads]);
-        const counts = new Map<string, number>();
-        for (const it of JSON.parse(raw).diagnostics) {
-          expect(it.code).toBe("demo(no-foo)");
-          const name = it.filename.replaceAll("\\", "/");
-          counts.set(name, (counts.get(name) ?? 0) + 1);
-        }
-        const expected = Array.from({ length: 300 }, (_, i) => [`src/${i}.ts`, i % 5] as const).filter(it => it[1] > 0);
-        expect([...counts].sort()).toEqual([...expected].sort());
-        expect(exitCode).toBe(1);
+      const { raw, exitCode } = await lint(files, ["-f", "json", "--threads", threads]);
+      const counts = new Map<string, number>();
+      for (const it of JSON.parse(raw).diagnostics) {
+        expect(it.code).toBe("demo(no-foo)");
+        const name = it.filename.replaceAll("\\", "/");
+        counts.set(name, (counts.get(name) ?? 0) + 1);
       }
+      const expected = Array.from({ length: 300 }, (_, i) => [`src/${i}.ts`, i % 5] as const).filter(it => it[1] > 0);
+      expect([...counts].sort()).toEqual([...expected].sort());
+      expect(exitCode).toBe(1);
     },
     timeout,
   );
@@ -2219,9 +2223,9 @@ export default {
   );
 
   // This is what `@rushstack/eslint-patch` does when `eslint-config-next` loads it, in a package with the same layout.
-  test(
-    "a config that searches its parent modules for ESLint finds the project's ESLint",
-    async () => {
+  test.each(["eslint.config.mjs", "eslint.config.cjs", "eslint.config.js"] as const)(
+    "a config that searches its parent modules for ESLint finds the project's ESLint: %s",
+    async name => {
       const files = {
         "node_modules/eslint/package.json": `{ "name": "eslint", "version": "9.0.0" }`,
         "node_modules/@eslint/eslintrc/package.json": `{ "name": "@eslint/eslintrc", "version": "3.0.0" }`,
@@ -2255,12 +2259,10 @@ export default {
         // An engine runs this config file too, because the plugin is only defined there.
         "eslint.config.js": `module.exports = [require("eslint-config-mine"), { plugins: { own: ${own} }, rules: { "own/program": "error" } }];`,
       };
-      for (const [name, configuration] of Object.entries(configurations)) {
-        const { stdout, exitCode } = await lint({ ...files, [name]: configuration }, ["-f", "unix", "a.js"]);
-        expect(stdout).toContain("<dir>/a.js:1:1: Unexpected 'debugger' statement. [Error/no-debugger]");
-        expect(stdout.includes("<dir>/a.js:1:1: own [Error/own/program]")).toBe(name === "eslint.config.js");
-        expect(exitCode).toBe(1);
-      }
+      const { stdout, exitCode } = await lint({ ...files, [name]: configurations[name] }, ["-f", "unix", "a.js"]);
+      expect(stdout).toContain("<dir>/a.js:1:1: Unexpected 'debugger' statement. [Error/no-debugger]");
+      expect(stdout.includes("<dir>/a.js:1:1: own [Error/own/program]")).toBe(name === "eslint.config.js");
+      expect(exitCode).toBe(1);
     },
     timeout,
   );

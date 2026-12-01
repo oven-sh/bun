@@ -82,6 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
+import { probeFirstStart } from "./darwin-first-start-probe.ts";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -1054,8 +1055,11 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   const installPaths = isQuiet ? [] : [cwd, testsPath];
   // TODO: remove windows exclusion here
   const installRemap = async (bun: string) => isCI && !isWindows && installCiRemapServer(bun).catch(console.warn);
-  const earlyInstalls = earlyBun.then(bun => {
+  // TEMPORARY: nothing else runs on the machine while the probe measures.
+  const { promise: probed, resolve: probeIsDone } = Promise.withResolvers<void>();
+  const earlyInstalls = earlyBun.then(async bun => {
     if (!bun) return undefined;
+    await probed;
     const remapInstalled = installRemap(bun);
     const results = remapInstalled.then(async () => {
       const results: TestResult[] = [];
@@ -1086,6 +1090,20 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
 
   const revision = getRevision(execPath);
   !isQuiet && console.log("Revision:", revision);
+
+  // TEMPORARY: removed before this branch merges.
+  if (isMacOS && isCI) {
+    startGroup("First start of a new executable (temporary probe)");
+    console.log(
+      await Promise.race([
+        probeFirstStart((await earlyBun) ?? execPath, execPath).catch(error => `the probe failed: ${error}`),
+        setTimeoutPromise(240_000, "the probe did not end in 240 s", { ref: false }),
+      ]),
+    );
+    // This branch runs no test.
+    process.exit(0);
+  }
+  probeIsDone();
 
   // Setup that only tests need runs in the background of the slower steps below.
   let early = await earlyInstalls;

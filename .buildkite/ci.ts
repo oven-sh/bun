@@ -1945,4 +1945,29 @@ async function main() {
   }
 }
 
-await main();
+// TEMPORARY, not for merge: this branch runs only a probe on the bare macOS agents. The Bun is that of a build of main.
+async function probePipeline() {
+  const artifactsOf = "01a22e8e-3345-42da-9308-32cb73df5a4d";
+  const probe = (key: string, label: string, agents: Record<string, string | boolean>, parallelism: number) => ({
+    key: `probe-${key}`,
+    label,
+    agents: { queue: "test-darwin", os: "darwin", ...agents },
+    parallelism,
+    timeout_in_minutes: 15,
+    retry: { automatic: false },
+    command: `./scripts/runner.node.mjs --step=${key}-build-bun --build-id=${artifactsOf}`,
+  });
+  const pipeline = {
+    steps: [
+      probe("darwin-x64", ":darwin: x64 - probe", { arch: "x64" }, 9),
+      probe("darwin-aarch64", ":darwin: aarch64 bare - probe", { arch: "aarch64", ephemeral: false }, 4),
+    ],
+  };
+  const contentPath = join(process.cwd(), ".buildkite", "ci.json");
+  writeFileSync(contentPath, JSON.stringify(pipeline, null, 2));
+  console.log(JSON.stringify(pipeline, null, 2));
+  if (isBuildkite) await run(["buildkite-agent", "pipeline", "upload", contentPath]);
+}
+
+void main;
+await probePipeline();

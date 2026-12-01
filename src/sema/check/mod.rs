@@ -4805,7 +4805,7 @@ impl<'p, 's> Checker<'p, 's> {
             .last()
             .and_then(|&at| self.frames.get(at));
         early
-            .or(self.frames.first())
+            .or_else(|| self.frames.first())
             .map_or(0, |frame| frame.serial)
     }
 

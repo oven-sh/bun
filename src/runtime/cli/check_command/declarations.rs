@@ -34,6 +34,8 @@ pub(crate) struct DeclarationFile {
     /// Where each module specifier of `text` leads. The build spells them for the place it writes the file.
     pub(crate) imports: Vec<Import>,
     pub(crate) has_export_assignment: bool,
+    pub(crate) is_module: bool,
+    pub(crate) is_in_bundle: bool,
     pub(crate) origin: Origin,
 }
 
@@ -122,20 +124,16 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
     };
     let outputs = Path::resolve(&[cwd, outdir]);
     let outputs = bun_paths::ancestors::<u8>(&outputs).take_while(has_no_entry_point);
-    let outputs = outputs
-        .last()
-        .filter(|_| !outdir.is_empty())
-        .map(from_native);
+    let outputs = outputs.last().filter(|_| !outdir.is_empty());
+    let is_among_outputs = |path: &[u8]| {
+        outputs.is_some_and(|it| bun_paths::strip_prefix(&bundler_path(path), it).is_some())
+    };
     let outdir = Outdir::open(cwd, outdir);
     let build = Build {
         is_external,
         is_in_outdir: &|path| outdir.path_of(&bundler_path(path)).is_some(),
+        is_among_outputs: &is_among_outputs,
     };
-
-    let hand_written: BTreeSet<Vec<u8>> = (entry_points.iter())
-        .filter_map(|it| declaration_file_beside(&it.source))
-        .filter(|path| bun_sys::exists(path) && outdir.path_of(path).is_none())
-        .collect();
 
     // A task of the checker can run again: the last time counts.
     let emitted: Guarded<BTreeMap<Vec<u8>, Emitted>> = Guarded::new(BTreeMap::new());
@@ -181,7 +179,7 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
         };
         let provided = Provided {
             already_read: already_read(cwd, &mut sources.iter().copied()),
-            loaded_last: outputs.iter().cloned().collect(),
+            loaded_last: outputs.map(from_native).into_iter().collect(),
             ..Default::default()
         };
         let provided = with_pages(cwd, provided);
@@ -191,22 +189,28 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
         report.diagnostics.retain(|it| {
             let others = (it.related.iter()).filter(|it| ALSO_DECLARED.contains(&it.code));
             let (twins, rest): (Vec<_>, Vec<_>) = others.partition(|other| {
-                are_beside(&it.path, &other.path) || are_beside(&other.path, &it.path)
+                are_beside(&it.path, &other.path)
+                    || are_beside(&other.path, &it.path)
+                    || is_among_outputs(&other.path) && !is_among_outputs(&it.path)
             });
             !finished.contains(&it.path) && (twins.is_empty() || !rest.is_empty())
         });
+        let emitted = emitted.lock();
         report.diagnostics.retain(|it| {
-            let beside = declaration_file_beside(&bundler_path(&it.path));
+            let beside = declaration_file_beside(&it.path).and_then(|it| emitted.get(&it));
             it.class != DiagnosticClass::DeclarationFile
-                || !beside.is_some_and(|it| hand_written.contains(&it))
+                || !beside
+                    .is_some_and(|it| it.file.origin == Origin::HandWritten && it.file.is_module)
         });
         report.incomplete.retain(|it| !finished.contains(&it.path));
         report
     };
 
-    let roots: Vec<Vec<u8>> = (entry_points.iter().map(|it| &it.as_written))
-        .chain(&hand_written)
-        .cloned()
+    let hand_written = (entry_points.iter())
+        .filter_map(|it| declaration_file_beside(&it.source))
+        .filter(|path| bun_sys::exists(path) && outdir.path_of(path).is_none());
+    let roots: Vec<Vec<u8>> = (entry_points.iter().map(|it| it.as_written.clone()))
+        .chain(hand_written)
         .collect();
     let module_types = NotedModuleTypes::default();
     let report = check(tsconfig, &roots, Some(&module_types));
@@ -240,7 +244,9 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
     *MODULE_TYPES.lock() = module_types;
     let mut files: Vec<DeclarationFile> = Vec::with_capacity(emitted.len());
     let mut described: BTreeMap<Vec<u8>, DeclarationFile> = BTreeMap::new();
+    let bundled: BTreeSet<&[u8]> = sources.iter().map(|it| it.0).collect();
     for (path, mut emitted) in emitted {
+        emitted.file.is_in_bundle = bundled.contains(&emitted.file.source[..]);
         if emitted.file.origin == Origin::Imported && !imported.contains(&path) {
             emitted.file.origin = Origin::NamedByGlobal;
         }
@@ -331,6 +337,8 @@ fn emit_file(
             text,
             imports: with_bundler_paths(imports.list),
             has_export_assignment: imports.has_export_assignment,
+            is_module: imports.is_module,
+            is_in_bundle: false,
             origin,
         },
         project: bundler_path(checker.config_path()),
@@ -391,6 +399,8 @@ fn describe_modules(
             text,
             imports: with_bundler_paths(imports),
             has_export_assignment: false,
+            is_module: true,
+            is_in_bundle: false,
             origin,
         });
     }

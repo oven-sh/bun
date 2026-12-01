@@ -240,16 +240,17 @@ export { greet } from "./greet.js";
 
   test.each(["out/esm", "out/cjs"])("a global counts, and not its earlier copy in %s", async earlier => {
     using dir = tempDir("build-dts-earlier-copy", {
-      "tsconfig.json": JSON.stringify({
-        compilerOptions: { ...JSON.parse(project["tsconfig.json"]).compilerOptions, skipLibCheck: true },
-      }),
-      "src/index.ts": `/// <reference path="./globals.d.ts" preserve="true" />\nexport const read = () => size;\n`,
-      "src/globals.d.ts": `declare const size: number;\n`,
-      [`${earlier}/globals.d.ts`]: `declare const size: string;\n`,
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `/// <reference path="./globals.d.ts" preserve="true" />\nexport type { a } from "./a.svg";\nexport const read = () => size;\n`,
+      "src/globals.d.ts": `declare const size: number;\ninterface Size { a: 1 }\ndeclare module "*.svg" {\n  function a(): Size;\n}\n`,
+      [`${earlier}/globals.d.ts`]: `declare const size: string;\ninterface Size { b: 2 }\ndeclare module "*.svg" {\n  function a(): 1;\n}\n`,
     });
     const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out/esm", "--dts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "out/esm/index.d.ts"), "utf8")).toEndWith(`read: () => number;\n`);
+    expect(readFileSync(join(String(dir), "out/esm/_.svg.d.ts"), "utf8")).toBe(
+      `export function a(): Size;\ndeclare interface Size { a: 1 }\nexport {};\n`,
+    );
   });
 
   test("a hand-written .d.ts counts for the script of a page", async () => {

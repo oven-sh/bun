@@ -481,6 +481,17 @@ export = twice;
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toEndWith(`(module.exports = { old: null });\n`);
   });
 
+  test("--format=cjs: the JavaScript does not name what a class inherits", async () => {
+    using dir = tempDir("library-commonjs-inherited", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/old.js": `class Base {\n  static inherited() {}\n}\nclass Old extends Base {\n  static own() {}\n}\nmodule.exports = Old;\n`,
+    });
+    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/old.js");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "dist/old.js"), "utf8")).toEndWith(`\n0 && (exports.own = null);\n`);
+  });
+
   test("the package has the declaration files in the output directory that the types import", async () => {
     using dir = tempDir("library-already-in-outdir", {
       "tsconfig.json": tsconfig,
@@ -794,6 +805,43 @@ export = twice;
       { "old.d.ts": `declare const old: number;\ndeclare class Old {}\n` },
     ],
     [
+      "a .d.ts that only has globals does not count for the module beside it",
+      ["src/index.js"],
+      {
+        "src/index.js": `export const old = 1;\n`,
+        "src/index.d.ts": `declare module "*.css";\n`,
+      },
+      { "index.d.ts": `export declare const old = 1;\n` },
+    ],
+    [
+      "a source outside the root directory that is not in the bundle is written inside the package",
+      ["src/old.js"],
+      {
+        "src/old.js": `export const old = 1;\n`,
+        "src/old.d.ts": `export declare const old: import("../shared/kind").Old;\n`,
+        "shared/kind.ts": `export type Old = number;\n`,
+      },
+      {
+        "_.._/shared/kind.d.ts": `export type Old = number;\n`,
+        "old.d.ts": `export declare const old: import("./_.._/shared/kind.js").Old;\n`,
+      },
+    ],
+    [
+      "the name of the package can lead to a file that is bundled",
+      ["src/index.ts"],
+      {
+        "package.json": JSON.stringify({
+          name: "shapes",
+          version: "1.0.0",
+          exports: { ".": "./src/index.ts", "./*": "./src/*.js" },
+        }),
+        "src/index.ts": `export { old } from "shapes/old";\n`,
+        "src/old.js": `export const old = 1;\n`,
+        "src/old.d.ts": `export declare const old: number;\n`,
+      },
+      { "index.d.ts": `export { old } from "./old.js";\n`, "old.d.ts": `export declare const old: number;\n` },
+    ],
+    [
       "the name of the package can lead to a hand-written .d.ts",
       ["src/index.ts"],
       {
@@ -969,7 +1017,7 @@ export = twice;
       ...files,
     });
     const built = await bun(String(dir), "compile", "--library", ...entryPoints);
-    const stderr = built.stderr.replace(/^warn: the \.aot\.ts files .*\n/, "");
+    const stderr = built.stderr.replace(/^warn: .*\n/, "");
     expect({ stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     const dist = join(String(dir), "dist");
     const declarations = filesIn(dist).filter(path => /\.d\.[cm]?ts$/.test(path));

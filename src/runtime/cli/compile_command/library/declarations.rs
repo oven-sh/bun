@@ -94,9 +94,10 @@ pub(crate) fn add_declaration_files(
             in_outdir.insert(file.source, (path, file.imports));
             continue;
         }
+        let is_in_root = declaration_path(root_directory, &file.source).is_some();
         let reason = match file.origin {
             Origin::Imported if entry_points.contains(&file.source) => Reason::EntryPoint,
-            Origin::Imported if is_bundled => Reason::Bundled,
+            Origin::Imported if is_bundled && (file.is_in_bundle || is_in_root) => Reason::Bundled,
             _ => Reason::None,
         };
         let path = match (&file.origin, reason) {
@@ -137,8 +138,14 @@ pub(crate) fn add_declaration_files(
 }
 
 fn prefer_hand_written(placed: &mut [Placed], entry_points: &BTreeSet<Vec<u8>>) {
+    // `index.d.ts` can be where the project has its globals.
+    let beside_modules: BTreeSet<Vec<u8>> = (placed.iter())
+        .filter(|placed| placed.file.is_module)
+        .filter_map(|placed| declaration_file_beside(&placed.file.source))
+        .collect();
     let hand_written: BTreeMap<Vec<u8>, usize> = (placed.iter().enumerate())
         .filter(|(_, placed)| placed.file.origin == Origin::HandWritten)
+        .filter(|(_, it)| it.file.is_module || !beside_modules.contains(&it.file.source))
         .map(|(index, placed)| (placed.file.source.clone(), index))
         .collect();
     let index_beside = |source: &[u8]| hand_written.get(&declaration_file_beside(source)?).copied();

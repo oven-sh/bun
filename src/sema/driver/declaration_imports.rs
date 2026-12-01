@@ -58,6 +58,7 @@ pub struct Imports {
     pub list: Vec<Import>,
     /// `export =`, which is an error in an ECMAScript declaration file (TS1203).
     pub has_export_assignment: bool,
+    pub is_module: bool,
 }
 
 /// How [`write_imports`] spells one [`Import`].
@@ -75,6 +76,8 @@ pub struct Build<'a> {
     pub is_external: &'a (dyn Fn(&[u8]) -> Option<bool> + Sync),
     /// True for a path in the directory that the build writes to.
     pub is_in_outdir: &'a (dyn Fn(&[u8]) -> bool + Sync),
+    /// True for a path in a directory that can have what earlier builds wrote, and that has no entry point.
+    pub is_among_outputs: &'a (dyn Fn(&[u8]) -> bool + Sync),
 }
 
 /// The imports of `text`, which is the declaration file emitted for `file`, or that file's own text if it is one.
@@ -95,7 +98,7 @@ pub fn describe_module(
     build: Build<'_>,
 ) -> Option<(Vec<u8>, Vec<Import>)> {
     let (mut text, mut imports) = (Vec::new(), Vec::new());
-    for (file, part) in checker.describe_module(module)? {
+    for (file, part) in checker.describe_module(module, build.is_among_outputs)? {
         let offset = text.len() as u32;
         let of_part = resolve_imports_in(Some(source), checker, file, &part, build);
         imports.extend(of_part.list.into_iter().map(|import| Import {
@@ -175,7 +178,8 @@ fn resolve_imports_in(
                 true
             }
             DeclaredImport::File(target) => {
-                checker.names_declarations_of_own_package(file, specifier, target)
+                is_external != Some(false)
+                    && checker.names_declarations_of_own_package(file, specifier, target)
                     && !(build.is_in_outdir)(checker.file_path(target))
             }
             _ => false,
@@ -233,6 +237,7 @@ fn resolve_imports_in(
     Imports {
         list,
         has_export_assignment,
+        is_module: parsed.has_module_syntax,
     }
 }
 

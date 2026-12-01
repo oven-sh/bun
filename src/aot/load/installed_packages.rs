@@ -24,35 +24,35 @@ struct Package<'p> {
     place: Place,
 }
 
-fn is_scope(name: &[u8]) -> bool {
-    matches!(name, [b'@', rest @ ..] if !strings::contains_char(rest, b'@'))
+fn is_scope(folder_name: &[u8]) -> bool {
+    matches!(folder_name, [b'@', rest @ ..] if !strings::contains_char(rest, b'@'))
 }
 
 /// What follows the `a` of `a@1.0.0@@@1`.
-fn version_in_cache(name: &[u8]) -> Option<&[u8]> {
-    let (package, version) = strings::split_once_char(name, b'@')?;
+fn version_in_cache(folder_name: &[u8]) -> Option<&[u8]> {
+    let (package, version) = strings::split_once_char(folder_name, b'@')?;
     let (_, version_of_cache) = strings::rsplit_once(version, b"@@@")?;
     let starts_with_digit = |text: &[u8]| text.first().is_some_and(u8::is_ascii_digit);
     (!package.is_empty() && starts_with_digit(version) && starts_with_digit(version_of_cache))
-        .then(|| &name[package.len()..])
+        .then(|| &folder_name[package.len()..])
 }
 
 fn package_at(folder: &[u8]) -> Option<Package<'_>> {
-    let (name, parent) = (basename(folder), parent_directory(folder));
+    let (folder_name, parent) = (basename(folder), parent_directory(folder));
     let (holder, scoped_name) = match is_scope(basename(parent)) {
         true => {
             let start = parent.len() - basename(parent).len();
             (parent_directory(parent), &folder[start..])
         }
-        false => (parent, name),
+        false => (parent, folder_name),
     };
     let sources: [&[u8]; 3] = [b"@G@", b"@GH@", b"@T@"];
     let (place, name_in_path) = if basename(holder) == b"node_modules" {
         (Place::NodeModules, scoped_name)
-    } else if sources.iter().any(|source| name.starts_with(source)) {
-        (Place::CachedBySource, name)
+    } else if sources.iter().any(|it| folder_name.starts_with(it)) {
+        (Place::CachedBySource, folder_name)
     } else {
-        let end = scoped_name.len() - version_in_cache(name)?.len();
+        let end = scoped_name.len() - version_in_cache(folder_name)?.len();
         (Place::CachedByName, &scoped_name[..end])
     };
     Some(Package {

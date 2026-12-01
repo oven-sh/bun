@@ -18,7 +18,9 @@ use bun_ast::{B, Binding, E, Expr, G, Ref, S, Stmt};
 use bun_js_parser::lexer as js_lexer;
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
-use super::convert_stmts_for_chunk_for_dev_server::convert_stmts_for_chunk_for_dev_server;
+use super::convert_stmts_for_chunk_for_dev_server::{
+    NamespaceStmts, convert_stmts_for_chunk_for_dev_server,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_code_for_file_in_chunk_js(
@@ -72,34 +74,88 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 stmts.inside_wrapper_prefix.append_directive(*directive);
             }
 
+            let mut namespace = NamespaceStmts::default();
             for part in parts {
                 let part_stmts: &[Stmt] = part.stmts.slice();
-                if let Err(err) =
-                    convert_stmts_for_chunk_for_dev_server(c, stmts, part_stmts, arena, &mut ast)
-                {
+                if let Err(err) = convert_stmts_for_chunk_for_dev_server(
+                    c,
+                    stmts,
+                    part_stmts,
+                    arena,
+                    &mut ast,
+                    &mut namespace,
+                ) {
                     return PrintResult::Err(err.into());
                 }
             }
 
-            let main_stmts_len =
-                stmts.inside_wrapper_prefix.stmts.len() + stmts.inside_wrapper_suffix.len();
-            let all_stmts_len = main_stmts_len + stmts.outside_wrapper_prefix.len() + 1;
+            // An ES module declares in the closure the runtime calls, and
+            // returns its body: see `convert_stmts_for_chunk_for_dev_server`.
+            // A lazy export prints as a CommonJS module.
+            let declares = ast.exports_kind == bun_ast::ExportsKind::Esm
+                && !ast.flags.contains(AstFlags::HAS_LAZY_EXPORT);
+            debug_assert!(declares || namespace.assign.is_none());
 
-            stmts.all_stmts.reserve(all_stmts_len);
-            stmts
-                .all_stmts
-                .extend_from_slice(stmts.inside_wrapper_prefix.stmts.as_slice());
-            stmts
-                .all_stmts
-                .extend_from_slice(stmts.inside_wrapper_suffix.as_slice());
-
-            // Capture pointer/len now, re-slice after pushes (borrowck).
-            // SAFETY: `inner` aliases the first `main_stmts_len` elements of `all_stmts`;
-            // subsequent pushes only append past this range and capacity was reserved above
-            // so no reallocation occurs.
-            let inner = bun_ast::StoreSlice::new_mut(
-                &mut stmts.all_stmts.as_mut_slice()[0..main_stmts_len],
+            let mut closure_stmts: Vec<Stmt> = Vec::with_capacity(
+                stmts.inside_wrapper_prefix.stmts.len() + stmts.inside_wrapper_suffix.len() + 3,
             );
+            closure_stmts.extend_from_slice(stmts.inside_wrapper_prefix.stmts.as_slice());
+            if declares {
+                let mut hoist = ExportHoist {
+                    decls: Vec::new(),
+                    arena: temp_arena,
+                    symbols: &c.graph.symbols,
+                    initialized: Some(Default::default()),
+                };
+                let mut body: Vec<Stmt> = Vec::with_capacity(stmts.inside_wrapper_suffix.len());
+                for &stmt in stmts.inside_wrapper_suffix.iter() {
+                    let stmt = match stmt.data {
+                        StmtData::SLocal(_) => stmt,
+                        _ => hoist.hoist_nested_locals(stmt),
+                    };
+                    match hoist.hoist_stmt(stmt) {
+                        Hoisted::Inside(stmt) => body.push(stmt),
+                        Hoisted::Outside(stmt) => closure_stmts.push(stmt),
+                        Hoisted::Removed => {}
+                    }
+                }
+                if !hoist.decls.is_empty() {
+                    closure_stmts.push(Stmt::alloc(
+                        S::Local {
+                            decls: bun_alloc::AstAlloc::vec_from_iter(core::mem::take(
+                                &mut hoist.decls,
+                            )),
+                            ..Default::default()
+                        },
+                        bun_ast::Loc::EMPTY,
+                    ));
+                }
+                closure_stmts.extend(namespace.assign);
+                closure_stmts.extend(namespace.reexports);
+                if !body.is_empty() {
+                    closure_stmts.push(Stmt::alloc(
+                        S::Return {
+                            value: Some(Expr::init(
+                                E::Arrow {
+                                    is_async: !ast.top_level_await_keyword.is_empty(),
+                                    body: G::FnBody {
+                                        stmts: bun_ast::StoreSlice::new_mut(
+                                            temp_arena.alloc_slice_copy(&body),
+                                        ),
+                                        loc: bun_ast::Loc::EMPTY,
+                                    },
+                                    ..Default::default()
+                                },
+                                bun_ast::Loc::EMPTY,
+                            )),
+                        },
+                        bun_ast::Loc::EMPTY,
+                    ));
+                }
+            } else {
+                closure_stmts.extend_from_slice(stmts.inside_wrapper_suffix.as_slice());
+            }
+            let inner = bun_ast::StoreSlice::new_mut(temp_arena.alloc_slice_copy(&closure_stmts));
 
             let mut clousure_args: BoundedArray<G::Arg, 3> = BoundedArray::default();
             clousure_args.append_assume_capacity(G::Arg {
@@ -139,6 +195,9 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
             let dup_args = temp_arena.alloc_slice_copy(clousure_args.const_slice());
 
+            stmts
+                .all_stmts
+                .reserve(stmts.outside_wrapper_prefix.len() + 1);
             stmts.all_stmts.push(Stmt::allocate_expr(
                 temp_arena,
                 Expr::init(
@@ -193,7 +252,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 r,
                 arena,
                 writer,
-                &mut stmts.all_stmts[main_stmts_len..],
+                &mut stmts.all_stmts[..],
                 &ast,
                 flags,
                 Ref::NONE,
@@ -579,67 +638,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 // swallow any exceptions thrown during module initialization.
                 let is_async = flags.is_async_or_has_async_dependency;
 
-                struct ExportHoist<'a> {
-                    decls: Vec<G::Decl>,
-                    arena: &'a Bump,
-                    symbols: &'a bun_ast::symbol::Map,
-                }
-
-                impl ExportHoist<'_> {
-                    fn wrap_identifier(&mut self, loc: bun_ast::Loc, ref_: Ref) -> Expr {
-                        self.decls.push(G::Decl {
-                            binding: Binding::alloc(self.arena, B::Identifier { r#ref: ref_ }, loc),
-                            value: None,
-                        });
-
-                        Expr::init_identifier(ref_, loc)
-                    }
-
-                    /// The pattern without the locals the linker bound to exports
-                    /// (`const { a } = await import(…)`): assigning one would
-                    /// overwrite the export.
-                    fn without_bound_items(&self, binding: Binding) -> Binding {
-                        let bun_ast::binding::Data::BObject(object) = binding.data else {
-                            return binding;
-                        };
-                        let symbols = self.symbols;
-                        let is_bound = |property: &&B::Property| {
-                            matches!(property.value.data, bun_ast::binding::Data::BIdentifier(id)
-                                if symbols.get_const(id.get().r#ref)
-                                    .is_some_and(|symbol| symbol.is_bound_import_item()))
-                        };
-                        let properties = object.get().properties.slice();
-                        if !properties.iter().any(|property| is_bound(&property)) {
-                            return binding;
-                        }
-                        let mut kept =
-                            bun_alloc::ArenaVec::with_capacity_in(properties.len(), self.arena);
-                        for property in properties.iter().filter(|property| !is_bound(property)) {
-                            kept.push(B::Property {
-                                flags: property.flags,
-                                key: property.key,
-                                value: property.value,
-                                default_value: property.default_value,
-                            });
-                        }
-                        Binding::alloc(
-                            self.arena,
-                            B::Object {
-                                properties: bun_ast::StoreSlice::new_mut(
-                                    kept.into_bump_slice_mut(),
-                                ),
-                                is_single_line: object.get().is_single_line,
-                                close_brace_loc: object.get().close_brace_loc,
-                            },
-                            binding.loc,
-                        )
-                    }
-                }
-
                 let mut hoist = ExportHoist {
                     decls: Vec::new(),
                     arena: temp_arena,
                     symbols: &c.graph.symbols,
+                    initialized: None,
                 };
 
                 let mut inner_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
@@ -649,97 +652,19 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     let mut end: usize = 0;
                     // Iterate by index since we mutate
                     // `inner_stmts[end]` and call `stmts.append(...)` inside the loop.
-                    'hoist: for i in 0..stmts.all_stmts.len() {
-                        let stmt = stmts.all_stmts[i];
-                        let transformed = match stmt.data {
-                            StmtData::SLocal(local) => 'stmt: {
-                                // "using" / "await using" declarations have disposal
-                                // side-effects tied to the scope they appear in, so
-                                // they must stay inside the closure rather than being
-                                // hoisted to `var` + assignment.
-                                if local.kind.is_using() {
-                                    break 'stmt stmt;
-                                }
-
-                                // Convert the declarations to assignments
-                                let mut value = Expr::EMPTY;
-                                for decl in local.decls.slice() {
-                                    if let Some(initializer) = decl.value {
-                                        // Keep in sync with `needs_wrapper_ref` in the parser.
-                                        if initializer.can_be_moved()
-                                            && matches!(decl.binding.data, B::B::BIdentifier(_))
-                                        {
-                                            // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
-                                            hoist.decls.push(G::Decl {
-                                                binding: decl.binding,
-                                                value: decl.value,
-                                            });
-                                        } else {
-                                            // A pattern runs getters or the iterator, so it stays inside the wrapper
-                                            // ie `var { append } = { append() {} }` => `var append; __esm(() => ({ append } = { append() {} }))`
-                                            let binding = Binding::to_expr(
-                                                &hoist.without_bound_items(decl.binding),
-                                                temp_arena,
-                                                &mut hoist,
-                                                ExportHoist::wrap_identifier,
-                                            );
-                                            value = value.join_with_comma(Expr::assign(
-                                                binding,
-                                                initializer,
-                                            ));
-                                        }
-                                    } else {
-                                        let _ = Binding::to_expr(
-                                            &hoist.without_bound_items(decl.binding),
-                                            temp_arena,
-                                            &mut hoist,
-                                            ExportHoist::wrap_identifier,
-                                        );
-                                    }
-                                }
-
-                                if value.is_empty() {
-                                    continue 'hoist;
-                                }
-
-                                break 'stmt Stmt::allocate_expr(temp_arena, value);
+                    for i in 0..stmts.all_stmts.len() {
+                        match hoist.hoist_stmt(stmts.all_stmts[i]) {
+                            Hoisted::Inside(stmt) => {
+                                // `inner_stmts` aliases `stmts.all_stmts.items` which is not
+                                // resized in this loop; `end <= i < len`.
+                                inner_stmts.slice_mut()[end] = stmt;
+                                end += 1;
                             }
-                            StmtData::SFunction(_) => {
+                            Hoisted::Outside(stmt) => {
                                 stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
-                                continue 'hoist;
                             }
-                            StmtData::SClass(mut class) => 'stmt: {
-                                // `class` is `StoreRef<S::Class>` — an arena-owned pointer.
-                                // `&mut class.class` (via DerefMut) yields a `&mut G::Class` into arena
-                                // memory, so wrapping it in a StoreRef for `EClass` is sound.
-                                if class.class.can_be_moved() {
-                                    stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
-                                    continue 'hoist;
-                                }
-
-                                let class_name_loc = class.class.class_name.unwrap().loc;
-                                let class_name_ref = class.class.class_name.unwrap().ref_;
-                                let lhs = hoist.wrap_identifier(class_name_loc, class_name_ref);
-                                let class_ref: StoreRef<E::Class> =
-                                    StoreRef::from_bump(&mut class.class);
-                                break 'stmt Stmt::allocate_expr(
-                                    temp_arena,
-                                    Expr::assign(
-                                        lhs,
-                                        Expr {
-                                            data: ExprData::EClass(class_ref),
-                                            loc: stmt.loc,
-                                        },
-                                    ),
-                                );
-                            }
-                            _ => stmt,
-                        };
-
-                        // `inner_stmts` aliases `stmts.all_stmts.items` which is not
-                        // resized in this loop; `end <= i < len`.
-                        inner_stmts.slice_mut()[end] = transformed;
-                        end += 1;
+                            Hoisted::Removed => {}
+                        }
                     }
                     inner_stmts.truncate(end);
                 }
@@ -894,6 +819,282 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         source_ref,
         module_info,
     )
+}
+
+/// Moves the top-level declarations of an ES module out of the closure that
+/// holds its body, so that code outside the closure can reach them before the
+/// body runs. Keep in sync with `needs_wrapper_ref` and
+/// `ConvertESMExportsForHmr::resolve_local_exports` in the parser.
+struct ExportHoist<'a> {
+    /// One `var` statement outside the closure declares these.
+    decls: Vec<G::Decl>,
+    arena: &'a Bump,
+    symbols: &'a bun_ast::symbol::Map,
+    /// `Some` for the dev server: the names whose initializer was seen. There
+    /// the functions of the module are outside the closure too, and they run
+    /// before it. So an initializer moves out only if it is the one write of
+    /// its name: `var i = 0` twice, or `x = 5; var x = 0`, keep their order.
+    initialized: Option<bun_collections::HashMap<Ref, ()>>,
+}
+
+enum Hoisted {
+    /// The statement that stays in the closure.
+    Inside(Stmt),
+    /// A declaration that moves out as it is.
+    Outside(Stmt),
+    Removed,
+}
+
+impl ExportHoist<'_> {
+    fn wrap_identifier(&mut self, loc: bun_ast::Loc, ref_: Ref) -> Expr {
+        self.decls.push(G::Decl {
+            binding: Binding::alloc(self.arena, B::Identifier { r#ref: ref_ }, loc),
+            value: None,
+        });
+
+        Expr::init_identifier(ref_, loc)
+    }
+
+    /// The pattern without the locals the linker bound to exports
+    /// (`const { a } = await import(…)`): assigning one would
+    /// overwrite the export.
+    fn without_bound_items(&self, binding: Binding) -> Binding {
+        // The dev server binds no import to a local.
+        if self.initialized.is_some() {
+            return binding;
+        }
+        let symbols = self.symbols;
+        let bun_ast::binding::Data::BObject(object) = binding.data else {
+            return binding;
+        };
+        let is_bound = |property: &&B::Property| {
+            matches!(property.value.data, bun_ast::binding::Data::BIdentifier(id)
+                if symbols.get_const(id.get().r#ref)
+                    .is_some_and(|symbol| symbol.is_bound_import_item()))
+        };
+        let properties = object.get().properties.slice();
+        if !properties.iter().any(|property| is_bound(&property)) {
+            return binding;
+        }
+        let mut kept = bun_alloc::ArenaVec::with_capacity_in(properties.len(), self.arena);
+        for property in properties.iter().filter(|property| !is_bound(property)) {
+            kept.push(B::Property {
+                flags: property.flags,
+                key: property.key,
+                value: property.value,
+                default_value: property.default_value,
+            });
+        }
+        Binding::alloc(
+            self.arena,
+            B::Object {
+                properties: bun_ast::StoreSlice::new_mut(kept.into_bump_slice_mut()),
+                is_single_line: object.get().is_single_line,
+                close_brace_loc: object.get().close_brace_loc,
+            },
+            binding.loc,
+        )
+    }
+
+    /// Whether the initializer of `binding` can leave the closure, if its
+    /// value can. Keep in sync with `ConvertESMExportsForHmr::resolve_local_exports`.
+    fn is_only_write(&mut self, binding: Binding) -> bool {
+        let Some(initialized) = &mut self.initialized else {
+            return matches!(binding.data, B::B::BIdentifier(_));
+        };
+        match binding.data {
+            B::B::BMissing(_) => false,
+            B::B::BIdentifier(id) => {
+                // A second `var` of a name is another symbol, with a link to the first.
+                let ref_ = self.symbols.follow(id.r#ref);
+                let is_first = initialized.insert(ref_, ()).is_none();
+                is_first
+                    && !self
+                        .symbols
+                        .get_const(ref_)
+                        .is_some_and(|symbol| symbol.has_been_assigned_to())
+            }
+            B::B::BArray(array) => {
+                for item in array.items.iter() {
+                    self.is_only_write(item.binding);
+                }
+                false
+            }
+            B::B::BObject(object) => {
+                for property in object.properties.iter() {
+                    self.is_only_write(property.value);
+                }
+                false
+            }
+        }
+    }
+
+    /// Declares the names of `local` outside the closure. Returns the
+    /// assignments that stay in it, or an empty expression. A value that
+    /// `can_be_moved()` leaves with its name if `is_top_level`: a nested
+    /// statement does not always run.
+    fn hoist_local(&mut self, local: &S::Local, is_top_level: bool) -> Expr {
+        let arena = self.arena;
+        let mut value = Expr::EMPTY;
+        for decl in local.decls.slice() {
+            if let Some(initializer) = decl.value {
+                // Keep in sync with `needs_wrapper_ref` in the parser.
+                if self.is_only_write(decl.binding) && is_top_level && initializer.can_be_moved() {
+                    // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
+                    self.decls.push(G::Decl {
+                        binding: decl.binding,
+                        value: decl.value,
+                    });
+                } else {
+                    // A pattern runs getters or the iterator, so it stays inside the wrapper
+                    // ie `var { append } = { append() {} }` => `var append; __esm(() => ({ append } = { append() {} }))`
+                    let binding = Binding::to_expr(
+                        &self.without_bound_items(decl.binding),
+                        arena,
+                        self,
+                        ExportHoist::wrap_identifier,
+                    );
+                    value = value.join_with_comma(Expr::assign(binding, initializer));
+                }
+            } else {
+                let _ = Binding::to_expr(
+                    &self.without_bound_items(decl.binding),
+                    arena,
+                    self,
+                    ExportHoist::wrap_identifier,
+                );
+            }
+        }
+        value
+    }
+
+    /// Declares outside the closure what a statement under `stmt` declares
+    /// for the whole module: the visit pass leaves a `var` where it is if its
+    /// parent has no block scope, and it puts the top-level statements of a
+    /// module with `using` in a `try`. Only the dev server
+    /// needs this, as its functions are outside the closure of the body.
+    fn hoist_nested_locals(&mut self, stmt: Stmt) -> Stmt {
+        let arena = self.arena;
+        match stmt.data {
+            StmtData::SLocal(local) if !local.kind.is_using() => {
+                let value = self.hoist_local(&local, false);
+                if value.is_empty() {
+                    Stmt::empty()
+                } else {
+                    Stmt::allocate_expr(arena, value)
+                }
+            }
+            StmtData::SIf(st) => Stmt::allocate(
+                arena,
+                S::If {
+                    test: st.test,
+                    yes: self.hoist_nested_locals(st.yes),
+                    no: st.no.map(|no| self.hoist_nested_locals(no)),
+                    else_loc: st.else_loc,
+                },
+                stmt.loc,
+            ),
+            StmtData::SLabel(st) => Stmt::allocate(
+                arena,
+                S::Label {
+                    name: st.name,
+                    stmt: self.hoist_nested_locals(st.stmt),
+                },
+                stmt.loc,
+            ),
+            StmtData::SWhile(st) => Stmt::allocate(
+                arena,
+                S::While {
+                    test: st.test,
+                    body: self.hoist_nested_locals(st.body),
+                },
+                stmt.loc,
+            ),
+            StmtData::SDoWhile(st) => Stmt::allocate(
+                arena,
+                S::DoWhile {
+                    body: self.hoist_nested_locals(st.body),
+                    test: st.test,
+                },
+                stmt.loc,
+            ),
+            StmtData::STry(st) => {
+                let mut block = |stmts: bun_ast::StoreSlice<Stmt>| {
+                    let hoisted = arena.alloc_slice_copy(stmts.slice());
+                    for stmt in hoisted.iter_mut() {
+                        *stmt = self.hoist_nested_locals(*stmt);
+                    }
+                    bun_ast::StoreSlice::new_mut(hoisted)
+                };
+                Stmt::allocate(
+                    arena,
+                    S::Try {
+                        body_loc: st.body_loc,
+                        body: block(st.body),
+                        catch: st.catch.as_ref().map(|catch| bun_ast::Catch {
+                            loc: catch.loc,
+                            binding: catch.binding,
+                            body: block(catch.body),
+                            body_loc: catch.body_loc,
+                        }),
+                        finally: st.finally.as_ref().map(|finally| bun_ast::Finally {
+                            loc: finally.loc,
+                            stmts: block(finally.stmts),
+                            body_loc: finally.body_loc,
+                        }),
+                    },
+                    stmt.loc,
+                )
+            }
+            _ => stmt,
+        }
+    }
+
+    fn hoist_stmt(&mut self, stmt: Stmt) -> Hoisted {
+        match stmt.data {
+            StmtData::SLocal(local) => {
+                // "using" / "await using" declarations have disposal
+                // side-effects tied to the scope they appear in, so
+                // they must stay inside the closure rather than being
+                // hoisted to `var` + assignment.
+                if local.kind.is_using() {
+                    return Hoisted::Inside(stmt);
+                }
+
+                // Convert the declarations to assignments
+                let value = self.hoist_local(&local, true);
+                if value.is_empty() {
+                    return Hoisted::Removed;
+                }
+                Hoisted::Inside(Stmt::allocate_expr(self.arena, value))
+            }
+            StmtData::SFunction(_) => Hoisted::Outside(stmt),
+            StmtData::SClass(mut class) => {
+                // `class` is `StoreRef<S::Class>` — an arena-owned pointer.
+                // `&mut class.class` (via DerefMut) yields a `&mut G::Class` into arena
+                // memory, so wrapping it in a StoreRef for `EClass` is sound.
+                if class.class.can_be_moved() {
+                    return Hoisted::Outside(stmt);
+                }
+
+                let class_name_loc = class.class.class_name.unwrap().loc;
+                let class_name_ref = class.class.class_name.unwrap().ref_;
+                let lhs = self.wrap_identifier(class_name_loc, class_name_ref);
+                let class_ref: StoreRef<E::Class> = StoreRef::from_bump(&mut class.class);
+                Hoisted::Inside(Stmt::allocate_expr(
+                    self.arena,
+                    Expr::assign(
+                        lhs,
+                        Expr {
+                            data: ExprData::EClass(class_ref),
+                            loc: stmt.loc,
+                        },
+                    ),
+                ))
+            }
+            _ => Hoisted::Inside(stmt),
+        }
+    }
 }
 
 fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {

@@ -959,7 +959,13 @@ impl Iterator for TableItems {
     fn next(&mut self) -> Option<Self::Item> {
         let (origin, data) = (self.table.origin, self.table.origin.get_data());
         let (place, res) = match self.table.items {
-            Items::OfHost(host) => data.next_child_of_host(host, &mut self.next)?,
+            Items::OfHost(host) => {
+                // Perf: with a reference to its field the iterator would not stay in registers.
+                let mut next = self.next;
+                let child = data.next_child_of_host(host, &mut next);
+                self.next = next;
+                child?
+            }
             items if self.next < self.length => {
                 self.next += 1;
                 (self.next - 1, data.item_at(items, self.next - 1)?)

@@ -227,9 +227,13 @@ impl<'a> FcdUtf8Text<'a> {
     }
 }
 
-impl Text for FcdUtf8Text<'_> {
+impl FcdUtf8Text<'_> {
     /// Returns lead surrogates inside a normalized segment.
-    fn next_ce32(&mut self, data: &CollationData) -> Result<Option<(u32, Mapping)>, UErrorCode> {
+    #[inline(never)]
+    fn next_ce32_in_any_state(
+        &mut self,
+        data: &CollationData,
+    ) -> Result<Option<(u32, Mapping)>, UErrorCode> {
         loop {
             match self.state {
                 State::CheckFwd => {
@@ -257,6 +261,19 @@ impl Text for FcdUtf8Text<'_> {
                 }
                 _ => self.switch_to_forward(),
             }
+        }
+    }
+}
+
+impl Text for FcdUtf8Text<'_> {
+    #[inline(always)]
+    fn next_ce32(&mut self, data: &CollationData) -> Result<Option<(u32, Mapping)>, UErrorCode> {
+        match (self.state, self.u8.get(self.pos)) {
+            (State::CheckFwd, Some(&b)) if utf8::is_single(b) => {
+                self.pos += 1;
+                Ok(Some((b.into(), Mapping::Ce32(data.trie.get_from_ascii(b)))))
+            }
+            _ => self.next_ce32_in_any_state(data),
         }
     }
 

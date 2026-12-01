@@ -1126,10 +1126,10 @@ impl UResourceBundle {
     /// Returns `None` if this resource is neither a table nor an array: it is its own only item.
     #[inline]
     fn find_by_index(&self, i: usize) -> Result<Option<ResourceValue>, UErrorCode> {
-        if i >= self.get_size() {
+        let res = self.data().item_by_index(self.resource.res, i);
+        if res.is_none() && i >= self.get_size() {
             return Err(U_MISSING_RESOURCE_ERROR);
         }
-        let res = self.data().item_by_index(self.resource.res, i);
         Ok(res.map(|res| ResourceValue {
             res,
             ..self.resource

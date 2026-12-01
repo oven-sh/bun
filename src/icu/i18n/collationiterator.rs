@@ -625,6 +625,18 @@ impl<'a, 't> Appender<'a, 't> {
         ce32 == self.seen
     }
 
+    /// Appends the CEs of a CE32 with `HANJA_LOW_BYTE`, but returns the last one.
+    #[inline(never)]
+    fn begin_hanja(&mut self, d: &CollationData, ce32: u32) -> u64 {
+        let ([l, v, t], secondary) = d.hanja(ce32);
+        self.iter.ces.add(collation::make_ce(l));
+        if t << 8 == 0 {
+            return collation::make_ce_with_secondary(v, secondary);
+        }
+        self.iter.ces.add(collation::make_ce(v));
+        collation::make_ce_with_secondary(t, secondary)
+    }
+
     /// Returns the CE32 of a top-level discontiguous contraction without appending its CEs.
     fn append_up_to_skipped_marks(
         &mut self,
@@ -648,12 +660,7 @@ impl<'a, 't> Appender<'a, 't> {
                 collation::LONG_SECONDARY_TAG => {
                     break collation::ce_from_long_secondary_ce32(ce32);
                 }
-                collation::LAZY_TAG => {
-                    ce32 = d.trie.fill(c).ok_or(U_INTERNAL_PROGRAM_ERROR)?;
-                    if ce32 == collation::FALLBACK_CE32 {
-                        (d, ce32) = d.look_up(c);
-                    }
-                }
+                collation::LAZY_TAG => (d, ce32) = d.fill(c),
                 collation::LATIN_EXPANSION_TAG => {
                     self.iter.ces.add(collation::latin_ce0_from_ce32(ce32));
                     break collation::latin_ce1_from_ce32(ce32);
@@ -673,15 +680,7 @@ impl<'a, 't> Appender<'a, 't> {
                         self.iter.ces.add(first);
                         break second;
                     }
-                    HANJA_LOW_BYTE => {
-                        let ([l, v, t], secondary) = d.hanja(ce32);
-                        self.iter.ces.add(collation::make_ce(l));
-                        if t << 8 == 0 {
-                            break collation::make_ce_with_secondary(v, secondary);
-                        }
-                        self.iter.ces.add(collation::make_ce(v));
-                        break collation::make_ce_with_secondary(t, secondary);
-                    }
+                    HANJA_LOW_BYTE => break self.begin_hanja(d, ce32),
                     _ => return Err(U_INTERNAL_PROGRAM_ERROR),
                 },
                 collation::PREFIX_TAG => ce32 = self.iter.ce32_from_prefix(d, index)?,

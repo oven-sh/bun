@@ -203,9 +203,12 @@ fn name_at(index: usize) -> Result<DataString, UErrorCode> {
     Ok((names()?.get_data_string_by_index(index)?).unwrap_or(DataString::EMPTY))
 }
 
-fn region_at(index: usize) -> Result<U16s<'static>, UErrorCode> {
+fn regions() -> Result<&'static UResourceBundle, UErrorCode> {
     static REGIONS: Part = OnceBox::new();
-    let regions = cached_part(&REGIONS, ZONEINFO, &[b"Regions"])?;
+    cached_part(&REGIONS, ZONEINFO, &[b"Regions"])
+}
+
+fn region_at(regions: &UResourceBundle, index: usize) -> Result<U16s<'static>, UErrorCode> {
     ures_get_string_by_index(regions, index)?.ok_or(U_RESOURCE_TYPE_MISMATCH)
 }
 
@@ -357,12 +360,12 @@ impl TZEnumeration {
 
     pub(crate) fn in_region(self, region: &[u8]) -> Result<Self, UErrorCode> {
         // The linked names are sorted and unique, so a search for one finds its own index.
-        let (searches, mut map) = (bundle_may_be_replaced(ZONEINFO)?, Vec::new());
+        let by_index = (!bundle_may_be_replaced(ZONEINFO)?).then(regions);
+        let (by_index, mut map) = (by_index.transpose()?, Vec::new());
         for &index in &*self.map {
-            let found = if searches {
-                TimeZone::get_region(&name_at(index as usize)?.units().try_to_vec()?)?
-            } else {
-                region_at(index as usize)?
+            let found = match by_index {
+                Some(regions) => region_at(regions, index as usize)?,
+                None => TimeZone::get_region(&name_at(index as usize)?.units().try_to_vec()?)?,
             };
             if found.len() > 4 {
                 return Err(U_BUFFER_OVERFLOW_ERROR);
@@ -392,7 +395,8 @@ impl TimeZone {
     }
 
     pub(crate) fn get_region(id: &[u16]) -> Result<U16s<'static>, UErrorCode> {
-        region_at(find_name(id)?.0)
+        let index = find_name(id)?.0;
+        region_at(regions()?, index)
     }
 }
 

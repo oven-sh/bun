@@ -5742,7 +5742,9 @@ static bool mayFactoryAwaitFetch(Zig::GlobalObject* globalObject, JSModuleMock* 
         auto* running = findRunningModuleMock(globalObject, uncheckedDowncast<JSModuleMock>(waiting[index]));
         if (!running)
             return true;
-        if (running->importChain.contains(key) || (module && running->compiledImportChain.get(module->index())))
+        if (running->importChain.contains(key))
+            return true;
+        if (module && running->compiledImportChain.get(module->index()) && (!running->importChain.isEmpty() || JSC::AOT::mayFactoryCallAwaitLoader(globalObject, *module)))
             return true;
         for (const auto& other : globalObject->onLoadPlugins.runningModuleMocks) {
             auto* below = uncheckedDowncast<JSModuleMock>(other.mock.get());

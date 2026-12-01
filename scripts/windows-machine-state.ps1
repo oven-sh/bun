@@ -502,9 +502,10 @@ function Trace([string] $What, [scriptblock] $Loop) {
 
 # Every other machine runs the program that the image would run at each start, under Windows PowerShell as a
 # startup task would. It is written here as the image's bake would write it.
-# No machine is changed by this script: half of the jobs of a wave have machines of the image that runs the program
-# at every start, and the other half machines of main's image.
-$arm = 0
+# Half of the jobs of a wave have machines of the image that runs the program at every start, and the other half
+# machines of main's image. Of those, every other one runs the next form of the program here, twice.
+$ofMain = (Get-Content -LiteralPath "C:\bun-image.txt" -TotalCount 1 -ErrorAction SilentlyContinue) -match "987cea1d6e58c359|f99df73bda9d92ea"
+$arm = if ($Arms -and $ofMain -and [int] $env:BUILDKITE_PARALLEL_JOB % 2) { 1 } else { 0 }
 $churn = [bool] $Arms
 $offServices = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
 $startupProgram = @'
@@ -516,10 +517,15 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 $names = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
 # A Windows edition that lacks one of them has nothing to disable.
 $services = { @(Get-Service $names -ErrorAction SilentlyContinue) }
-$tasks = { @(Get-ScheduledTask -TaskName "MicrosoftEdgeUpdateTask*" -ErrorAction SilentlyContinue) }
+# The scheduler is asked directly. The ScheduledTasks cmdlets go through WMI, which a machine's first start
+# keeps waiting for a minute. 1: hidden tasks too.
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$tasks = { @($scheduler.GetFolder("\").GetTasks(1) | Where-Object Name -like "MicrosoftEdgeUpdateTask*") }
+$taskStates = "Unknown", "Disabled", "Queued", "Ready", "Running"
 $state = {
   @(& $services | ForEach-Object { "$($_.Name) $($_.Status)/$($_.StartType)" }) +
-  @(& $tasks | ForEach-Object { "$($_.TaskName) $($_.State)" })
+  @(& $tasks | ForEach-Object { "$($_.Name) $($taskStates[$_.State])" })
 }
 $found = & $state
 $changed = @()
@@ -531,9 +537,11 @@ function Change([string] $what, [scriptblock] $change) {
 foreach ($service in & $services | Where-Object StartType -ne "Disabled") {
   Change "disabled $($service.Name)" { Set-Service -Name $service.Name -StartupType Disabled }
 }
-foreach ($task in & $tasks | Where-Object State -ne "Disabled") {
-  Change "disabled $($task.TaskName)" { $task | Disable-ScheduledTask | Out-Null }
-  if ($task.State -eq "Running") { Change "stopped $($task.TaskName)" { $task | Stop-ScheduledTask } }
+foreach ($task in & $tasks | Where-Object Enabled) {
+  Change "disabled $($task.Name)" { $task.Enabled = $false }
+}
+foreach ($task in & $tasks | Where-Object { $taskStates[$_.State] -eq "Running" }) {
+  Change "stopped $($task.Name)" { $task.Stop(0) }
 }
 foreach ($process in Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue) {
   Change "ended MicrosoftEdgeUpdate.exe ($($process.Id))" { $process | Stop-Process -Force }
@@ -593,7 +601,7 @@ $ownProgram = {
   "start types changed, of those: $($changes.Count)"
 }
 if ($Arms) {
-  "== Tried on this machine: $(if ((Get-Content -LiteralPath 'C:\bun-image.txt' -TotalCount 1 -ErrorAction SilentlyContinue) -match '987cea1d6e58c359|f99df73bda9d92ea') { 'nothing' } else { 'the services by the image' }) stopped, programs started and memory used between the lines"
+  "== Tried on this machine: $(if ($arm) { 'the startup program' } elseif ($ofMain) { 'nothing' } else { 'the services by the image' }) stopped, programs started and memory used between the lines"
   Show "The image's own program" $ownProgram
   "  before:"
   & $offState

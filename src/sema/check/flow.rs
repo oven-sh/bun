@@ -9425,7 +9425,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getTypeOfExpression`. `flowTypeCache` holds what the shared expression cache doesn't store
-    /// (`taint_from`).
+    /// (`taint_from`), or stores with another type.
     pub(super) fn get_type_of_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
         let depth = self.flow_type_cache.depth;
         // `checkExpressionCached` computes with an empty cache, so a type resolution entered since
@@ -9441,7 +9441,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let start = self.flow_invocation_count;
         let ty = self.type_of_declaration_initializer_ex(file, e, Some(CheckMode::TYPE_ONLY));
-        if self.flow_invocation_count != start && self.cached_type_of_expr(file, e).is_none() {
+        // The shared cache can have another type: the second visit stores the type that a name was assigned meanwhile
+        // (`note_unassigned_type`). `flowTypeCache` has what this call returns.
+        if self.flow_invocation_count != start && self.cached_type_of_expr(file, e) != Some(ty) {
             self.flow_type_cache.types.insert((file, e), ty);
         }
         ty

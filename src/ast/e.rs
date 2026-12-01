@@ -171,6 +171,9 @@ bitflags::bitflags! {
         ///   "var a = Object.freeze({b: 1}); delete (true ? a['b'] : a['b'])"
         /// ```
         const WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS = 1 << 1;
+
+        /// "-1m" is a literal. "-(0, 1m)" converts an object, and must not become "-1m".
+        const IS_SIGN_OF_DECIMAL_LITERAL = 1 << 2;
     }
 }
 
@@ -870,6 +873,11 @@ pub struct Decimal {
 impl Decimal {
     pub fn is_enabled() -> bool {
         bun_core::decimal_options::DecimalOptions::of_process().has_literals()
+    }
+
+    /// Whether `a + b` and `-a` can be one.
+    pub fn has_operators() -> bool {
+        bun_core::decimal_options::DecimalOptions::of_process().has_operators()
     }
 }
 

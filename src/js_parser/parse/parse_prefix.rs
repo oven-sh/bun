@@ -464,11 +464,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return Err(crate::Error::SyntaxError);
         }
 
+        let mut flags = UnaryFlags::default();
+        if value.data.is_decimal_literal() {
+            flags |= UnaryFlags::IS_SIGN_OF_DECIMAL_LITERAL;
+        }
+
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnNeg,
                 value,
-                flags: UnaryFlags::default(),
+                flags,
             },
             loc,
         ))

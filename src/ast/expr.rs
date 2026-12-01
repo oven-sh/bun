@@ -2367,6 +2367,17 @@ impl Data {
         self.known_primitive_with_check(bun_core::StackCheck::init())
     }
 
+    /// `1.5m`, behind any number of `-`.
+    pub fn is_decimal_literal(&self) -> bool {
+        match self {
+            Data::EDecimal(_) => true,
+            Data::EUnary(unary) => {
+                (unary.flags).contains(E::UnaryFlags::IS_SIGN_OF_DECIMAL_LITERAL)
+            }
+            _ => false,
+        }
+    }
+
     fn known_primitive_with_check(&self, stack_check: bun_core::StackCheck) -> PrimitiveType {
         if !stack_check.is_safe_to_recurse() {
             return PrimitiveType::Unknown;
@@ -2491,6 +2502,7 @@ impl Data {
                 crate::OpCode::UnTypeof => PrimitiveType::String,
                 crate::OpCode::UnNot | crate::OpCode::UnDelete => PrimitiveType::Boolean,
                 crate::OpCode::UnPos => PrimitiveType::Number, // Cannot be bigint because that throws an exception
+                crate::OpCode::UnNeg if self.is_decimal_literal() => PrimitiveType::Unknown,
                 crate::OpCode::UnNeg | crate::OpCode::UnCpl => {
                     match unary.value.data.known_primitive_with_check(stack_check) {
                         PrimitiveType::Bigint => PrimitiveType::Bigint,

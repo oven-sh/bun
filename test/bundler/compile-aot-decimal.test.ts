@@ -443,4 +443,43 @@ describe.concurrent("literals", () => {
     const result = await compileAndRun(["--aot", "--trim"], sources, literals);
     expect(result).toEqual({ stdout: "1,234.5 -0.12\n", stderr: "", exitCode: 0 });
   });
+
+  describe("a negative one is an object, also where nothing uses the result", () => {
+    const sources = {
+      "texts.js": `
+        export let calls = 0;
+        Decimal.prototype.toString = () => String(++calls);
+        export const once = \`\${-1m}\`, twice = \`\${- -1m}\`;
+      `,
+      "main.js": `
+        import { calls } from "./texts.js";
+        const f = () => 1;
+        // Without a mark --aot looks for nothing to remove.
+        /* @__PURE__ */ f();
+        const throws = f => { try { f(); } catch (error) { return error.name; } };
+        console.log(calls, ...[
+          () => { -1m < 1; }, () => { - -1m == 1; }, () => { 1 >= -(-(-1m)); }, () => { (calls ? -1m : 1) != 1; },
+          // These are no literals.
+          () => -(f(), 1m), () => -(true ? 1m : 2m), () => -(1m || 2), () => -(0, -1m), () => { -(0, 1m); },
+        ].map(throws));
+      `,
+    };
+    const expected = { stdout: `2${" TypeError".repeat(9)}\n`, stderr: "", exitCode: 0 };
+
+    test("bun run", async () => {
+      using dir = tempDir("decimal-literal", sources);
+      expect(await spawn([bunExe(), "main.js"], String(dir), literals)).toEqual(expected);
+    });
+
+    test.each([[[]], [["--minify"]]])("bun build %j", async flags => {
+      using dir = tempDir("decimal-literal", sources);
+      const built = await spawn([bunExe(), "build", "--outdir=out", ...flags, "main.js"], String(dir), literals);
+      expect(built.stderr).toBe("");
+      expect(await spawn([bunExe(), "out/main.js"], String(dir), literals)).toEqual(expected);
+    });
+
+    test.skipIf(!!unsupported)("--aot", async () => {
+      expect(await runCompiled(sources, literals)).toEqual(expected);
+    });
+  });
 });

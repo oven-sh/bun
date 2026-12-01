@@ -4341,6 +4341,7 @@ pub(crate) mod __gated_printer {
                         // Never turn "typeof (0, x)" into "typeof x" or "delete (0, x)" into "delete x"
                         if (e.op == Op::Code::UnTypeof && !e.flags.contains(E::UnaryFlags::WAS_ORIGINALLY_TYPEOF_IDENTIFIER) && self.is_unbound_identifier(&e.value))
                         || (e.op == Op::Code::UnDelete && !e.flags.contains(E::UnaryFlags::WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS) && is_identifier_or_numeric_constant_or_property_access(&e.value))
+                        || (e.op == Op::Code::UnNeg && e.value.data.is_decimal_literal() && !expr.data.is_decimal_literal())
                     {
                         self.print(b"(0,");
                         self.print_space();

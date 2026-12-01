@@ -6322,7 +6322,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
 
                 js_ast::op::Code::UnNeg => {
-                    return matches!(ex.value.data, js_ast::ExprData::EDecimal(_));
+                    return (ex.flags).contains(E::UnaryFlags::IS_SIGN_OF_DECIMAL_LITERAL);
                 }
 
                 // The "typeof" operator doesn't do any type conversions so it can be removed

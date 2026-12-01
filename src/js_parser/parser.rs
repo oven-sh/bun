@@ -387,6 +387,9 @@ pub mod Runtime {
             if bun_ast::E::Decimal::is_enabled() {
                 hasher.update(b"decimal");
             }
+            if bun_ast::E::Decimal::has_operators() {
+                hasher.update(b"operators");
+            }
 
             // `P::runs_imports_in_turn` depends on both, even when `P::uses_test_api` is false. Other files hash nothing extra.
             if self.is_test_entry_point {

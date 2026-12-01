@@ -3,6 +3,7 @@
 // The tests that build executables are in test/bundler/compile-aot-decimal.test.ts.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 
 const env = { ...bunEnv, BUN_JSC_useDecimal: "1", NO_COLOR: "1" };
@@ -796,6 +797,7 @@ describe.concurrent("literals, in the front ends", () => {
       "-1m,- -1m,-1m,(-1m).a,-1m.a,(-1m)**a,a- -1m,a-1m",
     ],
     ["(1m).a, 1m['a'], 1m?.a, new (1m).a, 1m in a, a in 1m", "1m.a,1m.a,1m.a,new 1m.a,1m in a,a in 1m"],
+    ["-(0, 1m), -(1 ? -1m : a), -(a, 1m)", "-(0,1m),-(0,-1m),(a,-(0,1m))"],
     // It is an object.
     ["typeof 1m, !0m, 0m ? a : b, 0m ?? a, 0m || a, 0m && a, void 1m", '"object",!1,a,0m,0m,a,void 0'],
     ["typeof -1m, !-0m, -0m ? a : b", "typeof-1m,!-0m,-0m?a:b"],
@@ -805,6 +807,12 @@ describe.concurrent("literals, in the front ends", () => {
   ])("prints %s", async (source, expected) => {
     const { stdout, stderr, exitCode } = await transform(`f(${source})`);
     expect({ stdout, stderr }).toEqual({ stdout: `f(${expected});`, stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test("a statement of one goes, with any number of signs", async () => {
+    const { stdout, exitCode } = await transform("1m; -1m; - -1m; -(0, 2m);", "in.js", ["--minify-whitespace"]);
+    expect(stdout).toBe("-(0,2m);");
     expect(exitCode).toBe(0);
   });
 
@@ -831,7 +839,7 @@ describe.concurrent("literals, in the front ends", () => {
   test("the bundler removes those that are not used", async () => {
     using dir = tempDir("decimal-literal", {
       "main.js": `import { used } from "./rates.js"; console.log(used);`,
-      "rates.js": `export const used = 1.5m, unused = 2.5m, negative = -3.5m, nested = { a: [4.5m] }, throws = +5.5m;`,
+      "rates.js": `export const used = 1.5m, unused = 2.5m, negative = -3.5m, twice = - -6.5m, nested = { a: [4.5m] }, throws = +5.5m;`,
     });
     const { stdout, exitCode } = await spawn([bunExe(), "build", "main.js"], String(dir), literals);
     expect(stdout.match(/\d\.5m/g)).toEqual(["1.5m", "5.5m"]);
@@ -926,6 +934,27 @@ describe.concurrent("literals", () => {
     expect(await spawn([bunExe(), "main.js"], String(dir), variables)).toEqual(expected);
     await spawn([bunExe(), "build", "--minify", "--outdir=out", "main.js"], String(dir), variables);
     expect(await spawn([bunExe(), "out/main.js"], String(dir), variables)).toEqual(expected);
+  });
+
+  test("with operators, a comparison that is not used still throws, whatever the transpiler cache holds", async () => {
+    using dir = tempDir("decimal-literal", {
+      "main.js": `
+        const a = process.argv[2] ? new Decimal(1) : 1;
+        const throws = f => { try { f(); } catch { return true; } return false; };
+        console.log(throws(() => { a + a < 1; }), throws(() => { -a == 1; }), throws(() => { let b = a; b++ > 1; }));
+        // ${Buffer.alloc(60_000, "x")}`,
+    });
+    const variables = {
+      ...env,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(String(dir), "cache"),
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    const without = await spawn([bunExe(), "main.js"], String(dir), variables);
+    expect(without).toEqual({ stdout: "false false false\n", stderr: "", exitCode: 0 });
+    expect(readdirSync(variables.BUN_RUNTIME_TRANSPILER_CACHE_PATH)).toHaveLength(1);
+    const operators = { ...variables, BUN_JSC_useDecimalOperators: "1" };
+    const result = await spawn([bunExe(), "main.js", "Decimal"], String(dir), operators);
+    expect(result).toEqual({ stdout: "true true true\n", stderr: "", exitCode: 0 });
   });
 
   test("Bun.Transpiler, eval and node:vm", async () => {

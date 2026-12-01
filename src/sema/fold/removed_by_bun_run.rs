@@ -231,7 +231,7 @@ impl Folder<'_, '_> {
                     push(&[operand]);
                 }
                 matches!(op, UnOp::Void | UnOp::Not | UnOp::Typeof)
-                    || op == UnOp::Minus && hir.is_decimal_token(operand)
+                    || hir.decimal_literal(e).is_some()
             }
             ExprKind::Binary { op, left, right } => {
                 let is_decided_by_left = match op {
@@ -389,6 +389,7 @@ impl Folder<'_, '_> {
                 continue;
             }
             match hir[e].kind {
+                ExprKind::Unary { .. } if hir.decimal_literal(e).is_some() => return false,
                 ExprKind::Null
                 | ExprKind::True
                 | ExprKind::False

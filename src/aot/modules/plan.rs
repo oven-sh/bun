@@ -2073,16 +2073,16 @@ impl ModuleGraph {
         in_parallel: InParallel<'_>,
     ) -> Vec<(FileId, Vec<ModuleRef>)> {
         let roots = self.record_files().iter().copied();
-        let roots = roots
+        let roots: Vec<FileId> = roots
             .filter(|&file| self.is_es_module_of_program(file) && self.is_prefix_root(file))
             .collect();
         let is_left_to_loader = |root: FileId| self.is_loaded_by_loader(ModuleRef::File(root));
-        self.collect_prefixes_of(roots, linked_files, &is_left_to_loader, in_parallel)
+        self.collect_prefixes_of(&roots, linked_files, &is_left_to_loader, in_parallel)
     }
 
     fn collect_prefixes_of(
         &self,
-        roots: Vec<FileId>,
+        roots: &[FileId],
         linked: &LinkedFiles,
         is_without_prefix: &(dyn Fn(FileId) -> bool + Sync),
         in_parallel: InParallel<'_>,
@@ -2101,7 +2101,7 @@ impl ModuleGraph {
                 walked_from,
             });
         };
-        let mut prefixes: Vec<Prefix> = collect_from_each(&roots, in_parallel, &follow);
+        let mut prefixes: Vec<Prefix> = collect_from_each(roots, in_parallel, &follow);
         let mut walks: Vec<(FileId, bool)> = prefixes.iter().filter_map(Prefix::walk).collect();
         walks.sort_unstable();
         walks.dedup();
@@ -2154,7 +2154,7 @@ impl ModuleGraph {
         let is_prefix_root = |file: FileId| self.is_prefix_root(file);
         let mut prefixes = prefixes.into_iter();
         let entries = self.find_entries_of_cycles(data_files);
-        let data_prefixes = self.collect_prefixes_of(entries, data_files, &|_| false, in_parallel);
+        let data_prefixes = self.collect_prefixes_of(&entries, data_files, &|_| false, in_parallel);
         let mut data_prefixes = data_prefixes.into_iter().peekable();
         for &file in self.record_files() {
             let module = ModuleRef::File(file);

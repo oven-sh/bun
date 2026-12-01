@@ -263,6 +263,18 @@ public static class MachineState {
     return done;
   }
 
+  // Protect on several threads at once, a page each. Gives the turns of all of them together.
+  public static int ProtectTogether(int threads, int count, int limit) {
+    int done = 0;
+    var all = new Thread[threads];
+    for (int i = 0; i < threads; i++) {
+      all[i] = new Thread(() => Interlocked.Add(ref done, Protect(count, limit)));
+      all[i].Start();
+    }
+    foreach (var thread in all) thread.Join();
+    return done;
+  }
+
   // The processors forget the instructions they hold of `bytes` of an executable page.
   public static int FlushCode(int count, int limit, int bytes) {
     var clock = Stopwatch.StartNew();
@@ -470,6 +482,12 @@ Show "Speed" {
   Timed "megabytes of new memory written and given back" { [MachineState]::WriteNewMemory(500, 2000) }
   Timed "pages made writable, written, made executable and flushed" { [MachineState]::WriteCode(20000, 2000) }
   Timed "pages made writable, written and made executable" { [MachineState]::Protect(20000, 1000) }
+  foreach ($threads in 2, 4) {
+    $together = @{ Turns = 0 }
+    $cost = Cost { $together.Turns = [MachineState]::ProtectTogether($threads, 20000, 1000) }
+    "the same on $threads threads at once: $($together.Turns) in $(Said $cost), " +
+    "$(if ($together.Turns) { [math]::Round($cost.Clock * 1000 * $threads / $together.Turns, 2) } else { '?' }) microseconds each"
+  }
   Timed "flushes of the instructions of a page" { [MachineState]::FlushCode(20000, 1000, 4096) }
   Timed "flushes of the instructions of 64 bytes" { [MachineState]::FlushCode(20000, 1000, 64) }
   Timed "megabytes taken and given back unwritten" { [MachineState]::MapAndUnmap(20000, 1000) }
@@ -752,6 +770,7 @@ if ($Watch -gt 0) {
   }
   & $others | Out-Null
   Trace "a page-protection loop at the usual speed" { [MachineState]::Protect(200000, 2000) }
+  Trace "page-protection loops on 4 threads at once" { [MachineState]::ProtectTogether(4, 200000, 2000) }
   $traced = 0
   $switched = 0
   # 1: an idle processor spins; 0: it waits for an interrupt, which is the default.
@@ -777,10 +796,18 @@ if ($Watch -gt 0) {
     $onOne = & $starts
     $pinned = Cost { $turns.Pinned = [MachineState]::Protect(2000, 300) }
     $self.ProcessorAffinity = $everyProcessor
+    $two = Cost { $turns.Two = [MachineState]::ProtectTogether(2, 2000, 300) }
+    $four = Cost { $turns.Four = [MachineState]::ProtectTogether(4, 2000, 300) }
     "  $([datetime]::UtcNow.ToString('HH:mm:ss')) code $(& $each $code $turns.Code) (protect $(& $each $protect $turns.Protect), " +
     "flush $(& $each $flush $turns.Flush)) map $(& $each $map $turns.Map) first $(& $each $first $turns.First) " +
-    "memory $(& $each $memory $turns.Memory) cmd $onAll, on one processor: cmd $onOne protect $(& $each $pinned $turns.Pinned)"
+    "memory $(& $each $memory $turns.Memory) cmd $onAll, on one processor: cmd $onOne protect $(& $each $pinned $turns.Pinned), " +
+    "protect on 2 threads $(if ($turns.Two) { [math]::Round($two.Clock * 2000 / $turns.Two, 1) } else { '?' }) " +
+    "on 4 threads $(if ($turns.Four) { [math]::Round($four.Clock * 4000 / $turns.Four, 1) } else { '?' })"
     if ($turns.Protect -and $protect.Clock * 1000 / $turns.Protect -gt 100) {
+      if ($traced -lt 2) {
+        $traced++
+        Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 2500) }
+      }
       # Does the slowness go when the processors of this machine no longer go idle? The power setting "processor idle
       # disable" makes an idle processor spin. It is switched on and off in turn, and the loop is timed after each.
       if ($switched -lt 6) {
@@ -795,11 +822,6 @@ if ($Watch -gt 0) {
           "$(if ($off) { 'not idle' } else { 'idle' }): $($twice -join ' ')"
         }
         "           with the processors $($readings -join ' | ')"
-      }
-      if ($traced -lt 2) {
-        $traced++
-        Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 3000) }
-        Trace "a slow loop of new memory" { [MachineState]::WriteNewMemory(20000, 3000) }
       }
     }
     if ($churn) {

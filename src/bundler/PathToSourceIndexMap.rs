@@ -218,6 +218,11 @@ impl<V> ModuleMap<V> {
             .value_ptr)
     }
 
+    fn of_every_query_mut(&mut self) -> impl Iterator<Item = &mut Namespaces<V>> {
+        let queries = self.queries.iter_mut();
+        core::iter::once(&mut self.plain).chain(queries.flat_map(|queries| queries.values_mut()))
+    }
+
     pub(crate) fn entry_ref_keyed<'k>(
         &mut self,
         path: &'k impl PathLike,
@@ -251,9 +256,11 @@ impl<V> ModuleMap<V> {
             .map(|(namespace, text, loader, value)| (namespace, text, loader.into(), value));
         let queries = self.queries.iter_mut().flat_map(|queries| {
             queries.iter_mut().flat_map(|(query, namespaces)| {
-                namespaces.drain().map(move |(namespace, text, loader, value)| {
-                    (namespace, text, ModuleKey { loader, query }, value)
-                })
+                namespaces
+                    .drain()
+                    .map(move |(namespace, text, loader, value)| {
+                        (namespace, text, ModuleKey { loader, query }, value)
+                    })
             })
         });
         plain.chain(queries)
@@ -282,11 +289,9 @@ impl<V: Copy + Default> ModuleMap<V> {
     /// Forgets the modules of `text` under every key.
     pub fn remove(&mut self, text: impl AsRef<[u8]>) -> bool {
         let text = text.as_ref();
-        let mut removed = self.plain.files.remove(text);
-        for namespaces in self.queries.iter_mut().flat_map(|queries| queries.values_mut()) {
-            removed |= namespaces.files.remove(text);
-        }
-        removed
+        self.of_every_query_mut().fold(false, |removed, modules| {
+            modules.files.remove(text) | removed
+        })
     }
 
     pub(crate) fn get_path(&self, path: &impl PathLike) -> Option<V> {
@@ -310,11 +315,9 @@ impl<V: Copy + Default> ModuleMap<V> {
 
     /// Forgets the modules of `path` under every key.
     pub(crate) fn remove_path(&mut self, path: &impl PathLike) -> bool {
-        let mut removed = self.plain.remove_path(path);
-        for namespaces in self.queries.iter_mut().flat_map(|queries| queries.values_mut()) {
-            removed |= namespaces.remove_path(path);
-        }
-        removed
+        self.of_every_query_mut().fold(false, |removed, modules| {
+            modules.remove_path(path) | removed
+        })
     }
 
     pub(crate) fn get_keyed(&self, path: &impl PathLike, key: ModuleKey<'_>) -> Option<V> {

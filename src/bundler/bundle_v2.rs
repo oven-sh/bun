@@ -5942,12 +5942,9 @@ pub mod bv2_impl {
                     if let Some(file_map) = self.file_map
                         && !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                     {
-                        if let Some(_file_map_result) = file_map.resolve(
-                            heap,
-                            source.path.text,
-                            specifier,
-                            import_record.kind,
-                        ) {
+                        if let Some(_file_map_result) =
+                            file_map.resolve(heap, source.path.text, specifier, import_record.kind)
+                        {
                             let mut file_map_result = _file_map_result;
                             let mut path_primary = file_map_result.path_pair.primary;
                             let path_loader = Fs::Path::init(path_primary.text)

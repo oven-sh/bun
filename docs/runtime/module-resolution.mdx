@@ -385,7 +385,11 @@ import ResizeWorker from "./resize.ts?worker";
 const worker = new ResizeWorker({ name: "resize" });
 ```
 
-These work in `bun run` and `bun test`. `bun build` doesn't resolve import paths that have a query string.
+These work in `bun run` and `bun test`.
+
+`bun build` resolves an import path with a query string to the file without the query, unless a file has the whole name. There, `?raw` and `?url` are `with { type: "text" }` and `with { type: "file" }`: `?url` gives the path of the file's copy in the output directory. `?worker`, `?sharedworker`, `?init` and `?inline` are build errors, because `bun build` doesn't bundle them yet. With any other query, such as `./counter.ts?v=2`, the file is bundled once more as a separate module, the same as when `bun run` loads it.
+
+The development server (`bun ./index.html`, and an HTML import in `Bun.serve()` with `development: true`) doesn't resolve import paths that have a query string.
 
 ---
 

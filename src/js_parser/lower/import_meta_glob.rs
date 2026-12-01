@@ -533,7 +533,7 @@ impl<'a> Arguments<'a, '_> {
         host: ImportMetaGlobHost,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
-        // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
+        // Vite's `?raw` and `?url` map to loaders. When bundling, the record names the file itself, which resolves as written.
         let loader = match options.query {
             b"?raw" => Some((js_ast::Loader::Text, b"text".as_slice())),
             b"?url" => Some((js_ast::Loader::File, b"file".as_slice())),

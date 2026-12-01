@@ -103,6 +103,31 @@ devTest("importing a file before it is created", {
     await c.expectMessage("value: 456");
   },
 });
+// The dev server's graph has one module for each file. A query would need a second one, so the
+// import stays unresolved there, and `bun build` is where it resolves.
+devTest("an import with a query is unresolved in the dev server", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import text from './note.txt?raw';
+      console.log('value: ' + text);
+    `,
+    "note.txt": "note",
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {
+      errors: [`index.ts:1:18: error: Could not resolve: "./note.txt?raw"`],
+    });
+
+    await c.expectReload(async () => {
+      await dev.write("index.ts", `import text from './note.txt' with { type: 'text' };\nconsole.log('value: ' + text);`);
+    });
+    await c.expectMessage("value: note");
+  },
+});
 // After a failed resolution, the dev server evicts the specifier's path and its parent from the
 // resolver's directory cache. Here one of those two paths ends in a slash.
 devTest("recovers from an unresolved import of a path that ends in a slash", {

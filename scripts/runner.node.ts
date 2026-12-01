@@ -2742,7 +2742,10 @@ async function spawnBunTest(
     // setup (napi node-gyp compiles) or many subprocess spawns don't hit
     // the file wall before any individual test times out. Kept below the
     // per-test multiplier so the overall shard stays inside the job timeout.
-    timeout: isReallyTest ? Math.ceil(timeout * (isAsan ? 2 : 1)) : 30_000,
+    // A bare macOS agent takes 2 to 4 seconds for the first start of each new
+    // executable, one executable at a time, and bundler_compile.test.ts
+    // starts 85 of them: the same headroom there.
+    timeout: isReallyTest ? Math.ceil(timeout * (isAsan || startsManyNewExecutablesOnMacOS(testPath) ? 2 : 1)) : 30_000,
     env,
     stdout: opts.stdout ?? pipeTestStdout(process.stdout),
     stderr: opts.stderr ?? pipeTestStdout(process.stderr),
@@ -2772,6 +2775,9 @@ async function spawnBunTest(
     duration,
   };
 }
+
+const startsManyNewExecutablesOnMacOS = (testPath: string) =>
+  isMacOS && /bundler[\\/]bundler_compile\.test\./.test(testPath);
 
 function getTestTimeout(testPath: string): number {
   if (

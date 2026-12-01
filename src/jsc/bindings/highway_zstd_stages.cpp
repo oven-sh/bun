@@ -673,6 +673,9 @@ enum Share { kAll,
 template<Share kShare> static HWY_NOINLINE size_t ListOpen(const Chunk& c, uint32_t from, uint32_t to, uint8_t cut, size_t count)
 {
     uint32_t *spans = c.scratch + kChosenSpans, *starts = c.scratch + kOffsets, *stops = c.scratch + kSymbols;
+    // What a collision of hashes has turned up can end right behind its position.
+    if (count)
+        from = std::min<uint32_t>(from, HighHalf(spans) - kMatchMin);
     spans[-1] = from << 16, spans[count] = to + cut;
     for (size_t i = 0; i <= count; i += 8) {
         const U32x8 start = Min(Eight(spans + i - 1) >> 16, c.end);

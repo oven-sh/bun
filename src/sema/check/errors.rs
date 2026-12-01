@@ -248,7 +248,7 @@ impl Checker<'_, '_> {
             .begin_file(file, !self.files().module(file).is_leaf);
         self.note_visited_trees(file);
         self.provisional.clear();
-        self.rejected_expressions.clear();
+        self.forget_rejected();
         self.side_effect_free.get_mut().clear();
         self.context_sensitive_functions.get_mut().clear();
         self.work_trap = WORK_TRAP_DISARMED;

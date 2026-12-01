@@ -1248,6 +1248,10 @@ impl<'s> Program<'s> {
             context_sensitivity_visits: Default::default(),
             unwind_to: usize::MAX,
             lowest_to_start_over: 0,
+            none_starts_over_below: NoneStartsOver::default(),
+            unwound: Vec::new(),
+            is_unwound: Default::default(),
+            deeper_than_stack: Default::default(),
             unwind_work: 0,
             restart_with: None,
         }
@@ -2154,7 +2158,7 @@ pub struct Checker<'p, 's> {
     provisional_shapes: crate::util::memory::LocalVec<shape::Resolved<'s>>,
     /// The innermost resolution that was in progress at the rejection. The frame at `unwind_to`
     /// resolves it and starts over.
-    restart_with: Option<Query>,
+    restart_with: Option<(Query, usize)>,
     /// The `errorNode` of the comparison that began while no query or instantiation was in progress
     /// and hasn't ended yet. See `begin_comparison`.
     outermost_comparison: Option<Option<(FileId, u32, u32)>>,
@@ -2272,6 +2276,13 @@ pub struct Checker<'p, 's> {
     /// The height of `stack` above the innermost query that waits in `retry_too_deep_query`. What starts over is
     /// looked for from here up.
     lowest_to_start_over: usize,
+    none_starts_over_below: NoneStartsOver,
+    /// The queries that the waiting ones in `retry_too_deep_query` unwound.
+    unwound: Vec<Query>,
+    /// The same. A query that gets back to one of them from a full stack is part of a ring that needs more stack than there is.
+    is_unwound: crate::util::FxHashSet<Query>,
+    /// Those whose retry failed. They're rejected until the end of `check_file`, like the `rejected_expressions`.
+    deeper_than_stack: crate::util::FxHashSet<Query>,
     /// `work` of the next `enter` while unwinding. That `enter` takes the slow path (`work_trap`).
     unwind_work: u64,
     /// The entries most recently found in `Program::members`, indexed by the low bits of the key.
@@ -2794,6 +2805,16 @@ fn stack_pointer() -> usize {
     bun_core::StackCheck::default().remaining()
 }
 
+/// `starts_over_from_lower` has looked at `stack` up to `height`, while the frame below that had this serial, and found no
+/// two queries that start over. Without it, every query made in the last quarter of the stack would look at the whole `stack`.
+#[derive(Clone, Copy, Default)]
+struct NoneStartsOver {
+    height: usize,
+    serial: u64,
+    /// True if nothing above `height` starts over either.
+    is_final: bool,
+}
+
 impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── access ─────────────────────────────
 
@@ -3236,6 +3257,12 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
+    /// Nothing is rejected any longer because something was rejected before.
+    pub(super) fn forget_rejected(&mut self) {
+        self.rejected_expressions.clear();
+        self.deeper_than_stack.clear();
+    }
+
     /// The slow path of the first test in `enter`. Returns false if `q` isn't rejected.
     ///
     /// After a rejection no query in flight is cacheable. Every later query about a part of the same
@@ -3264,11 +3291,12 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         // While there are `rejected_expressions`, every later `enter` takes this path.
-        self.work_trap = if self.rejected_expressions.is_empty() {
-            WORK_TRAP_DISARMED
-        } else {
-            self.work + 1
-        };
+        self.work_trap =
+            if self.rejected_expressions.is_empty() && self.deeper_than_stack.is_empty() {
+                WORK_TRAP_DISARMED
+            } else {
+                self.work + 1
+            };
         false
     }
 
@@ -3303,10 +3331,11 @@ impl<'p, 's> Checker<'p, 's> {
         self.rejected_expressions.iter().any(contains)
     }
 
-    /// True if `q` is about part of one of the `rejected_expressions`.
+    /// True if `q` is about part of one of the `rejected_expressions`, or is `deeper_than_stack`.
     fn is_rejected(&self, q: Query) -> bool {
-        !self.rejected_expressions.is_empty()
-            && (self.span_of_query(q)).is_some_and(|span| self.is_in_rejected_expression(span))
+        self.deeper_than_stack.contains(&q)
+            || !self.rejected_expressions.is_empty()
+                && (self.span_of_query(q)).is_some_and(|span| self.is_in_rejected_expression(span))
     }
 
     /// Adds the outermost expression or type node in flight to `rejected_expressions`. `q` is the innermost.
@@ -3343,7 +3372,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Returns true if `q` is rejected.
     ///
     /// A variable's type, a function's return type and a symbol's declared type are the same from any stack
-    /// height, as long as nothing in progress is a context for them. In that case the outermost such frame
+    /// height, as long as nothing in progress is a context for them. The calls whose arguments are being checked are a
+    /// context for what's declared in those arguments and for nothing else, and a loop in progress is a context for what
+    /// sees it (`is_flow_loop_visible`). In that case the outermost such frame
     /// resolves the innermost one from its own height, where it can use the stack that the frames in
     /// between took, and then starts over (`retry_too_deep_query`). The frames below it don't see a
     /// rejection. That frame's query stays on `stack` meanwhile, so a ring that needs more stack than there is
@@ -3357,30 +3388,67 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn starts_over_from_lower(&mut self, q: Query) -> bool {
-        let starts_over =
-            |q: &Query| matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_));
-        let has_no_context = self.flow_loops.is_empty()
-            && self.inference_contexts.is_empty()
-            && self.eager.is_empty()
-            && self.contextual_binding_patterns.is_empty()
+        let has_no_context = self.contextual_binding_patterns.is_empty()
             && self.printing_floors.is_empty()
-            && self.assigned_parameters.is_empty()
-            && self.context_checking.is_empty()
-            && self.context_checked_under.is_empty();
-        let floor = self.lowest_to_start_over.min(self.stack.len());
-        let above_waiting = &self.stack[floor..];
-        let outermost = above_waiting.iter().position(starts_over);
-        let innermost = match starts_over(&q) {
-            true => Some(q),
-            false => above_waiting.iter().rev().find(|q| starts_over(q)).copied(),
-        };
-        let (Some(outermost), Some(innermost)) = (outermost, innermost) else {
-            return false;
-        };
-        let outermost = floor + outermost;
-        if !has_no_context || self.stack[outermost] == innermost {
+            && self.assigned_parameters.is_empty();
+        if !has_no_context {
             return false;
         }
+        let starts_over = |q: &Query| {
+            matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_))
+                && !self.is_declared_in_inference_context(*q)
+                && (self.flow_loops.is_empty() || self.is_resolution(*q))
+        };
+        let floor = self.lowest_to_start_over.min(self.stack.len());
+        let known = self.none_starts_over_below;
+        let frame = known
+            .height
+            .checked_sub(1)
+            .and_then(|at| self.frames.get(at));
+        let looked_at = match frame {
+            Some(frame) if frame.serial == known.serial && known.is_final => return false,
+            Some(frame) if frame.serial == known.serial => known.height.max(floor),
+            _ => floor,
+        };
+        let starts_over_at = |at: &usize| {
+            let sees_loops =
+                || (self.quick_initializers.iter()).any(|it| (it.0..it.1).contains(at));
+            starts_over(&self.stack[*at]) && (self.flow_loops.is_empty() || !sees_loops())
+        };
+        let innermost = match starts_over(&q) {
+            true => Some(q),
+            false => (looked_at..self.stack.len())
+                .rev()
+                .find(starts_over_at)
+                .map(|at| self.stack[at]),
+        };
+        let outermost = innermost.and_then(|_| {
+            let floor = floor.max(self.innermost_barrier().unwrap_or(0));
+            (floor..self.stack.len()).find(starts_over_at)
+        });
+        let is_deeper =
+            |q: &Query| self.is_unwound.contains(q) || self.deeper_than_stack.contains(q);
+        let has_come_around = innermost.is_some_and(|innermost| {
+            is_deeper(&innermost) || self.stack[floor..].iter().any(is_deeper)
+        });
+        let (outermost, innermost, between) = match (outermost, innermost) {
+            (Some(at), Some(innermost)) if self.stack[at] != innermost && !has_come_around => {
+                let between = self.stack[at + 1..].iter().copied();
+                let between = between.filter(|q| *q != innermost && starts_over(q));
+                (at, innermost, between.collect::<Vec<_>>())
+            }
+            _ => {
+                self.none_starts_over_below = NoneStartsOver {
+                    height: self.stack.len(),
+                    serial: self.frames.last().map_or(0, |frame| frame.serial),
+                    is_final: has_come_around,
+                };
+                return false;
+            }
+        };
+        let unwound = self.unwound.len();
+        self.is_unwound.extend(&between);
+        self.unwound.extend(between);
         bun_core::scoped_log!(
             SemaCycles,
             "too deep: {:?}",
@@ -3390,9 +3458,50 @@ impl<'p, 's> Checker<'p, 's> {
         self.unwind_work = self.work + 1;
         self.work_trap = self.work + 1;
         self.unwind_to = outermost;
-        self.restart_with = Some(innermost);
+        self.restart_with = Some((innermost, unwound));
         self.bailed_out_from(outermost);
         true
+    }
+
+    /// Returns the innermost entry of `eager` that isn't one of `loop_values`. A query from below it isn't asked for what is
+    /// above it: a cycle through it is unresolved, and it would be an error without it.
+    fn innermost_barrier(&self) -> Option<usize> {
+        let mut loops = self.loop_values.iter().rev().peekable();
+        let mut barriers = self.eager.iter().rev();
+        barriers.find(|at| loops.next_if_eq(at).is_none()).copied()
+    }
+
+    /// True if what `q` is about is declared in one of the expressions being checked as arguments, or in a function whose
+    /// first check is in progress or isn't published yet.
+    fn is_declared_in_inference_context(&self, q: Query) -> bool {
+        if self.inference_contexts.is_empty()
+            && self.context_checking.is_empty()
+            && self.context_checked_under.is_empty()
+        {
+            return false;
+        }
+        let is_inside = |file: FileId, at: u32| {
+            let contains = |of: FileId, e: ExprId| {
+                of == file && (self.start_of(of, e)..self.end_of_expr(of, e)).contains(&at)
+            };
+            let is_in_function = |of: FileId, func: FnId| {
+                of == file && self.takes_context(of, func).is_none_or(|e| contains(of, e))
+            };
+            (self.inference_contexts.iter()).any(|it| contains(it.file, it.node))
+                || (self.context_checking.checks.iter())
+                    .any(|check| is_in_function(check.function.0, check.function.1))
+                || (self.context_checked_under.iter())
+                    .any(|&(_, _, (of, func), ..)| is_in_function(of, func))
+        };
+        match q {
+            Query::Return(file, func) => is_inside(file, self.hir(file)[func].start),
+            Query::Symbol(sym) | Query::Declared(sym) => {
+                (self.files().decls_of(sym).iter()).any(|&(file, decl)| {
+                    is_inside(file, self.files().start_of_declaration(file, decl))
+                })
+            }
+            _ => true,
+        }
     }
 
     /// Call after the `leave` of a `Query::Symbol`, a `Query::Return` or a `Query::Declared`, if
@@ -3405,11 +3514,12 @@ impl<'p, 's> Checker<'p, 's> {
         let is_unwinding = self.unwind_work == self.work + 1;
         let restart_with = self.restart_with.take().filter(|_| is_unwinding);
         self.unwind_to = usize::MAX;
-        self.work_trap = if self.rejected_expressions.is_empty() {
-            WORK_TRAP_DISARMED
-        } else {
-            self.work + 1
-        };
+        self.work_trap =
+            if self.rejected_expressions.is_empty() && self.deeper_than_stack.is_empty() {
+                WORK_TRAP_DISARMED
+            } else {
+                self.work + 1
+            };
         if restart_with.is_none() {
             return false;
         }
@@ -3418,15 +3528,15 @@ impl<'p, 's> Checker<'p, 's> {
         let lowest_to_start_over =
             std::mem::replace(&mut self.lowest_to_start_over, self.stack.len());
         let is_resolved = match restart_with {
-            Some(Query::Symbol(sym)) => {
+            Some((Query::Symbol(sym), _)) => {
                 self.type_of_symbol(sym);
                 self.p.symbol_types.get(&self.task, &sym).is_some()
             }
-            Some(Query::Declared(sym)) => {
+            Some((Query::Declared(sym), _)) => {
                 self.declared_type(sym);
                 self.p.declared_types.get(&self.task, &sym).is_some()
             }
-            Some(Query::Return(file, func)) => {
+            Some((Query::Return(file, func), _)) => {
                 self.return_type_of_fn(file, func);
                 let key = (file, func);
                 self.p.fn_return_types.get(&self.task, &key).is_some()
@@ -3440,6 +3550,13 @@ impl<'p, 's> Checker<'p, 's> {
             // Every one of them has its type all the same, and lowering reads types alone.
             if self.left_a_cycle && !self.answers_lowering {
                 self.ran_out_of_stack.set(true);
+            }
+        }
+        let unwound = restart_with.map_or(0, |it| it.1);
+        for q in self.unwound.drain(unwound..) {
+            self.is_unwound.remove(&q);
+            if !is_resolved {
+                self.deeper_than_stack.insert(q);
             }
         }
         if !is_resolved {

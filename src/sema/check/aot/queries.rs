@@ -246,7 +246,7 @@ impl Drop for Queries<'_, '_, '_> {
         self.c.ran_out_of_stack.set(self.had_run_out_of_stack);
         self.c.rechecked_exprs.clear();
         self.c.rechecked_members.clear();
-        self.c.rejected_expressions.clear();
+        self.c.forget_rejected();
         self.c.work_trap = WORK_TRAP_DISARMED;
     }
 }
@@ -282,7 +282,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     #[inline]
     fn forget_what_a_question_leaves(&mut self) {
-        self.c.rejected_expressions.clear();
+        self.c.forget_rejected();
         self.c.work_trap = WORK_TRAP_DISARMED;
     }
 

@@ -660,6 +660,71 @@ fn task_numbers_differ_between_passes() {
     }
 }
 
+/// Returns what the check with little stack says about the stack, and the codes that the check of the whole program reports.
+fn check_chain_with_little_stack(step: &str) -> (bool, Vec<u32>) {
+    use std::fmt::Write;
+    let length = 400;
+    let mut chain = "import { run } from \"./run\";\n".to_owned();
+    for index in 0..length {
+        let call = step.replace("next", &format!("step{}", index + 1));
+        writeln!(chain, "export function step{index}(x: number) {{ {call} }}").unwrap();
+    }
+    writeln!(
+        chain,
+        "export function step{length}(x: number) {{ return {{ end: x }}; }}\n\
+         export const last: {{ end: string }} = step0(0);"
+    )
+    .unwrap();
+    let run = "export declare function run<T, U>(x: T, get: (y: T) => U): U;";
+    let files = [("run.ts", run), ("chain.ts", &chain[..])];
+    with_program(&files, &["./chain.ts"], 1, |program| {
+        let (run, chain) = (program.file("run.ts"), program.file("chain.ts"));
+        let rank_of = |file: FileId| program.files().rank_of_file(file);
+        assert!(rank_of(run) < rank_of(chain));
+        let overflows = AtomicUsize::new(0);
+        let report = check_all_files(program, LOWERING_PASS, &|checker, file| {
+            if file == run {
+                checker.set_stack_limit(1 << 20);
+                checker.set_requested(Requested::All);
+                checker.check_file(chain);
+                let has_overflowed = checker.take_ran_out_of_stack();
+                overflows.fetch_add(usize::from(has_overflowed), Ordering::Relaxed);
+                checker.begin_stack_budget();
+            }
+        });
+        let of_chain = report
+            .diagnostics
+            .iter()
+            .filter(|it| it.file == Some(chain));
+        let codes = of_chain.map(|it| it.code).collect();
+        (overflows.load(Ordering::Relaxed) != 0, codes)
+    })
+}
+
+#[test]
+fn a_chain_of_functions_that_call_the_next_in_an_argument_starts_over_from_lower() {
+    for step in [
+        "return run(x, (y) => next(y));",
+        "return run(x, (y) => { const result = next(y); return result; });",
+        "return run(x, () => run(x, (y) => next(y)));",
+        "return run(next(x), (y) => y);",
+    ] {
+        let checked = check_chain_with_little_stack(step);
+        assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
+#[test]
+fn a_chain_of_functions_that_call_the_next_in_a_loop_starts_over_from_lower() {
+    for step in [
+        "let result; for (;;) { if (result) return result; result = next(x); }",
+        "let result; while (!result) { result = run(x, (y) => next(y)); } return result;",
+    ] {
+        let checked = check_chain_with_little_stack(step);
+        assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
 #[test]
 fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the_commit() {
     let files = [

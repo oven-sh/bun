@@ -1957,7 +1957,12 @@ async function probePipeline() {
     priority: 1,
     timeout_in_minutes: 45,
     retry: { automatic: false },
-    env: { DISK_PROBE_GROUP: key, DISK_PROBE_HOSTS: String(hosts) },
+    // A build of main (144684) whose tests no bare agent ran.
+    env: {
+      DISK_PROBE_GROUP: key,
+      DISK_PROBE_HOSTS: String(hosts),
+      DISK_PROBE_CRASH_BUILD: "01a22b48-18b8-4931-af59-d911a5558723",
+    },
     command: "node scripts/darwin-disk-probe.mjs",
   });
   const pipeline = {

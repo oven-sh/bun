@@ -11,9 +11,12 @@ import {
   mkdtempSync,
   opendirSync,
   openSync,
+  readdirSync,
+  readSync,
   rmSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
@@ -242,9 +245,10 @@ sh(
 sh("Spotlight: what is indexed", `mdutil -s -a 2>&1; mdutil -L /System/Volumes/Data 2>&1 | head -20`, {
   timeout: 120_000,
 });
-sh(
-  "The system log: the first 15 minutes after the start, and the last 30 minutes, of the daemons that keep records of files",
-  `boot=$(sysctl -n kern.boottime | sed -E 's/^[^0-9]*([0-9]+).*/\\1/')
+if (process.env.DISK_PROBE_SYSTEM_LOG)
+  sh(
+    "The system log: the first 15 minutes after the start, and the last 30 minutes, of the daemons that keep records of files",
+    `boot=$(sysctl -n kern.boottime | sed -E 's/^[^0-9]*([0-9]+).*/\\1/')
    from=$(date -r "$boot" '+%Y-%m-%d %H:%M:%S'); to=$(date -r "$((boot + 900))" '+%Y-%m-%d %H:%M:%S')
    which='process == "fseventsd" OR process == "dirs_cleaner" OR process == "dirhelper" OR process == "deleted" OR process == "coresymbolicationd" OR process == "mds" OR process == "mds_stores"'
    echo "== from $from to $to"
@@ -261,8 +265,8 @@ sh(
    echo "== /private/var/log/system.log"; grep -i -E 'fseventsd|dirs_cleaner|no space|disk full|low disk' /private/var/log/system.log 2>&1 | tail -20
    echo "== /private/var/log/shutdown_monitor.log"; tail -25 /private/var/log/shutdown_monitor.log 2>&1 | cut -c1-220
    echo "== /private/var/log/fsck_apfs.log"; tail -30 /private/var/log/fsck_apfs.log 2>&1 | cut -c1-220`,
-  { timeout: 600_000, most: 700 },
-);
+    { timeout: 600_000, most: 700 },
+  );
 sh(
   "Processes (by memory)",
   `ps -Ao user,pid,ppid,etime,rss,comm | sort -k5,5nr | head -60; echo; echo "processes: $(ps -A | wc -l)"`,
@@ -448,52 +452,248 @@ const reading = label => {
 const between = (a, b) =>
   `${b.files - a.files} new FSEvents log files, ${((b.used - a.used) / 1024).toFixed(1)} MiB more used, in ${((b.time - a.time) / 1000).toFixed(0)} s`;
 
-group("What file events cost: empty files with random names, created and removed", true);
-try {
-  const folder = mkdtempSync(
-    join(
-      spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).stdout.trim() || "/tmp",
-      "disk-probe-events-",
-    ),
-  );
-  console.log(`folder: ${folder}`);
-  const first = reading("start");
-  pause(30);
-  const idle = reading("after 30 s in which nothing runs");
-  console.log(`  idle: ${between(first, idle)}`);
-  const most = Number(process.env.DISK_PROBE_EVENTS || "1500000");
-  const began = Date.now();
-  let made = 0;
-  while (made < most && Date.now() - began < 150_000 && !(usedKiB() - idle.used >= 300 * 1024)) {
-    const inner = join(folder, randomBytes(8).toString("hex"), randomBytes(8).toString("hex"));
-    mkdirSync(inner, { recursive: true });
-    const names = [];
-    for (let i = 0; i < 20_000; i++) {
-      const name = join(inner, `${randomBytes(16).toString("hex")}.js`);
-      closeSync(openSync(name, "w"));
-      names.push(name);
-    }
-    for (const name of names) unlinkSync(name);
-    rmSync(join(inner, ".."), { recursive: true, force: true });
-    made += names.length;
-  }
-  rmSync(folder, { recursive: true, force: true });
-  const done = reading(`after ${made} files`);
-  pause(15);
-  const settled = reading("15 s later");
-  pause(30);
-  const later = reading("30 s later");
-  console.log(`  the files: ${between(idle, settled)}`);
-  console.log(`  the 30 s after them: ${between(settled, later)}`);
-  const files = later.files - idle.files;
-  if (files > 0) {
-    console.log(
-      `  for each new FSEvents log file: ${((later.used - idle.used) / files).toFixed(0)} KiB, and ${Math.round(made / files)} of the files that the probe made`,
+if (Number(process.env.DISK_PROBE_EVENTS || "0") > 0) {
+  group("What file events cost: empty files with random names, created and removed", true);
+  try {
+    const folder = mkdtempSync(
+      join(
+        spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).stdout.trim() || "/tmp",
+        "disk-probe-events-",
+      ),
     );
+    console.log(`folder: ${folder}`);
+    const first = reading("start");
+    pause(30);
+    const idle = reading("after 30 s in which nothing runs");
+    console.log(`  idle: ${between(first, idle)}`);
+    const most = Number(process.env.DISK_PROBE_EVENTS || "0");
+    const began = Date.now();
+    let made = 0;
+    while (made < most && Date.now() - began < 150_000 && !(usedKiB() - idle.used >= 300 * 1024)) {
+      const inner = join(folder, randomBytes(8).toString("hex"), randomBytes(8).toString("hex"));
+      mkdirSync(inner, { recursive: true });
+      const names = [];
+      for (let i = 0; i < 20_000; i++) {
+        const name = join(inner, `${randomBytes(16).toString("hex")}.js`);
+        closeSync(openSync(name, "w"));
+        names.push(name);
+      }
+      for (const name of names) unlinkSync(name);
+      rmSync(join(inner, ".."), { recursive: true, force: true });
+      made += names.length;
+    }
+    rmSync(folder, { recursive: true, force: true });
+    const done = reading(`after ${made} files`);
+    pause(15);
+    const settled = reading("15 s later");
+    pause(30);
+    const later = reading("30 s later");
+    console.log(`  the files: ${between(idle, settled)}`);
+    console.log(`  the 30 s after them: ${between(settled, later)}`);
+    const files = later.files - idle.files;
+    if (files > 0) {
+      console.log(
+        `  for each new FSEvents log file: ${((later.used - idle.used) / files).toFixed(0)} KiB, and ${Math.round(made / files)} of the files that the probe made`,
+      );
+    }
+    void done;
+  } catch (error) {
+    console.log(`the experiment failed: ${error?.stack ?? error}`);
   }
-  void done;
-} catch (error) {
-  console.log(`the experiment failed: ${error?.stack ?? error}`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What the crash of an executable costs. Only on a machine with room: what the system keeps about a crash stays.
+// The executable is the profile build of a build of main that no bare agent has tested, so the machine has not
+// seen it. It is started under new names, as a copy, with another UUID, and as the base of a compiled program.
+
+const availableKiB = () => {
+  const { stdout } = spawnSync("/bin/df", ["-k", "/System/Volumes/Data"], { encoding: "utf8" });
+  return Number(/^\S+\s+\d+\s+\d+\s+(\d+)/m.exec((stdout ?? "").split("\n")[1] ?? "")?.[1] ?? NaN);
+};
+const crashBuild = process.env.DISK_PROBE_CRASH_BUILD;
+if (crashBuild && availableKiB() >= 200 * 1024 * 1024) {
+  group("What a crash costs: a profile build that this machine has not seen", true);
+  const work = mkdtempSync("/tmp/disk-probe-crash-");
+  try {
+    const reports = "/Library/Logs/DiagnosticReports";
+    const daemons = () =>
+      spawnSync(
+        "/bin/sh",
+        ["-c", "ps -Ao time,rss,comm | grep -E 'coresymbolicationd|ReportCrash|mds_stores|fseventsd' | grep -v grep"],
+        { encoding: "utf8" },
+      )
+        .stdout.trim()
+        .replace(/\n/g, " | ");
+    const cacheFolder = () =>
+      spawnSync("/bin/ls", ["-ldT", "/System/Library/Caches/com.apple.coresymbolicationd"], {
+        encoding: "utf8",
+      }).stdout.trim();
+    console.log(`processor time, memory: ${daemons()}`);
+    console.log(cacheFolder());
+    const downloaded = spawnSync(
+      "buildkite-agent",
+      [
+        "artifact",
+        "download",
+        "bun-darwin-aarch64-profile.zip",
+        `${work}/`,
+        "--build",
+        crashBuild,
+        "--step",
+        "darwin-aarch64-build-bun",
+      ],
+      { stdio: "inherit", timeout: 600_000 },
+    );
+    console.log(`download: exit ${downloaded.status ?? downloaded.signal}`);
+    const unzipped = spawnSync(
+      "/usr/bin/unzip",
+      ["-q", "-o", join(work, "bun-darwin-aarch64-profile.zip"), "-d", work],
+      { stdio: "inherit", timeout: 300_000 },
+    );
+    console.log(`unzip: exit ${unzipped.status ?? unzipped.signal}`);
+    rmSync(join(work, "bun-darwin-aarch64-profile.zip"), { force: true });
+    const original = join(work, "bun-darwin-aarch64-profile", "bun-profile");
+    console.log(
+      spawnSync(
+        "/bin/sh",
+        ["-c", `ls -la "${original}"; dwarfdump --uuid "${original}" 2>&1; nm "${original}" 2>/dev/null | wc -l`],
+        { encoding: "utf8" },
+      ).stdout.trim(),
+    );
+
+    /** Gives the copy another LC_UUID, and signs it again. */
+    const withAnotherUuid = file => {
+      const fd = openSync(file, "r+");
+      try {
+        const header = Buffer.alloc(32);
+        readSync(fd, header, 0, 32, 0);
+        if (header.readUInt32LE(0) !== 0xfeedfacf)
+          throw new Error(`not a 64-bit Mach-O file: ${header.readUInt32LE(0).toString(16)}`);
+        const commands = Buffer.alloc(header.readUInt32LE(20));
+        readSync(fd, commands, 0, commands.length, 32);
+        for (let at = 0, i = 0; i < header.readUInt32LE(16); i++) {
+          if (commands.readUInt32LE(at) === 0x1b) {
+            const uuid = randomBytes(16);
+            writeSync(fd, uuid, 0, 16, 32 + at + 8);
+            return uuid.toString("hex");
+          }
+          at += commands.readUInt32LE(at + 4);
+        }
+        return "no LC_UUID";
+      } finally {
+        closeSync(fd);
+      }
+    };
+    const sign = file => {
+      const signed = spawnSync(
+        "/usr/bin/codesign",
+        ["--force", "--sign", "-", "--preserve-metadata=entitlements", file],
+        {
+          encoding: "utf8",
+          timeout: 300_000,
+        },
+      );
+      return `codesign: exit ${signed.status ?? signed.signal} ${(signed.stderr ?? "").trim().slice(0, 200)}`;
+    };
+    const clone = (from, to) => {
+      mkdirSync(join(to, ".."), { recursive: true });
+      const cloned = spawnSync("/bin/cp", ["-c", from, to], { encoding: "utf8" });
+      if (cloned.status !== 0) throw new Error(`cp -c: ${cloned.stderr}`);
+      return to;
+    };
+    const environment = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      TMPDIR: work,
+      BUN_DEBUG_QUIET_LOGS: "1",
+      BUN_ENABLE_CRASH_REPORTING: "0",
+      NO_COLOR: "1",
+    };
+    const crash = (label, file, args) => {
+      const had = new Set(readdirSync(reports));
+      const before = reading(`before: ${label}`);
+      const ran = spawnSync(file, args, {
+        encoding: "utf8",
+        timeout: 120_000,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: environment,
+        cwd: work,
+      });
+      if (ran.error) {
+        console.log(`  => ${ran.error}`);
+        return;
+      }
+      let report;
+      const deadline = Date.now() + 150_000;
+      while (!report && Date.now() < deadline) {
+        report = readdirSync(reports).find(name => !had.has(name) && name.startsWith(file.split("/").pop()));
+        if (!report) pause(1);
+      }
+      const seen = Date.now();
+      pause(10);
+      const after = reading(`after: ${label}`);
+      console.log(
+        `  => exit ${ran.status ?? ran.signal}; ${report ? `${report} (${lstatSync(join(reports, report)).size} bytes) ${((seen - before.time) / 1000).toFixed(0)} s after the start` : "no report in 150 s"}; ` +
+          `${between(before, after)}; ${(ran.stderr ?? "").trim().split("\n")[0]?.slice(0, 120) ?? ""}`,
+      );
+      return after;
+    };
+    const abort = ["-e", "process.abort()"];
+
+    const one = join(work, "disk-probe-one");
+    spawnSync("/bin/mv", [original, one]);
+    crash("1: a new executable, first crash", one, abort);
+    crash("2: the same file, second crash", one, abort);
+    crash("3: the same file, third crash", one, abort);
+    const two = clone(one, join(work, "copy", "disk-probe-two"));
+    crash("4: a copy in another folder, same UUID", two, abort);
+    const three = clone(one, join(work, "disk-probe-three"));
+    console.log(`  UUID of the next: ${withAnotherUuid(three)}; ${sign(three)}`);
+    crash("5: a copy with another UUID, first crash", three, abort);
+    crash("6: the same, second crash", three, abort);
+    const four = clone(one, join(work, "disk-probe-four"));
+    console.log(`  UUID of the next: ${withAnotherUuid(four)}; ${sign(four)}`);
+    crash("7: a copy with a third UUID", four, abort);
+    writeFileSync(join(work, "five.js"), "process.abort();\n");
+    const built = spawnSync(one, ["build", "--compile", "./five.js", "--outfile", "disk-probe-five"], {
+      encoding: "utf8",
+      timeout: 300_000,
+      env: environment,
+      cwd: work,
+    });
+    console.log(
+      `  bun build --compile: exit ${built.status ?? built.signal} ${(built.stderr ?? "").trim().split("\n").slice(-1)[0]?.slice(0, 160) ?? ""}`,
+    );
+    console.log(
+      `  ${spawnSync(
+        "/bin/sh",
+        ["-c", `ls -la "${work}/disk-probe-five"; dwarfdump --uuid "${work}/disk-probe-five" 2>&1`],
+        { encoding: "utf8" },
+      )
+        .stdout.trim()
+        .replace(/\n/g, " | ")}`,
+    );
+    crash("8: a program of bun build --compile", join(work, "disk-probe-five"), []);
+    writeFileSync(
+      join(work, "six.js"),
+      `console.log(${JSON.stringify(randomBytes(64).toString("hex"))}); process.abort();\n`,
+    );
+    spawnSync(one, ["build", "--compile", "./six.js", "--outfile", "disk-probe-six"], {
+      encoding: "utf8",
+      timeout: 300_000,
+      env: environment,
+      cwd: work,
+    });
+    crash("9: another program of bun build --compile", join(work, "disk-probe-six"), []);
+    console.log(`processor time, memory: ${daemons()}`);
+    console.log(cacheFolder());
+  } catch (error) {
+    console.log(`the experiment failed: ${error?.stack ?? error}`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+    reading("after the folder of the experiment is removed");
+  }
 }
 
 group("The walk of the Data volume", true);

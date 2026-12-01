@@ -284,6 +284,8 @@ impl<V: Copy + Default> ModuleMap<V> {
             .is_some_and(|table| table.remove(path.path_text()))
     }
 
+    // The lookup of every import record: inlined, it adds only the test of the query to `Table::get`.
+    #[inline(always)]
     pub(crate) fn get_keyed(&self, path: &impl PathLike, key: ModuleKey<'_>) -> Option<V> {
         self.table(path.path_namespace(), key.query)?
             .get(path.path_text(), key.loader)

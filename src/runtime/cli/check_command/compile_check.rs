@@ -1,6 +1,7 @@
 use core::num::NonZeroU32;
 
 use bstr::BStr;
+use bun_aot::compile::TypeCheck;
 use bun_aot::report;
 use bun_aot::report::build_rows::{format_line_count, format_rate, format_untyped_files};
 use bun_core::{Global, Output};
@@ -13,7 +14,8 @@ use bun_sema_driver::{CommandLine, CompilerOption};
 
 use super::{Destination, Options, style_for, usage_error, working_directory};
 use crate::cli::compile_command::{
-    self, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin, time_since_start,
+    self, CheckedFiles, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin,
+    time_since_start,
 };
 use crate::cli::{arguments, compile_options, run_compiled};
 
@@ -64,8 +66,8 @@ pub(super) fn exec(options: &Options) -> ! {
             Global::exit(1);
         }
         Ok(Ok(outcome)) => report_compile_check(ctx, options, &cwd, Ok(outcome)),
-        Ok(Err(CompileFailure::Build { files_checked, .. })) => {
-            report_compile_check(ctx, options, &cwd, Err(files_checked))
+        Ok(Err(CompileFailure::Build { checked_files })) => {
+            report_compile_check(ctx, options, &cwd, Err(checked_files))
         }
         Ok(Err(failure)) => run_compiled::print_failure_and_exit(ctx, &failure),
     }
@@ -128,11 +130,11 @@ fn report_compile_check(
     ctx: &ContextData,
     options: &Options,
     cwd: &[u8],
-    outcome: Result<CompileOutcome, u32>,
+    outcome: Result<CompileOutcome, CheckedFiles>,
 ) -> ! {
-    let files_checked = match &outcome {
-        Ok(outcome) => outcome.module_count,
-        Err(files_checked) => *files_checked,
+    let checked_files = match &outcome {
+        Ok(outcome) => outcome.checked_files,
+        Err(checked_files) => *checked_files,
     };
     let outcome = outcome.ok();
     let log = ctx.log_ref();
@@ -156,10 +158,22 @@ fn report_compile_check(
     }
     let _ = Output::writer().write_all(&out);
     if log.errors > 0 {
-        bun_core::pretty_errorln!("{}", BStr::new(&errors_line(log, files_checked)));
+        let mut closing = Vec::new();
+        format::write_stopped_note(
+            &mut closing,
+            count_files_stopped_before(&checked_files) as usize,
+            Output::enable_ansi_colors_stderr(),
+        );
+        closing.extend_from_slice(&errors_line(log, count_type_checked(&checked_files)));
+        closing.push(b'\n');
+        let _ = Output::error_writer().write_all(&closing);
     } else if let Some(outcome) = &outcome {
-        let clean_files =
-            u64::from(outcome.module_count) - outcome.unverified_dependency_file_count;
+        let clean_files = count_type_checked(&checked_files);
+        debug_assert!(
+            clean_files.is_some(),
+            "a build that ends well has run its check"
+        );
+        let clean_files = clean_files.unwrap_or(0);
         let files = format::plural(clean_files as usize, b"file", b"files");
         let whole_check = time_since_start(bun_core::time::nano_timestamp());
         let counts = [
@@ -190,8 +204,36 @@ fn report_compile_check(
     Global::exit(u32::from(has_failed));
 }
 
+/// The files of the note: errors that are listed kept the check from their types.
+fn count_files_stopped_before(files: &CheckedFiles) -> u32 {
+    match files.type_check {
+        TypeCheck::NotReached { files_loaded } => files_loaded.unwrap_or(0),
+        TypeCheck::Ran {
+            files_stopped_at_syntax_errors,
+            ..
+        } => files_stopped_at_syntax_errors,
+    }
+}
+
+/// The modules whose type errors are all reported. `None`: the build ended before it knew its files.
+fn count_type_checked(files: &CheckedFiles) -> Option<u64> {
+    match files.type_check {
+        TypeCheck::NotReached { files_loaded } => files_loaded.map(|_| 0),
+        TypeCheck::Ran {
+            files_stopped_at_syntax_errors,
+            files_with_silent_syntax_errors,
+        } => {
+            let left_out = files.unverified_dependency_file_count
+                + u64::from(files_stopped_at_syntax_errors)
+                + u64::from(files_with_silent_syntax_errors);
+            debug_assert!(left_out <= u64::from(files.module_count));
+            Some(u64::from(files.module_count).saturating_sub(left_out))
+        }
+    }
+}
+
 /// The last line of plain `bun check`: sema/driver/format.rs.
-fn errors_line(log: &bun_ast::Log, files_checked: u32) -> Vec<u8> {
+fn errors_line(log: &bun_ast::Log, files_checked: Option<u64>) -> Vec<u8> {
     let errors = log
         .msgs
         .iter()
@@ -209,7 +251,7 @@ fn errors_line(log: &bun_ast::Log, files_checked: u32) -> Vec<u8> {
         line.extend_from_slice(b" in ");
         line.extend_from_slice(&format::plural(files.len(), b"file", b"files"));
     }
-    if files_checked > 0 {
+    if let Some(files_checked) = files_checked {
         line.extend_from_slice(b", checked ");
         line.extend_from_slice(&format::plural(files_checked as usize, b"file", b"files"));
     }

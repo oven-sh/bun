@@ -88,7 +88,10 @@ pub(crate) fn compile_to_executable(
         Ok(build) => build,
         Err(failure) => {
             return Err(CompileFailure::Build {
-                files_checked: reports::count_modules(&failure.statistics),
+                checked_files: reports::count_checked_files(
+                    &failure.statistics,
+                    failure.type_check,
+                ),
             });
         }
     };

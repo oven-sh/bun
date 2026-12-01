@@ -39,6 +39,7 @@ fn wrap_compilation(compilation: Compilation) -> interface::Compilation {
         holds_source_paths: compilation.holds_source_paths,
         program_files: compilation.started_workers.program_files,
         names_added_to_builtins: compilation.names_added_to_builtins,
+        type_check: compilation.type_check,
         engine: interface::engine::EngineResult(Opaque::new(compilation.engine)),
         summary: interface::compile::ProgramSummary {
             entry_points: summary.entry_points,
@@ -55,6 +56,7 @@ fn wrap_failure(failure: BuildFailed) -> interface::BuildFailed {
         stage: failure.stage,
         is_internal_error: failure.is_internal_error,
         statistics: wrap_statistics(failure.statistics),
+        type_check: failure.type_check,
     }
 }
 

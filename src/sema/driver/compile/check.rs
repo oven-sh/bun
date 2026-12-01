@@ -95,13 +95,14 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let is_left_out = |file: FileId| is_left_out(request, file);
     let is_checker_renewed = AtomicBool::new(false);
     let checks_dependency_sources = request.code.checks_dependency_sources;
+    let has_syntax_errors = |file: FileId| files.hir(file).syntax_errors().next().is_some();
     let requested = |file: FileId| {
         if is_left_out(file) {
             return Requested::Types;
         }
         let is_asked_otherwise = !files.module_options(file).keeps_type_errors_to_itself
             && !loaded.is_excluded_by_project(file)
-            && files.hir(file).syntax_errors().next().is_none();
+            && !has_syntax_errors(file);
         let origin = loaded.origin(file);
         match checks_dependency_sources
             && is_asked_otherwise
@@ -119,6 +120,10 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let products: Vec<Guarded<Option<T>>> =
         files_to_lower.iter().map(|_| Guarded::new(None)).collect();
     let to_check = files_to_check(loaded, request, &slots, &requested);
+    // Before the queue, which frees the trees.
+    let files_with_syntax_errors: Vec<FileId> = (to_check.iter().copied())
+        .filter(|&file| has_syntax_errors(file))
+        .collect();
     let read_by_every_task: Vec<FileId> = to_check
         .iter()
         .copied()
@@ -232,6 +237,7 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
             .program_origins()
             .apply_effects_to_check(diagnostics, checks_dependency_sources),
         incomplete,
+        files_with_syntax_errors,
         #[cfg(test)]
         rounds: report.rounds,
     }

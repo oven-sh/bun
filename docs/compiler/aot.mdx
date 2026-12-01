@@ -93,7 +93,7 @@ error: TS2322: Type 'string' is not assignable to type 'number'.
 
 `bun run` removes your types and never checks them. `bun compile` relies on them, so it type checks the program first. If there's a type error, it writes no executable and exits with code `1`.
 
-[`bun check --aot`](/runtime/check) reports the same errors and builds nothing. If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
+[`bun check --aot`](/runtime/check) reports the same errors and builds nothing. If a syntax error or an import that can't be resolved stops the build, more type errors can be behind it. `bun check --aot` [says how many files it did not type check](/runtime/check#bun-compile). If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
 
 The build only stops where `tsc` reports an error under your own `tsconfig.json`. Without a `tsconfig.json`, it uses [the options of `bun check`](/runtime/check#without-a-tsconfigjson).
 

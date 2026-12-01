@@ -65,6 +65,22 @@ test.concurrent(
   },
 );
 
+test.concurrent("without --all, the files of a package with errors are not counted as checked either", async () => {
+  const files = {
+    ...app,
+    ...packageFiles("greeter", oneError),
+    "main.ts": 'import { greet } from "greeter";\nconst count: number = greet("a");\nconsole.log(count);\n',
+  };
+  expect(await check(files)).toEqual({
+    found: [
+      `warning TS100308: The package "greeter" has 1 type error in the TypeScript that is compiled. Your build doesn't stop for them. To list them, run bun check --aot --all`,
+      "main.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'.",
+    ],
+    closing: "Found 1 error in 1 file, checked 1 file",
+    exitCode: 1,
+  });
+});
+
 test.concurrent("with --all, each error of a package is listed like one of the program's own", async () => {
   const files = {
     ...app,

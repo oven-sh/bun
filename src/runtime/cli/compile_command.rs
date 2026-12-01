@@ -12,6 +12,7 @@ mod trimming;
 use core::ptr::NonNull;
 use core::time::Duration;
 
+use bun_aot::compile::TypeCheck;
 use bun_aot::report::ReportMessage;
 use bun_bundler::aot::PluginSetup;
 use bun_bundler::bundle_v2::FileMap;
@@ -124,17 +125,25 @@ pub(crate) struct CompileOutcome {
     pub(crate) report_messages: Vec<ReportMessage>,
     pub(crate) trim_log_lines: Vec<Vec<u8>>,
     pub(crate) executable: Option<ExecutableDetails>,
-    pub(crate) module_count: u32,
+    pub(crate) checked_files: CheckedFiles,
     pub(crate) line_count: u64,
     pub(crate) untyped_file_count: u64,
-    /// `bun check --aot`: dependency files with unlisted type errors, or that it can't check.
-    pub(crate) unverified_dependency_file_count: u64,
     /// `Compilation::names_added_to_builtins`
     pub(crate) names_added_to_builtins: Vec<(u32, Vec<u8>)>,
     /// `nano_timestamp()` at the call of the compiler.
     pub(crate) compiler_called_at: i128,
     pub(crate) load_time: Duration,
     pub(crate) check_time: Duration,
+}
+
+/// What a build knows of the files that the last lines of `bun check --aot` count.
+#[derive(Copy, Clone)]
+pub(crate) struct CheckedFiles {
+    /// 0 where the build ended before it had counted them.
+    pub(crate) module_count: u32,
+    /// Dependency files with unlisted type errors, or that it can't check.
+    pub(crate) unverified_dependency_file_count: u64,
+    pub(crate) type_check: TypeCheck,
 }
 
 pub(crate) enum AssetError {
@@ -167,9 +176,8 @@ pub(crate) enum CompileFailure {
         path: Vec<u8>,
         difference: Vec<u8>,
     },
-    /// `files_checked`: 0 where the build ended before it had counted them.
     Build {
-        files_checked: u32,
+        checked_files: CheckedFiles,
     },
     Assets(AssetError),
     Trim(TrimError),

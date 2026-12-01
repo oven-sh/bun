@@ -1,6 +1,8 @@
 use super::guessed_workers::{describe_excluded_names, find_guessed_files};
 use super::runtime_reach::ReachWhileLoading;
-use super::{Build, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options};
+use super::{
+    Build, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options, TypeCheck,
+};
 use crate::builtins::table::{self, BuiltinId};
 use crate::builtins::{BuiltinNames, ResolvedBuiltins, RuntimeModule};
 use crate::diagnostic_codes::Code;
@@ -32,6 +34,7 @@ use crate::load::sources::{
 };
 use crate::load::{PerProject, ProjectId, Sources};
 use crate::modules::asks_for_original_beside_mock;
+use crate::report;
 use crate::statistics::{Stage, StepClock};
 use bun_builtin_sources::{Archive, Manifest, VIRTUAL_ROOT};
 use bun_options_types::aot_options::DependencyTypeErrors;
@@ -814,7 +817,14 @@ impl<'a> Build<'a> {
         if project.asset_reads == AssetReads::FinishedLater {
             read_assets(project.scope, host);
         }
-        self.compile_loaded(shared, project, &application, found, then)
+        let compiled = self.compile_loaded(shared, project, &application, found, then);
+        let leaves_out_unverified = self.counts_unverified_dependencies();
+        if let (Err(_), TypeCheck::NotReached { files_loaded }) = (&compiled, &mut self.type_check)
+        {
+            let files = report::count_module_files(&application, leaves_out_unverified);
+            *files_loaded = Some(files);
+        }
+        compiled
     }
 
     /// What fails while a file loads that only a Worker may start stops no build: the file throws where it is loaded.

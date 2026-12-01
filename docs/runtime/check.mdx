@@ -422,6 +422,8 @@ note: TS6500: The expected type comes from property 'age' which is declared here
    at /app/src/greet.ts:1:46
 ```
 
+If the bundler itself reports an error, such as a syntax error or an import that it can't resolve, the build stops there. It prints no type errors and no note that says so.
+
 ### `Bun.build`
 
 Pass `check: true` to [`Bun.build`](/bundler). A type error fails the build like any other build error. Each one is a `BuildMessage` whose message starts with the TypeScript error code.
@@ -450,6 +452,22 @@ for (const log of result.logs) {
 [`bun compile`](/compiler/aot) always type checks, because it uses your types to generate machine code. `bun check --aot ./server.ts` reports every error that the build would report, and builds nothing. Like the build, it takes entry points. It also reports the type errors in code that the executable leaves out, such as a function that nothing calls. `bun compile --check` stops at those too.
 
 The build doesn't stop for a type error in a package. If the TypeScript of a package that gets compiled has type errors, `bun check --aot` prints one warning that names the package, and still exits with 0. `bun check --aot --all` lists each of them as an error. Both can only check a package whose `strict` options and `lib` fit your own `tsconfig.json`. A package's options are the `compilerOptions` in its `package.json`, strict unless they say otherwise. Its `tsconfig.json` isn't read. The last line doesn't count a file that has such errors or that couldn't be checked. Errors in a package's `.d.ts` files aren't listed here. Plain `bun check` lists them.
+
+A build ends at the errors that stop it, so `bun check --aot` can list fewer errors than plain `bun check`. It prints the [same note](#stopped-before-type-checking) when type errors can be hidden:
+
+- A syntax error stops the type check of the file that has it. The other files are still checked, unless one of them imports a name that the file no longer exports because of the error.
+- An import that can't be resolved, an import of a name that the file doesn't export, or an invalid option in `tsconfig.json` stops the build before it checks any types.
+
+An entry point that can't be found stops the build before it reads any file. The last line has no file count then, and there is no note.
+
+```txt
+other.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.
+server.ts(2,18): error TS1109: Expression expected.
+note: Stopped before type checking 1 file. Fix the errors above to see the rest.
+Found 2 errors in 2 files, checked 1 file
+```
+
+The last line counts the files that the build compiles, without the files in the note. It counts a JavaScript file, a file with `// @ts-nocheck`, and the files of a project with `noCheck`, as plain `bun check` does. It doesn't count a file with a syntax error that the build lets pass, such as a file that only an `import()` with a computed path loads. `bun compile` prints the same errors and no note.
 
 Pass both commands the same `--define` flags. The build reports no errors in code that a define removes.
 
@@ -607,6 +625,8 @@ Found 1 error in 1 file, checked 0 files [14.00ms]
 A syntax error, an invalid compiler option, or a missing global type stops `bun check` before it checks any types, like `tsc`. The errors it prints are not all of the errors in your project. Fix them and run `bun check` again.
 
 With [project references](#monorepos), each project stops on its own, and the other projects are still checked.
+
+[`bun check --aot`](#bun-compile) prints the note too. There, a syntax error doesn't always stop the check of the other files.
 
 ### Cannot find module './logo.svg' or './index.css'
 

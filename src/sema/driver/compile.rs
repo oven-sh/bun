@@ -303,6 +303,8 @@ pub struct CheckedProgram<T> {
     pub lowered: Vec<(FileId, T)>,
     pub diagnostics: Vec<BuildDiagnostic>,
     pub incomplete: Vec<Incomplete>,
+    /// The files of the queue that have syntax errors. None of them is asked for its type errors.
+    pub files_with_syntax_errors: Vec<FileId>,
     #[cfg(test)]
     pub rounds: Vec<RoundReport>,
 }

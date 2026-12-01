@@ -115,7 +115,7 @@ pub(super) fn print_outcome(
             bundle_time,
             check_time,
             compile_time: whole_build - bundle_time - check_time,
-            module_count: u64::from(outcome.module_count),
+            module_count: u64::from(outcome.checked_files.module_count),
             line_count: outcome.line_count,
             untyped_file_count: outcome.untyped_file_count,
             outfile,

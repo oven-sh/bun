@@ -1,8 +1,12 @@
 use bun_sema_driver::{Demotion, DemotionCause};
 
 use super::*;
-use crate::compile::testing::{default_settings, with_loaded_build, with_project_view};
+use crate::compile::testing::{
+    TYPED_PACKAGE_JSON, default_settings, with_loaded_build, with_loaded_build_and_options,
+    with_project_view,
+};
 use crate::load::ProjectId;
+use bun_options_types::aot_options::{AotOptions, DependencyTypeErrors};
 
 const MAIN: &str = "import \"./b.js\";\nexport const a = 1;\n";
 const IMPORTED: &str = "export {};";
@@ -247,4 +251,55 @@ fn runtime_project_adds_neither_text_nor_demotions() {
             assert_eq!(statistics.get(absent), 0, "{absent:?}");
         }
     });
+}
+
+#[test]
+fn files_of_a_stopped_build_are_the_modules_that_a_whole_build_counts() {
+    let count_modules = |view: ProgramView<'_, '_>| {
+        let statistics = count(view, &role_decision(view, &[]));
+        MODULE_STATISTICS
+            .map(|id| statistics.get(id))
+            .iter()
+            .sum::<u64>()
+    };
+    let files = [
+        (
+            "a.ts",
+            "import \"./b.js\";\nimport data from \"./c.json\";\nexport const a = data;\n",
+        ),
+        ("b.js", IMPORTED),
+        ("c.json", "{ \"one\": 1 }\n"),
+    ];
+    with_loaded_build(&files, &default_settings(), |_, loaded| {
+        let application = loaded.project(ProjectId::Application).view();
+        assert_eq!(count_modules(application), 3);
+        assert_eq!(count_module_files(application.loaded, true), 3);
+        let runtime = loaded.project(ProjectId::Runtime).view();
+        assert_eq!(count_modules(runtime), 0);
+        assert_eq!(count_module_files(runtime.loaded, true), 0);
+    });
+}
+
+#[test]
+fn package_file_that_the_program_cannot_check_is_left_out_of_a_stopped_build() {
+    const LOOSE_PACKAGE_JSON: &str = r#"{"name":"p","version":"1.0.0","type":"module","compilerOptions":{"strict":false},"exports":{"aot":"./x.aot.ts","default":"./x.js"}}"#;
+    let strict = r#"{ "compilerOptions": { "strict": true } }"#;
+    for (manifest, checked_with_program) in [(TYPED_PACKAGE_JSON, 2), (LOOSE_PACKAGE_JSON, 1)] {
+        let files = [
+            ("main.ts", "import \"p\";\n"),
+            ("tsconfig.json", strict),
+            ("node_modules/p/package.json", manifest),
+            ("node_modules/p/x.js", "export {};\n"),
+            ("node_modules/p/x.aot.ts", "export const a: number = 1;\n"),
+        ];
+        let aot = AotOptions {
+            dependency_type_errors: DependencyTypeErrors::Counted,
+            ..AotOptions::default()
+        };
+        with_loaded_build_and_options(&files, &default_settings(), aot, |_, loaded| {
+            let application = loaded.project(ProjectId::Application).loaded;
+            assert_eq!(count_module_files(application, false), 2);
+            assert_eq!(count_module_files(application, true), checked_with_program);
+        });
+    }
 }

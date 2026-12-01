@@ -1,7 +1,10 @@
 #[path = "../compile/paths.rs"]
 mod paths;
+#[path = "../compile/type_check.rs"]
+mod type_check;
 
 pub use self::paths::{EntryPointPaths, FolderPaths, FollowedName};
+pub use self::type_check::TypeCheck;
 use crate::engine::EngineResult;
 pub use crate::linked::bun_aot_compile as compile;
 use crate::module_list::ModuleList;
@@ -19,6 +22,7 @@ pub struct ProgramSummary {
 pub struct Compilation {
     pub engine: EngineResult,
     pub summary: ProgramSummary,
+    pub type_check: TypeCheck,
     pub starts_workers_from_unseen_code: bool,
     pub names_of_worker_files: Vec<EntryPointPaths>,
     pub names_followed: Vec<FollowedName>,
@@ -34,4 +38,5 @@ pub struct BuildFailed {
     pub stage: Stage,
     pub is_internal_error: bool,
     pub statistics: Statistics,
+    pub type_check: TypeCheck,
 }

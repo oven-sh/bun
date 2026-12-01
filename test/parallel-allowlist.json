@@ -1957,6 +1957,10 @@
     "aot/the-parent-of-a-restored-module.test.ts",
     "aot/the-children-after-a-delete-from-require-cache.test.ts",
     "aot/the-mocks-that-a-load-comes-to.test.ts",
-    "aot/many-mocks-whose-factories-import-their-importers.test.ts"
+    "aot/many-mocks-whose-factories-import-their-importers.test.ts",
+    "aot/a-factory-that-imports-what-a-run-time-name-imports.test.ts",
+    "aot/a-factory-that-imports-what-the-test-imports-twice.test.ts",
+    "aot/a-file-kept-above-a-mocked-data-file-is-named.test.ts",
+    "aot/an-import-by-name-waits-for-a-pending-factory.test.ts"
   ]
 }

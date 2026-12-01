@@ -8,6 +8,7 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes, X509Certificate } from
 import { once } from "node:events";
 import net from "node:net";
 import tls from "node:tls";
+import { untilRefused } from "../../_util/until-refused";
 
 // ---------------------------------------------------------------------------
 // Server helpers shared by every fault-injection test.
@@ -62,6 +63,7 @@ export async function closedPort(): Promise<number> {
   server.unref();
   server.close();
   for (const socket of [holder, peer]) heldPorts.push(socket.on("error", () => {}).unref());
+  await untilRefused(port);
   return port;
 }
 

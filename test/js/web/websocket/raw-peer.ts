@@ -7,6 +7,7 @@ import { once } from "node:events";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
+import { untilRefused } from "../../../_util/until-refused";
 
 export const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 export const KEY = "dGhlIHNhbXBsZSBub25jZQ==";
@@ -461,6 +462,7 @@ export async function closedPort(): Promise<number> {
   server.unref();
   server.close();
   for (const socket of [holder, peer]) heldPorts.push(socket.on("error", () => {}).unref());
+  await untilRefused(port);
   return port;
 }
 

@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
+import { untilRefused } from "../../_util/until-refused";
 
 declare module "bun" {
   namespace SQL {
@@ -1677,6 +1678,7 @@ describe("SQL adapter environment variable precedence", () => {
       const reserved = net.createServer().listen(0);
       await once(reserved, "listening");
       const { port } = reserved.address() as net.AddressInfo;
+      const hosts: string[] = [];
       for (const host of ["127.0.0.1", "::1"]) {
         const accepted = once(reserved, "connection");
         const holder = net.connect(port, host);
@@ -1684,9 +1686,11 @@ describe("SQL adapter environment variable precedence", () => {
         if (!connected) continue; // This machine has no IPv6.
         const [peer] = await accepted;
         for (const socket of [holder, peer]) heldPorts.push(socket.on("error", () => {}).unref());
+        hosts.push(host);
       }
       reserved.unref();
       reserved.close();
+      for (const host of hosts) await untilRefused(port, host);
       return port;
     }
 

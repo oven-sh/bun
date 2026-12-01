@@ -5189,6 +5189,42 @@ bool deferCompiledPatchToNextLoad(Zig::GlobalObject* globalObject, JSC::AOT::Mod
     return true;
 }
 
+// A mock of a hook that nothing has loaded, where the mock before it, which no test file has loaded, is registered again over the CommonJS file that a preload evaluated.
+static bool isWaitingMockOfHookOverFileOfPreload(Zig::GlobalObject* globalObject, JSModuleMock* registeredAgain, JSModuleMock* mockOfHook, const String& specifier)
+{
+    if (!registeredAgain->isFromPreload || !mockOfHook->isFromPreload || !registeredAgain->isOfVitest() || registeredAgain->coversFileOfPreload || registeredAgain->firstLoadTestFile || registeredAgain->state != JSModuleMock::State::Settled || mockOfHook->state != JSModuleMock::State::NotCalled || isInNodeModules(specifier))
+        return false;
+    auto file = Bun::compiledModuleForPath(specifier);
+    return file && !JSC::AOT::isESModule(*file) && !JSC::AOT::isDataFile(*file) && JSC::AOT::evaluatedBy(globalObject, *file) == JSC::AOT::LoadedBy::Preload;
+}
+
+// The end of the test file has registered the mock before this one again, and the load gets that.
+static bool endMockBehindRegisteredMock(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSC::AOT::ModuleID module)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String specifier = mock->specifier->tryGetValue().data;
+    auto* registered = registeredModuleMock(globalObject, specifier);
+    RETURN_IF_EXCEPTION(scope, true);
+    if (!registered || registered == mock)
+        return false;
+    bool waitsOverFileOfPreload = isWaitingMockOfHookOverFileOfPreload(globalObject, registered, mock, specifier);
+    RETURN_IF_EXCEPTION(scope, true);
+    if (!waitsOverFileOfPreload)
+        return false;
+    ModulesToEvict evict;
+    unmockModule(globalObject, mock, specifier, evict);
+    RETURN_IF_EXCEPTION(scope, true);
+    globalObject->onLoadPlugins.addModuleMock(vm, specifier, registered);
+    RETURN_IF_EXCEPTION(scope, true);
+    registered->isDetached = false;
+    LoadedModule inPlace;
+    inPlace.compiledModule = registered->unevaluatedCompiledModule ? JSC::AOT::ModuleID(*registered->unevaluatedCompiledModule) : module;
+    overrideLoadedModuleExports(globalObject, registered, inPlace);
+    RETURN_IF_EXCEPTION(scope, true);
+    return true;
+}
+
 bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -5202,6 +5238,10 @@ bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
     auto* mock = uncheckedDowncast<JSModuleMock>(waiting[index].second.get());
     waiting.removeAt(index);
     if (!mock)
+        return false;
+    bool endedBehindRegisteredMock = endMockBehindRegisteredMock(globalObject, mock, module);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (endedBehindRegisteredMock)
         return false;
     endWaitForTurn(globalObject, mock);
     // Release the turn that a fetch took for the mock unless a factory is running, as after every waitForTurn().

@@ -1971,7 +1971,7 @@ static size_t BrotliQuickParse(const Settings& given, const Memory& memory, cons
         } else {
             if (is_apart)
                 DropWhatLeftTheWindow(settings, input, at, length, state, scratch);
-            Walk(input.bytes + at, std::min(first, length), length, limit, at + 1 - kSpan, state, scratch, rounds);
+            Walk(input.bytes + at, std::min(first, length), length, limit, std::min<size_t>(at + 1 - kSpan, Reach(settings, input)), state, scratch, rounds);
         }
 
         size_t count = kFirstNode;

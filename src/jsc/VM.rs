@@ -30,7 +30,7 @@ unsafe extern "C" {
     safe fn JSC__VM__blockBytesAllocated(vm: &VM) -> usize;
 }
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque handle to a `JSC::VM`.
     pub struct VM;
 }

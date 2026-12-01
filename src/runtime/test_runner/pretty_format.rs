@@ -569,6 +569,7 @@ impl Tag {
             JSType::WeakSet | JSType::Set => Tag::Set,
             JSType::JSDate => Tag::JSON,
             JSType::JSPromise => Tag::Promise,
+            JSType::Object if value.is_compiled_generator() => Tag::JSON,
             JSType::Object
             | JSType::FinalObject
             | JSType::CompiledObject
@@ -2951,6 +2952,12 @@ impl Kind {
     }
 }
 
+type Each<'a> = &'a mut dyn FnMut(JSValue, JSValue) -> JsResult<()>;
+
+extern "C" fn call_each(each: &mut Each<'_>, first: JSValue, second: JSValue) -> bool {
+    each(first, second).is_ok()
+}
+
 fn for_each_sorted_property(
     global: &JSGlobalObject,
     object: JSValue,
@@ -2967,28 +2974,23 @@ fn for_each_property(
     format: SnapshotFormat,
     is_sorted: bool,
     max_width: u32,
-    each: &mut dyn FnMut(JSValue, JSValue) -> JsResult<()>,
+    mut each: Each<'_>,
 ) -> JsResult<()> {
-    type Each<'a> = &'a mut dyn FnMut(JSValue, JSValue) -> JsResult<()>;
     unsafe extern "C" {
-        safe fn SnapshotFormat__forEachProperty(
+        fn SnapshotFormat__forEachProperty(
             global: &JSGlobalObject,
             object: JSValue,
             is_for_vitest: bool,
             is_sorted: bool,
             max_width: u32,
             each: *mut c_void,
-            call: extern "C" fn(*mut c_void, JSValue, JSValue) -> bool,
+            call: extern "C" fn(&mut Each<'_>, JSValue, JSValue) -> bool,
         );
     }
-    extern "C" fn call(each: *mut c_void, key: JSValue, value: JSValue) -> bool {
-        // SAFETY: `each` is the `Each` below, which outlives the walk.
-        (unsafe { &mut *each.cast::<Each<'_>>() })(key, value).is_ok()
-    }
-    let mut each: Each<'_> = each;
-    jsc::host_fn::from_js_host_call_generic(global, || {
-        let is_for_vitest = format == SnapshotFormat::Vitest;
-        SnapshotFormat__forEachProperty(global, object, is_for_vitest, is_sorted, max_width, (&raw mut each).cast::<c_void>(), call)
+    let is_for_vitest = format == SnapshotFormat::Vitest;
+    // SAFETY: C++ calls `call_each` with `each`, one call at a time, and keeps neither.
+    jsc::host_fn::from_js_host_call_generic(global, || unsafe {
+        SnapshotFormat__forEachProperty(global, object, is_for_vitest, is_sorted, max_width, (&raw mut each).cast(), call_each)
     })
 }
 
@@ -3273,26 +3275,21 @@ fn for_each_of_collection(
     collection: JSValue,
     method: JSValue,
     max_width: u32,
-    each: &mut dyn FnMut(JSValue, JSValue) -> JsResult<()>,
+    mut each: Each<'_>,
 ) -> JsResult<bool> {
-    type Each<'a> = &'a mut dyn FnMut(JSValue, JSValue) -> JsResult<()>;
     unsafe extern "C" {
-        safe fn SnapshotFormat__forEachOfCollection(
+        fn SnapshotFormat__forEachOfCollection(
             global: &JSGlobalObject,
             collection: JSValue,
             method: JSValue,
             max_width: u32,
             each: *mut c_void,
-            call: extern "C" fn(*mut c_void, JSValue, JSValue) -> bool,
+            call: extern "C" fn(&mut Each<'_>, JSValue, JSValue) -> bool,
         ) -> bool;
     }
-    extern "C" fn call(each: *mut c_void, first: JSValue, second: JSValue) -> bool {
-        // SAFETY: `each` is the `Each` below, which outlives the walk.
-        (unsafe { &mut *each.cast::<Each<'_>>() })(first, second).is_ok()
-    }
-    let mut each: Each<'_> = each;
-    jsc::host_fn::from_js_host_call_generic(global, || {
-        SnapshotFormat__forEachOfCollection(global, collection, method, max_width, (&raw mut each).cast::<c_void>(), call)
+    // SAFETY: C++ calls `call_each` with `each`, one call at a time, and keeps neither.
+    jsc::host_fn::from_js_host_call_generic(global, || unsafe {
+        SnapshotFormat__forEachOfCollection(global, collection, method, max_width, (&raw mut each).cast(), call_each)
     })
 }
 

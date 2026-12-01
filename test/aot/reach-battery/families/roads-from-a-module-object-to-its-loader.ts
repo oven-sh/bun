@@ -216,6 +216,68 @@ console.log(load("./shelf.cjs") === first);
 `,
   },
   {
+    road: "process-handed-to-a-function",
+    loads: "x",
+    text: `function load(given) { return given.mainModule.require("./x.cjs"); }
+console.log(load(process));
+`,
+  },
+  {
+    road: "process-handed-to-a-function-that-catches",
+    loads: "x",
+    text: `function load(given) { try { return given.mainModule.require("./x.cjs"); } catch (error) { return "caught"; } }
+console.log(load(process));
+`,
+  },
+  {
+    road: "process-in-a-field",
+    loads: "x",
+    text: `class Holder { constructor(given) { this.given = given; } load() { return this.given.mainModule.require("./x.cjs"); } }
+console.log(new Holder(process).load());
+`,
+  },
+  {
+    road: "the-main-module-in-a-pattern",
+    loads: "x",
+    text: `function load({ mainModule }) { return mainModule.require("./x.cjs"); }
+console.log(load(process));
+`,
+  },
+  {
+    road: "process-or-another-object",
+    loads: "x",
+    text: `function load(given) { return given.mainModule.require("./x.cjs"); }
+console.log(load({ mainModule: { require: name => name } }), load(process));
+`,
+  },
+  {
+    road: "process-in-a-list",
+    loads: "x",
+    text: `console.log([process].map(given => given.mainModule.require("./x.cjs"))[0]);
+`,
+  },
+  {
+    road: "the-global-object-handed-to-a-function",
+    loads: "x",
+    text: `function load(given) { return given.process.mainModule.require("./x.cjs"); }
+console.log(load(globalThis));
+`,
+  },
+  {
+    road: "process-handed-to-a-function-that-binds",
+    loads: "x",
+    text: `function load(given) { return given.mainModule.require.bind(given.mainModule); }
+console.log(load(process)("./x.cjs"));
+`,
+  },
+  {
+    road: "process-handed-to-a-function-that-resolves",
+    loads: undefined,
+    text: `function resolve(given) { return given.mainModule.require.resolve("node:path"); }
+console.log(resolve(process));
+`,
+  },
+  {
     road: "the-species-handed-to-a-function",
     loads: undefined,
     text: `function lengthOf(Maker) { return Maker.from("hi").length; }

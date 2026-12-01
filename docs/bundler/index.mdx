@@ -1356,7 +1356,7 @@ Bun also writes the other files of your project that the types import:
 
 A file that describes a CommonJS module, such as one with `export =`, is written as `.d.cts`, unless it's an entry point or `format` is `"cjs"`. A side-effect import of a file that has no types, such as `import "./style.css"`, is left out.
 
-Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun compile --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
+Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun build --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
 
 - **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "asset"`.
 - **Keep `outdir` out of your `tsconfig.json`.** Add it to `exclude`, or `include` only your sources. Otherwise `bun check` and `tsc` see each global type that you publish twice.

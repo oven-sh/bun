@@ -139,11 +139,32 @@ pub(crate) fn arguments_before(command: &[u8]) -> Vec<&'static [u8]> {
 pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
     let args: Vec<&'static [u8]> = bun_core::argv().into_iter().collect();
     let is_command = |arg: &&[u8]| matches!(*arg, b"check" | b"lint" | b"fmt" | b"compile");
-    if !args.iter().any(is_command) {
+    let mut own = args.iter().take_while(|arg| **arg != b"--");
+    let has_library = own.any(|arg| *arg == b"--library");
+    if !has_library && !args.iter().any(is_command) {
         return None;
     }
-    let word = args.get(place_of_first_word(&args)?)?;
-    is_command(word).then_some(*word)
+    let (before, rest) = args.split_at(place_of_first_word(&args)?);
+    let word = rest.first()?;
+    // `bun --cwd <dir> build` runs a script.
+    let builds_library =
+        has_library && *word == b"build" && !before.iter().any(|arg| is_about_scripts(arg));
+    (is_command(word) || builds_library).then_some(*word)
+}
+
+/// Scripts of several packages, whatever this one has, or none.
+fn is_about_scripts(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"--workspaces" | b"--parallel" | b"--sequential" | b"--if-present"
+    ) || arg.starts_with(b"--filter")
+        || short_with_value(arg) == Some(b'F')
+}
+
+/// A flag of `bun run` that says whose scripts to run, among the arguments of this process.
+pub(crate) fn flag_about_scripts() -> Option<&'static [u8]> {
+    let mut args = bun_core::argv().into_iter().take_while(|arg| *arg != b"--");
+    args.find(|arg| is_about_scripts(arg))
 }
 
 /// Whether `arg` asks `bun <command>` about itself, so it isn't passed to the project's own `command`.
@@ -152,6 +173,7 @@ pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
 /// something to ESLint, oxlint, Prettier and others, and `bun lint -v` must not turn a failing script into exit code 0.
 /// `--doctor` and `--explain` are here because the migration guides send people to them who still have `"lint": "eslint ."`.
 /// `--no-script` is for tools that run these commands in projects they know nothing about.
+/// `bun compile --library` says to run `bun build --library`, and a script can ignore the flag and exit with code 0.
 fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
     let name = bun_core::strings::split_once_char(arg, b'=').map_or(arg, |it| it.0);
     match name {
@@ -175,7 +197,10 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
     };
     let (before, of_command) = args.split_at(at);
     // `bun --no-script lint`: the flags of these commands count before them too.
-    if before.iter().any(|arg| *arg == b"--no-script") {
+    let asks = |arg: &&[u8]| {
+        matches!(*arg, b"--no-script" | b"--library") && asks_the_command(command, arg)
+    };
+    if before.iter().any(asks) {
         return false;
     }
     let mut of_command = of_command.iter().take_while(|arg| **arg != b"--");
@@ -213,13 +238,7 @@ pub(crate) fn runs(command: &[u8]) -> Result<Runs, Unparsable> {
     let mut before = before.iter().copied();
     let mut given = None;
     while let Some(arg) = before.next() {
-        // These are about scripts: those of several packages, whatever this one has, or none.
-        if matches!(
-            arg,
-            b"--workspaces" | b"--parallel" | b"--sequential" | b"--if-present"
-        ) || arg.starts_with(b"--filter")
-            || short_with_value(arg) == Some(b'F')
-        {
+        if is_about_scripts(arg) {
             return Ok(Runs::Other);
         }
         let value = match arg.strip_prefix(b"--cwd") {

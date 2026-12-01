@@ -80,7 +80,7 @@ const packageJson = {
   main: "dist/index.js",
   types: "dist/index.d.ts",
   files: ["dist"],
-  scripts: { build: "bun compile --library" },
+  scripts: { build: "bun build --library" },
   workspaces: ["packages/*"],
   sideEffects: false,
   engines: { node: ">=18" },
@@ -102,7 +102,7 @@ const NO_TYPED_FILES_WITHOUT_ESM =
 const NO_TYPED_FILES_WITHOUT_BUNDLING =
   "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --no-bundle yet\n";
 
-describe.concurrent("bun compile --library", () => {
+describe.concurrent("bun build --library", () => {
   test("writes JavaScript, declaration files and a package.json into dist", async () => {
     using dir = tempDir("library", {
       ...sources,
@@ -111,7 +111,7 @@ describe.concurrent("bun compile --library", () => {
       "LICENSE": "MIT\n",
       "NOTES.md": "",
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const dist = join(String(dir), "dist");
@@ -165,7 +165,7 @@ describe.concurrent("bun compile --library", () => {
     using dir = tempDir("library-unnamed", { "My Shapes!/x": "" });
     const project = join(String(dir), "My Shapes!");
     for (const [path, text] of Object.entries(sources)) await Bun.write(join(project, path), text);
-    const built = await bun(project, "compile", "--library", "src/index.ts", "--outdir", "out");
+    const built = await bun(project, "build", "--library", "src/index.ts", "--outdir", "out");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(json(join(project, "out/package.json"))).toEqual({
@@ -188,7 +188,7 @@ describe.concurrent("bun compile --library", () => {
       "src/tools/index.ts": `export const tool: string = "hammer";\n`,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/extra.ts", "src/tools/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/extra.ts", "src/tools/index.ts");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const written = json(join(String(dir), "dist/package.json"));
@@ -235,7 +235,7 @@ describe.concurrent("bun compile --library", () => {
       }),
       "app/app.mjs": `import { where } from "shapes/where";\nimport { double } from "shapes/more";\nconsole.log(where, double(2));\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr.split("\n").filter(line => line !== "")).toEqual([
       `warn: dist/package.json has no "require" condition for ".", because this build doesn't write ./dist/index.cjs`,
       `warn: dist/package.json is missing 2 conditions for "./where" (the first is "worker" > "import"), because this build doesn't write ./lib/worker.mjs`,
@@ -267,7 +267,7 @@ describe.concurrent("bun compile --library", () => {
       ...sources,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: "./src/extra.ts" }),
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(json(join(String(dir), "dist/package.json")).exports).toEqual({
@@ -291,7 +291,7 @@ describe.concurrent("bun compile --library", () => {
       }),
       "app/app.mjs": `import { place } from "shapes";\nconsole.log(place);\n`,
     });
-    const built = await bun(String(dir), "compile", "--library", "--no-bundle");
+    const built = await bun(String(dir), "build", "--library", "--no-bundle");
     expect(built.stderr).toBe(NO_TYPED_FILES_WITHOUT_BUNDLING);
     expect(built.exitCode).toBe(0);
     expect(json(join(String(dir), "dist/package.json")).exports).toEqual({
@@ -319,7 +319,7 @@ describe.concurrent("bun compile --library", () => {
     });
     const built = await bun(
       String(dir),
-      "compile",
+      "build",
       "--library",
       "--no-bundle",
       "src/index.ts",
@@ -379,7 +379,7 @@ export function make(options: Options): string {
       "src/data.json": JSON.stringify({ name: "shapes" }),
       "src/style.css": "a { color: red }\n",
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     const dist = join(String(dir), "dist");
     expect(filesIn(dist)).toEqual([
@@ -425,7 +425,7 @@ export = value;
       "src/unused.d.ts": `export type Unused = number;
 `,
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(filesIn(join(String(dir), "dist"))).toEqual(["index.aot.ts", "index.d.ts", "index.js", "package.json"]);
   });
@@ -446,7 +446,7 @@ namespace twice {
 export = twice;
 `,
     });
-    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/index.ts");
     expect(built.stderr).toBe(NO_TYPED_FILES_WITHOUT_ESM);
     expect(built.exitCode).toBe(0);
     const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -462,7 +462,7 @@ export = twice;
       "src/old.js": `function install(exported) {\n  exported.old = 1;\n}\ninstall(module.exports);\n`,
       "src/old.d.ts": `export declare const old: number;\n`,
     });
-    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/old.js");
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/old.js");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "dist/old.js"), "utf8")).toEndWith(`\n0 && (exports.old = null);\n`);
   });
@@ -476,7 +476,7 @@ export = twice;
       "src/old.d.cts": `export declare const old: number;\n`,
       "src/types.ts": `export class OnlyAType {}\n`,
     });
-    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/index.ts");
     expect(built.stderr).not.toContain("error");
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toEndWith(`(module.exports = { old: null });\n`);
   });
@@ -487,7 +487,7 @@ export = twice;
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
       "src/old.js": `class Base {\n  static inherited() {}\n}\nclass Old extends Base {\n  static own() {}\n}\nmodule.exports = Old;\n`,
     });
-    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/old.js");
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/old.js");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "dist/old.js"), "utf8")).toEndWith(`\n0 && (exports.own = null);\n`);
   });
@@ -501,7 +501,7 @@ export = twice;
       "dist/b.d.ts": `export type B = 1;\n`,
       "dist/unrelated.d.ts": `export type C = 1;\n`,
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     const { files } = json(join(String(dir), "dist/package.json"));
     expect(files).toEqual(["a.d.ts", "b.d.ts", "index.aot.ts", "index.d.ts", "index.js"]);
@@ -514,12 +514,12 @@ export = twice;
       "src/index.ts": `export { shared } from "../shared/value";\n`,
       "shared/value.ts": `export const shared: number = 1;\n`,
     });
-    const refused = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const refused = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(refused.stderr).toBe(
       `error: cannot write a declaration file for ${join(String(dir), "shared/value.ts")} because it is outside the root directory ${join(String(dir), "src")}. Pass --root to change it\n`,
     );
     expect(refused.exitCode).toBe(1);
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--root", ".");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--root", ".");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(json(join(String(dir), "dist/package.json")).exports).toEqual({
@@ -1016,7 +1016,7 @@ export = twice;
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
       ...files,
     });
-    const built = await bun(String(dir), "compile", "--library", ...entryPoints);
+    const built = await bun(String(dir), "build", "--library", ...entryPoints);
     const stderr = built.stderr.replace(/^warn: .*\n/, "");
     expect({ stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     const dist = join(String(dir), "dist");
@@ -1039,7 +1039,7 @@ export = twice;
       [`${real}/image.d.ts`]: `export interface Image { src: string }\n`,
     });
     symlinkSync(join(String(dir), real), join(String(dir), "node_modules/images"), "junction");
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "dist/_.png.d.ts"), "utf8")).toBe(
       `export type Image = import("images/image.js").Image;\nexport {};\n`,
@@ -1054,7 +1054,7 @@ export = twice;
       "src/globals.d.ts": `declare const named: import("./named").Named;\n`,
       "src/named.ts": `export interface Named { a: number }\nexport const wrong: number = "";\n`,
     });
-    const refused = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const refused = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(refused.stderr.match(/^error: TS\d+/gm)).toEqual(["error: TS2322"]);
     expect(refused.exitCode).toBe(1);
   });
@@ -1084,7 +1084,7 @@ export = twice;
       "node_modules/dep/inner.js": `export const inner = "from dep/inner";\n`,
       "node_modules/dep/inner.d.ts": `export declare const inner: string;\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -1115,7 +1115,7 @@ export = twice;
       "node_modules/react/jsx-runtime.js": `export const jsx = () => null, jsxs = jsx, jsxDEV = jsx, Fragment = null;\n`,
       "node_modules/react/jsx-runtime.d.ts": `export declare function jsx(type: unknown, props: unknown): null;\nexport declare const jsxs: typeof jsx, jsxDEV: typeof jsx, Fragment: null;\nexport declare namespace JSX { type Element = null; interface IntrinsicElements { div: {} } }\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -1135,7 +1135,7 @@ export = twice;
         bin: { shapes: "./src/cli.ts", built: "dist/cli.js", other: "./bin/other.js" },
       }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/cli.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/cli.ts");
     expect(built.stderr).toBe(
       `warn: dist/package.json has no "other" bin, because ./bin/other.js is not an entry point\n`,
     );
@@ -1159,7 +1159,7 @@ export = twice;
         },
       }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built.stderr.split("\n").filter(line => line !== "")).toEqual([
       `warn: dist/package.json has no "./extra" export, because no entry point builds it`,
       `warn: dist/package.json has no "./style.css" export, because no entry point builds it`,
@@ -1174,7 +1174,7 @@ export = twice;
       ...sources,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
     });
-    expect(await bun(String(dir), "compile", "--library", "--outdir", ".")).toEqual({
+    expect(await bun(String(dir), "build", "--library", "--outdir", ".")).toEqual({
       stdout: "",
       stderr: `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${String(dir)}). Use a folder inside it, such as --outdir=dist\n`,
       exitCode: 1,
@@ -1201,7 +1201,7 @@ export = twice;
       "package.json": JSON.stringify({ name: "finds", version: "1.0.0", ...fields }),
       ...files,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(readFileSync(join(String(dir), `dist/${stem}.js`), "utf8")).toContain("const from = ");
@@ -1213,6 +1213,9 @@ export = twice;
 
   const outdirIsProject = (dir: string) =>
     `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${dir}). Use a folder inside it, such as --outdir=dist\n`;
+
+  const buildsOnePackage = (flag: string) =>
+    `error: --library builds one package, so it cannot be used with ${flag}. To run "build" scripts, use bun run\n`;
 
   test.each([
     [["--outdir", "."], outdirIsProject],
@@ -1226,7 +1229,11 @@ export = twice;
     [["--outfile", "out.js"], () => "error: --library writes a folder. Use --outdir instead of --outfile\n"],
     [["--compile"], () => "error: --library cannot be used with --compile\n"],
     [["--aot"], () => "error: --library cannot be used with --aot\n"],
+    [["--compile", "--aot"], () => "error: --library cannot be used with --compile\n"],
     [["--trim"], () => "error: --library cannot be used with --trim\n"],
+    [["--app"], () => "error: --library cannot be used with --app\n"],
+    [["--filter=a"], () => buildsOnePackage("--filter=a")],
+    [["--workspaces"], () => buildsOnePackage("--workspaces")],
     [["--format=iife"], () => "error: --library only supports --format=esm and --format=cjs\n"],
     [
       ["--target=bun-linux-x64"],
@@ -1234,7 +1241,7 @@ export = twice;
     ],
   ])("%j is refused", async (flags, stderr) => {
     using dir = tempDir("library-refused", { ...sources, "package.json": JSON.stringify(packageJson) });
-    expect(await bun(String(dir), "compile", "--library", "src/index.ts", ...flags)).toEqual({
+    expect(await bun(String(dir), "build", "--library", "src/index.ts", ...flags)).toEqual({
       stdout: "",
       stderr: stderr(String(dir)),
       exitCode: 1,
@@ -1242,15 +1249,125 @@ export = twice;
     expect(json(join(String(dir), "package.json"))).toEqual(packageJson);
   });
 
-  test("is the command in a project that has a compile script", async () => {
-    using dir = tempDir("library-script", {
-      ...sources,
-      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", scripts: { compile: "echo the script" } }),
+  test.each([
+    ["self", ".", () => outdirIsProject("<dir>/self")],
+    [
+      "out",
+      "src",
+      () =>
+        "error: the entry point src/index.ts is inside --outdir, where it would be overwritten. Choose another --outdir\n",
+    ],
+  ])("--outdir %s that links to %s is refused", async (outdir, target, stderr) => {
+    const files = { ...sources, "package.json": JSON.stringify(packageJson) };
+    using dir = tempDir("library-outdir-link", files);
+    symlinkSync(join(String(dir), target), join(String(dir), outdir), "junction");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--outdir", outdir);
+    expect(built.stderr.replaceAll(String(dir), "<dir>").replaceAll("\\", "/")).toBe(stderr());
+    expect(built.exitCode).toBe(1);
+    expect(json(join(String(dir), "package.json"))).toEqual(packageJson);
+    expect(readdirSync(join(String(dir), "src")).sort()).toEqual(["area.ts", "extra.ts", "index.ts"]);
+  });
+
+  describe("in a workspace whose packages have a build script", () => {
+    const workspace = {
+      "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+      "index.ts": `export const root: number = 1;\n`,
+      "packages/one/package.json": JSON.stringify({
+        name: "one",
+        version: "1.0.0",
+        scripts: { build: "echo scripted" },
+      }),
+      "packages/one/index.ts": `export const one: number = 1;\n`,
+    };
+
+    test.each([
+      [["--cwd", "packages/one", "build", "--library"]],
+      [["--cwd=packages/one", "build", "--library"]],
+      [["--library", "--cwd", "packages/one", "build"]],
+      [["build", "--cwd", "packages/one", "--library"]],
+    ])("%j builds the package", async args => {
+      using dir = tempDir("library-cwd", workspace);
+      const built = await bun(String(dir), ...args);
+      expect(built.stdout).not.toContain("scripted");
+      expect(built.exitCode).toBe(0);
+      expect(json(join(String(dir), "packages/one/dist/package.json")).name).toBe("one");
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
-    expect(built.stdout).not.toContain("the script");
-    expect(built.exitCode).toBe(0);
-    expect(existsSync(join(String(dir), "dist/package.json"))).toBe(true);
+
+    test.each([
+      [["--cwd", "packages/one", "build"]],
+      [["--cwd", "packages/one", "build", "--", "--library"]],
+      [["--cwd=packages/one", "run", "build", "--library"]],
+      [["--filter", "one", "build", "--library"]],
+      [["-F", "one", "build", "--library"]],
+    ])("%j runs the script", async args => {
+      using dir = tempDir("library-script", workspace);
+      const ran = await bun(String(dir), ...args);
+      expect(ran.stdout).toContain("scripted");
+      expect(ran.exitCode).toBe(0);
+      expect(filesIn(String(dir))).toEqual(Object.keys(workspace).sort());
+    });
+
+    test.each(["--filter=one", "--workspaces"])("%s before build is refused", async flag => {
+      using dir = tempDir("library-filter", workspace);
+      expect(await bun(String(dir), flag, "build", "--library")).toEqual({
+        stdout: "",
+        stderr: buildsOnePackage(flag),
+        exitCode: 1,
+      });
+    });
+  });
+
+  test.each([
+    [["build", "--library"], {}],
+    [["build", "--library", "src/index.ts"], {}],
+    [["build", "--library", "src/index.ts", "--no-aot"], {}],
+    [["build", "--library", "src/index.ts"], { compile: "echo the script" }],
+    [["--library", "compile", "src/index.ts"], { compile: "echo the script" }],
+  ])("%j with the scripts %j says to run bun build", async (args, scripts) => {
+    const files = { ...sources, "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", scripts }) };
+    using dir = tempDir("library-compile", files);
+    expect(await bun(String(dir), ...args)).toEqual({
+      stdout: "",
+      stderr: "error: bun compile builds an executable. To build a package, run bun build --library\n",
+      exitCode: 1,
+    });
+    expect(filesIn(String(dir))).toEqual(Object.keys(files).sort());
+  });
+
+  test("a project without an entry point gets the usage of bun build", async () => {
+    using dir = tempDir("library-no-entry-point", { "package.json": JSON.stringify({ name: "empty" }) });
+    const built = await bun(String(dir), "build", "--library");
+    expect(built.stderr.replaceAll(String(dir), "<dir>")).toMatchInlineSnapshot(`
+      "error: No entry point. There is no "exports", "module" or "main" in package.json that is a source file, and no index.ts, index.tsx, index.mts or index.js in <dir> or in its src folder
+
+      Usage:
+        $ bun build --library <entrypoint> [...flags]
+
+      To see full documentation:
+        $ bun build --help
+      "
+    `);
+    expect(built.exitCode).toBe(1);
+  });
+
+  test("is not in the help of bun compile", async () => {
+    using dir = tempDir("library-help-compile", {});
+    const { stdout, exitCode } = await bun(String(dir), "compile", "--help");
+    expect(stdout).toContain("--no-aot");
+    expect(stdout).not.toContain("--library");
+    expect(exitCode).toBe(0);
+  });
+
+  test("is in the help of bun build", async () => {
+    using dir = tempDir("library-help", {});
+    const { stdout, exitCode } = await bun(String(dir), "build", "--help");
+    expect(stdout.split("\n").filter(line => line.includes("--library"))).toMatchInlineSnapshot(`
+      [
+        "      --library                                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: "dist")",
+        "  bun build --library ./src/index.ts",
+      ]
+    `);
+    expect(exitCode).toBe(0);
   });
 
   test("a type error fails the build", async () => {
@@ -1258,7 +1375,7 @@ export = twice;
       "tsconfig.json": tsconfig,
       "index.ts": `export const count: number = "one";\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toContain("TS2322");
     expect(built.exitCode).toBe(1);
     expect(existsSync(join(String(dir), "dist"))).toBe(false);
@@ -1269,14 +1386,14 @@ export = twice;
       "tsconfig.json": tsconfig,
       "index.ts": `export const Shape = class {\n  private size = 1;\n};\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toContain("TS4094");
     expect(built.exitCode).toBe(1);
     expect(existsSync(join(String(dir), "dist"))).toBe(false);
   });
 });
 
-describe.concurrent("the .aot.ts file that bun compile --library writes", () => {
+describe.concurrent("the .aot.ts file that bun build --library writes", () => {
   const library = (files: Record<string, string>) => ({
     "tsconfig.json": tsconfig,
     "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
@@ -1286,7 +1403,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
 
   test("is the bundle with the types of its sources", async () => {
     using dir = tempDir("library-typed-file", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(built.stdout).toMatch(/index\.aot\.ts .*\(aot source\)/);
     const typed = typedFile(dir);
@@ -1338,7 +1455,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
       ...library(sources),
       "tsconfig.json": JSON.stringify({ compilerOptions: { moduleResolution: "bundler", types: [], ...stated } }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/extra.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/extra.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(json(join(String(dir), "dist/package.json")).compilerOptions).toEqual(written);
     expect(filesIn(join(String(dir), "dist")).filter(path => path.includes("tsconfig"))).toEqual([]);
@@ -1354,7 +1471,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
 }
 `,
     });
-    const built = await bun(join(String(dir), "packages/links"), "compile", "--library", "src/index.ts");
+    const built = await bun(join(String(dir), "packages/links"), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(json(join(String(dir), "packages/links/dist/package.json")).compilerOptions).toEqual({ strict: true });
     expect(filesIn(join(String(dir), "packages/links/dist"))).toContain("index.aot.ts");
@@ -1362,7 +1479,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
 
   test("keeps the source maps that the build asks for", async () => {
     using dir = tempDir("library-typed-file-maps", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--sourcemap=external");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--sourcemap=external");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(filesIn(join(String(dir), "dist"))).toContain("index.js.map");
     expect(filesIn(join(String(dir), "dist"))).toContain("index.aot.ts");
@@ -1384,7 +1501,7 @@ export function read(keyed: Keyed): string {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain("const written: unique symbol = Symbol();");
     expect(typedFile(dir)).toContain('const inferred = Symbol("inferred");');
@@ -1402,7 +1519,7 @@ export function same(value: typeof kind): "circle" {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain('const kind = "circle";');
     expect(typedFile(dir)).toContain("const sides = 0;");
@@ -1423,7 +1540,7 @@ export function pick(names: string[], most = few): string {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain('const none = "none";');
     expect(typedFile(dir)).toContain("let found = none;");
@@ -1444,7 +1561,7 @@ export function counts(): Counts {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain("new Map<string, number[]> as Counts");
   });
@@ -1457,7 +1574,7 @@ export function counts(): Counts {
         "src/cli.ts": `declare const console: { log(...values: unknown[]): void };\nconsole.log("cli");\n`,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/cli.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/cli.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(filesIn(join(String(dir), "dist"))).toContain("cli.aot.ts");
   });
@@ -1515,7 +1632,7 @@ export function warn(text: string): void {
 
   test("removes dead statements from the bundle and the .aot.ts file", async () => {
     using dir = tempDir("library-typed-file-dead", library(development));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--define", "__DEV__=false");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--define", "__DEV__=false");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toBe(`// src/index.ts
 function greet(name, times) {
@@ -1593,7 +1710,7 @@ export const left: number = __LEFT__;
       }),
     );
     const flags = ["--define", "__DEV__=false", "--define", '__MODE__="fast"'];
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", ...flags);
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", ...flags);
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir).match(/^declare .*$/gm)).toEqual([
       'declare const __MODE__: "fast" | "slow";',
@@ -1651,7 +1768,7 @@ export function literal(which: "plain" | "loud"): { done: true } {
     "%s %s keeps the .aot.ts file",
     async (...flags) => {
       using dir = tempDir("library-typed-file-minified", library(rewritten));
-      const built = await bun(String(dir), "compile", "--library", "src/index.ts", ...flags.filter(Boolean));
+      const built = await bun(String(dir), "build", "--library", "src/index.ts", ...flags.filter(Boolean));
       expect(built).toMatchObject({ stderr: "", exitCode: 0 });
       expect(filesIn(join(String(dir), "dist"))).toContain("index.aot.ts");
       const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -1677,7 +1794,7 @@ export function second(): string {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--minify-whitespace");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--minify-whitespace");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toBe(
       'function first(){const wrong="one";return wrong}function second(){return"two"}export{first,second};\n',
@@ -1697,7 +1814,7 @@ export{first,second};
     ["--no-bundle", "--no-bundle"],
   ])("%s: a warning, and a package without it", async (flag, named) => {
     using dir = tempDir("library-typed-file-skipped", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", flag);
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", flag);
     expect(built.stderr).toBe(
       `warn: the .aot.ts files that --aot compiles a package from are left out: they do not support ${named} yet\n`,
     );
@@ -1708,7 +1825,7 @@ export{first,second};
 
   test("--splitting: an .aot.ts file imports the .aot.ts file of each chunk that its JavaScript imports", async () => {
     using dir = tempDir("library-typed-file-chunks", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/extra.ts", "--splitting");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/extra.ts", "--splitting");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     const dist = join(String(dir), "dist");
     const typedName = (path: string) => path.replace(/\.js$/, ".aot.ts");
@@ -1758,7 +1875,7 @@ export function one(): number {
 `,
         }),
       );
-      const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/make.ts", "--splitting");
+      const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/make.ts", "--splitting");
       expect(built.stderr).toMatch(
         /^warn: the \.aot\.ts files that --aot compiles a package from are left out: they have type errors, the first at index\.aot\.ts:\d+:\d+: TS2345: Argument of type 'Token' is not assignable to parameter of type 'Token'\.\n$/,
       );
@@ -1769,11 +1886,11 @@ export function one(): number {
   );
 });
 
-describe.concurrent("a package built with bun compile --library", () => {
+describe.concurrent("a package built with bun build --library", () => {
   async function install(dir: string) {
     const built = await bun(
       join(dir, "library"),
-      "compile",
+      "build",
       "--library",
       "src/index.ts",
       "src/extra.ts",

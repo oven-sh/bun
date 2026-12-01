@@ -324,7 +324,9 @@ pub fn parse(
             let ring = links.ring.spare_capacity_mut();
             let mask = (1u32 << ring.len().checked_sub(8)?.checked_ilog2()?.min(15)) - 1;
             // The kernel writes garbage behind the last.
-            let most = mask.checked_sub(8).filter(|&it| it as usize >= hashed.len())?;
+            let most = mask
+                .checked_sub(8)
+                .filter(|&it| it as usize >= hashed.len())?;
             let again = links
                 .end
                 .wrapping_sub(batch.stamp.wrapping_add(hashed.start));

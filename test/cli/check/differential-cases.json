@@ -18905,5 +18905,13 @@
       "m1.ts": "import { compose, d0 } from \"./m0\";\nexport const h1 = {\n  get g() {\n    return compose((x: number) => d0(1), y => {\n      async function* helper() { yield { then() {} }; return d0(1); }\n      const q: never = helper();\n      return [helper()];\n    });\n  },\n};\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
+  },
+  "callee-of-an-initializer-in-a-loop-is-checked-with-its-quick-type": {
+    "files": {
+      "a.ts": "declare const n: number; declare const c: boolean;\ndeclare function nx<T>(x: T): T;\nexport function callee() {\n  let b: string | number = \"s\";\n  let d;\n  for (let i = 0; i < n; i++) {\n    if (c) { }\n    while (i) {\n      d = b.go();\n    }\n    var t2 = d.next();\n    if (c) b = t2;\n  }\n}\nexport function argument() {\n  let b: string | number = \"s\";\n  let d;\n  for (let i = 0; i < n; i++) {\n    if (c) { }\n    while (i) {\n      d = b.go();\n    }\n    var t3 = nx(d);\n    if (c) b = t3;\n  }\n}\n",
+      "b.ts": "declare const anyv: any;\ndeclare function h(p: any[]): string | number;\ndeclare function g<T>(p: T): string | number;\nexport function f() {\n  let a;\n  let b: string | number = \"s\";\n  let d = [];\n  for (;;) {\n    d = anyv([...d].map(v => a));\n    b = 1;\n    d = ((p) => b)(d);\n    if (a === d) break;\n  }\n}\n",
+      "c.ts": "declare const anyv: any;\nexport function f() {\n  let a;\n  let d = [];\n  for (;;) {\n    d = anyv[[...d].map(v => a).length];\n    d = ((p) => 1)(d);\n    if (a === d) break;\n  }\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
   }
 }

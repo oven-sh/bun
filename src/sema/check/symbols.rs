@@ -2997,13 +2997,15 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some(pushed_at) = loop_pushed_at {
                 self.taint_from(pushed_at);
             }
+            // The quick type checks the callee. That's the first visit of `check_callee_in_flow_loop`.
+            let before = self.before_check_in_flow_loop();
             // Nothing keeps the type of the callee. The check of the call checks it again.
             let quick = if self.flow_type_cache.depth == usize::MAX {
                 self.outside_flow_loops(|c| c.quick_type_of_expr(file, e))
             } else {
                 self.quick_type_of_expr(file, e)
             };
-            self.check_callee_in_flow_loop(file, e);
+            self.check_callee_in_flow_loop(file, e, before);
             self.quick_initializers.pop();
             let _ = self.leave(Query::Expr(file, e));
             let checked_inside = (self.initializers_checked_inside.iter())
@@ -3062,19 +3064,28 @@ impl<'p, 's> Checker<'p, 's> {
         ty
     }
 
-    /// `getQuickTypeOfExpression` checks the callee of `e`.
-    fn check_callee_in_flow_loop(&mut self, file: FileId, e: ExprId) {
+    /// `getQuickTypeOfExpression` checks the callee of `e`. The argument is from before the quick type.
+    fn check_callee_in_flow_loop(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        [check, outer_check]: [Option<CheckInFlowLoop>; 2],
+    ) {
         let hir = self.hir(file);
-        match hir[e].kind {
-            ExprKind::Await(awaited) => self.check_callee_in_flow_loop(file, awaited),
-            ExprKind::Call(call) | ExprKind::New(call)
-                if !matches!(hir[hir[call].callee].kind, ExprKind::Super) =>
-            {
-                let before = self.before_check_in_flow_loop();
-                self.check_expression_in_flow_loop(file, hir[call].callee, before);
+        let callee = match hir[e].kind {
+            ExprKind::Await(awaited) => {
+                return self.check_callee_in_flow_loop(file, awaited, [check, outer_check]);
             }
-            _ => {}
-        }
+            ExprKind::Call(call) | ExprKind::New(call) => hir[call].callee,
+            _ => ExprId::NONE,
+        };
+        // `checkExpression` of a function expression does nothing the second time (`NodeCheckFlagsContextChecked`). The
+        // walk would check its signature, and ask for the parameters of a function that's called where it's written.
+        let is_visited =
+            callee.is_some() && !matches!(hir[callee].kind, ExprKind::Super | ExprKind::Fn(_));
+        // Without a check, only the check outside is put back.
+        let check = check.filter(|_| is_visited);
+        self.check_expression_in_flow_loop(file, callee, [check, outer_check]);
     }
 
     /// Call before `type_of_expr(e)`. Returns the arguments for `check_expression_in_flow_loop`, which visits `e` a

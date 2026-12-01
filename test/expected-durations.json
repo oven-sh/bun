@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-test-run-of-many-files-looks-for-the-bodies-of-its-test-files-once.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/a-callback-that-compares-doubles-with-a-captured-number-costs-the-same-for-any-range.test.ts": {
     "default": 900,
     "asan": 3600

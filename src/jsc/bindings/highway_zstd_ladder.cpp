@@ -83,7 +83,7 @@ enum Parser { kBrief,
     kOptimalOfThree };
 
 constexpr size_t kChunk = 2048, kBehind = 320, kAhead = 320, kSpan = kBehind + kChunk + kAhead;
-constexpr uint32_t kFraction = 4, kTagBits = 11, kNever = 1u << 30;
+constexpr uint32_t kFraction = 4, kTagBits = 11, kNever = 1u << 30, kDearest = kNever / 4 * 3;
 constexpr size_t kNear = 18, kLongest = 255;
 // Of the exponents of floats.
 constexpr size_t kBias = 127;
@@ -658,6 +658,10 @@ static HWY_NOINLINE size_t Pick(const Chunk& c, uint32_t reach, uint32_t spacing
         seeds += Append(BitsOf<int, 8>(is_valid & ~is_old) & exist, w.graph.seeds + seeds, As<U32x8>(lane ^ is_special), w.graph.distances + seeds, distance);
         climbers += Append(BitsOf<int, 8>((is_valid | all) & (As<I32x8>(mark) > least)) & exist, w.graph.climbers + climbers, mark, w.graph.below + climbers, distance);
     };
+    if (kIsFirst)
+        Store(w.levels + count, uint64_t { 0 });
+    else
+        Store(w.graph.climbers + count, U32x8(0)), Store(w.graph.below + count, U32x8(0)), Store(w.entries + count, U32x8(0));
     size_t i = 0;
     for (; i + 8 <= count; i += 8)
         pick(i, 0xFF);
@@ -852,7 +856,7 @@ struct Walk {
         const I32x4 is_anew = more > anew + w.graph.prices.leeway[literals];
         literal_state = (is_anew ? match_state : literal_state) + I32x4 { 1, 0, 0, 0 };
         at++;
-        Arrive(w, by_match, (is_anew ? anew : more) + w.graph.prices.literal[literal]);
+        Arrive(w, by_match, Min<I32x4>((is_anew ? anew : more) + w.graph.prices.literal[literal], kDearest));
     }
 };
 
@@ -922,7 +926,7 @@ static HWY_NOINLINE Match Linger(const Chunk& c, Walk& walk, uint32_t hits, size
             uint32_t* arrivals = w.graph.arrivals + at;
             arrivals[1] = walk.in_one[0], arrivals[2] = walk.in_two[0];
             Store(arrivals + 3, walk.low), Store(arrivals + 11, walk.high);
-            if (arrivals += skipped; *arrivals < kNever) {
+            if (arrivals += skipped; *arrivals < kDearest) {
                 walk.at += skipped;
                 walk.in_one = arrivals[1], walk.in_two = arrivals[2];
                 walk.low = Load<U32x8>(arrivals + 3), walk.high = Load<U32x8>(arrivals + 11);
@@ -1348,7 +1352,7 @@ static HWY_NOINLINE void DeriveRoughly(const Request& r, Links& l, size_t at)
         const int64_t count = counts.literal_lens[code] + 1, price = bits.literal_lens[code] + 256 * kLiteralBits[code];
         n += count, x += count * len, y += count * price, xx += count * len * len, xy += count * len * price;
     }
-    const int32_t slope = std::max<int64_t>(n * xy - x * y, 0) / (n * xx - x * x), base = (y - slope * x) / n;
+    const int32_t slope = std::max<int64_t>(n * xy - x * y, 0) / std::max<int64_t>(n * xx - x * x, 1), base = (y - slope * x) / n;
     // In 1/16 of a bit
     l.literal = std::clamp((static_cast<int32_t>(std::max(sum / total, LiteralBitsMin(r))) + slope) / 16, 16, 160);
     // The average says little if one is much cheaper.

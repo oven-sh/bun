@@ -2,7 +2,7 @@
 //
 //   bun mutate.ts <program> <regex for functions> [--source <regex>] [--per-line n] [--jobs n] [--only <file>] [--sample n] -- <command>
 import { $ } from "bun";
-import { closeSync, copyFileSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { closeSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -111,12 +111,16 @@ for (const { start, size, name: symbol } of symbols) {
     else if (instruction && line[0] === " ")
       code.push({ at: parseInt(instruction[1], 16), name: instruction[2], operands: instruction[3].trim(), source });
   }
+  // All of a block of assembly has the same line.
+  const isBlock = (first: number) =>
+    code.slice(first, first + 24).filter(it => it.source === code[first].source).length === 24;
+  const blocks = new Set(code.filter((_, index) => isBlock(index)).map(it => it.source));
   code.forEach(({ at, name, operands, source }, index) => {
     if (!new RegExp(values.source).test(source) || (only && !only.has(at))) return;
     const len = (code[index + 1]?.at ?? start + size) - at;
     const bytes = [...original.subarray(at - address + offset, at - address + offset + len)];
     for (const [kind, replacement] of (isArm64 ? changeArm64 : changeX64)(bytes, name, operands)) {
-      const key = `${symbol} ${source} ${kind}`;
+      const key = `${symbol} ${blocks.has(source) ? at : source} ${kind}`;
       counts.set(key, (counts.get(key) ?? 0) + 1);
       if (counts.get(key)! > Number(values["per-line"])) continue;
       const title = `${at.toString(16)}\t${kind}\t${name} ${operands}\t${source}\t${symbol.slice(0, 80)}`;
@@ -126,10 +130,10 @@ for (const { start, size, name: symbol } of symbols) {
 }
 
 async function run(path: string, timeout: number) {
-  const cmd = command.map(it => it.replaceAll("{}", path));
+  const cmd = ["setsid", ...command.map(it => it.replaceAll("{}", path))];
   await using child = Bun.spawn({ cmd, stdout: "pipe", stderr: "ignore", timeout, killSignal: "SIGKILL" });
   // What it has started keeps the pipe open.
-  const exited = child.exited.finally(() => $`pkill -KILL -f ^${path}`.nothrow());
+  const exited = child.exited.finally(() => $`pkill -KILL -g ${child.pid}`.nothrow());
   const [output, exitCode] = await Promise.all([child.stdout.bytes(), exited]);
   return { exitCode, isLate: child.signalCode === "SIGKILL", hash: Bun.hash(output) };
 }
@@ -141,16 +145,26 @@ function write(path: string, at: number, bytes: Uint8Array) {
   } catch {
     // A process that was killed may not be gone yet.
     rmSync(path);
-    copyFileSync(program, path);
+    writeFileSync(path, original, { mode: 0o755 });
     file = openSync(path, "r+");
   }
   writeSync(file, bytes, 0, bytes.length, at);
   closeSync(file);
 }
 
+const copy = (job: number) => {
+  const path = `${program}.${process.pid}-${job}.mutant`;
+  writeFileSync(path, original, { mode: 0o755 });
+  return path;
+};
+const paths = Array.from({ length: Number(values.jobs) }, (_, job) => copy(job));
+process.on("exit", () => paths.forEach(it => rmSync(it)));
+
+const expected = await run(paths[0], 3_600_000);
 const started = performance.now();
-const expected = await run(program, 3_600_000);
-if (expected.exitCode !== 0) throw new Error("The command fails without a change");
+const again = await run(paths.at(-1)!, 3_600_000);
+if (expected.exitCode || again.exitCode) throw new Error("The command fails without a change");
+if (expected.hash !== again.hash) throw new Error("The output differs without a change");
 const timeout = Math.ceil(5 * (performance.now() - started) + 2000);
 console.error(`${mutants.length} mutants of ${symbols.length} functions`);
 
@@ -158,9 +172,7 @@ const totals = { fails: 0, hangs: 0, differs: 0, survives: 0 };
 const step = Math.max(1, mutants.length / Number(values.sample));
 const queue = mutants.filter((_, index) => index % step < 1).values();
 await Promise.all(
-  Array.from({ length: Number(values.jobs) }, async (_, job) => {
-    const path = `${program}.${process.pid}-${job}.mutant`;
-    copyFileSync(program, path);
+  paths.map(async path => {
     for (const { at, bytes, title } of queue) {
       write(path, at, Uint8Array.from(bytes));
       const { exitCode, isLate, hash } = await run(path, timeout);
@@ -169,7 +181,6 @@ await Promise.all(
       totals[outcome]++;
       console.log(`${title}\t${outcome}`);
     }
-    rmSync(path);
   }),
 );
 console.error(totals);

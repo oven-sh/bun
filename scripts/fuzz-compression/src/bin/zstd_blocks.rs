@@ -261,7 +261,9 @@ fn run(mut choices: Choices<'_>) {
         let written = out.written();
         drop(out);
         if result == Err(Error::DstSizeTooSmall) && room.len() < enough {
-            return;
+            content.truncate(start);
+            frame.extend([1, 0, 0]);
+            break;
         }
         result.unwrap();
         assert!(written <= bytes.len() + 3 * pieces.max(1));

@@ -66,7 +66,7 @@ const partsOf = (has: (part: string) => boolean): Record<string, Part> => ({
   },
   lto: { clang: ["-flto=thin", "-fno-split-lto-unit"], rustc: ["-Clinker-plugin-lto", "-Ccodegen-units=1"] },
   arm64: {},
-  m1: { clang: ["-march=armv8.4-a+crypto+sha3+fp16", "-mtune=apple-m1"] },
+  m1: {},
   roundtrip: { rustc: ["--cfg=round_trips"], patches: patches.roundtrip },
   asm: { rustc: ["--cfg=counted_assembly"], patches: patches.asm },
   gaps: { patches: patches.gaps },
@@ -133,14 +133,27 @@ async function build(mode: string, targets: string[]) {
   const has = (part: string) => mode.split("-").includes(part);
   const parts = mode.split("-").map(it => partsOf(has)[it]);
   if (parts.includes(undefined!)) throw new Error(`The parts of a mode are ${Object.keys(partsOf(has)).join(", ")}`);
+  if (has("plain") && (has("cmp") || (has("race") && !has("asan")))) throw new Error("plain has no hooks for that");
+  if (has("gaps") && !has("asan") && !has("msan")) throw new Error("gaps needs asan or msan");
+  if (has("m1") && !has("arm64")) throw new Error("m1 needs arm64");
   const flags = <K extends keyof Part>(key: K) => parts.flatMap(it => (it[key] ?? []) as never) as NonNullable<Part[K]>;
   const [isArm64, isGuided, isChecked] = [has("arm64"), !has("plain"), !has("plain") && !has("release")];
   const triple = isArm64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
-  const cpu = isArm64 ? ["--target=aarch64-linux-gnu", "-march=armv8-a+crc"] : ["-march=nehalem"];
+  const [forClang, forRust] = has("m1")
+    ? ["-mcpu=apple-m1", "-Ctarget-cpu=apple-m1"]
+    : isArm64
+      ? ["-march=armv8-a+crc", "-Ctarget-feature=+crc"]
+      : ["-march=nehalem", "-Ctarget-cpu=nehalem"];
+  const cpu = [`--target=${triple}`, forClang];
+  const [darwin, lto] = [has("m1"), has("lto")];
+  const config = { linux: !darwin, darwin, x64: !isArm64, arm64: isArm64, release: true, lto, rustLto: lto } as Config;
   if (!existsSync(join(libraries, triple))) throw new Error("Run libraries.ts first");
 
   const [built, tree] = [join(out, mode), join(out, mode, "tree")];
-  const copies = new Map(scan(`${here}/src/bin/*.rs`).map(it => [it, read(it)]));
+  // What was a copy stays one: Cargo would take the original for older than what it has built.
+  const old = existsSync(tree) ? (await $`find . -type f -printf '%P\n'`.cwd(tree).text()).match(/.+/g)! : [];
+  const copied = [...scan(`${here}/src/bin/*.rs`), ...old.filter(it => existsSync(join(root, it)))];
+  const copies = new Map(copied.map(it => [it, read(it)]));
   overlay(tree, patched(new Set(flags("patches")), copies.set(`${here}/Cargo.lock`, read("Cargo.lock"))));
 
   const clangFlags = [
@@ -163,7 +176,7 @@ async function build(mode: string, targets: string[]) {
   const headers = read("src/jsc/bindings/highway_dispatch.h") + read("scripts/build/deps/highway.ts");
   const objects = await Promise.all(
     sources.map(async source => {
-      const all = [...clangFlags, ...extraFlagsFor({ linux: true, x64: !isArm64, arm64: isArm64 } as Config, source)];
+      const all = [...clangFlags, ...extraFlagsFor(config, source)];
       // Another name also makes Cargo link again.
       const hash = Bun.hash(all + headers + readFileSync(join(tree, source), "utf8")).toString(36);
       const object = join(built, `${basename(source)}.${hash}.o`);
@@ -173,11 +186,13 @@ async function build(mode: string, targets: string[]) {
   );
   for (const it of scan("*.o", built)) if (!objects.includes(join(built, it))) rmSync(join(built, it));
 
+  const archives = scan(`${triple}/*.a`, libraries).map(it => readFileSync(join(libraries, it)));
   const link = [
     ...objects,
     ...cpu,
     ...flags("link"),
     `-L${join(libraries, triple)}`,
+    `-Wl,--defsym=fuzz_libraries=${Bun.hash(Buffer.concat(archives))}`,
     isArm64 ? "-lFuzzer" : "-fsanitize=fuzzer",
     ..."-lz -lzstd -lbrotli -lstdc++ -fuse-ld=lld -Wl,--gc-sections".split(" "),
   ];
@@ -189,7 +204,7 @@ async function build(mode: string, targets: string[]) {
     ...flags("llvm").map(it => `-Cllvm-args=${it}`),
   ];
   const rustFlags = [
-    isArm64 ? "-Ctarget-feature=+crc" : "-Ctarget-cpu=nehalem",
+    forRust,
     ..."-Zub-checks=no -Zexternal-clangrt -Cforce-frame-pointers=yes -Clinker=clang++ -Cdefault-linker-libraries".split(
       " ",
     ),
@@ -208,7 +223,7 @@ async function build(mode: string, targets: string[]) {
       .env(env);
     const linked = join(built, "cargo", triple, profile, target);
     const bytes = readFileSync(linked);
-    if (!isArm64) for (const offset of await findCpuid(linked)) bytes.set([0xcc, 0x90], offset);
+    if (!isArm64) for (const offset of await findCpuid(linked)) bytes.set([0xcc, 6], offset);
     // It may be running.
     writeFileSync(join(built, "new"), bytes, { mode: 0o755 });
     renameSync(join(built, "new"), join(built, target));

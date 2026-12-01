@@ -7,7 +7,7 @@ use bun_brotli::{DecodeStatus, Decoder, Encoder, SpareMemory, max_compressed_siz
 use bun_core::vec::append_with;
 use fuzz_compression::allocator::{fill_new_memory, place_new_memory, unguarded, with_allocations};
 use fuzz_compression::brotli::{MAX_LEN, Pieces, Program, Random, print_hash, reference, texts};
-use fuzz_compression::{Choices, dump, exact, fuzz, race};
+use fuzz_compression::{Choices, assert_written, dump, exact, fuzz, race};
 use std::sync::LazyLock;
 
 fuzz!(run);
@@ -202,6 +202,7 @@ struct Listener<'a> {
 
 impl Listener<'_> {
     fn note(&mut self, sent: &[u8], mut out: &[u8]) {
+        assert_written(out);
         self.sent.extend_from_slice(sent);
         self.stream.extend_from_slice(out);
         if !*race::IS_ON && !out.is_empty() {
@@ -235,9 +236,11 @@ fn encode(
         options.parameters =
             std::array::from_fn(|key| options.parameters[key].filter(|_| key == QUALITY));
     } else {
-        encoder = with_allocations(&mut options.allocations, || {
+        let made = with_allocations(&mut options.allocations, || {
             Encoder::with_dictionary(&dictionary)
-        })?;
+        });
+        assert!(made.is_some() || options.allocations == 0);
+        encoder = made?;
         assert!(
             (0..)
                 .zip(options.parameters)
@@ -325,7 +328,7 @@ fn in_steps(
     options: &mut Options,
     listener: &mut Listener<'_>,
 ) -> bool {
-    let mut random = Random(options.driver.into());
+    let (mut random, mut is_busy) = (Random(options.driver.into()), false);
     loop {
         let piece = exact(
             text.split_off(..options.inputs.next(text.len()).min(text.len()))
@@ -363,6 +366,9 @@ fn in_steps(
                 before.len() - input.len()
             };
             unguarded(|| listener.note(&before[..sent], &out));
+            assert!(result != Err(InvalidOperation) || is_busy || before.len() > 1 << 24);
+            is_busy |= result == Ok(NeedsOutput) && asked != Process;
+            is_busy &= result != Ok(Done) || options.calls <= 0;
             match result {
                 Ok(Done) => {
                     assert!(input.is_empty() && !encoder.set_parameter(0, 0));

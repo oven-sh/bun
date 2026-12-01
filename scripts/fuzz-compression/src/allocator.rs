@@ -1,6 +1,7 @@
 //! Lets a test case choose what new memory holds, where it is, and when there is none.
 
 use std::alloc::{GlobalAlloc, Layout};
+use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 
@@ -22,6 +23,8 @@ static REFUSALS: AtomicUsize = AtomicUsize::new(usize::MAX);
 static REFUSED_FROM: AtomicUsize = AtomicUsize::new(0);
 static LARGEST: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static PLACES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_PLACE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) const IN_A_ROW: u64 = u64::MAX;
 
 struct Allocator;
 
@@ -42,6 +45,20 @@ pub fn fill_new_memory_with(byte: u8) {
 /// With guard pages, addresses follow from `seed`. 0 leaves them to the system.
 pub fn place_new_memory(seed: u64) {
     PLACES.store(seed, Relaxed);
+    LAST_PLACE.store(0, Relaxed);
+}
+
+/// Far from all others, so that the same allocations are at the same distances again. They decide between kernels.
+pub fn place_new_memory_in_a_row() {
+    PLACES.store(IN_A_ROW, Relaxed);
+    LAST_PLACE.store(3 << 39, Relaxed);
+}
+
+/// As if it was just allocated.
+#[inline(never)]
+pub fn renew(memory: &mut [MaybeUninit<u8>]) {
+    memory.fill(MaybeUninit::new(GARBAGE.load(Relaxed)));
+    crate::fuzz_forget(memory.as_ptr().cast(), memory.len());
 }
 
 /// Refuses all allocations in `run` once `granted` is used up.

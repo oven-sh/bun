@@ -7,7 +7,7 @@ use bun_zstd::{Encoder, EndDirective, Error, Output, Spare, Status, compress_bou
 use fuzz_compression::allocator::{
     fill_new_memory, grant_all_below, place_new_memory, unguarded, with_allocations,
 };
-use fuzz_compression::zstd::model::{self, Dictionary, FRAME_MAGIC};
+use fuzz_compression::zstd::model::{self, Dictionary, FRAME_MAGIC, Flaw};
 use fuzz_compression::zstd::{Noise, fill_stack, frames, inputs, race_twice, reference};
 use fuzz_compression::{Choices, dump, exact, fuzz, print_for_comparison, race};
 
@@ -196,6 +196,7 @@ impl Case<'_> {
         );
         let start = noise.below(2) * noise.below(self.input.len() + 1) / 1024 * 1024;
         race_twice(self.input, noise.word(), |input| {
+            out.fill(noise.word() as u8);
             let (mut encoder, mut room) = (Encoder::new(self.level), Output::slice(&mut out));
             encoder.load_dictionary(self.dictionary_bytes).unwrap();
             self.parameters[0]
@@ -225,6 +226,17 @@ impl Case<'_> {
             noise.below(9),
             Vec::new(),
         );
+        // It takes no more input, and may have been told of more than it got.
+        let mut is_ending = false;
+        let gives_up = |error, is_ending, all: &mut [u8]| {
+            let Some(dictionary) = &self.dictionary else {
+                return assert!(error == Error::DictionaryCorrupted && all.is_empty());
+            };
+            assert!(is_ending && matches!(error, Error::StageWrong | Error::SrcSizeWrong));
+            let decoded = unguarded(|| model::decode(all, dictionary, self.input.len(), false));
+            assert!(matches!(decoded.flaw, None | Some(Flaw::Truncated)));
+            assert!(!decoded.exceeds_window && self.input.starts_with(&decoded.content));
+        };
         for round in 0..noise.len(9) {
             let [len, room] = logs.map(|it| {
                 if round == 0 {
@@ -247,29 +259,21 @@ impl Case<'_> {
                 directive,
             );
             if let Err(error) = status {
-                return assert!(
-                    matches!(error, Error::StageWrong | Error::SrcSizeWrong)
-                        || self.dictionary.is_none()
-                );
+                return gives_up(error, is_ending, &mut all);
+            }
+            if directive == EndDirective::End {
+                is_ending = status == Ok(Status::Pending);
             }
             unguarded(|| all.extend(&out));
             rest = &rest[consumed..];
         }
-        if encoder.compress_whole(&[], &mut all).is_ok()
-            && encoder.compress_whole(rest, &mut all).is_ok()
-        {
-            let decoded = unguarded(|| {
-                model::decode(
-                    &mut all,
-                    self.dictionary.as_ref().unwrap(),
-                    self.input.len(),
-                    false,
-                )
-            });
-            assert!(
-                decoded.flaw.is_none() && !decoded.exceeds_window && decoded.content == self.input
-            );
+        if let Err(error) = encoder.compress_whole(&[], &mut all) {
+            return gives_up(error, is_ending, &mut all);
         }
+        encoder.compress_whole(rest, &mut all).unwrap();
+        let dictionary = self.dictionary.as_ref().unwrap();
+        let decoded = unguarded(|| model::decode(&mut all, dictionary, self.input.len(), false));
+        assert!(decoded.flaw.is_none() && !decoded.exceeds_window && decoded.content == self.input);
     }
 
     fn at_once(&self, spare: Option<Spare>, granted: &mut usize) -> Vec<u8> {
@@ -316,7 +320,9 @@ impl Case<'_> {
             drop(room);
             match result {
                 Ok(()) => _ = check(&tight[..written], &Dictionary::raw(&[]), self.input),
-                Err(error) => assert_eq!((error, written), (Error::DstSizeTooSmall, 0)),
+                Err(error) => {
+                    assert!((error, written) == (Error::DstSizeTooSmall, 0) && tight.len() < bound)
+                }
             }
             out.extend(&tight[..written]);
         }

@@ -1,5 +1,16 @@
 // bun run.ts <cores, e.g. 0,1,2> [regex for jobs] [--seconds n] [--replay | --minimize]; see README.md.
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeSync,
+} from "node:fs";
 import { parseArgs } from "node:util";
 import { fuzzed, out, replayed } from "./modes.ts";
 
@@ -9,31 +20,42 @@ const { values, positionals } = parseArgs({
 });
 const [cores, filter = ""] = positionals;
 
-/** Test cases mean something else with these settings. */
-const flavors = (less: number): Record<string, Record<string, string[]>> => ({
-  brotli: {
-    "brotli": [`FUZZ_MAX_LOG=${19 - less}`],
-    "brotli-q0": [`FUZZ_MAX_LOG=${22 - less}`, "FUZZ_QUALITIES=0,1"],
-    "brotli-q2": [`FUZZ_MAX_LOG=${19 - less}`, "FUZZ_QUALITIES=2,3,4,5,6,7,8,9"],
-    "brotli-q10": [`FUZZ_MAX_LOG=${20 - less}`, "FUZZ_QUALITIES=10,11"],
-  },
-  zstd: { "zstd": [], "zstd-l5": ["FUZZ_MIN_LEVEL=5"] },
-  unbrotli: { unbrotli: [`FUZZ_MAX_LOG=${20 - less}`] },
+const brotli = (log: number, qualities?: string) => ({
+  [`brotli${qualities ? `-q${parseInt(qualities)}` : ""}-${log}`]: [
+    `FUZZ_MAX_LOG=${log}`,
+    ...(qualities ? [`FUZZ_QUALITIES=${qualities}`] : []),
+  ],
 });
+/** Test cases mean something else with these settings, so each has a corpus of its own. */
+const flavors = (isSlow: boolean): Record<string, Record<string, string[]>> => ({
+  brotli: {
+    ...brotli(17),
+    ...brotli(17, "2,3,4,5,6,7,8,9"),
+    ...brotli(isSlow ? 19 : 22, "0,1"),
+    ...brotli(isSlow ? 17 : 19, "10,11"),
+    ...(!isSlow && brotli(20, "2,3,4,5,6,7,8,9")),
+  },
+  unbrotli: Object.fromEntries((isSlow ? [17] : [17, 20, 24]).map(it => [`unbrotli-${it}`, [`FUZZ_MAX_LOG=${it}`]])),
+  zstd: { "zstd": [], "zstd-l5": ["FUZZ_MIN_LEVEL=5"] },
+});
+
+function cpus(mode: string, target: string) {
+  if (mode.includes("m1")) return ["FUZZ_CPU=no-bf16", ""];
+  if (mode.includes("arm64")) return ["QEMU_CPU=cortex-a53 FUZZ_CPU=no-aes", "QEMU_CPU=neoverse-n1", ""];
+  const forChecksums = target.includes("flate") ? ["westmere", "skylake", "zen3"] : [];
+  return ["", ...["haswell", "nehalem", ...forChecksums].map(it => `FUZZ_CPU=${it}`)];
+}
 
 const jobs: { name: string; mode: string; target: string; corpus: string; env: string[]; turn: number }[] = [];
 for (const [mode, targets] of Object.entries(values.replay ? { ...fuzzed, ...replayed } : fuzzed)) {
   const [isArm64, isSlow] = [mode.includes("arm64"), /arm64|san|race/.test(mode)];
-  for (const target of targets.filter(it => it !== "deflate_long" && existsSync(`${out}/${mode}/${it}`))) {
-    const settings = isArm64 ? [""] : ["", "FUZZ_CPU=haswell", "FUZZ_CPU=nehalem"];
-    if (!isArm64 && target.includes("flate"))
-      settings.push(...["westmere", "skylake", "zen3"].map(it => `FUZZ_CPU=${it}`));
+  for (const target of targets.filter(it => it !== "deflate_long")) {
+    const settings = cpus(mode, target);
     if (mode.includes("guard")) settings.push(...settings.slice(0, 3).map(it => `FUZZ_GUARD=front ${it}`));
     if (/guard-(release|lto)$/.test(mode)) settings.push(`FUZZ_SIGNALS=${isArm64 ? 10 : 1}`);
     if (/^(guard|guard-release|asan)$/.test(mode) && !/flate_|unzstd_|blocks/.test(target))
       settings.push("FUZZ_RACE=1");
-    if (mode === "guard-release" && target === "unbrotli") settings.push("FUZZ_MAX_LOG=24");
-    for (const [flavor, env] of Object.entries(flavors(isSlow ? 3 : 0)[target] ?? { [target]: [] })) {
+    for (const [flavor, env] of Object.entries(flavors(isSlow)[target] ?? { [target]: [] })) {
       const corpus = mode.includes("race") ? `${flavor}-race` : flavor;
       const first = Math.floor(Math.random() * settings.length);
       for (const [index, setting] of settings.map(it => it.match(/\S+/g) ?? []).entries()) {
@@ -45,6 +67,16 @@ for (const [mode, targets] of Object.entries(values.replay ? { ...fuzzed, ...rep
   }
 }
 jobs.sort((a, b) => a.turn - b.turn);
+process.chdir(out);
+if (!jobs.length) throw new Error("No job has such a name");
+if (existsSync("STOP")) throw new Error("The file STOP is still there");
+for (const { name, mode, target, corpus } of jobs) {
+  if (!existsSync(`${mode}/${target}`)) throw new Error(`${mode}/${target} is not built`);
+  if (values.minimize && /plain|arm64|RACE/.test(name)) throw new Error(`${name} cannot tell what to keep`);
+  mkdirSync(`corpus/${corpus}`, { recursive: true });
+  if ((values.replay || values.minimize) && !readdirSync(`corpus/${corpus}`).length)
+    throw new Error(`${corpus} is empty`);
+}
 
 async function run({ name, mode, target, env }: (typeof jobs)[number], core: string, more: string[]) {
   const [log, isArm64] = [`logs/${name}.${core}.log`, mode.includes("arm64")];
@@ -55,9 +87,11 @@ async function run({ name, mode, target, env }: (typeof jobs)[number], core: str
     ...[`${mode}/${target}`, `-timeout=${isArm64 ? 900 : 300}`, `-artifact_prefix=crashes/${name}-`, ...more],
     ..."-rss_limit_mb=6000 -malloc_limit_mb=5000 -print_final_stats=1 -report_slow_units=900".split(" "),
   ];
-  rmSync(log, { force: true });
-  const child = Bun.spawn({ cmd, env: process.env, stdout: "ignore", stderr: Bun.file(log) });
+  const file = openSync(log, "w");
+  writeSync(file, `${cmd.join(" ")}\n`);
+  const child = Bun.spawn({ cmd, env: process.env, stdout: "ignore", stderr: file });
   const exitCode = await child.exited;
+  closeSync(file);
   const runs = readFileSync(log, "latin1").match(/executed_units: (\d+)/)?.[1] ?? 0;
   const seconds = Math.round(Number(child.resourceUsage()!.cpuTime.total) / 1e6);
   const line = [name, runs, seconds, exitCode ? "FAILED" : "ok"].join("\t");
@@ -67,26 +101,26 @@ async function run({ name, mode, target, env }: (typeof jobs)[number], core: str
   return exitCode;
 }
 
-process.chdir(out);
 // It would use up the mappings for guard pages.
 process.env.RUST_BACKTRACE = "0";
 process.env.ASAN_OPTIONS ??= "allocator_may_return_null=1:quarantine_size_mb=64";
 process.env.TSAN_OPTIONS ??= "halt_on_error=1";
 process.env.GLIBC_TUNABLES ??= "glibc.malloc.mmap_threshold=33554432:glibc.malloc.trim_threshold=1000000000";
-for (const it of ["logs", "crashes", ...jobs.map(it => `corpus/${it.corpus}`)]) mkdirSync(it, { recursive: true });
+for (const it of ["logs", "crashes", "set-aside"]) mkdirSync(it, { recursive: true });
 
 if (values.minimize) {
   for (const [corpus, all] of Map.groupBy(jobs, it => it.corpus)) {
     const old = readdirSync("corpus").flatMap(it => (it.split(".")[0] === corpus ? `corpus/${it}` : []));
-    mkdirSync("minimized");
-    for (const job of all) if (await run(job, cores, ["-set_cover_merge=1", "minimized", ...old])) process.exit(1);
-    rmSync(`corpus/${corpus}`, { recursive: true });
-    renameSync("minimized", `corpus/${corpus}`);
+    const kept = mkdtempSync("set-aside/unfinished-");
+    for (const job of all) if (await run(job, cores, ["-set_cover_merge=1", kept, ...old])) process.exit(1);
+    if (!readdirSync(kept).length) throw new Error(`Nothing would be left of ${corpus}`);
+    renameSync(`corpus/${corpus}`, `set-aside/${corpus}-${Date.now()}`);
+    renameSync(kept, `corpus/${corpus}`);
   }
 } else {
   let next = 0;
   const work = async (core: string) => {
-    while (!existsSync("STOP") && next < (values.replay ? jobs.length : Infinity)) {
+    while (values.replay ? next < jobs.length : !existsSync("STOP")) {
       const [job, usesValues] = [jobs[next++ % jobs.length], !values.replay && Math.random() < 0.3];
       // What is new to one mode only would keep the slow ones from getting past the start.
       const isShared = /^(checked|guard-race)$/.test(job.mode) && !usesValues;

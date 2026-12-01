@@ -4,14 +4,14 @@
 use bun_core::vec::append_with;
 use bun_highway::brotli_decoder::*;
 use fuzz_compression::allocator::place_new_memory;
-use fuzz_compression::brotli::{Program, Random};
-use fuzz_compression::{Choices, exact, fuzz, race};
+use fuzz_compression::brotli::{Program, Random, require};
+use fuzz_compression::{Choices, assert_written, dump, exact, fuzz, hash, print_for_mutants, race};
 use std::hint::black_box;
 
 fuzz!(run);
 
 fn run(mut choices: Choices<'_>) {
-    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::set_hook(Box::new(|it| dump(&[], &it.location())));
     place_new_memory(choices.byte().saturating_sub(128).into());
     let (kind, program) = (choices.byte(), choices.rest());
     _ = std::panic::catch_unwind(|| match kind % 4 {
@@ -79,13 +79,12 @@ fn symbol_lists(program: &mut Program<'_>) {
                 race::while_changing(&*bytes, || lists.read_lengths(&mut input(program, &bytes)));
             }
         }
-        // A branch, for MemorySanitizer and Valgrind.
-        if (0..16)
+        let sum = (0..16)
             .flat_map(|length| lists.of_length(length))
-            .sum::<u32>()
-            % 251
-            == 0
-        {
+            .sum::<u32>();
+        print_for_mutants(|| sum.into());
+        // A branch, for MemorySanitizer and Valgrind.
+        if sum % 251 == 0 {
             black_box((
                 lists.only_symbol(),
                 lists.usual_length(),
@@ -255,9 +254,13 @@ fn machine(program: &mut Program<'_>) {
                     race::while_changing(&*bytes, || {
                         machine.run(&mut progress, &mut window, limits, only_literals)
                     });
+                    require(bytes.as_ptr_range().end == progress.input.bytes.as_ptr_range().end);
+                    require(progress.input.bytes.len() <= bytes.len());
                     progress.input.bits >>= 1;
                 }
                 black_box(machine.literal_trees());
+                assert_written(&window);
+                print_for_mutants(|| hash(&window) ^ progress.position as u64);
             }
         }
     }

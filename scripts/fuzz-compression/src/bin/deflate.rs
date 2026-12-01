@@ -245,7 +245,8 @@ fn stream(case: &Case, world: usize, trace: &mut Trace) {
     let mut stream = Stream::new(case, &mut deflater, &case.data);
     let (mut unfinished, mut is_flushed, mut may_have_ended, mut was_refused) =
         (None, true, false, false);
-    let mut is_plain = Ok(case.options.level) != 0.try_into();
+    let compresses = Ok(case.options.level) != 0.try_into();
+    let (mut is_plain, mut has_own_params) = (compresses, true);
     let mut budget: isize = if cfg!(guard_pages) { 1 << 19 } else { 1 << 21 };
     let calls = case
         .calls
@@ -300,10 +301,12 @@ fn stream(case: &Case, world: usize, trace: &mut Trace) {
             (result, input.len())
         });
         dump(&[], &(call, piece.len(), unread, written, result));
+        assert!(written <= call.room || call.kind >= 3);
         // With what it has scribbled.
         (&out[..out.len().min(written + 999)], written, unread).hash(trace);
         budget -= (3000 + piece.len() / 4 + out.len() / 8) as isize;
-        is_plain &= call.params.is_none()
+        has_own_params &= call.params.is_none();
+        is_plain &= has_own_params
             && (call.flush == Flush::None
                 || (call.flush == Flush::Finish && piece.len() == rest.len()));
         may_have_ended |= call.flush == Flush::Finish;
@@ -394,6 +397,8 @@ fn stream(case: &Case, world: usize, trace: &mut Trace) {
                 0 => deflater = Deflater::new(case.container, case.options).unwrap(),
                 _ => deflater.reset(),
             }
+            has_own_params |= call.times % 4 == 0;
+            is_plain = compresses;
             stream = Stream::new(case, &mut deflater, rest);
             (unfinished, is_flushed, may_have_ended, was_refused) = (None, true, false, false);
         }
@@ -450,6 +455,7 @@ fn at_once(case: &Case, first_level: i32, world: usize, trace: &mut Trace) {
         );
         dump(&[], &(call, level, input.len(), room, result));
         out.hash(trace);
+        assert!(result.0.unwrap_or(0) <= if call.kind == 2 { bound } else { room });
         assert!(call.kind < 2 || out.len() == start + result.0.unwrap_or(0));
         assert!(out[..start].iter().all(|&it| it == 0xA5));
         match result {
@@ -458,7 +464,11 @@ fn at_once(case: &Case, first_level: i32, world: usize, trace: &mut Trace) {
             }
             (Ok(_), _) | (Err(one_shot::Error::Alloc(_)), true) => {}
             (Err(error), _) => {
-                assert!(room < bound && call.kind != 2, "{error:?}");
+                assert!(
+                    room < bound
+                        && call.kind != 2
+                        && matches!(error, one_shot::Error::InsufficientSpace)
+                );
                 let needed = compress_to_vec(&input, container, level).unwrap().len();
                 assert!(room < needed + 8 || case.is_raced);
             }
@@ -526,7 +536,7 @@ fn case(mut choices: Choices<'_>) -> Option<Case> {
     let one_shot_level = (chosen.below(4) == 1).then(|| chosen.below(13) as i32);
     let mut rarely = || chosen.below(8) == 1;
     let (is_raced, changes_threads, refuses) = (*race::IS_ON, rarely(), rarely() && !*IS_COMPARED);
-    let plays_twice = (rarely() | rarely()) && !refuses && !is_raced;
+    let plays_twice = (rarely() | rarely()) && !refuses && !*race::HAS_THREAD;
     let (has_dictionary, is_program) = (rarely() | rarely(), rarely() | chosen.flag());
     place_new_memory(chosen.byte().saturating_sub(200).into());
     let calls =

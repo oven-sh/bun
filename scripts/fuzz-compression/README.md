@@ -54,29 +54,31 @@ assertions and overflow checks.
 Some of them change a copy of the code (`patches.ts`). The build fails if a
 change does not apply any more.
 
-| Variable                                             | Effect                                                    |
-| ---------------------------------------------------- | --------------------------------------------------------- |
-| `FUZZ_CPU=nehalem\|westmere\|haswell\|zen3\|skylake` | Hides features of the CPU                                 |
-| `FUZZ_GUARD=front`                                   | Guards the start of allocations                           |
-| `FUZZ_RACE=1`                                        | Another thread changes the input                          |
-| `FUZZ_SIGNALS=1` (10 in qemu)                        | Signals overwrite what is below the stack                 |
-| `FUZZ_HASH=1`                                        | Prints what has to be the same on all CPUs                |
-| `FUZZ_DUMP=<directory>`                              | Writes what a test case stands for                        |
-| `FUZZ_QUALITIES=0,1`, `FUZZ_MAX_LOG=20`              | Brotli: narrows the choice, and needs a corpus of its own |
-| `FUZZ_MIN_LEVEL=5`                                   | zstd: likewise                                            |
+| Variable                                             | Effect                                                                               |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `FUZZ_CPU=nehalem\|westmere\|haswell\|zen3\|skylake` | Hides features of the CPU                                                            |
+| `FUZZ_GUARD=front`                                   | Guards the start of allocations                                                      |
+| `FUZZ_RACE=1`                                        | Another thread changes the input                                                     |
+| `FUZZ_SIGNALS=1` (10 in qemu)                        | Signals overwrite what is below the stack                                            |
+| `FUZZ_CPU=no-aes\|no-bf16`, `QEMU_CPU`               | The same for arm64                                                                   |
+| `FUZZ_HASH=1`                                        | Prints results that have to be the same on all CPUs. The decoders' kernels have none |
+| `FUZZ_HASH=all`                                      | Also what depends on the kernel, like bytes behind the output, for mutants           |
+| `FUZZ_DUMP=<directory>`                              | Writes what a test case stands for, and where Brotli's wrappers refuse it            |
+| `FUZZ_QUALITIES=0,1`, `FUZZ_MAX_LOG=20`              | Brotli: narrows the choice, and needs a corpus of its own                            |
+| `FUZZ_MIN_LEVEL=5`                                   | zstd: likewise                                                                       |
 
 ## Run
 
 ```sh
-bun run.ts 0,1,2,3                       # all that is built, in turns, until the file STOP exists
+bun run.ts 0,1,2,3                       # all of modes.ts, in turns, until the file STOP exists
 bun run.ts 0,1 'flate.*san' --seconds 60 # jobs are called <target>.<mode>.<settings>
 bun run.ts 0,1,2,3 --replay              # the corpus, once
 bun run.ts 0 '\.(checked|guard-race)' --minimize
 ```
 
 Failures go to `crashes/`, runs and CPU seconds to `stats.tsv`. No corpus is
-checked in. To repeat a failure, pass the file to the program, with the settings
-of the job.
+checked in. The first line of a log has the command: to repeat a failure, pass
+the file in place of the corpus. `--minimize` moves the old one to `set-aside/`.
 
 ```sh
 bun run.ts 0,1,2,3 '^zstd\.plain-coverage(\.|$)' --replay
@@ -87,13 +89,13 @@ llvm-cov report -instr-profile=zstd.profdata plain-coverage/zstd
 FUZZ_CPU=haswell valgrind plain/unzstd corpus/unzstd/*
 
 # Changes one instruction at a time. Each that `survives` is redundant, or a hole in the tests.
-FUZZ_HASH=1 bun ../../scripts/fuzz-compression/mutate.ts plain-guard/deflate 'deflate::N_AVX2' --sample 300 -- {} -runs=0 -shuffle=0 corpus/deflate
+FUZZ_HASH=all bun ../../scripts/fuzz-compression/mutate.ts plain-guard/deflate 'deflate::N_AVX2' --sample 300 -- {} -runs=0 -shuffle=0 corpus/deflate
 ```
 
 ## Known deviations from the C libraries
 
 - zlib: none, if it is built with `INFLATE_STRICT`, which refuses distances
-  beyond the window in the header.
+  beyond the window in the header. Input left after an error is not compared.
 - Brotli: a call that fails may write a few bytes less, and report -10 for -9.
   Input left after an error is not compared. -17 is as in 1.2.
 - zstd: refuses more (`may_slip_through` in `src/bin/unzstd.rs`). The error may
@@ -109,4 +111,7 @@ FUZZ_HASH=1 bun ../../scripts/fuzz-compression/mutate.ts plain-guard/deflate 'de
 - Sanitizers do not see assembly: that is left to `guard` and Valgrind.
 - Streams of gigabytes, but for `deflate_long`, `small` and a large
   `FUZZ_MAX_LOG`.
+- What `brotli_quick`, `find_matches`, `find_switches` and the kernels of the
+  DEFLATE and Brotli decoders make of arguments that no codec passes. Only
+  memory errors count there.
 - Speed and compression ratio.

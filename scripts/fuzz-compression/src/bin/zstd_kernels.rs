@@ -300,11 +300,13 @@ fn ladder(choices: &mut Choices<'_>, noise: &mut Noise) {
         }
     });
     let padded = |bytes: &[u8], padding: usize, end: usize| {
-        let mut sparse = Sparse::at(end - padding - bytes.len()..end).filter(|_| padding != 0)?;
+        let mut sparse = (padding != 0)
+            .then(|| Sparse::near(&[end - padding - bytes.len()..end]))?
+            .remove(0);
         sparse.bytes()[padding..].copy_from_slice(bytes);
         Some(sparse)
     };
-    let (mut far, near) = (padded(older, padding[0], 0x5300_0000_0000), exact(older));
+    let (mut far, near) = (padded(older, padding[0], 0x30_0000_0000), exact(older));
     let (attached_index, older) = (
         1 + near.len() as u32,
         far.as_mut().map_or(&near[..], |it| it.bytes()),
@@ -321,7 +323,7 @@ fn ladder(choices: &mut Choices<'_>, noise: &mut Noise) {
             falsify(&mut newer[..start], noise);
         }
         let (mut far, near) = (
-            padded(&newer[..start + len], padding[1], 0x5301_0000_0000),
+            padded(&newer[..start + len], padding[1], 0x40_0000_0000),
             exact(&newer[..start + len]),
         );
         let prefix = far.as_mut().map_or(&near[..], |it| it.bytes());

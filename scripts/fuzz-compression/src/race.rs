@@ -9,7 +9,6 @@ use crate::Choices;
 static START: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 static LEN: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOAD: AtomicUsize = AtomicUsize::new(0);
-static LOADS: AtomicUsize = AtomicUsize::new(0);
 static IS_BUSY: AtomicBool = AtomicBool::new(false);
 static RANDOM: AtomicU64 = AtomicU64::new(0);
 static PLAN: AtomicU64 = AtomicU64::new(0);
@@ -102,13 +101,7 @@ fn change_forever() {
 pub fn plan(seed: u64) {
     PLAN.store(seed, Relaxed);
     LAST_LOAD.store(0, Relaxed);
-    LOADS.store(0, Relaxed);
     RANDOM.store(seed, Relaxed);
-}
-
-/// A hash of those since the plan was made.
-pub fn loads() -> usize {
-    LOADS.load(Relaxed)
 }
 
 /// A plan that goes by the number of loads.
@@ -170,10 +163,6 @@ impl Drop for End {
 fn change(offset: usize, len: usize, site: usize) {
     let [kind, rarity, few_sites, sites, ..] = PLAN.load(Relaxed).to_le_bytes().map(usize::from);
     let last = LAST_LOAD.swap(offset, Relaxed);
-    LOADS.store(
-        (loads() ^ offset).wrapping_mul(0x100_0000_01B3) ^ 1,
-        Relaxed,
-    );
     let site = site
         .wrapping_sub(change as *const () as usize)
         .wrapping_mul(0x9E37_79B1)

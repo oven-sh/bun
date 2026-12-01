@@ -16,7 +16,7 @@ use bun_highway::zlib::{Appender, MATCH_SPAN, copy_match};
 use fuzz_compression::allocator::{fill_new_memory, place_new_memory};
 use fuzz_compression::deflate::streams::grow_tree;
 use fuzz_compression::deflate::{Random, data, near, zlib};
-use fuzz_compression::{Choices, Trace, exact, fuzz, fuzz_allow, fuzz_forbid};
+use fuzz_compression::{Choices, Trace, exact, fuzz, fuzz_allow, fuzz_forbid, print_for_mutants};
 
 fuzz!(run);
 
@@ -381,6 +381,7 @@ fn run(mut choices: Choices<'_>) {
                 trace.finish()
             };
             let trace = play(1);
+            print_for_mutants(|| trace);
             assert_ne!(trace, 0, "MemorySanitizer looks at it");
             assert!(
                 kind % 2 != 0 || trace == play(2),

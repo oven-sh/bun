@@ -10,7 +10,7 @@ use bun_zstd_decoder::{XxHash64, read_huffman_weights, read_normalized_counts};
 use fuzz_compression::allocator::{fill_new_memory, place_new_memory, unguarded};
 use fuzz_compression::zstd::model::{CODES, LOG_MAX, Table, base_and_bits};
 use fuzz_compression::zstd::{Noise, Sparse, fill_stack, frames, reference};
-use fuzz_compression::{Choices, exact, fuzz};
+use fuzz_compression::{Choices, exact, fuzz, print_for_mutants};
 
 fuzz!(run);
 
@@ -234,15 +234,13 @@ fn far_sequences(choices: &mut Choices<'_>, noise: &mut Noise) {
         &ranges[usize::from(!is_first)],
         &ranges[usize::from(is_first)],
     );
-    let is_one = high.start < low.end + 4096;
-    let mut parts = [
-        Sparse::at(low.start..if is_one { high.end } else { low.end }),
-        Sparse::at(high.clone()),
-    ];
-    let (low, high) = match &mut parts {
-        [Some(both), _] if is_one => both.bytes().split_at_mut(high.start - low.start),
-        [Some(low), Some(high)] => (low.bytes(), high.bytes()),
-        _ => return,
+    let mut parts = match high.start < low.end.max(low.start + 1) + 4096 {
+        true => Sparse::near(&[low.start..high.end]),
+        false => Sparse::near(&[low.clone(), high.clone()]),
+    };
+    let (low, high) = match &mut parts[..] {
+        [low, high] => (low.bytes(), high.bytes()),
+        both => both[0].bytes().split_at_mut(high.start - low.start),
     };
     let (tape, detached) = if is_first {
         (&mut low[..capacity], high)
@@ -393,6 +391,7 @@ fn misused_sequences(choices: &mut Choices<'_>, noise: &mut Noise) {
             }
         }
         assert!(out.len() <= out.capacity() && !out.contains(&POISON));
+        print_for_mutants(|| reference::hash(&out));
     }
 }
 

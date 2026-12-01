@@ -953,6 +953,27 @@ describe.each([6, 9, 12, 15, 19])("data of another kind in front makes little di
   });
 });
 
+it.each([3, 7, 9, 10])("words whose hashes collide are not a reason to read behind the input, seed %d", state => {
+  const below = (n: number) => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) >>> 8) % n;
+  const noise = (n: number) => Buffer.from(Array.from({ length: n }, () => below(256)));
+  const words = Array.from({ length: 64 }, () => noise(20));
+  const text = (n: number) => Buffer.concat(Array.from({ length: n }, () => words[below(64)]));
+  const start = text(600);
+  const [before, first, second] = [noise(10).fill(0, 9), noise(8).fill(0x80, 0, 1), Buffer.alloc(8)];
+  const inverseOfMultiplier = 0xb4cff5731e03d4bn;
+  second.writeBigUInt64LE(BigInt.asUintN(64, first.readBigUInt64LE() + 0x100n * inverseOfMultiplier));
+  const tail = Buffer.concat([second.subarray(1), noise(20 + below(40))]);
+  const long = Array.from({ length: 40 }, (_, at) => [noise(30), start.subarray((at = below(11000)), at + 390)]);
+  const earlier = [start, noise(8), before, first, noise(8), tail, text(300), ...long.flat()];
+  const data = Buffer.concat([...earlier, noise(118), before, second.subarray(0, 1), tail]);
+  // What a buffer can still grow into is not readable.
+  const last = new Uint8Array(new ArrayBuffer(65_536, { maxByteLength: 131_072 })).subarray(-data.length);
+  last.set(data);
+  for (const level of [1, 2, 3, 4]) {
+    expect(data.equals(zstdDecompressSync(zstdCompressSync(last, { level })))).toBe(true);
+  }
+});
+
 it("levels above the highest one are the highest one", () => {
   const compress = (level: number) =>
     zlib.zstdCompressSync(readFileSync(__filename), { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } });

@@ -997,14 +997,21 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       expect(exitCode).toBe(0);
     });
 
-    test("a shorter one comes in one chunk", async () => {
-      const short = raw.subarray(0, 400 * 1024);
+    test.skipIf(!isDebug)("a shorter one takes one pass for a reader too", async () => {
+      const short = gzipSync(raw.subarray(0, 400 * 1024));
       using server = Bun.serve({
         port: 0,
-        fetch: () => new Response(gzipSync(short), { headers: { "Content-Encoding": "gzip" } }),
+        fetch: () => new Response(short, { headers: { "Content-Encoding": "gzip" } }),
       });
-      const chunks = await Array.fromAsync((await fetch(server.url)).body!);
-      expect(chunks.map(md5)).toEqual([md5(short)]);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", `for await (const _ of (await fetch(${JSON.stringify(server.url.href)})).body);`],
+        env: { ...bunEnv, BUN_DEBUG_HTTPInternalState: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect((stdout + stderr).match(/Decompressing \d+ bytes.*/g)).toEqual([`Decompressing ${short.length} bytes`]);
+      expect(exitCode).toBe(0);
     });
 
     describe.each(["content-length", "chunked"] as Framing[])("%s", framing => {

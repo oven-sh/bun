@@ -854,8 +854,10 @@ interface TestOptions {
  */
 const machineSample = {
   buildId: "01a22e8e-3345-42da-9308-32cb73df5a4d",
-  tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "js/bun/util/which.test.ts"],
+  tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "aot/parallel/strings/", "js/bun/util/which.test.ts"],
   shards: { aarch64: 16, x64: 4 },
+  /** The jobs of a wave start when those of the wave before have ended. */
+  waves: { aarch64: 4, x64: 1 },
 };
 
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {
@@ -1832,6 +1834,13 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
       steps.push(
         ...relevantTestPlatforms.map(target => {
           const step = getTestBunStep(target, options, { testFiles, buildId });
+          const waves = Array.from({ length: machineSample.waves[target.arch] }, (_, wave) => ({
+            ...step,
+            key: `${step.key}-wave-${wave}`,
+            label: `${step.label} (wave ${wave})`,
+            depends_on: wave ? [`${step.key}-wave-${wave - 1}`] : [],
+            allow_dependency_failure: true,
+          }));
           // Test shards run on their native platform image; when this build
           // bakes it, they wait for it.
           const dependsOn = getImageDependsOn(target, baking);
@@ -1839,7 +1848,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
             {
               key: getPlatformKey(target),
               group: getPlatformLabel(target),
-              steps: [step],
+              steps: waves,
             },
             ...dependsOn,
           );

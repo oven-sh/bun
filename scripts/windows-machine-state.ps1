@@ -458,22 +458,29 @@ function Trace([string] $What, [scriptblock] $Loop) {
   }
 }
 
-# What is stopped on the machine, by the index of the job: nothing, everything below, the programs that update software,
-# or the ones that look after memory and the disk.
+# What is stopped on the machine, by the index of the job: nothing, the Edge updater, the Edge updater and SysMain,
+# or the other programs that update software.
 $arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 4 } else { 0 }
 $churn = [bool] $Arms
-$updaters = @{
-  Services = "edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService", "InstallService", "UsoSvc", "BITS", "DoSvc",
-  "WaaSMedicSvc", "TrustedInstaller", "LicenseManager", "TokenBroker", "wlidsvc", "AppXSvc", "ClipSVC"
+$edge = @{
+  Services = "edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService"
+  Tasks    = "MicrosoftEdgeUpdate"
+  Programs = "MicrosoftEdgeUpdate", "setup", "msedge"
+}
+$sysMain = @{ Services = @("SysMain"); Tasks = "\\Sysmain\\"; Programs = @() }
+$otherUpdaters = @{
+  Services = "InstallService", "UsoSvc", "BITS", "DoSvc", "WaaSMedicSvc", "TrustedInstaller", "LicenseManager", "TokenBroker",
+  "wlidsvc", "AppXSvc", "ClipSVC"
   Tasks    = "\\UpdateOrchestrator\\|\\InstallService\\|\\WindowsUpdate\\|\\WaaSMedic\\|\\AppxDeploymentClient\\|\\Store\\|" +
-  "\\PushToInstall\\|\\License Manager\\|\\Clip\\|\\Servicing\\|\\Flighting\\|\\Setup\\|MicrosoftEdgeUpdate"
+  "\\PushToInstall\\|\\License Manager\\|\\Clip\\|\\Servicing\\|\\Flighting\\|\\Setup\\"
+  Programs = @()
 }
-$keepers = @{
-  Services = "SysMain", "StorSvc", "MapsBroker", "CDPSvc", "WerSvc", "DPS", "sppsvc", "wscsvc", "SecurityHealthService",
-  "InventorySvc"
-  Tasks    = "."
+$stopped = switch ($arm) {
+  1 { "the Edge updater", @($edge) }
+  2 { "the Edge updater and SysMain", @($edge, $sysMain) }
+  3 { "the other updaters", @($otherUpdaters) }
+  default { "nothing", @() }
 }
-$stopped = switch ($arm) { 1 { "everything", @($updaters, $keepers) } 2 { "the updaters", @($updaters) } 3 { "the rest", @($keepers) } default { "nothing", @() } }
 if ($Arms) { "== Tried on this machine: $($stopped[0]) stopped, programs started and memory used between the lines" }
 foreach ($group in $stopped[1]) {
   $refused = foreach ($name in $group.Services) {
@@ -484,15 +491,13 @@ foreach ($group in $stopped[1]) {
   }
   "  services that could not be stopped or disabled: $($refused -join ' ')"
   try {
-    # The tasks of the updaters by their folders; for the rest, every other task of Windows.
-    $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -like "\Microsoft\*" -or $_.TaskName -like "MicrosoftEdgeUpdate*" } |
-        Where-Object { $path = $_.TaskPath + $_.TaskName; ($path -match $updaters.Tasks) -eq ($group -eq $updaters) })
+    $tasks = @(Get-ScheduledTask | Where-Object { ($_.TaskPath + $_.TaskName) -match $group.Tasks })
     $kept = 0
     foreach ($task in $tasks) { try { $task | Disable-ScheduledTask -ErrorAction Stop | Out-Null } catch { $kept++ } }
-    "  $($tasks.Count) scheduled tasks disabled, but for $kept"
+    "  $($tasks.Count) scheduled tasks disabled, but for ${kept}: $(($tasks | ForEach-Object TaskName) -join ', ')"
   } catch { "  scheduled tasks: $($_.Exception.Message)" }
-  if ($group -eq $updaters) {
-    Get-Process MicrosoftEdgeUpdate, setup, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  foreach ($name in $group.Programs) {
+    Get-Process $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -788,11 +793,17 @@ if ($Watch -gt 0) {
   $processors = $null
   $others = {
     $now = @{}
+    $began = [Collections.Generic.SortedSet[string]]::new()
     $busiest = foreach ($process in Get-CimInstance Win32_Process -Property $names) {
       $key = "$($process.Name) ($($process.ProcessId))"
       $now[$key] = $process.KernelModeTime + $process.UserModeTime
+      if (-not $used.ContainsKey($key)) {
+        # Not the programs this script starts.
+        if ($process.Name -notin "bun.exe", "cmd.exe", "conhost.exe", "powercfg.exe", "logman.exe", "tracerpt.exe") { [void] $began.Add($process.Name) }
+        continue
+      }
       # The idle process, and this one.
-      if ($process.ProcessId -in 0, $PID -or -not $used.ContainsKey($key)) { continue }
+      if ($process.ProcessId -in 0, $PID) { continue }
       $spent = ($now[$key] - $used[$key]) / 1e4
       if ($spent -ge 50) { [pscustomobject] @{ Name = $key; Spent = $spent } }
     }
@@ -810,7 +821,8 @@ if ($Watch -gt 0) {
       $share = { param($name) if ($all -gt 0) { [math]::Round(100 * ($times.$name - $before.$name) / $all) } else { 0 } }
       "processors $(& $share User)% user $(& $share Kernel)% kernel ($(& $share Interrupts)% in interrupts) " +
       "$(& $share Idle)% idle; " + (@($busiest | Sort-Object Spent -Descending | Select-Object -First 4 |
-          ForEach-Object { "$($_.Name) $([math]::Round($_.Spent)) ms" }) -join ", ")
+          ForEach-Object { "$($_.Name) $([math]::Round($_.Spent)) ms" }) -join ", ") +
+      $(if ($began.Count) { "; began: $($began -join ' ')" })
     }
   }
   & $others | Out-Null
@@ -827,6 +839,7 @@ if ($Watch -gt 0) {
     & powercfg /setactive scheme_current | Out-Null
   }
   $until = [datetime]::UtcNow.AddSeconds($Watch)
+  $watched = Get-Date
   $line = 0
   while ([datetime]::UtcNow -lt $until) {
     $line++
@@ -867,5 +880,20 @@ if ($Watch -gt 0) {
       Start-Sleep -Seconds 8
     }
     "           $(& $others)"
+  }
+  Show "The scheduled tasks that began between the lines" {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folders = [Collections.Generic.Queue[object]]::new()
+    $folders.Enqueue($scheduler.GetFolder("\"))
+    $tasks = while ($folders.Count) {
+      $folder = $folders.Dequeue()
+      foreach ($inside in $folder.GetFolders(0)) { $folders.Enqueue($inside) }
+      # 1: hidden tasks too.
+      $folder.GetTasks(1)
+    }
+    foreach ($task in $tasks | Where-Object { $_.LastRunTime -ge $watched } | Sort-Object LastRunTime) {
+      "$(([datetime] $task.LastRunTime).ToUniversalTime().ToString('HH:mm:ss')) $($task.Path), result $($task.LastTaskResult)"
+    }
   }
 }

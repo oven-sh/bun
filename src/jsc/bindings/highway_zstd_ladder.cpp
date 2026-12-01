@@ -540,7 +540,7 @@ static HWY_INLINE size_t IndexAll(const Request& r, const Ladder& ladder, Rung& 
     const size_t count = std::max(from, std::min(to, r.end + 1 - rung.len)) - from;
     index(r, ladder.index, rung, table, rung.len == 3 ? kShortestLog + 1 : ladder.index_bits, reach, from, from + count, found, valid);
     std::fill(found + count, found + (to + 8 - from), 0);
-    valid[count / 8 + 1] = 0;
+    Store(valid + count / 8 + 1, uint64_t { 0 });
     size_t hits = 0;
     for (size_t i = 0; i + 64 <= count; i += 64)
         hits += std::popcount(Load<uint64_t>(valid + i / 8));
@@ -556,6 +556,7 @@ static HWY_NOINLINE void Mark(const Chunk& c, size_t from, size_t to)
 {
     using I8x32 = Lanes<int8_t, 32>;
     uint8_t* ranks = c.w.ranks;
+    Store(ranks + (to - from + 8), U8x32(0));
     for (size_t i = 0; from + i < to + 8; i += 32) {
         const uint8_t* at = c.r.prefix + from + i;
         uint8_t padded[33];
@@ -692,6 +693,8 @@ static HWY_NOINLINE size_t Measure(Chunk& c, size_t count, bool stops)
     const auto source = [=, prefix = r.prefix](const uint8_t* at, size_t distance) HWY_ATTR {
         return at - distance + (kHasOlder ? Either<ptrdiff_t>(static_cast<size_t>(at - prefix) < distance, gap, 0) : 0);
     };
+    for (uint32_t* list : { keys, w.graph.seeds, w.graph.distances })
+        memset(list + count, 0, kSoon * sizeof(*list));
     for (size_t i = 0; i < count; i++) {
         if (kPrefetches)
             __builtin_prefetch(source(bytes + (w.graph.seeds[i + kSoon] >> 16), w.graph.distances[i + kSoon]) + kBack);
@@ -708,8 +711,6 @@ static HWY_NOINLINE size_t Measure(Chunk& c, size_t count, bool stops)
         Store(keys + i, (((len - start + static_cast<uint32_t>(kBack + 1)) << 24) - Load<U32x8>(w.graph.distances + i)) & ~As<U32x8>(is_special));
         AppendSetBits(unfinished, BitsOf<int, 8>((start == 0) | (len == kForth)), number);
     }
-    while (unfinished != w.tags && unfinished[-1] >= count)
-        unfinished--;
     size_t stop = ~size_t { 0 }, long_distance = 0, long_end = 0;
     for (const uint16_t* it = w.tags; it != unfinished; it++) {
         const size_t i = *it, at = c.origin + (w.graph.seeds[i] >> 16), distance = w.graph.distances[i];
@@ -753,6 +754,7 @@ static HWY_NOINLINE void Spread(const Chunk& c, size_t from, size_t to)
     const auto shorter = [](U32x8 keys, U32x8 by) HWY_ATTR { return As<U32x8>(__builtin_elementwise_sub_sat(As<U8x32>(keys), As<U8x32>(by << 24))); };
     const U32x8 zero = 0, iota = { 1, 2, 3, 4, 5, 6, 7, 8 };
     U32x8 carried[kClasses] = {};
+    memset(g.longest + to, 0, 16 * sizeof(*g.longest));
     for (size_t i = from; i < to; i += 8) {
         U32x8 negated[3] = {}, fresh = 0;
         I32x8 longest = 0;
@@ -1394,7 +1396,7 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
     Lane* live = lanes;
     size_t shares = 0;
     for (ptrdiff_t end = to; end > from; end -= share, shares++) {
-        *live = { 0, 0, uint32_t(to - end), int16_t(std::max(from, end - share)), int16_t(shares) };
+        *live = { 0, 0, uint32_t(to - end + 8 * shares), int16_t(std::max(from, end - share)), int16_t(shares) };
         ptrdiff_t start = end;
         while (start > live->limit && (aim(*live, start), live->at > last))
             start = step_slowly(*live);
@@ -1438,8 +1440,9 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
     uint16_t* unsure = w.tags;
     Store(l.starts, I16x16(INT16_MAX));
     for (size_t number = 0; number < shares; number++) {
-        size_t first = number * share;
+        size_t first = number * (share + 8);
         HWY_DASSERT(ends[number] <= first + share);
+        Store(l.found_same + ends[number], U32x8(0));
         while (first < ends[number] && std::max<int16_t>(l.found_starts[first], floor) >= (starts - 1)[count])
             first++;
         U16x8 place = static_cast<uint16_t>(count);
@@ -1452,9 +1455,9 @@ static HWY_NOINLINE size_t Link(const Chunk& c, ptrdiff_t floor, ptrdiff_t from,
             AppendSetBits(unsure, BitsOf<int, 8>(len == kSure), place);
         }
         count += ends[number] - first;
-        while (unsure != w.tags && unsure[-1] >= count)
-            unsure--;
     }
+    Store(starts + count, I16x16(0)), Store(l.ends + count, I16x16(0)), Store(l.repeat_ends + count, I16x16(0));
+    memset(l.distances + count, 0, 16 * sizeof(*l.distances)), memset(l.same + count, 0, 16 * sizeof(*l.same));
     for (const uint16_t* it = w.tags; it != unsure; it++) {
         const ptrdiff_t distance = l.distances[*it], end = l.ends[*it] += MatchLen(r, c.origin + l.ends[*it], distance, ceiling - l.ends[*it]);
         l.same[*it] = HWY_LIKELY(end <= last && distance <= end + margin) ? ~Differences(bytes + end, bytes + end - distance) : 0;

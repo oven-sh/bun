@@ -229,6 +229,22 @@ async function build(cwd: string, ...moreEntryPoints: string[]) {
   return join(cwd, "program");
 }
 
+async function expectToRunOutOfRoomForShapes(program: string) {
+  using folder = tempDir("aot-heap-limit", { "program.js": program });
+  const built = await run(
+    [bunExe(), "build", "--compile", "--aot", "program.js", "--outfile", "program"],
+    String(folder),
+  );
+  expect(built.exitCode).toBe(0);
+  const { stdout, stderr, exitCode } = await run(withoutCoreDump([join(String(folder), "program")]), String(folder), {
+    BUN_JSC_structureHeapSizeInKB: "65536",
+  });
+  expect(stderr).toContain("FATAL: out of memory. This executable can use 64 MB for the shapes of JavaScript objects");
+  // A build with a sanitizer may print the symbolized crash trace here.
+  expect(stdout).not.toMatch(/^(\d|caught|afterward)/m);
+  expect(exitCode).not.toBe(0);
+}
+
 // node:worker_threads brings the streams of Node.js along, which makes a build thirty times dearer. The programs that import it are files of one program: its entry points import the files of
 // the case that the working directory names.
 const programsTogether: Record<string, Record<string, string>> = {};
@@ -2544,9 +2560,8 @@ console.log(entries, sum);
 
     inPart(test)(
       "a program that fills the room for the shapes of objects ends",
-      async () => {
-        using folder = tempDir("aot-heap-limit", {
-          "program.js": `let keep = [];
+      () =>
+        expectToRunOutOfRoomForShapes(`let keep = [];
 function fill() {
   for (let i = 0; ; i++) {
     const object = {};
@@ -2564,33 +2579,14 @@ for (let attempt = 0; attempt < 2; attempt++) {
   }
 }
 console.log("afterward", Object.keys({ a: 1, b: 2 }).join());
-`,
-        });
-        const built = await run(
-          [bunExe(), "build", "--compile", "--aot", "program.js", "--outfile", "program"],
-          String(folder),
-        );
-        expect(built.exitCode).toBe(0);
-        const { stdout, stderr, exitCode } = await run(
-          withoutCoreDump([join(String(folder), "program")]),
-          String(folder),
-          { BUN_JSC_structureHeapSizeInKB: "65536" },
-        );
-        expect(stderr).toContain(
-          "FATAL: out of memory. This executable can use 64 MB for the shapes of JavaScript objects",
-        );
-        // A build with a sanitizer may print the symbolized crash trace here.
-        expect(stdout).not.toMatch(/^(\d|caught|afterward)/m);
-        expect(exitCode).not.toBe(0);
-      },
+`),
       240_000,
     );
 
     inPart(test)(
       "a program whose JSON.parse fills the room for the shapes of objects ends",
-      async () => {
-        using folder = tempDir("aot-heap-limit", {
-          "program.js": `const keep = [];
+      () =>
+        expectToRunOutOfRoomForShapes(`const keep = [];
 let next = 0;
 function page(count) {
   const parts = [];
@@ -2607,25 +2603,7 @@ for (let round = 0; round < 2000; round++) {
   }
 }
 console.log("afterward");
-`,
-        });
-        const built = await run(
-          [bunExe(), "build", "--compile", "--aot", "program.js", "--outfile", "program"],
-          String(folder),
-        );
-        expect(built.exitCode).toBe(0);
-        const { stdout, stderr, exitCode } = await run(
-          withoutCoreDump([join(String(folder), "program")]),
-          String(folder),
-          { BUN_JSC_structureHeapSizeInKB: "65536" },
-        );
-        expect(stderr).toContain(
-          "FATAL: out of memory. This executable can use 64 MB for the shapes of JavaScript objects",
-        );
-        // A build with a sanitizer may print the symbolized crash trace here.
-        expect(stdout).not.toMatch(/^(\d|caught|afterward)/m);
-        expect(exitCode).not.toBe(0);
-      },
+`),
       240_000,
     );
 

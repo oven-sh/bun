@@ -46,9 +46,11 @@ for (const lamp of Object.keys(files)) {
   for (const [name, link] of Object.entries(holders)) {
     for (const [second, mock] of Object.entries(laid)) {
       test(`a hook mocks ${lamp}, which a file holds in ${name}, and a test lays ${second}`, async () => {
-        const { plain, compiled, notices } = await both(lamp, link, mock, hook);
+        const { plain, notices } = await both(lamp, link, mock, hook);
         expect(plain).toHaveLength(3);
-        if (compiled.join("\n") !== plain.join("\n")) expect(notices).toContain(lamp);
+        expect(notices).toContain(
+          `${lamp}: an earlier test file mocked it over the mock of a preload's hook, while b.test.ts ran`,
+        );
       });
     }
 

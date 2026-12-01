@@ -40,9 +40,9 @@ async function both(mocked: string, link: string, change: string) {
 for (const [by, mocked] of Object.entries(mocks)) {
   for (const [name, link] of Object.entries(links)) {
     test(`a test ends its mock over the preload's, by ${by}, of a module held in ${name}`, async () => {
-      const { plain, compiled, notices } = await both(mocked, link, ends);
+      const { plain, notices } = await both(mocked, link, ends);
       expect(plain).toHaveLength(5);
-      if (compiled.join("\n") !== plain.join("\n")) expect(notices).toContain("item.ts");
+      expect(notices).toContain("item.ts: the end of a mock undid the mock of a preload under it, while a.test.ts ran");
     });
 
     test(`a test lays no mock over the preload's, by ${by}, of a module held in ${name}`, async () => {

@@ -637,6 +637,16 @@ if ($Arms) {
 
 $started = try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } catch { (Get-Date).AddDays(-1) }
 
+# The Edge and the WebView2 runtime of the machine: the version that the Edge updater keeps on record, and the files.
+Show "Edge" {
+  foreach ($client in Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*" -ErrorAction SilentlyContinue) {
+    "on record: $($client.name) $($client.pv)"
+  }
+  foreach ($folder in "Edge", "EdgeWebView", "EdgeCore", "EdgeUpdate") {
+    Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\$folder" -Recurse -Depth 2 -Include msedge.exe, msedgewebview2.exe, MicrosoftEdgeUpdate.exe -ErrorAction SilentlyContinue |
+      ForEach-Object { "file: $($_.FullName) $($_.VersionInfo.FileVersion), written $(Utc $_.LastWriteTimeUtc)" }
+  }
+}
 Show "Started" {
   $system = Get-CimInstance Win32_OperatingSystem
   "now: $(Utc (Get-Date))"

@@ -5270,9 +5270,6 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(frame) = self.left_frame.take() else {
             return;
         };
-        if frame.has_read_unassigned_type {
-            return;
-        }
         // A frame that `enter` pushed above a resolution inherits the mark of the frame below it, but it hasn't seen a
         // loop from below the resolution (`is_flow_loop_visible`). So its result is no more short-lived than that of
         // any other non-cacheable frame. It's also requested from places where the loop isn't visible, where a result
@@ -5285,6 +5282,11 @@ impl<'p, 's> Checker<'p, 's> {
             && check.interruptions == self.interruptions()
         {
             self.checked_in_flow_loop.insert(q, (raw, check.work));
+        }
+        // The next visit reads another type, so nothing is kept for it. The second visit of the check in progress is
+        // this visit: it has the entry above.
+        if frame.has_read_unassigned_type {
+            return;
         }
         // tsgo recomputes it, and then finds the loop in `flowLoopCache`, whereas this computation
         // only saw the types collected so far.

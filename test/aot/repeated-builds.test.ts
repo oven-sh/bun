@@ -11,10 +11,10 @@
 // A race passes most runs. What one run of this file lets through the next ones catch, and AOT_REPEATED_BUILDS asks for more: a test of this
 // file that fails now and then is a race, never a flake.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync } from "fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { availableParallelism } from "os";
-import { dirname, join } from "path";
+import { basename, dirname, join } from "path";
 import { spawned, unsupported, withoutDebugInformation } from "./harness/commands";
 import { withThreads } from "./harness/flags";
 
@@ -31,10 +31,32 @@ const programs: { path: string; builds: number; flags?: string[] }[] = [
   { path: "parallel/relational-summaries/accessors-arrive-on-chain-in-every-way.js", builds: 3 },
   // Three small functions are inlined into a loop, and the prototype later gets accessors under the name of the field they update.
   { path: "repeated-builds/optional-field-hot-loop.ts", builds: 9 },
+  // Programs large enough that the flow analysis spreads them over its lanes, too large for a slow build and for Windows. Each says how many builds it needs.
+  ...readdirSync(join(import.meta.dir, "repeated-builds"))
+    .filter(name => name.endsWith(".txt") && !isSlowBun && !isWindows)
+    .sort()
+    .map(name => `repeated-builds/${name}`)
+    .map(path => ({
+      path,
+      builds: Number(/^\/\/ Builds: (\d+)/.exec(readFileSync(join(import.meta.dir, path), "utf8"))![1]),
+    })),
 ];
 
 const root = String(tempDir("aot-repeated-builds", {}));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+// In a .txt program, a line that starts with /*a..b*/ stands for its copies with @ replaced by a to b.
+function expanded(program: string): string {
+  const path = join(root, "expanded", basename(program, ".txt"), "main.mjs");
+  mkdirSync(dirname(path), { recursive: true });
+  const text = readFileSync(join(import.meta.dir, program), "utf8").replaceAll(
+    /^\/\*(\d+)\.\.(\d+)\*\/ ?(.*)$/gm,
+    (_, first, last, line) =>
+      Array.from({ length: last - first + 1 }, (_, index) => line.replaceAll("@", String(+first + index))).join("\n"),
+  );
+  writeFileSync(path, text);
+  return path;
+}
 
 describe("compile/aot/repeated builds", () => {
   if (unsupported) return void test.skip(unsupported, () => {});
@@ -47,7 +69,7 @@ describe("compile/aot/repeated builds", () => {
     test(
       program,
       async () => {
-        const path = join(import.meta.dir, program);
+        const path = program.endsWith(".txt") ? expanded(program) : join(import.meta.dir, program);
         const found = new Map<string, number[]>();
         let next = 0;
         const lane = async (number: number) => {

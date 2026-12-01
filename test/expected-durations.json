@@ -6207,9 +6207,9 @@
     "windows-aarch64": 900
   },
   "aot/repeated-builds.test.ts": {
-    "default": 12300,
+    "default": 30000,
     "asan": 36500,
-    "musl": 5600,
+    "musl": 14000,
     "windows": 5500,
     "windows-aarch64": 3700
   },

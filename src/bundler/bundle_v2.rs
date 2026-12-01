@@ -2407,17 +2407,19 @@ pub mod bv2_impl {
                         continue;
                     }
                     // A second entry file of a package replaces the module of the default loader only.
-                    if import_record.flags.intersects(
-                        bun_ast::ImportRecordFlags::KEYED_BY_LOADER
-                            | bun_ast::ImportRecordFlags::KEYED_BY_QUERY,
-                    ) {
+                    if import_record
+                        .flags
+                        .contains(bun_ast::ImportRecordFlags::KEYED_BY_LOADER)
+                    {
                         continue;
                     }
                     let secondary_path: &[u8] = &secondary_paths[source_index as usize];
                     if !secondary_path.is_empty() {
-                        let Some(secondary_source_index) =
-                            path_to_source_index_map.get(secondary_path)
-                        else {
+                        // The module of the same query: `require("pkg?x")` made it.
+                        let Some(secondary_source_index) = path_to_source_index_map.get_keyed(
+                            &Fs::Path::init(secondary_path),
+                            super::import_record_module_key(import_record),
+                        ) else {
                             continue;
                         };
                         import_record.source_index = Index::init(secondary_source_index);

@@ -2,6 +2,7 @@ import { fileURLToPath, Loader } from "bun";
 import { describe, expect } from "bun:test";
 import fs, { readdirSync } from "node:fs";
 import { join } from "path";
+import { isWindows } from "harness";
 import { itBundled } from "./expectBundled";
 
 describe("bundler", async () => {
@@ -387,6 +388,285 @@ describe("bundler", async () => {
       `,
     },
     run: { stdout: "from target string" },
+  });
+
+  // `bun run` cuts a specifier at its "?" before it resolves it. The bundler resolves the
+  // specifier as written first, and then without its query. `?raw` and `?url` are the text
+  // and file loaders, so each is one module with the `with { type }` import of the same file.
+  itBundled("bun/import-query-raw-and-url", {
+    target: "bun",
+    outdir: "/out",
+    files: {
+      "/entry.js": /* js */ `
+        import raw from "./shader.glsl?raw";
+        import text from "./shader.glsl" with { type: "text" };
+        import url from "./logo.png?url";
+        import file from "./logo.png" with { type: "file" };
+        import source from "./lib.js?raw";
+        import { value } from "./lib.js";
+        import extra from "./shader.glsl?raw&v=2";
+        console.log(JSON.stringify([raw, raw === text, extra === raw, url === file, typeof url, source, value]));
+      `,
+      "/shader.glsl": "void main(){}",
+      "/logo.png": "PNG",
+      "/lib.js": "export const value = 42;",
+    },
+    onAfterBundle(api) {
+      const out = api.readFile("/out/entry.js");
+      expect(out.split("void main(){}").length - 1).toBe(1);
+      expect(out.match(/^\/\/ .*$/gm)).toEqual([
+        "// @bun",
+        "// shader.glsl",
+        "// logo.png",
+        "// lib.js with { type: 'text' }",
+        "// lib.js",
+        "// entry.js",
+      ]);
+      expect(readdirSync(api.outdir).filter(name => name.endsWith(".png"))).toHaveLength(1);
+    },
+    run: { stdout: '["void main(){}",true,true,true,"string","export const value = 42;",42]' },
+  });
+
+  // As at runtime, the `type` attribute picks the loader. The query then only names a module of its own.
+  itBundled("bun/import-query-with-type-attribute", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import parsed from "./data.json?raw" with { type: "json" };
+        import text from "./worker.js?worker" with { type: "text" };
+        console.log(JSON.stringify([parsed, text]));
+      `,
+      "/data.json": `{"a":1}`,
+      "/worker.js": `postMessage(1);`,
+    },
+    run: { stdout: '[{"a":1},"postMessage(1);"]' },
+  });
+
+  // Like the runtime and esbuild, each query gives the file a module of its own.
+  itBundled("bun/import-query-module-identity", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import { count as plain } from "./counter.js";
+        import { count as a } from "./counter.js?a";
+        import { count as b } from "./counter.js?b";
+        import { count as aAgain } from "./other.js";
+        const dynamic = await import("./counter.js?dynamic");
+        const required = require("./counter.js?required");
+        export * as star from "./counter.js?star";
+        console.log(plain, a, b, aAgain, dynamic.count, required.count, typeof require.resolve("./counter.js?resolved"));
+      `,
+      "/other.js": `export { count } from "./counter.js?a";`,
+      "/counter.js": /* js */ `
+        globalThis.instances = (globalThis.instances ?? 0) + 1;
+        export const count = globalThis.instances;
+      `,
+    },
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      for (const name of ["counter.js", "counter.js?a", "counter.js?b", "counter.js?dynamic", "counter.js?required"]) {
+        expect(out.split(`// ${name}\n`).length - 1).toBe(1);
+      }
+    },
+    run: [
+      { stdout: "1 2 3 2 5 6 string" },
+      { file: "/entry.js", stdout: "1 2 3 2 5 6 string" },
+    ],
+  });
+
+  // The specifier as written wins: only a specifier that names nothing is cut.
+  (isWindows ? itBundled.skip : itBundled)("bun/import-query-file-with-question-mark-in-its-name", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import literal from "./lit?x.js";
+        console.log(literal);
+      `,
+      "/lit?x.js": `export default "the file lit?x.js";`,
+      "/lit.js": `export default "the file lit.js";`,
+    },
+    run: { stdout: "the file lit?x.js" },
+  });
+
+  itBundled("bun/import-query-package-and-alias-specifiers", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import pkg from "pkg?v=1";
+        import css from "pkg/style.css?raw";
+        import aliased from "#alias/a.txt?raw";
+        import hashDir from "./dir#1/a.txt?raw";
+        console.log(JSON.stringify([pkg, css, aliased, hashDir]));
+      `,
+      "/package.json": `{ "name": "app", "imports": { "#alias/*": "./src/*" } }`,
+      "/src/a.txt": "aliased",
+      "/dir#1/a.txt": "in dir#1",
+      "/dir.js": `export default "the wrong file";`,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "exports": { ".": "./index.js", "./style.css": "./style.css" } }`,
+      "/node_modules/pkg/index.js": `export default "pkg";`,
+      "/node_modules/pkg/style.css": `a{color:red}`,
+    },
+    run: { stdout: '["pkg","a{color:red}","aliased","in dir#1"]' },
+  });
+
+  // An import of a package with "main" and "module" uses the "main" file when the package
+  // is also required (dual package hazard). The query is part of that match.
+  itBundled("bun/import-query-dual-package", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import a from "pkg-a?x";
+        import b from "pkg-b?x";
+        console.log(a, require("pkg-a?x"), b, require("pkg-b"));
+      `,
+      "/node_modules/pkg-a/package.json": `{ "main": "./main.js", "module": "./module.js" }`,
+      "/node_modules/pkg-a/main.js": `module.exports = "main";`,
+      "/node_modules/pkg-a/module.js": `export default "module";`,
+      "/node_modules/pkg-b/package.json": `{ "main": "./main.js", "module": "./module.js" }`,
+      "/node_modules/pkg-b/main.js": `module.exports = "main";`,
+      "/node_modules/pkg-b/module.js": `export default "module";`,
+    },
+    run: { stdout: "main main module main" },
+  });
+
+  // Each query is a chunk of its own. The chunks have the same content, and still get different names.
+  itBundled("bun/import-query-splitting", {
+    target: "bun",
+    splitting: true,
+    outdir: "/out",
+    files: {
+      "/entry.js": /* js */ `
+        const a = await import("./x.js?v=1");
+        const b = await import("./x.js?v=2");
+        const plain = await import("./x.js");
+        console.log(a.x, b.x, plain.x, a === b, a === plain);
+      `,
+      "/x.js": "export const x = 1;",
+    },
+    run: { stdout: "1 1 1 false false" },
+  });
+
+  // Two modules of one copied file give one asset.
+  itBundled("bun/import-query-on-a-copied-file", {
+    target: "bun",
+    outdir: "/out",
+    files: {
+      "/entry.js": /* js */ `
+        import one from "./logo.png?v=1";
+        import two from "./logo.png?v=2";
+        import plain from "./logo.png";
+        console.log(one === two, one === plain);
+      `,
+      "/logo.png": "PNG",
+    },
+    onAfterBundle(api) {
+      expect(readdirSync(api.outdir).filter(name => name.endsWith(".png"))).toHaveLength(1);
+    },
+    run: { stdout: "true true" },
+  });
+
+  // An external pattern sees the specifier as written, and the output keeps it.
+  itBundled("bun/import-query-external", {
+    target: "bun",
+    external: ["./x.js?v=2", "*?url"],
+    files: {
+      "/entry.js": /* js */ `
+        import { x as bundled } from "./x.js?v=1";
+        import { x as external } from "./x.js?v=2";
+        import url from "./logo.png?url";
+        console.log(bundled, external, url);
+      `,
+      "/x.js": "export const x = 1;",
+      "/logo.png": "PNG",
+    },
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out.match(/^import .*$/gm)).toEqual([
+        'import { x as external } from "./x.js?v=2";',
+        'import url from "./logo.png?url";',
+      ]);
+      expect(out).toContain("// x.js?v=1\n");
+    },
+  });
+
+  // A suffix whose module reads the file at runtime has no module in a bundle yet. The build says so.
+  itBundled("bun/import-query-unsupported-suffixes", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import A from "./worker.js?worker";
+        import B from "./worker.js?sharedworker";
+        import C from "./worker.js?worker&url";
+        import D from "./mod.wasm?init";
+        import E from "./style.css?inline";
+        import F from "./logo.png?inline";
+        console.log(A, B, C, D, E, F);
+      `,
+      "/worker.js": `postMessage(1);`,
+      "/mod.wasm": "\0asm",
+      "/style.css": `a{color:red}`,
+      "/logo.png": "PNG",
+    },
+    bundleErrors: {
+      "/entry.js": [
+        `The bundler does not support the "?worker" suffix of "./worker.js?worker". Worker bundling is tracked in https://github.com/oven-sh/bun/issues/18601`,
+        `The bundler does not support the "?sharedworker" suffix of "./worker.js?sharedworker". Worker bundling is tracked in https://github.com/oven-sh/bun/issues/18601`,
+        `The bundler does not support the "?worker" suffix of "./worker.js?worker&url". Worker bundling is tracked in https://github.com/oven-sh/bun/issues/18601`,
+        `The bundler does not support the "?init" suffix of "./mod.wasm?init". For the URL of a copy of the file, use "?url" or with { type: "file" }`,
+        `The bundler does not support the "?inline" suffix of "./style.css?inline". For the text of the file, use "?raw" or with { type: "text" }`,
+        `The bundler does not support the "?inline" suffix of "./logo.png?inline". The "dataurl" loader is tracked in https://github.com/oven-sh/bun/issues/20917`,
+      ],
+    },
+  });
+
+  // A require() in a try block does not fail the build, whatever the reason it has no module.
+  itBundled("bun/import-query-in-try-block", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        let found, unsupported = "no error", missing = "no error";
+        try { found = require("./x.js?v=1").x; } catch {}
+        try { require("./x.js?worker"); } catch { unsupported = "threw"; }
+        try { require("./missing.js?v=1"); } catch { missing = "threw"; }
+        console.log(found, unsupported, missing);
+      `,
+      "/x.js": "exports.x = 1;",
+    },
+    run: { stdout: "1 threw threw" },
+  });
+
+  // A builtin is not a file: with a query it names nothing, as at runtime.
+  for (const target of ["browser", "node", "bun"] as const) {
+    itBundled(`${target}/import-query-on-a-builtin`, {
+      target,
+      files: {
+        "/entry.js": /* js */ `
+          import fs from "fs?x";
+          import path from "path?x";
+          console.log(fs, path);
+        `,
+      },
+      bundleErrors: {
+        "/entry.js": [
+          `Could not resolve: "fs?x". Maybe you need to "bun install"?`,
+          `Could not resolve: "path?x". Maybe you need to "bun install"?`,
+        ],
+      },
+    });
+  }
+
+  itBundled("bun/import-query-missing-file", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import a from "./missing.txt?raw";
+        import b from "./missing.js?v=1";
+        console.log(a, b);
+      `,
+    },
+    bundleErrors: {
+      "/entry.js": [`Could not resolve: "./missing.txt?raw"`, `Could not resolve: "./missing.js?v=1"`],
+    },
   });
 
   itBundled("bun/loader-text-file", {

@@ -5338,7 +5338,7 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
       runTests(String(dir), ["--reuse=sample=ten"], names),
       runTests(String(dir), ["--reuse=sample=4294967296"], names),
       runTests(String(dir), ["--reuse"], names, { ...bunEnv, BUN_TEST_INPUT_REUSE: "sample=0" }),
-      runTests(String(dir), ["--reuse=sample=4294967295"], names),
+      runTests(String(dir), ["--reuse=sample=4294967295"], names, { ...bunEnv, BUN_TEST_INPUT_SAMPLE_KEY: undefined }),
     ]);
     const expects = (value: string) =>
       `error: --reuse expects "explain", "check", "list" or "sample=N", received "${value}"`;

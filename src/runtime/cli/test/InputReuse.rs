@@ -12,7 +12,7 @@
 //! record has: a miss of the records, found in one run. `list` validates, says for each file whether
 //! it would run and why, and exits without running any. `sample=N` reuses, except that about one in
 //! N of the files whose record held runs and is compared as under `check`, picked by a hash of
-//! `BUN_TEST_INPUT_SAMPLE_KEY` and the file's path, so a key that changes every run turns the sample.
+//! `BUN_TEST_INPUT_SAMPLE_KEY` and the file's path, so a key that changes per commit turns the sample.
 //!
 //! Records are states in the store of the record directory (`bun_jsc::test_input_store`); a file
 //! has up to a few, and the newest one whose inputs hold on the current tree decides.

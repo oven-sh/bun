@@ -5671,8 +5671,7 @@ pub mod bv2_impl {
             super::query_of_specifier(specifier)
         }
 
-        /// Gives the record the loader that `query` names (`?raw`, `?url`), and then `query` is no part of the module's key.
-        /// `false` for a suffix that has no module in a bundle: the record stays unresolved.
+        /// Gives the record the loader that `?raw` or `?url` names, and empties `query`: it is then no part of the module's key. `false` for a suffix that has no module in a bundle.
         #[cold]
         fn apply_import_suffix(
             &mut self,

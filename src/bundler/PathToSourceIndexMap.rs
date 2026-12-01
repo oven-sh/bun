@@ -182,8 +182,7 @@ impl<V: Copy + Default> Namespaces<V> {
     }
 }
 
-/// A module is its namespace, its resolved path, and a `ModuleKey`.
-/// The functions that take `text` are for files.
+/// A module is its namespace, its resolved path, and a `ModuleKey`. The functions that take `text` are for files.
 pub struct ModuleMap<V> {
     /// The modules of the empty query.
     plain: Namespaces<V>,

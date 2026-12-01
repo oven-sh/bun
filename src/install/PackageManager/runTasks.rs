@@ -1435,11 +1435,12 @@ pub(crate) fn fail_update_requests(
     let waiters = this.task_queue.get(&task_id).map_or(&[][..], Vec::as_slice);
     // An npm tarball task has no waiters: the dependencies it was for already resolved to its package.
     // A dependency that is refreshed still has the package of bun.lock, which the task was not for.
-    let package_id = tarball
-        .map(Task::Subject::dependency)
-        .filter(|&id| !lockfile.is_refreshing(id))
-        .and_then(|id| resolutions.get(id as usize).copied())
-        .filter(|&package_id| package_id != INVALID_PACKAGE_ID);
+    let package_id = tarball.and_then(|subject| match subject {
+        Task::Subject::Dependency(id) if lockfile.is_refreshing(id) => None,
+        Task::Subject::Dependency(id) => (resolutions.get(id as usize).copied())
+            .filter(|&package_id| package_id != INVALID_PACKAGE_ID),
+        Task::Subject::Package { id, .. } => Some(id),
+    });
     let was_for = |id: DependencyID| {
         package_id.is_some_and(|package_id| resolutions.get(id as usize) == Some(&package_id))
             || waiters.iter().any(|waiter| {

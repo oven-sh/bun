@@ -1,0 +1,453 @@
+#!/usr/bin/env node
+// TEMPORARY, not for merge. It measures what fills the disk of a bare macOS agent: it reads sizes and dates, and
+// it changes nothing on the machine but its own files in /tmp. It runs under Node.js and imports nothing but Node.
+
+import { spawnSync } from "node:child_process";
+import { lstatSync, opendirSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { gzipSync } from "node:zlib";
+
+const DAY = 86_400_000;
+const DAYS = 40;
+const now = Date.now();
+const MiB = 2 ** 20;
+const GiB = 2 ** 30;
+const home = homedir();
+const isBuildkite = process.env.BUILDKITE === "true";
+
+const sections = {};
+
+function group(title, expanded = false) {
+  console.log(`${expanded ? "+++" : "---"} ${title}`);
+}
+
+/** Runs a shell script, prints what it prints, and keeps it for the artifact. */
+function sh(title, script, { timeout = 60_000, most = 400 } = {}) {
+  group(title);
+  const began = Date.now();
+  const { stdout, stderr, status, signal, error } = spawnSync("/bin/sh", ["-c", script], {
+    encoding: "utf8",
+    timeout,
+    maxBuffer: 64 * MiB,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let text = `${stdout ?? ""}${stderr ? `\n[stderr]\n${stderr}` : ""}`.trimEnd();
+  if (error || signal) text += `\n[${error?.message ?? signal}]`;
+  if (status) text += `\n[exit ${status}]`;
+  const lines = text.split("\n");
+  const shown = lines.length > most ? [...lines.slice(0, most), `... ${lines.length - most} more lines`] : lines;
+  console.log(shown.join("\n"));
+  console.log(`(${Date.now() - began} ms)`);
+  sections[title] = lines.slice(0, 5000).join("\n");
+  return stdout ?? "";
+}
+
+function metaData(...args) {
+  if (!isBuildkite) return { status: 1, stdout: "" };
+  return spawnSync("buildkite-agent", ["meta-data", ...args], { encoding: "utf8", timeout: 60_000 });
+}
+
+const size = bytes =>
+  bytes >= GiB
+    ? `${(bytes / GiB).toFixed(2)} GiB`
+    : bytes >= MiB
+      ? `${(bytes / MiB).toFixed(0)} MiB`
+      : `${(bytes / 1024).toFixed(0)} KiB`;
+const day = ms => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+
+// ---------------------------------------------------------------------------------------------------------------
+// More jobs than hosts ask for the same agents. A job that lands on a host that another job of this build has
+// measured waits, so that the last job is left for the host that was busy.
+
+const host = hostname().replace(/\.local$/, "");
+const hostGroup = process.env.DISK_PROBE_GROUP || "local";
+const expectedHosts = Number(process.env.DISK_PROBE_HOSTS || "1");
+if (isBuildkite && metaData("exists", `disk-probe-claimed-${host}`).status === 0) {
+  group(`${host} is measured already: this job only waits for the other hosts of ${hostGroup}`, true);
+  const deadline = Date.now() + Number(process.env.DISK_PROBE_HOLD_MINUTES || "25") * 60_000;
+  const prefix = `disk-probe-done-${hostGroup}-`;
+  for (;;) {
+    const keys = (metaData("keys").stdout ?? "").split("\n").filter(key => key.startsWith(prefix));
+    console.log(
+      `${new Date().toISOString()} measured: ${keys.map(key => key.slice(prefix.length)).join(", ") || "none"}`,
+    );
+    if (keys.length >= expectedHosts || Date.now() > deadline) break;
+    spawnSync("/bin/sleep", ["20"]);
+  }
+  process.exit(0);
+}
+metaData("set", `disk-probe-claimed-${host}`, process.env.BUILDKITE_JOB_ID ?? "local");
+
+// ---------------------------------------------------------------------------------------------------------------
+
+sh(
+  "Machine",
+  `date -u; date; hostname; scutil --get ComputerName; scutil --get LocalHostName; sw_vers; uname -a
+   sysctl -n hw.model hw.memsize hw.ncpu kern.boottime; uptime; id
+   echo "HOME=$HOME"; echo "TMPDIR=$TMPDIR"; getconf DARWIN_USER_TEMP_DIR; getconf DARWIN_USER_CACHE_DIR
+   which -a git node bun buildkite-agent brew tart 2>&1; git --version; node --version; buildkite-agent --version`,
+);
+sh("df", "df -k; echo; df -h");
+sh("diskutil apfs list", "diskutil apfs list");
+sh("diskutil info /System/Volumes/Data", "diskutil info /System/Volumes/Data");
+sh(
+  "Snapshots",
+  `for volume in / /System/Volumes/Data; do
+     echo "== tmutil listlocalsnapshots $volume"; tmutil listlocalsnapshots "$volume" 2>&1
+     echo "== diskutil apfs listSnapshots $volume"; diskutil apfs listSnapshots "$volume" 2>&1
+   done
+   echo "== tmutil listlocalsnapshotdates"; tmutil listlocalsnapshotdates 2>&1`,
+);
+sh(
+  "Time Machine, software update, swap",
+  `echo "== com.apple.TimeMachine"; defaults read /Library/Preferences/com.apple.TimeMachine 2>&1 | head -40
+   echo "== com.apple.SoftwareUpdate"; defaults read /Library/Preferences/com.apple.SoftwareUpdate 2>&1 | head -60
+   echo "== softwareupdate --history"; softwareupdate --history 2>&1 | tail -12
+   echo "== swap"; sysctl vm.swapusage; ls -la /System/Volumes/VM /private/var/vm 2>&1`,
+);
+sh(
+  "launchd: the cleanup and the agent",
+  `ls -la /Library/LaunchDaemons /Library/LaunchAgents "$HOME/Library/LaunchAgents" 2>&1
+   for plist in /Library/LaunchDaemons/com.buildkite.cleanup.plist /Library/LaunchDaemons/buildkite-agent.plist; do
+     echo "== $plist"; cat "$plist" 2>&1
+   done
+   echo "== other jobs that name a cleanup"
+   grep -l -i -E "clean|prune|purge" /Library/LaunchDaemons/*.plist /Library/LaunchAgents/*.plist "$HOME"/Library/LaunchAgents/*.plist 2>/dev/null
+   echo "== launchctl print system/com.buildkite.cleanup"; launchctl print system/com.buildkite.cleanup 2>&1 | head -70
+   echo "== crontab lines: $(crontab -l 2>/dev/null | grep -v '^#' | grep -c .)"`,
+);
+sh(
+  "The agent's folders",
+  `for folder in "$HOME/Library/Services/buildkite-agent" "$HOME/Library/Services/buildkite-agent/builds" \
+     "$HOME"/Library/Services/buildkite-agent/builds/* "$HOME/Library/Caches/buildkite-agent" \
+     "$HOME/Library/Caches/buildkite-agent/git" "$HOME/.buildkite-agent" \
+     /opt/homebrew/var/buildkite-agent /opt/homebrew/etc/buildkite-agent /usr/local/var/buildkite-agent /usr/local/etc/buildkite-agent; do
+     echo "== $folder"; ls -la "$folder" 2>&1 | head -60
+   done
+   echo "== $HOME/Library/Logs/buildkite-agent: $(ls "$HOME/Library/Logs/buildkite-agent" 2>/dev/null | wc -l) entries, $(du -sk "$HOME/Library/Logs/buildkite-agent" 2>/dev/null | cut -f1) KiB"
+   ls -laT "$HOME/Library/Logs/buildkite-agent" 2>&1 | sort -k5,5nr | head -25`,
+);
+sh(
+  "The git mirror of the agent",
+  `echo "== global and system configuration"; git config --global --list 2>&1; git config --system --list 2>&1
+   for mirror in "$HOME"/Library/Caches/buildkite-agent/git/*/; do
+     echo "== $mirror"
+     git --git-dir "$mirror" count-objects -v 2>&1
+     echo "references: $(git --git-dir "$mirror" for-each-ref | wc -l)"
+     git --git-dir "$mirror" for-each-ref --format='%(refname)' | cut -d/ -f1-2 | sort | uniq -c
+     echo "-- configuration"; git --git-dir "$mirror" config --local --list 2>&1
+     echo "-- top level"; ls -laT "$mirror" 2>&1
+     echo "-- gc.log"; cat "$mirror/gc.log" 2>&1
+     echo "-- objects/pack: $(ls "$mirror/objects/pack" 2>/dev/null | wc -l) entries; folders of loose objects: $(ls "$mirror/objects" 2>/dev/null | grep -c -E '^[0-9a-f]{2}$')"
+     echo "-- temporary files in objects"; find "$mirror/objects" -maxdepth 2 -name 'tmp_*' -exec ls -laT {} + 2>&1 | head -40
+     echo "-- packs by size (bytes, date, name)"; ls -laT "$mirror/objects/pack" 2>&1 | grep -E '\\.pack$' | awk '{print $5, $6, $7, $8, $9, $10}' | sort -nr | head -60
+     echo "-- bytes of *.pack by the day of their creation"
+     stat -f '%SB %z' -t '%Y-%m-%d' "$mirror"/objects/pack/*.pack 2>/dev/null | awk '{bytes[$1] += $2; count[$1] += 1} END {for (d in bytes) printf "%s %6d MiB %5d packs\\n", d, bytes[d] / 1048576, count[d]}' | sort
+   done
+   echo "== the checkout of this job"
+   du -sk .git 2>&1; git count-objects -v 2>&1; cat .git/objects/info/alternates 2>&1`,
+  { timeout: 300_000, most: 700 },
+);
+sh(
+  "Crash and diagnostic reports",
+  `for folder in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports "$HOME/Library/Logs" /Library/Logs /private/var/log; do
+     echo "== $folder: $(ls "$folder" 2>/dev/null | wc -l) entries, $(du -sk "$folder" 2>/dev/null | cut -f1) KiB"
+     ls -laT "$folder" 2>&1 | sort -k5,5nr | head -12
+     echo "-- by name"; ls "$folder" 2>/dev/null | sed -E 's/[-_.][0-9].*//' | sort | uniq -c | sort -rn | head -15
+   done`,
+);
+sh(
+  "/private/var/db, /private/var/folders, Rosetta",
+  `ls -la /private/var/db 2>&1 | head -220
+   for folder in /private/var/db/SystemPolicyConfiguration /private/var/db/oah /private/var/db/diagnostics /private/var/db/uuidtext /private/var/protected /cores /private/var/folders /private/var/folders/*; do
+     echo "== $folder"; ls -la "$folder" 2>&1 | head -40
+   done
+   echo "== Rosetta"; ls -la /Library/Apple/usr/share/rosetta 2>&1; pgrep -l oahd 2>&1`,
+);
+sh(
+  "Listings",
+  `for folder in "$HOME" "$HOME/Library/Caches" /private/tmp "$(getconf DARWIN_USER_TEMP_DIR)" "$(getconf DARWIN_USER_CACHE_DIR)" \
+     "$HOME/.bun" "$HOME/.bun/install/cache" "$HOME/.cache" /Library/Caches /opt /usr/local /Users /Users/Shared /private/var/tmp; do
+     echo "== $folder: $(ls -A "$folder" 2>/dev/null | wc -l) entries"; ls -laT "$folder" 2>&1 | head -70
+   done
+   echo "== Spotlight"; mdutil -s / /System/Volumes/Data 2>&1`,
+  { most: 1200 },
+);
+sh(
+  "Processes (by memory)",
+  `ps -Ao user,pid,ppid,etime,rss,comm | sort -k5,5nr | head -60; echo; echo "processes: $(ps -A | wc -l)"`,
+);
+
+// ---------------------------------------------------------------------------------------------------------------
+// One pass over the Data volume. For each folder: the allocated bytes, the files, and how much of it is in files
+// that were created, or last changed, on each of the last DAYS days.
+
+const root = process.env.DISK_PROBE_ROOT || "/System/Volumes/Data";
+const keepMin = 4 * MiB;
+const bigFileMin = 16 * MiB;
+const bigFiles = [];
+const denied = [];
+const seenLinks = new Set();
+/** Folders with many entries: what the names are like, and the bytes under each kind of name. */
+const crowded = [];
+const kindOf = name =>
+  name
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{20,}/gi, "<uuid>")
+    .replace(/[0-9a-f]{7,}/gi, "<hex>")
+    .replace(/\d+/g, "<n>");
+let entries = 0;
+let lastSaid = Date.now();
+const walkBegan = Date.now();
+const walkDeadline = walkBegan + 12 * 60_000;
+let cutShort = false;
+
+const bucket = ms => {
+  const ago = Math.floor((now - ms) / DAY);
+  return ago < 0 ? 0 : ago > DAYS ? DAYS : ago;
+};
+
+function walk(path, name, dev) {
+  const node = {
+    name,
+    bytes: 0,
+    files: 0,
+    folders: 0,
+    denied: 0,
+    born: new Array(DAYS + 1).fill(0),
+    changed: new Array(DAYS + 1).fill(0),
+    children: [],
+  };
+  let dir;
+  try {
+    dir = opendirSync(path);
+  } catch (error) {
+    node.denied = 1;
+    if (denied.length < 3000) denied.push(`${error.code} ${path.slice(root.length) || "/"}`);
+    return node;
+  }
+  const direct = [];
+  try {
+    for (;;) {
+      let entry;
+      try {
+        entry = dir.readSync();
+      } catch (error) {
+        node.denied += 1;
+        if (denied.length < 3000) denied.push(`${error.code} (while it was read) ${path.slice(root.length) || "/"}`);
+        break;
+      }
+      if (!entry) break;
+      const child = `${path}/${entry.name}`;
+      let stat;
+      try {
+        stat = lstatSync(child);
+      } catch {
+        continue;
+      }
+      entries += 1;
+      if (entries % 4096 === 0) {
+        const at = Date.now();
+        if (at > walkDeadline) cutShort = true;
+        if (at - lastSaid > 30_000) {
+          lastSaid = at;
+          console.log(
+            `  ... ${entries} entries after ${Math.round((at - walkBegan) / 1000)} s, at ${child.slice(root.length)}`,
+          );
+        }
+      }
+      if (stat.isDirectory()) {
+        // Not another volume, and not a folder that the automounter fills.
+        if (stat.dev !== dev || cutShort) continue;
+        const sub = walk(child, entry.name, dev);
+        node.bytes += sub.bytes;
+        node.files += sub.files;
+        node.folders += sub.folders + 1;
+        node.denied += sub.denied;
+        for (let i = 0; i <= DAYS; i++) {
+          node.born[i] += sub.born[i];
+          node.changed[i] += sub.changed[i];
+        }
+        if (sub.bytes >= keepMin || sub.files >= 20_000 || sub.denied) node.children.push(sub);
+        direct.push(entry.name, sub.bytes);
+        continue;
+      }
+      if (stat.nlink > 1) {
+        if (seenLinks.has(stat.ino)) continue;
+        seenLinks.add(stat.ino);
+      }
+      const bytes = stat.blocks * 512;
+      direct.push(entry.name, bytes);
+      node.bytes += bytes;
+      node.files += 1;
+      node.born[bucket(stat.birthtimeMs)] += bytes;
+      node.changed[bucket(stat.ctimeMs)] += bytes;
+      if (bytes >= bigFileMin) {
+        bigFiles.push({
+          path: child.slice(root.length),
+          bytes,
+          born: stat.birthtimeMs,
+          modified: stat.mtimeMs,
+          changed: stat.ctimeMs,
+          links: stat.nlink,
+        });
+      }
+    }
+  } finally {
+    try {
+      dir.closeSync();
+    } catch {}
+  }
+  if (direct.length >= 2 * 300) {
+    const kinds = new Map();
+    for (let i = 0; i < direct.length; i += 2) {
+      const kind = kindOf(direct[i]);
+      const known = kinds.get(kind);
+      if (known) {
+        known.count += 1;
+        known.bytes += direct[i + 1];
+      } else kinds.set(kind, { kind, count: 1, bytes: direct[i + 1], example: direct[i] });
+    }
+    crowded.push({
+      path: path.slice(root.length) || "/",
+      entries: direct.length / 2,
+      bytes: node.bytes,
+      kinds: [...kinds.values()].sort((a, b) => b.bytes - a.bytes).slice(0, 12),
+    });
+  }
+  return node;
+}
+
+group("The walk of the Data volume", true);
+let tree;
+try {
+  const dev = lstatSync(root).dev;
+  tree = walk(root, "", dev);
+} catch (error) {
+  console.log(`the walk failed: ${error?.stack ?? error}`);
+}
+console.log(
+  `${entries} entries in ${Math.round((Date.now() - walkBegan) / 1000)} s${cutShort ? " (CUT SHORT at the time limit)" : ""}; ` +
+    `${denied.length} folders that could not be read`,
+);
+
+const within = (array, days) => array.slice(0, days).reduce((sum, value) => sum + value, 0);
+
+if (tree) {
+  const printMin = 96 * MiB;
+  group(
+    `Folders of ${size(printMin)} or more. Columns: allocated, files, bytes in files created in the last 1 / 7 / 30 days, bytes in files changed in the last 1 day, folders that could not be read`,
+    true,
+  );
+  const print = (node, path, depth) => {
+    // A folder that is little more than one folder inside it is shown as that folder.
+    const only = node.children.find(child => child.bytes >= node.bytes * 0.97 && child.bytes >= printMin);
+    if (only && depth > 0) return print(only, `${path}/${only.name}`, depth);
+    const line =
+      `${size(node.bytes).padStart(11)} ${String(node.files).padStart(8)} ` +
+      `${size(within(node.born, 1)).padStart(10)} ${size(within(node.born, 7)).padStart(10)} ${size(within(node.born, 30)).padStart(10)} ` +
+      `${size(within(node.changed, 1)).padStart(10)} ${String(node.denied || "").padStart(5)}  ${"  ".repeat(Math.min(depth, 12))}${path || "/"}`;
+    console.log(line);
+    const children = node.children.filter(child => child.bytes >= printMin).sort((a, b) => b.bytes - a.bytes);
+    for (const child of children) print(child, `${path}/${child.name}`, depth + 1);
+  };
+  print(tree, "", 0);
+
+  group("Bytes in files by the day of their creation, for the volume and its largest folders (MiB; today first)", true);
+  const rows = [];
+  const collect = (node, path, depth) => {
+    if (depth <= 1 || within(node.born, 30) >= 512 * MiB) rows.push([path || "/", node]);
+    for (const child of node.children) collect(child, `${path}/${child.name}`, depth + 1);
+  };
+  collect(tree, "", 0);
+  for (const [path, node] of rows.slice(0, 90)) {
+    console.log(`${path}  (${size(node.bytes)}, older than ${DAYS} days: ${size(node.born[DAYS])})`);
+    console.log(
+      `   created: ${node.born
+        .slice(0, DAYS)
+        .map(value => Math.round(value / MiB))
+        .join(" ")}`,
+    );
+    console.log(
+      `   changed: ${node.changed
+        .slice(0, DAYS)
+        .map(value => Math.round(value / MiB))
+        .join(" ")}`,
+    );
+  }
+
+  group("Folders with the most files (20000 or more)", true);
+  const many = [];
+  const collectMany = (node, path) => {
+    if (node.files >= 20_000) many.push([path || "/", node]);
+    for (const child of node.children) collectMany(child, `${path}/${child.name}`);
+  };
+  collectMany(tree, "");
+  for (const [path, node] of many.sort((a, b) => a[0].localeCompare(b[0])).slice(0, 400)) {
+    console.log(`${String(node.files).padStart(9)} files ${size(node.bytes).padStart(11)}  ${path}`);
+  }
+}
+
+group("Folders with 300 or more entries, and the kinds of names in them (largest folders first)", true);
+crowded.sort((a, b) => b.bytes - a.bytes);
+for (const folder of crowded.slice(0, 60)) {
+  console.log(`${size(folder.bytes).padStart(11)} ${String(folder.entries).padStart(8)} entries  ${folder.path}`);
+  for (const kind of folder.kinds.slice(0, 6)) {
+    console.log(
+      `      ${size(kind.bytes).padStart(11)} ${String(kind.count).padStart(8)} x ${kind.kind}   (for example ${kind.example})`,
+    );
+  }
+}
+
+group("The largest files (allocated, created, modified, links, path)", true);
+bigFiles.sort((a, b) => b.bytes - a.bytes);
+for (const file of bigFiles.slice(0, 120)) {
+  console.log(
+    `${size(file.bytes).padStart(11)}  ${day(file.born)}  ${day(file.modified)}  ${String(file.links).padStart(3)}  ${file.path}`,
+  );
+}
+group(`Files of ${size(bigFileMin)} or more that were created in the last 3 days: newest first`, true);
+const recent = bigFiles.filter(file => now - file.born < 3 * DAY).sort((a, b) => b.born - a.born);
+console.log(`${recent.length} files, ${size(recent.reduce((sum, file) => sum + file.bytes, 0))}`);
+for (const file of recent.slice(0, 150)) {
+  console.log(
+    `${size(file.bytes).padStart(11)}  ${day(file.born)}  ${day(file.modified)}  ${String(file.links).padStart(3)}  ${file.path}`,
+  );
+}
+
+group("Folders that could not be read");
+console.log(denied.slice(0, 600).join("\n"));
+
+sh("df, after the walk", "df -k /System/Volumes/Data");
+
+// ---------------------------------------------------------------------------------------------------------------
+
+const artifact = `/tmp/disk-probe-${host}.json.gz`;
+try {
+  const json = JSON.stringify({
+    host,
+    when: new Date(now).toISOString(),
+    days: DAYS,
+    entries,
+    cutShort,
+    tree,
+    bigFiles,
+    denied,
+    crowded: crowded.slice(0, 2000),
+    sections,
+  });
+  writeFileSync(artifact, gzipSync(json));
+  console.log(`--- ${artifact}: ${json.length} bytes of JSON`);
+  if (isBuildkite) {
+    const uploaded = spawnSync("buildkite-agent", ["artifact", "upload", artifact.slice(5)], {
+      cwd: "/tmp",
+      stdio: "inherit",
+      timeout: 300_000,
+    });
+    console.log(`buildkite-agent artifact upload: exit ${uploaded.status ?? uploaded.signal}`);
+    spawnSync("/bin/rm", ["-f", artifact]);
+  }
+} catch (error) {
+  console.log(`the artifact failed: ${error?.stack ?? error}`);
+}
+
+metaData("set", `disk-probe-done-${hostGroup}-${host}`, new Date().toISOString());

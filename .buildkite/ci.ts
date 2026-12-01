@@ -1945,4 +1945,32 @@ async function main() {
   }
 }
 
-await main();
+// TEMPORARY, not for merge: this branch runs only a probe of the disks of the bare macOS arm64 agents, and no test.
+async function probePipeline() {
+  // `hosts` agents have these tags. A job that lands on a host that another job has measured waits for the others
+  // (scripts/darwin-disk-probe.mjs), so there are more jobs than hosts.
+  const probe = (key: string, label: string, distroVersion: string, hosts: number, parallelism: number) => ({
+    key: `disk-probe-${key}`,
+    label,
+    agents: { queue: "test-darwin", os: "darwin", arch: "aarch64", ephemeral: false, "distro-version": distroVersion },
+    parallelism,
+    priority: 1,
+    timeout_in_minutes: 45,
+    retry: { automatic: false },
+    env: { DISK_PROBE_GROUP: key, DISK_PROBE_HOSTS: String(hosts) },
+    command: "node scripts/darwin-disk-probe.mjs",
+  });
+  const pipeline = {
+    steps: [
+      probe("26-6-2", ":darwin: aarch64 bare 26.6.2 - disk probe", "26.6.2", 1, 1),
+      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 5),
+    ],
+  };
+  const contentPath = join(process.cwd(), ".buildkite", "ci.json");
+  writeFileSync(contentPath, JSON.stringify(pipeline, null, 2));
+  console.log(JSON.stringify(pipeline, null, 2));
+  if (isBuildkite) await run(["buildkite-agent", "pipeline", "upload", contentPath]);
+}
+
+void main;
+await probePipeline();

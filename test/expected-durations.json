@@ -3252,6 +3252,14 @@
     "default": 1100,
     "asan": 4400
   },
+  "aot/array-moves-across-realms.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/collection-keys-across-realms.test.ts": {
+    "default": 600,
+    "asan": 2400
+  },
   "aot/a-declaration-file-that-a-test-mocks.test.ts": {
     "default": 900,
     "asan": 3600

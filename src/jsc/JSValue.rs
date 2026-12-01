@@ -1481,9 +1481,7 @@ impl JSValue {
             return None;
         }
         let mut out = bun_core::String::EMPTY;
-        // SAFETY: `out` is a valid place for the one string that it writes.
-        let is_decimal = unsafe { crate::cpp::Bun__JSValue__textOfDecimal(self, &raw mut out) };
-        is_decimal.then_some(out)
+        crate::cpp::Bun__JSValue__textOfDecimal(self, &mut out).then_some(out)
     }
 
     /// `ToNumber`, but what `Number()` is of a `Decimal`, which refuses `ToNumber`.

@@ -6916,7 +6916,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double Bun__JSValue__numberOfDecimal(JSC::Enc
 }
 
 // False, and `out` is left alone, if the value is not a Decimal.
-extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__JSValue__textOfDecimal(JSC::EncodedJSValue encodedValue, BunString* out)
+extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__JSValue__textOfDecimal(JSC::EncodedJSValue encodedValue, [[ZIG_NONNULL]] BunString* out)
 {
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
     if (!Bun::isDecimal(value))

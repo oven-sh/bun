@@ -10,6 +10,8 @@
 param(
   # After the state, a line every ten seconds for this many seconds: what the things that are slow on a slow machine cost.
   [int] $Watch = 0,
+  # For the sampling builds of the pull request alone: the index of the job decides what is tried on the machine.
+  [switch] $Arms,
   [Parameter(ValueFromRemainingArguments)] [string[]] $Programs = @()
 )
 
@@ -349,13 +351,13 @@ function Trace([string] $What, [scriptblock] $Loop) {
     $folder = Join-Path ([IO.Path]::GetTempPath()) "machine-trace-$PID"
     [void] [IO.Directory]::CreateDirectory($folder)
     $trace = Join-Path $folder "trace.etl"
-    $text = Join-Path $folder "trace.csv"
+    $text = Join-Path $folder "trace.xml"
     Remove-Item $trace, $text -ErrorAction SilentlyContinue
     $begun = & logman start "NT Kernel Logger" -p "Windows Kernel Trace" "(process,thread,img,profile)" -o $trace -ets 2>&1
     if ($LASTEXITCODE -ne 0) { throw "logman start: $($begun -join ' ')" }
     try { $turns = & $Loop } finally { & logman stop "NT Kernel Logger" -ets | Out-Null }
     "  the loop ran $turns times; the trace is $([math]::Round((Get-Item $trace).Length / 1MB, 1)) MB"
-    & tracerpt $trace -o $text -of CSV -summary (Join-Path $folder "summary.txt") -y | Out-Null
+    & tracerpt $trace -o $text -of XML -summary (Join-Path $folder "summary.txt") -y | Out-Null
     $modules = foreach ($module in [MachineState]::KernelModules()) {
       $parts = $module -split " ", 3
       [pscustomobject] @{ Start = [Convert]::ToUInt64($parts[0], 16); Size = [Convert]::ToUInt64($parts[1], 16); Path = $parts[2] }
@@ -364,13 +366,28 @@ function Trace([string] $What, [scriptblock] $Loop) {
     $byPlace = @{}
     $samples = 0
     $user = 0
+    # A sample is an event of the task PerfInfo with the opcode 46. tracerpt names its fields where it knows them, and
+    # gives the bytes where it does not: the address is then the first eight, the low byte first.
+    $events = [regex]::Matches([IO.File]::ReadAllText($text), "(?s)<Event .*?</Event>")
+    "  $($events.Count) events"
     $shown = 0
-    foreach ($line in [IO.File]::ReadLines($text)) {
-      if ($line -notmatch "SampleProf|SampledProfile") { continue }
-      if ($shown -lt 2) { "  a sample as the trace has it: $line"; $shown++ }
-      if ($line -notmatch "0x([0-9A-Fa-f]{16})") { continue }
+    foreach ($found in $events) {
+      $xml = $found.Value
+      if ($xml -notmatch "SampleProf|<Opcode>46</Opcode>") { continue }
+      if ($shown -lt 1) {
+        $flat = $xml -replace "\s+", " "
+        "  a sample as the trace has it: $($flat.Substring(0, [math]::Min(700, $flat.Length)))"
+        $shown++
+      }
+      if ($xml -match 'Name="InstructionPointer">\s*0x([0-9A-Fa-f]+)') {
+        $address = [Convert]::ToUInt64($Matches[1], 16)
+      } elseif ($xml -match "<BinaryEventData>\s*([0-9A-Fa-f]{16})") {
+        $bytes = $Matches[1]
+        $address = [Convert]::ToUInt64((($bytes -split "(..)" | Where-Object { $_ })[7..0] -join ""), 16)
+      } else {
+        continue
+      }
       $samples++
-      $address = [Convert]::ToUInt64($Matches[1], 16)
       if (($address -shr 48) -ne 0xffff) { $user++; continue }
       $module = $modules | Where-Object { $address -ge $_.Start -and $address -lt $_.Start + $_.Size } | Select-Object -First 1
       $name = if ($module) { [IO.Path]::GetFileName($module.Path) } else { "?" }
@@ -392,6 +409,34 @@ function Trace([string] $What, [scriptblock] $Loop) {
   } catch {
     "  not available: $($_.Exception.Message)"
   }
+}
+
+$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 4 } else { 0 }
+$quiet = $arm -in 1, 3
+$churn = $arm -in 2, 3
+if ($Arms) {
+  "== Tried on this machine: $(if ($quiet) { 'background services and tasks stopped' } else { 'nothing stopped' }), " +
+  "$(if ($churn) { 'programs started and memory used between the lines' } else { 'idle between the lines' })"
+}
+if ($quiet) {
+  $stopped = "edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService", "SysMain", "InstallService", "DoSvc", "UsoSvc",
+  "BITS", "TrustedInstaller", "StorSvc", "MapsBroker", "CDPSvc", "WerSvc", "DPS", "TokenBroker", "wlidsvc",
+  "LicenseManager", "AppXSvc", "ClipSVC", "sppsvc", "WaaSMedicSvc", "wscsvc", "SecurityHealthService", "InventorySvc"
+  $refused = foreach ($name in $stopped) {
+    try {
+      Set-Service $name -StartupType Disabled -ErrorAction Stop
+      Stop-Service $name -Force -NoWait -ErrorAction Stop
+    } catch { $name }
+  }
+  "  services that could not be stopped or disabled: $($refused -join ' ')"
+  try {
+    $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -like "\Microsoft\*" -or $_.TaskName -like "MicrosoftEdgeUpdate*" } |
+        Sort-Object { $_.TaskName -notlike "MicrosoftEdgeUpdate*" })
+    $kept = 0
+    foreach ($task in $tasks) { try { $task | Disable-ScheduledTask -ErrorAction Stop | Out-Null } catch { $kept++ } }
+    "  $($tasks.Count) scheduled tasks disabled, but for $kept"
+  } catch { "  scheduled tasks: $($_.Exception.Message)" }
+  Get-Process MicrosoftEdgeUpdate, setup, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 $started = try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } catch { (Get-Date).AddDays(-1) }
@@ -728,7 +773,26 @@ if ($Watch -gt 0) {
       Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 3000) }
       Trace "a slow loop of new memory" { [MachineState]::WriteNewMemory(20000, 3000) }
     }
-    Start-Sleep -Seconds 8
+    if ($churn) {
+      # What a test does: programs that start and end, and memory that is taken and given back.
+      $program = @($Programs | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) | Select-Object -Last 1
+      $count = 0
+      $end = [datetime]::UtcNow.AddSeconds(6)
+      while ([datetime]::UtcNow -lt $end) {
+        $start = [Diagnostics.ProcessStartInfo]::new($(if ($program) { $program } else { $cmd }))
+        foreach ($argument in $(if ($program) { "-e", "0" } else { "/c", "exit" })) { $start.ArgumentList.Add($argument) }
+        $start.UseShellExecute = $false
+        $process = [Diagnostics.Process]::Start($start)
+        $process.WaitForExit()
+        $process.Dispose()
+        $count++
+      }
+      [void] [MachineState]::WriteNewMemory(256, 2000)
+      "           $count programs started in 6 s"
+      Start-Sleep -Seconds 1
+    } else {
+      Start-Sleep -Seconds 8
+    }
     "           $(& $others)"
   }
 }

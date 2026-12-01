@@ -855,12 +855,12 @@ interface TestOptions {
 const machineSample = {
   buildId: "01a22e8e-3345-42da-9308-32cb73df5a4d",
   tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "aot/parallel/strings/", "js/bun/util/which.test.ts"],
-  shards: { aarch64: 12, x64: 4 },
+  shards: { aarch64: 16, x64: 4 },
   /** The jobs of a wave start when those of the wave before have ended. */
   waves: { aarch64: 4, x64: 1 },
   /** What a job runs in place of the tests: the state of the machine, then five minutes of what a page of code costs. */
   watch:
-    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 300 (Get-Command node).Source (Get-Command bun).Source"',
+    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 300 -Arms (Get-Command node).Source (Get-Command bun).Source"',
 };
 
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {

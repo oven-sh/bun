@@ -390,7 +390,9 @@ describe("execArgv option", async () => {
   it("throws for a Symbol element, like Node", () => {
     // Node converts each execArgv element with ToString, which throws on a Symbol.
     // @ts-expect-error invalid type
-    expect(() => new Worker("", { eval: true, execArgv: [Symbol("flag")] })).toThrow(TypeError);
+    expect(() => new Worker("", { eval: true, execArgv: [Symbol("flag")] })).toThrow(
+      expect.objectContaining({ name: "TypeError", message: "Cannot convert a symbol to a string" }),
+    );
   });
 });
 
@@ -431,7 +433,9 @@ test("argv option rejects a length above 2**32 - 1, like Node", () => {
       return Reflect.get(target, key, receiver);
     },
   });
-  expect(() => new Worker("", { eval: true, argv })).toThrow(RangeError);
+  expect(() => new Worker("", { eval: true, argv })).toThrow(
+    expect.objectContaining({ name: "RangeError", code: "ERR_OUT_OF_RANGE" }),
+  );
   expect(reads).toEqual([]);
 });
 

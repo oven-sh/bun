@@ -502,8 +502,9 @@ function Trace([string] $What, [scriptblock] $Loop) {
 
 # Every other machine runs the program that the image would run at each start, under Windows PowerShell as a
 # startup task would. It is written here as the image's bake would write it.
-# Every other machine runs the program.
-$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 2 } else { 0 }
+# No machine is changed by this script: half of the jobs of a wave have machines of the image that runs the program
+# at every start, and the other half machines of main's image.
+$arm = 0
 $churn = [bool] $Arms
 $offServices = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
 $startupProgram = @'
@@ -573,8 +574,27 @@ $offState = {
   $updater = @(Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue).Count
   "  $($services -join ', '); tasks: $($tasks -join ', '); $updater of MicrosoftEdgeUpdate.exe"
 }
+# What the image's own program wrote at each of its runs, and how its task ended. Main's image has neither.
+$ownProgram = {
+  $image = try { (Get-Content -LiteralPath "C:\bun-image.txt" -TotalCount 1 -ErrorAction Stop) -replace "^name: ", "" } catch { "?" }
+  "image: $image"
+  $log = "C:\ProgramData\bun\disable-services.log"
+  if (Test-Path -LiteralPath $log) {
+    foreach ($line in Get-Content -LiteralPath $log) { "log: $line" }
+  } else { "log: none" }
+  try {
+    $info = Get-ScheduledTaskInfo -TaskName DisableServices -ErrorAction Stop
+    "task DisableServices: last run $(Utc $info.LastRunTime), result $($info.LastTaskResult), missed runs $($info.NumberOfMissedRuns)"
+  } catch { "task DisableServices: none" }
+  # 7040: the start type of a service was changed, since the machine was made.
+  $changes = @(Events @{ LogName = "System"; ProviderName = "Service Control Manager"; Id = 7040 } 60 |
+      Where-Object { $_.Message -match "Superfetch|SysMain|Push Message Routing|dmwappushservice|Windows Update|Edge Update" })
+  foreach ($change in $changes) { Line $change }
+  "start types changed, of those: $($changes.Count)"
+}
 if ($Arms) {
-  "== Tried on this machine: $(@('nothing', 'the startup program')[$arm]) stopped, programs started and memory used between the lines"
+  "== Tried on this machine: $(if ((Get-Content -LiteralPath 'C:\bun-image.txt' -TotalCount 1 -ErrorAction SilentlyContinue) -match '987cea1d6e58c359|f99df73bda9d92ea') { 'nothing' } else { 'the services by the image' }) stopped, programs started and memory used between the lines"
+  Show "The image's own program" $ownProgram
   "  before:"
   & $offState
   if ($arm) {
@@ -1007,6 +1027,7 @@ if ($Watch -gt 0) {
   if ($Arms) {
     "== The services and tasks of the startup program, after the lines"
     & $offState
+    Show "The image's own program, after the lines" $ownProgram
   }
   Show "Processes, after the lines" $showProcesses
   Show "Windows Update's events, after the lines" $showUpdates

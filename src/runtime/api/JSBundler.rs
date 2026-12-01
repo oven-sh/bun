@@ -100,12 +100,20 @@ pub(crate) mod js_bundler {
         global_this: &JSGlobalObject,
         alias: JSValue,
     ) -> JsResult<Option<AliasMap>> {
+        // The names are the own properties: a `Map` has none, and would be a build with no alias.
         let object = match alias.get_object() {
-            Some(object) if !alias.is_array() => object,
+            Some(object)
+                if matches!(
+                    alias.js_type(),
+                    jsc::JSType::Object | jsc::JSType::FinalObject
+                ) =>
+            {
+                object
+            }
             _ => {
-                return Err(
-                    global_this.throw_invalid_arguments(format_args!("alias must be an object"))
-                );
+                return Err(global_this.throw_invalid_arguments(format_args!(
+                    "alias must be a plain object with a string for each name"
+                )));
             }
         };
         let iter = jsc::JSPropertyIterator::init(

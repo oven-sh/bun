@@ -6004,20 +6004,24 @@ pub mod bv2_impl {
                     continue;
                 }
 
-                // By default, we treat .sqlite files as external.
-                if import_record.loader == Some(Loader::Sqlite) {
-                    if let Some(map) = alias
-                        && let Some(found) = self.alias_match(map, loader, source, import_record)
-                    {
-                        import_record.path.text = aliased_specifier(found, heap);
-                    }
+                // By default, we treat .sqlite files as external. The path of an aliased one is not a path from the
+                // output file: it resolves, like a database that its extension names.
+                if import_record.loader == Some(Loader::Sqlite)
+                    && !alias.is_some_and(|map| {
+                        self.alias_match(map, loader, source, import_record)
+                            .is_some()
+                    })
+                {
                     import_record
                         .flags
                         .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
                     continue;
                 }
 
-                if import_record.loader == Some(Loader::SqliteEmbedded) {
+                if matches!(
+                    import_record.loader,
+                    Some(Loader::SqliteEmbedded | Loader::Sqlite)
+                ) {
                     import_record
                         .flags
                         .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);

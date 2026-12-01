@@ -50,7 +50,7 @@ impl AliasMap {
                 None => entries.push(Entry { name, substitution }),
             }
         }
-        entries.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+        entries.sort_by_key(|entry| core::cmp::Reverse(entry.name.len()));
         Ok((!entries.is_empty()).then(|| Self {
             entries: entries.into_boxed_slice(),
         }))

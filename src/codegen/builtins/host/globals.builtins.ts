@@ -817,6 +817,7 @@ const datagramSocketHandlerArguments: Readonly<Record<string, readonly b.PlaceLi
 
 const bundlerOptionNames = [
   "admit",
+  "alias",
   "allow",
   "allowCodeFromDisk",
   "allowUnresolved",

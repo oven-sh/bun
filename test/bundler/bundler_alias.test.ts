@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
@@ -10,7 +11,14 @@ function itAliased(id: string, opts: BundlerTestInput) {
   }
 }
 
-describe("bundler", () => {
+function sqliteDatabase() {
+  using db = new Database(":memory:");
+  db.run("create table answers (value)");
+  db.run("insert into answers values (42)");
+  return Buffer.from(db.serialize());
+}
+
+describe.concurrent("bundler", () => {
   itAliased("ExactAndPrefix", {
     files: {
       "/entry.js": /* js */ `
@@ -489,18 +497,33 @@ describe("bundler", () => {
     run: { stdout: "the package" },
   });
 
-  // Bun opens the database when the bundle runs: the import stays, with the new path.
+  // The alias names the database from the working directory, and the output file is two directories below it.
   itAliased("SqliteImport", {
+    files: {
+      "/src/entry.js": /* js */ `
+        import db from "mydb" with { type: "sqlite" };
+        console.log(db.query("select value from answers").get().value);
+      `,
+      "/data/app.sqlite": sqliteDatabase(),
+    },
+    entryPoints: ["/src/entry.js"],
+    outdir: "/dist/deep",
+    alias: { mydb: "./data/app.sqlite" },
+    target: "bun",
+    run: { file: "/dist/deep/entry.js", stdout: "42" },
+  });
+
+  itAliased("SqliteImportOfMissingDatabase", {
     files: {
       "/entry.js": /* js */ `
         import db from "mydb" with { type: "sqlite" };
         console.log(db);
       `,
     },
-    alias: { mydb: "./real.sqlite" },
+    alias: { mydb: "./missing.sqlite" },
     target: "bun",
-    onAfterBundle(api) {
-      expect(api.readFile("/out.js")).toContain(`from "./real.sqlite" with { type: "sqlite" }`);
+    bundleErrors: {
+      "/entry.js": [`Could not resolve: "./missing.sqlite" (originally "mydb")`],
     },
   });
 
@@ -610,7 +633,7 @@ describe("bundler", () => {
     run: { stdout: "MAIN SHIM" },
   });
 
-  describe("plugins", () => {
+  describe.concurrent("plugins", () => {
     itBundled("alias/PluginSeesOriginalPath", {
       files: {
         "/entry.js": /* js */ `
@@ -760,9 +783,12 @@ describe("Bun.build alias", () => {
   });
 
   test.each([
-    ["a string", "pkg=./x", "alias must be an object"],
-    ["an array", ["pkg", "./x"], "alias must be an object"],
-    ["null", null, "alias must be an object"],
+    ["a string", "pkg=./x", "alias must be a plain object with a string for each name"],
+    ["an array", ["pkg", "./x"], "alias must be a plain object with a string for each name"],
+    ["null", null, "alias must be a plain object with a string for each name"],
+    // A `Map` has no property for a name: it would be a build with no alias, and no message.
+    ["a Map", new Map([["pkg", "./x"]]), "alias must be a plain object with a string for each name"],
+    ["a Set", new Set(["pkg"]), "alias must be a plain object with a string for each name"],
     ["a value that is not a string", { pkg: 1 }, `alias "pkg" must be a string`],
     ["an array value", { pkg: ["./x"] }, `alias "pkg" must be a string`],
     ["an empty value", { pkg: "" }, `Invalid alias substitution for "pkg": ""`],

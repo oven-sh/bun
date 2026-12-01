@@ -1,4 +1,4 @@
-use super::effects::{can_lose_trust, requested_diagnostics};
+use super::effects::{FilesOfImports, can_lose_trust, requested_diagnostics};
 use super::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
 use super::{CheckedProgram, CompileRequest, FileWork, LoadedProgram, PartsOfVisit, RoleDecision};
 use crate::{Diagnostic, MIN_TASKS, cost_of_file, equal_diagnostics};
@@ -7,14 +7,14 @@ use bun_sema::check::commit::CyclesEntered;
 use bun_sema::check::{Checker, Requested};
 use bun_sema::hir::FileKind;
 use bun_sema::program::{FileId, FileRole, Files};
-use bun_sema::resolve::Host;
+use bun_sema::resolve::{CodeHost, Host};
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub fn check_and_lower<'s, T: Send>(
     loaded: &LoadedProgram<'s>,
-    host: &dyn Host,
+    host: &dyn CodeHost,
     request: &CompileRequest<'_, 's>,
     roles: &RoleDecision,
     files_to_lower: &[FileId],
@@ -83,7 +83,7 @@ pub enum PassCount {
 
 pub fn check_and_lower_noting_commits<'s, T: Send>(
     loaded: &LoadedProgram<'s>,
-    host: &dyn Host,
+    host: &dyn CodeHost,
     request: &CompileRequest<'_, 's>,
     roles: &RoleDecision,
     files_to_lower: &[FileId],
@@ -95,30 +95,12 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let is_left_out = |file: FileId| is_left_out(request, file);
     let is_checker_renewed = AtomicBool::new(false);
     let checks_dependency_sources = request.code.checks_dependency_sources;
-    let requested = |file: FileId| {
-        if is_left_out(file) {
-            return Requested::Types;
-        }
-        let is_asked_otherwise = !files.module_options(file).keeps_type_errors_to_itself
-            && !loaded.is_excluded_by_project(file)
-            && files.hir(file).syntax_errors().next().is_none();
-        let origin = loaded.origin(file);
-        match checks_dependency_sources
-            && is_asked_otherwise
-            && origin == FileOrigin::DependencySource
-            && files.matches_own_project_checks(file)
-        {
-            true => Requested::All,
-            false => requested_diagnostics(
-                origin,
-                is_asked_otherwise && !files.needs_another_program(file),
-            ),
-        }
-    };
+    let requested = |file: FileId| requested_of(loaded, request, file);
     let slots = slots_by_file(files, roles, files_to_lower);
     let products: Vec<Guarded<Option<T>>> =
         files_to_lower.iter().map(|_| Guarded::new(None)).collect();
-    let to_check = files_to_check(loaded, request, &slots, &requested);
+    let (to_check, checked_beside_code) =
+        files_to_check(loaded, request, roles, &slots, &requested);
     let read_by_every_task: Vec<FileId> = to_check
         .iter()
         .copied()
@@ -223,15 +205,19 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
         .collect();
     lowered.shared_sort_by_key(|entry| entry.0);
     let (mut diagnostics, mut incomplete) = (report.diagnostics, report.incomplete);
+    let code = request.code;
     diagnostics.retain(|diagnostic| !is_reported_with_roles(roles, diagnostic));
     diagnostics.retain(|diagnostic| !diagnostic.file.is_some_and(is_left_out));
     incomplete.retain(|file| !roles.incomplete.contains(file));
     CheckedProgram {
         lowered,
-        diagnostics: loaded
-            .program_origins()
-            .apply_effects_to_check(diagnostics, checks_dependency_sources),
+        diagnostics: loaded.program_origins().apply_effects_to_check(
+            diagnostics,
+            checks_dependency_sources,
+            Some(FilesOfImports { host, code }),
+        ),
         incomplete,
+        checked_beside_code,
         #[cfg(test)]
         rounds: report.rounds,
     }
@@ -350,12 +336,79 @@ fn slots_by_file(
     slots
 }
 
+fn requested_of(
+    loaded: &LoadedProgram<'_>,
+    request: &CompileRequest<'_, '_>,
+    file: FileId,
+) -> Requested {
+    if is_left_out(request, file) {
+        return Requested::Types;
+    }
+    let files = loaded.files();
+    let is_asked_otherwise = !files.module_options(file).keeps_type_errors_to_itself
+        && !loaded.is_excluded_by_project(file)
+        && files.hir(file).syntax_errors().next().is_none();
+    let origin = loaded.origin(file);
+    match request.code.checks_dependency_sources
+        && is_asked_otherwise
+        && origin == FileOrigin::DependencySource
+        && files.matches_own_project_checks(file)
+    {
+        true => Requested::All,
+        false => requested_diagnostics(
+            origin,
+            is_asked_otherwise && !files.needs_another_program(file),
+        ),
+    }
+}
+
+/// `looks_for_type_errors`: the program's own TypeScript that reports and is not compiled, in the order of the ids.
+pub fn find_files_checked_beside_code(
+    loaded: &LoadedProgram<'_>,
+    request: &CompileRequest<'_, '_>,
+    roles: &RoleDecision,
+) -> Vec<FileId> {
+    if !request.code.looks_for_type_errors {
+        return Vec::new();
+    }
+    let files = loaded.files();
+    let is_reached = files.reached_from(files.entry_points().to_vec());
+    reached_files_checked_beside_code(loaded, request, roles, &is_reached)
+}
+
+fn reached_files_checked_beside_code(
+    loaded: &LoadedProgram<'_>,
+    request: &CompileRequest<'_, '_>,
+    roles: &RoleDecision,
+    is_reached: &[bool],
+) -> Vec<FileId> {
+    if !request.code.looks_for_type_errors {
+        return Vec::new();
+    }
+    let files = loaded.files();
+    let file_ids = (0..files.modules.len()).map(|index| FileId(index as u32));
+    file_ids
+        .filter(|&file| {
+            is_reached[file.idx()]
+                && !files.is_compiled(file)
+                && roles.role(file) == FileRole::Checked
+                && matches!(
+                    loaded.origin(file),
+                    FileOrigin::ProgramSource | FileOrigin::TestedSource
+                )
+                && requested_of(loaded, request, file) != Requested::Types
+        })
+        .collect()
+}
+
+/// The files that report, and those of them that are not compiled.
 fn files_to_check(
     loaded: &LoadedProgram<'_>,
     request: &CompileRequest<'_, '_>,
+    roles: &RoleDecision,
     slots: &[Option<u32>],
     requested: &dyn Fn(FileId) -> Requested,
-) -> Vec<FileId> {
+) -> (Vec<FileId>, Vec<FileId>) {
     let files = loaded.files();
     let is_reached = files.reached_from(files.entry_points().to_vec());
     let reports = |file: FileId| {
@@ -369,8 +422,11 @@ fn files_to_check(
     let mut to_check: Vec<FileId> = file_ids
         .filter(|&file| slots[file.idx()].is_some() || reports(file))
         .collect();
+    let checked_beside_code =
+        reached_files_checked_beside_code(loaded, request, roles, &is_reached);
+    to_check.extend_from_slice(&checked_beside_code);
     to_check.shared_sort_by_key(|&file| files.rank_of_file(file));
-    to_check
+    (to_check, checked_beside_code)
 }
 
 fn is_checked_by_kind(files: &Files<'_>, file: FileId) -> bool {

@@ -499,8 +499,14 @@ impl Build<'_> {
         library.let_no_more_trees_go();
         let (application, runtime) = (ProjectId::Application, ProjectId::Runtime);
         let threads_of = |project: ProjectId| {
-            let files = loaded.project(project).loaded.files();
-            self.threads_to_lower(files, &decided.get(project).files_to_lower)
+            let (of_project, decided) = (loaded.project(project), decided.get(project));
+            let beside_code = driver::find_files_checked_beside_code(
+                of_project.loaded,
+                of_project.request,
+                &decided.roles,
+            );
+            let to_check = decided.files_to_lower.iter().chain(&beside_code);
+            self.threads_to_check_and_lower(of_project.loaded.files(), to_check)
         };
         let (threads, runtime_threads) = (threads_of(application), threads_of(runtime));
         let has_one_thread = self.threads == NonZeroUsize::MIN;
@@ -577,7 +583,14 @@ impl Build<'_> {
         let view = loaded.project(project).view();
         self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete);
         let in_parallel = self.parallel_runner();
-        report::count_files(&mut self.statistics, view, roles, &in_parallel);
+        let checked_beside_code = &checked.checked_beside_code[..];
+        report::count_files(
+            &mut self.statistics,
+            view,
+            roles,
+            checked_beside_code,
+            &in_parallel,
+        );
         if self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked {
             let program = loaded.project(project).loaded;
             let compiled_files = program.files().compiled_files().iter();
@@ -618,16 +631,20 @@ impl Build<'_> {
             None => Vec::new(),
         };
         let program = loaded.project(project).loaded;
+        let is_file_of_program = |file: FileId| {
+            parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
+                || checked_beside_code.binary_search(&file).is_ok()
+        };
         let is_own_module = |file: FileId| {
             brings_declarations
                 && program.origin(file) == FileOrigin::ProgramSource
                 && roles.role(file) == FileRole::Checked
                 && !files.hir(file).is_script_for_project
                 && !left_out_bodies.contains_file(file)
-                && parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
+                && is_file_of_program(file)
         };
         let list_own_modules = || {
-            let own = files.compiled_files().iter();
+            let own = files.compiled_files().iter().chain(checked_beside_code);
             let own = own.filter(|&&file| is_own_module(file));
             own.map(|&file| (files.module(file).file_name().to_vec(), file))
                 .collect()
@@ -684,10 +701,14 @@ impl Build<'_> {
         extend_from_boxes(units, lowered_units, &in_parallel);
     }
 
-    fn threads_to_lower(&self, files: &Files<'_>, files_to_lower: &[FileId]) -> NonZeroUsize {
+    /// `to_check`: the files that the checker goes through whole.
+    fn threads_to_check_and_lower<'a>(
+        &self,
+        files: &Files<'_>,
+        to_check: impl Iterator<Item = &'a FileId>,
+    ) -> NonZeroUsize {
         const SOURCE_BYTES_PER_THREAD: usize = 256 << 10;
-        let texts = files_to_lower.iter();
-        let source_bytes: usize = texts.map(|&file| files.hir(file).text.len()).sum();
+        let source_bytes: usize = to_check.map(|&file| files.hir(file).text.len()).sum();
         let useful = source_bytes.div_ceil(SOURCE_BYTES_PER_THREAD);
         let useful = NonZeroUsize::new(useful).unwrap_or(NonZeroUsize::MIN);
         match self.options.aot.thread_count {

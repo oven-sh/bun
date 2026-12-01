@@ -53,13 +53,16 @@ pub(crate) fn count_files(
     statistics: &mut Statistics,
     view: ProgramView<'_, '_>,
     roles: &RoleDecision,
+    checked_beside_code: &[FileId],
     in_parallel: InParallel<'_>,
 ) {
     let files = view.files();
     let mut counted_texts: Vec<(&[u8], u64, &[(StatisticId, StatisticId)])> = Vec::new();
+    let mut checked_beside_code = checked_beside_code.iter().peekable();
     for index in 0..roles.roles.len() {
         let file = FileId(index as u32);
-        let role = if files.is_compiled(file) {
+        let is_checked_beside_code = checked_beside_code.next_if_eq(&&file).is_some();
+        let role = if files.is_compiled(file) || is_checked_beside_code {
             roles.role(file)
         } else {
             FileRole::TypesOnly

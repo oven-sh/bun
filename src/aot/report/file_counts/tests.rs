@@ -31,11 +31,20 @@ fn role_decision(view: ProgramView<'_, '_>, demoted: &[FileId]) -> RoleDecision 
 }
 
 fn count(view: ProgramView<'_, '_>, roles: &RoleDecision) -> Statistics {
+    count_with_checked_beside_code(view, roles, &[])
+}
+
+fn count_with_checked_beside_code(
+    view: ProgramView<'_, '_>,
+    roles: &RoleDecision,
+    checked_beside_code: &[FileId],
+) -> Statistics {
     let mut statistics = Statistics::default();
     count_files(
         &mut statistics,
         view,
         roles,
+        checked_beside_code,
         &crate::ir::parallel::run_serially,
     );
     statistics
@@ -205,6 +214,38 @@ fn file_that_is_not_compiled_counts_as_types_only() {
             statistics.get(StatisticId::SourceFilesTypesOnly),
             file_count - 2
         );
+    });
+}
+
+#[test]
+fn file_checked_beside_code_counts_under_its_role() {
+    let main = "import type { Size } from \"./sizes.ts\";\nexport const a: Size = 1;\n";
+    let sizes = "export type Size = number;\nexport const b = 2;\nexport const c = 3;\n";
+    with_project_view(&[("a.ts", main), ("sizes.ts", sizes)], |view| {
+        let files = view.files();
+        let mut file_ids = (0..files.modules.len()).map(|index| FileId(index as u32));
+        let named_sizes = |file: &FileId| files.module(*file).file_name().ends_with(b"/sizes.ts");
+        let sizes_file = file_ids.find(named_sizes).expect("sizes.ts is read");
+        assert!(!files.is_compiled(sizes_file));
+        let roles = role_decision(view, &[]);
+        let alone = count(view, &roles);
+        let beside = count_with_checked_beside_code(view, &roles, &[sizes_file]);
+        let difference = |id: StatisticId| {
+            (
+                alone.get(id) as i64,
+                beside.get(id) as i64 - alone.get(id) as i64,
+            )
+        };
+        assert_eq!(difference(StatisticId::SourceFilesChecked), (1, 1));
+        assert_eq!(difference(StatisticId::SourceLines), (2, 3));
+        assert_eq!(difference(StatisticId::SourceBytes).1, sizes.len() as i64);
+        let types_only = alone.get(StatisticId::SourceFilesTypesOnly) as i64;
+        assert_eq!(
+            difference(StatisticId::SourceFilesTypesOnly),
+            (types_only, -1)
+        );
+        assert_eq!(difference(StatisticId::SourceLinesOfDeclarations).1, -3);
+        assert_eq!(difference(StatisticId::SourceFilesDemoted), (0, 0));
     });
 }
 

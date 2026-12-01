@@ -1,7 +1,8 @@
 use super::support::{
     BringsBunTypes, BuildSummary, CheckedBuild, DEPENDENCY_MANIFEST, FAILING_DEPENDENCY,
     IMPORTS_DEPENDENCY, LacksBunTypes, PROJECT, TYPE_ERROR, TestProgram, check, check_only, codes,
-    project_disk, with_defines, with_host, with_look_for_type_errors, with_program,
+    project_disk, with_defines, with_host, with_host_and_look_for_type_errors,
+    with_look_for_type_errors, with_look_for_type_errors_and_defines, with_program,
     with_runtime_project,
 };
 use crate::compile::BunTypes;
@@ -567,6 +568,174 @@ export type Copy = Size;
     });
 }
 
+const TYPE_AND_WRONG_VALUE: &str = "export type Size = number;\nexport const wrong: string = 1;\n";
+
+const REACHED_WITHOUT_ITS_CODE: [&str; 6] = [
+    "import type { Size } from \"./reached.ts\";\nexport type Copy = Size;\n",
+    "import type * as reached from \"./reached.ts\";\nexport type Copy = reached.Size;\n",
+    "import { type Size } from \"./reached.ts\";\nexport type Copy = Size;\n",
+    "export type { Size } from \"./reached.ts\";\n",
+    "export const one: typeof import(\"./reached.ts\").wrong = \"\";\n",
+    "import { wrong } from \"./reached.ts\";\nexport const one = 1;\n",
+];
+
+#[test]
+fn a_look_for_type_errors_checks_own_source_files_that_are_not_compiled() {
+    for main_text in REACHED_WITHOUT_ITS_CODE {
+        let files = [
+            ("main.ts", main_text),
+            ("reached.ts", TYPE_AND_WRONG_VALUE),
+            ("unreached.ts", TYPE_AND_WRONG_VALUE),
+        ];
+        with_look_for_type_errors(&files, &["./main.ts"], |program| {
+            let (reached, unreached) = (program.file("reached.ts"), program.file("unreached.ts"));
+            assert!(!program.files().is_compiled(reached), "{main_text}");
+            let build = check_only(program);
+            assert_eq!(build.reported(reached, 2322), [STOPS_BUILD], "{main_text}");
+            assert!(!build.has_diagnostics(unreached), "{main_text}");
+            assert_eq!(build.program.checked_beside_code, [reached], "{main_text}");
+            let lowered: Vec<FileId> = build.program.lowered.iter().map(|it| it.0).collect();
+            assert_eq!(lowered, [program.file("main.ts")], "{main_text}");
+        });
+        with_program(&files, &["./main.ts"], 1, |program| {
+            let build = check_only(program);
+            assert_eq!(build.codes(), [0; 0], "{main_text}");
+            assert_eq!(build.program.rounds[0].files, 1, "{main_text}");
+            assert_eq!(build.program.checked_beside_code.capacity(), 0);
+        });
+    }
+}
+
+#[test]
+fn source_file_that_is_not_compiled_reports_what_bun_check_reports() {
+    let main = ("main.ts", REACHED_WITHOUT_ITS_CODE[0]);
+    let no_check = (
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "strict": true, "noLib": true, "types": [], "noCheck": true } }"#,
+    );
+    let declared_twice = "export type Size = number;\nlet x;\nlet x;\n";
+    let no_check_directive = format!("// @ts-nocheck\n{declared_twice}{TYPE_ERROR}");
+    let wrong_and_declared_twice = format!("{declared_twice}{TYPE_ERROR}");
+    let syntax_error = format!("{declared_twice}export const one: string = ;\n");
+    let imports_helper = "import { value } from \"./helper.ts\";\nexport type Size = number;\nexport const copy = value;\n";
+    let cases: [(&[(&str, &str)], &[u32], usize); 6] = [
+        (&[("reached.ts", declared_twice)], &[2451, 2451], 1),
+        (&[("reached.ts", &no_check_directive)], &[], 0),
+        (
+            &[("reached.ts", &wrong_and_declared_twice), no_check],
+            &[],
+            1,
+        ),
+        (&[("reached.ts", &syntax_error)], &[1109], 1),
+        (&[("reached.ts", &syntax_error), no_check], &[1109], 1),
+        (
+            &[("reached.ts", imports_helper), ("helper.ts", TYPE_ERROR)],
+            &[2322],
+            2,
+        ),
+    ];
+    for (beside, codes, checked_beside_code) in cases {
+        let files = [&[main][..], beside].concat();
+        with_look_for_type_errors(&files, &["./main.ts"], |program| {
+            let build = check_only(program);
+            let text = beside[0].1;
+            assert_eq!(build.codes(), codes, "{text}");
+            assert_eq!(
+                build.program.checked_beside_code.len(),
+                checked_beside_code,
+                "{text}"
+            );
+        });
+    }
+}
+
+#[test]
+fn source_file_of_another_program_that_is_not_compiled_reports_nothing() {
+    let returns_undefined = "export type Size = number;
+export function first(list: string[]): string {
+  return list.length ? list[0] : undefined;
+}
+";
+    let files = [
+        (
+            "main.ts",
+            "import type { Size } from \"./lib/index.ts\";\nexport type Copy = Size;\n",
+        ),
+        ("lib/index.ts", returns_undefined),
+        (
+            "lib/tsconfig.json",
+            r#"{ "extends": "../tsconfig.json", "compilerOptions": { "strictNullChecks": false } }"#,
+        ),
+    ];
+    with_look_for_type_errors(&files[..2], &["./main.ts"], |program| {
+        assert_eq!(check_only(program).codes(), [2322]);
+    });
+    with_look_for_type_errors(&files, &["./main.ts"], |program| {
+        let build = check_only(program);
+        assert_eq!(build.codes(), [0; 0]);
+        assert!(build.program.checked_beside_code.is_empty());
+    });
+}
+
+#[test]
+fn a_define_removes_nothing_from_a_file_that_is_not_compiled() {
+    let tool = (
+        "tool.ts",
+        r#"declare const process: { env: { X: string } };
+export function run() { return 1; }
+if (process.env.X === "a") {
+    const wrong: number = 'text';
+}"#,
+    );
+    let names_type = r#"if (process.env.X === "a") {
+    (require("./tool.ts") as typeof import("./tool.ts")).run();
+    const wrong: number = 'text';
+}"#;
+    let imports_at_run_time = r#"if (process.env.X === "a") {
+    (await import("./tool.ts")).run();
+}
+export {};"#;
+    let names_code_alone = r#"if (process.env.X === "a") {
+    require("./tool.ts").run();
+}"#;
+    let cases = [
+        (names_type, &[2322][..]),
+        (imports_at_run_time, &[2322]),
+        (names_code_alone, &[]),
+    ];
+    for (main_text, codes) in cases {
+        let files = [("main.ts", main_text), tool];
+        let defines = [("process.env.X", "b")];
+        with_look_for_type_errors_and_defines(&files, &["./main.ts"], &defines, |program| {
+            let tool = program.file("tool.ts");
+            assert!(!program.files().is_compiled(tool));
+            let build = check_only(program);
+            assert_eq!(build.codes(), codes, "{main_text}");
+            assert_eq!(build.has_diagnostics(tool), !codes.is_empty());
+        });
+    }
+}
+
+#[test]
+fn source_file_that_only_an_excluded_entry_point_reads_for_its_types_reports_nothing() {
+    let options = r#""compilerOptions": { "strict": true, "noLib": true, "types": [] }"#;
+    let excludes = format!(r#"{{ {options}, "exclude": ["job.worker.ts"] }}"#);
+    let main = ("main.ts", "export const one: number = 1;\n");
+    let worker = (
+        "job.worker.ts",
+        "import type { Size } from \"./reached\";\nexport type Copy = Size;\n",
+    );
+    let reached = ("reached.ts", TYPE_AND_WRONG_VALUE);
+    let entry_points = ["./main.ts", "./job.worker.ts"];
+    with_look_for_type_errors(&[main, worker, reached], &entry_points, |program| {
+        assert_eq!(check_only(program).codes(), [2322]);
+    });
+    let excluded = [main, worker, reached, ("tsconfig.json", &excludes[..])];
+    with_look_for_type_errors(&excluded, &entry_points, |program| {
+        assert_eq!(check_only(program).codes(), [0; 0]);
+    });
+}
+
 #[test]
 fn each_diagnostic_is_reported_once() {
     let files = [
@@ -1044,6 +1213,52 @@ fn untyped_package_stops_only_a_project_with_bun_types_installed() {
                     .diagnostics()
                     .all(|it| it.effect == Effect::StopsBuild)
             );
+        });
+    }
+}
+
+#[test]
+fn import_that_the_build_finds_in_a_file_that_is_not_compiled_stops_only_a_project_with_bun_types_installed()
+ {
+    for is_installed in [false, true] {
+        let folder = match is_installed {
+            true => "node_modules/@types/bun".to_owned(),
+            false => format!("{}/bun", BringsBunTypes::TYPE_ROOT),
+        };
+        let manifest = format!("{folder}/package.json");
+        let declarations = format!("{folder}/index.d.ts");
+        let files = [
+            ("main.ts", REACHED_WITHOUT_ITS_CODE[0]),
+            (
+                "reached.ts",
+                "import { x } from \"untyped\";\nimport logo from \"untyped/logo.svg\";\n\
+                 import { y } from \"absent\";\n\
+                 export type Size = number;\nexport const one: number = x + y + logo;\n",
+            ),
+            ("node_modules/untyped/logo.svg", "<svg/>\n"),
+            (
+                "node_modules/untyped/package.json",
+                "{ \"name\": \"untyped\", \"version\": \"1.0.0\", \"main\": \"index.js\" }",
+            ),
+            ("node_modules/untyped/index.js", "exports.x = 1;\n"),
+            (
+                &manifest[..],
+                "{ \"name\": \"@types/bun\", \"version\": \"1.0.0\", \"types\": \"index.d.ts\" }",
+            ),
+            (&declarations[..], "declare const Bun: number;\n"),
+            NAMES_BUN_TYPES,
+        ];
+        let disk = project_disk(&files, 1);
+        let host = BringsBunTypes(&disk);
+        with_host_and_look_for_type_errors(&host, PROJECT, "./main.ts", |program| {
+            assert!(!program.files().is_compiled(program.file("reached.ts")));
+            let build = check_only(program);
+            let found: Vec<(u32, &[u8])> = (build.diagnostics())
+                .map(|it| (it.diagnostic.code, &it.diagnostic.args[0][..]))
+                .collect();
+            let absent: (u32, &[u8]) = (2307, b"absent");
+            let all = [(7016, &b"untyped"[..]), (2307, b"untyped/logo.svg"), absent];
+            assert_eq!(found, all[if is_installed { 0 } else { 2 }..]);
         });
     }
 }

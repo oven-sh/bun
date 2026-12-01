@@ -11,7 +11,10 @@ use bun_sema::import_sites::ImportSpecifier;
 use bun_sema::program::{
     CodeAnswer, ComputedTargets, FileId, FileRole, Files, ReadingWithoutKeeping, Sym,
 };
-use bun_sema::resolve::{CodeHost, Host, is_relative, join};
+use bun_sema::resolve::{
+    CodeHost, CodeImportKind, CodeOptions, FileSearch, FoundCode, Host, HostResolution,
+    is_relative, join,
+};
 
 pub(super) fn compute_origins(
     files: &Files<'_>,
@@ -121,6 +124,29 @@ pub(super) fn requested_diagnostics(origin: FileOrigin, looks_for_type_errors: b
     }
 }
 
+/// Where a build finds the module of an import: one that Bun provides, or a file. No plugin is asked.
+#[derive(Copy, Clone)]
+pub(super) struct FilesOfImports<'a> {
+    pub host: &'a dyn CodeHost,
+    pub code: &'a CodeOptions,
+}
+
+impl FilesOfImports<'_> {
+    fn has(&self, importer: &[u8], specifier: &[u8]) -> bool {
+        let (host, code) = (self.host, self.code);
+        if host.resolve_runtime_module(specifier) != HostResolution::Unclaimed {
+            return true;
+        }
+        let found = host.find_code_file(&FileSearch {
+            directory: &host.directory_of(importer),
+            specifier,
+            kind: CodeImportKind::Import,
+            prefers_module_field: code.prefers_module_field,
+        });
+        !matches!(found, FoundCode::NotFound(_))
+    }
+}
+
 pub(super) struct ProgramOrigins<'a, 's> {
     pub files: Option<&'a Files<'s>>,
     pub origins: &'a [FileOrigin],
@@ -206,7 +232,12 @@ impl ProgramOrigins<'_, '_> {
         }
     }
 
-    fn is_for_lack_of_bun_types(&self, origin: FileOrigin, diagnostic: &Diagnostic) -> bool {
+    fn is_for_lack_of_bun_types(
+        &self,
+        origin: FileOrigin,
+        diagnostic: &Diagnostic,
+        found: Option<FilesOfImports<'_>>,
+    ) -> bool {
         let missing = match self.bun_types {
             BunTypes::Installed => return false,
             BunTypes::InstalledAndNotNamed | BunTypes::Brought => None,
@@ -222,7 +253,7 @@ impl ProgramOrigins<'_, '_> {
         if UNKNOWN_MODULE_CODES.contains(&code) {
             match diagnostic.subject {
                 DiagnosticSubject::ModuleSpecifier(specifier) => {
-                    self.is_import_that_the_build_loads(diagnostic, specifier)
+                    self.is_import_that_the_build_loads(diagnostic, specifier, found)
                 }
                 DiagnosticSubject::None | DiagnosticSubject::MemberContainer(_) => false,
             }
@@ -349,12 +380,18 @@ impl ProgramOrigins<'_, '_> {
         endings.any(|ending| disk.is_file(&[&path[..], ending].concat()))
     }
 
-    fn is_import_that_the_build_loads(&self, diagnostic: &Diagnostic, specifier: Atom) -> bool {
+    fn is_import_that_the_build_loads(
+        &self,
+        diagnostic: &Diagnostic,
+        specifier: Atom,
+        found: Option<FilesOfImports<'_>>,
+    ) -> bool {
         let (Some(files), Some(file)) = (self.files, diagnostic.file) else {
             return false;
         };
         let Some(compiled) = files.compiled(file) else {
-            return false;
+            let importer = files.module(file).file_name();
+            return found.is_some_and(|found| found.has(importer, files.atoms.bytes(specifier)));
         };
         let sites = compiled
             .analysis
@@ -379,15 +416,17 @@ impl ProgramOrigins<'_, '_> {
     }
 
     pub(super) fn apply_effects(&self, diagnostics: Vec<Diagnostic>) -> Vec<BuildDiagnostic> {
-        self.apply_effects_to_check(diagnostics, false)
+        self.apply_effects_to_check(diagnostics, false, None)
     }
 
     /// With `keeps_dependency_errors`, a type error in the source of a dependency is returned with `Effect::WithdrawsTrust`.
     /// It passes the filters that an error in the program's own files passes. Nothing is demoted for it.
+    /// `found` answers for the imports of a file that is not compiled.
     pub(super) fn apply_effects_to_check(
         &self,
         mut diagnostics: Vec<Diagnostic>,
         keeps_dependency_errors: bool,
+        found: Option<FilesOfImports<'_>>,
     ) -> Vec<BuildDiagnostic> {
         let _reading = ReadingWithoutKeeping::begin();
         crate::sort_and_deduplicate(&mut diagnostics);
@@ -399,7 +438,8 @@ impl ProgramOrigins<'_, '_> {
             if diagnostic.class == DiagnosticClass::EarlyError {
                 diagnostic.category = Category::Error;
             }
-            let is_for_lack_of_bun_types = self.is_for_lack_of_bun_types(origin, &diagnostic);
+            let is_for_lack_of_bun_types =
+                self.is_for_lack_of_bun_types(origin, &diagnostic, found);
             let names_missing_type_library = !matches!(self.bun_types, BunTypes::Installed)
                 && diagnostic.code == UNKNOWN_TYPE_LIBRARY_CODE;
             let effect_by_origin = effect_of(origin, diagnostic.class, diagnostic.category);

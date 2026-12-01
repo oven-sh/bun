@@ -857,12 +857,12 @@ const machineSample = {
   tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "aot/parallel/strings/", "js/bun/util/which.test.ts"],
   shards: { aarch64: 8, x64: 2 },
   /** The jobs of a wave start when those of the wave before have ended. */
-  waves: { aarch64: 2, x64: 1 },
+  waves: { aarch64: 4, x64: 2 },
   /** The images of main, which the machines of half of the jobs are made from. The other half has this branch's. */
   mainImages: { aarch64: "windows-aarch64-987cea1d6e58c359", x64: "windows-x64-f99df73bda9d92ea" },
   /** What a job runs in place of the tests: the state of the machine, then five minutes of what a page of code costs. */
   watch:
-    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 900 -Arms (Get-Command node).Source (Get-Command bun).Source"',
+    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 300 -Arms (Get-Command node).Source (Get-Command bun).Source"',
 };
 
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {

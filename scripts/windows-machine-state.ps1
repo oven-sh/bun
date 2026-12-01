@@ -505,7 +505,7 @@ function Trace([string] $What, [scriptblock] $Loop) {
 # Half of the jobs of a wave have machines of the image that runs the program at every start, and the other half
 # machines of main's image. Of those, every other one runs the next form of the program here, twice.
 $ofMain = (Get-Content -LiteralPath "C:\bun-image.txt" -TotalCount 1 -ErrorAction SilentlyContinue) -match "987cea1d6e58c359|f99df73bda9d92ea"
-$arm = if ($Arms -and $ofMain -and [int] $env:BUILDKITE_PARALLEL_JOB % 2) { 1 } else { 0 }
+$arm = 0
 $churn = [bool] $Arms
 $offServices = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
 $startupProgram = @'

@@ -3172,10 +3172,15 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 $names = ${pins.windowsSystem.disabledServices.map(name => `"${name}"`).join(", ")}
 # A Windows edition that lacks one of them has nothing to disable.
 $services = { @(Get-Service $names -ErrorAction SilentlyContinue) }
-$tasks = { @(Get-ScheduledTask -TaskName "MicrosoftEdgeUpdateTask*" -ErrorAction SilentlyContinue) }
+# The scheduler is asked directly. The ScheduledTasks cmdlets go through WMI, which a machine's first start
+# keeps waiting for a minute. 1: hidden tasks too.
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$tasks = { @($scheduler.GetFolder("\").GetTasks(1) | Where-Object Name -like "MicrosoftEdgeUpdateTask*") }
+$taskStates = "Unknown", "Disabled", "Queued", "Ready", "Running"
 $state = {
   @(& $services | ForEach-Object { "$($_.Name) $($_.Status)/$($_.StartType)" }) +
-  @(& $tasks | ForEach-Object { "$($_.TaskName) $($_.State)" })
+  @(& $tasks | ForEach-Object { "$($_.Name) $($taskStates[$_.State])" })
 }
 $found = & $state
 $changed = @()
@@ -3187,9 +3192,11 @@ function Change([string] $what, [scriptblock] $change) {
 foreach ($service in & $services | Where-Object StartType -ne "Disabled") {
   Change "disabled $($service.Name)" { Set-Service -Name $service.Name -StartupType Disabled }
 }
-foreach ($task in & $tasks | Where-Object State -ne "Disabled") {
-  Change "disabled $($task.TaskName)" { $task | Disable-ScheduledTask | Out-Null }
-  if ($task.State -eq "Running") { Change "stopped $($task.TaskName)" { $task | Stop-ScheduledTask } }
+foreach ($task in & $tasks | Where-Object Enabled) {
+  Change "disabled $($task.Name)" { $task.Enabled = $false }
+}
+foreach ($task in & $tasks | Where-Object { $taskStates[$_.State] -eq "Running" }) {
+  Change "stopped $($task.Name)" { $task.Stop(0) }
 }
 foreach ($process in Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue) {
   Change "ended MicrosoftEdgeUpdate.exe ($($process.Id))" { $process | Stop-Process -Force }

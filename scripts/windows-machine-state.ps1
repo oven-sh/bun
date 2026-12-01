@@ -1,4 +1,4 @@
-# What a Windows CI machine is doing, and what a process, a file and a page of memory cost on it, for the log of a job.
+# What a Windows CI machine is doing, and what the things a test does cost on it, for the log of a job.
 # scripts/runner.node.ts runs it when a test job starts and when its tests are through. Some machines run every
 # process at several times the usual CPU time, and the log of such a job has to show what is different about it.
 #
@@ -47,7 +47,8 @@ function Events([hashtable] $Filter, [int] $Most) {
   Get-WinEvent -FilterHashtable $Filter -MaxEvents $Most -ErrorAction SilentlyContinue | Sort-Object TimeCreated
 }
 
-# What `$Work` takes of the clock and of this process's CPU time, in milliseconds.
+# What `$Work` takes of the clock and of this process's CPU time, in milliseconds. Windows counts CPU time in steps
+# of 15.6 ms, so the two shares of a short piece of work are rough.
 function Cost([scriptblock] $Work) {
   $self = [Diagnostics.Process]::GetCurrentProcess()
   $user = $self.UserProcessorTime
@@ -67,28 +68,169 @@ function Said($Cost) {
   "$($Cost.Clock) ms ($($Cost.User) user, $($Cost.Kernel) kernel)"
 }
 
+# One line for a loop of MachineState: how often it ran what it does, in what time, and the time of one turn.
+# `$Loop` gives the number of turns, which is less than was asked for where the loop ran into its time limit.
+function Timed([string] $What, [scriptblock] $Loop) {
+  $turns = @{ Count = 0 }
+  try {
+    $cost = Cost { $turns.Count = & $Loop }
+    $each = if ($turns.Count) { [math]::Round($cost.Clock * 1000 / $turns.Count, 2) } else { "?" }
+    "${What}: $($turns.Count) in $(Said $cost), $each microseconds each"
+  } catch {
+    "${What}: not available: $($_.Exception.Message)"
+  }
+}
+
 # `$Count` starts of a program, one after the other: what each takes of the clock, the CPU time of the process that
-# ran, and the CPU time of this process, which is where the system does part of the work of a start.
+# ran, and the CPU time of this process, which is where the system does part of the work of a start. The first start
+# is told apart: it reads the program from the disk, and Defender looks at the program.
 function Starts([string] $Program, [string[]] $Arguments, [int] $Count) {
   # A table, because the block below runs in a scope of its own and could not add to a variable of this one.
-  $processes = @{ User = [timespan]::Zero; Kernel = [timespan]::Zero }
+  $processes = @{ User = [timespan]::Zero; Kernel = [timespan]::Zero; First = 0 }
   $cost = Cost {
-    for ($i = 0; $i -lt $Count; $i++) {
+    for ($i = 0; $i -le $Count; $i++) {
+      $clock = [Diagnostics.Stopwatch]::StartNew()
       $start = [Diagnostics.ProcessStartInfo]::new($Program)
       foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
       $start.UseShellExecute = $false
       $process = [Diagnostics.Process]::Start($start)
       $process.WaitForExit()
-      $processes.User += $process.UserProcessorTime
-      $processes.Kernel += $process.PrivilegedProcessorTime
+      if ($i -eq 0) {
+        $processes.First = $clock.Elapsed.TotalMilliseconds
+      } else {
+        $processes.User += $process.UserProcessorTime
+        $processes.Kernel += $process.PrivilegedProcessorTime
+      }
       $process.Dispose()
     }
   }
   $each = { param($milliseconds) [math]::Round($milliseconds / $Count, 1) }
-  "$Count starts of $([IO.Path]::GetFileName($Program)): $(& $each $cost.Clock) ms each; CPU time of the process " +
-  "$(& $each $processes.User.TotalMilliseconds) ms user and $(& $each $processes.Kernel.TotalMilliseconds) ms " +
-  "kernel; of the one that started it $(& $each $cost.User) user and $(& $each $cost.Kernel) kernel"
+  "starts of $([IO.Path]::GetFileName($Program)): the first $([math]::Round($processes.First)) ms, then $Count of " +
+  "$(& $each ($cost.Clock - $processes.First)) ms each; CPU time of each process $(& $each $processes.User.TotalMilliseconds) " +
+  "ms user and $(& $each $processes.Kernel.TotalMilliseconds) ms kernel"
 }
+
+# Loops of one thing each that a test does all the time, so that a slow machine shows which of them is slow. Each
+# gives the number of turns it ran, and stops at `limit` milliseconds.
+$loops = @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+
+public static class MachineState {
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll")] static extern bool FlushInstructionCache(IntPtr process, IntPtr address, UIntPtr size);
+  [DllImport("kernel32.dll")] static extern void FlushProcessWriteBuffers();
+  [DllImport("kernel32.dll")] static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint type, uint protect);
+  [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr address, UIntPtr size, uint protect, out uint before);
+  [DllImport("kernel32.dll")] static extern bool VirtualFree(IntPtr address, UIntPtr size, uint type);
+  [DllImport("ntdll.dll")] public static extern int NtQuerySystemInformation(int kind, byte[] information, int length, out int returned);
+
+  const uint Commit = 0x3000, Release = 0x8000, ReadWrite = 0x04, ExecuteRead = 0x20;
+  const int Megabyte = 1 << 20, Page = 4096;
+
+  // Megabytes hashed: arithmetic alone, nothing of the system.
+  public static int Hash(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    var megabyte = new byte[Megabyte];
+    int done = 0;
+    using (var hash = SHA256.Create()) {
+      for (; done < count && clock.ElapsedMilliseconds < limit; done++) hash.ComputeHash(megabyte);
+    }
+    return done;
+  }
+
+  // Readings of the clock that every timer and every event of the system's own tracing takes.
+  public static int ReadClock(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xffff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      Stopwatch.GetTimestamp();
+    }
+    return done;
+  }
+
+  // Calls into the kernel that do nothing there: what entering and leaving it costs.
+  public static int EnterKernel(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xfff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      Thread.Yield();
+    }
+    return done;
+  }
+
+  // Megabytes of new memory, each page written once, given back, and asked for again.
+  public static int WriteNewMemory(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    int done = 0;
+    for (; done < count && clock.ElapsedMilliseconds < limit; done++) {
+      IntPtr pages = VirtualAlloc(IntPtr.Zero, (UIntPtr)Megabyte, Commit, ReadWrite);
+      if (pages == IntPtr.Zero) break;
+      for (int at = 0; at < Megabyte; at += Page) Marshal.WriteByte(pages, at, 1);
+      VirtualFree(pages, UIntPtr.Zero, Release);
+    }
+    return done;
+  }
+
+  // What a compiler of machine code does for each piece it writes: the page is made writable, then executable, and
+  // the processors are told to forget the instructions they hold of it.
+  public static int WriteCode(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    IntPtr page = VirtualAlloc(IntPtr.Zero, (UIntPtr)Page, Commit, ReadWrite);
+    if (page == IntPtr.Zero) return 0;
+    IntPtr process = GetCurrentProcess();
+    uint before;
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      VirtualProtect(page, (UIntPtr)Page, ReadWrite, out before);
+      Marshal.WriteInt32(page, done);
+      VirtualProtect(page, (UIntPtr)Page, ExecuteRead, out before);
+      FlushInstructionCache(process, page, (UIntPtr)Page);
+    }
+    VirtualFree(page, UIntPtr.Zero, Release);
+    return done;
+  }
+
+  // Every processor is interrupted, and the caller waits until each has answered.
+  public static int InterruptProcessors(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      FlushProcessWriteBuffers();
+    }
+    return done;
+  }
+
+  // Two threads that wake one another in turn: what it costs to hand work to a thread that waits.
+  public static int WakeInTurn(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    int done = 0;
+    bool over = false;
+    using (var ping = new AutoResetEvent(false))
+    using (var pong = new AutoResetEvent(false)) {
+      var other = new Thread(() => { while (true) { ping.WaitOne(); if (Volatile.Read(ref over)) return; pong.Set(); } });
+      other.Start();
+      for (; done < count; done++) {
+        if ((done & 0xff) == 0 && clock.ElapsedMilliseconds > limit) break;
+        ping.Set();
+        pong.WaitOne();
+      }
+      Volatile.Write(ref over, true);
+      ping.Set();
+      other.Join();
+    }
+    return done;
+  }
+}
+'@
+$notCompiled = try { Add-Type -TypeDefinition $loops } catch { $_.Exception.Message }
 
 $started = try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } catch { (Get-Date).AddDays(-1) }
 
@@ -98,6 +240,9 @@ Show "Started" {
   "last start: $(Utc $started), $([math]::Round(((Get-Date) - $started).TotalSeconds)) s ago"
   "installed: $(Utc $system.InstallDate)"
   "system: $($system.Caption) $($system.Version)"
+  # Later than the last start where the machine was shut down and started with the kernel it had (fast startup).
+  $first = Get-CimInstance Win32_Process -Filter "Name = 'smss.exe'" | Sort-Object CreationDate | Select-Object -First 1
+  "the first process began: $(Utc $first.CreationDate)"
   # Sysprep empties the logs when an image is made, so these are the starts of this machine.
   Events @{ LogName = "System"; ProviderName = "Microsoft-Windows-Kernel-General"; Id = 12 } 8 |
     ForEach-Object { "a start of the system: $(Utc $_.TimeCreated)" }
@@ -111,15 +256,14 @@ Show "Host" {
 }
 
 Show "Speed" {
-  $megabytes = 64
-  $data = [byte[]]::new($megabytes * 1MB)
-  [Array]::Fill($data, [byte] 1)
-  $hash = [Security.Cryptography.SHA256]::Create()
-  "SHA-256 of $megabytes MB: $(Said (Cost { [void] $hash.ComputeHash($data) }))"
-
-  $megabytes = 256
-  "$megabytes MB of new memory written: $(Said (Cost { [Array]::Fill([byte[]]::new($megabytes * 1MB), [byte] 1) }))"
-  [GC]::Collect()
+  if ($notCompiled) { "the loops did not compile: $notCompiled" }
+  Timed "megabytes hashed with SHA-256" { [MachineState]::Hash(256, 2000) }
+  Timed "readings of the clock" { [MachineState]::ReadClock(5000000, 2000) }
+  Timed "calls into the kernel that do nothing" { [MachineState]::EnterKernel(1000000, 2000) }
+  Timed "megabytes of new memory written and given back" { [MachineState]::WriteNewMemory(500, 2000) }
+  Timed "pages made writable, written, made executable and flushed" { [MachineState]::WriteCode(20000, 2000) }
+  Timed "interrupts of all processors" { [MachineState]::InterruptProcessors(20000, 2000) }
+  Timed "turns of two threads that wake one another" { [MachineState]::WakeInTurn(20000, 2000) }
 
   $folder = Join-Path ([IO.Path]::GetTempPath()) "machine-state-$PID"
   [void] [IO.Directory]::CreateDirectory($folder)
@@ -138,10 +282,27 @@ Show "Speed" {
 
   $timed = @(, @((Join-Path $env:SystemRoot "System32\cmd.exe"), @("/c", "exit"), 20))
   foreach ($program in $Programs) {
-    if ($program -and (Test-Path -LiteralPath $program)) { $timed += , @($program, @("-e", "0"), 5) }
+    if ($program -and (Test-Path -LiteralPath $program)) { $timed += , @($program, @("-e", "0"), 10) }
   }
   foreach ($one in $timed) {
     try { Starts @one } catch { "starts of $($one[0]): not available: $($_.Exception.Message)" }
+  }
+}
+
+# What the hypervisor says of itself (91, and 159, which has its version) and the mitigations against speculation the
+# kernel runs with (196, 201), as the words NtQuerySystemInformation gives. Machines on unlike hosts differ in them.
+Show "Hypervisor" {
+  foreach ($kind in 91, 159, 196, 201) {
+    # Some kinds take only the length of their own structure.
+    foreach ($length in 256, 112, 16, 8, 4) {
+      $information = [byte[]]::new($length)
+      $returned = 0
+      $status = [MachineState]::NtQuerySystemInformation($kind, $information, $length, [ref] $returned)
+      if ($status -eq 0) { break }
+    }
+    if ($returned -le 0 -or $returned -gt $length) { $returned = $length }
+    $words = for ($at = 0; $at + 4 -le $returned; $at += 4) { [BitConverter]::ToUInt32($information, $at).ToString("x8") }
+    "information ${kind}: status 0x$($status.ToString('x8')), $returned bytes: $($words -join ' ')"
   }
 }
 
@@ -258,7 +419,7 @@ Show "File system filters" {
 # The events of the system that tell what it did: its starts and stops, services whose way of starting changed or that
 # failed, updates, filters that loaded, and every warning and error. 7045 is left out: it has a service's command line.
 Show "The system's events since the last start" {
-  $telling = 1, 6, 12, 13, 19, 20, 41, 43, 44, 1074, 6005, 6006, 6008, 6013, 7040
+  $telling = 1, 6, 12, 13, 19, 20, 27, 41, 42, 43, 44, 107, 109, 1074, 6005, 6006, 6008, 6013, 7040
   Events @{ LogName = "System"; StartTime = $started } 4000 |
     Where-Object { $_.Id -ne 7045 -and ($_.Level -in 1, 2, 3 -or $_.Id -in $telling) } |
     Select-Object -Last 80 | ForEach-Object { Line $_ }

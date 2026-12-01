@@ -1033,10 +1033,13 @@ impl Terminal {
                 return Ok(());
             };
             let max_val: f64 = libc::tcflag_t::MAX as f64;
-            // Match Zig's `@max(0, @min(num, max_val))`: apply min first so NaN
-            // resolves to max_val (f64::min returns the non-NaN operand), not 0.
-            let clamped = num.min(max_val).max(0.0);
-            let bits = clamped as libc::tcflag_t;
+            let bits = if num < 0.0 {
+                // A JS bitwise operator returns an int32, which is negative when bit 31 is set.
+                bun_lint::utils::eslint_utils::js_number::to_uint32(num) as libc::tcflag_t
+            } else {
+                // `min` maps NaN to `max_val`: a bare `NaN as tcflag_t` is 0.
+                num.min(max_val) as libc::tcflag_t
+            };
             match FIELD {
                 TermiosField::Iflag => termios_data.c_iflag = bits,
                 TermiosField::Oflag => termios_data.c_oflag = bits,

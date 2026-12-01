@@ -634,21 +634,31 @@ describe("bundler", async () => {
     run: { stdout: "1 threw threw" },
   });
 
-  // A builtin is not a file: with a query it names nothing, as at runtime.
+  // A builtin is not a file: with a query it names nothing, as at runtime. Neither is a module that the build leaves outside.
   for (const target of ["browser", "node", "bun"] as const) {
-    itBundled(`${target}/import-query-on-a-builtin`, {
+    itBundled(`${target}/import-query-on-a-builtin-or-an-external`, {
       target,
+      external: ["pkg", "./x.js"],
       files: {
         "/entry.js": /* js */ `
           import fs from "fs?x";
           import path from "path?x";
-          console.log(fs, path);
+          import pkg from "pkg?x";
+          import { x } from "./x.js?v=1";
+          import missing from "not-installed?x";
+          console.log(fs, path, pkg, x, missing);
         `,
+        "/x.js": "export const x = 1;",
+        "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "./index.js" }`,
+        "/node_modules/pkg/index.js": `module.exports = "pkg";`,
       },
       bundleErrors: {
         "/entry.js": [
-          `Could not resolve: "fs?x". Maybe you need to "bun install"?`,
-          `Could not resolve: "path?x". Maybe you need to "bun install"?`,
+          `Could not resolve: "fs?x". A path with a query names a file to bundle, and "fs" is a builtin or an external module`,
+          `Could not resolve: "path?x". A path with a query names a file to bundle, and "path" is a builtin or an external module`,
+          `Could not resolve: "pkg?x". A path with a query names a file to bundle, and "pkg" is a builtin or an external module`,
+          `Could not resolve: "./x.js?v=1". A path with a query names a file to bundle, and "./x.js" is a builtin or an external module`,
+          `Could not resolve: "not-installed?x". Maybe you need to "bun install"?`,
         ],
       },
     });

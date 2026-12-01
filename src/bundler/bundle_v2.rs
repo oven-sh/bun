@@ -5948,6 +5948,7 @@ pub mod bv2_impl {
                 let mut specifier: &'a [u8] = import_record.path.text;
                 let mut query: &'a [u8] = b"";
                 let mut is_cut = false;
+                let mut cut_names_no_file = false;
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // Check the FileMap first for in-memory files
                     if let Some(file_map) = self.file_map
@@ -6079,6 +6080,7 @@ pub mod bv2_impl {
                         && (found.flags.is_external() || !found.path_pair.primary.is_file())
                     {
                         resolved = Err(_resolver::Error::ModuleNotFound);
+                        cut_names_no_file = true;
                     }
                     match resolved {
                         Ok(r) => break r,
@@ -6128,6 +6130,7 @@ pub mod bv2_impl {
                                             had_busted_dir_cache = true;
                                             (specifier, query, is_cut) =
                                                 (import_record.path.text, b"", false);
+                                            cut_names_no_file = false;
                                             continue 'inner;
                                         }
                                     }
@@ -6161,7 +6164,20 @@ pub mod bv2_impl {
 
                                 if self.reports_resolve_error(import_record) {
                                     last_error = Some(err.into());
-                                    if is_package_path(import_record.path.text) {
+                                    if cut_names_no_file {
+                                        add_error(
+                                            log,
+                                            Some(source),
+                                            import_record.range,
+                                            format_args!(
+                                                "Could not resolve: \"{}\". A path with a query names a file to bundle, and \"{}\" is a builtin or an external module",
+                                                bstr::BStr::new(&import_record.path.text),
+                                                bstr::BStr::new(specifier),
+                                            ),
+                                            import_record.path.text,
+                                            import_record.kind,
+                                        );
+                                    } else if is_package_path(import_record.path.text) {
                                         if ctx.target == Target::Browser
                                             && options::is_node_builtin(import_record.path.text)
                                         {

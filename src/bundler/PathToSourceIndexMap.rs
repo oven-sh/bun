@@ -245,13 +245,9 @@ impl<V: Copy + Default> ModuleMap<V> {
         Ok(())
     }
 
-    /// Forgets the modules of `text` under every key.
+    /// Forgets the modules of `text` under every key loader.
     pub fn remove(&mut self, text: impl AsRef<[u8]>) -> bool {
-        let text = text.as_ref();
-        let queried = self.queries.iter_mut().flat_map(|it| it.values_mut());
-        core::iter::once(&mut self.files)
-            .chain(queried)
-            .fold(false, |removed, table| table.remove(text) | removed)
+        self.files.remove(text.as_ref())
     }
 
     pub(crate) fn get_path(&self, path: &impl PathLike) -> Option<V> {
@@ -273,7 +269,6 @@ impl<V: Copy + Default> ModuleMap<V> {
         self.get_or_put_keyed(path, ModuleKey::default())
     }
 
-    /// Forgets the modules of `path` under every key loader. A module under a query stays: another import made it.
     pub(crate) fn remove_path(&mut self, path: &impl PathLike) -> bool {
         let namespace = path.path_namespace();
         if is_file_namespace(namespace) {

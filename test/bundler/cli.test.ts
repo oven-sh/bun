@@ -1287,24 +1287,33 @@ test("--watch rebuilds the modules of imports with a query", async () => {
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
-    stderr: "inherit",
+    stderr: "pipe",
   });
+  // A failed build prints no "Bundled" line and keeps watching. The watcher can see a file between its truncation and its write: only an import that does not resolve ends the wait.
+  const unresolved = (async () => {
+    for await (const line of forEachLine(proc.stderr)) {
+      if (line.includes("Could not resolve")) throw new Error(line);
+    }
+    return { done: true, value: "" };
+  })();
+  unresolved.catch(() => {});
   const lines = forEachLine(proc.stdout);
   const count = (text: string, part: string) => text.split(part).length - 1;
-  // One write can be more than one change for the watcher: waits for the build that has `x` twice and `text` once.
-  async function built(x: string, text: string) {
+  /** The counts of `parts` in the first build whose output has `awaited`. */
+  async function built(awaited: string, parts: string[]) {
     while (true) {
-      const { value, done } = await lines.next();
+      const { value, done } = await Promise.race([lines.next(), unresolved]);
       if (done) throw new Error("bun build --watch ended");
       if (!value.includes("Bundled")) continue;
       const output = await Bun.file(path.join(String(dir), "dist", "entry.js")).text();
-      if (count(output, x) === 2 && count(output, text) === 1) return;
+      if (output.includes(awaited)) return parts.map(part => count(output, part));
     }
   }
 
-  await built("first x", "first text");
+  const parts = ["first x", "second x", "first text", "second text"];
+  expect(await built("first", parts)).toEqual([2, 0, 1, 0]);
   await Bun.write(path.join(String(dir), "s.txt"), "second text");
-  await built("first x", "second text");
+  expect(await built("second text", parts)).toEqual([2, 0, 0, 1]);
   await Bun.write(path.join(String(dir), "x.js"), `export const x = "second x";`);
-  await built("second x", "second text");
+  expect(await built("second x", parts)).toEqual([0, 2, 0, 1]);
 });

@@ -174,6 +174,69 @@ sh(
   { most: 1200 },
 );
 sh(
+  "What cannot be read: entries and dates of the folders themselves",
+  `for folder in /System/Volumes/Data/.fseventsd /System/Volumes/Data/.Spotlight-V100 /System/Volumes/Data/.TemporaryItems /private/var/db/fseventsd \
+     /private/var/dirs_cleaner /private/var/root /private/var/audit /private/var/install /private/var/ma /private/var/OOPJit \
+     /System/Library/Caches/com.apple.coresymbolicationd /private/var/db/analyticsd /private/var/db/reportmemoryexception \
+     /private/var/db/biome /private/var/db/CoreDuet /private/var/db/Spotlight /private/var/db/Spotlight-V100 /private/var/db/oah \
+     /private/var/protected/trustd/private /private/var/protected/sfanalytics "/Library/Application Support/Apple/AssetCache/Data" \
+     /private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T /private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C \
+     "$HOME/.Trash" "$HOME/Library/Biome" "$HOME/Library/Metadata/CoreSpotlight" "$HOME/Library/Application Support/Knowledge" \
+     "$HOME/Library/IntelligencePlatform" "$HOME/Library/Daemon Containers" "$HOME/Library/Containers" "$HOME/Library/Group Containers"; do
+     ls -ldTOe "$folder" 2>&1
+   done
+   echo "== files with known names inside them"
+   for file in /System/Volumes/Data/.fseventsd/fseventsd-uuid /System/Volumes/Data/.Spotlight-V100/Store-V2 /System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist \
+     /System/Library/Caches/com.apple.coresymbolicationd/data /private/var/root/Library /private/var/root/Library/Caches /private/var/root/Library/Logs; do
+     ls -ldTO "$file" 2>&1
+   done`,
+);
+sh(
+  "Processes (by processor time since the start of the machine)",
+  `uptime; ps -Ao user,pid,etime,time,rss,comm | awk 'NR > 1 {n = split($4, t, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + t[i]; printf "%9.1f s  %s\\n", s, $0}' | sort -k1,1nr | head -45`,
+);
+sh(
+  "Diagnostic reports: kinds, and the reports about a process that wrote or computed too much",
+  `cd /Library/Logs/DiagnosticReports || exit 0
+   echo "== by the ending of the name"; ls | sed -E 's/^.*[0-9]{6}_[^.]*//; s/^[^.]*$/(none)/' | sort | uniq -c | sort -rn | head -20
+   echo "== *.diag by process"; ls | grep -E '\\.diag$' | sed -E 's/_[0-9]{4}-.*//' | sort | uniq -c | sort -rn | head -30
+   echo "== every *.diag"; ls -lT | grep -E '\\.diag$' | awk '{print $5, $6, $7, $8, $9, $10}' | tail -80
+   for report in $(ls -t | grep -E '\\.diag$' | head -6); do
+     echo "== $report"; head -45 "$report" | cut -c1-220
+   done
+   echo "== the newest shutdown stall"; ls -t | grep -i stall | head -1 | while read -r report; do head -40 "$report" | cut -c1-220; done`,
+  { most: 700 },
+);
+sh(
+  "Spotlight: what is indexed",
+  `mdutil -s -a 2>&1; mdutil -L /System/Volumes/Data 2>&1 | head -20
+   for folder in / "$HOME/Library/Services/buildkite-agent/builds" /private/tmp "$HOME/Library/Caches/com.apple.python" "$HOME/Library/Caches" /opt/rust /Library/Logs/DiagnosticReports /private/var/db/uuidtext; do
+     echo "$(mdfind -count -onlyin "$folder" 'kMDItemFSName == "*"' 2>&1) entries of the index are in $folder"
+   done`,
+  { timeout: 120_000 },
+);
+sh(
+  "The system log: the first 15 minutes after the start, and the last 30 minutes, of the daemons that keep records of files",
+  `boot=$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\\1/')
+   from=$(date -r "$boot" '+%Y-%m-%d %H:%M:%S'); to=$(date -r "$((boot + 900))" '+%Y-%m-%d %H:%M:%S')
+   which='process == "fseventsd" OR process == "dirs_cleaner" OR process == "dirhelper" OR process == "deleted" OR process == "coresymbolicationd" OR process == "mds" OR process == "mds_stores"'
+   echo "== from $from to $to"
+   log show --start "$from" --end "$to" --style compact --predicate "$which" 2>&1 | cut -c1-300 > /tmp/disk-probe-log-start.txt
+   echo "lines: $(wc -l < /tmp/disk-probe-log-start.txt)"; awk '{print $4}' /tmp/disk-probe-log-start.txt | sed -E 's/[\\[:].*//' | sort | uniq -c | sort -rn | head -12
+   grep -E 'fseventsd|dirs_cleaner|dirhelper|deleted' /tmp/disk-probe-log-start.txt | head -150
+   grep -i -E 'purg|rebuild|reindex|corrupt|low disk|free space|out of sync|destroy|journal|compact|vacuum' /tmp/disk-probe-log-start.txt | grep -v -E 'fseventsd|dirs_cleaner|dirhelper|deleted' | head -80
+   echo "== the last 30 minutes"
+   log show --last 30m --style compact --predicate "$which" 2>&1 | cut -c1-300 > /tmp/disk-probe-log-last.txt
+   echo "lines: $(wc -l < /tmp/disk-probe-log-last.txt)"; awk '{print $4}' /tmp/disk-probe-log-last.txt | sed -E 's/[\\[:].*//' | sort | uniq -c | sort -rn | head -12
+   grep -E 'fseventsd|dirs_cleaner|dirhelper|deleted|coresymbolicationd' /tmp/disk-probe-log-last.txt | tail -60
+   grep -i -E 'purg|rebuild|reindex|corrupt|low disk|free space|out of sync|destroy|journal|compact|vacuum' /tmp/disk-probe-log-last.txt | tail -60
+   rm -f /tmp/disk-probe-log-start.txt /tmp/disk-probe-log-last.txt
+   echo "== /private/var/log/system.log"; grep -i -E 'fseventsd|dirs_cleaner|no space|disk full|low disk' /private/var/log/system.log 2>&1 | tail -20
+   echo "== /private/var/log/shutdown_monitor.log"; tail -25 /private/var/log/shutdown_monitor.log 2>&1 | cut -c1-220
+   echo "== /private/var/log/fsck_apfs.log"; tail -30 /private/var/log/fsck_apfs.log 2>&1 | cut -c1-220`,
+  { timeout: 600_000, most: 700 },
+);
+sh(
   "Processes (by memory)",
   `ps -Ao user,pid,ppid,etime,rss,comm | sort -k5,5nr | head -60; echo; echo "processes: $(ps -A | wc -l)"`,
 );
@@ -187,6 +250,7 @@ const keepMin = 4 * MiB;
 const bigFileMin = 16 * MiB;
 const bigFiles = [];
 const denied = [];
+let deniedEntries = 0;
 const seenLinks = new Set();
 /** Folders with many entries: what the names are like, and the bytes under each kind of name. */
 const crowded = [];
@@ -222,7 +286,16 @@ function walk(path, name, dev) {
     dir = opendirSync(path);
   } catch (error) {
     node.denied = 1;
-    if (denied.length < 3000) denied.push(`${error.code} ${path.slice(root.length) || "/"}`);
+    if (denied.length < 3000) {
+      let about = "";
+      try {
+        // On APFS the link count of a folder is the number of its entries, plus two.
+        const stat = lstatSync(path);
+        about = `${String(stat.nlink - 2).padStart(8)} entries, changed ${day(stat.mtimeMs)}, created ${day(stat.birthtimeMs)}, uid ${stat.uid}, mode ${(stat.mode & 0o7777).toString(8)}`;
+        deniedEntries += Math.max(0, stat.nlink - 2);
+      } catch {}
+      denied.push(`${error.code.padEnd(6)} ${about}  ${path.slice(root.length) || "/"}`);
+    }
     return node;
   }
   const direct = [];
@@ -414,8 +487,13 @@ for (const file of recent.slice(0, 150)) {
   );
 }
 
-group("Folders that could not be read");
-console.log(denied.slice(0, 600).join("\n"));
+group("Folders that could not be read: those with the most entries first", true);
+const entriesOf = line => Number(/^\S+\s+(\d+) entries/.exec(line)?.[1] ?? 0);
+denied.sort((a, b) => entriesOf(b) - entriesOf(a));
+console.log(`${denied.length} folders with ${deniedEntries} entries directly in them`);
+console.log(denied.slice(0, 45).join("\n"));
+group("Folders that could not be read: the rest");
+console.log(denied.slice(45, 700).join("\n"));
 
 sh("df, after the walk", "df -k /System/Volumes/Data");
 

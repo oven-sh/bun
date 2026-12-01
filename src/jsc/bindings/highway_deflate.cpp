@@ -1432,7 +1432,7 @@ static HWY_NOINLINE void ParseThoroughly(const Batch& batch, const Reach& reach,
         Hash<true, true, false>(batch, batch.tables[i], Fold(batch, batch.tables[i].gramLen, scratch), found);
         if (batch.links && i + 2 == batch.tableCount)
             Link(batch, found);
-        found[reach.from - 1] = 0;
+        found[std::min(reach.from - 1, hashed)] = 0;
         std::fill_n(found + hashed, atOnce, 0);
         Sift(reach.from, hashed, found, longer, ladder.news[i], ladder.firstNews[i]);
     }

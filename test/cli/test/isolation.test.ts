@@ -5288,14 +5288,18 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
     const one = await sample("three");
     const again = await sample("three");
     const other = await sample("one");
+    const check = await runTests(String(dir), ["--reuse=check"], names);
+    const summary = (stderr: string) => stderr.match(/reuse: \d+ of \d+ files [a-z ]+;/)?.[0];
     expect({
       one: [reusedFiles(one.stderr), one.exitCode],
       again: [reusedFiles(again.stderr), again.exitCode],
       other: [reusedFiles(other.stderr), other.exitCode],
+      summary: [summary(one.stderr), summary(check.stderr)],
     }).toEqual({
       one: [["a.test.ts", "b.test.ts"], 0],
       again: [["a.test.ts", "b.test.ts"], 0],
       other: [["c.test.ts"], 0],
+      summary: [undefined, "reuse: 3 of 3 files would be reused;"],
     });
     expect(one.stderr).toContain("reuse check: would reuse 1, mismatches 0");
   });

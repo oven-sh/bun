@@ -188,3 +188,86 @@ test.concurrent.each([
   },
   longLimit,
 );
+
+async function said(cwd: string, env: Record<string, string | undefined>, ...args: string[]) {
+  await using proc = spawn({
+    cmd: [bunExe(), "check", "--no-pretty", "--aot", ...args],
+    cwd,
+    env: { ...bunEnv, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { output: stdout + stderr, exitCode };
+}
+
+// A text of the program may name the file of a Worker, so the build holds job.ts, and no error below it stops the build.
+test.concurrent(
+  "bun check --aot warns of a type error in a file that only the file of a guessed Worker reads for its types",
+  async () => {
+    using dir = tempDir("check-aot-types-below-a-guess", {
+      "main.ts": `const names = ["./job.ts"];\nconsole.log(names);\nif (process.argv[2]) new Worker(process.argv[2]);\n`,
+      "job.ts": `import type { Shape } from "./shape.ts";\nconst wrong: Shape = { side: "one" };\npostMessage(wrong.side);\n`,
+      "shape.ts": shape,
+    });
+    const { output, exitCode } = await said(String(dir), {}, "main.ts");
+    expect({ reported: output.match(/^\S+\(\d+,\d+\): \w+ TS2322/gm), exitCode }).toEqual({
+      reported: ["job.ts(2,24): warning TS2322", "shape.ts(2,14): warning TS2322"],
+      exitCode: 0,
+    });
+  },
+  longLimit,
+);
+
+// A define removes code from what is compiled. Nothing of dev.ts and of shape.ts is compiled, so each is checked whole,
+// as bun check checks it.
+test.concurrent(
+  "bun check --aot --define checks a file that is not compiled whole",
+  async () => {
+    using dir = tempDir("check-aot-define-types-alone", {
+      "main.ts": `import type { Shape } from "./shape.ts";
+export const s: Shape = { side: 1 };
+if (process.env.MODE === "dev") {
+  const removed: number = "main";
+  (await import("./dev.ts")).start();
+}
+`,
+      "shape.ts": `export type Shape = { side: number };\nif (process.env.MODE === "dev") {\n  const kept: number = "shape";\n}\n`,
+      "dev.ts": `export function start(): number {\n  return "dev";\n}\n`,
+    });
+    const { output, exitCode } = await said(String(dir), {}, "--define", `process.env.MODE="production"`, "main.ts");
+    expect({ reported: output.match(/^\S+\(\d+,\d+\): \w+ TS\d+/gm), exitCode }).toEqual({
+      reported: ["dev.ts(2,3): error TS2322", "shape.ts(3,9): error TS2322"],
+      exitCode: 1,
+    });
+  },
+  longLimit,
+);
+
+// The check takes as many threads as the text that it goes through asks for: a file that is not compiled counts as one that is.
+test.concurrent(
+  "bun check --aot takes as many threads for a file that it reads for its types alone as for one that it compiles",
+  async () => {
+    const functions = Array.from(
+      { length: 8192 },
+      (_, index) =>
+        `export function f${index}(a: number, b: string): string {\n  return b + a.toFixed(${index % 10});\n}\n`,
+    );
+    using dir = tempDir("check-aot-threads-for-types-alone", {
+      "types.ts": `import type { Shape } from "./shape.ts";\nexport const s: Shape = { side: 1 };\n`,
+      "code.ts": `import { f0, type Shape } from "./shape.ts";\nexport const s: Shape = { side: f0(1, "").length };\n`,
+      "shape.ts": `export type Shape = { side: number };\n${functions.join("")}`,
+    });
+    const threads = async (entry: string) => {
+      const { output, exitCode } = await said(String(dir), { BUN_JSC_logAOTPhaseTimes: "1" }, entry);
+      const rounds = [
+        ...output.matchAll(/^AOT round of the checker \| all threads \| 2 files,.* of (\d+) threads busy/gm),
+      ];
+      return { threads: rounds.map(round => Number(round[1])), exitCode };
+    };
+    const [forTypes, forCode] = await Promise.all([threads("types.ts"), threads("code.ts")]);
+    expect(forCode.threads).toHaveLength(1);
+    expect(forTypes).toEqual(forCode);
+  },
+  longLimit,
+);

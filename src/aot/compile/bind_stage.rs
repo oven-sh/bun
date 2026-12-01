@@ -1462,7 +1462,8 @@ impl Build<'_> {
         }
     }
 
-    /// The files of guesses that the program doesn't name in a type either.
+    /// The files of guesses that the program doesn't name in a type either. Where the build looks for type errors, also
+    /// the files that are not compiled and that those alone name in a type: they report as the files of guesses do.
     fn find_files_without_type_references(
         &self,
         files: &Files<'_>,
@@ -1479,6 +1480,13 @@ impl Build<'_> {
         let is_named = files.reached_from(sure);
         let mut guessed = self.files_of_guesses.clone();
         guessed.retain(|file| !is_named[file.idx()]);
+        if self.options.aot.looks_for_type_errors && !guessed.is_empty() {
+            let is_named_by_guesses = files.reached_from(guessed.clone());
+            let file_ids = (0..files.modules.len()).map(|index| FileId(index as u32));
+            guessed.extend(file_ids.filter(|&file| {
+                is_named_by_guesses[file.idx()] && !is_named[file.idx()] && !files.is_compiled(file)
+            }));
+        }
         guessed
     }
 

@@ -1,8 +1,9 @@
 use super::support::{
     BringsBunTypes, BuildSummary, CheckedBuild, DEPENDENCY_MANIFEST, FAILING_DEPENDENCY,
     IMPORTS_DEPENDENCY, LacksBunTypes, PROJECT, TYPE_ERROR, TestProgram, check, check_only, codes,
-    project_disk, with_defines, with_host, with_look_for_type_errors,
-    with_look_for_type_errors_and_defines, with_program, with_runtime_project,
+    project_disk, with_defines, with_host, with_host_and_look_for_type_errors,
+    with_look_for_type_errors, with_look_for_type_errors_and_defines, with_program,
+    with_runtime_project,
 };
 use crate::compile::BunTypes;
 use crate::{
@@ -676,20 +677,35 @@ export function first(list: string[]): string {
     });
 }
 
+// A define removes code from the files that are compiled. A file that is not compiled is checked whole, also where only
+// a type or an `import()` in removed code names it. A `require()` in removed code names no file.
 #[test]
-fn file_that_only_a_type_in_removed_code_names_is_checked_by_a_look_for_type_errors() {
+fn a_define_removes_nothing_from_a_file_that_is_not_compiled() {
     let tool = (
         "tool.ts",
-        "export function run() { const wrong: number = 'text'; return wrong; }",
+        r#"declare const process: { env: { X: string } };
+export function run() { return 1; }
+if (process.env.X === "a") {
+    const wrong: number = 'text';
+}"#,
     );
     let names_type = r#"if (process.env.X === "a") {
     (require("./tool.ts") as typeof import("./tool.ts")).run();
     const wrong: number = 'text';
 }"#;
+    let imports_at_run_time = r#"if (process.env.X === "a") {
+    (await import("./tool.ts")).run();
+}
+export {};"#;
     let names_code_alone = r#"if (process.env.X === "a") {
     require("./tool.ts").run();
 }"#;
-    for (main_text, codes) in [(names_type, &[2322][..]), (names_code_alone, &[])] {
+    let cases = [
+        (names_type, &[2322][..]),
+        (imports_at_run_time, &[2322]),
+        (names_code_alone, &[]),
+    ];
+    for (main_text, codes) in cases {
         let files = [("main.ts", main_text), tool];
         let defines = [("process.env.X", "b")];
         with_look_for_type_errors_and_defines(&files, &["./main.ts"], &defines, |program| {
@@ -700,6 +716,26 @@ fn file_that_only_a_type_in_removed_code_names_is_checked_by_a_look_for_type_err
             assert_eq!(build.has_diagnostics(tool), !codes.is_empty());
         });
     }
+}
+
+#[test]
+fn source_file_that_only_an_excluded_entry_point_reads_for_its_types_reports_nothing() {
+    let options = r#""compilerOptions": { "strict": true, "noLib": true, "types": [] }"#;
+    let excludes = format!(r#"{{ {options}, "exclude": ["job.worker.ts"] }}"#);
+    let main = ("main.ts", "export const one: number = 1;\n");
+    let worker = (
+        "job.worker.ts",
+        "import type { Size } from \"./reached\";\nexport type Copy = Size;\n",
+    );
+    let reached = ("reached.ts", TYPE_AND_WRONG_VALUE);
+    let entry_points = ["./main.ts", "./job.worker.ts"];
+    with_look_for_type_errors(&[main, worker, reached], &entry_points, |program| {
+        assert_eq!(check_only(program).codes(), [2322]);
+    });
+    let excluded = [main, worker, reached, ("tsconfig.json", &excludes[..])];
+    with_look_for_type_errors(&excluded, &entry_points, |program| {
+        assert_eq!(check_only(program).codes(), [0; 0]);
+    });
 }
 
 #[test]
@@ -1179,6 +1215,47 @@ fn untyped_package_stops_only_a_project_with_bun_types_installed() {
                     .diagnostics()
                     .all(|it| it.effect == Effect::StopsBuild)
             );
+        });
+    }
+}
+
+#[test]
+fn untyped_package_in_a_file_that_is_not_compiled_stops_only_a_project_with_bun_types_installed() {
+    for is_installed in [false, true] {
+        let folder = match is_installed {
+            true => "node_modules/@types/bun".to_owned(),
+            false => format!("{}/bun", BringsBunTypes::TYPE_ROOT),
+        };
+        let manifest = format!("{folder}/package.json");
+        let declarations = format!("{folder}/index.d.ts");
+        let files = [
+            ("main.ts", REACHED_WITHOUT_ITS_CODE[0]),
+            (
+                "reached.ts",
+                "import { x } from \"untyped\";\nimport { y } from \"absent\";\n\
+                 export type Size = number;\nexport const one: number = x + y;\n",
+            ),
+            (
+                "node_modules/untyped/package.json",
+                "{ \"name\": \"untyped\", \"version\": \"1.0.0\", \"main\": \"index.js\" }",
+            ),
+            ("node_modules/untyped/index.js", "exports.x = 1;\n"),
+            (
+                &manifest[..],
+                "{ \"name\": \"@types/bun\", \"version\": \"1.0.0\", \"types\": \"index.d.ts\" }",
+            ),
+            (&declarations[..], "declare const Bun: number;\n"),
+            NAMES_BUN_TYPES,
+        ];
+        let disk = project_disk(&files, 1);
+        let host = BringsBunTypes(&disk);
+        with_host_and_look_for_type_errors(&host, PROJECT, "./main.ts", |program| {
+            assert!(!program.files().is_compiled(program.file("reached.ts")));
+            let codes: &[u32] = match is_installed {
+                true => &[7016, 2307],
+                false => &[2307],
+            };
+            assert_eq!(check_only(program).codes(), codes);
         });
     }
 }

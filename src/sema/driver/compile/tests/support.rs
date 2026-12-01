@@ -322,6 +322,21 @@ pub(super) fn with_host<R>(
     })
 }
 
+pub(super) fn with_host_and_look_for_type_errors<R>(
+    host: &dyn CodeHost,
+    directory: &[u8],
+    entry_point: &str,
+    then: impl FnOnce(&TestProgram<'_, '_>) -> R,
+) -> R {
+    let code = CodeOptions {
+        looks_for_type_errors: true,
+        ..CodeOptions::bun_run(directory)
+    };
+    try_load(host, &code, Roots::Written(&[entry_point]), &[], |loaded| {
+        then(loaded.expect("load_program failed"))
+    })
+}
+
 pub(super) fn load(files: &[(&str, &str)], entry_points: &[&str]) -> Result<(), LoadFailure> {
     load_with_host(&project_disk(files, 1), entry_points)
 }

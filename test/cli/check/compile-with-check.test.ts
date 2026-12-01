@@ -11,6 +11,8 @@ const files = {
   "wrong.ts": `function never(): number {\n  return "3000";\n}\nexport const port: number = 3000;\n`,
   "reads-types.ts": `import type { Shape } from "./shape";\nexport const shape: Shape = { side: 1 };\n`,
   "shape.ts": `export type Shape = { side: number };\nexport const side: number = "one";\n`,
+  "starts-worker.ts": `const names = ["./job.ts"];\nconsole.log(names);\nif (process.argv[2]) new Worker(process.argv[2]);\n`,
+  "job.ts": `import type { Shape } from "./shape";\nconst held: Shape = { side: 1 };\npostMessage(held.side);\n`,
   "build.ts": `const result = await Bun.build({
   entrypoints: [process.argv[2]],
   target: "bun",
@@ -71,4 +73,16 @@ describe.skipIf(!!unsupported)(
       2 * longLimit,
     );
   },
+);
+
+// The compile holds job.ts because a text of the program may name the file of a Worker. What such a file leads to stops no
+// build, so the type error in shape.ts, which job.ts reads for its types alone, is a warning.
+test.skipIf(!!unsupported)(
+  "a compile that is asked to check the types goes on past a type error below the file of a guessed Worker",
+  async () => {
+    const { errors, ...rest } = await built("compile", "./starts-worker.ts", "--outfile", "wrong", "--check");
+    expect(errors).toContain(stopped.errors[0]);
+    expect(rest).toEqual({ exitCode: 0, hasExecutable: true });
+  },
+  longLimit,
 );

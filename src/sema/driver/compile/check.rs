@@ -95,26 +95,7 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let is_left_out = |file: FileId| is_left_out(request, file);
     let is_checker_renewed = AtomicBool::new(false);
     let checks_dependency_sources = request.code.checks_dependency_sources;
-    let requested = |file: FileId| {
-        if is_left_out(file) {
-            return Requested::Types;
-        }
-        let is_asked_otherwise = !files.module_options(file).keeps_type_errors_to_itself
-            && !loaded.is_excluded_by_project(file)
-            && files.hir(file).syntax_errors().next().is_none();
-        let origin = loaded.origin(file);
-        match checks_dependency_sources
-            && is_asked_otherwise
-            && origin == FileOrigin::DependencySource
-            && files.matches_own_project_checks(file)
-        {
-            true => Requested::All,
-            false => requested_diagnostics(
-                origin,
-                is_asked_otherwise && !files.needs_another_program(file),
-            ),
-        }
-    };
+    let requested = |file: FileId| requested_of(loaded, request, file);
     let slots = slots_by_file(files, roles, files_to_lower);
     let products: Vec<Guarded<Option<T>>> =
         files_to_lower.iter().map(|_| Guarded::new(None)).collect();
@@ -352,7 +333,75 @@ fn slots_by_file(
     slots
 }
 
-/// The files that report, and those of them that `looks_for_type_errors` alone adds, in the order of their ids.
+fn requested_of(
+    loaded: &LoadedProgram<'_>,
+    request: &CompileRequest<'_, '_>,
+    file: FileId,
+) -> Requested {
+    if is_left_out(request, file) {
+        return Requested::Types;
+    }
+    let files = loaded.files();
+    let is_asked_otherwise = !files.module_options(file).keeps_type_errors_to_itself
+        && !loaded.is_excluded_by_project(file)
+        && files.hir(file).syntax_errors().next().is_none();
+    let origin = loaded.origin(file);
+    match request.code.checks_dependency_sources
+        && is_asked_otherwise
+        && origin == FileOrigin::DependencySource
+        && files.matches_own_project_checks(file)
+    {
+        true => Requested::All,
+        false => requested_diagnostics(
+            origin,
+            is_asked_otherwise && !files.needs_another_program(file),
+        ),
+    }
+}
+
+/// `looks_for_type_errors`: the program's own TypeScript that reports and is not compiled, in the order of the ids.
+/// `bun check` reports the errors of a file that the program reads only for its types, and a build compiles none of it.
+/// A demoted file is `Inferred` in `roles` and reports nothing, as when it is compiled. A file that only the files of a
+/// guess lead to warns, as they do.
+pub fn find_files_checked_beside_code(
+    loaded: &LoadedProgram<'_>,
+    request: &CompileRequest<'_, '_>,
+    roles: &RoleDecision,
+) -> Vec<FileId> {
+    if !request.code.looks_for_type_errors {
+        return Vec::new();
+    }
+    let files = loaded.files();
+    let is_reached = files.reached_from(files.entry_points().to_vec());
+    reached_files_checked_beside_code(loaded, request, roles, &is_reached)
+}
+
+fn reached_files_checked_beside_code(
+    loaded: &LoadedProgram<'_>,
+    request: &CompileRequest<'_, '_>,
+    roles: &RoleDecision,
+    is_reached: &[bool],
+) -> Vec<FileId> {
+    if !request.code.looks_for_type_errors {
+        return Vec::new();
+    }
+    let files = loaded.files();
+    let file_ids = (0..files.modules.len()).map(|index| FileId(index as u32));
+    file_ids
+        .filter(|&file| {
+            is_reached[file.idx()]
+                && !files.is_compiled(file)
+                && roles.role(file) == FileRole::Checked
+                && matches!(
+                    loaded.origin(file),
+                    FileOrigin::ProgramSource | FileOrigin::TestedSource
+                )
+                && requested_of(loaded, request, file) != Requested::Types
+        })
+        .collect()
+}
+
+/// The files that report, and those of them that are not compiled.
 fn files_to_check(
     loaded: &LoadedProgram<'_>,
     request: &CompileRequest<'_, '_>,
@@ -362,32 +411,20 @@ fn files_to_check(
 ) -> (Vec<FileId>, Vec<FileId>) {
     let files = loaded.files();
     let is_reached = files.reached_from(files.entry_points().to_vec());
-    let looks_for_type_errors = request.code.looks_for_type_errors;
-    // The program's own TypeScript that it reads only for its types: `bun check` reports its errors, and a build compiles
-    // none of it. A demoted file is `Inferred` here and reports nothing, as when it is compiled.
-    let is_checked_beside_code = |file: FileId| {
-        looks_for_type_errors
-            && !files.is_compiled(file)
-            && roles.role(file) == FileRole::Checked
-            && loaded.origin(file) == FileOrigin::ProgramSource
-    };
     let reports = |file: FileId| {
         is_reached[file.idx()]
             && !can_lose_trust(loaded.origin(file))
             && requested(file) != Requested::Types
-            && (is_checked_by_kind(files, file) || is_checked_beside_code(file))
+            && is_checked_by_kind(files, file)
             && !is_left_out(request, file)
     };
     let file_ids = (0..files.modules.len()).map(|index| FileId(index as u32));
     let mut to_check: Vec<FileId> = file_ids
         .filter(|&file| slots[file.idx()].is_some() || reports(file))
         .collect();
-    let checked_beside_code = match looks_for_type_errors {
-        true => (to_check.iter().copied())
-            .filter(|&file| is_checked_beside_code(file))
-            .collect(),
-        false => Vec::new(),
-    };
+    let checked_beside_code =
+        reached_files_checked_beside_code(loaded, request, roles, &is_reached);
+    to_check.extend_from_slice(&checked_beside_code);
     to_check.shared_sort_by_key(|&file| files.rank_of_file(file));
     (to_check, checked_beside_code)
 }

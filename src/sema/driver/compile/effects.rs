@@ -353,8 +353,14 @@ impl ProgramOrigins<'_, '_> {
         let (Some(files), Some(file)) = (self.files, diagnostic.file) else {
             return false;
         };
+        // No code of the file asks for the module: the import is erased, or the file is not compiled.
+        let names_untyped_module = || {
+            let first = files.hir(file).text.get(diagnostic.start as usize);
+            let names_module = matches!(first, Some(b'"' | b'\''));
+            names_module && diagnostic.code == UNTYPED_MODULE_CODE
+        };
         let Some(compiled) = files.compiled(file) else {
-            return false;
+            return names_untyped_module();
         };
         let sites = compiled
             .analysis
@@ -366,9 +372,7 @@ impl ProgramOrigins<'_, '_> {
             .map(|(_, answer)| answer)
             .peekable();
         if answers.peek().is_none() {
-            let first = files.hir(file).text.get(diagnostic.start as usize);
-            let names_module = matches!(first, Some(b'"' | b'\''));
-            return names_module && diagnostic.code == UNTYPED_MODULE_CODE;
+            return names_untyped_module();
         }
         answers.any(|answer| {
             !matches!(

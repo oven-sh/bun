@@ -213,7 +213,7 @@ test("a job that returns before its stack is read belongs to its own function", 
       for (const { callFrame } of nodes) if (callFrame.url.endsWith("/main.ts")) names.add(callFrame.functionName);
     },
   );
-}, 120_000);
+});
 
 test("a native function has a frame of its own", async () => {
   using dir = tempDir("aot-cpu-profile-native-functions", {
@@ -253,7 +253,7 @@ test("a native function has a frame of its own", async () => {
       ]),
     ),
   );
-}, 120_000);
+});
 
 test("what the runtime does for a function without a frame of its own belongs to that function", async () => {
   using dir = tempDir("aot-cpu-profile-helpers", {
@@ -304,7 +304,7 @@ test("what the runtime does for a function without a frame of its own belongs to
       ["(module) > adds", "adds > add"],
     ),
   );
-}, 120_000);
+});
 
 test("a slow allocation and the capture of a stack belong to the function that asked for them", async () => {
   using dir = tempDir("aot-cpu-profile-slow-paths", {
@@ -327,7 +327,7 @@ test("a slow allocation and the capture of a stack belong to the function that a
   await buildProgramThatProfilesItself(cwd);
 
   await checkSamples(cwd, bunEnv, areMostlyIn(["heirs > Base"], ["below > errors"]));
-}, 120_000);
+});
 
 test("a function is below the function that called it", async () => {
   using dir = tempDir("aot-cpu-profile-callers", {
@@ -376,7 +376,46 @@ test("a function is below the function that called it", async () => {
     }
     expect(hits).toSatisfy(() => right > 200 * wrong);
   });
-}, 120_000);
+});
+
+test("an interpreted function has a frame of its own", async () => {
+  using dir = tempDir("aot-cpu-profile-interpreted", {
+    "main.ts": `
+      const key = (name: string) => (process.argv.length > 50 ? "" : name);
+      const text = Buffer.from(Buffer.alloc(200_000, "a").toString("latin1") + "b", "latin1").toString("latin1");
+      const { finds, sets, gets, evaluates } = (globalThis as any)[key("Function")]("text", "map", \`let next = 0; return {
+        finds() { let sum = 0; for (let i = 0; i < 20; i++) sum += text.indexOf("b"); return sum; },
+        sets() { for (let i = 0; i < 1000; i++) map.set((next = (next + 7919) & 0x3ffff) + 0.5, i); return 1; },
+        gets() { for (let i = 0; i < 1000; i++) map.get((next = (next + 7919) & 0x3ffff) + 0.5); return 1; },
+        evaluates() { return eval("let sum = 0; for (let i = 0; i < 10000; i++) sum += i & 3; sum"); },
+      }\`)(text, new Map());
+      function callsFinds(): number { return finds() + 1; }
+      function callsSets(): number { return sets() + 1; }
+      function callsGets(): number { return gets() + 1; }
+      function callsEvaluates(): number { return evaluates() + 1; }
+      let total = 0;
+      for (const step of [callsFinds, callsSets, callsGets, callsEvaluates])
+        for (const end = Date.now() + 200; Date.now() < end; ) for (let i = 0; i < 8; i++) total += step();
+      console.log(total > 0);`,
+  });
+  const cwd = String(dir);
+  await buildProgramThatProfilesItself(cwd);
+
+  await checkSamples(cwd, bunEnv, allHits => {
+    // The share of the loop around a short call depends on the build.
+    const { "callsSets > sets": _sets, "callsGets > gets": _gets, ...hits } = allHits;
+    areMostlyIn(["finds > indexOf"], ["sets > set"], ["gets > get"], ["eval > "])(hits);
+    expect(Object.keys(allHits)).toEqual(
+      expect.arrayContaining([
+        "callsFinds > finds",
+        "callsSets > sets",
+        "callsGets > gets",
+        "callsEvaluates > evaluates",
+        "evaluates > eval",
+      ]),
+    );
+  });
+});
 
 test("a function of WebAssembly has a frame of its own", async () => {
   using dir = tempDir("aot-cpu-profile-wasm", {
@@ -414,7 +453,7 @@ test("a function of WebAssembly has a frame of its own", async () => {
       "wasm-stub > .wasm-function[loop]",
     ]),
   );
-}, 120_000);
+});
 
 // musl keeps other values in rbp.
 test.skipIf(!isLinux || process.arch !== "x64" || !!without("a C compiler"))(
@@ -492,5 +531,4 @@ test.skipIf(!isLinux || process.arch !== "x64" || !!without("a C compiler"))(
       ),
     );
   },
-  120_000,
 );

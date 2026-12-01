@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
+    "default": 1200,
+    "asan": 4800
+  },
   "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts": {
     "default": 2000,
     "asan": 8000

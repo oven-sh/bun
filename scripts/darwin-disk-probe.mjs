@@ -174,6 +174,18 @@ sh(
   { most: 1200 },
 );
 sh(
+  "The bytecode cache of the system's Python",
+  `which -a python3 python 2>&1
+   python3 -c 'import sys; print(sys.executable, sys.version.split()[0], "pycache_prefix =", sys.pycache_prefix, "dont_write_bytecode =", sys.dont_write_bytecode)' 2>&1
+   PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; print("with PYTHONDONTWRITEBYTECODE=1: dont_write_bytecode =", sys.dont_write_bytecode)' 2>&1
+   cache="$HOME/Library/Caches/com.apple.python"
+   echo "== $cache"; ls -laT "$cache" 2>&1 | head -20; ls -laT "$cache/private" 2>&1 | head; echo "folders in private/tmp: $(ls "$cache/private/tmp" 2>/dev/null | wc -l)"
+   echo "== the oldest and the newest folders in private/tmp"; ls -ltrT "$cache/private/tmp" 2>/dev/null | sed -n '2,4p'; ls -ltT "$cache/private/tmp" 2>/dev/null | sed -n '2,4p'
+   echo "== folders in private/tmp/* by name, without the random ending"
+   find "$cache/private/tmp" -mindepth 2 -maxdepth 2 2>/dev/null | sed -E 's|.*/||; s/_[A-Za-z0-9]{6}$//' | sort | uniq -c | sort -rn | head -50`,
+  { timeout: 180_000 },
+);
+sh(
   "What cannot be read: entries and dates of the folders themselves",
   `for folder in /System/Volumes/Data/.fseventsd /System/Volumes/Data/.Spotlight-V100 /System/Volumes/Data/.TemporaryItems /private/var/db/fseventsd \
      /private/var/dirs_cleaner /private/var/root /private/var/audit /private/var/install /private/var/ma /private/var/OOPJit \
@@ -201,9 +213,13 @@ sh(
    echo "== by the ending of the name"; ls | sed -E 's/^.*[0-9]{6}_[^.]*//; s/^[^.]*$/(none)/' | sort | uniq -c | sort -rn | head -20
    echo "== *.diag by process"; ls | grep -E '\\.diag$' | sed -E 's/_[0-9]{4}-.*//' | sort | uniq -c | sort -rn | head -30
    echo "== every *.diag"; ls -lT | grep -E '\\.diag$' | awk '{print $5, $6, $7, $8, $9, $10}' | tail -80
-   for report in $(ls -t | grep -E '\\.diag$' | head -6); do
-     echo "== $report"; head -45 "$report" | cut -c1-220
+   for process in $(ls | grep -E '\\.diag$' | sed -E 's/_[0-9]{4}-.*//' | sort -u | head -12); do
+     report=$(ls -t | grep -E "^\${process}_.*\\.diag$" | head -1)
+     echo "== $report"; head -42 "$report" | cut -c1-220
    done
+   echo "== crash reports by day: reports, and different executables by the UUID in the first line"
+   awk 'FNR == 1 { match(FILENAME, /20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-/); day = substr(FILENAME, RSTART, 10); uuid = $0; sub(/^.*"slice_uuid":"/, "", uuid); sub(/".*$/, "", uuid); print day, uuid; nextfile }' *.ips 2>/dev/null | sort | awk '{reports[$1] += 1; if (!seen[$0]++) different[$1] += 1} END {for (d in reports) print d, reports[d], different[d]}' | sort | tail -45
+   echo "== crash reports by the name of the process (all)"; ls | grep -E '\\.ips$' | sed -E 's/-20[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{6}.*//' | sort | uniq -c | sort -rn | head -60
    echo "== the newest shutdown stall"; ls -t | grep -i stall | head -1 | while read -r report; do head -40 "$report" | cut -c1-220; done`,
   { most: 700 },
 );
@@ -513,8 +529,12 @@ try {
     crowded: crowded.slice(0, 2000),
     sections,
   });
-  writeFileSync(artifact, gzipSync(json));
-  console.log(`--- ${artifact}: ${json.length} bytes of JSON`);
+  const packed = gzipSync(json);
+  writeFileSync(artifact, packed);
+  console.log(`--- ${artifact}: ${json.length} bytes of JSON, as base64 of gzip between the marks`);
+  console.log(`BEGIN-DISK-PROBE-JSON ${host}`);
+  console.log(packed.toString("base64").replace(/(.{200})/g, "$1\n"));
+  console.log(`END-DISK-PROBE-JSON ${host}`);
   if (isBuildkite) {
     const uploaded = spawnSync("buildkite-agent", ["artifact", "upload", artifact.slice(5)], {
       cwd: "/tmp",

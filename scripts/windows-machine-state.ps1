@@ -977,6 +977,9 @@ if ($Watch -gt 0) {
     & powercfg /setdcvalueindex @setting | Out-Null
     & powercfg /setactive scheme_current | Out-Null
   }
+  if ($Programs.Count) {
+    "  runner's reading at rest: $(& $Programs[0] (Join-Path $PSScriptRoot 'page-turn-check.mjs') 2>&1)"
+  }
   $until = [datetime]::UtcNow.AddSeconds($Watch)
   $watched = Get-Date
   $fileWork = $arm -eq 2
@@ -1014,6 +1017,12 @@ if ($Watch -gt 0) {
         Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 2500) }
       }
     }
+    # The runner's own reading (scripts/ci-slow-machine.ts), taken by a process of its own while the programs start.
+    $check = $null
+    if ($churn -and $line % 3 -eq 1 -and $Programs.Count) {
+      $checked = Join-Path ([IO.Path]::GetTempPath()) "page-turn-check.txt"
+      $check = Start-Process -FilePath $Programs[0] -ArgumentList "`"$(Join-Path $PSScriptRoot 'page-turn-check.mjs')`"" -RedirectStandardOutput $checked -NoNewWindow -PassThru
+    }
     if ($churn) {
       # What a test does: programs that start and end, two at a time, and memory that is taken and given back.
       $program = @($Programs | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) | Select-Object -Last 1
@@ -1027,6 +1036,10 @@ if ($Watch -gt 0) {
       Start-Sleep -Seconds 8
     }
     "           $(& $others)"
+    if ($check) {
+      [void] $check.WaitForExit(60000)
+      "           runner's reading: $((Get-Content -LiteralPath $checked -Raw -ErrorAction SilentlyContinue) -replace '\s+$', '')"
+    }
   }
   if ($fileWork) {
     [MachineState]::StopFileWork()

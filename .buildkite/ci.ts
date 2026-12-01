@@ -857,7 +857,7 @@ const machineSample = {
   tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "aot/parallel/strings/", "js/bun/util/which.test.ts"],
   shards: { aarch64: 3, x64: 2 },
   /** The jobs of a wave start when those of the wave before have ended. */
-  waves: { aarch64: 8, x64: 1 },
+  waves: { aarch64: 3, x64: 1 },
   /** The images of main, which the machines of half of the jobs are made from. The other half has this branch's. */
   mainImages: { aarch64: "windows-aarch64-987cea1d6e58c359", x64: "windows-x64-f99df73bda9d92ea" },
   /** Main's image for aarch64 under another name, baked by an earlier commit of this branch: no machine of it was made ahead. */

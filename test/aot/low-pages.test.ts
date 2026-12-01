@@ -4,20 +4,10 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, tempDir } from "harness";
 import { join } from "node:path";
+import { cCompiler, without } from "./harness/capabilities";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
-const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-const library = join(String(tempDir("aot-low-pages-library", {})), "low-pages.so");
-const shim =
-  isLinux && !isASAN && cc
-    ? await run(
-        [cc, "-O1", "-shared", "-fPIC", "-o", library, join(import.meta.dir, "low-pages.c"), "-ldl"],
-        import.meta.dir,
-      )
-    : undefined;
-const isShimBuilt = shim?.exitCode === 0;
-if (shim && !isShimBuilt) console.error(`skipped: ${cc} can't build low-pages.c on this machine: ${shim.stderr}`);
 const program = `
   class Point { x = 1; }
   const read = (point: Point) => point.x;
@@ -54,14 +44,20 @@ const refuse = [
   "eopnotsupp,nomincore,taken,free",
 ];
 
-test.skipIf(!isShimBuilt)(
+test.skipIf(!isLinux || isASAN || !!without("a C compiler"))(
   "a compiled program starts on a kernel without MAP_FIXED_NOREPLACE, and never where the lowest pages are mapped",
   async () => {
     using dir = tempDir("aot-low-pages", { "main.ts": program });
     const folder = String(dir);
-    const executable = join(folder, "program");
-    const built = await run([bunExe(), "build", "--compile", "--aot", "./main.ts", "--outfile", executable], folder);
-    expect(built.exitCode).toBe(0);
+    const [executable, library] = [join(folder, "program"), join(folder, "low-pages.so")];
+    const built = await Promise.all([
+      run([bunExe(), "build", "--compile", "--aot", "./main.ts", "--outfile", executable], folder),
+      run([cCompiler!, "-O1", "-shared", "-fPIC", "-o", library, join(import.meta.dir, "low-pages.c"), "-ldl"], folder),
+    ]);
+    expect(built.map(({ stderr, exitCode }) => ({ stderr: exitCode ? stderr : "", exitCode }))).toEqual([
+      { stderr: "", exitCode: 0 },
+      { stderr: "", exitCode: 0 },
+    ]);
     const on = async (kernel: string) => {
       const { stdout, stderr, exitCode } = await run([executable], folder, {
         ...bunEnv,

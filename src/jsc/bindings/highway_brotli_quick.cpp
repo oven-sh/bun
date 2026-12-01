@@ -1417,7 +1417,7 @@ static HWY_NOINLINE size_t Join(const Settings& settings, const Memory& memory, 
     tried[1] = std::clamp(failures + failed - (credit > 8 * allowance), 0, state.is_binary ? 1 : 4);
     memcpy(memory.seams + (1 << settings.seam_bits), tried, sizeof tried);
     for (size_t i = next; i + 1 < to && path.ends[i] + 8 <= stop; ++i)
-        memory.seams[hash(path.ends[i]) >> (64 - settings.seam_bits)] = input.base + path.ends[i];
+        memory.seams[hash(std::max<size_t>(path.ends[i], 8)) >> (64 - settings.seam_bits)] = input.base + path.ends[i];
     CopyMatches(path, next, to - next, out, count);
     count += to - next;
     out.ends[count - 1] = std::min<size_t>(out.ends[count - 1], std::max<size_t>({ limit, out.starts[count - 1] + 2, out.ends[count - 2] + 2 }));

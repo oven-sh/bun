@@ -199,6 +199,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             false => self.file.find_callee_by_signature(call),
         };
         let mut callee = self.lower_callee(site.callee, exit, expected);
+        if let Some((_, MemberKey::PrivateName(_))) = hir.member_key(inner) {
+            callee.function = self.emit_test_of_decorated_method(inner, callee.function);
+        }
         callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
         let arguments = self.lower_arguments(site.args);
         self.emit_call_of_named(call, site, named, callee, arguments, evaluation.tail)
@@ -236,6 +239,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         {
             return None;
         }
+        let fixed = self.file.inputs.fixed_builtins;
+        fixed.note(BuiltinId::FunctionPrototypeCall);
         let function = self.lower_expression(obj);
         let mut values: SmallVec<[ValueId; 4]> = arguments
             .iter()

@@ -185,6 +185,63 @@ test("the record a Windows bake writes", () => {
   ]);
 });
 
+// A bake writes start types and stops no service of the list. Three bakes that stopped Windows Update while it ran
+// found it back at demand start at the machine's next start, on Windows 11. On Windows 11 the bake also disables the
+// Edge updater, and SysMain once more after Sysprep, which sets it back. Windows Server 2019 sets nothing back.
+test("what a Windows bake disables, and where", () => {
+  using dir = tempDir("ci-images", {});
+  const disabled = (...names: string[]) =>
+    names.flatMap(name => [
+      `if (Get-Service ${name} -ErrorAction SilentlyContinue) {`,
+      `  Set-Service -Name ${name} -StartupType Disabled`,
+      "}",
+    ]);
+  const expected = {
+    "windows-x64": {
+      inTheTool: disabled("WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"),
+      afterSysprep: [],
+    },
+    "windows-aarch64": {
+      inTheTool: [
+        ...disabled("WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"),
+        ...disabled("edgeupdate", "edgeupdatem"),
+        "# The updater's scheduled tasks run it whatever its services are set to.",
+        "if (Get-Service edgeupdate -ErrorAction SilentlyContinue) {",
+        "  if (-not (Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdateTask*')) { throw 'bootstrap: no scheduled task is named MicrosoftEdgeUpdateTask*' }",
+        "  Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdateTask*' | Disable-ScheduledTask | Out-Null",
+        "}",
+      ],
+      afterSysprep: [
+        "# Sysprep sets SysMain back to automatic start.",
+        "Set-Service -Name SysMain -StartupType Disabled -ErrorAction Stop",
+      ],
+    },
+  };
+  for (const image of images.filter(image => image.os === "windows")) {
+    const { inTheTool, afterSysprep } = expected[imageKey(image) as keyof typeof expected];
+    const { directory } = generateImage(image, String(dir));
+    const section = recordSection(image, String(dir), "windows-system");
+    expect(
+      section.slice(
+        section.findIndex(line => line.startsWith("if (Get-Service ")),
+        section.indexOf('# The "High performance" power plan, and nothing ever sleeps.'),
+      ),
+    ).toEqual(inTheTool);
+
+    // The one service that a bake stops is the SSH server that it has just installed.
+    const lines = readdirSync(directory).flatMap(name => readFileSync(join(directory, name), "utf8").split("\n"));
+    expect(lines.filter(line => line.includes("Stop-Service"))).toEqual(["Stop-Service sshd"]);
+
+    // `&` does not wait for Sysprep.exe, the loop after it does: a line before the loop's end is undone by Sysprep.
+    const template = readFileSync(join(directory, "image.pkr.hcl"), "utf8").split("\n");
+    const end = template.indexOf("EOT");
+    const loopEnds = template.lastIndexOf("}", end);
+    expect(template.slice(loopEnds - 2, loopEnds)).toEqual(["  Start-Sleep -s 10", "  $elapsed += 10"]);
+    expect(template.slice(loopEnds + 1, end)).toEqual(afterSysprep);
+    expect(template.slice(0, loopEnds).filter(line => line.includes("Set-Service"))).toEqual([]);
+  }
+});
+
 // A bake's output is public. The filters are read out of the generated script, so they are the ones a bake applies.
 test("what a failed Visual Studio install prints of its logs", () => {
   using dir = tempDir("ci-images", {});

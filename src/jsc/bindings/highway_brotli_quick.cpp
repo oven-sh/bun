@@ -2175,7 +2175,7 @@ static HWY_NOINLINE void MakeCode(const uint32_t* counts, size_t size, size_t li
         }
         left = room - sum_of(sum);
     } while (left < 0);
-    for (int32_t less = 2 * kStep; left; less = std::min(4 * less, 1 << 14)) {
+    for (int32_t less = 2 * kStep, before = -1; left && (less < 1 << 14 || std::exchange(before, left) != left); less = std::min(4 * less, 1 << 14)) {
         for (size_t first = 0; first < size; first += 64) {
             uint64_t next = 0;
             for (size_t i = first; i < std::min(first + 64, size); i += kLanes16) {

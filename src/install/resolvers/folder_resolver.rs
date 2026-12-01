@@ -102,10 +102,6 @@ impl ResolverContext for NewResolver<'_> {
         matches!(self.tag, ResolutionTag::Folder | ResolutionTag::Symlink)
     }
 
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.folder_path);
-    }
-
     fn resolve(
         &mut self,
         builder: &mut StringBuilder<'_>,

@@ -94,9 +94,11 @@ async function diskMegabytes(): Promise<number> {
 }
 
 const helperSource = String.raw`
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,9 +137,68 @@ static char *slurp(const char *path, size_t *size) {
   return bytes;
 }
 
+struct run {
+  int fd;
+  const unsigned char *mapped;
+  off_t from, to;
+  int how;
+};
+
+/* One run of the file, 1 MiB at a time, as a thread of bun's signer takes it. */
+static void *take_run(void *arg) {
+  struct run *run = arg;
+  const size_t block = 1 << 20;
+  unsigned char *buffer = run->how == 1 ? NULL : valloc(block);
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  for (off_t offset = run->from; offset < run->to; offset += block) {
+    size_t n = (size_t)(run->to - offset) < block ? (size_t)(run->to - offset) : block;
+    const unsigned char *bytes = buffer;
+    if (run->how == 1) {
+      bytes = run->mapped + offset;
+    } else if (pread(run->fd, buffer, n, offset) != (ssize_t)n) {
+      abort();
+    }
+    if (run->how == 2) continue;
+    for (size_t page = 0; page < n; page += 4096) {
+      CC_SHA256(bytes + page, (CC_LONG)(n - page < 4096 ? n - page : 4096), digest);
+    }
+  }
+  return NULL;
+}
+
 int main(int argc, char **argv) {
   const char *cmd = argc > 1 ? argv[1] : "";
   if (!strcmp(cmd, "noop")) return 0;
+
+  /* runs <file> <threads> <0: pread and hash | 1: hash a private mapping | 2: pread only> */
+  if (!strcmp(cmd, "runs") && argc == 5) {
+    int threads = atoi(argv[3]);
+    int how = atoi(argv[4]);
+    int fd = open(argv[2], O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) return fail("open");
+    const unsigned char *mapped = NULL;
+    double began = now_ms();
+    if (how == 1) {
+      mapped = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+      if (mapped == MAP_FAILED) return fail("mmap");
+    }
+    off_t pages = (st.st_size + 4095) / 4096;
+    off_t pages_per_run = (pages + threads - 1) / threads;
+    if (pages_per_run < 1024) pages_per_run = 1024;
+    off_t run_size = pages_per_run * 4096;
+    pthread_t ids[64];
+    struct run runs[64];
+    int count = 0;
+    for (off_t from = 0; from < st.st_size && count < 64; from += run_size, count++) {
+      off_t to = from + run_size < st.st_size ? from + run_size : st.st_size;
+      runs[count] = (struct run){fd, mapped, from, to, how};
+      if (pthread_create(&ids[count], NULL, take_run, &runs[count])) return fail("pthread_create");
+    }
+    for (int i = 0; i < count; i++) pthread_join(ids[i], NULL);
+    printf("%.0f ms", now_ms() - began);
+    return 0;
+  }
 
   if (!strcmp(cmd, "clone") && argc == 4) {
     if (clonefile(argv[2], argv[3], 0)) return fail("clonefile");
@@ -340,6 +401,7 @@ export async function probeFirstStart(bun: string): Promise<void> {
       if (failed) say(`clonefile of ${from} failed: ${failed}`);
       return path(name);
     };
+    const remove = (...files: string[]) => files.forEach(file => rmSync(file, { force: true }));
     /** One part that fails does not end the probe. */
     const part = async (title: string, body: () => Promise<void>) => {
       say(`--- ${title}`);
@@ -381,7 +443,30 @@ export async function probeFirstStart(bun: string): Promise<void> {
 
     await first(`bun as it was unpacked, ${bun} (${megabytes(bun)})`, bun, ["--revision"]);
     say(`bun --revision: ${await ask(bun, ["--revision"])}`);
-    const remove = (...files: string[]) => files.forEach(file => rmSync(file, { force: true }));
+    await part("One pass of the signer over 132.5 MiB: where its bytes come from", async () => {
+      for (let pass = 0; pass < 2; pass++) {
+        for (const threads of ["1", "4", "8", "16"]) {
+          const cold = async () => await clone(bun, `runs-clone`);
+          const warm = () => copy(bun, `runs-copy`);
+          const time = async (file: string, how: string) => {
+            const took = await tool("runs", file, threads, how);
+            const inMemory = await tool("resident", file);
+            remove(file);
+            return `${took} (then ${inMemory} in memory)`;
+          };
+          say(
+            `${threads} threads: hash a mapping of a copy ${await time(warm(), "1")}, ` +
+              `pread a clone and hash ${await time(await cold(), "0")}, ` +
+              `pread a copy and hash ${await time(warm(), "0")}, ` +
+              `pread a clone ${await time(await cold(), "2")}, ` +
+              `hash a mapping of a clone ${await time(await cold(), "1")}`,
+          );
+        }
+        const advised = await clone(bun, "runs-advised");
+        say(`one F_RDADVISE for a clone: ${await tool("rdadvise", advised)}`);
+        remove(advised);
+      }
+    });
 
     await part("The signature of bun, and of what it builds", async () => {
       say(`codesign -dvvv bun: ${await ask("/usr/bin/codesign", ["-dvvv", bun])}`);

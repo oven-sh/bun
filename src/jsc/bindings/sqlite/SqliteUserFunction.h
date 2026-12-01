@@ -3,7 +3,9 @@
 // It calls SQLite, so include it after the SQLite header of the module (lazy_sqlite3.h on macOS).
 
 #include "root.h"
+#include "OutPtr.h"
 #include "SqliteColumnNames.h"
+#include "SqlitePtr.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/Error.h>
@@ -12,6 +14,7 @@
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/TypedArrayInlines.h>
 #include <span>
+#include <wtf/SetForScope.h>
 
 // JSSQLStatement.cpp: the one-time sqlite3_config() calls of the process.
 extern "C" void Bun__initializeSQLite();
@@ -60,7 +63,7 @@ inline JSC::JSUint8Array* sqliteBytes(JSC::JSGlobalObject* globalObject, const v
 // Throws `RangeError: Out of memory` for a string too long to convert, where utf8() aborts.
 inline WTF::UTF8CString tryUTF8(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, const WTF::String& string)
 {
-    auto utf8 = string.tryGetUTF8();
+    auto utf8 = tryMakeUTF8CString(string);
     if (!utf8) [[unlikely]] {
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
@@ -82,6 +85,50 @@ inline bool SqliteColumnNames::changed(sqlite3_stmt* stmt)
     if (bytes == m_bytes)
         return false;
     m_bytes = bytes;
+    return true;
+}
+
+// True if resetting or finalizing `stmt` commits a write that iterate() stopped on a row. At that commit, a full-text
+// index writes to its own tables with statements that call the connection's update hook and authorizer.
+inline bool sqliteCommitsWhenFinalized(sqlite3_stmt* stmt)
+{
+    return sqlite3_stmt_busy(stmt) && !sqlite3_stmt_readonly(stmt);
+}
+
+// JS can't run during GC or at process exit, and the cells a callback reads can be dead. While this is set, a user
+// function fails, the authorizer denies and the update hook isn't called. They check it before anything else.
+inline thread_local bool sqliteScriptIsForbidden = false;
+
+template<typename T>
+void SqliteDeleter<T>::operator()(T* handle) const
+{
+    if constexpr (std::is_same_v<T, sqlite3>) {
+        sqlite3_close_v2(handle);
+    } else if constexpr (std::is_same_v<T, sqlite3_stmt>) {
+        WTF::SetForScope forbidScript { sqliteScriptIsForbidden, true };
+        sqlite3_finalize(handle);
+    } else if constexpr (std::is_same_v<T, sqlite3_session>) {
+        sqlite3session_delete(handle);
+    } else if constexpr (std::is_same_v<T, sqlite3_backup>) {
+        sqlite3_backup_finish(handle);
+    } else {
+        static_assert(std::is_fundamental_v<T>);
+        sqlite3_free(handle);
+    }
+}
+
+inline void sqliteFinalize(SqlitePtr<sqlite3_stmt>&& stmt, bool mayCallScript)
+{
+    WTF::SetForScope forbidScript { sqliteScriptIsForbidden, !mayCallScript };
+    sqlite3_finalize(stmt.release());
+}
+
+// The statement that called the function fails, so a commit that needs it is rolled back.
+inline bool sqliteFailsIfScriptIsForbidden(sqlite3_context* context)
+{
+    if (!sqliteScriptIsForbidden) [[likely]]
+        return false;
+    sqlite3_result_error(context, "", 0);
     return true;
 }
 
@@ -173,6 +220,8 @@ struct SqliteUserFunction {
 private:
     static void xFunc(sqlite3_context* context, int argc, sqlite3_value** argv)
     {
+        if (sqliteFailsIfScriptIsForbidden(context)) [[unlikely]]
+            return;
         auto* self = static_cast<SqliteUserFunction*>(sqlite3_user_data(context));
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(self->module.globalObject));
 
@@ -254,6 +303,8 @@ private:
 
     void stepOrInverse(sqlite3_context* context, int argc, sqlite3_value** argv, JSC::JSObject* callback)
     {
+        if (sqliteFailsIfScriptIsForbidden(context)) [[unlikely]]
+            return;
         auto& vm = JSC::getVM(module.globalObject);
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         if (scope.exception()) [[unlikely]]
@@ -276,6 +327,11 @@ private:
 
     void valueOrFinal(sqlite3_context* context, bool isFinal)
     {
+        if (sqliteFailsIfScriptIsForbidden(context)) [[unlikely]] {
+            if (isFinal)
+                destroyAccumulator(context);
+            return;
+        }
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(module.globalObject));
         auto* accumulator = scope.exception() ? nullptr : this->accumulator(context, scope);
 

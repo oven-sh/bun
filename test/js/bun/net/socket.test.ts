@@ -1,6 +1,11 @@
 import type { Socket } from "bun";
 import { connect, fileURLToPath, SocketHandler, spawn } from "bun";
-import { createSocketPair, setSocketOptions, socketFaultInjection } from "bun:internal-for-testing";
+import {
+  createSocketPair,
+  putBoringSSLErrorForTesting,
+  setSocketOptions,
+  socketFaultInjection,
+} from "bun:internal-for-testing";
 import { afterAll, afterEach, describe, expect, it, jest } from "bun:test";
 import { generateKeyPairSync } from "crypto";
 import { closeSync, fstatSync, readFileSync } from "fs";
@@ -13,6 +18,7 @@ import {
   isLinux,
   isWindows,
   libcPathForDlopen,
+  normalizeBunSnapshot,
   tempDir,
   tls,
 } from "harness";
@@ -28,7 +34,7 @@ describe.concurrent("socket", () => {
     const data = jest.fn();
     const connectError = jest.fn(() => {});
     {
-      expect(
+      await expect(
         async () =>
           await Bun.connect({
             fd: getMaxFD() + 1024,
@@ -1013,6 +1019,33 @@ it.skipIf(isWindows)("should not crash when a socket from a file descriptor is c
   data.mockClear();
 });
 
+it.skipIf(isWindows).each(["close", "end"] as const)(
+  "upgradeTLS() closes both halves when open() throws while %s() waits for the peer",
+  async method => {
+    const [fd, peer] = createSocketPair();
+    const closed = Promise.withResolvers<void>();
+    const tcp = await Bun.connect({ fd, socket: { data() {}, close: () => closed.resolve() } } as any);
+    // Fill the send buffer, so that the TLS close has to wait.
+    for (const chunk of [Buffer.alloc(65536), Buffer.alloc(1)]) while (tcp.write(chunk) > 0);
+    const [raw, secure] = tcp.upgradeTLS({
+      tls: { rejectUnauthorized: false },
+      socket: {
+        open(socket) {
+          socket.write("hello");
+          socket[method]();
+          throw new Error("open");
+        },
+        handshake() {},
+        data() {},
+        error() {},
+      },
+    });
+    closeSync(peer);
+    await closed.promise;
+    expect([raw.readyState, secure.readyState, raw.getCipher()]).toEqual([-1, -1, undefined]);
+  },
+);
+
 it("should not leak memory", async () => {
   // assert we don't leak the sockets
   // we expect 1 or 2 because that's the prototype / structure.
@@ -1184,6 +1217,62 @@ it("getServername on a closed TLS socket should not crash", async () => {
   expect(await promise).toBeUndefined();
   expect(client.getServername()).toBeUndefined();
 });
+
+it("reload() of a stopped listener says that the listener is closed", () => {
+  const socket = { data() {} };
+  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
+  listener.stop();
+  expect(() => listener.reload({ socket })).toThrow("Listener is closed");
+});
+
+it("getPeerCertificate and exportKeyingMaterial accept undefined for optional arguments", async () => {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, tls, socket: { data() {} } });
+  const socket = await connect({
+    hostname: "127.0.0.1",
+    port: listener.port,
+    tls: { rejectUnauthorized: false },
+    socket: {
+      data() {},
+      handshake: () => resolve(),
+      error: (_, error) => reject(error),
+      close: () => reject(new Error("closed before the handshake")),
+    },
+  });
+  try {
+    await promise;
+    expect(socket.getPeerCertificate(undefined)).toEqual(socket.getPeerCertificate());
+    expect(socket.exportKeyingMaterial(8, "label", undefined)).toEqual(socket.exportKeyingMaterial(8, "label"));
+  } finally {
+    socket.end();
+  }
+});
+
+it("exportKeyingMaterial does not report an earlier BoringSSL failure", async () => {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, tls, socket: { data() {} } });
+  const socket = await connect({
+    hostname: "127.0.0.1",
+    port: listener.port,
+    tls: { rejectUnauthorized: false },
+    socket: {
+      data() {},
+      handshake: () => resolve(),
+      error: (_, error) => reject(error),
+      close: () => reject(new Error("closed before the handshake")),
+    },
+  });
+  try {
+    await promise;
+    putBoringSSLErrorForTesting();
+    expect(() => socket.exportKeyingMaterial(1_000_000, "label")).toThrow(
+      expect.objectContaining({ message: "OpenSSL OUTPUT_TOO_LARGE via OPENSSL_internal HKDF functions" }),
+    );
+  } finally {
+    socket.end();
+  }
+});
+
 it("exportKeyingMaterial with a context whose toPrimitive terminates the socket does not use-after-free", async () => {
   await using proc = Bun.spawn({
     cmd: [
@@ -1680,10 +1769,19 @@ describe("TLS write() that ends short while another TLS socket is stalled", () =
 
 // After its close_notify a socket reads on until the peer's. A close ahead of that, over unread input, is a reset,
 // and the kernel drops what it had not sent yet.
-it.each([
-  ["that the kernel took at once", 1024 * 1024],
-  ["that waited for the kernel", 4 * 1024 * 1024],
-])("TLS end() while the peer is still sending delivers a write %s", async (_name, size) => {
+describe("TLS end() while the peer is still sending delivers a write", () => {
+  it.each([
+    ["that the kernel took at once", 1024 * 1024],
+    ["that waited for the kernel", 4 * 1024 * 1024],
+  ])("%s", async (_name, size) => await endWhilePeerSends(size));
+
+  it.skipIf(!socketFaultInjection.available())(
+    "that left the kernel no room for the close_notify",
+    async () => await endWhilePeerSends(1024 * 1024, 2),
+  );
+});
+
+async function endWhilePeerSends(size: number, refusals = 0) {
   const upload = 8 * 1024 * 1024;
   const payload = Buffer.alloc(upload, "a");
   type Side = { total: number; reported: number; received: number; events: string[] };
@@ -1719,7 +1817,12 @@ it.each([
     hostname: "127.0.0.1",
     port: 0,
     tls,
-    socket: handlers(size, socket => socket.end()),
+    socket: handlers(size, socket => {
+      if (refusals) {
+        socketFaultInjection.set({ syscall: "send", action: "zero", fd: (socket as any).fd, repeat: refusals });
+      }
+      socket.end();
+    }),
   });
   await Bun.connect({
     hostname: "127.0.0.1",
@@ -1738,7 +1841,7 @@ it.each([
     client: { received: size, events: ["end", "close"] },
     server: { received: upload, closed: "close" },
   });
-});
+}
 
 // A close must not cut off ciphertext that write() already reported, so it waits for the kernel to take
 // it. The owner has let go by then: only the deadline (10 s on a 4 s tick) ends the wait for such a peer.
@@ -2260,8 +2363,8 @@ describe.skipIf(!isWindows)("Bun.connect named-pipe client Handlers lifecycle", 
 
 // A socket over a Windows named pipe frees its native context from a task
 // that is queued when the socket closes. A handler can close the socket and
-// then spin the event loop before it returns (`expect().resolves` blocks on
-// the promise and runs queued tasks), so the context is gone by the time the
+// then spin the event loop before it returns (`Bun.build()` blocks on a plugin's
+// `setup()` promise and runs queued tasks), so the context is gone by the time the
 // libuv read callback that invoked the handler gets control back. The
 // callback must keep the context alive until it is done with it.
 describe.concurrent.skipIf(!isWindows)("named-pipe socket closed and event loop spun inside a read callback", () => {
@@ -2269,8 +2372,6 @@ describe.concurrent.skipIf(!isWindows)("named-pipe socket closed and event loop 
   // from the EOF read callback, "data" from the data read callback.
   function fixture(trigger: "end" | "data") {
     return /* js */ `
-      import { expect } from "bun:test";
-
       const pipe = "\\\\\\\\.\\\\pipe\\\\bun-test-${trigger}-teardown-" + Math.random().toString(36).slice(2);
       const serverOpened = Promise.withResolvers();
       const serverClosed = Promise.withResolvers();
@@ -2280,7 +2381,10 @@ describe.concurrent.skipIf(!isWindows)("named-pipe socket closed and event loop 
         socket.end();
         // Blocks until the promise settles. Every queued task, including the
         // one that frees the native context of this socket, runs before this returns.
-        expect(new Promise(resolve => setImmediate(resolve))).resolves.toBeUndefined();
+        Bun.build({
+          entrypoints: ["./none.js"],
+          plugins: [{ name: "spin", setup: () => new Promise(resolve => setImmediate(resolve)) }],
+        }).catch(() => {});
       }
 
       using server = Bun.listen({
@@ -2430,6 +2534,154 @@ it("reload() backs out cleanly when a handler getter closes the socket mid-reloa
   expect(stdout).toBe("reload-with-terminate-ok\nsecond-reload:polo\nDONE\n");
   expect(exitCode).toBe(0);
   void stderr;
+});
+
+it("reload() does nothing when the top-level socket getter closes the socket", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const h = { data() {}, open() {}, close() {}, error() {} };
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { ...h } });
+        for (const verb of ["end", "terminate"]) {
+          const sock = await Bun.connect({ hostname: "127.0.0.1", port: listener.port, socket: { ...h } });
+          // The handlers are kept alive while a socket callback is dispatched, so wait until it returns.
+          await new Promise(resolve => setImmediate(resolve));
+          console.log(verb, "reload returned", sock.reload({
+            get socket() {
+              sock[verb]();
+              return h;
+            },
+          }));
+        }
+        listener.stop(true);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("end reload returned undefined\nterminate reload returned undefined\n");
+  if (exitCode !== 0) expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+});
+
+it("upgradeTLS() throws when an option getter re-enters upgradeTLS on the same socket", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const h = { data() {}, open() {}, close() {}, error() {}, handshake() {}, drain() {} };
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { ...h } });
+        const sock = await Bun.connect({ hostname: "127.0.0.1", port: listener.port, socket: { ...h } });
+        await new Promise(resolve => setImmediate(resolve));
+        let inner;
+        const opts = {
+          data: {},
+          socket: { ...h },
+          get tls() {
+            inner ??= sock.upgradeTLS({ data: {}, socket: { ...h }, tls: true });
+            return true;
+          },
+        };
+        let outer;
+        try {
+          outer = sock.upgradeTLS(opts);
+        } catch (e) {
+          console.log("outer upgradeTLS threw:", e.message);
+        }
+        console.log("inner upgradeTLS returned", inner.length, "sockets");
+        for (const s of [...(outer ?? []), ...inner, sock]) s.write("x");
+        for (const s of [...(outer ?? []), ...inner, sock]) s.terminate();
+        listener.stop(true);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe(
+    "outer upgradeTLS threw: upgradeTLS requires an established socket\n" + "inner upgradeTLS returned 2 sockets\n",
+  );
+  if (exitCode !== 0) expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+});
+
+describe.concurrent("upgradeTLS() pair", () => {
+  async function run(script: string) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const { once } = require("node:events");
+          const { TLSSocket } = require("node:tls");
+
+          const hostname = "127.0.0.1";
+          const quiet = { data() {}, error() {}, close() {}, connectError() {} };
+          const echo = Bun.listen({
+            hostname,
+            port: 0,
+            tls: ${JSON.stringify(tls)},
+            socket: { ...quiet, data: (socket, data) => void socket.write(data) },
+          });
+          const upgrade = (socket, handlers) =>
+            socket.upgradeTLS({ tls: { rejectUnauthorized: false }, socket: { ...quiet, ...handlers } });
+
+          async function establishedPair(handlers) {
+            const handshake = Promise.withResolvers();
+            const plain = await Bun.connect({ hostname, port: echo.port, socket: quiet });
+            const pair = upgrade(plain, { ...handlers, handshake: handshake.resolve });
+            await handshake.promise;
+            return pair;
+          }
+          async function connectWithHandle(handle) {
+            const socket = new TLSSocket();
+            socket._handle = handle;
+            socket.connect({ host: hostname, port: echo.port, rejectUnauthorized: false });
+            await once(socket, "secureConnect");
+          }
+          const print = socket => console.log(socket.readyState, socket.remotePort === echo.port, socket.write("x"));
+
+          ${script}
+          process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it("node:tls connect() with the TLS half as its handle detaches the raw half", async () => {
+    expect(
+      await run(`
+        const [raw, secure] = await establishedPair();
+        await connectWithHandle(secure);
+        print(raw);
+      `),
+    ).toEqual({ stdout: "-1 false -1\n", stderr: "", exitCode: 0 });
+  });
+
+  it("node:tls connect() with the raw half as its handle leaves the TLS half connected", async () => {
+    expect(
+      await run(`
+        const echoed = Promise.withResolvers();
+        const [raw, secure] = await establishedPair({ data: (_, data) => echoed.resolve(String(data)) });
+        await connectWithHandle(raw);
+        print(secure);
+        if (secure.readyState === 1) console.log(await echoed.promise);
+      `),
+    ).toEqual({ stdout: "1 true 1\nx\n", stderr: "", exitCode: 0 });
+  });
 });
 
 it("node:net connect() reusing a server-accepted handle keeps the listener's handlers working", async () => {
@@ -5950,6 +6202,59 @@ describe.concurrent("tls socket that is paused when its graceful close starts", 
     expect(sent).toBeGreaterThan(chunk.length);
     expect(received).toBe(sent);
   });
+
+  // The peer's data comes behind the end(). A writable event in the middle of it must not close the socket over the rest.
+  it("pause(), write() and end() in the handshake: both sides get every byte", async () => {
+    const upload = Buffer.alloc(1024 * 1024, "u");
+    const reply = Buffer.alloc(70_000, "r");
+    const received = { server: 0, client: 0 };
+    const closed = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
+    const outcome = (error?: Error) => (error ? String((error as NodeJS.ErrnoException).code) : "closed");
+    let replied = 0;
+    // A write() may take a part of the reply. The rest goes out in drain(), and shutdown() comes behind all of it.
+    const sendReply = (socket: Socket) => {
+      if (replied === reply.length) return;
+      while (replied < reply.length) {
+        const wrote = socket.write(reply.subarray(replied));
+        if (wrote <= 0) return;
+        replied += wrote;
+      }
+      socket.shutdown();
+    };
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      // Before TLS 1.3 the reply comes with the end of the handshake.
+      tls: { ...tls, maxVersion: 0x0303 } as any,
+      socket: {
+        handshake: sendReply,
+        drain: sendReply,
+        data: (_socket, data) => void (received.server += data.length),
+        close: (_socket, error) => closed[0].resolve(outcome(error)),
+      },
+    });
+    let reported = 0;
+    await Bun.connect({
+      hostname: "127.0.0.1",
+      port: server.port,
+      tls: { ca: tls.cert },
+      socket: {
+        handshake(socket) {
+          socket.pause();
+          reported = socket.write(upload);
+          socket.end();
+        },
+        drain() {},
+        data: (_socket, data) => void (received.client += data.length),
+        close: (_socket, error) => closed[1].resolve(outcome(error)),
+      },
+    });
+    const outcomes = await Promise.all(closed.map(({ promise }) => promise));
+    expect({ outcomes, received }).toEqual({
+      outcomes: ["closed", "closed"],
+      received: { server: reported, client: reply.length },
+    });
+  });
 });
 
 // A close that the event loop initiated passes the read error to close(). usockets
@@ -6528,16 +6833,15 @@ it("a view of part of a buffer as a tls option is read as the view", () => {
   }
 });
 
-it("Array.prototype as a tls option is none of the types one takes", () => {
+it("Array.prototype as a tls option is an empty array, as in Node", () => {
   for (const name of ["key", "cert", "ca", "crl"]) {
-    expect(() =>
-      Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} }, tls: { [name]: Array.prototype } as any }),
-    ).toThrow(
-      expect.objectContaining({
-        code: "ERR_INVALID_ARG_TYPE",
-        message: `TLSOptions.${name} must be of type string, ArrayBuffer, Blob, array of <string, ArrayBuffer, or Blob>, or null`,
-      }),
-    );
+    using listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {} },
+      tls: { [name]: Array.prototype } as any,
+    });
+    expect(listener.port).toBeGreaterThan(0);
   }
 });
 
@@ -6551,4 +6855,86 @@ it("a view of shared memory as a tls option is refused", () => {
       ).toThrow(expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }));
     }
   }
+});
+
+// Bun.build() ticks the loop until an async plugin setup() settles, while the dispatch that called the handler is still on the stack.
+// The outer dispatch reads the closed socket again, so the inner ticks must not free it.
+describe.concurrent("a handler that closes its socket and then waits for a promise", () => {
+  it("doesn't crash the dispatch that called it", async () => {
+    const source = `
+      import { test } from "bun:test";
+
+      // JS can't observe when the loop finishes the close, so tick the loop from the handler for a short time.
+      function waitInsideHandler() {
+        void Bun.build({
+          entrypoints: ["/wait.js"],
+          files: { "/wait.js": "" },
+          plugins: [{ name: "wait", setup: () => Bun.sleep(20) }],
+        });
+      }
+
+      test("data() closes the accepted socket", async () => {
+        for (let i = 0; i < 3; i++) {
+          const dispatched = Promise.withResolvers();
+          using server = Bun.listen({
+            hostname: "127.0.0.1",
+            port: 0,
+            socket: {
+              data(socket) {
+                socket.terminate();
+                waitInsideHandler();
+                setTimeout(dispatched.resolve, 0);
+              },
+            },
+          });
+          const peer = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+          peer.write("x");
+          await dispatched.promise;
+          peer.terminate();
+        }
+        console.log("data() done");
+      });
+
+      test("open() closes the accepted socket and the listener", async () => {
+        for (let i = 0; i < 3; i++) {
+          const dispatched = Promise.withResolvers();
+          const server = Bun.listen({
+            hostname: "127.0.0.1",
+            port: 0,
+            socket: {
+              open(socket) {
+                socket.terminate();
+                server.stop(true);
+                waitInsideHandler();
+                setTimeout(dispatched.resolve, 0);
+              },
+              data() {},
+            },
+          });
+          // The server resets the client, so its connect may resolve, reject or (on kqueue) never settle.
+          Bun.connect({
+            hostname: "127.0.0.1",
+            port: server.port,
+            socket: { data() {}, error() {}, connectError() {}, close() {} },
+          }).catch(() => {});
+          await dispatched.promise;
+        }
+        console.log("open() done");
+      });
+    `;
+    using dir = tempDir("socket-close-then-wait-in-handler", { "fixture.test.ts": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "fixture.test.ts"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: normalizeBunSnapshot(stdout), exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({
+      stdout: "bun test <version> (<revision>)\ndata() done\nopen() done",
+      exitCode: 0,
+      stderr: "",
+    });
+  });
 });

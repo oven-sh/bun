@@ -72,16 +72,24 @@ static void free_global_string(void* str, void* ptr, unsigned len)
     EncodedSlice__freeGlobal(reinterpret_cast<const unsigned char*>(ptr), len);
 }
 
+static WTF::String tryConvertValidUTF8ToString(std::span<const unsigned char> bytes);
+
 static WTF::String convertUTF8ToString(std::span<const unsigned char> bytes)
 {
+    if (!bytes.empty() && simdutf::validate_utf8(reinterpret_cast<const char*>(bytes.data()), bytes.size())) [[likely]]
+        return tryConvertValidUTF8ToString(bytes);
+
     // fromUTF8ReplacingInvalidSequences CRASH()es past a ~2^30-byte input
     // (it sizes an intermediate Vector<char16_t> by byte count).
-    if (WTF::isValidCapacityForVector<char16_t>(bytes.size())) [[likely]]
-        return WTF::String::fromUTF8ReplacingInvalidSequences(bytes);
-
-    const char* data = reinterpret_cast<const char*>(bytes.data());
-    if (!simdutf::validate_utf8(data, bytes.size())) [[unlikely]]
+    if (!WTF::isValidCapacityForVector<char16_t>(bytes.size())) [[unlikely]]
         return {};
+    return WTF::String::fromUTF8ReplacingInvalidSequences(bytes);
+}
+
+// `bytes` must be valid UTF-8. Returns null if the allocation fails or the result exceeds the max string length.
+static WTF::String tryConvertValidUTF8ToString(std::span<const unsigned char> bytes)
+{
+    const char* data = reinterpret_cast<const char*>(bytes.data());
     size_t utf16Length = simdutf::utf16_length_from_utf8(data, bytes.size());
     if (utf16Length > WTF::String::MaxLength) [[unlikely]]
         return {};
@@ -269,12 +277,13 @@ static EncodedSlice toEncodedSlice(const WTF::StringView& str)
               str.length() };
 }
 
-static EncodedSlice toEncodedSlice(JSC::JSString* str, JSC::JSGlobalObject* global)
+// `str` is Latin-1 or UTF-16.
+static WTF::StringView toStringView(EncodedSlice str)
 {
-    if (str->isSubstring()) {
-        return toEncodedSlice(str->view(global));
-    }
-    return toEncodedSlice(str->value(global));
+    RELEASE_ASSERT(!isTaggedUTF8Ptr(str.ptr));
+    if (isTaggedUTF16Ptr(str.ptr))
+        return std::span { reinterpret_cast<const char16_t*>(untag(str.ptr)), str.len };
+    return std::span { byteCast<Latin1Character>(untag(str.ptr)), str.len };
 }
 
 static void throwException(JSC::ThrowScope& scope, JSC::EncodedJSValue err, JSC::JSGlobalObject* global)

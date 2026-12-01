@@ -28,6 +28,7 @@ import { connect, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { Duplex, duplexPair, PassThrough, Writable } from "node:stream";
+import { text } from "node:stream/consumers";
 import { connect as tlsConnect } from "node:tls";
 import { inspect } from "node:util";
 import tunnel from "tunnel";
@@ -2208,6 +2209,96 @@ describe("HTTP Server Security Tests - Advanced", () => {
       expect(mockHandler).not.toHaveBeenCalled();
     });
 
+    test("rejects a request target with a byte that Node's parser rejects", async () => {
+      const mockHandler = createMockHandler();
+      server.on("request", mockHandler);
+      const codes: string[] = [];
+      server.on("clientError", (err: any, socket) => {
+        codes.push(err.code);
+        replyBadRequest(socket);
+      });
+      const targets = [
+        "/\x7f",
+        "/\x80",
+        "/\xff",
+        "/\xc3\xa9",
+        "/\x01",
+        "/a?b=\x7f",
+        "/a?b=\xff",
+        "/a#\xff",
+        "/aaaaaaaaaaaaaaaaaaaa\xffaaaaaaaaaaaaaaaaaaaa",
+        "http://a\xff/",
+      ];
+      for (const target of targets) {
+        const msg = Buffer.from(`GET ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`, "latin1");
+        expect(await sendRequest(msg)).toStartWith("HTTP/1.1 400 Bad Request");
+      }
+      expect(codes).toEqual(targets.map(() => "HPE_INVALID_URL"));
+      expect(mockHandler).not.toHaveBeenCalled();
+    });
+
+    test("answers 400 to an invalid request target without a 'clientError' listener", async () => {
+      const mockHandler = createMockHandler();
+      server.on("request", mockHandler);
+      const msg = Buffer.from("GET /\xff HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "latin1");
+      expect(await sendRequest(msg)).toBe("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      expect(mockHandler).not.toHaveBeenCalled();
+    });
+
+    test("rejects DEL in a header or trailer value unless the parser is lenient", async () => {
+      const seen: string[] = [];
+      const onRequest = (req, res) => {
+        req.resume().on("end", () => {
+          seen.push(req.headers["x-a"] ?? req.trailers["x-a"]);
+          res.end();
+        });
+      };
+      const codes: string[] = [];
+      server.on("request", onRequest);
+      server.on("clientError", (err: any, socket) => {
+        codes.push(err.code);
+        replyBadRequest(socket);
+      });
+      const header = value =>
+        Buffer.from(`GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-A: ${value}\r\n\r\n`, "latin1");
+      const trailer = value =>
+        Buffer.from(
+          `POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: ${value}\r\n\r\n`,
+          "latin1",
+        );
+      for (const msg of [header("\x7f"), header("aaaaaaaaaaaaaaaa\x7faaaaaaaaaaaaaaaa"), trailer("a\x7fb")]) {
+        expect(await sendRequest(msg)).toStartWith("HTTP/1.1 400 Bad Request");
+      }
+      expect(codes).toEqual(["HPE_INVALID_HEADER_TOKEN", "HPE_INVALID_HEADER_TOKEN", "HPE_INVALID_HEADER_TOKEN"]);
+      expect(seen).toEqual([]);
+
+      // Bytes from 0x80 stay valid and reach the handler as latin1.
+      expect(await sendRequest(header("a\x80\xffb"))).toStartWith("HTTP/1.1 200 OK");
+      expect(seen).toEqual(["a\x80\xffb"]);
+
+      for (const options of [
+        { insecureHTTPParser: true },
+        { httpValidation: "insecure" },
+        { httpValidation: "relaxed" },
+      ]) {
+        server.close();
+        server = new Server(options as any, onRequest);
+        await once(server.listen(0), "listening");
+        port = server.address().port;
+        seen.length = 0;
+        for (const msg of [header("a\x7fb"), trailer("c\x7fd")]) {
+          expect(await sendRequest(msg)).toStartWith("HTTP/1.1 200 OK");
+        }
+        expect({ options, seen }).toEqual({ options, seen: ["a\x7fb", "c\x7fd"] });
+        // No leniency applies to the request target.
+        for (const target of ["/\x7f", "/\xff"]) {
+          const msg = Buffer.from(`GET ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`, "latin1");
+          expect(await sendRequest(msg)).toStartWith("HTTP/1.1 400 Bad Request");
+        }
+        expect(seen).toHaveLength(2);
+      }
+    });
+
     test("rejects requests with missing Host header in HTTP/1.1", async () => {
       const mockHandler = createMockHandler();
       server.on("request", mockHandler);
@@ -3917,6 +4008,41 @@ it("clientError after a kept-alive request reuses the connection's socket and un
   }
 });
 
+it.each([
+  ["100-Continue", "checkContinue"],
+  ["a, 1, 100-continue;b", "checkContinue"],
+  [Buffer.alloc(40, "1 ").toString() + Buffer.alloc(40, "a ") + "100-continue", "checkContinue"],
+  ["1100-continue", "checkExpectation"],
+  ["100-continue_", "checkExpectation"],
+  ["100-continu", "checkExpectation"],
+  ["\x11\x10\x10-continue", "checkExpectation"],
+])("Expect: %j emits %s", async (value, expected) => {
+  await using server = createServer({ insecureHTTPParser: true });
+  for (const event of ["checkContinue", "checkExpectation"]) server.on(event, (req, res) => res.end(event));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
+  let received = "";
+  socket.on("data", chunk => (received += chunk));
+  socket.write(`GET / HTTP/1.1\r\nHost: localhost\r\nExpect: ${value}\r\nConnection: close\r\n\r\n`);
+  await once(socket, "close");
+  expect(received).toContain(expected);
+});
+
+it("rawPacket of 'clientError' has the method of a dispatched request as it was sent", async () => {
+  const payload = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
+  await using server = createServer(req => req.resume());
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const errors: unknown[] = [];
+  server.on("clientError", (error: any, serverSocket) => {
+    errors.push({ code: error.code, rawPacket: String(error.rawPacket) });
+    serverSocket.end();
+  });
+  const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
+  socket.end(payload);
+  await once(socket.resume(), "close");
+  expect(errors).toEqual([{ code: "HPE_INVALID_CHUNK_SIZE", rawPacket: payload }]);
+});
+
 describe("malformed request line reaches 'connection' and 'clientError' with a writable socket", () => {
   it.each([
     ["method token followed by CRLF", "BOGUS\r\n\r\n"],
@@ -3925,6 +4051,7 @@ describe("malformed request line reaches 'connection' and 'clientError' with a w
     ["CONNECT-prefixed token followed by CRLF", "CONNECTX\r\n\r\n"],
     ["single method char followed by CRLF", "G\r\n\r\n"],
     ["single method char with full line", "G / HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+    ["byte above 0x7f in the method", "G\u00c9T / HTTP/1.1\r\nHost: localhost\r\n\r\n"],
   ])("%s", async (_name, payload) => {
     const events: string[] = [];
     const { promise: errored, resolve: onErrored, reject: onErroredFail } = Promise.withResolvers<void>();
@@ -6481,6 +6608,50 @@ it("connectionListener pauses reads when queued pipelined responses back up", as
   serverSide.destroy();
 });
 
+it.each([
+  "GET / HTTP/1.1\r\nHost: x\r\nProxy-Connection: close\r\n\r\n",
+  "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+])("connectionListener answers %j with Connection: close and ends the connection", async request => {
+  const server = createServer((req, res) => res.setHeader("Content-Length", 0).end());
+  const [clientSide, serverSide] = duplexPair();
+  try {
+    server.emit("connection", serverSide);
+    clientSide.write(request);
+    expect(await text(clientSide)).toEndWith("\r\nConnection: close\r\n\r\n");
+  } finally {
+    clientSide.destroy();
+    serverSide.destroy();
+  }
+});
+
+describe.each<[string, http.RequestListener]>([
+  ["socket.write()", ({ socket }) => socket.write("HTTP/1.1 101 Switching Protocols\r\n\r\n")],
+  ["res.end()", (req, res) => res.writeHead(101, { Connection: "upgrade", Upgrade: "a" }).end()],
+])("connectionListener lets the 'request' listener switch protocols with %s", (_, switchProtocols) => {
+  it.each(["", "Transfer-Encoding: chunked\r\n", "Content-Length: 99\r\n"])("with %j", async framing => {
+    const server = createServer((req, res) => {
+      switchProtocols(req, res);
+      req.socket.on("data", data => req.socket.write(data));
+    });
+    const [clientSide, serverSide] = duplexPair();
+    try {
+      server.emit("connection", serverSide);
+      const reads = clientSide.setEncoding("latin1")[Symbol.asyncIterator]();
+      clientSide.write(`POST / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: a\r\n${framing}\r\n`);
+      expect(await reads.next()).toEqual({ value: expect.stringMatching(/^HTTP\/1.1 101 /), done: false });
+      for (const value of ["GET / HTTP/1.1\r\n", "one\r\n", "two"]) {
+        clientSide.write(value);
+        expect(await reads.next()).toEqual({ value, done: false });
+      }
+      clientSide.end();
+      expect(await reads.next()).toEqual({ value: undefined, done: true });
+    } finally {
+      clientSide.destroy();
+      serverSide.destroy();
+    }
+  });
+});
+
 // https://github.com/oven-sh/bun/issues/4733
 // https://github.com/oven-sh/bun/issues/18613
 // Ending the response inside the request handler must not drop the request
@@ -7571,4 +7742,263 @@ it("req.socket.setKeepAlive() and resetAndDestroy() return the socket", async ()
   } finally {
     server.close();
   }
+});
+
+it("the native response's cork() treats a missing callback as undefined", async () => {
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  const server = http.createServer((req, res) => {
+    const handle = res[Object.getOwnPropertySymbols(res).find(s => s.description === "handle")!];
+    try {
+      resolve(handle.cork());
+    } catch (error) {
+      resolve(error);
+    }
+    res.end();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+    expect(await promise).toMatchObject({
+      code: "ERR_INVALID_ARG_TYPE",
+      message: "callback must be a function",
+    });
+  } finally {
+    server.close();
+  }
+});
+
+it.each([NaN, 99, 1000, null, undefined, "abc"])("end() throws when statusCode is %p", async statusCode => {
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  const server = http.createServer((req, res) => {
+    // @ts-expect-error
+    res.statusCode = statusCode;
+    try {
+      resolve(res.end());
+    } catch (error) {
+      resolve(error);
+      res.statusCode = 500;
+      res.end();
+    }
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+    expect(await promise).toMatchObject({
+      name: "RangeError",
+      code: "ERR_HTTP_INVALID_STATUS_CODE",
+      message: `Invalid status code: ${statusCode}`,
+    });
+    expect(response.status).toBe(500);
+  } finally {
+    server.close();
+  }
+});
+
+it.each([
+  ["404", 404],
+  [200.5, 200],
+  [2 ** 32 + 200, 200],
+])("end() sends statusCode %p as %d", async (statusCode, expected) => {
+  const server = http.createServer((req, res) => {
+    // @ts-expect-error
+    res.statusCode = statusCode;
+    res.end();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+    expect(response.status).toBe(expected);
+  } finally {
+    server.close();
+  }
+});
+
+it("end() sends 200 after statusCode is deleted", async () => {
+  const server = http.createServer((req, res) => {
+    // @ts-expect-error
+    delete res.statusCode;
+    try {
+      res.end();
+    } catch {
+      res.statusCode = 500;
+      res.end();
+    }
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+    expect(response.status).toBe(200);
+  } finally {
+    server.close();
+  }
+});
+
+it.each(["write", "end"] as const)("%s(body) sends no body when statusCode is the string 304", async method => {
+  const server = http.createServer((req, res) => {
+    // @ts-expect-error
+    res.statusCode = "304";
+    res[method]("body");
+    res.end();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
+    socket.end("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    const [head, body] = (await text(socket)).split("\r\n\r\n");
+    expect(head).toStartWith("HTTP/1.1 304 Not Modified\r\n");
+    expect(body).toBe("");
+  } finally {
+    server.close();
+  }
+});
+
+it.each(["write", "end"] as const)("%s() reports a wrong chunk before an unknown encoding", async method => {
+  const { promise, resolve } = Promise.withResolvers<unknown>();
+  const server = http.createServer((req, res) => {
+    try {
+      // @ts-expect-error
+      resolve(res[method](5, "nope"));
+    } catch (error) {
+      resolve(error);
+    }
+    res.end();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+    expect(await promise).toMatchObject({
+      name: "TypeError",
+      code: "ERR_INVALID_ARG_TYPE",
+      message:
+        'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received type number (5)',
+    });
+  } finally {
+    server.close();
+  }
+});
+
+it.each([
+  { invalid: "chunk", status: 201, chunk: { ok: true } },
+  { invalid: "status code", status: null, chunk: "body" },
+])(
+  "end() that throws for its $invalid sends nothing, and the next end() sends the status and headers",
+  async ({ status, chunk }) => {
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    const server = http.createServer((req, res) => {
+      // @ts-expect-error
+      res.statusCode = status;
+      res.setHeader("x-kept", "yes");
+      try {
+        // @ts-expect-error
+        res.end(chunk);
+        resolve("did not throw");
+      } catch {
+        resolve(res.headersSent);
+        res.statusCode = 201;
+        res.end("fallback");
+      }
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+      expect(await promise).toBe(false);
+      expect({ status: response.status, kept: response.headers.get("x-kept"), body: await response.text() }).toEqual({
+        status: 201,
+        kept: "yes",
+        body: "fallback",
+      });
+    } finally {
+      server.close();
+    }
+  },
+);
+
+it("addTrailers() and end() don't crash on the response of a request that was upgraded to a WebSocket", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const http = require("node:http");
+        const net = require("node:net");
+        const { WebSocketServer } = require("ws");
+        const wss = new WebSocketServer({ noServer: true });
+        const server = http.createServer((req, res) => {
+          if (req.url === "/first") {
+            res.write("body");
+            res.addTrailers({ "x-first": Buffer.alloc(200, "a").toString() });
+            res.end();
+            return;
+          }
+          wss.handleUpgrade(req, req.socket, Buffer.alloc(0), ws => {
+            try {
+              res.addTrailers({ "x-second": Buffer.alloc(100, "b").toString() });
+              res.end("late");
+            } catch {}
+            ws.send("alive");
+          });
+        });
+        server.listen(0, "127.0.0.1", () => {
+          const client = net.connect(server.address().port, "127.0.0.1");
+          let received = "";
+          let upgrading = false;
+          client.on("data", data => {
+            received += data.toString("latin1");
+            if (!upgrading && received.endsWith("\\r\\n\\r\\n") && received.includes("x-first")) {
+              upgrading = true;
+              received = "";
+              client.write(
+                "GET /second HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n" +
+                  "Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n",
+              );
+            } else if (upgrading && received.endsWith("alive")) {
+              console.log(received.includes("x-second") ? "trailer on the WebSocket" : "alive");
+              process.exit(0);
+            }
+          });
+          client.write("GET /first HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+        });
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "alive\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
+it("a listener can cancel Readable.toWeb(req) and end the response in the same tick", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const http = require("node:http");
+        const { Readable } = require("node:stream");
+        const server = http.createServer((req, res) => {
+          const socket = req.socket;
+          req.on("error", () => {});
+          res.on("finish", () => console.log("keep-alive timeout", socket.timeout));
+          Readable.toWeb(req).cancel();
+          res.end("ok");
+        });
+        server.keepAliveTimeout = 4000;
+        server.keepAliveTimeoutBuffer = 0;
+        server.listen(0, "127.0.0.1", async () => {
+          const response = await fetch("http://127.0.0.1:" + server.address().port);
+          console.log(response.status, await response.text());
+          server.close();
+          server.closeAllConnections();
+        });
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "keep-alive timeout 4000\n200 ok\n", stderr: "" });
+  expect(exitCode).toBe(0);
 });

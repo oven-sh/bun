@@ -1,6 +1,7 @@
 import { xxHash3ForTesting } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { gcTick } from "harness";
+import { gcTick, tempDir } from "harness";
+import { join } from "node:path";
 
 it(`Bun.hash()`, () => {
   gcTick();
@@ -16,6 +17,41 @@ it(`Bun.hash.adler32()`, () => {
   expect(Bun.hash.adler32("hello world")).toBe(0x1a0b045d);
   gcTick();
   expect(Bun.hash.adler32(new TextEncoder().encode("hello world"))).toBe(0x1a0b045d);
+});
+it(`Bun.hash.adler32() of known inputs`, () => {
+  const ramp = Uint8Array.from({ length: 6000 }, (_, i) => i);
+  const inputs = ["", "a", "example", Buffer.alloc(1024, 1), Buffer.alloc(1025, 1), Buffer.alloc(5553, 1), ramp];
+  expect(inputs.map(input => Bun.hash.adler32(input))).toEqual([
+    1, 0x620062, 0xbc002ed, 0x06780401, 0x0a7a0402, 0x707f15b2, 0x5af38d6e,
+  ]);
+});
+// The kernel takes rows of 64, 128 or 256 bytes, reduces after 5376 or 5504, and aligns inputs of more than 65536.
+it.each([
+  ["varied", Buffer.from(Uint8Array.from({ length: 251 }, (_, i) => (i * 7919) >> 5))],
+  ["highest", Buffer.from([255])],
+  ...[32, 64, 128].map(half => [`${half} high, ${half} low`, Buffer.alloc(2 * half).fill(255, 0, half)]),
+])(`Bun.hash.adler32() of ranges of %s bytes`, (_, pattern) => {
+  // What a buffer can still grow into is not readable.
+  const bytes = new Uint8Array(new ArrayBuffer(131_072, { maxByteLength: 196_608 }));
+  bytes.set(Buffer.alloc(bytes.length, pattern));
+  // What the two halves add up to from the start, from which those of a range follow.
+  const [lows, highs] = [new Float64Array(bytes.length + 1), new Float64Array(bytes.length + 1)];
+  for (let i = 0; i < bytes.length; i++) {
+    lows[i + 1] = lows[i] + bytes[i];
+    highs[i + 1] = highs[i] + lows[i + 1];
+  }
+  const expected = ([start, end]) => {
+    const high = highs[end] - highs[start] + (end - start) * (1 - lows[start]);
+    return (high % 65521) * 65536 + ((1 + lows[end] - lows[start]) % 65521);
+  };
+  const lengths = Array.from({ length: 290 }, (_, i) => i);
+  for (const border of [512, 5376, 5504, 5552, 2 * 5376, 2 * 5504, 65_536, 130_000]) {
+    for (let more = -1; more <= 65; more++) lengths.push(border + more);
+  }
+  const ranges = lengths.flatMap((length, i) =>
+    [0, i % 67, bytes.length - length].map(start => [start, start + length]),
+  );
+  expect(ranges.map(range => Bun.hash.adler32(bytes.subarray(...range)))).toEqual(ranges.map(expected));
 });
 it(`Bun.hash.crc32()`, () => {
   expect(Bun.hash.crc32("hello world")).toBe(0x0d4a1185);
@@ -289,6 +325,19 @@ describe("what Bun.hash and its algorithms take", () => {
     for (const hash of functions) {
       expect(() => hash(Bun.file(import.meta.path))).toThrow("File blob cannot be used here");
       expect(() => hash(s3.file("key"))).toThrow("File blob cannot be used here");
+    }
+  });
+
+  it("an output of Bun.build() hashes as its bytes, and one written to outdir is refused", async () => {
+    using dir = tempDir("hash-build-output", { "entry.js": `console.log("hello world!");` });
+    const entrypoints = [join(String(dir), "entry.js")];
+    const inMemory = (await Bun.build({ entrypoints })).outputs[0];
+    const written = (await Bun.build({ entrypoints, outdir: join(String(dir), "out") })).outputs[0];
+    const code = new Uint8Array(await inMemory.arrayBuffer());
+    expect(code.length).toBeGreaterThan(0);
+    for (const hash of functions) {
+      expect(hash(inMemory)).toBe(hash(code));
+      expect(() => hash(written)).toThrow("File blob cannot be used here");
     }
   });
 

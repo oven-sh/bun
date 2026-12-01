@@ -24,12 +24,14 @@ import { chmod, mkdir, readlink, rm, symlink } from "fs/promises";
 import {
   bunEnv,
   bunExe,
+  bunRun,
   githubTarball,
   isLinux,
   isWindows,
   pack,
   readdirSorted,
   runBunInstall,
+  runBunUpdate,
   tempDir,
   toBeValidBin,
   toHaveBins,
@@ -91,8 +93,8 @@ function storeEntryName(name: string, resolution: string): string {
   return `${name}@${resolution.slice(0, CUT_RESOLUTION_LEN)}+${urlHash(resolution)}`;
 }
 
-// What the store entry of a `file:` or URL tarball carries after its path or URL: the start of the
-// sha512 that bun.lock pins. `path` is relative to this directory.
+// Returns what comes after the path or URL in the store entry name of a `file:` or URL tarball: the start of the sha512
+// that bun.lock pins. `path` is relative to this directory.
 function tarballPin(...path: string[]): string {
   const sha512 = new Bun.CryptoHasher("sha512").update(readFileSync(join(import.meta.dir, ...path))).digest("hex");
   return `+${sha512.slice(0, 16)}`;
@@ -646,6 +648,377 @@ test.concurrent.skipIf(isWindows)("a backslash in the name of a file or a direct
   expect(readFileSync(join(installed, "lib\\index.js"), "utf8")).toBe("backslash");
 });
 
+describe.concurrent.skipIf(isWindows).each([
+  ["hoisted", "a\\b"],
+  ["hoisted", "a\\"],
+  ["isolated", "a\\b"],
+  ["isolated", "a\\"],
+] as const)("%s linker in a project directory named %s", (linker, root) => {
+  async function installedProject() {
+    const pkg = (name: string, fields = {}) => JSON.stringify({ name, version: "1.0.0", bin: "cli.sh", ...fields });
+    const cli = (name: string) => `#!/bin/sh\necho ${name}\n`;
+    const tarball = await new Bun.Archive(
+      {
+        "package/package.json": pkg("tarball", { scripts: { postinstall: "pwd > ran-in.txt" } }),
+        "package/cli.sh": cli("tarball"),
+      },
+      { compress: "gzip" },
+    ).bytes();
+    const dir = tempDir("project-backslash", {
+      [root]: {
+        "package.json": JSON.stringify({
+          name: "app",
+          workspaces: ["packages/*", "x:/*"],
+          scripts: { postinstall: "(tarball && folder && member) > bins.txt" },
+          dependencies: {
+            "dep-with-directory-bins": "1.0.0",
+            "folder": "file:./folder",
+            "member": "workspace:*",
+            "self": "file:.",
+            "tarball": "file:./tarball.tgz",
+          },
+          trustedDependencies: ["tarball"],
+        }),
+        "tarball.tgz": Buffer.from(tarball),
+        "folder/package.json": pkg("folder"),
+        "folder/cli.sh": cli("folder"),
+        "packages/member/package.json": pkg("member", { dependencies: { "no-deps": "1.0.0" } }),
+        "packages/member/cli.sh": cli("member"),
+        "x:/other/package.json": JSON.stringify({ name: "other", scripts: { name: "echo other" } }),
+      },
+    });
+    const path = join(String(dir), root);
+    await registry.writeBunfig(path, { linker });
+    await runBunInstall(installEnv(path), path);
+    return {
+      path,
+      async run(...args: string[]) {
+        await using proc = spawn({ cmd: [bunExe(), ...args], cwd: path, env: installEnv(path), stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      },
+      [Symbol.dispose]: () => dir[Symbol.dispose](),
+    };
+  }
+
+  test("bun install", async () => {
+    using project = await installedProject();
+    const nodeModules = join(project.path, "node_modules");
+
+    expect(readdirSync(dirname(project.path))).toEqual([root]);
+    expect(await readdirSorted(join(nodeModules, ".bin"))).toEqual([
+      "directory-bin-1",
+      "directory-bin-2",
+      "folder",
+      "member",
+      "tarball",
+    ]);
+    expect(readlinkSync(join(nodeModules, "member"))).toBe("../packages/member");
+    expect(readlinkSync(join(nodeModules, "self"))).toBe("..");
+    expect(readFileSync(join(project.path, "bins.txt"), "utf8")).toBe("tarball\nfolder\nmember\n");
+    expect(readFileSync(join(nodeModules, "tarball", "ran-in.txt"), "utf8")).toBe(
+      realpathSync(join(nodeModules, "tarball")) + "\n",
+    );
+
+    const lockfile = readFileSync(join(project.path, "bun.lock"), "utf8");
+    expect(lockfile).not.toContain("a\\");
+    expect(lockfile).toContain(`"self": ["app@root:", {}]`);
+    await runBunInstall(installEnv(project.path), project.path, { frozenLockfile: true });
+  });
+
+  test("--filter", async () => {
+    using project = await installedProject();
+
+    expect(await project.run("add", "--filter", "./packages/*", "one-dep@1.0.0")).toMatchObject({
+      stdout: expect.stringContaining("installed one-dep@1.0.0"),
+      exitCode: 0,
+    });
+    expect(await file(join(project.path, "packages/member/package.json")).json()).toHaveProperty(
+      "dependencies.one-dep",
+    );
+
+    for (const filter of ["./x:/other", "{x:/other}", "{./x:}"]) {
+      expect(await project.run("run", "--filter", filter, "name")).toMatchObject({
+        stdout: expect.stringContaining("other name: other\n"),
+        exitCode: 0,
+      });
+    }
+  });
+
+  test("bun patch", async () => {
+    using project = await installedProject();
+
+    expect(await project.run("patch", "tarball")).toMatchObject({
+      stdout: expect.stringContaining("node_modules/tarball"),
+      exitCode: 0,
+    });
+    writeFileSync(join(project.path, "node_modules", "tarball", "added.txt"), "");
+    expect(
+      await project.run("patch", "--commit", "tarball", "--dry-run", `--patches-dir=${project.path}/my/patches`),
+    ).toMatchObject({
+      stdout: expect.stringContaining("would write my/patches/tarball@"),
+      exitCode: 0,
+    });
+  });
+
+  // Older versions wrote backslashes into bun.lock on Windows.
+  test("bun pm ls with backslashes in bun.lock", async () => {
+    using project = await installedProject();
+    const lockfile = join(project.path, "bun.lock");
+    writeFileSync(lockfile, readFileSync(lockfile, "utf8").replaceAll("packages/member", "packages\\\\member"));
+
+    expect(await project.run("pm", "ls")).toMatchObject({
+      stdout: expect.stringContaining("member@workspace:packages/member"),
+      exitCode: 0,
+    });
+  });
+});
+
+// Node.js refuses to import a module whose real path contains a backslash.
+test.concurrent.skipIf(isWindows).each([
+  ["the global store", { linker: "isolated", globalStore: true }, [], "node_modules/"],
+  ["--backend symlink", { linker: "hoisted" }, ["--backend", "symlink"], "folder/"],
+  ["--backend symlink (isolated)", { linker: "isolated" }, ["--backend", "symlink"], "node_modules/"],
+] as const)("%s is not used when the cache path contains a backslash", async (_, bunfig, flags, folderIsIn) => {
+  using dir = tempDir("linked-cache-backslash", {
+    "a\\b/.keep": "",
+    "app/package.json": JSON.stringify({ name: "app", dependencies: { "no-deps": "1.0.1", folder: "file:./folder" } }),
+    "app/folder/package.json": JSON.stringify({ name: "folder", version: "1.0.0" }),
+  });
+  const project = join(String(dir), "app");
+  await registry.writeBunfig(project, bunfig);
+  const env = { ...installEnv(join(String(dir), "a\\b")), HOME: join(String(dir), "a\\b") };
+
+  await runBunInstall(env, project, { packages: [...flags] });
+
+  expect(realpathSync(join(project, "node_modules/no-deps/index.js"))).toStartWith(join(project, "node_modules"));
+  expect(realpathSync(join(project, "node_modules/folder/package.json"))).toStartWith(join(project, folderIsIn));
+  expect(await readdirSorted(env.BUN_INSTALL_CACHE_DIR)).toContainEqual(expect.stringMatching(/^no-deps@1\.0\.1@/));
+  expect(existsSync(join(project, "node_modules/.cache"))).toBeFalse();
+  expect(await readdirSorted(String(dir))).toEqual(["a\\b", "app"]);
+});
+
+// A path that starts with `/` was not written for Windows.
+describe.concurrent.skipIf(isWindows).each(["hoisted", "isolated"] as const)("%s linker", linker => {
+  test.each([
+    ["workspaces", (path: string) => ({ workspaces: [path], dependencies: { dep: "*" } }), "dep@workspace:"],
+    ["dependencies", (path: string) => ({ dependencies: { dep: `file:${path}` } }), "dep@file:"],
+    ["link:", (path: string) => ({ dependencies: { dep: `link:${path}` } }), "dep@link:./"],
+    ["overrides", (path: string) => ({ dependencies: { dep: "*" }, overrides: { dep: `file:${path}` } }), "dep@file:"],
+  ])("%s: a backslash separates in a relative path only", async (_, fields, prefix) => {
+    for (const [written, folder, version] of [
+      [(root: string) => join(root, "pk\\g"), "pk\\g", "1.0.0"],
+      [() => ".\\pk\\g", "pk/g", "2.0.0"],
+    ] as const) {
+      using dir = tempDir("absolute-backslash", {
+        "a\\b": {
+          "package.json": ({ root }) => JSON.stringify({ name: "app", ...fields(written(root)) }),
+          "pk\\g/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+          "pk/g/package.json": JSON.stringify({ name: "dep", version: "2.0.0" }),
+        },
+      });
+      const project = join(String(dir), "a\\b");
+      const installed = () => file(join(project, "node_modules", "dep", "package.json")).json();
+      await registry.writeBunfig(project, { linker });
+
+      await runBunInstall(installEnv(project), project);
+      const lockfile = readFileSync(join(project, "bun.lock"), "utf8");
+      expect(Bun.JSONC.parse(lockfile)).toHaveProperty("packages.dep.0", prefix + folder);
+      expect(await installed()).toHaveProperty("version", version);
+
+      await rm(join(project, "node_modules"), { recursive: true });
+      await runBunInstall(installEnv(project), project, { frozenLockfile: true });
+      expect(await installed()).toHaveProperty("version", version);
+      expect(readFileSync(join(project, "bun.lock"), "utf8")).toBe(lockfile);
+
+      // Both resolve the dependency again.
+      await write(
+        join(project, folder, "package.json"),
+        JSON.stringify({ name: "dep", version: "3.0.0", bin: "b.js" }),
+      );
+      for (const again of [
+        () => runBunInstall(installEnv(project), project, { savesLockfile: false }),
+        () => runBunUpdate(installEnv(project), project),
+      ]) {
+        await again();
+        expect(Bun.JSONC.parse(await file(join(project, "bun.lock")).text())).toHaveProperty(
+          "packages.dep.0",
+          prefix + folder,
+        );
+        expect(await installed()).toHaveProperty("version", "3.0.0");
+      }
+    }
+  });
+});
+
+test.concurrent.skipIf(isWindows)("link: resolves inside an override folder with a backslash in its name", async () => {
+  using dir = tempDir("override-backslash", {
+    "package.json": ({ root }) =>
+      JSON.stringify({ dependencies: { "one-dep": "1.0.0" }, overrides: { "no-deps": `file:${root}/pk\\g` } }),
+    "pk\\g/package.json": JSON.stringify({ name: "no-deps", version: "1.0.0", dependencies: { a: "link:../a" } }),
+    "pk/g/package.json": JSON.stringify({ name: "no-deps", version: "2.0.0" }),
+    "a/package.json": JSON.stringify({ name: "a", version: "1.0.0" }),
+    "pk/a/package.json": JSON.stringify({ name: "a", version: "2.0.0" }),
+  });
+  await registry.writeBunfig(String(dir), { linker: "hoisted" });
+
+  await runBunInstall(installEnv(String(dir)), String(dir));
+
+  expect(Bun.JSONC.parse(readFileSync(join(String(dir), "bun.lock"), "utf8"))).toHaveProperty(
+    "packages.a.0",
+    "a@link:./a",
+  );
+});
+
+test.concurrent.skipIf(isWindows).each(["hoisted", "isolated"] as const)(
+  "%s linker: installs from a bun.lock with Windows backslashes",
+  async linker => {
+    const pkg = (name: string, dependencies = {}) => JSON.stringify({ name, version: "1.0.0", dependencies });
+    using dir = tempDir("lockfile-backslash", {
+      "package.json": JSON.stringify({
+        workspaces: ["packages/*"],
+        dependencies: { folder: "file:vendor/folder", member: "workspace:*" },
+      }),
+      "index.js": `console.log(require("folder"), require("member"));`,
+      "vendor/folder/package.json": pkg("folder"),
+      "vendor/folder/index.js": `module.exports = "folder";`,
+      "packages/member/package.json": pkg("member", { inner: "file:./inner" }),
+      "packages/member/index.js": `module.exports = require("inner");`,
+      "packages/member/inner/package.json": pkg("inner"),
+      "packages/member/inner/index.js": `module.exports = "inner";`,
+    });
+    const project = String(dir);
+    await registry.writeBunfig(project, { linker });
+    await runBunInstall(installEnv(project), project);
+    const lockfile = readFileSync(join(project, "bun.lock"), "utf8").replace(/(packages|vendor)\/[a-z\/]+/g, path =>
+      path.replaceAll("/", "\\\\"),
+    );
+    expect(lockfile).toContain(String.raw`"inner@file:packages\\member\\inner"`);
+    await Promise.all([
+      write(join(project, "bun.lock"), lockfile),
+      rm(join(project, "node_modules"), { recursive: true }),
+      rm(join(project, "packages/member/node_modules"), { recursive: true }),
+    ]);
+
+    await runBunInstall(installEnv(project), project, { frozenLockfile: true });
+
+    expect(await bunRun(join(project, "index.js"))).toSpawn("folder inner");
+  },
+);
+
+test.concurrent.skipIf(isWindows)("bun.lock is stable for a nested file:vendor\\inner dependency", async () => {
+  const outer = { name: "outer", version: "1.0.0", dependencies: { inner: "file:vendor\\inner" } };
+  const files = { "package/package.json": JSON.stringify(outer), "package/vendor/inner/package.json": "{}" };
+  using dir = tempDir("lockfile-backslash-stable", {
+    "package.json": JSON.stringify({ dependencies: { outer: "file:./outer.tgz" } }),
+    "outer.tgz": Buffer.from(await new Bun.Archive(files, { compress: "gzip" }).bytes()),
+  });
+  const project = String(dir);
+  await registry.writeBunfig(project, { linker: "isolated" });
+
+  await runBunInstall(installEnv(project), project);
+  const lockfile = readFileSync(join(project, "bun.lock"), "utf8");
+  await runBunInstall(installEnv(project), project, { savesLockfile: false, packages: ["--force"] });
+
+  expect(lockfile).toMatch(/"inner@file:(\.\/)?vendor\/inner"/);
+  expect(readFileSync(join(project, "bun.lock"), "utf8")).toBe(lockfile);
+});
+
+test.concurrent("folders inside a tarball are recorded without a trailing slash, and its root as file:", async () => {
+  const pkg = (name: string, dependencies = {}) => JSON.stringify({ name, version: "1.0.0", dependencies });
+  const files = {
+    "package/package.json": pkg("outer", { plugin: "file:./plugin" }),
+    "package/plugin/package.json": pkg("plugin", { parent: "file:..", sibling: "file:../sibling/" }),
+    "package/sibling/package.json": pkg("sibling"),
+  };
+  using dir = tempDir("tarball-folder-rows", {
+    "package.json": JSON.stringify({ dependencies: { outer: "file:./outer.tgz" } }),
+    "outer.tgz": Buffer.from(await new Bun.Archive(files, { compress: "gzip" }).bytes()),
+  });
+  const project = String(dir);
+  await registry.writeBunfig(project, { linker: "hoisted" });
+
+  await runBunInstall(installEnv(project), project);
+
+  const { packages } = Bun.JSONC.parse(readFileSync(join(project, "bun.lock"), "utf8"));
+  expect(Object.values<string[]>(packages).map(row => row[0])).toEqual([
+    "outer@./outer.tgz",
+    "parent@file:",
+    "plugin@file:./plugin",
+    "sibling@file:sibling",
+  ]);
+  expect(lstatSync(join(project, "node_modules/outer/node_modules/parent")).isSymbolicLink()).toBeTrue();
+});
+
+test.concurrent.skipIf(isWindows)(
+  "a bun.lock row of a folder inside a tarball is not looked up in the project",
+  async () => {
+    const outer = { name: "outer", version: "1.0.0", dependencies: { inner: "file:vendor\\inner" } };
+    const files = { "package/package.json": JSON.stringify(outer), "package/vendor/inner/package.json": "{}" };
+    using dir = tempDir("tarball-folder-row-backslash", {
+      "package.json": JSON.stringify({ dependencies: { outer: "file:./outer.tgz" } }),
+      "outer.tgz": Buffer.from(await new Bun.Archive(files, { compress: "gzip" }).bytes()),
+      "vendor\\inner": "unrelated",
+    });
+    const project = String(dir);
+    await registry.writeBunfig(project, { linker: "hoisted" });
+    await runBunInstall(installEnv(project), project, { packages: ["--lockfile-only"], savesLockfile: false });
+    const lockfile = join(project, "bun.lock");
+    await write(lockfile, readFileSync(lockfile, "utf8").replace(/file:(\.\/)?vendor\/inner/g, "file:vendor\\\\inner"));
+
+    await runBunInstall(installEnv(project), project, { frozenLockfile: true });
+
+    expect(readlinkSync(join(project, "node_modules/outer/node_modules/inner"))).toBe("../vendor/inner");
+  },
+);
+
+test.concurrent("a bundled dependency of a folder is linked when its name starts with a dot", async () => {
+  using dir = tempDir("folder-bundles-dot-name", {
+    "package.json": JSON.stringify({ dependencies: { folder: "file:./folder" } }),
+    "index.js": `console.log(require("folder"));`,
+    "folder/package.json": JSON.stringify({
+      name: "folder",
+      version: "1.0.0",
+      optionalDependencies: { ".dot": "1.0.0" },
+      bundleDependencies: [".dot"],
+    }),
+    "folder/index.js": `module.exports = require(".dot");`,
+    "folder/node_modules/.dot/index.js": `module.exports = "dot";`,
+  });
+  const project = String(dir);
+  await registry.writeBunfig(project, { linker: "isolated" });
+
+  await runBunInstall(installEnv(project), project, { allowWarnings: true });
+
+  expect(await bunRun(join(project, "index.js"))).toSpawn("dot");
+});
+
+test.concurrent.each(
+  (["isolated", "hoisted"] as const).flatMap(linker =>
+    [".", "./", "..", "..\0longer than inline"].map(name => [linker, name] as const),
+  ),
+)("%s: bundleDependencies entry %p does not replace node_modules", async (linker, name) => {
+  using dir = tempDir("folder-bundles-dot", {
+    "package.json": JSON.stringify({ dependencies: { folder: "file:./folder" } }),
+    "folder/package.json": JSON.stringify({
+      name: "folder",
+      version: "1.0.0",
+      optionalDependencies: { [name]: "1.0.0" },
+      bundleDependencies: [name],
+    }),
+    "folder/node_modules/.keep": "",
+  });
+  const project = String(dir);
+  await registry.writeBunfig(project, { linker });
+
+  await runBunInstall(installEnv(project), project, { allowWarnings: true });
+
+  const parent = linker === "isolated" ? "node_modules/.bun/folder@file+folder" : "node_modules/folder";
+  const stat = lstatSync(join(project, parent, "node_modules"), { throwIfNoEntry: false });
+  expect(stat?.isDirectory()).toBe(linker === "isolated" ? true : undefined);
+  expect(await file(join(project, "node_modules/folder/package.json")).json()).toHaveProperty("name", "folder");
+});
+
 test.concurrent("a folder dependency without a package.json name is stored under its folder name", async () => {
   const { packageJson, packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
 
@@ -730,7 +1103,8 @@ test.concurrent("can install folder dependencies on root package", async () => {
   expect(await readdirSorted(join(packageDir, "node_modules", ".bun"))).toEqual([]);
 });
 
-// Only what left package.json goes: not what `--omit` skips, and not a link that bun did not make.
+// Only what was removed from package.json is unlinked. What `--omit` skips is kept, and so is a link that Bun didn't
+// create.
 test.concurrent.each(["install", "install --omit=dev"])(
   "dependencies that left package.json are unlinked from node_modules: bun %s",
   async command => {
@@ -774,37 +1148,44 @@ test.concurrent.each(["install", "install --omit=dev"])(
   },
 );
 
-test.concurrent("what a workspace no longer depends on is unlinked there and stays where another uses it", async () => {
-  const { packageDir } = await registry.createTestDir({
-    bunfigOpts: { linker: "isolated" },
-    files: {
-      "package.json": JSON.stringify({ name: "dropped-by-a-workspace", workspaces: ["packages/*"] }),
-      "packages/a/package.json": JSON.stringify({
-        name: "a",
-        version: "1.0.0",
-        dependencies: { b: "workspace:*", "no-deps": "1.0.1", "what-bin": "1.0.0" },
-      }),
-      "packages/b/package.json": JSON.stringify({ name: "b", version: "1.0.0", dependencies: { "no-deps": "1.0.1" } }),
-    },
-  });
-  await runBunInstall(installEnv(packageDir), packageDir);
-  expect(await readdirSorted(join(packageDir, "packages", "a", "node_modules"))).toEqual([
-    ".bin",
-    "b",
-    "no-deps",
-    "what-bin",
-  ]);
+test.concurrent(
+  "a dependency that a workspace drops is unlinked there and kept where another workspace uses it",
+  async () => {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "isolated" },
+      files: {
+        "package.json": JSON.stringify({ name: "dropped-by-a-workspace", workspaces: ["packages/*"] }),
+        "packages/a/package.json": JSON.stringify({
+          name: "a",
+          version: "1.0.0",
+          dependencies: { b: "workspace:*", "no-deps": "1.0.1", "what-bin": "1.0.0" },
+        }),
+        "packages/b/package.json": JSON.stringify({
+          name: "b",
+          version: "1.0.0",
+          dependencies: { "no-deps": "1.0.1" },
+        }),
+      },
+    });
+    await runBunInstall(installEnv(packageDir), packageDir);
+    expect(await readdirSorted(join(packageDir, "packages", "a", "node_modules"))).toEqual([
+      ".bin",
+      "b",
+      "no-deps",
+      "what-bin",
+    ]);
 
-  await write(join(packageDir, "packages", "a", "package.json"), JSON.stringify({ name: "a", version: "1.0.0" }));
-  await runBunInstall(installEnv(packageDir), packageDir);
+    await write(join(packageDir, "packages", "a", "package.json"), JSON.stringify({ name: "a", version: "1.0.0" }));
+    await runBunInstall(installEnv(packageDir), packageDir);
 
-  expect(await readdirSorted(join(packageDir, "packages", "a", "node_modules"))).toEqual([".bin"]);
-  expect(await readdirSorted(join(packageDir, "packages", "a", "node_modules", ".bin"))).toEqual([]);
-  expect(await file(join(packageDir, "packages", "b", "node_modules", "no-deps", "package.json")).json()).toEqual({
-    name: "no-deps",
-    version: "1.0.1",
-  });
-});
+    expect(await readdirSorted(join(packageDir, "packages", "a", "node_modules"))).toEqual([".bin"]);
+    expect(await readdirSorted(join(packageDir, "packages", "a", "node_modules", ".bin"))).toEqual([]);
+    expect(await file(join(packageDir, "packages", "b", "node_modules", "no-deps", "package.json")).json()).toEqual({
+      name: "no-deps",
+      version: "1.0.1",
+    });
+  },
+);
 
 test.concurrent("a workspace that the root no longer depends on is unlinked from the root's node_modules", async () => {
   const root = { name: "dropped-by-the-root", workspaces: ["packages/*"] };
@@ -829,7 +1210,7 @@ test.concurrent("a workspace that the root no longer depends on is unlinked from
 });
 
 test.concurrent.each(["isolated", "hoisted"] as const)(
-  "%s: the command of a workspace that is not built stays when another dependency leaves package.json",
+  "%s: the bin of a workspace that isn't built yet is kept when another dependency is removed from package.json",
   async linker => {
     const root = { name: "not-built", workspaces: ["packages/*"] };
     const { packageDir, packageJson } = await registry.createTestDir({
@@ -856,7 +1237,7 @@ test.concurrent.each(["isolated", "hoisted"] as const)(
 );
 
 test.concurrent.each(["install", "remove test-native-binlink"])(
-  "the command that leads into a store entry goes when bun prune removes the entry: after bun %s",
+  "a bin link into a store entry is removed when bun prune removes the entry: after bun %s",
   async command => {
     const native = ["test-native-binlink"];
     const root = { name: "command-into-the-store", nativeDependencies: native, trustedDependencies: native };
@@ -904,7 +1285,7 @@ test.concurrent("the last dependency that left package.json is unlinked from nod
   expect(await readdirSorted(join(packageDir, "node_modules"))).toEqual([".bun"]);
 });
 
-// A link goes from the node_modules of the package that lost the dependency only, and only the link bun made for it.
+// A link is only removed from the node_modules of the package that lost the dependency, and only if Bun created it.
 test.concurrent.each(["install", "remove no-deps"])(
   "a dependency that left one package.json keeps every other link of its name: bun %s",
   async command => {
@@ -954,7 +1335,7 @@ test.concurrent.each(["install", "remove no-deps"])(
     const mine = { "": "9.9.9", "drops-relinked": "9.9.9", "by-hand": "9.9.9", "bun-link": "9.9.9" };
     expect(await versions()).toEqual({ ...mine, drops: "1.0.0", lists: "1.0.0" });
 
-    // An install puts back the link of a dependency that is still listed, so the changed link goes first.
+    // An install recreates the link of a dependency that's still listed, so the changed link is removed first.
     for (const name of ["drops-relinked", "drops"]) {
       const folder = join(packageDir, "packages", name);
       if (command === "install") {
@@ -968,65 +1349,68 @@ test.concurrent.each(["install", "remove no-deps"])(
 );
 
 // The copy of a folder dependency is made again by an install that finds other names or files in the folder.
-test.concurrent("what is deleted from a folder dependency is removed from its copy on the next install", async () => {
-  const { packageDir } = await registry.createTestDir({
-    bunfigOpts: { linker: "isolated" },
-    files: {
-      "package.json": JSON.stringify({ name: "folder-dep-prune", dependencies: { "folder-dep": "file:./pkg-1" } }),
-      "pkg-1/package.json": JSON.stringify({
-        name: "folder-dep",
-        version: "1.0.0",
-        dependencies: { "no-deps": "1.0.0" },
-      }),
-      "pkg-1/index.js": "module.exports = 1;",
-      "pkg-1/extra.js": "module.exports = 2;",
-      "pkg-1/.hidden": "",
-      "pkg-1/nested/inner.js": "module.exports = 3;",
-      "pkg-1/kept/stays.js": "module.exports = 4;",
-      "pkg-1/kept/goes.js": "module.exports = 5;",
-      "pkg-1/kept/deep/goes.js": "module.exports = 6;",
-    },
-  });
-  const entry = join(packageDir, "node_modules", ".bun", "folder-dep@file+pkg-1", "node_modules");
-  const copy = async () =>
-    (await Array.fromAsync(new Bun.Glob("**").scan({ cwd: join(entry, "folder-dep"), dot: true }))).sort();
+test.concurrent(
+  "a file that's deleted from a folder dependency is removed from its copy on the next install",
+  async () => {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "isolated" },
+      files: {
+        "package.json": JSON.stringify({ name: "folder-dep-prune", dependencies: { "folder-dep": "file:./pkg-1" } }),
+        "pkg-1/package.json": JSON.stringify({
+          name: "folder-dep",
+          version: "1.0.0",
+          dependencies: { "no-deps": "1.0.0" },
+        }),
+        "pkg-1/index.js": "module.exports = 1;",
+        "pkg-1/extra.js": "module.exports = 2;",
+        "pkg-1/.hidden": "",
+        "pkg-1/nested/inner.js": "module.exports = 3;",
+        "pkg-1/kept/stays.js": "module.exports = 4;",
+        "pkg-1/kept/goes.js": "module.exports = 5;",
+        "pkg-1/kept/deep/goes.js": "module.exports = 6;",
+      },
+    });
+    const entry = join(packageDir, "node_modules", ".bun", "folder-dep@file+pkg-1", "node_modules");
+    const copy = async () =>
+      (await Array.fromAsync(new Bun.Glob("**").scan({ cwd: join(entry, "folder-dep"), dot: true }))).sort();
 
-  await runBunInstall(installEnv(packageDir), packageDir);
-  expect(await copy()).toEqual(
-    [
-      ".hidden",
-      "extra.js",
-      "index.js",
-      "kept/deep/goes.js",
-      "kept/goes.js",
-      "kept/stays.js",
-      "nested/inner.js",
-      "package.json",
-    ].map(path => join(path)),
-  );
+    await runBunInstall(installEnv(packageDir), packageDir);
+    expect(await copy()).toEqual(
+      [
+        ".hidden",
+        "extra.js",
+        "index.js",
+        "kept/deep/goes.js",
+        "kept/goes.js",
+        "kept/stays.js",
+        "nested/inner.js",
+        "package.json",
+      ].map(path => join(path)),
+    );
 
-  await Promise.all([
-    rm(join(packageDir, "pkg-1", "extra.js")),
-    rm(join(packageDir, "pkg-1", ".hidden")),
-    rm(join(packageDir, "pkg-1", "nested"), { recursive: true }),
-    rm(join(packageDir, "pkg-1", "kept", "goes.js")),
-    rm(join(packageDir, "pkg-1", "kept", "deep"), { recursive: true }),
-    write(join(packageDir, "pkg-1", "index.js"), "module.exports = 'updated';"),
-  ]);
-  await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
+    await Promise.all([
+      rm(join(packageDir, "pkg-1", "extra.js")),
+      rm(join(packageDir, "pkg-1", ".hidden")),
+      rm(join(packageDir, "pkg-1", "nested"), { recursive: true }),
+      rm(join(packageDir, "pkg-1", "kept", "goes.js")),
+      rm(join(packageDir, "pkg-1", "kept", "deep"), { recursive: true }),
+      write(join(packageDir, "pkg-1", "index.js"), "module.exports = 'updated';"),
+    ]);
+    await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
 
-  expect(await copy()).toEqual(["index.js", join("kept", "stays.js"), "package.json"]);
-  expect(await readdirSorted(join(entry, "folder-dep"))).toEqual(["index.js", "kept", "package.json"]);
-  expect(await file(join(entry, "folder-dep", "index.js")).text()).toBe("module.exports = 'updated';");
-  // The links beside the copy are no part of it.
-  expect(await file(join(entry, "no-deps", "package.json")).json()).toMatchObject({
-    name: "no-deps",
-    version: "1.0.0",
-  });
-  expect(readlinkSync(join(packageDir, "node_modules", "folder-dep"))).toBe(
-    join(".bun", "folder-dep@file+pkg-1", "node_modules", "folder-dep"),
-  );
-});
+    expect(await copy()).toEqual(["index.js", join("kept", "stays.js"), "package.json"]);
+    expect(await readdirSorted(join(entry, "folder-dep"))).toEqual(["index.js", "kept", "package.json"]);
+    expect(await file(join(entry, "folder-dep", "index.js")).text()).toBe("module.exports = 'updated';");
+    // The links beside the copy are no part of it.
+    expect(await file(join(entry, "no-deps", "package.json")).json()).toMatchObject({
+      name: "no-deps",
+      version: "1.0.0",
+    });
+    expect(readlinkSync(join(packageDir, "node_modules", "folder-dep"))).toBe(
+      join(".bun", "folder-dep@file+pkg-1", "node_modules", "folder-dep"),
+    );
+  },
+);
 
 // symlinkSync needs Developer Mode or elevation on Windows.
 describe.skipIf(isWindows).each(["isolated", "hoisted"] as const)("links in a file: folder (%s)", linker => {
@@ -1037,7 +1421,7 @@ describe.skipIf(isWindows).each(["isolated", "hoisted"] as const)("links in a fi
   };
 
   test.concurrent(
-    "one that stays in the folder is a link in the copy, one to a file of the project is the file",
+    "a link that stays inside the folder is a link in the copy, and a link to a file in the project becomes the file",
     async () => {
       const { packageDir } = await registry.createTestDir({
         bunfigOpts: { linker },
@@ -1077,7 +1461,18 @@ describe.skipIf(isWindows).each(["isolated", "hoisted"] as const)("links in a fi
     },
   );
 
-  test.concurrent("one that is left out is named in a warning when the folder is installed", async () => {
+  test.concurrent("one to a file whose name starts with a backslash is a link in the copy", async () => {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker },
+      files: { ...files, "vendor/lib/\\named.js": "module.exports = 'named';" },
+    });
+    symlinkSync("\\named.js", join(packageDir, "vendor", "lib", "alias.js"));
+
+    await runBunInstall(installEnv(packageDir), packageDir);
+    expect(readlinkSync(join(packageDir, "node_modules", "lib", "alias.js"))).toBe("\\named.js");
+  });
+
+  test.concurrent("one that's skipped is reported in a warning when the folder is installed", async () => {
     using outside = tempDir("folder-links-outside", { "secret.txt": "secret" });
     const { packageDir } = await registry.createTestDir({ bunfigOpts: { linker }, files });
     const [folder, copy] = [join(packageDir, "vendor", "lib"), join(packageDir, "node_modules", "lib")];
@@ -1094,7 +1489,7 @@ describe.skipIf(isWindows).each(["isolated", "hoisted"] as const)("links in a fi
     expect(warnings(first.err)).toEqual(["warn: skipping link vendor/lib/gone: target does not exist", ...leftOut]);
     expect(await readdirSorted(copy)).toEqual(["package.json"]);
 
-    // Nothing is to be done about them, and nothing is said again.
+    // Nothing can be done about them, so the warning isn't repeated.
     const { out } = await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
     expect(out).toContain("(no changes)");
 
@@ -1163,7 +1558,7 @@ test.concurrent.skipIf(!isWindows).each(["isolated", "hoisted"] as const)(
   },
 );
 
-// It holds its name there, so that no registry package of that name is found before it, and has no link of its own.
+// It reserves its name there, so that no registry package with that name is found first, but it has no link of its own.
 test.concurrent(
   "a folder dependency gets no link in node_modules/.bun/node_modules, whichever way it is linked",
   async () => {
@@ -1332,7 +1727,7 @@ describe.each(["isolated", "hoisted"] as const)("bin target modes with the %s li
         expect(links.map(link => lstatSync(link).mtimeMs)).toEqual([1000, 1000, 1000, 1000]);
         expect(ctimes()).toEqual(before);
 
-        // Not executable, and what the isolated linker of older versions left behind.
+        // It isn't executable. The isolated linker of older versions left files like this behind.
         for (const mode of [0o644, 0o777]) {
           await Promise.all(links.map(link => chmod(realpathSync(link), mode)));
           await installAndExpectModes();
@@ -1572,7 +1967,7 @@ describe.concurrent("transitive file dependencies of registry packages", () => {
     const bunDir = join(packageDir, "node_modules", ".bun");
     const storePackage = (entry: string, ...name: string[]) => join(bunDir, entry, "node_modules", ...name);
 
-    // the folders never become store entries of their own
+    // The folders never get their own store entries.
     expect(await readdirSorted(bunDir)).toEqual(storeEntries);
 
     expect([
@@ -1847,32 +2242,59 @@ describe.concurrent("transitive file dependencies of registry packages", () => {
     ]);
   });
 
-  test("a folder path escaping its package is refused when it comes from bun.lock", async () => {
-    const { packageJson, packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
-    await write(packageJson, JSON.stringify({ name: "escaping-folder", dependencies: { "file-dep": "1.0.0" } }));
+  test.each(["../../../the-files", ...(isWindows ? [] : ["..\\..\\..\\the-files"])])(
+    "a folder path escaping its package is refused when it comes from bun.lock: %s",
+    async folder => {
+      const { packageJson, packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
+      await write(packageJson, JSON.stringify({ name: "escaping-folder", dependencies: { "file-dep": "1.0.0" } }));
 
-    // the resolver refuses to record such a path, so install first and edit bun.lock
+      // the resolver refuses to record such a path, so install first and edit bun.lock
+      await runBunInstall(installEnv(packageDir), packageDir);
+      const lockfile = join(packageDir, "bun.lock");
+      const contents = await file(lockfile).text();
+      expect(contents).toContain('"files@file:./the-files"');
+      const bunDir = join(packageDir, "node_modules", ".bun");
+      await Promise.all([
+        write(lockfile, contents.replace('"files@file:./the-files"', JSON.stringify(`files@file:${folder}`))),
+        // exists, so only the refusal keeps it from being linked: ../../../the-files
+        // from .bun/file-dep@1.0.0/node_modules/file-dep is .bun/the-files
+        write(join(bunDir, "the-files", "package.json"), JSON.stringify({ name: "files" })),
+        rm(join(bunDir, "file-dep@1.0.0"), { recursive: true, force: true }),
+      ]);
+
+      const { out, err } = await runBunInstall(installEnv(packageDir), packageDir, {
+        allowErrors: true,
+        expectedExitCode: 1,
+        savesLockfile: false,
+      });
+      expect(err).toContain(
+        `error: refusing to install dependency files with unsafe folder path "${folder.replaceAll("\\", "/")}"`,
+      );
+      expect(out).toContain("Failed to install 1 package");
+      expect(await readdirSorted(join(bunDir, "file-dep@1.0.0", "node_modules"))).toEqual(["file-dep"]);
+    },
+  );
+
+  test.skipIf(isWindows).each([
+    ".\\the-files",
+    // would reach .bun/the-files if a\b\c\d counted as one name
+    "a\\b\\c\\d/../../../../the-files",
+  ])("a backslash in a folder path is a separator: %s", async folder => {
+    const { packageJson, packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
+    await write(packageJson, JSON.stringify({ name: "folder-backslash", dependencies: { "file-dep": "1.0.0" } }));
     await runBunInstall(installEnv(packageDir), packageDir);
     const lockfile = join(packageDir, "bun.lock");
     const contents = await file(lockfile).text();
-    expect(contents).toContain('"files@file:./the-files"');
     const bunDir = join(packageDir, "node_modules", ".bun");
     await Promise.all([
-      write(lockfile, contents.replace('"files@file:./the-files"', '"files@file:../../../the-files"')),
-      // exists, so only the refusal keeps it from being linked: ../../../the-files
-      // from .bun/file-dep@1.0.0/node_modules/file-dep is .bun/the-files
+      write(lockfile, contents.replace('"files@file:./the-files"', JSON.stringify(`files@file:${folder}`))),
       write(join(bunDir, "the-files", "package.json"), JSON.stringify({ name: "files" })),
       rm(join(bunDir, "file-dep@1.0.0"), { recursive: true, force: true }),
     ]);
 
-    const { out, err } = await runBunInstall(installEnv(packageDir), packageDir, {
-      allowErrors: true,
-      expectedExitCode: 1,
-      savesLockfile: false,
-    });
-    expect(err).toContain('error: refusing to install dependency files with unsafe folder path "../../../the-files"');
-    expect(out).toContain("Failed to install 1 package");
-    expect(await readdirSorted(join(bunDir, "file-dep@1.0.0", "node_modules"))).toEqual(["file-dep"]);
+    await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
+
+    expect(readlinkSync(join(bunDir, "file-dep@1.0.0", "node_modules", "files"))).toBe("file-dep/the-files");
   });
 });
 
@@ -3329,7 +3751,7 @@ test.concurrent(
     expect(await peerEntries()).toEqual(entries);
     expect(await file(join(packageDir, "bun.lock")).text()).toBe(lockfile);
 
-    // The superseded variant stays in the store until `bun prune`, like after any peer bump.
+    // The old variant stays in the store until `bun prune`, like after any peer bump.
     const [rebound, ...rest] = entries.filter(entry => entry !== initialEntry);
     expect(rest).toEqual([]);
     expect(await peerNoDepsVersion(rebound)).toBe("1.0.1");
@@ -3797,7 +4219,7 @@ describe.concurrent("existing node_modules, missing node_modules/.bun", () => {
     expect(await readdirSorted(join(packageDir, "node_modules"))).toEqual([".bun", "no-deps"]);
   });
 
-  // A directory cannot be renamed to another file system, nor out of a lower overlayfs layer.
+  // A directory can't be renamed to another file system or out of a lower overlayfs layer.
   const otherDevice = ["/dev/shm", "/tmp"].find(dir => {
     try {
       accessSync(dir, constants.W_OK | constants.X_OK);
@@ -3806,7 +4228,7 @@ describe.concurrent("existing node_modules, missing node_modules/.bun", () => {
       return false;
     }
   });
-  test.skipIf(!otherDevice).concurrent("what cannot be moved aside is deleted", async () => {
+  test.skipIf(!otherDevice).concurrent("entries that can't be moved aside are deleted", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "hoisted" },
       files: memberWithNestedCopy,
@@ -3819,7 +4241,7 @@ describe.concurrent("existing node_modules, missing node_modules/.bun", () => {
       const nested = join(packageDir, "packages", "m", "node_modules", "no-deps");
       expect(lstatSync(nested).isDirectory()).toBe(true);
 
-      // It says that it clears nothing behind the link.
+      // It says that it doesn't delete anything behind the link.
       await runBunInstall(installEnv(packageDir), packageDir, {
         packages: ["--linker", "isolated"],
         savesLockfile: false,
@@ -3911,7 +4333,7 @@ describe.concurrent("existing node_modules, missing node_modules/.bun", () => {
     { linkers: ["isolated"], root: [".bun", "@acme", "dep", "mine"], web: ["lib"] },
     { linkers: ["isolated", "hoisted"], root: ["@acme", "dep", "lib", "mine", "web"], web: [] },
   ])(
-    "a mount point stays, and what another linker put in a node_modules that is one goes: $linkers",
+    "a mount point is kept, and what another linker put in a node_modules that's a mount point is removed: $linkers",
     async expected => {
       using dir = tempDir("isolated-mount-points", {
         "package.json": JSON.stringify({
@@ -4315,7 +4737,7 @@ describe.concurrent("--linker flag", () => {
     expect(await file(join(webModules, ".vite", "deps", "key")).text()).toBe("warm");
   });
 
-  test("replacing the tree of another package manager takes its own dot entries along", async () => {
+  test("replacing the tree of another package manager also removes its dot entries", async () => {
     const { packageDir } = await registry.createTestDir({
       files: { "package.json": JSON.stringify({ name: "was-pnpm", dependencies: { "no-deps": "1.0.0" } }) },
     });
@@ -4336,9 +4758,9 @@ describe.concurrent("--linker flag", () => {
     expect(await readdirSorted(nodeModules)).toEqual([".bun", ".vite", "no-deps"]);
   });
 
-  // `--linker` on the command line is saved nowhere. Without workspaces the default is hoisted, so
-  // each of these commands used to move the whole tree aside and lay it out again.
-  test("a command that names no linker keeps the tree --linker=isolated laid out", async () => {
+  // `--linker` on the command line isn't saved anywhere. Without workspaces the default is hoisted, so each of these
+  // commands used to move the whole tree aside and install it again.
+  test("a command without --linker keeps the tree that --linker=isolated created", async () => {
     const { packageDir } = await registry.createTestDir({
       files: { "package.json": JSON.stringify({ name: "linker-sticks", dependencies: { "no-deps": "1.0.0" } }) },
     });
@@ -4461,7 +4883,7 @@ describe.concurrent("--linker flag", () => {
 
   // Without workspaces the default is hoisted. The step used to put a real directory where the
   // install that follows, which keeps the isolated tree, wants a link.
-  test("a missing security scanner is linked into the tree --linker=isolated laid out", async () => {
+  test("a missing security scanner is linked into the tree that --linker=isolated created", async () => {
     using scannerRegistry = new SimpleRegistry(false);
     await scannerRegistry.start();
 
@@ -4863,7 +5285,7 @@ describe.concurrent("bins of a package that dependents reach under different nam
       },
     });
 
-    // BUN_INSTALL_CACHE_DIR overrides bunfig's `cache`, and CI sets it. This test builds the entry in a store of its own.
+    // BUN_INSTALL_CACHE_DIR overrides bunfig's `cache`, and CI sets it. This test builds the entry in its own store.
     await runBunInstall(installEnv(packageDir), packageDir);
 
     expect(readlinkSync(join(packageDir, "node_modules", ".bun", "uses-what-bin@1.0.0"))).toContain(
@@ -4905,6 +5327,37 @@ describe.concurrent("bins of a package that dependents reach under different nam
     // Both dependencies of b-second have the command. `aliased` sorts first and keeps it.
     expect(memberBin(packageDir, "b-second", "what-bin")).toBeValidBin(join("..", "aliased", "what-bin.js"));
     expect(memberBin(packageDir, "a-first", "what-bin")).toBeValidBin(join("..", "what-bin", "what-bin.js"));
+  });
+
+  test("when two direct dependencies have the same bin, the first by name wins even if another package has it as a peer", async () => {
+    const tarball = await new Bun.Archive(
+      {
+        "package/package.json": JSON.stringify({
+          name: "aa-plugin",
+          version: "1.0.0",
+          peerDependencies: { "what-bin": ">=1.0.0" },
+        }),
+      },
+      { compress: "gzip" },
+    ).bytes();
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "isolated" },
+      files: {
+        "package.json": JSON.stringify({
+          name: "root",
+          dependencies: {
+            "aa-plugin": "file:./aa-plugin.tgz",
+            "what-bin": "1.0.0",
+            "what-bin-next": "npm:what-bin@1.5.0",
+          },
+        }),
+        "aa-plugin.tgz": Buffer.from(tarball),
+      },
+    });
+
+    await runBunInstall(installEnv(packageDir), packageDir);
+
+    expect(join(packageDir, "node_modules", ".bin", "what-bin")).toBeValidBin(join("..", "what-bin", "what-bin.js"));
   });
 
   test("an alias, a workspace package with the same command and a bin that fails to link in one dependent", async () => {
@@ -5313,9 +5766,9 @@ async function installCounted(
   return { stdout, stderr, exitCode };
 }
 
-// When a lifecycle script of an optional dependency fails, the install goes on without the
-// package: bun removes what it placed for it (its copy, or the links to it) and the next
-// install tries again. It never removes the folder a workspace or `link:` dependency points to.
+// When a lifecycle script of an optional dependency fails, the install continues without the package. Bun removes what
+// it placed for it (its copy, or the links to it), and the next install tries again. It never removes the folder that a
+// workspace or `link:` dependency points to.
 describe.each(["isolated", "hoisted"] as const)("failed script of an optional dependency (%s)", linker => {
   // `--filter y` does not select x, so only the optional edge of y reaches x. Exit 0 for the
   // failed member is what main does in that case; these tests keep it, they do not decide it.
@@ -5344,7 +5797,7 @@ describe.each(["isolated", "hoisted"] as const)("failed script of an optional de
   });
   const kept = { packages: ["x", "y"], src: "keep me", rootLink: false, dependentLink: false };
 
-  test.concurrent("workspace: the folder stays and later installs run the script again", async () => {
+  test.concurrent("workspace: the folder is kept and later installs run the script again", async () => {
     const { packageDir } = await registry.createTestDir({ bunfigOpts: { linker }, files: workspaceFiles() });
     const verb = linker === "hoisted" ? "deleting" : "skipping";
 
@@ -5394,7 +5847,7 @@ describe.each(["isolated", "hoisted"] as const)("failed script of an optional de
 
   // With SIGCHLD ignored, Linux reaps the script itself and bun cannot wait for it. Bun then
   // treats a script that exited 0 as failed, through a second exit path.
-  test.concurrent.skipIf(!isLinux)("workspace: the folder stays when bun cannot wait for the script", async () => {
+  test.concurrent.skipIf(!isLinux)("workspace: the folder is kept when bun can't wait for the script", async () => {
     const { packageDir } = await registry.createTestDir({ bunfigOpts: { linker }, files: workspaceFiles() });
     const verb = linker === "hoisted" ? "deleting" : "skipping";
 
@@ -5740,7 +6193,7 @@ describe.each(["isolated", "hoisted"] as const)("lifecycle scripts of a link: de
     }
   });
 
-  test.concurrent("a folder that is missing fails the install, and they run once it is there", async () => {
+  test.concurrent("a missing folder fails the install, and the scripts run once it exists", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker },
       files: { "package.json": root(trusted), "vendor/x/package.json": linked() },
@@ -5779,9 +6232,9 @@ describe.each(["isolated", "hoisted"] as const)("lifecycle scripts of a link: de
   });
 });
 
-// The hoisted linker links the bins of a package before its lifecycle scripts run. When a script
-// of an optional dependency fails, the bin links into the package go with it (like every link in
-// that `.bin` whose target is gone, as with `bun remove` and `bun prune`). The links of other packages stay.
+// The hoisted linker links a package's bins before its lifecycle scripts run. When a script of an optional dependency
+// fails, the bin links into the package are removed with it (like every link in that `.bin` whose target is gone, as
+// with `bun remove` and `bun prune`). The links of other packages are kept.
 describe.concurrent("bin links of a failed optional dependency (hoisted)", () => {
   const cli = "#!/usr/bin/env bun\n";
 
@@ -5940,7 +6393,7 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
     expect(exitCode).toBe(0);
   });
 
-  // Here the `.bin` of w2 is a link to the root's, which holds the link of the root's q.
+  // Here, the `.bin` of w2 is a link to the root's `.bin`, which has the link of the root's q.
   test.concurrent.skipIf(isWindows)("nothing is removed through a `.bin` that is a link", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "hoisted" },
@@ -5992,7 +6445,7 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
   });
 
   // The first package in name order links a bin name that two packages declare.
-  test.concurrent("a bin name that two packages declare stays with the package that links it", async () => {
+  test.concurrent("a bin name that two packages declare stays with the package that linked it", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "hoisted" },
       files: {
@@ -6115,9 +6568,9 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
     expect(exitCode).toBe(0);
   });
 
-  // The links go when the script fails, not when the install ends: a later failure ends the
-  // install at once. Here the required script waits for the optional package and its link to be
-  // removed. Its own package goes too when it fails, so that the next install runs it again.
+  // The links are removed when the script fails, not when the install ends, because a later failure ends the install
+  // immediately. Here, the required script waits for the optional package and its link to be removed. When it fails,
+  // its own package is removed too, so that the next install runs it again.
   test.concurrent("an install that a required script ends afterwards", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "hoisted" },
@@ -6160,8 +6613,8 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
     expect(exitCode).toBe(7);
   });
 
-  // A native dependency links its bin into its platform package. That link goes with the
-  // platform package, which declares no bin itself.
+  // A native dependency links its bin into its platform package. That link is removed together with the platform
+  // package, which doesn't declare a bin itself.
   test.concurrent("the bin of a native dependency that links into the removed platform package", async () => {
     const packages: Record<string, object> = {
       m: { bin: { mcmd: "cli.js" }, optionalDependencies: { p: "1.0.0" } },
@@ -7467,7 +7920,7 @@ describe.concurrent("global virtual store", () => {
     expect(await readdirSorted(dirname(gvsTarget))).toEqual([basename(gvsTarget)]);
   });
 
-  test.skipIf(isWindows)("--force replaces an entry without a moment in which it is missing", async () => {
+  test.skipIf(isWindows)("--force replaces an entry atomically, so it's never missing", async () => {
     const { packageJson, packageDir } = await registry.createTestDir({ bunfigOpts: gvsBunfigOpts });
     await write(
       packageJson,
@@ -8384,7 +8837,7 @@ test.concurrent("rejects a dependency alias with more than one path component", 
   expect(exitCode).not.toBe(0);
 });
 
-test.concurrent("rejects a tarball that names itself after an entry of the installer", async () => {
+test.concurrent("rejects a tarball whose name is reserved by the installer", async () => {
   const { packageJson, packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
 
   // A tarball declares its own name in its package.json. Every hoisted store
@@ -8967,7 +9420,7 @@ describe.concurrent("hoist", () => {
   // workspace, `file:` or `link:` entry must not take a fallback name when a
   // dependency joins it: a store package reached under that name deeper in
   // the tree needs it.
-  test.concurrent("a name a workspace package is reached under stays free for a store package", async () => {
+  test.concurrent("a name that a workspace is reached under can still be used by a store package", async () => {
     const { packageJson, packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "isolated" },
       files: {
@@ -8998,7 +9451,7 @@ describe.concurrent("hoist", () => {
       "uses-a-dep-3": inStore("uses-a-dep-3@1.0.0", "uses-a-dep-3"),
     });
 
-    // basic-1 declares nothing and the project root links no a-dep, so this goes through the fallback link
+    // basic-1 declares nothing and the project root doesn't link a-dep, so this goes through the fallback link.
     expect(requireFrom(packageDir, "basic-1@1.0.0", "basic-1").resolve("a-dep/package.json")).toEndWith(
       join(".bun", "a-dep@1.0.3", "node_modules", "a-dep", "package.json"),
     );
@@ -9106,7 +9559,7 @@ describe.concurrent("global install", () => {
     await box.run(".", "add", "-g", "--linker=isolated", "what-bin@1.0.0");
     expect({ global: box.globalBin(), local: box.localBin() }).toEqual({ global: binFiles("what-bin"), local: [] });
 
-    // What was installed before gets a link that is gone again, in the global bin dir only.
+    // A package that was installed earlier gets its missing link back, but only in the global bin directory.
     for (const name of box.globalBin()) rmSync(join(box.root, "bun-install", "bin", name));
     await box.run(".", "add", "-g", "--linker=isolated", "uses-what-bin@1.0.0", "--ignore-scripts");
     expect({ global: box.globalBin(), local: box.localBin() }).toEqual({ global: binFiles("what-bin"), local: [] });

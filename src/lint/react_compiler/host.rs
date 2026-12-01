@@ -1,23 +1,20 @@
-//! What the compiler asks of the parser, answered from a [`Converted`] function.
+//! Implements [`Host`], the parser interface that the compiler needs, on top of a [`Converted`] function.
 
 use crate::convert::Converted;
-use bun_alloc::Arena;
 use bun_ast::{Expr, ImportKind, ImportRecord, Loc, Ref, Scope, Symbol};
 use bun_react_compiler::{Host, JsxImportKind};
 
 pub(crate) struct LintHost<'c> {
     converted: &'c Converted,
-    arena: &'c Arena,
     source: &'c [u8],
-    /// Nothing is in it: [`Host::is_module_level`] says what is bound outside of the function.
+    /// Always empty. [`Host::is_module_level`] tells the compiler what's bound outside the function.
     module_scope: Scope,
 }
 
 impl<'c> LintHost<'c> {
-    pub(crate) fn new(converted: &'c Converted, arena: &'c Arena, source: &'c [u8]) -> Self {
+    pub(crate) fn new(converted: &'c Converted, source: &'c [u8]) -> Self {
         LintHost {
             converted,
-            arena,
             source,
             module_scope: Scope::EMPTY,
         }
@@ -31,7 +28,7 @@ impl Host for LintHost<'_> {
     fn module_scope(&self) -> &Scope {
         &self.module_scope
     }
-    fn import_records(&self) -> &[ImportRecord] {
+    fn import_records(&self) -> &[ImportRecord<'_>] {
         &[]
     }
     fn type_casts(&self) -> &[(Loc, Loc)] {
@@ -50,9 +47,6 @@ impl Host for LintHost<'_> {
     fn source(&self) -> &[u8] {
         self.source
     }
-    fn arena(&self) -> &Arena {
-        self.arena
-    }
     fn ref_name(&self, ref_: Ref) -> &[u8] {
         let symbol = self.converted.symbols.get(ref_.inner_index() as usize);
         symbol.map_or(b"", |it| it.original_name.slice())
@@ -67,7 +61,7 @@ impl Host for LintHost<'_> {
         true
     }
 
-    // The rest is for generating code, which a linter does not.
+    // The rest is for code generation, which a linter doesn't do.
     fn jsx_import(&mut self, _: JsxImportKind) -> Ref {
         Ref::NONE
     }

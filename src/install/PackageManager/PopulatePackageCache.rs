@@ -1,17 +1,13 @@
-//! `bun pm fetch`: resolves like `bun install` and writes nothing but the cache.
+//! `bun pm fetch`: resolves like `bun install`, but only writes to the cache.
 
 use bun_core::{Output, ZBox};
 
 use super::add_remove_with_filter::root_package_json_path;
-use super::enqueue::{
-    enqueue_git_for_checkout, enqueue_package_for_download, enqueue_tarball_for_download,
-    enqueue_tarball_for_reading,
-};
+use super::enqueue::enqueue_install_task;
 use super::install_with_manager::{install_with_manager, wait_for_everything_except_peers};
 use super::package_manager_options::{Do, LogLevel};
 use super::{Command, PackageManager};
 use crate::network_task::ForTarballError;
-use crate::resolution::Tag as ResolutionTag;
 use crate::{DependencyID, PackageID, PreinstallState, TaskCallbackContext, invalid_dependency_id};
 
 #[derive(Clone, Copy, Default)]
@@ -21,7 +17,8 @@ pub struct Summary {
     pub already_cached: u32,
 }
 
-/// Failures are reported like `bun install`'s: in `manager.log` and `any_failed_to_install`.
+/// Failures are reported the same way as in `bun install`: in `manager.log` and
+/// `any_failed_to_install`.
 pub fn fetch(
     manager: &mut PackageManager,
     ctx: Command::Context,
@@ -70,7 +67,7 @@ pub(crate) fn download_pinned_packages(
     let _ = manager.get_cache_directory();
     let _ = manager.get_temporary_directory();
 
-    // Enqueueing is keyed by dependency edge; prefer a required one so failures are errors.
+    // Enqueueing is keyed by dependency. Prefer a required one, so that failures are errors.
     let dep_ids: Vec<DependencyID> = {
         let dependencies = manager.lockfile.buffers.dependencies.as_slice();
         let mut index = vec![invalid_dependency_id; manager.lockfile.packages.len()];
@@ -125,7 +122,8 @@ pub(crate) fn download_pinned_packages(
         };
         match state {
             PreinstallState::Extract => {}
-            // `ApplyPatch`: the unpatched tarball is cached, which is all this command promises.
+            // For `ApplyPatch`, the unpatched tarball is cached, which is all that this command
+            // promises.
             PreinstallState::Done | PreinstallState::ApplyPatch => {
                 summary.already_cached += 1;
                 continue;
@@ -138,45 +136,15 @@ pub(crate) fn download_pinned_packages(
         }
 
         let waiter = TaskCallbackContext::Dependency(dep_id);
-        // The callees copy these before `string_bytes` can grow.
-        let alias = manager.lockfile.buffers.dependencies[dep_id as usize].name;
-        let alias = manager.lockfile.str_detached(&alias);
-        let enqueued = match resolution.tag {
-            ResolutionTag::Npm => {
-                let name = manager.lockfile.str_detached(&pkg.name);
-                let url = manager.lockfile.str_detached(&resolution.npm().url);
-                let version = resolution.npm().version;
-                enqueue_package_for_download(manager, name, dep_id, pkg_id, version, url, waiter)
-            }
-            ResolutionTag::Github => {
-                let url = manager.alloc_github_url(resolution.github());
-                enqueue_tarball_for_download(manager, dep_id, pkg_id, &url, waiter)
-            }
-            ResolutionTag::RemoteTarball => {
-                let url = manager.lockfile.str_detached(resolution.remote_tarball());
-                enqueue_tarball_for_download(manager, dep_id, pkg_id, url, waiter)
-            }
-            ResolutionTag::LocalTarball => {
-                enqueue_tarball_for_reading(manager, dep_id, pkg_id, alias, &resolution, waiter);
-                Ok(())
-            }
-            ResolutionTag::Git => enqueue_git_for_checkout(
-                manager,
-                dep_id,
-                pkg_id,
-                alias,
-                waiter,
-                name_and_version_hash,
-            ),
-            _ => continue,
-        };
+        let enqueued = enqueue_install_task(manager, dep_id, pkg_id, waiter, name_and_version_hash);
         // Any other error is already in `manager.log`.
         if let Err(ForTarballError::OutOfMemory) = enqueued {
             bun_core::out_of_memory();
         }
     }
 
-    // A `Dependency` callback would resolve its row again: `github:` downloads twice.
+    // A `Dependency` callback would resolve its dependency again, which would download a `github:`
+    // package twice.
     for waiters in manager.task_queue.values_mut() {
         waiters.retain(|waiter| matches!(waiter, TaskCallbackContext::GitCheckout { .. }));
     }

@@ -1,5 +1,17 @@
+import { dlopen } from "bun:ffi";
 import { jscDescribe } from "bun:jsc";
-import { bunEnv, bunExe, isASAN, isCI, isDebug, nodeExe, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isCI,
+  isDebug,
+  isLinux,
+  libcPathForDlopen,
+  nodeExe,
+  nodeExeAtLeast,
+  tempDir,
+} from "harness";
 import { createTest } from "node-harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import dc from "node:diagnostics_channel";
@@ -12,6 +24,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PerformanceObserver } from "node:perf_hooks";
 import tls from "node:tls";
+import { Worker } from "node:worker_threads";
 import { Duplex, duplexPair } from "stream";
 import http2utils from "./helpers";
 import { nodeEchoServer, TLS_CERT, TLS_OPTIONS } from "./http2-helpers";
@@ -4367,6 +4380,41 @@ describe.concurrent(
       },
     );
 
+    // A queued frame holds one callback, so a write that lands in the same frame completes the
+    // write before it. That callback is the JS here: the socket is native.
+    it("previous write's callback running while the next write is queued, native writer", async () => {
+      const result = await run(/* js */ `
+      const server = http2.createServer({ settings: { initialWindowSize: 100 } });
+      server.on("error", die("server error"));
+      const body = new Promise(resolve => {
+        server.on("stream", (stream, headers) => {
+          if (headers[":path"] === "/blocked") return;
+          const chunks = [];
+          stream.on("data", c => chunks.push(c));
+          stream.on("end", () => resolve(Buffer.concat(chunks)));
+        });
+      });
+      await new Promise(r => server.listen(0, "127.0.0.1", r));
+      const session = http2.connect("http://127.0.0.1:" + server.address().port);
+      session.on("error", die("session error"));
+      await new Promise(r => session.once("remoteSettings", r));
+      const blocked = session.request({ ":method": "POST", ":path": "/blocked" });
+      const req = session.request({ ":method": "POST", ":path": "/" });
+      blocked._write(Buffer.alloc(200), "buffer", () => {});
+      const holder = { src: payload(8000, false) };
+      const snap = Buffer.from(holder.src);
+      let fired = false;
+      // write() waits for the callback; _write() queues two writes at once.
+      req._write(Buffer.from("aaa"), "buffer", () => { fired = true; yank(holder, "transfer"); });
+      req._write(holder.src, "buffer", () => req.end());
+      const firedDuringWrite = fired;
+      const got = (await body).subarray(3);
+      console.log(JSON.stringify({ native: !!session.socket._handle, firedDuringWrite, foreign: foreign(got, snap) }));
+      process.exit(0);
+    `);
+      expect(result).toEqual({ native: true, firedDuringWrite: true, foreign: 0 });
+    });
+
     // The session's socket is a native TLSSocket, but one upgraded from a JS Duplex
     // (tls.connect({ socket })), so every TLS record is written through that Duplex's JS.
     // Oracle: the request body a real secure server receives.
@@ -4523,20 +4571,24 @@ it("http2 pushStream reports header values containing CR, LF, or NUL through the
 it("http2 pushStream failure reports only via callback, never via stream 'error'", async () => {
   // node creates the ServerHttp2Stream only after pushPromise succeeds, so a validation
   // failure never reaches a stream 'error' event. bun must create the stream first, but the
-  // teardown must stay silent: the callback is the sole error channel. The diagnostics_channel
-  // publish is the only way user code can observe the pushed stream before the callback, so use
-  // it to attach a listener and prove nothing is emitted.
+  // teardown must stay silent: the callback is the sole error channel. Nobody is handed that
+  // stream, so attach the listeners where pushStream() ends its readable side.
   const pushedStreams = [];
-  const onCreated = ({ stream, headers }) => {
-    if (headers[":path"] !== "/pushed") return;
-    stream.on("error", err => pushedStreams.push({ event: "error", code: err?.code }));
-    stream.on("close", () => pushedStreams.push({ event: "close", destroyed: stream.destroyed }));
-  };
-  dc.subscribe("http2.server.stream.created", onCreated);
+  const published = [];
+  const onPublish = ({ stream }, name) => published.push(`${name} ${stream.id}`);
+  const channels = ["created", "start", "error", "close"].map(event => `http2.server.stream.${event}`);
+  for (const name of channels) dc.subscribe(name, onPublish);
 
   const server = http2.createServer();
   const { promise: callbackResult, resolve: onCallback } = Promise.withResolvers();
   server.on("stream", stream => {
+    const prototype = Object.getPrototypeOf(stream);
+    prototype.push = function (chunk) {
+      delete prototype.push;
+      this.on("error", err => pushedStreams.push({ event: "error", code: err?.code }));
+      this.on("close", () => pushedStreams.push({ event: "close", destroyed: this.destroyed }));
+      return this.push(chunk);
+    };
     stream.pushStream({ ":path": "/pushed", "x-bad": "a\nb" }, (err, pushed) => {
       onCallback({ code: err?.code, pushed });
       stream.respond({ ":status": 200 });
@@ -4560,9 +4612,14 @@ it("http2 pushStream failure reports only via callback, never via stream 'error'
     // Let any scheduled 'error'/'close' emissions from destroy() run.
     await new Promise(resolve => setImmediate(resolve));
     expect(pushedStreams).toEqual([{ event: "close", destroyed: true }]);
+    expect(published).toEqual([
+      "http2.server.stream.created 1",
+      "http2.server.stream.start 1",
+      "http2.server.stream.close 1",
+    ]);
     client.close();
   } finally {
-    dc.unsubscribe("http2.server.stream.created", onCreated);
+    for (const name of channels) dc.unsubscribe(name, onPublish);
     server.close();
   }
 });
@@ -5007,6 +5064,9 @@ const optionChecksExpected = `{ strictSingleValueFields: "yes" }
 { remoteCustomSettings: "x", strictSingleValueFields: "yes" }
   TypeError [ERR_INVALID_ARG_TYPE]: The "options.remoteCustomSettings" property must be an instance of Array. Received type string ('x')
     every entry point
+{ strictSingleValueFields: "yes", maxSessionInvalidFrames: -1 }
+  TypeError [ERR_INVALID_ARG_TYPE]: The "options.strictSingleValueFields" property must be of type boolean. Received type string ('yes')
+    every entry point
 { remoteCustomSettings: [11 ids], maxSessionInvalidFrames: -1 }
   Error [ERR_HTTP2_TOO_MANY_CUSTOM_SETTINGS]: Number of custom settings exceeds MAX_ADDITIONAL_SETTINGS
     every entry point
@@ -5021,9 +5081,7 @@ const optionChecksExpected = `{ strictSingleValueFields: "yes" }
     connect(https), createServer, createSecureServer, performServerHandshake
 { unknownProtocolTimeout: -1, strictSingleValueFields: "yes" }
   TypeError [ERR_INVALID_ARG_TYPE]: The "options.strictSingleValueFields" property must be of type boolean. Received type string ('yes')
-    connect(http), connect(https), connect(createConnection)
-  RangeError [ERR_OUT_OF_RANGE]: The value of "options.unknownProtocolTimeout" is out of range. It must be >= 0 && <= 4294967295. Received -1
-    createServer, createSecureServer, performServerHandshake
+    every entry point
 other calls
   TypeError [ERR_INVALID_ARG_TYPE]: The "options.strictSingleValueFields" property must be of type boolean. Received type string ('yes')
     connect("not a url", { strictSingleValueFields: "yes" })
@@ -5044,13 +5102,8 @@ other calls
   rejects with RangeError [ERR_OUT_OF_RANGE]: The value of "options.maxSessionInvalidFrames" is out of range. It must be >= 0 && <= 4294967295. Received -1
     promisify(connect)(https url, { maxSessionInvalidFrames: -1 })
 `;
-// An older node has no strictSingleValueFields option, and the macOS CI hosts can have one.
-const optionChecksNode = (() => {
-  const node = nodeExe();
-  if (!node) return null;
-  const { stdout } = Bun.spawnSync({ cmd: [node, "-p", "process.versions.node"], env: bunEnv, stderr: "ignore" });
-  return parseInt(stdout.toString(), 10) >= 26 ? node : null;
-})();
+// Before v26.11.0 node checked the options in another order.
+const optionChecksNode = nodeExeAtLeast("26.11.0");
 
 for (const [name, runtime] of [
   ["bun", bunExe()],
@@ -5145,6 +5198,197 @@ it("http2 stream.respond accepts raw-headers arrays; respondWithFD/respondWithFi
     client.close();
     server.close();
   }
+});
+it("http2 respondWithFile/respondWithFD send an empty range and reset the stream on an invalid offset", async () => {
+  using dir = tempDir("h2-respond-file-range", {
+    "empty.css": "",
+    "full.txt": "hello world",
+    "main.mjs": `
+      import http2 from "node:http2";
+      import fs from "node:fs";
+      process.on("uncaughtException", e => {
+        console.log(JSON.stringify({ uncaughtException: e.code }));
+        process.exit(70);
+      });
+      const cases = [
+        ["empty-file", "empty.css", {}],
+        ["empty-fd", "empty.css", { fd: true }],
+        ["offset=size", "full.txt", { offset: 11 }],
+        ["offset=size+1", "full.txt", { offset: 12 }],
+        ["offset=NaN", "full.txt", { offset: NaN }],
+        ["offset=1.5", "full.txt", { offset: 1.5 }],
+        ["length=0", "full.txt", { offset: 0, length: 0 }],
+        ["offset=6", "full.txt", { offset: 6 }],
+      ];
+      const results = {};
+      const server = http2.createServer();
+      server.on("stream", (stream, headers) => {
+        const [name, file, opts] = cases[+headers[":path"].slice(1)];
+        const result = (results[name] ??= {});
+        stream.on("error", e => (result.serverError = e.code));
+        const options = { ...opts, onError: e => (result.onError = e.code) };
+        if (opts.fd) {
+          delete options.fd;
+          const fd = fs.openSync(file, "r");
+          stream.on("close", () => fs.closeSync(fd));
+          stream.respondWithFD(fd, {}, options);
+        } else {
+          stream.respondWithFile(file, {}, options);
+        }
+      });
+      server.listen(0, async () => {
+        const client = http2.connect("http://127.0.0.1:" + server.address().port);
+        for (let i = 0; i < cases.length; i++) {
+          const result = (results[cases[i][0]] ??= {});
+          await new Promise(resolve => {
+            const req = client.request({ ":path": "/" + i });
+            let body = "";
+            req.setEncoding("utf8");
+            req.on("response", h => {
+              result.status = h[":status"];
+              result.contentLength = h["content-length"];
+            });
+            req.on("data", d => (body += d));
+            req.on("error", e => (result.clientError = e.code));
+            req.on("close", () => {
+              result.body = body;
+              result.rstCode = req.rstCode;
+              resolve();
+            });
+          });
+        }
+        client.close();
+        server.close();
+        console.log(JSON.stringify(results));
+      });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const ok = { status: 200, contentLength: "0", body: "", rstCode: 0 };
+  const reset = {
+    serverError: "ERR_OUT_OF_RANGE",
+    clientError: "ERR_HTTP2_STREAM_ERROR",
+    body: "",
+    rstCode: http2.constants.NGHTTP2_INTERNAL_ERROR,
+  };
+  expect(JSON.parse(stdout.trim())).toEqual({
+    "empty-file": ok,
+    "empty-fd": ok,
+    "offset=size": ok,
+    "offset=size+1": reset,
+    "offset=NaN": reset,
+    "offset=1.5": reset,
+    "length=0": ok,
+    "offset=6": { status: 200, contentLength: "5", body: "world", rstCode: 0 },
+  });
+  expect(exitCode).toBe(0);
+}, 15_000);
+it("http2 native setNextStreamID, pushPromise and altsvc throw for bad arguments", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const http2 = require("node:http2");
+      const { Duplex } = require("node:stream");
+      const socket = new Duplex({ write(chunk, encoding, callback) { callback(); }, read() {} });
+      const session = http2.performServerHandshake(socket);
+      const native = session[Symbol.for("::bunhttp2native::")];
+      const outcome = fn => {
+        try {
+          return "returned " + fn();
+        } catch (err) {
+          return (err.code ?? err.name) + ": " + err.message;
+        }
+      };
+      const value = 'h2=":443"';
+      const fill = length => Buffer.alloc(length, "x").toString();
+      // U+4E2D is three bytes in UTF-8.
+      const wide = bytes => fill(bytes % 3) + Buffer.alloc(bytes - (bytes % 3), "\u4e2d").toString();
+      console.log(JSON.stringify([
+        outcome(() => native.setNextStreamID()),
+        outcome(() => native.setNextStreamID("3")),
+        outcome(() => native.setNextStreamID(3)),
+        outcome(() => native.pushPromise("1", 2, {}, {})),
+        outcome(() => native.pushPromise(1, undefined, {}, {})),
+        outcome(() => native.pushPromise(NaN, 2, {}, {})),
+        outcome(() => native.pushPromise(1, 0, {}, {})),
+        outcome(() => native.altsvc(fill(16382 - value.length), value, 0)),
+        outcome(() => native.altsvc(fill(16383 - value.length), value, 0)),
+        outcome(() => native.altsvc(fill(65536), value, 0)),
+        outcome(() => session.altsvc(value, { origin: wide(16383 - value.length) })),
+      ], null, 1));
+      process.exit(0);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const tooLong = "ERR_HTTP2_ALTSVC_LENGTH: HTTP/2 ALTSVC frames are limited to 16382 bytes";
+  expect(JSON.parse(stdout || "[]")).toEqual([
+    "Error: Expected stream_id to be a number",
+    "Error: Expected stream_id to be a number",
+    "returned undefined",
+    "Error: Expected parentId to be a number",
+    "Error: Expected promisedId to be a number",
+    "Error: Invalid stream id",
+    "Error: Invalid stream id",
+    "returned undefined",
+    tooLong,
+    tooLong,
+    tooLong,
+  ]);
+  expect(exitCode).toBe(0);
+});
+
+it("http2 respondWithFD does not respond on a stream that was destroyed before fstat reports an error", async () => {
+  const fixture = `
+    import fs from "node:fs";
+    import http2 from "node:http2";
+    const closedFd = fs.openSync(process.execPath, "r");
+    fs.closeSync(closedFd);
+    const fds = [closedFd];
+    // Windows cannot open a directory.
+    if (process.platform !== "win32") fds.push(fs.openSync(process.cwd(), "r"));
+    const requests = fds.length;
+    const server = http2.createServer();
+    server.on("stream", stream => {
+      stream.on("error", err => console.log("error", err.code));
+      stream.respondWithFD(fds.shift());
+      stream.destroy();
+    });
+    server.listen(0, "127.0.0.1", async () => {
+      const client = http2.connect("http://127.0.0.1:" + server.address().port);
+      for (let i = 0; i < requests; i++) {
+        const req = client.request({ ":path": "/" });
+        req.on("error", () => {});
+        await new Promise(resolve => req.on("close", resolve));
+      }
+      client.close();
+      server.close();
+      console.log("done");
+    });
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", fixture],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout).toBe("done\n");
+  expect(exitCode).toBe(0);
 });
 it("http2 client.request() on a destroyed or closed session uses the right error codes", async () => {
   // Node: destroyed session -> ERR_HTTP2_INVALID_SESSION,
@@ -5932,7 +6176,11 @@ it("http2 server sends each session's frames to its own peer under interleaved r
   }
 });
 
-it("fails the whole session when an outbound header block cannot be encoded", async () => {
+it.each([
+  ["string", value => ({ "test-header": value })],
+  ["array", value => ({ "test-header": ["short", value] })],
+  ["raw list", value => ["test-header", value]],
+])("fails the whole session when an outbound header block cannot be encoded (%s)", async (_, headers) => {
   // A header block the HPACK encoder cannot emit is a COMPRESSION_ERROR (9) against the
   // session in node, so the session and the in-flight request both see
   // ERR_HTTP2_SESSION_ERROR rather than a per-stream error.
@@ -5942,7 +6190,7 @@ it("fails the whole session when an outbound header block cannot be encoded", as
     const client = http2.connect(`http://localhost:${port}`, { maxSendHeaderBlockLength: 100000 });
     const sessionError = new Promise(resolve => client.on("error", resolve));
     const requestError = new Promise(resolve => {
-      const req = client.request({ "test-header": Buffer.alloc(90000, "A").toString() });
+      const req = client.request(headers(Buffer.alloc(90000, "A").toString()));
       req.on("error", resolve);
       req.end();
     });
@@ -6030,6 +6278,92 @@ it("delivers the reserved push stream and fails the session when its headers can
     expect(pushErr.message).toBe("Session closed with error code 9");
     client.destroy();
   } finally {
+    server.close();
+  }
+});
+
+it.skipIf(!isLinux)("a send that the kernel refuses, and takes in the same turn, hides no session error", async () => {
+  const { symbols: libc } = dlopen(libcPathForDlopen(), {
+    close: { args: ["int"], returns: "int" },
+    dup: { args: ["int"], returns: "int" },
+    dup2: { args: ["int", "int"], returns: "int" },
+    socket: { args: ["int", "int", "int"], returns: "int" },
+  });
+  const server = http2.createServer();
+  const accepted = [];
+  let client, neighbor;
+  server.on("stream", stream => {
+    stream.on("error", () => {});
+    stream.respond();
+    stream.end("ok");
+  });
+  server.on("session", session => {
+    session.on("error", () => {});
+    accepted.push(session);
+  });
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const socket = net.connect(port, "127.0.0.1");
+    client = http2.connect(`http://127.0.0.1:${port}`, {
+      createConnection: () => socket,
+      maxSendHeaderBlockLength: 100000,
+    });
+    // What it writes takes the cork: the client sends what it has corked.
+    neighbor = http2.connect(`http://127.0.0.1:${port}`);
+    await Promise.all([client, neighbor].map(session => once(session, "remoteSettings")));
+    await Promise.all([client, neighbor].map(session => new Promise(resolve => session.ping(resolve))));
+
+    const sessionErrors = [];
+    client.on("error", err => sessionErrors.push(`${err.code}: ${err.message}`));
+    let closes = 0;
+    const closed = new Promise(resolve => client.on("close", () => resolve(closes++)));
+    const peer = accepted.find(session => session.socket.remotePort === socket.localPort);
+    const goaways = [];
+    peer.on("goaway", code => goaways.push(code));
+    const peerClosed = new Promise(resolve => peer.on("close", resolve));
+    const request = headers => {
+      const errors = [];
+      const req = client.request(headers);
+      req.on("error", err => errors.push(err.code));
+      req.resume();
+      req.end();
+      return new Promise(resolve => req.on("close", () => resolve(errors)));
+    };
+
+    const { fd } = socket._handle;
+    const connection = libc.dup(fd);
+    const unconnected = libc.socket(2 /* AF_INET */, 1 /* SOCK_STREAM */, 0);
+    if (Math.min(fd, connection, unconnected) <= 2) throw new Error("no descriptors");
+    // A send on a socket without a connection is EPIPE.
+    libc.dup2(unconnected, fd);
+    const encodable = request({ ":path": "/encodable" });
+    neighbor.ping(() => {});
+    libc.dup2(connection, fd);
+    // A copy that outlives the socket would keep its connection open.
+    libc.close(connection);
+    libc.close(unconnected);
+    const unencodable = request({ ":path": "/", "test-header": Buffer.alloc(90000, "A").toString() });
+    client.ping(() => {});
+    neighbor.ping(() => {});
+
+    expect({ encodable: await encodable, unencodable: await unencodable, sessionErrors }).toEqual({
+      encodable: ["ERR_HTTP2_SESSION_ERROR"],
+      unencodable: ["ERR_HTTP2_SESSION_ERROR"],
+      sessionErrors: ["ERR_HTTP2_SESSION_ERROR: Session closed with error code 9"],
+    });
+    await Promise.all([closed, peerClosed]);
+    neighbor.close();
+    // Calls back only once every session is closed.
+    await new Promise(resolve => server.close(resolve));
+    expect({ goaways, closes, sessionErrors: sessionErrors.length }).toEqual({
+      goaways: [http2.constants.NGHTTP2_INTERNAL_ERROR],
+      closes: 1,
+      sessionErrors: 1,
+    });
+  } finally {
+    client?.destroy();
+    neighbor?.destroy();
     server.close();
   }
 });
@@ -6223,6 +6557,406 @@ it("sendTrailers({}) ends the stream without a trailer block", async () => {
     req.end();
     expect(await Promise.all([body, serverClose.promise])).toEqual(["OK", 0]);
     expect(trailerEvents).toEqual([]);
+  } finally {
+    client?.close();
+    server.close();
+  }
+});
+
+it("additionalHeaders() sends a 1xx block on a HEAD request", async () => {
+  // With no 'checkContinue' listener the compat layer calls writeContinue(), which calls additionalHeaders().
+  const server = http2.createServer((req, res) => {
+    res.stream.additionalHeaders({ ":status": 103, link: "</style.css>; rel=preload" });
+    res.end();
+  });
+  let client;
+  try {
+    const port = await new Promise(resolve => server.listen(0, () => resolve(server.address().port)));
+    client = http2.connect(`http://127.0.0.1:${port}`);
+    const req = client.request({ ":method": "HEAD", ":path": "/", expect: "100-continue" });
+    const events = [];
+    req.on("continue", () => events.push(["continue"]));
+    req.on("headers", headers => events.push(["headers", headers[":status"], headers.link]));
+    req.on("response", headers => events.push(["response", headers[":status"]]));
+    await new Promise((resolve, reject) => {
+      client.on("error", reject);
+      req.on("error", reject);
+      req.on("close", resolve);
+      req.resume();
+      req.end();
+    });
+    expect(events).toEqual([
+      ["continue"],
+      ["headers", 100, undefined],
+      ["headers", 103, "</style.css>; rel=preload"],
+      ["response", 200],
+    ]);
+  } finally {
+    client?.close();
+    server.close();
+  }
+});
+
+// Linux only. The kernel has to deliver the bytes queued ahead of the reset before it reports the close.
+it.skipIf(!isLinux)("a frame written after the transport closed counts as sent", async () => {
+  // :method GET, :scheme http and :path / from the static table, then a literal :authority.
+  const requestBlock = Buffer.concat([Buffer.from([0x82, 0x86, 0x84, 0x01, 0x09]), Buffer.from("localhost")]);
+  for (const allowHalfOpen of [false, true]) {
+    const events = [];
+    const server = http2.createServer({ allowHalfOpen });
+    server.on("sessionError", err => events.push(`sessionError:${err.code}`));
+    const streamClosed = Promise.withResolvers();
+    server.on("stream", stream => {
+      stream.on("error", err => events.push(`error:${err.code}`));
+      stream.on("finish", () => events.push("finish"));
+      stream.on("close", () => {
+        events.push(`close:${stream.rstCode}`);
+        streamClosed.resolve();
+      });
+      stream.respond({ ":status": 200 });
+      stream.end("hello");
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const socket = net.connect(server.address().port, "127.0.0.1", () => {
+      socket.write(
+        Buffer.concat([
+          http2utils.kClientMagic,
+          new http2utils.SettingsFrame().data,
+          new http2utils.HeadersFrame(1, requestBlock, 0, true, true).data,
+        ]),
+      );
+      socket.resetAndDestroy();
+    });
+    socket.on("error", () => {});
+    await streamClosed.promise;
+    // Calls back only once the server has released the session and its socket.
+    await new Promise(resolve => server.close(resolve));
+    expect(events).toEqual(["finish", "close:0"]);
+  }
+});
+
+it.skipIf(!isLinux)("a stream closes without an error when its write finds the connection reset", async () => {
+  // :method POST, :scheme http and :path / from the static table, then a literal :authority.
+  const requestBlock = Buffer.concat([Buffer.from([0x83, 0x86, 0x84, 0x01, 0x09]), Buffer.from("localhost")]);
+  const events = [];
+  const server = http2.createServer();
+  server.on("sessionError", err => events.push(`sessionError:${err.code}`));
+  const streamClosed = Promise.withResolvers();
+  let socket;
+  server.on("stream", stream => {
+    stream.on("error", err => events.push(`error:${err.code}`));
+    stream.on("aborted", () => events.push("aborted"));
+    stream.on("close", () => {
+      events.push(`close:${stream.rstCode}`);
+      streamClosed.resolve();
+    });
+    stream.once("data", () => {
+      socket.resetAndDestroy();
+      stream.respond({ ":status": 200 });
+      stream.write("x");
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  socket = net.connect(server.address().port, "127.0.0.1", () => {
+    socket.write(
+      Buffer.concat([
+        http2utils.kClientMagic,
+        new http2utils.SettingsFrame().data,
+        new http2utils.HeadersFrame(1, requestBlock, 0, true, false).data,
+        new http2utils.DataFrame(1, Buffer.from("hello"), 0, false).data,
+      ]),
+    );
+  });
+  socket.on("error", () => {});
+  await streamClosed.promise;
+  await new Promise(resolve => server.close(resolve));
+  expect(events).toEqual(["aborted", "close:8"]);
+});
+
+it.skipIf(!isLinux)("a TLS session closes without an error when its write finds the connection reset", async () => {
+  // :method GET, :scheme https and :path / from the static table, then a literal :authority.
+  const requestBlock = Buffer.concat([Buffer.from([0x82, 0x87, 0x84, 0x01, 0x09]), Buffer.from("localhost")]);
+  for (const endStream of [true, false]) {
+    const errors = [];
+    const server = http2.createSecureServer(TLS_CERT);
+    server.on("sessionError", err => errors.push(`sessionError:${err.code}`));
+    const streamClosed = Promise.withResolvers();
+    let socket;
+    server.on("stream", stream => {
+      stream.on("error", err => errors.push(`error:${err.code}`));
+      stream.on("close", streamClosed.resolve);
+      socket.resetAndDestroy();
+      stream.respond({ ":status": 200 });
+      stream.end("hello");
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    socket = net.connect(server.address().port, "127.0.0.1");
+    socket.on("error", () => {});
+    const peer = tls.connect({ socket, ALPNProtocols: ["h2"], ...TLS_OPTIONS, servername: "localhost" }, () => {
+      peer.write(
+        Buffer.concat([
+          http2utils.kClientMagic,
+          new http2utils.SettingsFrame().data,
+          new http2utils.HeadersFrame(1, requestBlock, 0, true, endStream).data,
+        ]),
+      );
+    });
+    peer.on("error", () => {});
+    await streamClosed.promise;
+    await new Promise(resolve => server.close(resolve));
+    expect(errors).toEqual([]);
+  }
+});
+
+it.skipIf(!isLinux)("streams build no frames for what they have buffered when the transport closes", async () => {
+  // :method GET, :scheme https and :path / from the static table, then a literal :authority.
+  const requestBlock = Buffer.concat([Buffer.from([0x82, 0x87, 0x84, 0x01, 0x09]), Buffer.from("localhost")]);
+  const chunk = Buffer.alloc(1000, "x");
+  const errors = [];
+  let streams = 0;
+  let completed = 0;
+  let batches = 0;
+  const server = http2.createSecureServer(TLS_CERT);
+  server.on("sessionError", err => errors.push(`sessionError:${err.code}`));
+  const sessionClosed = Promise.withResolvers();
+  server.on("session", session => session.on("close", sessionClosed.resolve));
+  let socket;
+  server.on("stream", stream => {
+    streams++;
+    stream.on("error", err => errors.push(`error:${err.code}`));
+    socket.resetAndDestroy();
+    stream.respond({ ":status": 200 });
+    for (let i = 0; i < 4000; i++) {
+      stream.write(chunk, err => (err ? errors.push(`write:${err.code}`) : completed++));
+    }
+    stream.end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  socket = net.connect(server.address().port, "127.0.0.1");
+  socket.on("error", () => {});
+  const peer = tls.connect({ socket, ALPNProtocols: ["h2"], ...TLS_OPTIONS, servername: "localhost" });
+  peer.on("error", () => {});
+  await once(peer, "secureConnect");
+  // A stream joins its buffered chunks before it frames them.
+  const concat = Buffer.concat;
+  Buffer.concat = function (list, ...rest) {
+    if (list.length > 1000) batches++;
+    return concat.call(this, list, ...rest);
+  };
+  try {
+    peer.write(
+      concat([
+        http2utils.kClientMagic,
+        new http2utils.SettingsFrame().data,
+        ...[1, 3, 5, 7, 9].map(id => new http2utils.HeadersFrame(id, requestBlock, 0, true, true).data),
+      ]),
+    );
+    await sessionClosed.promise;
+  } finally {
+    Buffer.concat = concat;
+  }
+  await new Promise(resolve => server.close(resolve));
+  // Only the first stream's write completed while the transport was open.
+  expect({ errors, streams, completed, batches }).toEqual({ errors: [], streams: 5, completed: 20000, batches: 1 });
+});
+
+it("res.end() calls its callback once when the client leaves before the response is sent", async () => {
+  const chunk = Buffer.alloc(65536, "x");
+  for (const requests of [1, 5]) {
+    const callbacks = [];
+    const server = http2.createServer((req, res) => {
+      let calls = 0;
+      for (let i = 0; i < 64; i++) res.write(chunk);
+      res.end(() => calls++);
+      res.on("close", () => callbacks.push(calls));
+    });
+    const sessionClosed = Promise.withResolvers();
+    server.on("session", session => session.on("close", sessionClosed.resolve));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    client.on("error", () => {});
+    for (let i = 0; i < requests; i++) {
+      const req = client.request({ ":path": "/" });
+      req.on("error", () => {});
+      req.once("data", () => client.destroy());
+    }
+    await sessionClosed.promise;
+    await new Promise(resolve => server.close(resolve));
+    expect(callbacks).toEqual(Array(requests).fill(1));
+  }
+});
+
+for (const secure of [true, false]) {
+  it.skipIf(!isLinux)(
+    `a session whose client is gone ends without an error on its streams${secure ? "" : ", without TLS"}`,
+    async () => {
+      // :method GET, :scheme and :path / from the static table, then a literal :authority.
+      const requestBlock = Buffer.concat([
+        Buffer.from([0x82, secure ? 0x87 : 0x86, 0x84, 0x01, 0x09]),
+        Buffer.from("localhost"),
+      ]);
+      const bytes = Buffer.concat([
+        http2utils.kClientMagic,
+        new http2utils.SettingsFrame().data,
+        new http2utils.HeadersFrame(1, requestBlock, 0, true, true).data,
+        new http2utils.HeadersFrame(1, Buffer.from([0, 1, 97, 1, 98]), 0, true, true).data,
+      ]);
+      const streamErrors = [];
+      let streams = 0;
+      const allStreams = Promise.withResolvers();
+      const server = secure ? http2.createSecureServer(TLS_CERT) : http2.createServer();
+      server.on("stream", stream => {
+        stream.on("error", err => streamErrors.push(err.code));
+        stream.respond({ ":status": 200 });
+        stream.end("ok");
+        if (++streams === 10) allStreams.resolve();
+      });
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      const clientsAreGone = new Int32Array(new SharedArrayBuffer(4));
+      const clients = new Worker(
+        `const { parentPort, workerData } = require("node:worker_threads");
+        const { port, secure, bytes, clientsAreGone } = workerData;
+        const connect = () => new Promise(resolve => {
+          const socket = require(secure ? "node:tls" : "node:net").connect({
+            port,
+            host: "127.0.0.1",
+            ALPNProtocols: ["h2"],
+            rejectUnauthorized: false,
+          });
+          // The server's settings. Their send is the last one that the kernel takes.
+          socket.once("data", () => resolve(socket)).on("error", () => {});
+        });
+        const leave = socket => new Promise(resolve => {
+          socket.on("close", resolve).write(bytes, () => socket.resetAndDestroy());
+        });
+        Promise.all(Array.from({ length: 10 }, connect)).then(sockets => {
+          parentPort.once("message", async () => {
+            await Promise.all(sockets.map(leave));
+            Atomics.store(clientsAreGone, 0, 1);
+            Atomics.notify(clientsAreGone, 0);
+          });
+          parentPort.postMessage("connected");
+        });`,
+        { eval: true, workerData: { port: server.address().port, secure, bytes, clientsAreGone } },
+      );
+      const exited = once(clients, "exit");
+      // Rejects with an error of the worker. An exit that comes first answers with its code.
+      expect(await Promise.race([once(clients, "message"), exited])).toEqual(["connected"]);
+      clients.postMessage("write and leave");
+      // This loop reads nothing meanwhile, so each client is gone by the time it answers.
+      const waited = Atomics.wait(clientsAreGone, 0, 0, 30_000);
+      if (waited === "timed-out") {
+        server.close();
+        await clients.terminate();
+      }
+      expect(["ok", "not-equal"]).toContain(waited);
+      await allStreams.promise;
+      const [exitCode] = await exited;
+      // Calls back only once every session is closed.
+      await new Promise(resolve => server.close(resolve));
+      expect({ exitCode, streams, streamErrors }).toEqual({ exitCode: 0, streams: 10, streamErrors: [] });
+    },
+  );
+}
+
+it.skipIf(!isLinux)("a session reports its own error after its client left", async () => {
+  const bytes = Buffer.concat([
+    http2utils.kClientMagic,
+    new http2utils.SettingsFrame().data,
+    new http2utils.Frame(8, 7, 0, 0).data,
+    Buffer.from([0, 0, 0, 1, 0, 0, 0, 0]),
+  ]);
+  for (const secure of [false, true]) {
+    const server = secure ? http2.createSecureServer(TLS_CERT) : http2.createServer();
+    const sessionError = once(server, "sessionError");
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const socket = secure
+      ? tls.connect({ port, host: "127.0.0.1", ALPNProtocols: ["h2"], ...TLS_OPTIONS, servername: "localhost" })
+      : net.connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    await once(socket, secure ? "secureConnect" : "connect");
+    socket.write(bytes);
+    socket.destroy();
+    const [err] = await sessionError;
+    expect(err.code).toBe("ERR_HTTP2_ERROR");
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+it.skipIf(!isLinux)("a session reports ECONNRESET when its read finds the connection reset", async () => {
+  for (const secure of [false, true]) {
+    const server = secure ? http2.createSecureServer(TLS_CERT) : http2.createServer();
+    server.on("stream", stream => {
+      stream.respond({ ":status": 200 });
+      stream.end("hello");
+    });
+    const sessionError = once(server, "sessionError");
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const socket = net.connect(server.address().port, "127.0.0.1");
+    socket.on("error", () => {});
+    const client = http2.connect(`${secure ? "https" : "http"}://localhost`, {
+      createConnection: () =>
+        secure ? tls.connect({ socket, ALPNProtocols: ["h2"], ...TLS_OPTIONS, servername: "localhost" }) : socket,
+    });
+    client.on("error", () => {});
+    const req = client.request({ ":path": "/" });
+    req.resume();
+    await once(req, "close");
+    // After this round trip the server has nothing left to write.
+    await new Promise(resolve => client.ping(resolve));
+    socket.resetAndDestroy();
+    const [err] = await sessionError;
+    await new Promise(resolve => server.close(resolve));
+    expect(err.code).toBe("ECONNRESET");
+  }
+});
+
+it("pushStream() reports ERR_HTTP2_OUT_OF_STREAMS through its callback", async () => {
+  const server = http2.createServer();
+  const pushed = Promise.withResolvers();
+  server.on("stream", stream => {
+    stream.pushStream({ ":path": "/pushed" }, err => pushed.resolve(err?.code));
+    stream.respond({ ":status": 200 });
+    stream.end();
+  });
+  let client;
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    await once(client, "connect");
+    client.setNextStreamID(2 ** 31 - 1);
+    const req = client.request({ ":path": "/" });
+    const [headers] = await once(req, "response");
+    req.resume();
+    expect(headers[":status"]).toBe(200);
+    expect(await pushed.promise).toBe("ERR_HTTP2_OUT_OF_STREAMS");
+  } finally {
+    client?.close();
+    server.close();
+  }
+});
+
+it("a server push stream closes once its response ends", async () => {
+  const server = http2.createServer();
+  const closed = Promise.withResolvers();
+  server.on("stream", stream => {
+    stream.pushStream({ ":path": "/pushed" }, (err, push) => {
+      if (err) return closed.reject(err);
+      push.on("close", () => closed.resolve(push.rstCode));
+      push.respond({ ":status": 200 });
+      push.end("pushed");
+    });
+    stream.respond({ ":status": 200 });
+    stream.end("ok");
+  });
+  let client;
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    client.on("stream", pushed => pushed.resume());
+    client.request({ ":path": "/" }).resume();
+    expect(await closed.promise).toBe(0);
   } finally {
     client?.close();
     server.close();

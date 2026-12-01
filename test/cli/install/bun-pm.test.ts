@@ -7,6 +7,7 @@ import {
   bunEnv as env,
   isLinux,
   isWindows,
+  MAX_PATH_BYTES,
   normalizeBunSnapshot,
   readdirSorted,
   tempDir,
@@ -15,7 +16,7 @@ import {
   unprivilegedSpawnOptions,
 } from "harness";
 import { cpSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { basename, join } from "path";
+import { basename, join, sep } from "path";
 import { TestRegistry } from "registry";
 import {
   dummyAfterAll,
@@ -294,7 +295,7 @@ it("should not list packages missing from node_modules", async () => {
   }
 });
 
-it("should error when node_modules does not exist", async () => {
+it("should list the packages in bun.lock when node_modules does not exist", async () => {
   const urls: string[] = [];
   setHandler(dummyRegistry(urls));
   await writeFile(
@@ -330,12 +331,14 @@ it("should error when node_modules does not exist", async () => {
     stderr: "pipe",
     env,
   });
-  expect(await stderr.text()).toContain("node_modules not found");
-  expect(await stdout.text()).toBe("");
-  expect(await exited).toBe(1);
+  expect(await stderr.text()).toBe("");
+  expect(await stdout.text()).toBe(`${package_dir} node_modules (1 installed)
+└── bar@0.0.2
+`);
+  expect(await exited).toBe(0);
 });
 
-describe.concurrent("bun pm ls lists what is on disk", () => {
+describe.concurrent("bun pm ls lists what's on disk", () => {
   const registry = new TestRegistry();
   beforeAll(() => registry.start());
   afterAll(() => registry.stop());
@@ -380,7 +383,8 @@ describe.concurrent("bun pm ls lists what is on disk", () => {
         listed("<dir> node_modules", "├── a-dep@1.0.1", "├── no-deps@1.0.0", "└── one-fixed-dep@1.0.0"),
       );
 
-      // The project cannot load a-dep any more. The isolated store still has it, which is what the count and `--all` are about.
+      // The project can't load a-dep anymore. The isolated store still has it, which is what the count and `--all`
+      // show.
       await rm(join(packageDir, "node_modules", "a-dep"), { recursive: true });
       expect(await bun("pm", "ls")).toEqual(
         listed(`<dir> node_modules (${isolated ? 3 : 2} installed)`, "└── one-fixed-dep@1.0.0"),
@@ -405,14 +409,37 @@ describe.concurrent("bun pm ls lists what is on disk", () => {
         listed("<dir> node_modules", ...(isolated ? ["├── a-dep@1.0.1"] : []), "└── one-fixed-dep@1.0.0"),
       );
 
+      // With no node_modules, it lists what's in bun.lock.
       await rm(join(packageDir, "node_modules"), { recursive: true });
-      expect(await bun("pm", "ls")).toEqual({
-        stdout: "",
-        stderr: "error: node_modules not found, nothing to list\nnote: run 'bun install' first\n",
-        exitCode: 1,
-      });
+      expect(await bun("pm", "ls")).toEqual(
+        listed("<dir> node_modules (3 installed)", "├── a-dep@1.0.1", "└── one-fixed-dep@1.0.0"),
+      );
+      expect(await bun("pm", "ls", "--all")).toEqual(
+        listed("<dir> node_modules", "├── a-dep@1.0.1", "├── no-deps@1.0.0", "└── one-fixed-dep@1.0.0"),
+      );
     },
   );
+
+  test("skips an optional peer dependency that isn't installed", async () => {
+    const { packageDir, bun } = await project(
+      { linker: "hoisted" },
+      {
+        "package.json": {
+          name: "foo",
+          dependencies: { "a-dep": "1.0.1" },
+          peerDependencies: { "no-deps": "1.0.0" },
+          peerDependenciesMeta: { "no-deps": { optional: true } },
+        },
+      },
+    );
+    expect(await bun("install")).toMatchObject({ exitCode: 0 });
+
+    const list = listed("<dir> node_modules (1 installed)", "└── a-dep@1.0.1");
+    expect(await bun("pm", "ls")).toEqual(list);
+    await rm(join(packageDir, "node_modules"), { recursive: true });
+    expect(await bun("pm", "ls")).toEqual(list);
+    expect(await bun("pm", "ls", "--all")).toEqual(listed("<dir> node_modules", "└── a-dep@1.0.1"));
+  });
 
   test("isolated: a dependency of the root that only a workspace member has linked", async () => {
     const { bun } = await project(
@@ -1657,7 +1684,7 @@ function refused(cacheDir: string, what: string, bunx = "Cleared") {
     stdout: `${bunx} 0 cached 'bunx' packages\n`,
     stderr:
       `error: refusing to clear "${cacheDir}": is or contains ${what}\n` +
-      "note: cache directory comes from $BUN_INSTALL_CACHE_DIR, --cache-dir or $BUN_INSTALL. " +
+      "note: cache directory comes from $BUN_INSTALL_CACHE_DIR, --cache-dir, ~/.bunfig.toml or $BUN_INSTALL. " +
       "point it at a directory used only for the bun install cache\n",
     exitCode: 1,
   };
@@ -2077,7 +2104,7 @@ describe.concurrent("bun pm cache prune", () => {
     });
   });
 
-  test("--dry-run lists what the next run removes and removes nothing", async () => {
+  test("--dry-run lists what the next run would remove, and removes nothing", async () => {
     using dir = tempDir("pm-cache-prune-dry", { "package.json": JSON.stringify({ name: "cache-prune-dry" }) });
     const cache = join(String(dir), "cache");
     seedPruneCache(cache);
@@ -2210,7 +2237,7 @@ describe.concurrent("bun pm cache prune", () => {
     expect(await readdirSorted(envCache)).toEqual(["0123456789abcdef.npm"]);
   });
 
-  test.each([[[]], [["--dry-run"]]])("refuses what bun pm cache rm refuses: %j", async args => {
+  test.each([[[]], [["--dry-run"]]])("refuses the same directories as bun pm cache rm: %j", async args => {
     using side = tempDir("pm-cache-prune-refused", sideFiles);
     using root = tempDir("pm-cache-prune-refused-project", {
       ...projectFiles,
@@ -2248,6 +2275,7 @@ describe.concurrent.each(["rm", "prune"] as const)("the directory of bun pm cach
     return {
       envCache,
       mine,
+      home: join(String(side), "home"),
       proj: join(String(root), "proj"),
       spawnEnv: cacheEnv(String(side)),
       [Symbol.dispose]() {
@@ -2257,11 +2285,33 @@ describe.concurrent.each(["rm", "prune"] as const)("the directory of bun pm cach
     };
   }
 
-  test("--cache-dir names it", async () => {
+  test("--cache-dir sets it", async () => {
     using box = caches(`pm-cache-${action}-flag`);
     expect(await pmCache([action, "--cache-dir", box.mine], box.proj, box.spawnEnv)).toEqual(done);
     expect(await entries(box.mine)).toEqual(left);
     expect(await entries(box.envCache)).toEqual(envCacheEntries);
+  });
+
+  test("~/.bunfig.toml sets it", async () => {
+    using box = caches(`pm-cache-${action}-user-bunfig`);
+    const spawnEnv = { ...box.spawnEnv, XDG_CONFIG_HOME: undefined };
+    await writeFile(join(box.home, ".bunfig.toml"), `[install.cache]\ndir = ${JSON.stringify(box.mine)}\n`);
+    expect(await pmCache([], box.proj, spawnEnv)).toEqual({ stdout: box.mine, stderr: "", exitCode: 0 });
+
+    expect(await pmCache([action], box.proj, spawnEnv)).toEqual(done);
+    expect(await entries(box.mine)).toEqual(left);
+    expect(await entries(box.envCache)).toEqual(envCacheEntries);
+  });
+
+  // `cache` in .npmrc is also npm's cache directory, so it has npm's own files in it.
+  test("~/.npmrc does not", async () => {
+    using box = caches(`pm-cache-${action}-user-npmrc`);
+    await writeFile(join(box.home, ".npmrc"), `cache=${box.mine}\n`);
+    expect(await pmCache([], box.proj, box.spawnEnv)).toEqual({ stdout: box.mine, stderr: "", exitCode: 0 });
+
+    expect(await pmCache([action], box.proj, box.spawnEnv)).toEqual(done);
+    expect(await entries(box.mine)).toEqual(envCacheEntries);
+    expect(await entries(box.envCache)).toEqual(left);
   });
 
   test("the project's bunfig.toml does not", async () => {
@@ -2275,7 +2325,7 @@ describe.concurrent.each(["rm", "prune"] as const)("the directory of bun pm cach
   });
 });
 
-it("bun pm cache prune removes packages that bun install cached and leaves the rest of the cache alone", async () => {
+it("bun pm cache prune removes packages that bun install cached and doesn't touch the rest of the cache", async () => {
   const urls: string[] = [];
   setHandler(dummyRegistry(urls));
   await writeFile(
@@ -2356,8 +2406,8 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
 
   const project = {
     "package.json": JSON.stringify({ name: "pm-cache-too-long", version: "1.0.0" }),
-    // $XDG_CONFIG_HOME stands in for $HOME when bun looks for .npmrc and .bunfig.toml, so the
-    // oversized $HOME below is only ever used as a cache directory candidate.
+    // Bun looks for .npmrc and .bunfig.toml in $XDG_CONFIG_HOME before $HOME, so the oversized $HOME below is only ever
+    // used as a cache directory candidate.
     "config/.npmrc": "",
   };
 
@@ -2425,7 +2475,7 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
     expect(exitCode).toBe(0);
   });
 
-  // What has to fit the buffer is the normalized directory, not the value as written.
+  // The normalized directory has to fit in the buffer, not the value as written.
   test("bun pm cache uses a directory that only fits the path buffer once normalized", async () => {
     using dir = tempDir("pm-cache-long-normalized", project);
     const cacheDir = `${String(dir)}/${Buffer.alloc("x/../".length * 2000, "x/../").toString()}cache`;
@@ -2434,6 +2484,33 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
 
     expect(stderr).toBe("");
     expect(stdout).toBe(join(String(dir), "cache"));
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(!isLinux)("bun install works when a cache entry fits but <entry>/package.json does not", async () => {
+    using dir = tempDir("pm-cache-entry-just-fits", {
+      ...project,
+      "package.json": JSON.stringify({ dependencies: { bar: "file:bar.tgz" } }),
+      "bar.tgz": await Bun.file(join(import.meta.dir, "bar-0.0.2.tgz")).bytes(),
+    });
+    const length = MAX_PATH_BYTES - "/@T@sha512-0123456789abcdef0123456789abcdef@@@1\0".length;
+    let cacheDir = String(dir);
+    // Each name has to stay under NAME_MAX (255).
+    while (length - cacheDir.length > 255) cacheDir = join(cacheDir, Buffer.alloc(200, "d").toString());
+    cacheDir = join(cacheDir, Buffer.alloc(length - cacheDir.length - "/".length, "e").toString());
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "install"],
+      cwd: String(dir),
+      env: cacheEnv(String(dir), { BUN_INSTALL_CACHE_DIR: cacheDir }),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stderr).not.toContain("error:");
+    expect(stdout).toContain("+ bar@bar.tgz");
+    expect(await exists(join(String(dir), "node_modules", "bar", "package.json"))).toBeTrue();
     expect(exitCode).toBe(0);
   });
 
@@ -2763,7 +2840,7 @@ describe.concurrent.skipIf(isWindows)("global directories longer than the path b
     expectNameTooLong(await runGlobal(["pm", "bin", "-g"], "global directory", "BUN_INSTALL", value));
   });
 
-  // What has to fit the buffer is the normalized path, not the value as written.
+  // The normalized path has to fit in the buffer, not the value as written.
   test("a value that only fits the path buffer once normalized is used", async () => {
     const { dir, stdout, stderr, exitCode } = await runGlobal(
       ["pm", "bin", "-g"],
@@ -2776,6 +2853,256 @@ describe.concurrent.skipIf(isWindows)("global directories longer than the path b
     expect(stderr).toBe("");
     expect(stdout).toBe(join(dir, "bin") + "\n");
     expect(exitCode).toBe(0);
+  });
+});
+
+const envWithoutInstallDirs = {
+  ...env,
+  BUN_INSTALL: undefined,
+  BUN_INSTALL_BIN: undefined,
+  BUN_INSTALL_CACHE_DIR: undefined,
+  BUN_INSTALL_GLOBAL_DIR: undefined,
+  XDG_CACHE_HOME: undefined,
+  XDG_CONFIG_HOME: undefined,
+};
+
+describe.concurrent("global directories from the environment", () => {
+  const files = { "cwd/package.json": "{}", "home/.npmrc": "" };
+
+  async function pmGlobal(dir: string, subcommand: string, variables: NodeJS.Dict<string>) {
+    await using proc = spawn({
+      cmd: [bunExe(), "pm", subcommand, "-g"],
+      cwd: join(dir, "cwd"),
+      env: { ...envWithoutInstallDirs, [isWindows ? "USERPROFILE" : "HOME"]: join(dir, "home"), ...variables },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test.each([
+    ["bin", { BUN_INSTALL_BIN: "here" }, "home/.bun/install/global/here\n"],
+    ["bin", { BUN_INSTALL_BIN: "../bin", BUN_INSTALL_GLOBAL_DIR: "here/global" }, "cwd/here/bin\n"],
+    ["bin", { XDG_CACHE_HOME: "here" }, "home/.bun/bin\n"],
+    [
+      "cache",
+      { XDG_CACHE_HOME: "here", BUN_INSTALL_GLOBAL_DIR: "~/global", BUN_INSTALL_BIN: "~/bin" },
+      "home/global/here/.bun/install/cache",
+    ],
+    ["bin", { BUN_INSTALL: "" }, "home/.bun/bin\n"],
+    ["bin", { XDG_CACHE_HOME: "" }, "home/.bun/bin\n"],
+    ["bin", { BUN_INSTALL_BIN: "~\\here" }, "home/here\n"],
+    ["bin", { BUN_INSTALL: "~\\a\\b" }, "home/a/b/bin\n"],
+    ["bin", { BUN_INSTALL: "~/a\\b" }, "home/a/b/bin\n"],
+    ["cache", { BUN_INSTALL_CACHE_DIR: "~\\here" }, "home/here"],
+    ["cache", { BUN_INSTALL_CACHE_DIR: "~/a\\b" }, "home/a/b"],
+    ["bin", { BUN_INSTALL_BIN: "~/a\\b" }, isWindows ? "home/a/b\n" : "home/a\\b\n"],
+    ["bin", { BUN_INSTALL_GLOBAL_DIR: "~\\here" }, "home/.bun/bin\n"],
+  ])("bun pm %s -g with %j", async (subcommand, variables, expected) => {
+    using dir = tempDir("pm-bin-global-relative", files);
+    const { stdout, stderr, exitCode } = await pmGlobal(String(dir), subcommand, variables);
+
+    expect({ stdout, stderr }).toEqual({ stdout: `${dir}/${expected}`.replaceAll("/", sep), stderr: "" });
+    expect(await readdirSorted(String(dir))).toEqual(["cwd", "home"]);
+    expect(exitCode).toBe(0);
+  });
+
+  describe.each(["BUN_INSTALL_BIN", "BUN_INSTALL_GLOBAL_DIR"])("%s", variable => {
+    // Windows removes `link/..` before it follows the link.
+    test.skipIf(isWindows).each(["absolute", "relative"])("follows a symlink before .. (%s)", async kind => {
+      using dir = tempDir("pm-bin-global-link", { ...files, "real/dir/.keep": "" });
+      symlinkSync("real/dir", join(String(dir), "link"));
+      const { stderr, exitCode } = await pmGlobal(String(dir), "bin", {
+        BUN_INSTALL_GLOBAL_DIR: join(String(dir), "cwd"),
+        [variable]: `${kind === "absolute" ? dir : ".."}/link/../here`,
+      });
+
+      expect(stderr).toBe("");
+      expect(await readdirSorted(join(String(dir), "real"))).toEqual(["dir", "here"]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test.each(["~", "absolute"])("cache rm refuses to delete a BUN_INSTALL with a backslash (%s)", async kind => {
+    const folder = kind === "~" ? "home/to/ols" : "home/to\\ols";
+    using side = tempDir("pm-bun-install-backslashes", { ...sideFiles, ...projectFiles, [`${folder}/bin/bun`]: "" });
+    const bunInstall = join(String(side), folder);
+    const value = kind === "~" ? "~/to\\ols" : bunInstall;
+    const spawnEnv = cacheEnv(String(side), { BUN_INSTALL: value, BUN_INSTALL_CACHE_DIR: value });
+
+    expect(await pmCache(["rm"], join(String(side), "proj"), spawnEnv)).toEqual(refused(bunInstall, "$BUN_INSTALL"));
+    expect(await readdirSorted(bunInstall)).toEqual(["bin"]);
+  });
+
+  test("cache rm refuses to delete tools when BUN_INSTALL is tools\\bun", async () => {
+    using side = tempDir("pm-bun-install-older", { ...sideFiles, ...projectFiles, "tools/bun/bin/bun": "" });
+    const tools = join(String(side), "tools");
+    const spawnEnv = cacheEnv(String(side), { BUN_INSTALL: tools + "\\bun", BUN_INSTALL_CACHE_DIR: tools });
+
+    expect(await pmCache(["rm"], join(String(side), "proj"), spawnEnv)).toEqual(refused(tools, "$BUN_INSTALL"));
+    expect(await readdirSorted(tools)).toEqual(["bun"]);
+  });
+
+  test.each([
+    [[], { BUN_INSTALL_CACHE_DIR: "..\\cache" }],
+    [["--cache-dir=..\\cache"], {}],
+  ])("a relative cache directory with a backslash leads out of the project: %j %j", async (args, variables) => {
+    using side = tempDir("pm-cache-dir-backslash", { ...sideFiles, ...projectFiles });
+    const spawnEnv = cacheEnv(String(side), variables);
+
+    expect(await pmCache(args, join(String(side), "proj"), spawnEnv)).toEqual({
+      stdout: join(String(side), "cache"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("cache rm refuses to delete what a relative BUN_INSTALL with a backslash names", async () => {
+    using side = tempDir("pm-bun-install-relative", { ...sideFiles, ...projectFiles, "tools/bin/bun": "" });
+    const tools = join(String(side), "tools");
+    const spawnEnv = cacheEnv(String(side), { BUN_INSTALL: "..\\tools", BUN_INSTALL_CACHE_DIR: tools });
+
+    expect(await pmCache(["rm"], join(String(side), "proj"), spawnEnv)).toEqual(refused(tools, "$BUN_INSTALL"));
+    expect(await readdirSorted(tools)).toEqual(["bin"]);
+  });
+
+  test.skipIf(isWindows)("the global directory stays where it is when its name has a backslash", async () => {
+    using dir = tempDir("pm-global-stable", files);
+    const BUN_INSTALL = join(String(dir), "a\\b");
+    for (let run = 0; run < 2; run++) {
+      const result = await pmGlobal(String(dir), "cache", { BUN_INSTALL, BUN_INSTALL_BIN: join(BUN_INSTALL, "bin") });
+      expect(result).toEqual({ stdout: join(BUN_INSTALL, "install", "cache"), stderr: "", exitCode: 0 });
+    }
+    expect(await readdirSorted(String(dir))).toEqual(["a\\b", "cwd", "home"]);
+  });
+
+  test("the user's .bunfig.toml is found through a backslash", async () => {
+    using dir = tempDir("pm-xdg-backslash", { ...files, "xdg/.bunfig.toml": `install.globalBinDir = "~/here"` });
+    const { stdout, stderr, exitCode } = await pmGlobal(String(dir), "bin", { XDG_CONFIG_HOME: `${dir}\\xdg` });
+
+    expect({ stdout, stderr }).toEqual({ stdout: join(String(dir), "home", "here") + "\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["BUN_INSTALL", "here", expect.stringContaining("$BUN_INSTALL is not an absolute path"), 1],
+    ["XDG_CACHE_HOME", "here/.bun", "", 0],
+  ])("a relative %s does not let the project choose the global directory", async (variable, planted, error, code) => {
+    using dir = tempDir("pm-global-planted", {
+      ...files,
+      "cwd/package.json": JSON.stringify({ name: "documents" }),
+      [`cwd/${planted}/install/global/bunfig.toml`]: "does not parse",
+      [`cwd/${planted}/install/global/node_modules/documents/kept.txt`]: "",
+    });
+    const home = join(String(dir), "home");
+    const env = { ...envWithoutInstallDirs, [isWindows ? "USERPROFILE" : "HOME"]: home, [variable]: "here" };
+
+    for (const args of [["link"], ["pm", "bin", "-g"]]) {
+      const cwd = join(String(dir), "cwd");
+      await using proc = spawn({ cmd: [bunExe(), ...args], cwd, env, stdout: "ignore", stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: error, exitCode: code });
+    }
+    expect(await readdirSorted(home)).toEqual(code === 0 ? [".bun", ".npmrc"] : [".npmrc"]);
+    expect(await readdirSorted(join(String(dir), "cwd", planted, "install/global/node_modules/documents"))).toEqual([
+      "kept.txt",
+    ]);
+  });
+
+  test.skipIf(isWindows)("--config finds a name with a backslash in the home directory", async () => {
+    using side = tempDir("pm-config-home", {
+      ...sideFiles,
+      ...projectFiles,
+      "home/a\\b.toml": `install.cache = "~/from-config"`,
+    });
+    const spawnEnv = cacheEnv(String(side), { BUN_INSTALL: undefined, BUN_INSTALL_CACHE_DIR: undefined });
+
+    expect(await pmCache(["--config=~/a\\b.toml"], join(String(side), "proj"), spawnEnv)).toEqual({
+      stdout: join(String(side), "home", "from-config"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+describe.concurrent.skipIf(isWindows)("HOME contains a backslash", () => {
+  function backslashHome() {
+    const dir = tempDir("pm-home-backslash", {
+      "DOMAIN\\user": {
+        "lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0", bin: { lib: "bin\\cli.sh" } }),
+        "lib/bin/cli.sh": "#!/bin/sh\n",
+        "tool/package.json": JSON.stringify({ name: "tool", version: "1.0.0", bin: "cli.js" }),
+        "tool/cli.js": `#!/usr/bin/env node\nconsole.log(require("./version.js"));`,
+        "tool/version.js": `module.exports = __filename;`,
+        "lib/src/.keep": "",
+        "app/package.json": JSON.stringify({ name: "app" }),
+      },
+    });
+    const HOME = join(String(dir), "DOMAIN\\user");
+    return {
+      HOME,
+      async run(cwd: string, ...args: string[]) {
+        await using proc = spawn({
+          cmd: [bunExe(), ...args],
+          cwd: join(HOME, cwd),
+          env: { ...envWithoutInstallDirs, HOME, SHELL: "/bin/bash" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        // Nothing is written to `DOMAIN/user`.
+        expect(readdirSync(String(dir))).toEqual(["DOMAIN\\user"]);
+        return { stdout: stdout.replaceAll(HOME, "~"), stderr, exitCode };
+      },
+      [Symbol.dispose]: () => dir[Symbol.dispose](),
+    };
+  }
+
+  test.each([
+    ["pm bin", "~/lib/node_modules/.bin\n"],
+    ["pm bin -g", "~/.bun/bin\n"],
+    ["pm cache", "~/.bun/install/cache"],
+    ["pm pkg get name", '"lib"\n'],
+    ["pm pkg fix", ""],
+    ["pm version patch", "v1.0.1\n"],
+    ["pm pack --quiet --destination out", "~/lib/src/out/lib-1.0.0.tgz\n"],
+    ["pm pack --quiet --filename out.tgz", "~/lib/src/out.tgz\n"],
+  ])("bun %s", async (command, stdout) => {
+    using home = backslashHome();
+    expect(await home.run("lib/src", ...command.split(" "))).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("bun add -g", async () => {
+    using home = backslashHome();
+    const bin = join(home.HOME, ".bun", "bin");
+
+    const { stderr, exitCode } = await home.run("app", "add", "-g", "../tool");
+    expect(stderr).toEndWith(`export PATH="${bin.replaceAll("\\", "\\\\")}:$PATH"\n`);
+    expect(exitCode).toBe(0);
+
+    expect(await home.run("app", "--bun", join(bin, "tool"))).toEqual({
+      stdout: "~/.bun/install/global/node_modules/tool/version.js\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("bun link and bun unlink", async () => {
+    using home = backslashHome();
+    const global = join(home.HOME, ".bun", "install", "global", "node_modules");
+
+    expect(await home.run("lib", "link")).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(readdirSync(global)).toEqual(["lib"]);
+    expect(readdirSync(join(home.HOME, ".bun", "bin"))).toEqual(["lib"]);
+
+    expect(await home.run("app", "link", "lib")).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await exists(join(home.HOME, "app", "node_modules", "lib", "package.json"))).toBeTrue();
+    expect(await exists(join(home.HOME, "app", "node_modules", ".bin", "lib"))).toBeTrue();
+
+    expect(await home.run("lib", "unlink")).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(readdirSync(global)).toEqual([]);
+    expect(readdirSync(join(home.HOME, ".bun", "bin"))).toEqual([]);
   });
 });
 
@@ -3086,7 +3413,7 @@ describe.concurrent("without a package.json", () => {
     });
   });
 
-  test("bun pm ls -g leaves out a global package that is gone from disk", async () => {
+  test("bun pm ls -g skips a global package that's missing on disk", async () => {
     using project = fresh("pm-ls-global-deleted");
     expect(await project.run("add", "-g", join(project.root, "pkg"))).toMatchObject({ exitCode: 0 });
     await rm(join(project.globalDir, "node_modules", "pkg"), { recursive: true });

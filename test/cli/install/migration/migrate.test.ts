@@ -2191,53 +2191,56 @@ describe("package-lock.json migration fixes", () => {
     },
   );
 
-  test.concurrent("bun install resolves the required peers of the project that package-lock.json lacks", async () => {
-    // what `npm install --legacy-peer-deps` writes
-    using registry = localRegistry();
-    const root = {
-      name: "unlocked-peers",
-      dependencies: { "no-deps": "1.0.0" },
-      peerDependencies: { "a-dep": "1.0.1" },
-    };
-    const ui = { name: "ui", version: "1.0.0", peerDependencies: { "what-bin": "1.0.0" } };
-    using dir = synthetic(
-      "npm-migrate-unlocked-peers",
-      {
-        "package.json": JSON.stringify({ ...root, workspaces: ["ui"] }),
-        "ui/package.json": JSON.stringify(ui),
-        "package-lock.json": npmLock("unlocked-peers", {
-          "": { ...root, workspaces: ["ui"] },
-          "node_modules/no-deps": {
-            version: "1.0.0",
-            resolved: registry.tarball("no-deps", "1.0.0"),
-            integrity: registry.integrity("no-deps", "1.0.0"),
-          },
-          "node_modules/ui": { resolved: "ui", link: true },
-          ui,
-        }),
-      },
-      registry.url,
-    );
+  test.concurrent(
+    "bun install resolves the project's required peers that are missing from package-lock.json",
+    async () => {
+      // what `npm install --legacy-peer-deps` writes
+      using registry = localRegistry();
+      const root = {
+        name: "unlocked-peers",
+        dependencies: { "no-deps": "1.0.0" },
+        peerDependencies: { "a-dep": "1.0.1" },
+      };
+      const ui = { name: "ui", version: "1.0.0", peerDependencies: { "what-bin": "1.0.0" } };
+      using dir = synthetic(
+        "npm-migrate-unlocked-peers",
+        {
+          "package.json": JSON.stringify({ ...root, workspaces: ["ui"] }),
+          "ui/package.json": JSON.stringify(ui),
+          "package-lock.json": npmLock("unlocked-peers", {
+            "": { ...root, workspaces: ["ui"] },
+            "node_modules/no-deps": {
+              version: "1.0.0",
+              resolved: registry.tarball("no-deps", "1.0.0"),
+              integrity: registry.integrity("no-deps", "1.0.0"),
+            },
+            "node_modules/ui": { resolved: "ui", link: true },
+            ui,
+          }),
+        },
+        registry.url,
+      );
 
-    // a frozen install takes package-lock.json as it is
-    const frozenMigration = await run(dir, "install", "--frozen-lockfile");
-    expect(frozenMigration.stderr).not.toContain("error:");
-    expect(frozenMigration.exitCode).toBe(0);
-    expect(fs.existsSync(join(String(dir), "bun.lock"))).toBe(false);
+      // a frozen install takes package-lock.json as it is
+      const frozenMigration = await run(dir, "install", "--frozen-lockfile");
+      expect(frozenMigration.stderr).not.toContain("error:");
+      expect(frozenMigration.exitCode).toBe(0);
+      expect(fs.existsSync(join(String(dir), "bun.lock"))).toBe(false);
 
-    const install = await run(dir, "install");
-    expect(install.stderr).toContain("migrated lockfile from package-lock.json");
-    expect(install.exitCode).toBe(0);
-    const { lock } = await readLock(dir);
-    expect(lock.workspaces).toStrictEqual({ "": root, ui });
-    expect(firstsOf(lock.packages)).toStrictEqual([
-      "a-dep@1.0.1",
-      "no-deps@1.0.0",
-      "ui@workspace:ui",
-      "what-bin@1.0.0",
-    ]);
-    await frozen(dir);
-  });
+      const install = await run(dir, "install");
+      expect(install.stderr).toContain("migrated lockfile from package-lock.json");
+      expect(install.exitCode).toBe(0);
+      const { lock } = await readLock(dir);
+      expect(lock.workspaces).toStrictEqual({ "": root, ui });
+      expect(firstsOf(lock.packages)).toStrictEqual([
+        "a-dep@1.0.1",
+        "no-deps@1.0.0",
+        "ui@workspace:ui",
+        "what-bin@1.0.0",
+      ]);
+      await frozen(dir);
+    },
+  );
 
   test.concurrent("workspace listed in the lockfile but deleted from disk is skipped", async () => {
     const src = join(ARBORIST, "workspaces-simple-virtual");
@@ -2292,6 +2295,53 @@ describe("package-lock.json migration fixes", () => {
     expect(lock.workspaces.ws.dependencies).toStrictEqual({ arg: "4.1.2" });
     await frozen(dir);
   });
+
+  test.concurrent.each([
+    ["2.0.0", "no-deps@2.0.0"],
+    ["npm:a-dep@1.0.1", "a-dep@1.0.1"],
+    ["file:./fork", "no-deps@file:fork"],
+  ])(
+    "a $ref override of a dependency that is newer than the lockfile, and longer in a member: %s",
+    async (spec, id) => {
+      using registry = localRegistry();
+      const locked = (name: string) => ({
+        version: "1.0.0",
+        resolved: registry.tarball(name, "1.0.0"),
+        integrity: registry.integrity(name, "1.0.0"),
+      });
+      const root = { name: "root", workspaces: ["a"], dependencies: { "one-fixed-dep": "1.0.0" } };
+      const a = { name: "a", version: "1.0.0" };
+      using dir = synthetic(
+        "npm-migrate-ref-without-row",
+        {
+          "package.json": JSON.stringify({
+            ...root,
+            devDependencies: { "no-deps": spec },
+            overrides: { "no-deps": "$no-deps" },
+          }),
+          "a/package.json": JSON.stringify({ ...a, dependencies: { "no-deps": ">=1.0.0 <2.0.0 || >=3.0.0" } }),
+          "fork/package.json": JSON.stringify({ name: "no-deps", version: "9.0.0" }),
+          "package-lock.json": npmLock("root", {
+            "": root,
+            a,
+            "node_modules/a": { resolved: "a", link: true },
+            "node_modules/no-deps": locked("no-deps"),
+            "node_modules/one-fixed-dep": { ...locked("one-fixed-dep"), dependencies: { "no-deps": "1.0.0" } },
+          }),
+        },
+        registry.url,
+      );
+
+      const { stderr, exitCode } = await run(dir, "install", "--lockfile-only");
+      expect(stderr).toContain("migrated lockfile from package-lock.json");
+      const { lock } = await readLock(dir);
+      expect(lock.overrides).toStrictEqual({ "no-deps": spec });
+      const copies = Object.keys(lock.packages).filter(key => key.endsWith("no-deps"));
+      expect([...new Set(copies.map(key => lock.packages[key][0]))]).toStrictEqual([id]);
+      expect(exitCode).toBe(0);
+      await frozen(dir);
+    },
+  );
 
   test.concurrent("nested and version-scoped overrides migrate into a lockfileVersion 3 bun.lock", async () => {
     using dir = overridesFixture({ overrides: { "arg@4": "4.1.3", ws: { arg: "4.1.3" } } });
@@ -2850,7 +2900,7 @@ describe("package-lock.json migration fixes", () => {
       expect(install.stderr).toContain("migrated lockfile from package-lock.json");
       expect(install.stderr).toContain(skipped("d"));
       expect(install.stderr).toContain(skipped("v"));
-      // `e` goes with the `d` that declares it
+      // `e` is removed together with the `d` that declares it.
       expect(install.stderr).not.toContain(" unused package-lock.json entr");
       expect(install.stderr).not.toContain("error");
       expect(await Bun.file(join(dir, "node_modules", "d", "index.js")).text()).toBe("module.exports = 'd';");

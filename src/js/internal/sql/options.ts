@@ -12,11 +12,20 @@ type AnyOptions = Bun.SQL.__internal.AnyOptions;
 type TLSOptions = Bun.SQL.TLSOptions;
 
 const ObjectDefineProperty = Object.defineProperty;
+const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ObjectHasOwn = Object.hasOwn;
+const ObjectPrototype = Object.prototype;
 const kInspectCustom = Symbol.for("nodejs.util.inspect.custom");
 const env = Bun.env;
 
+/** `Bun.env` inherits from `Object.prototype`, and what is there is no variable. */
+function envVar(name: string): string | undefined {
+  return ObjectHasOwn(env, name) ? env[name] : undefined;
+}
+
 const SQLITE_MEMORY = ":memory:";
+const REDACTED = "[REDACTED]";
+const SCHEME = /^[a-z][a-z0-9+.-]*$/i;
 const SUPPORTED_ADAPTERS = `"postgres", "sqlite", "mysql", "mariadb"`;
 
 function decodeIfValid(value: string | null | undefined): string | null {
@@ -133,18 +142,24 @@ type PassedOver = [url: string, requireTLS: boolean];
 function urlFromEnvironment(
   adapter: Adapter | null,
   server: boolean,
-): [url: string | null, adapter: Adapter | null, requireTLS: boolean, passedOver: PassedOver | null] {
+): [url: string | null, adapter: Adapter | null, requireTLS: boolean, passedOver: PassedOver | null, whyNone?: string] {
   // also from the name of an SQLite URL that counts as not set
   let requireTLS = false;
   let passedOver: PassedOver | null = null;
+  let empty: string | undefined, unset: string | undefined;
   for (const row of ENVIRONMENT_URLS) {
     const implied = row[0];
     if (implied && (adapter ? implied !== adapter : server && implied === "sqlite")) continue;
 
     for (let i = 1; i < row.length; i++) {
       const name = row[i] as string;
-      const url = env[name];
-      if (!url) continue;
+      const url = envVar(name);
+      if (!url) {
+        if (server) continue;
+        if (url === "") empty ??= name;
+        else if (i === 1) unset ??= name;
+        continue;
+      }
 
       const tls = name.startsWith("TLS_");
       const named = adapterFromScheme(schemeOf(url));
@@ -163,7 +178,7 @@ function urlFromEnvironment(
       return [url, named === "sqlite" ? named : implied, requireTLS || tls, passedOver];
     }
   }
-  return [null, null, requireTLS, passedOver];
+  return [null, null, requireTLS, passedOver, empty ? empty + " is empty" : unset && unset + " is not set"];
 }
 
 function hasServerOption(options: AnyOptions): boolean {
@@ -220,13 +235,26 @@ const SERVER_OPTIONS = [
   "onclose",
 ];
 
+/** What somebody put on `Object.prototype` is not the caller's. What the caller's own prototypes have is. */
+function isFromObjectPrototype(object: object | null, name: string): boolean {
+  if (!ObjectHasOwn(ObjectPrototype, name)) return false;
+  while (object && object !== ObjectPrototype && !ObjectHasOwn(object, name)) object = ObjectGetPrototypeOf(object);
+  return !object || object === ObjectPrototype;
+}
+
 /** `options` has the own keys of `source` already. Every key is read once: a getter is the caller's code. */
 function readInherited(options: AnyOptions, source: AnyOptions, names: string[]) {
   for (const name of names) {
-    if (ObjectHasOwn(options, name)) continue;
+    if (ObjectHasOwn(options, name) || isFromObjectPrototype(source, name)) continue;
     const value = source[name];
     if (value !== undefined) options[name] = value;
   }
+}
+
+/** The code below checks `instanceof URL`, so a foreign URL (e.g. jsdom's) is turned into its href string. */
+function textOfForeignURL<T>(value: T): T | string {
+  if (typeof value !== "object" || value === null || value instanceof URL) return value;
+  return require("internal/url").isURL(value) ? value.href : value;
 }
 
 function resolveTarget(
@@ -238,14 +266,17 @@ function resolveTarget(
   target: string | URL | null,
   requireTLS: boolean,
   passedOver: PassedOver | null,
+  whyNoTarget: string | undefined,
 ] {
   let target: string | URL | null = null;
+  // An options object can have its own `href` and `protocol`. A URL inherits them as accessors.
+  if (typeof first === "object" && first && !ObjectHasOwn(first, "href")) first = textOfForeignURL(first);
   if (typeof first === "string" || first instanceof URL) {
     target = first;
     first = undefined;
   }
   const readsEnvironment = target === null;
-  const options: AnyOptions = { ...first, ...second };
+  const options = { __proto__: null, ...first, ...second } as unknown as AnyOptions;
   // An options object that stands alone behind a URL, or behind nothing, also gives what it inherits.
   const inherits = first ? null : second;
   if (inherits) readInherited(options, inherits, TARGET_OPTIONS);
@@ -256,7 +287,7 @@ function resolveTarget(
   }
 
   const filename = !adapterOption || adapterOption === "sqlite" ? options.filename : undefined;
-  target = filename || options.url || target || null;
+  target = textOfForeignURL(filename || options.url || target || null);
 
   // What the arguments say themselves: `adapter`, then the scheme. A `filename` without one is a file,
   // unless it stands next to what only a server has.
@@ -279,11 +310,12 @@ function resolveTarget(
   // the name of its variable still counts: for the adapter, and TLS_ for the SSL mode.
   let requireTLS = false;
   let passedOver: PassedOver | null = null;
+  let whyNoTarget: string | undefined = "the URL is empty";
   if (readsEnvironment) {
     const namesServer =
       adapter !== "sqlite" && !!(target || options.hostname || options.host || options.path || options.socket);
     let url: string | null, implied: Adapter | null;
-    [url, implied, requireTLS, passedOver] = urlFromEnvironment(adapterOption, namesServer);
+    [url, implied, requireTLS, passedOver, whyNoTarget] = urlFromEnvironment(adapterOption, namesServer);
     target ||= url;
     // A URL that is in use speaks for its server itself.
     if (target) passedOver = null;
@@ -298,11 +330,13 @@ function resolveTarget(
         ? "postgres"
         : adapterFromScheme(scheme);
     if (!adapter) {
-      throw new Error(`Unsupported protocol: ${scheme}. Supported adapters: ${SUPPORTED_ADAPTERS}`);
+      // Without a scheme, what is in front of a `://` further back can be anything.
+      const named = SCHEME.test(scheme) ? scheme : REDACTED;
+      throw new Error(`Unsupported protocol: ${named}. Supported adapters: ${SUPPORTED_ADAPTERS}`);
     }
   }
 
-  return [adapter, options, target, requireTLS, passedOver];
+  return [adapter, options, target, requireTLS, passedOver, whyNoTarget];
 }
 
 function refuseRequiredChannelBinding(adapter: Adapter, channelBinding: unknown) {
@@ -375,9 +409,18 @@ function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): B
   const safeIntegers = options.safeIntegers ?? options.bigint;
   if (safeIntegers !== undefined) sqliteOptions.safeIntegers = safeIntegers;
 
-  if (sqliteOptions.transform != null) sqliteOptions.transform = parseTransform(sqliteOptions.transform);
+  const transform = options.transform;
+  if (transform != null) sqliteOptions.transform = parseTransform(transform);
 
   return sqliteOptions;
+}
+
+/** What an error may say of a connection URL that cannot be parsed: anything behind the scheme can be a password. */
+function withoutSecrets(value: string): string {
+  const start = value.indexOf("://") + 3;
+  // The `://` is further back, and anything can be in front of it.
+  if (!SCHEME.test(value.slice(0, start - 3))) return REDACTED;
+  return value.slice(0, start) + (value.startsWith(SQLITE_MEMORY, start) ? SQLITE_MEMORY : REDACTED);
 }
 
 function parseServerUrl(
@@ -392,7 +435,7 @@ function parseServerUrl(
     const value = target.includes("://") ? target : `${adapter}://${target}`;
     try {
       url = new URL(value);
-    } catch (e) {
+    } catch {
       // `new URL()` refuses credentials or a port without a host. libpq takes the host from elsewhere.
       const start = value.indexOf("://") + 3;
       let end = start;
@@ -403,13 +446,18 @@ function parseServerUrl(
         if (withHost) return [withHost, ""];
       }
 
+      // The error of `new URL()` has the whole string.
+      const input = withoutSecrets(value);
       if (adapterOption && value.includes("sqlite")) {
         throw new Error(
-          `Invalid URL '${value}' for ${adapterOption}. Did you mean to specify \`{ adapter: "sqlite" }\`?`,
-          { cause: e },
+          `Invalid URL '${input}' for ${adapterOption}. Did you mean to specify \`{ adapter: "sqlite" }\`?`,
         );
       }
-      throw e;
+      // The error of `new URL()` in all but `input`. The intrinsic for this code has `code` on a prototype of its own.
+      const error = new TypeError("Invalid URL");
+      $putByValDirect(error, "code", "ERR_INVALID_URL");
+      $putByValDirect(error, "input", input);
+      throw error;
     }
   }
 
@@ -491,14 +539,14 @@ function isLibpqClientKeyword(key: string, value: string): boolean {
 function setStartupParameter(parameters: Record<string, string>, name: string, key: string, raw: unknown) {
   const value = `${raw}`;
   if (key.includes("\0") || value.includes("\0")) {
-    throw $ERR_INVALID_ARG_VALUE(name, raw, "must not contain null bytes");
+    throw $ERR_INVALID_ARG_VALUE(name, REDACTED, "must not contain null bytes");
   }
   parameters[key] = value;
 }
 
 function readUrlQuery(url: URL, isPostgres: boolean, parameters: Record<string, string>): UrlQuery {
   const query: UrlQuery = { __proto__: null };
-  const queryObject = url.searchParams.toJSON();
+  const queryObject = { __proto__: null, ...url.searchParams.toJSON() };
   for (const key in queryObject) {
     const value = `${queryObject[key]}`;
     const lowerKey = key.toLowerCase();
@@ -519,7 +567,7 @@ function readUrlQuery(url: URL, isPostgres: boolean, parameters: Record<string, 
       if (value) query[option] ||= value;
     } else if (isPostgres && (option = LIBPQ_TLS_OPTIONS[lowerKey])) {
       if (!value) continue;
-      const tls = $isObject(query.tls) ? query.tls : (query.tls = {});
+      const tls = $isObject(query.tls) ? query.tls : (query.tls = { __proto__: null } as unknown as TLSOptions);
       if (lowerKey === "sslrootcert" && value === "system") tls.rejectUnauthorized = true;
       else tls[option] = value;
     } else if (!isPostgres || !isLibpqClientKeyword(lowerKey, value)) {
@@ -532,7 +580,8 @@ function readUrlQuery(url: URL, isPostgres: boolean, parameters: Record<string, 
 const NO_QUERY: UrlQuery = { __proto__: null };
 
 function envOf(prefix: string, name: string): string | undefined {
-  return env[`${prefix}_${name}`] || env[prefix + name];
+  const value = envVar(`${prefix}_${name}`);
+  return value || (envVar(prefix + name) ?? value);
 }
 
 function isDirectory(path: string): boolean {
@@ -581,11 +630,11 @@ function parseTransform(transform: any): import("./shared").Transform {
 
 function inspectOptions(this: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions) {
   const copy = { ...this };
-  if (copy.password) copy.password = "[REDACTED]";
+  if (copy.password) copy.password = REDACTED;
   if ($isObject(copy.tls)) {
     const tls = { ...(copy.tls as TLSOptions) };
-    if (tls.key) tls.key = "[REDACTED]";
-    if (tls.passphrase) tls.passphrase = "[REDACTED]";
+    if (tls.key) tls.key = REDACTED;
+    if (tls.passphrase) tls.passphrase = REDACTED;
     copy.tls = tls;
   }
   return copy;
@@ -603,7 +652,7 @@ function parseOptions(
   stringOrUrlOrOptions: Bun.SQL.Options | string | URL | undefined,
   definitelyOptionsButMaybeEmpty: Bun.SQL.Options,
 ): Bun.SQL.__internal.DefinedOptions {
-  const [adapter, options, target, requireTLS, passedOver] = resolveTarget(
+  const [adapter, options, target, requireTLS, passedOver, whyNoTarget] = resolveTarget(
     stringOrUrlOrOptions,
     definitelyOptionsButMaybeEmpty,
   );
@@ -619,7 +668,8 @@ function parseOptions(
 
   const parameters = { __proto__: null } as unknown as Record<string, string>;
   if (isPostgres) {
-    const { PGAPPNAME, PGOPTIONS } = env;
+    const PGAPPNAME = envVar("PGAPPNAME");
+    const PGOPTIONS = envVar("PGOPTIONS");
     if (PGAPPNAME) parameters.application_name = PGAPPNAME;
     if (PGOPTIONS) parameters.options = PGOPTIONS;
   }
@@ -638,6 +688,7 @@ function parseOptions(
   const connection = options.connection;
   if (connection && $isObject(connection)) {
     for (const key in connection) {
+      if (isFromObjectPrototype(connection, key)) continue;
       if (connection[key] !== undefined) {
         setStartupParameter(parameters, `options.connection.${key}`, key, connection[key]);
       }
@@ -651,8 +702,8 @@ function parseOptions(
   // Every field: option, deprecated alias, URL query, URL, environment, default.
   // Except the database, whose variable is above the URL.
 
-  let hostname =
-    options.hostname || options.host || query.hostname || urlHostname || envOf(prefix, "HOST") || "localhost";
+  const namedHost = options.hostname || options.host || query.hostname || urlHostname || envOf(prefix, "HOST");
+  let hostname: string = namedHost || "localhost";
 
   const port = Number(options.port || query.port || url?.port || envOf(prefix, "PORT") || (isPostgres ? 5432 : 3306));
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
@@ -664,10 +715,10 @@ function parseOptions(
     options.user ||
     query.username ||
     decodeIfValid(url?.username) ||
-    (isPostgres && env.PGUSERNAME) ||
+    (isPostgres && envVar("PGUSERNAME")) ||
     envOf(prefix, "USER") ||
-    env.USER ||
-    env.USERNAME ||
+    envVar("USER") ||
+    envVar("USERNAME") ||
     (isPostgres ? "postgres" : "root");
 
   const password =
@@ -686,7 +737,7 @@ function parseOptions(
     (!isUnixUrl && decodeIfValid(urlPathname.slice(1))) ||
     (isPostgres ? username : adapter === "mysql" ? "mysql" : "");
 
-  let path =
+  let path: string =
     options.path ||
     (typeof options.socket === "string" && options.socket) ||
     query.path ||
@@ -714,7 +765,7 @@ function parseOptions(
       options.connectTimeout ??
       options.connect_timeout ??
       query.connectionTimeout ??
-      ((isPostgres && env.PGCONNECT_TIMEOUT) || undefined),
+      ((isPostgres && envVar("PGCONNECT_TIMEOUT")) || undefined),
   );
   const maxLifetime = secondsToMilliseconds(
     "options.max_lifetime",
@@ -733,7 +784,7 @@ function parseOptions(
 
   const channelBinding = (options.channelBinding ||
     query.channelBinding ||
-    (isPostgres && env.PGCHANNELBINDING) ||
+    (isPostgres && envVar("PGCHANNELBINDING")) ||
     "disable") as Bun.SQL.__internal.ChannelBinding;
   if (channelBinding !== "disable" && channelBinding !== "prefer" && channelBinding !== "require") {
     throw $ERR_INVALID_ARG_VALUE("channelBinding", channelBinding, "must be one of: disable, prefer, require");
@@ -874,11 +925,31 @@ function parseOptions(
 
   if (path) {
     ret.path = path;
+  } else if (!namedHost && target === null) {
+    let why = whyNoTarget;
+    if (namedHost === "") why = `${prefix}${envVar(prefix + "HOST") === "" ? "" : "_"}HOST is empty`;
+    if (options.hostname === "" || options.host === "") why = "the host name is empty";
+    if (options.url === "") why = "the URL is empty";
+    whyLocalhost.set(ret, why);
   }
 
   return ret;
 }
 
+/** For the options in which nothing names a server. */
+const whyLocalhost = new WeakMap<object, string | undefined>();
+
+function describeAddress(options: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions): string {
+  const path = $getByIdDirect(options, "path");
+  if (path) return path;
+  const hostname = options.hostname!;
+  // A URL or credentials in the place of a host name.
+  const shown = /[@/=]|%40/.test(hostname) ? REDACTED : hostname;
+  const why = whyLocalhost.get(options);
+  return `${shown}:${options.port}${why ? ` (${why})` : ""}`;
+}
+
 export default {
   parseOptions,
+  describeAddress,
 };

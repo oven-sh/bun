@@ -1,9 +1,19 @@
 import "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
 import Module, { _nodeModulePaths, builtinModules, createRequire, isBuiltin, wrap } from "module";
 import path from "path";
+import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
+
+const storesFixture = path.join(
+  import.meta.dir,
+  "..",
+  "..",
+  "bun",
+  "jsc",
+  "stores-that-end-in-a-definition-fixture.js",
+);
 
 describe.concurrent("node-module-module", () => {
   test("builtinModules exists", () => {
@@ -37,6 +47,30 @@ describe.concurrent("node-module-module", () => {
 
   test("module.globalPaths exists", () => {
     expect(Array.isArray(require("module").globalPaths)).toBe(true);
+  });
+
+  test("Object.entries(Module) passes exception check validation", async () => {
+    // jest-runtime copies Module's statics this way. Release builds ignore the option, so they only check that
+    // the copy is complete.
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const Module = require("node:module");
+         const copy = Object.fromEntries(Object.entries(Module));
+         const missing = Object.keys(Module).filter(key => !(key in copy));
+         console.log(JSON.stringify({ missing, builtinModules: copy.builtinModules.length, globalPaths: Array.isArray(copy.globalPaths) }));`,
+      ],
+      env: { ...bunEnv, BUN_JSC_validateExceptionChecks: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ missing: [], builtinModules: 76, globalPaths: true }),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("Module._findPath propagates an error thrown by an onResolve plugin", async () => {
@@ -113,6 +147,22 @@ describe.concurrent("node-module-module", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stdout + stderr).toContain("1 pass");
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows)("module.enableCompileCache keeps a backslash in the directory name", async () => {
+    using dir = tempDir("compile-cache-backslash", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `console.log(require("node:module").enableCompileCache("c\\\\d").directory)`],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(path.basename(stdout.trim())).toBe("c\\d");
+    expect(fs.readdirSync(String(dir))).toEqual(["c\\d"]);
     expect(exitCode).toBe(0);
   });
 
@@ -467,11 +517,90 @@ console.log("survived", require("./late.js"));`,
     expect(Module._resolveFilename("fs", null, false, { paths: null })).toBe("fs");
   });
 
+  // Hitting the real limit needs 5 GB, so the child runs with a 64 KiB synthetic allocation limit (2730 entries).
+  test("options.paths with too many entries for the native list throws a RangeError", async () => {
+    const LIMIT_BYTES = 64 * 1024;
+    const MAX_PATHS = Math.floor(LIMIT_BYTES / 24);
+    using dir = tempDir("resolve-paths-limit", {
+      "lib/node_modules/limit-pkg/package.json": JSON.stringify({ name: "limit-pkg", main: "index.js" }),
+      "lib/node_modules/limit-pkg/index.js": "module.exports = 1;",
+      "main.cjs": `
+        const path = require("node:path");
+        const Module = require("node:module");
+        const resolvers = {
+          "require.resolve": paths => require.resolve("limit-pkg", { paths }),
+          "Module._resolveFilename": paths => Module._resolveFilename("limit-pkg", module, false, { paths }),
+        };
+        // Only the last entry contains the package, so resolving it proves the whole list reached the resolver.
+        const resolveWith = (resolve, count) => {
+          const paths = new Array(count).fill(path.join(__dirname, "missing"));
+          paths[count - 1] = path.join(__dirname, "lib");
+          try {
+            return path.relative(__dirname, resolve(paths));
+          } catch (e) {
+            return e.name + ": " + e.message;
+          }
+        };
+        const result = {};
+        for (const [name, resolve] of Object.entries(resolvers)) {
+          result[name] = { atLimit: resolveWith(resolve, ${MAX_PATHS}), onePast: resolveWith(resolve, ${MAX_PATHS + 1}) };
+        }
+        console.log(JSON.stringify(result));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), path.join(String(dir), "main.cjs")],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(LIMIT_BYTES) },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const resolved = path.join("lib", "node_modules", "limit-pkg", "index.js");
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout || "null")).toEqual({
+      "require.resolve": { atLimit: resolved, onePast: "RangeError: Out of memory" },
+      "Module._resolveFilename": { atLimit: resolved, onePast: "RangeError: Out of memory" },
+    });
+    expect(exitCode).toBe(0);
+  });
+
   test("createRequire trailing slash", () => {
     const req = createRequire(import.meta.dir + "/");
     expect(req.resolve("./node-module-module.test.js")).toBe(
       ospath(path.resolve(import.meta.dir, "./node-module-module.test.js")),
     );
+  });
+
+  // Runs in a child because a failure here crashes the process.
+  test("module APIs don't crash on paths longer than a path buffer", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const m = require("node:module");
+         const long = Buffer.alloc(100_000, "a").toString();
+         // createRequire() joins "noop.js" onto a directory path.
+         const req = m.createRequire("/" + Buffer.alloc(100_000, "d/").toString());
+         let code;
+         try { req.resolve("./x"); } catch (e) { code = e.code; }
+         console.log(JSON.stringify({
+           createRequire: code,
+           nodeModulePaths: m._nodeModulePaths("/" + long).map(p => p.length),
+           enableCompileCache: m.enableCompileCache(long).message,
+         }));`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    const root = path.resolve("/").length;
+    expect(JSON.parse(stdout)).toEqual({
+      createRequire: "MODULE_NOT_FOUND",
+      nodeModulePaths: [root + 100_000 + "/node_modules".length, root + "node_modules".length],
+      enableCompileCache: "Cannot create cache directory: path too long",
+    });
+    expect(exitCode).toBe(0);
   });
 
   test("createRequire trailing slash file url", () => {
@@ -517,6 +646,10 @@ console.log("survived", require("./late.js"));`,
     // dropped rather than producing an extra ".../<sep>/node_modules" entry.
     expect(_nodeModulePaths("/a/b/c/d/")).toEqual(_nodeModulePaths("/a/b/c/d"));
     expect(_nodeModulePaths(ospath("/a/b/c/d") + path.sep)).toEqual(_nodeModulePaths("/a/b/c/d"));
+  });
+
+  test.skipIf(isWindows)("_nodeModulePaths() keeps a backslash in a directory name", () => {
+    expect(_nodeModulePaths("/x\\y/z")).toEqual(["/x\\y/z/node_modules", "/x\\y/node_modules", "/node_modules"]);
   });
 
   test("_nodeModulePaths() is stable across process.chdir()", async () => {
@@ -587,6 +720,33 @@ console.log("survived", require("./late.js"));`,
     expect(growthMB).toBeLessThan(25);
     expect(exitCode).toBe(0);
   }, 20_000);
+
+  test("Module._stat truncates the path at the first null byte", async () => {
+    using dir = tempDir("module-stat-null-byte", { "file.js": "", "directory": { "x": "" } });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { _stat } = require("node:module");
+         const path = require("node:path");
+         const file = path.join(process.cwd(), "file.js");
+         const directory = path.join(process.cwd(), "directory");
+         console.log(JSON.stringify({
+           file: _stat(file + "\\0ignored"),
+           directory: _stat(directory + "\\0ignored"),
+           missing: _stat(path.join(process.cwd(), "missing\\0file.js")) < 0,
+         }));`,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    // node v26.3.0 prints the same line. It passes the path to uv_fs_stat as a C string.
+    expect(stdout).toBe('{"file":0,"directory":1,"missing":true}\n');
+    expect(exitCode).toBe(0);
+  });
 
   test("Module.wrap", () => {
     var mod = { exports: {} };
@@ -684,6 +844,46 @@ console.log("survived", require("./late.js"));`,
         thisIsModule: true,
       },
     ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("require() throws when an overridden _resolveFilename returns a path with a null byte", async () => {
+    using dir = tempDir("resolve-filename-null-byte", {
+      "x.js": `module.exports = "loaded:" + __filename;`,
+      "main.cjs": `
+        const path = require("node:path");
+        const { Module } = require("node:module");
+        const real = path.join(__dirname, "x.js");
+        Module._resolveFilename = () => real + "\\u0000IGNORED";
+        const out = {};
+        try {
+          out.require = "loaded " + require("anything");
+        } catch (e) {
+          out.require = e.code;
+          out.requireMessageMentionsNullBytes = e.message.includes("without null bytes");
+        }
+        // Node returns the override's value from require.resolve() unchanged.
+        try {
+          out.resolveKeepsNullByte = require.resolve("anything").endsWith("\\u0000IGNORED");
+        } catch (e) {
+          out.resolveKeepsNullByte = e.code;
+        }
+        console.log(JSON.stringify(out));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), path.join(String(dir), "main.cjs")],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    // Node v26.3.0 prints this exact object.
+    expect(JSON.parse(stdout)).toEqual({
+      require: "ERR_INVALID_ARG_VALUE",
+      requireMessageMentionsNullBytes: true,
+      resolveKeepsNullByte: true,
+    });
     expect(exitCode).toBe(0);
   });
 
@@ -898,6 +1098,163 @@ console.log("survived", require("./late.js"));`,
     expect(await proc.exited).toBe(0);
   });
 
+  // Module.prototype.require is a data property to a script, and native code keeps the function that require() calls.
+  // Each store of the fixture ends in a definition of the value on Module.prototype, and that definition has to reach
+  // the native side. "Object.defineProperty that repeats the attributes" is what wrap() of shimmer does.
+  test("Module.prototype.require: every store that ends in a definition installs the function", async () => {
+    using dir = tempDir("module-prototype-require-stores", {
+      "dep.cjs": `module.exports = "dep";`,
+      "main.cjs": `
+        const stores = require(${JSON.stringify(storesFixture)});
+        const Module = require("node:module");
+        const original = Module.prototype.require;
+        const results = {};
+        for (const [what, store] of Object.entries(stores)) {
+          const seen = [];
+          const hook = who =>
+            function (id) {
+              seen.push(who + " " + id);
+              return original.apply(this, arguments);
+            };
+          const first = hook("the first");
+          store(Module.prototype, "require", first);
+          const readBack = Module.prototype.require === first;
+          require("./dep.cjs");
+          Module.prototype.require = hook("the second");
+          require("./dep.cjs");
+          new Proxy(Module.prototype, {}).require = original;
+          require("./dep.cjs");
+          results[what] = [readBack, seen, JSON.stringify(Object.getOwnPropertyDescriptor(Module.prototype, "require"))];
+        }
+        console.log(JSON.stringify(results));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+      stdout: Object.fromEntries(
+        Object.keys(storesThatEndInADefinition).map(what => [
+          what,
+          [
+            true,
+            ["the first ./dep.cjs", "the second ./dep.cjs"],
+            `{"writable":true,"enumerable":true,"configurable":true}`,
+          ],
+        ]),
+      ),
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // Object.preventExtensions() defines nothing, and Object.seal() marks a plain object like Module.prototype as a whole
+  // and defines nothing either. After each of them the property is what it was, and a store reaches the native side.
+  test.each(["preventExtensions", "seal"])(
+    "Module.prototype.require: a store after Object.%s(Module.prototype) installs the function",
+    async level => {
+      using dir = tempDir("module-prototype-require-" + level, {
+        "dep.cjs": `module.exports = "dep";`,
+        "main.cjs": `
+          const Module = require("node:module");
+          const original = Module.prototype.require;
+          const seen = [];
+          const hook = who =>
+            function (id) {
+              seen.push(who + " " + id);
+              return original.apply(this, arguments);
+            };
+          Object.${level}(Module.prototype);
+          Object.defineProperty(Module.prototype, "require", { value: hook("a definition") });
+          require("./dep.cjs");
+          new Proxy(Module.prototype, {}).require = hook("a proxy");
+          require("./dep.cjs");
+          Module.prototype.require = hook("an assignment");
+          require("./dep.cjs");
+          console.log(JSON.stringify(seen));
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.cjs"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+        stdout: ["a definition ./dep.cjs", "a proxy ./dep.cjs", "an assignment ./dep.cjs"],
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // Node's Module.prototype.require is `Module._load(id, this, false)`, so `this` is only used as the parent.
+  test("Module.prototype.require accepts a `this` that isn't a module", async () => {
+    using dir = tempDir("module-prototype-require-this", {
+      "dep.cjs": `module.exports = { name: "dep" };`,
+      "bad.cjs": `module.exports = ;`,
+      "main.cjs": `
+        const Module = require("node:module");
+        const path = require("node:path");
+        const dep = path.join(__dirname, "dep.cjs");
+        const bad = path.join(__dirname, "bad.cjs");
+
+        function load(parent, request) {
+          try {
+            return Module.prototype.require.call(parent, request);
+          } catch (e) {
+            return "threw " + e.name;
+          }
+        }
+
+        const plain = { id: __filename, filename: __filename };
+        const result = {};
+        result.plainObject = load(plain, dep);
+        result.parentIsThis = require.cache[dep].parent === plain;
+        result.requireAgain = require(dep) === result.plainObject;
+        delete require.cache[dep];
+        result.number = load(5, dep);
+        delete require.cache[dep];
+        result.nullThis = load(null, dep);
+        delete require.cache[dep];
+        result.relative = load(plain, "./dep.cjs");
+        result.builtin = load({}, "path") === path;
+        // A failed load must remove its placeholder module from require.cache.
+        result.failedLoad = load(plain, bad);
+        result.leftInCache = bad in require.cache;
+        console.log(JSON.stringify(result));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      plainObject: { name: "dep" },
+      parentIsThis: true,
+      requireAgain: true,
+      number: { name: "dep" },
+      nullThis: { name: "dep" },
+      relative: { name: "dep" },
+      builtin: true,
+      failedLoad: "threw BuildMessage",
+      leftInCache: false,
+    });
+    expect(exitCode).toBe(0);
+  });
+
   test.each([
     "/file/name/goes/here.js",
     "file/here.js",
@@ -992,6 +1349,52 @@ console.log("survived", require("./late.js"));`,
   });
   test("require a cjs file uses the 'module.exports' export", () => {
     expect(require("./esm_to_cjs_interop.mjs")).toEqual(Symbol.for("meow"));
+  });
+
+  test("require.cache throws if it's first accessed near the stack limit, and the next access creates it", async () => {
+    const code = `
+      const Module = require("node:module");
+      // Only the deepest frame catches the overflow, and any call into the builtin from there overflows again.
+      function probe(useModuleCache) {
+        let outcome;
+        function recurse() {
+          try {
+            recurse();
+          } catch {
+            try {
+              outcome = typeof (useModuleCache ? Module._cache : require.cache);
+            } catch (err) {
+              outcome = err.constructor.name;
+            }
+          }
+        }
+        recurse();
+        return outcome;
+      }
+      const probes = [probe(false), probe(true)];
+      const cache = require.cache;
+      const hasEvalEntry = Object.keys(cache).some(key => key.endsWith("[eval]"));
+      const marker = {};
+      cache.fs = { exports: marker };
+      console.log(
+        JSON.stringify([
+          probes,
+          Object.getPrototypeOf(cache),
+          Module._cache === cache,
+          hasEvalEntry,
+          require("fs") === marker,
+        ]),
+      );
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", code],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout.trim()).toBe(JSON.stringify([["RangeError", "RangeError"], null, true, true, true]));
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
   });
 
   test("Module.runMain", async () => {
@@ -1178,6 +1581,84 @@ console.log("survived", require("./late.js"));`,
    ./j.cjs (seen)
    ./k.cjs (seen)`);
     expect(await proc.exited).toBe(0);
+  });
+
+  test.concurrent.each([
+    // [distinct children, rounds over all of them]
+    [1, 1000],
+    [80, 3],
+  ])(
+    "require() of a cached module does not add a duplicate native child reference (children: %d, rounds: %d)",
+    async (count, rounds) => {
+      // Before module.children is read, the parent tracks its children in a
+      // native vector that the GC visits. A cached require() used to append to
+      // it every time, so GC cost grew with the number of require() calls.
+      // The heap snapshot lists one edge per vector entry, so count the edges
+      // between Module nodes before touching module.children.
+      const files = {
+        "parent.cjs": `
+          const count = ${count}, rounds = ${rounds};
+          for (let round = 0; round < rounds; round++) {
+            // Every second round runs backwards, so a repeat is not always the oldest entry.
+            for (let i = 0; i < count; i++) require("./child" + (round % 2 ? count - 1 - i : i) + ".cjs");
+          }
+          const snapshot = Bun.generateHeapSnapshot();
+          const moduleClass = snapshot.nodeClassNames.indexOf("Module");
+          const moduleIds = new Set();
+          for (let i = 0; i < snapshot.nodes.length; i += 4) {
+            if (snapshot.nodes[i + 2] === moduleClass) moduleIds.add(snapshot.nodes[i]);
+          }
+          let moduleEdges = 0;
+          for (let i = 0; i < snapshot.edges.length; i += 4) {
+            if (moduleIds.has(snapshot.edges[i]) && moduleIds.has(snapshot.edges[i + 1])) moduleEdges++;
+          }
+          const children = module.children.map(child => child.exports.value);
+          console.log(JSON.stringify({ moduleNodes: moduleIds.size, moduleEdges, children }));
+        `,
+      };
+      for (let i = 0; i < count; i++) files[`child${i}.cjs`] = `module.exports = { value: ${i} };`;
+      using dir = tempDir("cjs-cached-require-children", files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "parent.cjs"],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      const { moduleNodes, moduleEdges, children } = JSON.parse(stdout);
+      // The snapshot must have found the parent and every child.
+      expect(moduleNodes).toBeGreaterThanOrEqual(count + 1);
+      // Each child once, in the order of its first require().
+      expect(children).toEqual(Array.from({ length: count }, (_, i) => i));
+      // The parent points at each child once. The bound leaves room for a few
+      // other edges between Module nodes, but not for one edge per call.
+      expect(moduleEdges).toBeGreaterThanOrEqual(count);
+      expect(moduleEdges).toBeLessThan(count + 10);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test.concurrent.each([
+    [
+      "import() of a builtin whose export was replaced",
+      `require("assert").strict = 1; import("assert/strict").then(module => console.log(module.default));`,
+      "1",
+    ],
+    [
+      "require() of a builtin after Object.create was replaced",
+      `Object.create = () => undefined; console.log(typeof require("events"));`,
+      "function",
+    ],
+    [
+      "default options of a builtin after Object.create was replaced",
+      `Object.create = () => undefined; require("cluster").Worker(); const stream = require("stream");` +
+        `stream.finished(new stream.PassThrough().end().resume(), () => console.log("ok"));`,
+      "ok",
+    ],
+  ])("%s", async (_, source, stdout) => {
+    expect(await bunRun(["-e", source])).toEqual({ stdout, stderr: "", exitCode: 0, signalCode: null });
   });
 
   test("new Module().exports survives object spread", async () => {

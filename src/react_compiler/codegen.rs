@@ -112,6 +112,8 @@ pub(crate) struct Codegen<'h> {
     well_known: [Option<Ref>; WellKnown::COUNT],
     name_to_ref: HashMap<StoreStr, Ref>,
     label_to_ref: IdMap<BlockId, Ref>,
+    /// The temporaries holding an import that were printed once, which is the use `LoadGlobal` recorded.
+    printed_imports: HashSet<DeclarationId>,
 }
 
 impl<'h> Codegen<'h> {
@@ -123,6 +125,7 @@ impl<'h> Codegen<'h> {
             well_known: [None; WellKnown::COUNT],
             name_to_ref: HashMap::default(),
             label_to_ref: IdMap::new(),
+            printed_imports: HashSet::default(),
         }
     }
 
@@ -290,9 +293,12 @@ pub(crate) fn codegen_function(
         // Fast Refresh hash invalidation block — see `fast_refresh_state` above.
         let _ = fast_refresh_state;
 
-        let mut new_body = preface;
-        new_body.append(&mut compiled.body);
-        compiled.body = new_body;
+        // The body starts with the directives of the function. A directive only counts
+        // while it comes first, so the memo cache is declared after them.
+        let directive_count = leading_directive_count(&compiled.body);
+        compiled
+            .body
+            .splice(directive_count..directive_count, preface);
     }
 
     // Instrument forget: emit instrumentation call at the top of the function body
@@ -349,10 +355,12 @@ pub(crate) fn codegen_function(
                     test: if_test,
                     yes: expr_stmt(call, Loc::EMPTY),
                     no: None,
+                    else_loc: Loc::EMPTY,
                 },
                 Loc::EMPTY,
             );
-            compiled.body.insert(0, instrument_call);
+            let directive_count = leading_directive_count(&compiled.body);
+            compiled.body.insert(directive_count, instrument_call);
         }
     }
 
@@ -866,6 +874,7 @@ fn codegen_reactive_scope(
             test: test_condition,
             yes,
             no,
+            else_loc: Loc::EMPTY,
         },
         loc,
     );
@@ -901,6 +910,7 @@ fn codegen_reactive_scope(
                     loc,
                 ),
                 no: None,
+                else_loc: Loc::EMPTY,
             },
             loc,
         ));
@@ -1000,6 +1010,7 @@ fn codegen_terminal(
                     test: test_expr,
                     yes: body_stmt(consequent_block, stmt_loc),
                     no: alternate_stmt,
+                    else_loc: Loc::EMPTY,
                 },
                 stmt_loc,
             )))
@@ -1027,7 +1038,7 @@ fn codegen_terminal(
                     None => StmtNodeList::EMPTY,
                 };
                 switch_cases.push(Case {
-                    loc: stmt_loc,
+                    loc: convert_loc(case.loc),
                     value: test,
                     body: consequent,
                 });
@@ -1122,6 +1133,8 @@ fn codegen_terminal(
             block,
             handler_binding,
             handler,
+            handler_loc,
+            handler_body_loc,
             loc,
             ..
         } => {
@@ -1142,10 +1155,10 @@ fn codegen_terminal(
                     body_loc: stmt_loc,
                     body: leak_stmts(try_block),
                     catch: Some(Catch {
-                        loc: stmt_loc,
+                        loc: convert_loc(*handler_loc),
                         binding: catch_param,
                         body: leak_stmts(handler_block),
-                        body_loc: stmt_loc,
+                        body_loc: convert_loc(*handler_body_loc),
                     }),
                     finally: None,
                 },
@@ -1342,6 +1355,12 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
         let mut declarators: G::DeclList = AstAlloc::vec();
         let mut kind = S::Kind::KConst;
         for instr in body {
+            // `for (;;)`: what is left of the `undefined` that lowering puts in place of an initializer. Upstream refuses it.
+            match instr.data {
+                StmtData::SEmpty(_) => continue,
+                StmtData::SExpr(it) if matches!(it.value.data, ExprData::EUndefined(_)) => continue,
+                _ => {}
+            }
             if let StmtData::SExpr(expr_stmt) = instr.data {
                 if let ExprData::EBinary(assign) = expr_stmt.value.data {
                     if assign.op == OpCode::BinAssign {
@@ -1383,10 +1402,7 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
             }
         }
         if declarators.is_empty() {
-            return Err(invariant_err(
-                "Expected a variable declaration in for-init",
-                None,
-            ));
+            return Ok(None);
         }
         Ok(Some(Stmt::alloc(
             S::Local {
@@ -1905,7 +1921,12 @@ fn codegen_base_instruction_value(
                 None => Ok(cx.cg.ident_expr(StoreStr::new(binding.name()), loc)),
             }
         }
-        InstructionValue::CallExpression { callee, args, .. } => {
+        InstructionValue::CallExpression {
+            callee,
+            args,
+            bun_kind,
+            ..
+        } => {
             let callee_expr = codegen_place_to_expression(cx, callee)?;
             let arguments = codegen_arguments(cx, args)?;
             if let ExprData::EImport(orig) = callee_expr.data {
@@ -1920,8 +1941,10 @@ fn codegen_base_instruction_value(
                     loc,
                 ));
             }
+            note_call_target(cx, callee_expr);
             let call_expr = Expr::init(
                 E::Call {
+                    kind: *bun_kind,
                     target: callee_expr,
                     args: arguments,
                     ..Default::default()
@@ -1940,6 +1963,7 @@ fn codegen_base_instruction_value(
             if !matches!(member_expr.data, ExprData::EDot(_) | ExprData::EIndex(_)) {
                 return Err(method_call_property_err(property.loc, member_expr));
             }
+            note_call_target(cx, member_expr);
             let arguments = codegen_arguments(cx, args)?;
             let call_expr = Expr::init(
                 E::Call {
@@ -1992,7 +2016,21 @@ fn codegen_base_instruction_value(
             object, property, ..
         } => {
             let obj = codegen_place_to_expression(cx, object)?;
-            Ok(property_access_expr(obj, property, loc, None))
+            let access = property_access_expr(obj, property, loc, None);
+            // As the visit pass does, so that the linker can bind `X.name` to the export of a namespace.
+            if let ExprData::EDot(mut dot) = access.data
+                && let ExprData::EImportIdentifier(_) = obj.data
+                && cx
+                    .env
+                    .import_property_targets
+                    .contains(&cx.env.identifiers[object.identifier.0 as usize].declaration_id)
+            {
+                dot.is_import_property_use = cx
+                    .cg
+                    .host
+                    .record_import_property_use(&obj, dot.name.slice());
+            }
+            Ok(access)
         }
         InstructionValue::PropertyStore {
             object,
@@ -2202,11 +2240,20 @@ fn codegen_base_instruction_value(
             expr_type,
             ..
         } => codegen_function_expression(cx, name, name_hint, lowered_func, *expr_type, loc),
-        InstructionValue::TaggedTemplateExpression { tag, value, .. } => {
+        InstructionValue::TaggedTemplateExpression {
+            tag,
+            value,
+            bun_kind,
+            ..
+        } => {
             let tag_expr = codegen_place_to_expression(cx, tag)?;
+            note_call_target(cx, tag_expr);
             Ok(Expr::init(
                 E::Template {
-                    tag: Some(tag_expr),
+                    tag: Some(E::TemplateTag {
+                        kind: *bun_kind,
+                        expr: tag_expr,
+                    }),
                     head: E::TemplateContents::Raw(value.raw),
                     parts: StoreSlice::EMPTY,
                 },
@@ -3009,6 +3056,7 @@ fn codegen_object_pattern(
         b::Object {
             properties: StoreSlice::from_bump(properties),
             is_single_line: true,
+            close_brace_loc: Loc::EMPTY,
         },
         loc,
     ))
@@ -3021,8 +3069,14 @@ fn codegen_object_pattern(
 fn codegen_place_to_expression(cx: &mut Context, place: &Place) -> Result<Expr, CompilerError> {
     let ident = &cx.env.identifiers[place.identifier.0 as usize];
     if let Some(tmp) = cx.temp.get(ident.declaration_id) {
-        if let Some(val) = tmp {
-            return Ok(*val);
+        if let Some(val) = *tmp {
+            // `X.n += 1` prints `X` twice, so it is two uses.
+            if let ExprData::EImportIdentifier(import) = val.data
+                && !cx.cg.printed_imports.insert(ident.declaration_id)
+            {
+                cx.cg.host.record_usage(import.ref_);
+            }
+            return Ok(val);
         }
     }
     if ident.name.is_none() && !cx.temp.contains_key(ident.declaration_id) {
@@ -3036,6 +3090,18 @@ fn codegen_place_to_expression(cx: &mut Context, place: &Place) -> Result<Expr, 
     }
     let (r, _ident_loc) = convert_identifier(cx, place.identifier)?;
     Ok(Expr::init_identifier(r, convert_loc(place.loc)))
+}
+
+/// `X.name` is about to be printed as the target of a call: the linker decides whether it keeps `X` as `this`.
+fn note_call_target(cx: &mut Context, target: Expr) {
+    if let ExprData::EDot(dot) = target.data
+        && dot.is_import_property_use
+        && let ExprData::EImportIdentifier(import) = dot.target.data
+    {
+        cx.cg
+            .host
+            .record_import_property_call(import.ref_, dot.name.slice());
+    }
 }
 
 fn convert_identifier(
@@ -3238,6 +3304,12 @@ fn estring_utf8(s: &str) -> E::EString {
         let units: AstVec<u16> = AstAlloc::vec_from_iter(s.encode_utf16());
         E::EString::init_utf16(units.leak())
     }
+}
+
+fn leading_directive_count(body: &[Stmt]) -> usize {
+    body.iter()
+        .take_while(|stmt| matches!(stmt.data, StmtData::SDirective(_)))
+        .count()
 }
 
 #[inline]
@@ -3610,6 +3682,7 @@ fn wrap_hook_call_with_guard(guard_ref: Ref, call_expr: Expr, before: u32, after
             finally: Some(Finally {
                 loc,
                 stmts: leak_stmts(vec![guard_call(after)]),
+                body_loc: loc,
             }),
         },
         loc,
@@ -3670,6 +3743,7 @@ fn create_function_body_hook_guard(
             finally: Some(Finally {
                 loc,
                 stmts: leak_stmts(vec![guard_call(after)]),
+                body_loc: loc,
             }),
         },
         loc,

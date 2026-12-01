@@ -1,18 +1,14 @@
-use bun_paths::strings;
 use core::ffi::c_int;
 
-use crate::jsc::{self, CallFrame, JSGlobalObject, JSValue, JsResult};
-#[cfg(windows)]
-use bun_core::WStr;
+use crate::jsc::{self, JSGlobalObject, JSValue, JsResult};
 use bun_core::ZStr;
-use bun_core::{self, Utf8Bytes, Utf8WithString, fmt as bun_fmt};
+use bun_core::{self, Utf8Bytes, Utf8WithString, fmt as bun_fmt, strings};
+use bun_jsc::bindgen::{JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{StringJsc as _, Utf8WithStringJsc as _};
 pub(crate) use bun_jsc::{ThreadIsolated, ThreadIsolatedArg};
-#[cfg(windows)]
-use bun_paths::WPathBuffer;
-use bun_paths::{MAX_PATH_BYTES, OSPathBuffer, OSPathSliceZ, PathBuffer};
-use bun_sys::{self, Fd, Mode, O};
+use bun_paths::{MAX_PATH_BYTES, NameTooLong, OSPath, Path};
+use bun_sys::{self, Fd, IoVec, IoVecMut, Mode, O};
 
 use crate::node::util::validators;
 use crate::webcore::{Blob, Request, Response};
@@ -59,8 +55,6 @@ impl FdArgExt for Fd {}
 // `system_error.to_error_instance(ctx)` resolves via the canonical impl.
 pub(crate) use bun_sys_jsc::SystemErrorJsc;
 
-pub(crate) use bun_sys::PlatformIoVec;
-
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Whether a call is serviced on the JS thread before it returns (`Sync`) or
@@ -86,17 +80,6 @@ pub(crate) enum StringObjects {
     Reject,
 }
 
-/// What [`BlobOrStringOrBuffer`] parsing does with a file-backed `Blob`
-/// (`Bun.file(..)`). Nothing here reads the file: an allowed one is returned
-/// as [`BlobOrStringOrBuffer::Blob`] like an in-memory blob, and its `slice()`
-/// is empty.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum FileBlobs {
-    Allow,
-    /// Throws "File blob cannot be used here".
-    Reject,
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) enum BlobOrStringOrBuffer {
@@ -104,16 +87,9 @@ pub(crate) enum BlobOrStringOrBuffer {
     StringOrBuffer(StringOrBuffer<'static>),
 }
 
-impl Drop for BlobOrStringOrBuffer {
-    fn drop(&mut self) {
-        match self {
-            Self::Blob(blob) => {
-                let _ = blob.store.with_mut(|s| s.take());
-            }
-            Self::StringOrBuffer(_) => {
-                // StringOrBuffer's own Drop handles cleanup.
-            }
-        }
+impl AsRef<[u8]> for BlobOrStringOrBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.slice()
     }
 }
 
@@ -125,14 +101,9 @@ impl BlobOrStringOrBuffer {
         }
     }
 
-    pub(crate) fn byte_length(&self) -> usize {
-        self.slice().len()
-    }
-
-    pub(crate) fn from_js_maybe_file(
+    pub(crate) fn from_js(
         global: &JSGlobalObject,
         value: JSValue,
-        file_blobs: FileBlobs,
     ) -> JsResult<Option<BlobOrStringOrBuffer>> {
         // Check StringOrBuffer first because it's more common and cheaper.
         if let Some(str) = StringOrBuffer::from_js(global, value)? {
@@ -141,19 +112,12 @@ impl BlobOrStringOrBuffer {
         let Some(blob) = value.as_class_ref::<Blob>() else {
             return Ok(None);
         };
-        if file_blobs == FileBlobs::Reject && blob.needs_to_read_file() {
+        if blob.needs_to_read_file() {
             return Err(
                 global.throw_invalid_arguments(format_args!("File blob cannot be used here"))
             );
         }
         Ok(Some(Self::Blob(Box::new(blob.dupe()))))
-    }
-
-    pub(crate) fn from_js(
-        global: &JSGlobalObject,
-        value: JSValue,
-    ) -> JsResult<Option<BlobOrStringOrBuffer>> {
-        Self::from_js_maybe_file(global, value, FileBlobs::Reject)
     }
 
     pub(crate) fn from_js_with_encoding_value_allow_request_response(
@@ -164,9 +128,6 @@ impl BlobOrStringOrBuffer {
     ) -> JsResult<Option<BlobOrStringOrBuffer>> {
         match value.js_type() {
             jsc::JSType::DOMWrapper => {
-                // `as_class_ref` is the safe shared-borrow downcast (centralised
-                // deref proof in `JSValue`); the JS wrapper roots the payload
-                // while `value` is on the stack.
                 if let Some(blob) = value.as_class_ref::<Blob>() {
                     return Ok(Some(Self::Blob(Box::new(blob.dupe()))));
                 }
@@ -176,9 +137,7 @@ impl BlobOrStringOrBuffer {
                         body_value.to_blob_if_possible();
 
                         if let Some(mut any_blob) = body_value.try_use_as_any_blob() {
-                            let blob = any_blob.to_blob(global);
-                            any_blob.detach();
-                            return Ok(Some(Self::Blob(Box::new(blob))));
+                            return Ok(Some(Self::Blob(Box::new(any_blob.to_blob(global)))));
                         }
 
                         return Err(global.throw_invalid_arguments(format_args!(
@@ -191,9 +150,7 @@ impl BlobOrStringOrBuffer {
                         body_value.to_blob_if_possible();
 
                         if let Some(mut any_blob) = body_value.try_use_as_any_blob() {
-                            let blob = any_blob.to_blob(global);
-                            any_blob.detach();
-                            return Ok(Some(Self::Blob(Box::new(blob))));
+                            return Ok(Some(Self::Blob(Box::new(any_blob.to_blob(global)))));
                         }
 
                         return Err(global.throw_invalid_arguments(format_args!(
@@ -289,7 +246,7 @@ impl StringOrBuffer<'static> {
     }
 
     /// `value` is ArrayBuffer-like (the caller checked): borrowed for `Sync`,
-    /// pinned and GC-rooted for `Async`.
+    /// [`PinnedArrayBuffer::root_read_only`] for `Async`.
     pub(crate) fn buffer_from_js(
         global: &JSGlobalObject,
         value: JSValue,
@@ -298,7 +255,7 @@ impl StringOrBuffer<'static> {
         if flavor == Flavor::Sync {
             return Ok(Self::Buffer(Buffer::from_array_buffer(global, value)));
         }
-        match PinnedArrayBuffer::root(global, value) {
+        match PinnedArrayBuffer::root_read_only(global, value) {
             Some(buffer) => Ok(Self::PinnedBuffer(buffer)),
             None => Err(global.throw_out_of_memory()),
         }
@@ -327,13 +284,8 @@ impl StringOrBuffer<'static> {
     /// directly into `*out` and returns
     /// `Ok(true)` on success, `Ok(false)` if `value` is not a string/buffer
     /// type. `*out` is left untouched on `Ok(false)` / `Err`.
-    ///
-    /// Hot callers (e.g. `NodeHTTPResponse::write_or_end`) should use this
-    /// directly — returning `JsResult<Option<StringOrBuffer>>` by value lowers
-    /// to ~128B of `vmovups` stack-to-stack copies per call which the
-    /// `Option<>`-returning wrappers below cannot always NRVO away.
     #[inline]
-    pub(crate) fn from_js_maybe_async_into(
+    fn from_js_maybe_async_into(
         out: &mut Self,
         global: &JSGlobalObject,
         value: JSValue,
@@ -401,21 +353,39 @@ impl StringOrBuffer<'static> {
         Self::from_js_maybe_async(global, value, Flavor::Sync, StringObjects::Allow)
     }
 
-    /// [`from_js`](Self::from_js) for a work-pool job that reads the bytes itself: strings thread-isolated, buffers pinned and GC-rooted, a resizable buffer copied ([`PinnedArrayBuffer::copy_if_resizable`]).
-    #[inline]
-    pub(crate) fn from_js_async(
+    /// Like [`from_js`](Self::from_js), but copies a buffer that
+    /// [`can_change_under_borrow`](jsc::ArrayBuffer::can_change_under_borrow).
+    /// Use it for parsers that read a byte more than once.
+    pub(crate) fn from_js_stable(
         global: &JSGlobalObject,
         value: JSValue,
-    ) -> JsResult<Option<ThreadIsolated<Self>>> {
-        let mut parsed =
-            Self::from_js_maybe_async(global, value, Flavor::Async, StringObjects::Allow)?;
-        if let Some(Self::PinnedBuffer(buffer)) = &mut parsed
-            && !buffer.copy_if_resizable(global)
+    ) -> JsResult<Option<Self>> {
+        let parsed = Self::from_js(global, value)?;
+        if let Some(Self::Buffer(buffer)) = &parsed
+            && buffer.buffer.can_change_under_borrow()
         {
-            return Err(global.throw_out_of_memory());
+            return match buffer.buffer.try_copy_bytes() {
+                Some(copy) => Ok(Some(Self::owned(copy))),
+                None => Err(global.throw_out_of_memory()),
+            };
         }
-        // SAFETY: parsed with `Flavor::Async`.
-        Ok(parsed.map(|v| unsafe { ThreadIsolated::new(v) }))
+        Ok(parsed)
+    }
+
+    /// For a work-pool job that reads the bytes.
+    #[inline]
+    pub(crate) fn thread_isolated_string(
+        global: &JSGlobalObject,
+        str: bun_core::String,
+    ) -> ThreadIsolated<Self> {
+        let isolated = shared_or_utf8(
+            global,
+            str.into_utf8_with_string_thread_isolated(),
+            Self::ThreadIsolatedString,
+            Self::Utf8,
+        );
+        // SAFETY: `ThreadIsolatedString` or `Utf8`.
+        unsafe { ThreadIsolated::new(isolated) }
     }
 
     #[inline]
@@ -433,29 +403,11 @@ impl StringOrBuffer<'static> {
         )
     }
 
-    /// Out-param convenience wrapper — see [`from_js_with_encoding_maybe_async_into`].
-    #[inline]
-    pub(crate) fn from_js_with_encoding_into(
-        out: &mut Self,
-        global: &JSGlobalObject,
-        value: JSValue,
-        encoding: Encoding,
-    ) -> JsResult<bool> {
-        Self::from_js_with_encoding_maybe_async_into(
-            out,
-            global,
-            value,
-            encoding,
-            Flavor::Sync,
-            StringObjects::Allow,
-        )
-    }
-
     /// Out-param core of [`from_js_with_encoding_maybe_async`]. Writes into
     /// `*out` and returns `Ok(true)` on success, `Ok(false)` for not-a-
     /// string-or-buffer. See [`from_js_maybe_async_into`] for rationale.
     #[inline]
-    pub(crate) fn from_js_with_encoding_maybe_async_into(
+    fn from_js_with_encoding_maybe_async_into(
         out: &mut Self,
         global: &JSGlobalObject,
         value: JSValue,
@@ -478,15 +430,36 @@ impl StringOrBuffer<'static> {
                 return Self::from_js_maybe_async_into(out, global, value, flavor, string_objects);
             }
 
-            use crate::webcore::encoding::BunStringEncode as _;
-            let encoded = str.encode(encoding);
-            global.vm().report_extra_memory(encoded.len());
-
-            *out = Self::owned(encoded);
+            *out = Self::encoded(global, &str, encoding);
             return Ok(true);
         }
 
         Ok(false)
+    }
+
+    fn encoded(global: &JSGlobalObject, str: &bun_core::String, encoding: Encoding) -> Self {
+        use crate::webcore::encoding::BunStringEncode as _;
+        let encoded = str.encode(encoding);
+        global.vm().report_extra_memory(encoded.len());
+        Self::owned(encoded)
+    }
+
+    /// For a synchronous call: a string encoded as `encoding`, a buffer borrowed.
+    #[inline]
+    pub(crate) fn from_string_or_js_bytes(
+        global: &JSGlobalObject,
+        value: StringOrJsBytes<'_>,
+        encoding: Encoding,
+    ) -> Self {
+        match value {
+            StringOrJsBytes::Bytes(bytes) => {
+                Self::Buffer(Buffer::from_array_buffer(global, bytes.to_js()))
+            }
+            StringOrJsBytes::String(str) if encoding == Encoding::Utf8 || str.is_empty() => {
+                Self::String(str.into_utf8_with_string())
+            }
+            StringOrJsBytes::String(str) => Self::encoded(global, &str, encoding),
+        }
     }
 
     #[inline]
@@ -572,6 +545,7 @@ bun_core::comptime_string_map! {
         b"latin1" => Encoding::Latin1,
         b"buffer" => Encoding::Buffer,
         b"utf16le" => Encoding::Utf16le,
+        b"utf-16le" => Encoding::Utf16le,
         b"utf16-le" => Encoding::Utf16le,
         b"base64url" => Encoding::Base64url,
     };
@@ -614,13 +588,12 @@ impl From<bun_core::NodeEncoding> for Encoding {
     }
 }
 
-pub(crate) fn js_assert_encoding_valid(
-    global: &JSGlobalObject,
-    call_frame: &CallFrame,
-) -> JsResult<JSValue> {
-    let value = call_frame.argument(0);
-    let _ = Encoding::assert(value, global, Encoding::Utf8)?;
-    Ok(JSValue::UNDEFINED)
+pub(crate) fn assert_encoding_valid<'a>(
+    cx: &mut JsScope<'a>,
+    encoding: JsLocal<'a>,
+) -> JsResult<()> {
+    Encoding::assert(encoding.to_js(), cx.global(), Encoding::Utf8)?;
+    Ok(())
 }
 
 impl Encoding {
@@ -736,15 +709,6 @@ unsafe extern "C" {
 // `PathLikeExt` / `PathOrFdExt` extension traits.
 pub(crate) use bun_jsc::node_path::{PathLike, PathOrFileDescriptor};
 
-/// Returned by [`PathLikeExt::slice_w`] / [`PathLikeExt::os_path`] /
-/// [`PathLikeExt::os_path_kernel32`] when the path's UTF-16 form would not
-/// fit a `WPathBuffer` (`strings::fits_in_wide_path_buffer`). NT caps paths
-/// at `PATH_MAX_WIDE` units, so such a path cannot exist on disk — callers
-/// map this to `false`/`ENAMETOOLONG` as appropriate instead of letting the
-/// conversion overflow (oven-sh/bun#27775).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct NameTooLong;
-
 /// `bun_runtime`-tier behaviour layered on `bun_jsc::node_path::PathLike`.
 ///
 /// `thread_isolated_copy` / `slice` / `estimated_size` are
@@ -752,26 +716,15 @@ pub(crate) struct NameTooLong;
 /// adds only the path-buffer slicers and JS-argument parsing that depend on
 /// `bun_runtime` types (`Valid`, `ArgumentsSlice` cursor flow).
 pub(crate) trait PathLikeExt {
-    fn slice_z_with_force_copy<'a, const FORCE: bool>(
-        &'a self,
-        buf: &'a mut PathBuffer,
-    ) -> &'a ZStr
+    /// Replaces `buf` with the path.
+    fn slice_z<'a>(&self, buf: &'a mut Path) -> &'a ZStr
     where
         Self: Sized;
-    fn slice_z<'a>(&'a self, buf: &'a mut PathBuffer) -> &'a ZStr
+    fn os_path(&self) -> Result<OSPath, NameTooLong>
     where
         Self: Sized;
-    #[cfg(windows)]
-    fn slice_w<'a>(&'a self, buf: &'a mut WPathBuffer) -> Result<&'a WStr, NameTooLong>
-    where
-        Self: Sized;
-    fn os_path<'a>(&'a self, buf: &'a mut OSPathBuffer) -> Result<&'a OSPathSliceZ, NameTooLong>
-    where
-        Self: Sized;
-    fn os_path_kernel32<'a>(
-        &'a self,
-        buf: &'a mut PathBuffer,
-    ) -> Result<&'a OSPathSliceZ, NameTooLong>
+    /// On Windows it is normalized unless it names a device, and `C:\a` can be longer than `MAX_PATH`.
+    fn os_path_kernel32(&self, syscall: bun_sys::Tag) -> bun_sys::Maybe<OSPath>
     where
         Self: Sized;
     fn from_js(
@@ -805,6 +758,23 @@ pub(crate) trait PathLikeExt {
     ) -> JsResult<Option<PathLike<'static>>>
     where
         Self: Sized;
+
+    /// For a path that is stored rather than opened, like the target of a symlink: a relative one stays relative.
+    fn from_js_as_written(
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+        name: &str,
+    ) -> JsResult<PathLike<'static>>
+    where
+        Self: Sized;
+
+    fn from_js_resolved_by(
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+        relative_paths: RelativePaths,
+    ) -> JsResult<Option<PathLike<'static>>>
+    where
+        Self: Sized;
     /// Throws ENAMETOOLONG too; [`Self::from_js`] defers it for async bindings instead.
     fn from_bun_string(
         global: &JSGlobalObject,
@@ -826,214 +796,55 @@ pub(crate) trait PathOrFdExt {
 }
 
 impl PathLikeExt for PathLike<'_> {
-    // Const-generics can't change return mutability, so this always returns
-    // `&ZStr`. A future force=true caller that needs `&mut ZStr` will need a
-    // separate method.
-    fn slice_z_with_force_copy<'a, const FORCE: bool>(
-        &'a self,
-        buf: &'a mut PathBuffer,
-    ) -> &'a ZStr {
+    fn slice_z<'a>(&self, buf: &'a mut Path) -> &'a ZStr {
         let sliced = self.slice();
+        buf.set(sliced);
+        if cfg!(windows) && bun_paths::is_absolute(sliced) {
+            if bun_paths::has_leading_sep(sliced) {
+                buf.add_current_drive();
+            } else {
+                buf.make_long_path();
+                if sliced.ends_with(b"\\") {
+                    buf.push_trailing_sep();
+                }
+            }
+        }
+        buf
+    }
 
+    #[inline]
+    fn os_path(&self) -> Result<OSPath, NameTooLong> {
+        let mut path = OSPath::from(self.slice());
+        bun_paths::to_native_in_place(path.as_mut_slice());
+        path.check_len()
+    }
+
+    #[inline]
+    fn os_path_kernel32(&self, syscall: bun_sys::Tag) -> bun_sys::Maybe<OSPath> {
+        let sliced = self.slice();
+        #[cfg(not(windows))]
+        {
+            let _ = syscall;
+            Ok(OSPath::from(sliced))
+        }
         #[cfg(windows)]
         {
-            // Only take the fast path for paths that can exist on NT at
-            // all (≤ ~32757 UTF-16 units). That bounds the `\\?\`-prefixed
-            // copy below in bytes too (≤ 3×32757 + 5 < MAX_PATH_BYTES);
-            // the cwd-join branch of `resolve_cwd_with_external_buf_z`
-            // prepends the cwd's filesystem root — arbitrarily long for UNC
-            // cwds — and bounds-checks internally, surfacing NameTooLong.
-            // Anything over-long falls through to the plain copy at the
-            // bottom, which fits without the prefix (or takes the too-long
-            // fallback) and fails at the syscall.
-            if bun_paths::is_absolute(sliced) && strings::fits_in_wide_path_buffer(sliced) {
-                if sliced.len() > 2
-                    && bun_paths::is_drive_letter(sliced[0])
-                    && sliced[1] == b':'
-                    && bun_paths::is_sep_any(sliced[2])
-                {
-                    // Add the long path syntax. This affects most of node:fs
-                    // Normalize the path directly into buf without an intermediate
-                    // buffer. The input (sliced) already has a drive letter, so
-                    // resolveCWDWithExternalBufZ would just memcpy it, making the
-                    // temporary allocation unnecessary.
-                    buf[0..4].copy_from_slice(&bun_sys::windows::LONG_PATH_PREFIX_U8);
-                    let n = bun_paths::resolve_path::normalize_buf::<bun_paths::platform::Windows>(
-                        sliced,
-                        &mut buf[4..],
-                    )
-                    .len();
-                    buf[4 + n] = 0;
-                    // SAFETY: buf[4+n] == 0 written above.
-                    return ZStr::from_buf(&buf[..], 4 + n);
-                }
-                // reshaped for borrowck — capture the length so
-                // the `Ok` borrow ends at the match, then re-derive.
-                let resolved_len = match bun_paths::resolve_path::PosixToWinNormalizer::resolve_cwd_with_external_buf_z(buf, sliced) {
-                    Ok(res) => Some(res.len()),
-                    // The cwd root + path don't fit `buf` (UNC cwds can push
-                    // a near-MAX_PATH_BYTES path over); fall through to the
-                    // plain copy / too-long handling below.
-                    Err(bun_paths::Error::Sys(bun_errno::SystemErrno::ENAMETOOLONG)) => None,
-                    Err(e) => panic!("Error while resolving path: {e:?}"),
-                };
-                if let Some(len) = resolved_len {
-                    // SAFETY: `resolve_cwd_with_external_buf_z` wrote the NUL
-                    // at `buf[len]`.
-                    return ZStr::from_buf(&buf[..], len);
-                }
-            }
-        }
-
-        if sliced.is_empty() {
-            if !FORCE {
-                return ZStr::EMPTY;
-            }
-
-            buf[0] = 0;
-            // SAFETY: buf[0] == 0 written above.
-            return ZStr::from_buf(&buf[..], 0);
-        }
-
-        if !FORCE {
-            if sliced[sliced.len() - 1] == 0 {
-                // SAFETY: last byte is NUL.
-                return ZStr::from_slice_with_nul(sliced);
-            }
-        }
-
-        if sliced.len() >= buf.len() {
-            bun_core::debug_warn!(
-                "path too long: {} bytes exceeds PathBuffer capacity of {}\n",
-                sliced.len(),
-                buf.len()
+            let is_device = matches!(
+                *sliced,
+                [b'/' | b'\\', b'/' | b'\\', b'.' | b'?', b'/' | b'\\', ..]
             );
-            if !FORCE {
-                return ZStr::EMPTY;
+            let mut path = match is_device || sliced.is_empty() {
+                true => Path::from(sliced),
+                false => Path::join(&[sliced]),
+            };
+            let keeps_sep = is_device
+                || bun_paths::root(&path).len() == path.len()
+                || bun_paths::has_leading_sep(sliced) && sliced.ends_with(b"\\");
+            if !keeps_sep {
+                path.truncate(bun_paths::without_trailing_sep(&path).len());
             }
-
-            buf[0] = 0;
-            // SAFETY: buf[0] == 0 written above.
-            return ZStr::from_buf(&buf[..], 0);
-        }
-
-        buf[..sliced.len()].copy_from_slice(sliced);
-        buf[sliced.len()] = 0;
-        // SAFETY: buf[sliced.len()] == 0 written above.
-        ZStr::from_buf(&buf[..], sliced.len())
-    }
-
-    #[inline]
-    fn slice_z<'a>(&'a self, buf: &'a mut PathBuffer) -> &'a ZStr {
-        self.slice_z_with_force_copy::<false>(buf)
-    }
-
-    #[cfg(windows)]
-    #[inline]
-    fn slice_w<'a>(&'a self, buf: &'a mut WPathBuffer) -> Result<&'a WStr, NameTooLong> {
-        let sliced = self.slice();
-        if !strings::fits_in_wide_path_buffer(sliced) {
-            return Err(NameTooLong);
-        }
-        Ok(strings::paths::to_w_path(buf, sliced))
-    }
-
-    #[inline]
-    fn os_path<'a>(&'a self, buf: &'a mut OSPathBuffer) -> Result<&'a OSPathSliceZ, NameTooLong> {
-        #[cfg(windows)]
-        {
-            return self.slice_w(buf);
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(self.slice_z_with_force_copy::<false>(buf))
-        }
-    }
-
-    #[inline]
-    fn os_path_kernel32<'a>(
-        &'a self,
-        buf: &'a mut PathBuffer,
-    ) -> Result<&'a OSPathSliceZ, NameTooLong> {
-        #[cfg(windows)]
-        {
-            let s = self.slice();
-            let mut b = bun_paths::path_buffer_pool::get();
-            // RAII guard puts back on Drop.
-
-            // Device paths (\\.\, \\?\) and NT object paths (\??\) should not be normalized
-            // because the "." in \\.\pipe\name would be incorrectly stripped as a "current directory" component.
-            if s.len() >= 4
-                && bun_paths::is_sep_any(s[0])
-                && bun_paths::is_sep_any(s[1])
-                && (s[2] == b'.' || s[2] == b'?')
-                && bun_paths::is_sep_any(s[3])
-            {
-                if !strings::fits_in_wide_path_buffer(s) {
-                    return Err(NameTooLong);
-                }
-                // SAFETY: reinterpreting PathBuffer ([u8; N]) as [u16] — 2-byte
-                // alignment is runtime-asserted inside `bytes_as_slice_mut`;
-                // see PathBuffer doc comment for
-                // why the buffer is always sufficiently aligned in practice.
-                let buf_u16 = unsafe { bun_core::bytes_as_slice_mut::<u16>(&mut buf[..]) };
-                return Ok(strings::to_kernel32_path(buf_u16, s));
-            }
-            if !s.is_empty() && bun_paths::is_sep_any(s[0]) {
-                // Bail before the cwd resolution + normalization below write
-                // into fixed u8 buffers: UNC-shaped inputs pass through the
-                // resolver untouched and can reach `normalize_buf` at full
-                // MAX_PATH_BYTES length, whose root handling writes one past
-                // the input length.
-                if !strings::fits_in_wide_path_buffer(s) {
-                    return Err(NameTooLong);
-                }
-                // `buf` is the scratch for cwd-resolution; `b` is the pooled
-                // scratch for normalisation; final wide path lands back in `buf`.
-                let resolve = match bun_paths::resolve_path::PosixToWinNormalizer::resolve_cwd_with_external_buf(
-                    buf, s,
-                ) {
-                    Ok(r) => r,
-                    // The cwd root + path don't fit the resolution buffer
-                    // (UNC cwds can push a near-MAX_PATH_BYTES path over) —
-                    // such a path can't exist on NT.
-                    Err(bun_paths::Error::Sys(bun_errno::SystemErrno::ENAMETOOLONG)) => return Err(NameTooLong),
-                    Err(e) => panic!("Error while resolving path: {e:?}"),
-                };
-                let normal = bun_paths::resolve_path::normalize_buf::<bun_paths::platform::Windows>(
-                    resolve,
-                    &mut b[..],
-                );
-                if !strings::fits_in_wide_path_buffer(normal) {
-                    return Err(NameTooLong);
-                }
-                // `resolve`'s borrow of `buf` ended at the line above (NLL).
-                // SAFETY: same alignment note as above.
-                let buf_u16 = unsafe { bun_core::bytes_as_slice_mut::<u16>(&mut buf[..]) };
-                return Ok(strings::to_kernel32_path(buf_u16, normal));
-            }
-            // Handle "." specially since normalizeStringBuf strips it to an empty string
-            if s.len() == 1 && s[0] == b'.' {
-                // SAFETY: see alignment note above (PathBuffer reinterpreted as [u16]).
-                let buf_u16 = unsafe { bun_core::bytes_as_slice_mut::<u16>(&mut buf[..]) };
-                return Ok(strings::to_kernel32_path(buf_u16, b"."));
-            }
-            let normal = bun_paths::resolve_path::normalize_string_buf::<
-                true,
-                bun_paths::platform::Windows,
-                false,
-            >(s, &mut b[..]);
-            if !strings::fits_in_wide_path_buffer(normal) {
-                return Err(NameTooLong);
-            }
-            // SAFETY: see alignment note above (PathBuffer reinterpreted as [u16]).
-            let buf_u16 = unsafe { bun_core::bytes_as_slice_mut::<u16>(&mut buf[..]) };
-            return Ok(strings::to_kernel32_path(buf_u16, normal));
-        }
-
-        #[cfg(not(windows))]
-        {
-            Ok(self.slice_z_with_force_copy::<false>(buf))
+            path.add_current_drive();
+            bun_sys::long_path(&path, syscall).map_err(|err| err.with_path(sliced))
         }
     }
 
@@ -1048,6 +859,40 @@ impl PathLikeExt for PathLike<'_> {
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
     ) -> JsResult<Option<PathLike<'static>>> {
+        // The common road: a string, and no folder of an executable to start from.
+        let Some(arg) = arguments.next() else {
+            return Ok(None);
+        };
+        if arg.js_type() == jsc::JSType::String
+            && bun_core::working_directory_in_executable().is_none()
+            && !bun_standalone_graph::has_written_files()
+        {
+            let str = arg.to_bun_string(ctx)?;
+            arguments.eat();
+            let path = path_like_from_string(ctx, str, arguments.will_be_async)?;
+            return Valid::path_length(path, ctx, arguments).map(Some);
+        }
+        Self::from_js_resolved_by(ctx, arguments, RelativePaths::StartAtWorkingDirectory)
+    }
+
+    fn from_js_as_written(
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+        name: &str,
+    ) -> JsResult<PathLike<'static>> {
+        Self::from_js_resolved_by(ctx, arguments, RelativePaths::StayAsWritten)?.ok_or_else(|| {
+            ctx.throw_invalid_arguments(format_args!("{name} must be a string or TypedArray"))
+        })
+    }
+
+    fn from_js_resolved_by(
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+        relative_paths: RelativePaths,
+    ) -> JsResult<Option<PathLike<'static>>> {
+        let will_be_async = arguments.will_be_async;
+        let from_string =
+            |str: bun_core::String| path_like_resolved_by(ctx, str, relative_paths, will_be_async);
         let Some(arg) = arguments.next() else {
             return Ok(None);
         };
@@ -1060,23 +905,27 @@ impl PathLikeExt for PathLike<'_> {
                     PinnedArrayBuffer::pin(ctx, arg)
                 }
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
-                // Read after this call (pool thread, a later argument's getter, a `Blob` store): a shrink in between unmaps the pages.
-                if !buffer.copy_if_resizable(ctx) {
+                // The path is read after this call returns. By then a later argument's getter can
+                // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
+                if !buffer.copy_if_freeable_while_pinned(ctx) {
                     return Err(ctx.throw_out_of_memory());
                 }
                 Valid::path_buffer(buffer.slice(), ctx)?;
                 Valid::path_null_bytes(buffer.slice(), ctx)?;
                 arguments.eat();
-                PathLike::Buffer(buffer)
+                match find_path_meant(buffer.slice(), relative_paths) {
+                    Some(path) => path,
+                    None => PathLike::Buffer(buffer),
+                }
             }
 
             JSType::String | JSType::StringObject | JSType::DerivedStringObject => {
                 let str = arg.to_bun_string(ctx)?;
                 arguments.eat();
-                path_like_from_string(ctx, str, arguments.will_be_async)?
+                from_string(str)?
             }
             _ => {
-                if let Some(domurl) = jsc::DOMURL::cast(arg) {
+                if let Some(domurl) = jsc::DOMURL::cast(&arg) {
                     use jsc::dom_url::ToFileSystemPathError;
                     let str = match domurl.file_system_path() {
                         Ok(s) => s,
@@ -1114,7 +963,7 @@ impl PathLikeExt for PathLike<'_> {
                             .throw());
                     }
                     arguments.eat();
-                    path_like_from_string(ctx, str, arguments.will_be_async)?
+                    from_string(str)?
                 } else {
                     return Ok(None);
                 }
@@ -1129,12 +978,64 @@ impl PathLikeExt for PathLike<'_> {
         str: bun_core::String,
         will_be_async: bool,
     ) -> JsResult<PathLike<'static>> {
-        let path = path_like_from_string(global, str, will_be_async)?;
+        let relative_paths = RelativePaths::StartAtWorkingDirectory;
+        let path = path_like_resolved_by(global, str, relative_paths, will_be_async)?;
         match Valid::path_too_long(path.slice()) {
             Some(err) => Err(global.throw_value(err.to_error_instance(global))),
             None => Ok(path),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelativePaths {
+    StartAtWorkingDirectory,
+    StayAsWritten,
+}
+
+/// The system resolves a relative path against its own working directory, which is never a folder of the executable.
+fn join_onto_working_directory_in_executable(path: &[u8]) -> Option<Vec<u8>> {
+    let directory = bun_core::working_directory_in_executable()?;
+    if path.is_empty() || bun_paths::is_absolute(path) || strings::contains_char(path, 0) {
+        return None;
+    }
+    let mut joined = Path::resolve(&[directory, path]);
+    joined.copy_trailing_sep_from(path);
+    Some(joined.to_vec())
+}
+
+/// Whether `find_path_meant` may find another path than the one that is written.
+fn may_mean_another_path() -> bool {
+    bun_standalone_graph::has_written_files()
+        || bun_core::working_directory_in_executable().is_some()
+}
+
+/// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and a file of the executable that the program has written is on the disk.
+fn find_path_meant(path: &[u8], relative_paths: RelativePaths) -> Option<PathLike<'static>> {
+    let joined = match relative_paths {
+        RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path),
+        RelativePaths::StayAsWritten => None,
+    };
+    let on_disk = bun_standalone_graph::find_written_file(joined.as_deref().unwrap_or(path));
+    let joined = on_disk.map(<[u8]>::into_vec).or(joined)?;
+    Some(PathLike::Joined(Box::new(bun_jsc::node_path::JoinedPath {
+        joined,
+        written: path.to_vec(),
+    })))
+}
+
+fn path_like_resolved_by(
+    global: &JSGlobalObject,
+    str: bun_core::String,
+    relative_paths: RelativePaths,
+    will_be_async: bool,
+) -> JsResult<PathLike<'static>> {
+    if may_mean_another_path()
+        && let Some(path) = find_path_meant(str.to_utf8().slice(), relative_paths)
+    {
+        return Ok(path);
+    }
+    path_like_from_string(global, str, will_be_async)
 }
 
 /// `str` as a `PathLike`, NUL-checked; the caller checks the length ([`Valid::path_length`]).
@@ -1225,18 +1126,27 @@ impl Valid {
     }
 
     pub(crate) fn path_null_bytes(slice: &[u8], global: &JSGlobalObject) -> JsResult<()> {
-        if strings::index_of_char(slice, 0).is_some() {
-            return Err(global
-                .err(
-                    jsc::ErrorCode::INVALID_ARG_VALUE,
-                    format_args!(
-                        "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received {}",
-                        bun_fmt::quote(slice)
-                    ),
-                )
-                .throw());
+        Self::no_null_bytes(slice, "path", "a string, Uint8Array, or URL", global)
+    }
+
+    pub(crate) fn no_null_bytes(
+        slice: &[u8],
+        name: &str,
+        accepts: &str,
+        global: &JSGlobalObject,
+    ) -> JsResult<()> {
+        if strings::index_of_char(slice, 0).is_none() {
+            return Ok(());
         }
-        Ok(())
+        Err(global
+            .err(
+                jsc::ErrorCode::INVALID_ARG_VALUE,
+                format_args!(
+                    "The argument '{name}' must be {accepts} without null bytes. Received {}",
+                    bun_fmt::quote(slice)
+                ),
+            )
+            .throw())
     }
 }
 
@@ -1244,11 +1154,23 @@ impl Valid {
 
 pub(crate) struct VectorArrayBuffer {
     pub value: JSValue,
-    pub(crate) buffers: Vec<PlatformIoVec>,
+    /// Initialized bytes, which live as long as `self`.
+    buffers: Vec<IoVecMut<'static>>,
     /// The collected elements, in order. Rooted (and their backing stores
     /// pinned), along with `value`, from `from_js(.., pin: true)` until drop.
     pub(crate) views: Vec<JSValue>,
+    /// The pinned elements over a non-shared `WebAssembly.Memory`. A pin doesn't stop `grow()`
+    /// from freeing the memory's block.
+    wasm: Vec<WasmElement>,
     pinned: bool,
+}
+
+struct WasmElement {
+    /// Its position in `buffers`.
+    index: usize,
+    view: JSValue,
+    /// The native bytes its iovec points to.
+    native: Option<PinnedArrayBuffer>,
 }
 
 impl Drop for VectorArrayBuffer {
@@ -1276,6 +1198,7 @@ unsafe extern "C" {
             element: JSValue,
             data: *mut u8,
             byte_len: usize,
+            is_wasm_memory: bool,
         ),
     ) -> i32;
 }
@@ -1285,19 +1208,27 @@ unsafe extern "C" fn append_buffer_span(
     element: JSValue,
     data: *mut u8,
     byte_len: usize,
+    is_wasm_memory: bool,
 ) {
     // SAFETY: `ctx` is the `&mut VectorArrayBuffer` passed to
     // `Bun__JSArray__collectBufferSpans` by `from_js` below, alive for the
     // duration of the call.
     let out = unsafe { &mut *ctx.cast::<VectorArrayBuffer>() };
-    let slice: &mut [u8] = if data.is_null() || byte_len == 0 {
-        &mut []
+    let (data, byte_len) = if data.is_null() || byte_len == 0 {
+        (core::ptr::dangling_mut(), 0)
     } else {
-        // SAFETY: `data..data + byte_len` is the byte range of `element`'s
-        // backing store, valid and unaliased for the duration of the callback.
-        unsafe { std::slice::from_raw_parts_mut(data, byte_len) }
+        (data, byte_len)
     };
-    out.buffers.push(bun_sys::platform_iovec_create(slice));
+    if is_wasm_memory {
+        out.wasm.push(WasmElement {
+            index: out.buffers.len(),
+            view: element,
+            native: None,
+        });
+    }
+    // SAFETY: the backing store of `element`. It is pinned, or no JS runs before the I/O. See `from_js`.
+    out.buffers
+        .push(unsafe { IoVecMut::from_raw(data, byte_len) });
     out.views.push(element);
 }
 
@@ -1309,16 +1240,19 @@ impl VectorArrayBuffer {
     ///
     /// `pin` is required when the spans outlive this call (async I/O): `val` and
     /// each element are rooted and each backing store is pinned against detach
-    /// until the value drops.
+    /// until the value drops. `read` says whether the I/O writes to the spans; if so, call
+    /// [`write_back`](Self::write_back) after it.
     pub(crate) fn from_js(
         global_object: &JSGlobalObject,
         val: JSValue,
         pin: bool,
+        read: bool,
     ) -> JsResult<VectorArrayBuffer> {
         let mut out = VectorArrayBuffer {
             value: val,
             buffers: Vec::new(),
             views: Vec::new(),
+            wasm: Vec::new(),
             pinned: false,
         };
         bun_jsc::validation_scope!(scope, global_object);
@@ -1346,7 +1280,29 @@ impl VectorArrayBuffer {
             val.protect();
         }
         match status {
-            0 => Ok(out),
+            0 => {
+                for element in &mut out.wasm {
+                    let pinned = if read {
+                        PinnedArrayBuffer::root(global_object, element.view).map(|mut pinned| {
+                            let len = pinned.byte_len;
+                            pinned.write_to_scratch_if_wasm(0, len);
+                            pinned
+                        })
+                    } else {
+                        PinnedArrayBuffer::root_read_only(global_object, element.view)
+                    };
+                    let Some(pinned) = pinned else {
+                        return Err(global_object.throw_out_of_memory());
+                    };
+                    let mut bytes: jsc::ArrayBuffer = *pinned;
+                    let bytes = bytes.byte_slice_mut();
+                    // SAFETY: `pinned` keeps the bytes until `write_back`, which clears `buffers`.
+                    out.buffers[element.index] =
+                        unsafe { IoVecMut::from_raw(bytes.as_mut_ptr(), bytes.len()) };
+                    element.native = Some(pinned);
+                }
+                Ok(out)
+            }
             -1 => Err(jsc::JsError::Thrown),
             2 => Err(global_object.throw_out_of_memory()),
             _ => {
@@ -1354,6 +1310,32 @@ impl VectorArrayBuffer {
                     .throw_invalid_arguments(format_args!("Expected ArrayBufferView[]")))
             }
         }
+    }
+
+    pub(crate) fn writable(&self) -> &[IoVecMut<'_>] {
+        &self.buffers
+    }
+
+    pub(crate) fn readable(&self) -> &[IoVec<'_>] {
+        // SAFETY: see `buffers`.
+        unsafe { IoVecMut::assume_init(&self.buffers) }
+    }
+
+    /// Runs on the JS thread after a read of `bytes_read` bytes, which filled the spans in order.
+    /// See [`PinnedArrayBuffer::write_back`].
+    pub(crate) fn write_back(&mut self, bytes_read: usize) {
+        let (mut start, mut counted) = (0, 0);
+        for mut element in self.wasm.drain(..) {
+            start += self.buffers[counted..element.index]
+                .iter()
+                .map(IoVecMut::size)
+                .sum::<usize>();
+            counted = element.index;
+            if let Some(pinned) = &mut element.native {
+                pinned.write_back(bytes_read.saturating_sub(start));
+            }
+        }
+        self.buffers.clear();
     }
 }
 

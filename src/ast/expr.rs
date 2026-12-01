@@ -117,7 +117,7 @@ impl Expr {
         self.deep_clone_no_detach(bump, bun_core::StackCheck::init())
     }
     #[inline]
-    pub(crate) fn deep_clone_no_detach(
+    pub fn deep_clone_no_detach(
         &self,
         bump: &Bump,
         stack_check: bun_core::StackCheck,
@@ -157,6 +157,36 @@ impl Expr {
     #[inline]
     pub fn is_string(&self) -> bool {
         matches!(self.data, Data::EString(_))
+    }
+
+    /// Calls `is_match` with every expression that is in tail position when `self` is the value of a `return`.
+    pub fn any_in_tail_position(&self, is_match: &mut impl FnMut(&Expr) -> bool) -> bool {
+        match &self.data {
+            Data::EIf(either) => {
+                either.yes.any_in_tail_position(is_match) | either.no.any_in_tail_position(is_match)
+            }
+            Data::EBinary(binary)
+                if matches!(
+                    binary.op,
+                    crate::OpCode::BinComma
+                        | crate::OpCode::BinLogicalAnd
+                        | crate::OpCode::BinLogicalOr
+                        | crate::OpCode::BinNullishCoalescing
+                ) =>
+            {
+                binary.right.any_in_tail_position(is_match)
+            }
+            _ => is_match(self),
+        }
+    }
+
+    /// Whether `return self` makes a tail call.
+    pub fn ends_in_call(&self) -> bool {
+        self.any_in_tail_position(&mut |last| match &last.data {
+            Data::ECall(_) | Data::ERequireString(_) | Data::ERequireResolveString(_) => true,
+            Data::ETemplate(template) => template.tag.is_some(),
+            _ => false,
+        })
     }
 
     /// Materialize an immutable JSON leaf/container value as an `Expr`.
@@ -1822,9 +1852,7 @@ impl Data {
 
                 let item = bump.alloc(E::Class {
                     class_keyword: el.class_keyword,
-                    ts_decorators: el
-                        .ts_decorators
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
+                    ts_decorators: G::deep_clone_decorators(&el.ts_decorators, bump, stack_check)?,
                     class_name: el.class_name,
                     extends: match &el.extends {
                         Some(e) => Some(e.deep_clone_no_detach(bump, stack_check)?),
@@ -1835,6 +1863,8 @@ impl Data {
                     properties,
                     has_decorators: el.has_decorators,
                     should_lower_standard_decorators: el.should_lower_standard_decorators,
+                    assigns_fields_in_constructor: el.assigns_fields_in_constructor,
+                    inner_class_ref: el.inner_class_ref,
                 });
                 Ok(Data::EClass(StoreRef::from_bump(item)))
             }
@@ -1846,6 +1876,7 @@ impl Data {
                         .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
                     can_be_unwrapped_if_unused: el.can_be_unwrapped_if_unused,
                     close_parens_loc: el.close_parens_loc,
+                    is_in_tail_position: el.is_in_tail_position,
                 });
                 Ok(Data::ENew(StoreRef::from_bump(item)))
             }
@@ -1862,7 +1893,7 @@ impl Data {
                         .args
                         .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
                     optional_chain: el.optional_chain,
-                    is_direct_eval: el.is_direct_eval,
+                    kind: el.kind,
                     close_paren_loc: el.close_paren_loc,
                     can_be_unwrapped_if_unused: el.can_be_unwrapped_if_unused,
                     was_jsx_element: el.was_jsx_element,
@@ -1948,7 +1979,10 @@ impl Data {
             Data::ETemplate(el) => {
                 let item = bump.alloc(E::Template {
                     tag: match &el.tag {
-                        Some(tag) => Some(tag.deep_clone_no_detach(bump, stack_check)?),
+                        Some(tag) => Some(E::TemplateTag {
+                            expr: tag.expr.deep_clone_no_detach(bump, stack_check)?,
+                            kind: tag.kind,
+                        }),
                         None => None,
                     },
                     parts: el.parts,
@@ -2054,14 +2088,7 @@ impl Data {
             return;
         }
 
-        // Local mirror of `bun.writeAnyToHasher` for padding-free POD —
-        // `bun_core::write_any_to_hasher` is bound by `AsBytes` (ints only) and
-        // we cannot extend that trait from this crate-file scope. `NoUninit`
-        // bound lets `bytemuck::bytes_of` view the value's bytes safely.
-        #[inline(always)]
-        fn raw<H: bun_core::Hasher + ?Sized, T: bytemuck::NoUninit>(h: &mut H, v: T) {
-            h.update(bytemuck::bytes_of(&v));
-        }
+        use bun_core::write_any_to_hasher as raw;
         #[inline(always)]
         fn name_of<H: bun_core::Hasher + ?Sized, S: crate::base::SymbolTable + ?Sized>(
             h: &mut H,
@@ -2218,7 +2245,7 @@ impl Data {
                 if current.is_utf8() {
                     hasher.update(&current.data);
                 } else {
-                    hasher.update(bytemuck::cast_slice::<u16, u8>(current.slice16()));
+                    hasher.update(bun_core::slice_as_bytes(current.slice16()));
                 }
                 hasher.update(b"\x00");
             }
@@ -2607,8 +2634,7 @@ impl From<bool> for Equality {
 }
 
 // `adt_const_params` (enum const-generic) is nightly-only. Lower to a sealed
-// ZST trait, same pattern as `bun_paths::resolve_path::PlatformT`; callers use
-// `Data::eql::<P, LooseEql>(...)` / `<P, StrictEql>`.
+// ZST trait; callers use `Data::eql::<P, LooseEql>(...)` / `<P, StrictEql>`.
 pub trait EqlKindT: Copy {
     const STRICT: bool;
 }

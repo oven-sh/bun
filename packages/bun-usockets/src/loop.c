@@ -70,6 +70,25 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
+uint64_t us_internal_monotonic_ns(void) {
+    return uv_hrtime();
+}
+
+static void connect_timer_cb(struct us_timer_t *t) {
+    us_internal_connect_sweep(us_timer_loop(t));
+}
+
+void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns) {
+    long long cur = loop->data.connect_next_tick_ns;
+    if (cur >= 0 && cur <= ns) return;
+    loop->data.connect_next_tick_ns = ns;
+    if (!loop->data.connect_timer) loop->data.connect_timer = us_create_timer(loop, 1);
+    long long diff = ns - (long long) us_internal_monotonic_ns();
+    /* us_timer_set(0) stops the timer; a due deadline still needs one fire. */
+    int ms = diff < 1000000 ? 1 : (int) ((diff + 999999) / 1000000);
+    us_timer_set(loop->data.connect_timer, connect_timer_cb, ms, 0);
+}
+
 #else
 
 #define LIBUS_TIMEOUT_GRANULARITY_NS ((long long) LIBUS_TIMEOUT_GRANULARITY * 1000000000LL)
@@ -95,27 +114,44 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
+/* The sooner of the sweep and the staggered-connect deadlines, or -1. */
+static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
+    long long next = loop->data.sweep_next_tick_ns;
+    long long connect = loop->data.connect_next_tick_ns;
+    if (connect >= 0 && (next < 0 || connect < next)) next = connect;
+    return next;
+}
+
 long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
-    if (loop->data.sweep_next_tick_ns < 0) {
+    long long next = us_internal_next_tick_ns(loop);
+    if (next < 0) {
         return -1;
     }
-    /* Its own reading, deliberately: this bounds the poll so the sweep is not
+    /* Its own reading, deliberately: this bounds the poll so neither deadline is
      * starved, and a caller's older reading would round the deadline up. */
-    long long diff = loop->data.sweep_next_tick_ns - (long long) us_internal_monotonic_ns();
+    long long diff = next - (long long) us_internal_monotonic_ns();
     return diff > 0 ? diff : 0;
 }
 
 void us_internal_sweep_if_due(struct us_loop_t *loop) {
-    if (loop->data.sweep_next_tick_ns < 0) {
+    if (us_internal_next_tick_ns(loop) < 0) {
         return;
     }
     long long now = (long long) us_internal_monotonic_ns();
-    if (now < loop->data.sweep_next_tick_ns) {
+    if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
+        us_internal_connect_sweep(loop);
+    }
+    if (loop->data.sweep_next_tick_ns < 0 || now < loop->data.sweep_next_tick_ns) {
         return;
     }
     /* Re-arm first: a timeout handler may unlink the last socket and disarm. */
     loop->data.sweep_next_tick_ns = now + LIBUS_TIMEOUT_GRANULARITY_NS;
     us_internal_timer_sweep(loop);
+}
+
+void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns) {
+    long long cur = loop->data.connect_next_tick_ns;
+    if (cur < 0 || ns < cur) loop->data.connect_next_tick_ns = ns;
 }
 
 #endif
@@ -126,10 +162,11 @@ int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct 
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     // We allocate with calloc, so we only need to initialize the specific fields in use.
 #ifdef LIBUS_USE_LIBUV
-    loop->data.sweep_timer = us_create_timer(loop, 1, 0);
+    loop->data.sweep_timer = us_create_timer(loop, 1);
 #else
     loop->data.sweep_next_tick_ns = -1;
 #endif
+    loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
     loop->data.recv_buf = us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
     loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
@@ -158,15 +195,17 @@ int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct 
 
 void us_internal_loop_data_free(struct us_loop_t *loop) {
 #ifndef LIBUS_NO_SSL
-    us_internal_free_loop_ssl_data(loop);
+    if (loop->data.ssl_data) us_internal_free_loop_ssl_data(loop);
 #endif
 
     us_free(loop->data.recv_buf);
     us_free(loop->data.send_buf);
+    us_free(loop->data.unresumable_sockets);
 
 #ifdef LIBUS_USE_LIBUV
     us_timer_close(loop->data.sweep_timer, 0);
     if (loop->data.quic_timer) us_timer_close(loop->data.quic_timer, 0);
+    if (loop->data.connect_timer) us_timer_close(loop->data.connect_timer, 0);
 #endif
     us_internal_async_close(loop->data.wakeup_async);
 }
@@ -368,22 +407,14 @@ void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
 }
 
 // Called when DNS resolution completes
-// Does not wake up the loop.
-void us_internal_dns_callback(struct us_connecting_socket_t *c, void* addrinfo_req) {
-    (void)addrinfo_req; /* already stored on c by us_socket_group_connect */
+// Wakes up the loop.
+// Can be caleld from any thread.
+void us_internal_dns_callback_threadsafe(struct us_connecting_socket_t *c) {
     struct us_loop_t *loop = c->loop;
     Bun__lock(&loop->data.mutex);
     c->next = loop->data.dns_ready_head;
     loop->data.dns_ready_head = c;
     Bun__unlock(&loop->data.mutex);
-}
-
-// Called when DNS resolution completes
-// Wakes up the loop.
-// Can be caleld from any thread.
-void us_internal_dns_callback_threadsafe(struct us_connecting_socket_t *c, void* addrinfo_req) {
-    struct us_loop_t *loop = c->loop;
-    us_internal_dns_callback(c, addrinfo_req);
     us_wakeup_loop(loop);
 }
 
@@ -404,8 +435,44 @@ int us_internal_handle_dns_results(struct us_loop_t *loop) {
     return s != NULL;
 }
 
+/* The kernel isn't polling `s`, so wake the loop explicitly. */
+void us_internal_loop_close_unresumable_socket(struct us_loop_t *loop, struct us_socket_t *s, int code) {
+    struct us_internal_loop_data_t *data = &loop->data;
+    struct us_internal_unresumable_socket_t *sockets = us_realloc(data->unresumable_sockets,
+        sizeof(*sockets) * ((size_t) data->num_unresumable_sockets + 1));
+    if (!sockets) Bun__outOfMemory();
+    sockets[data->num_unresumable_sockets].socket = s;
+    sockets[data->num_unresumable_sockets].code = code;
+    data->unresumable_sockets = sockets;
+    data->num_unresumable_sockets++;
+    us_wakeup_loop(loop);
+}
+
+static void us_internal_close_unresumable_sockets(struct us_loop_t *loop) {
+    struct us_internal_loop_data_t *data = &loop->data;
+    /* A close handler can queue another socket or close a queued one. */
+    while (data->num_unresumable_sockets) {
+        struct us_internal_unresumable_socket_t entry = data->unresumable_sockets[--data->num_unresumable_sockets];
+        struct us_socket_t *s = us_internal_socket_follow_adopted(entry.socket);
+        if (s && !us_socket_is_closed(s)) {
+            us_internal_socket_close_raw(s, entry.code, NULL);
+        }
+    }
+}
+
 /* Note: Properly takes the linked list and timeout sweep into account */
 void us_internal_free_closed_sockets(struct us_loop_t *loop) {
+    /* Remove the sockets freed below from the unresumable list. */
+    struct us_internal_loop_data_t *data = &loop->data;
+    for (int i = 0; i < data->num_unresumable_sockets; ) {
+        struct us_socket_t *s = us_internal_socket_follow_adopted(data->unresumable_sockets[i].socket);
+        if (!s || us_socket_is_closed(s)) {
+            data->unresumable_sockets[i] = data->unresumable_sockets[--data->num_unresumable_sockets];
+        } else {
+            data->unresumable_sockets[i++].socket = s;
+        }
+    }
+
     /* Free all closed sockets (maybe it is better to reverse order?) */
     for (struct us_socket_t *s = loop->data.closed_head; s; ) {
         struct us_socket_t *next = s->next;
@@ -458,6 +525,8 @@ void us_internal_loop_post(struct us_loop_t *loop) {
     if (loop->data.quic_head) us_quic_loop_process(loop);
 #endif
     if (loop->data.nq_head) us_nq_loop_flush_if_pending(loop);
+    /* Runs at every tick depth because a nested tick may be waiting for this close. */
+    us_internal_close_unresumable_sockets(loop);
     /* A poll callback may re-enter the loop (e.g. expect().toThrow() →
      * waitForPromise → us_loop_run_bun_tick). The inner tick must not free
      * closed sockets: the outer tick's dispatch is mid-iteration and may still
@@ -474,6 +543,16 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 #else
 #define us_ioctl ioctl
 #endif
+
+/* The peer's FIN is the end of a socket whose TLS spill still goes out: from here on it only writes, and its writable event closes it. */
+static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) {
+    if (!s || us_socket_is_closed(s) || !s->ssl || !us_internal_ssl_defer_end(s)) {
+        return 0;
+    }
+    s->read_eof = 1;
+    us_poll_change(&s->p, loop, LIBUS_SOCKET_WRITABLE);
+    return 1;
+}
 
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
     switch (us_internal_poll_type(p)) {
@@ -518,7 +597,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 struct us_loop_t *loop = accept_group->loop;
                 struct bsd_addr_t addr;
 
-                LIBUS_SOCKET_DESCRIPTOR client_fd = bsd_accept_socket(us_poll_fd(p), &addr);
+                LIBUS_SOCKET_DESCRIPTOR client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared);
                 if (client_fd == LIBUS_SOCKET_ERROR) {
                     /* Todo: start timer here */
 
@@ -556,6 +635,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         s->unclassified_send_failures = 0;
                         s->read_eof = 0;
                         s->hangup_closes_unsent = 0;
+                        s->send_rejected = 0;
 
                         /* We always use nodelay */
                         bsd_socket_nodelay(client_fd, 1);
@@ -585,7 +665,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             break;
                         }
 
-                    } while ((client_fd = bsd_accept_socket(us_poll_fd(p), &addr)) != LIBUS_SOCKET_ERROR);
+                    } while ((client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
                 }
             }
         break;
@@ -603,7 +683,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
             /* Set once recv() returns 0 below: the only proof that the peer's stream ended with a FIN. The
              * eof hint this dispatch was called with (EPOLLHUP, kqueue's EV_EOF) also rides on a reset. */
             int read_fin = 0;
-            if (events & LIBUS_SOCKET_WRITABLE && !error) {
+            if (events & LIBUS_SOCKET_WRITABLE && !error && !s->send_rejected) {
                 s->flags.last_write_failed = 0;
                 #ifdef LIBUS_USE_KQUEUE
                 /* Kqueue EVFILT_WRITE is one-shot so the filter is removed after delivery.
@@ -622,8 +702,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     return;
                 }
 
-                /* If we have no failed write or if we shut down, then stop polling for more writable */
-                if (!s->flags.last_write_failed || us_socket_is_shut_down(s)) {
+                /* If we have no failed write or if we shut down, then stop polling for more writable. A spilled close_notify still needs the poll. */
+                if (!s->flags.last_write_failed || (us_socket_is_shut_down(s) && !(s->ssl && s->ssl_spilled))) {
                     us_poll_change(&s->p, loop, us_poll_events(&s->p) & LIBUS_SOCKET_READABLE);
                 } else {
                     #ifdef LIBUS_USE_KQUEUE
@@ -872,6 +952,12 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 } while (s);
             }
 
+            /* No write may close under its caller, so the dispatch after a rejected send does. */
+            if (s && s->send_rejected && !us_socket_is_closed(s)) {
+                us_internal_socket_close_raw(s, LIBUS_ECONNRESET, NULL);
+                return;
+            }
+
             /* The EOF hint (kqueue EV_EOF riding the final data's readable event,
              * epoll's EPOLLHUP once both directions are down, AFD DISCONNECT on a
              * shut-down socket) can arrive with the tail of the peer's stream still
@@ -883,9 +969,11 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
              * read_eof is set there is nothing left to drain and deferring would only
              * lose the close. Error-flagged events keep the error path. A hangup
              * takes the write side down too, so a hangup_closes_unsent socket does
-             * not wait when the write this event retried failed again. */
+             * not wait when the write this event retried failed again. A TLS socket
+             * retries nothing after a rejected send. */
             const int eof_deferrable = eof && s && !error && !us_socket_is_closed(s) && !s->read_eof;
-            const int unsent_is_lost = hangup && s && s->hangup_closes_unsent && s->flags.last_write_failed;
+            const int unsent_is_lost = hangup && s && s->hangup_closes_unsent &&
+                                       (s->flags.last_write_failed || (s->ssl && s->ssl_send_rejected));
             if (eof_deferrable && s->flags.is_paused && !unsent_is_lost) {
 #ifdef LIBUS_USE_EPOLL
                 /* EPOLLHUP is unmaskable: leave epoll while paused so it cannot re-fire; the unread tail stays in
@@ -925,6 +1013,10 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     // Do not call on_end after the socket has been closed
                     return;
                 }
+                const int can_defer_end = !hangup && !error;
+                if (can_defer_end && us_internal_defer_end(s, loop)) {
+                    return;
+                }
                 if (us_socket_is_shut_down(s)) {
                     /* We got FIN back after sending it */
                     if (s->ssl && s->ssl_send_rejected && unsent_is_lost) {
@@ -958,6 +1050,9 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                      * emit end unless a FIN already did, then close so EPOLLHUP stops re-firing. */
                     if (!s->read_eof) {
                         s = s->ssl ? us_internal_ssl_on_end(s) : us_dispatch_end(s);
+                    }
+                    if (can_defer_end && us_internal_defer_end(s, loop)) {
+                        return;
                     }
                     s = us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
                     return;

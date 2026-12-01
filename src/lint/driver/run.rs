@@ -12,10 +12,11 @@ use crate::suppressions::{self, Suppressions};
 use crate::typed::{self, Typed};
 use crate::{Linter, explain, fs, git, paths};
 use bstr::BStr;
+use bun_collections::index_sort;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::formats::Reason;
-use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work};
+use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
 use bun_lint::language::Parser;
 use bun_lint::linter::{
     FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
@@ -24,8 +25,10 @@ use bun_sema::resolve::ScriptKind;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread::ThreadId;
 use std::time::Instant;
 
 macro_rules! pretty {
@@ -34,48 +37,55 @@ macro_rules! pretty {
     };
 }
 
-/// The version of ESLint whose behavior this is.
+/// The ESLint version whose behavior this matches.
 const ESLINT_VERSION: &str = "10.12.0";
 
-/// Standard output, or standard error.
+/// Standard output or standard error.
 #[derive(Copy, Clone, Default)]
 pub struct Stream {
     pub is_tty: bool,
     pub colors: bool,
 }
 
-/// The text of a program, in parts.
+/// A program's source text, in parts.
 pub(crate) type Source = &'static [crate::evaluate::Part];
 
 /// A program for the running executable to run: `head`, then `source`.
 pub struct Script<'s> {
-    /// What the program is given, as a declaration.
+    /// The program's input, as a declaration.
     pub head: &'s [u8],
     pub source: Source,
     /// The working directory.
     pub cwd: &'s [u8],
+    /// No `require` waits until its result is used.
+    pub loads_all: bool,
 }
 
 impl Script<'_> {
-    /// The variables of the environment that steer a `bun` process and are not meant for the one that runs the program. It
-    /// inherits all others: ESLint and Prettier run a configuration file in their own process, so it sees what they were started with.
+    /// Printed right before and after the result, because the file itself can print too, and once a `require` waits.
+    pub const MARKER: &'static [u8] = b"\x1e--bun-lint-configuration--\x1e";
+
+    /// Environment variables that control a `bun` process and aren't meant for the one that runs the program. It
+    /// inherits all the others. ESLint and Prettier run a config file in their own process, so it sees the environment
+    /// they were started with.
     pub const NOT_INHERITED: [&'static [u8]; 7] = [
-        // This process has applied these flags. `--cwd=sub` would be applied once more, in `sub`.
+        // This process already applied these flags. `--cwd=sub` would be applied a second time, inside `sub`.
         b"BUN_OPTIONS",
-        // A debugger in every such process, which can wait for its client for ever. Editors set these for all that their terminals start.
+        // These start a debugger in every such process, which can wait for its client forever. Editors set them for
+        // everything their terminals start.
         b"BUN_INSPECT",
         b"BUN_INSPECT_CONNECT_TO",
         b"BUN_INSPECT_NOTIFY",
         b"BUN_INSPECT_PRELOAD",
-        // The channel to what has started this process. The descriptor is not passed on.
+        // The IPC channel to this process's parent. The descriptor isn't passed on.
         b"NODE_CHANNEL_FD",
         b"NODE_CHANNEL_SERIALIZATION_MODE",
     ];
 }
 
-/// What `bun lint` takes from the process that it runs in.
+/// Everything `bun lint` needs from the process it runs in.
 pub struct Environment<'e> {
-    /// The working directory: absolute, and through [`from_native_path`](crate::from_native_path).
+    /// The working directory: absolute, and converted by [`from_native_path`](crate::from_native_path).
     pub cwd: Vec<u8>,
     pub stdout: Stream,
     pub stderr: Stream,
@@ -87,23 +97,22 @@ pub struct Environment<'e> {
     pub is_github_action: bool,
     /// TypeScript's `lib.*.d.ts`, for the rules that need types.
     pub libs: bun_sema_driver::Libs<'e>,
-    /// Runs a script to its end. `Ok`: what it has printed on standard output. `Err`: it failed, and
-    /// this is why.
+    /// Runs a script to completion. `Ok` is what it printed to standard output. `Err` is why it failed.
     pub run_script: &'e (dyn Fn(&Script) -> Result<Vec<u8>, Vec<u8>> + Sync),
     /// Runs git and waits for it to exit.
     pub run_git: &'e (dyn Fn(&git::Command) -> Result<git::Finished, git::NotRun> + Sync),
     /// The command line of this process, without the executable.
     pub command_line: &'e [&'e [u8]],
-    /// Where the rules that are written in JavaScript run.
+    /// Runs the JavaScript rules.
     pub js_engine: &'e dyn Engine,
-    /// The version of Bun.
+    /// Bun's version.
     pub version: &'e [u8],
-    /// The memory of the machine, or of the container that the process is in, in bytes. 0: it is not known, and the programs of
-    /// a run with types are checked one after the other.
+    /// The memory of the machine, or of the container the process is in, in bytes. 0 if unknown, in which case a run
+    /// with types checks its programs one after the other.
     pub memory: usize,
 }
 
-/// What to print, and the exit code: 0, 1 if there are problems in the code, 2 if linting failed.
+/// The output to print and the exit code: 0, 1 if there are problems in the code, 2 if linting failed.
 #[derive(Default)]
 pub struct Outcome {
     pub stdout: Vec<u8>,
@@ -111,8 +120,8 @@ pub struct Outcome {
     pub exit_code: u8,
 }
 
-/// The variables that tell oxlint that an agent runs it. Any value counts but an empty one.
-const AGENTS_FOR_OXLINT: [&[u8]; 12] = [
+/// Environment variables that tell oxlint an agent is running it. Any non-empty value counts.
+const OXLINT_AGENT_VARIABLES: [&[u8]; 12] = [
     b"AI_AGENT",
     b"CLAUDECODE",
     b"CLAUDE_CODE",
@@ -127,13 +136,13 @@ const AGENTS_FOR_OXLINT: [&[u8]; 12] = [
     b"CURSOR_AGENT",
 ];
 
-/// Whether `agent` would be oxlint's format. `AGENT` alone decides if it is set, as everywhere in Bun.
+/// True if oxlint would default to its `agent` format. If `AGENT` is set, only it decides, like everywhere in Bun.
 fn is_agent_for_oxlint() -> bool {
     let get = |name: &[u8]| bun_core::getenv_z(&bun_core::ZBox::from_bytes(name));
     let has = |name: &[u8], part: &[u8]| get(name).is_some_and(|it| strings::contains(it, part));
     let is_set = |&name: &&[u8]| get(name).is_some_and(|it| !it.is_empty());
     get(b"AGENT").is_none()
-        && (AGENTS_FOR_OXLINT.iter().any(is_set)
+        && (OXLINT_AGENT_VARIABLES.iter().any(is_set)
             || has(b"PATH", b".pi/agent")
             || has(b"PATH", b".pi\\agent")
             || has(b"EDITOR", b"devin")
@@ -144,32 +153,64 @@ fn is_agent_for_oxlint() -> bool {
 /// message goes to stdout and has to match oxlint's, so it isn't changed.
 fn invalid_config(loader: &Loader, loaded: &Loaded, error: &[u8]) -> Vec<u8> {
     match loaded.flavor {
-        Flavor::Eslint | Flavor::EslintRc => loader.name_place(loaded.file.as_deref(), error),
+        Flavor::Eslint | Flavor::EslintRc => {
+            loader.prefix_with_source(loaded.file.as_deref(), error)
+        }
         Flavor::Oxlint | Flavor::BuiltIn => error.to_vec(),
     }
 }
 
-/// Why nothing can be linted: the message. ESLint throws, and exits with 2.
+/// The message for an error that stops the whole run. ESLint throws and exits with 2.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Fatal(pub(crate) Vec<u8>);
 
-/// The threads.
 pub(crate) struct Pool {
     caches: bun_sema_driver::ThreadCaches,
     threads: usize,
 }
 
-/// What it takes to lint a file, beyond what is in this program.
+/// The process ends soon after the run, so freeing what's in here only takes time.
+pub(crate) struct UntilExit<T>(Option<T>);
+
+impl<T> UntilExit<T> {
+    pub(crate) fn new(value: T) -> Self {
+        UntilExit(Some(value))
+    }
+}
+
+impl<T> std::ops::Deref for UntilExit<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("only `drop` takes it")
+    }
+}
+
+impl<T> std::ops::DerefMut for UntilExit<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("only `drop` takes it")
+    }
+}
+
+impl<T> Drop for UntilExit<T> {
+    fn drop(&mut self) {
+        if !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
+            let _not_dropped = std::mem::ManuallyDrop::new(self.0.take());
+        }
+    }
+}
+
+/// The resources that linting a file needs beyond the native code.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Needs {
     Nothing,
     /// A rule or a processor in JavaScript.
     Engine,
-    /// One for which the engine has to run the configuration file, with all that it imports.
+    /// A rule or processor for which the engine has to run the config file and everything it imports.
     Configuration,
-    /// What makes an engine grow: a file of [`HEAVY`] bytes, or ESLint's own `Linter` with a parser that makes a TypeScript
-    /// program: gigabytes.
+    /// A file of at least [`HEAVY`] bytes, which makes an engine's memory grow.
     Heavy,
+    /// ESLint's own `Linter` with a parser that builds a TypeScript program, which takes gigabytes.
+    Program,
 }
 
 /// The files that are linted without types, as a work queue for the threads that have a VM.
@@ -179,11 +220,12 @@ struct Files<'f> {
     with_engine: &'f [&'f Target],
     plain: &'f [&'f Target],
     next_heavy: AtomicUsize,
-    /// `taken` counts the `with_engine` files handed out so far. `ends` counts how many of them came from the start and
-    /// how many from the end.
-    taken: AtomicUsize,
+    /// `handed_out` counts the `with_engine` files handed out so far. `ends` counts how many of them came from the
+    /// start and how many from the end.
+    handed_out: AtomicUsize,
     ends: [AtomicUsize; 2],
     next_plain: AtomicUsize,
+    realms_with_helpers: std::ops::Range<usize>,
     lint: &'f (dyn Fn(&Target) + Sync),
 }
 
@@ -205,7 +247,7 @@ impl Work for Files<'_> {
     }
 
     fn light(&self, realm: usize) -> bool {
-        if self.taken.fetch_add(1, Ordering::Relaxed) >= self.with_engine.len() {
+        if self.handed_out.fetch_add(1, Ordering::Relaxed) >= self.with_engine.len() {
             return self.lint_plain();
         }
         // A VM never gives back the memory its largest file needed. So a few VMs work down from the largest files and the
@@ -222,7 +264,11 @@ impl Work for Files<'_> {
     }
 
     fn needs_realms(&self) -> bool {
-        self.taken.load(Ordering::Relaxed) < self.with_engine.len()
+        self.handed_out.load(Ordering::Relaxed) < self.with_engine.len()
+    }
+
+    fn can_have_helpers(&self, realm: usize) -> bool {
+        self.realms_with_helpers.contains(&realm)
     }
 }
 
@@ -236,17 +282,17 @@ fn needs(target: &Target) -> Needs {
         return Needs::Nothing;
     }
     if route != Route::Native && config.language.wants_types {
-        return Needs::Heavy;
+        return Needs::Program;
     }
     let processor = config
         .processor_location
         .as_ref()
         .filter(|_| route == Route::Processor);
-    if processor.is_some_and(|it| it.needs_the_configuration)
+    if processor.is_some_and(|it| it.needs_config_file)
         || (route == Route::Eslint && config.for_eslint.is_none())
         || on
             .clone()
-            .any(|it| it.configured.rule.needs_the_configuration)
+            .any(|it| it.configured.rule.about().needs_config_file)
     {
         Needs::Configuration.or_heavy(target)
     } else if on.next().is_some() || route != Route::Native {
@@ -256,7 +302,22 @@ fn needs(target: &Target) -> Needs {
     }
 }
 
-/// Whether a rule that is on for the file has the rule of its package beside it, to which it can hand the file back.
+/// How many of the `heavy` files, largest first, go to the first realm. With many realms it would still be busy with them long
+/// after the others have linted their `light` bytes, so it gets its share of the work, and the rest is linted like other files.
+fn count_for_one_realm(heavy: &[&Target], light: u64, realms: usize) -> usize {
+    if realms < 5 {
+        return heavy.len();
+    }
+    let mut left = (light + heavy.iter().map(|it| it.size).sum::<u64>()) / realms as u64;
+    let mut fits = |it: &&&Target| {
+        let has_room = left > 0;
+        left = left.saturating_sub(it.size);
+        has_room
+    };
+    heavy.iter().take_while(&mut fits).count()
+}
+
+/// True if a rule that's on for the file can hand the file back to its package's JavaScript version.
 fn may_be_handed_back(target: &Target) -> bool {
     matches!(&target.status, Status::Matched(config) if config.may_hand_back())
 }
@@ -271,16 +332,16 @@ impl Needs {
 }
 
 impl Pool {
-    /// The most that Bun's pool ever has (`get_thread_count`). What there is for each thread is made for as many as are asked
-    /// for, and a `bunfig.toml` can ask.
-    const MOST: usize = 1024;
+    /// The maximum size of Bun's pool (`get_thread_count`). Per-thread state is allocated for every requested thread,
+    /// and a `bunfig.toml` can request any number.
+    const MAX_THREADS: usize = 1024;
 
     pub(crate) fn new(threads: usize) -> Pool {
         Pool {
             caches: Default::default(),
             threads: match threads {
                 0 => usize::from(bun_core::get_thread_count()),
-                threads => threads.min(Pool::MOST),
+                threads => threads.min(Pool::MAX_THREADS),
             },
         }
     }
@@ -295,14 +356,119 @@ impl Pool {
     }
 }
 
-/// `--timing`: how long all threads together have spent on what, in nanoseconds.
+impl Pool {
+    /// How many threads are worth starting for files of `size` bytes in all.
+    pub(crate) fn threads_for(&self, size: u64) -> usize {
+        usize::try_from(size / (32 << 10)).map_or(self.threads, |it| it.clamp(1, self.threads))
+    }
+
+    /// With files of `size` bytes in all, it can't be a short run. See `start_threads_gradually`.
+    pub(crate) fn expect_files(&self, size: u64) {
+        if let Some(threads) = NonZeroUsize::new(self.threads).filter(|_| size >= 32 << 20) {
+            bun_sema_driver::allow_threads(threads);
+        }
+    }
+
+    /// Like `for_each`, on at most `threads` threads.
+    pub(crate) fn for_each_on(&self, threads: usize, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        bun_sema_driver::for_each_parallel_in_runs(&self.caches, threads, count, 1, work);
+    }
+
+    /// `values` were used for files of `size` bytes in all, each by the thread it comes with.
+    pub(crate) fn free_before_exit<T: Send>(&self, size: u64, values: Vec<(ThreadId, T)>) {
+        if size >= 16 << 20 || bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
+            bun_sema_driver::free_before_exit(&self.caches, self.threads, values);
+        } else {
+            let _not_dropped = std::mem::ManuallyDrop::new(values);
+        }
+    }
+
+    /// `items.iter().map(of).collect()`
+    pub(crate) fn map<'a, T: Sync, U: Send>(
+        &self,
+        items: &'a [T],
+        of: &(dyn Fn(&'a T) -> U + Sync),
+    ) -> Vec<U> {
+        const AT_A_TIME: usize = 256;
+        if items.len() < 4 * AT_A_TIME {
+            return items.iter().map(of).collect();
+        }
+        let parts: Vec<_> = (items.chunks(AT_A_TIME))
+            .map(|part| (part, Guarded::new(Vec::new())))
+            .collect();
+        self.for_each(parts.len(), 1, &|at| {
+            let (part, mapped) = &parts[at];
+            *mapped.lock() = part.iter().map(of).collect();
+        });
+        let mut all = Vec::with_capacity(items.len());
+        for (_, mapped) in &parts {
+            all.append(&mut mapped.lock());
+        }
+        all
+    }
+
+    pub(crate) fn sort_by_path<T: Sync>(&self, items: &mut [T], path: fn(&T) -> &[u8]) {
+        let compare = |a: usize, b: usize| path(&items[a]).cmp(path(&items[b]));
+        let mut order = self.sorted(items.len(), &compare);
+        index_sort::apply_permutation_in_place(items, &mut order);
+    }
+
+    /// The indices below `count`, in the order of a stable sort.
+    pub(crate) fn sorted(
+        &self,
+        count: usize,
+        compare: &(dyn Fn(usize, usize) -> std::cmp::Ordering + Sync),
+    ) -> Vec<u32> {
+        let all: Vec<u32> = (0..count as u32).collect();
+        let at_a_time = count.div_ceil(self.threads.min(16)).max(1024);
+        let mut runs: Vec<Guarded<Vec<u32>>> = (all.chunks(at_a_time))
+            .map(|it| Guarded::new(it.to_vec()))
+            .collect();
+        let sort_run = |at: usize| {
+            index_sort::sort_indices(&mut runs[at].lock(), &mut |a, b| {
+                compare(a as usize, b as usize)
+            });
+        };
+        match runs.len() {
+            1 => sort_run(0),
+            count => self.for_each(count, 1, &sort_run),
+        }
+        while runs.len() > 1 {
+            let merge = |at: usize| {
+                let (mut first, second) = (runs[2 * at].lock(), runs[2 * at + 1].lock());
+                let mut merged = Vec::with_capacity(first.len() + second.len());
+                let (mut left, mut right) = (&first[..], &second[..]);
+                while let ([a, after_a @ ..], [b, after_b @ ..]) = (left, right) {
+                    if compare(*b as usize, *a as usize).is_lt() {
+                        merged.push(*b);
+                        right = after_b;
+                    } else {
+                        merged.push(*a);
+                        left = after_a;
+                    }
+                }
+                merged.extend_from_slice(left);
+                merged.extend_from_slice(right);
+                *first = merged;
+            };
+            match runs.len() / 2 {
+                1 => merge(0),
+                pairs => self.for_each(pairs, 1, &merge),
+            }
+            runs = runs.into_iter().step_by(2).collect();
+        }
+        (runs.first_mut()).map_or_else(Vec::new, |it| std::mem::take(it.get_mut()))
+    }
+}
+
+/// `--timing`: total time spent in each phase, summed over all threads, in nanoseconds.
 #[derive(Default)]
 pub(crate) struct Timing {
     is_on: bool,
     pub(crate) read: AtomicU64,
     pub(crate) parse: AtomicU64,
     pub(crate) rules: AtomicU64,
-    /// Files in which `File::mentions` says yes to every name, so that each rule about a name listens.
+    /// Files in which `File::mentions` returns true for every name, so no rule that looks for a name can be skipped.
     pub(crate) without_filter: AtomicU64,
 }
 
@@ -317,7 +483,7 @@ impl Timing {
         }
     }
 
-    /// Adds the time since `started`. Returns the time.
+    /// Adds the time since `started` to `to`. Returns the current time.
     pub(crate) fn add(&self, to: &AtomicU64, started: Option<Instant>) -> Option<Instant> {
         started?;
         to.fetch_add(elapsed(started), Ordering::Relaxed);
@@ -325,7 +491,8 @@ impl Timing {
     }
 }
 
-/// Whether `a.filePath < b.filePath` in JavaScript ([`strings::order_utf16`]) is the order of the bytes for `path`.
+/// True if comparing `path` by bytes gives the same order as `a.filePath < b.filePath` in JavaScript
+/// ([`strings::order_utf16`]).
 fn is_ordered_by_bytes(path: &[u8]) -> bool {
     path.iter().all(|&byte| byte < 0xEE)
 }
@@ -335,24 +502,23 @@ struct Run<'r> {
     environment: &'r Environment<'r>,
     out: Outcome,
     began: Instant,
-    /// Whether it stands in for oxlint, once that is known.
-    is_for_oxlint: Option<bool>,
+    /// True if the run emulates oxlint. `None` until that's known.
+    emulates_oxlint: Option<bool>,
     /// `--doctor`
     modules: Option<&'r Modules>,
 }
 
-/// What there is to say about the file of suppressions.
+/// Facts to report about the suppressions file.
 #[derive(Default)]
 struct Suppressed {
-    /// It has what does not occur.
+    /// It has unused suppressions.
     has_unused: bool,
-    /// There are errors of rules that it does not have. Only oxlint says so.
+    /// There are errors from rules it doesn't list. Only oxlint reports that.
     has_new: bool,
-    /// It was written. `Some(true)`: it was there before.
+    /// Set if this run saved it. `Some(true)` if it already existed.
     updated: Option<bool>,
 }
 
-/// What was linted.
 struct Linted {
     results: Vec<FileResult>,
     files: usize,
@@ -374,15 +540,15 @@ impl Run<'_> {
         );
     }
 
-    /// Fails with the exit code that ESLint has for that, or oxlint, which says why on standard output.
+    /// Fails with ESLint's exit code, or with oxlint's, which prints the reason to standard output.
     fn fail(mut self, text: &[u8]) -> Outcome {
         self.failed(text);
         self.out
     }
 
-    /// Says what has gone wrong, and sets the exit code for it.
+    /// Prints the error and sets the exit code.
     fn failed(&mut self, text: &[u8]) {
-        match self.is_for_oxlint() {
+        match self.emulates_oxlint() {
             true => {
                 let colors = (self.options.color).unwrap_or(self.environment.stdout.colors);
                 format::summary::write_error(&mut self.out.stdout, colors, text);
@@ -395,44 +561,55 @@ impl Run<'_> {
         }
     }
 
-    /// Refuses the command line, which both do on standard error.
-    fn refuse(mut self, text: &[u8]) -> Outcome {
+    /// Prints a note that ESLint and oxlint both have a config for the same files, and which one is used.
+    fn note_ignored_config(&mut self, eslint_path: &[u8], oxlint_path: &[u8]) {
+        pretty!(
+            &mut self.out.stderr,
+            self.environment.stderr.colors,
+            "<blue>note<r><d>:<r> Using {}. {} is ignored. Use --config to pick it.\n",
+            BStr::new(oxlint_path),
+            BStr::new(eslint_path)
+        );
+    }
+
+    /// Rejects the command line. Both tools print that to standard error.
+    fn reject(mut self, text: &[u8]) -> Outcome {
         self.error(text);
-        self.out.exit_code = match self.is_for_oxlint() {
+        self.out.exit_code = match self.emulates_oxlint() {
             true => 1,
             false => 2,
         };
         self.out
     }
 
-    /// Refuses a flag of the tool that the run does not stand in for.
-    fn refuse_flag(mut self, text: &[u8]) -> Outcome {
+    /// Rejects flags of a tool this run isn't emulating.
+    fn reject_flag(mut self, text: &[u8]) -> Outcome {
         self.error(text);
         self.out.exit_code = 2;
         self.out
     }
 
-    fn is_for_oxlint(&self) -> bool {
-        self.is_for_oxlint
-            .unwrap_or_else(|| configs::is_for_oxlint(self.options.flavor, &self.environment.cwd))
+    fn emulates_oxlint(&self) -> bool {
+        self.emulates_oxlint
+            .unwrap_or_else(|| configs::emulates_oxlint(self.options.flavor, &self.environment.cwd))
     }
 
     /// `is_oxlint` means the working directory's config is oxlint's. `is_native` means it has no config.
     fn format(&self, is_oxlint: bool, is_native: bool) -> Result<Format, Vec<u8>> {
         let name: &[u8] = match &self.options.format {
             Some(name) => &name[..],
-            // An agent is saved from opening the files.
+            // This format shows the code, so an agent doesn't have to open the files.
             None if self.environment.is_ai_agent => b"agent",
             None if is_oxlint && is_agent_for_oxlint() => b"agent",
             None if is_oxlint && self.environment.is_github_action => b"github",
             None if is_oxlint || is_native => b"default",
             None => b"stylish",
         };
-        Format::by_name(name, is_oxlint).ok_or_else(|| Format::is_missing(name))
+        Format::by_name(name, is_oxlint).ok_or_else(|| Format::unknown_format_error(name))
     }
 
-    /// What ESLint's `cli.execute` refuses. `None`: nothing.
-    fn refusal(&self) -> Option<Vec<u8>> {
+    /// Returns the error for an option combination that ESLint's `cli.execute` rejects.
+    fn rejection(&self) -> Option<Vec<u8>> {
         let options = self.options;
         let text: &[u8] = if options.print_config.is_some() && !options.patterns.is_empty() {
             b"The --print-config option must be used with exactly one file name."
@@ -485,7 +662,7 @@ impl Run<'_> {
             );
         } else {
             let flag = options
-                .without_effect
+                .ignored_flags
                 .iter()
                 .find(|flag| **flag != b"cache")?;
             return Some([b"bun lint does not support --", *flag].concat());
@@ -512,7 +689,7 @@ impl Run<'_> {
         );
         loader.name(paths::dirname(&path));
         let loaded = loader.for_directory(paths::dirname(&path))?;
-        let status: Status = match loader.is_ignored_by_the_run(&path, &loaded) {
+        let status: Status = match loader.is_ignored_by_flags(&path, &loaded) {
             true => Status::Ignored,
             false => loader.config_of(&loaded, &path).into(),
         };
@@ -528,11 +705,11 @@ impl Run<'_> {
             });
         };
         let route = loaded.routes(config, &path);
-        // ESLint says itself what is wrong with a configuration for what it lints.
+        // For files that ESLint lints, it reports an invalid config itself.
         if let Some(error) = config.error.as_ref().filter(|_| route != Route::Eslint) {
             return Err(Fatal(invalid_config(loader, &loaded, error)));
         }
-        if route == Route::Unsupported && config.route_as_it_is(&path) == Route::Eslint {
+        if route == Route::Unsupported && config.route_without_processor(&path) == Route::Eslint {
             context.needs_eslint.lock().push((path, loaded.flavor));
             return Ok(Linted {
                 results: Vec::new(),
@@ -540,7 +717,7 @@ impl Run<'_> {
                 listed: None,
             });
         }
-        let shown = if path.ends_with(b"__placeholder__.js") {
+        let display_path = if path.ends_with(b"__placeholder__.js") {
             b"<text>".to_vec()
         } else {
             paths::to_native(path.clone())
@@ -548,12 +725,12 @@ impl Run<'_> {
         let on_circular_fixes = |path: &[u8]| warn_about_circular_fixes(loader, path);
         if let Some(framework) = loaded.framework(&path) {
             let result = context.verify_text_by(
-                shown,
+                display_path,
                 &path,
                 (text, false),
                 config,
                 &on_circular_fixes,
-                &mut |text| context.verify_scripts(framework, &path, text, config),
+                &mut |text, _| context.verify_scripts(framework, &path, text, config),
             );
             return Ok(Linted {
                 results: vec![result],
@@ -561,13 +738,13 @@ impl Run<'_> {
                 listed: None,
             });
         }
-        // With another parser it shows only when the text is read whether it can be read here.
+        // With another parser, whether the text can be parsed here is only known once it's read.
         if matches!(route, Route::Processor | Route::Language | Route::Eslint)
             || config.language.parser == Parser::Other
         {
             let result = context.verify_processed_text(
                 &loaded,
-                shown,
+                display_path,
                 &path,
                 text,
                 config,
@@ -585,7 +762,7 @@ impl Run<'_> {
         if let Some(inferred) = context.inferred.filter(|_| infers) {
             inferred.files(vec![path.clone()]);
         }
-        let has_rules_with_types = config.has_enabled(|it| it.asks_types());
+        let has_rules_with_types = config.has_enabled(|it| it.triggers_type_check());
         let needs_types = name.is_some()
             && loader.wants_types(&loaded, config)
             && (has_rules_with_types || context.checks_types);
@@ -606,7 +783,13 @@ impl Run<'_> {
             }
         }
         Ok(Linted {
-            results: vec![context.verify_text(shown, &path, text, config, &on_circular_fixes)],
+            results: vec![context.verify_text(
+                display_path,
+                &path,
+                text,
+                config,
+                &on_circular_fixes,
+            )],
             files: 1,
             listed: None,
         })
@@ -641,7 +824,7 @@ impl Run<'_> {
             ));
         }
         let started = Instant::now();
-        // oxlint says nothing about an argument that matches nothing, as long as there is a file.
+        // oxlint doesn't complain about an argument that matches nothing, as long as some file is found.
         let is_oxlint = loader
             .for_directory(&self.environment.cwd)
             .is_ok_and(|it| it.flavor == Flavor::Oxlint);
@@ -653,6 +836,11 @@ impl Run<'_> {
         )?;
         if let Some(only) = context.only {
             targets.retain(|it| only.has(&it.path));
+            let mut gone = discover::find_files_not_on_disk(loader, patterns, only.not_on_disk())?;
+            if !gone.is_empty() {
+                targets.append(&mut gone);
+                bun_lint::utils::sort::sort_by(&mut targets, |a, b| a.path.cmp(&b.path));
+            }
         }
         phases.discovery = started.elapsed().as_secs_f64();
         if self.options.list_files {
@@ -665,7 +853,7 @@ impl Run<'_> {
                 listed: Some(listed.map(|it| it.path).collect()),
             });
         }
-        // ESLint finds out when it comes to the file.
+        // ESLint only notices when it gets to the file.
         let invalid = targets.iter().find_map(|target| match &target.status {
             Status::Matched(config) if target.route() != Route::Eslint => {
                 let error = config.error.as_ref()?;
@@ -687,7 +875,9 @@ impl Run<'_> {
                 });
         let (for_eslint, with_processor): (Vec<Target>, Vec<Target>) = (unsupported.into_iter())
             .partition(|it| match &it.status {
-                Status::Matched(config) => config.route_as_it_is(&it.path) == Route::Eslint,
+                Status::Matched(config) => {
+                    config.route_without_processor(&it.path) == Route::Eslint
+                }
                 _ => false,
             });
         let because: &[u8] = b"only an ESLint config can have a processor";
@@ -705,7 +895,7 @@ impl Run<'_> {
         let on_circular_fixes = |path: &[u8]| warn_about_circular_fixes(loader, path);
         let mut results = Vec::with_capacity(supported.len());
         if let Some(inferred) = context.inferred {
-            let asking = supported.iter().filter(|it| match &it.status {
+            let files_inferring_globals = supported.iter().filter(|it| match &it.status {
                 Status::Matched(config) => {
                     let kind = ScriptKind::from_file_name(&it.path);
                     (config.language.infers_globals)
@@ -717,15 +907,15 @@ impl Run<'_> {
                 std::mem::take(&mut *loader.searched_from.lock()),
                 std::mem::take(&mut *loader.tsconfigs.lock()),
             );
-            inferred.files(asking.map(|it| it.path.clone()).collect());
+            inferred.files(files_inferring_globals.map(|it| it.path.clone()).collect());
         }
 
-        // Those that need types first. What turns out to be in no program is linted without.
+        // Files that need types go first. Any that turn out to be in no program are linted without types.
         let started = Instant::now();
         let mut without_types: Vec<&Target> = Vec::with_capacity(supported.len());
         let mut with_types: Vec<(&Target, Typed)> = Vec::new();
         let mut rules_without_types: Vec<&'static str> = Vec::new();
-        // The configurations whose rules are in that list. Many files have one.
+        // The configs whose rules are already in that list. Many files share a config.
         let (mut listed, mut last) = (FxHashSet::default(), None);
         for target in &supported {
             let Status::Matched(config) = &target.status else {
@@ -740,7 +930,7 @@ impl Run<'_> {
                 .configured()
                 .filter(|it| it.severity != Severity::Off && it.entry.meta.requires_types);
             if loader.wants_types(&target.loaded, config) {
-                match config.has_enabled(|it| it.asks_types()) || context.checks_types {
+                match config.has_enabled(|it| it.triggers_type_check()) || context.checks_types {
                     true => with_types.push((
                         target,
                         Typed {
@@ -764,28 +954,40 @@ impl Run<'_> {
                 }
             }
         }
-        // oxlint leaves them out too, and says nothing.
+        // oxlint silently skips these too.
         if !rules_without_types.is_empty() && !is_oxlint {
             let count = format!("{}", rules_without_types.len()).into_bytes();
             let (rules, them): (&[u8], &[u8]) = match rules_without_types.len() {
                 1 => (b" rule that needs type information\n  ", b" to run it."),
                 _ => (b" rules that need type information\n  ", b" to run them."),
             };
-            let way_out: &[u8] = match self.options.type_aware {
+            let remedy: &[u8] = match self.options.type_aware {
                 Some(false) => b"Remove typeAware = false or --no-type-aware",
                 _ => b"Use --type-aware",
             };
-            loader.warn(&[b"Skipped ", &count, rules, way_out, them]);
+            loader.warn(&[b"Skipped ", &count, rules, remedy, them]);
         }
         let with_engine = (supported.iter()).filter(|it| needs(it) != Needs::Nothing);
-        let shared = with_engine.clone().filter(|it| needs(it) != Needs::Heavy);
+        let shared = with_engine.clone().filter(|it| needs(it) < Needs::Heavy);
         let size: u64 = shared.map(|it| it.size).sum();
-        // Those that a rule may hand back to the rule of its package.
-        let may_come =
+        // Files that a rule may hand back to its package's JavaScript version.
+        let may_need_realm =
             (supported.iter()).filter(|it| may_be_handed_back(it) && it.size < HEAVY as u64);
-        let count = with_engine.count() + may_come.clone().count();
+        let mut announced = FxHashSet::default();
+        let configs = with_engine.clone().filter_map(|it| match &it.status {
+            Status::Matched(config) => announced.insert(Arc::as_ptr(config)).then_some(config),
+            _ => None,
+        });
+        let configs: Vec<_> = configs.collect();
+        let loads_more = with_engine.clone().any(|it| it.route() != Route::Native)
+            || (configs.iter().flat_map(|it| &it.js_settings)).any(|it| it.need_config_file());
+        let on = (configs.iter().flat_map(|it| &it.js_rules))
+            .filter(|it| it.severity != Severity::Off)
+            .map(|it| &*it.configured.rule);
+        let has_memory_to_spare = (context.js_plugins).expect_rules(on, loads_more);
+        let count = with_engine.count() + may_need_realm.clone().count();
         (context.js_plugins).expect(count, size, pool.threads());
-        (context.js_plugins).may_come(may_come.map(|it| it.size).sum());
+        (context.js_plugins).may_need_realm(may_need_realm.map(|it| it.size).sum());
         if !with_types.is_empty() {
             if !is_oxlint {
                 loader.advise_about_typescript();
@@ -803,14 +1005,33 @@ impl Run<'_> {
         phases.checking = started.elapsed().as_secs_f64();
 
         let started = Instant::now();
-        // What takes longest first, so that no thread begins it when the others are nearly done: what needs JavaScript, then
-        // the largest.
+        // Slowest first, so no thread starts a slow file when the others are nearly done: files that need JavaScript,
+        // then the largest.
         bun_lint::utils::sort::sort_by_cached_key(&mut without_types, |target| {
             std::cmp::Reverse((needs(target), target.size))
         });
         let count = |least: Needs| without_types.partition_point(|target| needs(target) >= least);
         let (with_engine, plain) = without_types.split_at(count(Needs::Engine));
-        let (heavy, with_engine) = with_engine.split_at(count(Needs::Heavy));
+        let (programs, heavy) = (count(Needs::Program), count(Needs::Heavy));
+        let realms = realms_for(size, pool.threads());
+        let sharing = realms.min(context.js_plugins.realms_that_fit());
+        let is_linted_once = |it: &&Target| it.route() == Route::Native && it.framework().is_none();
+        let with_extra = realms + usize::from(heavy > 0) + usize::from(has_memory_to_spare);
+        // They take a few megabytes.
+        let can_have_helpers = (has_memory_to_spare || size >= 1 << 20)
+            && realms < 5
+            && 3 * with_extra <= pool.threads()
+            && !(self.options.fix || self.options.fix_dry_run)
+            && with_engine.iter().all(is_linted_once);
+        // Two such files at once would take more.
+        let has_huge = with_engine.first().is_some_and(|it| it.size >= 1 << 20);
+        let realms_with_helpers = match can_have_helpers {
+            true => usize::from(has_huge)..with_extra,
+            false => 0..0,
+        };
+        let heavy = programs + count_for_one_realm(&with_engine[programs..heavy], size, sharing);
+        let (heavy, with_engine) = with_engine.split_at(heavy);
+        pool.expect_files(without_types.iter().map(|it| it.size).sum());
         let (mut results, mut failure) = (Guarded::new(results), Guarded::new(None));
         let lint = |target: &Target| match context.lint_file(target, &on_circular_fixes) {
             Ok(Some(result)) => results.lock().push(result),
@@ -824,19 +1045,26 @@ impl Run<'_> {
             with_engine,
             plain,
             next_heavy: AtomicUsize::new(0),
-            taken: AtomicUsize::new(0),
+            handed_out: AtomicUsize::new(0),
             ends: Default::default(),
             next_plain: AtomicUsize::new(0),
+            realms_with_helpers,
             lint: &lint,
         };
+        let workers = match heavy.is_empty() && with_engine.is_empty() {
+            true => pool.threads_for(plain.iter().map(|it| it.size).sum()),
+            false => pool.threads(),
+        };
         let mut lint_plain = || {
-            pool.for_each(pool.threads(), 1, &|worker| {
-                if worker + 1 == pool.threads()
+            pool.for_each(workers, 1, &|worker| {
+                // Not on a thread that starts late
+                if worker + 1 == workers.min(8)
                     && let Some(inferred) = context.inferred
                 {
                     inferred.begin();
                 }
-                // A thread with a VM that's busy counts as one of `--threads`. It goes on with these files once it's free.
+                // A thread with a VM that's busy counts as one of `--threads`. It continues with these files once it's
+                // free.
                 while worker + context.js_plugins.busy() < pool.threads() && files.lint_plain() {}
             });
         };
@@ -856,7 +1084,7 @@ impl Run<'_> {
         if let Some(error) = failure.get_mut().take() {
             return Err(error);
         }
-        // A comment in a file can turn on a rule that needs `eslint`, which only shows when the file is read.
+        // A comment in a file can turn on a rule that needs `eslint`, which is only discovered when the file is read.
         let needs_eslint = context.needs_eslint.lock();
         let found_late = needs_eslint.get(known_to_need_eslint..).unwrap_or_default();
         let found_late: FxHashSet<&[u8]> = found_late.iter().map(|it| &it.0[..]).collect();
@@ -888,11 +1116,11 @@ impl Run<'_> {
             );
             return self.out;
         }
-        if let Some(refusal) = self.refusal() {
-            return self.refuse(&refusal);
+        if let Some(rejection) = self.rejection() {
+            return self.reject(&rejection);
         }
         if let Some(only) = options.only.as_ref().filter(|_| options.stdin) {
-            return self.refuse_flag(&only.refusal_of_stdin("--stdin"));
+            return self.reject_flag(&only.stdin_conflict_error("--stdin"));
         }
         let registry = Registry::new(&[
             bun_lint_eslint::RULES,
@@ -915,26 +1143,26 @@ impl Run<'_> {
             }
             return self.out;
         }
-        let linter = Linter::new(registry.answering_for(options.native_plugin_rules.clone()));
-        bun_sema_driver::use_a_pool_of_their_own("Bun Lint");
-        let pool = Pool::new(options.threads);
-        // Nothing is started unless a configuration has a plugin in JavaScript.
+        let registry = registry.with_native_plugins(options.native_plugin_rules.clone());
+        let linter = UntilExit::new(Linter::new(registry));
+        bun_sema_driver::use_dedicated_pool("Bun Lint");
+        if options.threads == 0 {
+            bun_sema_driver::start_threads_gradually(false);
+        }
+        let pool = UntilExit::new(Pool::new(options.threads));
+        // Nothing starts unless a config has a JavaScript plugin.
         let js_plugins = Host::with_engine(
             environment.js_engine,
             &paths::to_native(environment.cwd.clone()),
         )
         .measuring(options.timing);
-        let loader = Loader::new(&linter, options, environment, &js_plugins);
+        let loader = UntilExit::new(Loader::new(&linter, options, environment, &js_plugins));
         // `--rules` prints the same list either way, and `--doctor` has this in its report.
-        let is_told = !options.rules && !options.doctor && !options.silent;
-        if let Some((of_eslint, of_oxlint)) = loader.passed_over().filter(|_| is_told) {
-            pretty!(
-                &mut self.out.stderr,
-                environment.stderr.colors,
-                "<blue>note<r><d>:<r> Using {}. {} is ignored. Use --config to pick it.\n",
-                BStr::new(of_oxlint),
-                BStr::new(of_eslint)
-            );
+        let prints_note = !options.rules && !options.doctor && !options.silent;
+        if let Some((eslint_path, oxlint_path)) =
+            loader.ignored_eslint_config().filter(|_| prints_note)
+        {
+            self.note_ignored_config(eslint_path, oxlint_path);
         }
         if options.init {
             return match loader.for_directory(&environment.cwd) {
@@ -946,41 +1174,47 @@ impl Run<'_> {
                 Err(Fatal(error)) => self.fail(&error),
             };
         }
-        // One that cannot be read is reported when a file is linted with it.
-        let of_cwd = loader.for_directory(&environment.cwd).ok();
-        let is_oxlint = of_cwd
+        // An unreadable config is reported when a file is linted with it.
+        let cwd_config = loader.for_directory(&environment.cwd).ok();
+        let is_oxlint = cwd_config
             .as_ref()
             .is_some_and(|it| it.flavor == Flavor::Oxlint);
-        self.is_for_oxlint = Some(is_oxlint || of_cwd.is_none() && loader.is_for_oxlint());
-        if let Some(refusal) = loader.refused() {
-            return self.refuse_flag(refusal);
+        self.emulates_oxlint = Some(is_oxlint || cwd_config.is_none() && loader.emulates_oxlint());
+        if let Some(rejection) = loader.refused() {
+            return self.reject_flag(rejection);
         }
         // Recorded as the loader's mistake, which is printed next.
-        let _ = of_cwd.as_ref().map(|it| loader.check_wildcards(it));
+        let _ = cwd_config.as_ref().map(|it| loader.check_wildcards(it));
         if let Some(mistake) = loader.mistake() {
             self.out.stderr.extend_from_slice(mistake);
             self.out.exit_code = 2;
             return self.out;
         }
-        let is_native = (of_cwd.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
+        let is_native = (cwd_config.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
         let store = bun_lint_graph::Store::new(&environment.cwd);
-        let store = if is_native { store.by_file() } else { store };
+        let store = if is_native {
+            store.with_nearest_tsconfig()
+        } else {
+            store
+        };
         let store = match &options.tsconfig {
             Some(path) => store.with_tsconfig(path),
             None => store,
         };
-        let modules = bun_lint_graph::Graph::new(&store);
+        let store = UntilExit::new(store);
+        let modules = UntilExit::new(bun_lint_graph::Graph::new(&store));
         modules.list_files_by(Box::new(|patterns: &[&[u8]], extensions: &[&[u8]]| {
-            let of_the_run = (&linter, environment, &js_plugins);
-            discover::list_as_eslint_8(of_the_run, &pool, patterns, extensions)
+            let run_state = (&*linter, environment, &js_plugins);
+            discover::list_as_eslint_8(run_state, &pool, patterns, extensions)
         }));
         let format = match self.format(is_oxlint, is_native) {
             Ok(format) => format,
-            Err(error) => return self.refuse(&error),
+            Err(error) => return self.reject(&error),
         };
-        let checks_types = options.type_check || of_cwd.as_ref().is_some_and(|it| it.checks_types);
-        let of_file = of_cwd.as_ref().and_then(|it| it.wants_types);
-        if checks_types && options.type_aware.or(of_file) != Some(true) {
+        let checks_types =
+            options.type_check || cwd_config.as_ref().is_some_and(|it| it.checks_types);
+        let config_wants_types = cwd_config.as_ref().and_then(|it| it.wants_types);
+        if checks_types && options.type_aware.or(config_wants_types) != Some(true) {
             return self.fail(
                 b"The `--type-check` option requires type-aware linting.\nUse `--type-aware --type-check` or enable `options.typeAware` in your config.",
             );
@@ -1017,29 +1251,34 @@ impl Run<'_> {
         let names: Vec<_> = (0..pool.threads().max(1))
             .map(|_| bun_sema::session::Session::new())
             .collect();
-        let atoms = bun_sema::atom::InternerPerThread::new_in(&names);
-        let memory = bun_sema::session::Session::new();
-        let (skipped_in_comments, out_of_stack) =
+        let names = UntilExit::new(names);
+        let atoms = UntilExit::new(bun_sema::atom::InternerPerThread::new_in(&names));
+        let memory = UntilExit::new(bun_sema::session::Session::new());
+        let (skipped_in_comments, not_type_checked) =
             (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
         let without_include = Guarded::new(Vec::new());
         let broken_fixes = Guarded::new(Vec::new());
         let handed_back = Guarded::new(Vec::new());
         let (unread, needs_eslint) = (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
-        let formatter = crate::fmt::ForRules::new(environment, options.of_bun_format.as_deref());
-        // Only if it is asked for: to load the libraries and the types takes longer than to lint a small project. A file that
-        // is linted with types has them anyway: `typed::OfFile`.
+        let formatter =
+            crate::fmt::ForRules::new(environment, options.bun_format_defaults.as_deref());
+        let only = (options.only.as_ref()).map(|it| git::Files::read(it, environment, true));
+        let only = match only.transpose() {
+            Ok(only) => only,
+            Err(Fatal(error)) => return self.reject_flag(&error),
+        };
+        if let Some(only) = &only {
+            store.provide(only.already_read(false));
+        }
+        // Opt-in, because loading the libraries and types takes longer than linting a small project. A file that's
+        // linted with types has them anyway. See `typed::FileGlobals`.
         let by_options = options.infer_globals.is_none() && options.infers_globals_by_options;
         let inferred = (options.infer_globals == Some(true) || by_options)
             .then(|| Inferred::new(environment, pool.threads(), by_options));
         let invalid_tsconfigs = Guarded::new(Default::default());
-        let only = (options.only.as_ref()).map(|it| git::Files::read(it, options.fix, environment));
-        let only = match only.transpose() {
-            Ok(only) => only,
-            Err(Fatal(error)) => return self.refuse_flag(&error),
-        };
         let context = Context {
             skipped_in_comments: &skipped_in_comments,
-            out_of_stack: &out_of_stack,
+            not_type_checked: &not_type_checked,
             without_include: &without_include,
             broken_fixes: &broken_fixes,
             handed_back: &handed_back,
@@ -1047,16 +1286,16 @@ impl Run<'_> {
             needs_eslint: &needs_eslint,
             invalid_tsconfigs: &invalid_tsconfigs,
             memory: &memory,
-            atoms: &atoms,
+            atoms: &*atoms,
             linter: &linter,
             options,
             cwd: &environment.cwd,
             only: only.as_ref(),
-            of_oxlint: (of_cwd.as_deref()).filter(|it| it.flavor == Flavor::Oxlint),
+            oxlint_config: (cwd_config.as_deref()).filter(|it| it.flavor == Flavor::Oxlint),
             checks_types,
             keeps_text: format.reads_text() && !options.silent,
             reads_fixes: format.reads_fixes() && !options.silent,
-            reads_texts_of_fixes: format.reads_texts_of_fixes() && !options.silent,
+            reads_fix_texts: format.reads_fix_texts() && !options.silent,
             reads_help: format.reads_help() && !options.silent,
             help_on_demand: format.groups() && !options.all,
             reads_suppressions: format.reads_suppressions() && !options.silent,
@@ -1067,15 +1306,15 @@ impl Run<'_> {
             timing: &timing,
         };
         if let Some(file) = &options.print_config {
-            let named: &[u8] = match file.is_empty() {
+            let file_name: &[u8] = match file.is_empty() {
                 true => b"__placeholder__.js",
                 false => file,
             };
-            let path = paths::resolve(&environment.cwd, &paths::from_native(named));
+            let path = paths::resolve(&environment.cwd, &paths::from_native(file_name));
             loader.name(paths::dirname(&path));
             let config = match loader.for_directory(paths::dirname(&path)) {
                 Ok(loaded) if loaded.flavor == Flavor::Oxlint => {
-                    let printed = loaded.config.printed_for_oxlint();
+                    let printed = loaded.config.oxlint_print_config();
                     crate::print_config::write_indented(&mut self.out.stdout, &printed, 0);
                     self.out.stdout.push(b'\n');
                     return self.out;
@@ -1085,7 +1324,7 @@ impl Run<'_> {
                         && matches!(loaded.flavor, Flavor::Eslint | Flavor::EslintRc) =>
                 {
                     let message = b"Value for 'print-config' of type 'path' required.";
-                    return refuse_command_line(message, environment);
+                    return reject_command_line(message, environment);
                 }
                 Ok(loaded) => loader.config_of(&loaded, &path),
                 Err(Fatal(error)) => return self.fail(&error),
@@ -1095,7 +1334,7 @@ impl Run<'_> {
                 _ => None,
             });
             self.out.stdout.push(b'\n');
-            // ESLint prints the same for a rule whoever answers for it.
+            // The printed config is the same whether a rule is built in or runs in JavaScript, so add a note.
             if let FileConfig::Matched(config) = &config {
                 let on = (config.js_rules.iter()).filter(|it| it.severity != Severity::Off);
                 let ids: Vec<&[u8]> = on.map(|it| &it.configured.rule.id[..]).collect();
@@ -1124,6 +1363,10 @@ impl Run<'_> {
         for warning in warnings.iter().filter(|_| !(is_native && options.silent)) {
             self.warn(warning);
         }
+        let ignored_eslint_config = loader.ignored_eslint_configs_below();
+        for (eslint_path, oxlint_path) in ignored_eslint_config.iter().filter(|_| !options.silent) {
+            self.note_ignored_config(eslint_path, oxlint_path);
+        }
         let without_types = js_plugins.rules_that_asked_for_types();
         if !without_types.is_empty() {
             let ids: Vec<&[u8]> = without_types.iter().map(|it| &it.id[..]).collect();
@@ -1131,12 +1374,12 @@ impl Run<'_> {
                 1 => b" rule",
                 _ => b" rules",
             };
-            loader.cannot_do(&[
+            loader.add_unsupported(&[
                 ids.len().to_string().as_bytes(),
                 noun,
                 b" did not run because rules that run in JavaScript cannot use type information: ",
                 &ids.join(&b", "[..]),
-                match linter.registry().answers_for(b"@typescript-eslint") {
+                match linter.registry().replaces_plugin(b"@typescript-eslint") {
                     true => &b""[..],
                     false => {
                         b"\n  Use --native-plugin-rules=@typescript-eslint to run the built-in versions."
@@ -1145,7 +1388,7 @@ impl Run<'_> {
             ]);
         }
         for (reason, files) in std::mem::take(&mut *handed_back.lock()) {
-            // That is so until the formatter is there, and says nothing to the user.
+            // This only happens where no formatter is wired up, and means nothing to the user.
             if reason != Reason::NoFormatter {
                 let noun = if files == 1 { "file" } else { "files" };
                 let text = reason.text();
@@ -1168,31 +1411,17 @@ impl Run<'_> {
                     of,
                     &rules.join(&b", "[..])[..],
                     b" were not applied to ",
-                    &paths::relative(&environment.cwd, &paths::from_native(path))[..],
+                    &paths::relative_escaped(&environment.cwd, &paths::from_native(path))[..],
                     b" because they would cause a syntax error",
                 ]
                 .concat(),
             );
         }
-        let mut incomplete: Vec<Vec<u8>> = std::mem::take(&mut *out_of_stack.lock());
-        if !incomplete.is_empty() {
-            bun_lint::utils::sort::sort_by(&mut incomplete, |a, b| a.cmp(b));
-            incomplete.dedup();
-            let shown: Vec<Vec<u8>> = (incomplete.iter().take(3))
-                .map(|it| paths::relative(&environment.cwd, &paths::from_native(it)))
-                .collect();
-            let more: &[u8] = if incomplete.len() > 3 { b", .." } else { b"" };
-            self.warn(
-                &[
-                    b"The type checker ran out of stack in ",
-                    &shown.join(&b", "[..])[..],
-                    more,
-                    b"\n  Rules that need type information may have missed problems there. This is a bug in Bun.",
-                ]
-                .concat(),
-            );
+        let results = linted.as_ref().map_or(&[][..], |it| &it.results);
+        for warning in typed::warnings_about_not_type_checked(&context, results) {
+            self.warn(&warning);
         }
-        // Who lints with `--staged` or `--changed`, or from standard input, knows that the files are few.
+        // With `--staged`, `--changed` or standard input, the user already knows that only a few files are linted.
         let mut without_include = std::mem::take(&mut *without_include.lock());
         if options.only.is_some() || options.stdin || options.silent {
             without_include.clear();
@@ -1206,9 +1435,9 @@ impl Run<'_> {
                 false => format!("{:.0}ms", seconds * 1e3),
             };
             let relative =
-                |path: &[u8]| paths::relative(&environment.cwd, &paths::from_native(path));
+                |path: &[u8]| paths::relative_escaped(&environment.cwd, &paths::from_native(path));
             let (config, example) = (relative(&program.config_path), relative(&program.example));
-            let linted = match program.asked_for {
+            let linted = match program.requested_files {
                 1 => example,
                 many => [
                     &plural(many, b"file", b"files")[..],
@@ -1218,7 +1447,7 @@ impl Run<'_> {
                 ]
                 .concat(),
             };
-            // With an oxlint config the flag does not choose the project.
+            // With an oxlint config the flag doesn't select the project.
             let or_the_flag: &[u8] = match options.tsconfig.is_some() || is_oxlint {
                 true => b".",
                 false => b" or pass --tsconfig.",
@@ -1242,7 +1471,7 @@ impl Run<'_> {
         }
         let mut in_comments = std::mem::take(&mut *skipped_in_comments.lock());
         let mut not_built_in = NotBuiltIn::default();
-        in_comments.retain(|it| !not_built_in.takes(it));
+        in_comments.retain(|it| !not_built_in.record_formatting_rule(it));
         if !in_comments.is_empty() {
             bun_lint::utils::sort::sort_by(&mut in_comments, |a, b| a.cmp(b));
             let noun: &[u8] = match in_comments.len() {
@@ -1250,8 +1479,8 @@ impl Run<'_> {
                 _ => b" rules enabled in comments",
             };
             // With no config file there's no plugin package these rules could come from, so skip the advice.
-            let is_native = (of_cwd.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
-            loader.cannot_do(&[
+            let is_native = (cwd_config.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
+            loader.add_unsupported(&[
                 in_comments.len().to_string().as_bytes(),
                 noun,
                 b" did not run: ",
@@ -1273,9 +1502,9 @@ impl Run<'_> {
                 }
             };
             let first: Vec<Vec<u8>> = (unread.iter().take(3))
-                .map(|it| paths::relative(&environment.cwd, it))
+                .map(|it| paths::relative_escaped(&environment.cwd, it))
                 .collect();
-            loader.cannot_do(&[
+            loader.add_unsupported(&[
                 unread.len().to_string().as_bytes(),
                 noun,
                 &first.join(&b", "[..]),
@@ -1299,7 +1528,7 @@ impl Run<'_> {
         ];
         let hint = b"\n  Run bun add -d eslint";
         not_linted(&loader, &environment.cwd, &of(true), because, hint);
-        // An `.eslintrc` has no languages, so it's a parser that reads such a file.
+        // An `.eslintrc` has no languages, so only a custom parser can read such a file.
         let because: &[u8] = b"the parser in your config only works with an eslint.config.js";
         not_linted(&loader, &environment.cwd, &of(false), [because; 2], b"");
         let mut seen: Vec<&Arc<_>> = Vec::new();
@@ -1317,8 +1546,8 @@ impl Run<'_> {
                 self.warn(&line);
             }
         }
-        if let Some(refusal) = loader.refused() {
-            return self.refuse_flag(refusal);
+        if let Some(rejection) = loader.refused() {
+            return self.reject_flag(rejection);
         }
         if let Some(mistake) = loader.mistake() {
             self.out.stderr.extend_from_slice(mistake);
@@ -1326,13 +1555,14 @@ impl Run<'_> {
             return self.out;
         }
         let Linted {
-            mut results,
+            results,
             files,
             listed,
         } = match linted {
             Ok(linted) => linted,
             Err(Fatal(error)) => return self.fail(&error),
         };
+        let mut results = UntilExit::new(results);
         if let Some(listed) = listed {
             for path in listed {
                 self.out.stdout.extend_from_slice(&paths::to_native(path));
@@ -1341,7 +1571,7 @@ impl Run<'_> {
             return self.out;
         }
 
-        // The rules that are about several files look at those that they have something to say about.
+        // Rules that look at several files now revisit the files they have something to report in.
         let started = Instant::now();
         let again: FxHashSet<Vec<u8>> = modules
             .complete(&|count, work| pool.for_each(count, 1, work))
@@ -1370,6 +1600,7 @@ impl Run<'_> {
             results.extend(picked.iter_mut().filter_map(|it| it.get_mut().take()));
         }
         phases.linting += started.elapsed().as_secs_f64();
+        typed::report_not_type_checked(&context, &mut results);
         // ESLint lints files one at a time, so it stops at the first path that throws. Threads race here, so pick the
         // first path to get the same error every time.
         let thrown = results.iter().filter(|it| it.thrown.is_some());
@@ -1379,26 +1610,30 @@ impl Run<'_> {
         }
 
         let (mut fixed, mut fixes) = (0, 0);
-        // Said after the report, which is about all the other files too.
+        // Printed after the report, which also covers all the other files.
         let mut not_written: Vec<Vec<u8>> = Vec::new();
         let mut not_staged: Vec<Vec<u8>> = Vec::new();
         if options.fix {
             let portable = |it: &FileResult| paths::from_native(&it.path);
             let changed: Vec<&FileResult> = results.iter().filter(|it| it.is_fixed).collect();
-            let (mut failures, mut written) = (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
-            let in_written = AtomicU64::new(0);
-            let once = fs::Written::default();
+            let (mut failures, mut written_paths) =
+                (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
+            let fixes_written = AtomicU64::new(0);
+            let written_files = fs::WrittenFiles::default();
             pool.for_each(changed.len(), 1, &|index| {
                 let result = changed[index];
-                let done = match result.written() {
-                    // Not nothing in its place. Fixes that leave nothing of a file give an empty text, which is written.
+                let done = match result.text_to_write() {
+                    // Never write an empty file instead. Fixes that delete everything produce an empty text, which is
+                    // `Some` and gets saved.
                     None => Err(b"the fixed code was lost. This is a bug in Bun.".to_vec()),
-                    Some(text) => fs::write_atomically(&once, &environment.cwd, &result.path, text),
+                    Some(text) => {
+                        fs::write_atomically(&written_files, &environment.cwd, &result.path, text)
+                    }
                 };
                 match done {
                     Ok(()) => {
-                        written.lock().push(portable(result));
-                        in_written.fetch_add(result.fixes as u64, Ordering::Relaxed);
+                        written_paths.lock().push(portable(result));
+                        fixes_written.fetch_add(result.fixes as u64, Ordering::Relaxed);
                     }
                     Err(why) => {
                         let line = [b"Cannot write ", &result.path[..], b": ", &why].concat();
@@ -1410,18 +1645,18 @@ impl Run<'_> {
                 // See `Context::fixes_file`.
                 let is_fixable = |it: &LintMessage| it.fix.is_some() && context.should_fix(it);
                 let fixable = (results.iter()).filter(|it| it.messages.iter().any(is_fixable));
-                let mut refused: Vec<Vec<u8>> = (fixable.map(portable))
+                let mut partly_staged: Vec<Vec<u8>> = (fixable.map(portable))
                     .filter(|it| only.is_partly_staged(it))
                     .collect();
-                if !refused.is_empty() {
-                    not_staged.push(only.refusal_to_write(&mut refused, "fixed"));
+                if !partly_staged.is_empty() {
+                    not_staged.push(only.partly_staged_error(&mut partly_staged, "fixed"));
                 }
-                not_staged.extend(only.stage(written.get_mut()).err().map(|it| it.0));
+                not_staged.extend(only.stage(written_paths.get_mut()).err().map(|it| it.0));
             }
             not_written = std::mem::take(failures.get_mut());
             bun_lint::utils::sort::sort_unstable(&mut not_written);
             fixed = changed.len() - not_written.len();
-            fixes = in_written.into_inner() as usize;
+            fixes = fixes_written.into_inner() as usize;
         }
 
         let suppressed = match options.stdin {
@@ -1431,38 +1666,43 @@ impl Run<'_> {
                 Err(Fatal(error)) => return self.fail(&error),
             },
         };
-        for result in &mut results {
+        for result in results.iter_mut() {
             if LintMessage::hide_claimed(&mut result.messages) {
                 result.counts = Counts::of(&result.messages);
             }
         }
         let has_unused = suppressed.has_unused && !options.pass_on_unpruned_suppressions;
-        // oxlint reports it like problems, after those of all files.
-        let about_suppressions = match is_oxlint {
-            true => format::summary::about_suppressions(has_unused, suppressed.has_new),
+        // oxlint reports these like problems, after every file's problems.
+        let suppression_errors = match is_oxlint {
+            true => format::summary::suppression_errors(has_unused, suppressed.has_new),
             false => None,
         };
 
         let mut counts = Counts::default();
-        (results.iter().chain(&about_suppressions)).for_each(|it| counts.add(it.counts));
+        (results.iter().chain(&suppression_errors)).for_each(|it| counts.add(it.counts));
         if options.quiet {
             results.iter_mut().for_each(FileResult::keep_errors_only);
             results.retain(|it| !it.messages.is_empty());
         }
-        // What the command line does not say, the `options` of an `.oxlintrc.json` can.
+        // The `options` of an `.oxlintrc.json` fill in what the command line doesn't set.
         let max_warnings = match options.max_warnings {
-            -1 => of_cwd.as_ref().and_then(|it| it.max_warnings).unwrap_or(-1),
+            -1 => cwd_config
+                .as_ref()
+                .and_then(|it| it.max_warnings)
+                .unwrap_or(-1),
             given => given,
         };
         let denies_warnings =
-            options.deny_warnings || of_cwd.as_ref().is_some_and(|it| it.denies_warnings);
+            options.deny_warnings || cwd_config.as_ref().is_some_and(|it| it.denies_warnings);
         // Outside oxlint mode, `--deny-warnings` is `--max-warnings 0`.
         let max_warnings = match denies_warnings && !is_oxlint {
             true => 0,
             false => max_warnings,
         };
         let has_too_many_warnings = max_warnings >= 0 && counts.warnings as i64 > max_warnings;
-        // Only these two have something for a file without a problem.
+        let fails_on_problems =
+            counts.errors > 0 || has_too_many_warnings || (denies_warnings && counts.warnings > 0);
+        // Only these two formats print files without problems.
         if !matches!(format, Format::Json | Format::JsonWithMetadata) {
             results.retain(|it| !it.messages.is_empty());
         }
@@ -1472,15 +1712,15 @@ impl Run<'_> {
                 strings::order_utf16(&a.path, &b.path)
             }),
         }
-        results.extend(about_suppressions);
-        // oxlint prints what its parser says, without the words that ESLint puts before it.
+        results.extend(suppression_errors);
+        // oxlint prints its parser's message without ESLint's `Parsing error: ` prefix.
         if is_oxlint {
             let messages = results.iter_mut().flat_map(|it| &mut it.messages);
             for message in messages.filter(|it| is_parse_error(it)) {
                 message.message.drain(..b"Parsing error: ".len());
             }
         }
-        // oxlint's formats print what they print when there is no problem.
+        // With `--silent`, oxlint's formats print what they print when there are no problems.
         if is_oxlint && options.silent {
             results.clear();
         }
@@ -1513,13 +1753,13 @@ impl Run<'_> {
             updated_suppressions: suppressed.updated,
             run: format::oxlint::Run {
                 files,
-                rules: of_cwd
+                rules: cwd_config
                     .as_ref()
                     .filter(|_| is_oxlint && !loader.has_nested_configurations())
                     .map(|it| {
-                        let with_types = options.type_aware.or(of_file) == Some(true);
+                        let with_types = options.type_aware.or(config_wants_types) == Some(true);
                         it.config
-                            .number_of_rules_of_oxlint(linter.registry(), with_types)
+                            .oxlint_number_of_rules(linter.registry(), with_types)
                     }),
                 threads: pool.threads(),
                 seconds: self.began.elapsed().as_secs_f64(),
@@ -1532,7 +1772,7 @@ impl Run<'_> {
         let output = if has_no_files {
             format::summary::without_files(format, &meta, options.error_on_unmatched_pattern)
         } else if (options.silent && !is_oxlint)
-            || (only.is_some() && files == 0 && format.is_for_people())
+            || (only.is_some() && files == 0 && format.is_human_readable())
         {
             Vec::new()
         } else {
@@ -1554,18 +1794,14 @@ impl Run<'_> {
                     .concat(),
                 );
             }
-            if let Err(error) = fs::write_new(&path, &output) {
+            if let Err(why) = fs::write_new(&environment.cwd, &path, &output) {
                 return self.fail(
-                    &[
-                        &b"There was a problem writing the output file:\n"[..],
-                        &fs::describe(&error),
-                    ]
-                    .concat(),
+                    &[&b"There was a problem writing the output file:\n"[..], &why].concat(),
                 );
             }
         } else if !output.is_empty() {
             self.out.stdout = output;
-            if !format.is_of_oxlint() {
+            if !format.is_oxlint_output() {
                 self.out.stdout.push(b'\n');
             }
         }
@@ -1582,7 +1818,7 @@ impl Run<'_> {
             format::summary::write_fixed(&mut self.out.stderr, colors, fixes, fixed);
         }
         if let Some(only) = (only.as_ref()).filter(|_| files == 0 && !options.silent) {
-            let _ = writeln!(self.out.stderr, "{}", only.nothing_left("lint"));
+            let _ = writeln!(self.out.stderr, "{}", only.no_files_message("lint"));
         } else if !is_oxlint && !options.stdin && !options.silent {
             format::summary::write(
                 &mut self.out.stderr,
@@ -1593,7 +1829,8 @@ impl Run<'_> {
                 self.began.elapsed().as_secs_f64() * 1000.0,
             );
         }
-        if format.is_for_people() && !options.quiet && !options.silent {
+        // In a run that passes, advice is noise. `--doctor` always prints it.
+        if fails_on_problems && format.is_human_readable() && !options.quiet && !options.silent {
             for line in std::mem::take(&mut *loader.advice.lock()) {
                 pretty!(
                     &mut self.out.stderr,
@@ -1602,6 +1839,9 @@ impl Run<'_> {
                     BStr::new(&line)
                 );
             }
+        }
+        if !fails_on_problems && format.is_human_readable() {
+            not_built_in.about_layout.clear();
         }
         for note in not_built_in.notes().filter(|_| !options.silent) {
             pretty!(
@@ -1645,20 +1885,15 @@ impl Run<'_> {
         self.out.exit_code = if options.exit_on_fatal_error && counts.fatal_errors > 0 {
             2
         } else if is_oxlint && options.suppress_all && !has_no_files {
-            // To have written the file is a success for oxlint, whatever is left.
+            // oxlint exits 0 once it has saved the suppressions file, even if problems remain.
             0
         } else {
-            u8::from(
-                counts.errors > 0
-                    || has_too_many_warnings
-                    || (denies_warnings && counts.warnings > 0)
-                    || (has_no_files && options.error_on_unmatched_pattern),
-            )
+            u8::from(fails_on_problems || (has_no_files && options.error_on_unmatched_pattern))
         };
         self.out
     }
 
-    /// What ESLint's `cli.execute` does about `eslint-suppressions.json`.
+    /// Handles `eslint-suppressions.json` the way ESLint's `cli.execute` does.
     fn apply_suppressions(
         &self,
         results: &mut [FileResult],
@@ -1671,16 +1906,17 @@ impl Run<'_> {
             .as_deref()
             .map(paths::from_native);
         let default = if is_oxlint {
-            suppressions::FILE_NAME_OF_OXLINT
+            suppressions::OXLINT_FILE_NAME
         } else {
             suppressions::DEFAULT_FILE_NAME
         };
-        // One file for a run from any directory of the project: the names in it start where bunfig.toml is. Without a word about
-        // where it is, it is the nearest from the working directory up to there, and the names start beside it. A new one is
-        // where ESLint or oxlint, whose configuration there is, would look for it.
-        let project = options.start_of_bunfig(cwd);
+        // One file serves runs from any directory in the project, so its paths are relative to bunfig.toml's directory.
+        // If no location is configured, the nearest file between the working directory and that directory is used, and
+        // its paths are relative to its own directory. With an ESLint or oxlint config, a new file is created where
+        // that tool would look for it.
+        let project = options.bunfig_base_directory(cwd);
         let start = match &location {
-            Some(_) if options.is_suppressions_location_of_flag => cwd.clone(),
+            Some(_) if options.suppressions_location_is_from_flag => cwd.clone(),
             Some(_) => project,
             None => paths::ancestors(cwd)
                 .take_while(|it| it.starts_with(&project))
@@ -1715,12 +1951,12 @@ impl Run<'_> {
         let mut suppressed = Suppressions::load(&path)?;
         if writes {
             suppressed.suppress(results, cwd, options.suppress_rule.as_deref(), is_oxlint);
-            suppressed.save(&path)?;
+            suppressed.save(cwd, &path)?;
         }
         let unused = suppressed.apply(results, cwd, is_oxlint);
         if options.prune_suppressions {
             suppressed.prune(&unused, cwd);
-            suppressed.save(&path)?;
+            suppressed.save(cwd, &path)?;
             return Ok(Suppressed {
                 updated,
                 ..Suppressed::default()
@@ -1761,7 +1997,7 @@ impl Run<'_> {
             loading.bytes as f64 / 1e6,
             loading.milliseconds,
         );
-        for (i, plugin) in loading.need_the_configuration.iter().enumerate() {
+        for (i, plugin) in loading.need_config_file.iter().enumerate() {
             let before = match i {
                 0 => "; loaded the whole config file for ",
                 _ => ", ",
@@ -1783,14 +2019,14 @@ impl Run<'_> {
             }
         }
         self.out.stderr.push(b'\n');
-        // Every file that is valid and goes to the parser that recovers from errors is a defect of the other.
+        // A valid file that falls back to the error-recovering parser is a bug in the fast parser.
         let counts = &bun_sema_parser::COUNTS;
         let _ = write!(
             self.out.stderr,
             "  fast parser: {} files",
             counts.parsed.load(Ordering::Relaxed)
         );
-        for (why, count) in bun_sema_parser::Refusal::ALL.iter().zip(&counts.refused) {
+        for (why, count) in bun_sema_parser::Rejection::ALL.iter().zip(&counts.refused) {
             match count.load(Ordering::Relaxed) {
                 0 => {}
                 count => _ = write!(self.out.stderr, ", fell back ({why:?}): {count}"),
@@ -1804,8 +2040,10 @@ impl Run<'_> {
     }
 }
 
-/// What the configurations of the files that were linted, and their comments, turn on without naming it, or where something else
-/// does the work, and what is left out here on purpose. That it did not run is a note, in every format.
+/// Rules that `bun lint` leaves out on purpose but that the linted files' configs or comments turn on: deprecated
+/// formatting rules, whose job `bun fmt` does, and plugins with no rules here, whose rules oxlint's `categories` turn
+/// on without naming them. Every format prints a note that they didn't run. The formats for people only mention the
+/// formatting rules if the run fails.
 #[derive(Default)]
 struct NotBuiltIn {
     /// [`formatting_rule`]
@@ -1815,8 +2053,8 @@ struct NotBuiltIn {
 }
 
 impl NotBuiltIn {
-    /// Whether the rule `id`, which a comment turns on, is such a rule.
-    fn takes(&mut self, id: &[u8]) -> bool {
+    /// Records the rule `id`, which a comment turns on, if it's such a rule. Returns whether it is.
+    fn record_formatting_rule(&mut self, id: &[u8]) -> bool {
         let rule = formatting_rule(id);
         self.about_layout.extend(rule.map(|it| it.0));
         rule.is_some()
@@ -1861,23 +2099,24 @@ impl NotBuiltIn {
     }
 }
 
-/// How long the parts of a run took, in seconds.
+/// How long each phase of a run took, in seconds.
 #[derive(Default)]
 struct Phases {
     discovery: f64,
-    /// With types.
+    /// Type checking, plus linting the files that need types.
     checking: f64,
     linting: f64,
     formatting: f64,
 }
 
-/// Tells the user that the files at `paths` were not linted. `because`: why, for one file and for more than one.
+/// Tells the user that the files at `paths` weren't linted. `because` is the reason, worded for one file and for
+/// several.
 fn not_linted(loader: &Loader, cwd: &[u8], paths: &[Vec<u8>], because: [&[u8]; 2], hint: &[u8]) {
     if paths.is_empty() {
         return;
     }
-    let is_one = paths.len() == 1;
-    // The extensions, the most frequent first, and the first few files.
+    let is_single = paths.len() == 1;
+    // The extensions, most frequent first, and the first few files.
     let mut kinds: Vec<(&[u8], usize)> = Vec::new();
     for path in paths {
         let name = paths::basename(path);
@@ -1889,16 +2128,20 @@ fn not_linted(loader: &Loader, cwd: &[u8], paths: &[Vec<u8>], because: [&[u8]; 2
     }
     bun_lint::utils::sort::sort_by_key(&mut kinds, |it| std::cmp::Reverse(it.1));
     let kinds: Vec<Vec<u8>> = (kinds.iter())
-        .map(|it| [format!("{} *", it.1).as_bytes(), it.0].concat())
+        .map(|it| [format!("{} *", it.1).as_bytes(), &paths::escaped(it.0)].concat())
         .collect();
     let first: Vec<Vec<u8>> = (paths.iter().take(3))
-        .map(|it| paths::relative(cwd, it))
+        .map(|it| paths::relative_escaped(cwd, it))
         .collect();
-    loader.cannot_do(&[
+    loader.add_unsupported(&[
         paths.len().to_string().as_bytes(),
-        if is_one { b" file was" } else { b" files were" },
+        if is_single {
+            b" file was"
+        } else {
+            b" files were"
+        },
         b" not linted because ",
-        because[usize::from(!is_one)],
+        because[usize::from(!is_single)],
         b" (",
         &kinds.join(&b", "[..]),
         b"): ",
@@ -1911,23 +2154,22 @@ fn not_linted(loader: &Loader, cwd: &[u8], paths: &[Vec<u8>], because: [&[u8]; 2
 fn warn_about_circular_fixes(loader: &Loader, path: &[u8]) {
     loader.warn(&[
         b"Circular fixes detected while fixing ",
-        &paths::to_native(path.to_vec()),
+        &paths::escaped(&paths::to_native(path.to_vec())),
         b". It is likely that you have conflicting rules in your configuration.",
     ]);
 }
 
-/// Does what `bun lint` does. `options.help` and `options.cwd` are for the caller to see to.
-/// What there is to say about a command line that cannot be read, which is `message`.
-pub fn refuse_command_line(message: &[u8], environment: &Environment) -> Outcome {
+/// The outcome for a command line that can't be parsed. `message` is the error.
+pub fn reject_command_line(message: &[u8], environment: &Environment) -> Outcome {
     let run = Run {
         options: &Options::default(),
         environment,
         out: Outcome::default(),
         began: Instant::now(),
-        is_for_oxlint: None,
+        emulates_oxlint: None,
         modules: None,
     };
-    let mut out = run.refuse(message);
+    let mut out = run.reject(message);
     pretty!(
         &mut out.stderr,
         environment.stderr.colors,
@@ -1936,17 +2178,23 @@ pub fn refuse_command_line(message: &[u8], environment: &Environment) -> Outcome
     out
 }
 
+/// Runs `bun lint`. The caller handles `options.help` and `options.cwd`.
 pub fn run(options: &Options, environment: &Environment) -> Outcome {
+    let mut options = options.clone();
+    let loaded = options.load_pipes(&environment.cwd);
     let execute = |environment: &Environment, modules: Option<&Modules>| {
         let run = Run {
-            options,
+            options: &options,
             environment,
             out: Outcome::default(),
             began: Instant::now(),
-            is_for_oxlint: None,
+            emulates_oxlint: None,
             modules,
         };
-        run.execute()
+        match &loaded {
+            Ok(()) => run.execute(),
+            Err(why) => run.reject_flag(why),
+        }
     };
     match options.doctor {
         true => doctor::watching(environment, |environment, modules| {

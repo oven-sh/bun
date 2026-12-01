@@ -26,18 +26,24 @@
 #include "HttpContextData.h"
 #include "Utilities.h"
 
-#include "WebSocketExtensions.h"
-#include "WebSocketHandshake.h"
-#include "WebSocket.h"
-#include "WebSocketContextData.h"
-
 #include "MoveOnlyFunction.h"
+
+#include <climits>
+
+#if defined(_WIN32)
+#define strncasecmp _strnicmp
+#endif
 
 /* todo: tryWrite is missing currently, only send smaller segments with write */
 
 namespace uWS {
 
-template <bool, bool, typename> struct WebSocketContext;
+/* What precedes the state of a WebSocket (src/uws_sys/WebSocket.rs). */
+struct UpgradedSocketData : AsyncSocketData<false> {
+    void *socketData;
+    void (*onSocketClosed)(void *userData, int is_ssl, struct us_socket_t *rawSocket, int readError, bool peerEnded);
+};
+static_assert(sizeof(UpgradedSocketData) == 64);
 
 /* Some pre-defined status constants to use with writeStatus */
 inline constexpr const char* HTTP_200_OK = "200 OK";
@@ -66,6 +72,7 @@ public:
     }
     /* The chunk-size line of a chunk. Returns its length. */
     static constexpr size_t CHUNK_HEAD_MAX = 10;
+    static_assert(BackPressure::TAIL_ROOM >= 2 + CHUNK_HEAD_MAX);
     static size_t chunkHead(char (&buf)[CHUNK_HEAD_MAX], unsigned int chunkLength) {
         int length = utils::u32toaHex(chunkLength, buf);
         buf[length++] = '\r';
@@ -283,7 +290,7 @@ public:
                 std::string &trailers = nodeHttpResponseData->nodeHttpResponseTrailers;
                 trailers.insert(0, "0\r\n", 3);
                 trailers.append("\r\n", 2);
-                Super::write(trailers.data(), (int) trailers.length());
+                Super::write(trailers.data(), trailers.length());
                 trailers.clear();
                 httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_HAS_RESPONSE_TRAILERS;
             } else if (!terminated) {
@@ -316,9 +323,13 @@ public:
                     /* WebSocket upgrades does not allow content-length */
                     if (allowContentLength) {
                         /* Even zero is a valid content-length */
-                        Super::write("Content-Length: ", 16);
-                        writeUnsigned64(totalSize);
-                        Super::write("\r\n\r\n", 4);
+                        char digits[utils::U64_MAX_DIGITS];
+                        std::string_view size(digits, (size_t) utils::u64toa(totalSize, digits));
+                        if (!Super::writeAllToCorkBuffer(std::string_view("Content-Length: ", 16), size, std::string_view("\r\n\r\n", 4))) {
+                            Super::write("Content-Length: ", 16);
+                            Super::write(size.data(), size.length());
+                            Super::write("\r\n\r\n", 4);
+                        }
                         httpResponseData->state |= HttpResponseData<SSL>::HTTP_WROTE_CONTENT_LENGTH_HEADER;
                     } else {
                         Super::write("\r\n", 2);
@@ -329,19 +340,10 @@ public:
                 httpResponseData->state |= HttpResponseData<SSL>::HTTP_END_CALLED;
             }
 
-            /* Even if we supply no new data to write, its failed boolean is useful to know
-             * if it failed to drain any prior failed header writes */
-
-            /* Write as much as possible without causing backpressure */
-            size_t written = 0;
-            bool failed = false;
-            while (written < data.length() && !failed) {
-                /* uSockets only deals with int sizes, so pass chunks of max signed int size */
-                auto writtenFailed = Super::write(data.data() + written, (int) std::min<size_t>(data.length() - written, INT_MAX), optional);
-
-                written += (size_t) writtenFailed.first;
-                failed = writtenFailed.second;
-            }
+            /* tryEnd() stops at a short write and end() buffers the rest. Skip the call when there's no data,
+             * because write(src, 0) would retry flushing the backpressure buffer. */
+            auto [written, failed] = data.empty() ? std::pair<size_t, bool>{0, false} : Super::write(data.data(), data.length(), optional);
+            ASSERT(optional || written == data.length());
 
             httpResponseData->offset += written;
 
@@ -364,117 +366,19 @@ public:
         }
     }
 
-    /* Manually upgrade to WebSocket. Typically called in upgrade handler. Immediately calls open handler.
-     * NOTE: Will invalidate 'this' as socket might change location in memory. Throw away after use.
-     * Returns nullptr and leaves userData untouched if the socket is closed or shut down. Nothing was written in
-     * that case, unless the 101 overflowed the cork buffer and that write is what closed the socket. */
-    template <typename UserData>
-    us_socket_t *upgrade(UserData&& userData, std::string_view secWebSocketKey, std::string_view secWebSocketProtocol,
-            std::string_view secWebSocketExtensions,
-            WebSocketContext<SSL, true, UserData> *webSocketContext) {
-
-        /* Check up front: us_socket_adopt() rejects these sockets, but by then HttpResponseData is already destructed */
-        if (us_socket_is_closed((us_socket_t *) this) || us_socket_is_shut_down((us_socket_t *) this)) {
-            return nullptr;
+    void finishResponseInCorkBuffer(size_t bodyLength) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        httpResponseData->state |= HttpResponseData<SSL>::HTTP_END_CALLED;
+        httpResponseData->offset += bodyLength;
+        this->resetTimeout();
+        httpResponseData->markDone(this);
+        if (uncorkCompletedResponse()) {
+            closeIfDoneAndMarked(httpResponseData);
         }
-
-        /* Cork so the 101 and anything the open handler sends are flushed in one write */
-        Super::cork();
-
-        /* Extract needed parameters from WebSocketContextData */
-        WebSocketContextData<SSL, UserData> *webSocketContextData = webSocketContext->getExt();
-
-        char secWebSocketAccept[29] = {};
-        char secWebSocketKeyBuffer[24] = {};
-        secWebSocketKey.copy(secWebSocketKeyBuffer, 24);
-        WebSocketHandshake::generate(secWebSocketKeyBuffer, secWebSocketAccept);
-
-        writeStatus("101 Switching Protocols")
-            ->writeHeader("Upgrade", "websocket")
-            ->writeHeader("Connection", "Upgrade")
-            ->writeHeader("Sec-WebSocket-Accept", secWebSocketAccept);
-
-        /* Select first subprotocol if present */
-        if (secWebSocketProtocol.length()) {
-            writeHeader("Sec-WebSocket-Protocol", secWebSocketProtocol.substr(0, secWebSocketProtocol.find(',')));
-        }
-
-        /* Negotiate compression */
-        bool perMessageDeflate = false;
-        CompressOptions compressOptions = CompressOptions::DISABLED;
-        if (secWebSocketExtensions.length() && webSocketContextData->compression != DISABLED) {
-
-            /* Make sure to map SHARED_DECOMPRESSOR to windowBits = 0, not 1  */
-            int wantedInflationWindow = 0;
-            if ((webSocketContextData->compression & CompressOptions::_DECOMPRESSOR_MASK) != CompressOptions::SHARED_DECOMPRESSOR) {
-                wantedInflationWindow = (webSocketContextData->compression & CompressOptions::_DECOMPRESSOR_MASK) >> 8;
-            }
-
-            /* Map from selected compressor (this automatically maps SHARED_COMPRESSOR to windowBits 0, not 1) */
-            int wantedCompressionWindow = (webSocketContextData->compression & CompressOptions::_COMPRESSOR_MASK) >> 4;
-
-            auto [negCompression, negCompressionWindow, negInflationWindow, negResponse] =
-            negotiateCompression(true, wantedCompressionWindow, wantedInflationWindow,
-                                        secWebSocketExtensions);
-
-            if (negCompression) {
-                perMessageDeflate = true;
-
-                /* A negotiated window of 0 means no context takeover */
-                compressOptions = compressOptionsFor({
-                    .serverMaxWindowBits = negCompressionWindow ? negCompressionWindow : 15,
-                    .clientMaxWindowBits = negInflationWindow ? negInflationWindow : 15,
-                    .serverNoContextTakeover = !negCompressionWindow,
-                    .clientNoContextTakeover = !negInflationWindow,
-                });
-
-                /* If we are dedicated and have the 3kb then correct any 4kb to 3kb,
-                 * (they both share the windowBits = 9) */
-                if (negCompressionWindow && (webSocketContextData->compression & CompressOptions::_COMPRESSOR_MASK) == CompressOptions::DEDICATED_COMPRESSOR_3KB) {
-                    compressOptions = CompressOptions((compressOptions & ~CompressOptions::_COMPRESSOR_MASK) | CompressOptions::DEDICATED_COMPRESSOR_3KB);
-                }
-
-                writeHeader("Sec-WebSocket-Extensions", negResponse);
-            }
-        }
-
-        writeMark();
-        Super::write("\r\n", 2);
-
-        return adoptWebSocket(std::forward<UserData>(userData), perMessageDeflate, compressOptions, webSocketContext);
     }
 
-    /* Like upgrade(), but the caller already negotiated and built the 101 response head, which is written verbatim.
-     * deflateParams is nullptr if permessage-deflate wasn't negotiated. */
-    template <typename UserData>
-    us_socket_t *upgradeRaw(UserData&& userData, std::string_view handshake, const PerMessageDeflateParams *deflateParams,
-            WebSocketContext<SSL, true, UserData> *webSocketContext) {
-
-        if (us_socket_is_closed((us_socket_t *) this) || us_socket_is_shut_down((us_socket_t *) this)) {
-            return nullptr;
-        }
-
-        Super::cork();
-        Super::write(handshake.data(), (int) handshake.length());
-
-        return adoptWebSocket(std::forward<UserData>(userData), deflateParams != nullptr,
-            deflateParams ? compressOptionsFor(*deflateParams) : CompressOptions::DISABLED, webSocketContext);
-    }
-
-private:
-    /* Moves the socket into webSocketContext. It must be corked, with the 101 already written. */
-    template <typename UserData>
-    us_socket_t *adoptWebSocket(UserData&& userData, bool perMessageDeflate, CompressOptions compressOptions,
-            WebSocketContext<SSL, true, UserData> *webSocketContext) {
-
-        /* If TLS rejected the 101 write, the socket is now closed or shut down. Leave it as an HTTP socket;
-         * the next writable event closes it. */
-        if (us_socket_is_closed((us_socket_t *) this) || us_socket_is_shut_down((us_socket_t *) this)) {
-            return nullptr;
-        }
-
-        WebSocketContextData<SSL, UserData> *webSocketContextData = webSocketContext->getExt();
-
+    /* The socket must be corked, with the 101 already written. adoptInto() follows. */
+    void destroyForUpgrade() {
         /* Not internalEnd(), because the socket leaves HTTP right after: the
          * connection close gate does not apply (Connection: close, HTTP/1.0
          * and close-when-idle describe the HTTP connection, not the WebSocket
@@ -509,7 +413,7 @@ private:
         }
 
         /* Destroy HttpResponseData (the IsNodeHttp=true type on node:http
-         * compat contexts; upgrade() is not on a templated handler path, so it
+         * compat contexts; this is not on a templated handler path, so it
          * selects at runtime like socketExtSize()). */
         if (httpContext->isNodeHttp()) {
             ((HttpResponseData<SSL, true> *) responseData)->~HttpResponseData();
@@ -517,70 +421,23 @@ private:
             responseData->~HttpResponseData();
         }
 
-        /* Before we adopt and potentially change socket, check which cork slot
-         * we occupy so we can transfer it to the new WebSocket. */
-        LoopData *loopData = Super::getLoopData();
-        int corkedSlot = loopData->findCorkSlot(this);
-
-        /* Read before the adoption below, which can move this socket. An upgrade of another connection must leave the parsed socket alone. */
-        const bool upgradingParsedSocket = httpContextData->isParsing((us_socket_t *) this);
-
-        /* Adopting a socket invalidates it, do not rely on it directly to carry any data */
-        /* The old ext size is only used as an upper bound to keep the block in
-         * place (and as the copy length when it cannot be). The base size is
-         * always correct here: a node:http compat socket's block is bigger, so
-         * under-stating it is an in-bounds under-copy of an already-destructed
-         * ext, while over-stating it for a Bun.serve socket would read out of
-         * bounds. */
-        us_socket_t *usSocket = us_socket_adopt((us_socket_t *) this, webSocketContext->getSocketGroup(),
-            WebSocketContext<SSL, true, UserData>::socketKind(),
-            sizeof(HttpResponseData<SSL>), sizeof(WebSocketData) + sizeof(UserData));
-        WebSocket<SSL, true, UserData> *webSocket = (WebSocket<SSL, true, UserData> *) usSocket;
-
-        /* For whatever reason we were corked, update cork to the new socket */
-        if (corkedSlot != LoopData::INVALID_CORK_SLOT) {
-            loopData->transferCorkSlot(corkedSlot, webSocket, SSL);
-        }
-
-        /* Initialize websocket with any moved backpressure intact */
-        webSocket->init(perMessageDeflate, compressOptions, std::move(backpressure), socketData, httpContextData->onSocketClosed);
-        if (httpContextData->onSocketUpgraded) {
-            httpContextData->onSocketUpgraded(socketData, SSL, usSocket);
-        }
-
-        /* We should only mark this if inside the parser; if upgrading "async" we cannot set this */
-        if (upgradingParsedSocket) {
-            /* We need to tell the Http parser that we changed socket */
-            httpContextData->upgradedWebSocket = webSocket;
-        }
-
-        /* Arm maxLifetime timeout */
-        us_socket_long_timeout((us_socket_t *) webSocket, webSocketContextData->maxLifetime);
-
-        /* Arm idleTimeout */
-        us_socket_timeout((us_socket_t *) webSocket, webSocketContextData->idleTimeoutComponents.first);
-
-        /* Move construct the UserData right before calling open handler */
-        new (webSocket->getUserData()) UserData(std::forward<UserData>(userData));
-
-        /* Emit open event and start the timeout */
-        if (webSocketContextData->openHandler) {
-            webSocketContextData->openHandler(webSocket);
-        }
-
-        /* Uncork here. An enclosing HttpResponse::cork() can't uncork a WebSocket, and after an await there isn't one. */
-        ((AsyncSocket<SSL> *) webSocket)->uncork();
-
-        return usSocket;
+        static_assert(sizeof(UpgradedSocketData) + 128 <= sizeof(HttpResponseData<SSL>));
+        new (responseData) UpgradedSocketData{{std::move(backpressure)}, socketData, httpContextData->onSocketClosed};
     }
 
-public:
+    void adoptInto(us_socket_group_t *group, unsigned char kind) {
+        auto *onSocketUpgraded = HttpContext<SSL>::getSocketContextDataS((us_socket_t *) this)->onSocketUpgraded;
+        /* In place: onData tells the upgrade by the kind of its socket. */
+        us_socket_adopt((us_socket_t *) this, group, kind, -1, -1);
+        if (onSocketUpgraded) {
+            onSocketUpgraded(((UpgradedSocketData *) Super::getAsyncSocketData())->socketData, SSL, (us_socket_t *) this);
+        }
+    }
+
     /* Immediately terminate this Http response */
     using Super::close;
 
     /* See AsyncSocket */
-    using Super::getRemoteAddress;
-    using Super::getRemoteAddressAsText;
     using Super::getNativeHandle;
 
     /* Throttle reads and writes */
@@ -609,7 +466,7 @@ public:
      * the AsyncSocket write path (and buffer) writeStatus/end use, so a
      * pipelined replay stays ordered ahead of the final response bytes. */
     HttpResponse *writeRawInformational(std::string_view data) {
-        Super::write(data.data(), (int) data.length());
+        Super::write(data.data(), data.length());
         return this;
     }
 
@@ -633,8 +490,11 @@ public:
         /* Update status */
         httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED;
 
+        if (Super::writeAllToCorkBuffer(std::string_view("HTTP/1.1 ", 9), status, std::string_view("\r\n", 2))) {
+            return this;
+        }
         Super::write("HTTP/1.1 ", 9);
-        Super::write(status.data(), (int) status.length());
+        Super::write(status.data(), status.length());
         Super::write("\r\n", 2);
         return this;
     }
@@ -643,9 +503,12 @@ public:
     HttpResponse *writeHeader(std::string_view key, std::string_view value) {
         writeStatus(HTTP_200_OK);
 
-        Super::write(key.data(), (int) key.length());
+        if (Super::writeAllToCorkBuffer(key, std::string_view(": ", 2), value, std::string_view("\r\n", 2))) {
+            return this;
+        }
+        Super::write(key.data(), key.length());
         Super::write(": ", 2);
-        Super::write(value.data(), (int) value.length());
+        Super::write(value.data(), value.length());
         Super::write("\r\n", 2);
         return this;
     }
@@ -660,7 +523,7 @@ public:
             return this;
         }
 
-        Super::write(key.data(), (int) key.length());
+        Super::write(key.data(), key.length());
         Super::write(": ", 2);
         writeUnsigned64(value);
         Super::write("\r\n", 2);
@@ -852,48 +715,16 @@ public:
             Super::write("\r\n", 2);
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_WRITE_CALLED;
         }
-        size_t total_written = 0;
-        bool has_failed = false;
-
-        if (length <= INT_MAX) {
-            auto [written, failed] = Super::writeFramed({chunkHeadBuffer, chunkHeadLength}, data.data(), (int) length, chunkTail);
-            this->resetTimeout();
-            if (writtenPtr) {
-                *writtenPtr = (size_t) written;
-            }
-            return !failed;
-        }
-        Super::write(chunkHeadBuffer, (int) chunkHeadLength);
-
-        // Handle data larger than INT_MAX by writing it in chunks of INT_MAX bytes
-        while (length > INT_MAX) {
-            // Write the maximum allowed chunk size (INT_MAX)
-            auto [written, failed] = Super::write(data.data(), INT_MAX);
-            // If the write failed, set the has_failed flag we continue writting because the data will be buffered
-            has_failed = has_failed || failed;
-            total_written += written;
-            length -= INT_MAX;
-            data = data.substr(INT_MAX);
-        }
-        // Handle the remaining data (less than INT_MAX bytes)
-        if (length > 0) {
-            // Write the final chunk with exact remaining length
-            auto [written, failed] = Super::write(data.data(), (int) length);
-            has_failed = has_failed || failed;
-            total_written += written;
-        }
-
-        /* Empty for a close-delimited body, which is raw. */
-        Super::write(chunkTail.data(), (int) chunkTail.length());
+        auto [written, failed] = Super::writeFramed({chunkHeadBuffer, chunkHeadLength}, data.data(), length, chunkTail);
 
         /* Reset timeout on each sended chunk */
         this->resetTimeout();
 
         if (writtenPtr) {
-            *writtenPtr = total_written;
+            *writtenPtr = written;
         }
         /* If we did not fail the write, accept more */
-        return !has_failed;
+        return !failed;
     }
 
     /* Like write(), but the body payload is written with optionally=true so the
@@ -927,25 +758,7 @@ public:
             }
         }
 
-        size_t consumed = 0;
-        size_t length = data.length();
-        if (length <= INT_MAX) {
-            consumed = (size_t) Super::writeFramed({chunkHeadBuffer, chunkHeadLength}, data.data(), (int) length, chunked ? "\r\n" : "", true).first;
-            this->resetTimeout();
-            return consumed;
-        }
-        Super::write(chunkHeadBuffer, (int) chunkHeadLength);
-        while (consumed < length) {
-            int chunk = (int) std::min(length - consumed, (size_t) INT_MAX);
-            auto [written, failed] = Super::write(data.data() + consumed, chunk, true);
-            consumed += (size_t) written;
-            if (written < chunk || failed) break;
-        }
-
-        if (consumed == length && chunked) {
-            Super::write("\r\n", 2);
-        }
-
+        size_t consumed = Super::writeFramed({chunkHeadBuffer, chunkHeadLength}, data.data(), data.length(), chunked ? "\r\n" : "", true).first;
         this->resetTimeout();
         return consumed;
     }
@@ -957,12 +770,8 @@ public:
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         bool chunked = !(httpResponseData->state & (HttpResponseData<SSL>::HTTP_WROTE_CONTENT_LENGTH_HEADER | HttpResponseData<SSL>::HTTP_ANCIENT_REQUEST | HttpResponseData<SSL>::HTTP_CLOSE_DELIMITED));
 
-        size_t length = data.length();
-        size_t done = 0;
-        while (done < length) {
-            int chunk = (int) std::min(length - done, (size_t) INT_MAX);
-            Super::write(data.data() + done, chunk);
-            done += (size_t) chunk;
+        if (!data.empty()) {
+            Super::write(data.data(), data.length());
         }
         if (chunked) {
             Super::write("\r\n", 2);

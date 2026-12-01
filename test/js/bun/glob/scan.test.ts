@@ -661,6 +661,14 @@ describe("trailing directory separator", async () => {
   });
 });
 
+test("a pattern that ends in /./ keeps the dot", () => {
+  using dir = tempDir("glob-trailing-dot", { "a/x": "", "ab/x": "" });
+  expect([...new Glob("*/./").scanSync({ cwd: String(dir), onlyFiles: false })].sort()).toEqual([
+    `a${path.sep}.`,
+    `ab${path.sep}.`,
+  ]);
+});
+
 describe("absolute path pattern", async () => {
   test("works *", async () => {
     const tmpdir = tmpdirSync();
@@ -958,6 +966,12 @@ test("scan handles a cwd with redundant trailing separators when following symli
     [`${root}/L`, `${root}/L/inner.txt`, `${root}/regular.txt`, `${root}/target`, `${root}/target/inner.txt`].sort(),
   );
   expect(exitCode).toBe(0);
+});
+
+// globalThis has its own private names, such as the module resolver's.
+test("scan and scanSync throw a TypeError when `this` is globalThis", () => {
+  expect(() => Bun.Glob.prototype.scanSync.call(globalThis, "fs")).toThrow(TypeError);
+  expect(() => Bun.Glob.prototype.scan.call(globalThis, "fs")).toThrow(TypeError);
 });
 
 // A pattern segment that spells out a leading `.` is an explicit request for
@@ -1277,4 +1291,40 @@ describe.skipIf(!isWindows)("glob scan descends read-only directories", () => {
       expect(err?.code).toBe("EPERM");
     },
   );
+});
+
+test("scan and scanSync reject a cwd or a pattern with a null byte", () => {
+  using dir = tempDir("glob-scan-null-byte", { "safe/inside.ts": "x" });
+  const nullByteError = expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" });
+  const cwd = `${dir}/safe\0/../secret`;
+  expect(() => Array.from(new Glob("*.ts").scanSync({ cwd }))).toThrow(nullByteError);
+  expect(() => Array.from(new Glob("*.ts").scanSync(cwd))).toThrow(nullByteError);
+  expect(() => new Glob("*.ts").scan({ cwd })).toThrow(nullByteError);
+  const pattern = `${dir}/safe\0trailer/*.ts`;
+  expect(() => Array.from(new Glob(pattern).scanSync())).toThrow(nullByteError);
+  expect(() => new Glob(pattern).scan()).toThrow(nullByteError);
+  expect(new Glob("a\0b").match("a\0b")).toBe(true);
+});
+
+test.skipIf(isWindows)("closes a directory that got the number of a closed standard stream", async () => {
+  using dir = tempDir("glob-scan-closed-stdin", { "nested/file.txt": "" });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const fs = require("fs");
+       fs.closeSync(0);
+       console.log([...new Bun.Glob("*/*.txt").scanSync()].join(), fs.openSync(".", "r"));`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "nested/file.txt 0\n", stderr: "", exitCode: 0 });
+});
+
+test.skipIf(!isWindows)("./* from the root gives absolute paths below the root", () => {
+  const entries = [...new Glob("./*").scanSync({ cwd: "/", absolute: true, onlyFiles: false })];
+  expect(new Set(entries.map(entry => path.dirname(entry)))).toEqual(new Set([path.sep]));
 });

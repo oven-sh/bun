@@ -1818,6 +1818,37 @@ it("fetch() file:// rejects a host that is not this machine", async () => {
   expect(await outcome(`file://${pathname.replace(/\/([^/]*)$/, "/sub/..%2f$1")}`)).toBe(encoded);
 });
 
+it("fetch() file:// rejects a path with an encoded NUL", async () => {
+  using dir = tempDir("fetch-file-nul", { "note.txt": "NOTE-TXT" });
+  const url = Bun.pathToFileURL(join(String(dir), "note.txt")).href;
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `for (const url of process.argv.slice(1)) {
+        const outcome = fetch(url).then(
+          async r => r.status + " " + (await r.text()),
+          e => e.name + " " + e.code + ": " + e.message,
+        );
+        console.log(await outcome);
+      }`,
+      url,
+      url + "%00.png",
+      url + "%00",
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  // Bun.file(url) and node:fs report the same error for this URL.
+  const rejected = (suffix: string) =>
+    "TypeError ERR_INVALID_ARG_VALUE: The argument 'path' must be a string, Uint8Array, or URL without null bytes. " +
+    `Received ${JSON.stringify(decodeURIComponent(new URL(url).pathname) + suffix)}`;
+  expect(stdout.split("\n")).toEqual(["200 NOTE-TXT", rejected("\0.png"), rejected("\0"), ""]);
+  expect(exitCode).toBe(0);
+});
+
 it("proxy: true is rejected, since it names no proxy", async () => {
   expect(await fetch("http://example.invalid/", { proxy: true } as any).catch(e => e.code)).toBe(
     "ERR_INVALID_ARG_TYPE",
@@ -2779,7 +2810,7 @@ describe("fetch should allow duplex", () => {
       },
     });
 
-    expect(async () => {
+    await expect(async () => {
       const response = await fetch(server.url, {
         body: async function* iter() {
           yield "Hello";
@@ -2808,7 +2839,7 @@ describe("fetch should allow duplex", () => {
       },
     });
 
-    expect(async () => {
+    await expect(async () => {
       const response = await fetch(server.url, {
         body: async function* iter() {
           yield "Hello";
@@ -4242,6 +4273,22 @@ it("verbose fetch logging prints [redacted] in place of Authorization credential
   expect(exitCode).toBe(0);
 });
 
+it("verbose fetch logging keeps the quotes of a header value in the curl command", async () => {
+  using server = Bun.serve({ port: 0, fetch: () => new Response() });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `await fetch(process.env.SERVER_URL, { verbose: "curl", headers: { "If-Match": '"a"' } });`],
+    env: { ...bunEnv, SERVER_URL: server.url.href },
+    stdout: "inherit",
+    stderr: "pipe",
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect(stderr).toContain(String.raw`-H "If-Match: \"a\""`);
+  expect(exitCode).toBe(0);
+});
+
 it("verbose fetch logging escapes control characters coming from the peer", async () => {
   // U+009B is the one-byte form of ESC [ (CSI), so "\u009b31m" written to a terminal as-is turns
   // the rest of the line red. HTTP/1.1 lets a server put any byte >= 0x80 in a reason phrase or
@@ -4296,4 +4343,90 @@ it("verbose fetch logging escapes control characters coming from the peer", asyn
   expect(stderr).toContain(`-H "x-req: v\\u009b31mq"`);
   expect(stderr).not.toMatch(/[\x80-\x9f]/);
   expect(exitCode).toBe(0);
+});
+
+describe("a string body in pieces", () => {
+  // Long enough that `+` and `slice` share their operands and do not copy them, and that two are sent piece by piece.
+  const ascii = Buffer.alloc(9000, "a").toString();
+  const latin1 = Buffer.alloc(9000, 0xe9).toString("latin1");
+  const wide = Buffer.alloc(27000, "日").toString();
+  const pieces = { ascii, latin1, wide, lead: ascii + "\ud83d", trail: "\ude00" + ascii, pair: ascii + "\u{1f600}" };
+  for (const piece of Object.values(pieces)) piece.charCodeAt(0);
+
+  it("a string in pieces is sent as the string in one piece", async () => {
+    using server = Bun.serve({ port: 0, fetch: async request => new Response(await request.bytes()) });
+    const builders: Record<string, () => string> = {};
+    for (const [a, first] of Object.entries(pieces)) {
+      builders[`part of ${a}`] = () => first.slice(1, -1);
+      for (const [b, second] of Object.entries(pieces)) {
+        builders[`${a} ${b}`] = () => first + second;
+        builders[`${a} part of ${b} ${a}`] = () => `${first}${second.slice(0, 200)}${first}`;
+        for (const count of [8, 9]) {
+          builders[`${count} of ${a} and ${b}`] = () => {
+            let text = first;
+            for (let i = 1; i < count; i++) text = i % 2 ? text + second : first + text;
+            return text;
+          };
+        }
+      }
+    }
+    const different: string[] = [];
+    for (const [name, build] of Object.entries(builders)) {
+      const body = build();
+      const response = await fetch(server.url, { method: "POST", body });
+      const expected = Buffer.from(build().toWellFormed());
+      if (!expected.equals(await response.bytes()) || body !== build()) different.push(name);
+    }
+    expect(different).toEqual([]);
+  });
+
+  // In a process of its own, as the collector makes it forget what was sent.
+  it("a body of a few pieces is made one string only when that can be shared", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { jscDescribe } from "bun:jsc";
+        using server = Bun.serve({ port: 0, fetch: async request => new Response(await request.bytes()) });
+        const piece = (length, character) => Buffer.alloc(length * 2, character, "utf16le").toString("utf16le");
+        const bodies = [];
+        const send = async (first, last) => {
+          first.charCodeAt(0);
+          last.charCodeAt(0);
+          const body = first + last;
+          bodies.push(body);
+          const expected = Buffer.concat([Buffer.from(first), Buffer.from(last)]);
+          const forms = [];
+          for (let i = 0; i < 20; i++) {
+            const bytes = await (await fetch(server.url, { method: "POST", body })).bytes();
+            const form = jscDescribe(body).includes("(rope)") ? "rope" : "resolved";
+            forms.push(expected.equals(bytes) ? form : "wrong");
+          }
+          console.log(forms[0], forms.at(-1), forms.includes("wrong"));
+        };
+        const ascii = Buffer.alloc(9000, "a").toString();
+        const latin1 = Buffer.alloc(9000, 0xe9).toString("latin1");
+        await send(ascii, ascii);
+        await send(latin1, ascii);
+        await send(piece(9000, "日"), ascii);
+        await send(ascii, ascii.slice(0, 16384 - 9000));
+        await send(ascii, ascii.slice(0, 16383 - 9000));
+        `,
+      ],
+      env: { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0" },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.split("\n")).toEqual([
+      "rope resolved false",
+      "rope rope false",
+      "rope rope false",
+      "rope resolved false",
+      "resolved resolved false",
+      "",
+    ]);
+    expect(exitCode).toBe(0);
+  });
 });

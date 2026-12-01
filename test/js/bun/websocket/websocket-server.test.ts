@@ -8,7 +8,7 @@ import net, { isIP } from "node:net";
 import path from "node:path";
 import tls from "node:tls";
 import { constants, inflateRawSync } from "node:zlib";
-import { closePayload, OP, RawClient } from "../../web/websocket/raw-peer";
+import { closePayload, encodeFrame, OP, RawClient } from "../../web/websocket/raw-peer";
 
 const strings = [
   {
@@ -900,11 +900,11 @@ describe("ServerWebSocket", () => {
       open(ws) {
         try {
           const seen: string[] = [];
-          for (const spelling of ["Buffer", "buffer", "ArrayBuffer", "Uint8Array", "nodebuffer"]) {
+          for (const spelling of ["Buffer", "buffer", "ArrayBuffer", "Uint8Array", "nodebuffer", new String("blob")]) {
             ws.binaryType = spelling as typeof ws.binaryType;
             seen.push(ws.binaryType!);
           }
-          expect(seen).toEqual(["nodebuffer", "nodebuffer", "arraybuffer", "uint8array", "nodebuffer"]);
+          expect(seen).toEqual(["nodebuffer", "nodebuffer", "arraybuffer", "uint8array", "nodebuffer", "blob"]);
           done();
         } catch (err) {
           done(err);
@@ -2463,6 +2463,87 @@ it.each(["server", "client"] as const)(
   },
 );
 
+describe.concurrent("unmasks client frames", () => {
+  const key = [0xa7, 0x3c, 0xe1, 0x5a] as const;
+
+  function payloadOf(length: number) {
+    const payload = Buffer.allocUnsafe(length);
+    for (let i = 0; i < length; i++) payload[i] = i * 131 + length;
+    return payload;
+  }
+
+  function echoServer() {
+    return serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, server) {
+        if (server.upgrade(req)) return;
+        return new Response("no upgrade", { status: 400 });
+      },
+      websocket: {
+        message(ws, message) {
+          ws.sendBinary(message as Buffer);
+        },
+      },
+    });
+  }
+
+  // The server unmasks up to 4 bytes more than the payload has, which must not reach the header of the next frame.
+  it("of every length, one after the other in a single write", async () => {
+    await using server = echoServer();
+    using client = await RawClient.upgrade(server.port);
+    const payloads = [...Array(300).keys(), 65535, 1, 65536, 2, 65537, 3, 70001, 0].map(payloadOf);
+    client.write(Buffer.concat(payloads.map(payload => client.frame(OP.binary, payload, { key }))));
+
+    const wrongLengths: number[] = [];
+    for (const payload of payloads) {
+      const echoed = await client.nextFrame();
+      if (!echoed?.payload.equals(payload)) wrongLengths.push(payload.length);
+    }
+    expect(wrongLengths).toEqual([]);
+  });
+
+  it("larger than the 512 KiB receive buffer", async () => {
+    await using server = echoServer();
+    using client = await RawClient.upgrade(server.port);
+    const payload = payloadOf(2 * 512 * 1024 + 5);
+    client.binary(payload, { key });
+    const echoed = await client.nextFrame();
+    expect(echoed?.payload.equals(payload)).toBe(true);
+  });
+
+  // The rest of a frame is unmasked with the key rotated by however many bytes came before it.
+  it.each([
+    [6, 125],
+    [8, 300],
+    [14, 65536 + 77],
+  ])("whose payload arrives in three reads after a %d byte header", async (header, length) => {
+    await using server = echoServer();
+    using client = await RawClient.upgrade(server.port);
+    using other = await RawClient.upgrade(server.port);
+    const payload = payloadOf(length);
+    const frame = client.frame(OP.binary, payload, { key });
+    expect(frame.length - length).toBe(header);
+
+    const wrongSplits: [number, number][] = [];
+    for (const first of [0, 1, 2, 3, 4, 17, 34, 71]) {
+      for (const second of [1, 2, 3, 4, 19, 33, 130]) {
+        if (first + second >= length) continue;
+        // Both ends share this thread's event loop: when the pong gets here, the server has read what was written
+        // before the ping.
+        client.write(frame.subarray(0, header + first));
+        await other.roundTrip();
+        client.write(frame.subarray(header + first, header + first + second));
+        await other.roundTrip();
+        client.write(frame.subarray(header + first + second));
+        const echoed = await client.nextFrame();
+        if (!echoed?.payload.equals(payload)) wrongSplits.push([first, second]);
+      }
+    }
+    expect(wrongSplits).toEqual([]);
+  });
+});
+
 // RFC 6455 §4.2.1 / §4.4: server.upgrade() must refuse a client handshake
 // whose Upgrade token, Sec-WebSocket-Key, or Sec-WebSocket-Version is invalid.
 describe("server.upgrade() validates the opening handshake", () => {
@@ -3487,7 +3568,7 @@ describe.concurrent("ServerWebSocket argument validation", () => {
   // The last column is what a closed socket does. undefined means it throws the same error, because publish() still
   // publishes and cork() still runs its callback there.
   const invalidCalls: [string, (ws: any) => unknown, string, string?][] = [
-    ["send()", ws => ws.send(), "send requires at least 1 argument", "returned 0"],
+    ["send()", ws => ws.send(), "send requires a non-empty message", "returned 0"],
     ["send(null)", ws => ws.send(null), "send requires a non-empty message", "returned 0"],
     ["send('x', 'y')", ws => ws.send("x", "y"), "send expects compress to be a boolean", "returned 0"],
     ["sendText(1)", ws => ws.sendText(1), "sendText expects a string", "returned 0"],
@@ -3513,11 +3594,11 @@ describe.concurrent("ServerWebSocket argument validation", () => {
     ["publish(1, 'x')", ws => ws.publish(1, "x"), 'The "topic" argument must be of type string'],
     ["publish('', 'x')", ws => ws.publish("", "x"), "publish requires a non-empty topic"],
     ["publish('t', null)", ws => ws.publish("t", null), "publish requires a non-empty message"],
-    ["publishText()", ws => ws.publishText(), "publishText requires at least 1 argument"],
+    ["publishText()", ws => ws.publishText(), 'The "topic" argument must be of type string'],
     ["publishText('t', 1)", ws => ws.publishText("t", 1), "publishText expects a string"],
     ["publishBinary('t', 'x')", ws => ws.publishBinary("t", "x"), "publishBinary expects a Blob or BufferSource"],
     ["close('x')", ws => ws.close("x"), "close requires a numeric code or undefined", "returned undefined"],
-    ["cork()", ws => ws.cork(), "Not enough arguments"],
+    ["cork()", ws => ws.cork(), 'The "callback" argument must be of type function'],
     ["cork(1)", ws => ws.cork(1), 'The "callback" argument must be of type function'],
   ];
 
@@ -3661,7 +3742,7 @@ describe.concurrent("ServerWebSocket argument validation", () => {
     expect(publish(10n, "no subscribers")).toBe(0);
 
     const thrown: [unknown[], string][] = [
-      [[], "Missing argument"],
+      [[], "Expected string"],
       [["t"], "Missing argument"],
       [[""], "Missing argument"],
       [[undefined], "Expected string"],
@@ -3862,4 +3943,184 @@ describe.concurrent.each([
     client.socket.end(client.frame(OP.close, closePayload(4001)));
     await client.closed;
   });
+});
+
+describe("a message that arrives while a handler runs the event loop", () => {
+  const frame = (opcode: number, payload: string, fin = true) => encodeFrame(opcode, payload, { mask: true, fin });
+  it.each([
+    ["a message in one read", frame(OP.text, "first"), 0],
+    ["a message with its head in two reads", frame(OP.text, "first"), 3],
+    ["a message with its payload in two reads", frame(OP.text, "first"), 8],
+    ["a message in two frames", Buffer.concat([frame(OP.text, "fi", false), frame(OP.continuation, "rst")]), 8],
+    ["a Pong with its payload in two reads", frame(OP.pong, "first"), 8],
+  ])("is delivered under that of %s", async (_, bytes, firstRead) => {
+    const seen: string[] = [];
+    const second = Promise.withResolvers<void>();
+    function handler(ws: ServerWebSocket, message: string | Buffer) {
+      seen.push(String(message));
+      if (seen.length > 1) return second.resolve();
+      client.text("second");
+      // It runs the event loop until an async setup() settles.
+      Bun.build({
+        entrypoints: ["/a.js"],
+        files: { "/a.js": "" },
+        plugins: [{ name: "wait", setup: () => second.promise }],
+      });
+      ws.send("returned");
+    }
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, server) => void server.upgrade(req),
+      websocket: {
+        message: handler,
+        pong: handler,
+        close(_, code, reason) {
+          seen.push(`close ${code} ${reason}`);
+          second.resolve();
+        },
+      },
+    });
+    using client = await RawClient.upgrade(server.port!);
+    client.write(Buffer.concat([frame(OP.ping, ""), bytes.subarray(0, firstRead)]));
+    expect(await client.next()).toBe("pong");
+    client.write(bytes.subarray(firstRead));
+    expect(await client.next()).toBe('text "returned"');
+    expect(await client.roundTrip()).toEqual([]);
+    expect(seen).toEqual(["first", "second"]);
+  });
+
+  it.each([
+    ["a message does not overtake", frame(OP.text, "third"), ["first", "close 1006"]],
+    ["a Ping leaves alone", frame(OP.ping, ""), ["first", "ping", "second"]],
+    [
+      "a message behind a Ping does not overtake",
+      Buffer.concat([frame(OP.ping, ""), frame(OP.binary, "")]),
+      ["first", "ping", "close 1006"],
+    ],
+  ])("%s the frames that were read before it", async (_, bytes, expected) => {
+    const seen: string[] = [];
+    const arrived = Promise.withResolvers<void>();
+    const returned = Promise.withResolvers<void>();
+    function see(event: string) {
+      seen.push(event);
+      arrived.resolve();
+    }
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, server) => void server.upgrade(req),
+      websocket: {
+        message(_, message) {
+          if (seen.push(String(message)) > 1) return arrived.resolve();
+          // Or the client would read the answer.
+          client.socket.pause();
+          client.write(bytes);
+          Bun.build({
+            entrypoints: ["/a.js"],
+            files: { "/a.js": "" },
+            plugins: [{ name: "wait", setup: () => arrived.promise }],
+          });
+          setImmediate(returned.resolve);
+        },
+        ping: () => see("ping"),
+        close: (_, code) => see(`close ${code}`),
+      },
+    });
+    using client = await RawClient.upgrade(server.port!);
+    client.write(Buffer.concat([frame(OP.text, "first"), frame(OP.text, "second")]));
+    await returned.promise;
+    expect(seen).toEqual(expected);
+  });
+});
+
+describe.skipIf(!isASAN)("a handler closes a socket, then runs the event loop", () => {
+  it.concurrent.each([
+    ["close, under server.stop(true)", "close(ws) { for (const other of all) other.terminate(); runLoop(); }"],
+    ["open", "open(ws) { ws.terminate(); runLoop(); }"],
+    ["ws.cork()", "message(ws) { setImmediate(() => ws.cork(() => { ws.terminate(); runLoop(); })); }"],
+  ])("%s", async (_, handler) => {
+    const script = `
+      const all = [];
+      const tick = () => new Promise(resolve => setImmediate(resolve));
+      const runLoop = () =>
+        Bun.build({ entrypoints: ["/a.js"], files: { "/a.js": "" }, plugins: [{ name: "wait", setup: () => fetch(server.url + "x").catch(() => {}) }] });
+      const server = Bun.serve({
+        port: 0,
+        async fetch(req, server) {
+          await tick();
+          return server.upgrade(req) ? undefined : new Response();
+        },
+        websocket: { open(ws) { all.push(ws); }, message(ws) { setImmediate(() => server.stop(true)); }, ${handler} },
+      });
+      const clients = [0, 1].map(() => new WebSocket(server.url.href.replace("http", "ws")));
+      const on = name => Promise.all(clients.map(client => new Promise(resolve => client.addEventListener(name, resolve))));
+      const closed = on("close");
+      on("open").then(() => clients.forEach(client => client.send("go")));
+      await closed;
+      await server.stop(true);
+      console.log("closed");
+    `;
+    await using proc = spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "closed\n", stderr: "", exitCode: 0 });
+  });
+});
+
+it("a subscriber does not get what was published to a socket that was reset before it was sent", async () => {
+  const closed = Promise.withResolvers<void>();
+  let published = 0;
+  using server = serve<string>({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req, server) => void server.upgrade(req, { data: new URL(req.url).pathname }),
+    websocket: {
+      open: ws => void ws.subscribe(ws.data),
+      message(ws) {
+        published = server.publish("/private", "secret");
+        // A message waits under a 16-bit index.
+        const byte = new Uint8Array(1);
+        for (let i = 1; i < 65535; i++) server.publish("/busy", byte);
+        ws.send("done");
+      },
+      close: () => closed.resolve(),
+    },
+  });
+  using busy = await RawClient.upgrade(server.port!, { path: "/busy" });
+  using leaving = await RawClient.upgrade(server.port!, { path: "/private" });
+  using subscriber = await RawClient.upgrade(server.port!, { path: "/public" });
+  busy.socket.pause();
+  busy.text("go");
+  leaving.reset();
+  await closed.promise;
+  expect(published).toBe(6);
+  server.publish("/public", "one");
+  server.publish("/public", "two");
+  expect(await subscriber.nextFrames(2)).toEqual(['text "one"', 'text "two"']);
+});
+
+it("a long message does not overtake the short ones that were published before it", async () => {
+  using server = serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req, server) => void server.upgrade(req),
+    websocket: { open: ws => void ws.subscribe("topic"), message() {} },
+  });
+  using client = await RawClient.upgrade(server.port!);
+  for (const message of ["a", "b", Buffer.alloc(20000, "c").toString(), "d"]) server.publish("topic", message);
+  expect(await client.nextFrames(4)).toEqual(['text "a"', 'text "b"', "text 20000 bytes", 'text "d"']);
+});
+
+it("an open socket has the limits of the last reload()", async () => {
+  const options = (maxPayloadLength: number) => ({
+    fetch: (req: Request, server: Server<undefined>) => void server.upgrade(req),
+    websocket: { maxPayloadLength, message() {} },
+  });
+  using server = serve({ port: 0, hostname: "127.0.0.1", ...options(1) });
+  using client = await RawClient.upgrade(server.port!);
+  server.reload(options(2));
+  client.text("ab");
+  expect(await client.roundTrip()).toEqual([]);
+  client.text("abc");
+  expect(await client.next()).toBe('close 1009 "Received too big message"');
 });

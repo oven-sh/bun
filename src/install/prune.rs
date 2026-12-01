@@ -1,16 +1,17 @@
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
+use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::Arc;
 
 use bstr::BStr;
 use bun_collections::{DynamicBitSet, index_sort};
 use bun_core::time::nano_timestamp;
-use bun_core::{Global, Output, ZStr, handle_oom, strings};
+use bun_core::{Global, Output, ZBox, ZStr, handle_oom, strings};
 use bun_install_types::NodeLinker::NodeLinker;
-use bun_paths::SEP;
-use bun_paths::path_options::AssumeOk as _;
+use bun_paths::Path;
 use bun_sys::{self as sys, Dir, E, EntryKind, O};
+use bun_threading::wait_group::Pending;
 use bun_threading::{WaitGroup, WorkPool};
 
 use crate::isolated_install::installer::Installer;
@@ -23,9 +24,9 @@ use crate::lockfile_real::LinkedMembers;
 use crate::lockfile_real::package::{Diff, DiffSummary, DroppedRow, Package};
 use crate::package_install::{StagingLock, StagingPath};
 use crate::package_manager::Options::{Enable, LogLevel};
+use crate::package_manager::WorkspaceFilter;
 use crate::package_manager::patch_package::{isolated_store_folders, package_for_folder};
 use crate::package_manager::workspace_selection::{self, RootSelection};
-use crate::package_manager::{ROOT_PACKAGE_JSON_PATH, WorkspaceFilter};
 use crate::{DependencyID, Features, PackageID, PackageManager, ResolutionTag, invalid_package_id};
 
 const STORE_DIR: &[u8] = b"node_modules/.bun";
@@ -72,9 +73,11 @@ struct Plan {
     folders: Vec<Folder>,
     removals: Vec<Removal>,
     checked: usize,
-    /// No install is linking: a `StagingPath` or an `OldModules` is what one that died left.
+    /// True if no install is running, so any `StagingPath` or `OldModules` folder was left behind
+    /// by an install that was killed.
     leftovers: bool,
-    /// What `open_workspace_folder` refused. A plan with one is not executed.
+    /// The folders that `open_workspace_folder` refused to open. If there are any, the plan isn't
+    /// executed.
     linked_folders: Vec<Box<[u8]>>,
     /// bun.lock used to place a package in one of `linked_folders` and no longer does, so a stale
     /// copy may still be there.
@@ -195,35 +198,25 @@ impl Plan {
 /// workspace's path with `/` and `join` adds the platform's separator.
 fn native_path(path: &[u8]) -> impl core::fmt::Display + '_ {
     use bun_core::fmt::{EscapeControlChars, PathFormatOptions, PathSep, fmt_path};
-    // On other platforms `\` is an ordinary character in a file name, so it is not converted.
-    let path_sep = if cfg!(windows) {
-        PathSep::Windows
-    } else {
-        PathSep::Any
-    };
     EscapeControlChars(fmt_path(
         path,
         PathFormatOptions {
-            path_sep,
+            path_sep: PathSep::Auto,
             ..Default::default()
         },
     ))
 }
 
+/// `@scope/name` keeps its `/`, as in the paths of the lockfile's trees, which these are compared with.
 fn join(dir: &[u8], name: &[u8]) -> Box<[u8]> {
-    let mut out = Vec::with_capacity(dir.len() + 1 + name.len());
-    out.extend_from_slice(dir);
-    out.push(SEP);
-    out.extend_from_slice(name);
-    out.into_boxed_slice()
+    let mut path = Path::from(dir);
+    path.push_trailing_sep();
+    path.extend_from_slice(name);
+    path.as_bytes().into()
 }
 
 fn join_alias(scope: &[u8], name: &[u8]) -> Box<[u8]> {
-    let mut out = Vec::with_capacity(scope.len() + 1 + name.len());
-    out.extend_from_slice(scope);
-    out.push(b'/');
-    out.extend_from_slice(name);
-    out.into_boxed_slice()
+    strings::concat(&[scope, b"/", name])
 }
 
 // Store folders are named `name@version[+peers]`, scoped as `@scope+name@version` (Store.rs fmt_store_key).
@@ -238,13 +231,6 @@ fn split_store_key(key: &[u8]) -> (Box<[u8]>, Option<Box<[u8]>>) {
         _ => name.into(),
     };
     (alias, Some(version.into()))
-}
-
-fn zname(name: &[u8]) -> Vec<u8> {
-    let mut z = Vec::with_capacity(name.len() + 1);
-    z.extend_from_slice(name);
-    z.push(0);
-    z
 }
 
 pub(crate) fn sort_names(names: &mut Vec<Box<[u8]>>) {
@@ -271,27 +257,19 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
     let quiet = manager.options.log_level == LogLevel::Silent;
     let dry_run = manager.options.dry_run;
 
-    let configured_linker = manager.options.node_linker;
-    let loaded = {
-        let load = manager.load_lockfile_from_cwd::<false>();
-        match &load {
-            LoadResult::NotFound => Err(None),
-            LoadResult::Err(cause) => Err(Some(cause.value.name())),
-            LoadResult::Ok(_) => Ok(load.node_linker(configured_linker)),
-        }
-    };
-    let linker = match loaded {
-        Ok(linker) => linker,
-        Err(None) => {
+    let load = manager.load_lockfile_from_cwd::<false>();
+    let linker = match &load {
+        LoadResult::Ok(_) => load.node_linker(&manager.lockfile, manager.options.node_linker),
+        LoadResult::NotFound => {
             if !quiet {
                 Output::err_generic("missing lockfile, nothing to prune", ());
                 bun_core::note!("run 'bun install' first");
             }
             Global::exit(1);
         }
-        Err(Some(name)) => {
+        LoadResult::Err(cause) => {
             if !quiet {
-                Output::err_generic("failed to load lockfile: {s}", (name,));
+                Output::err_generic("failed to load lockfile: {s}", (cause.value.name(),));
                 print_log_errors(manager.log_mut());
             }
             Global::exit(1);
@@ -598,8 +576,7 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
     let quiet = manager.options.log_level == LogLevel::Silent;
 
     let log = manager.log_mut();
-    // SAFETY: written once inside `PackageManager::init` on this thread; only read afterwards.
-    let path: &[u8] = unsafe { ROOT_PACKAGE_JSON_PATH.read() }.as_bytes();
+    let path: &[u8] = manager.root_package_json_path.as_bytes();
     let (source, json) = match manager
         .workspace_package_json_cache
         .get_with_path(log, path, Default::default())
@@ -619,7 +596,8 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
     let mut to_root = Package::default();
     let mut resolver: () = ();
     let pm: *mut PackageManager = manager;
-    // SAFETY: same split as `hoist_install_tree`; neither call reaches `lockfile` through `pm`.
+    // SAFETY: same split as `hoist_tree`. `from_lockfile` is only live for `Diff::generate`, which
+    // does not reach `lockfile` through `pm`.
     let summary = unsafe {
         let parsed = to_root.parse_with_json(
             &mut to_lockfile,
@@ -641,7 +619,7 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
                     &mut to_lockfile,
                     &root,
                     &to_root,
-                    None,
+                    false,
                     Some(&mut mapping[..]),
                 )
             }
@@ -815,9 +793,11 @@ fn with_install_features<T>(
 }
 
 /// The tree the lockfile saves (`Lockfile::resolve`), held while `manager.lockfile` carries the install tree.
+/// Hoisting can change what a peer resolves to, so what the dependencies resolve to is held too.
 struct SavedTree {
     trees: tree::List,
     hoisted_dependencies: Vec<DependencyID>,
+    resolutions: Vec<PackageID>,
 }
 
 /// Replaces the tree in `manager.lockfile` with the one that an install of every workspace uses
@@ -839,6 +819,7 @@ fn hoist_tree(
     let saved = SavedTree {
         trees: core::mem::take(&mut manager.lockfile.buffers.trees),
         hoisted_dependencies: core::mem::take(&mut manager.lockfile.buffers.hoisted_dependencies),
+        resolutions: manager.lockfile.buffers.resolutions.clone(),
     };
     let pm: *mut PackageManager = manager;
     // SAFETY: same split as `PackageManager::load_lockfile_from_cwd` — `lockfile` is its own `Box`
@@ -868,6 +849,7 @@ fn hoist_tree(
 fn restore_tree(lockfile: &mut Lockfile, saved: SavedTree) {
     lockfile.buffers.trees = saved.trees;
     lockfile.buffers.hoisted_dependencies = saved.hoisted_dependencies;
+    lockfile.buffers.resolutions = saved.resolutions;
 }
 
 /// Runs `f` while `manager.lockfile` holds the install tree with every row (see
@@ -1056,8 +1038,8 @@ impl<'a> HoistedTree<'a> {
         })
     }
 
-    /// Returns false if a package that contains `tree_id`'s folder is not the one that the tree
-    /// places there. What is inside that package was then installed for another version.
+    /// Returns false if one of the packages that contain `tree_id`'s folder isn't the version the
+    /// tree expects there. Its contents were then installed for a different version.
     fn owners_installed(&self, mut tree_id: tree::Id) -> bool {
         let lockfile = self.lockfile;
         let deps = lockfile.buffers.dependencies.as_slice();
@@ -1216,8 +1198,8 @@ fn plan_hoisted(
     let trees = lockfile.buffers.trees.as_slice();
     let pkg_res = lockfile.packages.items_resolution();
 
-    // Leaves out a tree with no rows left, and the tree of an unlinked workspace, whose folder is
-    // in the workspace and not under `node_modules/<name>`.
+    // Skips trees with no rows left. Also skips the tree of an unlinked workspace, because its
+    // folder is inside the workspace and not under `node_modules/<name>`.
     let rows = lockfile.buffers.hoisted_dependencies.as_slice();
     let mut nested_trees: Vec<(tree::Id, &[u8])> = trees
         .iter()
@@ -1232,11 +1214,31 @@ fn plan_hoisted(
         None => Vec::new(),
     };
 
+    // bun.lock doesn't always mark bundled dependencies, so also check the installed package.json.
+    let declares_bundled_deps = |package: &Dir| {
+        crate::initialize_store();
+        crate::git_runner::bundles_dependencies(package)
+    };
+    // Packages that bundle dependencies and also have their own tree, as (parent tree, folder
+    // name). Trees are ordered parent first.
+    let mut bundling_packages: Vec<(tree::Id, &[u8])> = Vec::new();
+    // Those packages' trees, and every tree nested under them.
+    let mut skipped_trees: Vec<tree::Id> = Vec::new();
+
     let mut visited = handle_oom(DynamicBitSet::init_empty(pkg_res.len()));
     for tree_idx in 0..hoisted.folders.len() {
         let folder_path = hoisted.path(tree_idx);
         if folder_path.is_empty() {
             continue;
+        }
+        if tree_idx != 0 {
+            let tree = &trees[tree_idx];
+            if skipped_trees.contains(&tree.parent)
+                || bundling_packages.contains(&(tree.parent, tree.folder_name(deps, buf)))
+            {
+                skipped_trees.push(tree_idx as tree::Id);
+                continue;
+            }
         }
         let importer = tree_importer.get(tree_idx).copied().unwrap_or(0);
         if selection.is_some_and(|sel| importer != 0 && !sel.selected.is_set(importer as usize)) {
@@ -1264,18 +1266,26 @@ fn plan_hoisted(
 
         for &(alias, pkg_id) in expected {
             if (pkg_id as usize) >= pkg_res.len()
-                || nested_trees.binary_search(&(tree_id, alias)).is_ok()
+                || !extracted(pkg_res[pkg_id as usize].tag)
+                || has_bundled_deps(lockfile, pkg_id)
             {
                 continue;
             }
-            if !extracted(pkg_res[pkg_id as usize].tag) || has_bundled_deps(lockfile, pkg_id) {
-                continue;
-            }
-            let Some(nested) = descend(&dir, alias)
-                .and_then(|package| open_real_subdir(&package, b"node_modules"))
-            else {
+            let Some(package) = descend(&dir, alias) else {
                 continue;
             };
+            if nested_trees.binary_search(&(tree_id, alias)).is_ok() {
+                if declares_bundled_deps(&package) {
+                    bundling_packages.push((tree_id, alias));
+                }
+                continue;
+            }
+            let Some(nested) = open_real_subdir(&package, b"node_modules") else {
+                continue;
+            };
+            if declares_bundled_deps(&package) {
+                continue;
+            }
             let nested_path = join(&join(folder_path, alias), b"node_modules");
             scan_folder(
                 nested,
@@ -1387,7 +1397,8 @@ fn has_bundled_deps(lockfile: &Lockfile, pkg_id: PackageID) -> bool {
     (slice.begin() as usize..slice.end() as usize).any(|i| deps[i].behavior.is_bundled())
 }
 
-/// Removes what `before` placed and the install tree of all dependency types and platforms lacks.
+/// Removes the packages that `before` placed and that aren't in the install tree for any dependency
+/// type or platform.
 pub(crate) fn remove_collapsed_copies(manager: &mut PackageManager, before: &Lockfile) {
     let Ok(saved) = hoist_install_tree(manager, true) else {
         return;
@@ -1414,6 +1425,24 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
 
     let old_deps = before.buffers.dependencies.as_slice();
     let old_buf = before.buffers.string_bytes.as_slice();
+    // Match workspaces by folder, because a workspace can be renamed.
+    let old_member_folders: Vec<(Box<[u8]>, usize)> = (0..old.folders.len())
+        .filter(|&old_idx| old.trees[old_idx].parent == 0 && is_member_tree(before, old_idx))
+        .filter_map(|old_idx| {
+            let folder = workspace_node_modules(before, tree_owner(before, old_idx))?;
+            Some((folder, old_idx))
+        })
+        .collect();
+    let member_folders: Vec<Box<[u8]>> = (0..after.packages.len())
+        .filter_map(|id| workspace_node_modules(after, id as PackageID))
+        .collect();
+    let new_member_folders: Vec<(Box<[u8]>, usize)> = (0..new.folders.len())
+        .filter(|&new_idx| new.trees[new_idx].parent == 0 && is_member_tree(after, new_idx))
+        .filter_map(|new_idx| {
+            let folder = workspace_node_modules(after, tree_owner(after, new_idx))?;
+            Some((folder, new_idx))
+        })
+        .collect();
     let mut plan = Plan::default();
     for old_idx in 0..old.folders.len() {
         let old_path = old.path(old_idx);
@@ -1421,8 +1450,11 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
             continue;
         }
         let old_tree = &old.trees[old_idx];
+        // The loop below handles each workspace's own `node_modules`.
         if old_tree.parent == 0
-            && contains(&workspace_names, old_tree.folder_name(old_deps, old_buf))
+            && (contains(&workspace_names, old_tree.folder_name(old_deps, old_buf))
+                || (old_member_folders.iter())
+                    .any(|(folder, tree)| *tree == old_idx && member_folders.contains(folder)))
         {
             continue;
         }
@@ -1442,8 +1474,29 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                 continue;
             }
         }
+        // A tree path under a workspace starts with the workspace's name, e.g.
+        // `node_modules/two/node_modules/y/node_modules`. If it was renamed, swap in the new name.
+        let renamed_top: Option<&[u8]> = match old_member_folders.iter().find(|it| it.1 == top) {
+            Some((folder, _)) if member_folders.contains(folder) => {
+                match new_member_folders.iter().find(|it| it.0 == *folder) {
+                    Some(&(_, new_top)) => {
+                        Some(new.path(new_top)).filter(|now| *now != old.path(top))
+                    }
+                    // The workspace has no nested packages anymore. The loop below removes the
+                    // old ones.
+                    None => continue,
+                }
+            }
+            _ => None,
+        };
+        let current_path = |old_idx: usize| match renamed_top {
+            Some(renamed_top) => {
+                Cow::Owned([renamed_top, &old.path(old_idx)[old.path(top).len()..]].concat())
+            }
+            None => Cow::Borrowed(old.path(old_idx)),
+        };
         let old_expected = old.expected(old_idx);
-        let surviving = new_tree_at(old_path);
+        let surviving = new_tree_at(&current_path(old_idx));
         // A workspace's name is only kept in the root `node_modules`. In a nested one, a package
         // from the registry can have the same name.
         let still_placed = |alias: &[u8]| {
@@ -1457,7 +1510,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
             Some(id) => new.trees[id as usize].parent,
             // The root has no dependencies left, so `new` has no tree for it.
             None if old_idx == 0 => tree::INVALID_ID,
-            None => match new_tree_at(old.path(old.trees[old_idx].parent as usize)) {
+            None => match new_tree_at(&current_path(old.trees[old_idx].parent as usize)) {
                 Some(parent_id) => parent_id,
                 None => continue,
             },
@@ -1545,7 +1598,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         plan.retain(folder_idx, dir);
     }
 
-    // No bun.lock says that bun placed the other entries of a workspace's `node_modules`.
+    // No bun.lock records whether Bun installed the other entries in a workspace's `node_modules`.
     let removes_other_entries = matches!(
         manager.subcommand,
         crate::Subcommand::Dedupe | crate::Subcommand::Audit | crate::Subcommand::Update
@@ -1578,8 +1631,12 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                     .filter(|&id| is_member_tree(hoisted.lockfile, id as usize))
             })
         };
-        let old_rows: &[(&[u8], PackageID)] = match tree_of_member(&old, &old_paths) {
-            Some(id) => old.expected(id as usize),
+        let old_tree = (old_member_folders.iter())
+            .find(|(folder, _)| *folder == folder_path)
+            .map(|&(_, old_idx)| old_idx)
+            .or_else(|| tree_of_member(&old, &old_paths).map(|id| id as usize));
+        let old_rows: &[(&[u8], PackageID)] = match old_tree {
+            Some(old_idx) => old.expected(old_idx),
             None => &[],
         };
         let surviving = tree_of_member(&new, &new_paths);
@@ -1655,7 +1712,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
 
 /// When a run skipped dependencies, Bun 1.4.3 and earlier installed nested copies in folders that
 /// have no key in bun.lock. This removes them, because they hide the package further up the tree.
-/// It keeps any folder that the owning package's tarball or scripts may have created.
+/// Keeps any folder that may have come from the owning package's tarball.
 pub(crate) fn remove_copies_of_the_older_layout(
     manager: &mut PackageManager,
     install_root_dependencies: bool,
@@ -1666,8 +1723,6 @@ pub(crate) fn remove_copies_of_the_older_layout(
         return;
     };
     places.sort_unstable_by_key(|&(key, _)| key);
-    // Hoisting can change what a peer resolves to, so the resolutions are restored afterwards.
-    let resolutions = manager.lockfile.buffers.resolutions.clone();
     if let Ok(saved) = hoist_tree(
         manager,
         false,
@@ -1675,57 +1730,46 @@ pub(crate) fn remove_copies_of_the_older_layout(
         workspace_filters,
         tree::Layout::Older,
     ) {
-        remove_from_older_places(manager, &places, cache);
+        remove_from_older_places(manager, &places, cache.handle.fd());
         restore_tree(&mut manager.lockfile, saved);
     }
-    manager.lockfile.buffers.resolutions = resolutions;
 }
 
-/// Whether lifecycle scripts of the package installed in the folder `alias` may have run. A script
-/// can create any file or folder.
-fn can_have_run_scripts(lockfile: &Lockfile, alias: &[u8], pkg_id: PackageID) -> bool {
-    let Some(res) = lockfile.packages.items_resolution().get(pkg_id as usize) else {
-        return true;
-    };
-    if res.tag == ResolutionTag::Workspace {
-        return lockfile.packages.items_scripts()[pkg_id as usize].has_any();
-    }
-    // A bun.lock written by Bun 1.4.3 does not record which packages have scripts, so every trusted
-    // package is assumed to have them.
-    let name = lockfile.packages.items_name()[pkg_id as usize];
-    lockfile.has_trusted_dependency(alias, name.slice(&lockfile.buffers.string_bytes), res)
-}
-
-/// Whether the package's tarball contains `node_modules/<alias>`. `None` if that is unknown,
-/// because the package is not from npm or is not in the cache.
-fn tarball_has(
+/// Returns true if `node_modules/<alias>` may have shipped inside the package's own tarball, so it
+/// must not be deleted. The caller handles bundled dependencies.
+fn tarball_may_contain(
     manager: &PackageManager,
     cache: sys::Fd,
     pkg_id: PackageID,
     alias: &[u8],
-) -> Option<bool> {
+) -> bool {
     let lockfile: &Lockfile = &manager.lockfile;
     let res = &lockfile.packages.items_resolution()[pkg_id as usize];
-    match res.tag {
-        ResolutionTag::Workspace => return Some(false),
-        ResolutionTag::Npm => {}
-        _ => return None,
-    }
-    let name = lockfile.packages.items_name()[pkg_id as usize];
-    let entry: Box<[u8]> = crate::package_manager::cached_npm_package_folder_name(
-        manager,
-        name.slice(&lockfile.buffers.string_bytes),
-        res.npm().version,
-        None,
-    )
-    .as_bytes()
-    .into();
-    let is_folder =
-        |path: &[u8]| sys::directory_exists_at(cache, ZStr::from_slice_with_nul(&zname(path))).ok();
-    if is_folder(&join(&join(&entry, b"node_modules"), alias))? {
-        return Some(true);
-    }
-    is_folder(&entry)?.then_some(false)
+    let mut buf = bun_paths::path_buffer_pool::get();
+    let entry = match res.tag {
+        // Apart from bundled dependencies, Bun doesn't install the `node_modules` folder of a
+        // workspace, a `file:` folder or a git checkout.
+        ResolutionTag::Workspace | ResolutionTag::Folder | ResolutionTag::Git => return false,
+        ResolutionTag::Npm => {
+            let name = lockfile.packages.items_name()[pkg_id as usize];
+            crate::package_manager::cached_npm_package_folder_name(
+                manager,
+                &mut buf,
+                name.slice(&lockfile.buffers.string_bytes),
+                res.npm().version,
+                None,
+            )
+        }
+        ResolutionTag::Github => {
+            crate::package_manager::cached_github_folder_name(manager, &mut buf, res.github(), None)
+        }
+        // A tarball dependency can contain anything.
+        _ => return true,
+    };
+    // An installed package is never downloaded again, so a missing cache entry won't come back.
+    // Treat it as not having the folder.
+    let folder = ZBox::from_bytes(join(&join(entry.as_bytes(), b"node_modules"), alias));
+    sys::directory_exists_at(cache, &folder).unwrap_or(true)
 }
 
 /// The path of a tree's `node_modules`, relative to the project root.
@@ -1754,7 +1798,6 @@ fn remove_from_older_places(manager: &PackageManager, places: &[(u64, PackageID)
     let trees = lockfile.buffers.trees.as_slice();
     let rows = lockfile.buffers.hoisted_dependencies.as_slice();
     let deps = lockfile.buffers.dependencies.as_slice();
-    let buf = lockfile.buffers.string_bytes.as_slice();
     let folders = tree::folder_keys(trees, deps);
     let today = |place: u64| {
         let found = places.binary_search_by_key(&place, |&(key, _)| key);
@@ -1775,15 +1818,10 @@ fn remove_from_older_places(manager: &PackageManager, places: &[(u64, PackageID)
         if !is_member_tree(lockfile, id) && today(folders[id]) != Some(owner) {
             continue;
         }
-        // A package with bundled dependencies ships folders at any depth, and scripts can create
-        // anything, so a tree inside a package with either is skipped.
+        // A package with bundled dependencies can ship folders at any depth, so skip every tree
+        // inside one.
         let mut above = id;
-        while above != 0 {
-            let owner = tree_owner(lockfile, above);
-            let folder = trees[above].folder_name(deps, buf);
-            if has_bundled_deps(lockfile, owner) || can_have_run_scripts(lockfile, folder, owner) {
-                break;
-            }
+        while above != 0 && !has_bundled_deps(lockfile, tree_owner(lockfile, above)) {
             above = trees[above].parent as usize;
         }
         if above != 0 {
@@ -1801,7 +1839,7 @@ fn remove_from_older_places(manager: &PackageManager, places: &[(u64, PackageID)
                 let name_hash = bun_semver::semver_string::Builder::string_hash(entry.alias);
                 entry.kind != EntryKind::Directory
                     || !only_older.contains(&name_hash)
-                    || tarball_has(manager, cache, owner, entry.alias) != Some(false)
+                    || tarball_may_contain(manager, cache, owner, entry.alias)
             },
             &mut plan,
         );
@@ -1825,7 +1863,8 @@ fn remove_planned(mut plan: Plan, layout: Layout, manager: &PackageManager) {
     housekeeping(&plan, layout, manager);
 }
 
-/// Whether the symlink `entry` points to where the isolated linker links the package `pkg_id`.
+/// Returns true if the symlink `entry` points to where the isolated linker links the package
+/// `pkg_id`.
 fn links_package(
     manager: &PackageManager,
     lockfile: &Lockfile,
@@ -1841,7 +1880,7 @@ fn links_package(
         ResolutionTag::Workspace => res.workspace().slice(buf).into(),
         ResolutionTag::Symlink => match res.symlink().slice(buf) {
             path if crate::dependency::is_link_path(path) => path.into(),
-            name => join(&manager.global_link_dir_path, name),
+            name => join(manager.global_link_dir_path, name),
         },
         _ => {
             let Some(found) = store_link_target(entry.dir, entry.name) else {
@@ -1859,9 +1898,7 @@ fn links_package(
             )
         }
     };
-    let stat = |dir: &Dir, path: &[u8]| {
-        sys::fstatat(dir.fd(), ZStr::from_slice_with_nul(&zname(path))).ok()
-    };
+    let stat = |dir: &Dir, path: &[u8]| sys::fstatat(dir.fd(), &ZBox::from_bytes(path)).ok();
     let (Some(link), Some(target)) = (stat(entry.dir, entry.name), stat(&Dir::cwd(), &target))
     else {
         return false;
@@ -1958,8 +1995,8 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
                     store_entry::fmt_store_path(entry_id, &store, after)
                 )
                 .expect("Vec<u8> write is infallible");
-                // An entry that is a symlink into the global store is skipped. There, a package
-                // with other dependencies gets another entry.
+                // Skip entries that are symlinks into the global store. In the global store, a
+                // package with different dependencies gets a different entry.
                 let Some(dir) = open_real_subdir(&store_dir, &name)
                     .and_then(|entry| open_real_subdir(&entry, b"node_modules"))
                 else {
@@ -2034,7 +2071,7 @@ fn workspace_node_modules(lockfile: &Lockfile, pkg_id: PackageID) -> Option<Box<
         return None;
     }
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let path = strings::without_trailing_slash(res.workspace().slice(buf));
+    let path = bun_paths::without_trailing_sep(res.workspace().slice(buf));
     if path.is_empty() || lockfile.is_member_outside(pkg_id) {
         return None;
     }
@@ -2044,7 +2081,7 @@ fn workspace_node_modules(lockfile: &Lockfile, pkg_id: PackageID) -> Option<Box<
 /// Anything that removes entries from the store or from a `node_modules` must open the folder with
 /// this function. It never follows a symlink, and adds it to `linked_folders` instead.
 fn open_workspace_folder(folder: &[u8], linked_folders: &mut Vec<Box<[u8]>>) -> Option<Dir> {
-    let st = sys::lstat(ZStr::from_slice_with_nul(&zname(folder))).ok()?;
+    let st = sys::lstat(&ZBox::from_bytes(folder)).ok()?;
     match sys::kind_from_mode(st.st_mode as sys::Mode) {
         EntryKind::Directory => Dir::cwd()
             .open_at_with(folder, O::RDONLY | O::CLOEXEC | O::NOFOLLOW)
@@ -2069,7 +2106,7 @@ pub(crate) struct LinkedNodeModules {
 }
 
 impl LinkedNodeModules {
-    /// Whether `node_modules` is a symlink. `None` if nothing exists at that path.
+    /// Returns whether `node_modules` is a symlink, or `None` if nothing exists at that path.
     pub(crate) fn is_at(node_modules: &ZStr) -> Option<bool> {
         let st = sys::lstat(node_modules).ok()?;
         Some(sys::kind_from_mode(st.st_mode as sys::Mode) == EntryKind::SymLink)
@@ -2095,18 +2132,12 @@ impl LinkedNodeModules {
     ///
     /// On Windows `path` is not rewritten, because a relative link resolves differently behind a
     /// junction than behind a symlink. A link out of this `node_modules` gets an absolute target.
-    pub(crate) fn resolve<const KIND: u8, const SEP: u8>(
-        &self,
-        path: &mut bun_paths::Path<u8, KIND, SEP>,
-    ) -> bool {
-        let below = match path.slice().strip_prefix(&*self.abs_path) {
-            Some([]) => Vec::new(),
-            Some([sep, below @ ..]) if bun_paths::is_sep_any(*sep) => below.to_vec(),
-            _ => return false,
+    pub(crate) fn resolve(&self, path: &mut Path) -> bool {
+        let Some(below) = bun_paths::strip_prefix(path, &self.abs_path) else {
+            return false;
         };
         if !self.real_path.is_empty() {
-            *path = bun_paths::Path::from(&*self.real_path).assume_ok();
-            path.append(&below).assume_ok();
+            *path = Path::from_parts(&[&self.real_path, below]);
         }
         true
     }
@@ -2159,7 +2190,7 @@ fn open_real_subdir(dir: &Dir, name: &[u8]) -> Option<Dir> {
 
 #[cfg(not(windows))]
 fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
-    match sys::lstatat(dir.fd(), ZStr::from_slice_with_nul(&zname(name))) {
+    match sys::lstatat(dir.fd(), &ZBox::from_bytes(name)) {
         Ok(st) => sys::kind_from_mode(st.st_mode as sys::Mode),
         Err(_) => EntryKind::Unknown,
     }
@@ -2172,12 +2203,7 @@ fn lstat_kind(dir: &Dir, name: &[u8]) -> EntryKind {
     let Ok(dir_path) = dir.get_fd_path(&mut dir_buf) else {
         return EntryKind::Unknown;
     };
-    let mut path_buf = bun_paths::path_buffer_pool::get();
-    let path = bun_paths::resolve_path::join_string_buf_z::<bun_paths::platform::Auto>(
-        &mut path_buf[..],
-        &[&*dir_path, name],
-    );
-    match sys::lstat(path) {
+    match sys::lstat(&bun_paths::Path::join(&[&*dir_path, name])) {
         Ok(st) => sys::kind_from_mode(st.st_mode as sys::Mode),
         Err(_) => EntryKind::Unknown,
     }
@@ -2194,7 +2220,7 @@ fn read_entries(dir: &Dir) -> Vec<(Box<[u8]>, EntryKind)> {
     read_entries_and_leftovers(dir, false)
 }
 
-/// Whether `name` is a temporary name that an interrupted install can leave behind: a
+/// Returns true if `name` is a temporary name that an interrupted install can leave behind: a
 /// `StagingPath`, an `OldModules`, or something that `move_aside` renamed.
 pub(crate) fn is_leftover(name: &[u8]) -> bool {
     name.starts_with(StagingPath::PREFIX.as_bytes())
@@ -2312,7 +2338,7 @@ fn wanted_packages(manager: &PackageManager, selection: Option<&Selection>) -> D
             };
             let protected =
                 reachable::packages_from(lockfile, resolutions, &unselected, false, full);
-            wanted.unmanaged.set_union(&protected.unmanaged);
+            wanted.set_union(&protected);
         }
     }
     wanted
@@ -2521,8 +2547,9 @@ fn plan_isolated(
     }
 }
 
-/// Whether `entry` is a copy that `bun patch` made for editing, which `bun patch --commit` removes.
-/// Such a copy only exists for a package whose store entry is a symlink into the global store.
+/// Returns true if `entry` is a copy that `bun patch` made for editing, which `bun patch --commit`
+/// removes. Such a copy only exists for a package whose store entry is a symlink into the global
+/// store.
 fn is_patch_copy(manager: &PackageManager, entry: &Entry) -> bool {
     if entry.kind != EntryKind::Directory {
         return false;
@@ -2571,10 +2598,10 @@ fn plan_store_entry_leftovers(store: &Dir, entry: &[u8], plan: &mut Plan) {
 }
 
 fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
-    let z = zname(name);
+    let z = ZBox::from_bytes(name);
     let mut buf = bun_paths::path_buffer_pool::get();
-    let len = sys::readlinkat(dir.fd(), ZStr::from_slice_with_nul(&z), buf.as_mut_slice()).ok()?;
-    let mut components = strings::tokenize_any(&buf.as_slice()[..len], b"/\\");
+    let len = sys::readlinkat(dir.fd(), &z, buf.as_mut_slice()).ok()?;
+    let mut components = bun_paths::components(&buf.as_slice()[..len]);
     while let Some(component) = components.next() {
         if component == b".bun" {
             return components
@@ -2587,19 +2614,20 @@ fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
 }
 
 fn remove_link(dir: &Dir, name: &[u8]) -> sys::Maybe<()> {
-    let z = zname(name);
-    let z = ZStr::from_slice_with_nul(&z);
+    let z = &ZBox::from_bytes(name);
     let result = sys::unlinkat(dir.fd(), z);
     #[cfg(windows)]
     let result = result.or_else(|_| sys::rmdirat(dir.fd(), z));
     result
 }
 
-/// `path` is a directory the installer makes for itself: a link there came with the project.
+/// `path` is a directory that the installer creates itself, so a symlink at that path came with the
+/// project.
 pub(crate) fn remove_planted_link(dir: &Dir, path: &ZStr) -> sys::Maybe<()> {
     #[cfg(not(windows))]
     let (stat, remove) = (sys::lstatat(dir, path), || sys::unlinkat(dir, path));
-    // `lstatat` takes a junction for a directory. Every caller there names `path` from the cwd.
+    // `lstatat` reports a junction as a directory. On Windows, every caller passes a `path` that's
+    // relative to the cwd.
     #[cfg(windows)]
     let (stat, remove) = (sys::lstat(path), || {
         let _ = dir;
@@ -2616,12 +2644,10 @@ pub(crate) fn remove_planted_link(dir: &Dir, path: &ZStr) -> sys::Maybe<()> {
 /// For each component of `path` (absolute, or from the cwd) after `path[..real_len]`.
 pub(crate) fn remove_planted_links(path: &[u8], mut real_len: usize) -> sys::Maybe<()> {
     let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
-    let mut buf = bun_paths::path_buffer_pool::get();
     while real_len < path.len() {
         let rest = &path[real_len + 1..];
         real_len += 1 + strings::index_of_any(rest, separators).unwrap_or(rest.len());
-        let component = bun_paths::resolve_path::z(&path[..real_len], &mut buf);
-        remove_planted_link(&Dir::cwd(), component)?;
+        remove_planted_link(&Dir::cwd(), &Path::from(&path[..real_len]))?;
     }
     Ok(())
 }
@@ -2672,13 +2698,13 @@ fn execute(plan: &Plan, quiet: bool) -> usize {
 }
 
 fn rmdir(dir: &Dir, name: &[u8]) {
-    let z = zname(name);
-    let _ = sys::rmdirat(dir.fd(), ZStr::from_slice_with_nul(&z));
+    let z = ZBox::from_bytes(name);
+    let _ = sys::rmdirat(dir.fd(), &z);
 }
 
 fn is_dangling(dir: &Dir, name: &[u8]) -> bool {
-    let z = zname(name);
-    match sys::fstatat(dir.fd(), ZStr::from_slice_with_nul(&z)) {
+    let z = ZBox::from_bytes(name);
+    match sys::fstatat(dir.fd(), &z) {
         Ok(_) => false,
         Err(err) => matches!(err.get_errno(), E::ENOENT | E::ENOTDIR),
     }
@@ -2774,29 +2800,19 @@ pub(crate) fn prune_bins(node_modules: &Dir) -> bool {
         .is_some_and(|bin| remove_dangling_bins(&bin, node_modules, None))
 }
 
-/// Whether the package that should contain `path`, which is relative to `node_modules`, exists. Its
-/// folder follows the last `node_modules` component of `path`, because it can be in a store entry.
+/// Returns true if the package that should contain `path` exists. `path` is relative to
+/// `node_modules`. The package's folder comes after the last `node_modules` component of `path`,
+/// because it can be in a store entry.
 fn leads_into_package(node_modules: &Dir, path: &[u8]) -> bool {
-    let (mut package, mut at) = (0, 0);
-    while let Some(end) = strings::index_of_any_pos(path, b"/\\", at) {
-        if &path[at..end] == b"node_modules" {
-            package = end + 1;
-        }
-        at = end + 1;
-    }
-    let Some(mut end) = strings::index_of_any_pos(path, b"/\\", package) else {
-        return false;
-    };
-    if path[package] == b'@' {
-        let Some(name) = strings::index_of_any_pos(path, b"/\\", end + 1) else {
-            return false;
-        };
-        end = name;
-    }
-    !is_dangling(node_modules, &path[..end])
+    let mut folders: Vec<&[u8]> = (bun_paths::ancestors(path).skip(1))
+        .take_while(|folder| bun_paths::basename(folder) != b"node_modules")
+        .collect();
+    folders.pop_if(|outermost| bun_paths::basename(outermost).starts_with(b"@"));
+    (folders.last()).is_some_and(|package| !is_dangling(node_modules, package))
 }
 
-/// The folder also holds what is not bun's: only a link into `global_node_modules` goes.
+/// The folder also has files that Bun didn't create, so only links into `global_node_modules` are
+/// removed.
 pub(crate) fn prune_global_bins(bin_path: &[u8], global_node_modules: &[u8]) {
     let Some(parent) = bun_paths::dirname(bin_path).and_then(|parent| Dir::open(parent).ok())
     else {
@@ -2818,8 +2834,7 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
             continue;
         }
         if let Some((bin_path, global_node_modules)) = global {
-            let dest = zname(&join(bin_path, name));
-            let dest = ZStr::from_slice_with_nul(&dest);
+            let dest = &ZBox::from_bytes(join(bin_path, name));
             match sys::readlink(dest, link.as_mut_slice()) {
                 Ok(len)
                     if crate::bin_real::Linker::link_leads_into(
@@ -2830,9 +2845,7 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
                 _ => continue,
             }
         } else {
-            let z = zname(name);
-            let z = ZStr::from_slice_with_nul(&z);
-            if let Ok(len) = sys::readlinkat(bin.fd(), z, link.as_mut_slice())
+            if let Ok(len) = sys::readlinkat(bin.fd(), entry.name.as_zstr(), link.as_mut_slice())
                 && (link[..len].strip_prefix(b"../"))
                     .is_some_and(|path| leads_into_package(parent, path))
             {
@@ -2841,7 +2854,6 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
         }
         dangling.push(name.into());
     }
-    drop(iter);
     let mut removed = false;
     for name in &dangling {
         removed |= remove_link(bin, name).is_ok();
@@ -2849,7 +2861,8 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
     removed
 }
 
-// `.bunx` layout: windows-shim/BinLinkingShim.rs. Only bun writes one, also in the global folder.
+// For the `.bunx` layout, see windows-shim/BinLinkingShim.rs. Only Bun writes these files,
+// including in the global folder.
 #[cfg(windows)]
 fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>) -> bool {
     let mut shims: Vec<Box<[u8]>> = Vec::new();
@@ -2887,7 +2900,8 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
     removed
 }
 
-/// `dest` is a copy of the folder `src` without its `node_modules`. What cannot be listed stays.
+/// `dest` is a copy of the folder `src` without its `node_modules`. Entries in a folder that can't
+/// be listed are kept.
 pub(crate) fn remove_entries_missing_from(src: &Dir, dest: &Dir) {
     fn list(dir: &Dir) -> Option<Vec<(Box<[u8]>, EntryKind)>> {
         let mut entries = Vec::new();
@@ -2970,8 +2984,8 @@ fn housekeeping(plan: &Plan, layout: Layout, manager: &PackageManager) -> Vec<us
     lost_bins
 }
 
-/// Relinks the names in `.bin` and in `node_modules/.bun/node_modules` that a removed package owned
-/// to the packages that an install with this run's options would give them to.
+/// A removed package may have owned names in `.bin` and in `node_modules/.bun/node_modules`.
+/// Relinks those names to the packages that an install with this run's options would link them to.
 fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &PackageManager) {
     use crate::bin_real::{LinkOrder, link_free_bins};
     let lockfile: &Lockfile = &manager.lockfile;
@@ -3070,7 +3084,7 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
         .map(|(index, _)| store_entry::Id::from(index as u32))
         .map(|entry_id| (entry_id, store.ids(entry_id).dep_id));
     let other_names = (store.hidden_hoist_keys.iter()).map(|key| (key.entry_id, key.dep_id));
-    let mut package: Vec<u8> = Vec::new();
+    let mut package = Path::new();
     for (entry_id, dep_id) in own_names.chain(other_names) {
         let pkg_id = store.ids(entry_id).pkg_id as usize;
         let name = deps[dep_id as usize].name.slice(buf);
@@ -3078,22 +3092,19 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
             continue;
         }
         package.clear();
-        write!(
-            package,
-            "{}/node_modules/{}",
-            store_entry::fmt_store_path(entry_id, store, lockfile),
-            BStr::new(lockfile.packages.items_name()[pkg_id].slice(buf))
-        )
-        .expect("Vec<u8> write is infallible");
+        let store_path = store_entry::fmt_store_path(entry_id, store, lockfile);
+        write!(package, "{store_path}/node_modules");
+        package.push(lockfile.packages.items_name()[pkg_id].slice(buf));
         // An entry's folder name depends on its peers, which depend on the options of the install
         // that created it, so this run's name for the entry may not exist on disk.
         if !is_dangling(&store_dir, &package) {
-            Installer::link_hidden_name(store, lockfile, entry_id, name, false);
+            let _ = Installer::link_hidden_name(store, lockfile, entry_id, name, false);
         }
     }
 }
 
-/// The `node_modules/.old_modules-<hex>` that holds the other linker's tree.
+/// The `node_modules/.old_modules-<hex>` folder, which contains the tree that the other linker
+/// installed.
 pub(crate) struct OldModules(pub(crate) Box<[u8]>);
 
 /// Dropping it waits for the deletion to end.
@@ -3102,16 +3113,16 @@ pub(crate) struct OldModulesRemoval(Arc<WaitGroup>);
 impl OldModules {
     pub(crate) const PREFIX: &'static str = ".old_modules-";
 
-    /// Deletes it on another thread. What cannot be deleted stays until `bun prune`.
+    /// Deletes it on another thread. Anything that can't be deleted stays until the next `bun
+    /// prune`.
     pub(crate) fn remove(&self) -> OldModulesRemoval {
-        let done = Arc::new(WaitGroup::init_with_count(1));
+        let done = Arc::new(WaitGroup::init());
         handle_oom(WorkPool::go(
-            (self.0.clone(), Arc::clone(&done)),
-            |(name, done): (Box<[u8]>, Arc<WaitGroup>)| {
+            (self.0.clone(), Pending::new(Arc::clone(&done))),
+            |(name, _pending): (Box<[u8]>, Pending<Arc<WaitGroup>>)| {
                 if let Ok(node_modules) = Dir::open(ROOT_DIR) {
                     let _ = node_modules.delete_tree(&name);
                 }
-                done.finish();
             },
         ));
         OldModulesRemoval(done)

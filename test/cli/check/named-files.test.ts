@@ -602,6 +602,20 @@ describe.concurrent("--no-follow-imports with references", () => {
       },
       [isShown("26")],
     ],
+    [
+      "imports of files that no project lists and that change nothing",
+      {
+        "app/src/env.d.ts": `import "../../shared/reset";\n`,
+        "lib/src/other.ts": `import "../../shared/reset";\nimport "../setup";\nimport "../polyfill.js";\n`,
+        "lib/src/stale.ts": `export * from "../out/used";\n`,
+        "lib/src/used.ts": "export const value = fromGlobal;\n",
+        "lib/out/used.d.ts": "export declare const value = 0;\n",
+        "lib/setup.d.ts": "export {};\n",
+        "lib/polyfill.js": "globalThis.a = 1;\n",
+        "shared/reset.d.ts": "export {};\ndeclare global { const fromGlobal: 27 }\n",
+      },
+      [isShown("27")],
+    ],
   ])("reads the sources: %s", async (_, files, errors, links = {}) => {
     const result = await run({ ...defaults, ...files }, undefined, links);
     expect(result).toEqual({ errors, whole: result.errors, built: [], exitCodes: [1, 1] });
@@ -920,6 +934,40 @@ describe.concurrent("--no-follow-imports with references", () => {
       },
       [isShown("39")],
     ],
+    ...[`"./adds"`, `"~/adds"`, `"../types/adds"`].map((name): [string, Record<string, string>, unknown[]] => [
+      `an import of a file that no project lists: ${name}`,
+      {
+        ...usesGlobal,
+        "lib/tsconfig.json": project([], { paths: { "~/*": ["./src/*"] } }, { exclude: ["src/adds.ts"] }),
+        "lib/src/other.ts": `export type { T } from ${name};\n`,
+        "lib/src/adds.ts": "export type T = 1;\ndeclare global { const fromGlobal: 40 }\n",
+        "lib/types/adds.d.ts": "export type T = 1;\ndeclare global { const fromGlobal: 40 }\n",
+      },
+      [isShown("40")],
+    ]),
+    [
+      "a file in the output directory that no project emits",
+      {
+        ...usesGlobal,
+        "lib/src/other.ts": `export type { T } from "../out/generated";\n`,
+        "lib/out/generated.d.ts": "export type T = 1;\ndeclare global { const fromGlobal: 43 }\n",
+      },
+      [isShown("43")],
+    ],
+    [
+      "a missing reference in a file that no project lists",
+      {
+        "lib/tsconfig.json": project([], {}, { exclude: ["src/helper.ts"] }),
+        "lib/src/helper.ts": `/// <reference path="./gone.d.ts" />\nexport const helper = 1;\n`,
+        "lib/src/used.ts": `import { helper } from "./helper";\nhelper;\nexport const value = 41;\n`,
+      },
+      [isShown("41")],
+    ],
+    [
+      "a source outside every project",
+      { "lib/src/used.ts": `export * from "../../shared/s";\n`, "shared/s.ts": "export const value = 42;\n" },
+      [isShown("42")],
+    ],
   ])("builds the references: %s", async (_, files, errors) => {
     const result = await run({ ...defaults, ...files });
     expect(result).toEqual({
@@ -995,6 +1043,41 @@ describe.concurrent("--no-follow-imports with references", () => {
       "4",
       ["base", "lib"],
     ],
+    ...[
+      `import { base } from "../../base/out/one";`,
+      `import { base } from "base";`,
+      `import { base } from "./helper";`,
+      `import { base } from "dep";`,
+      `import all = require("base"); const base = all.base;`,
+    ].map((imports): [string, Record<string, string>, string, string[], Record<string, string>] => [
+      `what a built project reads without a reference: ${imports}`,
+      {
+        ...installed("lib/node_modules/dep", `export { base } from "base";\n`),
+        "app/tsconfig.json": project(["core", "base", "lib"]),
+        "core/tsconfig.json": project([]),
+        "core/src/one.ts": "export const core = 5;\n",
+        "base/tsconfig.json": project([]),
+        "base/package.json": linked("base", "./out/one.d.ts"),
+        "base/src/one.ts": `import { core } from "../../core/out/one";\nexport const base = core;\n`,
+        "lib/tsconfig.json": project([], { strict: false }, { exclude: ["src/helper.ts"] }),
+        "lib/src/helper.ts": `export { base } from "../../base/out/one";\n`,
+        "lib/src/used.ts": `${imports}\nexport const value = base;\n`,
+      },
+      "5",
+      ["lib"],
+      { "lib/node_modules/base": "base" },
+    ]),
+    [
+      "not what a built project does not import",
+      {
+        "app/tsconfig.json": project(["base", "lib"]),
+        "base/tsconfig.json": project([]),
+        "lib/tsconfig.json": project([], { strict: false }),
+        "lib/src/used.ts": "export const value = 6;\n",
+      },
+      "6",
+      ["lib"],
+    ],
   ])("builds %s", async (_, files, type, built, links = {}) => {
     const result = await run({ ...defaults, ...files }, undefined, links);
     expect(result).toEqual({ errors: [isShown(type)], whole: result.errors, built, exitCodes: [1, 1] });
@@ -1041,6 +1124,7 @@ describe.concurrent("--no-follow-imports with references", () => {
     const { errors, whole, built } = await run({
       ...defaults,
       "app/tsconfig.json": project(["lib"], { skipLibCheck: false }),
+      "app/src/env.d.ts": `/// <reference path="../../shared/x.d.ts" />\n`,
       "app/src/a.ts": `export * from "../../lib/src/types";\n`,
       "lib/src/types.d.ts": `export * from "../../shared/x";\n`,
       "shared/x.d.ts": `export * from "./s";\n`,

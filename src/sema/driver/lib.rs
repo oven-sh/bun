@@ -3622,7 +3622,8 @@ fn check_with_references(
         && !(reports_references || reads_sources)
         && let Some(root) = root_index
     {
-        let mut reader = SourceReader::new(host, request, &projects[root].project);
+        let project = &projects[root].project;
+        let mut reader = SourceReader::new(host, request, project, &roots, &outputs);
         is_inferred.fill(true);
         for index in (0..projects.len()).rev().filter(|&it| it != root) {
             if is_inferred[index] && !reader.infers_output_of(&projects[index].project) {
@@ -3726,20 +3727,27 @@ fn check_with_references(
         true => name,
         false => to_path(&name, false).into_owned(),
     };
-    let mut expected = Expected::default();
     let has_output = |index: usize| !reads_sources && !is_inferred[index];
-    for (index, sources) in roots.iter().enumerate().filter(|it| has_output(it.0)) {
-        for source in sources {
-            if writes_declaration_files(index)
-                && output_declaration_file_name(source, None).is_some()
-            {
-                expected.add(path_of(declaration_file_path(index, source)), index);
-            }
-            if let Some(output) = js_file_path(index, source) {
-                expected.add(path_of(output), index);
+    let expected_of = |is_among: &dyn Fn(usize) -> bool| {
+        let mut expected = Expected::default();
+        for (index, sources) in roots.iter().enumerate().filter(|it| is_among(it.0)) {
+            for source in sources {
+                if writes_declaration_files(index)
+                    && output_declaration_file_name(source, None).is_some()
+                {
+                    expected.add(path_of(declaration_file_path(index, source)), index);
+                }
+                if let Some(output) = js_file_path(index, source) {
+                    expected.add(path_of(output), index);
+                }
             }
         }
-    }
+        expected
+    };
+    let expected = expected_of(&|_| !reads_sources);
+    let expected_by_root = is_inferred
+        .contains(&true)
+        .then(|| expected_of(&has_output));
     // `ParseInputOutputNames`, `getOutputDeclarationAndSourceFileNames`, for what a program references, directly or
     // indirectly.
     let mut is_reached = vec![false; count];
@@ -3789,7 +3797,8 @@ fn check_with_references(
     // `Err` with the projects that have to be built first, besides the ones it references.
     let build = |index: usize,
                  built_before: usize,
-                 is_last: bool|
+                 is_last: bool,
+                 is_awaited: bool|
      -> Result<Option<Report>, Vec<usize>> {
         let (mut project, mut about_references) = inputs[index].clone();
         if project.files.is_empty() && project.has_references {
@@ -3807,7 +3816,7 @@ fn check_with_references(
                 ..Default::default()
             }));
         }
-        if is_excluded[index] {
+        if is_excluded[index] && !is_awaited {
             return Ok(None);
         }
         project.errors.append(&mut about_references);
@@ -3827,7 +3836,9 @@ fn check_with_references(
         let host = WithOutputs {
             disk: host,
             emitted: &emitted,
-            expected: &expected,
+            expected: (expected_by_root.as_ref())
+                .filter(|_| Some(index) == root_index)
+                .unwrap_or(&expected),
             index,
             built_before,
             first_origin,
@@ -3946,6 +3957,10 @@ fn check_with_references(
         running: usize,
         /// Number of projects that are neither built nor being built.
         left: usize,
+        /// By project of `is_inferred`: another reads its output without referencing it, so it's built after all.
+        is_awaited: Vec<bool>,
+        /// By project of `is_inferred`: its turn has passed.
+        is_passed: Vec<bool>,
     }
     let mut waiting = vec![Vec::new(); count];
     for (index, first) in up_stream.iter().enumerate() {
@@ -3960,6 +3975,8 @@ fn check_with_references(
         built: 0,
         running: 0,
         left: count,
+        is_awaited: vec![false; count],
+        is_passed: vec![false; count],
     });
     // Projects that a thread is about to start count too.
     let update_built_now = |state: &Builds| {
@@ -3986,20 +4003,29 @@ fn check_with_references(
             state.running += 1;
             let built_before = state.built;
             let is_last = state.left == 0 && state.running == 1;
+            let is_awaited = state.is_awaited[index];
             drop(state);
             let has_scripts_elsewhere = |it: &Guarded<Option<Report>>| {
                 (it.lock().as_ref()).is_some_and(|it| !it.scripts_elsewhere.is_empty())
             };
             let is_last = is_last && !reports.iter().any(has_scripts_elsewhere);
-            let built = build(index, built_before, is_last);
+            let built = build(index, built_before, is_last, is_awaited);
             state = builds.lock();
             let now = &mut *state;
             now.running -= 1;
             match built {
+                Ok(_) if now.is_awaited[index] != is_awaited => {
+                    now.left += 1;
+                    now.ready.insert(index);
+                }
                 Ok(report) => {
                     *reports[index].lock() = report;
-                    emitted.built_after[index].store(now.built, Ordering::Relaxed);
-                    now.built += 1;
+                    if is_inferred[index] && !is_awaited {
+                        now.is_passed[index] = true;
+                    } else {
+                        emitted.built_after[index].store(now.built, Ordering::Relaxed);
+                        now.built += 1;
+                    }
                     for it in std::mem::take(&mut now.waiting[index]) {
                         now.waits_for[it] -= 1;
                         if now.waits_for[it] == 0 {
@@ -4014,6 +4040,11 @@ fn check_with_references(
                     for it in awaited.into_iter().filter(|&it| !is_built(it)) {
                         now.waiting[it].push(index);
                         now.waits_for[index] += 1;
+                        now.is_awaited[it] |= is_inferred[it];
+                        if std::mem::take(&mut now.is_passed[it]) {
+                            now.left += 1;
+                            now.ready.insert(it);
+                        }
                     }
                     if now.waits_for[index] == 0 {
                         now.ready.insert(index);
@@ -4173,10 +4204,20 @@ struct SourceReader<'a> {
     directory_of_libraries: Vec<u8>,
     libraries: Option<FxHashSet<Vec<u8>>>,
     includes_libs: FxHashMap<Vec<Vec<u8>>, bool>,
+    /// The root files of all projects.
+    listed: FxHashMap<&'a [u8], usize>,
+    /// The output directories, each with the source directory it mirrors.
+    outputs: &'a [Option<(Vec<u8>, Vec<u8>)>],
 }
 
 impl<'a> SourceReader<'a> {
-    fn new(host: &'a dyn Host, request: &Request, project: &'a config::Project) -> Self {
+    fn new(
+        host: &'a dyn Host,
+        request: &Request,
+        project: &'a config::Project,
+        roots: &'a [Vec<Vec<u8>>],
+        outputs: &'a [Option<(Vec<u8>, Vec<u8>)>],
+    ) -> Self {
         let files = project.files.iter();
         let declarations: Vec<&Vec<u8>> = files.filter(|it| is_declaration_file_name(it)).collect();
         let mut scope = GlobalScope::find(host, &project.options, &declarations);
@@ -4187,6 +4228,8 @@ impl<'a> SourceReader<'a> {
             directory_of_libraries: directory_of_libraries(request),
             libraries: None,
             includes_libs: FxHashMap::from_iter([(scope.libs.clone(), true)]),
+            listed: roots.iter().flatten().map(|it| (&it[..], 0)).collect(),
+            outputs,
             scope,
         }
     }
@@ -4249,7 +4292,10 @@ impl<'a> SourceReader<'a> {
         let files: Vec<&Vec<u8>> = files.filter(|it| !self.scope.files.contains(*it)).collect();
         let theirs = GlobalScope::find(self.host, it, &files);
         let is_included = |file: &Vec<u8>| self.scope.files.contains(file) || files.contains(&file);
-        if theirs.has_more || !theirs.files.iter().all(is_included) {
+        if theirs.has_more
+            || !theirs.files.iter().all(is_included)
+            || self.imports_unlisted_file(it, &files)
+        {
             return false;
         }
         let find = |libs: &[Vec<u8>]| find_libraries(self.host, libs, &self.directory_of_libraries);
@@ -4257,6 +4303,63 @@ impl<'a> SourceReader<'a> {
         *includes.or_insert_with_key(|libs| {
             find(libs).is_subset(self.libraries.get_or_insert_with(|| find(&self.scope.libs)))
         })
+    }
+
+    /// True if one of `files` imports a file that is in no project and no package. Nothing has looked at what that one
+    /// declares, and only a build resolves its imports with `options`.
+    fn imports_unlisted_file(&self, options: &Options, files: &[&Vec<u8>]) -> bool {
+        let host = self.host;
+        // (the name, or the path it stands for; the file; the name)
+        let names: Guarded<Vec<(Vec<u8>, usize, Vec<u8>)>> = Guarded::new(Vec::new());
+        host.parallel(files.len(), &|at| {
+            let mut in_file = Vec::new();
+            for_each_imported_name(&host.read(files[at]).unwrap_or_default(), &mut |name| {
+                let key = match is_relative(name) {
+                    true => path_from_folder(parent_directory(files[at]), name),
+                    false => name.to_vec(),
+                };
+                if !name.is_empty() && find_listed_file(&self.listed, &key).is_none() {
+                    in_file.push((key, at, name.to_vec()));
+                }
+            });
+            if !in_file.is_empty() {
+                names.lock().append(&mut in_file);
+            }
+        });
+        let mut names = std::mem::take(&mut *names.lock());
+        names.shared_sort_unstable();
+        names.dedup_by(|a, b| a.0 == b.0);
+        let is_case_sensitive = host.is_case_sensitive();
+        let is_output = |file: &[u8]| {
+            let mut outputs = self.outputs.iter().flatten();
+            outputs.any(|(output_dir, root_dir)| {
+                contains_path(output_dir, file, is_case_sensitive) && {
+                    let name =
+                        get_relative_path_from_directory(output_dir, file, is_case_sensitive);
+                    let stem = name.strip_suffix(b".d.ts").unwrap_or(&name);
+                    find_listed_file(&self.listed, &join(root_dir, stem)).is_some()
+                }
+            })
+        };
+        let resolving = Session::new();
+        let resolver = Resolver::new(&resolving, host, options);
+        let is_found = AtomicBool::new(false);
+        host.parallel(names.len(), &|at| {
+            let (file, name) = (files[names[at].1], &names[at].2);
+            let format = implied_node_format_for_emit(&resolver, file, false, options.module);
+            if let Some(it) = resolver.resolve_module_name(name, file, options.default_mode(format))
+                && !(it.is_external_library_import
+                    || it.file_name.ends_with(b".json")
+                    || is_javascript(it.file_name) && !options.allow_js
+                    || self.listed.contains_key(it.file_name)
+                    || self.scope.files.contains(it.file_name)
+                    || is_output(it.file_name)
+                    || (host.read(it.file_name)).is_some_and(|text| is_empty_module(&text)))
+            {
+                is_found.store(true, Ordering::Relaxed);
+            }
+        });
+        is_found.into_inner()
     }
 }
 

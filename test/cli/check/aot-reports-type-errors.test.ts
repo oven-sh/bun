@@ -136,6 +136,26 @@ const stopped: [string, Record<string, string>, string[], string[], string[]][] 
     ["node_modules/greeter/index.aot.ts(2,27): error TS1109"],
     [note("1 file"), "Found 1 error in 1 file, checked 1 file"],
   ],
+  // The build can't check the types of this package at all, so the syntax error hides none of them.
+  [
+    "a syntax error in the TypeScript of a package whose options differ: not counted, and not in a note",
+    {
+      "package.json": `{ "name": "app" }\n`,
+      "tsconfig.json": `{ "compilerOptions": { "strict": true } }\n`,
+      "node_modules/loose/package.json": JSON.stringify({
+        name: "loose",
+        version: "1.0.0",
+        compilerOptions: { strict: false },
+        exports: { ".": { aot: "./index.aot.ts", default: "./index.js" } },
+      }),
+      "node_modules/loose/index.aot.ts": syntaxError,
+      "node_modules/loose/index.js": `export const count = "one";\n`,
+      "main.ts": `import { count } from "loose";\nconsole.log(count);\n`,
+    },
+    ["main.ts"],
+    ["node_modules/loose/index.aot.ts(2,27): error TS1109"],
+    ["Found 1 error in 1 file, checked 1 file"],
+  ],
   [
     "a syntax error that costs a file an export that another file imports",
     {

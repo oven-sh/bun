@@ -3256,6 +3256,10 @@
     "default": 700,
     "asan": 2800
   },
+  "aot/low-pages.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
   "aot/collection-keys-across-realms.test.ts": {
     "default": 600,
     "asan": 2400

@@ -2170,6 +2170,11 @@ export const fileOverrides: FileOverride[] = [
     when: c => c.x64 && (c.linux || c.freebsd),
     desc: "Same as highway_zstd.cpp.",
   },
+  ...["brotli_quick", "deflate", "zstd", "zstd_ladder", "zstd_stages"].map(name => ({
+    file: `src/jsc/bindings/highway_${name}.cpp`,
+    extraFlags: ["-fwrapv-pointer"],
+    desc: "Positions are counted from addresses in front of or behind the buffers.",
+  })),
   {
     file: "src/jsc/bindings/highway_inflate.cpp",
     extraFlags: ["-O2"],

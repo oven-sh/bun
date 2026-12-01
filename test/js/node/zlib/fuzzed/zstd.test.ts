@@ -1,5 +1,5 @@
 import zlib from "node:zlib";
-import { replay } from "./replay";
+import { lastBytes, replay } from "./replay";
 import { expand, hash, Noise, streamed } from "./zstd";
 
 interface Input {
@@ -15,7 +15,7 @@ replay<Input>("zstd", 608, async (it, [tables, symbolsAndLogs, program], check) 
   let [rows, used] = [new Uint8Array(4096), 0];
   for (let i = 0; i < symbolsAndLogs.length; i += 2)
     rows.fill(symbolsAndLogs[i], used, (used += 1 << symbolsAndLogs[i + 1]));
-  const input = expand(program, dictionary, rows.subarray(0, used), logMax);
+  const input = lastBytes(expand(program, dictionary, rows.subarray(0, used), logMax));
   const options = { params: it.params, dictionary, chunkSize };
   const frames = [
     zlib.zstdCompressSync(input, options),

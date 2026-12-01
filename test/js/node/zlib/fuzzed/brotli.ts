@@ -1,5 +1,6 @@
 // Reads the test cases of scripts/fuzz-compression/src/bin/brotli.rs.
 import zlib from "node:zlib";
+import { lastBytes, lastRoom } from "./replay";
 
 const log2 = (value: number) => 31 - Math.clz32(value);
 const trailingZeros = (value: number) => 32 - Math.clz32(~value & (value - 1));
@@ -214,13 +215,15 @@ export function drive(engine: any, input: Buffer, room: number) {
   return {
     /** Returns how much is left. */
     push(operation: number, start: number, end: number) {
+      const [piece, out] = [lastBytes(input.subarray(start, end)), lastRoom(room)];
+      let left = piece.length;
       do {
-        engine._handle.writeSync(operation, input, start, end - start, sink, written, room);
+        engine._handle.writeSync(operation, piece, piece.length - left, left, out, 0, room);
         if (!engine._handle) throw engine.errored;
-        written += room - engine._writeState[0];
-        start = end - engine._writeState[1];
+        written += out.copy(sink, written, 0, room - engine._writeState[0]);
+        left = engine._writeState[1];
       } while (!engine._writeState[0]);
-      return end - start;
+      return left;
     },
     end: () => (engine.close(), sink.subarray(0, written)),
   };
@@ -259,7 +262,7 @@ export function compress(testCase: Buffer, qualities: number[], maxLog: number, 
       ? { params: { 1: options.params[1] } }
       : { params: options.params, ...(dictionary.length && { dictionary }) };
   const [stream, sent] =
-    options.driver % 8 < 3 ? [zlib.brotliCompressSync(text, given), text] : inSteps(text, given, options);
+    options.driver % 8 < 3 ? [zlib.brotliCompressSync(lastBytes(text), given), text] : inSteps(text, given, options);
   return { stream, sent, ...given, earlier: given.params[9] ?? 0 };
 }
 

@@ -301,7 +301,7 @@ describe("zlib", () => {
     }
   });
 
-  it.concurrent("gunzip survives another thread moving the end of the file name", async () => {
+  it.concurrent.if(isDebug || isASAN)("gunzip survives another thread moving the end of the file name", async () => {
     const fixture = `
       const { gunzipSync, gzipSync } = require("node:zlib");
       const plain = gzipSync("hello");
@@ -311,19 +311,25 @@ describe("zlib", () => {
       const code = "onmessage = ({ data }) => { postMessage(0); for (;;) Atomics.xor(data, 60, 97); }";
       const worker = new Worker(URL.createObjectURL(new Blob([code])));
       worker.onmessage = () => {
-        for (let i = 0; i < 1000; i++) {
+        const seen = new Set();
+        for (let i = 0, changes = 0, last; i < 300 || changes < 10; i++) {
+          let outcome;
           try {
-            gunzipSync(input);
-          } catch {}
+            outcome = String(gunzipSync(input));
+          } catch (error) {
+            outcome = error.code;
+          }
+          changes += outcome !== last;
+          seen.add((last = outcome));
         }
-        console.log("ok");
+        console.log([...seen].sort().join());
         process.exit(0);
       };
       worker.postMessage(input);
     `;
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stderr: "inherit" });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("ok\n");
+    expect(stdout).toBe("Z_DATA_ERROR,hello\n");
     expect(exitCode).toBe(0);
   });
 

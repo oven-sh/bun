@@ -1,5 +1,6 @@
+// Some damage that libzstd overlooks is refused, and so is an empty compressed block. Some has another code.
 import zlib from "node:zlib";
-import { replay } from "./replay";
+import { lastBytes, replay } from "./replay";
 import { hash, streamed } from "./zstd";
 
 async function outcome(run: () => Uint8Array | Promise<Uint8Array>) {
@@ -10,8 +11,8 @@ async function outcome(run: () => Uint8Array | Promise<Uint8Array>) {
   }
 }
 
-replay<{ sizes: [piece: number, chunk: number] }>("unzstd", 530, async (it, [dictionary, input], check) => {
-  const [piece, chunkSize] = it.sizes;
+replay<{ sizes: [piece: number, chunk: number] }>("unzstd", 530, async (it, [dictionary, frames], check) => {
+  const [input, [piece, chunkSize]] = [lastBytes(frames), it.sizes];
   const actual = [
     await outcome(() => zlib.zstdDecompressSync(input, { dictionary })),
     await outcome(() => streamed(zlib.createZstdDecompress({ dictionary, chunkSize }), input, piece)),

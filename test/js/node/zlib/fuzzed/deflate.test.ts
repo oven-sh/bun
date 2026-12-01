@@ -1,6 +1,6 @@
 import zlib from "node:zlib";
 import { describe as describeInflated, inflate } from "./inflate";
-import { replay } from "./replay";
+import { lastBytes, replay } from "./replay";
 
 class Choices {
   left: number;
@@ -147,8 +147,10 @@ async function compress({ format, options, dictionaryLen = 0, writes }: Input, a
   const [dictionary, input] = [Buffer.from(all.subarray(0, dictionaryLen)), Buffer.from(all.subarray(dictionaryLen))];
   const settings = { ...options, ...(dictionaryLen && { dictionary }) };
   const done = (output: Uint8Array) => ({ dictionary, input, output: Buffer.from(output) });
-  if (options.library) return done(Bun[format === "Gzip" ? "gzipSync" : "deflateSync"](input, options as any));
-  if (!writes) return done((zlib as any)[format[0].toLowerCase() + format.slice(1) + "Sync"](input, settings));
+  if (options.library)
+    return done(Bun[format === "Gzip" ? "gzipSync" : "deflateSync"](lastBytes(input), options as any));
+  if (!writes)
+    return done((zlib as any)[format[0].toLowerCase() + format.slice(1) + "Sync"](lastBytes(input), settings));
   const engine = (zlib as any)["create" + format](settings);
   const chunks: Buffer[] = [];
   engine.on("data", (it: Buffer) => chunks.push(it));
@@ -156,22 +158,34 @@ async function compress({ format, options, dictionaryLen = 0, writes }: Input, a
   for (const [times, len, flush, level, strategy] of writes) {
     for (let i = 0; i < times && at < input.length; i++) {
       if (level !== undefined) await new Promise(resolve => engine.params(level, strategy, resolve));
-      await new Promise(resolve => engine.write(input.subarray(at, (at += len)), resolve));
+      await new Promise(resolve => engine.write(lastBytes(input.subarray(at, (at += len))), resolve));
       if (flush) await new Promise(resolve => engine.flush(flush, resolve));
     }
   }
-  await new Promise((resolve, reject) => engine.on("end", resolve).on("error", reject).end(input.subarray(at)));
+  await new Promise((resolve, reject) =>
+    engine
+      .on("end", resolve)
+      .on("error", reject)
+      .end(lastBytes(input.subarray(at))),
+  );
   return done(Buffer.concat(chunks));
 }
 
 /** Without the byte of the gzip header that tells the operating system. */
 const describe = (output: Buffer, format: string) =>
-  `${output.length} ${zlib.crc32(output.subarray(format === "Gzip" ? 10 : 0)).toString(16)}`;
+  `${output.length} ${zlib.crc32(format === "Gzip" ? output.with(9, 0) : output).toString(16)}`;
 
 replay<Input>("deflate", 169, async (it, [program, bytes], check) => {
   const { dictionary, input, output } = await compress(it, program.length ? expand(new Choices(program)) : bytes);
   const windowBits = { DeflateRaw: -15, Deflate: 15, Gzip: 31 }[it.format];
   const expected = [describeInflated(input, output.length)];
   await inflate({ windowBits, expected, ways: [0, ...(it.ways ?? [])] }, [dictionary, output], check);
+  if (it.format !== "Deflate") {
+    // Only a zlib header makes the window binding.
+    const options = { ...(dictionary.length && { dictionary }), finishFlush: zlib.constants.Z_SYNC_FLUSH };
+    const header = zlib.deflateSync("", { ...options, windowBits: it.options.windowBits }).subarray(0, -5);
+    const blocks = it.format === "Gzip" ? output.subarray(10, -8) : output;
+    check(zlib.inflateSync(Buffer.concat([header, blocks]), options).length, input.length, "window");
+  }
   return [describe(output, it.format)];
 });

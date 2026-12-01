@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "fs";
-import { tempDir } from "harness";
-import { join } from "path";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { basename, join } from "path";
 
 const project = {
   "tsconfig.json": JSON.stringify({
@@ -171,6 +171,88 @@ export { join };
     expect(filesIn(join(root, "a/out"))).toEqual(WRITTEN);
     expect(filesIn(join(root, "b/out"))).toEqual(WRITTEN.filter(path => path !== "join.d.ts"));
     expect(readFileSync(join(root, "b/out/index.d.ts"), "utf8")).toBe("export declare const other: number;\n");
+  });
+
+  test("a module that a plugin makes is described under a name that every system takes", async () => {
+    using dir = tempDir("build-api-dts-plugin", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `export { made } from "virtual:made";\n`,
+      "src/virtual.d.ts": `declare module "virtual:*" {\n  export const made: number;\n}\n`,
+    });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+      plugins: [
+        {
+          name: "virtual",
+          setup(build) {
+            build.onResolve({ filter: /^virtual:/ }, ({ path }) => ({ path, namespace: "virtual" }));
+            build.onLoad({ filter: /./, namespace: "virtual" }, () => ({ contents: "export const made = 1;" }));
+          },
+        },
+      ],
+    });
+    const declarations = built.outputs.filter(output => output.path.endsWith(".d.ts"));
+    const texts = declarations.map(async output => [basename(output.path), await output.text()]);
+    expect(Object.fromEntries(await Promise.all(texts))).toEqual({
+      "index.d.ts": `export { made } from "./virtual__.js";\n`,
+      "virtual__.d.ts": `export const made: number;\nexport {};\n`,
+    });
+  });
+
+  test("what a plugin leaves out of the bundle keeps its name", async () => {
+    const { compilerOptions } = JSON.parse(project["tsconfig.json"]);
+    using dir = tempDir("build-api-dts-plugin-external", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          ...compilerOptions,
+          paths: { dependency: ["./src/dependency.d.ts"], own: ["./src/own.ts"] },
+        },
+      }),
+      "src/index.ts": `export { a } from "dependency";\nexport { b } from "own";\n`,
+      "src/dependency.d.ts": `export declare const a: number;\n`,
+      "src/own.ts": `export const b = 1;\n`,
+    });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+      plugins: [
+        {
+          name: "external",
+          setup(build) {
+            build.onResolve({ filter: /^dependency$/ }, ({ path }) => ({ path, external: true }));
+          },
+        },
+      ],
+    });
+    const declarations = built.outputs.find(output => basename(output.path) === "index.d.ts")!;
+    expect(await declarations.text()).toBe(`export { a } from "dependency";\nexport { b } from "./own.js";\n`);
+  });
+
+  test("an entry point in files can have a relative path", async () => {
+    using dir = tempDir("build-api-dts-files", {
+      "build.ts": `import { basename } from "path";
+      const built = await Bun.build({
+        entrypoints: ["./virtual/index.js"],
+        files: { "./virtual/index.js": "function a() {}\\na.b = 1;\\nmodule.exports = a;\\n" },
+        format: "cjs",
+        target: "node",
+        dts: true,
+      });
+      const [javascript, ...rest] = built.outputs;
+      console.log((await javascript.text()).trimEnd().split("\\n").at(-1), ...rest.map(it => basename(it.path)));`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build.ts"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "0 && (exports.b = null); index.d.ts\n",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("cannot be used with compile", () => {

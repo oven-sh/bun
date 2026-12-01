@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import { cpSync, existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 
@@ -392,7 +392,6 @@ export function make(options: Options): string {
       "make.d.ts",
       "options.d.ts",
       "package.json",
-      "style.css.d.cts",
       "unit.d.ts",
     ]);
     const read = (name: string) => readFileSync(join(dist, name), "utf8");
@@ -400,7 +399,6 @@ export function make(options: Options): string {
     expect(read("index.d.ts")).toBe(`/// <reference path="./globals.d.ts" preserve="true" />
 import type { Options } from "./options.js";
 import data from "./data.json.cjs";
-import "./style.css.cjs";
 export { make } from "./make.js";
 export type { Options };
 export type Data = typeof data;
@@ -457,6 +455,47 @@ export = twice;
     );
   });
 
+  test("--format=cjs: the JavaScript names the exports of the hand-written .d.ts beside it", async () => {
+    using dir = tempDir("library-commonjs-hand-written-names", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/old.js": `function install(exported) {\n  exported.old = 1;\n}\ninstall(module.exports);\n`,
+      "src/old.d.ts": `export declare const old: number;\n`,
+    });
+    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/old.js");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "dist/old.js"), "utf8")).toEndWith(`\n0 && (exports.old = null);\n`);
+  });
+
+  test("--format=cjs: the JavaScript does not name what export type * exports", async () => {
+    using dir = tempDir("library-commonjs-type-star", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export * from "./old.cjs";\nexport type * from "./types";\n`,
+      "src/old.cjs": `exports.old = 1;\n`,
+      "src/old.d.cts": `export declare const old: number;\n`,
+      "src/types.ts": `export class OnlyAType {}\n`,
+    });
+    const built = await bun(String(dir), "compile", "--library", "--format=cjs", "src/index.ts");
+    expect(built.stderr).not.toContain("error");
+    expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toEndWith(`(module.exports = { old: null });\n`);
+  });
+
+  test("the package has the declaration files in the output directory that the types import", async () => {
+    using dir = tempDir("library-already-in-outdir", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export type { A } from "../dist/a";\n`,
+      "dist/a.d.ts": `export type { B as A } from "./b.js";\n`,
+      "dist/b.d.ts": `export type B = 1;\n`,
+      "dist/unrelated.d.ts": `export type C = 1;\n`,
+    });
+    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const { files } = json(join(String(dir), "dist/package.json"));
+    expect(files).toEqual(["a.d.ts", "b.d.ts", "index.aot.ts", "index.d.ts", "index.js"]);
+  });
+
   test("a source outside the root directory has no place for its declaration file", async () => {
     using dir = tempDir("library-outside-the-root", {
       "tsconfig.json": tsconfig,
@@ -479,21 +518,496 @@ export = twice;
     expect(existsSync(join(String(dir), "dist/shared/value.d.ts"))).toBe(true);
   });
 
-  test("a hand-written .d.ts beside a source of the same name has nowhere to go", async () => {
-    using dir = tempDir("library-two-in-one-place", {
+  test.each<[string, string[], Record<string, string>, Record<string, string>]>([
+    [
+      "a hand-written .d.ts outside the root directory is written inside the package",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { Options } from "../types/options";\n`,
+        "types/options.d.ts": `export type { Unit as Options } from "./unit";\n`,
+        "types/unit.d.ts": `export type Unit = "cm";\n`,
+      },
+      {
+        "_.._/types/options.d.ts": `export type { Unit as Options } from "./unit.js";\n`,
+        "_.._/types/unit.d.ts": `export type Unit = "cm";\n`,
+        "index.d.ts": `export type { Options } from "./_.._/types/options.js";\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for the JavaScript beside it",
+      ["src/index.ts", "src/old.js"],
+      {
+        "src/index.ts": `export { old, type Old } from "./old.js";\n`,
+        "src/old.js": `export const old = { a: 1 };\n`,
+        "src/old.d.ts": `export interface Old { a: number }\nexport declare const old: Old;\n`,
+      },
+      {
+        "index.d.ts": `export { old, type Old } from "./old.js";\n`,
+        "old.d.ts": `export interface Old { a: number }\nexport declare const old: Old;\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for the JavaScript beside it, which nothing imports",
+      ["src/old.js"],
+      {
+        "src/old.js": `export const old = { a: 1 };\n`,
+        "src/old.d.ts": `export declare const old: import("./kind").Old;\n`,
+        "src/kind.d.ts": `export interface Old { a: number }\n`,
+      },
+      {
+        "kind.d.ts": `export interface Old { a: number }\n`,
+        "old.d.ts": `export declare const old: import("./kind.js").Old;\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts with the name of a source gets another name",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `/// <reference path="./area.d.ts" preserve="true" />\nexport { area } from "./area";\nexport const size: Size = 1;\n`,
+        "src/area.ts": `export const area: number = 1;\n`,
+        "src/area.d.ts": `declare type Size = number;\n`,
+      },
+      {
+        "area-2.d.ts": `declare type Size = number;\n`,
+        "area.d.ts": `export declare const area: number;\n`,
+        "index.d.ts": `/// <reference path="./area-2.d.ts" preserve="true" />\nexport { area } from "./area.js";\nexport declare const size: Size;\n`,
+      },
+    ],
+    [
+      "a file that only a global imports is written if the types name it",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export const read = () => named;\n`,
+        "src/globals.d.ts": `declare const named: import("./named").Named;\ndeclare const unnamed: import("./unnamed").Unnamed;\n`,
+        "src/named.ts": `import { helper } from "./helper";\nexport interface Named { a: number }\nexport const one: number = helper;\n`,
+        "src/helper.ts": `export const helper: number = 1;\n`,
+        "src/unnamed.ts": `export interface Unnamed { a: number }\n`,
+      },
+      {
+        "index.d.ts": `export declare const read: () => import("./named.js").Named;\n`,
+        "named.d.ts": `export interface Named {\n    a: number;\n}\nexport declare const one: number;\n`,
+      },
+    ],
+    [
+      "a module that the project declares, or that is not installed, keeps its name",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.ts": `/// <reference path="../types/untyped.d.ts" />\nexport type { Thing } from "untyped";\nexport type { Options } from "./options";\n`,
+        "src/options.d.ts": `import "optional-peer/augment";\nimport "./gone";\nexport interface Options { a: number }\n`,
+        "types/untyped.d.ts": `declare module "untyped" {\n  export interface Thing { a: number }\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { Thing } from "untyped";\nexport type { Options } from "./options.js";\n`,
+        "options.d.ts": `import "optional-peer/augment";\nexport interface Options { a: number }\n`,
+      },
+    ],
+    [
+      "a file stays a module without its import of a file that has no types",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `import "./theme";\nexport type { Options } from "./options";\nexport const one = 1;\n`,
+        "src/theme.ts": `import "./a.css";\nimport "./b.css";\ndeclare global {\n  interface Themed {}\n}\n`,
+        // `export {}` would keep Options in the file.
+        "src/options.d.ts": `import "./a.css";\ninterface Options { a: number }\n`,
+        "src/css.d.ts": `declare module "*.css";\n`,
+        "src/a.css": `a { color: red }\n`,
+        "src/b.css": `b { color: red }\n`,
+      },
+      {
+        "index.d.ts": `import "./theme.js";\nexport type { Options } from "./options.js";\nexport declare const one = 1;\n`,
+        "options.d.ts": `import "./options.js";\ninterface Options { a: number }\n`,
+        "theme.d.ts": `export {};\ndeclare global {\n    interface Themed {\n    }\n}\n`,
+      },
+    ],
+    [
+      "a pattern that two files declare is written once, with the first of each name",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.ts": `/// <reference path="./a.d.ts" preserve="true" />\nexport { default as url, type Component } from "./icon.svg";\n`,
+        "src/icon.svg": `<svg />\n`,
+        "src/a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n`,
+        "src/b.d.ts": `declare module "*.svg" {\n  export const Component: () => null;\n  const src: URL;\n  export default src;\n}\n`,
+      },
+      {
+        "_.svg.d.ts": `/** Where it is. */\ndeclare const src: string;\nexport default src;\nexport const Component: () => null;\n`,
+        "a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n`,
+        "index.d.ts": `/// <reference path="./a.d.ts" preserve="true" />\nexport { default as url, type Component } from "./_.svg.js";\n`,
+      },
+    ],
+    [
+      "two files that declare a pattern can import the same names, and add to each other",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { Icon } from "./icon.svg";\n`,
+        "src/a.d.ts": `declare module "*.svg" {\n  import D, { A } from "names";\n  export interface Icon { a: [A, D] }\n}\n`,
+        "src/b.d.ts": `declare module "*.svg" {\n  import D, { A, B as C } from "names";\n  export class Icon { b: [A, C, D] }\n}\n`,
+        "node_modules/names/package.json": JSON.stringify({ name: "names", version: "1.0.0" }),
+        "node_modules/names/index.d.ts": `export type A = 1;\nexport type B = 2;\nexport default interface D {}\n`,
+      },
+      {
+        "_.svg.d.ts": `import D, { A } from "names";\nexport interface Icon { a: [A, D] }\nimport { B as C } from "names";\nexport class Icon { b: [A, C, D] }\nexport {};\n`,
+        "index.d.ts": `export type { Icon } from "./_.svg.js";\n`,
+      },
+    ],
+    ...Object.entries({
+      "a private name means something else in each": [
+        `const a: 1;\n  export default a;`,
+        `const a: 2;\n  export { a as b };`,
+      ],
+      "one exports the private name of the other": [`const b: 1;\n  export default b;`, `export const b: 2;`],
+      "a private name hides a global from the other": [
+        `type Global = 1;\n  const a: Global;\n  export default a;`,
+        `export const b: Global;`,
+      ],
+      "an export hides a global from another global": [`export type Global = 1;`, `export const b: Uses;`],
+      "both overload a function": [`export function b(a: string): 1;`, `export function b(a: number): 2;`],
+      "one adds a type to the export = of the other": [`const a: { a: 1 };\n  export = a;`, `export interface b {}`],
+      "a statement declares a second default": [
+        `const a: 1;\n  export default a;\n  export const b: 2;`,
+        `export default function c(): void;`,
+      ],
+    }).map(([how, blocks]): [string, string[], Record<string, string>, Record<string, string>] => [
+      `two blocks of a pattern are not written to one file if ${how}`,
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.ts": `export type { b } from "./icon.svg";\n`,
+        "src/svg.d.ts": blocks.map(block => `declare module "*.svg" {\n  ${block}\n}\n`).join(""),
+        "src/globals.d.ts": `type Global = 2;\ntype Uses = Global;\n`,
+      },
+      { "index.d.ts": `export type { b } from "./icon.svg";\n` },
+    ]),
+    [
+      "a name that only a package's pattern matches is left to the application",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, types: ["host/client"] },
+        }),
+        "src/index.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n  interface Routes { a: 1 }\n}\n`,
+        "node_modules/host/client.d.ts": `declare module "v:*" {\n  interface Routes {}\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n    interface Routes {\n        a: 1;\n    }\n}\n`,
+      },
+    ],
+    [
+      "--format=cjs: a file with export = has the format of the package",
+      ["--format=cjs", "src/index.ts"],
+      {
+        "src/index.ts": `export type { default as Whole } from "./whole";\n`,
+        "src/whole.d.ts": `declare class Whole {}\nexport = Whole;\n`,
+      },
+      {
+        "index.d.ts": `export type { default as Whole } from "./whole.js";\n`,
+        "whole.d.ts": `declare class Whole {}\nexport = Whole;\n`,
+      },
+    ],
+    [
+      "a match of a pattern that is augmented gets a file of its own",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { A } from "v:a";\nexport type { A as B } from "v:b";\ndeclare module "v:a" {\n  interface A { b: 2 }\n}\n`,
+        "src/v.d.ts": `declare module "v:*" {\n  interface A { a: 1 }\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { A } from "./v__-2.js";\nexport type { A as B } from "./v__.js";\ndeclare module "./v__-2.js" {\n    interface A {\n        b: 2;\n    }\n}\n`,
+        "v__-2.d.ts": `export interface A { a: 1 }\nexport {};\n`,
+        "v__.d.ts": `export interface A { a: 1 }\nexport {};\n`,
+      },
+    ],
+    ...["dist", "lib"].map((earlier): [string, string[], Record<string, string>, Record<string, string>] => [
+      `the name of the package, which leads to an earlier build in ${earlier}, leads to this build`,
+      ["index.ts", "plugin.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["*.ts"] }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: `./${earlier}/index.js` }),
+        "index.ts": `export interface Shape {}\n`,
+        "plugin.ts": `export type { Shape } from "shapes";\n`,
+        [`${earlier}/index.d.ts`]: `export interface Shape { earlier: true }\n`,
+      },
+      {
+        "index.d.ts": `export interface Shape {\n}\n`,
+        "plugin.d.ts": `export type { Shape } from "${earlier === "dist" ? "./index.js" : "shapes"}";\n`,
+      },
+    ]),
+    [
+      "a file with a default export keeps its format, although an .mts file takes the module for the default",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            ...JSON.parse(tsconfig).compilerOptions,
+            module: "nodenext",
+            moduleResolution: "nodenext",
+          },
+        }),
+        "src/index.ts": `export type { default as B } from "./b.js";\nexport type * from "./m.mjs";\n`,
+        "src/m.mts": ["a", "b", "c"].map(name => `export type { default as ${name} } from "./${name}.js";\n`).join(""),
+        "src/a.ts": `export default class A {}\n`,
+        "src/b.d.ts": `export default class B {}\n`,
+        "src/c.d.ts": `export default class C {}\n`,
+      },
+      {
+        "a.d.ts": `export default class A {\n}\n`,
+        "b.d.ts": `export default class B {}\n`,
+        "c.d.cts": `export default class C {}\n`,
+        "index.d.ts": `export type { default as B } from "./b.js";\nexport type * from "./m.mjs";\n`,
+        "m.d.mts": `export type { default as a } from "./a.js";\nexport type { default as b } from "./b.js";\nexport type { default as c } from "./c.cjs";\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for JavaScript whose types can't be inferred",
+      ["src/index.ts", "src/old.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { old: ["./src/old.js"] } },
+        }),
+        "src/index.ts": `import "old";\nexport const one = 1;\n`,
+        "src/old.js": `export const make = () => class {\n  #a = 1;\n};\n`,
+        "src/old.d.ts": `export declare const make: () => new () => object;\n`,
+      },
+      {
+        "index.d.ts": `export declare const one = 1;\n`,
+        "old.d.ts": `export declare const make: () => new () => object;\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for a script that declares the same globals",
+      ["src/old.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, checkJs: true, strict: false },
+          include: ["src/*.js"],
+        }),
+        "src/old.js": `const old = 1;\nclass Old {}\nglobalThis.both = [old, Old];\n`,
+        "src/old.d.ts": `declare const old: number;\ndeclare class Old {}\n`,
+      },
+      { "old.d.ts": `declare const old: number;\ndeclare class Old {}\n` },
+    ],
+    [
+      "the name of the package can lead to a hand-written .d.ts",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { "shapes/*": ["./src/*"] } },
+        }),
+        "src/index.ts": `export type { Unit } from "shapes/unit";\n`,
+        "src/unit.d.ts": `export type Unit = "cm";\n`,
+      },
+      { "index.d.ts": `export type { Unit } from "./unit.js";\n`, "unit.d.ts": `export type Unit = "cm";\n` },
+    ],
+    [
+      "a pattern that names a file which its package does not export is left to the package",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, types: ["images/client"] },
+        }),
+        "src/index.ts": `export type { Image } from "./a.png";\n`,
+        "node_modules/images/package.json": JSON.stringify({
+          name: "images",
+          exports: { "./client": "./client.d.ts" },
+        }),
+        "node_modules/images/client.d.ts": `declare module "*.png" {\n  type Image = import("./image").Image;\n}\n`,
+        "node_modules/images/image.d.ts": `export interface Image { src: string }\n`,
+      },
+      { "index.d.ts": `export type { Image } from "./a.png";\n` },
+    ],
+    [
+      "an import of what is bundled and has no types is left out",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { "@/*": ["./src/*"] } },
+        }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { external: "*" } }),
+        "src/index.ts": `import "@/own.js";\nimport "bundled";\nimport "declared";\nimport "external";\nexport const one = 1;\n`,
+        "src/declared.d.ts": `declare module "declared";\n`,
+        "src/own.js": `globalThis.own = 1;\n`,
+        "node_modules/bundled/index.js": `globalThis.bundled = 1;\n`,
+        "node_modules/declared/index.js": `globalThis.declared = 1;\n`,
+        "node_modules/external/index.js": `globalThis.external = 1;\n`,
+      },
+      { "index.d.ts": `import "external";\nexport declare const one = 1;\n` },
+    ],
+    [
+      "patterns that get the same name, or the name of a source, are written to a file each",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { A } from "v:a";\nexport type { B } from "v/b";\nexport { c } from "./v__";\n`,
+        "src/v__.ts": `export const c = 1;\n`,
+        "src/patterns.d.ts": `declare module "v:*" {\n  type A = 1;\n}\ndeclare module "v/*" {\n  type B = 2;\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { A } from "./v__-3.js";\nexport type { B } from "./v__-2.js";\nexport { c } from "./v__.js";\n`,
+        "v__-2.d.ts": `export type B = 2;\nexport {};\n`,
+        "v__-3.d.ts": `export type A = 1;\nexport {};\n`,
+        "v__.d.ts": `export declare const c = 1;\n`,
+      },
+    ],
+    [
+      "a pattern gets the globals that a declaration file can have",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true },
+        }),
+        "src/index.ts": `export type { Both } from "./icon.svg";\n`,
+        "src/svg.d.ts": `declare module "*.svg" {\n  type Both = [InComment, InScript];\n}\n`,
+        "src/comment.js": `/** @typedef {number} InComment */\n`,
+        "src/script.ts": `#!/usr/bin/env bun\ntype InScript = number;\n`,
+      },
+      {
+        "_.svg.d.ts": `export type Both = [InComment, InScript];\ndeclare type InScript = number;\nexport {};\n`,
+        "index.d.ts": `export type { Both } from "./_.svg.js";\n`,
+      },
+    ],
+    [
+      "a file of another project is not checked again with a file that only a global imports",
+      ["a/index.ts", "b/index.ts"],
+      {
+        "a/tsconfig.json": tsconfig,
+        "a/index.ts": `export { loose } from "../b/index";\nexport const read = () => named;\n`,
+        "a/globals.d.ts": `declare const named: import("./named").Named;\n`,
+        "a/named.ts": `export interface Named {}\n`,
+        "b/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, strict: false },
+        }),
+        "b/index.ts": `export function loose(value) {\n  return value;\n}\n`,
+      },
+      {
+        "a/index.d.ts": `export { loose } from "../b/index.js";\nexport declare const read: () => import("./named.js").Named;\n`,
+        "a/named.d.ts": `export interface Named {\n}\n`,
+        "b/index.d.ts": `export declare function loose(value: any): any;\n`,
+      },
+    ],
+    [
+      "--splitting: a file that import() loads is no entry point",
+      ["--splitting", "src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, module: "preserve", allowJs: true },
+        }),
+        "src/index.ts": `export const load = (): unknown => import("./lazy.js");\nexport type { default as Lazy } from "./lazy.js";\n`,
+        "src/lazy.js": `module.exports = 1;\n`,
+      },
+      {
+        "index.d.ts": `export declare const load: () => unknown;\nexport type { default as Lazy } from "./lazy.cjs";\n`,
+        "lazy.d.cts": `declare const _exports = 1;\nexport = _exports;\n`,
+      },
+    ],
+    [
+      "a pattern is written in the format of the file that imports it",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export { text as a } from "./a.mjs";\nexport { text as b } from "./b.cjs";\n`,
+        "src/a.mts": `export { default as text } from "./note.txt";\n`,
+        "src/b.cts": `export { default as text } from "./note.txt";\n`,
+        "src/note.txt": `note\n`,
+        "src/txt.d.ts": `declare module "*.txt" {\n  const text: string;\n  export default text;\n}\n`,
+      },
+      {
+        "_.txt.d.cts": `declare const text: string;\nexport default text;\n`,
+        "_.txt.d.mts": `declare const text: string;\nexport default text;\n`,
+        "a.d.mts": `export { default as text } from "./_.txt.mjs";\n`,
+        "b.d.cts": `export { default as text } from "./_.txt.cjs";\n`,
+        "index.d.ts": `export { text as a } from "./a.mjs";\nexport { text as b } from "./b.cjs";\n`,
+      },
+    ],
+    [
+      "the files of a referenced project are written once",
+      ["src/index.ts", "core/src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["src"], references: [{ path: "core" }] }),
+        "src/index.ts": `import { make } from "../core/src/index";\nexport const made = make();\nexport { make };\n`,
+        "core/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, composite: true, noEmit: false, outDir: "lib" },
+          include: ["src"],
+        }),
+        "core/src/index.ts": `import type { Made } from "./made";\nexport const make = (): Made => ({ a: 1 });\n`,
+        "core/src/made.ts": `export type Made = { a: import("./unit").Unit };\n`,
+        "core/src/unit.d.ts": `export type Unit = number;\n`,
+      },
+      {
+        "core/src/index.d.ts": `import type { Made } from "./made.js";\nexport declare const make: () => Made;\n`,
+        "core/src/made.d.ts": `export type Made = {\n    a: import("./unit.js").Unit;\n};\n`,
+        "core/src/unit.d.ts": `export type Unit = number;\n`,
+        "src/index.d.ts": `import { make } from "../core/src/index.js";\nexport declare const made: import("../core/src/made.js").Made;\nexport { make };\n`,
+      },
+    ],
+    [
+      "a file that only a global imports is checked in the project that has the global",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, strict: false },
+          include: ["src"],
+        }),
+        "src/index.ts": `export const read = () => named;\n`,
+        "src/globals.d.ts": `declare const named: typeof import("../packages/other/named").named;\n`,
+        "packages/other/package.json": JSON.stringify({ name: "other" }),
+        "packages/other/named.ts": `export class Named {}\nexport function named(loose): Named {\n  return loose;\n}\n`,
+      },
+      {
+        "_.._/packages/other/named.d.ts": `export declare class Named {\n}\nexport declare function named(loose: any): Named;\n`,
+        "index.d.ts": `export declare const read: () => typeof import("./_.._/packages/other/named.js").named;\n`,
+      },
+    ],
+  ])("%s", async (_, entryPoints, files, expected) => {
+    using dir = tempDir("library-declarations", {
       "tsconfig.json": tsconfig,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
-      "src/index.ts": `/// <reference path="./shapes.d.ts" preserve="true" />
-import { area } from "./shapes";
-export const size: Shape = area(2);
-`,
-      "src/shapes.ts": `export function area(n: number): number {\n  return n * n;\n}\n`,
-      "src/shapes.d.ts": `declare type Shape = number;\n`,
+      ...files,
+    });
+    const built = await bun(String(dir), "compile", "--library", ...entryPoints);
+    const stderr = built.stderr.replace(/^warn: the \.aot\.ts files .*\n/, "");
+    expect({ stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const dist = join(String(dir), "dist");
+    const declarations = filesIn(dist).filter(path => /\.d\.[cm]?ts$/.test(path));
+    expect(Object.fromEntries(declarations.map(path => [path, readFileSync(join(dist, path), "utf8")]))).toEqual(
+      expected,
+    );
+  });
+
+  test("a pattern of a linked package names what it imports by the name of the package", async () => {
+    const real = "node_modules/.bun/images@1.0.0/node_modules/images";
+    using dir = tempDir("library-pattern-of-linked-package", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, types: ["images/types/global"] },
+      }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", peerDependencies: { images: "*" } }),
+      "src/index.ts": `export type { Image } from "./a.png";\n`,
+      [`${real}/package.json`]: JSON.stringify({ name: "images", version: "1.0.0" }),
+      [`${real}/types/global.d.ts`]: `declare module "*.png" {\n  type Image = import("../image").Image;\n}\n`,
+      [`${real}/image.d.ts`]: `export interface Image { src: string }\n`,
+    });
+    symlinkSync(join(String(dir), real), join(String(dir), "node_modules/images"), "junction");
+    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "dist/_.png.d.ts"), "utf8")).toBe(
+      `export type Image = import("images/image.js").Image;\nexport {};\n`,
+    );
+  });
+
+  test("a type error in a file that only a global imports fails the build", async () => {
+    using dir = tempDir("library-error-behind-global", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export const read = () => named;\n`,
+      "src/globals.d.ts": `declare const named: import("./named").Named;\n`,
+      "src/named.ts": `export interface Named { a: number }\nexport const wrong: number = "";\n`,
     });
     const refused = await bun(String(dir), "compile", "--library", "src/index.ts");
-    expect(refused.stderr).toBe(
-      `error: cannot write the declaration file shapes.d.ts for both ${join(String(dir), "src/shapes.d.ts")} and ${join(String(dir), "src/shapes.ts")}. Rename one of them\n`,
-    );
+    expect(refused.stderr.match(/^error: TS\d+/gm)).toEqual(["error: TS2322"]);
     expect(refused.exitCode).toBe(1);
   });
 
@@ -666,7 +1180,6 @@ export const size: Shape = area(2);
     [["--aot"], () => "error: --library cannot be used with --aot\n"],
     [["--trim"], () => "error: --library cannot be used with --trim\n"],
     [["--format=iife"], () => "error: --library only supports --format=esm and --format=cjs\n"],
-    [["--format=cjs", "--no-bundle"], () => "error: --library cannot write --format=cjs without bundling\n"],
     [
       ["--target=bun-linux-x64"],
       () => "error: --library only supports --target=bun, --target=node and --target=browser\n",

@@ -2527,11 +2527,6 @@ fn parse_build_command_options(
             Output::err_generic("--library only supports --format=esm and --format=cjs", ());
             Global::exit(1);
         }
-        // Without bundling, each file keeps the syntax it is written in, which Node won't run under "type": "commonjs".
-        if args.option(b"--format") == Some(b"cjs") && ctx.bundler_options.transform_only {
-            Output::err_generic("--library cannot write --format=cjs without bundling", ());
-            Global::exit(1);
-        }
         if args
             .option(b"--target")
             .is_some_and(|target| !matches!(target, b"bun" | b"node" | b"browser"))

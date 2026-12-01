@@ -430,7 +430,7 @@ impl Options {
     }
 
     /// `outputDtsToProjectReference`, for the file with this name.
-    fn referenced_output_dts(&self, name: &[u8]) -> Option<&ProjectFile> {
+    pub(crate) fn referenced_output_dts(&self, name: &[u8]) -> Option<&ProjectFile> {
         let files = self.project_files.as_ref()?;
         self.with_path(name, |path| {
             let sources = files.outputs.get(path)?.iter();

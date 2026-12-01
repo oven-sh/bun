@@ -53,6 +53,7 @@ pub(super) struct PackageRequest<'a> {
     pub(super) entry_point_kind: OutputKind,
     pub(super) is_commonjs: bool,
     pub(super) compiler_options: &'a CompilerOptions,
+    pub(super) already_in_outdir: &'a [Vec<u8>],
 }
 
 #[cold]
@@ -60,6 +61,7 @@ pub(crate) fn add_package_files(
     ctx: &ContextData,
     root_directory: &[u8],
     compiler_options: &CompilerOptions,
+    already_in_outdir: &[Vec<u8>],
     log: &mut Log,
     output_files: &mut Vec<OutputFile>,
 ) {
@@ -78,6 +80,7 @@ pub(crate) fn add_package_files(
         },
         is_commonjs: ctx.bundler_options.output_format == Format::Cjs,
         compiler_options,
+        already_in_outdir,
     };
     match write_package_json(&request, output_files, log) {
         Ok(text) => output_files.push(asset_output_file(b"package.json".to_vec(), text)),
@@ -572,6 +575,7 @@ pub(super) fn write_package_json(
     }
 
     let mut paths: Vec<Vec<u8>> = output_files.iter().map(posix_dest_path).collect();
+    paths.extend_from_slice(request.already_in_outdir);
     paths.shared_sort();
     let mut files = E::Array::default();
     for path in &paths {

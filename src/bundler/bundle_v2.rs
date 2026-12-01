@@ -2305,6 +2305,20 @@ pub mod bv2_impl {
                             && bun_sys::exists(source.path.text))
                 })
                 .map(|((source, loader), _)| (source.path.text, source.contents(), *loader));
+            let unresolved =
+                bun_ast::ImportRecordFlags::IS_UNUSED | bun_ast::ImportRecordFlags::IS_INTERNAL;
+            let is_bundled: std::collections::BTreeMap<&[u8], bool> = (import_records.iter())
+                .zip(self.graph.input_files.items_source())
+                .filter(|(_, importer)| !importer.path.is_node_module())
+                .flat_map(|(records, _)| records.as_slice())
+                .filter(|record| !record.flags.intersects(unresolved))
+                .map(|record| (record.original_path, record.source_index.is_valid()))
+                .collect();
+            let external = &self.transpiler.options.external;
+            let is_external = |specifier: &[u8]| match is_bundled.get(specifier) {
+                Some(is_bundled) => Some(!is_bundled),
+                None => options::is_marked_external(external, specifier).then_some(true),
+            };
             let checked = options::TypeChecked {
                 cwd: Fs::FileSystem::get().top_level_dir(),
                 tsconfig: self.transpiler.options.tsconfig_override.as_deref(),
@@ -2312,6 +2326,8 @@ pub mod bv2_impl {
                 loaders: &self.transpiler.options.loaders,
                 entry_points: &mut entry_points,
                 sources: &mut sources,
+                outdir: &self.transpiler.options.output_dir,
+                is_external: &is_external,
                 declared_exports: &mut self.graph.declared_exports,
             };
             if type_check(checked, self.transpiler.log_mut()) {

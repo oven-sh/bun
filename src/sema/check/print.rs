@@ -38,6 +38,8 @@ pub(super) const MULTILINE_OBJECT_LITERALS: u32 = 1 << 13;
 const FORBID_INDEXED_ACCESS_SYMBOL_REFERENCES: u32 = 1 << 14;
 pub(super) const WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME: u32 = 1 << 15;
 pub(super) const WRITE_ARRAY_AS_GENERIC_TYPE: u32 = 1 << 16;
+/// TypeScript has no such flag: `NO_TRUNCATION` truncates after a million characters.
+pub(super) const ANY_LENGTH: u32 = 1 << 17;
 /// The flags that `typeToString` passes to `typeToStringEx`.
 pub(super) const TYPE_TO_STRING: u32 =
     ALLOW_UNIQUE_ES_SYMBOL_TYPE | USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE;
@@ -1583,7 +1585,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         } else {
             DEFAULT_MAXIMUM_TRUNCATION_LENGTH
         };
-        self.truncating = self.approximate_length > maximum;
+        self.truncating = self.approximate_length > maximum && self.flags & ANY_LENGTH == 0;
         self.truncating
     }
 

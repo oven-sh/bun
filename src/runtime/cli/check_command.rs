@@ -28,8 +28,8 @@ mod declarations;
 mod typed_files;
 
 pub(crate) use declarations::{
-    DeclarationFile, DescribedModule, check_and_emit_declarations, take_declaration_files,
-    take_described_modules, take_module_types,
+    DeclarationFile, Origin, check_and_emit_declarations, declaration_file_beside,
+    take_declaration_files, take_module_types,
 };
 pub(crate) use typed_files::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, typed_files_for_build,

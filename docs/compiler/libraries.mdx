@@ -99,7 +99,7 @@ bun compile --library
 
 To keep your own `package.json`, run [`bun build --dts`](/bundler#dts) and add the `"aot"` condition yourself. Put it first, because the first condition that matches wins.
 
-`--format=cjs` writes a CommonJS package instead, with `"type": "commonjs"` and no `"aot"` condition. Node.js sees the named exports of each entry point, as it does for an ES module. Bun refuses `--format=cjs` with `--no-bundle`, because each file would keep the syntax it was written in.
+`--format=cjs` writes a CommonJS package instead, with `"type": "commonjs"` and no `"aot"` condition. Node.js sees the named exports of each bundle, as it does for an ES module. Don't add `--no-bundle`, which keeps the `import` and `export` statements of each file.
 
 The build of a program doesn't report type errors in your package, so run `bun check` before you publish, and try the package in an app. There, `bun check --aot --all ./main.ts` lists them too.
 

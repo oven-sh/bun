@@ -343,6 +343,8 @@ pub struct Disk {
     pub(crate) keeps_byte_order_marks: bool,
     /// `Provided::ends_the_process`
     pub(crate) ends_the_process: bool,
+    /// `Provided::loaded_last`
+    pub(crate) loaded_last: Vec<Vec<u8>>,
     /// `Host::drop_before_the_process_ends`
     pub(crate) to_drop_before_the_process_ends: bun_threading::Guarded<Vec<Session>>,
     /// The contents of `BUNDLED_LIBS`.
@@ -384,6 +386,9 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
+    /// The root files in these directories come after the others, so of two declarations that clash theirs doesn't
+    /// count.
+    pub loaded_last: Vec<Vec<u8>>,
 }
 
 /// For one directory, the names of the `AlreadyRead` files in it and of its subdirectories that lead to such files.
@@ -600,6 +605,7 @@ impl Disk {
             },
             keeps_byte_order_marks: false,
             ends_the_process: false,
+            loaded_last: Vec::new(),
             to_drop_before_the_process_ends: Default::default(),
             extended_configs: Default::default(),
             paths: Default::default(),

@@ -1,9 +1,7 @@
-import type { Problem, ResolutionKind } from "@arethetypeswrong/core";
 import { checkPackage, createPackageFromTarballData } from "@arethetypeswrong/core";
-import { problemAffectsResolutionKind } from "@arethetypeswrong/core/problems";
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as esbuild from "esbuild";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { dirname, join, posix } from "path";
 import { slot, unsupported } from "../../aot/harness/commands";
@@ -265,51 +263,26 @@ function problemsOf(folder: string) {
   return problems;
 }
 
-/** The resolutions each profile of `@arethetypeswrong/cli` reports. */
-const PROFILES = {
-  strict: ["node10", "node16-cjs", "node16-esm", "bundler"],
-  "esm-only": ["node16-esm", "bundler"],
-} as const satisfies Record<string, readonly ResolutionKind[]>;
-
-/**
- * What Are the Types Wrong says about a packed package, as `@arethetypeswrong/cli` prints it. A package that only
- * writes ES modules is read under its `esm-only` profile, which leaves out the resolutions that such a package does
- * not claim to support.
- */
+/** What makes `attw` exit with 1. A package of ES modules is read like `attw --profile esm-only` reads it. */
 async function typeProblems(tarball: string) {
   const packed = createPackageFromTarballData(await Bun.file(tarball).bytes());
   const analysis = await checkPackage(packed);
   if (!analysis.types) return ["the package has no types"];
-  const manifest = `/node_modules/${packed.packageName}/package.json`;
-  const isEsmOnly = JSON.parse(packed.readFile(manifest)).type === "module";
-  const shown = PROFILES[isEsmOnly ? "esm-only" : "strict"];
-  const affects = (problem: Problem, kinds: readonly ResolutionKind[]) =>
-    kinds.some(kind => problemAffectsResolutionKind(problem, kind, analysis));
-  const file = (path?: string) => path?.replace(/^\/node_modules\/(@[^/]+\/)?[^/]+\//, "");
-  return (
-    (analysis.problems ?? [])
-      // A problem that no resolution reports at all is kept, so that nothing goes unreported.
-      .filter(problem => affects(problem, shown) || !affects(problem, PROFILES.strict))
-      .map(problem => {
-        switch (problem.kind) {
-          case "NoResolution":
-          case "UntypedResolution":
-          case "FallbackCondition":
-          case "CJSResolvesToESM":
-            return `${problem.kind}: ${problem.entrypoint} under ${problem.resolutionKind}`;
-          case "InternalResolutionError":
-            return `${problem.kind}: ${file(problem.fileName)} imports ${problem.moduleSpecifier} under ${problem.resolutionOption}`;
-          case "NamedExports":
-            return `${problem.kind}: ${file(problem.typesFileName)} is missing ${problem.missing.join(", ")}`;
-          case "UnexpectedModuleSyntax":
-          case "CJSOnlyExportsDefault":
-            return `${problem.kind}: ${file(problem.fileName)}`;
-          default:
-            return `${problem.kind}: ${file(problem.typesFileName)} and ${file(problem.implementationFileName)}`;
-        }
-      })
-      .sort()
-  );
+  const { type } = JSON.parse(packed.readFile(`/node_modules/${packed.packageName}/package.json`));
+  const ignored = type === "module" ? ["node10", "node16-cjs"] : [];
+  const file = (path: string) => path.slice(`/node_modules/${packed.packageName}/`.length);
+  return analysis.problems
+    .filter(problem => !("resolutionKind" in problem) || !ignored.includes(problem.resolutionKind))
+    .map(problem => {
+      if ("entrypoint" in problem) return `${problem.kind}: ${problem.entrypoint} under ${problem.resolutionKind}`;
+      if (problem.kind === "InternalResolutionError")
+        return `${problem.kind}: ${file(problem.fileName)} imports ${problem.moduleSpecifier} under ${problem.resolutionOption}`;
+      if (problem.kind === "NamedExports")
+        return `${problem.kind}: ${file(problem.implementationFileName)} does not name ${problem.missing.join(", ")}`;
+      if ("fileName" in problem) return `${problem.kind}: ${file(problem.fileName)}`;
+      return `${problem.kind}: ${file(problem.typesFileName)} and ${file(problem.implementationFileName)}`;
+    })
+    .sort();
 }
 
 const webpackScript = (webpack: string) => `require(${JSON.stringify(webpack)})(
@@ -397,8 +370,6 @@ test("Are the Types Wrong finds what is wrong with a package", async () => {
       types: "./index.d.ts",
       exports: { ".": { types: "./index.d.ts", default: "./index.js" }, "./package.json": "./package.json" },
     }),
-    // The declaration file says it exports `greet`, which Node cannot see in the JavaScript because nothing names it
-    // there, and it imports a file that the package does not have.
     "index.js": `function install(exported) {\n  exported.greet = () => "hello";\n}\ninstall(module.exports);\n`,
     "index.d.ts": `import type { Options } from "./options";\nexport declare function greet(options: Options): string;\n`,
   });
@@ -406,9 +377,233 @@ test("Are the Types Wrong finds what is wrong with a package", async () => {
     `InternalResolutionError: index.d.ts imports ./options under bundler`,
     `InternalResolutionError: index.d.ts imports ./options under node10`,
     `InternalResolutionError: index.d.ts imports ./options under node16`,
-    `NamedExports: index.d.ts is missing greet`,
+    `NamedExports: index.js does not name greet`,
   ]);
 });
+
+// One export for each way in which a declaration file can get to another file, and the type that it has to arrive with.
+const reachedThrough = [
+  [`export { paths } from "@/through/paths";`, "typeof ways.paths", "number"],
+  [`export type { Builtin } from "events/builtin";`, "ways.Builtin", "number"],
+  [`export { hash } from "#through/hash";`, "typeof ways.hash", "number"],
+  [`export { self } from "@acme/ways/self";`, "typeof ways.self", "number"],
+  [`export { extension } from "./through/extension.ts";`, "typeof ways.extension", "number"],
+  [`export { folder } from "./through/folder";`, "typeof ways.folder", "number"],
+  [`export { dotted } from "./.generated/dotted";`, "typeof ways.dotted", "number"],
+  [`export { quote } from '@/through/it\\'s/quote';`, "typeof ways.quote", "number"],
+  [`export type { Suffix } from "./through/suffix";`, `ways.Suffix["a"]`, "number"],
+  [`export type { RootDirs } from "./root-dirs";`, `ways.RootDirs["a"]`, "number"],
+  [`export type { HandWritten } from "./through/hand-written";`, `ways.HandWritten["a"]`, "number"],
+  [`export type { Outside } from "../types/outside";`, `ways.Outside["a"]`, "number"],
+  [`export { beside } from "./through/beside.js";`, "typeof ways.beside", "number"],
+  [`export { default as assigned } from "./through/assigned.js";`, "typeof ways.assigned", "() => number"],
+  [`export { default as whole } from "./through/whole.js";`, "typeof ways.whole.a", "number"],
+  [`export type Reference = Referenced;`, `ways.Reference["a"]`, "number"],
+  [`export type Types = ReferencedAsTypes;`, `ways.Types["a"]`, "number"],
+  [`export { default as data } from "./through/data.json";`, "typeof ways.data.a", "number"],
+  [`export { version } from "../package.json";`, "typeof ways.version", "string"],
+  [`export { default as arbitrary } from "./through/arbitrary.module.css";`, "typeof ways.arbitrary.a", "string"],
+  [`export { default as assigns } from "./through/assigns.module.css";`, "typeof ways.assigns.a", "string"],
+  [`export { default as text } from "./through/note.txt";`, "typeof ways.text", "`note${string}`"],
+  [`export { default as another } from "./through/note.text";`, "typeof ways.another", "`note${string}`"],
+  [`export { default as classes } from "./through/style.module.css";`, "typeof ways.classes.a", "string"],
+  [`export { default as url } from "./through/icon.svg";`, "typeof ways.url", "string"],
+  [`export type { Props } from "./through/icon.svg";`, "ways.Props", "{ a: number; b: string }"],
+  [`export type { Icon } from "./through/icon.svg";`, "ways.Icon", "typeof ways.icon"],
+  [`export const icon = made.icon;`, "typeof ways.icon.a", "number"],
+  [`export type { render } from "./through/page.toml";`, "ReturnType<typeof ways.render>", "number"],
+  [`export type { default as page } from "./through/page.toml";`, "ReturnType<typeof ways.page.render>", "number"],
+  [`export type { Row } from "./through/rows.yaml";`, `ways.Row["a"]`, "number"],
+  [`export type { default as Both } from "./through/globals.xml";`, "typeof ways.Both.a", "number"],
+  [`export type { Globals } from "./through/globals.xml";`, "ways.Globals", "[number, string, 1, 2, number]"],
+  [`export type { Routes } from "virtual:routes";`, `ways.Routes[0]["a"]`, "number"],
+  [`export const augmented = made.augmented;`, "typeof ways.augmented.b", "string"],
+  [`export const global = () => settings;`, `ReturnType<typeof ways.global>["a"]`, "number"],
+  [`export const nested = () => nestedProject;`, `ReturnType<typeof ways.nested>["a"]`, "number"],
+  [`export { dependency } from "#dependency";`, "typeof ways.dependency", "number"],
+  [`export type { Matched } from "dependency/matched";`, "ways.Matched", `import("dependency/another").Matched`],
+  [`export type { Mapped } from "mapped";`, "ways.Mapped", `import("mapped").Mapped`],
+  [`export type { Listed } from "listed";`, "ways.Listed", `import("listed").Listed`],
+];
+const ways = {
+  "library/tsconfig.json": JSON.stringify({
+    compilerOptions: {
+      ...compilerOptions,
+      outDir: "out",
+      paths: { "@/*": ["./src/*"], "events/*": ["./src/through/*"], mapped: ["./types/mapped.d.ts"] },
+      rootDirs: ["src", "src/generated"],
+      moduleSuffixes: [".native", ""],
+      allowImportingTsExtensions: true,
+      allowArbitraryExtensions: true,
+      resolveJsonModule: true,
+    },
+    include: ["src"],
+    files: ["node_modules/listed/index.d.ts"],
+  }),
+  "library/package.json": JSON.stringify({
+    name: "@acme/ways",
+    version: "1.2.3",
+    exports: { ".": "./src/index.ts", "./self": "./src/self.ts" },
+    imports: { "#through/*": "./src/through/*.ts", "#dependency": "dependency" },
+    dependencies: { dependency: "1.0.0", mapped: "1.0.0" },
+    devDependencies: { listed: "1.0.0" },
+  }),
+  "library/src/index.ts": [
+    `/// <reference path="./through/referenced.d.ts" preserve="true" />`,
+    `/// <reference types="./through/types.d.ts" preserve="true" />`,
+    `import "./through/plain.css";`,
+    `import "./through/augments";`,
+    `import * as made from "./through/made";`,
+    ...reachedThrough.map(([line]) => line),
+  ].join("\n"),
+  "library/src/self.ts": `export const self: number = 1;`,
+  "library/src/through/paths.ts": `export const paths: number = 1;`,
+  "library/src/through/builtin.ts": `export type Builtin = number;`,
+  "library/src/through/hash.ts": `export const hash: number = 1;`,
+  "library/src/through/extension.ts": `export const extension: number = 1;`,
+  "library/src/through/folder/package.json": JSON.stringify({ main: "./main.ts" }),
+  "library/src/through/folder/main.ts": `export const folder: number = 1;`,
+  "library/src/.generated/dotted.ts": `export const dotted: number = 1;`,
+  "library/src/through/it's/quote.ts": `export const quote: number = 1;`,
+  "library/src/through/suffix.native.ts": `export interface Suffix { a: number }`,
+  "library/src/generated/root-dirs.ts": `export interface RootDirs { a: number }`,
+  "library/src/through/hand-written.d.ts": `export type { HandWritten } from "./hand-written-too";`,
+  "library/src/through/hand-written-too.d.ts": `export interface HandWritten { a: number }`,
+  "library/types/outside.d.ts": `export interface Outside { a: number }`,
+  "library/src/through/beside.js": `export const beside = 1;`,
+  "library/src/through/beside.d.ts": `export declare const beside: number;`,
+  "library/src/through/assigned.js": `module.exports = () => 1;`,
+  "library/src/through/assigned.d.ts": `declare const assigned: () => number;\nexport = assigned;`,
+  "library/src/through/whole.js": `exports.a = 1;`,
+  "library/src/through/whole.d.ts": `export declare const a: number;`,
+  "library/src/through/referenced.d.ts": `interface Referenced { a: number }
+declare module "virtual:routes" {
+  import type { Suffix } from "@acme/ways";
+  export type Routes = Suffix[];
+}
+`,
+  "library/src/through/types.d.ts": `interface ReferencedAsTypes { a: number }`,
+  "library/src/through/data.json": `{ "a": 1 }`,
+  "library/src/through/arbitrary.module.css": `.a { color: red }`,
+  "library/src/through/arbitrary.module.d.css.ts": `declare const classes: { a: string };\nexport default classes;`,
+  "library/src/through/assigns.module.css": `.a { color: red }`,
+  "library/src/through/assigns.module.d.css.ts": `declare const classes: { a: string };\nexport = classes;`,
+  "library/src/through/note.txt": `note`,
+  "library/src/through/note.text": `note`,
+  "library/src/through/plain.css": `a { color: red }`,
+  "library/src/through/style.module.css": `.a { color: red }`,
+  "library/src/through/icon.svg": `<svg />`,
+  "library/src/through/made.ts": `import type { Icon } from "./other.svg";
+import type { Augmented } from "./augmented";
+export const icon: Icon = null!;
+export const augmented: Augmented = { a: 1, b: "" };
+`,
+  "library/src/through/augmented.ts": `export interface Augmented { a: number }`,
+  "library/src/through/augments.ts": `import "./plain.css";
+declare module "@/through/augmented" {
+  interface Augmented { b: string }
+}
+`,
+  // No import leads to these two files, or to the ones that they import.
+  "library/src/globals.d.ts": `type Classes = { readonly [name: string]: string };
+declare module "*.module.css" {
+  const classes: Classes;
+  export default classes;
+}
+declare module "*.css";
+declare module "*.txt" {
+  const text: import("./through/brand").Text;
+  export default text;
+}
+declare module "*.text" {
+  export { default } from "*.txt";
+}
+declare module "*.svg" {
+  export interface Props { a: number }
+  export class Icon { private b: number; a: number }
+  const url: string;
+  export default url;
+}
+declare module "*.toml" {
+  interface Page { a: number }
+  function render(page: Page): number;
+}
+declare module "*.yaml" {
+  function rows(): rows.Row[];
+  namespace rows { interface Row { a: number } }
+  export = rows;
+}
+interface Both { a: number }
+declare class Class { a: number }
+declare namespace Space { type A = 1 }
+declare const two: 2;
+declare module "*.xml" {
+  class Extends extends Class {}
+  export type Globals = [Class["a"], Elsewhere["a"], Space.A, typeof two, Extends["a"]];
+  const Both: Both;
+  export default Both;
+}
+declare const settings: import("./through/settings").Settings;
+declare const nestedProject: import("./nested/nested").Nested;
+`,
+  "library/src/through/more-globals.d.ts": `interface Elsewhere { a: import("./brand").Plain }
+declare module "*.svg" {
+  export interface Props { b: import("./brand").Plain }
+}
+`,
+  "library/src/through/brand.d.ts": "export type Text = `note${string}`;\nexport type Plain = string;",
+  "library/src/through/settings.ts": `export type { Settings } from "./settings-too";`,
+  "library/src/through/settings-too.ts": `export interface Settings { a: number }`,
+  "library/src/nested/tsconfig.json": JSON.stringify({ compilerOptions }),
+  "library/src/nested/nested.ts": `export type { Settings as Nested } from "@/through/settings";`,
+  "library/types/mapped.d.ts": `export declare class Mapped { private a: number }`,
+  "library/node_modules/dependency/package.json": JSON.stringify({ name: "dependency", version: "1.0.0" }),
+  "library/node_modules/dependency/index.js": `exports.dependency = 1;`,
+  "library/node_modules/dependency/index.d.ts": `/// <reference path="./pattern.d.ts" />\nexport declare const dependency: number;`,
+  "library/node_modules/dependency/pattern.d.ts": `declare module "dependency/*" {\n  export class Matched { private a: number }\n}`,
+  "library/node_modules/mapped/package.json": JSON.stringify({ name: "mapped", version: "1.0.0" }),
+  "library/node_modules/mapped/index.d.ts": `export declare class Mapped { private a: number }`,
+  "library/node_modules/listed/package.json": JSON.stringify({ name: "listed", version: "1.0.0" }),
+  "library/node_modules/listed/index.d.ts": `export declare class Listed { private a: number }`,
+  "app/package.json": consumer["app/package.json"],
+  "app/app.ts": [
+    `import type * as ways from "@acme/ways";`,
+    `type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;`,
+    `// @ts-expect-error: a type that got lost is \`any\``,
+    `true satisfies Same<any, number>;`,
+    ...reachedThrough.map(([, actual, expected]) => `true satisfies Same<${actual}, ${expected}>;`),
+  ].join("\n"),
+};
+
+test.concurrent.each(["esm", "cjs"])(
+  "--format=%s: every file that the types lead to is in the package",
+  async format => {
+    using dir = tempDir("library-ways", ways);
+    const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
+    const built = await bun(library, "compile", "--library", `--format=${format}`, "src/index.ts", "src/self.ts");
+    expect({ errors: built.stderr.match(/^error.*$/gm), exitCode: built.exitCode }).toEqual({
+      errors: null,
+      exitCode: 0,
+    });
+    expect(await typeProblems(await pack(String(dir), join(library, "dist")))).toEqual([]);
+
+    cpSync(join(library, "dist"), join(app, "node_modules/@acme/ways"), { recursive: true });
+    cpSync(join(library, "node_modules"), join(app, "node_modules"), { recursive: true });
+    for (const [module, moduleResolution] of [
+      ["nodenext", "nodenext"],
+      ["esnext", "bundler"],
+    ]) {
+      const tsconfig = { compilerOptions: { ...compilerOptions, module, moduleResolution }, files: ["app.ts"] };
+      writeFileSync(join(app, "tsconfig.json"), JSON.stringify(tsconfig));
+      const { stdout, stderr, exitCode } = await bun(app, "check", "--pretty", "false");
+      expect({ module, errors: (stdout + stderr).match(/^.*error TS.*$/gm), exitCode }).toEqual({
+        module,
+        errors: null,
+        exitCode: 0,
+      });
+    }
+  },
+);
 
 const webpack = (() => {
   try {

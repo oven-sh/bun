@@ -3050,10 +3050,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let mut name = self.name(value).to_vec();
                 if expected == ReferenceKind::Path {
                     let files = self.c.files();
-                    let Some(file) = files.source_file_from_reference(self.file(), &name) else {
+                    let Some(target) = files.source_file_from_reference(self.file(), &name) else {
                         continue;
                     };
-                    name = self.c.emitted_reference_path(self.file(), file);
+                    name = self.c.emitted_reference_path(self.file(), target);
                 }
                 let mode: &[u8] = match mode {
                     ResolutionMode::None => b"",
@@ -7030,7 +7030,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (specifier, target) = match (ambient_name, specifier, target) {
             // Without a file, `StripQuotes(symbol.Name)`.
             (Some(name), _, None) => (self.atoms().bytes(name).to_vec(), None),
-            (_, Some(name), _) => (name, None),
+            (_, Some(name), target) => (name, target),
             (_, None, target) => match target.or_else(|| self.source_file_of_module(symbol)) {
                 Some(target) => {
                     let prefers_js = resolution_mode == ResolutionMode::Import;

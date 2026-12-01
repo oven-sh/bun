@@ -106,6 +106,12 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
     bun_resolve_builtins::Alias::has(str, bun_ast::Target::Node, Default::default())
 }
 
+/// Whether `--external` names `specifier`, which `init_external_modules` adds the modules of Node.js to.
+pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
+    let package = external.package_of(specifier);
+    external.matches_pattern(specifier) || package.is_some_and(|it| !is_node_builtin(it))
+}
+
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[
     (b"/bun:", b""),
     // (b"/src:", b""),
@@ -1295,6 +1301,10 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// `output_dir`
+    pub outdir: &'a [u8],
+    /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
+    pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
     /// For the check to fill, if it emits declaration files.
     pub declared_exports: &'i mut Vec<DeclaredExports>,
 }

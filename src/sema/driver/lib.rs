@@ -1875,6 +1875,7 @@ pub fn check_provided_then<R>(
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
+    disk.loaded_last = provided.loaded_last;
     if let Libs::Bundled(libs) = request.libs {
         disk.bundled_libs = Some(libs);
     }
@@ -2938,6 +2939,9 @@ fn check_project_of(
         }
     };
     let is_case_sensitive = disk.is_case_sensitive();
+    for directory in &disk.loaded_last {
+        (project.files).shared_sort_by_key(|it| contains_path(directory, it, is_case_sensitive));
+    }
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
             // Without a configuration file they are the project.

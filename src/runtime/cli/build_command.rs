@@ -196,6 +196,8 @@ impl BuildCommand {
         {
             // Nothing is bundled, so nothing has been resolved or read.
             let entry_points = this_transpiler.options.entry_points.iter();
+            let external = &this_transpiler.resolver.opts.external;
+            let are_packages_external = ctx.args.packages == Some(api::PackagesMode::External);
             let checked = options::TypeChecked {
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
@@ -203,6 +205,11 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
+                outdir: &ctx.bundler_options.outdir,
+                is_external: &|it| {
+                    (are_packages_external || options::is_marked_external(external, it))
+                        .then_some(true)
+                },
                 declared_exports: &mut Vec::new(),
             };
             if !type_check(checked, log_ref) {
@@ -769,18 +776,22 @@ impl BuildCommand {
             }
         }
 
+        let mut already_in_outdir = Vec::new();
         if ctx.bundler_options.dts {
-            if let Err(error) = super::compile_command::add_declaration_files(
+            match super::compile_command::add_declaration_files(
                 crate::cli::check_command::take_declaration_files(),
-                crate::cli::check_command::take_described_modules(),
                 src_root_dir,
                 !ctx.bundler_options.transform_only,
+                ctx.bundler_options.output_format,
                 &mut output_files,
             ) {
-                let mut message = Vec::new();
-                error.write_message(&mut message);
-                Output::err_generic("{}", (bstr::BStr::new(&message),));
-                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
+                Ok(paths) => already_in_outdir = paths,
+                Err(error) => {
+                    let mut message = Vec::new();
+                    error.write_message(&mut message);
+                    Output::err_generic("{}", (bstr::BStr::new(&message),));
+                    exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
+                }
             }
             if let Some(option) = skips_typed_files_for {
                 crate::cli::check_command::warn_about_skipped_typed_files(option, log_ref);
@@ -807,6 +818,7 @@ impl BuildCommand {
                 ctx,
                 src_root_dir,
                 &compiler_options,
+                &already_in_outdir,
                 log_ref,
                 &mut output_files,
             );

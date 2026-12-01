@@ -931,15 +931,7 @@ impl<'a> Resolver<'a> {
     /// pattern. Does NOT consider `packages = external`; use
     /// `isExternalPattern` for the combined check.
     pub(crate) fn matches_user_external_pattern(&self, import_path: &[u8]) -> bool {
-        for pattern in self.opts.external.patterns.iter() {
-            if import_path.len() >= pattern.prefix.len() + pattern.suffix.len()
-                && (import_path.starts_with(pattern.prefix.as_ref())
-                    && import_path.ends_with(pattern.suffix.as_ref()))
-            {
-                return true;
-            }
-        }
-        false
+        self.opts.external.matches_pattern(import_path)
     }
 
     /// Resolves `import_path` via the enclosing tsconfig's `paths`. Returns
@@ -2241,36 +2233,22 @@ impl<'a> Resolver<'a> {
 
             // Check for external packages first
             if !kind.is_entry_point()
-                && self.opts.external.node_modules.count() > 0
-                // Imports like "process/" need to resolve to the filesystem, not a builtin
-                && !import_path.ends_with(b"/")
+                && let Some(query) = self.opts.external.package_of(import_path)
             {
-                let mut query = import_path;
-                loop {
-                    if self.opts.external.node_modules.contains(query) {
-                        if let Some(debug) = self.debug_logs.as_mut() {
-                            debug.add_note_fmt(format_args!(
-                                "The path \"{}\" was marked as external by the user",
-                                bstr::BStr::new(query)
-                            ));
-                        }
-                        return ResultUnion::Success(Result {
-                            path_pair: PathPair {
-                                primary: Fs::Path::init(query),
-                                secondary: None,
-                            },
-                            flags: ResultFlags::IS_EXTERNAL,
-                            ..Default::default()
-                        });
-                    }
-
-                    // If the module "foo" has been marked as external, we also want to treat
-                    // paths into that module such as "foo/bar" as external too.
-                    let Some(slash) = strings::last_index_of_char(query, b'/') else {
-                        break;
-                    };
-                    query = &query[0..slash];
+                if let Some(debug) = self.debug_logs.as_mut() {
+                    debug.add_note_fmt(format_args!(
+                        "The path \"{}\" was marked as external by the user",
+                        bstr::BStr::new(query)
+                    ));
                 }
+                return ResultUnion::Success(Result {
+                    path_pair: PathPair {
+                        primary: Fs::Path::init(query),
+                        secondary: None,
+                    },
+                    flags: ResultFlags::IS_EXTERNAL,
+                    ..Default::default()
+                });
             }
 
             if let Some(custom_paths) = self.custom_dir_paths {

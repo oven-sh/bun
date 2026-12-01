@@ -9277,19 +9277,26 @@ impl<'s> Files<'s> {
         for at in 0..self.modules.len() {
             let file = FileId(at as u32);
             let bound = self.bound(file);
+            if bound.idents_out_of_namespaces.is_empty() {
+                continue;
+            }
             // A file refers to few names often.
             let mut known = FxHashMap::default();
+            // Its buffer is dropped. A lookup that stored the links of an alias would decide where the link enters a
+            // cycle of aliases.
+            let resolver = AliasResolver::new(self, Some(Resolved::default()));
             let is_hidden = |&&(e, scope): &&(ExprId, ScopeId)| {
                 let ExprKind::Ident(name) = self.hir(file)[e].kind else {
                     return false;
                 };
                 *known.entry((scope, name)).or_insert_with(|| {
-                    (self.resolve_name(file, scope, name, SymFlags::VALUE))
+                    (resolver.resolve_name(file, scope, name, SymFlags::VALUE))
                         .is_some_and(|found| found.file != file)
                 })
             };
             let idents = bound.idents_out_of_namespaces.iter();
             let hidden: Vec<(ExprId, ScopeId)> = idents.filter(is_hidden).copied().collect();
+            drop(resolver);
             if hidden.is_empty() {
                 continue;
             }

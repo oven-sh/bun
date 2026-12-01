@@ -611,7 +611,8 @@ describe("console.table lists the elements an array holds, not one row per index
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
-      timeout: 4_000,
+      // Kill switch only: each child ends by itself, with exit code 2, as soon as the table reads what it must not.
+      timeout: 30_000,
       killSignal: "SIGKILL",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

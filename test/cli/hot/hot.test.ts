@@ -927,10 +927,12 @@ it.each([
         });
       });
     `;
-  writeFileSync(join(String(dir), "main.js"), second);
+  // One event a save. Without "r+", writeFileSync() sets the length behind the write, and that can be a load of its own.
+  const save = (text: string) =>
+    writeFileSync(join(String(dir), "main.js"), text.padEnd(second.length), { flag: "r+" });
+  save(second);
   await line("collected");
-  // writeFileSync() cuts a longer file off behind the write: a load in between would read the rest of the second text.
-  writeFileSync(join(String(dir), "main.js"), `console.log("third load"); process.exit(0);`.padEnd(second.length));
+  save(`console.log("third load"); process.exit(0);`);
   await line("third load");
   const stderr = (await runner.stderr.text()).split("\n").filter(line => line && !line.startsWith("DEBUG: "));
   expect({ stdout: stdout.split("\n"), stderr }).toEqual({

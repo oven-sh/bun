@@ -7,7 +7,11 @@
 # Each executable takes `-e <script>` (node, bun): its start is timed beside that of cmd.exe.
 #
 # It prints no command line and no environment, which can hold a secret, and changes nothing on the machine.
-param([Parameter(ValueFromRemainingArguments)] [string[]] $Programs = @())
+param(
+  # After the state, a line every ten seconds for this many seconds: what the things that are slow on a slow machine cost.
+  [int] $Watch = 0,
+  [Parameter(ValueFromRemainingArguments)] [string[]] $Programs = @()
+)
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -197,6 +201,69 @@ public static class MachineState {
     return done;
   }
 
+  // The parts of WriteCode, one at a time. A page made writable, written, and made executable again: the processors
+  // forget where the page is.
+  public static int Protect(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    IntPtr page = VirtualAlloc(IntPtr.Zero, (UIntPtr)Page, Commit, ReadWrite);
+    if (page == IntPtr.Zero) return 0;
+    uint before;
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      VirtualProtect(page, (UIntPtr)Page, ReadWrite, out before);
+      Marshal.WriteInt32(page, done);
+      VirtualProtect(page, (UIntPtr)Page, ExecuteRead, out before);
+    }
+    VirtualFree(page, UIntPtr.Zero, Release);
+    return done;
+  }
+
+  // The processors forget the instructions they hold of `bytes` of an executable page.
+  public static int FlushCode(int count, int limit, int bytes) {
+    var clock = Stopwatch.StartNew();
+    IntPtr page = VirtualAlloc(IntPtr.Zero, (UIntPtr)Page, Commit, ReadWrite);
+    if (page == IntPtr.Zero) return 0;
+    IntPtr process = GetCurrentProcess();
+    uint before;
+    Marshal.WriteInt32(page, 1);
+    VirtualProtect(page, (UIntPtr)Page, ExecuteRead, out before);
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      FlushInstructionCache(process, page, (UIntPtr)bytes);
+    }
+    VirtualFree(page, UIntPtr.Zero, Release);
+    return done;
+  }
+
+  // A megabyte of address space taken and given back, and no page of it written.
+  public static int MapAndUnmap(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      IntPtr pages = VirtualAlloc(IntPtr.Zero, (UIntPtr)Megabyte, Commit, ReadWrite);
+      if (pages == IntPtr.Zero) break;
+      VirtualFree(pages, UIntPtr.Zero, Release);
+    }
+    return done;
+  }
+
+  // Pages of one block of new memory written for the first time. The block is given back once, at the end.
+  public static int FirstWrites(int count, int limit) {
+    var clock = Stopwatch.StartNew();
+    IntPtr pages = VirtualAlloc(IntPtr.Zero, (UIntPtr)((ulong)count * Page), Commit, ReadWrite);
+    if (pages == IntPtr.Zero) return 0;
+    int done = 0;
+    for (; done < count; done++) {
+      if ((done & 0xfff) == 0 && clock.ElapsedMilliseconds > limit) break;
+      Marshal.WriteByte(pages + done * Page, 1);
+    }
+    VirtualFree(pages, UIntPtr.Zero, Release);
+    return done;
+  }
+
   // Every processor is interrupted, and the caller waits until each has answered.
   public static int InterruptProcessors(int count, int limit) {
     var clock = Stopwatch.StartNew();
@@ -262,6 +329,11 @@ Show "Speed" {
   Timed "calls into the kernel that do nothing" { [MachineState]::EnterKernel(1000000, 2000) }
   Timed "megabytes of new memory written and given back" { [MachineState]::WriteNewMemory(500, 2000) }
   Timed "pages made writable, written, made executable and flushed" { [MachineState]::WriteCode(20000, 2000) }
+  Timed "pages made writable, written and made executable" { [MachineState]::Protect(20000, 1000) }
+  Timed "flushes of the instructions of a page" { [MachineState]::FlushCode(20000, 1000, 4096) }
+  Timed "flushes of the instructions of 64 bytes" { [MachineState]::FlushCode(20000, 1000, 64) }
+  Timed "megabytes taken and given back unwritten" { [MachineState]::MapAndUnmap(20000, 1000) }
+  Timed "first writes to a page of one block" { [MachineState]::FirstWrites(65536, 1000) }
   Timed "interrupts of all processors" { [MachineState]::InterruptProcessors(20000, 2000) }
   Timed "turns of two threads that wake one another" { [MachineState]::WakeInTurn(20000, 2000) }
 
@@ -289,10 +361,10 @@ Show "Speed" {
   }
 }
 
-# What the hypervisor says of itself (91, and 159, which has its version) and the mitigations against speculation the
-# kernel runs with (196, 201), as the words NtQuerySystemInformation gives. Machines on unlike hosts differ in them.
+# What the hypervisor lets the kernel use (91) and the mitigations against speculation the kernel runs with (196, 201),
+# as the words NtQuerySystemInformation gives. Machines on unlike hosts can differ in them.
 Show "Hypervisor" {
-  foreach ($kind in 91, 159, 196, 201) {
+  foreach ($kind in 91, 196, 201) {
     # Some kinds take only the length of their own structure.
     foreach ($length in 256, 112, 16, 8, 4) {
       $information = [byte[]]::new($length)
@@ -456,6 +528,16 @@ Show "Memory" {
   "since the last start: $($memory.PageFaultsPersec) page faults, of them $($memory.DemandZeroFaultsPersec) for a " +
   "zeroed page, $($memory.TransitionFaultsPersec) for a page in transition and $($memory.CacheFaultsPersec) in the " +
   "file cache; $($memory.PagesInputPersec) pages read from the disk"
+  # The lists of pages (80): a new page comes zeroed from the first, or from the second and is zeroed by who asks.
+  $lists = [byte[]]::new(256)
+  $returned = 0
+  $status = [MachineState]::NtQuerySystemInformation(80, $lists, $lists.Length, [ref] $returned)
+  if ($status -eq 0) {
+    $megabytes = { param($at) [math]::Round([BitConverter]::ToUInt64($lists, $at) * 4096 / 1MB) }
+    "pages zeroed $(& $megabytes 0) MB, free and not zeroed $(& $megabytes 8) MB, modified $(& $megabytes 16) MB"
+  } else {
+    "the lists of pages: status 0x$($status.ToString('x8'))"
+  }
 }
 
 # Where Azure put the machine. Nothing that names the subscription or the machine is printed.
@@ -470,3 +552,32 @@ Show "Azure" {
 }
 
 "== Took $([math]::Round($elapsed.Elapsed.TotalSeconds, 1)) s"
+
+if ($Watch -gt 0) {
+  "== Every ten seconds: microseconds for a page of code written (and of that, made executable, and flushed), for a"
+  "   megabyte of new memory written, and milliseconds of CPU time of a start of cmd.exe"
+  $each = { param($cost, $turns) if ($turns) { [math]::Round($cost.Clock * 1000 / $turns, 1) } else { "?" } }
+  $cmd = Join-Path $env:SystemRoot "System32\cmd.exe"
+  $until = [datetime]::UtcNow.AddSeconds($Watch)
+  while ([datetime]::UtcNow -lt $until) {
+    $turns = @{}
+    $code = Cost { $turns.Code = [MachineState]::WriteCode(2000, 300) }
+    $protect = Cost { $turns.Protect = [MachineState]::Protect(2000, 300) }
+    $flush = Cost { $turns.Flush = [MachineState]::FlushCode(2000, 300, 4096) }
+    $memory = Cost { $turns.Memory = [MachineState]::WriteNewMemory(100, 300) }
+    $cpu = [timespan]::Zero
+    foreach ($i in 1..3) {
+      $start = [Diagnostics.ProcessStartInfo]::new($cmd)
+      $start.ArgumentList.Add("/c")
+      $start.ArgumentList.Add("exit")
+      $start.UseShellExecute = $false
+      $process = [Diagnostics.Process]::Start($start)
+      $process.WaitForExit()
+      $cpu += $process.TotalProcessorTime
+      $process.Dispose()
+    }
+    "  $([datetime]::UtcNow.ToString('HH:mm:ss')) code $(& $each $code $turns.Code) (protect $(& $each $protect $turns.Protect), " +
+    "flush $(& $each $flush $turns.Flush)) memory $(& $each $memory $turns.Memory) cmd $([math]::Round($cpu.TotalMilliseconds / 3, 1))"
+    Start-Sleep -Seconds 10
+  }
+}

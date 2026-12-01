@@ -164,8 +164,7 @@ pub(crate) struct PathWatcher {
     #[cfg(target_os = "macos")]
     pub(super) is_fifo: bool,
 
-    /// JS `FSWatcher` contexts sharing this OS watch. Each gets its own ChangeEvent
-    /// for per-handler duplicate suppression (same as `win_watcher.rs`).
+    /// JS `FSWatcher` contexts sharing this OS watch, each with the last event forwarded to it.
     handlers: ArrayHashMap<*mut c_void, ChangeEvent>,
 
     /// The inotify wds or kqueue fds: one for a file or directory, many for a recursive watch.
@@ -180,13 +179,7 @@ unsafe impl Send for PathWatcher {}
 /// What a handler holds until it detaches.
 pub(crate) struct Handle(WatcherId);
 
-/// Per-handler duplicate suppression.
-///
-/// Suppresses only exact duplicates: same path hash *and* same event type
-/// within a 1ms window. Distinct files changed in the same millisecond must
-/// each emit — node delivers both (see test/js/node/test/parallel
-/// fs-watch tests that write two files back-to-back). Kept identical to
-/// `win_watcher.rs` so POSIX and Windows agree on which bursts are coalesced.
+/// The last path event `emit` forwarded to one handler, for `should_emit`.
 ///
 /// Fields are `Cell` so `should_emit` takes `&self` — the emit paths then only
 /// ever need shared access to a `PathWatcher`.
@@ -194,23 +187,20 @@ pub(crate) struct Handle(WatcherId);
 pub(crate) struct ChangeEvent {
     hash: Cell<u64>,
     event_type: Cell<WatchEventKind>,
-    timestamp: Cell<i64>,
 }
 
 impl ChangeEvent {
-    fn should_emit(&self, hash: u64, timestamp: i64, event_type: WatchEventKind) -> bool {
-        let time_diff = timestamp - self.timestamp.get();
-        if self.timestamp.get() == 0
-            || time_diff > 1
-            || self.event_type.get() != event_type
-            || self.hash.get() != hash
+    /// False for a repeat of the last event while its batch has not started on the JS thread.
+    fn should_emit(&self, handler: *mut c_void, hash: u64, event_type: WatchEventKind) -> bool {
+        if self.hash.get() == hash
+            && self.event_type.get() == event_type
+            && FSWatcher::is_last_forwarded_unstarted(handler)
         {
-            self.timestamp.set(timestamp);
-            self.event_type.set(event_type);
-            self.hash.set(hash);
-            return true;
+            return false;
         }
-        false
+        self.hash.set(hash);
+        self.event_type.set(event_type);
+        true
     }
 }
 
@@ -222,15 +212,15 @@ impl PathWatcher {
     /// `&self`: per-handler state is `Cell`-based, so the emit paths never
     /// need an exclusive `PathWatcher` borrow.
     pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
-        let timestamp = bun_core::time::milli_timestamp();
         let h = hash(rel_path);
         for (&ctx, ev) in self.handlers.iter() {
-            if ev.should_emit(h, timestamp, event_type) {
+            if ev.should_emit(ctx, h, event_type) {
                 (FSWatcher::ON_PATH_UPDATE)(
                     Some(ctx),
                     event_type.to_event(rel_path.into()),
                     is_file,
                 );
+                FSWatcher::did_forward(ctx);
             }
         }
     }
@@ -878,6 +868,11 @@ impl Linux {
                             name
                         }
                     } else if name.is_empty() {
+                        if ev.mask & (IN::DELETE_SELF | IN::MOVE_SELF) != 0 {
+                            // The parent's wd reports a subdirectory that went away, by name.
+                            oi += 1;
+                            continue;
+                        }
                         owner_subpath
                     } else {
                         rel_path.set(owner_subpath);

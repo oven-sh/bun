@@ -89,17 +89,23 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     };
   }
 
-  const watcher = fs.watch(filename, options || {}, (eventType, filename) => {
-    if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
-      return;
-    }
-    queue.push({ __proto__: null, eventType, filename });
-    if (nextEventResolve) {
-      const resolve = nextEventResolve;
-      nextEventResolve = null;
-      resolve();
-    }
-  });
+  // The watcher folds a repeat of an event until `consumed()` says that the iterator gave it out.
+  const watcher = fs.watch(
+    filename,
+    options || {},
+    (eventType, filename) => {
+      if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
+        return;
+      }
+      queue.push({ __proto__: null, eventType, filename });
+      if (nextEventResolve) {
+        const resolve = nextEventResolve;
+        nextEventResolve = null;
+        resolve();
+      }
+    },
+    true,
+  );
 
   function onAbort() {
     watcher.close();
@@ -139,6 +145,7 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
                 removeAbortListener();
                 throw event.filename;
               }
+              if (queue.isEmpty()) watcher.consumed();
               return { value: event, done: false };
             }
             const { promise, resolve } = Promise.withResolvers<void>();

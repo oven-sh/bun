@@ -2044,6 +2044,8 @@ declare namespace $Node {
       path: PathLike,
       options: WatchOptions,
       listener: (eventType: string, filename: string | Buffer | Error | undefined) => void,
+      /** The listener only queues the events, and calls `consumed()` when its consumer took them. */
+      listenerQueues?: boolean,
     ): $Bindgen.FSWatcher;
     watchFile(
       path: PathLike,
@@ -2082,6 +2084,8 @@ declare namespace $Bindgen {
     ref(): void;
     unref(): void;
     close(): void;
+    /** For a listener that queues: its consumer took every event it was called with. */
+    consumed(): void;
   }
   interface StatWatcher {
     ref(): void;

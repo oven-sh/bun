@@ -212,7 +212,7 @@ impl Settings {
             && self.distance_symbol_bits.iter().all(|&bits| bits <= 11)
             && self.reach_past_window(0)
             && (1..=8).contains(&self.max_trees)
-            && self.min_insert <= 1 << 10
+            && self.min_insert.max(self.haste) <= 1 << 10
     }
 }
 
@@ -669,6 +669,7 @@ mod tests {
         assert!(!accepts(|it| it.sparsity = 1));
         assert!(!accepts(|it| it.position_bits = 11));
         assert!(!accepts(|it| it.max_trees = 9));
+        assert!(!accepts(|it| it.haste = i32::MAX as u32));
         assert!(!returns(|| resumed(50, 60).configure(&SETTINGS)));
     }
 

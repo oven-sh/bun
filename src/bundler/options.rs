@@ -55,6 +55,39 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
     }
 }
 
+/// What `alias` has for an entry point. esbuild's rule: an entry point that names a file is that file.
+pub fn alias_match_of_entry_point<'m, 'e>(
+    alias: &'m bun_options_types::AliasMap,
+    files: Option<&crate::bundle_v2::FileMap>,
+    entry_point: &'e [u8],
+) -> Option<bun_options_types::AliasMatch<'m, 'e>> {
+    let found = alias.find(entry_point)?;
+    if files.is_some_and(|files| files.contains(entry_point)) {
+        return None;
+    }
+    let on_disk = bun_paths::Path::resolve(&[Fs::FileSystem::get().top_level_dir(), entry_point]);
+    let kind = bun_sys::exists_at_type(bun_sys::Fd::cwd(), &on_disk);
+    (!matches!(kind, Ok(bun_sys::ExistsAtType::File))).then_some(found)
+}
+
+/// The entry points that `default_root_dir` reads: the root of an aliased one is where its substitution is.
+pub fn entry_points_after_alias<'e>(
+    alias: Option<&bun_options_types::AliasMap>,
+    files: Option<&crate::bundle_v2::FileMap>,
+    entry_points: &'e [Box<[u8]>],
+) -> Cow<'e, [Box<[u8]>]> {
+    let Some(alias) = alias else {
+        return Cow::Borrowed(entry_points);
+    };
+    let mut aliased = Cow::Borrowed(entry_points);
+    for (index, entry_point) in entry_points.iter().enumerate() {
+        if let Some(found) = alias_match_of_entry_point(alias, files, entry_point) {
+            aliased.to_mut()[index] = [found.substitution, found.tail].concat().into();
+        }
+    }
+    aliased
+}
+
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
 fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));

@@ -2875,20 +2875,10 @@ pub mod bv2_impl {
             Ok(())
         }
 
-        /// esbuild's rule: an entry point that names a file is that file, and `alias` applies to any other one.
         fn aliased_entry_point(&self, entry_point: &[u8]) -> Option<&'a [u8]> {
-            let found = self.transpiler.options.alias?.find(entry_point)?;
-            if self
-                .file_map
-                .is_some_and(|files| files.contains(entry_point))
-            {
-                return None;
-            }
-            let top_level_dir = Fs::FileSystem::get().top_level_dir();
-            match is_file(&bun_paths::Path::resolve(&[top_level_dir, entry_point])) {
-                true => None,
-                false => Some(aliased_specifier(found, self.arena())),
-            }
+            let alias = self.transpiler.options.alias?;
+            let found = options::alias_match_of_entry_point(alias, self.file_map, entry_point)?;
+            Some(aliased_specifier(found, self.arena()))
         }
 
         /// What `alias` has for the record of an import. A record that a pass has resolved has another path.

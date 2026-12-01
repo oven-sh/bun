@@ -1407,6 +1407,7 @@ pub(crate) mod js_bundler {
             // `compile.aot`, which is read further down, derives the root from the expanded entry points.
             let mut is_root_written = false;
             let mut derived_root_error: Option<String> = None;
+            let root_entry_points;
             'root: {
                 let path: Utf8Bytes = 'brk: {
                     if let Some(slice) = config.get_optional_slice(global_this, b"root")? {
@@ -1430,9 +1431,14 @@ pub(crate) mod js_bundler {
                         }
                     }
 
-                    break 'brk Utf8Bytes::Borrowed(match entry_points {
+                    root_entry_points = options::entry_points_after_alias(
+                        this.alias.as_ref(),
+                        Some(&this.files),
+                        entry_points,
+                    );
+                    break 'brk Utf8Bytes::Borrowed(match &*root_entry_points {
                         [dir] if is_own_root_dir(dir) => bun_paths::without_trailing_sep(dir),
-                        _ => options::default_root_dir(entry_points),
+                        entry_points => options::default_root_dir(entry_points),
                     });
                 };
 

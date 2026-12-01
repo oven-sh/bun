@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, forEachLine, tempDir } from "harness";
 import { join } from "node:path";
 import { itBundled, type BundlerTestInput } from "./expectBundled";
 
@@ -454,6 +454,34 @@ describe.concurrent("bundler", () => {
     run: { file: "/out.js", stdout: "aliased entry point" },
   });
 
+  // The default root is the directory of the substitution, as for an entry point written as "./shims/main".
+  itAliased("EntryPointWithSubpath", {
+    files: {
+      "/shims/main.js": `console.log("aliased subpath");`,
+    },
+    entryPoints: [],
+    entryPointsRaw: ["@app/main"],
+    alias: { "@app": "./shims" },
+    outdir: "/out",
+    run: { file: "/out/main.js", stdout: "aliased subpath" },
+  });
+
+  itAliased("EntryPointWithSubpathAmongOthers", {
+    files: {
+      "/shims/main.js": `console.log("aliased subpath");`,
+      "/src/other.js": `console.log("other");`,
+    },
+    entryPoints: ["/src/other.js"],
+    entryPointsRaw: ["@app/main"],
+    alias: { "@app": "./shims" },
+    outdir: "/out",
+    outputPaths: ["/out/shims/main.js", "/out/src/other.js"],
+    run: [
+      { file: "/out/shims/main.js", stdout: "aliased subpath" },
+      { file: "/out/src/other.js", stdout: "other" },
+    ],
+  });
+
   // esbuild's rule: an entry point that names a file is that file.
   itAliased("EntryPointThatIsFile", {
     files: {
@@ -877,6 +905,53 @@ describe("bun build --alias", () => {
       `note: "alias" replaced "pkg" with "./missing.js". An alias resolves from the current working directory`,
     );
     expect(exitCode).toBe(1);
+  });
+
+  // With `--watch`, a lookup that fails reads the directory again. The macro creates the file after the resolver has
+  // listed the working directory, and a rebuild does not show this: it is a new process, with an empty cache.
+  test.concurrent("--watch finds the file of an alias that is created during the build", async () => {
+    using dir = tempDir("alias-watch", {
+      "src/entry.js": `
+        import { createShim } from "./create-shim.js" with { type: "macro" };
+        import shim from "heavy";
+        console.log(createShim(), shim);
+      `,
+      "src/create-shim.js": `
+        import { existsSync, writeFileSync } from "node:fs";
+        export function createShim() {
+          if (!existsSync("shim.js")) writeFileSync("shim.js", 'export default "CREATED DURING THE BUILD";');
+          return "macro ran";
+        }
+      `,
+    });
+    const cwd = String(dir);
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "build",
+        "--watch",
+        "--no-clear-screen",
+        "./src/entry.js",
+        "--alias=heavy=./shim.js",
+        "--outdir=dist",
+      ],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const streams = [forEachLine(proc.stdout), forEachLine(proc.stderr)];
+    const reads = streams.map(stream => stream.next());
+    let result: string | undefined;
+    while (result === undefined) {
+      const { index, line } = await Promise.race(reads.map(async (read, index) => ({ index, line: await read })));
+      if (line.done) throw new Error("the build ended");
+      reads[index] = streams[index].next();
+      if (/Could not resolve|Bundled/.test(line.value)) result = line.value;
+    }
+
+    expect(result).toContain("Bundled");
+    expect(await Bun.file(join(cwd, "dist/entry.js")).text()).toContain("CREATED DURING THE BUILD");
   });
 
   test.concurrent("a failed entry point names both paths and the directory", async () => {

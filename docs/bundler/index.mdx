@@ -964,7 +964,7 @@ An alias applies to every file of the bundle, and so to the imports of a depende
 
 Two kinds of path name a file first:
 
-- An entry point that names a file is that file. Any other entry point is matched against `alias` like an import.
+- An entry point that names a file is that file. Any other entry point is matched against `alias` like an import, and the build is the same as for the new path: `@app/main` with `"@app": "./src"` builds like `./src/main`.
 - In an HTML file, `<img src="assets/logo.png">` is the file beside the page if that file exists. If it does not exist, `assets` is matched against `alias`.
 
 `alias` changes what `Bun.build` and `bun build` bundle, and nothing else:

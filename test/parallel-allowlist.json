@@ -1964,6 +1964,7 @@
     "aot/a-file-kept-above-a-mocked-data-file-is-named.test.ts",
     "aot/an-import-by-name-waits-for-a-pending-factory.test.ts",
     "aot/the-actual-file-after-a-mock-over-a-hooks-mock.test.ts",
-    "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts"
+    "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts",
+    "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts"
   ]
 }

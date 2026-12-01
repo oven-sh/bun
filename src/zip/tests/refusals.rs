@@ -129,7 +129,7 @@ fn writing() {
         (1000, None),
         (1, None),
     ] {
-        let long = "-".repeat(len);
+        let (long, in_front) = ("-".repeat(len), archive64(&[], b""));
         for size in [0, 4 * GIB] {
             refuse_each_allocation(|| {
                 let (mut header, mut local, mut descriptor) = (Vec::new(), Vec::new(), Vec::new());
@@ -148,7 +148,7 @@ fn writing() {
                 member.write_local_header(&mut local)?;
                 member.write_descriptor(&mut descriptor)?;
                 directory.add(&member, size)?;
-                directory.finish(size, b"", comment).map(<[u8]>::len)
+                (directory.finish(size, &in_front, comment)).map(<[u8]>::len)
             });
         }
     }

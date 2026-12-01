@@ -2,7 +2,7 @@
 
 use bun_core::{S, strings};
 
-use crate::end::{Candidate, TAIL_LEN};
+use crate::end::{self, Candidate, TAIL_LEN};
 use crate::format::{
     CentralRecord, DOS_DIRECTORY, Descriptor, Descriptor64, End64Record, EndRecord, LocalRecord,
     Locator, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, method, narrow, needs_zip64, version,
@@ -202,6 +202,8 @@ pub struct Directory {
     bytes: Vec<u8>,
     /// Without what `finish()` added.
     len: usize,
+    /// What `finish()` put in front.
+    padding: usize,
     count: u64,
 }
 
@@ -238,7 +240,7 @@ impl Directory {
             ..record
         };
         let len = CentralRecord::LEN + name.len() + extra.len() + comment.len();
-        self.bytes.truncate(self.len);
+        self.reopen();
         self.bytes.try_reserve(len)?;
         record.write(&mut self.bytes)?;
         for part in [name, &extra, comment] {
@@ -259,20 +261,62 @@ impl Directory {
     pub fn finish(
         &mut self,
         offset: u64,
-        in_front: &[u8],
+        mut in_front: &[u8],
         comment: &[u8],
     ) -> Result<&[u8], Problem> {
+        // Contents can add up to the end of another archive, and so can an offset. Nobody looks so far back.
+        for padding in [0, TAIL_LEN, 2 * TAIL_LEN] {
+            self.reopen();
+            match self.write_end(offset + padding as u64, in_front, comment) {
+                Err(Problem::AmbiguousEnd) => in_front = b"",
+                Err(problem) => return Err(problem),
+                Ok(()) => {
+                    self.bytes.try_reserve(padding)?;
+                    self.bytes.extend(core::iter::repeat_n(0, padding));
+                    self.bytes.rotate_right(padding);
+                    self.padding = padding;
+                    return Ok(&self.bytes);
+                }
+            }
+        }
+        Err(Problem::AmbiguousEnd)
+    }
+
+    fn reopen(&mut self) {
+        self.bytes.truncate(self.padding + self.len);
+        self.bytes.drain(..core::mem::take(&mut self.padding));
+    }
+
+    fn write_end(&mut self, offset: u64, in_front: &[u8], comment: &[u8]) -> Result<(), Problem> {
         let (bytes, len, count) = (&mut self.bytes, self.len as u64, self.count);
-        bytes.truncate(self.len);
+        let comment_len = Self::check_comment(comment)?;
+        let record = |count, directory_len, directory_offset| EndRecord {
+            disk: 0,
+            directory_disk: 0,
+            count_on_disk: count,
+            count,
+            directory_len,
+            directory_offset,
+            comment_len,
+        };
+        record(count as u16, len as u32, offset as u32).write(bytes)?;
+
         // Readers search in all sorts of ways, and find the real ones first. An archive in an entry has an `EndRecord` too.
-        let searched = bytes.split_at(bytes.len().saturating_sub(TAIL_LEN)).1;
-        let of_zip64 = [End64Record::SIGNATURE, Locator::SIGNATURE];
+        let search_start = self.len.saturating_sub(TAIL_LEN);
+        let (searched, classic) =
+            (bytes.split_at(search_start).1).split_at(self.len - search_start);
+        let numbers = classic.split_at(EndRecord::SIGNATURE.len()).1;
+        let lookbehind = offset.min((TAIL_LEN - searched.len()) as u64) as usize;
+        let in_front = (in_front.split_at(in_front.len().saturating_sub(lookbehind))).1;
+        let has =
+            |signature, parts: &[&[u8]]| parts.iter().any(|it| strings::contains(it, signature));
         let has_zip64 = count >= SEE_ZIP64_16.into()
             || needs_zip64(len.max(offset))
-            || strings::contains(searched, EndRecord::SIGNATURE)
-            || (of_zip64.into_iter())
-                .any(|it| strings::contains(searched, it) || strings::contains(in_front, it));
+            || has(EndRecord::SIGNATURE, &[searched, numbers])
+            || has(End64Record::SIGNATURE, &[searched, in_front])
+            || has(Locator::SIGNATURE, &[searched, numbers, in_front]);
         if has_zip64 {
+            bytes.truncate(self.len);
             End64Record {
                 rest_len: (End64Record::LEN - End64Record::START_LEN) as u64,
                 made_by: made_on_unix(version::ZIP64),
@@ -291,34 +335,31 @@ impl Directory {
                 disks: 1,
             }
             .write(bytes)?;
+            // Some only look for the other record if they have to.
+            record(SEE_ZIP64_16, SEE_ZIP64_32, SEE_ZIP64_32).write(bytes)?;
         }
-
-        // Some only look for the other record if they have to.
-        let (short_count, short_len, short_offset) = match has_zip64 {
-            true => (SEE_ZIP64_16, SEE_ZIP64_32, SEE_ZIP64_32),
-            false => (count as u16, len as u32, offset as u32),
-        };
-        let end_at = bytes.len();
-        EndRecord {
-            disk: 0,
-            directory_disk: 0,
-            count_on_disk: short_count,
-            count: short_count,
-            directory_len: short_len,
-            directory_offset: short_offset,
-            comment_len: Self::check_comment(comment)?,
-        }
-        .write(bytes)?;
+        let behind = bytes.len() - EndRecord::LEN + EndRecord::SIGNATURE.len();
         append(bytes, comment)?;
 
-        let behind = end_at + EndRecord::SIGNATURE.len();
         let size = offset + bytes.len() as u64;
         let mut candidates = Candidate::all_in(bytes.split_at(behind).1, offset + behind as u64);
-        match candidates.any(|it| it.leads_somewhere(size) && !it.may_be_text(size))
-            || strings::contains(comment, Locator::SIGNATURE)
+        if candidates.any(|it| it.leads_somewhere(size))
+            || strings::contains(bytes.split_at(behind).1, Locator::SIGNATURE)
         {
-            true => Err(Problem::EndInComment),
-            false => Ok(bytes),
+            return Err(Problem::EndInComment);
         }
+
+        if has_zip64 || strings::contains(in_front, EndRecord::SIGNATURE) {
+            let (rest, mut known) = (bytes.split_at(search_start).1, Vec::new());
+            known.try_reserve_exact(in_front.len() + rest.len())?;
+            known.extend_from_slice(in_front);
+            known.extend_from_slice(rest);
+            end::check(size - known.len() as u64, &known)?;
+        }
+        Ok(())
+    }
+
+    pub fn memory_cost(&self) -> usize {
+        self.bytes.capacity()
     }
 }

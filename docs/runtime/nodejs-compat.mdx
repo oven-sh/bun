@@ -103,7 +103,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:zlib`](https://nodejs.org/api/zlib.html)
 
-🟢 Fully implemented. 98% of Node.js's test suite passes. The experimental ZIP API (`ZipFile`, `ZipBuffer`, `ZipEntry`, `createZipArchive()` and `zipFiles()`) also reads Deflate64. It throws `ERR_ZIP_INVALID_ARCHIVE` for an entry with more than one name and for an archive with more than one central directory, and it writes Zip64 fields only where they are needed.
+🟢 Fully implemented. 98% of Node.js's test suite passes. The experimental ZIP API (`ZipFile`, `ZipBuffer`, `ZipEntry`, `createZipArchive()` and `zipFiles()`) also reads Deflate64. It throws `ERR_ZIP_INVALID_ARCHIVE` for an entry with more than one name and for an archive with more than one central directory. It writes Zip64 fields only for large entries and archives, and when the last entries have Zip64 records in them. If the last entries end like another archive, it puts 68 KiB of zeros behind them. If a name or a comment does, it throws. It does not see what is in front of `baseOffset`.
 
 ### [`node:async_hooks`](https://nodejs.org/api/async_hooks.html)
 

@@ -10,6 +10,7 @@ import { buffer as collect } from "node:stream/consumers";
 import { runInNewContext } from "node:vm";
 import * as zlib from "node:zlib";
 import {
+  archiveAt,
   build,
   contentsOf,
   counting,
@@ -21,6 +22,7 @@ import {
   treeModified,
   u16,
   u32,
+  u64,
   type Raw,
 } from "../../bun/archive-zip/zip";
 
@@ -37,6 +39,11 @@ const archiveOf = (...entries: unknown[]) => Buffer.concat([...createZipArchiveS
 async function* pieces(data: Buffer, length: number) {
   for (let at = 0; at < data.length; at += length) yield data.subarray(at, at + length);
 }
+const stored = { method: "store", modified: new Date(1e12) };
+const ambiguous = code("ERR_ZIP_INVALID_ARCHIVE", "invalid ZIP archive: ambiguous end of central directory records");
+/** An end record whose comment is as long as the records of a Zip64 archive. */
+const upToTheEnd = Buffer.concat([build([]).subarray(0, -2), u16(56 + 20 + 22)]).toString();
+const directoryOf = (bytes: Buffer) => bytes.readUInt32LE(bytes.lastIndexOf("PK\x05\x06") + 16);
 // Mounting needs a private user and mount namespace. Skipped where those are turned off, as in most containers.
 const canMount =
   isLinux &&
@@ -460,6 +467,15 @@ describe.concurrent("a streamed entry", () => {
 });
 
 describe.concurrent("writing", () => {
+  const endInComment = code(
+    "ERR_ZIP_INVALID_ARCHIVE",
+    "invalid ZIP archive: the archive comment must not contain an end of central directory record",
+  );
+  const filled = (archive: any, entries: unknown[]) => {
+    for (const entry of entries) archive.addEntry(entry);
+    return archive;
+  };
+
   test.each([undefined, null, "a", {}, Object.create(ZipEntry.prototype)])("%p is not an entry", async value => {
     expect(() => archiveOf(value)).toThrow(code("ERR_INVALID_ARG_TYPE"));
     expect(await rejection(collect(createZipArchive([value])))).toEqual(code("ERR_INVALID_ARG_TYPE"));
@@ -468,12 +484,8 @@ describe.concurrent("writing", () => {
 
   test("a comment that would pass for the end of the archive", () => {
     const entry = ZipEntry.createSync("a", text);
-    expect(() => [...createZipArchiveSync([entry], build([]).toString("latin1"))]).toThrow(
-      code(
-        "ERR_ZIP_INVALID_ARCHIVE",
-        "invalid ZIP archive: the archive comment must not contain an end of central directory record",
-      ),
-    );
+    expect(() => [...createZipArchiveSync([entry], build([]).toString("latin1"))]).toThrow(endInComment);
+    expect(() => [...createZipArchiveSync([entry], "\x06\x07" + Buffer.alloc(0x4b50 - 2, "c"))]).toThrow(endInComment);
     const harmless = "PK\x05\x06 followed by what is no record";
     expect(new ZipBuffer(Buffer.concat([...createZipArchiveSync([entry], harmless)])).comment).toBe(harmless);
   });
@@ -483,16 +495,140 @@ describe.concurrent("writing", () => {
     expect([...new ZipBuffer(archiveOf(ZipEntry.createSync(name, text))).keys()]).toEqual([name]);
   });
 
+  describe.each<[string, (entries: any[]) => Buffer | Promise<Buffer>]>([
+    ["createZipArchive()", entries => collect(createZipArchive(entries))],
+    ["createZipArchiveSync()", entries => archiveOf(...entries)],
+    ["toBuffer()", entries => filled(new ZipBuffer(build([])), entries).toBuffer()],
+    ["toBufferSync()", entries => filled(new ZipBuffer(build([])), entries).toBufferSync()],
+    [
+      "addEntry()",
+      async entries => {
+        using dir = tempDir("zlib-zip-end", { "in.zip": build([]) });
+        await using archive = await ZipFile.open(join(String(dir), "in.zip"), { writable: true });
+        for (const entry of entries) await archive.addEntry(entry);
+        return fs.readFileSync(join(String(dir), "in.zip"));
+      },
+    ],
+    [
+      "addEntrySync()",
+      entries => {
+        using dir = tempDir("zlib-zip-end", { "in.zip": build([]) });
+        using archive = ZipFile.openSync(join(String(dir), "in.zip"), { writable: true });
+        for (const entry of entries) archive.addEntrySync(entry);
+        return fs.readFileSync(join(String(dir), "in.zip"));
+      },
+    ],
+  ])("%s", (_, write) => {
+    const entryOf = (data: Buffer, i = 0) => ZipEntry.createSync("abcdef"[i], data, stored);
+
+    test("contents that could be taken for Zip64 records", async () => {
+      const endOf = async (...all: Buffer[]) => {
+        const bytes = await write(all.map(entryOf));
+        expect([...new ZipBuffer(bytes).values()].map(entry => entry.size)).toEqual(all.map(data => data.length));
+        return bytes.readUInt32LE(bytes.length - 6) === 0xffffffff ? "zip64" : "classic";
+      };
+      const start = (await write([entryOf(Buffer.of(1))])).indexOf("PK\x01\x02") - 1;
+      const records = Buffer.concat([u32(0x06064b50), u32(0x07064b50), u32(0), u64(start), u32(1)]);
+      const [near, far] = [Buffer.alloc(60_000), Buffer.alloc(70_000)];
+      expect(await endOf(records)).toBe("zip64");
+      expect(await endOf(records, near)).toBe("zip64");
+      expect(await endOf(Buffer.concat([far, records]))).toBe("zip64");
+      expect(await endOf(far, far, far, records, near)).toBe("zip64");
+      expect(await endOf(records, far)).toBe("classic");
+      expect(await endOf(records, near, near)).toBe("classic");
+      expect(await endOf(Buffer.concat([records, far]))).toBe("classic");
+      expect(await endOf(build([{ name: "inner" }]))).toBe("classic");
+    });
+
+    test("contents that are the end of another archive", async () => {
+      const start = (await write([entryOf(Buffer.of(1))])).indexOf("PK\x01\x02") - 1;
+      const longDirectory = Buffer.concat([u32(0x02014b50), Buffer.alloc(200_000), build([])]);
+      longDirectory.writeUInt32LE(200_004, longDirectory.length - 10);
+      longDirectory.writeUInt32LE(start, longDirectory.length - 6);
+      const longRecord = [u32(0x06064b50), u64(80_000), Buffer.alloc(80_000)];
+      const locator = [u32(0x07064b50), u32(0), u64(start), u32(1)];
+      for (const data of [archiveAt(start), longDirectory, Buffer.concat([...longRecord, ...locator, build([])])]) {
+        const bytes = await write([entryOf(data)]);
+        expect(new ZipBuffer(bytes).get("a").contentSync().equals(data)).toBe(true);
+        expect(directoryOf(bytes) - start - data.length).toBe(69_729);
+      }
+    });
+
+    test("a comment of an entry that is the end of another archive", async () => {
+      const entry = ZipEntry.createSync("a", text, { comment: upToTheEnd });
+      expect(await rejection((async () => write([entry]))())).toEqual(ambiguous);
+    });
+  });
+
+  test("a signature that comes in two pieces", async () => {
+    const data = Buffer.concat([Buffer.alloc(89_998), u32(0x07064b50), Buffer.alloc(60_000)]);
+    const bytes = await collect(createZipArchive([ZipEntry.createStream("a", pieces(data, 1000), stored)]));
+    expect(bytes.readUInt32LE(bytes.length - 6)).toBe(0xffffffff);
+  });
+
+  test.each([
+    ["a long archive", 1500, `long.next(), long.next();`],
+    ["createZipArchiveSync() that is dropped", 1500, `const it = createZipArchiveSync([large]); it.next(), it.next();`],
+    ["createZipArchiveSync() that fails", 50, `try { [...keep(createZipArchiveSync(failing))]; } catch {}`],
+    ["createZipArchive() that fails", 50, `await keep(createZipArchive(failing)).toArray().catch(() => {});`],
+  ])("%s does not hold on to memory", async (_, count, step) => {
+    const script = `
+      const { ZipEntry, createZipArchive, createZipArchiveSync } = require("node:zlib");
+      const large = ZipEntry.createSync("a", Buffer.alloc(69_000), { method: "store" });
+      const commented = ZipEntry.createSync("a", Buffer.alloc(0), { comment: Buffer.alloc(65_000, "c").toString() });
+      const long = createZipArchiveSync(Array(${count} + 5).fill(large));
+      const [failing, kept] = [[...Array(30).fill(commented), null], []];
+      const keep = archive => (kept.push(archive), archive);
+      let before;
+      for (let i = -5; i < ${count}; i++) {
+        if (i === 0) before = process.memoryUsage.rss();
+        ${step}
+      }
+      console.log(process.memoryUsage.rss() - before < ${isASAN || isDebug ? 60 : 50} * 2 ** 20);`;
+    const ASAN_OPTIONS = [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=0"].filter(Boolean).join(":");
+    expect(await run(script, { env: { ASAN_OPTIONS } })).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  test("the end of another archive counts from where the file starts", () => {
+    const start = archiveOf(ZipEntry.createSync("a", Buffer.of(1), stored)).indexOf("PK\x01\x02") - 1;
+    const archive = filled(new ZipBuffer(build([])), [ZipEntry.createSync("a", archiveAt(start + 100), stored)]);
+    const [alone, behind] = [archive.toBufferSync(), archive.toBufferSync({ baseOffset: 100 })];
+    expect(behind.length - alone.length).toBe(69_729);
+    expect([...new ZipBuffer(Buffer.concat([Buffer.alloc(100), behind])).keys()]).toEqual(["a"]);
+  });
+
+  test("numbers that spell a signature", () => {
+    for (const baseOffset of [0x06054b50, 0x07064b50]) {
+      const options = { comment: "long enough for the rest of a record", baseOffset };
+      expect(Buffer.concat([...createZipArchiveSync([], options)]).toString()).toEndWith(options.comment);
+    }
+  });
+
+  test("a signature that the directory puts out of reach", () => {
+    const entry = ZipEntry.createSync("a", u32(0x07064b50), {
+      ...stored,
+      comment: Buffer.alloc(40_000, "c").toString(),
+    });
+    const ends = [archiveOf(entry), archiveOf(entry, entry)].map(bytes => bytes.readUInt16LE(bytes.length - 12));
+    expect(ends).toEqual([0xffff, 2]);
+  });
+
   // NTFS would write out all that is in front of it.
   test.skipIf(isWindows)("a comment with the signature of the end, far into a file", () => {
     using dir = tempDir("zlib-zip-far", {});
-    const options = { comment: "PK\x05\x06 followed by what is no record", baseOffset: 3e9 };
-    const bytes = Buffer.concat([...createZipArchiveSync([ZipEntry.createSync("a", text)], options)]);
-    const fd = fs.openSync(join(String(dir), "far.zip"), "w");
-    fs.writeSync(fd, bytes, 0, bytes.length, options.baseOffset);
+    const [comment, baseOffset] = ["PK\x05\x06 followed by what is no record", 3e9];
+    const write = (comment: string) =>
+      Buffer.concat([...createZipArchiveSync([ZipEntry.createSync("a", text)], { comment, baseOffset })]);
+    const bytes = write(comment.toLowerCase());
+    bytes.write(comment, bytes.length - comment.length);
+    const path = join(String(dir), "far.zip");
+    const fd = fs.openSync(path, "w");
+    fs.writeSync(fd, bytes, 0, bytes.length, baseOffset);
     fs.closeSync(fd);
-    using archive = ZipFile.openSync(join(String(dir), "far.zip"));
-    expect([archive.comment, archive.getSync("a").contentSync().equals(text)]).toEqual([options.comment, true]);
+    using archive = ZipFile.openSync(path);
+    expect([archive.comment, archive.getSync("a").contentSync().equals(text)]).toEqual([comment, true]);
+    expect(() => write(comment)).toThrow(endInComment);
+    expect(() => ZipFile.openSync(path, { writable: true })).toThrow(endInComment);
   });
 
   test("entries around the length from which on they are not gathered", async () => {
@@ -808,6 +944,76 @@ describe.concurrent("a writable ZipFile", () => {
     expect(Object.keys(onDisk(join(String(dir), "in.zip")))).toEqual(["a", "b", "whole"]);
   });
 
+  test.each([
+    ["delete", false],
+    ["deleteSync", false],
+    ["delete", true],
+    ["deleteSync", true],
+  ])("%s() keeps the end of another archive out of reach (opened again: %p)", async (method, isOpenedAgain) => {
+    using dir = tempDir("zlib-zip-another", { "in.zip": original });
+    const path = join(String(dir), "in.zip");
+    await using archive = await ZipFile.open(path, { writable: true });
+    archive.addSync("long", Buffer.alloc(0), { comment: Buffer.alloc(60_000, "c").toString() });
+    const headerLength = directoryOf(archiveOf(ZipEntry.createSync("c", Buffer.alloc(0), stored)));
+    const start = directoryOf(fs.readFileSync(path)) + headerLength;
+    archive.addSync("c", Buffer.concat([archiveAt(start), Buffer.alloc(20_000)]), stored);
+    const before = directoryOf(fs.readFileSync(path));
+    await using again = await ZipFile[method === "delete" ? "open" : "openSync"](path, { writable: true });
+    const used = isOpenedAgain ? again : archive;
+    expect(await used[method]("long")).toBe(true);
+    expect(directoryOf(fs.readFileSync(path)) - before).toBe(69_729);
+    expect([...new ZipBuffer(fs.readFileSync(path)).keys()]).toEqual(["a", "b", "c"]);
+    used.addSync("d", Buffer.alloc(70_000), stored);
+    expect(directoryOf(fs.readFileSync(path)) - before).toBe(headerLength + 70_000);
+  });
+
+  test("does not become something that cannot be opened", async () => {
+    const original = build([{ name: "a" }, { name: "b" }]);
+    using dir = tempDir("zlib-zip-another", { "in.zip": original });
+    const path = join(String(dir), "in.zip");
+    using archive = ZipFile.openSync(path, { writable: true });
+    expect(() => archive.addSync("c", text, { comment: upToTheEnd })).toThrow(ambiguous);
+    expect(fs.readFileSync(path)).toEqual(original);
+    expect(await rejection(archive.add("c", text, { comment: upToTheEnd }))).toEqual(ambiguous);
+    expect(fs.readFileSync(path)).toEqual(original);
+
+    archive.addSync("last", text);
+    archive.addSync("b", text, { comment: upToTheEnd });
+    fs.appendFileSync(path, "behind");
+    const before = fs.readFileSync(path);
+    expect(() => archive.deleteSync("last")).toThrow(ambiguous);
+    expect(await rejection(archive.delete("last"))).toEqual(ambiguous);
+    expect([fs.readFileSync(path).equals(before), [...archive.keys()]]).toEqual([true, ["a", "b", "last"]]);
+  });
+
+  test("needs an end that it can write again", async () => {
+    using dir = tempDir("zlib-zip-again", { "in.zip": build([{ name: "a", comment: upToTheEnd }]) });
+    const path = join(String(dir), "in.zip");
+    expect(() => ZipFile.openSync(path, { writable: true })).toThrow(ambiguous);
+    expect(await rejection(ZipFile.open(path, { writable: true }))).toEqual(ambiguous);
+    using archive = ZipFile.openSync(path);
+    expect([...archive.keys()]).toEqual(["a"]);
+    expect(() => archive.compactSync()).toThrow(ambiguous);
+    expect(await rejection(collect(archive.compact()))).toEqual(ambiguous);
+  });
+
+  test.each(["add", "addSync"])("is put back if %s() cannot read what it has written", async add => {
+    using dir = tempDir("zlib-zip-unreadable", { "in.zip": original });
+    const script = `
+      const fs = require("node:fs");
+      const { ZipFile } = require("node:zlib");
+      const before = fs.readFileSync("in.zip");
+      const fd = fs.openSync("in.zip");
+      fs.closeSync(fd);
+      const archive = ZipFile.openSync("in.zip", { writable: true });
+      fs.closeSync(fd);
+      console.log(fs.openSync("in.zip", fs.constants.O_WRONLY) === fd);
+      const error = await (async () => archive.${add}("c", Buffer.from("new")))().catch(error => error);
+      console.log(error.syscall, fs.readFileSync("in.zip").equals(before));
+      await archive.close();`;
+    expect(await run(script, { cwd: String(dir) })).toEqual({ stdout: "true\nread true\n", stderr: "", exitCode: 0 });
+  });
+
   test("needs a directory that it can write again", async () => {
     const bytes = build([{ name: "a", method: 8, size: 0xffffffff, extra: field(0x7777, Buffer.alloc(0xffff - 4)) }]);
     using dir = tempDir("zlib-zip-again", { "in.zip": bytes });
@@ -919,7 +1125,7 @@ test.concurrent.skipIf(!canMount)("a file that is longer than a number can tell"
       break;
     }
     console.log(await ZipFile.open("tmpfs/huge").catch(error => error.message));`;
-  const mount = 'mount -t tmpfs tmpfs tmpfs && truncate -s 8P tmpfs/huge && exec "$0" "$@"';
+  const mount = `mount -t tmpfs tmpfs tmpfs && truncate -s ${2 ** 53} tmpfs/huge && exec "$0" "$@"`;
   expect(await run(script, { cwd: String(dir), through: ["unshare", "-Urm", "/bin/sh", "-c", mount] })).toEqual({
     stdout: "true\ninvalid ZIP archive: 64-bit field exceeds the safe integer range\n",
     stderr: "",

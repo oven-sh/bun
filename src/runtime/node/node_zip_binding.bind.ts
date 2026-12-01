@@ -93,13 +93,17 @@ export const ZipIndex = b.class({
 /** The central directory in the making, and small members that have not been taken. */
 export const ZipWriter = b.class({
   rustPath: "crate::node::node_zip_binding::ZipWriter",
+  estimatedSize: true,
   proto: {
     add: { args: { member: ZipMember, localOffset: offset }, ...now },
     keep: { args: { member: ZipMember }, ...now },
     /** How long the copy is. */
     addCopy: { args: { member: ZipMember, bytes, localOffset: offset }, returns: b.usize, ...now },
-    take: buffer,
+    take: { passThis: true, ...buffer },
+    /** For what gets in front of the directory in another way. */
+    pass: { args: { bytes }, passThis: true, ...now },
     finish: { args: { offset, comment: bytes }, ...buffer },
+    close: {},
   },
 });
 

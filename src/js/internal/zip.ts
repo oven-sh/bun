@@ -78,6 +78,8 @@ const kReadLength = 1024 * 1024;
 const kInlineLength = 8 * 1024;
 /** Smaller members are gathered to chunks of this length. */
 const kChunkLength = 64 * 1024;
+/** No less than `Directory::LOOKBEHIND`. */
+const kLookbehind = 70 * 1024;
 const kPartsAhead = 8;
 const kFilesAhead = 16;
 const kMaxNeedlessEntries = 16;
@@ -184,6 +186,16 @@ function readFullySync(handle: Handle, position: number, length: number) {
     if (read === 0) throw $ERR_ZIP_INVALID_ARCHIVE("unexpected end of file");
   }
   return buffer;
+}
+
+function readInFront(handle: Handle, position: number) {
+  const length = MathMin(position, kLookbehind);
+  return readFully(handle, position - length, length);
+}
+
+function readInFrontSync(handle: Handle, position: number) {
+  const length = MathMin(position, kLookbehind);
+  return readFullySync(handle, position - length, length);
 }
 
 // As in Node, it is the `write` and the `writeSync` that node:fs exports at the time that write.
@@ -749,11 +761,11 @@ class Queue {
 }
 
 async function* generateArchive(queue: Queue, options: ArchiveOptions | undefined) {
+  const writer = createWriter();
   let isComplete = false;
   try {
     const { comment, baseOffset } = normalizeArchiveOptions(options);
     const bytesOfComment = commentBytes(comment);
-    const writer = createWriter();
     let position = baseOffset;
     let taken = position;
     while (true) {
@@ -773,6 +785,7 @@ async function* generateArchive(queue: Queue, options: ArchiveOptions | undefine
         const written: Written = {};
         for await (const chunk of serialize(entry, written)) {
           position += chunk.length;
+          writer.pass(chunk);
           yield chunk;
         }
         writer.add(written.member!, start);
@@ -783,6 +796,7 @@ async function* generateArchive(queue: Queue, options: ArchiveOptions | undefine
     isComplete = true;
     yield writer.finish(position, bytesOfComment);
   } finally {
+    writer.close();
     if (!isComplete) await queue.dispose();
   }
 }
@@ -811,11 +825,11 @@ function createZipArchive(entries: Entries, options?: ArchiveOptions) {
 }
 
 function* generateArchiveSync(queue: Queue, options: ArchiveOptions | undefined) {
+  const writer = createWriter();
   let isComplete = false;
   try {
     const { comment, baseOffset } = normalizeArchiveOptions(options);
     const bytesOfComment = commentBytes(comment);
-    const writer = createWriter();
     let position = baseOffset;
     let taken = position;
     while (true) {
@@ -833,6 +847,7 @@ function* generateArchiveSync(queue: Queue, options: ArchiveOptions | undefined)
         const written: Written = {};
         for (const chunk of serializeSync(entry, written)) {
           position += chunk.length;
+          writer.pass(chunk);
           yield chunk;
         }
         writer.add(written.member!, start);
@@ -843,6 +858,7 @@ function* generateArchiveSync(queue: Queue, options: ArchiveOptions | undefined)
     isComplete = true;
     yield writer.finish(position, bytesOfComment) as Buffer;
   } finally {
+    writer.close();
     if (!isComplete) queue.disposeSync();
   }
 }
@@ -1075,6 +1091,14 @@ interface Listed {
   entry: ZipEntry | undefined;
 }
 
+/** What goes to `offset`. */
+interface End {
+  directory: Writer;
+  offset: number;
+  inFront: Buffer;
+  bytes: Buffer;
+}
+
 class ZipFile {
   #handle: Handle;
   #index: $Bindgen.ZipIndex;
@@ -1082,6 +1106,8 @@ class ZipFile {
   #entries = new Map<string, Listed | number>();
   #writable: boolean;
   #directoryOffset: number;
+  /** The last bytes up to there. */
+  #inFront = kEmpty;
   /** Has what `#entries` has. */
   #directory: Writer | undefined;
   #isToBeRestored = false;
@@ -1100,10 +1126,13 @@ class ZipFile {
     this.#index = index;
     this.#writable = writable;
     this.#directoryOffset = appendOffset!;
-    // It is overwritten first, and what could not be written again would be gone.
-    if (writable) (this.#directory = this.#directoryWith()).finish(appendOffset!, index.rawComment() as Buffer);
     this.#handle = { fd, closing: false, reads: 0, drain: undefined };
-    closeWhenCollected(this.#handle, fd);
+  }
+  #opened(inFront: Buffer) {
+    // The directory is overwritten first, and what could not be written again would be gone.
+    if (this.#writable) this.#directory = this.#endWith(this.#directoryOffset, (this.#inFront = inFront)).directory;
+    closeWhenCollected(this.#handle, this.#handle.fd);
+    return this;
   }
 
   get writable() {
@@ -1193,33 +1222,41 @@ class ZipFile {
     if (isNew) directory.keep(member);
     return directory;
   }
-  async #writeDirectory(directory: Writer, offset: number) {
-    const bytes = directory.finish(offset, this.#index.rawComment()) as Buffer;
-    await writeFully(this.#handle.fd, bytes, offset);
-    await binding.ftruncate(this.#handle.fd, offset + bytes.length);
+  #endWith(offset: number, inFront: Buffer, name?: string, member?: Member): End {
+    const directory = this.#directoryWith(name, member);
+    directory.pass(inFront);
+    return { directory, offset, inFront, bytes: directory.finish(offset, this.#index.rawComment()) as Buffer };
+  }
+  #endWithout(name?: string) {
+    return this.#endWith(this.#directoryOffset, this.#inFront, name);
+  }
+  #hasWritten({ directory, offset, inFront }: End) {
     this.#directory = directory;
     this.#directoryOffset = offset;
+    this.#inFront = inFront;
     this.#isToBeRestored = false;
   }
-  #writeDirectorySync(directory: Writer, offset: number) {
-    const bytes = directory.finish(offset, this.#index.rawComment()) as Buffer;
-    writeFullySync(this.#handle.fd, bytes, offset);
-    binding.ftruncateSync(this.#handle.fd, offset + bytes.length);
-    this.#directory = directory;
-    this.#directoryOffset = offset;
-    this.#isToBeRestored = false;
+  async #write(end: End) {
+    await writeFully(this.#handle.fd, end.bytes, end.offset);
+    await binding.ftruncate(this.#handle.fd, end.offset + end.bytes.length);
+    this.#hasWritten(end);
+  }
+  #writeSync(end: End) {
+    writeFullySync(this.#handle.fd, end.bytes, end.offset);
+    binding.ftruncateSync(this.#handle.fd, end.offset + end.bytes.length);
+    this.#hasWritten(end);
   }
   // What made it necessary is the error to report. If this fails, `close()` tries again, and reports that.
   async #restore() {
     this.#isToBeRestored = true;
     try {
-      await this.#writeDirectory(this.#directoryWith(), this.#directoryOffset);
+      await this.#write(this.#endWithout());
     } catch {}
   }
   #restoreSync() {
     this.#isToBeRestored = true;
     try {
-      this.#writeDirectorySync(this.#directoryWith(), this.#directoryOffset);
+      this.#writeSync(this.#endWithout());
     } catch {}
   }
   #adopt(entry: ZipEntry, member: Member) {
@@ -1251,7 +1288,8 @@ class ZipFile {
         position += await writeFully(this.#handle.fd, chunk, position);
       }
       const member = written.member!.placedAt(start, dataOffset!);
-      await this.#writeDirectory(this.#directoryWith(nameOf(entry), member), position);
+      const inFront = await readInFront(this.#handle, position);
+      await this.#write(this.#endWith(position, inFront, nameOf(entry), member));
       return this.#adopt(entry, member);
     } catch (error) {
       if (dataOffset !== undefined) await this.#restore();
@@ -1274,7 +1312,8 @@ class ZipFile {
         position += writeFullySync(this.#handle.fd, chunk, position);
       }
       const member = written.member!.placedAt(start, dataOffset!);
-      this.#writeDirectorySync(this.#directoryWith(nameOf(entry), member), position);
+      const inFront = readInFrontSync(this.#handle, position);
+      this.#writeSync(this.#endWith(position, inFront, nameOf(entry), member));
       return this.#adopt(entry, member);
     } catch (error) {
       if (dataOffset !== undefined) this.#restoreSync();
@@ -1292,8 +1331,9 @@ class ZipFile {
     validateString(name, "name");
     return this.#enqueue(async () => {
       if (!this.#entries.$has(name)) return false;
+      const end = this.#endWithout(name);
       try {
-        await this.#writeDirectory(this.#directoryWith(name), this.#directoryOffset);
+        await this.#write(end);
       } catch (error) {
         await this.#restore();
         throw error;
@@ -1307,8 +1347,9 @@ class ZipFile {
     this.#assertNotBusy();
     validateString(name, "name");
     if (!this.#entries.$has(name)) return false;
+    const end = this.#endWithout(name);
     try {
-      this.#writeDirectorySync(this.#directoryWith(name), this.#directoryOffset);
+      this.#writeSync(end);
     } catch (error) {
       this.#restoreSync();
       throw error;
@@ -1379,6 +1420,7 @@ class ZipFile {
   #release() {
     this.#entries.$clear();
     this.#directory = undefined;
+    this.#inFront = kEmpty;
     unclosedFiles!.unregister(this.#handle);
     return this.#handle.fd;
   }
@@ -1391,7 +1433,7 @@ class ZipFile {
       handle.closing = true;
       if (handle.reads > 0) await new Promise<void>(resolve => (handle.drain = resolve));
       try {
-        if (this.#isToBeRestored) await this.#writeDirectory(this.#directoryWith(), this.#directoryOffset);
+        if (this.#isToBeRestored) await this.#write(this.#endWithout());
       } finally {
         await binding.close(this.#release());
       }
@@ -1405,7 +1447,7 @@ class ZipFile {
     }
     this.#handle.closing = true;
     try {
-      if (this.#isToBeRestored) this.#writeDirectorySync(this.#directoryWith(), this.#directoryOffset);
+      if (this.#isToBeRestored) this.#writeSync(this.#endWithout());
     } finally {
       binding.closeSync(this.#release());
     }
@@ -1422,7 +1464,8 @@ class ZipFile {
     const writable = isToBeWritable(filename, options);
     const fd = await binding.open(filename, (writable ? O_RDWR : O_RDONLY) | kWhateverItIs);
     try {
-      return new ZipFile(kToken, fd, await openIndex(fd), writable);
+      const archive = new ZipFile(kToken, fd, await openIndex(fd), writable);
+      return archive.#opened(writable ? await readInFront(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
       await binding.close(fd);
       throw error;
@@ -1433,7 +1476,8 @@ class ZipFile {
     const writable = isToBeWritable(filename, options);
     const fd = binding.openSync(filename, (writable ? O_RDWR : O_RDONLY) | kWhateverItIs);
     try {
-      return new ZipFile(kToken, fd, openIndexSync(fd), writable);
+      const archive = new ZipFile(kToken, fd, openIndexSync(fd), writable);
+      return archive.#opened(writable ? readInFrontSync(archive.#handle, archive.#directoryOffset) : kEmpty);
     } catch (error) {
       binding.closeSync(fd);
       throw error;

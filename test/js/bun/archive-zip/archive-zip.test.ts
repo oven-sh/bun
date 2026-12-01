@@ -21,6 +21,7 @@ import { open, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { crc32, deflateRawSync, gunzipSync, zstdCompressSync } from "node:zlib";
 import {
+  archiveAt,
   build,
   contentsOf,
   counting,
@@ -101,6 +102,33 @@ describe.each(await madeByOthers())("$name", ({ bytes, hasModes, hasDirectory, h
     if (hasLink && isPosix) expect(readlinkSync(join(out, "link"))).toBe("hello.txt");
   });
 });
+
+/** Changes some of the zeros that `archive` stores under one letter, so that its first block is the header of a tarball. */
+function likeTarball(archive: Uint8Array, checksum: "digits" | "blank") {
+  const bytes = Buffer.from(archive);
+  const start = 31 + bytes.readUInt16LE(28);
+  const data = bytes.subarray(start, start + bytes.readUInt32LE(22));
+  const block = new Int8Array(bytes.buffer, bytes.byteOffset, 512);
+  const sum = (from: number, length: number) => block.subarray(from, from + length).reduce((sum, it) => sum + it, 0);
+  const [counter, ...crcs] = [80, 14, start + data.length + 16];
+  for (const at of crcs) bytes.writeUInt32LE(0, at);
+  if (checksum === "digits") {
+    bytes.write("ustar\x0000", 257);
+    bytes.write("x", 345);
+  } else {
+    bytes.fill(0x80, 90, 90 + Math.round((sum(0, 512) + 256) / 128));
+  }
+  // The checksum covers the CRC-32, which covers the checksum.
+  const rest = sum(0, 512) + 256;
+  for (let i = 0; i < 100_000; i++) {
+    const expected = checksum === "digits" ? rest + (i % 64) : 0;
+    if (checksum === "digits") bytes.write(expected.toString(8).padStart(6, "0") + "\0 ", 148);
+    bytes.writeUInt32LE(i, counter);
+    for (const at of crcs) bytes.writeUInt32LE(crc32(data), at);
+    if ([counter, ...crcs].reduce((all, at) => all + sum(at, 4), rest) === expected) return { data, bytes };
+  }
+  throw new Error("no checksum fits");
+}
 
 describe.concurrent("creating a zip archive", () => {
   test("from every kind of contents, in the order of the keys", async () => {
@@ -276,41 +304,63 @@ describe.concurrent("creating a zip archive", () => {
     expect(await endOf(Buffer.concat([Buffer.from("PK\x06\x07"), Buffer.alloc(80_000)]))).toBe("classic");
 
     const start = Buffer.from(await new Bun.Archive({ a: "x" }, zip).bytes()).indexOf("PK\x01\x02") - 1;
-    const inner = build([{ name: "inner", offset: start }]);
-    inner.writeUInt32LE(inner.readUInt32LE(inner.length - 6) + start, inner.length - 6);
-    using dir = tempDir("zip-end", { out: "kept" });
+    const inner = archiveAt(start);
+    using dir = tempDir("zip-end", {});
+    const out = join(String(dir), "out");
     const archive = new Bun.Archive({ a: inner }, { ...zip, compress: "store" });
-    for (const written of [archive.bytes(), Bun.write(join(String(dir), "out"), archive)]) {
-      expect(await failure(written)).toEqual({
+    await Bun.write(out, archive);
+    for (const written of [await archive.bytes(), readFileSync(out)]) {
+      expect(parse(written, { gaps: true })).toMatchObject([{ name: "a", data: inner }]);
+      expect(Buffer.from(written).lastIndexOf("PK\x01\x02") - start - inner.length).toBe(69_729);
+      expect([...(await new Bun.Archive(written).files()).keys()]).toEqual(["a"]);
+    }
+  });
+
+  test.each([
+    [2000, "digits"],
+    [2000, "blank"],
+    [420, "blank"],
+  ] as const)("%d bytes that could be taken for the start of a tarball (%s)", async (length, checksum) => {
+    const pack = (data: Buffer) =>
+      new Bun.Archive({ a: new File([data], "a", { lastModified: 1e12 }) }, { ...zip, compress: "store" });
+    const { data, bytes } = likeTarball(await pack(Buffer.alloc(length)).bytes(), checksum);
+    expect(Bun.inspect(new Bun.Archive(bytes, { format: "tar" }))).toEndWith("files: 1\n}");
+    using dir = tempDir("zip-start", {});
+    await Bun.write(join(String(dir), "out"), pack(data));
+    for (const written of [await pack(data).bytes(), readFileSync(join(String(dir), "out"))]) {
+      expect(parse(written)).toMatchObject([{ name: "a", flags: 0x802, data }]);
+      expect([...(await new Bun.Archive(written).files()).keys()]).toEqual(["a"]);
+      expect(await failure(new Bun.Archive(written, { format: "tar" }).files())).toMatchObject({
+        message: "Unrecognized archive format",
+      });
+    }
+  });
+
+  test("contents that could be taken for the start of a tarball and for the end of the archive", async () => {
+    const pack = (first: Buffer, more = {}) =>
+      new Bun.Archive({ a: new File([first], "a", { lastModified: 1e12 }), ...more }, { ...zip, compress: "store" });
+    const zeros = Buffer.alloc(2000);
+    const { data } = likeTarball(await pack(zeros).bytes(), "digits");
+    const shortest = Buffer.from(await pack(zeros, { b: zeros }).bytes());
+    const inner = archiveAt(shortest.indexOf("PK\x01\x02") - zeros.length);
+    expect(parse(await pack(data, { b: inner }).bytes(), { gaps: true })).toMatchObject([
+      { flags: 0x802, data },
+      { flags: 0x800, data: inner },
+    ]);
+
+    // The first header of the directory is the rest of the record: its flags are part of the length of the comment.
+    const last = Buffer.concat([u32(0x02014b50), Buffer.alloc(0x014b5000 - 4), u32(0x06054b50), Buffer.alloc(9)]);
+    const name = Buffer.alloc(1 + 0x200 - 13 - shortest.readUInt32LE(shortest.length - 10), "b").toString();
+    expect(parse(await pack(zeros, { [name]: last }).bytes()).length).toBe(2);
+    using dir = tempDir("zip-end", { out: "kept" });
+    const archive = pack(data, { [name]: last });
+    for (const failed of [archive.bytes(), Bun.write(join(String(dir), "out"), archive)].map(failure)) {
+      expect(await failed).toEqual({
         code: "ERR_ZIP_INVALID_ARCHIVE",
         message: "invalid ZIP archive: ambiguous end of central directory records",
       });
     }
     expect([listing(String(dir)), readFileSync(join(String(dir), "out"), "utf8")]).toEqual([["out"], "kept"]);
-  });
-
-  test("contents that could be taken for the start of a tarball", async () => {
-    const pack = (data: Buffer) =>
-      new Bun.Archive({ a: new File([data], "a", { lastModified: 1e12 }) }, { ...zip, compress: "store" }).bytes();
-    const first = Buffer.from(await pack(Buffer.alloc(2000))).subarray(0, 512);
-    const start = 31 + first.readUInt16LE(28);
-    const data = Buffer.alloc(2000);
-    data.write("ustar\x0000", 257 - start);
-    data.write("        ", 148 - start);
-    data.copy(first.fill(0, 14, 18), start);
-    const add = (sum: number, byte: number) => sum + byte;
-    const withoutCrc = first.reduce(add, 0);
-    // The checksum covers the CRC-32, which covers the checksum.
-    for (let i = 0; ; i++) {
-      const sum = withoutCrc + 400 + (i % 200);
-      data.write(sum.toString(8).padStart(6, "0") + "\0 ", 148 - start);
-      data.writeUInt32LE(i, 1000);
-      if (u32(crc32(data)).reduce(add, withoutCrc) === sum) break;
-    }
-    expect(await failure(pack(data))).toEqual({
-      code: undefined,
-      message: "The archive can be read as a tarball and as a zip archive",
-    });
   });
 
   test("a backslash in a name separates, as it does when the archive is read", async () => {
@@ -1115,25 +1165,13 @@ describe.concurrent("the format of existing data", () => {
 
   const either = { code: undefined, message: "The archive can be read as a tarball and as a zip archive" };
 
-  test("has to be named for what starts like both", async () => {
-    const header = Buffer.from(build([{ name: "a", data: Buffer.alloc(2000) }]).subarray(31, 512));
-    const withChecksum = (sum: number) => {
-      header.write("0000644\0", 100 - 31);
-      header.write("00000000000\0", 124 - 31);
-      header.write(sum ? sum.toString(8).padStart(6, "0") + "\0 " : "        ", 148 - 31);
-      header.write("0", 156 - 31);
-      header.write("ustar\x0000", 257 - 31);
-      return { name: "a", data: Buffer.concat([header, Buffer.alloc(1024)]), crc32: 1 };
-    };
-    const sum = build([withChecksum(0)])
-      .subarray(0, 512)
-      .reduce((sum, byte) => sum + byte, 0);
-    const both = build([withChecksum(sum)]);
+  test.each(["digits", "blank"] as const)("has to be named for what starts like both (%s)", async checksum => {
+    const { bytes } = likeTarball(build([{ name: "a", data: Buffer.alloc(2000) }]), checksum);
     using dir = tempDir("archive-format", {});
-    expect(await failure(new Bun.Archive(both).files())).toEqual(either);
-    expect(await failure(new Bun.Archive(both).extract(String(dir)))).toEqual(either);
-    expect((await new Bun.Archive(both.subarray(0, 1536), { format: "tar" }).files()).size).toBe(1);
-    expect(await failure(new Bun.Archive(both, zip).files())).toMatchObject({ code: "ERR_ZIP_ENTRY_CORRUPT" });
+    expect(await failure(new Bun.Archive(bytes).files())).toEqual(either);
+    expect(await failure(new Bun.Archive(bytes).extract(String(dir)))).toEqual(either);
+    expect((await new Bun.Archive(bytes.subarray(0, 1536), { format: "tar" }).files()).size).toBe(1);
+    expect([...(await new Bun.Archive(bytes, zip).files()).keys()]).toEqual(["a"]);
   });
 
   test("has to be named for a zip archive behind zeros, which are an empty tarball by themselves", async () => {

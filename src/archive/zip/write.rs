@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bun_core::strings;
 use bun_tar::Dialect;
 use bun_threading::Guarded;
 use bun_zip::{
@@ -406,14 +407,18 @@ pub(crate) fn write(files: Arc<[NewFile]>, settings: Settings, output: Output) -
     let lookbehind = len.min(Directory::LOOKBEHIND as u64);
     let in_front = (output.view()?).read_up_to(len - lookbehind, lookbehind, &mut buffer)?;
     let rest = directory.finish(len, in_front, b"")?;
+    let padding = strings::index_of_not_char(rest, 0).unwrap_or_default();
     output.append(rest)?;
 
-    // Names and contents can add up to something that is read in another way.
-    let written = output.view()?;
-    Archive::check_end(&written)?;
-    let first_block = written.read_up_to(0, 512, &mut buffer)?;
-    match open_memory(first_block, Dialect::General) {
-        Err(bun_tar::Error::UnrecognizedFormat) => Ok(output),
-        _ => Err(Failure::TarOrZip),
+    // Names and contents can add up to the header of a tarball, whose checksum does not outlast another bit.
+    let first_block = (output.view()?).read_up_to(0, 512, &mut buffer)?;
+    if open_memory(first_block, Dialect::General).is_ok() {
+        /// All that it tells is how hard DEFLATE has tried.
+        const HINT: u8 = 2;
+        let flags = [first_block[6] ^ HINT];
+        output.overwrite(6, &flags)?;
+        output.overwrite(len + u64::from(padding) + 8, &flags)?;
+        Archive::check_end(&output.view()?)?;
     }
+    Ok(output)
 }

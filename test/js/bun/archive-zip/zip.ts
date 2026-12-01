@@ -102,6 +102,13 @@ export function build(entries: Raw[], comment: string | Buffer = "") {
   ]);
 }
 
+/** An archive that counts the `start` bytes in front of it. */
+export function archiveAt(start: number) {
+  const bytes = build([{ name: "inner", offset: start }]);
+  bytes.writeUInt32LE(bytes.readUInt32LE(bytes.length - 6) + start, bytes.length - 6);
+  return bytes;
+}
+
 export interface Parsed {
   name: string;
   data: Buffer;

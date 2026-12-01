@@ -1,6 +1,7 @@
 //! What the ZIP classes of `node:zlib` stand on: `src/js/internal/zip.ts`.
 
 use core::cell::Cell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bun_archive::Failure;
@@ -691,9 +692,16 @@ impl Part {
 pub(crate) struct ZipWriter {
     directory: JsCell<Directory>,
     pending: JsCell<Vec<u8>>,
+    /// Ends with what is in front of the directory.
+    passed: JsCell<Vec<u8>>,
+    size: AtomicUsize,
 }
 
 impl ZipWriter {
+    pub(crate) fn estimated_size(&self) -> usize {
+        self.size.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn add<'a>(
         &self,
         heap: &JsHeap<'a>,
@@ -735,7 +743,38 @@ impl ZipWriter {
         Ok(self.pending.get().len() - start)
     }
 
-    pub(crate) fn take<'a>(&self, heap: &JsHeap<'a>) -> Buffer<'a> {
+    pub(crate) fn pass<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        bytes: &[u8],
+    ) -> bindgen::Result<'a, ()> {
+        const KEPT: usize = Directory::LOOKBEHIND;
+        const { assert!(KEPT <= 70 * 1024, "kLookbehind of internal/zip.ts") };
+        let last = &bytes[bytes.len().saturating_sub(KEPT)..];
+        let passed = self.passed.with_mut(|passed| {
+            if passed.len() + last.len() > 2 * KEPT {
+                passed.drain(..passed.len() + last.len() - KEPT);
+            }
+            (passed.try_reserve(last.len())).map(|()| passed.extend_from_slice(last))
+        });
+        passed.map_err(|_| bun_alloc::AllocError)?;
+
+        let size = self.directory.get().memory_cost()
+            + (self.pending.get().capacity() + self.passed.get().capacity());
+        let before = self.size.swap(size, Ordering::Relaxed);
+        if size > before {
+            heap.report_extra_memory(this_value.as_value(), size - before);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> Buffer<'a> {
+        self.pass(this_value, heap, self.pending.get())?;
         let taken = heap.create_buffer(self.pending.get())?;
         self.pending.with_mut(Vec::clear);
         Ok(taken)
@@ -743,12 +782,19 @@ impl ZipWriter {
 
     pub(crate) fn finish<'a>(&self, heap: &JsHeap<'a>, offset: u64, comment: &[u8]) -> Buffer<'a> {
         let mut directory = self.directory.replace(Directory::default());
-        let finished = match directory.finish(offset, b"", comment) {
+        let finished = match directory.finish(offset, &self.passed.replace(Vec::new()), comment) {
             Ok(bytes) => heap.create_buffer(bytes),
             Err(problem) => Err(thrown(heap, problem)),
         };
         self.directory.set(directory);
         finished
+    }
+
+    pub(crate) fn close(&self) {
+        self.directory.set(Directory::default());
+        self.pending.set(Vec::new());
+        self.passed.set(Vec::new());
+        self.size.store(0, Ordering::Relaxed);
     }
 }
 
@@ -756,6 +802,8 @@ pub(crate) fn create_writer<'a>(heap: &JsHeap<'a>) -> JsWrapper<'a, ZipWriter> {
     let writer = ZipWriter {
         directory: JsCell::new(Directory::default()),
         pending: JsCell::new(Vec::new()),
+        passed: JsCell::new(Vec::new()),
+        size: AtomicUsize::new(0),
     };
     writer.into_js(heap)
 }

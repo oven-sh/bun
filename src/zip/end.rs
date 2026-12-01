@@ -43,6 +43,19 @@ impl<'a> Tail<'a> {
     }
 }
 
+/// In front of it can be whatever is looked for.
+impl Source for Tail<'_> {
+    type Error = Error;
+
+    fn size(&self) -> u64 {
+        self.end()
+    }
+
+    fn read_into(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+        (self.from(offset).ok_or(Problem::AmbiguousEnd)?).read_into(0, len, out)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
     Exact(u64),
@@ -127,7 +140,7 @@ impl Candidate {
     }
 
     /// Text makes for large numbers, which fit a large input but only lead to a signature by chance.
-    pub(crate) fn may_be_text(&self, size: u64) -> bool {
+    fn may_be_text(&self, size: u64) -> bool {
         let least = self.record.directory_len.min(self.record.directory_offset);
         self.locator.is_none() && !self.has_zeros() && least >= 1 << 24 && self.end() != size
     }
@@ -228,6 +241,12 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
         }
     }
     Ok(end)
+}
+
+/// Fails if [`find`] can fail for an input whose last `bytes` are at `start`.
+pub(crate) fn check(start: u64, bytes: &[u8]) -> Result<(), Problem> {
+    let tail = Tail { start, bytes };
+    find(&tail, &tail).map(drop).map_err(|error| error.problem)
 }
 
 /// Among archives that are stored in entries, that happens by chance.

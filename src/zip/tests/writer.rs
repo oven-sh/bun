@@ -427,7 +427,7 @@ fn what_could_be_taken_for_an_end_record() {
         };
         let mut directory = Directory::default();
         directory.add(&member(&header_of(&entry)), 0).unwrap();
-        let rest = directory.finish(5, in_front, b"").unwrap();
+        let rest = directory.finish(1 << 20, in_front, b"").unwrap();
         rest.ends_with(&end_for_zip64())
     };
     assert!(!has_zip64(b"", b""));
@@ -436,6 +436,83 @@ fn what_could_be_taken_for_an_end_record() {
         assert!(has_zip64(&around, b""));
         assert_eq!(has_zip64(b"", &around), also_in_front);
     }
+    for comment in [&[][..], &[0; 1000]] {
+        let most = Directory::LOOKBEHIND - 47 - comment.len() - 4;
+        assert!(has_zip64(comment, &bytes![LOCATOR, vec![0; most]]));
+        assert!(!has_zip64(comment, &bytes![LOCATOR, vec![0; most + 1]]));
+    }
+    let more_than_there_is = Directory::default().finish(3, END, b"").map(<[u8]>::len);
+    assert_eq!(more_than_there_is, Ok(22));
+}
+
+#[test]
+fn end_of_another_archive() {
+    const FAR: usize = Directory::LOOKBEHIND;
+    let text = bytes![END, " is followed by text here"];
+    let padding = |entry: Raw, start: u64, known: usize| {
+        let (front, header) = halves(&[entry], 0);
+        let (mut directory, offset) = (Directory::default(), start + front.len() as u64);
+        directory.add(&member(&header), start).unwrap();
+        let in_front = &front[front.len().saturating_sub(known)..];
+        let rest = directory.finish(offset, in_front, &text)?.to_vec();
+        if start < 1000 && known == usize::MAX {
+            let all = bytes![vec![0; start as usize], front, rest];
+            assert_eq!(Archive::open(&all[..]).unwrap().comment(), text);
+        }
+        assert_eq!(directory.finish(offset, in_front, &text), Ok(&rest[..]));
+        let padding = rest.iter().take_while(|&&it| it == 0).count();
+        let first = &rest[padding..][..header.len()];
+        directory.add(&member(&header), start).unwrap();
+        let more = directory.finish(1 << 20, b"", b"").unwrap();
+        assert!(more.starts_with(&bytes![first, first]));
+        assert!(more.len() <= directory.memory_cost());
+        Ok(padding)
+    };
+    let inner = [Raw::stored("inner", "")];
+    for start in [0, 100, 1 << 29] {
+        for nested in [archive(&inner), archive(&[])] {
+            assert_eq!(padding(Raw::stored("a", nested), start, usize::MAX), Ok(0));
+        }
+        let points_at_unknown = Raw::stored("a", archive64(&inner, b""));
+        let expected = if start == 0 { 0 } else { FAR };
+        assert_eq!(padding(points_at_unknown, start, usize::MAX), Ok(expected));
+
+        let at = start as usize + 31;
+        let (front, directory) = halves(&inner, at);
+        let (offset, len) = (at + front.len(), directory.len());
+        let classic = bytes![front, directory, end(1, len, offset, b"")];
+        let record = end64(1, len as u64, offset as u64, b"");
+        let locator = locator((offset + len) as u64);
+        let wide = bytes![front, directory, record, locator, end_for_zip64()];
+        let elsewhere = patched(&classic, len + 22, 0u32);
+        let reaching = patched(&archive(&inner), 2, (47 + 22 + text.len()) as u16);
+        for (data, known, expected) in [
+            (&classic, usize::MAX, FAR),
+            (&classic, 22, FAR),
+            (&classic, 21, 0),
+            (&elsewhere, len + 22, 0),
+            (&elsewhere, len + 21, FAR),
+            (&wide, usize::MAX, FAR),
+            (&reaching, usize::MAX, FAR),
+        ] {
+            assert_eq!(padding(Raw::stored("a", data), start, known), Ok(expected));
+        }
+
+        let commented = |comment| Raw::stored("a", "").with(|it| it.comment = comment);
+        let ends = |count: usize| (0..count).flat_map(|i| end(1, 47 + 22 * i, at + FAR * i, b""));
+        for (count, expected) in [
+            (1, Ok(FAR)),
+            (2, Ok(2 * FAR)),
+            (3, Err(Problem::AmbiguousEnd)),
+        ] {
+            let entry = commented(ends(count).collect());
+            assert_eq!(padding(entry, start, usize::MAX), expected);
+        }
+    }
+
+    let in_record = u64::from(u32::from_le_bytes(*b"PK\x05\x06")) - 35;
+    let needs_zip64 = Raw::stored("a", LOCATOR);
+    assert_eq!(padding(needs_zip64, in_record, usize::MAX), Ok(FAR));
 }
 
 fn single(entry: &NewEntry<'_>, comment: &[u8]) -> Result<Vec<u8>, Problem> {
@@ -477,10 +554,24 @@ fn what_is_written_can_be_read() {
         assert_eq!(names(&single(&entry, &comment).unwrap()), Ok("a".into()));
     }
 
-    let far = |comment: &[u8]| Directory::default().finish(1 << 31, b"", comment).map(drop);
-    assert_eq!(far(&nowhere), Ok(()));
-    let exact = patched(&nowhere, nowhere.len() - 20, (nowhere.len() - 22) as u16);
-    assert_eq!(far(&exact), Err(Problem::EndInComment));
+    let len_at = |offset: u32, comment: &[u8]| {
+        let mut directory = Directory::default();
+        (directory.finish(offset.into(), b"", comment)).map(|rest| rest.len() - comment.len())
+    };
+    assert_eq!(len_at(1 << 31, &nowhere), Err(Problem::EndInComment));
+    for signature in [*b"PK\x05\x06", *b"PK\x06\x07"] {
+        let [low, high] = [[signature[0], signature[1]], [signature[2], signature[3]]];
+        let [low, high] = [low, high].map(u16::from_le_bytes);
+        let in_offset = u32::from_le_bytes(signature);
+        let with_length = len_at(u32::from(low) << 16, &vec![0; high.into()]);
+        assert_eq!(with_length, Ok(56 + 20 + 22));
+        assert_eq!(len_at(in_offset + 1, &[0; 20]), Ok(22));
+        let with_start = bytes![high, vec![0; usize::from(low) - 2]];
+        assert_eq!(len_at(0, &with_start), Err(Problem::EndInComment));
+    }
+    let [end, locator_like] = [*b"PK\x05\x06", *b"PK\x06\x07"].map(u32::from_le_bytes);
+    assert_eq!(len_at(end, &[0; 20]), Ok(Directory::LOOKBEHIND + 22));
+    assert_eq!(len_at(locator_like, &[0; 20]), Ok(56 + 20 + 22));
 
     let mut last_disk = locator(0);
     last_disk[16] = 2;

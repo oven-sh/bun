@@ -243,6 +243,7 @@ const notCalled: Record<string, string> = {
   "%ZipMember%.prototype.contentOfBytesSync": byZip,
   "%ZipWriter%.prototype.addCopy": byZip,
   "%ZipWriter%.prototype.finish": byZip,
+  "%ZipWriter%.prototype.pass": byZip,
   "%ZipEncoder%.prototype.push": "internal/zip calls it in a later tick, when the view has been weighed",
   "Atomics.wait": "it asks for shared memory, which never lies in the cell",
   "Atomics.waitAsync": "it asks for shared memory, which never lies in the cell",

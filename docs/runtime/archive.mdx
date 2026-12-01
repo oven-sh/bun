@@ -421,7 +421,7 @@ When Bun writes a zip archive:
 - The entry of a `File` gets its `lastModified`.
 - Zstandard looks back at most 8 MiB, at any level, and compresses each file on one thread.
 - Bun uses Zip64 for files and archives of about 4 GiB or more, for 65,535 entries or more, and when the last files have Zip64 records in them.
-- Writing rejects if the result could be read as a tarball, or as another zip archive.
+- If the last files end like another zip archive that starts where this one does, Bun puts 68 KiB of zeros behind them, so that no reader takes that end for the end of the archive. If that does not help, writing rejects.
 
 Bun reads Zip64, entries with data descriptors, archives with data in front of them (such as self-extracting executables), file names in UTF-8 and CP437, and the compression methods store, Deflate, Deflate64 and Zstandard. It checks each file against its CRC-32. It treats `\` in a path as `/`.
 

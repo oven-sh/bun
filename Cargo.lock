@@ -1996,6 +1996,7 @@ dependencies = [
  "bun_analytics",
  "bun_core",
  "bun_libuv_sys",
+ "bun_paths",
  "bun_sys",
  "enumset",
  "libc",

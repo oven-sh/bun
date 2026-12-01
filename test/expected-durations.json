@@ -16,6 +16,14 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/the-children-after-a-delete-from-require-cache.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/the-mocks-that-a-load-comes-to.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/a-file-above-the-kept-original-of-a-mock-is-told.test.ts": {
     "default": 60000,
     "asan": 240000

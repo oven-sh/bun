@@ -2531,7 +2531,8 @@ fn parse_alias_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         pairs.push((name.into(), substitution.into()));
     }
     match bun_options_types::AliasMap::new(pairs) {
-        Ok(map) => ctx.bundler_options.alias = map.map(|map| &*cli::cli_arena().alloc(map)),
+        // Not in the CLI arena: an arena does not drop what it holds, and the leak checker does not read one.
+        Ok(map) => ctx.bundler_options.alias = map.map(|map| &*Box::leak(Box::new(map))),
         Err(err) => {
             Output::err_generic("{}", format_args!("{}", err));
             Global::exit(1);

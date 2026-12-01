@@ -254,7 +254,7 @@ pub struct BundlerOptions {
     pub trim: crate::trim::TrimRequest,
     pub windows: bundle_enums::WindowsOptions,
     pub allow_unresolved: Option<Vec<Box<[u8]>>>,
-    /// `--alias`. The CLI arena owns the map: the bundler's options borrow it for the process.
+    /// `--alias`. The map lives for the process, and the bundler's options borrow it.
     pub alias: Option<&'static crate::alias::AliasMap>,
 }
 

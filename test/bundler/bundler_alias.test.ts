@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, forEachLine, tempDir } from "harness";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { itBundled, type BundlerTestInput } from "./expectBundled";
 
@@ -651,38 +652,49 @@ describe.concurrent("bundler", () => {
     },
   });
 
-  // An executable that is not compiled ahead of time holds a bundle: the worker and the page are built with the alias too.
+  // An executable that is not compiled ahead of time holds a bundle: the worker is built with the alias too.
   itBundled("alias/CompiledExecutable", {
     backend: "cli",
     compile: true,
     files: {
       "/entry.ts": /* ts */ `
         import main from "main-pkg";
-        import page from "./web/index.html";
         const worker = new Worker("./worker.ts");
-        worker.onmessage = async event => {
-          const script = page.files.find(file => file.path.endsWith(".js"));
-          const client = await Bun.file(script.path).text();
-          console.log(main, event.data, client.includes("CLIENT SHIM"));
+        worker.onmessage = event => {
+          console.log(main, event.data);
           worker.terminate();
         };
       `,
       "/worker.ts": `import shim from "worker-pkg"; postMessage(shim);`,
-      "/web/index.html": `<script type="module" src="./app.ts"></script>`,
-      "/web/app.ts": `import shim from "client-pkg"; console.log(shim);`,
       "/shims/main.ts": `export default "MAIN SHIM";`,
       "/shims/worker.ts": `export default "WORKER SHIM";`,
-      "/shims/client.ts": `export default "CLIENT SHIM";`,
     },
     entryPoints: [],
     entryPointsRaw: ["./entry.ts", "./worker.ts"],
     outfile: "dist/out",
-    alias: {
-      "main-pkg": "./shims/main.ts",
-      "worker-pkg": "./shims/worker.ts",
-      "client-pkg": "./shims/client.ts",
+    alias: { "main-pkg": "./shims/main.ts", "worker-pkg": "./shims/worker.ts" },
+    run: { stdout: "MAIN SHIM WORKER SHIM", file: "dist/out", setCwd: true },
+  });
+
+  // The script of a page is in the browser graph of a server build. It is built with the alias too.
+  itAliased("ScriptOfImportedPage", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import page from "./web/index.html";
+        console.log(page.files.length > 0);
+      `,
+      "/web/index.html": `<script type="module" src="./app.ts"></script>`,
+      "/web/app.ts": `import shim from "client-pkg"; console.log(shim);`,
+      "/shims/client.ts": `export default "CLIENT SHIM";`,
     },
-    run: { stdout: "MAIN SHIM WORKER SHIM true", file: "dist/out", setCwd: true },
+    entryPoints: ["/entry.ts"],
+    outdir: "/out",
+    target: "bun",
+    alias: { "client-pkg": "./shims/client.ts" },
+    onAfterBundle(api) {
+      const chunks = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+      expect(chunks.map(name => api.readFile("/out/" + name)).join("\n")).toContain("CLIENT SHIM");
+    },
   });
 
   itBundled("alias/CompiledExecutableFromApi", {

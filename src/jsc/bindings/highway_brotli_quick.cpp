@@ -1073,6 +1073,8 @@ static HWY_NOINLINE void Emit(const Settings& settings, const Memory& memory, co
     const size_t count = to - from;
     const uint32_t* const previous_ends = path.ends + from - 1;
     path.ends[from - 1] = state.now.covered;
+    for (uint32_t* after : { path.starts + to, path.ends + to, path.distances + to })
+        hn::StoreU(hn::Zero(d), d, after);
     const uint64_t offset = input.base + input.stream_offset;
     const auto base = hn::Set(d, offset + state.now.covered >= settings.max_backward ? settings.max_backward : offset);
     for (size_t i = 0; i < count; i += kLanes) {
@@ -1274,7 +1276,7 @@ static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, 
         out.distances[count++] = distance;
         recent.Add(distance);
         if (const size_t next = from + 1; !has_stride && next + 1 < to && ((at == path.ends[from]) & (distance == path.distances[from]) & (recent.second == scratch.seconds[next]))) {
-            const size_t skipped = std::min<size_t>(__builtin_ctzll(Read<uint64_t>(scratch.promising + next / 8) >> next % 8 | uint64_t { 1 } << 56), to - 1 - next);
+            const size_t skipped = __builtin_ctzll(Read<uint64_t>(scratch.promising + next / 8) >> next % 8 | uint64_t { 1 } << std::min<size_t>(to - 1 - next, 56));
             CopyMatches(path, next, skipped, out, count);
             count += skipped;
             from += skipped;
@@ -2302,7 +2304,7 @@ static HWY_NOINLINE void WriteCode(uint32_t* counts, size_t size, size_t flatten
         count += kZeroRunSizes[zeros];
         if (HWY_UNLIKELY((Read<uint64_t>(lengths + i) << 16 == previous * 0x0001000100010000) & (symbols[i + 2] == symbols[i] + 2))) {
             size_t run = 3;
-            while (run < 86 && lengths[i + run] == lengths[i] && symbols[i + run] == symbols[i] + run)
+            while (run < 86 && symbols[i + run] == symbols[i] + run && lengths[i + run] == lengths[i])
                 ++run;
             const uint32_t repeats = RunTokens(run -= run == 7, 16);
             Put(tokens + count, repeats);

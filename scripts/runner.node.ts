@@ -57,6 +57,7 @@ import {
   tmpdir,
   which,
 } from "./agent.ts";
+import { askBun, sameAnswer, type Answer } from "./ask-bun.ts";
 import {
   escapeCodeBlock,
   escapeHtml,
@@ -517,6 +518,8 @@ const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
 const spawnTimeout = 5_000;
 const spawnBunTimeout = 20_000; // when running with ASAN/LSAN bun can take a bit longer to exit, not a bug.
+// For the first start of a Bun once nothing that the runner started is queued before it: see askBun(). The scan of a Bun alone takes 2 to 4 s.
+const firstStartGrace = 30_000;
 const testTimeout = 3 * 60_000;
 const integrationTimeout = 5 * 60_000;
 
@@ -1073,10 +1076,12 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       return { tests, driver };
     });
     listed.catch(() => {});
-    return { revision: getRevision(bun), remapInstalled, results: results.catch(() => []), listed };
+    const installed = results.catch(() => []);
+    const ended = Promise.allSettled([installed, listed.then(({ driver }) => driver)]);
+    return { revision: getRevision(bun, ended), remapInstalled, results: installed, listed, ended };
   });
 
-  const execPath = downloaded ? await downloaded : getExecPath(options["exec-path"]);
+  const execPath = downloaded ? await downloaded : await getExecPath(options["exec-path"]);
   await printed;
   !isQuiet && console.log("Bun:", execPath);
 
@@ -1084,19 +1089,28 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   const modifiers = getTestModifiers(execPath);
   !isQuiet && console.log("Modifiers:", modifiers);
 
-  const revision = getRevision(execPath);
-  !isQuiet && console.log("Revision:", revision);
+  // This can be the first start of the Bun under test. On a bare macOS agent it waits behind the executables of the early programs.
+  const earlyEnded = earlyInstalls.then(early => early?.ended);
+  const revisionAskedAt = Date.now();
+  const revision = await getRevision(execPath, earlyEnded);
+  const secondsToRevision = ((Date.now() - revisionAskedAt) / 1000).toFixed(1);
+  !isQuiet && console.log("Revision:", revisionOrWhyNot(revision), `(${secondsToRevision} s)`);
 
   // Setup that only tests need runs in the background of the slower steps below.
   let early = await earlyInstalls;
   if (early) {
-    const ended = Promise.allSettled([early.results, early.listed.then(({ driver }) => driver)]);
+    const { ended } = early;
+    const earlyRevision = await early.revision;
     // getExecPathFromBuildkite() has its copy by now.
     ended
       .then(async () => rmSync(dirname(dirname((await earlyBun)!)), { recursive: true, force: true, maxRetries: 3 }))
       // Windows may still hold the executable.
       .catch(console.warn);
-    if (early.revision !== revision || basename(execPath, extname(execPath)) !== profileName) {
+    if (!sameAnswer(earlyRevision, revision) || basename(execPath, extname(execPath)) !== profileName) {
+      if (!isQuiet)
+        console.log(
+          `The installs and programs of the early Bun are done again: its revision (${revisionOrWhyNot(earlyRevision)}) is not known to be that of the ${profileName} under test`,
+        );
       await ended;
       early = undefined;
     }
@@ -1351,11 +1365,13 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   const aotPrograms = tests.filter(isAotProgram);
   let earlyAotDriver = driver ?? (aotPrograms.length ? runAotDriver(bunFor(execPath, "aot/"), aotPrograms) : undefined);
   // runAotPrograms() awaits it.
-  earlyAotDriver?.catch(() => {});
+  const programsEnded = earlyAotDriver?.catch(() => {});
 
   const { promise: installsEnded, resolve: endInstalls } = Promise.withResolvers<void>();
   beforeFirstTest.push(
-    remapInstalled.then(installed => installed && startCiRemapServer(execPath, installsEnded)).catch(console.warn),
+    remapInstalled
+      .then(installed => installed && startCiRemapServer(execPath, installsEnded, programsEnded))
+      .catch(console.warn),
   );
 
   await remapInstalled;
@@ -2985,8 +3001,13 @@ async function installCiRemapServer(execPath: string): Promise<boolean> {
 /**
  * Sets `remapPort` once the server listens. Startup takes three to six seconds, and far longer while an install keeps the disk
  * busy (Alpine: over 20 s of an install of 45 s). Waiting beside the installs is free, so it has until five seconds after them.
+ * No test starts before the programs compiled ahead of time have ended either, so it has until then too.
  */
-async function startCiRemapServer(execPath: string, installsEnded: Promise<void>): Promise<void> {
+async function startCiRemapServer(
+  execPath: string,
+  installsEnded: Promise<void>,
+  programsEnded: Promise<unknown> | undefined,
+): Promise<void> {
   const { promise: portPromise, resolve: portResolve } = Promise.withResolvers<{ port: number }>();
   const { promise: errorPromise, resolve: errorResolve } = Promise.withResolvers<Error | string>();
   let exiting = false;
@@ -3016,7 +3037,10 @@ async function startCiRemapServer(execPath: string, installsEnded: Promise<void>
   const result: unknown = await Promise.race([
     portPromise,
     errorPromise.catch((e: unknown) => e),
-    installsEnded.then(() => setTimeoutPromise(5000, "timeout", { ref: false })),
+    Promise.allSettled([
+      installsEnded.then(() => setTimeoutPromise(5000, undefined, { ref: false })),
+      programsEnded,
+    ]).then(() => "timeout"),
   ]);
   if (typeof result !== "object" || result === null || !("port" in result) || typeof result.port != "number") {
     process.off("beforeExit", onBeforeExit);
@@ -3532,34 +3556,11 @@ function getRelevantTests(
   return filteredTests;
 }
 
-function getExecPath(bunExe: string): string {
-  let execPath: string | undefined;
-  let error: unknown;
-  try {
-    const { error, stdout } = spawnSync(bunExe, ["--print", "process.argv[0]"], {
-      encoding: "utf-8",
-      timeout: spawnTimeout,
-      env: {
-        PATH: process.env.PATH,
-        BUN_DEBUG_QUIET_LOGS: "1",
-      },
-    });
-    if (error) {
-      throw error;
-    }
-    execPath = stdout.trim();
-  } catch (cause) {
-    error = cause;
-  }
-
-  if (execPath) {
-    if (isExecutable(execPath)) {
-      return execPath;
-    }
-    error = new Error(`File is not an executable: ${execPath}`);
-  }
-
-  throw new Error(`Could not find executable: ${bunExe}`, { cause: error });
+async function getExecPath(bunExe: string): Promise<string> {
+  const answer = await askBun(bunExe, ["--print", "process.argv[0]"], { grace: firstStartGrace });
+  if ("stdout" in answer && isExecutable(answer.stdout)) return answer.stdout;
+  const cause = new Error("stdout" in answer ? `File is not an executable: ${answer.stdout}` : answer.error);
+  throw new Error(`Could not find executable: ${bunExe}`, { cause });
 }
 
 async function getExecPathFromBuildkite(target: string, buildId?: string): Promise<string> {
@@ -3666,8 +3667,8 @@ async function getExecPathFromBuildkite(target: string, buildId?: string): Promi
     const execPath = join(releasePath, entry);
     if (/bun(?:-[a-z]+)?(?:\.exe)?$/i.test(entry) && statSync(execPath).isFile()) {
       if (isLinux && strippedArchive && strippedFolder)
-        layStrippedBun(join(strippedFolder, basename(strippedArchive, ".zip"), "bun"), execPath);
-      if (isLinux && basename(execPath).includes("asan")) unpackDebugInformation(execPath);
+        await layStrippedBun(join(strippedFolder, basename(strippedArchive, ".zip"), "bun"), execPath);
+      if (isLinux && basename(execPath).includes("asan")) await unpackDebugInformation(execPath);
       return execPath;
     }
   }
@@ -3680,7 +3681,7 @@ async function getExecPathFromBuildkite(target: string, buildId?: string): Promi
  * The step that links `bun-profile` also uploads `bun`, the same link without symbols and debug information, in an
  * archive of its own. It is laid beside `bun-profile`, where tests look for the tools that are packed with it.
  */
-function layStrippedBun(unpacked: string, execPath: string): void {
+async function layStrippedBun(unpacked: string, execPath: string): Promise<void> {
   if (!existsSync(unpacked)) return;
   const stripped = join(dirname(execPath), "bun-stripped");
   // The installs still run `unpacked`.
@@ -3691,7 +3692,7 @@ function layStrippedBun(unpacked: string, execPath: string): void {
     copyFileSync(unpacked, stripped);
   }
   chmodSync(stripped, 0o755);
-  if (getRevision(stripped) === getRevision(execPath)) strippedBuns.set(execPath, stripped);
+  if (await haveOneRevision(stripped, execPath)) strippedBuns.set(execPath, stripped);
 }
 
 /**
@@ -3700,7 +3701,7 @@ function layStrippedBun(unpacked: string, execPath: string): void {
  * of one line. It looks first for a file of debug information under the build ID of the executable, so an unpacked copy
  * lies there. What it answers is the same.
  */
-function unpackDebugInformation(execPath: string): void {
+async function unpackDebugInformation(execPath: string): Promise<void> {
   const objcopy = which(["llvm-objcopy", "objcopy"]);
   const readelf = which(["llvm-readelf", "readelf"]);
   if (!objcopy || !readelf) return;
@@ -3724,27 +3725,24 @@ function unpackDebugInformation(execPath: string): void {
   if (!strip) return;
   const stripped = join(dirname(execPath), `${basename(execPath)}-stripped`);
   const made = spawnSync(strip, ["--strip-debug", "-o", stripped, execPath], { stdio: "inherit", timeout: 120_000 });
-  if (made.status === 0 && getRevision(stripped) === getRevision(execPath)) strippedBuns.set(execPath, stripped);
+  if (made.status === 0 && (await haveOneRevision(stripped, execPath))) strippedBuns.set(execPath, stripped);
 }
 
-function getRevision(execPath: string): string {
-  try {
-    const { error, stdout } = spawnSync(execPath, ["--revision"], {
-      encoding: "utf-8",
-      timeout: spawnTimeout,
-      env: {
-        PATH: process.env.PATH,
-        BUN_DEBUG_QUIET_LOGS: "1",
-      },
-    });
-    if (error) {
-      throw error;
-    }
-    return stdout.trim();
-  } catch (error) {
-    console.warn(error);
-    return "<unknown>";
-  }
+/** What `bun --revision` prints. `workBeside`: see `until` of askBun(). */
+function getRevision(execPath: string, workBeside?: Promise<unknown>): Promise<Answer> {
+  return askBun(execPath, ["--revision"], { until: workBeside, grace: firstStartGrace });
+}
+
+const revisionOrWhyNot = (revision: Answer) => ("stdout" in revision ? revision.stdout : `not read: ${revision.error}`);
+
+/** Whether two executables are one build of Bun. One whose revision is not read is like no other. */
+async function haveOneRevision(one: string, other: string): Promise<boolean> {
+  const [first, second] = await Promise.all([getRevision(one), getRevision(other)]);
+  if (sameAnswer(first, second)) return true;
+  console.warn(
+    `${one} (${revisionOrWhyNot(first)}) is not known to be the build of ${other} (${revisionOrWhyNot(second)})`,
+  );
+  return false;
 }
 
 function addPath(...paths: (string | undefined)[]): string {

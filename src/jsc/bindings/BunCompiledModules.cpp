@@ -67,6 +67,7 @@ JSC::JSPromise* fetchedCompiledMockTurn(Zig::GlobalObject*, uint32_t module, con
 bool isInsideMockFactory(Zig::GlobalObject*);
 void releaseUnusedMockTurn(Zig::GlobalObject*, JSC::JSValue holder);
 bool isRequestedByCompiledFactory(Zig::GlobalObject*, JSC::AOT::ModuleID);
+bool mayCompiledFactoryRequestModules(Zig::GlobalObject*);
 bool isRequiredByCompiledFactory(Zig::GlobalObject*, JSC::AOT::ModuleID required, JSC::AOT::ModuleID requirer);
 }
 #endif
@@ -2333,6 +2334,13 @@ static bool isRequestedByPendingFactory(JSGlobalObject* globalObject, AOT::Modul
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 
+static bool mayFactoryRequestModules(JSGlobalObject* globalObject)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, bool)
+    return Zig::mayCompiledFactoryRequestModules(defaultGlobalObject(globalObject));
+    BUN_END_REMOVABLE_ENTRY_POINT
+}
+
 static bool isESModuleInNode(JSGlobalObject* globalObject, const String& path)
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, bool)
@@ -2466,9 +2474,10 @@ const AOT::ModuleHost compiledModuleHost = {
     &requiresPatch,
     &isESModuleInNode,
     &didEvictImporter,
+    &mayFactoryRequestModules,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 70 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 71 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);

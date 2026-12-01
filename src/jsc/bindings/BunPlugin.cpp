@@ -6165,6 +6165,11 @@ bool isRequiredByCompiledFactory(Zig::GlobalObject* globalObject, JSC::AOT::Modu
     });
 }
 
+bool mayCompiledFactoryRequestModules(Zig::GlobalObject* globalObject)
+{
+    return JSC::AOT::currentImportCall(globalObject) || !factoriesInAsyncContext(globalObject).isEmpty();
+}
+
 bool isRequestedByCompiledFactory(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
 {
     auto import = JSC::AOT::currentImportCall(globalObject);

@@ -857,7 +857,7 @@ const machineSample = {
   tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "aot/parallel/strings/", "js/bun/util/which.test.ts"],
   shards: { aarch64: 3, x64: 2 },
   /** The jobs of a wave start when those of the wave before have ended. */
-  waves: { aarch64: 3, x64: 1 },
+  waves: { aarch64: 6, x64: 1 },
   /** The images of main, which the machines of half of the jobs are made from. The other half has this branch's. */
   mainImages: { aarch64: "windows-aarch64-987cea1d6e58c359", x64: "windows-x64-f99df73bda9d92ea" },
   /** Main's image for aarch64 under another name, baked by an earlier commit of this branch: no machine of it was made ahead. */
@@ -1843,7 +1843,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
           const step = getTestBunStep(target, options, { testFiles, buildId });
           // "new" is the image this branch's spec generates. "control" is main's image under a name that no
           // machine was made ahead for, so its machines are first-boot machines like those of the new image.
-          const kinds = target.arch === "aarch64" ? (["new", "control", "main"] as const) : (["new", "main"] as const);
+          const kinds = ["new", "main"] as const;
           const waves = Array.from({ length: machineSample.waves[target.arch] }, (_, wave) =>
             kinds.map(image => ({
               ...step,
@@ -1855,10 +1855,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
                 : {
                     agents: {
                       ...step.agents,
-                      "image-name":
-                        image === "control"
-                          ? machineSample.controlImages.aarch64
-                          : machineSample.mainImages[target.arch],
+                      "image-name": machineSample.mainImages[target.arch],
                     } as Ec2Agent,
                   }),
               depends_on: wave ? kinds.map(kind => `${step.key}-${kind}-wave-${wave - 1}`) : [],

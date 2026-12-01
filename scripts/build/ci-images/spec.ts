@@ -434,6 +434,8 @@ export const pins = {
       ...["WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"],
       ...["edgeupdate", "edgeupdatem"],
     ],
+    /** The Edge updater's, which run it whatever its services are set to. */
+    disabledTasks: "MicrosoftEdgeUpdateTask*",
   },
 } as const;
 
@@ -1808,28 +1810,19 @@ function windowsSystem(image: WindowsImage): Tool {
       ),
       comment(
         "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant, Superfetch and the Edge\n" +
-          "updater: a program stops and disables their services and the updater's scheduled tasks, which run it\n" +
-          "whatever its services are set to. It runs here, and the bake's last step runs it again before Sysprep" +
-          (image.release === "11" ? "\nand after it: Sysprep sets SysMain back to automatic start." : "."),
+          "updater: disabled, not stopped. The image is restarted before anything runs on it. A Windows edition that\n" +
+          "lacks one has nothing to disable." +
+          (image.release === "11"
+            ? "\nWindows 11 sets two of them back. Sysprep sets Superfetch to automatic start, and the bake's last step\n" +
+              "disables it again. A machine's first boot sets WAP push to demand start."
+            : ""),
       ),
-      directory(dirname(disableServicesScript)),
-      copy(bakeFile("disable-services.ps1"), disableServicesScript),
-      run("powershell.exe", ...disableServicesArguments),
-      ...(image.release === "11"
-        ? [
-            comment(
-              "Windows 11 sets some of them back in a machine it makes from the image, so a machine runs the program\n" +
-                "at every start as well.",
-            ),
-            ...scheduledTaskAtStartup({
-              name: "DisableServices",
-              program: "powershell.exe",
-              arguments: disableServicesArguments
-                .map(argument => (argument.includes("/") ? `"${argument.replace(/\//g, "\\")}"` : argument))
-                .join(" "),
-            }),
-          ]
-        : []),
+      ...pins.windowsSystem.disabledServices.map(name => serviceStartup(name, "Disabled", { onlyIfExists: true })),
+      comment("The updater's scheduled tasks run it whatever its services are set to."),
+      ifSucceeds(
+        cmdlet("Get-Service", { ErrorAction: "SilentlyContinue" }, "edgeupdate"),
+        scheduledTasksDisabled(pins.windowsSystem.disabledTasks),
+      ),
       comment(`The "High performance" power plan, and nothing ever sleeps.`),
       run("powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"),
       ...["monitor", "standby", "hibernate"].flatMap(what =>
@@ -3005,8 +2998,14 @@ const registryValue =
     return options.onlyIfKeyExists ? ifExists(key, [write])(c) : write(c);
   };
 
-const serviceStartup = (name: string, startup: "Automatic"): Step =>
-  cmdlet("Set-Service", { Name: name, StartupType: startup });
+const serviceStartup =
+  (name: string, startup: "Automatic" | "Disabled", options: { onlyIfExists?: boolean } = {}): Step =>
+  c => {
+    const write = cmdlet("Set-Service", { Name: name, StartupType: startup });
+    return options.onlyIfExists
+      ? ifSucceeds(cmdlet("Get-Service", { ErrorAction: "SilentlyContinue" }, name), [write])(c)
+      : write(c);
+  };
 
 const firewallAllowInbound = (options: { name: string; displayName: string; port: number }): Step =>
   discardOutput(
@@ -3053,6 +3052,12 @@ const disallowRoots =
       "}",
     ];
   };
+
+/** The scheduled tasks of that name, disabled. A bake that finds none fails: nothing would be disabled. */
+const scheduledTasksDisabled = (name: string): Step[] => [
+  failUnlessNotEmpty(output(cmdlet("Get-ScheduledTask", { TaskName: name })), `no scheduled task is named ${name}`),
+  discardOutput(pipe(cmdlet("Get-ScheduledTask", { TaskName: name }), cmdlet("Disable-ScheduledTask"))),
+];
 
 /** A task that runs as SYSTEM each time the machine starts. */
 const scheduledTaskAtStartup = (options: { name: string; program: string; arguments: string }): Step[] => [
@@ -3148,7 +3153,7 @@ function renderTool(tool: Tool, image: Image): string {
   return lines.join("\n") + "\n";
 }
 
-// -------------------------------------- the programs the bake puts on the machine
+// -------------------------------------- the program the bake puts on the machine
 
 /** Run at every start of a Windows machine, by the task the `openssh` tool registers. */
 const fetchSshKeysProgram = [
@@ -3168,85 +3173,6 @@ const fetchSshKeysProgram = [
   "}",
 ].join("\n");
 
-/**
- * Stops and disables the services of `pins.windowsSystem.disabledServices` and the Edge updater's scheduled tasks.
- * The `windows-system` tool and Packer's last step run it in the bake, and a Windows 11 machine runs it at every
- * start. It exits with 1 unless every start type and task it names is disabled when it ends, which fails a bake.
- * Windows PowerShell 5.1 runs it. It asks the Task Scheduler's COM object: the ScheduledTasks cmdlets take 1 to 3
- * seconds longer in every run.
- */
-const disableServicesProgram = String.raw`
-# Installed by the windows-system tool, which says when it runs. Each run adds a line to
-# disable-services.log beside this file.
-$ErrorActionPreference = "Stop"
-$clock = [Diagnostics.Stopwatch]::StartNew()
-$names = ${pins.windowsSystem.disabledServices.map(name => `"${name}"`).join(", ")}
-# A Windows edition that lacks one of them has nothing to disable.
-$services = { @(Get-Service $names -ErrorAction SilentlyContinue) }
-# 1: hidden tasks too.
-$scheduler = New-Object -ComObject Schedule.Service
-$scheduler.Connect()
-$tasks = { @($scheduler.GetFolder("\").GetTasks(1) | Where-Object Name -like "MicrosoftEdgeUpdateTask*") }
-$taskStates = "Unknown", "Disabled", "Queued", "Ready", "Running"
-$state = {
-  @(& $services | ForEach-Object { "$($_.Name) $($_.Status)/$($_.StartType)" }) +
-  @(& $tasks | ForEach-Object { "$($_.Name) $(if ($_.Enabled) { $taskStates[$_.State] } else { 'Disabled' })" })
-}
-$found = & $state
-$changed = @()
-$refused = @()
-# A change that Windows refuses does not keep the others from being made.
-function Change([string] $what, [scriptblock] $change) {
-  try { & $change; $script:changed += $what } catch { $script:refused += "$what ($($_.Exception.Message))" }
-}
-foreach ($service in & $services | Where-Object StartType -ne "Disabled") {
-  Change "disabled $($service.Name)" { Set-Service -Name $service.Name -StartupType Disabled }
-}
-foreach ($task in & $tasks | Where-Object Enabled) {
-  Change "disabled $($task.Name)" { $task.Enabled = $false }
-}
-foreach ($task in & $tasks | Where-Object { $taskStates[$_.State] -eq "Running" }) {
-  Change "stopped $($task.Name)" { $task.Stop(0) }
-}
-foreach ($process in Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue) {
-  Change "ended MicrosoftEdgeUpdate.exe ($($process.Id))" { $process | Stop-Process -Force }
-}
-# A service that is still starting refuses to stop. Each is asked until it has stopped, for 30 seconds at most.
-$asked = @()
-$why = @{}
-$until = (Get-Date).AddSeconds(30)
-while ($true) {
-  $running = @(& $services | Where-Object Status -ne "Stopped")
-  if (-not $running -or (Get-Date) -ge $until) { break }
-  foreach ($service in $running | Where-Object Status -ne "StopPending") {
-    try {
-      Stop-Service -Name $service.Name -Force -NoWait
-      if ($asked -notcontains $service.Name) { $asked += $service.Name; $changed += "stopped $($service.Name)" }
-    } catch { $why[$service.Name] = $_.Exception.Message }
-  }
-  Start-Sleep -Milliseconds 500
-}
-foreach ($service in $running) { $refused += "stopped $($service.Name) ($($why[$service.Name]))" }
-# The updater's tasks are found by name. If it is there and none is found, nothing of it was disabled.
-if ((Get-Service edgeupdate -ErrorAction SilentlyContinue) -and -not (& $tasks)) {
-  $refused += "found no task of the Edge updater"
-}
-$now = & $state
-# What the next start keeps is what counts: every start type and every task that is not disabled.
-$kept = @($now | Where-Object { $_ -notmatch "[/ ]Disabled$" })
-$holds = -not $kept -and $refused -notcontains "found no task of the Edge updater"
-$line = "$((Get-Date).ToUniversalTime().ToString('s'))Z found: $($found -join ', '); changed: $($changed -join ', '); " +
-  "refused: $($refused -join ', '); now: $($now -join ', '); holds: $holds; " +
-  "$($clock.ElapsedMilliseconds) ms, $([int] (Get-Process -Id $PID).TotalProcessorTime.TotalMilliseconds) ms of CPU"
-Add-Content -LiteralPath (Join-Path $PSScriptRoot "disable-services.log") -Value $line
-$line
-if (-not $holds) { exit 1 }
-`.trimStart();
-
-/** Where a Windows machine has `disableServicesProgram`, and how it is run there. */
-const disableServicesScript = "C:/ProgramData/bun/disable-services.ps1";
-const disableServicesArguments = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", disableServicesScript];
-
 // --------------------------------------------------------------------- Packer
 
 /** Every variable the template needs; scripts/ci-image.ts passes them all. */
@@ -3257,16 +3183,9 @@ export const packerVariables = [
   ...["image_name", "bake_directory", "repo_commit"],
 ] as const;
 
-/** The windows-system tool's program, run by Packer's last step. A state that does not hold fails the bake. */
-const disableServicesInPacker = (when: string): string =>
-  [
-    `powershell.exe ${disableServicesArguments.map(argument => (argument.includes("/") ? `'${argument.replace(/\//g, "\\")}'` : argument)).join(" ")}`,
-    `if ($LASTEXITCODE -ne 0) { throw "disable-services.ps1 exited with code $LASTEXITCODE ${when}" }`,
-  ].join("\n");
-
 /**
- * Sysprep generalizes the disk so every VM created from it gets its own identity. It is the last thing that runs,
- * but on Windows 11 for the program that disables again what Sysprep enables.
+ * Sysprep generalizes the disk so every VM created from it gets its own identity. It must be the last thing that runs,
+ * but for what it undoes: on Windows 11 it sets SysMain back to automatic start.
  */
 const sysprep = (image: WindowsImage): string =>
   String.raw`
@@ -3278,8 +3197,6 @@ Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto 
 Remove-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -Force -ErrorAction SilentlyContinue
 while ((Get-Service RdAgent).Status -ne 'Running') { Start-Sleep -s 5 }
 while ((Get-Service WindowsAzureGuestAgent).Status -ne 'Running') { Start-Sleep -s 5 }
-# What a later tool or the restart set back must not reach the image.
-${disableServicesInPacker("before Sysprep")}
 & $env:SystemRoot\System32\Sysprep\Sysprep.exe /oobe /generalize /quiet /quit /mode:vm
 $elapsed = 0
 while ($true) {
@@ -3293,7 +3210,7 @@ while ($true) {
   Start-Sleep -s 10
   $elapsed += 10
 }
-${image.release === "11" ? `# Sysprep sets SysMain back to automatic start.\n${disableServicesInPacker("after Sysprep")}` : ""}
+${image.release === "11" ? "# Sysprep sets SysMain back to automatic start.\nSet-Service -Name SysMain -StartupType Disabled -ErrorAction Stop" : ""}
 `.trim();
 
 /** An HCL heredoc; Packer reads `${` as its own interpolation, and `$${` as a literal `${`. */
@@ -3479,7 +3396,6 @@ function bakeFiles(image: Image): Map<string, string | Uint8Array> {
     contents.set("xmac.mjs", readFileSync(join(repoRoot, files["xmac.mjs"])));
   }
   if (image.os === "windows") {
-    contents.set("disable-services.ps1", disableServicesProgram);
     contents.set("fetch-ssh-keys.ps1", fetchSshKeysProgram + "\n");
     contents.set("image.pkr.hcl", renderPackerTemplate(image));
   }

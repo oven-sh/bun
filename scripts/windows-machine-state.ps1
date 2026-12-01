@@ -599,6 +599,8 @@ $ownProgram = {
       Where-Object { $_.Message -match "Superfetch|SysMain|Push Message Routing|dmwappushservice|Windows Update|Edge Update" })
   foreach ($change in $changes) { Line $change }
   "start types changed, of those: $($changes.Count)"
+  # What starts the one service that a first boot sets back to demand start.
+  "triggers of dmwappushservice: $((& sc.exe qtriggerinfo dmwappushservice 2>&1 | Where-Object { "$_".Trim() }) -join ' | ')"
 }
 if ($Arms) {
   $ofNew = (Get-Content -LiteralPath "C:\bun-image.txt" -TotalCount 1 -ErrorAction SilentlyContinue) -notmatch "d64b80aaaa2f3db0"

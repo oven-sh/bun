@@ -3252,6 +3252,10 @@
     "default": 1100,
     "asan": 4400
   },
+  "aot/a-declaration-file-that-a-test-mocks.test.ts": {
+    "default": 900,
+    "asan": 3600
+  },
   "aot/rope-reads-without-memory-throw.test.ts": {
     "default": 60000,
     "asan": 240000

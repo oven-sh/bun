@@ -157,6 +157,25 @@ const stopped: [string, Record<string, string>, string[], string[], string[]][] 
     ["Found 1 error in 1 file, checked 1 file"],
   ],
   [
+    "an import that is not found, beside a package whose options differ: the package is not in the note",
+    {
+      "package.json": `{ "name": "app" }\n`,
+      "tsconfig.json": `{ "compilerOptions": { "strict": true } }\n`,
+      "node_modules/loose/package.json": JSON.stringify({
+        name: "loose",
+        version: "1.0.0",
+        compilerOptions: { strict: false },
+        exports: { ".": { aot: "./index.aot.ts", default: "./index.js" } },
+      }),
+      "node_modules/loose/index.aot.ts": wrongType,
+      "node_modules/loose/index.js": `export const count = "one";\n`,
+      "main.ts": `import { count } from "loose";\nimport "not-installed:anywhere";\nconsole.log(count);\n`,
+    },
+    ["main.ts"],
+    ["main.ts(2,1): error TS100151"],
+    [note("1 file"), "Found 1 error in 1 file, checked 0 files"],
+  ],
+  [
     "a syntax error that costs a file an export that another file imports",
     {
       "main.ts": `import { later } from "./broken";\nimport "./wrong";\nconsole.log(later);\n`,

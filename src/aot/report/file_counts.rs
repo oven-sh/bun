@@ -1,7 +1,7 @@
 use bun_core::strings::count_char;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::program::{FileId, FileRole};
-use bun_sema_driver::{LoadedProgram, RoleDecision};
+use bun_sema_driver::{LoadedProgram, RoleDecision, keep_verified_roles};
 
 use crate::diagnostics::ProgramView;
 use crate::ir::parallel::{InParallel, for_each_mut};
@@ -36,12 +36,29 @@ pub(crate) fn counts_as_module(
     MODULE_STATISTICS.contains(&statistic_of_file(view, roles, file))
 }
 
+/// A file of a package with options under which this program can't check it. `DependencyFilesNotVerified` counts it.
+pub(crate) fn is_unverified_dependency(
+    loaded: &LoadedProgram<'_>,
+    roles: &RoleDecision,
+    file: FileId,
+) -> bool {
+    loaded.origin(file) == FileOrigin::DependencySource
+        && roles.role(file) == FileRole::Checked
+        && !loaded.files().matches_own_project_checks(file)
+}
+
 /// The files that `count_files` counts as modules, for a build that stops before the roles are decided.
-pub(crate) fn count_module_files(loaded: &LoadedProgram<'_>) -> u32 {
+pub(crate) fn count_module_files(
+    loaded: &LoadedProgram<'_>,
+    leaves_out_unverified_dependencies: bool,
+) -> u32 {
     let files = loaded.files();
+    let roles = keep_verified_roles(loaded, &[]);
     let compiled = files.compiled_files().iter();
     let modules = compiled.filter(|&&file| {
-        MODULE_STATISTICS.contains(&statistic_of(loaded.origin(file), files.role(file), false))
+        MODULE_STATISTICS.contains(&statistic_of(loaded.origin(file), roles.role(file), false))
+            && !(leaves_out_unverified_dependencies
+                && is_unverified_dependency(loaded, &roles, file))
     });
     u32::try_from(modules.count()).unwrap_or(u32::MAX)
 }

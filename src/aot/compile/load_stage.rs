@@ -818,9 +818,11 @@ impl<'a> Build<'a> {
             read_assets(project.scope, host);
         }
         let compiled = self.compile_loaded(shared, project, &application, found, then);
+        let leaves_out_unverified = self.counts_unverified_dependencies();
         if let (Err(_), TypeCheck::NotReached { files_loaded }) = (&compiled, &mut self.type_check)
         {
-            *files_loaded = Some(report::count_module_files(&application));
+            let files = report::count_module_files(&application, leaves_out_unverified);
+            *files_loaded = Some(files);
         }
         compiled
     }

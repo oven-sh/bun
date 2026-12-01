@@ -572,7 +572,7 @@ impl Build<'_> {
         )
     }
 
-    fn counts_unverified_dependencies(&self) -> bool {
+    pub(super) fn counts_unverified_dependencies(&self) -> bool {
         self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked
     }
 
@@ -591,8 +591,8 @@ impl Build<'_> {
         report::count_files(&mut self.statistics, view, roles, &in_parallel);
         if self.counts_unverified_dependencies() {
             let compiled_files = view.files().compiled_files().iter();
-            let unchecked =
-                compiled_files.filter(|&&file| is_unverified_dependency(view, roles, file));
+            let unchecked = compiled_files
+                .filter(|&&file| report::is_unverified_dependency(view.loaded, roles, file));
             let id = StatisticId::DependencyFilesNotVerified;
             self.statistics.count(id, unchecked.count() as u64);
         }
@@ -1284,13 +1284,6 @@ fn drop_reports_on_unloadable_modules(
     }
 }
 
-/// A file of a package with options under which this program can't check it. `DependencyFilesNotVerified` counts it.
-fn is_unverified_dependency(view: ProgramView<'_, '_>, roles: &RoleDecision, file: FileId) -> bool {
-    view.origin(file) == FileOrigin::DependencySource
-        && roles.role(file) == FileRole::Checked
-        && !view.files().matches_own_project_checks(file)
-}
-
 /// Called once the errors that stop no build are dropped.
 fn type_check_of(
     view: ProgramView<'_, '_>,
@@ -1299,7 +1292,7 @@ fn type_check_of(
     counts_unverified_dependencies: bool,
 ) -> TypeCheck {
     let is_counted_as_unverified = |file: FileId| {
-        counts_unverified_dependencies && is_unverified_dependency(view, roles, file)
+        counts_unverified_dependencies && report::is_unverified_dependency(view.loaded, roles, file)
     };
     let with_syntax_errors = checked.files_with_syntax_errors.iter().copied();
     let modules = with_syntax_errors.filter(|&file| {

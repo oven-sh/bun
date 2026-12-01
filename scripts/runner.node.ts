@@ -2496,6 +2496,10 @@ async function spawnBun(
     BUN_INSTALL_CACHE_DIR: tmpdirPath,
     SHELLOPTS: isWindows ? "igncr" : undefined, // ignore "\r" on Windows
     TEST_TMPDIR: tmpdirPath, // Used in Node.js tests.
+    // Apple's python3 keeps the bytecode of each module it imports in ~/Library/Caches/com.apple.python, under the
+    // path of the source. The node-gyp of a test is in a new folder on every run, so nothing there is used again,
+    // and nothing removes it.
+    PYTHONDONTWRITEBYTECODE: isMacOS ? "1" : undefined,
     // test/leaksan.supp names functions, so LeakSanitizer needs a symbolizer to apply it. It looks for one on PATH,
     // which some tests replace.
     ASAN_SYMBOLIZER_PATH: process.env.ASAN_SYMBOLIZER_PATH ?? which(["llvm-symbolizer"]),

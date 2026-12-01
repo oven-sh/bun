@@ -977,7 +977,7 @@ test.concurrent("a fetch Response held only by its signal's abort listener is co
       Bun.gc(true);
       await new Promise(resolve => setImmediate(resolve));
       counts = heapStats().objectTypeCounts;
-      if ((counts.Response ?? 0) <= 2) break;
+      if ((counts.Response ?? 0) <= 2 && (counts.AbortSignal ?? 0) <= 2) break;
     }
     server.stop(true);
     console.log(JSON.stringify({ Response: counts.Response ?? 0, AbortSignal: counts.AbortSignal ?? 0 }));
@@ -991,7 +991,7 @@ test.concurrent("a fetch Response held only by its signal's abort listener is co
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
   const counts = JSON.parse(stdout.trim());
-  // Each count includes the class's prototype object. Leaked: 49 and 49.
+  // The AbortSignal count includes the prototype object. Leaked: 48 and 49.
   expect(counts.Response).toBeLessThanOrEqual(2);
   expect(counts.AbortSignal).toBeLessThanOrEqual(2);
   expect(exitCode).toBe(0);

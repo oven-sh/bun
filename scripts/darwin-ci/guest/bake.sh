@@ -5,6 +5,19 @@ set -euo pipefail
 exec </dev/null
 agent_version=$1 toolchain=$2
 
+# The tests start thousands of new executables. Where Gatekeeper is on, macOS assesses each one before its first start,
+# one at a time: seconds for a copy of bun. The base image has it off, and .buildkite/ci.ts sends the arm64 tests to
+# the guests for that reason.
+gatekeeper=$(spctl --status 2>&1 || true)
+printf '  %-10s %s\n' gatekeeper "$gatekeeper"
+case $gatekeeper in
+  *"assessments disabled"*) ;;
+  *)
+    echo "the base image does not have Gatekeeper off: see scripts/darwin-ci/README.md"
+    exit 1
+    ;;
+esac
+
 printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/000-hardening.conf >/dev/null
 sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -deactivate -stop >/dev/null 2>&1 || true
 sudo launchctl disable system/com.apple.screensharing 2>/dev/null || true

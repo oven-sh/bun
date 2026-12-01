@@ -741,8 +741,9 @@ function getVerifyBaselineStep(platform: Platform, options: PipelineOptions): Co
  * and the test machine each is traced on. No build traces its own binary: a
  * `-trace-order` step runs after the build on a machine of the target's own
  * architecture, downloads the build's `bun-profile`, traces it, and uploads the
- * `.order` artifact that later builds' `inheritOrderFile()` picks up: every
- * build, of main or of a pull request, links against the most recent one.
+ * `.order` artifact that later builds' `inheritOrderFile()` picks up: a build
+ * of a release branch links against the one of the nearest commit in its
+ * history, every other build against the most recent one of main.
  *
  * The `on` platforms are entries of `testPlatforms`, so the step runs on an
  * image that exists. The windows tracer is built on the test VM for whichever
@@ -767,9 +768,11 @@ const traceOrderTargets: { os: Os; arch: Arch; on: Platform }[] = [
  * orderfile/generate.ts` (the traced binary doubles as the interpreter), and
  * uploads the result.
  *
- * Main only: every build, of any branch or pull request, inherits from main's
- * builds, so a trace anywhere else has no consumer. Soft-fail: the order file
- * is an optimization, and a broken tracer must not fail a build.
+ * Main and release branches only. A later build of a release branch inherits
+ * from the branch's own builds first: main moves on to other Rust symbol names
+ * (scripts/build/ci.ts, "Symbol ordering file"). Every other build inherits
+ * from main's builds, so a trace anywhere else has no consumer. Soft-fail: the
+ * order file is an optimization, and a broken tracer must not fail a build.
  *
  * Windows agents run commands under cmd.exe (see getVerifyBaselineStep for the
  * `|| exit /b 1` convention). The generator compiles the tracer there, which
@@ -1756,13 +1759,14 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
         // Trace the symbol order file later builds inherit, on the target's own
         // test fleet (see getTraceOrderStep). On main: that is where every
-        // build, of a pull request too, inherits from. Release profile only —
+        // build, of a pull request too, inherits from. On a release branch:
+        // that is where its own later builds do. Release profile only —
         // usesOrderFile() is false under a sanitizer anyway.
         const traceOn = traceOrderTargets.find(
           t =>
             t.os === target.os && t.arch === target.arch && !target.abi && (target.profile ?? "release") === "release",
         );
-        if (traceOn && isMainBranch()) {
+        if (traceOn && (isMainBranch() || isReleaseBranch())) {
           const traceDeps = getImageDependsOn(traceOn.on, baking);
           steps.push(
             ...placeBinaryCheck(

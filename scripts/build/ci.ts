@@ -7,7 +7,7 @@
  * whichever of them wrote them.
  */
 
-import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { execFile, spawn as nodeSpawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -21,7 +21,14 @@ import {
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isBuildkite, markBuildkiteStepReported, reportAnnotationToBuildkite } from "../buildkite.ts";
+import { promisify } from "node:util";
+import {
+  getBranch,
+  getReleaseVersion,
+  isBuildkite,
+  markBuildkiteStepReported,
+  reportAnnotationToBuildkite,
+} from "../buildkite.ts";
 import { formatAnnotationToHtml, parseAnnotations } from "./annotations.ts";
 import { bunExeName, shouldStrip, type BunOutput } from "./bun.ts";
 import type { Config } from "./config.ts";
@@ -487,10 +494,21 @@ function run(argv: string[], cwd: string, env?: Record<string, string>): void {
 // Symbol ordering file
 //
 // No build traces its own binary. Every build, of a pull request too, inherits
-// the most recent file a build of the main branch published, and links once
-// against it. What publishes it is the target's `-trace-order` step
-// (.buildkite/ci.ts), which runs after each main build on a machine that can
+// a file that an earlier build published, and links once against it. What
+// publishes it is the target's `-trace-order` step (.buildkite/ci.ts), which
+// runs after each build of main or of a release branch, on a machine that can
 // run the binary.
+//
+// The file has to come from a build of nearly the same source. A Rust symbol
+// name has a hash of its crate, its dependencies and the toolchain in it, and
+// the linker skips a name it does not define without a word. So:
+//   - a build of a release branch takes the file of the nearest commit in its
+//     own history that has one: a build of that commit on the release branch,
+//     or main's build of it. Main is weeks and maybe a toolchain ahead of a
+//     release branch, and none of the Rust names of main's newest file exist
+//     in it (#49829);
+//   - every other build takes the file of the nearest earlier build of main.
+// After the link, reportOrderFileShare() counts the names the binary defines.
 // ═══════════════════════════════════════════════════════════════════════════
 
 /** Cap on probed builds we ask for an order file. The newest passed build is asked on top of these. */
@@ -509,6 +527,12 @@ const ARTIFACT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const INHERIT_BUDGET_MS = 120_000;
 
 /**
+ * How many commits of a release branch's history are fetched to find one that has a file. 1.4.5 was 24 commits from
+ * the commit of main it was cut from. The next depth is fetched only when no commit of the last one led to a file.
+ */
+const ANCESTOR_DEPTHS = [64, 256, 1024];
+
+/**
  * The CI facts the order-file decisions depend on. Passed in rather than read
  * from `process.env` inside, so the decisions are pure and testable.
  */
@@ -516,8 +540,12 @@ export interface OrderFileContext {
   buildkite: boolean;
   /** Buildkite build URL of the running build, for walking back from it. */
   buildUrl: string | undefined;
-  /** The branch whose builds publish order files: the pipeline's default branch. */
+  /** The branch whose builds every build can inherit from: the pipeline's default branch. */
   mainBranch: string | undefined;
+  /** `release/bun-vX.Y.Z`, when this is a build of that branch. Its builds publish order files too. */
+  releaseBranch: string | undefined;
+  /** The commit being built. Read only on a release branch. */
+  commit: string | undefined;
   buildNumber: number | undefined;
 }
 
@@ -527,6 +555,9 @@ export function orderFileContext(): OrderFileContext {
     buildkite: isBuildkite,
     buildUrl: process.env.BUILDKITE_BUILD_URL,
     mainBranch: process.env.BUILDKITE_PIPELINE_DEFAULT_BRANCH,
+    releaseBranch: getReleaseVersion() !== undefined ? getBranch() : undefined,
+    // "HEAD" until the agent has resolved it, and that would be the head of another branch.
+    commit: process.env.BUILDKITE_COMMIT?.match(/^[0-9a-f]{40}$/)?.[0],
     buildNumber: Number(process.env.BUILDKITE_BUILD_NUMBER) || undefined,
   };
 }
@@ -561,6 +592,128 @@ export function reportNothingToInherit(cfg: Config): void {
   });
 }
 
+/** How many of an order file's names a binary defines. */
+export interface OrderFileShare {
+  listed: number;
+  defined: number;
+  /** The Rust names apart: they can all miss while the C and C++ names, half of the file, still hit. */
+  rustListed: number;
+  rustDefined: number;
+  /** How many Rust crates the file's names are of. */
+  crates: number;
+  /** Those of them that the binary has, under another hash: why a name of theirs is not defined. */
+  renamedCrates: string[];
+}
+
+/** The hash and the name of each crate that a Rust (v0) symbol name refers to: `Cs<hash>_<length><name>`. */
+function* cratesNamed(name: string): Generator<[crate: string, hash: string]> {
+  for (const reference of name.matchAll(/Cs([0-9A-Za-z]+)_(\d+)/g)) {
+    const start = reference.index + reference[0].length;
+    const crate = name.slice(start, start + Number(reference[2]));
+    if (/^[A-Za-z_]\w*$/.test(crate)) yield [crate, reference[1]!];
+  }
+}
+
+/** `defined` has the binary's names as the linker spells them. A Mach-O name has one more `_` in front (`machO`). */
+export function orderFileShare(listed: Iterable<string>, defined: Iterable<string>, machO: boolean): OrderFileShare {
+  // Rust's v0 mangling: `_R`, then the kind of path.
+  const rustName = machO ? /^__R[CMXYNIB]/ : /^_R[CMXYNIB]/;
+  const definedNames = new Set<string>();
+  /** The hashes the binary has each crate under. More than one: two versions of a crate. */
+  const definedCrates = new Map<string, Set<string>>();
+  for (const name of defined) {
+    definedNames.add(name);
+    if (!rustName.test(name)) continue;
+    for (const [crate, hash] of cratesNamed(name)) {
+      const hashes = definedCrates.get(crate);
+      if (hashes) hashes.add(hash);
+      else definedCrates.set(crate, new Set([hash]));
+    }
+  }
+
+  const share = { listed: 0, defined: 0, rustListed: 0, rustDefined: 0 };
+  const crates = new Set<string>();
+  const renamed = new Set<string>();
+  for (const name of listed) {
+    const rust = rustName.test(name);
+    const hit = definedNames.has(name);
+    share.listed++;
+    if (hit) share.defined++;
+    if (!rust) continue;
+    share.rustListed++;
+    if (hit) share.rustDefined++;
+    for (const [crate, hash] of cratesNamed(name)) {
+      crates.add(crate);
+      // A crate the binary does not have at all was removed, not renamed.
+      const hashes = definedCrates.get(crate);
+      if (hashes && !hashes.has(hash)) renamed.add(crate);
+    }
+  }
+  return { ...share, crates: crates.size, renamedCrates: [...renamed] };
+}
+
+/**
+ * Say how many of the inherited order file's names the linked binary defines, and whether the file's Rust crates
+ * have the hashes this build gave them. If they do not, the file is of other source or another toolchain, and the
+ * link printed nothing about it.
+ *
+ * Not a check of the link: it reads names, not where the functions landed, and it never fails the build. Only a
+ * build of a release branch raises an annotation, because that binary ships and another build can repair it. After
+ * a toolchain change on main, every build behind it has a file of other hashes until main publishes again.
+ */
+export async function reportOrderFileShare(
+  cfg: Config,
+  exe: string,
+  ctx: OrderFileContext,
+  inheritedFrom: string,
+): Promise<void> {
+  let share: OrderFileShare;
+  try {
+    // Here, and not at the top: only a CI build that links with an order file reads symbols.
+    const { readTextSymbols } = await import("../orderfile/generate.ts");
+    const defined = [...readTextSymbols(exe, cfg.nm).values()].flat();
+    share = orderFileShare(orderFileNames(cfg), defined, cfg.darwin);
+  } catch (e) {
+    console.log(`~ symbol order: cannot count the names ${basename(exe)} defines (${(e as Error)?.message ?? e})`);
+    return;
+  }
+  const percent = (part: number, of: number) => (of === 0 ? "none listed" : `${((100 * part) / of).toFixed(1)}%`);
+  const names =
+    `${basename(exe)} defines ${share.defined} of the ${share.listed} names in its order file ` +
+    `(${percent(share.defined, share.listed)}), and ${share.rustDefined} of the ${share.rustListed} Rust names ` +
+    `(${percent(share.rustDefined, share.rustListed)})`;
+  const renamed = share.renamedCrates;
+  if (renamed.length === 0) {
+    console.log(`+ symbol order: ${names}. Each of the file's ${share.crates} Rust crates has the hash it has here.`);
+    return;
+  }
+
+  // std's hash changes with the toolchain and with nothing else.
+  const toolchain = ["core", "alloc", "std"].some(crate => renamed.includes(crate));
+  const some = renamed.slice(0, 8).join(", ") + (renamed.length > 8 ? ", ..." : "");
+  const msg =
+    `${names}. ${renamed.length} of the file's ${share.crates} Rust crates have another hash in this binary ` +
+    `(${some}): the file is from ${inheritedFrom}, a build with another ` +
+    `${toolchain ? "Rust toolchain" : "crate graph"}. The binary is correct. Its Rust code is not in start-up order.`;
+  console.log(`~ symbol order: ${msg}`);
+  if (!isBuildkite || !ctx.releaseBranch) return;
+  const repair =
+    `${msg} Start another build of ${ctx.releaseBranch} after this build has finished: ` +
+    `it inherits the file that the trace-order steps of this build publish.`;
+  reportAnnotationToBuildkite({
+    style: "warning",
+    priority: 5,
+    label: "symbol order file",
+    content: formatAnnotationToHtml({
+      filename: "scripts/build/ci.ts",
+      title: "symbol order file: traced from a build with other Rust crate hashes",
+      content: repair,
+      source: "build",
+      level: "warning",
+    }),
+  });
+}
+
 /** Artifact name for the standalone order file: `bun-linux-x64.order`. */
 function orderFileArtifact(cfg: Config): string {
   return `${computeBunTriplet(cfg)}.order`;
@@ -572,13 +725,17 @@ function since(start: number): string {
   return seconds >= 60 ? `${Math.floor(seconds / 60)}m${seconds % 60}s` : `${seconds}s`;
 }
 
-/** Functions listed in the order file. 0 for the seeded placeholder or no file. */
-function orderFileFunctionCount(cfg: Config): number {
+/** The functions listed in the order file. None for the seeded placeholder or no file. */
+function orderFileNames(cfg: Config): string[] {
   const path = orderFilePath(cfg);
-  if (!existsSync(path)) return 0;
+  if (!existsSync(path)) return [];
   return readFileSync(path, "utf8")
     .split("\n")
-    .filter((line: string) => line && !line.startsWith("#")).length;
+    .filter((line: string) => line && !line.startsWith("#"));
+}
+
+function orderFileFunctionCount(cfg: Config): number {
+  return orderFileNames(cfg).length;
 }
 
 /** The fields of a build's public JSON (`<pipeline>/builds/<n>.json`) that are read here. */
@@ -586,21 +743,90 @@ interface BuildJson {
   id?: string;
   number?: number;
   branch_name?: string;
+  commit_id?: string;
+}
+
+/** A build that might have published an order file, and why it is asked. */
+export interface CandidateBuild {
+  id: string;
+  number: number | undefined;
+  commit: string | undefined;
+  /**
+   * For a release branch, a build of a commit in its history: its own, or main's. For every build, a build of main
+   * near this one by number.
+   */
+  of: "own branch" | "ancestor" | "main";
 }
 
 /**
- * The unauthenticated Buildkite lookups candidateBuilds() makes. Passed in, like
- * OrderFileContext, so the walk runs offline in a test.
+ * The unauthenticated Buildkite lookups candidateBuilds() makes, and its one read
+ * of git history. Passed in, like OrderFileContext, so the walk runs offline in a test.
  */
 export interface BuildLookups {
   /** A build's public JSON, or undefined when it cannot be read. */
   build(url: string): Promise<BuildJson | undefined>;
   /** Where `url` redirects to, without following it. */
   redirect(url: string): Promise<string | null>;
+  /**
+   * `commit`, then the commits before it, nearest first, for as long as the caller asks. It ends where the history
+   * does, and at once when the history cannot be read.
+   */
+  ancestors(commit: string): AsyncIterable<string>;
 }
 
-/** The lookups, against buildkite.com, until `signal` aborts them: a request that is cut short finds nothing. */
-const buildkiteLookups = (signal: AbortSignal): BuildLookups => ({
+/**
+ * `commit` and the commits before it in `repository`, nearest first, for as long as the caller asks. Nothing when
+ * they cannot be read.
+ *
+ * A job's checkout is one commit deep. The commits are fetched without their trees (139 kB for 64 of them) into
+ * `historyDir`, a repository of their own that is removed at the end: the checkout and its configuration stay as
+ * the agent made them.
+ */
+export async function* gitAncestors(
+  repository: string,
+  commit: string,
+  historyDir: string,
+  signal?: AbortSignal,
+): AsyncGenerator<string> {
+  // No maintenance in the background: it would still run when the repository is removed.
+  const git = (...args: string[]) =>
+    promisify(execFile)("git", ["-c", "maintenance.auto=false", ...args], {
+      signal,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
+  const listed = new Set<string>();
+  try {
+    await git("init", "--quiet", "--bare", historyDir);
+    for (const depth of ANCESTOR_DEPTHS) {
+      const shallow = [`--depth=${depth}`, "--filter=tree:0"];
+      await git("--git-dir", historyDir, "fetch", "--quiet", "--no-tags", ...shallow, repository, commit);
+      // Not --first-parent: past a merge, that names commits older than the one the branch was cut from.
+      const { stdout } = await git("--git-dir", historyDir, "rev-list", commit);
+      const commits = stdout.split("\n").filter(Boolean);
+      const fresh = commits.filter(hash => !listed.has(hash));
+      for (const hash of fresh) {
+        listed.add(hash);
+        yield hash;
+      }
+      // Fewer than were asked for, or nothing new: that was all of the history.
+      if (commits.length < depth || fresh.length === 0) return;
+    }
+  } catch {
+    // No git, no network, out of time: the caller goes on to main's builds.
+  } finally {
+    try {
+      rmSync(historyDir, { recursive: true, force: true });
+    } catch {
+      // It stays in the build directory. Nothing reads it.
+    }
+  }
+}
+
+/**
+ * The lookups, against buildkite.com and the repository, until `signal` aborts them: a request that is cut short
+ * finds nothing. `historyDir` is where ancestors() keeps the commits it fetches.
+ */
+const buildkiteLookups = (signal: AbortSignal, repository: string | undefined, historyDir: string): BuildLookups => ({
   async build(url) {
     try {
       const response = await fetch(url, { signal });
@@ -616,17 +842,19 @@ const buildkiteLookups = (signal: AbortSignal): BuildLookups => ({
       return null;
     }
   },
+  async *ancestors(commit) {
+    if (repository) yield* gitAncestors(repository, commit, historyDir, signal);
+  },
 });
 
 /**
- * Builds of the main branch that might have published an order file, nearest first.
+ * Builds that might have published an order file this link can use, best match first. For a build of a release
+ * branch: the builds of the commits in its history, nearest commit first. Then, for every build, the main
+ * branch's, nearest build number first.
  * Lazy: the first candidate is nearly always the answer and the caller stops there.
  */
-export async function* candidateBuilds(
-  ctx: OrderFileContext,
-  lookups: BuildLookups,
-): AsyncGenerator<{ id: string; number: number | undefined }> {
-  const { mainBranch: branch, buildUrl } = ctx;
+export async function* candidateBuilds(ctx: OrderFileContext, lookups: BuildLookups): AsyncGenerator<CandidateBuild> {
+  const { mainBranch: branch, releaseBranch, buildUrl } = ctx;
   if (!branch || !buildUrl) return;
 
   // https://buildkite.com/<org>/<pipeline>/builds/<n> -> https://buildkite.com/<org>/<pipeline>
@@ -634,6 +862,45 @@ export async function* candidateBuilds(
   const pipeline = new URL(url.pathname.replace(/\/builds\/.*$/, ""), url.origin).toString();
 
   const seen = new Set<string>();
+
+  /** The build that `query` of `<pipeline>/builds/latest` redirects to, unless it was offered before. */
+  const latestBuild = async (query: string, of: CandidateBuild["of"]): Promise<CandidateBuild | undefined> => {
+    // Buildkite dropped `prev_branch_build` from the public build JSON, so
+    // `getLastSuccessfulBuild()` always returns undefined. This redirect is
+    // what works unauthenticated. Its Location repeats the query
+    // (`<pipeline>/builds/116199?branch=main&state=passed`), so `.json` goes on
+    // the path: after the query, Buildkite answers with the HTML page.
+    const latest = `${pipeline}/builds/latest?${query}`;
+    const location = await lookups.redirect(latest);
+    if (!location) return undefined;
+    const target = new URL(location, latest);
+    const body = await lookups.build(`${target.origin}${target.pathname}.json`);
+    if (!body?.id || seen.has(body.id)) return undefined;
+    seen.add(body.id);
+    return { id: body.id, number: body.number, commit: body.commit_id, of };
+  };
+
+  if (releaseBranch && releaseBranch !== branch && ctx.commit) {
+    // A release branch is a commit of main plus picked commits, and the probe by number below finds neither: the
+    // commit of main is thousands of builds back, and its newer builds have other Rust names. So ask by commit.
+    // A picked commit has builds on the release branch alone. The commit the branch was cut from has one on main,
+    // and every commit before it is main's too.
+    let onMain = false;
+    for await (const commit of lookups.ancestors(ctx.commit)) {
+      if (seen.size >= PREVIOUS_BUILDS_TO_TRY) break;
+      if (!onMain) {
+        // `finished`: the newest build of this commit is this one, which is still running. A build that failed
+        // its tests has still linked and published.
+        const query = `branch=${encodeURIComponent(releaseBranch)}&commit=${commit}&state=finished`;
+        const own = await latestBuild(query, "own branch");
+        if (own) yield own;
+      }
+      const ancestor = await latestBuild(`branch=${encodeURIComponent(branch)}&commit=${commit}`, "ancestor");
+      if (!ancestor) continue;
+      onMain = true;
+      yield ancestor;
+    }
+  }
 
   // Probe downwards from this build: the nearest file matches this link best.
   // Rust symbol names embed a per-crate hash that changes with the crate's
@@ -645,41 +912,42 @@ export async function* candidateBuilds(
     if (seen.size >= PREVIOUS_BUILDS_TO_TRY) break;
     number -= 1;
     const body = await lookups.build(`${pipeline}/builds/${number}.json`);
-    if (!body?.id || body.branch_name !== branch) continue;
+    if (!body?.id || body.branch_name !== branch || seen.has(body.id)) continue;
     seen.add(body.id);
-    yield { id: body.id, number: body.number };
+    yield { id: body.id, number: body.number, commit: body.commit_id, of: "main" };
   }
 
   // The branch was quiet for longer than the probe reaches: fall back to its
-  // newest passed build. Buildkite dropped `prev_branch_build` from the public
-  // build JSON, so `getLastSuccessfulBuild()` always returns undefined.
-  // This redirect is what works unauthenticated. Its Location repeats the query
-  // (`<pipeline>/builds/116199?branch=main&state=passed`), so `.json` goes on
-  // the path: after the query, Buildkite answers with the HTML page.
-  const latest = `${pipeline}/builds/latest?branch=${encodeURIComponent(branch)}&state=passed`;
-  const location = await lookups.redirect(latest);
-  if (!location) return;
-  const target = new URL(location, latest);
-  const newest = await lookups.build(`${target.origin}${target.pathname}.json`);
-  if (newest?.id && !seen.has(newest.id)) yield { id: newest.id, number: newest.number };
+  // newest passed build.
+  const newest = await latestBuild(`branch=${encodeURIComponent(branch)}&state=passed`, "main");
+  if (newest) yield newest;
 }
 
 /**
  * Pull an earlier build's order file so this build links ordered without tracing.
  * Downloads the small standalone `.order` artifact, not the profile zip it also
  * rides in. Best-effort: no file means an unordered link, never a failed build.
+ * Returns which build the file is from, or undefined when there is none.
  */
-export async function inheritOrderFile(cfg: Config, ctx: OrderFileContext): Promise<boolean> {
-  if (!orderFileEligible(cfg, ctx)) return false;
+export async function inheritOrderFile(cfg: Config, ctx: OrderFileContext): Promise<string | undefined> {
+  if (!orderFileEligible(cfg, ctx)) return undefined;
   const start = Date.now();
   const artifact = orderFileArtifact(cfg);
 
-  console.log(`Looking for ${artifact} published by an earlier build of ${ctx.mainBranch}...`);
+  const where = ctx.releaseBranch
+    ? `a build of a commit in the history of ${ctx.releaseBranch}, on it or on ${ctx.mainBranch}`
+    : `an earlier build of ${ctx.mainBranch}`;
+  console.log(`Looking for ${artifact} published by ${where}...`);
   const downloaded = resolve(cfg.buildDir, artifact);
   let tried = 0;
 
   const outOfTime = AbortSignal.timeout(INHERIT_BUDGET_MS);
-  for await (const build of candidateBuilds(ctx, buildkiteLookups(outOfTime))) {
+  const lookups = buildkiteLookups(
+    outOfTime,
+    process.env.BUILDKITE_REPO,
+    resolve(cfg.buildDir, "order-file-history.git"),
+  );
+  for await (const build of candidateBuilds(ctx, lookups)) {
     if (outOfTime.aborted) break;
     tried++;
     // No --step: exactly one step per build publishes the target-unique name,
@@ -703,10 +971,18 @@ export async function inheritOrderFile(cfg: Config, ctx: OrderFileContext): Prom
       continue;
     }
 
-    console.log(
-      `+ symbol order: inherited ${artifact}, ${functions} functions from #${build.number ?? "?"} in ${since(start)}`,
-    );
-    return true;
+    // Which branch and commit the file is of: a file of other source orders less, and the link does not say so.
+    const commit = build.commit ? ` at ${build.commit.slice(0, 10)}` : "";
+    const why =
+      build.of === "ancestor"
+        ? `, which ${ctx.releaseBranch} descends from`
+        : build.of === "main" && ctx.releaseBranch
+          ? `, the nearest build of ${ctx.mainBranch}: no build of a commit in the history of ${ctx.releaseBranch} has the file`
+          : "";
+    const branch = build.of === "own branch" ? ctx.releaseBranch : ctx.mainBranch;
+    const source = `#${build.number ?? "?"} (${branch}${commit}${why})`;
+    console.log(`+ symbol order: inherited ${artifact}, ${functions} functions from ${source} in ${since(start)}`);
+    return source;
   }
 
   const what = outOfTime.aborted
@@ -715,5 +991,5 @@ export async function inheritOrderFile(cfg: Config, ctx: OrderFileContext): Prom
       ? "found no earlier build to inherit from"
       : `none of the ${tried} builds tried published it`;
   console.log(`~ symbol order: ${what} (${since(start)})`);
-  return false;
+  return undefined;
 }

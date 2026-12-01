@@ -32,7 +32,8 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     move_waiting_descriptors();
     let mut result = dispatch(&args);
     // Between the two dispatches no `&mut NodeFS` is live, so the JS that runs here may call `node:fs`.
-    if result.is_ok() && args.continue_on_js_thread(global, Flavor::Sync)? {
+    if matches!(&result, Ok(result) if result.continues_on_js_thread()) {
+        args.continue_on_js_thread(global, Flavor::Sync)?;
         result = dispatch(&args);
     }
     match result {

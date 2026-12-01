@@ -105,7 +105,9 @@ export const calls: Record<string, string[]> = {
     ]),
   ),
   // With an options object the Buffer may lie over the view under `buffer`. Only the function has a row for a call without one.
-  "native:Bindgen:node_fs_binding.bind.ts:readFileSync": ['import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")'],
+  "native:Bindgen:node_fs_binding.bind.ts:readFileSync": [
+    'import { readFileSync } from "node:fs";\nreadFileSync("/etc/hostname")',
+  ],
   "%NodeJSFS%.prototype.realpathSync": ['import { realpathSync } from "node:fs";\nrealpathSync("/", "buffer")'],
   ...Object.fromEntries(
     ["atime", "birthtime", "ctime", "mtime"].flatMap(name => [

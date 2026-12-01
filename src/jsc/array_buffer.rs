@@ -118,8 +118,6 @@ unsafe extern "C" {
     // safe: by-value `JSValue`; false for non-buffer values.
     safe fn JSC__JSValue__isNonSharedWasmMemory(v: JSValue) -> bool;
     safe fn JSC__JSValue__canBeFreedWhilePinned(v: JSValue) -> bool;
-    // safe: by-value `JSValue`; true for a value that is not a view.
-    safe fn JSC__JSValue__materializeArrayBuffer(v: JSValue) -> bool;
     // safe: by-value `JSValue`; empty for non-buffer values.
     safe fn JSC__JSValue__findWasmMemory(v: JSValue, out_offset: &mut usize) -> JSValue;
     // safe: by-value `JSValue`; the callee always fills both out-params.
@@ -547,24 +545,6 @@ impl PinnedArrayBuffer {
         true
     }
 
-    /// [`root`](Self::root) for a job that fills the whole view while JS runs.
-    ///
-    /// A view gets its ArrayBuffer first, so the pin is on the buffer that `transfer()` would
-    /// detach (`pinStorage` in bindings.cpp holds a view that has none without a pin). Bytes
-    /// that [`can_be_freed_while_pinned`](ArrayBuffer::can_be_freed_while_pinned) are swapped for
-    /// scratch space, which [`write_back`](Self::write_back) copies.
-    pub fn root_for_fill(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
-        if !JSC__JSValue__materializeArrayBuffer(value) {
-            return None;
-        }
-        let mut this = Self::root(global, value)?;
-        let len = this.buffer.byte_len;
-        if len != 0 && this.buffer.can_be_freed_while_pinned() {
-            this.write_to_scratch(0, len);
-        }
-        Some(this)
-    }
-
     /// Swaps in `len` bytes of scratch space if `grow()` could free the block while a job writes to
     /// it. If this returns true, the job writes from index 0 and [`write_back`](Self::write_back)
     /// copies the bytes to `offset`, even if `grow()` detached the view.
@@ -573,11 +553,6 @@ impl PinnedArrayBuffer {
         if len == 0 || !JSC__JSValue__isNonSharedWasmMemory(self.buffer.value) {
             return false;
         }
-        self.write_to_scratch(offset, len);
-        true
-    }
-
-    fn write_to_scratch(&mut self, offset: usize, len: usize) {
         // Nothing can detach the view of a collected memory.
         let target = match self.buffer.find_wasm_memory() {
             Some((memory, view_offset)) => (memory.protected(), view_offset + offset),
@@ -591,6 +566,7 @@ impl PinnedArrayBuffer {
             bytes: scratch,
             write_back_to: Some(target),
         }));
+        true
     }
 
     /// Call on the JS thread after the job is done. Copies the `len` bytes it wrote into the memory.

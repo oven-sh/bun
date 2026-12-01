@@ -4176,7 +4176,9 @@ bool JSC__JSValue__asArrayBuffer(
 // pressure. Such a view cannot be detached without JS first touching
 // `.buffer`. Known gap: if JS does that mid-op, the new ArrayBuffer is
 // unpinned, so `transfer(0)` frees the storage at once and a same-length
-// `transfer()` frees it when the new owner is collected.
+// `transfer()` frees it when the new owner is collected. `readFile` gives the
+// view of its `buffer` option an ArrayBuffer before the pin: its result is a
+// Buffer over that ArrayBuffer, so it needs one anyway.
 // The caller keeps the returned kind and only calls unpin for `Pinned`; a
 // held view is kept alive by the caller's own root, and nothing here needs
 // undoing for it.
@@ -4243,14 +4245,6 @@ CPP_DECL bool JSC__JSValue__isNonSharedWasmMemory(JSC::EncodedJSValue v)
 {
     auto* buf = existingArrayBuffer(JSC::JSValue::decode(v));
     return buf && buf->isWasmMemory() && !buf->isShared();
-}
-
-// Gives a view its ArrayBuffer, so that `pinStorage` pins what `transfer()` detaches and does not
-// only hold the view (the known gap above). Returns false if the ArrayBuffer cannot be allocated.
-CPP_DECL bool JSC__JSValue__materializeArrayBuffer(JSC::EncodedJSValue v)
-{
-    auto* view = dynamicDowncast<JSC::JSArrayBufferView>(JSC::JSValue::decode(v));
-    return !view || view->isDetached() || view->possiblySharedBuffer();
 }
 
 // See `ArrayBuffer::can_be_freed_while_pinned` in array_buffer.rs.

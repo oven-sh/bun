@@ -2247,12 +2247,48 @@ static ALWAYS_INLINE size_t adjustSliceOffsetDouble(double offset, size_t length
     }
 }
 
+// A `Buffer` over `length` bytes of the ArrayBuffer of `view`, from `byteOffset` in that ArrayBuffer.
+static ALWAYS_INLINE JSC::EncodedJSValue createBufferOverView(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSArrayBufferView* view, size_t byteOffset, size_t length)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+
+    if (view->isDetached()) [[unlikely]] {
+        throwVMTypeError(lexicalGlobalObject, throwScope, "Buffer is detached"_s);
+        return {};
+    }
+
+    RefPtr<ArrayBuffer> buffer = view->possiblySharedBuffer();
+    if (!buffer) {
+        throwOutOfMemoryError(globalObject, throwScope);
+        return {};
+    }
+
+    auto* subclassStructure = view->isResizableOrGrowableShared()
+        ? globalObject->JSResizableOrGrowableSharedBufferSubclassStructure()
+        : globalObject->JSBufferSubclassStructure();
+    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset, length);
+    RETURN_IF_EXCEPTION(throwScope, {});
+    if (!uint8Array) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, throwScope);
+        return {};
+    }
+
+    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
+}
+
+// What `readFile` answers for its `buffer` option: `Buffer.from(view.buffer, view.byteOffset, view.byteLength).subarray(0, length)`.
+extern "C" JSC::EncodedJSValue JSBuffer__prefixOfView(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue encodedView, size_t length)
+{
+    auto* view = uncheckedDowncast<JSC::JSArrayBufferView>(JSC::JSValue::decode(encodedView));
+    return createBufferOverView(lexicalGlobalObject, view, view->byteOffset(), length);
+}
+
 static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSArrayBufferView>::ClassParameter castedThis)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
 
     size_t byteLength = castedThis->byteLength();
     size_t byteOffset = castedThis->byteOffset();
@@ -2286,69 +2322,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObje
 
     size_t newLength = endOffset > startOffset ? endOffset - startOffset : 0;
 
-    if (castedThis->isDetached()) [[unlikely]] {
-        throwVMTypeError(lexicalGlobalObject, throwScope, "Buffer is detached"_s);
-        return {};
-    }
-
-    RefPtr<ArrayBuffer> buffer = castedThis->possiblySharedBuffer();
-    if (!buffer) {
-        throwOutOfMemoryError(globalObject, throwScope);
-        return {};
-    }
-
-    if (castedThis->isResizableOrGrowableShared()) {
-        auto* subclassStructure = globalObject->JSResizableOrGrowableSharedBufferSubclassStructure();
-        auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset + startOffset, newLength);
-        RETURN_IF_EXCEPTION(throwScope, {});
-        if (!uint8Array) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, throwScope);
-            return {};
-        }
-        RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
-    }
-
-    auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset + startOffset, newLength);
-    RETURN_IF_EXCEPTION(throwScope, {});
-    if (!uint8Array) [[unlikely]] {
-        throwOutOfMemoryError(globalObject, throwScope);
-        return {};
-    }
-
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
-}
-
-// What `readFile` answers for its `buffer` option: `Buffer.from(view.buffer, view.byteOffset, view.byteLength).subarray(0, length)`.
-extern "C" JSC::EncodedJSValue JSBuffer__prefixOfView(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue encodedView, size_t length)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto* view = uncheckedDowncast<JSC::JSArrayBufferView>(JSC::JSValue::decode(encodedView));
-
-    if (view->isDetached()) [[unlikely]] {
-        throwVMTypeError(lexicalGlobalObject, throwScope, "Buffer is detached"_s);
-        return {};
-    }
-
-    RefPtr<ArrayBuffer> buffer = view->possiblySharedBuffer();
-    if (!buffer) {
-        throwOutOfMemoryError(globalObject, throwScope);
-        return {};
-    }
-
-    auto* subclassStructure = view->isResizableOrGrowableShared()
-        ? globalObject->JSResizableOrGrowableSharedBufferSubclassStructure()
-        : globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), view->byteOffset(), length);
-    RETURN_IF_EXCEPTION(throwScope, {});
-    if (!uint8Array) [[unlikely]] {
-        throwOutOfMemoryError(globalObject, throwScope);
-        return {};
-    }
-
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
+    RELEASE_AND_RETURN(throwScope, createBufferOverView(lexicalGlobalObject, castedThis, byteOffset + startOffset, newLength));
 }
 
 // https://github.com/nodejs/node/blob/v22.9.0/lib/buffer.js#L834

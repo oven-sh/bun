@@ -4,7 +4,7 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-use crate::env_var;
+use crate::strings;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[repr(transparent)]
@@ -67,7 +67,8 @@ impl DecimalOptions {
                     && written.eq_ignore_ascii_case(name)
                 {
                     named |= bit;
-                    if env_var::string_is_truthy(value) {
+                    // The engine's words for true. It refuses a misspelt one, but not every command starts it.
+                    if strings::eql_any_case_insensitive_ascii(value, &[b"1", b"true", b"yes"]) {
                         on |= bit;
                     }
                 }

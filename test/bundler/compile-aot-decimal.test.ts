@@ -77,8 +77,13 @@ describe.concurrent("an executable", () => {
     expect(result).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
   });
 
-  test("that was built without it has none", async () => {
-    const result = await compileAndRun(["--compile-jit-policy=2"], { "main.js": "console.log(typeof Decimal);" }, off);
+  test.each([
+    ["without it", off],
+    // This build does not start the engine, which refuses the value.
+    ["with a misspelt value", { ...off, BUN_JSC_useDecimal: "flase" }],
+  ])("that was built %s has none", async (_, variables) => {
+    const sources = { "main.js": "console.log(typeof Decimal);" };
+    const result = await compileAndRun(["--compile-jit-policy=2"], sources, variables);
     expect(result).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
   });
 

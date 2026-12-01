@@ -14,6 +14,7 @@ use crate::link::{
     run_steps_beside,
 };
 use crate::load::contents::load_names::is_object_handed_on;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::{ProgramFile, ProjectId};
 use crate::module_keys::{path_without_form, stamp_of_file};
@@ -113,6 +114,8 @@ impl Build<'_> {
         self.statistics.count(StatisticId::Facades, facades);
         let mut steps = StepClock::new(Stage::LinkAndEmit);
         let views = loaded.projects.as_ref().map(|_, project| project.view());
+        let host = loaded.project(ProjectId::Application).host;
+        let packages = InstalledPackages::new(host, &self.options.load.project_root);
         let runs_tests = self.options.aot.runs_tests;
         let module_bodies = self.explains_causes().then(|| functions.module_bodies());
         let hands_code_over_beside_program = self.hands_code_over_beside_program;
@@ -126,6 +129,7 @@ impl Build<'_> {
             || {
                 collect_source_texts(
                     &views,
+                    &packages,
                     &modules,
                     &erased_ranges_by_file,
                     runs_tests,

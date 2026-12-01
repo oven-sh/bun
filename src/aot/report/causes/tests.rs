@@ -1,4 +1,5 @@
 use bstr::BString;
+use bun_core::strings;
 
 use super::*;
 use crate::builtins::BuiltinId;
@@ -1847,7 +1848,10 @@ fn text_over_empty_lines(paths: &[&str], records: &[AccessRecord]) -> Vec<Report
             true => ModuleOrigin::Dependency,
             false => ModuleOrigin::Program,
         };
-        Some(ModuleSource::new(path.as_bytes(), &[b'\n'; 64]).with_origin(origin))
+        let installed = path.strip_prefix("node_modules/");
+        let package = installed.and_then(|it| it.strip_suffix("/index.js"));
+        let source = ModuleSource::new(path.as_bytes(), &[b'\n'; 64]).with_origin(origin);
+        Some(source.with_package_name(package.map(|it| it.as_bytes().into())))
     };
     let texts = SourceTexts::new(paths.iter().map(source).collect());
     let mut entries = Vec::new();

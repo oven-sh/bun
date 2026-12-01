@@ -65,7 +65,8 @@ fn source(path: &[u8], text: &[u8], origin: ModuleOrigin) -> Option<ModuleSource
 fn texts() -> SourceTexts {
     let mut texts = SourceTexts::new(vec![
         source(PROGRAM_PATH, PROGRAM_TEXT, ModuleOrigin::Program),
-        source(DEPENDENCY_PATH, DEPENDENCY_TEXT, ModuleOrigin::Dependency),
+        source(DEPENDENCY_PATH, DEPENDENCY_TEXT, ModuleOrigin::Dependency)
+            .map(|source| source.with_package_name(Some(Box::from(*b"b")))),
         source(RUNTIME_PATH, b"", ModuleOrigin::Runtime),
     ]);
     texts.set_module_bodies(vec![FunctionId::from_word(BODY_OF_PROGRAM)]);

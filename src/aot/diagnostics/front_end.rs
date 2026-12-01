@@ -13,7 +13,6 @@ use bun_sema_driver::format::plural;
 use bun_sema_driver::host::to_native;
 use bun_sema_driver::{BuildDiagnostic, EntryPointFailure, Incomplete, LoadFailure, log_message};
 
-use super::engine_records::package_name_in;
 use super::sink::{append_location, to_driver_diagnostic, to_log_message};
 use super::{
     Diagnostic, Diagnostics, ProgramView, Severity, Span, SpanLocator, new_driver_diagnostic,
@@ -22,6 +21,7 @@ use crate::builtins::table;
 use crate::diagnostic_codes::Code;
 use crate::emit::EmitError;
 use crate::link::LinkError;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::sources::parsed_source;
 use crate::module_keys::type_attribute_of;
 use crate::modules::{FailureEffect, ModuleFailureKind, ModuleGraph, ModuleRef};
@@ -42,18 +42,23 @@ impl Diagnostics {
     }
 
     /// One warning for each package. Returns the number of files that have an error.
-    pub(crate) fn add_dependency_type_errors(&mut self, errors: &[BuildDiagnostic]) -> usize {
-        let mut places: Vec<(&[u8], &[u8])> = errors
+    pub(crate) fn add_dependency_type_errors(
+        &mut self,
+        errors: &[BuildDiagnostic],
+        packages: &InstalledPackages<'_>,
+    ) -> usize {
+        let mut places: Vec<(Box<[u8]>, &[u8])> = errors
             .iter()
             .map(|reported| {
                 let path = &reported.diagnostic.path[..];
-                (package_name_in(path).unwrap_or(path), path)
+                let package = packages.name_of_package_with(path);
+                (package.unwrap_or_else(|| path.into()), path)
             })
             .collect();
         places.sort_unstable();
         for of_package in places.chunk_by(|left, right| left.0 == right.0) {
             let count = plural(of_package.len(), b"type error", b"type errors");
-            let arguments = [of_package[0].0, &count[..]];
+            let arguments = [&of_package[0].0[..], &count[..]];
             let code = Code::DependencyHasTypeErrors;
             self.add(None, Diagnostic::new(code, None, &arguments));
         }

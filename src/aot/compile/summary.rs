@@ -4,6 +4,7 @@ use crate::ir::{InParallel, collect_from_each, for_each_mut};
 use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
 use crate::load::contents::worker_entries::source_path_of;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::sources::SourceKind;
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
@@ -12,12 +13,12 @@ use crate::load::{
 use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
 use crate::report::{FunctionSources, ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
-use bun_core::strings;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::hir::ExprKind;
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedFrom, is_load_found_late};
 use bun_sema::program::{FileId, Files};
+use bun_sema::resolve::{basename, parent_directory};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::to_native;
 use rustc_hash::FxHashMap;
@@ -257,6 +258,7 @@ pub(super) fn collect_folder_paths(
 
 pub(super) fn collect_source_texts(
     projects: &PerProject<ProgramView<'_, '_>>,
+    packages: &InstalledPackages<'_>,
     modules: &[ProgramModule],
     erased_ranges_by_file: &FxHashMap<ProgramFile, PackedTypeRanges>,
     runs_tests: bool,
@@ -276,6 +278,7 @@ pub(super) fn collect_source_texts(
     for_each_mut(&mut slots, in_parallel, &|slot| {
         slot.source = create_module_source(
             projects,
+            packages,
             slot.module,
             erased_ranges_by_file,
             holds_function_sources,
@@ -352,6 +355,7 @@ fn hold_function_sources(
 
 fn create_module_source(
     projects: &PerProject<ProgramView<'_, '_>>,
+    packages: &InstalledPackages<'_>,
     module: ProgramModule,
     erased_ranges_by_file: &FxHashMap<ProgramFile, PackedTypeRanges>,
     holds_function_sources: bool,
@@ -369,9 +373,19 @@ fn create_module_source(
     }
     let text = &files.hir(file).text[..];
     let types = erased_ranges_by_file.get(&program_file).cloned();
-    let origin = find_module_origin(view, program_file);
     let path = view.sources.diagnostic_path(file);
     let path_on_disk = files.module(file).file_name();
+    let mut origin = find_module_origin(view, program_file);
+    let package_name = match origin {
+        ModuleOrigin::Dependency => packages.name_of_package_with(path_on_disk),
+        ModuleOrigin::Program | ModuleOrigin::Runtime => None,
+    };
+    if origin == ModuleOrigin::Dependency
+        && package_name.is_none()
+        && basename(parent_directory(path_on_disk)) != b"node_modules"
+    {
+        origin = ModuleOrigin::Program;
+    }
     // Whoever wants a text that is held apart from its function source compares it with what is on disk then.
     let is_on_disk = project == ProjectId::Application
         && match types {
@@ -383,7 +397,8 @@ fn create_module_source(
         true => ModuleSource::new_on_disk(path, path_on_disk, text),
         false => ModuleSource::new(path, text),
     };
-    Some(source.with_function_source(types).with_origin(origin))
+    let source = source.with_function_source(types).with_origin(origin);
+    Some(source.with_package_name(package_name))
 }
 
 fn find_module_origin(view: ProgramView<'_, '_>, file: ProgramFile) -> ModuleOrigin {
@@ -391,18 +406,10 @@ fn find_module_origin(view: ProgramView<'_, '_>, file: ProgramFile) -> ModuleOri
         ProjectId::Application => file.file,
         ProjectId::Runtime => return ModuleOrigin::Runtime,
     };
-    let module = view.files().module(file);
-    // A package of the workspace is only linked into `node_modules`. So are `a@1.0.0@@@1` and `@G@1a2b` in Bun's cache.
-    let parts: [&[u8]; 3] = [b"/node_modules/", b"@@@", b"/@G@"];
-    let is_in_path = |part| strings::contains(module.file_name(), part);
-    let origin_of_library = match parts.into_iter().any(is_in_path) {
-        true => ModuleOrigin::Dependency,
-        false => ModuleOrigin::Program,
-    };
     match view.origin(file) {
-        FileOrigin::DependencySource | FileOrigin::DependencyJavaScript => origin_of_library,
-        FileOrigin::Declarations => match module.is_from_external_library {
-            true => origin_of_library,
+        FileOrigin::DependencySource | FileOrigin::DependencyJavaScript => ModuleOrigin::Dependency,
+        FileOrigin::Declarations => match view.files().module(file).is_from_external_library {
+            true => ModuleOrigin::Dependency,
             false => ModuleOrigin::Program,
         },
         FileOrigin::Runtime => ModuleOrigin::Runtime,

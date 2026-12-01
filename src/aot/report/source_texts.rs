@@ -65,6 +65,7 @@ pub struct ModuleSource {
     erased_type_ranges: Option<PackedTypeRanges>,
     function_source: Option<(Arc<FunctionSources>, Range<usize>)>,
     origin: ModuleOrigin,
+    package_name: Option<Box<[u8]>>,
 }
 
 impl ModuleSource {
@@ -75,6 +76,7 @@ impl ModuleSource {
             erased_type_ranges: None,
             function_source: None,
             origin: ModuleOrigin::Program,
+            package_name: None,
         }
     }
 
@@ -112,6 +114,13 @@ impl ModuleSource {
 
     pub fn with_origin(self, origin: ModuleOrigin) -> Self {
         ModuleSource { origin, ..self }
+    }
+
+    pub fn with_package_name(self, package_name: Option<Box<[u8]>>) -> Self {
+        ModuleSource {
+            package_name,
+            ..self
+        }
     }
 
     pub fn origin(&self) -> ModuleOrigin {
@@ -309,6 +318,10 @@ impl SourceTexts {
             Some(source) => &source.path,
             None => &[],
         }
+    }
+
+    pub fn package_name(&self, module: ModuleId) -> Option<&[u8]> {
+        self.get(module)?.package_name.as_deref()
     }
 }
 

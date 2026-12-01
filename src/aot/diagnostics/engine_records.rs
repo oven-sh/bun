@@ -1,4 +1,3 @@
-use bun_core::strings;
 use bun_sema::check::aot::{Effect, FileOrigin, effect_of};
 
 use super::int32_flows::write_int32_message;
@@ -21,14 +20,6 @@ fn is_about_load_by_unknown_name(record: &UserDiagnosticRecord) -> bool {
     )
 }
 
-pub(crate) fn package_name_in(path: &[u8]) -> Option<&[u8]> {
-    const FOLDER: &[u8] = b"node_modules/";
-    let name = &path[strings::last_index_of(path, FOLDER)? + FOLDER.len()..];
-    let parts = if name.starts_with(b"@") { 2 } else { 1 };
-    let mut slashes = (0..name.len()).filter(|&index| name[index] == b'/');
-    Some(&name[..slashes.nth(parts - 1)?])
-}
-
 /// The package of a diagnostic that only says that code in a package is slower than it could be. Nothing fails, and the
 /// user can't edit the package. So the build counts these by package, and `--explain` lists them.
 pub(crate) fn package_with_slow_code<'t>(
@@ -38,11 +29,7 @@ pub(crate) fn package_with_slow_code<'t>(
     if record.kind != UserDiagnosticKind::RegExpPatternNotConstant {
         return None;
     }
-    let module = position_of(record.location)?.module;
-    match texts.origin(module) {
-        ModuleOrigin::Dependency => package_name_in(texts.path(module)),
-        ModuleOrigin::Program | ModuleOrigin::Runtime => None,
-    }
+    texts.package_name(position_of(record.location)?.module)
 }
 
 impl Diagnostics {

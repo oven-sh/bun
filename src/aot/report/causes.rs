@@ -1,7 +1,6 @@
 use core::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bun_core::strings;
 use bun_options_types::aot_options::ExplainSet;
 use bun_sema::util::SharedSort;
 
@@ -23,7 +22,6 @@ use super::wording::{
 };
 use super::{ReportEntry, ReportInput};
 use crate::builtins::table::{self, BuiltinId, BuiltinKind, MemberLookup};
-use crate::diagnostics::package_name_in;
 use crate::engine::{AccessRecord, Position, TypeOriginRecord, builtin_of, position_of};
 use crate::ir::generated::{
     AccessCost, AccessKind, KnowledgeLevel, TypeOriginReason, UnprovenCause,
@@ -872,10 +870,10 @@ fn message_of(cause: &Cause, names: Names<'_>) -> Vec<u8> {
 }
 
 fn package_of<'a>(cause: &Cause, names: Names<'a>) -> &'a [u8] {
-    let path = (cause.position).map_or(&[][..], |position| names.module_path(position.module));
-    let in_cache = || strings::split(path, b"/").find(|part| strings::contains(part, b"@@@"));
-    let name = package_name_in(path).or_else(in_cache);
-    name.unwrap_or_else(|| bun_paths::basename(path))
+    cause.position.map_or(&[][..], |Position { module, .. }| {
+        let name = names.package_name(module);
+        name.unwrap_or_else(|| bun_paths::basename(names.module_path(module)))
+    })
 }
 
 fn is_read_by_key(cause: &Cause, names: Names<'_>) -> bool {

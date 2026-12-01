@@ -12,6 +12,7 @@ use crate::ir::generated::FunctionRole;
 use crate::ir::{InParallel, extend_from_boxes, run_serially};
 use crate::link::{KeyContext, LinkUnit};
 use crate::load::data_modules::parse_json;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::runtime_types;
 use crate::load::sources::{may_replace_evaluators, parsed_source};
@@ -597,7 +598,9 @@ impl Build<'_> {
     ) {
         let roles = &decided.get(project).roles;
         let view = loaded.project(project).view();
-        self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete);
+        let host = loaded.project(project).host;
+        let packages = InstalledPackages::new(host, &self.options.load.project_root);
+        self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete, &packages);
         let in_parallel = self.parallel_runner();
         report::count_files(&mut self.statistics, view, roles, &in_parallel);
         if self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked {
@@ -616,7 +619,6 @@ impl Build<'_> {
         // script for the project is a module for the build.
         let files = loaded.project(project).loaded.files();
         let brings_declarations = files.brings_declarations();
-        let host = loaded.project(project).host;
         let held_in_memory = &self.options.load.in_memory_files;
         let read_texts_of_build = || {
             let held = held_in_memory.iter();
@@ -670,7 +672,7 @@ impl Build<'_> {
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
                 || file.is_some_and(|file| files.hir(file).is_script_for_project)
         });
-        self.report_check_diagnostics(found, &checked.incomplete);
+        self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);
 
         let mut lowered_units = Vec::with_capacity(checked.lowered.len());
@@ -957,6 +959,7 @@ impl Build<'_> {
         &mut self,
         mut diagnostics: Vec<BuildDiagnostic>,
         incomplete: &[Incomplete],
+        packages: &InstalledPackages<'_>,
     ) {
         if self.options.aot.type_errors_warn {
             for reported in &mut diagnostics {
@@ -982,7 +985,7 @@ impl Build<'_> {
                 diagnostics = own;
                 let file_count = self
                     .diagnostics
-                    .add_dependency_type_errors(&of_dependencies);
+                    .add_dependency_type_errors(&of_dependencies, packages);
                 let id = StatisticId::DependencyFilesNotVerified;
                 self.statistics.count(id, file_count as u64);
             }

@@ -4,6 +4,7 @@
 import { expect } from "bun:test";
 import { mkdirSync, readFileSync, symlinkSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir, tempDirWithBunTypes } from "harness";
+import { mkfifo } from "mkfifo";
 import { join } from "path";
 import { slot, spawned, withoutDebugInformation } from "./harness/commands";
 import { describe, test } from "./supported";
@@ -997,6 +998,29 @@ const workspace: Files = {
   "main.ts": `import "prices";\n`,
 };
 
+// The folder of a package, the name in its package.json, and the name that the report has for it.
+const inCache: [string, string | undefined, string][] = [
+  ["cache/prices@1.0.0@@@1", "renamed", "prices"],
+  ["cache/@shop/prices@1.0.0@@@1", undefined, "@shop/prices"],
+  ["cache/@G@1a2b3c", "from-git", "from-git"],
+  ["cache/@G@4d5e6f", undefined, "@G@4d5e6f"],
+  ["cache/@G@7a8b9c", "\x1b[2J", "@G@7a8b9c"],
+  ["cache/@GH@shop-prices-1a2b3c@@@1", "@shop/from-github", "@shop/from-github"],
+  ["cache/@T@sha512-1a2b3c@@@1", "_from-tarball", "_from-tarball"],
+  ["node_modules/.cache/@G@1a2b3c", "below-node-modules", "below-node-modules"],
+];
+const linkedFromCache: Files = {
+  ...Object.fromEntries(
+    inCache.flatMap(([folder, name]) => [
+      [`${folder}/package.json`, JSON.stringify({ name, type: "module", main: "index.ts" })],
+      [`${folder}/index.ts`, `import "./lib/more";\n` + workspace["packages/prices/index.ts"]],
+      [`${folder}/lib/package.json`, JSON.stringify({ name: "nested", version: "1.0.0", type: "module" })],
+      [`${folder}/lib/more.ts`, workspace["packages/prices/index.ts"] + `console.log(new RegExp(process.argv[2]!));\n`],
+    ]),
+  ),
+  "main.ts": inCache.map((_, index) => `import "linked${index}";\n`).join(""),
+};
+
 const buildScript = `const result = await Bun.build({
   entrypoints: ["./main.ts"],
   compile: { aot: true, outfile: "./from-build", aotExplain: ["text", "json"] },
@@ -1378,29 +1402,46 @@ describe.concurrent("--explain", () => {
   );
 
   test(
-    "a package that is linked from the cache of bun install is not",
+    "a package that is linked from the cache of bun install is not, and is called by its name",
     () =>
       slot(async () => {
-        const moved = (path: string) => path.replace("packages/prices", "cache/prices@1.0.0@@@1");
-        const files = Object.fromEntries(Object.entries(workspace).map(([path, text]) => [moved(path), text]));
-        using dir = tempDirWithBunTypes("aot-explain-cache", files);
-        symlinkSync(
-          join(String(dir), moved("packages/prices")),
-          join(String(dir), "node_modules", "prices"),
-          "junction",
-        );
-        const { numbers, causes } = await runIn(
-          String(dir),
-          "check",
-          "--aot",
-          "--no-pretty",
-          ...textAndJSON,
-          "main.ts",
-        );
+        using dir = tempDirWithBunTypes("aot-explain-cache", linkedFromCache);
+        for (const [index, [folder]] of inCache.entries())
+          symlinkSync(join(String(dir), folder), join(String(dir), "node_modules", `linked${index}`), "junction");
+        const explained = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+        const built = await runIn(String(dir), "compile", "./main.ts");
+        const withFix = explained.causes.filter(cause => !needsNoFix(cause));
         expect({
-          inProgram: all(numbers.accesses),
-          fixes: causes.map(cause => cause.fix.split(".")[0]),
-        }).toEqual({ inProgram: 0, fixes: ["Only the author of 'prices@1"] });
+          inProgram: all(explained.numbers.accesses),
+          authors: withFix.map(cause => `${cause.file} ${cause.fix.split(" can change this")[0]}`).sort(),
+          notShown: explained.lines.at(-2)!.split("), ")[0],
+          counted: built.lines.flatMap(line => line.match(/1 regular expression in (\S+) is compiled/)?.[1] ?? []),
+        }).toEqual({
+          inProgram: 0,
+          authors: inCache
+            .flatMap(([folder, , name]) =>
+              ["index.ts", "lib/more.ts"].map(file => `${folder}/${file} Only the author of '${name}'`),
+            )
+            .sort(),
+          notShown: "Not shown: 11 places in packages (@G@4d5e6f 2, @G@7a8b9c 2, @shop/from-github 2 and 3 more",
+          counted: inCache.map(([, , name]) => name).sort(),
+        });
+      }),
+    buildTimeout,
+  );
+
+  test.skipIf(isWindows)(
+    "a named pipe in place of the package.json of such a package is not read",
+    () =>
+      slot(async () => {
+        using dir = tempDirWithBunTypes("aot-explain-pipe", {
+          "cache/@G@1a2b3c/index.ts": workspace["packages/prices/index.ts"]!,
+          "main.ts": workspace["main.ts"]!,
+        });
+        mkfifo(join(String(dir), "cache/@G@1a2b3c/package.json"));
+        symlinkSync(join(String(dir), "cache/@G@1a2b3c"), join(String(dir), "node_modules", "prices"));
+        const { causes } = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+        expect(causes.map(cause => cause.fix.split(" can change this")[0])).toEqual(["Only the author of '@G@1a2b3c'"]);
       }),
     buildTimeout,
   );

@@ -1,5 +1,7 @@
 import { expect } from "bun:test";
+import { symlinkSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { join } from "path";
 import { test } from "./supported";
 
 const manifest = (name: string) =>
@@ -25,9 +27,13 @@ const app = { "package.json": '{ "name": "app" }\n' };
 
 async function check(files: Record<string, string>, ...flags: string[]) {
   using dir = tempDir("aot-check-dependency-type-errors", files);
+  return await checkIn(String(dir), ...flags);
+}
+
+async function checkIn(dir: string, ...flags: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "check", "--aot", "--no-pretty", ...flags, "./main.ts"],
-    cwd: String(dir),
+    cwd: dir,
     env: { ...bunEnv, NO_COLOR: "1" },
     stdout: "pipe",
     stderr: "pipe",
@@ -64,6 +70,27 @@ test.concurrent(
     });
   },
 );
+
+test.concurrent("a package that is linked from the cache of bun install is called by its name", async () => {
+  const folders = { greeter: "@G@1a2b3c", other: "other@1.0.0@@@1" };
+  const inCache = (name: keyof typeof folders) =>
+    Object.entries(packageFiles(name, oneError)).map(([path, text]) => [
+      path.replace(name, `.cache/${folders[name]}`),
+      text,
+    ]);
+  using dir = tempDir("aot-check-cached-type-errors", {
+    ...app,
+    ...Object.fromEntries([...inCache("greeter"), ...inCache("other")]),
+    "main.ts": 'import { greet } from "greeter";\nimport { greet as other } from "other";\ngreet(other("a"));\n',
+  });
+  for (const [name, folder] of Object.entries(folders))
+    symlinkSync(join(String(dir), "node_modules/.cache", folder), join(String(dir), "node_modules", name), "junction");
+  const { found } = await checkIn(String(dir));
+  expect(found.map(line => line.split(" in the ")[0])).toEqual([
+    `warning TS100308: The package "greeter" has 1 type error`,
+    `warning TS100308: The package "other" has 1 type error`,
+  ]);
+});
 
 test.concurrent("with --all, each error of a package is listed like one of the program's own", async () => {
   const files = {

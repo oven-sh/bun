@@ -75,6 +75,10 @@ impl<'a> Names<'a> {
         self.texts.path(module)
     }
 
+    pub(super) fn package_name(&self, module: ModuleId) -> Option<&'a [u8]> {
+        self.texts.package_name(module)
+    }
+
     pub(super) fn module_origin(&self, module: ModuleId) -> ModuleOrigin {
         self.texts.origin(module)
     }

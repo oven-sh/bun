@@ -279,6 +279,25 @@ public static class MachineState {
     return took;
   }
 
+  // A program started over and over for a while, on several threads at once. Gives how often it ran.
+  public static int StartPrograms(string file, string arguments, int milliseconds, int threads) {
+    int started = 0;
+    var all = new Thread[threads];
+    for (int i = 0; i < threads; i++) {
+      all[i] = new Thread(() => {
+        var clock = Stopwatch.StartNew();
+        while (clock.ElapsedMilliseconds < milliseconds) {
+          var start = new ProcessStartInfo(file, arguments) { UseShellExecute = false };
+          using (var process = Process.Start(start)) process.WaitForExit();
+          Interlocked.Increment(ref started);
+        }
+      });
+      all[i].Start();
+    }
+    foreach (var thread in all) thread.Join();
+    return started;
+  }
+
   // Protect on several threads at once, a page each. Gives the turns of all of them together.
   public static int ProtectTogether(int threads, int count, int limit) {
     int done = 0;
@@ -439,9 +458,9 @@ function Trace([string] $What, [scriptblock] $Loop) {
   }
 }
 
-$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 4 } else { 0 }
-$quiet = $arm -in 1, 3
-$churn = $arm -in 2, 3
+$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 2 } else { 0 }
+$quiet = $arm -eq 1
+$churn = [bool] $Arms
 if ($Arms) {
   "== Tried on this machine: $(if ($quiet) { 'background services and tasks stopped' } else { 'nothing stopped' }), " +
   "$(if ($churn) { 'programs started and memory used between the lines' } else { 'idle between the lines' })"
@@ -801,11 +820,6 @@ if ($Watch -gt 0) {
   $line = 0
   while ([datetime]::UtcNow -lt $until) {
     $line++
-    # On the machines with nothing else at work: what does it cost the system to get a gigabyte back?
-    if ($quiet -and $line -in 6, 16, 26) {
-      $wrote = [MachineState]::WriteKeepAndGiveBack(1024, 3000)
-      "           1024 MB of new memory written in $wrote ms, kept for 3 s and given back"
-    }
     $turns = @{}
     $code = Cost { $turns.Code = [MachineState]::WriteCode(2000, 300) }
     $protect = Cost { $turns.Protect = [MachineState]::Protect(2000, 300) }
@@ -831,36 +845,11 @@ if ($Watch -gt 0) {
         $traced++
         Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 2500) }
       }
-      # Does the slowness go when the processors of this machine no longer go idle? The power setting "processor idle
-      # disable" makes an idle processor spin. It is switched on and off in turn, and the loop is timed after each.
-      if ($switched -lt 6) {
-        $switched++
-        $readings = foreach ($off in 1, 0, 1, 0, 1, 0) {
-          & $idleStates $off
-          Start-Sleep -Milliseconds 700
-          $twice = foreach ($i in 1, 2) {
-            $again = Cost { $turns.Again = [MachineState]::Protect(2000, 300) }
-            & $each $again $turns.Again
-          }
-          "$(if ($off) { 'not idle' } else { 'idle' }): $($twice -join ' ')"
-        }
-        "           with the processors $($readings -join ' | ')"
-      }
     }
     if ($churn) {
-      # What a test does: programs that start and end, and memory that is taken and given back.
+      # What a test does: programs that start and end, two at a time, and memory that is taken and given back.
       $program = @($Programs | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) | Select-Object -Last 1
-      $count = 0
-      $end = [datetime]::UtcNow.AddSeconds(6)
-      while ([datetime]::UtcNow -lt $end) {
-        $start = [Diagnostics.ProcessStartInfo]::new($(if ($program) { $program } else { $cmd }))
-        foreach ($argument in $(if ($program) { "-e", "0" } else { "/c", "exit" })) { $start.ArgumentList.Add($argument) }
-        $start.UseShellExecute = $false
-        $process = [Diagnostics.Process]::Start($start)
-        $process.WaitForExit()
-        $process.Dispose()
-        $count++
-      }
+      $count = if ($program) { [MachineState]::StartPrograms($program, "-e 0", 6000, 2) } else { [MachineState]::StartPrograms($cmd, "/c exit", 6000, 2) }
       [void] [MachineState]::WriteNewMemory(256, 2000)
       "           $count programs started in 6 s"
       Start-Sleep -Seconds 1

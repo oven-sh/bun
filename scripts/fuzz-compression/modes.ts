@@ -40,13 +40,14 @@ export const fuzzed: Record<string, string[]> = {
   "arm64-guard-race": racing,
   "roundtrip": encoders,
   "plain-guard-lto": all,
+  "arm64-plain-guard-lto": all,
+  "arm64-m1-plain-guard-lto": all,
 };
 
 export const replayed: Record<string, string[]> = {
   "plain": [...all, "deflate_long"],
   "plain-guard": all,
   "arm64-plain-guard": all,
-  "arm64-m1-plain-guard-lto": all,
   "plain-coverage": all,
   "plain-coverage-small-weak-chance": encoders,
 };

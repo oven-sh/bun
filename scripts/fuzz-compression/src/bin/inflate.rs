@@ -12,7 +12,7 @@ use bun_zlib::{Error, Inflater, free_spare_memory};
 use fuzz_compression::allocator::{fill_new_memory, place_new_memory, unguarded, with_refusals};
 use fuzz_compression::deflate::{Random, data, near, streams, threads, zlib};
 use fuzz_compression::race::{self, Rhythm};
-use fuzz_compression::{Choices, IS_COMPARED, Trace, dump, exact, fuzz, print_for_comparison};
+use fuzz_compression::{Choices, IS_COMPARED, Trace, dump, exact, fuzz, hash, print_for_mutants};
 
 fuzz!(run);
 
@@ -334,8 +334,15 @@ impl<'a> Job<'a> {
             ),
         );
         if self.case.plays_twice || cfg!(memory_sanitizer) || *IS_COMPARED {
-            // With what it has scribbled.
+            // With what it has scribbled and reserved, which depends on the kernel.
             (&out[start..], out.capacity(), written, unread).hash(trace);
+        }
+        if *IS_COMPARED && !self.case.refuses && !is_raced {
+            println!(
+                "{:x} {:?}",
+                hash(&out[start..][..written]),
+                result.map(|it| (it, unread))
+            );
         }
         assert_eq!(before, zlib::adler32(1, &out[..start]));
         assert!(written <= room);
@@ -624,5 +631,5 @@ fn run(choices: Choices<'_>) {
     if case.plays_twice && !*race::HAS_THREAD {
         assert_eq!(trace, play(&case, 1), "it depends on what was in memory");
     }
-    print_for_comparison(format_args!("{trace:016x}"));
+    print_for_mutants(|| trace);
 }

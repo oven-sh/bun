@@ -1,5 +1,6 @@
 #![no_main]
 
+use bun_brotli::DecodeError::{BlockLength1, BlockLength2};
 use bun_brotli::DecodeStatus::{self, Finished, NeedsInput, NeedsOutput};
 use bun_brotli::{DecodeError, Decoder, Error, StreamingDecoder};
 use bun_core::vec::append_with;
@@ -180,6 +181,13 @@ fn outcome(result: Result<DecodeStatus, DecodeError>) -> Outcome {
     }
 }
 
+/// Which of the two depends on when output is flushed.
+fn is_about_length(outcome: Outcome) -> bool {
+    [BlockLength1, BlockLength2]
+        .map(|it| Err(it as i32))
+        .contains(&outcome)
+}
+
 /// As `DecompressionStream` does.
 fn drain(decoder: &mut Decoder, input: &mut &[u8], out: &mut Vec<u8>, max: usize) -> Outcome {
     loop {
@@ -260,25 +268,49 @@ impl Case<'_> {
             return;
         }
         let (mut reference, mut most) = (self.reference(), Vec::new());
+        let step = if out.len() <= self.expected_end().1 {
+            usize::MAX
+        } else {
+            1
+        };
         let goes_on = |mut byte| reference.drain(&mut byte, &mut most, out.len()) == Ok(NeedsInput);
-        unguarded(|| self.stream.bytes.chunks(1).all(goes_on));
+        unguarded(|| self.stream.bytes.chunks(step).all(goes_on));
         assert!(most == out, "{} {}", most.len(), out.len());
+    }
+
+    /// With how much it writes and reads, also beyond `MAX_LEN`, as far as a decoder may hold output back.
+    fn expected_end(&self) -> (Outcome, usize, usize) {
+        let (mut outcome, mut rest) = (self.expected.0, &self.stream.bytes[..]);
+        if outcome != Ok(NeedsOutput) {
+            return (outcome, self.expected.1.len(), self.expected.2);
+        }
+        let (mut reference, mut out, mut len) = (self.reference(), Vec::new(), 0);
+        while outcome == Ok(NeedsOutput) && len <= *MAX_LEN + (1 << 30) {
+            out.clear();
+            outcome = unguarded(|| reference.drain(&mut rest, &mut out, 1 << 20));
+            len += out.len();
+        }
+        (outcome, len, self.stream.bytes.len() - rest.len())
     }
 
     fn check_end(&self, outcome: Outcome, out: &[u8], read: usize) {
         assert!(outcome != Err(DecodeError::Unreachable as i32));
         self.check_start(out);
-        let (expected, expected_out, expected_read) = &self.expected;
+        if outcome == OUT_OF_MEMORY || *race::IS_ON {
+            return assert!(outcome != OUT_OF_MEMORY || self.options.allocations == 0);
+        }
+        let (expected, expected_len, expected_read) = self.expected_end();
         match outcome {
-            OUT_OF_MEMORY => assert!(self.options.allocations == 0),
-            _ if *race::IS_ON || *expected == Ok(NeedsOutput) => {}
             ANY_ERROR => assert!(
-                expected.is_err() || *expected == Ok(NeedsInput) && self.options.driver >= 64
+                expected.is_err() || expected == Ok(NeedsInput) && self.options.driver >= 64
             ),
-            Err(_) => assert!(expected.is_err()),
+            Err(_) => assert!(
+                outcome == expected || [expected, outcome].map(is_about_length) == [true; 2],
+                "{outcome:?}"
+            ),
             Ok(_) => {
-                assert_eq!((outcome, out.len()), (*expected, expected_out.len()));
-                assert!(read == *expected_read || self.options.driver % 4 == 3);
+                assert_eq!((outcome, out.len()), (expected, expected_len));
+                assert!(read == expected_read || self.options.driver % 4 == 3);
             }
         }
     }
@@ -309,7 +341,9 @@ impl Case<'_> {
                     // It also flushes when it has used up the input that it kept from the call before.
                     if result.is_err() && read != before.len() - input.len() {
                         expected.truncate(all.len());
-                        if expected_result == Err(DecodeError::BlockLength1 as i32) {
+                        if [expected_result, result]
+                            == [Err(BlockLength1 as i32), Err(BlockLength2 as i32)]
+                        {
                             expected_result = result;
                         }
                     }
@@ -373,7 +407,10 @@ impl Case<'_> {
                             .next(self.expected.1.len().saturating_sub(all.len()) + 64);
                 }
                 match result {
-                    _ if all.len() > *MAX_LEN => return all,
+                    _ if all.len() > *MAX_LEN => {
+                        self.check_start(&all);
+                        return all;
+                    }
                     Ok(NeedsOutput) => {}
                     Ok(NeedsInput) if read < stream.len() => break,
                     _ => break 'all result,

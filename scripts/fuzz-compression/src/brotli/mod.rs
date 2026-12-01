@@ -120,6 +120,15 @@ impl Pieces {
     }
 }
 
+/// For the targets that take a panic for a refusal.
+#[track_caller]
+pub fn require(holds: bool) {
+    if !holds {
+        eprintln!("failed at {}", std::panic::Location::caller());
+        std::process::abort();
+    }
+}
+
 pub fn print_hash(bytes: &[u8]) {
     assert_written(bytes);
     if *IS_COMPARED {

@@ -5,10 +5,10 @@ use std::cell::Cell;
 use std::ffi::{CStr, c_int};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicPtr, AtomicUsize};
 
-use crate::allocator::PLACES;
+use crate::allocator::{IN_A_ROW, LAST_PLACE as LAST, PLACES};
 
 const PAGE: usize = 4096;
 const ACCESSIBLE: c_int = libc::PROT_READ | libc::PROT_WRITE;
@@ -83,12 +83,11 @@ unsafe fn protect(all: *mut u8, layout: Layout, access: c_int) -> *mut u8 {
 
 /// Around the limits of 32 bits, from address 0 and from the mapping before. The system takes it as a hint.
 fn place(len: usize) -> usize {
-    static LAST: AtomicUsize = AtomicUsize::new(0);
-    let seed = PLACES.load(Relaxed);
-    if seed == 0 {
-        return 0;
-    }
-    let seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+    let seed = match PLACES.load(Relaxed) {
+        0 => return 0,
+        IN_A_ROW => return LAST.fetch_add(len, Relaxed),
+        seed => seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1),
+    };
     PLACES.store(seed.max(1), Relaxed);
     let [.., kind, log, part, pages] = seed.to_le_bytes().map(usize::from);
     let (last, distance) = (
@@ -113,7 +112,14 @@ unsafe impl GlobalAlloc for GuardPages {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         // SAFETY: a new mapping, and a part of it.
         unsafe {
-            let all = libc::mmap(place(len) as _, len, libc::PROT_NONE, flags, -1, 0);
+            let all = loop {
+                let place = place(len);
+                let all = libc::mmap(place as _, len, libc::PROT_NONE, flags, -1, 0);
+                if all.addr() == place || PLACES.load(Relaxed) != IN_A_ROW {
+                    break all;
+                }
+                libc::munmap(all, len);
+            };
             if all == libc::MAP_FAILED || layout.align() > PAGE {
                 libc::abort();
             }

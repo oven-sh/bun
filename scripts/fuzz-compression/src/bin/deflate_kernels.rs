@@ -5,11 +5,14 @@
 use std::array::from_fn;
 use std::hash::{Hash, Hasher};
 use std::io::BorrowedBuf;
+use std::iter::repeat_n;
 
 use bun_highway::deflate::*;
 use fuzz_compression::allocator::{fill_new_memory, place_new_memory, unguarded};
 use fuzz_compression::deflate::{Random, data, near, zlib};
-use fuzz_compression::{Choices, Trace, exact, fuzz, print_for_comparison};
+use fuzz_compression::{
+    Choices, Trace, assert_written, exact, fuzz, hash, print_for_comparison, print_for_mutants,
+};
 
 fuzz!(run);
 
@@ -334,36 +337,78 @@ fn codes(mut choices: Choices<'_>, trace: &mut Trace) {
 fn tokens(mut choices: Choices<'_>, trace: &mut Trace) {
     let (mut random, [shortest, more]) =
         (Random::from(&mut choices), from_fn(|_| choices.below(32)));
-    let mut code = || random.next() & !31 | (shortest + random.below(more + 1)).min(31) as u32;
-    let codes = Box::new(Codes {
-        first: from_fn(|_| code()),
-        second: from_fn(|_| code()),
-        end_of_block: code(),
-    });
     let (len, shift) = (choices.len(12) - 1, choices.below(32));
+    let are_valid = shift % 2 == 0;
+    let mut code = |valid: [u32; 2]| {
+        let code = random.next() & !31 | (shortest + random.below(more + 1)).min(31) as u32;
+        let len = (code % 32).clamp(valid[0], valid[1]);
+        if are_valid {
+            code & !(u32::MAX >> len) & !31 | len
+        } else {
+            code
+        }
+    };
+    let codes = Box::new(Codes {
+        first: from_fn(|_| code([1, 20])),
+        second: from_fn(|_| code([13, 27])),
+        end_of_block: code([1, 15]),
+    });
     let tokens = Box::from_iter(
-        (0..len).map(|_| Token::for_match(random.next() >> shift, random.next() >> shift)),
+        (0..len).map(|_| match [(); 2].map(|()| random.next() >> shift) {
+            [len, distance] if are_valid => Token::for_match(3 + len % 256, 1 + distance % 32768),
+            [len, distance] => Token::for_match(len, distance),
+        }),
     );
     let mut frequencies = Box::new([0; _]);
     count(&tokens, &mut frequencies);
     let needed = codes.bits(&tokens) as usize / 8 + 16;
     let mut out = Box::new_uninit_slice(needed.saturating_sub(near(&mut choices, BORDERS, 12)));
-    let (mut out, mut bits) = (
-        BorrowedBuf::from(&mut *out),
-        Bits {
-            value: u64::MAX,
-            count: choices.len(8) - 1,
-        },
-    );
+    let held = choices.len(8) - 1;
+    let value = if are_valid {
+        (1 << (held % 16)) - 1
+    } else {
+        u64::MAX
+    };
+    let (mut out, mut bits) = (BorrowedBuf::from(&mut *out), Bits { value, count: held });
     let has_fitted = write(&tokens, &codes, out.unfilled(), &mut bits);
-    assert!(has_fitted || out.capacity() < needed);
-    assert!(
-        out.filled()
-            .iter()
-            .fold(0, |sum, &it| sum + usize::from(it))
-            != usize::MAX
+    assert!(has_fitted || out.capacity() < needed && out.len() == 0);
+    assert_written(out.filled());
+    (&frequencies, has_fitted, out.len(), bits.count).hash(trace);
+    if !are_valid {
+        return print_for_mutants(|| hash(out.filled()));
+    }
+    let sums = [
+        &frequencies[257..286],
+        &frequencies[288..318],
+        &frequencies[..],
+    ];
+    assert_eq!(
+        sums.map(|it| it.iter().sum::<u16>() as usize),
+        [len, len, 2 * len]
     );
-    (frequencies, has_fitted, out.len(), bits.count).hash(trace);
+    if has_fitted {
+        let pair = |&it: &u32| {
+            [
+                codes.first[it as usize % 512],
+                codes.second[it as usize >> 23] | it >> 10 << 19,
+            ]
+        };
+        let all = raw(&tokens)
+            .iter()
+            .flat_map(pair)
+            .chain([codes.end_of_block]);
+        let expected = all.flat_map(|code| (32 - code % 32..32).map(move |it| code >> it & 1));
+        let written = out
+            .filled()
+            .iter()
+            .flat_map(|&byte| (0..8).map(move |it| u32::from(byte >> it & 1)));
+        let left = (0..bits.count).map(|it| (bits.value >> it & 1) as u32);
+        assert!(
+            written
+                .chain(left)
+                .eq(repeat_n(1, held % 16).chain(expected))
+        );
+    }
 }
 
 fn run(mut choices: Choices<'_>) {

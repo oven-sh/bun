@@ -12,6 +12,8 @@ pub mod brotli;
 pub mod deflate;
 #[cfg(guard_pages)]
 mod guard_pages;
+#[cfg(target_arch = "aarch64")]
+mod older_arm64;
 #[cfg(target_arch = "x86_64")]
 mod older_cpu;
 pub mod race;
@@ -165,6 +167,15 @@ pub static IS_COMPARED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FUZZ
 pub fn print_for_comparison(line: Arguments<'_>) {
     if *IS_COMPARED {
         println!("{line}");
+    }
+}
+
+/// What may differ between CPUs, but not between runs.
+pub fn print_for_mutants(number: impl FnOnce() -> u64) {
+    static PRINTS: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("FUZZ_HASH").as_deref() == Ok("all"));
+    if *PRINTS {
+        println!("{:x}", number());
     }
 }
 

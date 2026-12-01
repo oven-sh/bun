@@ -23,23 +23,30 @@ fn one_block(choices: Choices<'_>) {
     inflater.set_dictionary(&[7; 32768]).unwrap();
     reference.set_dictionary(&[7; 32768]);
     let (mut out, mut expected) = (vec![], vec![0; 64 << 20]);
-    for input in [&start]
-        .into_iter()
-        .chain(std::iter::repeat_n(&piece, LEN / 8 / piece.len()))
-    {
+    assert!(piece.len() >= 256, "too short to get there");
+    let (mut read, mut written) = (0, 0);
+    while 8 * read < LEN || written < LEN {
+        let input = if read == 0 { &start } else { &piece };
         out.clear();
         assert_eq!(
             inflater.inflate_to_vec(&mut &input[..], &mut out, usize::MAX),
             Ok(inflate::Status::NeedsInput)
         );
         let len = reference.inflate(&mut &input[..], &mut expected, 0).1;
-        assert!(out == expected[..len]);
+        assert!(out == expected[..len] && len != 0);
+        (read, written) = (read + input.len(), written + len);
     }
+}
+
+fn piece(choices: Choices<'_>) -> Vec<u8> {
+    let mut piece = data::expand(choices, 1 << 20);
+    piece.resize(piece.len().max(1), 0);
+    piece.repeat((1usize << 16).div_ceil(piece.len()))
 }
 
 fn at_once(mut choices: Choices<'_>) {
     let (level, is_one_shot) = (choices.below(10) as i32, choices.flag());
-    let (mut input, mut compressed, mut out) = (data::expand(choices, 1 << 20), vec![], vec![]);
+    let (mut input, mut compressed, mut out) = (piece(choices), vec![], vec![]);
     let (period, container) = (input.len(), deflate::Container::Gzip);
     data::repeat(&mut input, period, LEN);
     if is_one_shot {
@@ -75,10 +82,7 @@ fn in_pieces(mut choices: Choices<'_>) {
         window_bits: 15 - choices.byte() % 7,
         memory_level: 8,
     };
-    let (flush, piece) = (
-        choices.pick(&[Flush::None, Flush::Sync]),
-        data::expand(choices, 1 << 20),
-    );
+    let (flush, piece) = (choices.pick(&[Flush::None, Flush::Sync]), piece(choices));
     let mut deflater = Deflater::new(deflate::Container::Gzip, options).unwrap();
     let (mut inflater, mut reference) = (
         Inflater::new(inflate::Container::Gzip),
@@ -86,7 +90,7 @@ fn in_pieces(mut choices: Choices<'_>) {
     );
     let (mut compressed, mut out, mut expected) = (vec![], vec![], vec![0; 8 << 20]);
     let mut sums = [0; 2];
-    for left in (0..LEN / piece.len().max(1 << 16)).rev() {
+    for left in (0..LEN.div_ceil(piece.len())).rev() {
         compressed.clear();
         out.clear();
         deflater

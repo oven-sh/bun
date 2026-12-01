@@ -6,7 +6,7 @@ use std::mem::MaybeUninit;
 use bun_zstd::{Decoder, Error, Output, SpareTables, Status, StreamingDecoder, ZstdError};
 use bun_zstd_decoder::{ContentSize, Dictionary, FrameLen};
 use fuzz_compression::allocator::{
-    fill_new_memory, largest_allocation, place_new_memory, unguarded, with_allocations,
+    fill_new_memory, largest_allocation, place_new_memory, renew, unguarded, with_allocations,
 };
 use fuzz_compression::zstd::model::{self, Decoded, Flaw};
 use fuzz_compression::zstd::{Noise, fill_stack, frames, race_twice, reference};
@@ -156,12 +156,11 @@ impl Case<'_> {
             self.noise.word(),
             Dictionary::new(self.dictionary).unwrap(),
         );
-        let mut out = Vec::with_capacity(room);
+        let (mut out, granted) = (Vec::with_capacity(room), self.granted);
         race_twice(self.input, seed, |mut input| {
-            self.noise = Noise::new(seed as usize / 2);
+            (self.noise, self.granted) = (Noise::new(seed as usize / 2), granted);
             let (mut decoder, mut input_len) = (self.decoders().0, self.piece_lens(input.len()));
-            out.spare_capacity_mut()
-                .copy_from_slice(&Box::new_uninit_slice(room));
+            renew(out.spare_capacity_mut());
             let mut grown = Vec::new();
             match way % 4 {
                 0 => {
@@ -192,7 +191,7 @@ impl Case<'_> {
     }
 
     fn bomb(&mut self) {
-        let (mut decoder, max) = (self.decoders().0, self.noise.below(self.len_max));
+        let ((mut decoder, _, window_max), max) = (self.decoders(), self.noise.below(self.len_max));
         let (mut out, mut rest, dictionary) = (
             Vec::new(),
             self.input,
@@ -213,6 +212,8 @@ impl Case<'_> {
             rest = &rest[consumed..];
         }
         assert!(out.iter().zip(&self.expected.content).all(|(a, b)| a == b));
+        let may_fail = self.expected.exceeds_window || self.expected.largest_window > window_max;
+        assert!(out.len() >= max.min(self.expected.content.len()) || may_fail);
     }
 
     fn room(&mut self) -> usize {
@@ -482,6 +483,7 @@ impl Case<'_> {
                     break;
                 }
             }
+            assert!(self.expected.content.starts_with(&all));
             ours.reset_session();
             theirs.reset_session();
         }
@@ -528,7 +530,7 @@ impl Case<'_> {
                     Err(Error::CorruptionDetected | Error::DictionaryCorrupted)
                 )
             {
-                return;
+                return assert!(self.expected.content.starts_with(&out[start..]));
             }
             if status.is_err() || rest.is_empty() && (written < room || is_complete) {
                 ours.swap_tables(&mut self.spare);
@@ -656,7 +658,7 @@ impl Case<'_> {
             (frame, rest) = bun_zstd::split_first_frame(rest).unwrap();
             assert!(rest.len() == self.input.len() - end);
             let Some(size) = bun_zstd::decompressed_size(frame) else {
-                return;
+                return assert_eq!(reference::frame_content_size(frame), u64::MAX);
             };
             let mut out = vec![MaybeUninit::uninit(); size + usize::from(self.noise.below(8) == 0)];
             assert_eq!(

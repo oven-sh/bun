@@ -3,7 +3,7 @@
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 
-use crate::allocator::fill_new_memory;
+use crate::allocator::{fill_new_memory, place_new_memory_in_a_row};
 use crate::race;
 
 pub mod frames;
@@ -60,7 +60,20 @@ pub fn fill_stack(byte: u8) {
 pub struct Sparse(Range<usize>);
 
 impl Sparse {
-    pub fn at(addresses: Range<usize>) -> Option<Self> {
+    /// All of them further up, by the same amount, if there is something in the way.
+    pub fn near(all: &[Range<usize>]) -> Vec<Self> {
+        let moved = |by| {
+            all.iter()
+                .map(|it| Self::at(it.start + by..it.end + by))
+                .collect()
+        };
+        [0, 5 << 36, 11 << 36, 1 << 45]
+            .into_iter()
+            .find_map(moved)
+            .unwrap()
+    }
+
+    fn at(addresses: Range<usize>) -> Option<Self> {
         let (this, access) = (
             ManuallyDrop::new(Self(addresses)),
             libc::PROT_READ | libc::PROT_WRITE,
@@ -106,11 +119,10 @@ pub fn race_twice(input: &[u8], plan: u64, mut run: impl FnMut(&[u8]) -> u64) {
     let [first, second] = [0, 0xA5].map(|garbage| {
         copy.copy_from_slice(input);
         fill_new_memory(garbage, 1 << 20);
+        place_new_memory_in_a_row();
         fill_stack(garbage);
         race::plan(plan);
-        (race::while_changing(&*copy, || run(&copy)), race::loads())
+        race::while_changing(&*copy, || run(&copy))
     });
-    // Addresses that are far apart take another kernel.
-    let is_repeated = cfg!(racing_loads) && (first.1 == second.1 || !cfg!(guard_pages));
-    assert!(first.0 == second.0 || !is_repeated);
+    assert!(first == second || !cfg!(racing_loads));
 }

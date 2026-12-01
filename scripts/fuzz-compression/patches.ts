@@ -194,6 +194,8 @@ function withGaps(name: string, { members = [] as string[], readInFront = 0 } = 
 const forbids = (gaps: string) => `const auto mark = [&](auto how) { ${gaps}; };
   mark(fuzz_forbid);
   const std::shared_ptr<void> unmark(nullptr, [&](void*) { mark(fuzz_allow); });\n$&`;
+const renews = (vec: string, size: number) =>
+  `for it in [fuzz_allow, fuzz_forget] { it(self.${vec}.as_ptr().cast(), self.${vec}.capacity() * ${size}); } $&`;
 export const gaps: Patches[] = [
   {
     [kernels("*")]: [declaresMarks, [/^/, "#include <memory>\n"]],
@@ -203,6 +205,8 @@ export const gaps: Patches[] = [
       withGaps("WriteScratch"),
       ["union Scratch {", "struct Scratch {"],
       ["3210 * 64", "8000 * 64"],
+      ["settled = state.settled;\n    while (at < end) {", "$& fuzz_forget(&both, sizeof(Scratch));"],
+      [/^.*DISPATCH.*\*scratch.*$/gm, "fuzz_forget(scratch, sizeof(Scratch));\n$&"],
       [/^.*DISPATCH.*\*scratch.*$/gm, forbids("scratch->parse.Gaps(how), scratch->write.Gaps(how)")],
     ],
     "src/highway/brotli_quick.rs": [
@@ -217,17 +221,26 @@ export const gaps: Patches[] = [
           fuzz_forbid(part(start).wrapping_add(self.room / 64 * len).cast(), 256);
         }`,
       ],
-      ["self.state.now.covered = start", "fuzz_allow(self.work.as_ptr().cast(), self.work.capacity() * 64); $&"],
+      ["self.state.now.covered = start", renews("work", 64)],
+      [
+        "let (raw, at) = (input.raw(), self.parsed);",
+        `$& let (room, Mark { commands, literals, .. }) = (self.room, self.state().now);
+        let [commands, literals] = [commands as usize, literals as usize];
+        fuzz_forget(memory.commands.wrapping_add(commands).cast(), 8 * (room / 2 - commands));
+        fuzz_forget(memory.distances.wrapping_add(commands).cast(), 8 * (room / 2 - commands));
+        fuzz_forget(memory.literal_ends.wrapping_add(commands).cast(), 2 * (room / 2 - commands));
+        fuzz_forget(memory.literals.wrapping_add(literals).cast(), 4 * (room - 8 - literals));
+        fuzz_forget(memory.packed.cast(), 2 * room);`,
+      ],
       ["(1 << bits) + 16", "$& + 64"],
       ["offset += size;", "$& fuzz_forbid(table.wrapping_add(size - 64).cast(), 256);"],
-      [
-        "(self.state.indexed, self.state.table_bits) =",
-        "fuzz_allow(self.tables.as_ptr().cast(), self.tables.capacity() * 4); $&",
-      ],
+      ["(self.state.indexed, self.state.table_bits) =", renews("tables", 4)],
     ],
     [kernels("brotli")]: [
       withGaps("Work"),
       ["sizeof(Work) == 8 * 11270", "sizeof(Work) <= 8 * 12000"],
+      // It is initialized, so what is left may matter for a chunk that no encoder asks for.
+      ["memcpy(w.bytes + kSpan - before", "if (before == kSpan && after >= count) fuzz_forget(&w, sizeof(Work));\n$&"],
       ["BUN_HWY_DISPATCH(BrotliFindMatches)", forbids("work->Gaps(how)")],
     ],
     "src/highway/brotli.rs": [["= 11270", "= 12000"]],
@@ -257,6 +270,8 @@ export const gaps: Patches[] = [
       [/= k\w+ \+ (kRoom( \/ 4)?|kFewer)(?=[,;])/g, "$& + 64"],
       ["*const steps = scratch + kPositions", "steps[2 * kRoom - 8]"],
       ["<= 21700", "<= 22300"],
+      ["open_from = from; from + 8 < r->len;) {", "$& fuzz_forget(r->scratch, 22300 * 4);"],
+      [/^    if \(request->len >= kLenMin/gm, "fuzz_forget(request->scratch, 22300 * 4);\n$&"],
       // The 8 entries in front of a list belong to it.
       [
         /^    if \(request->len >= kLenMin/gm,

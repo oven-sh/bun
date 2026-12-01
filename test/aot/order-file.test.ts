@@ -208,12 +208,14 @@ if (process.argv[2] === "stay") setInterval(() => {}, 1000);
     void printed.read().then(({ value }) => (line = new TextDecoder().decode(value)));
     const listsFirst = () => existsSync(written) && readFileSync(written, "utf8").includes(" first\n");
     const hasBoth = () => line !== undefined && listsFirst();
-    for (const end = Date.now() + 120_000; !hasBoth() && stays.exitCode === null && Date.now() < end;)
-      await Bun.sleep(10);
-    expect({ line, listsFirst: listsFirst(), exitCode: stays.exitCode }).toEqual({
+    // A process that a signal ended has no exit code.
+    const runs = () => stays.exitCode === null && stays.signalCode === null;
+    for (const end = Date.now() + 120_000; !hasBoth() && runs() && Date.now() < end;) await Bun.sleep(10);
+    expect({ line, listsFirst: listsFirst(), exitCode: stays.exitCode, signalCode: stays.signalCode }).toEqual({
       line: "8\n",
       listsFirst: true,
       exitCode: null,
+      signalCode: null,
     });
     stays.kill("SIGKILL");
     expect(await printed.read()).toEqual({ value: undefined, done: true });

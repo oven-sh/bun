@@ -121,7 +121,9 @@ struct Sink<'a> {
 
 impl Searcher<'_> {
     fn request(&mut self) -> Option<Request<'_>> {
+        self.scratch.clear();
         let is_valid = (self.tables.iter()).all(|it| it.len() >= 4)
+            && (self.efforts.iter()).all(|it| (4..=6).contains(&it.short_len))
             && self.scratch.capacity() >= SCRATCH_LEN
             && self.index as usize + self.bytes.len() <= 1 << INDEX_BITS
             && self.max_distance <= 1 << (INDEX_BITS - 1);

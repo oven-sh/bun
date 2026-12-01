@@ -2299,6 +2299,7 @@ static HWY_NOINLINE void WriteCode(uint32_t* counts, size_t size, size_t flatten
     alignas(32) uint8_t tokens[kCommandSymbols + 32];
     size_t count = 0, expected = 0, previous = 8;
     symbols[used] = symbols[used + 1] = symbols[used + 2] = 0;
+    Put<uint64_t>(lengths + used, 0);
     for (size_t i = 0; i < used; ++i) {
         const size_t zeros = symbols[i] - expected;
         Put(tokens + count, kZeroRuns[zeros]);
@@ -2644,6 +2645,7 @@ static HWY_NOINLINE void Pack(uint32_t* literals, size_t count, const uint64_t* 
 {
     uint64_t bits = 0;
     uint32_t end = 0;
+    *packed = 0;
     for (size_t i = 0; i < count; i += 4) {
         const uint32_t start = end & ~7u;
         const uint64_t a = codes[literals[i]], b = codes[literals[i + 1]], c = codes[literals[i + 2]], e = codes[literals[i + 3]];
@@ -2656,6 +2658,7 @@ static HWY_NOINLINE void Pack(uint32_t* literals, size_t count, const uint64_t* 
         literals[i + 3] = end += e;
         Put(packed + start / 8, bits >> ((start - end) % 64));
     }
+    Put<uint64_t>(packed + end / 8 + 1, 0);
 }
 
 static HWY_NOINLINE void WriteCommands(const Memory& memory, size_t count, const uint64_t* command_codes, const WriteScratch& scratch, Writer& out)

@@ -10,12 +10,11 @@ mod window;
 use core::cell::Cell;
 use core::iter::repeat;
 
-use bun_core::strings;
 use bun_core::vec::BorrowedCursor;
 use bun_deflate::format::{DYNAMIC, MAX_MATCH_LEN, STATIC, STORED};
 use bun_deflate::gzip;
 use bun_deflate::lanes::{Block, Lanes, SHORT_TURN, Sheet};
-use bun_highway::{adler32, crc32};
+use bun_highway::{adler32, crc32, index_of_char_shared};
 
 use crate::checksum::Checksum;
 use crate::error::{Damage, Error, Result};
@@ -468,7 +467,7 @@ impl Inflater {
             return true;
         }
         bits.unread();
-        let end = strings::index_of_char_usize(bits.rest, 0);
+        let end = index_of_char_shared(bits.rest, 0);
         let skipped = bits.take_bytes(end.map_or(usize::MAX, |end| end + 1));
         self.add_to_header_crc(skipped);
         end.is_some()

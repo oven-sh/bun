@@ -1026,6 +1026,16 @@ pub mod bv2_impl {
                     self.resolve_from(arena, dir, b".", specifier, kind)
                 }
 
+                /// The key of the file that `resolve_in_dir` finds.
+                pub(crate) fn key_in_dir(
+                    &self,
+                    dir: &[u8],
+                    specifier: &[u8],
+                    kind: ImportKind,
+                ) -> Option<&[u8]> {
+                    self.key_from(dir, b".", specifier, kind)
+                }
+
                 fn resolve_from<'b>(
                     &self,
                     arena: &'b bun_alloc::Arena,
@@ -1034,15 +1044,24 @@ pub mod bv2_impl {
                     specifier: &[u8],
                     kind: ImportKind,
                 ) -> Option<bun_resolver::Result<'b>> {
+                    let key = self.key_from(from, to_dir, specifier, kind)?;
+                    Some(Self::result_for_key(arena.alloc_slice_copy(key)))
+                }
+
+                fn key_from(
+                    &self,
+                    from: &[u8],
+                    to_dir: &[u8],
+                    specifier: &[u8],
+                    kind: ImportKind,
+                ) -> Option<&[u8]> {
                     if self.map.is_empty() {
                         return None;
                     }
 
-                    let dupe = |key: &[u8]| -> &'b [u8] { arena.alloc_slice_copy(key) };
-
                     // Direct key match. Return the map-owned key, not the parameter.
                     if let Some((key, _)) = self.get_key_value(specifier) {
-                        return Some(Self::result_for_key(dupe(key)));
+                        return Some(key);
                     }
 
                     if specifier.is_empty() || bun_paths::portable::is_absolute(specifier) {
@@ -1058,7 +1077,7 @@ pub mod bv2_impl {
                     let mut joined = bun_paths::Path::resolve(&parts);
                     joined.copy_trailing_sep_from(&specifier);
                     let (key, _) = self.get_key_value(&joined)?;
-                    Some(Self::result_for_key(dupe(key)))
+                    Some(key)
                 }
 
                 #[inline]

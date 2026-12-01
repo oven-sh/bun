@@ -482,6 +482,25 @@ describe.concurrent("bundler", () => {
     ],
   });
 
+  // A package has no directory in the project: the root is the working directory, as for the entry point "pkg".
+  for (const [name, substitution, output] of [
+    ["Scoped", "@scope/pkg", "/out/node_modules/@scope/pkg/index.js"],
+    ["Subpath", "pkg/lib/sub", "/out/node_modules/pkg/lib/sub.js"],
+  ] as const) {
+    itAliased(`EntryPointThatIsPackage/${name}`, {
+      files: {
+        "/node_modules/@scope/pkg/package.json": JSON.stringify({ name: "@scope/pkg", main: "index.js" }),
+        "/node_modules/@scope/pkg/index.js": `console.log("the package");`,
+        "/node_modules/pkg/lib/sub.js": `console.log("the package");`,
+      },
+      entryPoints: [],
+      entryPointsRaw: ["app"],
+      alias: { app: substitution },
+      outdir: "/out",
+      run: { file: output, stdout: "the package" },
+    });
+  }
+
   // esbuild's rule: an entry point that names a file is that file.
   itAliased("EntryPointThatIsFile", {
     files: {
@@ -800,6 +819,20 @@ describe("Bun.build alias", () => {
     }));
     expect(messages).toEqual([]);
     expect(text).toContain("in-memory target");
+  });
+
+  // The directory of the key is not on disk. The root is the working directory, as for an entry point that is a key.
+  test.each([
+    ["an absolute key", () => "/virtual-of-alias-test/app.ts", "/virtual-of-alias-test/app.ts"],
+    ["a key below the working directory", (root: string) => join(root, "memory/app.ts"), "./memory/app.ts"],
+  ])("an entry point resolves into `files`: %s", async (_, key, substitution) => {
+    const { text, messages } = await buildInMemory(root => ({
+      entrypoints: ["app"],
+      files: { [key(root)]: `console.log("in-memory app");` },
+      alias: { app: substitution },
+    }));
+    expect(messages).toEqual([]);
+    expect(text).toContain("in-memory app");
   });
 
   test("a failed import has the path as written in `specifier`", async () => {

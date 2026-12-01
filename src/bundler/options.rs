@@ -79,11 +79,28 @@ pub fn entry_points_after_alias<'e>(
     let Some(alias) = alias else {
         return Cow::Borrowed(entry_points);
     };
+    let top_level_dir = Fs::FileSystem::get().top_level_dir();
+    let has_dir_on_disk = |path: &[u8]| {
+        let dir = bun_paths::dirname(path).unwrap_or(b".");
+        let on_disk = bun_paths::Path::resolve(&[top_level_dir, dir]);
+        let kind = bun_sys::exists_at_type(bun_sys::Fd::cwd(), &on_disk);
+        matches!(kind, Ok(bun_sys::ExistsAtType::Directory))
+    };
     let mut aliased = Cow::Borrowed(entry_points);
     for (index, entry_point) in entry_points.iter().enumerate() {
-        if let Some(found) = alias_match_of_entry_point(alias, files, entry_point) {
-            aliased.to_mut()[index] = [found.substitution, found.tail].concat().into();
-        }
+        let Some(found) = alias_match_of_entry_point(alias, files, entry_point) else {
+            continue;
+        };
+        let substitution = [found.substitution, found.tail].concat();
+        let kind = bun_ast::ImportKind::EntryPointBuild;
+        let in_memory =
+            files.and_then(|files| files.key_in_dir(top_level_dir, &substitution, kind));
+        aliased.to_mut()[index] = match in_memory {
+            Some(key) => key.into(),
+            None if has_dir_on_disk(&substitution) => substitution.into(),
+            // A package has no directory of the project: the other entry points or the working directory give the root.
+            None => bun_paths::basename(&substitution).into(),
+        };
     }
     aliased
 }

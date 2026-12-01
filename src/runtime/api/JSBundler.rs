@@ -1415,7 +1415,12 @@ pub(crate) mod js_bundler {
                         break 'brk slice;
                     }
 
-                    let entry_points = this.entry_points.keys();
+                    root_entry_points = options::entry_points_after_alias(
+                        this.alias.as_ref(),
+                        Some(&this.files),
+                        this.entry_points.keys(),
+                    );
+                    let entry_points = &*root_entry_points;
 
                     // Check if all entry points are in the FileMap - if so, use cwd
                     if !this.files.map.is_empty() {
@@ -1431,14 +1436,9 @@ pub(crate) mod js_bundler {
                         }
                     }
 
-                    root_entry_points = options::entry_points_after_alias(
-                        this.alias.as_ref(),
-                        Some(&this.files),
-                        entry_points,
-                    );
-                    break 'brk Utf8Bytes::Borrowed(match &*root_entry_points {
+                    break 'brk Utf8Bytes::Borrowed(match entry_points {
                         [dir] if is_own_root_dir(dir) => bun_paths::without_trailing_sep(dir),
-                        entry_points => options::default_root_dir(entry_points),
+                        _ => options::default_root_dir(entry_points),
                     });
                 };
 

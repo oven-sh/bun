@@ -1355,11 +1355,9 @@ impl Lockfile {
         {
             let old_buf = old.buffers.string_bytes.as_slice();
             let (mut builder, lf) = new.string_builder_split();
-            old.overrides.count(old_buf, &mut builder);
-            old.catalogs.count(old_buf, &mut builder);
-            builder.allocate()?;
             *lf.overrides = old.overrides.clone(manager, old_buf, &mut builder)?;
             *lf.catalogs = old.catalogs.clone(manager, old_buf, &mut builder)?;
+            builder.pad_repeats();
         }
 
         // Step 1. Recreate the lockfile with only the packages that are still alive
@@ -1401,15 +1399,7 @@ impl Lockfile {
                 }
 
                 let old_string_buf = old.buffers.string_bytes.as_slice();
-                for path in old.workspace_paths.values() {
-                    workspace_paths_builder.count(path.slice(old_string_buf));
-                }
                 let versions: &[Semver::Version] = old.workspace_versions.values();
-                for version in versions {
-                    version.count(old_string_buf, &mut workspace_paths_builder);
-                }
-
-                workspace_paths_builder.allocate()?;
 
                 new.workspace_paths.set_entries(
                     old.workspace_paths.keys(),
@@ -1423,8 +1413,6 @@ impl Lockfile {
                         version.append(old_string_buf, &mut workspace_paths_builder)
                     }),
                 );
-
-                workspace_paths_builder.clamp();
             }
             for key in old.self_contained_workspaces.keys() {
                 new.self_contained_workspaces.put(*key, ())?;
@@ -1514,10 +1502,6 @@ fn clean_migrate_patched_dependencies_cold(
     new: &mut Lockfile,
 ) -> Result<(), BunError> {
     let mut builder = string_builder!(new);
-    for patched_dep in old.patched_dependencies.values() {
-        builder.count(patched_dep.path.slice(old.buffers.string_bytes.as_slice()));
-    }
-    builder.allocate()?;
     for (k, v) in old
         .patched_dependencies
         .keys()
@@ -1530,6 +1514,7 @@ fn clean_migrate_patched_dependencies_cold(
             .append::<SemverString>(patchdep.path.slice(old.buffers.string_bytes.as_slice()));
         new.patched_dependencies.put(*k, patchdep)?;
     }
+    builder.pad_repeats();
     Ok(())
 }
 
@@ -1920,30 +1905,12 @@ impl Lockfile {
                 }
             }
 
-            let mut builder = string_builder!(self);
-
-            let bin_extern_strings_count = pkg.package.bin.count(
-                &manifest.string_buf,
-                &manifest.extern_strings_bin_entries,
-                &mut builder,
-            );
-
-            builder.allocate()?;
-
-            let extern_strings_list = &mut self.buffers.extern_strings;
-            let start = extern_strings_list.len();
-            let extern_strings_slice =
-                bun_core::vec::grow_default(extern_strings_list, bin_extern_strings_count as usize);
-
             *pkg_bin = pkg.package.bin.clone_with_buffers(
                 &manifest.string_buf,
                 &manifest.extern_strings_bin_entries,
-                start as u32,
-                extern_strings_slice,
-                &mut builder,
+                &mut self.buffers.extern_strings,
+                &mut string_builder!(self),
             );
-
-            builder.clamp();
 
             let pkg_meta = &mut pkg_metas[i];
             // Neither yarn.lock nor pnpm-lock.yaml records this.
@@ -2737,14 +2704,7 @@ impl Lockfile {
 
     #[inline]
     pub(crate) fn string_builder(&mut self) -> StringBuilder<'_> {
-        StringBuilder {
-            len: 0,
-            cap: 0,
-            off: 0,
-            allocated: false,
-            string_bytes: &mut self.buffers.string_bytes,
-            string_pool: &mut self.string_pool,
-        }
+        string_builder!(self)
     }
 
     /// Borrowck-approved disjoint split: returns a fresh `StringBuilder`
@@ -2761,14 +2721,7 @@ impl Lockfile {
             ..
         } = &mut self.buffers;
         (
-            StringBuilder {
-                len: 0,
-                cap: 0,
-                off: 0,
-                allocated: false,
-                string_bytes,
-                string_pool: &mut self.string_pool,
-            },
+            StringBuilder::new(string_bytes, &mut self.string_pool),
             LockfileFields {
                 packages: &mut self.packages,
                 dependencies,
@@ -3027,12 +2980,10 @@ pub(crate) struct LockfileFields<'a> {
 /// fields like `packages` / `buffers.dependencies` while a builder is alive)
 /// so callers can split-borrow at the field level.
 pub struct StringBuilder<'a> {
-    pub len: usize,
-    pub cap: usize,
-    pub off: usize,
-    pub allocated: bool,
+    start: usize,
+    repeated: usize,
     pub string_bytes: &'a mut Vec<u8>,
-    pub string_pool: &'a mut StringPool,
+    string_pool: &'a mut StringPool,
 }
 
 /// Construct a `StringBuilder` with a *field-level* split borrow of `$lockfile`
@@ -3043,120 +2994,52 @@ pub struct StringBuilder<'a> {
 #[macro_export]
 macro_rules! string_builder {
     ($lockfile:expr) => {
-        $crate::lockfile_real::StringBuilder {
-            len: 0,
-            cap: 0,
-            off: 0,
-            allocated: false,
-            string_bytes: &mut $lockfile.buffers.string_bytes,
-            string_pool: &mut $lockfile.string_pool,
-        }
+        $crate::lockfile_real::StringBuilder::new(
+            &mut $lockfile.buffers.string_bytes,
+            &mut $lockfile.string_pool,
+        )
     };
 }
 
 use bun_semver::semver_string::BuilderStringType as StringBuilderType;
 
 impl<'a> StringBuilder<'a> {
-    #[inline]
-    pub(crate) fn count(&mut self, slice: &[u8]) {
-        self.assert_not_allocated();
-
-        if SemverString::can_inline(slice) {
-            return;
-        }
-        self.count_with_hash(slice, SemverStringBuilder::string_hash(slice));
-    }
-
-    #[inline]
-    fn assert_not_allocated(&self) {
-        if cfg!(debug_assertions) {
-            if self.allocated {
-                Output::panic(format_args!(
-                    "StringBuilder.count called after StringBuilder.allocate. This is a bug in Bun. Please make sure to call StringBuilder.count before allocating."
-                ));
-            }
+    pub(crate) fn new(string_bytes: &'a mut Vec<u8>, string_pool: &'a mut StringPool) -> Self {
+        StringBuilder {
+            start: string_bytes.len(),
+            repeated: 0,
+            string_bytes,
+            string_pool,
         }
     }
 
-    #[inline]
-    fn count_with_hash(&mut self, slice: &[u8], hash: u64) {
-        self.assert_not_allocated();
-
-        // `append` also stores a string whose hash collides with another string's.
-        let bytes = self.string_bytes.as_slice();
-        let pooled = self.string_pool.get(hash);
-        if !pooled.is_some_and(|pooled| strings::eql(pooled.slice(bytes), slice)) {
-            self.cap += slice.len();
-        }
-    }
-
-    pub(crate) fn clamp(&mut self) {
-        debug_assert!(self.cap >= self.len);
-        // assert that no other builder was allocated while this builder was being used
-        debug_assert!(self.string_bytes.len() == self.off + self.cap);
-
-        let excess = self.cap - self.len;
-
-        if excess > 0 {
-            let new_len = self.string_bytes.len() - excess;
-            self.string_bytes.truncate(new_len);
-        }
-    }
-
-    pub(crate) fn allocate(&mut self) -> Result<(), AllocError> {
-        let string_bytes = &mut *self.string_bytes;
-        let prev_len = string_bytes.len();
-        // Zeroed: `as_slice()` callers read the full slice including the not-yet-appended tail.
-        string_bytes.resize(prev_len + self.cap, 0);
-        self.off = prev_len;
-        self.allocated = true;
-        self.len = 0;
-        Ok(())
-    }
-
-    /// Grows the buffer if `count` was too low.
     pub(crate) fn append<T: StringBuilderType>(&mut self, slice: &[u8]) -> T {
         let hash = SemverStringBuilder::string_hash(slice);
-        if SemverString::can_inline(slice) {
-            return T::from_init(self.string_bytes.as_slice(), slice, hash);
-        }
+        T::from_pooled(self.append_with_hash(slice, hash), hash)
+    }
 
-        debug_assert!(self.allocated); // must call allocate first
-
-        let string_entry = self.string_pool.get_or_put(hash).expect("unreachable");
-        if string_entry.found_existing
-            && strings::eql(
-                string_entry.value_ptr.slice(self.string_bytes.as_slice()),
-                slice,
-            )
-        {
-            return T::from_pooled(*string_entry.value_ptr, hash);
+    fn append_with_hash(&mut self, slice: &[u8], hash: u64) -> SemverString {
+        let appended = self.start..self.string_bytes.len();
+        let mut buf = SemverStringBuf {
+            bytes: self.string_bytes,
+            pool: self.string_pool,
+        };
+        let string = buf.append_with_hash(slice, hash).unwrap_or_oom();
+        if !string.is_inline() && appended.contains(&(string.ptr().off as usize)) {
+            self.repeated += slice.len();
         }
+        string
+    }
 
-        let start = self.off + self.len;
-        let end = start + slice.len();
-        self.len += slice.len();
-        if self.len > self.cap {
-            self.cap = self.len;
-            self.string_bytes.resize(end, 0);
-        }
-        self.string_bytes[start..end].copy_from_slice(slice);
-        let final_slice = &self.string_bytes[start..end];
-
-        let appended = SemverString::init(self.string_bytes.as_slice(), final_slice);
-        // Equal hashes don't mean equal strings, so the second string isn't added to the pool.
-        if !string_entry.found_existing {
-            *string_entry.value_ptr = appended;
-        }
-        T::from_pooled(appended, hash)
+    /// After its overrides, catalogs and patch paths, bun.lockb has a zero for each byte of a new
+    /// string that they repeat. Without them, saving an unchanged lockfile would change the file.
+    fn pad_repeats(self) {
+        let len = self.string_bytes.len() + self.repeated;
+        self.string_bytes.resize(len, 0);
     }
 }
 
 impl<'a> bun_semver::StringBuilder for StringBuilder<'a> {
-    #[inline]
-    fn count(&mut self, slice_: &[u8]) {
-        StringBuilder::count(self, slice_)
-    }
     #[inline]
     fn append<T: bun_semver::semver_string::BuilderStringType>(&mut self, slice_: &[u8]) -> T {
         StringBuilder::append::<T>(self, slice_)

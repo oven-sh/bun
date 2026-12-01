@@ -163,6 +163,19 @@ fn what_is_not_initialized_is_no_history() {
 }
 
 #[test]
+fn a_replaced_table_leaves_no_trace_behind_the_output() {
+    let [after_short, after_long] = [0, 33].map(|code| {
+        let mut tables = tables(&mut Noise(2), [&[1], &[6], &[code]], [1; 3], true);
+        tables.set_only(&length_codes(Codes::match_lengths, 32, &[], 17), 0);
+        let reader = Reader::new([&tables; 3], (&[1; 299], 2300), 64, [1; 3]);
+        let mut out = Noise(3).bytes(999);
+        Sequences::new(reader, 200).run((&[0; 99], 0), &[], Tape::slice(&mut out), 999);
+        out
+    });
+    assert!(after_short == after_long);
+}
+
+#[test]
 fn arguments_out_of_range_do_no_harm() {
     let tables = tables(&mut Noise(2), [&[1], &[2], &[0]], [1; 3], true);
     for src in [(&[][..], 0), (&[1; 99], 1 << 63), (&[1; 99], usize::MAX)] {

@@ -207,10 +207,19 @@ impl<V> Default for ModuleMap<V> {
 }
 
 impl<V> ModuleMap<V> {
+    #[inline]
     fn of_query_mut(&mut self, query: &[u8]) -> Result<&mut Namespaces<V>, bun_alloc::AllocError> {
         if query.is_empty() {
             return Ok(&mut self.plain);
         }
+        self.of_nonempty_query_mut(query)
+    }
+
+    #[cold]
+    fn of_nonempty_query_mut(
+        &mut self,
+        query: &[u8],
+    ) -> Result<&mut Namespaces<V>, bun_alloc::AllocError> {
         Ok(self
             .queries
             .get_or_insert_default()
@@ -268,10 +277,16 @@ impl<V> ModuleMap<V> {
 }
 
 impl<V: Copy + Default> ModuleMap<V> {
+    #[inline]
     fn of_query(&self, query: &[u8]) -> Option<&Namespaces<V>> {
         if query.is_empty() {
             return Some(&self.plain);
         }
+        self.of_nonempty_query(query)
+    }
+
+    #[cold]
+    fn of_nonempty_query(&self, query: &[u8]) -> Option<&Namespaces<V>> {
         self.queries.as_ref()?.get(query)
     }
 

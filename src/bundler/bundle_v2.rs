@@ -5654,6 +5654,7 @@ pub mod bv2_impl {
         }
 
         /// (`./a.js`, `?v=2`), to resolve a specifier again that names nothing as written.
+        #[cold]
         fn specifier_without_query(
             &self,
             import_record: &ImportRecord<'a>,
@@ -5672,6 +5673,7 @@ pub mod bv2_impl {
 
         /// Gives the record the loader that `query` names (`?raw`, `?url`), and then `query` is no part of the module's key.
         /// `false` for a suffix that has no module in a bundle: the record stays unresolved.
+        #[cold]
         fn apply_import_suffix(
             &mut self,
             import_record: &mut ImportRecord<'a>,
@@ -6054,23 +6056,20 @@ pub mod bv2_impl {
                     }
 
                     // The module that an onResolve callback named stands in for the resolver's answer.
-                    let resolved = match &mut ctx.plugin_answer {
+                    let mut resolved = match &mut ctx.plugin_answer {
                         PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
                         _ => self
                             .transpiler_for_target(target)
                             .resolver
-                            .resolve_with_framework(source_dir, specifier, import_record.kind)
-                            // A query names a file of the bundle: `fs?x` is not the builtin `fs`, and `pkg?x` is not an external `pkg`.
-                            .and_then(|found| {
-                                match query.is_empty()
-                                    || (!found.flags.is_external()
-                                        && found.path_pair.primary.is_file())
-                                {
-                                    true => Ok(found),
-                                    false => Err(_resolver::Error::ModuleNotFound),
-                                }
-                            }),
+                            .resolve_with_framework(source_dir, specifier, import_record.kind),
                     };
+                    // A query names a file of the bundle: `fs?x` is not the builtin `fs`, and `pkg?x` is not an external `pkg`.
+                    if !query.is_empty()
+                        && let Ok(found) = &resolved
+                        && (found.flags.is_external() || !found.path_pair.primary.is_file())
+                    {
+                        resolved = Err(_resolver::Error::ModuleNotFound);
+                    }
                     match resolved {
                         Ok(r) => break r,
                         Err(err) => {

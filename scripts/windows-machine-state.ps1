@@ -554,17 +554,13 @@ Show "Azure" {
 "== Took $([math]::Round($elapsed.Elapsed.TotalSeconds, 1)) s"
 
 if ($Watch -gt 0) {
-  "== Every ten seconds: microseconds for a page of code written (and of that, made executable, and flushed), for a"
-  "   megabyte of new memory written, and milliseconds of CPU time of a start of cmd.exe"
+  "== Every ten seconds, in microseconds: a page of code written (of that: made executable; flushed), a megabyte taken"
+  "   and given back unwritten, a first write to a page, a megabyte of new memory written. Then the CPU time of a"
+  "   start of cmd.exe in milliseconds, and the same where this process and cmd.exe may run on one processor only."
   $each = { param($cost, $turns) if ($turns) { [math]::Round($cost.Clock * 1000 / $turns, 1) } else { "?" } }
   $cmd = Join-Path $env:SystemRoot "System32\cmd.exe"
-  $until = [datetime]::UtcNow.AddSeconds($Watch)
-  while ([datetime]::UtcNow -lt $until) {
-    $turns = @{}
-    $code = Cost { $turns.Code = [MachineState]::WriteCode(2000, 300) }
-    $protect = Cost { $turns.Protect = [MachineState]::Protect(2000, 300) }
-    $flush = Cost { $turns.Flush = [MachineState]::FlushCode(2000, 300, 4096) }
-    $memory = Cost { $turns.Memory = [MachineState]::WriteNewMemory(100, 300) }
+  # The CPU time of three starts of cmd.exe, each in milliseconds.
+  $starts = {
     $cpu = [timespan]::Zero
     foreach ($i in 1..3) {
       $start = [Diagnostics.ProcessStartInfo]::new($cmd)
@@ -576,8 +572,61 @@ if ($Watch -gt 0) {
       $cpu += $process.TotalProcessorTime
       $process.Dispose()
     }
+    [math]::Round($cpu.TotalMilliseconds / 3, 1)
+  }
+  $self = [Diagnostics.Process]::GetCurrentProcess()
+  $everyProcessor = $self.ProcessorAffinity
+  # What the other processes and the processors did since the line before: who else is at work when a line is slow.
+  $names = "Name", "ProcessId", "KernelModeTime", "UserModeTime"
+  $used = @{}
+  $processors = $null
+  $others = {
+    $now = @{}
+    $busiest = foreach ($process in Get-CimInstance Win32_Process -Property $names) {
+      $key = "$($process.Name) ($($process.ProcessId))"
+      $now[$key] = $process.KernelModeTime + $process.UserModeTime
+      # The idle process, and this one.
+      if ($process.ProcessId -in 0, $PID -or -not $used.ContainsKey($key)) { continue }
+      $spent = ($now[$key] - $used[$key]) / 1e4
+      if ($spent -ge 50) { [pscustomobject] @{ Name = $key; Spent = $spent } }
+    }
+    $script:used = $now
+    $each = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name = '_Total'"
+    $sum = { param($counter) [double] $each.$counter }
+    $times = @{
+      User = & $sum PercentUserTime; Kernel = & $sum PercentPrivilegedTime; Idle = & $sum PercentIdleTime
+      Interrupts = (& $sum PercentInterruptTime) + (& $sum PercentDPCTime)
+    }
+    $before = $script:processors
+    $script:processors = $times
+    if ($before) {
+      $all = ($times.User - $before.User) + ($times.Kernel - $before.Kernel) + ($times.Idle - $before.Idle)
+      $share = { param($name) if ($all -gt 0) { [math]::Round(100 * ($times.$name - $before.$name) / $all) } else { 0 } }
+      "processors $(& $share User)% user $(& $share Kernel)% kernel ($(& $share Interrupts)% in interrupts) " +
+      "$(& $share Idle)% idle; " + (@($busiest | Sort-Object Spent -Descending | Select-Object -First 4 |
+          ForEach-Object { "$($_.Name) $([math]::Round($_.Spent)) ms" }) -join ", ")
+    }
+  }
+  & $others | Out-Null
+  $until = [datetime]::UtcNow.AddSeconds($Watch)
+  while ([datetime]::UtcNow -lt $until) {
+    $turns = @{}
+    $code = Cost { $turns.Code = [MachineState]::WriteCode(2000, 300) }
+    $protect = Cost { $turns.Protect = [MachineState]::Protect(2000, 300) }
+    $flush = Cost { $turns.Flush = [MachineState]::FlushCode(2000, 300, 4096) }
+    $map = Cost { $turns.Map = [MachineState]::MapAndUnmap(2000, 300) }
+    $first = Cost { $turns.First = [MachineState]::FirstWrites(16384, 300) }
+    $memory = Cost { $turns.Memory = [MachineState]::WriteNewMemory(100, 300) }
+    $onAll = & $starts
+    # A process that has run on one processor only has its pages known to that one alone.
+    $self.ProcessorAffinity = [IntPtr] 1
+    $onOne = & $starts
+    $pinned = Cost { $turns.Pinned = [MachineState]::Protect(2000, 300) }
+    $self.ProcessorAffinity = $everyProcessor
     "  $([datetime]::UtcNow.ToString('HH:mm:ss')) code $(& $each $code $turns.Code) (protect $(& $each $protect $turns.Protect), " +
-    "flush $(& $each $flush $turns.Flush)) memory $(& $each $memory $turns.Memory) cmd $([math]::Round($cpu.TotalMilliseconds / 3, 1))"
-    Start-Sleep -Seconds 10
+    "flush $(& $each $flush $turns.Flush)) map $(& $each $map $turns.Map) first $(& $each $first $turns.First) " +
+    "memory $(& $each $memory $turns.Memory) cmd $onAll, on one processor: cmd $onOne protect $(& $each $pinned $turns.Pinned)"
+    Start-Sleep -Seconds 8
+    "           $(& $others)"
   }
 }

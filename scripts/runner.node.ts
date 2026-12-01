@@ -82,6 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
+import { pageTurnArguments, parseMachineReading, slowMachine } from "./ci-slow-machine.ts";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -1195,6 +1196,24 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   const flakyResultsTitles: string[] = [];
   const failedResults: TestResult[] = [];
   const failedResultsTitles: string[] = [];
+  // A Windows machine on a slow host times files out that have nothing wrong: ci-slow-machine.ts.
+  const machine =
+    isWindows && isCI
+      ? slowMachine(async () => {
+          let printed = "";
+          const collect = (chunk: string) => void (printed += chunk);
+          const { error } = await spawnWithTimeout({
+            command: "pwsh",
+            args: pageTurnArguments,
+            timeout: 60_000,
+            stdout: collect,
+            stderr: collect,
+          });
+          const reading = parseMachineReading(printed);
+          if (!reading) throw new Error(printed.trim().split("\n")[0] || error || "pwsh printed nothing");
+          return reading;
+        }, console.log)
+      : undefined;
   console.log("parallelism", parallelism);
   const limit = createLimit(parallelism);
 
@@ -1284,6 +1303,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         break;
       }
 
+      if (error === "timeout" || error === "stalled") machine?.timedOut();
+
       const color = attempt >= maxAttempts ? "red" : "yellow";
       const label = `${getAnsi(color)}[${index}/${total}] ${title} - ${error}${getAnsi("reset")}`;
       if (concurrent) {
@@ -1322,7 +1343,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       if (!flaky) attempt = 1; // no need to show the retries count on failures, we know it maxed out
 
       const result = title.startsWith("vendor") ? { ...failure, testPath: title } : failure;
-      const content = formatTestToMarkdown(result, false, attempt - 1, newFlaky);
+      const content = formatTestToMarkdown(result, false, attempt - 1, newFlaky, await machine?.note());
       if (content) {
         reportAnnotationToBuildkite({ context, label: title, content, style, priority });
       }
@@ -1694,12 +1715,13 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
               ? `\n\n\`\`\`terminal\n${cases.map(({ name, message }) => `✗ ${name}\n${message}`).join("\n\n")}\n\`\`\`\n\n`
               : "";
             const unlisted = !isKnownFlakyTest(title);
+            const slow = await machine?.note();
             reportAnnotationToBuildkite({
               context: unlisted ? "flaky-new" : "flaky",
               label: title,
               style: "warning",
               priority: unlisted ? 4 : 3,
-              content: `<details><summary><a href="${getFileUrl(title)}"><code>${title}</code></a> - ${reason} <i>(in the parallel batch on ${getBuildLabel()}; passed alone)</i>${unlisted ? " <b>(not in test/flaky-tests.txt)</b>" : ""}</summary>${detail}</details>`,
+              content: `<details><summary><a href="${getFileUrl(title)}"><code>${title}</code></a> - ${reason} <i>(in the parallel batch on ${getBuildLabel()}; passed alone)</i>${unlisted ? " <b>(not in test/flaky-tests.txt)</b>" : ""}${slow ? ` <i>(${slow})</i>` : ""}</summary>${detail}</details>`,
             });
           }
         }
@@ -3760,12 +3782,14 @@ function getTestLabel(): string | undefined {
 
 /**
  * @param unlisted passed on a retry but test/flaky-tests.txt does not list it
+ * @param machine what a reading of the machine says, when it is a slow one
  */
 function formatTestToMarkdown(
   result: TestResult | TestResult[],
   concise: boolean,
   retries: number,
   unlisted = false,
+  machine?: string,
 ): string {
   const results = Array.isArray(result) ? result : [result];
   const buildLabel = getTestLabel();
@@ -3817,6 +3841,9 @@ function formatTestToMarkdown(
     }
     if (newFiles.includes(testTitle)) {
       markdown += ` (new)`;
+    }
+    if (machine) {
+      markdown += ` <i>(${machine})</i>`;
     }
 
     if (concise) {

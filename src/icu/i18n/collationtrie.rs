@@ -41,7 +41,7 @@ impl Values {
     }
 
     /// Returns the first of `count` values that no trie uses.
-    fn reserve(&self, count: usize, root: &Root) -> usize {
+    fn set_aside(&self, count: usize, root: &Root) -> usize {
         let mut used = self.used.lock();
         if *used == 0 {
             for (value, &shared) in self.all.iter().zip(root.shared_values.as_chunks().0) {
@@ -94,7 +94,7 @@ struct Packed {
 /// There is room for one call for each trie.
 pub(crate) fn expand(mappings: &Mappings, root: &Root, index: &mut BmpIndex) {
     let values = Values::of(mappings);
-    let first_block = values.reserve(mappings.values, root);
+    let first_block = values.set_aside(mappings.values, root);
     mappings.expand_trie(root, index, &values.all, first_block);
 }
 

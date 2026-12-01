@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::slice;
 
+use bun_highway::deflate::{BACK, Batch, Costs, FRONT, Finder, Links, max_tokens, parse};
 use bun_highway::zlib::{MATCH_SPAN, copy_match};
 
 use crate::plain;
@@ -107,5 +108,40 @@ fn any_match_is_copied_with_little_too_much() {
             assert!(bytes[..64] == before[..64] && bytes[untouched..] == before[untouched..]);
             assert!(len == 0 || bytes[64] == before[64 - distance]);
         }
+    }
+}
+
+#[test]
+fn links_have_to_be_reserved_for_the_whole_batch() {
+    let positions = FRONT as u32..FRONT as u32 + 100;
+    let batch = Batch {
+        bytes: &[0; FRONT + 100 + BACK],
+        end: positions.end,
+        hashed: positions.clone(),
+        parsed: positions,
+        ends_input: true,
+        expects_few_matches: false,
+        were_tokens_few: false,
+        is_hasty: false,
+        max_distance: 1,
+        stamp: 0,
+    };
+    let [distances, short, long] = [[0; _]; _];
+    for (reserved, is_enough) in [(48, false), (100, true)] {
+        let mut links = Links::default();
+        links.try_reserve(reserved).unwrap();
+        let parsed = parse(
+            &batch,
+            Finder::Nothing,
+            Some((&mut links, 1)),
+            Costs {
+                distances,
+                short,
+                long,
+            },
+            &mut [MaybeUninit::uninit(); _],
+            &mut Vec::with_capacity(max_tokens(100)),
+        );
+        assert_eq!(parsed.is_some(), is_enough);
     }
 }

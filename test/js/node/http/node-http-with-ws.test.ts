@@ -1285,9 +1285,11 @@ describe.concurrent.each(["http", "https"])("handleUpgrade() from a callback of 
   test("once the response ahead has drained, after the FIN", async () => {
     using c = await open();
     c.server.on("request", (req, res) => {
-      if (req.url === "/ahead") res.write(Buffer.alloc(16 * 1024 * 1024, "a"), () => res.end());
-      else if (res.socket) c.upgrade(req);
-      else res.once("socket", () => process.nextTick(c.upgrade, req));
+      // Reads start again at 'drain', as in Node, and 'finish' can come turns later. The FIN has to stay unread until then.
+      if (req.url === "/ahead") return void res.write(Buffer.alloc(16 * 1024 * 1024, "a"), () => res.end());
+      if (res.socket) return c.upgrade(req);
+      process.nextTick(() => req.socket.pause());
+      res.once("socket", () => process.nextTick(() => (req.socket.resume(), c.upgrade(req))));
     });
     c.client.write("GET /ahead HTTP/1.1\r\nHost: localhost\r\n\r\n" + upgradeRequest("Connection: Upgrade\r\n"));
     // A close_notify in the read of the requests ends req.socket before reads pause, as in Node.

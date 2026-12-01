@@ -138,7 +138,7 @@ unsafe extern "C" {
     fn BunString__createExternalGloballyAllocatedUTF16(bytes: *mut u16, len: usize) -> String;
 }
 
-/// `ctx` is the pointer passed into `create_external`; `buffer` is the
+/// `ctx` is the reference passed into `create_external`; `buffer` is the
 /// `[*]u8`/`[*]u16` storage; `len` is the character count.
 ///
 /// C++ signature (`BunString.cpp` `BunString__createExternal`):
@@ -146,7 +146,7 @@ unsafe extern "C" {
 /// `unsigned`. A `u32` here would truncate on 64-bit and (worse) shift the
 /// stack/register layout for the callee on Win64 where `size_t` ≠ `unsigned`.
 pub(crate) type ExternalStringImplFreeFunction<Ctx> =
-    extern "C" fn(ctx: Ctx, buffer: *mut core::ffi::c_void, len: usize);
+    extern "C" fn(ctx: &Ctx, buffer: *mut core::ffi::c_void, len: usize);
 
 impl String {
     pub const EMPTY: Self = Self {
@@ -254,9 +254,11 @@ impl String {
         if s.is_empty() {
             return Self::EMPTY;
         }
+        // A loop without an early exit is vectorized.
+        let is_ascii = |block: &[u16]| block.iter().fold(0, |all, &unit| all | unit) < 0x80;
         // SAFETY: s.as_ptr()/len describe a valid u16 slice.
         unsafe {
-            if strings::first_non_ascii16(s).is_none() {
+            if s.chunks(64).all(is_ascii) {
                 BunString__fromUTF16ToLatin1(s.as_ptr(), s.len())
             } else {
                 BunString__fromUTF16(s.as_ptr(), s.len())
@@ -305,48 +307,21 @@ impl String {
     /// borrowed (not copied). If `bytes.len() > max_length()`, `callback` is
     /// invoked immediately and a `dead` string is returned.
     ///
-    /// `Ctx` must be a pointer-sized type (raw pointer or `&T`); enforced by
-    /// the const-assert below to keep the C-ABI cast sound.
-    ///
-    /// SAFETY: the caller keeps `bytes` valid and unchanged until `callback` runs.
+    /// SAFETY: the caller keeps `bytes` valid and unchanged until `callback` runs, and `ctx` valid until it returns.
     pub unsafe fn create_external<Ctx>(
         bytes: &[u8],
-        ctx: Ctx,
+        ctx: &Ctx,
         callback: ExternalStringImplFreeFunction<Ctx>,
     ) -> Self {
         use core::ffi::c_void;
-        // `Ctx` must be a pointer-sized, pointer-aligned handle.
-        struct AssertPtrSized<C>(core::marker::PhantomData<C>);
-        impl<C> AssertPtrSized<C> {
-            const OK: () = {
-                assert!(core::mem::size_of::<C>() == core::mem::size_of::<*mut c_void>());
-                // The bit-reinterpret below reads `*mut c_void` out of a stack
-                // slot aligned for `Ctx`; rule out a `Ctx` like `[u8; 8]`
-                // (align 1) which would make that read under-aligned.
-                assert!(core::mem::align_of::<C>() >= core::mem::align_of::<*mut c_void>());
-            };
-        }
-        let () = AssertPtrSized::<Ctx>::OK;
         debug_assert!(!bytes.is_empty());
         if bytes.len() > Self::max_length() {
             callback(ctx, bytes.as_ptr().cast_mut().cast::<c_void>(), bytes.len());
             return Self::DEAD;
         }
-        // The const-assert above only checks size/alignment, so an owning
-        // pointer-sized `Ctx` (e.g.
-        // `Box<T>`) would otherwise be dropped here and later double-freed by
-        // the WTF finalizer. Ownership transfers to the external string;
-        // suppress the local drop.
-        let ctx = core::mem::ManuallyDrop::new(ctx);
-        // SAFETY: Ctx is pointer-sized and pointer-aligned (const-asserted
-        // above); read the bits as `*mut c_void`.
-        let ctx_erased: *mut c_void = unsafe {
-            core::ptr::from_ref::<Ctx>(&*ctx)
-                .cast::<*mut c_void>()
-                .read()
-        };
+        let ctx_erased = core::ptr::from_ref(ctx).cast_mut().cast::<c_void>();
         let cb_erased: Option<extern "C" fn(*mut c_void, *mut c_void, usize)> =
-            // SAFETY: same ABI; first param erased per the const-assert above.
+            // SAFETY: same ABI: `&Ctx` is a thin pointer, and C++ calls it with `ctx_erased`.
             Some(unsafe { crate::cast_fn_ptr::<
                 ExternalStringImplFreeFunction<Ctx>,
                 extern "C" fn(*mut c_void, *mut c_void, usize),
@@ -483,13 +458,17 @@ impl String {
     }
 
     /// UTF-8 `bytes` → external WTF-backed string: adopts the allocation as
-    /// Latin-1 when all-ASCII, otherwise adopts a UTF-16 transcode of it.
+    /// Latin-1 when all-ASCII, otherwise adopts a transcode of it.
     /// `DEAD` when longer than [`Self::max_length`], `OUT_OF_MEMORY` when the
     /// transcode could not allocate.
     pub fn from_owned_utf8(bytes: Vec<u8>) -> Self {
-        match strings::to_utf16_alloc(&bytes, false, false) {
-            Ok(None) => Self::create_external_globally_allocated_latin1(bytes),
-            Ok(Some(utf16)) => Self::create_external_globally_allocated_utf16(utf16),
+        use strings::DecodedUtf8;
+        match strings::decode_utf8_alloc(&bytes, false) {
+            Ok(DecodedUtf8::Ascii) => Self::create_external_globally_allocated_latin1(bytes),
+            Ok(DecodedUtf8::Latin1(latin1)) => {
+                Self::create_external_globally_allocated_latin1(latin1)
+            }
+            Ok(DecodedUtf8::Utf16(utf16)) => Self::create_external_globally_allocated_utf16(utf16),
             Err(_) => Self::utf16_transcode_failure(&bytes),
         }
     }
@@ -1364,19 +1343,13 @@ impl<'a> EncodedSlice<'a> {
         if self.is_16bit() {
             return crate::strings::element_length_utf16_into_utf8(self.utf16_slice());
         }
-        let s = self.slice();
-        // SAFETY: s describes a valid byte slice.
-        unsafe { bun_simdutf_sys::simdutf::simdutf__utf8_length_from_latin1(s.as_ptr(), s.len()) }
+        bun_simdutf_sys::simdutf::length::utf8::from::latin1(self.slice())
     }
 
     /// Number of bytes the UTF-16LE encoding of this string would occupy.
     pub(crate) fn utf16_byte_length(self) -> usize {
         if self.is_utf8() {
-            let s = self.slice();
-            // SAFETY: s describes a valid byte slice.
-            return unsafe {
-                bun_simdutf_sys::simdutf::simdutf__utf16_length_from_utf8(s.as_ptr(), s.len())
-            } * 2;
+            return crate::strings::element_length_utf8_into_utf16(self.slice()) * 2;
         }
         if self.is_16bit() {
             return self.len * 2;
@@ -1772,7 +1745,7 @@ pub mod lexer {
     }
 
     #[inline]
-    pub fn is_whitespace(codepoint: CodePoint) -> bool {
+    pub const fn is_whitespace(codepoint: CodePoint) -> bool {
         // ECMAScript `WhiteSpace`: TAB VT FF SP ZWNBSP + Unicode Zs.
         matches!(codepoint, 0x0009 | 0x000B | 0x000C | 0x0020 | 0xFEFF)
             || strings::is_unicode_space_separator(codepoint as u32)

@@ -17,6 +17,7 @@ import {
 import { connect, createServer, type AddressInfo } from "net";
 import { join } from "path";
 import { pathToFileURL } from "url";
+import { constants, gzipSync } from "zlib";
 import {
   dummyAfterAll,
   dummyAfterEach,
@@ -568,6 +569,19 @@ describe.concurrent("backoff", () => {
     expect(gaps[0]).toBeGreaterThanOrEqual(40);
     expect(gaps[1]).toBeGreaterThanOrEqual(80);
     expect(gaps[2]).toBeGreaterThanOrEqual(160);
+    expect(exitCode).toBe(0);
+  });
+
+  it.each(["manifest", "tarball"] as const)("retries a %s whose Content-Encoding is unfinished", async failing => {
+    const unfinished = gzipSync("{}", { finishFlush: constants.Z_SYNC_FLUSH });
+    using registry = flakyRegistry((kind, hit) =>
+      kind === failing && hit === 1 ? new Response(unfinished, { headers: { "Content-Encoding": "gzip" } }) : undefined,
+    );
+    using dir = project(registry.url);
+    const { lines, out, exitCode } = await install(String(dir));
+    expect(lines).toContain("Decompression error: ZlibError");
+    expect(out).toContain("1 package installed");
+    expect(registry.at[failing]).toHaveLength(2);
     expect(exitCode).toBe(0);
   });
 
@@ -1210,6 +1224,62 @@ describe.concurrent("a tarball that cannot be installed", () => {
       }
     }
   }
+});
+
+describe.concurrent.each(["hoisted", "isolated"])("%s: a tarball that is gone is requested once", linker => {
+  it.each([
+    ["dependencies", "1.0.0-canary.1234"],
+    ["dependencies", "1.0.0+build.1234"],
+    ["optionalDependencies", "1.0.0-canary.1234"],
+  ])("%s, %s", async (group, version) => {
+    // With a second package, the strings of the lockfile move before the linker starts.
+    const other = "1.0.0-canary.5678";
+    const files = { "package/package.json": JSON.stringify({ name: "pkg", version: other }) };
+    const tarball = await new Bun.Archive(files, { compress: "gzip" }).bytes();
+    let requests = 0;
+    using registry = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const { origin, pathname } = new URL(request.url);
+        if (pathname === "/other.tgz") return new Response(tarball);
+        if (pathname === "/gone.tgz") {
+          requests++;
+          return new Response("gone", { status: 404 });
+        }
+        return Response.json({
+          name: "pkg",
+          versions: {
+            [version]: { name: "pkg", dist: { tarball: `${origin}/gone.tgz` } },
+            [other]: { name: "pkg", dist: { tarball: `${origin}/other.tgz` } },
+          },
+        });
+      },
+    });
+    using dir = tempDir("tarball-gone-once", {
+      "package.json": JSON.stringify({ devDependencies: { other: `npm:pkg@${other}` }, [group]: { pkg: version } }),
+      "bunfig.toml": Bun.TOML.stringify({ install: { cache: "./.bun-cache", registry: registry.url.href, linker } }),
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), "install"],
+      cwd: String(dir),
+      env: { ...env, BUN_INSTALL_CACHE_DIR: undefined },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const isRequired = group === "dependencies";
+    expect({
+      requests,
+      messages: err.split("\n").filter(line => /^(error|warn):/.test(line)),
+      other: await file(join(String(dir), "node_modules", "other", "package.json")).json(),
+      exitCode,
+    }).toEqual({
+      requests: 1,
+      messages: [`${isRequired ? "error" : "warn"}: GET ${registry.url.href}gone.tgz - 404`],
+      other: { name: "pkg", version: other },
+      exitCode: isRequired ? 1 : 0,
+    });
+  });
 });
 
 describe.concurrent("an optional dependency whose tarball is gone", () => {

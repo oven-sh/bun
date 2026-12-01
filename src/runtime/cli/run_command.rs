@@ -1505,8 +1505,6 @@ impl Run<'_> {
         match loaded {
             None => {}
             Some(Ok(promise)) => {
-                // SAFETY: `promise` is a live GC cell returned by the module loader.
-                let promise = unsafe { &mut *promise };
                 if promise.status() == PromiseStatus::Rejected {
                     let result = promise.result(vm.jsc_vm());
                     // A CJS entry runs synchronously in Node, so its top-level
@@ -3026,10 +3024,6 @@ pub(crate) enum Filter {
 }
 
 impl RunCommand {
-    fn unlink_staged_path(path: &[u8]) {
-        let _ = sys::unlink(&paths::Path::from(path));
-    }
-
     /// Parse `contents` once with an ImageUrlCollector, download every
     /// http(s) image URL it finds to a temp file, and populate `out_map`
     /// with url → temp-path entries. Failures are silent — an image that
@@ -3116,27 +3110,18 @@ impl RunCommand {
             path.push_fmt(format_args!("bun-md-{:x}", bun_core::fast_random()));
             path.extend_from_slice(ext);
 
-            let fd = match sys::open(
-                &path,
+            let Ok(image) = sys::Tmpfile::open(
+                Fd::cwd(),
+                path,
                 sys::O::WRONLY | sys::O::CREAT | sys::O::EXCL | sys::O::CLOEXEC | sys::O::NOFOLLOW,
                 0o600,
-            ) {
-                Ok(f) => f,
-                Err(_) => continue,
+            ) else {
+                continue;
             };
-            let ok = sys::File::from_fd(fd).write_all(bytes).is_ok();
-            if !ok {
-                Self::unlink_staged_path(&path);
+            if image.file.write_all(bytes).is_err() || out_map.try_reserve(1).is_err() {
                 continue;
             }
-            // Dupe url for the map key — `collector.urls` owns the backing
-            // bytes. Check capacity first while `path` is still
-            // borrowable for `unlink_staged_path`.
-            if out_map.try_reserve(1).is_err() {
-                Self::unlink_staged_path(&path);
-                continue;
-            }
-            out_map.put_assume_capacity(url, path.as_bytes().into());
+            out_map.put_assume_capacity(url, image.keep().as_bytes().into());
         }
     }
 
@@ -3332,11 +3317,7 @@ impl RunCommand {
                             .fs
                             .entries_mutex
                             .lock_guard();
-                        let mut iter = entries.data.iter();
-                        while let Some(entry) = iter.next() {
-                            // SAFETY: `EntryMap` stores non-null `*mut Entry` values owned by
-                            // the resolver dir-cache for the process lifetime.
-                            let value = unsafe { &**entry.1 };
+                        for &value in entries.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
                                 == bun_resolver::fs::EntryKind::File
                             {
@@ -3373,12 +3354,7 @@ impl RunCommand {
                         .fs
                         .entries_mutex
                         .lock_guard();
-                    let mut iter = entries.data.iter();
-
-                    while let Some(entry) = iter.next() {
-                        // SAFETY: `EntryMap` stores non-null `*mut Entry` values owned by the
-                        // resolver dir-cache for the process lifetime.
-                        let value = unsafe { &**entry.1 };
+                    for &value in entries.data.values() {
                         let name = value.base();
                         if name[0] != b'.'
                             && this_transpiler

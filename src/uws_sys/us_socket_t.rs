@@ -6,7 +6,10 @@ use core::ptr::{self, NonNull};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_core::Fd;
 
-use crate::{LIBUS_SOCKET_DESCRIPTOR, SocketGroup, SocketKind, SslCtx, us_bun_verify_error_t};
+use crate::{
+    InitializedGroup, LIBUS_SOCKET_DESCRIPTOR, SocketGroup, SocketKind, SslCtx,
+    us_bun_verify_error_t,
+};
 
 bun_core::declare_scope!(uws, visible);
 
@@ -19,7 +22,10 @@ const MAX_I32: usize = i32::MAX as usize;
 //
 // Higher-level wrappers (`uws::SocketTCP`/`SocketTLS`) cover named pipes,
 // upgraded duplexes, and async DNS.
-bun_opaque::opaque_ffi! { pub struct us_socket_t; }
+bun_opaque::opaque_handle! {
+    /// Freed at the end of the tick that closed it, so no reference is held across a tick of the loop.
+    pub struct us_socket_t;
+}
 
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
@@ -93,23 +99,28 @@ impl<'a> UsIoVec<'a> {
 }
 
 impl us_socket_t {
-    pub(crate) fn pause(&mut self) {
+    pub(crate) fn pause(&self) {
         bun_core::scoped_log!(uws, "us_socket_pause({:p})", self);
         c::us_socket_pause(self);
     }
 
-    pub fn resume(&mut self) {
+    pub fn resume(&self) {
         bun_core::scoped_log!(uws, "us_socket_resume({:p})", self);
         c::us_socket_resume(self);
     }
 
     #[cfg(not(windows))]
-    pub(crate) fn read_now(&mut self) {
+    pub(crate) fn read_now(&self) {
         bun_core::scoped_log!(uws, "us_socket_read_now({:p})", self);
         c::us_socket_read_now(self);
     }
 
-    pub fn close(&mut self, code: CloseCode) {
+    pub fn close(&self, code: CloseCode) {
+        self.close_with_reason(code, ptr::null_mut());
+    }
+
+    /// `on_close` gets `reason`.
+    pub(crate) fn close_with_reason(&self, code: CloseCode, reason: *mut c_void) {
         bun_core::scoped_log!(
             uws,
             "us_socket_close({:p}, {})",
@@ -118,21 +129,21 @@ impl us_socket_t {
         );
         unsafe {
             // SAFETY: self is a live us_socket_t
-            let _ = c::us_socket_close(self, code, ptr::null_mut());
+            let _ = c::us_socket_close(self, code as c_int, reason);
         }
     }
 
-    pub(crate) fn close_now(&mut self) {
+    pub(crate) fn close_now(&self) {
         bun_core::scoped_log!(uws, "us_socket_close_now({:p})", self);
         let _ = c::us_socket_close_now(self);
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&self) {
         bun_core::scoped_log!(uws, "us_socket_shutdown({:p})", self);
         c::us_socket_shutdown(self);
     }
 
-    pub(crate) fn shutdown_read(&mut self) {
+    pub(crate) fn shutdown_read(&self) {
         c::us_socket_shutdown_read(self);
     }
 
@@ -218,7 +229,7 @@ impl us_socket_t {
 
     fn endpoint(&self, get_address_info: c::GetAddressInfo) -> Option<SocketAddr> {
         let (mut ip, mut port) = ([0; 16], 0);
-        let ip = match get_address_info(&mut ip, self, &mut ptr::null(), &mut port, &mut 0) {
+        let ip = match get_address_info(&mut ip, self, &mut ptr::null(), &mut port, &mut false) {
             4 => IpAddr::from(*ip.first_chunk::<4>()?),
             16 => IpAddr::from(ip),
             _ => return None,
@@ -226,153 +237,105 @@ impl us_socket_t {
         Some(SocketAddr::new(ip, u16::try_from(port).ok()?))
     }
 
-    pub(crate) fn set_timeout(&mut self, seconds: u32) {
+    pub(crate) fn set_timeout(&self, seconds: u32) {
         c::us_socket_timeout(self, seconds);
     }
 
-    pub(crate) fn set_long_timeout(&mut self, minutes: u32) {
+    pub(crate) fn set_long_timeout(&self, minutes: u32) {
         c::us_socket_long_timeout(self, minutes);
     }
 
-    pub(crate) fn set_nodelay(&mut self, enabled: bool) {
+    pub(crate) fn set_nodelay(&self, enabled: bool) {
         c::us_socket_nodelay(self, enabled as c_int);
     }
 
-    pub(crate) fn set_keepalive(&mut self, enabled: bool, delay: u32) -> i32 {
+    pub(crate) fn set_keepalive(&self, enabled: bool, delay: u32) -> i32 {
         c::us_socket_keepalive(self, enabled as c_int, delay)
     }
 
     /// Set the IP type-of-service / traffic class. Returns 0 on success or a
     /// negative platform errno.
-    pub(crate) fn set_tos(&mut self, tos: i32) -> i32 {
+    pub(crate) fn set_tos(&self, tos: i32) -> i32 {
         c::us_socket_set_tos(self, tos)
     }
 
     /// Get the IP type-of-service / traffic class (>= 0) or a negative errno.
-    pub(crate) fn get_tos(&mut self) -> i32 {
+    pub(crate) fn get_tos(&self) -> i32 {
         c::us_socket_get_tos(self)
     }
 
     /// `None` falls through to the default context; `error` aborts instead.
-    pub(crate) fn sni_resolve(&mut self, ctx: Option<OwnedSslCtx>, error: bool) {
-        // C frees the reference.
-        let ctx = ctx.map_or(ptr::null_mut(), OwnedSslCtx::into_raw);
+    pub(crate) fn sni_resolve(&self, ctx: Option<OwnedSslCtx>, error: bool) {
         c::us_socket_sni_resolve(self, ctx, error as c_int);
     }
 
     /// Install a socket-level SNI resolver on an already-adopted server-side
     /// TLS socket (there is no listen socket to hang it off). Must run before
     /// the handshake is driven.
-    pub fn on_server_name(&mut self) {
+    pub fn on_server_name(&self) {
         c::us_socket_on_server_name(self);
     }
 
     /// Node-compat `_handle` shape: `SSL*` for TLS sockets, fd-as-pointer for
     /// plain TCP. Consumers that want one or the other should call `ssl()` /
     /// `get_fd()` directly; this is the round-trip-to-JS form.
-    pub(crate) fn get_native_handle(&mut self) -> Option<*mut c_void> {
+    pub(crate) fn get_native_handle(&self) -> Option<*mut c_void> {
         let p = c::us_socket_get_native_handle(self);
         if p.is_null() { None } else { Some(p) }
     }
 
-    pub fn ext<T>(&mut self) -> &mut T {
-        unsafe {
-            // SAFETY: us_socket_ext returns LIBUS_EXT_ALIGNMENT-aligned storage
-            // sized for T at socket creation; caller picks the same T it stored.
-            &mut *c::us_socket_ext(self).cast::<T>()
-        }
+    /// The `LIBUS_EXT_ALIGNMENT`-aligned bytes immediately after the C struct.
+    pub(crate) fn ext_ptr<T>(&self) -> *mut T {
+        c::us_socket_ext(self).as_ptr().cast()
     }
 
-    /// Type-erased ext storage — `LIBUS_EXT_ALIGNMENT`-aligned bytes
-    /// immediately after the C struct. Prefer `ext<T>()`.
-    pub(crate) fn ext_ptr(&mut self) -> *mut u8 {
-        c::us_socket_ext(self).cast::<u8>()
-    }
-
-    pub fn group(&mut self) -> &SocketGroup {
+    fn group(&self) -> &SocketGroup {
         unsafe {
             // SAFETY: us_socket_group never returns null for a live socket
             &*c::us_socket_group(self)
         }
     }
     #[inline]
-    pub fn raw_group(&mut self) -> &SocketGroup {
-        self.group()
+    pub fn raw_group(&self) -> *mut SocketGroup {
+        c::us_socket_group(self)
+    }
+    pub fn group_owner<T>(&self) -> *mut T {
+        self.group().owner()
+    }
+    pub fn group_vtable(&self) -> Option<&'static crate::socket_group::VTable> {
+        self.group().vtable()
     }
 
     pub fn kind(&self) -> SocketKind {
         SocketKind::from_u8(c::us_socket_kind(self))
     }
 
-    /// Re-stamp the dispatch kind in place. Used after `Listener.onCreate`
-    /// stashes the `NewSocket*` in ext so subsequent events skip the listener
-    /// arm and route straight to `BunSocket`.
-    pub fn set_kind(&mut self, k: SocketKind) {
-        c::us_socket_set_kind(self, k as u8);
-    }
-
-    /// `adopt` + attach a fresh `SSL*` from `ssl_ctx` (refcounted by the C
-    /// side for the socket's lifetime). Does NOT kick the handshake — the
-    /// caller must repoint `ext` first (so any dispatch lands in the new
-    /// owner) and then call `start_tls_handshake`. Replaces
-    /// `us_socket_upgrade_to_tls` / `wrapTLS`.
-    // TODO: take `self` by value — it is consumed/invalidated; the returned ptr may be a different allocation
-    pub fn adopt_tls(
-        &mut self,
-        g: &SocketGroup,
-        k: SocketKind,
-        ssl_ctx: &mut SslCtx,
-        sni: Option<&core::ffi::CStr>,
-        is_client: bool,
-        request_cert: bool,
-        reject_unauthorized: bool,
-        old_ext: i32,
-        new_ext: i32,
-    ) -> Option<NonNull<us_socket_t>> {
-        // SAFETY: self/g/ssl_ctx are live; sni is null or a valid C string; C may
-        // realloc and return a different us_socket_t*
-        unsafe {
-            NonNull::new(c::us_socket_adopt_tls(
-                self,
-                g,
-                k as u8,
-                ssl_ctx,
-                sni.map_or(ptr::null(), |s| s.as_ptr()),
-                is_client as i32,
-                request_cert as i32,
-                reject_unauthorized as i32,
-                old_ext,
-                new_ext,
-            ))
-        }
-    }
-
     /// Send ClientHello. Separate from `adopt_tls` so the ext slot can be
     /// repointed before any handshake/close dispatch can fire.
-    pub fn start_tls_handshake(&mut self) {
+    pub fn start_tls_handshake(&self) {
         c::us_socket_start_tls_handshake(self);
     }
 
     /// Refuse a bad server chain during the handshake, before the client
     /// certificate goes out. No-op on a server socket or after the handshake.
-    pub fn set_inline_reject(&mut self) {
+    pub fn set_inline_reject(&self) {
         c::us_socket_set_inline_reject(self);
     }
 
     /// Drop the handshake flight that is held across the handshake callback.
-    pub fn release_held_flight(&mut self) {
+    pub fn release_held_flight(&self) {
         c::us_socket_release_held_flight(self);
     }
 
     /// A shutdown before the first handshake step sends its FIN after that step.
-    pub fn set_first_flight_before_fin(&mut self) {
+    pub fn set_first_flight_before_fin(&self) {
         c::us_socket_set_first_flight_before_fin(self);
     }
 
     /// Feed bytes that were already read off the wire (e.g. a ClientHello the
     /// plain-TCP layer consumed before the upgrade) through the same decrypt
     /// path as bytes arriving from the kernel.
-    pub fn tls_feed(&mut self, data: &[u8]) {
+    pub fn tls_feed(&self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
@@ -392,14 +355,7 @@ impl us_socket_t {
         }
     }
 
-    /// Tee inbound ciphertext to `us_dispatch_ssl_raw_tap` before `SSL_read`
-    /// consumes it, so the `[raw, tls]` pair from `upgradeTLS` can surface
-    /// encrypted bytes to the original net.Socket `data` listener.
-    pub fn set_ssl_raw_tap(&mut self, enabled: bool) {
-        c::us_socket_set_ssl_raw_tap(self, enabled as c_int);
-    }
-
-    pub fn write(&mut self, data: &[u8]) -> i32 {
+    pub fn write(&self, data: &[u8]) -> i32 {
         let rc = unsafe {
             // SAFETY: data.as_ptr() valid for data.len() bytes
             c::us_socket_write(
@@ -413,7 +369,7 @@ impl us_socket_t {
     }
 
     #[cfg(not(windows))]
-    pub(crate) fn write_fd(&mut self, data: &[u8], file_descriptor: Fd) -> i32 {
+    pub(crate) fn write_fd(&self, data: &[u8], file_descriptor: Fd) -> i32 {
         let rc = unsafe {
             // SAFETY: data.as_ptr() valid for data.len() bytes; fd is a valid native descriptor
             c::us_socket_ipc_write_fd(
@@ -434,7 +390,7 @@ impl us_socket_t {
         rc
     }
 
-    pub fn write2(&mut self, first: &[u8], second: &[u8]) -> i32 {
+    pub fn write2(&self, first: &[u8], second: &[u8]) -> i32 {
         let rc = unsafe {
             // SAFETY: both slices valid for their respective lengths
             c::us_socket_write2(
@@ -460,7 +416,7 @@ impl us_socket_t {
     /// sends on platforms without it). Same closed/shutdown gating and
     /// partial-write poll handling as `raw_write`. Plain-TCP only by contract:
     /// raw writes bypass TLS framing.
-    pub(crate) fn raw_writev(&mut self, iov: &[UsIoVec<'_>]) -> i32 {
+    pub(crate) fn raw_writev(&self, iov: &[UsIoVec<'_>]) -> i32 {
         bun_core::scoped_log!(uws, "us_socket_raw_writev({:p}, {})", self, iov.len());
         // SAFETY: the C side only reads the entries, and their bytes, during the call.
         unsafe {
@@ -473,7 +429,7 @@ impl us_socket_t {
     }
 
     /// Bypass TLS — raw bytes to the fd even if `is_tls()`.
-    pub(crate) fn raw_write(&mut self, data: &[u8]) -> i32 {
+    pub(crate) fn raw_write(&self, data: &[u8]) -> i32 {
         bun_core::scoped_log!(uws, "us_socket_raw_write({:p}, {})", self, data.len());
         unsafe {
             // SAFETY: data.as_ptr() valid for data.len() bytes
@@ -485,21 +441,21 @@ impl us_socket_t {
         }
     }
 
-    pub(crate) fn flush(&mut self) {
+    pub(crate) fn flush(&self) {
         c::us_socket_flush(self);
     }
 
-    pub(crate) fn send_file_needs_more(&mut self) {
+    pub(crate) fn send_file_needs_more(&self) {
         c::us_socket_sendfile_needs_more(self);
     }
 
     /// SO_RCVBUF / SO_SNDBUF. `size == 0` reads the current value, non-zero sets it. Returns 0
     /// and writes the resulting value to `out`, or the failing setsockopt/getsockopt result.
-    pub fn buffer_size(&mut self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
+    pub fn buffer_size(&self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
         c::us_socket_buffer_size(self, is_recv as c_int, size, out)
     }
 
-    pub fn get_fd(&self) -> Fd {
+    pub(crate) fn get_fd(&self) -> Fd {
         let raw = c::us_socket_get_fd(self);
         // LIBUS_SOCKET_DESCRIPTOR is `c_int` on POSIX, `SOCKET` (`usize`) on
         // Windows. Tag kind=system explicitly — `from_native` would store raw
@@ -540,8 +496,7 @@ impl us_socket_t {
     }
 }
 
-/// Raw externs. Private — every operation has a typed method on `us_socket_t`.
-mod c {
+pub(crate) mod c {
     use super::*;
 
     pub(super) type GetAddressInfo = extern "C" fn(
@@ -549,20 +504,18 @@ mod c {
         &us_socket_t,
         &mut *const c_char,
         &mut c_int,
-        &mut c_int,
+        &mut bool,
     ) -> c_uint;
 
     // Every C-side decl takes `us_socket_r` (= `us_socket_t* nonnull_arg`), so
     // mirror that here — passing null is UB and the typed methods above never do.
-    // `us_socket_t` is `#[repr(C)]` with `UnsafeCell<[u8; 0]>`, so `&us_socket_t`
-    // / `&mut us_socket_t` are ABI-identical to a non-null pointer with no
-    // `readonly`/`noalias` attribute. Shims whose only pointer argument is the
+    // Shims whose only pointer argument is the
     // socket itself (plus value types) are declared `safe fn` so the validity
     // proof lives in the type signature instead of per-call-site `unsafe { }`.
     // Shims that take a (ptr,len) pair, nullable raw, or transfer ownership
     // stay unsafe.
     unsafe extern "C" {
-        pub(super) safe fn us_socket_get_native_handle(s: &mut us_socket_t) -> *mut c_void;
+        pub(super) safe fn us_socket_get_native_handle(s: &us_socket_t) -> *mut c_void;
 
         pub(super) safe fn us_socket_local_port(s: &us_socket_t) -> i32;
         pub(super) safe fn us_socket_remote_port(s: &us_socket_t) -> i32;
@@ -576,79 +529,81 @@ mod c {
             buf: *mut u8,
             length: *mut i32,
         );
-        // Both write an `in_addr` or an `in6_addr` to `buf`.
+        // Both write an `in_addr` or an `in6_addr` to `buf`. Neither follows `is_ipv6`: C++ passes a `bool*`.
         pub(super) safe fn us_get_remote_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
             dest: &mut *const c_char,
             port: &mut c_int,
-            is_ipv6: &mut c_int,
+            is_ipv6: &mut bool,
         ) -> c_uint;
         pub(super) safe fn us_get_local_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
             dest: &mut *const c_char,
             port: &mut c_int,
-            is_ipv6: &mut c_int,
+            is_ipv6: &mut bool,
         ) -> c_uint;
-        pub(super) safe fn us_socket_timeout(s: &mut us_socket_t, seconds: c_uint);
-        pub(super) safe fn us_socket_long_timeout(s: &mut us_socket_t, minutes: c_uint);
-        pub(super) safe fn us_socket_nodelay(s: &mut us_socket_t, enable: c_int);
-        pub(super) safe fn us_socket_set_tos(s: &mut us_socket_t, tos: c_int) -> c_int;
-        pub(super) safe fn us_socket_get_tos(s: &mut us_socket_t) -> c_int;
+        pub(super) safe fn us_socket_timeout(s: &us_socket_t, seconds: c_uint);
+        pub(super) safe fn us_socket_long_timeout(s: &us_socket_t, minutes: c_uint);
+        pub(super) safe fn us_socket_nodelay(s: &us_socket_t, enable: c_int);
+        pub(super) safe fn us_socket_set_tos(s: &us_socket_t, tos: c_int) -> c_int;
+        pub(super) safe fn us_socket_get_tos(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_sni_resolve(
-            s: &mut us_socket_t,
-            ctx: *mut SslCtx,
+            s: &us_socket_t,
+            ctx: Option<OwnedSslCtx>,
             error: c_int,
         );
-        pub(super) safe fn us_socket_on_server_name(s: &mut us_socket_t);
+        pub(super) safe fn us_socket_on_server_name(s: &us_socket_t);
         pub(super) safe fn us_socket_keepalive(
-            s: &mut us_socket_t,
+            s: &us_socket_t,
             enable: c_int,
             delay: c_uint,
         ) -> c_int;
 
-        pub(super) safe fn us_socket_ext(s: &mut us_socket_t) -> *mut c_void;
-        pub(super) safe fn us_socket_group(s: &mut us_socket_t) -> *mut SocketGroup;
+        pub(super) safe fn us_socket_ext(s: &us_socket_t) -> NonNull<c_void>;
+        pub(super) safe fn us_socket_group(s: &us_socket_t) -> *mut SocketGroup;
         pub(super) safe fn us_socket_kind(s: &us_socket_t) -> u8;
-        pub(super) safe fn us_socket_set_kind(s: &mut us_socket_t, kind: u8);
-        pub(super) safe fn us_socket_set_ssl_raw_tap(s: &mut us_socket_t, enabled: c_int);
+        pub(crate) fn us_socket_set_kind(s: &us_socket_t, kind: u8);
+        /// Tee inbound ciphertext to `us_dispatch_ssl_raw_tap` before `SSL_read` consumes it.
+        ///
+        /// SAFETY: `s` is of kind `BunSocketTls`.
+        pub fn us_socket_set_ssl_raw_tap(s: &us_socket_t, enabled: c_int);
 
-        pub(super) fn us_socket_write(s: *mut us_socket_t, data: *const u8, length: i32) -> i32;
+        pub(super) fn us_socket_write(s: &us_socket_t, data: *const u8, length: i32) -> i32;
         #[cfg(not(windows))]
         pub(super) fn us_socket_ipc_write_fd(
-            s: *mut us_socket_t,
+            s: &us_socket_t,
             data: *const u8,
             length: i32,
             fd: i32,
         ) -> i32;
         pub(super) fn us_socket_write2(
-            s: *mut us_socket_t,
+            s: &us_socket_t,
             header: *const u8,
             len: usize,
             payload: *const u8,
             len2: usize,
         ) -> i32;
         pub(super) fn us_socket_raw_writev(
-            s: *mut us_socket_t,
+            s: &us_socket_t,
             iov: *const super::UsIoVec<'_>,
             count: i32,
         ) -> i32;
-        pub(super) fn us_socket_raw_write(s: *mut us_socket_t, data: *const u8, length: i32)
-        -> i32;
-        pub(super) safe fn us_socket_flush(s: &mut us_socket_t);
+        pub(super) fn us_socket_raw_write(s: &us_socket_t, data: *const u8, length: i32) -> i32;
+        pub(super) safe fn us_socket_flush(s: &us_socket_t);
 
-        pub(super) safe fn us_socket_pause(s: &mut us_socket_t);
-        pub(super) safe fn us_socket_resume(s: &mut us_socket_t);
+        pub(super) safe fn us_socket_pause(s: &us_socket_t);
+        pub(super) safe fn us_socket_resume(s: &us_socket_t);
         #[cfg(not(windows))]
-        pub(super) safe fn us_socket_read_now(s: &mut us_socket_t);
+        pub(super) safe fn us_socket_read_now(s: &us_socket_t);
         pub(super) fn us_socket_close(
-            s: *mut us_socket_t,
-            code: CloseCode,
+            s: &us_socket_t,
+            code: c_int,
             reason: *mut c_void,
         ) -> *mut us_socket_t;
-        pub(super) safe fn us_socket_close_now(s: &mut us_socket_t) -> *mut us_socket_t;
-        pub(super) safe fn us_socket_shutdown(s: &mut us_socket_t);
+        pub(super) safe fn us_socket_close_now(s: &us_socket_t) -> *mut us_socket_t;
+        pub(super) safe fn us_socket_shutdown(s: &us_socket_t);
         pub(super) safe fn us_socket_is_closed(s: &us_socket_t) -> i32;
         pub(super) fn us_socket_write_check_error(
             s: &us_socket_t,
@@ -656,12 +611,12 @@ mod c {
             length: i32,
             fatal_write_error: *mut i32,
         ) -> i32;
-        pub(super) safe fn us_socket_shutdown_read(s: &mut us_socket_t);
+        pub(super) safe fn us_socket_shutdown_read(s: &us_socket_t);
         pub(super) safe fn us_socket_is_shut_down(s: &us_socket_t) -> i32;
-        pub(super) safe fn us_socket_sendfile_needs_more(socket: &mut us_socket_t);
+        pub(super) safe fn us_socket_sendfile_needs_more(socket: &us_socket_t);
         pub(super) safe fn us_socket_get_fd(s: &us_socket_t) -> LIBUS_SOCKET_DESCRIPTOR;
         pub(super) safe fn us_socket_buffer_size(
-            s: &mut us_socket_t,
+            s: &us_socket_t,
             is_recv: c_int,
             size: c_int,
             out: &mut c_int,
@@ -672,12 +627,19 @@ mod c {
         pub(super) safe fn us_socket_ssl_send_rejected(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_queued_input(s: &us_socket_t) -> c_int;
 
-        /// ssl_ctx is required (the whole point); sni may be null.
-        pub(super) fn us_socket_adopt_tls(
-            s: *mut us_socket_t,
-            group: *const SocketGroup,
+        pub(crate) fn us_socket_adopt(
+            s: &us_socket_t,
+            group: InitializedGroup<'_>,
             kind: u8,
-            ssl_ctx: *mut SslCtx,
+            old_ext_size: i32,
+            ext_size: i32,
+        ) -> *mut us_socket_t;
+        /// ssl_ctx is required (the whole point); sni may be null.
+        pub(crate) fn us_socket_adopt_tls(
+            s: &us_socket_t,
+            group: InitializedGroup<'_>,
+            kind: u8,
+            ssl_ctx: &SslCtx,
             sni: *const c_char,
             is_client: i32,
             request_cert: i32,
@@ -687,16 +649,18 @@ mod c {
         ) -> *mut us_socket_t;
         /// Feed already-read bytes through the TLS decrypt path.
         pub(super) fn us_socket_tls_feed(
-            s: *mut us_socket_t,
+            s: &us_socket_t,
             data: *const c_char,
             length: i32,
         ) -> *mut us_socket_t;
-        pub(super) safe fn us_socket_start_tls_handshake(s: &mut us_socket_t);
-        pub(super) safe fn us_socket_set_inline_reject(s: &mut us_socket_t);
-        pub(super) safe fn us_socket_release_held_flight(s: &mut us_socket_t);
-        pub(super) safe fn us_socket_set_first_flight_before_fin(s: &mut us_socket_t);
+        pub(super) safe fn us_socket_start_tls_handshake(s: &us_socket_t);
+        pub(super) safe fn us_socket_set_inline_reject(s: &us_socket_t);
+        pub(super) safe fn us_socket_release_held_flight(s: &us_socket_t);
+        pub(super) safe fn us_socket_set_first_flight_before_fin(s: &us_socket_t);
     }
 }
+
+pub use c::us_socket_set_ssl_raw_tap;
 
 #[repr(C)]
 pub struct us_socket_stream_buffer_t {

@@ -1,6 +1,6 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir } from "harness";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -63,6 +63,22 @@ describe("heapStats() mimalloc integration", () => {
     }
     void before;
   });
+
+  // A debug build pads every block.
+  test.concurrent.skipIf(isASAN || isDebug)(
+    "the receive buffer of an event loop has a page of its own size",
+    async () => {
+      const script = `
+      import { heapStats } from "bun:jsc";
+      const pages = heapStats({ dump: true }).mimallocDump.heaps.flatMap(heap => heap.pages);
+      console.log(pages.some(page => page.block_size > 512 * 1024 && page.block_size < 640 * 1024));
+    `;
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // mimalloc tags its arena mmaps with an app-reserved VM tag (240-255). The old default,
   // 100, is VM_MEMORY_IOACCELERATOR, so profilers reported Bun's heap as GPU memory.
@@ -291,6 +307,50 @@ describe("heapStats() mimalloc integration", () => {
       // The two 256 KiB buffers of a request are 128 pages of 4 KiB: about a hundred faults for every request when the
       // sweeps in between give the buffers back, one or two when they leave them.
       expect(perRequest).toBeLessThan(20);
+    },
+  );
+
+  // Linux only: reads /proc/self/smaps_rollup, as RssAnon is inexact on some kernels. Not ASAN: malloc is not mimalloc there.
+  test.concurrent.skipIf(!isLinux || isASAN)(
+    "the scratch of fs.readFileSync is resident only where it was written",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+        const fs = require("fs");
+        const page = Buffer.alloc(4096);
+        const anonymous = () => {
+          const fd = fs.openSync("/proc/self/smaps_rollup", "r");
+          const status = page.latin1Slice(0, fs.readSync(fd, page));
+          fs.closeSync(fd);
+          return Number(/^Anonymous:\\s+(\\d+) kB/m.exec(status)[1]);
+        };
+        // Leaves free blocks of the scratch's size that were used and given back: a zeroed allocation writes all of one.
+        let buffers = Array.from({ length: 48 }, () => new Uint8Array(256 * 1024).fill(1));
+        globalThis.kept = buffers.filter((_, index) => index % 6 === 0);
+        const full = anonymous();
+        buffers = null;
+        Bun.gc(true);
+        const deadline = performance.now() + 3000;
+        let before;
+        while (full - (before = anonymous()) < 256 * 20 && performance.now() < deadline) await Bun.sleep(20);
+        fs.readFileSync("/proc/self/status");
+        console.log(JSON.stringify({ purged: full - before, added: anonymous() - before }));
+        `,
+        ],
+        env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", MIMALLOC_PURGE_HOLES_LARGE_FLOOR: "0" },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toMatch(/^\{.*\}\n$/);
+      const { purged, added } = JSON.parse(stdout);
+      // Half of the freed blocks: not every build gives all of them back.
+      expect(purged).toBeGreaterThanOrEqual(256 * 20);
+      expect(added).toBeLessThan(128);
+      expect(exitCode).toBe(0);
     },
   );
 });

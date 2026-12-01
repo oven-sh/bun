@@ -7,7 +7,7 @@ use enum_map::EnumMap;
 
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::IndexStringMap::IndexStringMap;
-use crate::PathToSourceIndexMap::PathToSourceIndexMap;
+use crate::PathToSourceIndexMap::{ModuleKey, PathToSourceIndexMap};
 use crate::options;
 use crate::{AdditionalFile, BundleV2, ThreadPool};
 
@@ -92,6 +92,9 @@ pub struct Graph<'a> {
 
     /// Do any input_files have a key_loader? Helps skip a loop.
     pub(crate) has_any_key_loaders: bool,
+
+    /// The query part of the `PathToSourceIndexMap` key of the modules that have one, in source index order.
+    pub(crate) module_queries: Vec<(IndexInt, &'a [u8])>,
 }
 
 /// By source index. The `Vec` ends at the last CSS file; an index past it reads as `None`.
@@ -199,6 +202,7 @@ impl<'a> Graph<'a> {
             kit_referenced_client_data: false,
             has_any_secondary_paths: false,
             has_any_key_loaders: false,
+            module_queries: Vec::new(),
         }
     }
 }
@@ -215,6 +219,18 @@ impl<'a> Graph<'a> {
         target: options::Target,
     ) -> &mut PathToSourceIndexMap {
         &mut self.build_graphs[target]
+    }
+
+    /// The `PathToSourceIndexMap` key of the module at `source_index`, besides its path.
+    pub(crate) fn module_key(&self, source_index: usize) -> ModuleKey<'a> {
+        let query = self
+            .module_queries
+            .binary_search_by_key(&(source_index as IndexInt), |&(index, _)| index)
+            .map_or(&b""[..], |at| self.module_queries[at].1);
+        ModuleKey {
+            loader: self.input_files.items_key_loader()[source_index],
+            query,
+        }
     }
 }
 

@@ -101,12 +101,94 @@ impl<V: Copy + Default> Table<V> {
     }
 }
 
-/// A module is its namespace, its resolved path, and a key loader: `None` for the loader the path gets by default.
-/// The functions that take `text` are for files.
-pub struct ModuleMap<V> {
+/// What names a module besides its path.
+#[derive(Clone, Copy, Default)]
+pub struct ModuleKey<'q> {
+    /// `None` for the loader the path gets by default.
+    pub loader: Option<Loader>,
+    /// The `?query` of an import whose file resolves only without it, unless the query chose `loader`. Else empty.
+    pub query: &'q [u8],
+}
+
+impl From<Option<Loader>> for ModuleKey<'_> {
+    fn from(loader: Option<Loader>) -> Self {
+        ModuleKey { loader, query: b"" }
+    }
+}
+
+/// The modules of one query.
+struct Namespaces<V> {
     files: Table<V>,
     /// Every namespace but `file`. Only plugins and a few virtual modules fill it, and a lookup does not allocate.
-    namespaces: Option<Box<StringHashMap<Table<V>>>>,
+    others: Option<Box<StringHashMap<Table<V>>>>,
+}
+
+impl<V> Default for Namespaces<V> {
+    fn default() -> Self {
+        Namespaces {
+            files: Table::default(),
+            others: None,
+        }
+    }
+}
+
+impl<V> Namespaces<V> {
+    fn table_mut(&mut self, namespace: &[u8]) -> Result<&mut Table<V>, bun_alloc::AllocError> {
+        if is_file_namespace(namespace) {
+            return Ok(&mut self.files);
+        }
+        Ok(self
+            .others
+            .get_or_insert_default()
+            .get_or_put(namespace)?
+            .value_ptr)
+    }
+
+    /// (namespace, text, key loader, value). The namespace of a file is empty.
+    fn drain(&mut self) -> impl Iterator<Item = (&[u8], StringHashMapKey, Option<Loader>, V)> {
+        let files = self
+            .files
+            .drain()
+            .map(|(text, loader, value)| (&b""[..], text, loader, value));
+        let others = self.others.iter_mut().flat_map(|others| {
+            others.iter_mut().flat_map(|(namespace, table)| {
+                table
+                    .drain()
+                    .map(move |(text, loader, value)| (&**namespace, text, loader, value))
+            })
+        });
+        files.chain(others)
+    }
+}
+
+impl<V: Copy + Default> Namespaces<V> {
+    fn table(&self, namespace: &[u8]) -> Option<&Table<V>> {
+        if is_file_namespace(namespace) {
+            return Some(&self.files);
+        }
+        self.others.as_ref()?.get(namespace)
+    }
+
+    /// Forgets the modules of `path` under every key loader.
+    fn remove_path(&mut self, path: &impl PathLike) -> bool {
+        let namespace = path.path_namespace();
+        if is_file_namespace(namespace) {
+            return self.files.remove(path.path_text());
+        }
+        self.others
+            .as_mut()
+            .and_then(|others| others.get_mut(namespace))
+            .is_some_and(|table| table.remove(path.path_text()))
+    }
+}
+
+/// A module is its namespace, its resolved path, and a `ModuleKey`.
+/// The functions that take `text` are for files.
+pub struct ModuleMap<V> {
+    /// The modules of the empty query.
+    plain: Namespaces<V>,
+    /// By query. Only an import like `./a.js?v=2` fills it, and a lookup does not allocate.
+    queries: Option<Box<StringHashMap<Namespaces<V>>>>,
 }
 
 pub type PathToSourceIndexMap = ModuleMap<IndexInt>;
@@ -118,90 +200,97 @@ pub(crate) type GetOrPutResult<'a, V> = bun_collections::string_hash_map::GetOrP
 impl<V> Default for ModuleMap<V> {
     fn default() -> Self {
         ModuleMap {
-            files: Table::default(),
-            namespaces: None,
+            plain: Namespaces::default(),
+            queries: None,
         }
     }
 }
 
 impl<V> ModuleMap<V> {
-    fn table_mut(&mut self, namespace: &[u8]) -> Result<&mut Table<V>, bun_alloc::AllocError> {
-        if is_file_namespace(namespace) {
-            return Ok(&mut self.files);
+    fn of_query_mut(&mut self, query: &[u8]) -> Result<&mut Namespaces<V>, bun_alloc::AllocError> {
+        if query.is_empty() {
+            return Ok(&mut self.plain);
         }
         Ok(self
-            .namespaces
+            .queries
             .get_or_insert_default()
-            .get_or_put(namespace)?
+            .get_or_put(query)?
             .value_ptr)
     }
 
     pub(crate) fn entry_ref_keyed<'k>(
         &mut self,
         path: &'k impl PathLike,
-        key_loader: Option<Loader>,
+        key: ModuleKey<'_>,
     ) -> EntryRef<'_, 'k, V, Global> {
-        self.table_mut(path.path_namespace())
+        self.of_query_mut(key.query)
+            .and_then(|namespaces| namespaces.table_mut(path.path_namespace()))
             .expect("oom")
-            .map(key_loader)
+            .map(key.loader)
             .entry_ref(path.path_text())
     }
 
     pub(crate) fn reserve(&mut self, additional: usize) {
-        self.files.by_path.reserve(additional);
+        self.plain.files.by_path.reserve(additional);
     }
 
     pub(crate) fn clear(&mut self) {
-        self.files.by_path.clear();
-        self.files.by_loader = None;
-        self.namespaces = None;
+        self.plain.files.by_path.clear();
+        self.plain.files.by_loader = None;
+        self.plain.others = None;
+        self.queries = None;
     }
 
-    /// (namespace, text, key loader, value). The namespace of a file is empty.
+    /// (namespace, text, key, value). The namespace of a file is empty.
     pub(crate) fn drain(
         &mut self,
-    ) -> impl Iterator<Item = (&[u8], StringHashMapKey, Option<Loader>, V)> {
-        let files = self
-            .files
+    ) -> impl Iterator<Item = (&[u8], StringHashMapKey, ModuleKey<'_>, V)> {
+        let plain = self
+            .plain
             .drain()
-            .map(|(text, loader, value)| (&b""[..], text, loader, value));
-        let others = self.namespaces.iter_mut().flat_map(|namespaces| {
-            namespaces.iter_mut().flat_map(|(namespace, table)| {
-                table
-                    .drain()
-                    .map(move |(text, loader, value)| (&**namespace, text, loader, value))
+            .map(|(namespace, text, loader, value)| (namespace, text, loader.into(), value));
+        let queries = self.queries.iter_mut().flat_map(|queries| {
+            queries.iter_mut().flat_map(|(query, namespaces)| {
+                namespaces.drain().map(move |(namespace, text, loader, value)| {
+                    (namespace, text, ModuleKey { loader, query }, value)
+                })
             })
         });
-        files.chain(others)
+        plain.chain(queries)
     }
 }
 
 impl<V: Copy + Default> ModuleMap<V> {
-    fn table(&self, namespace: &[u8]) -> Option<&Table<V>> {
-        if is_file_namespace(namespace) {
-            return Some(&self.files);
+    fn of_query(&self, query: &[u8]) -> Option<&Namespaces<V>> {
+        if query.is_empty() {
+            return Some(&self.plain);
         }
-        self.namespaces.as_ref()?.get(namespace)
+        self.queries.as_ref()?.get(query)
     }
 
     pub(crate) fn get(&self, text: impl AsRef<[u8]>) -> Option<V> {
-        self.files.get(text.as_ref(), None)
+        self.plain.files.get(text.as_ref(), None)
     }
 
     // Takes `&[u8]` (not `impl AsRef<[u8]>`)
     // to avoid E0283 inference ambiguity at `.into()` call sites in bundle_v2.
     pub(crate) fn put(&mut self, text: &[u8], value: V) -> Result<(), bun_alloc::AllocError> {
-        *self.files.get_or_put(text, None)?.value_ptr = value;
+        *self.plain.files.get_or_put(text, None)?.value_ptr = value;
         Ok(())
     }
 
-    /// Forgets the modules of `text` under every key loader.
+    /// Forgets the modules of `text` under every key.
     pub fn remove(&mut self, text: impl AsRef<[u8]>) -> bool {
-        self.files.remove(text.as_ref())
+        let text = text.as_ref();
+        let mut removed = self.plain.files.remove(text);
+        for namespaces in self.queries.iter_mut().flat_map(|queries| queries.values_mut()) {
+            removed |= namespaces.files.remove(text);
+        }
+        removed
     }
 
     pub(crate) fn get_path(&self, path: &impl PathLike) -> Option<V> {
-        self.get_keyed(path, None)
+        self.get_keyed(path, ModuleKey::default())
     }
 
     pub(crate) fn put_path(
@@ -209,48 +298,47 @@ impl<V: Copy + Default> ModuleMap<V> {
         path: &impl PathLike,
         value: V,
     ) -> Result<(), bun_alloc::AllocError> {
-        self.put_keyed(path, None, value)
+        self.put_keyed(path, ModuleKey::default(), value)
     }
 
     pub(crate) fn get_or_put_path(
         &mut self,
         path: &impl PathLike,
     ) -> Result<GetOrPutResult<'_, V>, bun_alloc::AllocError> {
-        self.get_or_put_keyed(path, None)
+        self.get_or_put_keyed(path, ModuleKey::default())
     }
 
+    /// Forgets the modules of `path` under every key.
     pub(crate) fn remove_path(&mut self, path: &impl PathLike) -> bool {
-        let namespace = path.path_namespace();
-        if is_file_namespace(namespace) {
-            return self.files.remove(path.path_text());
+        let mut removed = self.plain.remove_path(path);
+        for namespaces in self.queries.iter_mut().flat_map(|queries| queries.values_mut()) {
+            removed |= namespaces.remove_path(path);
         }
-        self.namespaces
-            .as_mut()
-            .and_then(|namespaces| namespaces.get_mut(namespace))
-            .is_some_and(|table| table.remove(path.path_text()))
+        removed
     }
 
-    pub(crate) fn get_keyed(&self, path: &impl PathLike, key_loader: Option<Loader>) -> Option<V> {
-        self.table(path.path_namespace())?
-            .get(path.path_text(), key_loader)
+    pub(crate) fn get_keyed(&self, path: &impl PathLike, key: ModuleKey<'_>) -> Option<V> {
+        self.of_query(key.query)?
+            .table(path.path_namespace())?
+            .get(path.path_text(), key.loader)
     }
 
     pub(crate) fn put_keyed(
         &mut self,
         path: &impl PathLike,
-        key_loader: Option<Loader>,
+        key: ModuleKey<'_>,
         value: V,
     ) -> Result<(), bun_alloc::AllocError> {
-        *self.get_or_put_keyed(path, key_loader)?.value_ptr = value;
+        *self.get_or_put_keyed(path, key)?.value_ptr = value;
         Ok(())
     }
 
     pub(crate) fn get_or_put_keyed(
         &mut self,
         path: &impl PathLike,
-        key_loader: Option<Loader>,
+        key: ModuleKey<'_>,
     ) -> Result<GetOrPutResult<'_, V>, bun_alloc::AllocError> {
-        self.get_or_put_key(path.path_namespace(), path.path_text(), key_loader)
+        self.get_or_put_key(path.path_namespace(), path.path_text(), key)
     }
 
     /// The parts of a key that `drain` gave.
@@ -258,8 +346,10 @@ impl<V: Copy + Default> ModuleMap<V> {
         &mut self,
         namespace: &[u8],
         text: &[u8],
-        key_loader: Option<Loader>,
+        key: ModuleKey<'_>,
     ) -> Result<GetOrPutResult<'_, V>, bun_alloc::AllocError> {
-        self.table_mut(namespace)?.get_or_put(text, key_loader)
+        self.of_query_mut(key.query)?
+            .table_mut(namespace)?
+            .get_or_put(text, key.loader)
     }
 }

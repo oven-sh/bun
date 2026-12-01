@@ -35,7 +35,7 @@ pub use bv2_impl::{
 use crate::DeferredBatchTask::DeferredBatchTask;
 use crate::Graph::Graph;
 use crate::IndexInt;
-use crate::PathToSourceIndexMap::{ModuleMap, PathToSourceIndexMap};
+use crate::PathToSourceIndexMap::{ModuleKey, ModuleMap, PathToSourceIndexMap};
 use crate::barrel_imports::RequestedExports;
 use crate::cache::ExternalFreeFunction;
 use crate::options::{self, Target};
@@ -192,32 +192,73 @@ bun_core::declare_scope!(scan_counter, visible);
 /// Dedups by module key during a single `on_parse_task_complete` pass.
 pub(crate) type ResolveQueue<'a> = ModuleMap<Box<ParseTask<'a>>>;
 
-/// The key loader of a record's module (see `ModuleMap`).
-fn import_record_key_loader(
+/// The key of a record's module (see `ModuleMap`). `query` is what the specifier resolved without.
+fn import_record_key<'q>(
     import_record: &mut bun_ast::ImportRecord,
     path_loader: bun_ast::Loader,
+    query: &'q [u8],
     target: Target,
     for_dev_server: bool,
-) -> Option<bun_ast::Loader> {
+) -> ModuleKey<'q> {
     use bun_ast::Loader;
     let loader = import_record.loader.unwrap_or(path_loader);
+    // The dev server's incremental graph is keyed by path alone.
+    let bare_path_only = for_dev_server
+        // The linker finds a server-side HTML import's manifest and browser entry point by bare path.
+        || (loader == Loader::Html && target.is_server_side());
+    if bare_path_only {
+        return ModuleKey::default();
+    }
+    if !query.is_empty() {
+        import_record
+            .flags
+            .insert(bun_ast::ImportRecordFlags::KEYED_BY_QUERY);
+    }
     // `with { type: "json" }` on package.json or tsconfig.json, which are jsonc by default, is not a second module.
     // Neither is `with { type: "js" }` on a .js file, which is jsx by default, nor another language of a script.
     let is_path_loader = loader == path_loader
         || (matches!(loader, Loader::Json | Loader::Jsonc)
             && matches!(path_loader, Loader::Json | Loader::Jsonc))
         || (loader.is_javascript_like() && path_loader.is_javascript_like());
-    // The dev server's incremental graph is keyed by path alone.
-    let bare_path_only = for_dev_server
-        // The linker finds a server-side HTML import's manifest and browser entry point by bare path.
-        || (loader == Loader::Html && target.is_server_side());
-    if bare_path_only || is_path_loader {
-        return None;
+    if is_path_loader {
+        return ModuleKey {
+            loader: None,
+            query,
+        };
     }
     import_record
         .flags
         .insert(bun_ast::ImportRecordFlags::KEYED_BY_LOADER);
-    Some(loader)
+    ModuleKey {
+        loader: Some(loader),
+        query,
+    }
+}
+
+/// The key that `import_record_key` gave this record's module.
+fn import_record_module_key<'r>(record: &'r bun_ast::ImportRecord) -> ModuleKey<'r> {
+    use bun_ast::ImportRecordFlags as Flags;
+    if !record
+        .flags
+        .intersects(Flags::KEYED_BY_LOADER | Flags::KEYED_BY_QUERY)
+    {
+        return ModuleKey::default();
+    }
+    ModuleKey {
+        loader: record
+            .loader
+            .filter(|_| record.flags.contains(Flags::KEYED_BY_LOADER)),
+        query: match record.flags.contains(Flags::KEYED_BY_QUERY) {
+            true => query_of_specifier(record.original_path).map_or(&b""[..], |(_, query)| query),
+            false => b"",
+        },
+    }
+}
+
+/// (`./a.js`, `?v=2`) of `./a.js?v=2`. The runtime cuts a specifier at the same place.
+fn query_of_specifier(specifier: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = bun_core::strings::index_of_char_usize(specifier, b'?').filter(|&at| at > 0)?;
+    Some(specifier.split_at(at))
 }
 
 pub struct BakeOptions<'a> {
@@ -286,7 +327,7 @@ impl<'a> BundleV2<'a> {
         target: options::Target,
         loader: options::Loader,
         path: &bun_paths::fs::Path,
-        key_loader: Option<options::Loader>,
+        key: ModuleKey<'_>,
         source_index: IndexInt,
     ) {
         // Only a plain `.css` file prints the same in every graph; the dev server's IncrementalGraph tracks a stylesheet per importing graph, and a plugin namespace can turn the same path text into anything.
@@ -312,7 +353,7 @@ impl<'a> BundleV2<'a> {
             let row = self
                 .graph
                 .path_to_source_index_map(other)
-                .get_or_put_keyed(path, key_loader)
+                .get_or_put_keyed(path, key)
                 .expect("oom");
             if !row.found_existing {
                 *row.value_ptr = source_index;
@@ -1351,7 +1392,7 @@ pub mod bv2_impl {
     use crate::Graph::Graph;
     use crate::LinkerContext;
     use crate::LinkerGraph;
-    use crate::PathToSourceIndexMap::PathToSourceIndexMap;
+    use crate::PathToSourceIndexMap::{ModuleKey, PathToSourceIndexMap};
     use crate::ServerComponentParseTask::ServerComponentParseTask;
     use crate::barrel_imports;
 
@@ -2366,10 +2407,10 @@ pub mod bv2_impl {
                         continue;
                     }
                     // A second entry file of a package replaces the module of the default loader only.
-                    if import_record
-                        .flags
-                        .contains(bun_ast::ImportRecordFlags::KEYED_BY_LOADER)
-                    {
+                    if import_record.flags.intersects(
+                        bun_ast::ImportRecordFlags::KEYED_BY_LOADER
+                            | bun_ast::ImportRecordFlags::KEYED_BY_QUERY,
+                    ) {
                         continue;
                     }
                     let secondary_path: &[u8] = &secondary_paths[source_index as usize];
@@ -2387,14 +2428,35 @@ pub mod bv2_impl {
             }
         }
 
-        /// Like esbuild: when one pretty path is in the build under two key loaders, the modules with a key loader become `d.json with { type: 'text' }`.
+        /// Like esbuild: the module of `./d.json?v=2` is `d.json?v=2`, and when one pretty path is in the build under two key loaders, the modules with a key loader become `d.json with { type: 'text' }`.
         pub(crate) fn disambiguate_pretty_paths(&mut self) {
-            if !self.graph.has_any_key_loaders {
+            if !self.graph.has_any_key_loaders && self.graph.module_queries.is_empty() {
                 return;
             }
             let heap = self.graph.heap;
+            let targets = self.graph.ast.items_target();
             let columns = self.graph.input_files.split_mut();
             let (sources, key_loaders) = (columns.source, &*columns.key_loader);
+            // The linker would give a path its pretty form later, as it does for the other modules.
+            let initialize_pretty = |source: &mut bun_ast::Source<'a>, i: usize| {
+                if source.path.is_file() && source.path.pretty.as_ptr() == source.path.text.as_ptr()
+                {
+                    source.path = generic_path_with_pretty_initialized(
+                        &source.path,
+                        targets[i],
+                        Fs::FileSystem::get().top_level_dir(),
+                        heap,
+                    )
+                    .expect("oom");
+                }
+            };
+
+            for &(i, query) in &self.graph.module_queries {
+                let source = &mut sources[i as usize];
+                initialize_pretty(source, i as usize);
+                source.path.pretty =
+                    heap.alloc_slice_copy(&strings::concat(&[source.path.pretty, query]));
+            }
 
             // Pretty path of a module with a key loader → (the first such loader, another key loader has this path too).
             let mut names: bun_collections::StringHashMap<(Loader, bool)> = Default::default();
@@ -2415,23 +2477,12 @@ pub mod bv2_impl {
                 }
             }
 
-            let targets = self.graph.ast.items_target();
             for (i, (source, key_loader)) in sources.iter_mut().zip(key_loaders).enumerate() {
                 let Some(loader) = *key_loader else { continue };
                 if !names.get(source.path.pretty).is_some_and(|name| name.1) {
                     continue;
                 }
-                if source.path.is_file() && source.path.pretty.as_ptr() == source.path.text.as_ptr()
-                {
-                    // The linker would give this path its pretty form later, as it does for the other module.
-                    source.path = generic_path_with_pretty_initialized(
-                        &source.path,
-                        targets[i],
-                        Fs::FileSystem::get().top_level_dir(),
-                        heap,
-                    )
-                    .expect("oom");
-                }
+                initialize_pretty(source, i);
                 let loader_name: &'static str = loader.into();
                 let mut pretty: Vec<u8> = source.path.pretty.to_vec();
                 pretty.extend_from_slice(b" with { type: '");
@@ -5595,6 +5646,75 @@ pub mod bv2_impl {
         /// Resolve all unresolved import records for a module, or only `ctx.only_records`.
         /// Skips records that are already resolved (valid source_index), unused, or internal.
         /// Adds the new modules to `resolve_queue`, returns any fatal error. Also used by `resolve_records_of_parsed_file`.
+        /// A `require()` in a `try` block and a scan that tolerates missing modules log no resolve error.
+        fn reports_resolve_error(&self, import_record: &ImportRecord) -> bool {
+            !import_record
+                .flags
+                .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
+                && !self.transpiler.options.ignore_module_resolution_errors
+        }
+
+        /// (`./a.js`, `?v=2`), to resolve a specifier again that names nothing as written.
+        fn specifier_without_query(
+            &self,
+            import_record: &ImportRecord<'a>,
+        ) -> Option<(&'a [u8], &'a [u8])> {
+            let specifier = import_record.path.text;
+            // The dev server's graph has one module for each path.
+            if self.dev_server.is_some()
+                || specifier.starts_with(b"data:")
+                // `import_record_module_key` reads the query from `original_path`.
+                || import_record.original_path != specifier
+            {
+                return None;
+            }
+            super::query_of_specifier(specifier)
+        }
+
+        /// Gives the record the loader that `query` names (`?raw`, `?url`), and then `query` is no part of the module's key.
+        /// `false` for a suffix that has no module in a bundle: the record stays unresolved.
+        fn apply_import_suffix(
+            &mut self,
+            import_record: &mut ImportRecord<'a>,
+            query: &mut &'a [u8],
+            path_loader: Loader,
+            source: &bun_ast::Source,
+            importer_graph: bake::Graph,
+        ) -> bool {
+            // As at runtime, `with { type }` wins.
+            if import_record.loader.is_some() {
+                return true;
+            }
+            match options::ImportSuffix::in_bundle(query, path_loader) {
+                None => true,
+                Some(options::BundledSuffix::Loader(loader)) => {
+                    import_record.loader = Some(loader);
+                    *query = b"";
+                    true
+                }
+                Some(options::BundledSuffix::Unsupported(parameter, instead)) => {
+                    import_record.path.is_disabled = true;
+                    import_record
+                        .flags
+                        .insert(bun_ast::ImportRecordFlags::WAS_UNRESOLVED);
+                    if self.reports_resolve_error(import_record) {
+                        self.log_for_resolution_failures(source.path.text, importer_graph)
+                            .add_range_error_fmt(
+                                Some(source),
+                                import_record.range,
+                                format_args!(
+                                    "The bundler does not support the \"?{}\" suffix of \"{}\". {}",
+                                    parameter,
+                                    bstr::BStr::new(import_record.path.text),
+                                    instead
+                                ),
+                            );
+                    }
+                    false
+                }
+            }
+        }
+
         pub(crate) fn resolve_import_records(
             &mut self,
             ctx: &mut ResolveImportRecordCtx<'_, 'a>,
@@ -5811,125 +5931,146 @@ pub mod bv2_impl {
                     (ctx.target.bake_graph(), ctx.target)
                 };
 
-                // Check the FileMap first for in-memory files
-                if let Some(file_map) = self.file_map
-                    && !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
-                {
-                    if let Some(_file_map_result) = file_map.resolve(
-                        heap,
-                        source.path.text,
-                        import_record.path.text,
-                        import_record.kind,
-                    ) {
-                        let mut file_map_result = _file_map_result;
-                        let mut path_primary = file_map_result.path_pair.primary;
-                        let path_loader = Fs::Path::init(path_primary.text)
-                            .loader(&self.transpiler_for_target(target).options.loaders)
-                            .unwrap_or(Loader::File);
-                        let import_record_loader = import_record.loader.unwrap_or(path_loader);
-                        import_record.loader = Some(import_record_loader);
-                        let key_loader = super::import_record_key_loader(
-                            import_record,
-                            path_loader,
-                            target,
-                            for_dev_server,
-                        );
-
-                        if let Some(id) = self
-                            .path_to_source_index_map(target)
-                            .get_keyed(&path_primary, key_loader)
-                        {
-                            import_record.source_index = Index::init(id);
-                            continue;
-                        }
-
-                        let key_path = path_primary;
-                        let entry = match resolve_queue.entry_ref_keyed(&key_path, key_loader) {
-                            EntryRef::Occupied(task) => {
-                                import_record.path = task.path;
-                                continue;
+                let mut had_busted_dir_cache = false;
+                // What resolves: the specifier, or the part before `query` when the whole specifier names nothing.
+                let mut specifier: &'a [u8] = import_record.path.text;
+                let mut query: &'a [u8] = b"";
+                let resolve_result: _resolver::Result<'a> = 'inner: loop {
+                    // Check the FileMap first for in-memory files
+                    if let Some(file_map) = self.file_map
+                        && !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
+                    {
+                        if let Some(_file_map_result) = file_map.resolve(
+                            heap,
+                            source.path.text,
+                            specifier,
+                            import_record.kind,
+                        ) {
+                            let mut file_map_result = _file_map_result;
+                            let mut path_primary = file_map_result.path_pair.primary;
+                            let path_loader = Fs::Path::init(path_primary.text)
+                                .loader(&self.transpiler_for_target(target).options.loaders)
+                                .unwrap_or(Loader::File);
+                            if !query.is_empty()
+                                && !self.apply_import_suffix(
+                                    import_record,
+                                    &mut query,
+                                    path_loader,
+                                    source,
+                                    ctx.target.bake_graph(),
+                                )
+                            {
+                                continue 'outer;
                             }
-                            EntryRef::Vacant(entry) => entry,
-                        };
+                            let import_record_loader = import_record.loader.unwrap_or(path_loader);
+                            import_record.loader = Some(import_record_loader);
+                            let key = super::import_record_key(
+                                import_record,
+                                path_loader,
+                                query,
+                                target,
+                                for_dev_server,
+                            );
 
-                        let html_import = if import_record_loader != Loader::Html
-                            || !target.is_server_side()
-                            || self.dev_server.is_some()
-                        {
-                            HtmlImport::No
-                        } else if self
-                            .on_load_decides_html_import(&ctx.plugin_answer, &path_primary)
-                        {
-                            HtmlImport::AfterOnLoad
-                        } else {
-                            if import_record.kind == ImportKind::Stmt {
-                                import_record.kind = ImportKind::HtmlManifest;
+                            if let Some(id) = self
+                                .path_to_source_index_map(target)
+                                .get_keyed(&path_primary, key)
+                            {
+                                import_record.source_index = Index::init(id);
+                                continue 'outer;
                             }
-                            HtmlImport::Manifest
-                        };
 
-                        // For virtual files, use the path text as-is (no relative path computation needed).
-                        path_primary.pretty = heap.alloc_slice_copy(path_primary.text);
-                        import_record.path = path_primary;
-                        bun_core::scoped_log!(
-                            Bundle,
-                            "created ParseTask from FileMap: {}",
-                            bstr::BStr::new(&path_primary.text)
-                        );
-                        file_map_result.path_pair.primary = path_primary;
-                        // Use transpiler JSX options, applying force_node_env like the disk path does
-                        let options = &self.transpiler_for_target(target).options;
-                        let mut jsx = options.jsx.clone();
-                        jsx.development = options.forced_jsx_development();
-                        let mut resolve_task = Box::new(ParseTask::init(
-                            &file_map_result,
-                            file_map_result.path_pair.primary,
-                            bun_ast::Index::INVALID,
-                            self,
-                        ));
-                        resolve_task.known_target = match html_import {
-                            HtmlImport::Manifest => Target::Browser,
-                            _ => target,
-                        };
-                        match html_import {
-                            HtmlImport::No => {}
-                            HtmlImport::Manifest => {
-                                if self
-                                    .generate_server_html_module(
-                                        &path_primary,
-                                        target,
-                                        import_record,
-                                    )
-                                    .is_err()
-                                {
-                                    bun_core::out_of_memory();
+                            let key_path = path_primary;
+                            let entry = match resolve_queue.entry_ref_keyed(&key_path, key) {
+                                EntryRef::Occupied(task) => {
+                                    import_record.path = task.path;
+                                    continue 'outer;
+                                }
+                                EntryRef::Vacant(entry) => entry,
+                            };
+
+                            let html_import = if import_record_loader != Loader::Html
+                                || !target.is_server_side()
+                                || self.dev_server.is_some()
+                            {
+                                HtmlImport::No
+                            } else if self
+                                .on_load_decides_html_import(&ctx.plugin_answer, &path_primary)
+                            {
+                                HtmlImport::AfterOnLoad
+                            } else {
+                                if import_record.kind == ImportKind::Stmt {
+                                    import_record.kind = ImportKind::HtmlManifest;
+                                }
+                                HtmlImport::Manifest
+                            };
+
+                            // For virtual files, use the path text as-is (no relative path computation needed).
+                            path_primary.pretty = heap.alloc_slice_copy(path_primary.text);
+                            import_record.path = path_primary;
+                            bun_core::scoped_log!(
+                                Bundle,
+                                "created ParseTask from FileMap: {}",
+                                bstr::BStr::new(&path_primary.text)
+                            );
+                            file_map_result.path_pair.primary = path_primary;
+                            // Use transpiler JSX options, applying force_node_env like the disk path does
+                            let options = &self.transpiler_for_target(target).options;
+                            let mut jsx = options.jsx.clone();
+                            jsx.development = options.forced_jsx_development();
+                            let mut resolve_task = Box::new(ParseTask::init(
+                                &file_map_result,
+                                file_map_result.path_pair.primary,
+                                bun_ast::Index::INVALID,
+                                self,
+                            ));
+                            resolve_task.known_target = match html_import {
+                                HtmlImport::Manifest => Target::Browser,
+                                _ => target,
+                            };
+                            match html_import {
+                                HtmlImport::No => {}
+                                HtmlImport::Manifest => {
+                                    if self
+                                        .generate_server_html_module(
+                                            &path_primary,
+                                            target,
+                                            import_record,
+                                        )
+                                        .is_err()
+                                    {
+                                        bun_core::out_of_memory();
+                                    }
+                                }
+                                HtmlImport::AfterOnLoad => {
+                                    resolve_task.on_load_decides_html_import = true
                                 }
                             }
-                            HtmlImport::AfterOnLoad => {
-                                resolve_task.on_load_decides_html_import = true
-                            }
+                            resolve_task.jsx = jsx;
+                            resolve_task.loader = Some(import_record_loader);
+                            resolve_task.side_effects = bun_ast::SideEffects::HasSideEffects;
+                            entry.insert(resolve_task);
+                            continue 'outer;
                         }
-                        resolve_task.jsx = jsx;
-                        resolve_task.loader = Some(import_record_loader);
-                        resolve_task.side_effects = bun_ast::SideEffects::HasSideEffects;
-                        entry.insert(resolve_task);
-                        continue;
                     }
-                }
 
-                let mut had_busted_dir_cache = false;
-                let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     let resolved = match &mut ctx.plugin_answer {
                         PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
                         _ => self
                             .transpiler_for_target(target)
                             .resolver
-                            .resolve_with_framework(
-                                source_dir,
-                                import_record.path.text,
-                                import_record.kind,
-                            ),
+                            .resolve_with_framework(source_dir, specifier, import_record.kind)
+                            // A query names a file of the bundle: `fs?x` is not the builtin `fs`, and `pkg?x` is not an external `pkg`.
+                            .and_then(|found| {
+                                match query.is_empty()
+                                    || (!found.flags.is_external()
+                                        && found.path_pair.primary.is_file())
+                                {
+                                    true => Ok(found),
+                                    false => Err(_resolver::Error::ModuleNotFound),
+                                }
+                            }),
                     };
                     match resolved {
                         Ok(r) => break r,
@@ -5964,7 +6105,7 @@ pub mod bv2_impl {
                                             .resolver
                                             .bust_dir_cache_from_specifier(
                                                 source.path.text,
-                                                import_record.path.text,
+                                                specifier,
                                                 import_record.kind,
                                             )
                                         {
@@ -5986,6 +6127,14 @@ pub mod bv2_impl {
                                         .expect("oom");
                                     }
                                 }
+                                if query.is_empty()
+                                    && let Some(without_query) =
+                                        self.specifier_without_query(import_record)
+                                {
+                                    (specifier, query) = without_query;
+                                    had_busted_dir_cache = false;
+                                    continue 'inner;
+                                }
                             }
 
                             // Disable failing packages from being printed.
@@ -6000,11 +6149,7 @@ pub mod bv2_impl {
                             if err == _resolver::Error::ModuleNotFound {
                                 let add_error = bun_ast::Log::add_resolve_error_with_text_dupe;
 
-                                if !import_record
-                                    .flags
-                                    .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
-                                    && !self.transpiler.options.ignore_module_resolution_errors
-                                {
+                                if self.reports_resolve_error(import_record) {
                                     last_error = Some(err.into());
                                     if is_package_path(import_record.path.text) {
                                         if ctx.target == Target::Browser
@@ -6087,10 +6232,7 @@ pub mod bv2_impl {
                                     }
                                 }
                             } else {
-                                let report = !import_record
-                                    .flags
-                                    .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
-                                    && !self.transpiler.options.ignore_module_resolution_errors;
+                                let report = self.reports_resolve_error(import_record);
                                 let ours = log_unhandled_resolve_error(
                                     log,
                                     Some(source),
@@ -6231,6 +6373,17 @@ pub mod bv2_impl {
                 let path_loader = path
                     .loader(&self.transpiler_for_target(target).options.loaders)
                     .unwrap_or(Loader::File);
+                if !query.is_empty()
+                    && !self.apply_import_suffix(
+                        import_record,
+                        &mut query,
+                        path_loader,
+                        source,
+                        ctx.target.bake_graph(),
+                    )
+                {
+                    continue;
+                }
                 let import_record_loader = 'brk: {
                     let resolved_loader = import_record.loader.unwrap_or(path_loader);
                     // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
@@ -6258,17 +6411,15 @@ pub mod bv2_impl {
                     html_import = HtmlImport::Manifest;
                 }
 
-                let key_loader = super::import_record_key_loader(
+                let key = super::import_record_key(
                     import_record,
                     path_loader,
+                    query,
                     target,
                     for_dev_server,
                 );
 
-                if let Some(id) = self
-                    .path_to_source_index_map(target)
-                    .get_keyed(path, key_loader)
-                {
+                if let Some(id) = self.path_to_source_index_map(target).get_keyed(path, key) {
                     if self.dev_server.is_some() && loader != Loader::Html {
                         import_record.path =
                             self.graph.input_files.items_source()[id as usize].path;
@@ -6287,7 +6438,7 @@ pub mod bv2_impl {
                     }
                 }
 
-                let entry = match resolve_queue.entry_ref_keyed(path, key_loader) {
+                let entry = match resolve_queue.entry_ref_keyed(path, key) {
                     EntryRef::Occupied(task) => {
                         import_record.path = task.path;
                         continue;
@@ -6362,7 +6513,7 @@ pub mod bv2_impl {
             // borrow to the `build_graphs` field so later `self.graph.*` writes don't overlap.
             let self_ptr = Some(bun_ptr::ParentRef::from_ref_mut(self));
             let dev_server_is_none = self.dev_server.is_none();
-            for (key_namespace, key_text, key_loader, mut new_task) in resolve_queue.drain() {
+            for (key_namespace, key_text, key, mut new_task) in resolve_queue.drain() {
                 let loader = new_task.loader.unwrap_or_else(|| {
                     new_task
                         .path
@@ -6379,7 +6530,7 @@ pub mod bv2_impl {
                     &mut self.graph.build_graphs[target]
                 };
                 let existing = map
-                    .get_or_put_key(key_namespace, &key_text, key_loader)
+                    .get_or_put_key(key_namespace, &key_text, key)
                     .expect("oom");
 
                 if !existing.found_existing {
@@ -6393,14 +6544,20 @@ pub mod bv2_impl {
                         } else {
                             bun_alloc::AstAlloc::vec()
                         },
-                        key_loader,
+                        key_loader: key.loader,
                         ..Default::default()
                     };
 
                     self.graph.has_any_secondary_paths = self.graph.has_any_secondary_paths
                         || !new_input_file.secondary_path.is_empty();
                     self.graph.has_any_key_loaders =
-                        self.graph.has_any_key_loaders || key_loader.is_some();
+                        self.graph.has_any_key_loaders || key.loader.is_some();
+                    if !key.query.is_empty() {
+                        self.graph.module_queries.push((
+                            self.graph.input_files.len() as IndexInt,
+                            self.graph.heap.alloc_slice_copy(key.query),
+                        ));
+                    }
 
                     new_input_file.source.index =
                         bun_ast::Index(self.graph.input_files.len() as u32);
@@ -6463,7 +6620,7 @@ pub mod bv2_impl {
     #[derive(Clone, Copy)]
     pub struct PatchImportRecordsCtx<'a> {
         pub(crate) source_path: Fs::Path<'a>,
-        pub(crate) source_key_loader: Option<Loader>,
+        pub(crate) source_key: ModuleKey<'a>,
         pub(crate) loader: Loader,
         pub(crate) target: options::Target,
         pub(crate) redirect_import_record_index: u32,
@@ -6494,13 +6651,8 @@ pub mod bv2_impl {
             // so borrowck sees it as disjoint from `self.graph.input_files` above.
             let path_to_source_index_map = &mut self.graph.build_graphs[ctx.target];
             let mut patch = |i: usize, record: &mut ImportRecord| {
-                let key_loader = record.loader.filter(|_| {
-                    record
-                        .flags
-                        .contains(bun_ast::ImportRecordFlags::KEYED_BY_LOADER)
-                });
-                if let Some(source_index) =
-                    path_to_source_index_map.get_keyed(&record.path, key_loader)
+                if let Some(source_index) = path_to_source_index_map
+                    .get_keyed(&record.path, super::import_record_module_key(record))
                     && !record.flags.intersects(
                         bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS
                             | bun_ast::ImportRecordFlags::IS_EXTERNAL,
@@ -6516,7 +6668,7 @@ pub mod bv2_impl {
                         if compare == i as u32 {
                             let _ = path_to_source_index_map.put_keyed(
                                 &ctx.source_path,
-                                ctx.source_key_loader,
+                                ctx.source_key,
                                 source_index,
                             ); // OOM-only Result
                         }
@@ -6625,7 +6777,7 @@ pub mod bv2_impl {
                     &mut import_records,
                     &PatchImportRecordsCtx {
                         source_path: source.path,
-                        source_key_loader: self.graph.input_files.items_key_loader()[idx],
+                        source_key: self.graph.module_key(idx),
                         loader,
                         target,
                         redirect_import_record_index: match answered {
@@ -6647,12 +6799,12 @@ pub mod bv2_impl {
                     let row = made.get() as usize;
                     let made_loader = self.graph.input_files.items_loader()[row];
                     let made_path = self.graph.input_files.items_source()[row].path;
-                    let made_key_loader = self.graph.input_files.items_key_loader()[row];
+                    let made_key = self.graph.module_key(row);
                     self.share_stylesheet_source_index_across_graphs(
                         target,
                         made_loader,
                         &made_path,
-                        made_key_loader,
+                        made_key,
                         made.get(),
                     );
                 }
@@ -7060,8 +7212,7 @@ pub mod bv2_impl {
                         &PatchImportRecordsCtx {
                             source_path: this.graph.input_files.items_source()[result_source_index]
                                 .path,
-                            source_key_loader: this.graph.input_files.items_key_loader()
-                                [result_source_index],
+                            source_key: this.graph.module_key(result_source_index),
                             loader: result.loader,
                             target: result.ast.target,
                             redirect_import_record_index: result.ast.redirect_import_record_index,
@@ -7222,13 +7373,12 @@ pub mod bv2_impl {
                             (server_index, Index::INVALID.get())
                         };
 
-                        let source_key_loader =
-                            this.graph.input_files.items_key_loader()[result_source_index];
+                        let source_key = this.graph.module_key(result_source_index);
                         let source_path =
                             this.graph.input_files.items_source()[result_source_index].path;
                         this.graph
                             .path_to_source_index_map(result_ast_target)
-                            .put_keyed(&source_path, source_key_loader, reference_source_index)
+                            .put_keyed(&source_path, source_key, reference_source_index)
                             .expect("oom");
 
                         this.graph

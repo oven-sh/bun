@@ -497,9 +497,17 @@ pub enum ImportSuffix {
     Worker(&'static str),
 }
 
-impl ImportSuffix {
-    /// Parameter precedence matches Vite.
-    pub fn find(query: &[u8], by_extension: Option<Loader>) -> Option<Self> {
+/// The parameters of a `?query` that name a suffix.
+struct SuffixParameters {
+    raw: bool,
+    url: bool,
+    inline: bool,
+    init: bool,
+    worker: Option<&'static str>,
+}
+
+impl SuffixParameters {
+    fn parse(query: &[u8]) -> Option<Self> {
         let (mut raw, mut url, mut inline, mut init, mut worker) =
             (false, false, false, false, None);
         for parameter in strings::split(query.strip_prefix(b"?")?, b"&") {
@@ -521,21 +529,79 @@ impl ImportSuffix {
                 }
             }
         }
+        Some(Self {
+            raw,
+            url,
+            inline,
+            init,
+            worker,
+        })
+    }
+
+    /// Parameter precedence matches Vite.
+    fn suffix(&self, by_extension: Option<Loader>) -> Option<ImportSuffix> {
+        let &Self {
+            raw,
+            url,
+            inline,
+            init,
+            worker,
+        } = self;
         let init = init && by_extension == Some(Loader::Wasm);
         let is_asset = matches!(
             by_extension,
             None | Some(Loader::File | Loader::Wasm | Loader::Text)
         );
         match worker {
-            Some(_) if url => Some(Self::Url),
-            Some(constructor) => Some(Self::Worker(constructor)),
-            None if raw => Some(Self::Raw),
-            None if inline && is_asset && !init => Some(Self::Inline),
-            None if url => Some(Self::Url),
-            None if inline && by_extension == Some(Loader::Css) => Some(Self::Raw),
-            None if init => Some(Self::Init),
+            Some(_) if url => Some(ImportSuffix::Url),
+            Some(constructor) => Some(ImportSuffix::Worker(constructor)),
+            None if raw => Some(ImportSuffix::Raw),
+            None if inline && is_asset && !init => Some(ImportSuffix::Inline),
+            None if url => Some(ImportSuffix::Url),
+            None if inline && by_extension == Some(Loader::Css) => Some(ImportSuffix::Raw),
+            None if init => Some(ImportSuffix::Init),
             None => None,
         }
+    }
+}
+
+/// What `bun build` does with a suffix. The runtime's module for the others reads the file when it runs.
+pub enum BundledSuffix {
+    /// `?raw` and `?url`: the module of `with { type: "text" }` and of `with { type: "file" }`.
+    Loader(Loader),
+    /// The parameter that `bun build` has no module for, and what to do about it.
+    Unsupported(&'static str, &'static str),
+}
+
+impl ImportSuffix {
+    pub fn find(query: &[u8], by_extension: Option<Loader>) -> Option<Self> {
+        SuffixParameters::parse(query)?.suffix(by_extension)
+    }
+
+    pub fn in_bundle(query: &[u8], by_extension: Loader) -> Option<BundledSuffix> {
+        const WORKERS: &str =
+            "Worker bundling is tracked in https://github.com/oven-sh/bun/issues/18601";
+        const FILE: &str =
+            "For the URL of a copy of the file, use \"?url\" or with { type: \"file\" }";
+        let mut parameters = SuffixParameters::parse(query)?;
+        // `?worker&url` is the URL of a bundled worker, not of the file.
+        parameters.url &= parameters.worker.is_none();
+        Some(match parameters.suffix(Some(by_extension))? {
+            Self::Raw if parameters.raw => BundledSuffix::Loader(Loader::Text),
+            // Vite gives the processed stylesheet.
+            Self::Raw => BundledSuffix::Unsupported(
+                "inline",
+                "For the text of the file, use \"?raw\" or with { type: \"text\" }",
+            ),
+            Self::Url => BundledSuffix::Loader(Loader::File),
+            Self::Inline => BundledSuffix::Unsupported(
+                "inline",
+                "The \"dataurl\" loader is tracked in https://github.com/oven-sh/bun/issues/20917",
+            ),
+            Self::Init => BundledSuffix::Unsupported("init", FILE),
+            Self::Worker("SharedWorker") => BundledSuffix::Unsupported("sharedworker", WORKERS),
+            Self::Worker(_) => BundledSuffix::Unsupported("worker", WORKERS),
+        })
     }
 
     pub fn loader(self) -> Loader {

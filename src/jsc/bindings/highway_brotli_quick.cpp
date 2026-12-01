@@ -549,7 +549,7 @@ static HWY_NOINLINE void IndexSome(const Settings& settings, const Memory& memor
     const DI32 di;
     const uint8_t* const chunk = input.bytes + at;
     uint8_t* const ranks = reinterpret_cast<uint8_t*>(scratch.first) + 32;
-    for (ptrdiff_t i = -16; i < static_cast<ptrdiff_t>(length); i += hn::Lanes(d8)) {
+    for (ptrdiff_t i = -16; i < static_cast<ptrdiff_t>(length + 16); i += hn::Lanes(d8)) {
         const auto here = hn::LoadU(d8, chunk + i), before = hn::LoadU(d8, chunk + i - 1), sum = here + before + before;
         hn::StoreU(hn::TableLookupBytes(Scramble(), sum & hn::Set(d8, 15)) + (here ^ before), d8, ranks + i);
     }
@@ -568,7 +568,7 @@ static HWY_NOINLINE void IndexSome(const Settings& settings, const Memory& memor
         }
         Put(choices + i / 8, chosen & ~(chosen << 1 & 0xFEFEFEFE));
     }
-    choices[length / 8] %= 1 << length % 8;
+    choices[length / 8] &= (1 << length % 8) - 1;
     memset(choices + length / 8 + 1, 0, 32);
     uint16_t* const groups = scratch.previous;
     size_t group_count = (length + 7) / 8;
@@ -734,7 +734,7 @@ static HWY_NOINLINE void Walk(const uint8_t* chunk, size_t first, size_t length,
 {
     for (size_t i = length; i < length + 64; i += kLanes)
         hn::StoreU(hn::Iota(DI32(), i), DI32(), scratch.sources + i);
-    memset(scratch.valid + length, 0xFF, 64);
+    memset(scratch.valid + length, 0xFF, 128);
     Walkers all { chunk, limit, {}, {}, state, scratch };
     size_t at[kWalkers];
     HWY_UNROLL(8)
@@ -846,6 +846,7 @@ static HWY_NOINLINE size_t LookBack(const uint8_t* chunk, size_t at, size_t coun
     for (size_t w = 0; w < kWalkers; ++w) {
         size_t i = w * kRounds;
         const size_t to = i + rounds[w];
+        hn::StoreU(hn::Zero(du), du, scratch.equal_before + to);
         while (i < to && scratch.reaches[i] <= scratch.ends[count - 1])
             ++i;
         const size_t end = count + to - i;
@@ -1174,7 +1175,7 @@ static HWY_NOINLINE size_t FillGap(const Input& input, size_t& at, size_t end, s
 }
 
 // A bit for each match after the first that `Repeat` has to look at even if it leaves those before alone.
-static HWY_NOINLINE void FindPromising(const uint8_t* bytes, const Path& path, size_t from, size_t to, Recent recent, bool is_binary, ParseScratch& scratch)
+static HWY_NOINLINE void FindPromising(const uint8_t* bytes, Path& path, size_t from, size_t to, Recent recent, bool is_binary, ParseScratch& scratch)
 {
     for (size_t i = from + 1; i < to; ++i) {
         recent.Add(path.distances[i - 1]);
@@ -1185,20 +1186,22 @@ static HWY_NOINLINE void FindPromising(const uint8_t* bytes, const Path& path, s
     }
     const DU32 d;
     const auto n = [&](uint32_t value) HWY_ATTR { return hn::Set(d, value); };
-    for (size_t i = (from + 1) & ~size_t { 7 }; i < to; i += 8) {
+    for (uint32_t* after : { path.starts + to, path.ends + to, path.distances + to, scratch.seconds + to, scratch.equal + to, scratch.other + to })
+        memset(after, 0, 8 * sizeof *after);
+    for (size_t i = from + 1; i < to; i += 8) {
         uint32_t dull = 0;
         for (size_t j = i; j < i + 8; j += kLanes) {
             const auto at = hn::LoadU(d, path.ends + j - 1), start = hn::Max(hn::LoadU(d, path.starts + j), at), gap = hn::Min(start - at, n(31));
             const auto length = hn::LoadU(d, path.ends + j) - start, distance = hn::LoadU(d, path.distances + j);
-            const auto equal = hn::Load(d, scratch.equal + j), other = hn::Load(d, scratch.other + j);
+            const auto equal = hn::LoadU(d, scratch.equal + j), other = hn::LoadU(d, scratch.other + j);
             const auto first = n(1) << gap, inside = first - n(1), some = equal & inside, more = other & inside & n(-is_binary);
             // Without both ends.
             const auto needed = (n(1) << hn::Min(gap + length - n(1), n(31))) - first - first;
-            const auto covers = hn::Or(hn::AndNot(equal, needed) == n(0), hn::AndNot(distance == hn::Load(d, scratch.seconds + j), hn::AndNot(other, needed) == n(0)));
+            const auto covers = hn::Or(hn::AndNot(equal, needed) == n(0), hn::AndNot(distance == hn::LoadU(d, scratch.seconds + j), hn::AndNot(other, needed) == n(0)));
             const auto runs = (some & hn::ShiftRight<1>(some) & hn::ShiftRightSame(some, 2 - is_binary)) | (more & hn::ShiftRight<1>(more) & hn::ShiftRight<2>(more));
-            dull |= hn::BitsFromMask(d, hn::AndNot(hn::Or(hn::AndNot(distance == hn::LoadU(d, path.distances + j - 1), covers), gap == n(31)), runs == n(0))) << j % 8;
+            dull |= hn::BitsFromMask(d, hn::AndNot(hn::Or(hn::AndNot(distance == hn::LoadU(d, path.distances + j - 1), covers), gap == n(31)), runs == n(0))) << (j - i);
         }
-        scratch.promising[i / 8] = ~dull;
+        Put<uint64_t>(scratch.promising + (i - from) / 8, ~dull);
     }
 }
 
@@ -1214,7 +1217,7 @@ static HWY_INLINE void CopyMatches(const Path& path, size_t from, size_t count, 
 }
 
 // Tries the last two distances. Returns where the result ends in `out`, where it starts at `kPathStart`.
-static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, size_t begin, size_t stop, const Path& path, size_t from, size_t to, Path& out, ParseScratch& scratch, State& state)
+static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, size_t begin, size_t stop, Path& path, size_t from, size_t to, Path& out, ParseScratch& scratch, State& state)
 {
     const uint8_t* const bytes = input.bytes;
     size_t at = state.now.covered, count = kPathStart, tried = to - from, used = 0;
@@ -1236,7 +1239,7 @@ static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, 
     const uint32_t least = state.is_binary || has_stride ? 2 : 3, others = state.is_binary ? ~0u : 0;
     if (!has_stride)
         FindPromising(bytes, path, from, to, recent, state.is_binary, scratch);
-    for (; from < to; ++from) {
+    for (const size_t first = from; from < to; ++from) {
         size_t start = std::max<size_t>(path.starts[from], at), end = path.ends[from], distance = path.distances[from];
         const uint32_t within = (uint64_t { 1 } << std::min(end - start, kSpan)) - 1;
         if (has_stride && start >= begin && end - start < 10 && __builtin_popcount(~Matches(input, start - 1, state.stride) >> 1 & within) <= 2) {
@@ -1276,7 +1279,7 @@ static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, 
         out.distances[count++] = distance;
         recent.Add(distance);
         if (const size_t next = from + 1; !has_stride && next + 1 < to && ((at == path.ends[from]) & (distance == path.distances[from]) & (recent.second == scratch.seconds[next]))) {
-            const size_t skipped = __builtin_ctzll(Read<uint64_t>(scratch.promising + next / 8) >> next % 8 | uint64_t { 1 } << std::min<size_t>(to - 1 - next, 56));
+            const size_t skipped = __builtin_ctzll(Read<uint64_t>(scratch.promising + (from - first) / 8) >> (from - first) % 8 | uint64_t { 1 } << std::min<size_t>(to - 1 - next, 56));
             CopyMatches(path, next, skipped, out, count);
             count += skipped;
             from += skipped;
@@ -1564,7 +1567,7 @@ static HWY_NOINLINE size_t AddWords(const Settings& settings, const Memory& memo
         results[j] = __builtin_unpredictable(is_best) ? longest | omitted << 17 : results[j];
     }
     path.ends[from - 1] = state.now.covered;
-    path.starts[to] = end;
+    hn::StoreU(hn::Set(d, end), d, path.starts + to);
     path.ends[to] = path.ends[to + 1] = end + 2;
     uint16_t* const followers = scratch.first;
     for (size_t i = 0, next = from, before; i < found; ++i) {

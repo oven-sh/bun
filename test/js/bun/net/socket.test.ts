@@ -6339,11 +6339,15 @@ describe.concurrent("a socket closed by data() while its peer's reset is being d
     const source = `
       import { closeSync, openSync } from "node:fs";
 
-      // A port nothing listens on. The established connection keeps it bound, so no
-      // listener can take it while the test runs.
-      const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const holder = await Bun.connect({ hostname: "127.0.0.1", port: sink.port, socket: { data() {} } });
-      const refusedPort = holder.localPort;
+      // A port nothing listens on. The accepted end of the connection keeps it bound, so no
+      // listener can take it while the test runs. (The connecting end's port can be given to
+      // the socket that dials it, which then connects to itself.)
+      const accepted = Promise.withResolvers();
+      const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, data() {} } });
+      const refusedPort = sink.port;
+      const holder = await Bun.connect({ hostname: "127.0.0.1", port: refusedPort, socket: { data() {} } });
+      const held = await accepted.promise;
+      sink.stop();
 
       const outcome = Promise.withResolvers();
       const server = Bun.listen({
@@ -6382,7 +6386,7 @@ describe.concurrent("a socket closed by data() while its peer's reset is being d
 
       console.log(await outcome.promise);
       holder.terminate();
-      sink.stop(true);
+      held.terminate();
       server.stop(true);
     `;
     // Its own process: the fd numbers have to line up as described in the fixture.

@@ -827,6 +827,7 @@ static HWY_NOINLINE size_t Choose(const Batch& batch, size_t count, size_t end, 
                 }
                 overlaps = !hn::AllFalse(d16, isInside);
             }
+            HWY_DASSERT(hn::AllTrue(d16, hn::Lt(hn::Sub(indices, endsIn), hn::Set(d16, kept - 2 * group))));
             hn::Store(hn::And(hn::BitCast(du16, endsIn), hn::Set(du16, kept - 1)), du16, to.endsIn + i);
             indices = hn::Add(indices, hn::Set(d16, lanes16));
 

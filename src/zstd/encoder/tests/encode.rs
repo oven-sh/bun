@@ -300,7 +300,6 @@ fn kernels_do_not_change_the_output() -> Result<()> {
     Ok(())
 }
 
-/// The blocks for the first part gain little each. The codes that all share are long for the last part.
 #[test]
 fn the_searcher_checks_what_it_is_given() {
     for short_len in 0..=u8::MAX {
@@ -329,6 +328,7 @@ fn the_searcher_checks_what_it_is_given() {
     }
 }
 
+/// The blocks for the first part gain little each. The codes that all share are long for the last part.
 #[test]
 fn small_blocks_are_given_up_if_the_last_one_grows_too_much() -> Result<()> {
     const LAST_PART: usize = 83_000;

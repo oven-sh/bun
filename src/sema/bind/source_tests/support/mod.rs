@@ -245,6 +245,7 @@ impl<'s> Workspace<'s> {
             experimental_decorators: source.experimental_decorators,
             every_file_is_a_module: false,
             reads_jsdoc: true,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
             room_for_defines: Default::default(),
         };

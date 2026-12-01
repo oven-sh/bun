@@ -587,6 +587,7 @@ mod tests {
                 experimental_decorators: false,
                 every_file_is_a_module: true,
                 reads_jsdoc: false,
+                accepts_legacy_octal: false,
                 ignores_pure_comments: false,
                 room_for_defines: Default::default(),
             };
@@ -626,6 +627,7 @@ mod tests {
                 experimental_decorators: false,
                 every_file_is_a_module: true,
                 reads_jsdoc: false,
+                accepts_legacy_octal: false,
                 ignores_pure_comments: false,
                 room_for_defines: Default::default(),
             };

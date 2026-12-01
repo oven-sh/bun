@@ -100,6 +100,8 @@ struct ParseSettings<'a> {
     compiles: bool,
     /// `Options::reads_as_bun_run`
     reads_as_bun_run: bool,
+    /// `Options::accepts_legacy_octal`
+    accepts_legacy_octal: bool,
     /// `Options::ignores_pure_comments`
     ignores_pure_comments: bool,
     room_for_defines: RoomForDefines,
@@ -289,7 +291,7 @@ fn parse_file_as(
         accepts_legacy_octal: how.compiles
             && !is_js
             && !is_json
-            && ScriptKind::from_file_name(path).is_none(),
+            && (how.accepts_legacy_octal || ScriptKind::from_file_name(path).is_none()),
         ignores_pure_comments: how.ignores_pure_comments,
         room_for_defines: how.room_for_defines,
         skips_function_blocks: how.skips_function_blocks,
@@ -521,6 +523,7 @@ fn summarize_for_checker<'s>(
         attach_comments: false,
         compiles: false,
         reads_as_bun_run,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
         room_for_defines: RoomForDefines::NONE,
         skips_function_blocks: false,
@@ -559,6 +562,7 @@ pub fn summarize_top_level<'s>(
         attach_comments: false,
         compiles: false,
         reads_as_bun_run,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
         room_for_defines: RoomForDefines::NONE,
         skips_function_blocks: true,
@@ -620,6 +624,7 @@ pub fn summarize_in<'s>(
         attach_comments: false,
         compiles: false,
         reads_as_bun_run: false,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
         room_for_defines: RoomForDefines::NONE,
         skips_function_blocks: false,
@@ -717,6 +722,7 @@ pub fn with_summary_in_place<'s, R>(
         attach_comments,
         compiles: false,
         reads_as_bun_run: false,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
         room_for_defines: RoomForDefines::NONE,
         skips_function_blocks: false,

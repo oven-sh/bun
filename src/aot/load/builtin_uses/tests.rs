@@ -71,6 +71,7 @@ fn with_finished_file<R>(
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
         room_for_defines: Default::default(),
     };

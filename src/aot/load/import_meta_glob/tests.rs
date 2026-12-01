@@ -47,6 +47,7 @@ fn with_expanded<R>(
         experimental_decorators: false,
         every_file_is_a_module: true,
         reads_jsdoc: true,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
         room_for_defines: Default::default(),
     };

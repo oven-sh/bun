@@ -458,46 +458,71 @@ function Trace([string] $What, [scriptblock] $Loop) {
   }
 }
 
-# What is stopped on the machine, by the index of the job: nothing, the Edge updater, the Edge updater and SysMain,
-# or the other programs that update software.
-$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 4 } else { 0 }
+# Every other machine runs the program that the image would run at each start, under Windows PowerShell as a
+# startup task would. It is written here as the image's bake would write it.
+# Of four machines: two as they are, one with the program, one with the program and Defender asked to stand down.
+$arm = if ($Arms) { @(0, 1, 0, 2)[[int] $env:BUILDKITE_PARALLEL_JOB % 4] } else { 0 }
 $churn = [bool] $Arms
-$edge = @{
-  Services = "edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService"
-  Tasks    = "MicrosoftEdgeUpdate"
-  Programs = "MicrosoftEdgeUpdate", "setup", "msedge"
-}
-$sysMain = @{ Services = @("SysMain"); Tasks = "\\Sysmain\\"; Programs = @() }
-$otherUpdaters = @{
-  Services = "InstallService", "UsoSvc", "BITS", "DoSvc", "WaaSMedicSvc", "TrustedInstaller", "LicenseManager", "TokenBroker",
-  "wlidsvc", "AppXSvc", "ClipSVC"
-  Tasks    = "\\UpdateOrchestrator\\|\\InstallService\\|\\WindowsUpdate\\|\\WaaSMedic\\|\\AppxDeploymentClient\\|\\Store\\|" +
-  "\\PushToInstall\\|\\License Manager\\|\\Clip\\|\\Servicing\\|\\Flighting\\|\\Setup\\"
-  Programs = @()
-}
-$stopped = switch ($arm) {
-  1 { "the Edge updater", @($edge) }
-  2 { "the Edge updater and SysMain", @($edge, $sysMain) }
-  3 { "the other updaters", @($otherUpdaters) }
-  default { "nothing", @() }
-}
-if ($Arms) { "== Tried on this machine: $($stopped[0]) stopped, programs started and memory used between the lines" }
-foreach ($group in $stopped[1]) {
-  $refused = foreach ($name in $group.Services) {
-    try {
-      Set-Service $name -StartupType Disabled -ErrorAction Stop
-      Stop-Service $name -Force -NoWait -ErrorAction Stop
-    } catch { $name }
+$offServices = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
+$startupProgram = @'
+$ErrorActionPreference = "Stop"
+foreach ($name in "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem") {
+  if (Get-Service $name -ErrorAction SilentlyContinue) {
+    Set-Service -Name $name -StartupType Disabled
+    Stop-Service -Name $name -Force -NoWait
   }
-  "  services that could not be stopped or disabled: $($refused -join ' ')"
-  try {
-    $tasks = @(Get-ScheduledTask | Where-Object { ($_.TaskPath + $_.TaskName) -match $group.Tasks })
-    $kept = 0
-    foreach ($task in $tasks) { try { $task | Disable-ScheduledTask -ErrorAction Stop | Out-Null } catch { $kept++ } }
-    "  $($tasks.Count) scheduled tasks disabled, but for ${kept}: $(($tasks | ForEach-Object TaskName) -join ', ')"
-  } catch { "  scheduled tasks: $($_.Exception.Message)" }
-  foreach ($name in $group.Programs) {
-    Get-Process $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+foreach ($task in Get-ScheduledTask -TaskName "MicrosoftEdgeUpdateTask*" -ErrorAction SilentlyContinue) {
+  $task | Disable-ScheduledTask | Out-Null
+  $task | Stop-ScheduledTask
+}
+Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue | Stop-Process -Force
+'@
+$offState = {
+  $services = foreach ($name in $offServices) {
+    $service = Get-CimInstance Win32_Service -Filter "Name = '$name'"
+    if ($service) { "$name $($service.State)/$($service.StartMode)" } else { "$name none" }
+  }
+  $tasks = foreach ($task in Get-ScheduledTask -TaskName "MicrosoftEdgeUpdateTask*" -ErrorAction SilentlyContinue) {
+    "$($task.TaskName -replace '\{.*', '') $($task.State)"
+  }
+  $updater = @(Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue).Count
+  "  $($services -join ', '); tasks: $($tasks -join ', '); $updater of MicrosoftEdgeUpdate.exe"
+}
+if ($Arms) {
+  "== Tried on this machine: $(@('nothing', 'the startup program', 'the startup program and Defender')[$arm]) stopped, programs started and memory used between the lines"
+  "  before:"
+  & $offState
+  if ($arm) {
+    $file = Join-Path ([IO.Path]::GetTempPath()) "startup-program.ps1"
+    Set-Content -LiteralPath $file -Value $startupProgram
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $start = [Diagnostics.ProcessStartInfo]::new("powershell.exe")
+    foreach ($argument in "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $file) { $start.ArgumentList.Add($argument) }
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    $errors = $process.StandardError.ReadToEndAsync()
+    $output = $process.StandardOutput.ReadToEnd()
+    $process.WaitForExit()
+    "  the program: exit code $($process.ExitCode), $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s, " +
+    "$([math]::Round($process.TotalProcessorTime.TotalSeconds, 1)) s of CPU"
+    foreach ($line in @($output -split "`n") + @($errors.Result -split "`n") | Where-Object { $_.Trim() }) { "    $($line.TrimEnd())" }
+    Start-Sleep -Seconds 3
+    "  after:"
+    & $offState
+  }
+  if ($arm -eq 2) {
+    # What the bake runs. Tamper protection is on, so it may change nothing.
+    $said = & powershell.exe -NoProfile -Command 'try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; "set" } catch { "refused: $($_.Exception.Message)" }' 2>&1
+    "  Set-MpPreference -DisableRealtimeMonitoring: $($said -join ' | '), exit code $LASTEXITCODE"
+    Start-Sleep -Seconds 3
+    try {
+      $status = Get-CimInstance -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpComputerStatus
+      $preference = Get-CimInstance -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference
+      "  then: RealTimeProtectionEnabled $($status.RealTimeProtectionEnabled), DisableRealtimeMonitoring $($preference.DisableRealtimeMonitoring), IsTamperProtected $($status.IsTamperProtected)"
+    } catch { "  then: $($_.Exception.Message)" }
   }
 }
 
@@ -880,6 +905,10 @@ if ($Watch -gt 0) {
       Start-Sleep -Seconds 8
     }
     "           $(& $others)"
+  }
+  if ($Arms) {
+    "== The services and tasks of the startup program, after the lines"
+    & $offState
   }
   Show "The scheduled tasks that began between the lines" {
     $scheduler = New-Object -ComObject Schedule.Service

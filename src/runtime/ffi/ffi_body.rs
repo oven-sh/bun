@@ -1027,10 +1027,11 @@ impl FFI {
             ));
         }
 
-        // SAFETY: already checked that symbols_object is an object
-        if let Some(val) = generate_symbols(global_this, &mut compile_c.symbols.map, unsafe {
-            &*symbols_object.get_object().unwrap()
-        })? {
+        if let Some(val) = generate_symbols(
+            global_this,
+            &mut compile_c.symbols.map,
+            symbols_object.get_object().unwrap(),
+        )? {
             return Err(global_this.throw_value(val));
         }
 
@@ -1386,8 +1387,6 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object` keeps it alive.
-        let obj = unsafe { &*obj };
         if let Some(val) = generate_symbols(global, &mut symbols, obj)? {
             // an error while validating symbols
             // keys/arg_types freed by Drop
@@ -1527,8 +1526,7 @@ impl FFI {
         }
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object_value` keeps it alive.
-        if let Some(val) = generate_symbols(global, &mut symbols, unsafe { &*object })? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1582,8 +1580,6 @@ impl FFI {
         let this_value = FFI::default().into_js_wrapper(global);
         let js_object = this_value.to_js();
         let _js_object_guard = js_object.protected();
-        // SAFETY: the struct is stored inline in the wrapper, which `this_value` keeps alive.
-        let lib = unsafe { this_value.payload_ptr().as_ref() };
 
         for function in symbols.values_mut() {
             let function_name = ZBox::from_bytes(function.base_name.as_bytes());
@@ -1631,6 +1627,7 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
+        let lib = this_value.payload_guard();
         lib.dylib.set(Some(dylib));
         lib.functions.set(symbols);
         js::symbols_value_set_cached(js_object, global, obj);
@@ -1653,8 +1650,7 @@ impl FFI {
         };
 
         let mut symbols = StringArrayHashMap::<Function>::default();
-        // SAFETY: `get_object()` returned a non-null `*mut JSObject`; `object_value` keeps it alive.
-        if let Some(val) = generate_symbols(global, &mut symbols, unsafe { &*object })? {
+        if let Some(val) = generate_symbols(global, &mut symbols, object)? {
             // an error while validating symbols
             return Ok(val);
         }
@@ -1669,8 +1665,6 @@ impl FFI {
         let this_value = FFI::default().into_js_wrapper(global);
         let js_object = this_value.to_js();
         let _js_object_guard = js_object.protected();
-        // SAFETY: the struct is stored inline in the wrapper, which `this_value` keeps alive.
-        let lib = unsafe { this_value.payload_ptr().as_ref() };
 
         for function in symbols.values_mut() {
             let function_name = ZBox::from_bytes(function.base_name.as_bytes());
@@ -1707,7 +1701,7 @@ impl FFI {
             obj.put_may_be_index(global, &key, cb)?;
         }
 
-        lib.functions.set(symbols);
+        this_value.payload_guard().functions.set(symbols);
         js::symbols_value_set_cached(js_object, global, obj);
         Ok(js_object)
     }
@@ -2546,31 +2540,31 @@ impl CompilerRT {
         let offsets = Bun__FFI__offsets();
         state.define_symbols(&[
             (
-                "Bun_FFI_PointerOffsetToArgumentsList",
+                zstr!("Bun_FFI_PointerOffsetToArgumentsList"),
                 bun_jsc::sizes::BUN_FFI_POINTER_OFFSET_TO_ARGUMENTS_LIST as i64,
             ),
             (
-                "Bun_FFI_PointerOffsetToArgumentCountIncludingThis",
+                zstr!("Bun_FFI_PointerOffsetToArgumentCountIncludingThis"),
                 offsets.call_frame_argument_count_including_this_slot as i64,
             ),
             (
-                "JSArrayBufferView__offsetOfLength",
+                zstr!("JSArrayBufferView__offsetOfLength"),
                 offsets.js_array_buffer_view_offset_of_length as i64,
             ),
             (
-                "JSArrayBufferView__offsetOfVector",
+                zstr!("JSArrayBufferView__offsetOfVector"),
                 offsets.js_array_buffer_view_offset_of_vector as i64,
             ),
             (
-                "JSCell__offsetOfType",
+                zstr!("JSCell__offsetOfType"),
                 offsets.js_cell_offset_of_type as i64,
             ),
             (
-                "JSTypeArrayBufferViewMin",
+                zstr!("JSTypeArrayBufferViewMin"),
                 jsc::JSType::MIN_TYPED_ARRAY.0 as i64,
             ),
             (
-                "JSTypeArrayBufferViewMax",
+                zstr!("JSTypeArrayBufferViewMax"),
                 jsc::JSType::MAX_TYPED_ARRAY.0 as i64,
             ),
         ]);

@@ -928,7 +928,7 @@ static int fromJS(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, Sin
         return sink.blob(buffer->impl()->span());
     // As text: REAL has fewer digits. SQLite gives a column of type DECIMAL or NUMERIC what its affinity makes of it.
     if (Bun::isDecimal(value)) [[unlikely]] {
-        auto text = Bun::textOfDecimal(value).utf8();
+        auto text = makeUTF8CString(Bun::textOfDecimal(value));
         return sink.text(byteCast<char>(text.span()));
     }
     return kUnsupportedValue;
@@ -1327,7 +1327,7 @@ public:
                 m_text = m_ascii.span().first(characters.size());
                 return true;
             }
-        } else if (auto converted = view->tryGetUTF8()) {
+        } else if (auto converted = tryMakeUTF8CString(view.data)) {
             m_converted = WTF::move(converted.value());
             m_text = byteCast<char>(m_converted.span());
             return true;

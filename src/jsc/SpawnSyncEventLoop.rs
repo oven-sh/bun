@@ -168,7 +168,7 @@ impl SpawnSyncEventLoop {
     /// Configure the event loop for one call, for as long as the result lives.
     pub fn prepare(&self) -> PreparedSpawnSyncEventLoop<'_> {
         let vm = self.event_loop.vm_ref();
-        self.event_loop.global.set(NonNull::new(vm.global.get()));
+        self.event_loop.copy_global_from(vm);
         self.did_timeout.set(false);
 
         #[cfg(windows)]

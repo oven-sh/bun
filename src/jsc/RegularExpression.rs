@@ -1,6 +1,8 @@
+use core::ptr::NonNull;
+
 use bun_core::String as BunString;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle for `Bun::RegularExpression` (RegularExpression.cpp).
     pub struct RegularExpression;
 }
@@ -35,7 +37,7 @@ unsafe extern "C" {
     safe fn Yarr__RegularExpression__init(
         pattern: &BunString,
         flags: u16,
-    ) -> *mut RegularExpression;
+    ) -> NonNull<RegularExpression>;
     fn Yarr__RegularExpression__deinit(pattern: *mut RegularExpression);
     safe fn Yarr__RegularExpression__isValid(this: &RegularExpression) -> bool;
     safe fn Yarr__RegularExpression__matches(this: &RegularExpression, string: &BunString) -> i32;
@@ -46,21 +48,19 @@ impl RegularExpression {
     pub fn init(
         pattern: &BunString,
         flags: Flags,
-    ) -> Result<*mut RegularExpression, RegularExpressionError> {
+    ) -> Result<NonNull<RegularExpression>, RegularExpressionError> {
         let regex = Yarr__RegularExpression__init(pattern, flags as u16);
-        // `RegularExpression` is an `opaque_ffi!` ZST handle; `opaque_mut` is
-        // the centralised non-null-ZST deref proof (panics on null, which
-        // `Yarr__RegularExpression__init` never returns).
-        if !RegularExpression::opaque_mut(regex).is_valid() {
+        // SAFETY: just allocated.
+        if !unsafe { regex.as_ref() }.is_valid() {
             // SAFETY: `regex` is a valid live Yarr handle we just allocated; consumed here.
-            unsafe { Self::destroy(regex) };
+            unsafe { Self::destroy(regex.as_ptr()) };
             return Err(RegularExpressionError::InvalidRegExp);
         }
         Ok(regex)
     }
 
     #[inline]
-    pub(crate) fn is_valid(&mut self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         Yarr__RegularExpression__isValid(self)
     }
 
@@ -92,24 +92,21 @@ impl RegularExpression {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-fn __bun_regex_compile(pattern: &BunString) -> Option<core::ptr::NonNull<()>> {
+fn __bun_regex_compile(pattern: &BunString) -> Option<NonNull<()>> {
     // Idempotent. Only the install commands reach this before initializing
     // JSC themselves, and the defaults are right for them; every other command
     // has already initialized JSC with its own options by the time a matcher
     // first runs (see `bun_install_types::NodeLinker::RegularExpression`).
     crate::initialize(crate::InitializeOptions::default());
     match RegularExpression::init(pattern, Flags::None) {
-        Ok(r) => core::ptr::NonNull::new(r.cast()),
+        Ok(r) => Some(r.cast()),
         Err(_) => None,
     }
 }
 
 #[unsafe(no_mangle)]
-fn __bun_regex_matches(regex: core::ptr::NonNull<()>, input: &BunString) -> bool {
-    // `RegularExpression` is an `opaque_ffi!` ZST handle; `opaque_mut` is the
-    // centralised non-null deref proof. `regex` was produced by
-    // `__bun_regex_compile` and remains live until `__bun_regex_drop`.
-    RegularExpression::opaque_mut(regex.as_ptr().cast()).matches(input)
+fn __bun_regex_matches(regex: &RegularExpression, input: &BunString) -> bool {
+    regex.matches(input)
 }
 
 #[unsafe(no_mangle)]

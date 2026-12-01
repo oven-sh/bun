@@ -11,56 +11,55 @@ use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
-use bun_core::ZStr;
+use bun_core::{ZBox, ZStr};
 
 use crate::{
-    ConnectingSocket, LIBUS_SOCKET_DESCRIPTOR, ListenSocket, Loop, OwnedListenSocket, SocketKind,
-    SslCtx, us_bun_verify_error_t, us_socket_t,
+    ConnectingSocket, InternalSocket, LIBUS_SOCKET_DESCRIPTOR, ListenSocket, Loop,
+    NewSocketHandler, OwnedListenSocket, SocketKind, SslCtx, us_bun_verify_error_t, us_socket_t,
 };
+
+/// The size of the ext of every socket that Rust opens, accepts or adopts.
+pub(crate) const EXT_SIZE: c_int = size_of::<*mut c_void>() as c_int;
 
 #[repr(C)]
 pub struct SocketGroup {
-    pub loop_: Cell<*mut Loop>,
-    pub vtable: Cell<Option<&'static VTable>>,
+    loop_: Cell<*mut Loop>,
+    vtable: Cell<Option<&'static VTable>>,
     /// Embedding owner — typed access via `owner<T>()`. `*mut c_void` only
     /// because the C ABI slot is heterogenous (Listener / uWS App / RareData /
     /// null); never read this field directly — go through `owner::<T>()`.
     ext: Cell<*mut c_void>,
-    pub head_sockets: Cell<*mut us_socket_t>,
-    pub head_connecting_sockets: Cell<*mut ConnectingSocket>,
-    pub head_listen_sockets: Cell<*mut ListenSocket>,
-    pub iterator: Cell<*mut us_socket_t>,
-    pub prev: Cell<*mut SocketGroup>,
-    pub next: Cell<*mut SocketGroup>,
-    pub global_tick: Cell<u32>,
+    pub(crate) head_sockets: Cell<*mut us_socket_t>,
+    head_connecting_sockets: Cell<*mut ConnectingSocket>,
+    head_listen_sockets: Cell<*mut ListenSocket>,
+    iterator: Cell<*mut us_socket_t>,
+    prev: Cell<*mut SocketGroup>,
+    next: Cell<*mut SocketGroup>,
+    global_tick: Cell<u32>,
     /// Sockets currently parked in `loop.data.low_prio_head` with
     /// `s->group == this`. They are NOT in `head_sockets` while queued, so
     /// `close_all`/`drop` must account for them separately.
-    pub low_prio_count: Cell<u16>,
-    pub timestamp: Cell<u8>,
-    pub long_timestamp: Cell<u8>,
-    pub linked: Cell<u8>,
+    low_prio_count: Cell<u16>,
+    timestamp: Cell<u8>,
+    long_timestamp: Cell<u8>,
+    linked: Cell<u8>,
     /// `us_socket_group_init` zeroes the tail padding too.
     _padding: Cell<[u8; 7]>,
 }
 
 #[repr(C)]
-pub struct VTable {
-    pub on_open:
-        Option<unsafe extern "C" fn(*mut us_socket_t, c_int, *mut u8, c_int) -> *mut us_socket_t>,
-    pub on_data: Option<unsafe extern "C" fn(*mut us_socket_t, *mut u8, c_int) -> *mut us_socket_t>,
-    pub on_fd: Option<unsafe extern "C" fn(*mut us_socket_t, c_int) -> *mut us_socket_t>,
-    pub on_writable: Option<unsafe extern "C" fn(*mut us_socket_t) -> *mut us_socket_t>,
-    pub on_close:
-        Option<unsafe extern "C" fn(*mut us_socket_t, c_int, *mut c_void) -> *mut us_socket_t>,
-    pub on_timeout: Option<unsafe extern "C" fn(*mut us_socket_t) -> *mut us_socket_t>,
-    pub on_long_timeout: Option<unsafe extern "C" fn(*mut us_socket_t) -> *mut us_socket_t>,
-    pub on_end: Option<unsafe extern "C" fn(*mut us_socket_t) -> *mut us_socket_t>,
-    pub on_connect_error: Option<unsafe extern "C" fn(*mut us_socket_t, c_int) -> *mut us_socket_t>,
-    pub on_connecting_error:
-        Option<unsafe extern "C" fn(*mut ConnectingSocket, c_int) -> *mut ConnectingSocket>,
-    pub on_handshake:
-        Option<unsafe extern "C" fn(*mut us_socket_t, c_int, us_bun_verify_error_t, *mut c_void)>,
+pub struct VTable<S = us_socket_t, C = ConnectingSocket> {
+    pub on_open: Option<unsafe extern "C" fn(&S, c_int, *mut u8, c_int) -> *mut us_socket_t>,
+    pub on_data: Option<unsafe extern "C" fn(&S, *mut u8, c_int) -> *mut us_socket_t>,
+    pub on_fd: Option<unsafe extern "C" fn(&S, c_int) -> *mut us_socket_t>,
+    pub on_writable: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
+    pub on_close: Option<unsafe extern "C" fn(&S, c_int, *mut c_void) -> *mut us_socket_t>,
+    pub on_timeout: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
+    pub on_long_timeout: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
+    pub on_end: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
+    pub on_connect_error: Option<unsafe extern "C" fn(&S, c_int) -> *mut us_socket_t>,
+    pub on_connecting_error: Option<unsafe extern "C" fn(&C, c_int) -> *mut ConnectingSocket>,
+    pub on_handshake: Option<unsafe extern "C" fn(&S, c_int, us_bun_verify_error_t, *mut c_void)>,
 }
 
 // Must match `struct us_socket_group_t` in libusockets.h.
@@ -91,43 +90,89 @@ impl Drop for SocketGroup {
     }
 }
 
-pub enum ConnectResult {
-    Socket(*mut us_socket_t),
-    Connecting(*mut ConnectingSocket),
-    Failed,
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct InitializedGroup<'a>(&'a SocketGroup);
+
+impl core::ops::Deref for InitializedGroup<'_> {
+    type Target = SocketGroup;
+    fn deref(&self) -> &SocketGroup {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ConnectTarget<'a> {
+    Host(&'a [u8], c_int, Option<(&'a ZStr, u16)>),
+    Unix(&'a [u8]),
+    Fd {
+        fd: LIBUS_SOCKET_DESCRIPTOR,
+        ipc: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum ListenTarget<'a> {
+    Host(&'a ZStr, c_int),
+    Unix(&'a [u8]),
+    Fd {
+        fd: LIBUS_SOCKET_DESCRIPTOR,
+        backlog: c_int,
+    },
 }
 
 impl SocketGroup {
-    /// Initialise an embedded group. `owner_ptr` is what `group.owner::<T>()`
+    /// Initialise an embedded group. `owner_ptr` is what `us_socket_t::group_owner`
     /// recovers inside handlers — pass the embedding struct so dispatch can
     /// find it from a raw `*us_socket_t`.
-    // Callers cast to `*mut c_void` at the call site.
-    pub fn init(&self, loop_: &'static Loop, vt: Option<&'static VTable>, owner_ptr: *mut c_void) {
-        // SAFETY: C initializes all fields of `self` in-place; `self` is a valid
-        // `#[repr(C)]` slot embedded in the caller.
-        unsafe {
-            us_socket_group_init(
-                self,
-                loop_,
-                match vt {
-                    Some(v) => std::ptr::from_ref::<VTable>(v),
-                    None => ptr::null(),
-                },
-                owner_ptr,
-            );
-        }
+    ///
+    /// SAFETY: `self` is empty. It stays in place while one of its sockets is open or, once closed, still used.
+    pub unsafe fn init(
+        &self,
+        loop_: &'static Loop,
+        vt: Option<&'static VTable>,
+        owner_ptr: *mut c_void,
+    ) -> InitializedGroup<'_> {
+        // SAFETY: fn contract.
+        unsafe { us_socket_group_init(self, loop_, vt, owner_ptr) };
+        InitializedGroup(self)
     }
 
-    /// SAFETY: `self` is empty, and its loop is not dispatching one of its sockets.
+    pub fn initialized(&self) -> Option<InitializedGroup<'_>> {
+        (!self.loop_.get().is_null()).then_some(InitializedGroup(self))
+    }
+
+    pub fn vtable(&self) -> Option<&'static VTable> {
+        self.vtable.get()
+    }
+
+    pub fn next(&self) -> *mut SocketGroup {
+        self.next.get()
+    }
+
+    pub fn has_sockets(&self) -> bool {
+        !self.head_sockets.get().is_null()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_sockets()
+            && self.head_connecting_sockets.get().is_null()
+            && self.head_listen_sockets.get().is_null()
+            && self.low_prio_count.get() == 0
+    }
+
+    /// SAFETY: `self` is empty, its loop is not dispatching one of its sockets, and no
+    /// `InitializedGroup` of it is used again.
     pub unsafe fn detach_from_loop(&self) {
         // SAFETY: fn contract.
         unsafe { us_socket_group_deinit(self) };
         self.loop_.set(ptr::null_mut());
     }
 
+    /// All but the listen sockets.
     pub fn close_all(&self) {
-        // SAFETY: forwarding to C; `self` is a valid initialized group.
-        unsafe { us_socket_group_close_all(self) }
+        // SAFETY: a listen socket stays with its owner.
+        unsafe { us_socket_group_close_all_ex(self, 0) }
     }
 
     /// Recover the embedding owner. Only valid for groups whose `init` passed a
@@ -138,167 +183,118 @@ impl SocketGroup {
     /// must still deref it with the correct `T` (the type whose pointer was
     /// passed to `init`) — that obligation lives at the deref site, not here,
     /// so this accessor is a safe fn.
-    pub fn owner<T>(&self) -> *mut T {
+    pub(crate) fn owner<T>(&self) -> *mut T {
         debug_assert!(!self.ext.get().is_null());
         self.ext.get().cast::<T>()
     }
 
-    pub fn listen(
+    /// SAFETY: `self` is initialized, and `ext` is what the handler of `kind` reads. The handle is last used within
+    /// this tick.
+    pub unsafe fn connect_with_ext<E, const SSL: bool>(
         &self,
         kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        host: Option<&ZStr>,
-        port: c_int,
+        ssl_ctx: Option<&SslCtx>,
+        target: ConnectTarget<'_>,
         options: c_int,
-        socket_ext_size: c_int,
+        ext: E,
+    ) -> Result<NewSocketHandler<'_, SSL>, E> {
+        const { assert!(size_of::<E>() == EXT_SIZE as usize) };
+        // SAFETY: fn contract.
+        unsafe {
+            let socket = self.connect_without_ext(kind, ssl_ctx.filter(|_| SSL), target, options);
+            let socket = NewSocketHandler::from_any(socket);
+            let Some(slot) = socket.ext::<E>() else {
+                return Err(ext);
+            };
+            slot.write(ext);
+            Ok(socket)
+        }
+    }
+
+    /// SAFETY: as for [`Self::connect_with_ext`]; the caller writes the ext before the loop ticks or the socket closes.
+    unsafe fn connect_without_ext(
+        &self,
+        kind: SocketKind,
+        ssl_ctx: Option<&SslCtx>,
+        target: ConnectTarget<'_>,
+        options: c_int,
+    ) -> InternalSocket<'_> {
+        let kind = kind as u8;
+        // SAFETY: fn contract.
+        unsafe {
+            let socket = match target {
+                ConnectTarget::Host(host, port, local) => {
+                    // getaddrinfo doesn't understand the brackets that URL parsing leaves in (`[::1]`).
+                    let host = bun_core::ip_address::strip_ipv6_brackets(host);
+                    let mut stack = [0u8; 256];
+                    let heap: ZBox;
+                    let host: &ZStr = if host.len() < stack.len() {
+                        stack[..host.len()].copy_from_slice(host);
+                        ZStr::nul_terminate(&mut stack, host.len())
+                    } else {
+                        heap = ZBox::from_bytes(host);
+                        &heap
+                    };
+                    // 1: a `us_socket_t*`, 0: a `us_connecting_socket_t*`.
+                    let mut has_dns_resolved: c_int = 0;
+                    let ptr = us_socket_group_connect(
+                        self,
+                        kind,
+                        ssl_ctx,
+                        host.as_ptr(),
+                        port,
+                        local.map_or(ptr::null(), |(h, _)| h.as_ptr()),
+                        local.map_or(0, |(_, p)| c_int::from(p)),
+                        options,
+                        EXT_SIZE,
+                        &raw mut has_dns_resolved,
+                    );
+                    if has_dns_resolved == 0 && !ptr.is_null() {
+                        return InternalSocket::Connecting(&*ptr.cast());
+                    }
+                    ptr.cast()
+                }
+                ConnectTarget::Unix(path) => {
+                    let (path, len) = (path.as_ptr(), path.len());
+                    us_socket_group_connect_unix(self, kind, ssl_ctx, path, len, options, EXT_SIZE)
+                }
+                ConnectTarget::Fd { fd, ipc } => {
+                    us_socket_from_fd(self, kind, ssl_ctx, EXT_SIZE, fd, options, ipc as c_int)
+                }
+            };
+            (socket.as_ref()).map_or(InternalSocket::Detached, InternalSocket::Connected)
+        }
+    }
+}
+
+impl InitializedGroup<'_> {
+    /// SAFETY: the handler of `kind` only has `on_open` and reads the owner of `self`.
+    pub unsafe fn listen(
+        self,
+        kind: SocketKind,
+        ssl_ctx: Option<&SslCtx>,
+        target: ListenTarget<'_>,
+        options: c_int,
         err: &mut c_int,
     ) -> Option<OwnedListenSocket> {
-        // SAFETY: forwarding to C; all pointers are valid or null as documented.
+        let (group, kind) = (self.0, kind as u8);
+        // SAFETY: fn contract.
         unsafe {
-            us_socket_group_listen(
-                self,
-                kind as u8,
-                ssl_ctx.unwrap_or(ptr::null_mut()),
-                host.map_or(ptr::null(), |h| h.as_ptr()),
-                port,
-                options,
-                socket_ext_size,
-                err,
-            )
-        }
-    }
-
-    pub fn listen_unix(
-        &self,
-        kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        path: &[u8],
-        options: c_int,
-        socket_ext_size: c_int,
-        err: &mut c_int,
-    ) -> Option<OwnedListenSocket> {
-        // SAFETY: forwarding to C; `path` ptr+len derived from a valid slice.
-        unsafe {
-            us_socket_group_listen_unix(
-                self,
-                kind as u8,
-                ssl_ctx.unwrap_or(ptr::null_mut()),
-                path.as_ptr(),
-                path.len(),
-                options,
-                socket_ext_size,
-                err,
-            )
-        }
-    }
-
-    pub fn listen_fd(
-        &self,
-        kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        fd: LIBUS_SOCKET_DESCRIPTOR,
-        backlog: c_int,
-        options: c_int,
-        socket_ext_size: c_int,
-        err: &mut c_int,
-    ) -> Option<OwnedListenSocket> {
-        // SAFETY: forwarding to C; all pointers are valid or null as documented.
-        unsafe {
-            us_socket_group_listen_fd(
-                self,
-                kind as u8,
-                ssl_ctx.unwrap_or(ptr::null_mut()),
-                fd,
-                backlog,
-                options,
-                socket_ext_size,
-                err,
-            )
-        }
-    }
-
-    pub fn connect(
-        &self,
-        kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        host: &ZStr,
-        port: c_int,
-        local_binding: Option<(&ZStr, u16)>,
-        options: c_int,
-        socket_ext_size: c_int,
-    ) -> ConnectResult {
-        // context.cpp writes 1 here on the synchronous path (DNS already resolved
-        // → real `us_socket_t*` returned), 0 when it hands back a
-        // `us_connecting_socket_t*` placeholder. Named to match the C side so
-        // the branches read the right way round — see PR review #3161005603.
-        let mut has_dns_resolved: c_int = 0;
-        // SAFETY: forwarding to C; `host` is a valid NUL-terminated C string.
-        let ptr = unsafe {
-            us_socket_group_connect(
-                self,
-                kind as u8,
-                ssl_ctx.unwrap_or(ptr::null_mut()),
-                host.as_ptr(),
-                port,
-                local_binding.map_or(ptr::null(), |(h, _)| h.as_ptr()),
-                local_binding.map_or(0, |(_, p)| c_int::from(p)),
-                options,
-                socket_ext_size,
-                &raw mut has_dns_resolved,
-            )
-        };
-        if ptr.is_null() {
-            return ConnectResult::Failed;
-        }
-        if has_dns_resolved != 0 {
-            ConnectResult::Socket(ptr.cast::<us_socket_t>())
-        } else {
-            ConnectResult::Connecting(ptr.cast::<ConnectingSocket>())
-        }
-    }
-
-    pub fn connect_unix(
-        &self,
-        kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        path: &[u8],
-        options: c_int,
-        socket_ext_size: c_int,
-    ) -> *mut us_socket_t {
-        // SAFETY: forwarding to C; `path` ptr+len derived from a valid slice.
-        unsafe {
-            us_socket_group_connect_unix(
-                self,
-                kind as u8,
-                ssl_ctx.unwrap_or(ptr::null_mut()),
-                path.as_ptr(),
-                path.len(),
-                options,
-                socket_ext_size,
-            )
-        }
-    }
-
-    pub fn from_fd(
-        &self,
-        kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        socket_ext_size: c_int,
-        fd: LIBUS_SOCKET_DESCRIPTOR,
-        options: c_int,
-        ipc: bool,
-    ) -> *mut us_socket_t {
-        // SAFETY: forwarding to C.
-        unsafe {
-            us_socket_from_fd(
-                self,
-                kind as u8,
-                ssl_ctx.unwrap_or(ptr::null_mut()),
-                socket_ext_size,
-                fd,
-                options,
-                ipc as c_int,
-            )
+            match target {
+                ListenTarget::Host(host, port) => {
+                    let host = host.as_ptr();
+                    us_socket_group_listen(group, kind, ssl_ctx, host, port, options, EXT_SIZE, err)
+                }
+                ListenTarget::Unix(path) => {
+                    let (path, len) = (path.as_ptr(), path.len());
+                    us_socket_group_listen_unix(
+                        group, kind, ssl_ctx, path, len, options, EXT_SIZE, err,
+                    )
+                }
+                ListenTarget::Fd { fd, backlog } => us_socket_group_listen_fd(
+                    group, kind, ssl_ctx, fd, backlog, options, EXT_SIZE, err,
+                ),
+            }
         }
     }
 }
@@ -307,15 +303,17 @@ unsafe extern "C" {
     fn us_socket_group_init(
         group: *const SocketGroup,
         loop_: &Loop,
-        vt: *const VTable,
+        vt: Option<&VTable>,
         ext: *mut c_void,
     );
     fn us_socket_group_deinit(group: *const SocketGroup);
-    fn us_socket_group_close_all(group: *const SocketGroup);
+    /// SAFETY: the owners of the listen sockets drop them before the tick ends.
+    pub fn us_socket_group_close_all(group: *const SocketGroup);
+    fn us_socket_group_close_all_ex(group: *const SocketGroup, also_listeners: c_int);
     fn us_socket_group_listen(
         group: *const SocketGroup,
         kind: u8,
-        ssl_ctx: *mut SslCtx,
+        ssl_ctx: Option<&SslCtx>,
         host: *const c_char,
         port: c_int,
         options: c_int,
@@ -325,7 +323,7 @@ unsafe extern "C" {
     fn us_socket_group_listen_unix(
         group: *const SocketGroup,
         kind: u8,
-        ssl_ctx: *mut SslCtx,
+        ssl_ctx: Option<&SslCtx>,
         path: *const u8,
         pathlen: usize,
         options: c_int,
@@ -335,7 +333,7 @@ unsafe extern "C" {
     fn us_socket_group_listen_fd(
         group: *const SocketGroup,
         kind: u8,
-        ssl_ctx: *mut SslCtx,
+        ssl_ctx: Option<&SslCtx>,
         fd: LIBUS_SOCKET_DESCRIPTOR,
         backlog: c_int,
         options: c_int,
@@ -343,12 +341,11 @@ unsafe extern "C" {
         err: *mut c_int,
     ) -> Option<OwnedListenSocket>;
     /// Returns `us_socket_t*` (fast path) OR `us_connecting_socket_t*` (slow
-    /// path), discriminated by `*is_connecting`. The public `connect()` method
-    /// turns this into the typed `ConnectResult` enum — call that, not this.
+    /// path), discriminated by `*is_connecting`.
     fn us_socket_group_connect(
         group: *const SocketGroup,
         kind: u8,
-        ssl_ctx: *mut SslCtx,
+        ssl_ctx: Option<&SslCtx>,
         host: *const c_char,
         port: c_int,
         local_host: *const c_char,
@@ -360,7 +357,7 @@ unsafe extern "C" {
     fn us_socket_group_connect_unix(
         group: *const SocketGroup,
         kind: u8,
-        ssl_ctx: *mut SslCtx,
+        ssl_ctx: Option<&SslCtx>,
         path: *const u8,
         pathlen: usize,
         options: c_int,
@@ -369,7 +366,7 @@ unsafe extern "C" {
     fn us_socket_from_fd(
         group: *const SocketGroup,
         kind: u8,
-        ssl_ctx: *mut SslCtx,
+        ssl_ctx: Option<&SslCtx>,
         socket_ext_size: c_int,
         fd: LIBUS_SOCKET_DESCRIPTOR,
         options: c_int,

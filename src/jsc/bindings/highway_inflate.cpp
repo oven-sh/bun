@@ -731,7 +731,7 @@ static HWY_INLINE void Write(const InflateSegment* segment, InflateSheet* sheet)
     const auto limit = set(sheet->limit), first = set(sheet->first), max = set(sheet->max_distance - 1);
     const auto offset = set(sheet->offset), lap = set(sheet->lap), lap_start = set(-HWY_MIN(sheet->offset, 32768));
     const uint8_t* const origin = out - (kIsPlain ? 0 : sheet->offset);
-    const uint8_t* before = origin - 1;
+    uintptr_t before = reinterpret_cast<uintptr_t>(origin) - 1;
 #if HWY_ARCH_ARM_A64
     // A pair of loads cannot subtract 1.
     asm("" : "+r"(before));
@@ -752,10 +752,10 @@ static HWY_INLINE void Write(const InflateSegment* segment, InflateSheet* sheet)
         if (HWY_LIKELY(!__builtin_add_overflow(static_cast<uintptr_t>(in_ring(rings.targets, at)[token]), reinterpret_cast<uintptr_t>(out), &to))) {
             if (kIsPlain && token % 8 == 0)
                 __builtin_prefetch(reinterpret_cast<uint8_t*>(to + kAhead), 1);
-            return Copy(before + source, reinterpret_cast<uint8_t*>(to));
+            return Copy(reinterpret_cast<const uint8_t*>(before + source), reinterpret_cast<uint8_t*>(to));
         }
         const ptrdiff_t next = *in_ring(rings.targets, at + 2 * token + 2);
-        CopyCarefully(before + source, out + ~(to - reinterpret_cast<uintptr_t>(out)), out + (next ^ (next >> 63)));
+        CopyCarefully(reinterpret_cast<const uint8_t*>(before + source), out + ~(to - reinterpret_cast<uintptr_t>(out)), out + (next ^ (next >> 63)));
     };
 
     uint32_t* row = segment->start;

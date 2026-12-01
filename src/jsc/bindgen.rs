@@ -24,8 +24,8 @@ pub use reg_exp::{Captures, JsRegExp};
 /// Makes `'a` invariant, so two calls' lifetimes never unify.
 type InvariantLifetime<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 type NotSend = PhantomData<*mut ()>;
-/// As `bun_opaque::opaque_ffi!`: a reference to it is a bare pointer to LLVM (no `noalias`).
-type OpaqueFfi = (UnsafeCell<[u8; 0]>, PhantomPinned);
+/// As `bun_opaque::opaque_handle!`: a reference to it is a bare pointer to LLVM (no `noalias`).
+type OpaqueFfi = (UnsafeCell<[usize; 0]>, PhantomPinned);
 
 // ───────────────────────────── capabilities ─────────────────────────────
 
@@ -44,7 +44,7 @@ impl<'a> JsHeap<'a> {
     #[inline(always)]
     fn global_object(&self) -> &JSGlobalObject {
         // SAFETY: a `JsHeap` only exists at the address of a live global (see `JsScope::with`).
-        unsafe { JSGlobalObject::opaque_ref_nn(core::ptr::from_ref(self).cast()) }
+        unsafe { &*core::ptr::from_ref(self).cast() }
     }
 
     /// For what takes the global object only to allocate or to throw.
@@ -374,7 +374,7 @@ impl<'a> JsScope<'a> {
         global: *mut JSGlobalObject,
         f: impl for<'call> FnOnce(&mut JsScope<'call>) -> R,
     ) -> R {
-        // SAFETY: `JsScope` is zero-sized and `global` is non-null.
+        // SAFETY: `JsScope` is zero-sized and aligned like `global`, which is non-null.
         f(unsafe { &mut *global.cast::<JsScope<'_>>() })
     }
 
@@ -646,7 +646,7 @@ impl<'a> JsLocal<'a, JSString> {
         // SAFETY: a `JsLocal` is never empty, and this one is a `JSString`, whose value is its address.
         unsafe {
             core::hint::assert_unchecked(self.0.encoded() != 0);
-            JSString::opaque_ref_nn(self.0.encoded() as *const JSString)
+            &*(self.0.encoded() as *const JSString)
         }
     }
 

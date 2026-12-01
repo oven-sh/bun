@@ -307,11 +307,11 @@ public:
     // downcasts on lookup. Values hold strong refs by design: this map is the
     // only owner once the previous global is GC'd, so a weak map would empty
     // after every swap.
-    WTF::UncheckedKeyHashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
+    WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     std::unique_ptr<Bun::RunningCPUProfile> commandLineCPUProfile;
-    WTF::UncheckedKeyHashMap<uint32_t, std::unique_ptr<Bun::RunningCPUProfile>> cpuProfiles;
+    WTF::HashMap<uint32_t, std::unique_ptr<Bun::RunningCPUProfile>> cpuProfiles;
     uint32_t lastCPUProfileId { 0 };
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;

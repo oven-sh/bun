@@ -963,6 +963,7 @@ function createLimit(concurrency: number): Limit {
 async function runTests(downloaded: Promise<string> | undefined, printed: Promise<void> | void): Promise<TestResult[]> {
   assertExpectedPlatform();
   const reportPressure = watchPressure();
+  const windowsMachine = watchWindowsMachine();
 
   const parallelism = options.parallel ? availableParallelism() : 1;
   const parallelSafeCap = isMacOS ? 4 : Infinity;
@@ -1078,6 +1079,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
 
   const execPath = downloaded ? await downloaded : getExecPath(options["exec-path"]);
   await printed;
+  await windowsMachine.atStart();
   !isQuiet && console.log("Bun:", execPath);
 
   const expectations = getTestExpectations();
@@ -1898,6 +1900,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   }
 
   reportPressure();
+  await windowsMachine.atEnd(execPath);
 
   // tests are all over, close the group from the final test. any further output should print ungrouped.
   startGroup("End");
@@ -3073,6 +3076,55 @@ function watchPressure(): () => void {
   return () => {
     clearInterval(timer);
     startGroup("Disk and memory pressure", () => console.log(stalls.join("\n") || "none"));
+  };
+}
+
+/**
+ * What a Windows machine is doing and what a process, a file and a page of memory cost on it, as
+ * scripts/windows-machine-state.ps1 prints it. The start of each of `programs` is timed beside that of cmd.exe. A run
+ * that fails, or that is ended after `seconds`, gives what it had printed and why it ended.
+ */
+function windowsMachineState(programs: (string | undefined)[], seconds: number): Promise<string> {
+  const script = join(cwd, "scripts", "windows-machine-state.ps1");
+  const timed = programs.filter(program => program !== undefined);
+  return new Promise(resolve => {
+    let printed = "";
+    const child = spawn(
+      "pwsh",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, ...timed],
+      { stdio: ["ignore", "pipe", "pipe"], timeout: seconds * 1000 },
+    );
+    child.stdout.on("data", chunk => (printed += chunk));
+    child.stderr.on("data", chunk => (printed += chunk));
+    child.on("error", error => resolve(`${printed}${error}`));
+    child.on("close", (code, signal) =>
+      resolve(
+        signal
+          ? `${printed}ended by ${signal}, ${seconds} s after it began`
+          : code
+            ? `${printed}exit code ${code}`
+            : printed,
+      ),
+    );
+  });
+}
+
+/**
+ * Some Windows machines run every process at several times the usual CPU time, from the first minute of the job, and
+ * a job's log did not say what is different about them. On a Windows CI machine this prints the state of the machine
+ * twice, to hold the log of such a job against that of a usual one: `atStart` what it was when the runner began (it
+ * is read beside the download of Bun), `atEnd` what it is when the tests are through.
+ */
+function watchWindowsMachine(): { atStart: () => Promise<void>; atEnd: (bun: string) => Promise<void> } {
+  if (!isCI || !isWindows || isQuiet) return { atStart: async () => {}, atEnd: async () => {} };
+  // node, and the Bun of the machine's image: two large executables that are on every machine before a job begins.
+  const programs = [process.execPath, which(["bun"])];
+  const print = (when: string, state: Promise<string>) =>
+    startGroup(`Windows machine ${when}`, async () => console.log(await state));
+  const atStart = windowsMachineState(programs, 90);
+  return {
+    atStart: () => print("when the runner began", atStart),
+    atEnd: bun => print("when the tests are through", windowsMachineState([...programs, bun], 120)),
   };
 }
 

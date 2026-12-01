@@ -6337,17 +6337,18 @@ describe.concurrent("close() error after the peer resets the connection", () => 
 describe.concurrent("a socket closed by data() while its peer's reset is being dispatched", () => {
   it("does not consume the connect error of a socket opened from close()", async () => {
     const source = `
+      import { once } from "node:events";
       import { closeSync, openSync } from "node:fs";
+      import net from "node:net";
 
-      // A port nothing listens on. The accepted end of the connection keeps it bound, so no
-      // listener can take it while the test runs. (The connecting end's port can be given to
-      // the socket that dials it, which then connects to itself.)
-      const accepted = Promise.withResolvers();
-      const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, data() {} } });
-      const refusedPort = sink.port;
-      const holder = await Bun.connect({ hostname: "127.0.0.1", port: refusedPort, socket: { data() {} } });
-      const held = await accepted.promise;
-      sink.stop();
+      // A port nothing listens on. The established connection keeps it bound, so no
+      // listener can take it while the test runs. localAddress has bind() choose it: a port
+      // that connect() chose, Linux may also choose for the client that dials it, which then
+      // connects to itself.
+      const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      const holder = net.connect({ port: sink.port, host: "127.0.0.1", localAddress: "127.0.0.1" });
+      await once(holder, "connect");
+      const refusedPort = holder.localPort;
 
       const outcome = Promise.withResolvers();
       const server = Bun.listen({
@@ -6385,8 +6386,8 @@ describe.concurrent("a socket closed by data() while its peer's reset is being d
       peer.terminate();
 
       console.log(await outcome.promise);
-      holder.terminate();
-      held.terminate();
+      holder.destroy();
+      sink.stop(true);
       server.stop(true);
     `;
     // Its own process: the fd numbers have to line up as described in the fixture.

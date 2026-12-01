@@ -307,21 +307,20 @@ function lifecycleLog() {
   return { events, closed, observe };
 }
 
-// The port of the accepted end of a live connection: nothing listens on it, and no concurrent listen(0) can be handed it.
-// The connecting end's port can be handed to the client that dials it, which then connects to itself.
+// The local port of a live connection: nothing listens on it, and no concurrent listen(0) can be handed it.
+// localAddress has bind() choose it: a port that connect() chose, Linux may also choose for the client that dials it,
+// which then connects to itself.
 async function refusedPort() {
   const sink = net.createServer();
-  const port = await listen(sink);
-  const holder = net.connect(port, "127.0.0.1");
+  const holder = net.connect({ port: await listen(sink), host: "127.0.0.1", localAddress: "127.0.0.1" });
   const [[accepted]] = await Promise.all([once(sink, "connection"), once(holder, "connect")]);
-  const closed = once(sink, "close");
-  sink.close();
   return {
-    port,
+    port: (holder.address() as net.AddressInfo).port,
     async [Symbol.asyncDispose]() {
       holder.destroy();
       accepted.destroy();
-      await closed;
+      sink.close();
+      await once(sink, "close");
     },
   };
 }

@@ -1694,7 +1694,7 @@ static HWY_NOINLINE void Settle(const Settings& settings, const Memory& memory, 
                 + Bits(state.After().literals, other.literals, 64, 15);
         };
         const int32_t alone = bits(kNone), joined = state.settled.commands ? bits(state.Before()) : alone;
-        if ((state.is_ready = state.settled_bits + alone + 300 < joined))
+        if ((state.is_ready = state.settled.commands && state.settled_bits + alone + 300 < joined))
             return;
         state.settled_bits = joined;
     }

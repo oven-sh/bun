@@ -98,6 +98,7 @@ pub(super) fn outline_of(text: impl AsRef<[u8]>, inner_modules: &[FnId]) -> Outl
         every_file_is_a_module: true,
         reads_jsdoc: false,
         ignores_pure_comments: false,
+        accepts_legacy_octal: false,
     };
     let mut hir = parse_for_compile(session.arena(), &options, text, &atoms);
     hir.text = Cow::Owned(text.into());

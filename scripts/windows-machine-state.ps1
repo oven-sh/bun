@@ -135,6 +135,48 @@ public static class MachineState {
   const uint Commit = 0x3000, Release = 0x8000, ReadWrite = 0x04, ExecuteRead = 0x20;
   const int Megabyte = 1 << 20, Page = 4096;
 
+  // The modules of the kernel: where each is loaded, its size and its file. (Class 11, RTL_PROCESS_MODULES.)
+  public static string[] KernelModules() {
+    var information = new byte[1 << 20];
+    int returned;
+    if (NtQuerySystemInformation(11, information, information.Length, out returned) != 0) return new string[0];
+    int count = BitConverter.ToInt32(information, 0);
+    var modules = new string[count];
+    // Each entry: two pointers, the base, the size, flags, three indexes, the offset of the name, 256 bytes of path.
+    const int first = 8, size = 296;
+    for (int i = 0; i < count; i++) {
+      int at = first + i * size;
+      ulong start = BitConverter.ToUInt64(information, at + 16);
+      uint length = BitConverter.ToUInt32(information, at + 24);
+      int end = Array.IndexOf(information, (byte)0, at + 40, 256);
+      string path = System.Text.Encoding.ASCII.GetString(information, at + 40, (end < 0 ? at + 296 : end) - (at + 40));
+      modules[i] = start.ToString("x16") + " " + length.ToString("x8") + " " + path;
+    }
+    return modules;
+  }
+
+  // The 32-bit words of a program file around an address relative to where the file is loaded: its instructions there.
+  public static string WordsAt(string file, uint address, int before, int after) {
+    byte[] bytes = System.IO.File.ReadAllBytes(file);
+    int header = BitConverter.ToInt32(bytes, 0x3c);
+    int sections = BitConverter.ToUInt16(bytes, header + 6);
+    int table = header + 24 + BitConverter.ToUInt16(bytes, header + 20);
+    for (int i = 0; i < sections; i++) {
+      int at = table + i * 40;
+      uint virtualSize = BitConverter.ToUInt32(bytes, at + 8), virtualAddress = BitConverter.ToUInt32(bytes, at + 12);
+      uint rawSize = BitConverter.ToUInt32(bytes, at + 16), raw = BitConverter.ToUInt32(bytes, at + 20);
+      if (address < virtualAddress || address >= virtualAddress + Math.Max(virtualSize, rawSize)) continue;
+      var words = new System.Text.StringBuilder();
+      for (int word = -before; word <= after; word++) {
+        long offset = (long)raw + (address & ~3u) - virtualAddress + word * 4;
+        if (offset < 0 || offset + 4 > bytes.Length) continue;
+        words.Append(word == 0 ? " [" : " ").Append(BitConverter.ToUInt32(bytes, (int)offset).ToString("x8")).Append(word == 0 ? "]" : "");
+      }
+      return words.ToString().Trim();
+    }
+    return "";
+  }
+
   // Megabytes hashed: arithmetic alone, nothing of the system.
   public static int Hash(int count, int limit) {
     var clock = Stopwatch.StartNew();
@@ -299,6 +341,59 @@ public static class MachineState {
 '@
 $notCompiled = try { Add-Type -TypeDefinition $loops } catch { $_.Exception.Message }
 
+# Samples where the processors are while `$Loop` runs (the kernel's own trace, a thousand samples a second for each
+# processor), and prints the modules and the places in them that the samples fell on, with the instructions there.
+function Trace([string] $What, [scriptblock] $Loop) {
+  "== Where the processors were during $What"
+  try {
+    $folder = Join-Path ([IO.Path]::GetTempPath()) "machine-trace-$PID"
+    [void] [IO.Directory]::CreateDirectory($folder)
+    $trace = Join-Path $folder "trace.etl"
+    $text = Join-Path $folder "trace.csv"
+    Remove-Item $trace, $text -ErrorAction SilentlyContinue
+    $begun = & logman start "NT Kernel Logger" -p "Windows Kernel Trace" "(process,thread,img,profile)" -o $trace -ets 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "logman start: $($begun -join ' ')" }
+    try { $turns = & $Loop } finally { & logman stop "NT Kernel Logger" -ets | Out-Null }
+    "  the loop ran $turns times; the trace is $([math]::Round((Get-Item $trace).Length / 1MB, 1)) MB"
+    & tracerpt $trace -o $text -of CSV -summary (Join-Path $folder "summary.txt") -y | Out-Null
+    $modules = foreach ($module in [MachineState]::KernelModules()) {
+      $parts = $module -split " ", 3
+      [pscustomobject] @{ Start = [Convert]::ToUInt64($parts[0], 16); Size = [Convert]::ToUInt64($parts[1], 16); Path = $parts[2] }
+    }
+    $byModule = @{}
+    $byPlace = @{}
+    $samples = 0
+    $user = 0
+    $shown = 0
+    foreach ($line in [IO.File]::ReadLines($text)) {
+      if ($line -notmatch "SampleProf|SampledProfile") { continue }
+      if ($shown -lt 2) { "  a sample as the trace has it: $line"; $shown++ }
+      if ($line -notmatch "0x([0-9A-Fa-f]{16})") { continue }
+      $samples++
+      $address = [Convert]::ToUInt64($Matches[1], 16)
+      if (($address -shr 48) -ne 0xffff) { $user++; continue }
+      $module = $modules | Where-Object { $address -ge $_.Start -and $address -lt $_.Start + $_.Size } | Select-Object -First 1
+      $name = if ($module) { [IO.Path]::GetFileName($module.Path) } else { "?" }
+      $byModule[$name] = 1 + $byModule[$name]
+      if ($module) {
+        $place = "$($module.Path)|$(($address - $module.Start).ToString('x'))"
+        $byPlace[$place] = 1 + $byPlace[$place]
+      }
+    }
+    "  $samples samples, $user of them outside the kernel. By module: " + (@($byModule.GetEnumerator() |
+        Sort-Object Value -Descending | Select-Object -First 8 | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ", ")
+    foreach ($place in $byPlace.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 12) {
+      $path, $offset = $place.Key -split "\|"
+      $file = $path -replace "^\\SystemRoot", $env:SystemRoot
+      $words = try { [MachineState]::WordsAt($file, [Convert]::ToUInt32($offset, 16), 6, 3) } catch { "" }
+      "  $($place.Value) at $([IO.Path]::GetFileName($path))+0x${offset}: $words"
+    }
+    Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue
+  } catch {
+    "  not available: $($_.Exception.Message)"
+  }
+}
+
 $started = try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } catch { (Get-Date).AddDays(-1) }
 
 Show "Started" {
@@ -318,7 +413,7 @@ Show "Started" {
 # What Hyper-V tells a guest about the machine it runs on. Slow machines that share a host point at the host.
 Show "Host" {
   $parameters = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters"
-  $parameters.PSObject.Properties | Where-Object { $_.Name -notmatch "^PS|^VirtualMachine" } |
+  $parameters.PSObject.Properties | Where-Object { $_.Name -notmatch "^PS|^VirtualMachine(Id|Name)$" } |
     ForEach-Object { "$($_.Name): $($_.Value)" }
 }
 
@@ -608,6 +703,8 @@ if ($Watch -gt 0) {
     }
   }
   & $others | Out-Null
+  Trace "a page-protection loop at the usual speed" { [MachineState]::Protect(200000, 2000) }
+  $traced = 0
   $until = [datetime]::UtcNow.AddSeconds($Watch)
   while ([datetime]::UtcNow -lt $until) {
     $turns = @{}
@@ -626,6 +723,11 @@ if ($Watch -gt 0) {
     "  $([datetime]::UtcNow.ToString('HH:mm:ss')) code $(& $each $code $turns.Code) (protect $(& $each $protect $turns.Protect), " +
     "flush $(& $each $flush $turns.Flush)) map $(& $each $map $turns.Map) first $(& $each $first $turns.First) " +
     "memory $(& $each $memory $turns.Memory) cmd $onAll, on one processor: cmd $onOne protect $(& $each $pinned $turns.Pinned)"
+    if ($traced -lt 2 -and $turns.Protect -and $protect.Clock * 1000 / $turns.Protect -gt 100) {
+      $traced++
+      Trace "a slow page-protection loop" { [MachineState]::Protect(200000, 3000) }
+      Trace "a slow loop of new memory" { [MachineState]::WriteNewMemory(20000, 3000) }
+    }
     Start-Sleep -Seconds 8
     "           $(& $others)"
   }

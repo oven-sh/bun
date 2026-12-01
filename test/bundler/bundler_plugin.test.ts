@@ -268,11 +268,7 @@ describe("bundler", () => {
         }));
       },
       onAfterBundle() {
-        expect(seen.filter(path => path.includes("?")).sort()).toEqual([
-          "./a.txt?raw",
-          "./lib.ts?raw",
-          "./lib.ts?v=1",
-        ]);
+        expect(seen.filter(path => path.includes("?")).sort()).toEqual(["./a.txt?raw", "./lib.ts?raw", "./lib.ts?v=1"]);
       },
       run: {
         stdout: '["hello","export const value = 42;",42,"virtual:a?raw"]',

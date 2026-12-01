@@ -123,7 +123,10 @@ devTest("an import with a query is unresolved in the dev server", {
     });
 
     await c.expectReload(async () => {
-      await dev.write("index.ts", `import text from './note.txt' with { type: 'text' };\nconsole.log('value: ' + text);`);
+      await dev.write(
+        "index.ts",
+        `import text from './note.txt' with { type: 'text' };\nconsole.log('value: ' + text);`,
+      );
     });
     await c.expectMessage("value: note");
   },

@@ -1,8 +1,8 @@
 import { fileURLToPath, Loader } from "bun";
 import { describe, expect } from "bun:test";
+import { isWindows } from "harness";
 import fs, { readdirSync } from "node:fs";
 import { join } from "path";
-import { isWindows } from "harness";
 import { itBundled } from "./expectBundled";
 
 describe("bundler", async () => {
@@ -468,10 +468,7 @@ describe("bundler", async () => {
         expect(out.split(`// ${name}\n`).length - 1).toBe(1);
       }
     },
-    run: [
-      { stdout: "1 2 3 2 5 6 string" },
-      { file: "/entry.js", stdout: "1 2 3 2 5 6 string" },
-    ],
+    run: [{ stdout: "1 2 3 2 5 6 string" }, { file: "/entry.js", stdout: "1 2 3 2 5 6 string" }],
   });
 
   // The specifier as written wins: only a specifier that names nothing is cut.

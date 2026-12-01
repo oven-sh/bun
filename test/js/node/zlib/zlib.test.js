@@ -301,6 +301,32 @@ describe("zlib", () => {
     }
   });
 
+  it.concurrent("gunzip survives another thread moving the end of the file name", async () => {
+    const fixture = `
+      const { gunzipSync, gzipSync } = require("node:zlib");
+      const plain = gzipSync("hello");
+      const input = new Uint8Array(new SharedArrayBuffer(plain.length + 100));
+      input.set([...plain.subarray(0, 10), ...Buffer.alloc(99, "a"), 0, ...plain.subarray(10)]);
+      input[3] = 8;
+      const code = "onmessage = ({ data }) => { postMessage(0); for (;;) Atomics.xor(data, 60, 97); }";
+      const worker = new Worker(URL.createObjectURL(new Blob([code])));
+      worker.onmessage = () => {
+        for (let i = 0; i < 1000; i++) {
+          try {
+            gunzipSync(input);
+          } catch {}
+        }
+        console.log("ok");
+        process.exit(0);
+      };
+      worker.postMessage(input);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("ok\n");
+    expect(exitCode).toBe(0);
+  });
+
   // libdeflate never emits a block bigger than a stored one, so output longer than the input plus
   // its overhead (5 bytes, plus 18 for gzip) means it wrote past the allocation.
   it.concurrent.each(["gzip", "deflate"])(

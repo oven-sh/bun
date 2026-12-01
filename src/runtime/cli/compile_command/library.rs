@@ -13,7 +13,7 @@ use bun_paths::{Path, without_trailing_sep};
 pub(crate) use self::declarations::{add_declaration_files, is_declaration_file};
 pub(crate) use self::package_files::add_package_files;
 pub(crate) use self::typed_files::{TypedOutputs, add_typed_files, is_typed_file};
-use super::configuration::exit_without_entry_point;
+use super::configuration::{exit_without_entry_point, load_script_as_code};
 use crate::cli::script_or_command::nearest_package_json;
 
 const EXTERNAL_PACKAGE_FIELDS: [&[u8]; 3] = [
@@ -64,7 +64,7 @@ impl LibraryError {
         let mut message = Vec::new();
         self.write_message(&mut message);
         if let Self::NoEntryPoint { .. } = self {
-            exit_without_entry_point(&message);
+            exit_without_entry_point("bun build", " --library", &message);
         }
         Output::err_generic("{}", (BStr::new(&message),));
         Global::exit(1);
@@ -116,12 +116,24 @@ fn absolute_path(working_directory: &[u8], path: &[u8]) -> Vec<u8> {
     Path::resolve(&[working_directory, path]).to_vec()
 }
 
+/// `path` with its links followed, as far as it exists.
+fn real_path(path: &[u8]) -> Vec<u8> {
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    for existing in bun_paths::ancestors::<u8>(path) {
+        if let Ok(real) = bun_sys::realpath(&Path::from(existing), &mut buffer) {
+            let below = bun_paths::strip_prefix(path, existing).unwrap_or_default();
+            return absolute_path(real, below);
+        }
+    }
+    path.to_vec()
+}
+
 fn is_inside(ancestor: &[u8], path: &[u8]) -> bool {
     bun_paths::strip_prefix(path, ancestor).is_some_and(|below| !below.is_empty())
 }
 
 fn check_outdir(project: &Project, outdir: &[u8]) -> Result<(), LibraryError> {
-    if bun_paths::strip_prefix(&project.directory, outdir).is_some() {
+    if bun_paths::strip_prefix(&real_path(&project.directory), &real_path(outdir)).is_some() {
         return Err(LibraryError::OutdirHoldsProject {
             outdir: outdir.to_vec(),
         });
@@ -129,7 +141,7 @@ fn check_outdir(project: &Project, outdir: &[u8]) -> Result<(), LibraryError> {
     Ok(())
 }
 
-pub(super) fn find_default_library_entry_points(
+fn find_default_entry_points(
     working_directory: &[u8],
     outdir: &[u8],
 ) -> Result<Vec<Box<[u8]>>, LibraryError> {
@@ -155,8 +167,11 @@ fn find_external_packages(
     let project = Project::find(working_directory);
     let outdir = absolute_path(working_directory, outdir);
     check_outdir(&project, &outdir)?;
-    let is_overwritten =
-        |entry_point: &[u8]| is_inside(&outdir, &absolute_path(working_directory, entry_point));
+    let outdir = real_path(&outdir);
+    let is_overwritten = |entry_point: &[u8]| {
+        let entry_point = absolute_path(working_directory, entry_point);
+        is_inside(&outdir, &real_path(&entry_point))
+    };
     if let Some(entry_point) = entry_points.iter().find(|it| is_overwritten(it)) {
         return Err(LibraryError::EntryPointInsideOutdir {
             entry_point: entry_point.to_vec(),
@@ -185,6 +200,10 @@ fn find_external_packages(
 #[cold]
 pub(crate) fn configure_library(ctx: &mut ContextData) {
     let working_directory = ctx.args.absolute_working_dir.as_deref().unwrap_or_default();
+    if ctx.args.entry_points.is_empty() {
+        let found = find_default_entry_points(working_directory, &ctx.bundler_options.outdir);
+        ctx.args.entry_points = found.unwrap_or_else(|error| error.exit());
+    }
     let packages = find_external_packages(
         working_directory,
         &ctx.bundler_options.outdir,
@@ -193,4 +212,5 @@ pub(crate) fn configure_library(ctx: &mut ContextData) {
     ctx.args
         .external
         .extend(packages.unwrap_or_else(|error| error.exit()));
+    load_script_as_code(ctx);
 }

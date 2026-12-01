@@ -2005,6 +2005,9 @@ Examples<d>:<r>
   <d>Creating a standalone executable (see https://bun.com/docs/compiler/executables)<r>
   <b><green>bun build<r> <cyan>--compile --outfile=my-app<r> <blue>./cli.ts<r>
 
+  <d>Build a package to publish: JavaScript, .d.ts files and a package.json in ./dist<r>
+  <b><green>bun build<r> <cyan>--library<r> <blue>./src/index.ts<r>
+
 A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 "
                 );
@@ -2023,7 +2026,10 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 <b>Flags:<r>"
                 );
                 Output::flush();
-                bun_clap::simple_help(arguments::COMPILE_HELP_PARAMS);
+                let params: Vec<_> = (arguments::COMPILE_HELP_PARAMS.iter().copied())
+                    .filter(|param| !param.names.matches_long(b"library"))
+                    .collect();
+                bun_clap::simple_help(&params);
                 pretty!(
                     "\n\n\
 <b>Examples:<r>
@@ -2041,9 +2047,6 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 
   <d>Remove the Bun and Node.js APIs your code never calls<r>
   <b><green>bun compile<r> <cyan>--trim<r> <blue>./server.ts<r>
-
-  <d>Build a package to publish: JavaScript, .d.ts files and a package.json in ./dist<r>
-  <b><green>bun compile<r> <cyan>--library<r> <blue>./src/index.ts<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/compiler/aot<r>
 "

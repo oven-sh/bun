@@ -56,7 +56,7 @@ const library = {
     name: "@acme/shapes",
     version: "1.2.3",
     license: "MIT",
-    scripts: { build: "bun compile --library" },
+    scripts: { build: "bun build --library" },
   }),
   "library/README.md": "# Shapes\n",
   "library/src/index.ts": `import { area } from "./area";
@@ -150,10 +150,10 @@ const conditions = (stem: string) => ({
 });
 
 const makers = {
-  "bun compile --library": {
+  "bun build --library": {
     folder: "",
     async make(library: string) {
-      const built = await bun(library, "compile", "--library", "src/index.ts", "src/version.ts");
+      const built = await bun(library, "build", "--library", "src/index.ts", "src/version.ts");
       expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
       return join(library, "dist");
     },
@@ -609,10 +609,10 @@ describe.concurrent("a package with ES modules and CommonJS, from two runs of bu
   );
 });
 
-describe.concurrent("a package from bun compile --library --format=cjs", () => {
+describe.concurrent("a package from bun build --library --format=cjs", () => {
   async function installCommonJS(dir: string) {
     const library = join(dir, "library");
-    const built = await bun(library, "compile", "--library", "--format=cjs", "src/index.ts", "src/version.ts");
+    const built = await bun(library, "build", "--library", "--format=cjs", "src/index.ts", "src/version.ts");
     expect(built.exitCode).toBe(0);
     await add(dir, await pack(dir, join(library, "dist")));
     return { app: join(dir, "app"), installed: join(dir, "app/node_modules/@acme/shapes") };
@@ -658,11 +658,11 @@ describe.concurrent("a package from bun compile --library --format=cjs", () => {
   });
 });
 
-describe.concurrent("a package from bun compile --library --splitting", () => {
+describe.concurrent("a package from bun build --library --splitting", () => {
   async function installSplit(dir: string) {
     const library = join(dir, "library");
     const entryPoints = ["src/index.ts", "src/version.ts", "src/area.ts"];
-    const built = await bun(library, "compile", "--library", "--splitting", ...entryPoints);
+    const built = await bun(library, "build", "--library", "--splitting", ...entryPoints);
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     await add(dir, await pack(dir, join(library, "dist")));
     const installed = join(dir, "app/node_modules/@acme/shapes");

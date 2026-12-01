@@ -200,8 +200,11 @@ _bun_completions() {
         x)
             COMPREPLY=( $(compgen -W "--bun --package --no-install --cwd --env-file --minimum-release-age --trust --verbose --silent --help -p -h" -- "${cur_word}") );
             return;;
+        build)
+            COMPREPLY=( $(compgen -f -W "--outfile --outdir --minify --minify-whitespace --minify-syntax --minify-identifiers --sourcemap --target --splitting --compile --dts --library --format --cwd --help -h" -- "${cur_word}") );
+            return;;
         compile)
-            COMPREPLY=( $(compgen -f -W "--outfile --target --define --env --asset --external --minify --sourcemap --tsconfig-override --compile-exec-argv --disallow-code-generation-from-strings --explain --aot-huge-heap --aot-allow-code-from-disk --aot-harden --aot-order --aot-record-order --obfuscate --compile-inspector --compile-in-place --no-compile-function-source --no-aot --trim --trim-locales --library --outdir --no-script --cwd --help -h" -- "${cur_word}") );
+            COMPREPLY=( $(compgen -f -W "--outfile --target --define --env --asset --external --minify --sourcemap --tsconfig-override --compile-exec-argv --disallow-code-generation-from-strings --explain --aot-huge-heap --aot-allow-code-from-disk --aot-harden --aot-order --aot-record-order --obfuscate --compile-inspector --compile-in-place --no-compile-function-source --no-aot --trim --trim-locales --outdir --no-script --cwd --help -h" -- "${cur_word}") );
             return;;
         check)
             COMPREPLY=( $(compgen -f -W "--project --pretty --build --no-pretty --all --threads --no-follow-imports --timing --cwd --no-script --aot --explain --define --help -p -b -h" -- "${cur_word}") );

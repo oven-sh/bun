@@ -464,7 +464,7 @@ export default function () {
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect(stderr).toContain('error: Could not resolve: "../components/Button.ts?v=1"');
-    expect(stderr).not.toContain("An internal error occurred");
+    expect(stderr).not.toContain("Multiple files share the same output path");
     expect(exitCode).toBe(1);
   });
 

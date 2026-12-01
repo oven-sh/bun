@@ -18931,5 +18931,21 @@
       "d.ts": "interface L { v: number; go(): L; pick(x: string): number; pick(x: number): string; pick(x: unknown): L }\ndeclare const n: number; declare const c: boolean; declare const l: L; declare const p: Promise<L>;\ndeclare function over(x: string): number; declare function over(x: number): string; declare function over(x: unknown): boolean;\ndeclare function id<T>(x: T): T; declare function first<T>(x: T[]): T; declare function both<T>(x: T, y: T): T;\ndeclare function cb<T>(f: (x: T) => T, x: T): T;\ndeclare class K<T> { constructor(x: T); m(): T; static of<U>(x: U): K<U>; }\nexport function f5() { let e: any; let b = []; let a = []; var d;  for (const k in l) { e = `${d}`; let t35 = a; if (c) a = t35; d = typeof a === \"string\" ? a.length : a; const t38 = over(b); a = [t38]; for (const x of [1, 2]) { b.push(d); const t41 = a as any; d = t41; } } return e; }\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
+  },
+  "source-phase-import-before-another-import-of-its-module": {
+    "files": {
+      "b.ts": "export const v = 1;\nconst local = 2;\nexport const w = local;\n",
+      "c.ts": "import source S from \"./b.js\";\nimport { v } from \"./b\";\nimport { local } from \"./b.js\";\nexport const n = [v, local, S];\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\"},\"include\":[\"*.ts\"]}\n"
+    }
+  },
+  "source-phase-import-of-a-package-before-another-import-of-it": {
+    "files": {
+      "c.mts": "import source S from \"pkg\";\nimport \"./node_modules/pkg/index.mjs\";\nimport { make } from \"pkg\";\nexport const x = make();\nexport const y = S;\n",
+      "node_modules/pkg/index.d.mts": "export interface T { t: 1 }\nexport declare function make(): T;\n",
+      "node_modules/pkg/index.mjs": "export function make() { return { t: 1 }; }\n",
+      "node_modules/pkg/package.json": "{ \"name\": \"pkg\", \"version\": \"1.0.0\", \"type\": \"module\", \"exports\": { \".\": { \"types\": \"./index.d.mts\", \"default\": \"./index.mjs\" } } }\n",
+      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"declaration\": true, \"target\": \"esnext\", \"lib\": [\"esnext\"], \"types\": [], \"module\": \"preserve\", \"moduleResolution\": \"bundler\" }, \"files\": [\"c.mts\"] }\n"
+    }
   }
 }

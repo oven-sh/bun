@@ -6939,7 +6939,9 @@ impl<'p, 's> Checker<'p, 's> {
         let importer = self.files().module(importing);
         let mut existing: Vec<(Atom, ResolutionMode, Vec<u8>)> = Vec::new();
         // `importingSourceFile.Imports()`: only the first import that resolves to a path counts, whichever its mode is.
-        let mut uses: Vec<_> = self.hir(importing).specifier_uses.iter().collect();
+        // A source phase import isn't among them.
+        let uses = self.hir(importing).specifier_uses.iter();
+        let mut uses: Vec<_> = uses.filter(|it| !it.kind.is_source_phase()).collect();
         uses.shared_sort_by_key(|it| (it.kind.is_dynamic(), it.pos));
         let options = &self.files().options;
         let in_order = uses.into_iter().map(|it| {

@@ -601,7 +601,8 @@ $ownProgram = {
   "start types changed, of those: $($changes.Count)"
 }
 if ($Arms) {
-  "== Tried on this machine: $(if ($arm) { 'the startup program' } elseif ($ofMain) { 'nothing' } else { 'the services by the image' }) stopped, programs started and memory used between the lines"
+  $ofNew = (Get-Content -LiteralPath "C:\bun-image.txt" -TotalCount 1 -ErrorAction SilentlyContinue) -match "d48a665bdca830db|b3272b7361186f6e|a888558671b0677b|91c7e4d7126e1566"
+  "== Tried on this machine: $(if ($arm) { 'the startup program' } elseif ($ofMain) { 'nothing' } elseif ($ofNew) { 'the services by the image' } else { 'nothing of the control image' }) stopped, programs started and memory used between the lines"
   Show "The image's own program" $ownProgram
   "  before:"
   & $offState

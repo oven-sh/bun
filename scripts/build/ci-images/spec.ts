@@ -428,13 +428,7 @@ export const pins = {
     version: "2.24-103-gdee49fc",
     sha256: "dd65d65d805ce646148d7ba18a9fcd1a1e8402f9e3822981252a6544136aad22",
   },
-  windowsSystem: {
-    // Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant, Superfetch, the Edge updater's two.
-    disabledServices: [
-      ...["WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"],
-      ...["edgeupdate", "edgeupdatem"],
-    ],
-  },
+  windowsSystem: { disabledServices: ["WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain"] },
 } as const;
 
 const debianOwner = "136693071363";
@@ -1785,12 +1779,14 @@ function noSshServer(image: LinuxImage): Tool {
 
 // ---- Windows only
 
-function windowsSystem(): Tool {
-  const servicesScript = "C:/ProgramData/bun/disable-services.ps1";
+function windowsSystem(image: WindowsImage): Tool {
   return {
     name: "windows-system",
     identity: configuration,
     steps: [
+      ...(image.arch === "aarch64"
+        ? [comment("A control image for the sampling of this branch: the image of main under another name.")]
+        : []),
       comment("Real-time scanning of every file a build writes costs more than the build."),
       cmdlet("Set-MpPreference", { DisableRealtimeMonitoring: expression("$true") }),
       cmdlet("Add-MpPreference", { ExclusionPath: ["C:/", "D:/"] }),
@@ -1808,19 +1804,10 @@ function windowsSystem(): Tool {
         { onlyIfKeyExists: true },
       ),
       comment(
-        "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant, Superfetch and the Edge\n" +
-          "updater are stopped and disabled here, and again at every start of a machine. Windows sets some of them\n" +
-          "back in a machine it makes from the image, and the Edge updater's tasks run it whatever its services\n" +
-          "are set to: minutes after a start it installs the newest Edge, which turns Windows Update back on.",
+        "Search indexing, Windows Update, telemetry, WAP push, the compatibility assistant and Superfetch,\n" +
+          "off from the image's first boot. A Windows edition that lacks one has nothing to disable.",
       ),
-      directory(dirname(servicesScript)),
-      copy(bakeFile("disable-services.ps1"), servicesScript),
-      run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", servicesScript),
-      ...scheduledTaskAtStartup({
-        name: "DisableServices",
-        program: "powershell.exe",
-        arguments: `-NoProfile -ExecutionPolicy Bypass -File "${servicesScript.replace(/\//g, "\\")}"`,
-      }),
+      ...pins.windowsSystem.disabledServices.map(name => serviceStartup(name, "Disabled", { onlyIfExists: true })),
       comment(`The "High performance" power plan, and nothing ever sleeps.`),
       run("powercfg", "/setactive", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"),
       ...["monitor", "standby", "hibernate"].flatMap(what =>
@@ -2102,7 +2089,7 @@ export function tools(image: Image): readonly Tool[] {
   }
   if (image.os === "windows") {
     return [
-      windowsSystem(),
+      windowsSystem(image),
       disallowedRoots(),
       scoop(image),
       nodejs(image),
@@ -2996,8 +2983,14 @@ const registryValue =
     return options.onlyIfKeyExists ? ifExists(key, [write])(c) : write(c);
   };
 
-const serviceStartup = (name: string, startup: "Automatic"): Step =>
-  cmdlet("Set-Service", { Name: name, StartupType: startup });
+const serviceStartup =
+  (name: string, startup: "Automatic" | "Disabled", options: { onlyIfExists?: boolean } = {}): Step =>
+  c => {
+    const write = cmdlet("Set-Service", { Name: name, StartupType: startup });
+    return options.onlyIfExists
+      ? ifSucceeds(cmdlet("Get-Service", { ErrorAction: "SilentlyContinue" }, name), [write])(c)
+      : write(c);
+  };
 
 const firewallAllowInbound = (options: { name: string; displayName: string; port: number }): Step =>
   discardOutput(
@@ -3139,7 +3132,7 @@ function renderTool(tool: Tool, image: Image): string {
   return lines.join("\n") + "\n";
 }
 
-// -------------------------------------- the programs the bake puts on the machine
+// -------------------------------------- the program the bake puts on the machine
 
 /** Run at every start of a Windows machine, by the task the `openssh` tool registers. */
 const fetchSshKeysProgram = [
@@ -3158,74 +3151,6 @@ const fetchSshKeysProgram = [
   '  icacls $keysPath /inheritance:r /grant "SYSTEM:(F)" /grant "Administrators:(R)" | Out-Null',
   "}",
 ].join("\n");
-
-/**
- * Run by the bake, and at every start of a Windows machine by the task the `windows-system` tool registers.
- * It exits with 1 unless all of it holds when it ends, which fails a bake. Windows PowerShell 5.1 runs it.
- */
-const disableServicesProgram = String.raw`
-# Installed by the windows-system tool. The bake runs it, and so does every start of the machine: Windows sets
-# some of these services back in a machine it makes from the image, and the Edge updater's tasks run it
-# whatever its services are set to. Each run adds a line to disable-services.log beside this file.
-$ErrorActionPreference = "Stop"
-$clock = [Diagnostics.Stopwatch]::StartNew()
-$names = ${pins.windowsSystem.disabledServices.map(name => `"${name}"`).join(", ")}
-# A Windows edition that lacks one of them has nothing to disable.
-$services = { @(Get-Service $names -ErrorAction SilentlyContinue) }
-# The scheduler is asked directly. The ScheduledTasks cmdlets go through WMI, which a machine's first start
-# keeps waiting for a minute. 1: hidden tasks too.
-$scheduler = New-Object -ComObject Schedule.Service
-$scheduler.Connect()
-$tasks = { @($scheduler.GetFolder("\").GetTasks(1) | Where-Object Name -like "MicrosoftEdgeUpdateTask*") }
-$taskStates = "Unknown", "Disabled", "Queued", "Ready", "Running"
-$state = {
-  @(& $services | ForEach-Object { "$($_.Name) $($_.Status)/$($_.StartType)" }) +
-  @(& $tasks | ForEach-Object { "$($_.Name) $($taskStates[$_.State])" })
-}
-$found = & $state
-$changed = @()
-$refused = @()
-# A change that Windows refuses does not keep the others from being made.
-function Change([string] $what, [scriptblock] $change) {
-  try { & $change; $script:changed += $what } catch { $script:refused += "$what ($($_.Exception.Message))" }
-}
-foreach ($service in & $services | Where-Object StartType -ne "Disabled") {
-  Change "disabled $($service.Name)" { Set-Service -Name $service.Name -StartupType Disabled }
-}
-foreach ($task in & $tasks | Where-Object Enabled) {
-  Change "disabled $($task.Name)" { $task.Enabled = $false }
-}
-foreach ($task in & $tasks | Where-Object { $taskStates[$_.State] -eq "Running" }) {
-  Change "stopped $($task.Name)" { $task.Stop(0) }
-}
-foreach ($process in Get-Process MicrosoftEdgeUpdate -ErrorAction SilentlyContinue) {
-  Change "ended MicrosoftEdgeUpdate.exe ($($process.Id))" { $process | Stop-Process -Force }
-}
-# A service that is still starting refuses to stop. Each is asked until it has stopped, for 30 seconds at most.
-$asked = @()
-$why = @{}
-$until = (Get-Date).AddSeconds(30)
-while ($true) {
-  $running = @(& $services | Where-Object Status -ne "Stopped")
-  if (-not $running -or (Get-Date) -ge $until) { break }
-  foreach ($service in $running | Where-Object Status -ne "StopPending") {
-    try {
-      Stop-Service -Name $service.Name -Force -NoWait
-      if ($asked -notcontains $service.Name) { $asked += $service.Name; $changed += "stopped $($service.Name)" }
-    } catch { $why[$service.Name] = $_.Exception.Message }
-  }
-  Start-Sleep -Milliseconds 500
-}
-foreach ($service in $running) { $refused += "stopped $($service.Name) ($($why[$service.Name]))" }
-$now = & $state
-$holds = -not ($now | Where-Object { $_ -notmatch " (Stopped/)?Disabled$" })
-$line = "$((Get-Date).ToUniversalTime().ToString('s'))Z found: $($found -join ', '); changed: $($changed -join ', '); " +
-  "refused: $($refused -join ', '); now: $($now -join ', '); holds: $holds; " +
-  "$($clock.ElapsedMilliseconds) ms, $([int] (Get-Process -Id $PID).TotalProcessorTime.TotalMilliseconds) ms of CPU"
-Add-Content -LiteralPath (Join-Path $PSScriptRoot "disable-services.log") -Value $line
-$line
-if (-not $holds) { exit 1 }
-`.trimStart();
 
 // --------------------------------------------------------------------- Packer
 
@@ -3445,7 +3370,6 @@ function bakeFiles(image: Image): Map<string, string | Uint8Array> {
     contents.set("xmac.mjs", readFileSync(join(repoRoot, files["xmac.mjs"])));
   }
   if (image.os === "windows") {
-    contents.set("disable-services.ps1", disableServicesProgram);
     contents.set("fetch-ssh-keys.ps1", fetchSshKeysProgram + "\n");
     contents.set("image.pkr.hcl", renderPackerTemplate(image));
   }

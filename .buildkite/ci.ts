@@ -855,14 +855,16 @@ interface TestOptions {
 const machineSample = {
   buildId: "01a22e8e-3345-42da-9308-32cb73df5a4d",
   tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "aot/parallel/strings/", "js/bun/util/which.test.ts"],
-  shards: { aarch64: 8, x64: 2 },
+  shards: { aarch64: 6, x64: 2 },
   /** The jobs of a wave start when those of the wave before have ended. */
-  waves: { aarch64: 2, x64: 1 },
+  waves: { aarch64: 5, x64: 1 },
   /** The images of main, which the machines of half of the jobs are made from. The other half has this branch's. */
   mainImages: { aarch64: "windows-aarch64-987cea1d6e58c359", x64: "windows-x64-f99df73bda9d92ea" },
+  /** The images that run the program at every start, baked by an earlier commit of this branch. */
+  newImages: { aarch64: "windows-aarch64-d48a665bdca830db", x64: "windows-x64-b3272b7361186f6e" },
   /** What a job runs in place of the tests: the state of the machine, then five minutes of what a page of code costs. */
   watch:
-    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 900 -Arms (Get-Command node).Source (Get-Command bun).Source"',
+    'pwsh -NoProfile -Command "& .\\scripts\\windows-machine-state.ps1 -Watch 300 -Arms (Get-Command node).Source (Get-Command bun).Source"',
 };
 
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {
@@ -1839,16 +1841,24 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
       steps.push(
         ...relevantTestPlatforms.map(target => {
           const step = getTestBunStep(target, options, { testFiles, buildId });
+          // This branch's spec generates a control image for aarch64: main's image under a name that no machine
+          // was made ahead for. So its machines are first-boot machines, like those of the new image.
+          const kinds = target.arch === "aarch64" ? (["new", "control", "main"] as const) : (["new", "main"] as const);
           const waves = Array.from({ length: machineSample.waves[target.arch] }, (_, wave) =>
-            (["new", "main"] as const).map(image => ({
+            kinds.map(image => ({
               ...step,
               key: `${step.key}-${image}-wave-${wave}`,
               label: `${step.label} (${image} image, wave ${wave})`,
               command: machineSample.watch,
-              ...(image === "main"
-                ? { agents: { ...step.agents, "image-name": machineSample.mainImages[target.arch] } as Ec2Agent }
-                : {}),
-              depends_on: wave ? [`${step.key}-new-wave-${wave - 1}`, `${step.key}-main-wave-${wave - 1}`] : [],
+              ...(image === "control" || (image === "main" && target.arch !== "aarch64")
+                ? {}
+                : {
+                    agents: {
+                      ...step.agents,
+                      "image-name": (image === "new" ? machineSample.newImages : machineSample.mainImages)[target.arch],
+                    } as Ec2Agent,
+                  }),
+              depends_on: wave ? kinds.map(kind => `${step.key}-${kind}-wave-${wave - 1}`) : [],
               allow_dependency_failure: true,
             })),
           ).flat();

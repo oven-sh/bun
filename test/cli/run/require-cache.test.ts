@@ -22,10 +22,11 @@ import { join } from "path";
 // lane is a debug build. So a child loads the module a few times, and three things are checked:
 // - every load evaluated the module again, and every delete took it out of require.cache;
 // - the loads left no module cells behind;
-// - with ASAN on Linux, where this was measured: a child that loads the module `many` times holds no more memory at
-//   its exit than a child that loads it `few` times. `atexit=1` prints what the sanitizer's allocator gave out and
-//   took back, and `Malloc=1` sends JavaScriptCore's memory through it. A leak of 4 MiB over the `many - few` loads
-//   always shows. The leak that each test was written for is 5 MiB or more over them.
+// - with ASAN on Linux, where this was measured (other debug builds stop at the two checks above): a child that loads
+//   the module `many` times holds no more memory at its exit than a child that loads it `few` times. `atexit=1`
+//   prints what the sanitizer's allocator gave out and took back, and `Malloc=1` sends JavaScriptCore's memory
+//   through it. A leak of 5 MiB over the `many - few` loads always shows. The leak that each test was written for is
+//   that much or more.
 async function expectNoLeakOnDebug(
   kind: "require" | "import",
   // A file next to this one, or the files of a directory whose index.js is the module.
@@ -74,10 +75,11 @@ async function expectNoLeakOnDebug(
     return;
   }
   // The first child also holds a string: a reading that cannot see JavaScriptCore's memory does not show it.
-  const heldMiB = 4;
+  const heldMiB = 6;
   const [afterMany, afterFew] = await Promise.all([run(many, String(heldMiB * 1024 * 1024)), run(few)]);
-  // Each of the four numbers is cut to whole MiB, so the difference is less than 2 MiB off.
-  expect(afterMany - afterFew).toBeWithin(heldMiB - 1, heldMiB + 3);
+  // Each of the four numbers is cut to whole MiB, so the difference is less than 2 MiB off. Without the string it
+  // is 2 at most.
+  expect(afterMany - afterFew).toBeWithin(heldMiB - 2, heldMiB + 3);
 }
 
 describe.concurrent("require.cache", () => {

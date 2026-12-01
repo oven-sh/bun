@@ -295,7 +295,9 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
 
     pub(super) fn note_file_required_by_unknown_name(&self, requirer: &[u8], file: CodeFile<'r>) {
         let mut files = self.files_required_by_unknown_names.lock();
-        files.entry(requirer.to_vec()).or_default().push(file);
+        let files = files.entry(requirer.to_vec()).or_default();
+        let place = files.partition_point(|it| it.path < file.path);
+        files.insert(place, file);
     }
 
     pub(super) fn files_required_by_unknown_names_in(&self, requirer: &[u8]) -> Vec<CodeFile<'r>> {

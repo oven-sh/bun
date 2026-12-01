@@ -389,7 +389,11 @@ These work in `bun run` and `bun test`.
 
 `bun build` resolves an import path with a query string to the file without the query, unless a file has the whole name. There, `?raw` and `?url` are `with { type: "text" }` and `with { type: "file" }`: `?url` gives the path of the file's copy in the output directory. `?worker`, `?sharedworker`, `?init` and `?inline` are build errors, because `bun build` doesn't bundle them yet. With any other query, such as `./counter.ts?v=2`, the file is bundled once more as a separate module, the same as when `bun run` loads it.
 
-The development server (`bun ./index.html`, and an HTML import in `Bun.serve()` with `development: true`) doesn't resolve import paths that have a query string.
+That is for an `import` or `require()` in a script. In a stylesheet and in an HTML tag, a query or a `#fragment` is a part of a URL: `@import "./a.css?v=1"` and `url("./icon.svg?raw")` name the files `a.css` and `icon.svg` and nothing more. `<script src="./app.ts?v=2">` is a module of its own and runs as a script, whatever the query is.
+
+An `onLoad` plugin of `bun build` gets the path of the file without the query, in its `filter` and in `args.path`. A runtime plugin gets the path with the query. To handle a query of your own in a build, match it in `onResolve` and return a `namespace`.
+
+The hot-reloading development server doesn't resolve import paths that have a query string: that is `bun ./index.html`, and an HTML import in `Bun.serve()` in development (the default unless `NODE_ENV` is `production`). Neither does `bun build --app`. Use `with { type: "text" }` or `with { type: "file" }` there. `Bun.serve()` with `development: false` or `development: { hmr: false }` builds its HTML imports as `bun build` does.
 
 ---
 

@@ -1021,6 +1021,56 @@ describe("html route whose file a plugin resolves to a different file", () => {
   });
 });
 
+// A route that the dev server does not build is a plain bundle, where an import path can have a query.
+// The dev server has one module for each file, and leaves such an import unresolved.
+test.concurrent("an html route whose script imports paths with a query", async () => {
+  using dir = tempDir("bun-serve-html-import-query", {
+    "index.html": `<!DOCTYPE html><html><head><title>t</title></head><body><script type="module" src="./app.ts"></script></body></html>`,
+    "app.ts": `
+      import text from "./note.txt?raw";
+      import url from "./note.txt?url";
+      import { count } from "./counter.ts";
+      import { count as again } from "./counter.ts?v=1";
+      console.log(text, "asset at", url, count, again);
+    `,
+    "note.txt": "the text of the note",
+    "counter.ts": `(globalThis.counters ??= []).push("a counter module");\nexport const count = globalThis.counters.length;`,
+    "serve.ts": /*ts*/ `
+      import page from "./index.html";
+
+      async function serve(development) {
+        using server = Bun.serve({ port: 0, development, routes: { "/": page } });
+        const response = await fetch(server.url);
+        const html = await response.text();
+        if (response.status !== 200) return { status: response.status };
+        const script = await (await fetch(new URL(html.match(/src="([^"]+\.js)"/)[1], server.url))).text();
+        const asset = await fetch(new URL(script.match(/"([^"]+\.txt)"/)[1], server.url));
+        return {
+          status: response.status,
+          hasText: script.includes("the text of the note"),
+          counters: script.split("a counter module").length - 1,
+          asset: [asset.status, await asset.text()],
+        };
+      }
+
+      console.log(
+        JSON.stringify({
+          devServer: await serve(true),
+          devWithoutHmr: await serve({ hmr: false }),
+          production: await serve(false),
+        }),
+      );
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  const built = { status: 200, hasText: true, counters: 2, asset: [200, "the text of the note"] };
+  expect({ stdout, exitCode }, stderr).toEqual({
+    stdout: JSON.stringify({ devServer: { status: 500 }, devWithoutHmr: built, production: built }),
+    exitCode: 0,
+  });
+  expect(stderr).toContain('Could not resolve: "./note.txt?raw"');
+});
+
 // server.reload() hands the dev server a new route object for the same html
 // file. The dev server used to give it a second route bundle and deliver the
 // bundled html there, so a request that was deferred on the original bundle

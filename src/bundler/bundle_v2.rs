@@ -5660,18 +5660,25 @@ pub mod bv2_impl {
             import_record: &ImportRecord<'a>,
         ) -> Option<(&'a [u8], &'a [u8])> {
             let specifier = import_record.path.text;
-            // The dev server's graph has one module for each path.
+            // The dev server keys a module by its path alone, and bundles a changed file again under the loader of its extension. A framework's production build is the same app.
             if self.dev_server.is_some()
+                || self.framework.is_some()
                 || specifier.starts_with(b"data:")
-                // `import_record_module_key` reads the query from `original_path`.
-                || import_record.original_path != specifier
             {
                 return None;
             }
-            super::query_of_specifier(specifier)
+            if import_record.kind.is_from_css() {
+                // As the resolver does for a file on disk: a URL's query and fragment name no other module.
+                let at = strings::index_of_any(specifier, b"?#").filter(|&at| at > 0)?;
+                return Some((&specifier[..at], b""));
+            }
+            let (without_query, query) = super::query_of_specifier(specifier)?;
+            // `import_record_module_key` reads the query from `original_path`.
+            (super::query_of_specifier(import_record.original_path)?.1 == query)
+                .then_some((without_query, query))
         }
 
-        /// Gives the record the loader that `?raw` or `?url` names, and empties `query`: it is then no part of the module's key. `false` for a suffix that has no module in a bundle.
+        /// For an import of a script. Gives the record the loader that `?raw` or `?url` names, and empties `query`: it is then no part of the module's key. `false` for a suffix that has no module in a bundle.
         #[cold]
         fn apply_import_suffix(
             &mut self,
@@ -5935,9 +5942,10 @@ pub mod bv2_impl {
                 };
 
                 let mut had_busted_dir_cache = false;
-                // What resolves: the specifier, or the part before `query` when the whole specifier names nothing.
+                // What resolves: the specifier, or when the whole specifier names nothing, the part before its query (`is_cut`).
                 let mut specifier: &'a [u8] = import_record.path.text;
                 let mut query: &'a [u8] = b"";
+                let mut is_cut = false;
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // Check the FileMap first for in-memory files
                     if let Some(file_map) = self.file_map
@@ -5952,6 +5960,7 @@ pub mod bv2_impl {
                                 .loader(&self.transpiler_for_target(target).options.loaders)
                                 .unwrap_or(Loader::File);
                             if !query.is_empty()
+                                && loader.is_javascript_like()
                                 && !self.apply_import_suffix(
                                     import_record,
                                     &mut query,
@@ -6088,6 +6097,14 @@ pub mod bv2_impl {
 
                             // Only perform directory busting when hot-reloading is enabled
                             if err == _resolver::Error::ModuleNotFound {
+                                if !is_cut
+                                    && let Some(without_query) =
+                                        self.specifier_without_query(import_record)
+                                {
+                                    (specifier, query) = without_query;
+                                    is_cut = true;
+                                    continue 'inner;
+                                }
                                 if self.bun_watcher.is_some() {
                                     if !had_busted_dir_cache {
                                         bun_core::scoped_log!(
@@ -6102,11 +6119,13 @@ pub mod bv2_impl {
                                             .resolver
                                             .bust_dir_cache_from_specifier(
                                                 source.path.text,
-                                                specifier,
+                                                import_record.path.text,
                                                 import_record.kind,
                                             )
                                         {
                                             had_busted_dir_cache = true;
+                                            (specifier, query, is_cut) =
+                                                (import_record.path.text, b"", false);
                                             continue 'inner;
                                         }
                                     }
@@ -6123,14 +6142,6 @@ pub mod bv2_impl {
                                         )
                                         .expect("oom");
                                     }
-                                }
-                                if query.is_empty()
-                                    && let Some(without_query) =
-                                        self.specifier_without_query(import_record)
-                                {
-                                    (specifier, query) = without_query;
-                                    had_busted_dir_cache = false;
-                                    continue 'inner;
                                 }
                             }
 
@@ -6371,6 +6382,7 @@ pub mod bv2_impl {
                     .loader(&self.transpiler_for_target(target).options.loaders)
                     .unwrap_or(Loader::File);
                 if !query.is_empty()
+                    && loader.is_javascript_like()
                     && !self.apply_import_suffix(
                         import_record,
                         &mut query,
@@ -6550,6 +6562,9 @@ pub mod bv2_impl {
                     self.graph.has_any_key_loaders =
                         self.graph.has_any_key_loaders || key.loader.is_some();
                     if !key.query.is_empty() {
+                        debug_assert!(self.graph.module_queries.last().is_none_or(
+                            |&(last, _)| (last as usize) < self.graph.input_files.len()
+                        ));
                         self.graph.module_queries.push((
                             self.graph.input_files.len() as IndexInt,
                             self.graph.heap.alloc_slice_copy(key.query),

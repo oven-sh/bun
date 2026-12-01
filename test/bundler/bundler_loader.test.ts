@@ -543,23 +543,25 @@ describe("bundler", async () => {
     run: { stdout: "1 1 1 false false" },
   });
 
-  // Two modules of one copied file give one asset.
+  // Two modules of one copied file give one asset, and each exports a path that names it.
   itBundled("bun/import-query-on-a-copied-file", {
     target: "bun",
     outdir: "/out",
     files: {
       "/entry.js": /* js */ `
+        import { readFileSync } from "node:fs";
+        import { join } from "node:path";
         import one from "./logo.png?v=1";
         import two from "./logo.png?v=2";
         import plain from "./logo.png";
-        console.log(one === two, one === plain);
+        console.log([one, two, plain].map(path => readFileSync(join(import.meta.dirname, path.split("?")[0]), "utf8")).join());
       `,
       "/logo.png": "PNG",
     },
     onAfterBundle(api) {
       expect(readdirSync(api.outdir).filter(name => name.endsWith(".png"))).toHaveLength(1);
     },
-    run: { stdout: "true true" },
+    run: { stdout: "PNG,PNG,PNG" },
   });
 
   // An external pattern sees the specifier as written, and the output keeps it.

@@ -1268,3 +1268,45 @@ test.skipIf(!isLinux || !cc)("bun build works without getrandom() and /dev/urand
     exitCode: 0,
   });
 });
+
+// Each import with a query resolves twice: as written, then without the query. A change of the file reaches both of its modules.
+test.skipIf(isWindows)("--watch rebuilds the modules of imports with a query", async () => {
+  using dir = tempDir("build-watch-import-query", {
+    "entry.ts": `
+      import { x } from "./x.js";
+      import { x as again } from "./x.js?v=1";
+      import text from "./s.txt?raw";
+      console.log(x, again, text);
+    `,
+    "x.js": `export const x = "first x";`,
+    "s.txt": `first text`,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "--watch", "./entry.ts", "--outdir=dist"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const lines = forEachLine(proc.stdout);
+  async function built() {
+    while (true) {
+      const { value, done } = await lines.next();
+      if (done) throw new Error("bun build --watch ended");
+      if (value.includes("Bundled")) return Bun.file(path.join(String(dir), "dist", "entry.js")).text();
+    }
+  }
+  const count = (text: string, part: string) => text.split(part).length - 1;
+
+  const first = await built();
+  expect([count(first, "first x"), count(first, "first text")]).toEqual([2, 1]);
+
+  await Bun.write(path.join(String(dir), "s.txt"), "second text");
+  const second = await built();
+  expect([count(second, "first x"), count(second, "second text")]).toEqual([2, 1]);
+
+  await Bun.write(path.join(String(dir), "x.js"), `export const x = "second x";`);
+  const third = await built();
+  expect([count(third, "second x"), count(third, "second text")]).toEqual([2, 1]);
+});

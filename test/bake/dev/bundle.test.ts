@@ -103,8 +103,8 @@ devTest("importing a file before it is created", {
     await c.expectMessage("value: 456");
   },
 });
-// The dev server's graph has one module for each file. A query would need a second one, so the
-// import stays unresolved there, and `bun build` is where it resolves.
+// The dev server keys a module by its path alone, and bundles a changed file again under the loader of its extension.
+// So an import with a query stays unresolved there: `with { type: "text" }` is the form that works in both.
 devTest("an import with a query is unresolved in the dev server", {
   files: {
     "index.html": emptyHtmlFile({

@@ -436,6 +436,38 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  // The dev server leaves an import with a query unresolved, and the production build of the same app agrees with it.
+  // The copies of a "use client" module in the other graphs would need the query too.
+  test('a "use client" module imported under a query is unresolved, as in the dev server', async () => {
+    const framework = {
+      ...minimalFramework,
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+    };
+    using dir = tempDir("bake-production-use-client-query", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify(framework)} } };`,
+      "routes/index.ts": `
+import { Button } from "../components/Button.ts";
+import { Button as Again } from "../components/Button.ts?v=1";
+export default function () {
+  return new Response("Hello, " + typeof Button + typeof Again);
+}
+`,
+      "components/Button.ts": `"use client";\nexport function Button() {}\n`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts", "--outdir", "./dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain('error: Could not resolve: "../components/Button.ts?v=1"');
+    expect(stderr).not.toContain("An internal error occurred");
+    expect(exitCode).toBe(1);
+  });
+
   test('a framework entry point that a "browser" map disables is reported', async () => {
     using dir = tempDir("bake-production-disabled-entry", {
       "package.json": JSON.stringify({ name: "app", browser: { "./client.ts": false } }),

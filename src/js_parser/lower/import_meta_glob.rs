@@ -241,11 +241,11 @@ fn specifier_from(from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
     Some(path.check_len().ok()?.to_vec())
 }
 
-fn is_not_an_import_path(path: &[u8], relative: &[u8], is_bundling: bool) -> bool {
+fn is_not_an_import_path(path: &[u8], relative: &[u8], resolves_as_written: bool) -> bool {
     !strings::is_valid_utf8(path)
         || (!cfg!(windows) && strings::contains_char(relative, b'\\'))
-        // The runtime parses everything after `?` as a query.
-        || (!is_bundling && strings::contains_char(path, b'?'))
+        // The runtime parses everything after `?` as a query. So does the bundler, for a path that has a query after its name.
+        || (!resolves_as_written && strings::contains_char(path, b'?'))
 }
 
 #[derive(Clone, Copy)]
@@ -665,7 +665,7 @@ impl<'a> Arguments<'a, '_> {
                 );
             };
             let relative = importer_dir.map_or(&key, |_| &import_path);
-            if is_not_an_import_path(&import_path, relative, is_bundling) {
+            if is_not_an_import_path(&import_path, relative, is_bundling && query.is_empty()) {
                 self.warn(
                     path_loc,
                     format_args!(

@@ -383,6 +383,47 @@ describe("bundler files option", () => {
     expect(exitCode).toBe(0);
   });
 
+  // A URL in a stylesheet or in a tag names one file whatever its query or fragment is. On disk the resolver cuts them off.
+  test("a stylesheet and a page build the same from memory as from disk", async () => {
+    const sources = {
+      "page.html": `<!DOCTYPE html><html><head><link rel="stylesheet" href="./entry.css?v=3"></head><body><img src="./big.svg?raw"><img src="./big.svg?v=2#frag"></body></html>`,
+      "entry.css": `@import "./b.css?v=1";\n@import "./b.css?v=2";\n.a { background: url("./x.svg#icon"); }\n.b { background: url("./x.svg?inline"); }\n.c { background: url("./x.svg?raw"); }\n.d { background: url("./big.svg?v=9#f"); }`,
+      "b.css": `.imported { color: red; }`,
+      "x.svg": `<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`,
+      // Too large for a data: URL.
+      "big.svg": `<svg xmlns="http://www.w3.org/2000/svg">${"<rect width='1' height='1'/>".repeat(6000)}</svg>`,
+    };
+    using dir = tempDir(
+      "bundler-files-css-suffix",
+      Object.fromEntries(Object.entries(sources).map(([name, text]) => ["disk/" + name, text])),
+    );
+
+    async function build(folder: string, files?: Record<string, string>) {
+      const result = await Bun.build({ entrypoints: [join(String(dir), folder, "page.html")], files, minify: true });
+      const byExtension = async (extension: string) =>
+        Promise.all(result.outputs.filter(output => output.path.endsWith(extension)).map(output => output.text()));
+      const [[css], [html], assets] = await Promise.all([
+        byExtension(".css"),
+        byExtension(".html"),
+        byExtension(".svg"),
+      ]);
+      return { css, images: [...html.matchAll(/<img src="[^"]*?([^"/]+)">/g)].map(tag => tag[1]), assets };
+    }
+
+    const fromDisk = await build("disk");
+    const fromMemory = await build(
+      "memory",
+      Object.fromEntries(Object.entries(sources).map(([name, text]) => [join(String(dir), "memory", name), text])),
+    );
+    expect(fromMemory).toEqual(fromDisk);
+    expect(fromMemory.assets).toEqual([sources["big.svg"]]);
+    const asset = fromMemory.images[0];
+    expect(fromMemory.images).toEqual([asset, asset]);
+    expect(fromMemory.css.replaceAll(/url\(data:image\/svg\+xml;[^)]+\)/g, "url(inlined)")).toBe(
+      `.imported{color:red}.a{background:url(inlined)}.b{background:url(inlined)}.c{background:url(inlined)}.d{background:url("./${asset}?v=9#f")}\n`,
+    );
+  });
+
   test("in-memory file overrides real file on disk", async () => {
     // Create a temp directory with a real file
     using dir = tempDir("bundler-files-override", {

@@ -65,7 +65,7 @@ a relative text as ?raw words
 an import of code module
 `;
 
-describe("a name under a query of which the build makes no second module", () => {
+describe("a name under a query that a build with --aot refuses", () => {
   test.concurrent(
     "stops the build of an executable",
     async () => {

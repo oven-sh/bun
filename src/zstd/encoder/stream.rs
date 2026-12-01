@@ -432,11 +432,10 @@ impl Encoder {
         match self.try_step(&mut left, out, directive) {
             Ok(status) => {
                 let read = input.split_at(input.len() - left.len()).0;
-                let so_far = match directive {
-                    _ if status != Status::Complete => Written::Part,
-                    EndDirective::Continue => Written::Part,
-                    EndDirective::Flush => Written::Flushed,
-                    EndDirective::End => Written::Whole,
+                let so_far = match (directive, status) {
+                    _ if self.frame.is_none() => Written::Whole,
+                    (EndDirective::Flush, Status::Complete) => Written::Flushed,
+                    _ => Written::Part,
                 };
                 let written = out.last_written(out.written() - written_before);
                 self.round_trip.check(read, written, so_far);

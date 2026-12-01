@@ -76,7 +76,7 @@ std::thread_local! {
     static SPARE: Cell<Option<(Box<Tables>, Vec<Coded>)>> = const { Cell::new(None) };
 }
 
-/// What this thread keeps for the next stream, up to 225 KiB with that of `bun_deflate`.
+/// What this thread keeps for the next stream, and what `bun_deflate` keeps.
 pub fn free_spare_memory() {
     _ = SPARE.try_with(Cell::take);
     bun_deflate::free_spare_memory();

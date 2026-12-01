@@ -319,6 +319,7 @@ impl Deflater {
         out.with_unfilled_buf(|out| {
             let status = self.step(input, out.unfilled(), flush);
             let so_far = match status {
+                Err(Error::Alloc(_)) => Written::Nothing,
                 Ok(Status::StreamEnd) => Written::Whole,
                 Ok(Status::NeedsInput) if flush >= Flush::Partial => Written::Flushed,
                 _ => Written::Part,
@@ -673,6 +674,7 @@ pub(crate) fn round_trip(container: Container, window_bits: u8, dictionary: &[u8
             Container::Gzip => inflate::Container::Gzip,
         };
         let mut inflater = Inflater::with_window_bits(container, window_bits).ok()?;
+        inflater.keep_to_window();
         if container == inflate::Container::Raw {
             inflater.set_dictionary(dictionary).ok()?;
         }

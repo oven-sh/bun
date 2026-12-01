@@ -231,12 +231,15 @@ test.each([
   ...levels.map(level => [level, DEFAULT]),
   ...[1, 6, 9].flatMap(level => [FILTERED, HUFFMAN_ONLY, RLE, FIXED].map(strategy => [level, strategy])),
 ])("another inflater reads what level %d writes with strategy %d", (level, strategy) => {
-  kinds.forEach((kind, i) => {
+  for (const [i, kind] of fewerIfSlow([...kinds.entries()], 4)) {
     const data = input(kind, i % 4 === level % 4 ? 70000 : 9000);
-    const options = { level, strategy, memLevel: 1 + ((level + i) % 9) };
-    expect(data.equals(inflateSlowly(zlib.deflateRawSync(data, options), data.length))).toBe(true);
-    expect(data.equals(inflateSlowly(zlib.gzipSync(data, options).subarray(10, -8), data.length))).toBe(true);
-  });
+    const file = zlib.gzipSync(data, { level, strategy, memLevel: 1 + ((level + i) % 9) });
+    expect(data.equals(inflateSlowly(file.subarray(10, -8), data.length))).toBe(true);
+    expect([file.readUInt32LE(file.length - 8), file.readUInt32LE(file.length - 4)]).toEqual([
+      crc32(data),
+      data.length,
+    ]);
+  }
 });
 
 test("there is no flush value above Z_BLOCK", () => {

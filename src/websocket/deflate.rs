@@ -58,13 +58,13 @@ pub fn deflate_message(
     Ok(())
 }
 
-/// Appends to `out`.
+/// Appends to `out`. Whether the stream has ended (RFC 7692 §7.2.3.4), so that the next message needs a reset.
 pub fn inflate_message(
     inflater: &mut Inflater,
     mut payload: &[u8],
     out: &mut Vec<u8>,
     max_len: usize,
-) -> Result<(), InflateError> {
+) -> Result<bool, InflateError> {
     let too_long = out.len().saturating_add(max_len).saturating_add(1);
     let mut status = inflater.inflate_to_vec(&mut payload, out, too_long - out.len());
     if status == Ok(inflate::Status::NeedsInput) && out.len() < too_long {
@@ -72,12 +72,8 @@ pub fn inflate_message(
     }
     match status {
         _ if out.len() == too_long => Err(InflateError::TooLarge),
-        Ok(inflate::Status::NeedsInput) => Ok(()),
-        // RFC 7692 §7.2.3.4: a message may end with a final block. The next one starts another stream.
-        Ok(inflate::Status::StreamEnd) => {
-            inflater.reset_and_wait();
-            Ok(())
-        }
+        Ok(inflate::Status::NeedsInput) => Ok(false),
+        Ok(inflate::Status::StreamEnd) => Ok(true),
         Err(bun_zlib::Error::Alloc(_)) => Err(InflateError::OutOfMemory),
         _ => Err(InflateError::Corrupt),
     }
@@ -177,15 +173,16 @@ impl Decompressor {
         const USUAL_LEN: usize = 16 * 1024;
         let inflater = &mut *self.inflater;
         out.clear();
-        if !self.no_context_takeover {
-            // After an error the connection reads no more.
-            return inflate_message(inflater, payload, out, max_len)
-                .inspect_err(|_| inflater.reset_and_wait());
+        if self.no_context_takeover {
+            out.try_reserve(USUAL_LEN)
+                .map_err(|_| InflateError::OutOfMemory)?;
         }
-        out.try_reserve(USUAL_LEN)
-            .map_err(|_| InflateError::OutOfMemory)?;
         let result = inflate_message(inflater, payload, out, max_len);
-        inflater.reset();
-        result
+        if self.no_context_takeover {
+            inflater.reset();
+        } else if result != Ok(false) {
+            inflater.reset_and_wait();
+        }
+        result.map(drop)
     }
 }

@@ -698,8 +698,7 @@ describe("zlib: Highway runtime dispatch", () => {
 });
 
 describe("DEFLATE: Highway runtime dispatch", () => {
-  // src/jsc/bindings/highway_checksums.cpp has code for each width of vector, and for what does not fill one. Parts of
-  // src/deflate/{decompressor,block}.rs are compiled with BMI2 and without.
+  // src/jsc/bindings/highway_checksums.cpp has code for each width of vector, and for what does not fill one.
   const library = "libdeflate";
   const bytes = Buffer.alloc(140_000);
   for (let i = 0, state = 1; i < bytes.length; i++) {

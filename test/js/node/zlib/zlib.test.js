@@ -2010,9 +2010,18 @@ it.concurrent.skipIf(isWindows || !(isASAN || isDebug)).each([
     const [input, output] = [0, 1].map(() => Bun.mmap("bytes.bin", { shared: true }));
     require("node:zlib").${create}()._handle.writeSync(${flush}, input, 0, 1000, output, 0, 4096);`;
   await using proc = Bun.spawn({
-    cmd: ["/bin/sh", "-c", `ulimit -c 0 && exec "$@"`, "--", bunExe(), "-e", script],
+    cmd: [
+      "/bin/sh",
+      "-c",
+      `ulimit -c 0 && exec "$@"`,
+      "--",
+      bunExe(),
+      "-e",
+      script,
+      "--debug-crash-handler-use-trace-string",
+    ],
     cwd: String(dir),
-    env: { ...bunEnv, BUN_CRASH_REPORT_URL: "", BUN_ENABLE_CRASH_REPORTING: "0" },
+    env: { ...bunEnv, BUN_INTERNAL_CHECK_COMPRESSION: "1", BUN_CRASH_REPORT_URL: "", BUN_ENABLE_CRASH_REPORTING: "0" },
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);

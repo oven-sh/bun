@@ -1,6 +1,6 @@
 import { Socket } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, gcTick, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, gcTick, isASAN, isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
 import { truncateSync } from "node:fs";
 import { createServer } from "node:http";
@@ -819,6 +819,23 @@ describe("fetch() decodes multi-member Content-Encoding: gzip", () => {
     } finally {
       server.close();
     }
+  });
+
+  // ASAN builds do not allocate with mimalloc.
+  it.skipIf(isASAN)("does not keep the memory that stray bytes in the place of ISIZE ask for", async () => {
+    const script = /* js */ `
+      const { heapStats } = require("bun:jsc");
+      const plain = require("node:crypto").randomBytes(3000);
+      const body = Buffer.concat([Bun.gzipSync(plain), Buffer.from([0, 0, 0, 0, 1])]);
+      using server = Bun.serve({ port: 0, fetch: () => new Response(body, { headers: { "Content-Encoding": "gzip" } }) });
+      const [kept, before] = [[], heapStats().mimalloc.allocated.current];
+      for (let i = 0; i < 20; i++) kept.push(await (await fetch(server.url)).bytes());
+      console.log(kept.every(it => plain.equals(it)), heapStats().mimalloc.allocated.current - before < 16 << 20);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("true true\n");
+    expect(exitCode).toBe(0);
   });
 
   // What is reserved on the word of the last member's ISIZE is too little for all members.

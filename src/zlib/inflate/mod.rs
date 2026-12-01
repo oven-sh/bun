@@ -243,6 +243,11 @@ impl Inflater {
         self.verifies_adler32 = false;
     }
 
+    /// As a zlib stream does, however much room a call has. Until `reset()`.
+    pub(crate) fn keep_to_window(&mut self) {
+        self.max_distance = self.window_size();
+    }
+
     /// Input that ends where the length of a stored block would start ends the stream (RFC 7692 7.2.1).
     pub fn end_with_flush(&mut self) {
         self.ends_with_flush = true;

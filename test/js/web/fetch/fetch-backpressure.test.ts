@@ -997,6 +997,16 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       expect(exitCode).toBe(0);
     });
 
+    test("a shorter one comes in one chunk", async () => {
+      const short = raw.subarray(0, 400 * 1024);
+      using server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(gzipSync(short), { headers: { "Content-Encoding": "gzip" } }),
+      });
+      const chunks = await Array.fromAsync((await fetch(server.url)).body!);
+      expect(chunks.map(md5)).toEqual([md5(short)]);
+    });
+
     describe.each(["content-length", "chunked"] as Framing[])("%s", framing => {
       test.each(consumers)("%s takes a body that came with the head", async (_, consume) => {
         await using server = await serveWhole(framing, "with the head");

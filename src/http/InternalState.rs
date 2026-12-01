@@ -13,7 +13,7 @@ bun_core::define_scoped_log!(log, HTTPInternalState, hidden);
 
 /// Bounds the allocation that an untrusted gzip trailer can ask for.
 pub(crate) const EXACT_SIZE_INFLATE_MAX: usize = 32 * 1024 * 1024;
-/// So much of a body that arrived whole is inflated in one pass, however it is read.
+/// A gzip body that arrived whole and is shorter is inflated in one pass, however it is read.
 pub(crate) const WHOLE_INFLATE_BUDGET: usize = 512 * 1024;
 
 /// ISIZE, the last 4 bytes of a gzip stream: the decoded size of its last member, modulo 4 GB.
@@ -226,7 +226,7 @@ impl<'a> InternalState<'a> {
         self.flags.decompress_output_pending
     }
 
-    pub(crate) fn has_whole_body_to_inflate(&self) -> bool {
+    fn has_whole_body_to_inflate(&self) -> bool {
         matches!(self.encoding, Encoding::Gzip | Encoding::Deflate)
             && matches!(self.decompressor, Decompressor::None)
             && self.is_done()
@@ -238,12 +238,10 @@ impl<'a> InternalState<'a> {
         gzip_trailer_size(body).filter(|&len| is_whole && len < EXACT_SIZE_INFLATE_MAX)
     }
 
-    /// A complete gzip body that is too long for a reader's budget, but not for one pass.
-    pub(crate) fn wants_exact_size_inflate(&self) -> bool {
-        !self.flags.is_redirect_pending
-            && self
-                .whole_gzip_len(&self.compressed_body.list)
-                .is_some_and(|len| len >= WHOLE_INFLATE_BUDGET)
+    /// Of a complete gzip body that is not too long for one pass.
+    pub(crate) fn exact_inflated_len(&self) -> Option<usize> {
+        self.whole_gzip_len(&self.compressed_body.list)
+            .filter(|_| !self.flags.is_redirect_pending)
     }
 
     /// True when a socket close completes the body rather
@@ -276,6 +274,8 @@ impl<'a> InternalState<'a> {
         max_output: usize,
         unfinished: UnfinishedStream,
     ) -> Result<usize, Error> {
+        const FIRST_RESERVED_MAX: usize = 2 * 1024 * 1024;
+
         debug_assert!(self.compressed_body.list.is_empty());
         // A response that declared a Content-Encoding but sent zero body bytes
         // (e.g. an empty chunked gzip response) has nothing to decompress.
@@ -289,14 +289,12 @@ impl<'a> InternalState<'a> {
         let mut consumed = buffer.len();
         let is_whole = is_final_chunk && self.has_whole_body_to_inflate();
         if is_whole {
-            let is_trusted = (self.whole_gzip_len(buffer)).is_some_and(|len| len < max_output);
-            inflate::reserve_for(buffer, is_trusted, &mut self.decoded_body.list, max_output)?;
+            let claimed = self.whole_gzip_len(buffer).filter(|&len| len < max_output);
+            let max = claimed.unwrap_or(FIRST_RESERVED_MAX).min(max_output);
+            inflate::reserve_for(buffer, claimed.is_some(), &mut self.decoded_body.list, max)?;
         } else if self.decoded_body.list.capacity() == 0 {
-            let min = ((buffer.len() as f64) * 1.5)
-                .ceil()
-                .min(1024.0 * 1024.0 * 2.0);
-            self.decoded_body
-                .grow_by((min as usize).max(32).min(max_output))?;
+            let min = (buffer.len() + buffer.len().div_ceil(2)).clamp(32, FIRST_RESERVED_MAX);
+            self.decoded_body.grow_by(min.min(max_output))?;
         }
 
         let is_done = self.is_done();
@@ -326,10 +324,15 @@ impl<'a> InternalState<'a> {
         {
             return Err(Error::ConnectionClosed);
         }
-        // A trailer can lie, and the consumer may keep the allocation.
-        if is_whole {
-            let list = &mut self.decoded_body.list;
-            list.shrink_to(list.len() + list.len() / 4 + inflate::SPARE_CAPACITY);
+        // The consumer may keep the allocation.
+        let (list, mut exact) = (&mut self.decoded_body.list, Vec::new());
+        if is_whole
+            && !self.decompressor.is_mid_stream()
+            && list.capacity() - list.len() > list.len() / 8
+            && exact.try_reserve_exact(list.len()).is_ok()
+        {
+            exact.extend_from_slice(list);
+            *list = exact;
         }
 
         Ok(consumed)

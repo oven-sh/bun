@@ -35,7 +35,7 @@ pub mod lanes;
 
 pub use error::{Error, Result};
 
-/// What this thread keeps for the next stream that it decompresses or compresses, up to 210 and 288 KiB.
+/// What this thread keeps for the next stream that it decompresses or compresses, less than 500 KiB.
 pub fn free_spare_memory() {
     lanes::free_spare();
     encoder::Scratch::free_spare();

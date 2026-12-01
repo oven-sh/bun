@@ -3671,17 +3671,15 @@ impl<'a> HTTPClient<'a> {
             return Ok(false);
         }
         let mut budget = signals::BODY_HIGH_WATER_MARK;
-        // A body that one pass can inflate waits whole for its consumer.
-        if is_final_chunk && self.state.wants_exact_size_inflate() {
-            if self.signals.hold_for_consumer() {
+        if is_final_chunk && let Some(len) = self.state.exact_inflated_len() {
+            if len < internal_state::WHOLE_INFLATE_BUDGET {
+                budget = budget.max(len + 1);
+            } else if self.signals.hold_for_consumer() {
                 self.state.flags.decompress_output_pending = true;
                 return Ok(false);
-            }
-            if self.signals.wants_whole_body() {
+            } else if self.signals.wants_whole_body() {
                 budget = internal_state::EXACT_SIZE_INFLATE_MAX;
             }
-        } else if is_final_chunk && self.state.has_whole_body_to_inflate() {
-            budget = internal_state::WHOLE_INFLATE_BUDGET;
         }
         for _ in 0..WHOLE_BODY_PASSES_PER_TURN {
             let max_output = self.state.decoded_body.list.len() + budget;

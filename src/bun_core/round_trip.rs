@@ -14,6 +14,8 @@ pub enum Failure {
 /// What the output so far is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Written {
+    /// Memory was refused.
+    Nothing,
     Part,
     /// Enough for all of the input so far.
     Flushed,
@@ -83,7 +85,10 @@ impl Stream {
         const ROOM: usize = 16 * 1024;
         let out = &mut self.out;
         out.clear();
-        if self.read.len + read.len() > MAX_LEN || out.try_reserve_exact(ROOM).is_err() {
+        if so_far == Written::Nothing
+            || self.read.len + read.len() > MAX_LEN
+            || out.try_reserve_exact(ROOM).is_err()
+        {
             return false;
         }
         self.read.add(read);

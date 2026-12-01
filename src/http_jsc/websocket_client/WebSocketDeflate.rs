@@ -81,8 +81,8 @@ impl PerMessageDeflate {
         out.try_reserve_exact(INFLATE_BUFFER_SIZE)
             .map_err(|_| InflateError::OutOfMemory)?;
 
-        inflate_message(&mut self.inflater, in_buf, out, max_len)?;
-        if self.decompress_no_context_takeover {
+        let has_ended = inflate_message(&mut self.inflater, in_buf, out, max_len)?;
+        if has_ended || self.decompress_no_context_takeover {
             self.inflater.reset_and_wait();
         }
         Ok(())

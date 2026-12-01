@@ -131,7 +131,7 @@ impl Encoder {
                 }
                 let stream =
                     Stream::new(&self.requested, &self.dictionary, input, &mut self.spare)?;
-                self.round_trip = round_trip(&self.requested, &self.dictionary);
+                self.round_trip = round_trip(&stream.params, &self.dictionary);
                 self.dictionary = Vec::new();
                 none.insert(stream)
             }
@@ -144,6 +144,7 @@ impl Encoder {
                 _ => all.split_at(all.len() - input.len()).0,
             };
             let so_far = match operation {
+                _ if result == Err(EncodeError::OutOfMemory) => Written::Nothing,
                 _ if result != Ok(EncodeStatus::Done) => Written::Part,
                 Operation::Process => Written::Part,
                 Operation::Flush | Operation::EmitMetadata => Written::Flushed,
@@ -201,14 +202,14 @@ impl Encoder {
 }
 
 #[inline(always)]
-fn round_trip(requested: &Requested, dictionary: &[u8]) -> RoundTrip {
+fn round_trip(params: &Params, dictionary: &[u8]) -> RoundTrip {
     const LARGE_WINDOW: u32 = 1;
     let decoder = || {
-        if requested.continues_stream() || is_removed(Feature::BrotliDecoder) {
+        if params.stream_offset != 0 || is_removed(Feature::BrotliDecoder) {
             return None;
         }
         let mut decoder = Decoder::with_dictionary(dictionary)?;
-        decoder.set_parameter(LARGE_WINDOW, 1);
+        decoder.set_parameter(LARGE_WINDOW, params.large_window.into());
         Some(decoder)
     };
     RoundTrip::new(decoder, |decoder, input, out, max| {

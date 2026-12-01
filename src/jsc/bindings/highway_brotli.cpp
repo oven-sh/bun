@@ -678,7 +678,7 @@ INLINED uint64_t highway_brotli_spread_matches(int64_t* HWY_RESTRICT starts, int
         const auto high = [](I32x8 a, I32x8 b) { return __builtin_shufflevector(a, b, 4, 5, 6, 7, 12, 13, 14, 15) >> 7; };
         const I32x8 a = odd(rows[0], rows[1]), b = odd(rows[2], rows[3]), c = odd(rows[4], rows[5]), d = odd(rows[6], rows[7]);
         const I32x8 lasts[4] = { low(even(a, b), even(c, d)), low(odd(a, b), odd(c, d)), high(even(a, b), even(c, d)), high(odd(a, b), odd(c, d)) };
-        const I32x8 place = As<I32x8>(kIota) + (first + static_cast<int32_t>(i));
+        const I32x8 place = As<I32x8>(kIota + (first + static_cast<uint32_t>(i)));
         I32x8 record = place, bits = 0;
         for (int32_t k = 0; k < 4; k++) {
             bits |= (lasts[k] > record) & (1 << 2 * k);

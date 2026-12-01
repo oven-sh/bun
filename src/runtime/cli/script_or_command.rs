@@ -188,15 +188,14 @@ fn has_library(args: &[&[u8]]) -> bool {
     without_values(args).any(|arg| name_of(arg) == b"--library")
 }
 
-/// Whether `--library` is for what `bun` runs, although `word` reads like the command. In
-/// `bun --filter=<pattern> build --library` it's the name of a script, as in `bun --filter <pattern> build`, and in
-/// `bun --cwd build server.ts --library` it's a directory.
+/// Whether `word` only reads like `bun build`. In `bun --cwd build server.ts` it's a directory, and in
+/// `bun --filter=<pattern> build --library` it's the name of a script, as in `bun --filter <pattern> build`.
 #[cold]
 #[inline(never)]
-pub(crate) fn passes_library_on(word: &[u8]) -> bool {
+pub(crate) fn only_reads_like_build(word: &[u8]) -> bool {
     let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
     let Some(at) = place_of_command(word) else {
-        return has_library(&args);
+        return true;
     };
     let (before, after) = args.split_at(at);
     let typed = before.get(1 + bun_core::bun_options_argc()..);

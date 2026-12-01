@@ -1932,10 +1932,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         match cmd {
             CommandTag::BuildCommand | CommandTag::CompileCommand => {
-                if cmd == CommandTag::CompileCommand || ctx.bundler_options.library {
-                    let before = cli::script_or_command::count_before_command(args.positionals());
-                    entry_points = &entry_points[before..];
-                }
                 if !entry_points.is_empty()
                     && (&*entry_points[0] == b"build"
                         || &*entry_points[0] == b"bun"
@@ -2507,6 +2503,10 @@ fn parse_build_command_options(
     bun_removable_features::removable_definition!(BuildCommand, parse_build_command_options);
     let library = args.flag(b"--library");
     let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
+    if library || cmd == CommandTag::CompileCommand {
+        let before = cli::script_or_command::count_before_command(args.positionals());
+        ctx.positionals.drain(..before);
+    }
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {

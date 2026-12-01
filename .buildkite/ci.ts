@@ -1957,18 +1957,18 @@ async function probePipeline() {
     priority: 1,
     timeout_in_minutes: 45,
     retry: { automatic: false },
-    // A build of main (144684) whose tests no bare agent ran.
     env: {
       DISK_PROBE_GROUP: key,
       DISK_PROBE_HOSTS: String(hosts),
-      DISK_PROBE_CRASH_BUILD: "01a22b48-18b8-4931-af59-d911a5558723",
+      DISK_PROBE_PYTHON: "1",
+      DISK_PROBE_HOLD_MINUTES: "0",
     },
     command: "node scripts/darwin-disk-probe.mjs",
   });
   const pipeline = {
     steps: [
       probe("26-6-2", ":darwin: aarch64 bare 26.6.2 - disk probe", "26.6.2", 1, 1),
-      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 4),
+      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 2),
     ],
   };
   const contentPath = join(process.cwd(), ".buildkite", "ci.json");

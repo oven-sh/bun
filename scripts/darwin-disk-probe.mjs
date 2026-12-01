@@ -696,6 +696,68 @@ if (crashBuild && availableKiB() >= 200 * 1024 * 1024) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// What the bytecode cache of Python is worth to node-gyp. A test has its own copy of node-gyp in a new folder, so
+// each round copies gyp to a new folder and imports it twice, in three ways: as today, with the cache in the
+// folder itself, and with no cache written.
+
+const gypOfNpm = "/usr/local/lib/node_modules/npm/node_modules/node-gyp/gyp";
+if (process.env.DISK_PROBE_PYTHON) {
+  group("What the bytecode cache is worth: gyp imported from a new folder, twice", true);
+  try {
+    const imports =
+      "import sys; sys.path.insert(0, sys.argv[1]); import gyp, gyp.input, gyp.generator.make, gyp.generator.ninja, gyp.xcode_emulation, gyp.MSVSVersion";
+    const cacheOfApple = join(home, "Library/Caches/com.apple.python");
+    const ways = {
+      "as today": () => ({}),
+      "PYTHONPYCACHEPREFIX in the folder": folder => ({ PYTHONPYCACHEPREFIX: join(folder, "pycache") }),
+      "PYTHONDONTWRITEBYTECODE=1": () => ({ PYTHONDONTWRITEBYTECODE: "1" }),
+    };
+    const times = Object.fromEntries(
+      Object.keys(ways).map(way => [way, { first: [], second: [], files: [], bytes: [] }]),
+    );
+    for (let round = 0; round < 6; round++) {
+      for (const [way, environment] of Object.entries(ways)) {
+        const folder = mkdtempSync("/tmp/disk-probe-gyp-");
+        spawnSync("/bin/cp", ["-R", join(gypOfNpm, "pylib"), join(folder, "pylib")]);
+        const env = { PATH: process.env.PATH, HOME: process.env.HOME, ...environment(folder) };
+        const once = () => {
+          const began = performance.now();
+          const ran = spawnSync("python3", ["-c", imports, join(folder, "pylib")], { env, encoding: "utf8" });
+          if (ran.status !== 0) throw new Error(`python3: ${ran.status} ${ran.stderr}`);
+          return performance.now() - began;
+        };
+        times[way].first.push(once());
+        times[way].second.push(once());
+        // What this round wrote as bytecode, wherever it is.
+        const written = spawnSync(
+          "/bin/sh",
+          [
+            "-c",
+            `find "${folder}" "${cacheOfApple}/private/tmp/${folder.split("/").pop()}" -name '*.pyc' 2>/dev/null | wc -l; du -sk "${join(folder, "pycache")}" "${cacheOfApple}/private/tmp/${folder.split("/").pop()}" 2>/dev/null | awk '{s += $1} END {print s + 0}'`,
+          ],
+          { encoding: "utf8" },
+        )
+          .stdout.trim()
+          .split("\n");
+        times[way].files.push(Number(written[0]));
+        times[way].bytes.push(Number(written[1]));
+        rmSync(folder, { recursive: true, force: true });
+        rmSync(join(cacheOfApple, "private/tmp", folder.split("/").pop()), { recursive: true, force: true });
+      }
+    }
+    const middle = list => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];
+    for (const [way, { first, second, files, bytes }] of Object.entries(times)) {
+      console.log(
+        `${way.padEnd(36)} first import ${middle(first).toFixed(0)} ms (${first.map(ms => ms.toFixed(0)).join(" ")}), second ${middle(second).toFixed(0)} ms (${second.map(ms => ms.toFixed(0)).join(" ")}); ` +
+          `bytecode files written ${middle(files)}, ${middle(bytes)} KiB`,
+      );
+    }
+  } catch (error) {
+    console.log(`the measurement failed: ${error?.stack ?? error}`);
+  }
+}
+
 group("The walk of the Data volume", true);
 let tree;
 try {

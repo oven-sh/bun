@@ -27,9 +27,12 @@ test("this lane can what it could", () => {
   if (!isCI && !process.env.AOT_LANE) return;
   const could = (stored as Record<string, Partial<Record<Capability, boolean | null>>>)[lane];
   if (!could) throw new Error(`what-this-lane-can.json has no line for ${lane}. It can: ${JSON.stringify(can)}`);
-  const differing = capabilities.filter(
-    capability => could[capability] !== null && can[capability] !== could[capability],
-  );
+  // A canary is the build's to be, not the lane's: the same machines test a release. A step says whether its build is one
+  // (EXPECTED_PLATFORM_CANARY of .buildkite/ci.ts), and where a step does not say so, that word of the line is not held.
+  const isHeld = (capability: Capability) =>
+    could[capability] !== null &&
+    (capability !== "a canary" || !process.env.EXPECTED_PLATFORM_OS || !!process.env.EXPECTED_PLATFORM_CANARY);
+  const differing = capabilities.filter(capability => isHeld(capability) && can[capability] !== could[capability]);
   const say = (capability: Capability) =>
     `${capability}: ${reasons[capability] ?? "it is to be had"} (the line says ${could[capability]})`;
   expect({ lane, differing: differing.map(say), line: differing.length ? JSON.stringify(can) : "" }).toEqual({

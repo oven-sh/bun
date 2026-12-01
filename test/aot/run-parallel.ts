@@ -100,6 +100,8 @@
 //                                      read is said and not judged. So a square that only the code for one platform has shows only where that platform counts.
 //                                      A run that is counted has a collector that starts by what was allocated, never by the clock, and runs on the thread of the
 //                                      program (withSteadyCollections): the counter follows every thread, and what the collector's do goes by how busy the machine is.
+//                                      A count sees bytes as the C library handles them. That of Alpine takes 0.4 instructions to copy a byte, 5 to move one within
+//                                      its buffer, and one to fill any number: a square of fills does not show there. glibc takes at most 0.05 a byte for each of the three.
 //                                      All three lines or none. Not asked under --more-flags or ASAN.
 //                                      Whoever writes one: the passes make some 200 M instructions at the smallest size; what it keeps alive stays small (past some 30,000
 //                                      cells a unit costs twice as much, once, in plain Bun too: three sizes cannot tell that step from a square); plain Bun is linear in it
@@ -1016,9 +1018,10 @@ const withoutCollections = {
   BUN_JSC_largeHeapSize: "2000000000",
 };
 // For the runs whose instructions are counted for `// Grows: linear`. The counter follows every thread of a run, and what the collector's threads do goes by
-// how they are scheduled: on a busy machine the growth of 21 of the 109 programs of parallel/what-grows-with-its-data moved by more than 0.1 in 24 runs, and
-// one that reads 5.1 read 6.4, over its bound, in 3 of 1,000. With these a collection starts when enough has been allocated, never on a timer, and runs on
-// the thread of the program: one of the 109 still moves by more than 0.1, and what read 6.4 read 5.1 in each of 1,000. test/aot/perf/twins.ts counts under the same.
+// how they are scheduled. On a busy machine, with the C library of the lane that counts, the growth of 24 of the 109 programs of parallel/what-grows-with-its-data
+// moved by more than 0.1 in 24 runs, and one that reads 5.1 read over its bound of 6 in 7 of 500. With these a collection starts when enough has been allocated,
+// never on a timer, and runs on the thread of the program: one of the 109 still moves by more than 0.1, and what read over 6 read 5.09 in each of 500.
+// test/aot/perf/twins.ts counts under the same.
 const withSteadyCollections = {
   BUN_GC_TIMER_DISABLE: "1",
   BUN_JSC_percentCPUPerMBForEdenTimer: "0",
@@ -1026,10 +1029,6 @@ const withSteadyCollections = {
   BUN_JSC_useConcurrentGC: "0",
   BUN_JSC_numberOfGCMarkers: "1",
 };
-// For the builds whose instructions are counted for `// Grows: the build`. Bun's allocator hands freed pages back to the system 100 ms after they were
-// freed, so what a build does about its memory goes by the clock. On a busy machine three builds that take 3380 | 3437 | 3594 M read up to 4 M more each,
-// and their growth 1.28 to 1.44 where 1.5 is the bound. Builds that hand the pages back at once read within 0.2 M of themselves, and 1.35 to 1.36.
-const environmentOfCountedBuilds = { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" };
 
 function unmetBounds(file: string, counted: Map<string, number>, bounds: Bound[], who: "build" | "executable") {
   return bounds.flatMap(({ name, relation, bound, todo }) => {
@@ -1073,7 +1072,10 @@ async function measureGrowth(
       PASSES: String(passes),
     };
     if (isCounted && !countsInstructions) {
-      const run = await withSlot(() => measureHere(cwd, [executable], timeLimit([executable]) * 1000, sized));
+      // As what start() runs, it writes no core where a signal ends it: the runner lays a new core at the door of whatever it is running then.
+      const run = await withSlot(() =>
+        measureHere(cwd, withoutCoreDump([executable]), timeLimit([executable]) * 1000, sized),
+      );
       const output = {
         exitCode: run.signalCode ? null : run.exitCode,
         signal: run.signalCode,
@@ -1157,7 +1159,14 @@ async function measureGrowthOfBuild(
     let remove = () => {};
     try {
       const cmd = command(entry, outfile);
-      const build = await withSlot(() => start(cmd, folder, environmentOfBuilds, timeLimit(cmd, 8)));
+      const build = await withSlot(() =>
+        start(
+          countsInstructions ? ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd] : cmd,
+          folder,
+          environmentOfBuilds,
+          timeLimit(cmd, 8),
+        ),
+      );
       remove = noteExecutable(outfile);
       if (build.output.overLimit || build.output.exitCode !== 0)
         return {
@@ -1172,30 +1181,18 @@ async function measureGrowthOfBuild(
       bytes.push(written.output.stdout.length);
       if (!countsInstructions) {
         if (!opensCounterOfItsOwn()) continue;
-        const again = await withSlot(() =>
-          measureHere(folder, cmd, timeLimit(cmd, 8) * 1000, environmentOfCountedBuilds),
-        );
+        const again = await withSlot(() => measureHere(folder, cmd, timeLimit(cmd, 8) * 1000, environmentOfBuilds));
         if (again.exitCode !== 0 || again.instructions === undefined)
           return { message: "nothing was counted", output: build.output };
         taken.push(again.instructions / 1e6);
         continue;
       }
-      // What `perf` counts is one more build too, so that the peak above is read of the same build whoever counts.
-      const again = await withSlot(() =>
-        start(
-          ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd],
-          folder,
-          environmentOfCountedBuilds,
-          timeLimit(cmd, 8),
-        ),
-      );
       const text = await Bun.file(counted)
         .text()
         .catch(() => "");
       rmSync(counted, { force: true });
       const [, instructions] = /^(\d+),,instructions/m.exec(text) ?? [];
-      if (again.output.exitCode !== 0 || instructions === undefined)
-        return { message: "nothing was counted", output: build.output };
+      if (instructions === undefined) return { message: "nothing was counted", output: build.output };
       taken.push(Number(instructions) / 1e6);
     } finally {
       remove();

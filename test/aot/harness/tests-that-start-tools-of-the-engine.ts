@@ -1,6 +1,7 @@
 // `jsc`, `testaot` and the folder `aot-tests` are packed beside Bun and are as large as Bun. scripts/runner.node.ts leaves them packed
 // in a shard that has no test that starts them. A test starts them if it imports ../shell/find-tools.ts, which looks for them, itself
 // or through other files of this folder. So nobody keeps a list. Node runs this file.
+// The same walk says which test files open a counter of instructions: ../tests-outside-the-folders-of-the-compiler-run-on-every-lane.test.ts.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,14 +24,17 @@ function filesImportedBy(file: string) {
   return imported;
 }
 
-/** `testPath`: below `test`, as the runner names it. */
-export function startsToolsOfTheEngine(testPath: string) {
+/** Whether a test file imports `target`, a file of this folder, itself or through other files of this folder. `testPath`: below `test`, as the runner names it. */
+export function imports(testPath: string, target: string) {
   const first = resolve(folderOfTests, "..", testPath);
   if (!first.startsWith(folderOfTests + sep)) return false;
   const seen = new Set([first]);
   for (const file of seen) {
-    if (file === fileThatFindsTools) return true;
+    if (file === target) return true;
     for (const imported of filesImportedBy(file)) seen.add(imported);
   }
   return false;
 }
+
+/** `testPath`: below `test`, as the runner names it. */
+export const startsToolsOfTheEngine = (testPath: string) => imports(testPath, fileThatFindsTools);

@@ -41,6 +41,11 @@ const steady = [
 const squareUnlessSteady =
   `const steady = ${JSON.stringify(steady)}.every(said => process.env[said.split("=")[0]] === said.split("=")[1]);\n` +
   square.replace("seek(list)) | 0", "(steady ? 0 : seek(list))) | 0");
+// A run that is counted may write no core where a signal ends it, as every other run that the driver starts: scripts/runner.node.ts lays a new core at the door of
+// whatever it is running then. This program is the square unless the most that it may write of a core is a byte.
+const squareUnlessNoCore =
+  'const noCore = /^Max core file size +[01] /m.test(require("node:fs").readFileSync("/proc/self/limits", "utf8"));\n' +
+  square.replace("seek(list)) | 0", "(noCore ? 0 : seek(list))) | 0");
 const notRead =
   "read: not of the form `// Sizes: <n> <4n> <16n>`, `// Passes: <n>`, `// Grows: linear`, each once" +
   ", or three rising sizes and `// Grows: the build, linear` or `the build, a square`";
@@ -62,24 +67,6 @@ for (let copy = 0; copy < copies; copy++) out.push("told = (told + work" + copy 
 out.push("console.log(told);");
 console.log(out.join("\\n"));
 `;
-// A build that is counted is handed MIMALLOC_PURGE_DELAY=0: `environmentOfCountedBuilds` of run-parallel.ts. Under `--env=MIMALLOC_*` a build reads that variable as a
-// constant, so where it is 0 the first line of the program that this writes is dead, and the file that the line names is not built: what is left is linear. Every other
-// build compiles that file too, and it holds a square. So where builds are counted this writer passes only as long as the counted build is handed the variable.
-const writerOfSquareUnlessFreedPagesGoBackAtOnce =
-  "// Flags: --env=MIMALLOC_*\n" +
-  headOfLarger +
-  writer("size * 10").replace(
-    "const out = [];",
-    `const aside = process.cwd() + "/a-square-of-the-size-" + size + ".js";
-const square = [];
-for (let copy = 0; copy < copies; copy++) {
-  square.push("function more" + copy + "(n) {", "  let x = n;");
-  for (let at = 0; at < size * size; at++) square.push("  x = (x + " + (at & 7) + ") ^ n;");
-  square.push("  return x;", "}", "more" + copy + "(2);");
-}
-require("node:fs").writeFileSync(aside, square.join("\\n"));
-const out = ['if (process.env.MIMALLOC_PURGE_DELAY !== "0") require(' + JSON.stringify(aside) + ");"];`,
-  );
 // With the address sanitizer nothing is asked of how a program grows.
 const isJudged = !isASAN && isLinux && !without("a counter of instructions");
 const expected = {
@@ -152,20 +139,20 @@ async function expectBuildsAreJudged(...flags: string[]) {
     "a-writer.js": "pass",
     "says-linear-and-writes-a-square.js": "growth: what the build takes grows faster than its program",
     "says-a-square-and-writes-one.js": "pass",
-    "writes-a-square-aside-unless-freed-pages-go-back-at-once.js": "pass",
     "linear.js": "pass",
     "a-square.js": "growth: what it takes grows faster than its data",
     "a-square-unless-its-collector-is-held-still.js": "pass",
+    "a-square-unless-it-may-write-no-core.js": "pass",
   };
   using dir = tempDir("what-a-build-takes-grows-with-its-program", {
     "tsconfig.json": "{}",
     "a-writer.js": headOfLarger + writer("size * 10"),
     "says-linear-and-writes-a-square.js": headOfLarger + writer("size * size"),
     "says-a-square-and-writes-one.js": headOfLarger.replace("linear", "a square") + writer("size * size"),
-    "writes-a-square-aside-unless-freed-pages-go-back-at-once.js": writerOfSquareUnlessFreedPagesGoBackAtOnce,
     "linear.js": head + linear,
     "a-square.js": head + square,
     "a-square-unless-its-collector-is-held-still.js": head + squareUnlessSteady,
+    "a-square-unless-it-may-write-no-core.js": head + squareUnlessNoCore,
   });
   const root = String(dir);
   const files = Object.keys(expected).map(name => join(root, name));

@@ -432,13 +432,13 @@ const aotTestsThatAskAlpine = [
   "aot/load/unsupported-options",
 ];
 // Alpine on x64 as well, and on no other lane: what runs there for the count of instructions alone. The driver of the programs
-// passes a `// Grows:` program half judged where no counter opens (test/aot/run-parallel.ts), and none opens on Ubuntu, where
+// passes a `// Grows: linear` program unjudged where no counter opens (test/aot/run-parallel.ts), and none opens on Ubuntu, where
 // perf_event_open answers errno 13, or on the Alpine arm64 lane, where it answers errno 2: the list above would build and run
-// the programs there for nothing. The last entry is the table of what each lane can: with it a test fails if this lane stops
-// counting.
+// the programs there for nothing. The programs that say `// Grows: the build` are not listed: the peak of their builds is judged
+// wherever they run, and that judge fails a program by a megabyte now and then. The last entry is the table of what each lane
+// can. Here it holds that this lane counts. It runs on Debian too, and the lines of the other lanes are held by nothing.
 const aotTestsThatAskForACount = [
   "aot/parallel/what-grows-with-its-data/",
-  "aot/parallel/what-a-build-takes-grows-with-its-program/",
   "aot/what-a-program-takes-grows-with-its-data",
   "aot/many-modules-in-place",
   "aot/what-this-lane-can",

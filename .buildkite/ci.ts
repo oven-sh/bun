@@ -848,6 +848,16 @@ interface TestOptions {
   testFiles?: string[] | undefined;
 }
 
+/**
+ * Not for main: this branch samples Windows test machines. Each build starts many of them with the executables of a
+ * build of main and a few tests, so that the state the runner prints can be read for a slow machine and a usual one.
+ */
+const machineSample = {
+  buildId: "01a22e8e-3345-42da-9308-32cb73df5a4d",
+  tests: ["aot/parallel/smoke/", "aot/parallel/gc/", "js/bun/util/which.test.ts"],
+  shards: { aarch64: 16, x64: 4 },
+};
+
 function getTestBunStep(platform: Platform, options: PipelineOptions, testOptions: TestOptions = {}): CommandStep {
   const { os, profile } = platform;
   const { buildId, testFiles } = testOptions;
@@ -891,7 +901,14 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // connected at upload but drops off during the build wait, so the
     // step sits `scheduled` with nobody to take it. That holds only this
     // PR's own build, and a cancel clears it.
-    parallelism: platform.tier === "beta" || platform.tests ? 1 : os === "darwin" ? 4 : os === "windows" ? 8 : 20,
+    parallelism:
+      platform.tier === "beta" || platform.tests
+        ? 1
+        : os === "darwin"
+          ? 4
+          : os === "windows"
+            ? machineSample.shards[platform.arch]
+            : 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
     // The beta lane runs the whole suite as one shard on one box (~35 min).
     timeout_in_minutes:
@@ -1670,8 +1687,8 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
   const { skipBuilds, forceBuilds } = options;
 
-  let buildId: string | undefined;
-  if (skipBuilds && !forceBuilds) {
+  let buildId: string | undefined = machineSample.buildId;
+  if (!buildId && skipBuilds && !forceBuilds) {
     const lastBuild = await getLastSuccessfulBuild();
     if (lastBuild) {
       const { id } = lastBuild;
@@ -1806,9 +1823,11 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     // The files that a manual build asks for are not written for a platform that names its own.
     .filter(({ tests }) => !tests || !options.testFiles?.length)
     .concat(darwinTestsEnabled ? [] : prDarwinTestPlatforms)
-    .concat(darwinTestsEnabled ? [] : betaDarwinTestPlatforms);
+    .concat(darwinTestsEnabled ? [] : betaDarwinTestPlatforms)
+    .filter(({ os }) => os === "windows");
   {
-    const { skipTests, testFiles } = options;
+    const { skipTests } = options;
+    const testFiles = machineSample.tests;
     if (!skipTests) {
       steps.push(
         ...relevantTestPlatforms.map(target => {

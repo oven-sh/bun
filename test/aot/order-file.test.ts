@@ -199,12 +199,16 @@ if (process.argv[2] === "stay") setInterval(() => {}, 1000);
       stderr: "inherit",
     });
     const written = `${order}.${stays.pid}`;
+    // The recorder writes the file on a thread of its own: the file can list `first` before the program has printed
+    // what `first` returned. The process is killed when both are there.
+    const printed = stays.stdout.getReader();
+    expect(new TextDecoder().decode((await printed.read()).value)).toBe("8\n");
     const listsFirst = () => existsSync(written) && readFileSync(written, "utf8").includes(" first\n");
     for (const end = Date.now() + 120_000; !listsFirst() && stays.exitCode === null && Date.now() < end;)
       await Bun.sleep(10);
     expect({ listsFirst: listsFirst(), exitCode: stays.exitCode }).toEqual({ listsFirst: true, exitCode: null });
     stays.kill("SIGKILL");
-    expect(await stays.stdout.text()).toBe("8\n");
+    expect(await printed.read()).toEqual({ value: undefined, done: true });
     await stays.exited;
     expect(readFileSync(written, "utf8")).toContain(" first\n");
     const missing = await run([executable], { BUN_AOT_ORDER_OUT: join(String(dir), "missing", "file") });

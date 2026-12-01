@@ -16,6 +16,14 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/requires-of-failing-modules-and-handlers-that-are-found-again.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/cost-of-requires-in-a-load-and-of-first-throws.test.ts": {
+    "default": 3400,
+    "asan": 13600
+  },
   "aot/a-test-run-of-many-files-looks-for-the-bodies-of-its-test-files-once.test.ts": {
     "default": 2000,
     "asan": 8000

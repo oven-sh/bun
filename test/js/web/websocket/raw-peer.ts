@@ -444,13 +444,19 @@ export async function createPeer(options: PeerOptions = {}) {
   };
 }
 
-/** A port with nothing listening on it. */
+const heldPorts: net.Socket[] = [];
+
+/** A port with nothing listening on it. A connection that stays open has it, so no other server is given it. */
 export async function closedPort(): Promise<number> {
   const server = net.createServer().listen(0, "127.0.0.1");
   await once(server, "listening");
-  const { port } = server.address() as net.AddressInfo;
-  await new Promise(resolve => server.close(resolve));
-  return port;
+  const accepted = once(server, "connection");
+  const holder = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  const [[peer]] = await Promise.all([accepted, once(holder, "connect")]);
+  server.unref();
+  server.close();
+  for (const socket of [holder, peer]) heldPorts.push(socket.on("error", () => {}).unref());
+  return holder.localPort!;
 }
 
 export type RequestOptions = {

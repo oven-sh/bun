@@ -31,19 +31,21 @@ A `static_assert` in `bun_icu_default_locale.cpp` fails.
    install that ICU4C on Linux and build with a local WebKit without `BUN_ICU_ROOT`.
 2. Port the changes of the files named in the `ICU4C:` comments, tables included, and copy `data/`.
 3. Set the version in the `static_assert`, `capi/uversion.rs`, `lib.rs`, the licence pages, and the names of the symbols
-   and items (`git grep -E '_79|icudt79' src/icu test/js/web/intl`).
+   and items (`git grep -E '_79|icudt79' src/icu test/js/web/intl`), and with its hash in `scripts/pack-icu-data.ts`.
 4. Check what the comments say about "the linked data" (`git grep -i 'linked' src/icu`).
 5. Compare `src/icu_pack/reach.rs` with the keys that the new code reads, and write the linked data again.
 
 ## The linked data
 
 ```sh
-cargo run --release -p bun_icu_pack < icu/source/data/in/icudt79l.dat > new.bin && mv new.bin src/icu/data/package.bin
+bun scripts/pack-icu-data.ts
 ```
 
-Run it after each change of `format/` or `src/icu_pack`. The input is in the sources of ICU4C's release. The output depends
-on nothing else, and the packer reads back what it has written. No call may take longer than with ICU4C's package, the first one included (`bench/snippets/intl-first-use.mjs`),
-so nothing is expanded that the call does not read.
+Run it after each change of `format/` or `src/icu_pack`. The input is `icudt79l.dat` in the sources of ICU4C's release. The
+output depends on nothing else, which CI checks, and the packer reads back what it has written.
+
+No call may take longer than with ICU4C's package, neither the first one (`bench/snippets/intl-first-use.mjs`) nor those
+that follow (`bench/snippets/intl-hot-paths.mjs`). So nothing is expanded that the call does not read, and nothing twice.
 
 | What                                | Form                                                                    | Expanded                |
 | ----------------------------------- | ----------------------------------------------------------------------- | ----------------------- |

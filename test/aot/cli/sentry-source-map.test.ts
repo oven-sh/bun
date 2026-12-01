@@ -422,8 +422,8 @@ describe("--sourcemap=external with a Sentry SDK", () => {
   );
 
   for (const [flags, expected] of [
-    [["--sourcemap=external"], "1 1 object 7 2\n"],
-    [[], "none none undefined none 1\n"],
+    [["--sourcemap=external"], "1 1 object 7 2 3\n"],
+    [[], "none none undefined none 1 2\n"],
   ] as const) {
     test(
       `the program follows what _debugIds and _sentryDebugIds hold, built with ${JSON.stringify(flags)}`,
@@ -439,6 +439,8 @@ describe("--sourcemap=external with a Sentry SDK", () => {
               printed.push(ids ? ids.own() : "none");
               globalThis._sentryDebugIds = globalThis._sentryDebugIds || {};
               globalThis._sentryDebugIds.stack = "id";
+              printed.push(count(globalThis._sentryDebugIds));
+              globalThis._sentryDebugIds = { ...globalThis._sentryDebugIds, other: "id" };
               printed.push(count(globalThis._sentryDebugIds));
               console.log(printed.join(" "));
             `,

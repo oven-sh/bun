@@ -502,8 +502,8 @@ function Trace([string] $What, [scriptblock] $Loop) {
 
 # Every other machine runs the program that the image would run at each start, under Windows PowerShell as a
 # startup task would. It is written here as the image's bake would write it.
-# Of four machines: two as they are, one with the program, one with the program and files written all the time.
-$arm = if ($Arms) { @(0, 1, 0, 2)[[int] $env:BUILDKITE_PARALLEL_JOB % 4] } else { 0 }
+# Every other machine runs the program.
+$arm = if ($Arms) { [int] $env:BUILDKITE_PARALLEL_JOB % 2 } else { 0 }
 $churn = [bool] $Arms
 $offServices = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
 $startupProgram = @'
@@ -532,7 +532,7 @@ $offState = {
   "  $($services -join ', '); tasks: $($tasks -join ', '); $updater of MicrosoftEdgeUpdate.exe"
 }
 if ($Arms) {
-  "== Tried on this machine: $(@('nothing', 'the startup program', 'the startup program with files written')[$arm]) stopped, programs started and memory used between the lines"
+  "== Tried on this machine: $(@('nothing', 'the startup program')[$arm]) stopped, programs started and memory used between the lines"
   "  before:"
   & $offState
   if ($arm) {
@@ -658,7 +658,7 @@ Show "Processors" {
 }
 
 $services = @()
-Show "Processes" {
+$showProcesses = {
   $script:services = @(Get-CimInstance Win32_Service -Property Name, ProcessId, State, StartMode)
   $names = "Name", "ProcessId", "KernelModeTime", "UserModeTime", "WorkingSetSize", "CreationDate"
   $processes = @(Get-CimInstance Win32_Process -Property $names)
@@ -672,6 +672,7 @@ Show "Processes" {
       (Utc $_.CreationDate)
     }
 }
+Show "Processes" $showProcesses
 
 Show "Services" {
   $known = "WinDefend", "MDCoreSvc", "WdNisSvc", "Sense", "SecurityHealthService", "wscsvc", "AppIDSvc", "wuauserv",
@@ -764,10 +765,16 @@ Show "The system's events since the last start" {
     Select-Object -Last 80 | ForEach-Object { Line $_ }
 }
 
-Show "Windows Update's events since the last start" {
-  Events @{ LogName = "Microsoft-Windows-WindowsUpdateClient/Operational"; StartTime = $started } 30 |
+$showUpdates = {
+  Events @{ LogName = "Microsoft-Windows-WindowsUpdateClient/Operational"; StartTime = $started } 40 |
     ForEach-Object { Line $_ }
+  # What is installed, newest last, and whether an update waits for a restart.
+  $fixes = @(Get-CimInstance Win32_QuickFixEngineering | Sort-Object { try { [datetime] $_.InstalledOn } catch { [datetime]::MinValue } })
+  "$($fixes.Count) updates installed; the last: " + (@($fixes | Select-Object -Last 4 | ForEach-Object { "$($_.HotFixID) $($_.InstalledOn)" }) -join ", ")
+  "a restart is pending: $(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'), " +
+  "packages in progress: $(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending')"
 }
+Show "Windows Update's events since the last start" $showUpdates
 
 Show "Disks" {
   Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk | ForEach-Object {
@@ -954,6 +961,8 @@ if ($Watch -gt 0) {
     "== The services and tasks of the startup program, after the lines"
     & $offState
   }
+  Show "Processes, after the lines" $showProcesses
+  Show "Windows Update's events, after the lines" $showUpdates
   Show "The scheduled tasks that began between the lines" {
     $scheduler = New-Object -ComObject Schedule.Service
     $scheduler.Connect()

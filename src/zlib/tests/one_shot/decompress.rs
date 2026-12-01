@@ -921,3 +921,12 @@ fn a_lap_has_to_fit_in_the_sheet() {
     let mut sheet = Sheet::slice(&mut bytes, 0..100, 32768, 32768, usize::MAX - 100);
     assert!(!sheet.copy(1000, 50));
 }
+
+#[test]
+fn a_vec_does_not_keep_what_a_swapped_sheet_takes_back() {
+    let mut vec = vec![1; 64];
+    Sheet::behind(&mut vec, 0, 0, 32768, |sheet| {
+        core::mem::replace(sheet, Sheet::slice(&mut [], 0..0, 0, 0, 0)).take_back(40);
+    });
+    assert!(vec.len() <= 24);
+}

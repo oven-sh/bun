@@ -508,10 +508,14 @@ impl<'a> Sheet<'a> {
             bytes: PhantomData,
         };
         let result = write(&mut sheet);
-        if sheet.start == start {
-            // SAFETY: it is still the same sheet.
-            unsafe { vec.set_len(sheet.position) };
-        }
+        // One that has been swapped for another may have scribbled over what it has taken back.
+        let len = if sheet.start == start {
+            sheet.position
+        } else {
+            0
+        };
+        // SAFETY: it is still the same sheet, or nothing is left.
+        unsafe { vec.set_len(len) };
         result
     }
 

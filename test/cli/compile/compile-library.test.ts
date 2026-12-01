@@ -706,11 +706,11 @@ describe.concurrent("bun build --library", () => {
       expect(await bun(String(dir), ...args)).toEqual({ stdout: "", stderr: buildsOnePackage(flag), exitCode: 1 });
     });
 
-    test("a folder named build is not the command", async () => {
+    test.each(["--library", "--other"])("a folder named build is not the command with %s", async flag => {
       const files = { "build/server.ts": `console.log(process.argv.at(-1));\n` };
       using dir = tempDir("library-folder", files);
-      expect(await bun(String(dir), "--cwd", "build", "server.ts", "--library")).toEqual({
-        stdout: "--library\n",
+      expect(await bun(String(dir), "--cwd", "build", "server.ts", flag)).toEqual({
+        stdout: `${flag}\n`,
         stderr: "",
         exitCode: 0,
       });

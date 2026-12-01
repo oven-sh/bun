@@ -5645,9 +5645,6 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
-        /// Resolve all unresolved import records for a module, or only `ctx.only_records`.
-        /// Skips records that are already resolved (valid source_index), unused, or internal.
-        /// Adds the new modules to `resolve_queue`, returns any fatal error. Also used by `resolve_records_of_parsed_file`.
         /// A `require()` in a `try` block and a scan that tolerates missing modules log no resolve error.
         fn reports_resolve_error(&self, import_record: &ImportRecord) -> bool {
             !import_record
@@ -5717,6 +5714,9 @@ pub mod bv2_impl {
             }
         }
 
+        /// Resolve all unresolved import records for a module, or only `ctx.only_records`.
+        /// Skips records that are already resolved (valid source_index), unused, or internal.
+        /// Adds the new modules to `resolve_queue`, returns any fatal error. Also used by `resolve_records_of_parsed_file`.
         pub(crate) fn resolve_import_records(
             &mut self,
             ctx: &mut ResolveImportRecordCtx<'_, 'a>,

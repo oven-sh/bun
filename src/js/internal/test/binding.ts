@@ -68,6 +68,10 @@ function internalBinding(name: string) {
       return $processBindingConstants;
     case "quic":
       return require("internal/quic/binding");
+    // Bun's own binding, whose functions take other arguments than node's. `node:fs` reads files
+    // in native code, so a vendored test that replaces `fstat` here changes no size that `readFile` sees.
+    case "fs":
+      return require("internal/fs/binding");
     case "uv": {
       // Add getErrorMessage (which node's uv binding exposes) derived from the same native uv_e
       // table so messages can never diverge. Cached: node returns a stable object.

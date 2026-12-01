@@ -4245,6 +4245,14 @@ CPP_DECL bool JSC__JSValue__isNonSharedWasmMemory(JSC::EncodedJSValue v)
     return buf && buf->isWasmMemory() && !buf->isShared();
 }
 
+// Gives a view its ArrayBuffer, so that `pinStorage` pins what `transfer()` detaches and does not
+// only hold the view (the known gap above). Returns false if the ArrayBuffer cannot be allocated.
+CPP_DECL bool JSC__JSValue__materializeArrayBuffer(JSC::EncodedJSValue v)
+{
+    auto* view = dynamicDowncast<JSC::JSArrayBufferView>(JSC::JSValue::decode(v));
+    return !view || view->isDetached() || view->possiblySharedBuffer();
+}
+
 // See `ArrayBuffer::can_be_freed_while_pinned` in array_buffer.rs.
 CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 {

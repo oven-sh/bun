@@ -2901,6 +2901,379 @@ describe("readFile", () => {
   });
 });
 
+// https://github.com/nodejs/node/pull/63634
+describe("readFile `buffer` option", () => {
+  const content = "hello world";
+  type Options = Parameters<typeof promises.readFile>[1] & { buffer?: unknown };
+  type Read = (path: string | number, options?: Options) => Promise<string | Buffer>;
+  const viaCallback: Read = (path, options) =>
+    new Promise((resolve, reject) =>
+      readFile(path, options as never, (err, data) => (err ? reject(err) : resolve(data))),
+    );
+  const forms: Record<string, Read> = {
+    "readFileSync": async (path, options) => readFileSync(path, options as never),
+    "readFile": viaCallback,
+    "promises.readFile": (path, options) => promises.readFile(path, options as never),
+    "FileHandle.readFile": async (path, options) => {
+      await using handle = await promises.open(path as string);
+      return await handle.readFile(options as never);
+    },
+  };
+  const bufferTypeMessage = (received: string) =>
+    `The "options.buffer" property must be of type function or an instance of Buffer, TypedArray, or DataView. Received ${received}`;
+
+  describe.each(Object.entries(forms))("%s", (form, read) => {
+    it("fills the view and answers a Buffer over its bytes", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+
+      const target = Buffer.alloc(32, 0x78);
+      const data = (await read(file, { buffer: target })) as Buffer;
+      expect(Buffer.isBuffer(data)).toBe(true);
+      expect(data.buffer).toBe(target.buffer);
+      expect(data.byteOffset).toBe(target.byteOffset);
+      expect(data.toString()).toBe(content);
+      expect(target.toString()).toBe(content + Buffer.alloc(32 - content.length, 0x78).toString());
+
+      // The same buffer again, for a shorter file: the bytes after the file stay.
+      fs.writeFileSync(file, "HELLO");
+      const again = (await read(file, { buffer: target })) as Buffer;
+      expect(again.buffer).toBe(target.buffer);
+      expect(again.toString()).toBe("HELLO");
+      expect(target.toString("latin1", 0, content.length)).toBe("HELLO world");
+    });
+
+    it("takes a TypedArray and a DataView at an offset", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+
+      const backing = new ArrayBuffer(64);
+      for (const view of [new Uint16Array(backing, 8, 8), new DataView(backing, 8, 16)]) {
+        new Uint8Array(backing).fill(0);
+        const data = (await read(file, { buffer: view })) as Buffer;
+        expect(Buffer.isBuffer(data)).toBe(true);
+        expect({ shared: data.buffer === backing, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+          shared: true,
+          byteOffset: 8,
+          text: content,
+        });
+        expect(Buffer.from(backing).toString("latin1", 8, 8 + content.length)).toBe(content);
+      }
+    });
+
+    it("answers a string for an encoding, and still fills the view", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const target = Buffer.alloc(32);
+      expect(await read(join(String(dir), "f.txt"), { buffer: target, encoding: "utf8" })).toBe(content);
+      expect(target.toString("utf8", 0, content.length)).toBe(content);
+    });
+
+    it("reads an empty file and a file of exactly the size of the view", async () => {
+      using dir = tempDir("readfile-buffer", { "empty.txt": "", "f.txt": content });
+      const target = Buffer.alloc(8, 0x78);
+      const none = (await read(join(String(dir), "empty.txt"), { buffer: target })) as Buffer;
+      expect({ length: none.length, shared: none.buffer === target.buffer }).toEqual({ length: 0, shared: true });
+      expect(target.every(byte => byte === 0x78)).toBe(true);
+
+      const exact = Buffer.alloc(content.length);
+      expect(((await read(join(String(dir), "f.txt"), { buffer: exact })) as Buffer).toString()).toBe(content);
+    });
+
+    it("calls a function once with the size of the file, and reads into what it returns", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const calls: { thisIsOptions: boolean; args: unknown[] }[] = [];
+      let target!: Buffer;
+      const options = {
+        buffer(...args: unknown[]) {
+          calls.push({ thisIsOptions: this === options, args });
+          return (target = Buffer.alloc(content.length + 8));
+        },
+      };
+      const data = (await read(join(String(dir), "f.txt"), options)) as Buffer;
+      expect(calls).toEqual([{ thisIsOptions: true, args: [content.length] }]);
+      expect(data.buffer).toBe(target.buffer);
+      expect(data.toString()).toBe(content);
+    });
+
+    it("does not call the function for a file that does not open", async () => {
+      using dir = tempDir("readfile-buffer", {});
+      let calls = 0;
+      const options = { buffer: () => (calls++, Buffer.alloc(8)) };
+      await expect(read(join(String(dir), "missing.txt"), options)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(calls).toBe(0);
+    });
+
+    it("rejects a view that is smaller than the file", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+      await expect(read(file, { buffer: Buffer.alloc(3) })).rejects.toMatchObject({
+        name: "TypeError",
+        code: "ERR_INVALID_ARG_VALUE",
+        message: "The property 'options.buffer.byteLength' is smaller than the file size of 11 bytes. Received 3",
+      });
+      await expect(read(file, { buffer: () => new Uint8Array(4) })).rejects.toMatchObject({
+        name: "TypeError",
+        code: "ERR_INVALID_ARG_VALUE",
+        message: "The property 'options.buffer().byteLength' is smaller than the file size of 11 bytes. Received 4",
+      });
+    });
+
+    it("rejects what is neither a view nor a function", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+      for (const [buffer, received] of [
+        [42, "type number (42)"],
+        [null, "null"],
+        ["", "type string ('')"],
+        [false, "type boolean (false)"],
+        [new ArrayBuffer(32), "an instance of ArrayBuffer"],
+      ] as const) {
+        await expect(read(file, { buffer })).rejects.toMatchObject({
+          name: "TypeError",
+          code: "ERR_INVALID_ARG_TYPE",
+          message: bufferTypeMessage(received),
+        });
+      }
+      // `undefined` is the same as no option.
+      expect(((await read(file, { buffer: undefined })) as Buffer).toString()).toBe(content);
+    });
+
+    it("rejects a function that does not return a view", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+      for (const [returned, received] of [
+        [undefined, "undefined"],
+        [42, "type number (42)"],
+        [new ArrayBuffer(32), "an instance of ArrayBuffer"],
+      ] as const) {
+        await expect(read(file, { buffer: () => returned })).rejects.toMatchObject({
+          name: "TypeError",
+          code: "ERR_INVALID_ARG_TYPE",
+          message: `The "options.buffer()" property must be an instance of Buffer, TypedArray, or DataView. Received ${received}`,
+        });
+      }
+    });
+
+    it("checks the encoding and the signal before the buffer, and the buffer before the flag", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+      await expect(read(file, { buffer: 42, encoding: "nope" as never })).rejects.toMatchObject({
+        code: "ERR_INVALID_ARG_VALUE",
+        message: expect.stringContaining("encoding"),
+      });
+      await expect(read(file, { buffer: 42, signal: 1 as never })).rejects.toMatchObject({
+        code: "ERR_INVALID_ARG_TYPE",
+        message: expect.stringContaining("signal"),
+      });
+      await expect(read(file, { buffer: 42, flag: "zz" })).rejects.toMatchObject({
+        code: "ERR_INVALID_ARG_TYPE",
+        message: bufferTypeMessage("type number (42)"),
+      });
+    });
+
+    it.skipIf(!isLinux)("reads a file that has no size until it ends", async () => {
+      expect(fs.statSync("/proc/self/status").size).toBe(0);
+      const sizes: number[] = [];
+      const data = (await read("/proc/self/status", {
+        buffer: (size: number) => (sizes.push(size), Buffer.alloc(65536)),
+      })) as Buffer;
+      expect(sizes).toEqual([0]);
+      expect(data.length).toBeGreaterThan(16);
+      expect(data.toString()).toStartWith("Name:");
+
+      await expect(read("/proc/self/status", { buffer: Buffer.alloc(16) })).rejects.toMatchObject({
+        name: "TypeError",
+        code: "ERR_INVALID_ARG_VALUE",
+        message: "The property 'options.buffer.byteLength' is too small to contain the entire file. Received 16",
+      });
+      await expect(read("/proc/self/status", { buffer: () => Buffer.alloc(16) })).rejects.toMatchObject({
+        code: "ERR_INVALID_ARG_VALUE",
+        message: "The property 'options.buffer().byteLength' is too small to contain the entire file. Received 16",
+      });
+    });
+
+    it.skipIf(!isPosix)("reads a FIFO until the writer closes it", async () => {
+      using dir = tempDir("readfile-buffer", {});
+      const fifo = join(String(dir), "fifo");
+      mkfifo(fifo, 0o666);
+      const write = () =>
+        Bun.spawn({
+          cmd: [bunExe(), "-e", `require("fs").writeFileSync(process.argv[1], Buffer.alloc(20, "x"))`, fifo],
+          env: bunEnv,
+          stderr: "inherit",
+        });
+      {
+        await using writer = write();
+        const target = Buffer.alloc(20);
+        const data = (await read(fifo, { buffer: target })) as Buffer;
+        expect(data.toString()).toBe(Buffer.alloc(20, "x").toString());
+        expect(data.buffer).toBe(target.buffer);
+        expect(await writer.exited).toBe(0);
+      }
+      {
+        await using writer = write();
+        await expect(read(fifo, { buffer: Buffer.alloc(8) })).rejects.toMatchObject({
+          code: "ERR_INVALID_ARG_VALUE",
+          message: "The property 'options.buffer.byteLength' is too small to contain the entire file. Received 8",
+        });
+        await writer.exited;
+      }
+    });
+  });
+
+  const fdForms = Object.entries(forms).filter(([form]) => form !== "FileHandle.readFile");
+  describe.each(fdForms)("%s of a file descriptor", (form, read) => {
+    it("reads from its position, and leaves it open", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const fd = openSync(join(String(dir), "f.txt"), "r");
+      try {
+        expect(readSync(fd, Buffer.alloc(6), 0, 6, null)).toBe(6);
+        // The size of the whole file is what the view has to hold.
+        await expect(read(fd, { buffer: Buffer.alloc(5) })).rejects.toMatchObject({
+          code: "ERR_INVALID_ARG_VALUE",
+          message: "The property 'options.buffer.byteLength' is smaller than the file size of 11 bytes. Received 5",
+        });
+        const thrown = new RangeError("from the function");
+        await expect(
+          read(fd, {
+            buffer() {
+              throw thrown;
+            },
+          }),
+        ).rejects.toBe(thrown);
+        const data = (await read(fd, { buffer: Buffer.alloc(11) })) as Buffer;
+        expect(data.toString()).toBe("world");
+        expect(fstatSync(fd).size).toBe(content.length);
+      } finally {
+        closeSync(fd);
+      }
+    });
+  });
+
+  it("readFileSync: the function can read files", () => {
+    using dir = tempDir("readfile-buffer", { "f.txt": content, "g.txt": "inner" });
+    const inner: string[] = [];
+    const data = readFileSync(join(String(dir), "f.txt"), {
+      buffer(size: number) {
+        inner.push(readFileSync(join(String(dir), "g.txt"), "utf8"));
+        inner.push(
+          readFileSync(join(String(dir), "g.txt"), { buffer: (size: number) => Buffer.alloc(size) }).toString(),
+        );
+        return Buffer.alloc(size);
+      },
+    } as never) as unknown as Buffer;
+    expect(inner).toEqual(["inner", "inner"]);
+    expect(data.toString()).toBe(content);
+  });
+
+  it("readFile: a callback in the place of the options is no options", async () => {
+    using dir = tempDir("readfile-buffer", { "f.txt": content });
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    const callback = Object.assign((err: Error | null, data: unknown) => (err ? reject(err) : resolve(data)), {
+      encoding: "utf8",
+      buffer: 42,
+    });
+    readFile(join(String(dir), "f.txt"), callback);
+    expect(await promise).toEqual(Buffer.from(content));
+  });
+
+  it.skipIf(!isPosix)("closes the file when the function fails", async () => {
+    using dir = tempDir("readfile-buffer", {
+      "f.txt": content,
+      "leak.js": `
+        const fs = require("node:fs");
+        const file = require("node:path").join(__dirname, "f.txt");
+        const open = () => fs.readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length;
+        const options = [{ buffer() { throw new Error("thrown"); } }, { buffer: () => 42 }, { buffer: () => Buffer.alloc(1) }];
+        const forms = {
+          readFileSync: async options => fs.readFileSync(file, options),
+          readFile: options => new Promise((resolve, reject) => fs.readFile(file, options, err => (err ? reject(err) : resolve()))),
+          "promises.readFile": options => fs.promises.readFile(file, options),
+        };
+        (async () => {
+          const before = open();
+          const failed = {};
+          for (const [form, read] of Object.entries(forms)) {
+            failed[form] = [];
+            for (const option of options) failed[form].push(await read(option).then(() => "read", err => err.code ?? err.message));
+          }
+          // The pool closes what an async form opened.
+          while (open() !== before) await new Promise(resolve => setImmediate(resolve));
+          console.log(JSON.stringify(failed));
+        })();
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "leak.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const failed = ["thrown", "ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE"];
+    expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
+      stdout: { "readFileSync": failed, "readFile": failed, "promises.readFile": failed },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  describe.each(["readFile", "promises.readFile"])("%s while the file is read", form => {
+    const read = forms[form];
+
+    // A view without an ArrayBuffer of its own gets one before the read starts, so a transfer copies.
+    it("a transfer of the buffer leaves the view attached", async () => {
+      const bytes = Buffer.alloc(256 << 10, 0x41);
+      using dir = tempDir("readfile-buffer", { "big.bin": bytes });
+      const target = Buffer.allocUnsafeSlow(bytes.length).fill(0);
+      const pending = read(join(String(dir), "big.bin"), { buffer: target });
+      const moved = target.buffer.transfer(0);
+      const data = (await pending) as Buffer;
+      expect({ moved: moved.byteLength, detached: target.buffer.detached, length: data.length }).toEqual({
+        moved: 0,
+        detached: false,
+        length: bytes.length,
+      });
+      expect(data.buffer).toBe(target.buffer);
+      expect(target.equals(bytes)).toBe(true);
+    });
+
+    it("fills a view of a WebAssembly.Memory, also one that grows", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const file = join(String(dir), "f.txt");
+      {
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+        const data = (await read(file, { buffer: new Uint8Array(memory.buffer, 16, 32) })) as Buffer;
+        expect({ shared: data.buffer === memory.buffer, byteOffset: data.byteOffset }).toEqual({
+          shared: true,
+          byteOffset: 16,
+        });
+        expect(data.toString()).toBe(content);
+      }
+      {
+        // `grow()` detaches the view. The bytes still go to where the view was.
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+        const pending = read(file, { buffer: new Uint8Array(memory.buffer, 16, 32), encoding: "latin1" });
+        memory.grow(1);
+        expect(await pending).toBe(content);
+        expect(Buffer.from(memory.buffer, 16, content.length).toString()).toBe(content);
+      }
+    });
+
+    it("fills a view of a resizable ArrayBuffer", async () => {
+      using dir = tempDir("readfile-buffer", { "f.txt": content });
+      const backing = new ArrayBuffer(64, { maxByteLength: 128 });
+      const data = (await read(join(String(dir), "f.txt"), { buffer: new Uint8Array(backing, 8) })) as Buffer;
+      expect({ shared: data.buffer === backing, byteOffset: data.byteOffset, text: data.toString() }).toEqual({
+        shared: true,
+        byteOffset: 8,
+        text: content,
+      });
+    });
+  });
+});
+
 describe("open with a numeric flag boxed as a double", () => {
   // https://github.com/oven-sh/bun/issues/32505
   // Go's `syscall/js` (GOOS=js GOARCH=wasm) reads every argument out of wasm

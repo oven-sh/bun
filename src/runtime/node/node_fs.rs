@@ -697,6 +697,21 @@ fn embedded_file_buffer(graph: &bun_standalone_graph::Graph, contents: &[u8]) ->
     )
 }
 
+/// The bytes that `readFile` reads of what `graph` holds at `path`; `None` if it holds nothing there.
+#[inline]
+fn embedded_file_contents<'a>(
+    graph: &'a bun_standalone_graph::Graph,
+    path: &[u8],
+) -> Option<Maybe<&'a [u8]>> {
+    if let Some(file) = graph.find_data(path) {
+        return Some(Ok(file.utf8_contents()));
+    }
+    if graph.find_dir(path) {
+        return Some(Err(sys::Error::from_code(E::EISDIR, sys::Tag::read)));
+    }
+    None
+}
+
 /// `readFile` of what `graph` holds at `path`; `None` if it holds nothing there.
 fn read_file_in_graph(
     graph: &bun_standalone_graph::Graph,
@@ -704,24 +719,21 @@ fn read_file_in_graph(
     encoding: Encoding,
     string_type: ReadFileStringType,
 ) -> Option<Maybe<ret::ReadFileWithOptions>> {
-    if let Some(file) = graph.find_data(path) {
-        let contents: &[u8] = file.utf8_contents();
-        return Some(if encoding == Encoding::Buffer {
-            Ok(ret::ReadFileWithOptions::Buffer(embedded_file_buffer(
-                graph, contents,
-            )))
-        } else if string_type == ReadFileStringType::Default {
-            Ok(ret::ReadFileWithOptions::String(
-                contents.to_vec().into_boxed_slice(),
-            ))
-        } else {
-            Ok(ret::ReadFileWithOptions::null_terminated(contents))
-        });
-    }
-    if graph.find_dir(path) {
-        return Some(Err(sys::Error::from_code(E::EISDIR, sys::Tag::read)));
-    }
-    None
+    let contents = match embedded_file_contents(graph, path)? {
+        Ok(contents) => contents,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(if encoding == Encoding::Buffer {
+        Ok(ret::ReadFileWithOptions::Buffer(embedded_file_buffer(
+            graph, contents,
+        )))
+    } else if string_type == ReadFileStringType::Default {
+        Ok(ret::ReadFileWithOptions::String(
+            contents.to_vec().into_boxed_slice(),
+        ))
+    } else {
+        Ok(ret::ReadFileWithOptions::null_terminated(contents))
+    })
 }
 
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
@@ -1545,6 +1557,16 @@ mod _async_tasks {
         }
         /// Runs on the JS thread before the result reaches JS. See [`PinnedArrayBuffer::write_back`].
         fn write_back(&mut self, _bytes_read: u64) {}
+        /// Runs on the JS thread after a dispatch that did not fail. `Ok(true)` if the operation
+        /// needed JS to go on and is to be dispatched again: `NodeFS::dispatch` never enters JS.
+        #[inline]
+        fn continue_on_js_thread(
+            &mut self,
+            _global: &JSGlobalObject,
+            _flavor: Flavor,
+        ) -> JsResult<bool> {
+            Ok(false)
+        }
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [None, None]
         }
@@ -1636,7 +1658,9 @@ mod _async_tasks {
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
     // `const _ = assert!(…::HAVE_ABORT_SIGNAL)` invariants in `async_` hold and
     // `signal()` exposes it to `AsyncFSTask::run_from_js_thread`.
-    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe.
+    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe. Of the `buffer`
+    // option a job reads the pinned view and takes or sets `opened`, which only the thread that
+    // holds the job touches; the function and its options are read and dropped on the JS thread.
     unsafe impl ThreadIsolatedArg for args::ReadFile<'static> {}
     // SAFETY: see above.
     unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}
@@ -1651,6 +1675,25 @@ mod _async_tasks {
         #[inline]
         fn signal(&self) -> Option<&AbortSignal> {
             self.signal.as_deref()
+        }
+        #[inline]
+        fn write_back(&mut self, bytes_read: u64) {
+            if let Some(destination) = &mut self.destination
+                && let Some(view) = &mut destination.view
+            {
+                view.write_back(bytes_read as usize);
+            }
+        }
+        #[inline]
+        fn continue_on_js_thread(
+            &mut self,
+            global: &JSGlobalObject,
+            flavor: Flavor,
+        ) -> JsResult<bool> {
+            match &mut self.destination {
+                Some(destination) => destination.call_function(global, flavor),
+                None => Ok(false),
+            }
         }
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.path), None]
@@ -1742,6 +1785,22 @@ mod _async_tasks {
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
             self.into_js(global)
+        }
+    }
+    impl FsReturn for ret::ReadFile {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            match self {
+                Self::Contents(contents) => contents.into_js(global),
+                into_buffer => into_buffer.into_buffer_to_js(global),
+            }
+        }
+        #[inline]
+        fn bytes_read(&self) -> u64 {
+            match self {
+                Self::Filled { bytes_read, .. } => *bytes_read as u64,
+                _ => 0,
+            }
         }
     }
     impl FsReturn for ret::Read {
@@ -1945,6 +2004,21 @@ mod _async_tasks {
         fn then(this: Self, js: AsyncFSJs, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
             let Self { result, mut args } = this;
             let global_object = cx.global();
+            if result.is_ok() {
+                match args.continue_on_js_thread(global_object, Flavor::Async) {
+                    Ok(false) => {}
+                    // The same task, completion and tracker: `dispatch` below runs once, when the operation settles.
+                    Ok(true) => {
+                        bun_jsc::Job::<Self>::schedule(cx, Self { result, args }, js);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        let _dispatch = js.tracker.dispatch(global_object);
+                        drop(args);
+                        return js.completion.reject(global_object, Err(err));
+                    }
+                }
+            }
             let _dispatch = js.tracker.dispatch(global_object);
 
             move_waiting_descriptors();
@@ -4428,6 +4502,8 @@ pub(crate) mod args {
         pub(crate) limit_size_for_javascript: bool,
         pub(crate) flag: FileSystemFlags,
         pub(crate) signal: Option<PendingAbortSignal>,
+        /// The `buffer` option. Boxed: few calls pass it.
+        pub(crate) destination: Option<Box<ReadFileDestination>>,
     }
     impl Default for ReadFile<'_> {
         fn default() -> Self {
@@ -4439,8 +4515,153 @@ pub(crate) mod args {
                 limit_size_for_javascript: false,
                 flag: FileSystemFlags::R,
                 signal: None,
+                destination: None,
             }
         }
+    }
+
+    /// The `buffer` option of `readFile`: the view that the file is read into, or a function
+    /// that is called with the size of the file and returns that view.
+    /// https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/utils.js#L1039-L1083
+    pub(crate) struct ReadFileDestination {
+        /// `None` until the function has returned it.
+        pub(crate) view: Option<PinnedArrayBuffer>,
+        /// `options` and its `buffer`, where that is a function.
+        function: Option<(bun_jsc::ProtectedJSValue, bun_jsc::ProtectedJSValue)>,
+        /// The file that the first dispatch opened for the function form, for the second one to read.
+        /// A dispatch sets it and the next one takes it, so that the thread which reads also closes.
+        pub(crate) opened: core::cell::Cell<Option<ReadFileOpened>>,
+    }
+
+    /// What `readFile` has open, and the size that `fstat` reports for a regular file (0 for any other).
+    pub(crate) struct ReadFileOpened {
+        pub(crate) source: ReadFileSource<&'static [u8]>,
+        pub(crate) size: u64,
+    }
+
+    impl ReadFileDestination {
+        /// Whether the view came from a function: Node names the property differently in its errors.
+        #[inline]
+        pub(crate) fn is_from_function(&self) -> bool {
+            self.function.is_some()
+        }
+
+        #[cold]
+        fn from_js(
+            ctx: &JSGlobalObject,
+            options: JSValue,
+            buffer: JSValue,
+            will_be_async: bool,
+        ) -> JsResult<Box<Self>> {
+            let function = if buffer.is_callable() {
+                let function = if will_be_async {
+                    buffer.with_async_context_if_needed(ctx)
+                } else {
+                    buffer
+                };
+                Some((options.protected(), function.protected()))
+            } else if is_array_buffer_view(buffer) {
+                None
+            } else {
+                return Err(throw_invalid_buffer_option(
+                    ctx,
+                    "\"options.buffer\" property must be of type function or an instance of Buffer, TypedArray, or DataView",
+                    buffer,
+                ));
+            };
+            Ok(Box::new(Self {
+                view: None,
+                function,
+                opened: core::cell::Cell::new(None),
+            }))
+        }
+
+        /// Pins and roots `view`. For a work-pool job the pin holds against a transfer, and bytes that a pin does not keep are read into scratch space.
+        fn keep_view(
+            &mut self,
+            ctx: &JSGlobalObject,
+            view: JSValue,
+            will_be_async: bool,
+        ) -> JsResult<()> {
+            let pinned = if will_be_async {
+                PinnedArrayBuffer::root_for_fill(ctx, view)
+            } else {
+                PinnedArrayBuffer::root(ctx, view)
+            };
+            self.view = Some(pinned.ok_or_else(|| ctx.throw_out_of_memory())?);
+            Ok(())
+        }
+
+        /// JS thread, after the dispatch that opened the file: calls `options.buffer(size)` and keeps the view it returns.
+        /// `Ok(false)` if there is nothing to call. If the call fails, the file is closed: for `Flavor::Async`, off this thread.
+        #[cold]
+        pub(super) fn call_function(
+            &mut self,
+            global: &JSGlobalObject,
+            flavor: Flavor,
+        ) -> JsResult<bool> {
+            let (Some((options, function)), None) = (&self.function, &self.view) else {
+                return Ok(false);
+            };
+            let Some(opened) = self.opened.get_mut() else {
+                return Ok(false);
+            };
+            let returned = function.value().call(
+                global,
+                options.value(),
+                &[JSValue::js_number(opened.size as f64)],
+            );
+            let kept = returned.and_then(|view| {
+                if !is_array_buffer_view(view) {
+                    return Err(throw_invalid_buffer_option(
+                        global,
+                        "\"options.buffer()\" property must be an instance of Buffer, TypedArray, or DataView",
+                        view,
+                    ));
+                }
+                self.keep_view(global, view, flavor == Flavor::Async)
+            });
+            if let Err(err) = kept {
+                if let Some(ReadFileOpened {
+                    source: ReadFileSource::Disk(sys::MaybeOwnedFile::Owned(file)),
+                    ..
+                }) = self.opened.take()
+                {
+                    match flavor {
+                        Flavor::Sync => drop(file),
+                        #[cfg(not(windows))]
+                        Flavor::Async => bun_io::Closer::close(file, ()),
+                        #[cfg(windows)]
+                        Flavor::Async => bun_io::Closer::close(file, uv::Loop::get()),
+                    }
+                }
+                return Err(err);
+            }
+            Ok(true)
+        }
+    }
+
+    #[inline]
+    fn is_array_buffer_view(value: JSValue) -> bool {
+        let ty = value.js_type();
+        ty.is_array_buffer_like() && ty != bun_jsc::JSType::ArrayBuffer
+    }
+
+    /// ERR_INVALID_ARG_TYPE with Node's text for the `buffer` option.
+    #[cold]
+    fn throw_invalid_buffer_option(
+        ctx: &JSGlobalObject,
+        expectation: &str,
+        value: JSValue,
+    ) -> bun_jsc::JsError {
+        let received = match JSGlobalObject::determine_specific_type(ctx, value) {
+            Ok(received) => received,
+            Err(err) => return err,
+        };
+        validators::throw_err_invalid_arg_type_with_message(
+            ctx,
+            format_args!("The {expectation}. Received {received}"),
+        )
     }
     impl ReadFile<'static> {
         pub(crate) fn from_js(
@@ -4457,15 +4678,15 @@ pub(crate) mod args {
             let mut encoding = Encoding::Buffer;
             let mut flag = FileSystemFlags::R;
             let mut abort_signal = None;
+            let mut destination = None;
             if let Some(arg) = arguments.next() {
                 arguments.eat();
                 if arg.is_string() {
                     encoding = Encoding::assert(arg, ctx, encoding)?;
-                } else if arg.is_object() {
+                // `fs.readFile(path, callback)` passes the callback here. Node's `getOptions` takes a function for no options.
+                } else if arg.is_object() && !arg.is_callable() {
+                    // Node checks the encoding, then the signal, then the buffer, then the flag.
                     encoding = get_encoding(arg, ctx, encoding)?;
-                    if let Some(flag_) = arg.get_truthy(ctx, "flag")? {
-                        flag = FileSystemFlags::from_js(ctx, flag_)?.unwrap_or(flag);
-                    }
                     if let Some(value) = arg.get_truthy(ctx, "signal")? {
                         if let Some(signal) = AbortSignal::ref_from_js(value) {
                             abort_signal = Some(PendingAbortSignal::new(signal));
@@ -4477,6 +4698,24 @@ pub(crate) mod args {
                             ));
                         }
                     }
+                    let buffer = arg.get(ctx, "buffer")?;
+                    if let Some(buffer) = buffer {
+                        destination = Some(ReadFileDestination::from_js(
+                            ctx,
+                            arg,
+                            buffer,
+                            arguments.will_be_async,
+                        )?);
+                    }
+                    if let Some(flag_) = arg.get_truthy(ctx, "flag")? {
+                        flag = FileSystemFlags::from_js(ctx, flag_)?.unwrap_or(flag);
+                    }
+                    // The getter of `flag` can detach the view, so its bytes are taken after it.
+                    if let (Some(destination), Some(view)) = (&mut destination, buffer)
+                        && !destination.is_from_function()
+                    {
+                        destination.keep_view(ctx, view, arguments.will_be_async)?;
+                    }
                 }
             }
             Ok(ReadFile {
@@ -4485,6 +4724,7 @@ pub(crate) mod args {
                 flag,
                 limit_size_for_javascript: true,
                 signal: abort_signal,
+                destination,
                 ..Default::default()
             })
         }
@@ -4888,7 +5128,79 @@ pub(crate) mod ret {
         }
     }
 
-    pub(crate) type ReadFile = StringOrBuffer<'static>;
+    /// What `readFile` answers to `node:fs`.
+    pub(crate) enum ReadFile {
+        /// Without the `buffer` option: the bytes or the text, which the operation owns.
+        Contents(StringOrBuffer<'static>),
+        /// The first `bytes_read` bytes of `view`, the `buffer` option, are the file.
+        /// `text` is their text where the caller gave an encoding.
+        Filled {
+            view: JSValue,
+            bytes_read: usize,
+            text: Option<Box<StringOrBuffer<'static>>>,
+        },
+        /// The `buffer` option has `byte_len` bytes, which the file does not fit in.
+        /// `file_size` is `None` for a file without a size that did not end where the view does.
+        TooSmall {
+            byte_len: usize,
+            file_size: Option<u64>,
+            from_function: bool,
+        },
+        /// The file is open and `options.buffer(size)` is to be called. See [`FsArgument::continue_on_js_thread`].
+        NeedsDestination,
+    }
+
+    impl ReadFile {
+        #[cold]
+        pub(super) fn into_buffer_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            unsafe extern "C" {
+                safe fn JSBuffer__prefixOfView(
+                    global: &JSGlobalObject,
+                    view: JSValue,
+                    length: usize,
+                ) -> JSValue;
+            }
+            match self {
+                Self::Filled {
+                    text: Some(text), ..
+                } => (*text).into_js(global),
+                Self::Filled {
+                    view, bytes_read, ..
+                } => bun_jsc::host_fn::from_js_host_call(global, || {
+                    JSBuffer__prefixOfView(global, view, bytes_read)
+                }),
+                // https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/utils.js#L1074-L1091
+                Self::TooSmall {
+                    byte_len,
+                    file_size,
+                    from_function,
+                } => {
+                    let name = if from_function {
+                        "options.buffer().byteLength"
+                    } else {
+                        "options.buffer.byteLength"
+                    };
+                    Err(match file_size {
+                        Some(size) => validators::throw_err_invalid_arg_value(
+                            global,
+                            format_args!(
+                                "The property '{name}' is smaller than the file size of {size} bytes. Received {byte_len}"
+                            ),
+                        ),
+                        None => validators::throw_err_invalid_arg_value(
+                            global,
+                            format_args!(
+                                "The property '{name}' is too small to contain the entire file. Received {byte_len}"
+                            ),
+                        ),
+                    })
+                }
+                Self::Contents(_) | Self::NeedsDestination => {
+                    unreachable!("the binding calls `options.buffer` and dispatches again")
+                }
+            }
+        }
+    }
 
     pub(crate) enum ReadFileWithOptions {
         String(Box<[u8]>),
@@ -6933,11 +7245,184 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn read_file(
+    /// `readFile` for `node:fs`: into the `buffer` option, where the caller gave one.
+    pub(crate) fn read_file_for_js(
         &mut self,
         args: &args::ReadFile,
         flavor: Flavor,
     ) -> Maybe<ret::ReadFile> {
+        match &args.destination {
+            None => self.read_file(args, flavor).map(ret::ReadFile::Contents),
+            Some(destination) => self.read_file_into(args, destination),
+        }
+    }
+
+    /// Reads the file into `destination`, as Node's `readFileSync` does for its `buffer` option:
+    /// `fstat` first, and no byte past the size it reports.
+    /// https://github.com/nodejs/node/blob/v26.4.0/lib/fs.js#L485-L602
+    #[cold]
+    fn read_file_into(
+        &mut self,
+        args: &args::ReadFile,
+        destination: &args::ReadFileDestination,
+    ) -> Maybe<ret::ReadFile> {
+        let opened = match destination.opened.take() {
+            Some(opened) => opened,
+            None => {
+                let source = self.open_read_file(args, embedded_file_contents)?;
+                if args.aborted() {
+                    return Err(abort_err());
+                }
+                let size = match &source {
+                    ReadFileSource::Embedded(contents) => contents.len() as u64,
+                    ReadFileSource::Disk(file) => {
+                        let stat = Syscall::fstat(file.fd())?;
+                        if sys::S::ISREG(stat.st_mode as u32) {
+                            stat.st_size.max(0) as u64
+                        } else {
+                            0
+                        }
+                    }
+                };
+                args::ReadFileOpened { source, size }
+            }
+        };
+        let Some(view) = &destination.view else {
+            destination.opened.set(Some(opened));
+            return Ok(ret::ReadFile::NeedsDestination);
+        };
+        let args::ReadFileOpened { source, size } = opened;
+
+        // The descriptor is `Copy`; the pin keeps the bytes for as long as `args` lives.
+        let mut bytes = **view;
+        let buffer = bytes.byte_slice_mut();
+        if size > buffer.len() as u64 {
+            return Ok(ret::ReadFile::TooSmall {
+                byte_len: buffer.len(),
+                file_size: Some(size),
+                from_function: destination.is_from_function(),
+            });
+        }
+
+        let bytes_read = match &source {
+            ReadFileSource::Embedded(contents) => {
+                buffer[..contents.len()].copy_from_slice(contents);
+                contents.len()
+            }
+            ReadFileSource::Disk(file) => {
+                // A file without a size is read until it ends or the view is full.
+                let end = if size == 0 {
+                    buffer.len()
+                } else {
+                    size as usize
+                };
+                let mut filled = BorrowedBuf::from(&mut buffer[..end]);
+                let mut ended = false;
+                while !ended && filled.len() < end {
+                    if args.aborted() {
+                        return Err(abort_err());
+                    }
+                    ended = read_descriptor(file.fd(), filled.unfilled())? == 0;
+                }
+                let bytes_read = filled.len();
+                if size == 0 && !ended {
+                    let mut one = [0u8; 1];
+                    if read_descriptor(file.fd(), BorrowedBuf::from(&mut one[..]).unfilled())? != 0
+                    {
+                        return Ok(ret::ReadFile::TooSmall {
+                            byte_len: end,
+                            file_size: None,
+                            from_function: destination.is_from_function(),
+                        });
+                    }
+                }
+                bytes_read
+            }
+        };
+        // Closes a file that this opened, on the thread that read it.
+        drop(source);
+
+        let text = match args.encoding {
+            Encoding::Buffer => None,
+            encoding => {
+                if args.limit_size_for_javascript
+                    && let Some(err) = Self::should_throw_out_of_memory_early_for_javascript(
+                        encoding,
+                        bytes_read,
+                        sys::Tag::read,
+                    )
+                {
+                    return Err(with_path_like(err, &args.path));
+                }
+                let text = webcore::encoding::to_bun_string(&buffer[..bytes_read], encoding);
+                if text.is_dead() {
+                    return Err(with_path_like(
+                        sys::Error::from_code(E::ENOMEM, sys::Tag::read),
+                        &args.path,
+                    ));
+                }
+                Some(Box::new(StringOrBuffer::String(Utf8WithString::js_only(
+                    text,
+                ))))
+            }
+        };
+        Ok(ret::ReadFile::Filled {
+            view: view.value,
+            bytes_read,
+            text,
+        })
+    }
+
+    /// Opens what `readFile` reads. `in_graph` answers for a file that the executable holds.
+    #[inline]
+    fn open_read_file<T>(
+        &mut self,
+        args: &args::ReadFile,
+        in_graph: impl Fn(&'static bun_standalone_graph::Graph, &[u8]) -> Option<Maybe<T>>,
+    ) -> Maybe<ReadFileSource<T>> {
+        match &args.path {
+            PathOrFileDescriptor::Path(p) => {
+                let path = p.slice_z(&mut self.sync_error_buf);
+                let read_in =
+                    |graph: &'static bun_standalone_graph::Graph| in_graph(graph, path.as_bytes());
+
+                // A flag that creates the file would put on the disk what only the graph has.
+                let graph_in_front = if (args.flag.as_int() & sys::O::CREAT) != 0 {
+                    standalone_module_graph()
+                } else {
+                    graph_before_disk(path.as_bytes())
+                };
+                if let Some(result) = graph_in_front.and_then(read_in) {
+                    return result.map(ReadFileSource::Embedded);
+                }
+
+                match sys::open(
+                    path,
+                    args.flag.as_int() | sys::O::NOCTTY,
+                    DEFAULT_PERMISSION,
+                ) {
+                    Err(err) => {
+                        if let Some(result) = graph_after_disk(path.as_bytes()).and_then(read_in) {
+                            return result.map(ReadFileSource::Embedded);
+                        }
+                        Err(err.with_path(p.slice()))
+                    }
+                    Ok(fd) => Ok(ReadFileSource::Disk(sys::MaybeOwnedFile::Owned(
+                        sys::File::from_fd(fd).make_lib_uv_owned_for_syscall(sys::Tag::open)?,
+                    ))),
+                }
+            }
+            PathOrFileDescriptor::Fd(fd) => Ok(ReadFileSource::Disk(
+                sys::MaybeOwnedFile::Borrowed(fd.make_lib_uv_owned_for_syscall(sys::Tag::open)?),
+            )),
+        }
+    }
+
+    pub(crate) fn read_file(
+        &mut self,
+        args: &args::ReadFile,
+        flavor: Flavor,
+    ) -> Maybe<StringOrBuffer<'static>> {
         let result = self.read_file_with_options(args, flavor, ReadFileStringType::Default);
         match result {
             Err(err) => Err(err),
@@ -6980,47 +7465,13 @@ impl NodeFS {
         flavor: Flavor,
         string_type: ReadFileStringType,
     ) -> Maybe<ret::ReadFileWithOptions> {
-        let (lent, opened);
-        let file: &sys::File = match &args.path {
-            PathOrFileDescriptor::Path(p) => {
-                let path = p.slice_z(&mut self.sync_error_buf);
-                let read_in = |graph: &bun_standalone_graph::Graph| {
-                    read_file_in_graph(graph, path.as_bytes(), args.encoding, string_type)
-                };
-
-                // A flag that creates the file would put on the disk what only the graph has.
-                let graph_in_front = if (args.flag.as_int() & sys::O::CREAT) != 0 {
-                    standalone_module_graph()
-                } else {
-                    graph_before_disk(path.as_bytes())
-                };
-                if let Some(result) = graph_in_front.and_then(read_in) {
-                    return result;
-                }
-
-                match sys::open(
-                    path,
-                    args.flag.as_int() | sys::O::NOCTTY,
-                    DEFAULT_PERMISSION,
-                ) {
-                    Err(err) => {
-                        if let Some(result) = graph_after_disk(path.as_bytes()).and_then(read_in) {
-                            return result;
-                        }
-                        return Err(err.with_path(p.slice()));
-                    }
-                    Ok(fd) => {
-                        opened =
-                            sys::File::from_fd(fd).make_lib_uv_owned_for_syscall(sys::Tag::open)?;
-                        &opened
-                    }
-                }
-            }
-            PathOrFileDescriptor::Fd(fd) => {
-                lent = fd.make_lib_uv_owned_for_syscall(sys::Tag::open)?;
-                sys::File::borrow(&lent)
-            }
+        let opened = match self.open_read_file(args, |graph, path| {
+            read_file_in_graph(graph, path, args.encoding, string_type)
+        })? {
+            ReadFileSource::Embedded(contents) => return Ok(contents),
+            ReadFileSource::Disk(file) => file,
         };
+        let file: &sys::File = &opened;
 
         if args.aborted() {
             return Err(abort_err());
@@ -8924,7 +9375,7 @@ node_fs_ops! {
     Open => open, args::Open<'static>, ret::Open, uv = uv_open;
     Read => read, args::Read, ret::Read, uv = uv_read;
     Readdir => readdir, args::Readdir<'static>, ret::Readdir;
-    ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
+    ReadFile => read_file_for_js, args::ReadFile<'static>, ret::ReadFile;
     Readlink => readlink, args::Readlink<'static>, ret::Readlink;
     Readv => readv, args::Readv, ret::Readv, uv = uv_readv;
     Realpath => realpath, args::Realpath<'static>, ret::Realpath;
@@ -8947,6 +9398,13 @@ node_fs_ops! {
 pub(crate) enum RealpathVariant {
     Native,
     Emulated,
+}
+
+/// Where `readFile` reads from.
+pub(crate) enum ReadFileSource<T> {
+    /// What the graph of the executable answers for the path.
+    Embedded(T),
+    Disk(sys::MaybeOwnedFile),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

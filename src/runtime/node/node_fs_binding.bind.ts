@@ -1,5 +1,10 @@
 import * as b from "../../codegen/bindgen-lib.ts";
-import { fsOperandUses, heapsOfViews } from "../../codegen/builtins/host/fs-operands.ts";
+import {
+  fsOperandUses,
+  heapsOfViews,
+  readFileLaterOperandUses,
+  readFileSyncOperandUses,
+} from "../../codegen/builtins/host/fs-operands.ts";
 import { callbacksOfFsCell } from "../../codegen/builtins/host/native-cells.ts";
 import * as table from "../../codegen/builtins/lib.ts";
 
@@ -15,17 +20,18 @@ const operation = (length: number, ...returns: readonly (string | table.TableTyp
     length,
   }) as const;
 
-/** `x` and `xSync` run what an argument names while they parse it, and nothing else: `NodeFS::dispatch` never enters JavaScript. */
-const parsesArguments = (length: number, returns: table.TableType) =>
+/**
+ * `x` and `xSync` run what an argument names while they parse it, and nothing else: `NodeFS::dispatch` never enters JavaScript.
+ * `readFile` also calls a function under `buffer` of its options, between two dispatches.
+ */
+const parsesArguments = (length: number, returns: table.TableType, args: readonly table.UseSpec[] = fsOperandUses) =>
   ({
     ...operation(length, returns.spec),
     runsOnlyOperandCode: true,
-    uses,
+    uses: { this: table.inspected, args },
     reads: heapsOfViews,
     writes: heapsOfViews,
   }) as const;
-
-const uses = { this: table.inspected, args: fsOperandUses };
 
 /** `FsCompletion::reject` (node_fs.rs) and `reject_before_schedule`: an error of the system, that of a signal that has aborted, or that of a result that cannot be made. */
 const error = table.union(table.instance("Error"), table.instance("RangeError"));
@@ -42,13 +48,13 @@ const calledLaterWith = (...args: table.TableType[]) =>
  * `xCb` keeps its callback (`FsCompletion::Callback`) and calls it once the operation is done: with the error and nothing else, or with `null` and the result.
  * Where it fails before anything is scheduled it queues the callback with the error, and for that it calls process.nextTick.
  */
-const callsBack = (length: number, value: table.TableType) =>
+const callsBack = (length: number, value: table.TableType, args: readonly table.UseSpec[] = fsOperandUses) =>
   ({
     ...operation(length, table.undefined.spec),
     uses: {
       this: table.inspected,
       args: [
-        ...uses.args,
+        ...args,
         table.storedIn(table.nativeCell(callbacksOfFsCell)),
         calledLaterWith(error),
         calledLaterWith(table.strictNull, value),
@@ -103,6 +109,8 @@ const operations: Record<string, readonly [number, number]> = {
 
 /** `StringOrBuffer::into_js` of bytes that the operation owns. */
 const textOrBytes = table.union(table.string, table.instance("Buffer")).fresh;
+/** As `textOrBytes`, or a Buffer over the bytes of the view under `buffer` of the options. */
+const textOrSharedBytes = table.union(table.string, table.instance("Buffer"));
 const stats = table.union(table.instance("Stats"), table.instance("BigIntStats")).fresh;
 const statsIfFound = table.union(table.instance("Stats"), table.instance("BigIntStats"), table.undefined).fresh;
 
@@ -119,7 +127,7 @@ const results: Record<string, table.TableType> = {
   readdir: table
     .instance("Array")
     .holding({ element: table.union(table.string, table.instance("Buffer"), table.instance("Dirent")).fresh }).fresh,
-  readFile: textOrBytes,
+  readFile: textOrSharedBytes,
   readlink: textOrBytes,
   readv: table.f64,
   realpath: textOrBytes,
@@ -131,6 +139,10 @@ const results: Record<string, table.TableType> = {
   writev: table.f64,
 };
 const resultOf = (name: string) => results[name] ?? table.undefined;
+/** The operations that do more with an argument than `fsOperandUses` says: `[x and xCb, xSync]`. */
+const operandUses: Record<string, readonly [readonly table.UseSpec[], readonly table.UseSpec[]]> = {
+  readFile: [readFileLaterOperandUses("args"), readFileSyncOperandUses],
+};
 /** `FsCompletion::Promise`: a promise of its own for each call. */
 const promiseOf = (value: table.TableType) => table.instance("Promise").holding({ value, reason: error }).fresh;
 
@@ -144,9 +156,9 @@ export const NodeJSFS = b.class({
   proto: Object.fromEntries(
     [
       ...Object.entries(operations).flatMap(([name, [length, syncLength]]) => [
-        [name, parsesArguments(length, promiseOf(resultOf(name)))] as const,
-        [`${name}Cb`, callsBack(length + 1, resultOf(name))] as const,
-        [`${name}Sync`, parsesArguments(syncLength, resultOf(name))] as const,
+        [name, parsesArguments(length, promiseOf(resultOf(name)), operandUses[name]?.[0])] as const,
+        [`${name}Cb`, callsBack(length + 1, resultOf(name), operandUses[name]?.[0])] as const,
+        [`${name}Sync`, parsesArguments(syncLength, resultOf(name), operandUses[name]?.[1])] as const,
       ]),
       ["cp", parsesArguments(2, promiseOf(table.undefined))] as const,
       ["cpSync", parsesArguments(2, table.undefined)] as const,
@@ -162,7 +174,7 @@ export const binding = b.value({ returns: NodeJSFS, capability: "js" });
 
 /** `fs.xSync` for compiled code (src/js/ahead-of-time/node/fs.ts). `bun run` binds a method of the binding instead. */
 const syncFunction = (name: string) => {
-  const { uses, ...method } = parsesArguments(operations[name][1], resultOf(name));
+  const { uses, ...method } = parsesArguments(operations[name][1], resultOf(name), operandUses[name]?.[1]);
   return b.fn({ ...method, name: `${name}Sync`, uses: { args: uses.args }, replacesBoundFunction: true });
 };
 export const appendFileSync = syncFunction("appendFile");

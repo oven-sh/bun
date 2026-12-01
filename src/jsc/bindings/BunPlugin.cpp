@@ -5450,17 +5450,17 @@ bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
 #endif
 
 #if ENABLE(AOT)
-static bool isFactoryWaitingFor(Zig::GlobalObject* globalObject, JSObject* waiting, JSObject* waitedFor, Vector<JSObject*, 4>& seen)
-{
-    if (seen.contains(waitedFor))
-        return false;
-    seen.append(waitedFor);
-    for (const auto& factory : globalObject->onLoadPlugins.compiledMockFactories) {
-        if (factory.mock.get() == waitedFor && factory.patched->status() == JSC::JSPromise::Status::Pending && factory.waitingFactories.containsIf([&](const auto& other) { return other.get() == waiting || isFactoryWaitingFor(globalObject, waiting, other.get(), seen); }))
-            return true;
-    }
-    return false;
-}
+struct WaitsOfCallers {
+    std::optional<HashSet<JSObject*>> waitingFactories;
+    std::optional<HashSet<JSObject*>> factoriesThatMayWait;
+    std::optional<WTF::BitVector> modulesBelowRequested;
+    std::optional<Vector<unsigned>> pendingRoots;
+    size_t walkedRoots { 0 };
+    WTF::BitVector modulesBesideAsker;
+};
+static HashSet<JSObject*> collectWaitingFactories(Zig::GlobalObject*, const Vector<JSObject*, 2>& callers);
+static HashSet<JSObject*> collectFactoriesThatMayWait(Zig::GlobalObject*, const Vector<JSObject*, 2>& callers);
+static Vector<unsigned> collectPendingRoots(Zig::GlobalObject*);
 
 static bool isWrittenIn(JSModuleMock* mock, JSC::AOT::ModuleID file)
 {
@@ -5517,7 +5517,7 @@ static bool reachesOriginal(Zig::GlobalObject* globalObject, const BunPlugin::On
     return true;
 }
 
-static bool waitsForMockOf(Zig::GlobalObject* globalObject, JSModuleMock* running, const Vector<JSObject*, 2>& callers, std::optional<JSC::AOT::CurrentImportCall> import)
+static bool waitsForMockOf(Zig::GlobalObject* globalObject, JSModuleMock* running, const Vector<JSObject*, 2>& callers, std::optional<JSC::AOT::CurrentImportCall> import, WaitsOfCallers& waits)
 {
     // Importers that do not see a mock do not wait for it.
     if (import && running->unevaluatedCompiledModule == import->importTarget.index() && !JSC::AOT::isMockedForImportCall(globalObject, import->importTarget, import->callerModule))
@@ -5530,30 +5530,28 @@ static bool waitsForMockOf(Zig::GlobalObject* globalObject, JSModuleMock* runnin
         return true;
     auto importingFile = import ? std::optional(import->callerModule) : std::nullopt;
     auto requested = import ? std::optional(import->importTarget) : std::nullopt;
-    Vector<JSObject*, 4> seen;
-    if (callers.containsIf([&](JSObject* caller) { return isFactoryWaitingFor(globalObject, running, caller, seen); }))
+    if (!waits.waitingFactories)
+        waits.waitingFactories = collectWaitingFactories(globalObject, callers);
+    if (waits.waitingFactories->contains(running))
         return false;
     if (requested && isPatchedInPlace(running, *requested) && !callers.contains(running))
         return true;
     if (importingFile) {
-        if (*requested && running->unevaluatedCompiledModule && requested->index() != *running->unevaluatedCompiledModule && JSC::AOT::isInLoadGraph(globalObject, *requested, JSC::AOT::ModuleID(*running->unevaluatedCompiledModule))) {
+        bool mayReachMock = *requested && running->unevaluatedCompiledModule && requested->index() != *running->unevaluatedCompiledModule;
+        if (mayReachMock && !waits.modulesBelowRequested)
+            waits.modulesBelowRequested = JSC::AOT::modulesInLoadGraph(globalObject, *requested, JSC::AOT::LoadGraphMode::RespectMocks);
+        if (mayReachMock && waits.modulesBelowRequested->get(*running->unevaluatedCompiledModule)) {
             // The load reaches the mocked module statically, through a file that the running factory imported, which was linked with the original.
             JSC::AOT::ModuleID mocked(*running->unevaluatedCompiledModule);
             for (size_t module : entry ? entry->compiledImportChain : WTF::BitVector()) {
-                if (JSC::AOT::importsStatically(globalObject, JSC::AOT::ModuleID(module), mocked) && (module == requested->index() || JSC::AOT::isInLoadGraph(globalObject, *requested, JSC::AOT::ModuleID(module))))
+                if (JSC::AOT::importsStatically(globalObject, JSC::AOT::ModuleID(module), mocked) && (module == requested->index() || waits.modulesBelowRequested->get(module)))
                     return false;
             }
         }
         // Factories that imported the requester's module may wait for it, so it must not wait for them.
-        Vector<JSObject*, 4> mayWait(callers.span());
-        for (size_t index = 0; index < mayWait.size(); ++index) {
-            auto module = uncheckedDowncast<JSModuleMock>(mayWait[index])->unevaluatedCompiledModule;
-            for (const auto& other : globalObject->onLoadPlugins.runningModuleMocks) {
-                if (module && other.compiledImportChain.get(*module) && !mayWait.contains(other.mock.get()))
-                    mayWait.append(other.mock.get());
-            }
-        }
-        if (mayWait.contains(running))
+        if (!waits.factoriesThatMayWait)
+            waits.factoriesThatMayWait = collectFactoriesThatMayWait(globalObject, callers);
+        if (waits.factoriesThatMayWait->contains(running))
             return false;
         if (entry && (entry->compiledImportChain.get(importingFile->index()) || entry->importChain.contains(JSC::AOT::moduleFilePath(*importingFile))))
             return false;
@@ -5569,24 +5567,16 @@ static bool waitsForMockOf(Zig::GlobalObject* globalObject, JSModuleMock* runnin
     };
     if (leadsTo(asker->moduleRequestedByLoad, running) || leadsTo(running->moduleRequestedByLoad, asker))
         return true;
-    auto leadsToBoth = [&](std::optional<unsigned> requested) { return leadsTo(requested, running) && leadsTo(requested, asker); };
-    for (const auto& factory : globalObject->onLoadPlugins.compiledMockFactories) {
-        if (factory.patched->status() == JSC::JSPromise::Status::Pending && (leadsToBoth(uncheckedDowncast<JSModuleMock>(factory.mock.get())->moduleRequestedByLoad) || factory.modulesRequestedByWaiters.containsIf(leadsToBoth)))
-            return true;
-    }
-    // For importers that run from source, ask the loader, as `bun test` does.
-    // While such a file is being read, the loader knows none of its imports, but the image does.
-    auto isAboveBothAsBuilt = [&](const String& key) {
-        auto file = Bun::compiledModuleForPath(key);
-        return file && leadsToBoth(file->index());
-    };
-    for (auto& [key, fetch] : globalObject->onLoadPlugins.loadRootFetches) {
-        if (uncheckedDowncast<JSC::JSPromise>(fetch.get())->status() == JSC::JSPromise::Status::Pending && isAboveBothAsBuilt(key))
-            return true;
-    }
-    for (auto& [mapKey, entry] : Bun::testFileModuleLoader(globalObject)->moduleMap()) {
-        bool isBeingFetched = !entry->record() && (entry->status() == JSC::ModuleRegistryEntry::Status::New || entry->status() == JSC::ModuleRegistryEntry::Status::Fetching);
-        if (isBeingFetched && isAboveBothAsBuilt(String(mapKey.first)))
+    if (auto mocked = running->unevaluatedCompiledModule) {
+        if (!waits.pendingRoots)
+            waits.pendingRoots = collectPendingRoots(globalObject);
+        while (!waits.modulesBesideAsker.get(*mocked) && waits.walkedRoots < waits.pendingRoots->size()) {
+            JSC::AOT::ModuleID root(waits.pendingRoots->at(waits.walkedRoots++));
+            WTF::BitVector below = JSC::AOT::modulesInLoadGraph(globalObject, root, JSC::AOT::LoadGraphMode::RespectMocks);
+            if (asker->unevaluatedCompiledModule && below.get(*asker->unevaluatedCompiledModule))
+                waits.modulesBesideAsker.merge(below);
+        }
+        if (waits.modulesBesideAsker.get(*mocked))
             return true;
     }
     return Bun::haveUnfinishedImporterInCommon(globalObject, running->specifier->tryGetValue().data, asker->specifier->tryGetValue().data);
@@ -5968,6 +5958,7 @@ JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, cons
         requestingFactories.append(asObject(callers->getIndexQuickly(index)));
     JSValue source = list->getDirect(JSC::getVM(globalObject), JSC::getVM(globalObject).propertyNames->source);
     auto import = source ? std::optional(JSC::AOT::CurrentImportCall { JSC::AOT::ModuleID(source.asUInt32()), JSC::AOT::currentLoadTarget(globalObject).value_or(JSC::AOT::ModuleID()), list->getDirect(JSC::getVM(globalObject), JSC::getVM(globalObject).propertyNames->index).asUInt32() }) : std::nullopt;
+    WaitsOfCallers waits;
     for (auto& factory : factories.mutableSpan().subspan(setAside)) {
         auto* mock = uncheckedDowncast<JSModuleMock>(factory.mock.get());
         if (factory.patched->status() != JSC::JSPromise::Status::Pending)
@@ -5975,8 +5966,10 @@ JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, cons
         // A mock that ended or was replaced only blocks the load that started it. If another load requests the module, that one resumes too.
         if (mock->isDetached || registeredModuleMock(globalObject, mock->specifier->tryGetValue().data) != mock) {
             // A test file that has ended does not resume.
-            if (factory.isAwaitedByImporter && mock->firstLoadTestFile == globalObject->onLoadPlugins.testFile && isInGraph(JSC::AOT::ModuleID(factory.module)))
+            if (factory.isAwaitedByImporter && mock->firstLoadTestFile == globalObject->onLoadPlugins.testFile && isInGraph(JSC::AOT::ModuleID(factory.module))) {
                 factory.patched.get()->resolve(globalObject, JSC::getVM(globalObject), JSC::jsUndefined());
+                waits = {};
+            }
             continue;
         }
         if (!callers && factory.isWaitedFor && isCaller(mock) && isInGraph(JSC::AOT::ModuleID(factory.module)) && !mayFactoryAwaitFetch(globalObject, mock, keyOfFetch)) {
@@ -5987,7 +5980,7 @@ JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, cons
             continue;
         if (requestingFactories.isEmpty() && callers && import && requester == JSC::AOT::PendingFactoryRequester::ImportCall && isRequestedByFactoryModule(globalObject, mock, *import) && (import->importTarget.index() == factory.module || reachesOriginal(globalObject, factory, import->importTarget)))
             continue;
-        if (!requestingFactories.isEmpty() && !waitsForMockOf(globalObject, mock, requestingFactories, import))
+        if (!requestingFactories.isEmpty() && !waitsForMockOf(globalObject, mock, requestingFactories, import, waits))
             continue;
         if (isInGraph(JSC::AOT::ModuleID(factory.module))) {
             if (JSC::AOT::isCurrentImportTarget(globalObject, JSC::AOT::ModuleID(factory.module)))
@@ -6022,7 +6015,7 @@ JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, cons
 static bool isWaitingForModule(Zig::GlobalObject*, BunPlugin::OnLoad::RunningModuleMock&, const String& start, const String& mocked, Vector<String>& unfinished);
 
 // As in redirectedModuleKey(): for an import, the modules that have yet to finish.
-static WTF::BitVector unfinishedModulesOfLoad(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID requested, JSC::AOT::LoadGraphMode graphMode)
+static WTF::BitVector collectUnsettledMocks(Zig::GlobalObject* globalObject)
 {
     // A mocked module is unfinished while its factory is pending.
     WTF::BitVector unsettledMocks;
@@ -6035,7 +6028,12 @@ static WTF::BitVector unfinishedModulesOfLoad(Zig::GlobalObject* globalObject, J
                 unsettledMocks.set(file->index());
         }
     }
-    return JSC::AOT::unfinishedModulesInLoadGraph(globalObject, requested, graphMode, unsettledMocks);
+    return unsettledMocks;
+}
+
+static WTF::BitVector unfinishedModulesOfLoad(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID requested, JSC::AOT::LoadGraphMode graphMode)
+{
+    return JSC::AOT::unfinishedModulesInLoadGraph(globalObject, requested, graphMode, collectUnsettledMocks(globalObject));
 }
 
 // An import may reach the package by a statement, so each import of an ES module counts.
@@ -6101,19 +6099,24 @@ uint32_t addToFactoryImportChains(Zig::GlobalObject* globalObject, JSC::AOT::Mod
         mock->detach(globalObject);
     Vector<JSObject*, 2> callers = factoriesInAsyncContext(globalObject);
     // A required module is recorded as is.
+    std::optional<WTF::BitVector> unsettledMocks;
     auto collectRecordedModules = [&](JSC::AOT::LoadGraphMode graphMode) {
-        if (loadedBy != JSC::AOT::LoadKind::Require)
-            return unfinishedModulesOfLoad(globalObject, requested, graphMode);
+        if (loadedBy != JSC::AOT::LoadKind::Require) {
+            if (!unsettledMocks)
+                unsettledMocks = collectUnsettledMocks(globalObject);
+            return JSC::AOT::unfinishedModulesInLoadGraph(globalObject, requested, graphMode, *unsettledMocks);
+        }
         WTF::BitVector booked;
         booked.set(requested.index());
         return booked;
     };
     Vector<BunPlugin::OnLoad::RunningModuleMock*, 2> recordingFactories;
+    WaitsOfCallers waits;
     for (auto& running : globalObject->onLoadPlugins.runningModuleMocks) {
         auto* mock = uncheckedDowncast<JSModuleMock>(running.mock.get());
         // The caller of a createRequire() function is unknown.
         bool isOwnFactoryCall = callers.contains(mock);
-        if (isOwnFactoryCall || (importer && (callers.isEmpty() ? running.compiledImportChain.get(importer.index()) || isWrittenIn(mock, importer) : !waitsForMockOf(globalObject, mock, callers, JSC::AOT::CurrentImportCall { importer, requested, moment }))))
+        if (isOwnFactoryCall || (importer && (callers.isEmpty() ? running.compiledImportChain.get(importer.index()) || isWrittenIn(mock, importer) : !waitsForMockOf(globalObject, mock, callers, JSC::AOT::CurrentImportCall { importer, requested, moment }, waits))))
             recordingFactories.append(&running);
     }
     // A requester that does not wait for the module's mock gets its original, and every factory that it counts as records that.
@@ -6186,6 +6189,7 @@ bool isRequestedByCompiledFactory(Zig::GlobalObject* globalObject, JSC::AOT::Mod
     // The call to mock.module() itself called this factory, which has awaited since.
     if (auto* patch = import ? registeredModuleMock(globalObject, JSC::AOT::moduleFilePath(module)) : nullptr; patch && patch->hasPendingPatch && patch->unevaluatedCompiledModule == module.index() && callers.contains(patch))
         return true;
+    WaitsOfCallers waits;
     for (const auto& factory : globalObject->onLoadPlugins.compiledMockFactories) {
         if (factory.module != module.index() || factory.patched->status() != JSC::JSPromise::Status::Pending)
             continue;
@@ -6200,7 +6204,7 @@ bool isRequestedByCompiledFactory(Zig::GlobalObject* globalObject, JSC::AOT::Mod
         // A mock that ended or was replaced does not concern new requests.
         if (mock->isDetached || registeredModuleMock(globalObject, mock->specifier->tryGetValue().data) != mock)
             continue;
-        if (!waitsForMockOf(globalObject, mock, callers, import))
+        if (!waitsForMockOf(globalObject, mock, callers, import, waits))
             return true;
     }
     return false;
@@ -8999,6 +9003,98 @@ EncodedJSValue BunPlugin::OnResolve::run(JSC::JSGlobalObject* globalObject, cons
 
     return JSValue::encode(JSC::jsUndefined());
 }
+
+#if ENABLE(AOT)
+static HashSet<JSObject*> collectWaitingFactories(Zig::GlobalObject* globalObject, const Vector<JSObject*, 2>& callers)
+{
+    auto& factories = globalObject->onLoadPlugins.compiledMockFactories;
+    HashSet<JSObject*> waiting;
+    HashMap<JSObject*, Vector<size_t, 1>> awaitedFactoriesOfMock;
+    for (size_t index = 0; index < factories.size(); ++index) {
+        if (!factories[index].waitingFactories.isEmpty() && factories[index].patched->status() == JSC::JSPromise::Status::Pending)
+            awaitedFactoriesOfMock.add(factories[index].mock.get(), Vector<size_t, 1>()).iterator->value.append(index);
+    }
+    if (awaitedFactoriesOfMock.isEmpty())
+        return waiting;
+    HashSet<JSObject*> seen;
+    Vector<JSObject*, 16> work(callers.span());
+    while (!work.isEmpty()) {
+        JSObject* mock = work.takeLast();
+        if (!seen.add(mock).isNewEntry)
+            continue;
+        auto awaited = awaitedFactoriesOfMock.find(mock);
+        if (awaited == awaitedFactoriesOfMock.end())
+            continue;
+        for (size_t index : awaited->value) {
+            for (const auto& other : factories[index].waitingFactories) {
+                waiting.add(other.get());
+                work.append(other.get());
+            }
+        }
+    }
+    return waiting;
+}
+
+static HashSet<JSObject*> collectFactoriesThatMayWait(Zig::GlobalObject* globalObject, const Vector<JSObject*, 2>& callers)
+{
+    HashSet<JSObject*> mayWait;
+    Vector<JSObject*, 16> work;
+    for (JSObject* caller : callers) {
+        if (mayWait.add(caller).isNewEntry)
+            work.append(caller);
+    }
+    Vector<const BunPlugin::OnLoad::RunningModuleMock*> remaining;
+    for (const auto& running : globalObject->onLoadPlugins.runningModuleMocks) {
+        if (!mayWait.contains(running.mock.get()))
+            remaining.append(&running);
+    }
+    while (!work.isEmpty() && !remaining.isEmpty()) {
+        auto module = uncheckedDowncast<JSModuleMock>(work.takeLast())->unevaluatedCompiledModule;
+        if (!module)
+            continue;
+        remaining.removeAllMatching([&](const auto* other) {
+            if (!other->compiledImportChain.get(*module))
+                return false;
+            if (mayWait.add(other->mock.get()).isNewEntry)
+                work.append(other->mock.get());
+            return true;
+        });
+    }
+    return mayWait;
+}
+
+static Vector<unsigned> collectPendingRoots(Zig::GlobalObject* globalObject)
+{
+    Vector<unsigned> roots;
+    WTF::BitVector seen;
+    auto addRoot = [&](std::optional<unsigned> root) {
+        if (root && !seen.set(*root))
+            roots.append(*root);
+    };
+    for (const auto& factory : globalObject->onLoadPlugins.compiledMockFactories) {
+        if (factory.patched->status() != JSC::JSPromise::Status::Pending)
+            continue;
+        addRoot(uncheckedDowncast<JSModuleMock>(factory.mock.get())->moduleRequestedByLoad);
+        for (unsigned requested : factory.modulesRequestedByWaiters)
+            addRoot(requested);
+    }
+    // For importers that run from source, ask the loader, as `bun test` does.
+    // While such a file is being read, the loader knows none of its imports, but the image does.
+    auto addFile = [&](const String& key) {
+        if (auto file = Bun::compiledModuleForPath(key))
+            addRoot(file->index());
+    };
+    for (auto& [key, fetch] : globalObject->onLoadPlugins.loadRootFetches) {
+        if (uncheckedDowncast<JSC::JSPromise>(fetch.get())->status() == JSC::JSPromise::Status::Pending)
+            addFile(key);
+    }
+    for (auto& [mapKey, entry] : Bun::testFileModuleLoader(globalObject)->moduleMap()) {
+        if (!entry->record() && (entry->status() == JSC::ModuleRegistryEntry::Status::New || entry->status() == JSC::ModuleRegistryEntry::Status::Fetching))
+            addFile(String(mapKey.first));
+    }
+    return roots;
+}
+#endif
 
 } // namespace Zig
 

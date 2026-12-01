@@ -298,6 +298,48 @@ public static class MachineState {
     return started;
   }
 
+  static volatile bool fileWork;
+  static long fileBytes;
+  static long fileRounds;
+
+  // What a checkout or an installer does to the disk, on a thread of its own until it is stopped: 200 files of
+  // 64 KB and 10 files of 8 MB are written to a folder, then the folder is deleted, about once in two seconds.
+  public static void StartFileWork(string folder) {
+    fileWork = true;
+    var thread = new Thread(() => {
+      var random = new Random(1);
+      var small = new byte[64 * 1024];
+      var large = new byte[8 * 1024 * 1024];
+      random.NextBytes(small);
+      random.NextBytes(large);
+      while (fileWork) {
+        try {
+          string round = System.IO.Path.Combine(folder, "round" + (Interlocked.Read(ref fileRounds) % 4));
+          System.IO.Directory.CreateDirectory(round);
+          for (int i = 0; i < 200 && fileWork; i++) {
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(round, "small" + i), small);
+            Interlocked.Add(ref fileBytes, small.Length);
+          }
+          for (int i = 0; i < 10 && fileWork; i++) {
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(round, "large" + i), large);
+            Interlocked.Add(ref fileBytes, large.Length);
+          }
+          System.IO.Directory.Delete(round, true);
+          Interlocked.Increment(ref fileRounds);
+        } catch (Exception) {
+        }
+        Thread.Sleep(1000);
+      }
+    });
+    thread.IsBackground = true;
+    thread.Start();
+  }
+
+  // Megabytes written so far.
+  public static long FileWorkDone() { return Interlocked.Read(ref fileBytes) / (1024 * 1024); }
+
+  public static void StopFileWork() { fileWork = false; }
+
   // Protect on several threads at once, a page each. Gives the turns of all of them together.
   public static int ProtectTogether(int threads, int count, int limit) {
     int done = 0;
@@ -460,7 +502,7 @@ function Trace([string] $What, [scriptblock] $Loop) {
 
 # Every other machine runs the program that the image would run at each start, under Windows PowerShell as a
 # startup task would. It is written here as the image's bake would write it.
-# Of four machines: two as they are, one with the program, one with the program and Defender asked to stand down.
+# Of four machines: two as they are, one with the program, one with the program and files written all the time.
 $arm = if ($Arms) { @(0, 1, 0, 2)[[int] $env:BUILDKITE_PARALLEL_JOB % 4] } else { 0 }
 $churn = [bool] $Arms
 $offServices = "WSearch", "wuauserv", "DiagTrack", "dmwappushservice", "PcaSvc", "SysMain", "edgeupdate", "edgeupdatem"
@@ -490,7 +532,7 @@ $offState = {
   "  $($services -join ', '); tasks: $($tasks -join ', '); $updater of MicrosoftEdgeUpdate.exe"
 }
 if ($Arms) {
-  "== Tried on this machine: $(@('nothing', 'the startup program', 'the startup program and Defender')[$arm]) stopped, programs started and memory used between the lines"
+  "== Tried on this machine: $(@('nothing', 'the startup program', 'the startup program with files written')[$arm]) stopped, programs started and memory used between the lines"
   "  before:"
   & $offState
   if ($arm) {
@@ -512,17 +554,6 @@ if ($Arms) {
     Start-Sleep -Seconds 3
     "  after:"
     & $offState
-  }
-  if ($arm -eq 2) {
-    # What the bake runs. Tamper protection is on, so it may change nothing.
-    $said = & powershell.exe -NoProfile -Command 'try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; "set" } catch { "refused: $($_.Exception.Message)" }' 2>&1
-    "  Set-MpPreference -DisableRealtimeMonitoring: $($said -join ' | '), exit code $LASTEXITCODE"
-    Start-Sleep -Seconds 3
-    try {
-      $status = Get-CimInstance -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpComputerStatus
-      $preference = Get-CimInstance -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference
-      "  then: RealTimeProtectionEnabled $($status.RealTimeProtectionEnabled), DisableRealtimeMonitoring $($preference.DisableRealtimeMonitoring), IsTamperProtected $($status.IsTamperProtected)"
-    } catch { "  then: $($_.Exception.Message)" }
   }
 }
 
@@ -865,6 +896,12 @@ if ($Watch -gt 0) {
   }
   $until = [datetime]::UtcNow.AddSeconds($Watch)
   $watched = Get-Date
+  $fileWork = $arm -eq 2
+  if ($fileWork) {
+    $folder = Join-Path $env:SystemDrive "machine-state-files"
+    [MachineState]::StartFileWork($folder)
+  }
+  $written = 0
   $line = 0
   while ([datetime]::UtcNow -lt $until) {
     $line++
@@ -899,12 +936,19 @@ if ($Watch -gt 0) {
       $program = @($Programs | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) | Select-Object -Last 1
       $count = if ($program) { [MachineState]::StartPrograms($program, "-e 0", 6000, 2) } else { [MachineState]::StartPrograms($cmd, "/c exit", 6000, 2) }
       [void] [MachineState]::WriteNewMemory(256, 2000)
-      "           $count programs started in 6 s"
+      $now = [MachineState]::FileWorkDone()
+      "           $count programs started in 6 s$(if ($fileWork) { ", $($now - $written) MB written to files" })"
+      $written = $now
       Start-Sleep -Seconds 1
     } else {
       Start-Sleep -Seconds 8
     }
     "           $(& $others)"
+  }
+  if ($fileWork) {
+    [MachineState]::StopFileWork()
+    Start-Sleep -Seconds 2
+    Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
   }
   if ($Arms) {
     "== The services and tasks of the startup program, after the lines"

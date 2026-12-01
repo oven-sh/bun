@@ -1218,7 +1218,8 @@ fn untyped_package_stops_only_a_project_with_bun_types_installed() {
 }
 
 #[test]
-fn untyped_package_in_a_file_that_is_not_compiled_stops_only_a_project_with_bun_types_installed() {
+fn import_that_the_build_finds_in_a_file_that_is_not_compiled_stops_only_a_project_with_bun_types_installed()
+ {
     for is_installed in [false, true] {
         let folder = match is_installed {
             true => "node_modules/@types/bun".to_owned(),
@@ -1230,9 +1231,11 @@ fn untyped_package_in_a_file_that_is_not_compiled_stops_only_a_project_with_bun_
             ("main.ts", REACHED_WITHOUT_ITS_CODE[0]),
             (
                 "reached.ts",
-                "import { x } from \"untyped\";\nimport { y } from \"absent\";\n\
-                 export type Size = number;\nexport const one: number = x + y;\n",
+                "import { x } from \"untyped\";\nimport logo from \"untyped/logo.svg\";\n\
+                 import { y } from \"absent\";\n\
+                 export type Size = number;\nexport const one: number = x + y + logo;\n",
             ),
+            ("node_modules/untyped/logo.svg", "<svg/>\n"),
             (
                 "node_modules/untyped/package.json",
                 "{ \"name\": \"untyped\", \"version\": \"1.0.0\", \"main\": \"index.js\" }",
@@ -1249,11 +1252,13 @@ fn untyped_package_in_a_file_that_is_not_compiled_stops_only_a_project_with_bun_
         let host = BringsBunTypes(&disk);
         with_host_and_look_for_type_errors(&host, PROJECT, "./main.ts", |program| {
             assert!(!program.files().is_compiled(program.file("reached.ts")));
-            let codes: &[u32] = match is_installed {
-                true => &[7016, 2307],
-                false => &[2307],
-            };
-            assert_eq!(check_only(program).codes(), codes);
+            let build = check_only(program);
+            let found: Vec<(u32, &[u8])> = (build.diagnostics())
+                .map(|it| (it.diagnostic.code, &it.diagnostic.args[0][..]))
+                .collect();
+            let absent: (u32, &[u8]) = (2307, b"absent");
+            let all = [(7016, &b"untyped"[..]), (2307, b"untyped/logo.svg"), absent];
+            assert_eq!(found, all[if is_installed { 0 } else { 2 }..]);
         });
     }
 }

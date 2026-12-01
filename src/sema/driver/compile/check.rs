@@ -1,4 +1,4 @@
-use super::effects::{can_lose_trust, requested_diagnostics};
+use super::effects::{FilesOfImports, can_lose_trust, requested_diagnostics};
 use super::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
 use super::{CheckedProgram, CompileRequest, FileWork, LoadedProgram, PartsOfVisit, RoleDecision};
 use crate::{Diagnostic, MIN_TASKS, cost_of_file, equal_diagnostics};
@@ -7,14 +7,14 @@ use bun_sema::check::commit::CyclesEntered;
 use bun_sema::check::{Checker, Requested};
 use bun_sema::hir::FileKind;
 use bun_sema::program::{FileId, FileRole, Files};
-use bun_sema::resolve::Host;
+use bun_sema::resolve::{CodeHost, Host};
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub fn check_and_lower<'s, T: Send>(
     loaded: &LoadedProgram<'s>,
-    host: &dyn Host,
+    host: &dyn CodeHost,
     request: &CompileRequest<'_, 's>,
     roles: &RoleDecision,
     files_to_lower: &[FileId],
@@ -83,7 +83,7 @@ pub enum PassCount {
 
 pub fn check_and_lower_noting_commits<'s, T: Send>(
     loaded: &LoadedProgram<'s>,
-    host: &dyn Host,
+    host: &dyn CodeHost,
     request: &CompileRequest<'_, 's>,
     roles: &RoleDecision,
     files_to_lower: &[FileId],
@@ -205,14 +205,17 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
         .collect();
     lowered.shared_sort_by_key(|entry| entry.0);
     let (mut diagnostics, mut incomplete) = (report.diagnostics, report.incomplete);
+    let code = request.code;
     diagnostics.retain(|diagnostic| !is_reported_with_roles(roles, diagnostic));
     diagnostics.retain(|diagnostic| !diagnostic.file.is_some_and(is_left_out));
     incomplete.retain(|file| !roles.incomplete.contains(file));
     CheckedProgram {
         lowered,
-        diagnostics: loaded
-            .program_origins()
-            .apply_effects_to_check(diagnostics, checks_dependency_sources),
+        diagnostics: loaded.program_origins().apply_effects_to_check(
+            diagnostics,
+            checks_dependency_sources,
+            Some(FilesOfImports { host, code }),
+        ),
         incomplete,
         checked_beside_code,
         #[cfg(test)]

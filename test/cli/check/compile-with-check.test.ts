@@ -81,8 +81,12 @@ test.skipIf(!!unsupported)(
   "a compile that is asked to check the types goes on past a type error below the file of a guessed Worker",
   async () => {
     const { errors, ...rest } = await built("compile", "./starts-worker.ts", "--outfile", "wrong", "--check");
-    expect(errors).toContain(stopped.errors[0]);
-    expect(rest).toEqual({ exitCode: 0, hasExecutable: true });
+    // TS100082 and TS100168 say that the file of the Worker is a guess.
+    expect({ codes: errors?.map(error => error.split(":")[0]), ...rest }).toEqual({
+      codes: ["TS2322", "TS100082", "TS100168"],
+      exitCode: 0,
+      hasExecutable: true,
+    });
   },
   longLimit,
 );

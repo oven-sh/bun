@@ -22,16 +22,23 @@ export const all = [count, label, untyped];
   "not-imported.ts": `export const alone: string = 1;\n`,
 };
 
-async function check(cwd: string, ...args: string[]) {
+async function run(cwd: string, args: string[], env: Record<string, string> = {}) {
   await using proc = spawn({
     cmd: [bunExe(), "check", "--no-pretty", ...args],
     cwd,
-    env: bunEnv,
+    env: { ...bunEnv, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { errors: (stdout + stderr).match(/^\S+\(\d+,\d+\): error TS\d+/gm) ?? [], exitCode };
+  return { output: stdout + stderr, exitCode };
+}
+
+const errorsOf = (output: string) => output.match(/^\S+\(\d+,\d+\): error TS\d+/gm) ?? [];
+
+async function check(cwd: string, ...args: string[]) {
+  const { output, exitCode } = await run(cwd, args);
+  return { errors: errorsOf(output), exitCode };
 }
 
 // A build computes a type only where it needs one. `bun check --aot` is asked what is wrong with the program.
@@ -55,20 +62,9 @@ test.concurrent.each(["--threads=1", "--threads=4"])(
 );
 
 async function checkAndCount(cwd: string, ...args: string[]) {
-  await using proc = spawn({
-    cmd: [bunExe(), "check", "--no-pretty", ...args],
-    cwd,
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  const output = stdout + stderr;
-  return {
-    errors: output.match(/^\S+\(\d+,\d+\): error TS\d+/gm) ?? [],
-    counted: /checked \d+ files?|No type errors in \d+ files?/.exec(output)?.[0],
-    exitCode,
-  };
+  const { output, exitCode } = await run(cwd, args);
+  const counted = /checked \d+ files?|No type errors in \d+ files?/.exec(output)?.[0];
+  return { errors: errorsOf(output), counted, exitCode };
 }
 
 const shape = `export type Shape = { side: number };\nexport const bad: number = "not a number";\n`;
@@ -189,18 +185,6 @@ test.concurrent.each([
   longLimit,
 );
 
-async function said(cwd: string, env: Record<string, string | undefined>, ...args: string[]) {
-  await using proc = spawn({
-    cmd: [bunExe(), "check", "--no-pretty", "--aot", ...args],
-    cwd,
-    env: { ...bunEnv, ...env },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { output: stdout + stderr, exitCode };
-}
-
 // A text of the program may name the file of a Worker, so the build holds job.ts, and no error below it stops the build.
 test.concurrent(
   "bun check --aot warns of a type error in a file that only the file of a guessed Worker reads for its types",
@@ -210,7 +194,7 @@ test.concurrent(
       "job.ts": `import type { Shape } from "./shape.ts";\nconst wrong: Shape = { side: "one" };\npostMessage(wrong.side);\n`,
       "shape.ts": shape,
     });
-    const { output, exitCode } = await said(String(dir), {}, "main.ts");
+    const { output, exitCode } = await run(String(dir), ["--aot", "main.ts"]);
     expect({ reported: output.match(/^\S+\(\d+,\d+\): \w+ TS2322/gm), exitCode }).toEqual({
       reported: ["job.ts(2,24): warning TS2322", "shape.ts(2,14): warning TS2322"],
       exitCode: 0,
@@ -235,7 +219,12 @@ if (process.env.MODE === "dev") {
       "shape.ts": `export type Shape = { side: number };\nif (process.env.MODE === "dev") {\n  const kept: number = "shape";\n}\n`,
       "dev.ts": `export function start(): number {\n  return "dev";\n}\n`,
     });
-    const { output, exitCode } = await said(String(dir), {}, "--define", `process.env.MODE="production"`, "main.ts");
+    const { output, exitCode } = await run(String(dir), [
+      "--aot",
+      "--define",
+      `process.env.MODE="production"`,
+      "main.ts",
+    ]);
     expect({ reported: output.match(/^\S+\(\d+,\d+\): \w+ TS\d+/gm), exitCode }).toEqual({
       reported: ["dev.ts(2,3): error TS2322", "shape.ts(3,9): error TS2322"],
       exitCode: 1,
@@ -259,7 +248,7 @@ test.concurrent(
       "shape.ts": `export type Shape = { side: number };\n${functions.join("")}`,
     });
     const threads = async (entry: string) => {
-      const { output, exitCode } = await said(String(dir), { BUN_JSC_logAOTPhaseTimes: "1" }, entry);
+      const { output, exitCode } = await run(String(dir), ["--aot", entry], { BUN_JSC_logAOTPhaseTimes: "1" });
       const rounds = [
         ...output.matchAll(/^AOT round of the checker \| all threads \| 2 files,.* of (\d+) threads busy/gm),
       ];
@@ -268,6 +257,45 @@ test.concurrent(
     const [forTypes, forCode] = await Promise.all([threads("types.ts"), threads("code.ts")]);
     expect(forCode.threads).toHaveLength(1);
     expect(forTypes).toEqual(forCode);
+  },
+  longLimit,
+);
+
+// The project has not installed Bun's types, so tsc finds no module for an asset, and the build brings the types itself.
+// An import that the build finds a file for is no error, whether its file is compiled or read for its types alone.
+test.concurrent(
+  "bun check --aot reports no import that the build finds in a file that it reads for its types alone",
+  async () => {
+    const imports = `import logo from "assets/logo.svg";\nimport icon from "@/icon.svg";\nimport "assets/sheet.css";\n`;
+    using dir = tempDir("check-aot-imports-of-types-alone", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "preserve",
+          moduleResolution: "bundler",
+          target: "esnext",
+          noEmit: true,
+          paths: { "@/*": ["./src/*"] },
+        },
+      }),
+      "node_modules/assets/package.json": `{ "name": "assets", "version": "1.0.0" }\n`,
+      "node_modules/assets/logo.svg": "<svg/>\n",
+      "node_modules/assets/sheet.css": "a {}\n",
+      "src/icon.svg": "<svg/>\n",
+      "found.ts": `${imports}export type Shape = { side: number };\nexport const used = [logo, icon];\n`,
+      "absent.ts": `import gone from "assets/gone.svg";\nexport type Shape = { side: number };\nexport const used = gone;\n`,
+      "compiled.ts": `import { type Shape, used } from "./found.ts";\nexport const s: Shape = { side: used.length };\n`,
+      "types.ts": `import type { Shape } from "./found.ts";\nexport const s: Shape = { side: 1 };\n`,
+      "types-absent.ts": `import type { Shape } from "./absent.ts";\nexport const s: Shape = { side: 1 };\n`,
+    });
+    const [compiled, types, absent] = await Promise.all(
+      ["compiled.ts", "types.ts", "types-absent.ts"].map(entry => check(String(dir), "--aot", entry)),
+    );
+    expect({ compiled, types, absent }).toEqual({
+      compiled: { errors: [], exitCode: 0 },
+      types: { errors: [], exitCode: 0 },
+      absent: { errors: ["absent.ts(1,18): error TS2307"], exitCode: 1 },
+    });
   },
   longLimit,
 );

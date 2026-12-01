@@ -416,6 +416,25 @@ test.concurrent.each([
   await worker.terminate();
 });
 
+// Only a Proxy can report a length that no array has. Node's map throws a
+// RangeError for it before it reads an element.
+test("argv option rejects a length above 2**32 - 1, like Node", () => {
+  const reads: string[] = [];
+  const argv = new Proxy([] as string[], {
+    get(target, key, receiver) {
+      if (key === "length") return 2 ** 32;
+      if (typeof key === "string" && /^\d+$/.test(key)) {
+        // Throw, so a walk that starts anyway fails this test and cannot hang it.
+        reads.push(key);
+        throw new Error(`read index ${key}`);
+      }
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  expect(() => new Worker("", { eval: true, argv })).toThrow(RangeError);
+  expect(reads).toEqual([]);
+});
+
 test("eval does not leak source code", async () => {
   const proc = Bun.spawn({
     cmd: [bunExe(), "eval-source-leak-fixture.js"],

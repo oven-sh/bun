@@ -269,17 +269,23 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         // Node reads both options by index. argv uses String(value), which describes a Symbol. execArgv uses ToString, which throws on one.
         enum class SymbolToString { Describe,
             Throw };
-        auto appendStrings = [&](JSObject* arrayLike, Vector<String>& out, SymbolToString symbolToString) {
+        auto appendStrings = [&](JSObject* arrayLike, uint64_t length, Vector<String>& out, SymbolToString symbolToString) {
             auto scope = DECLARE_THROW_SCOPE(vm);
-            uint64_t length = toLength(lexicalGlobalObject, arrayLike);
-            RETURN_IF_EXCEPTION(scope, );
             for (uint64_t i = 0; i < length; i++) {
                 JSValue item = arrayLike->getIndex(lexicalGlobalObject, i);
                 RETURN_IF_EXCEPTION(scope, );
-                String str = item.isSymbol() && symbolToString == SymbolToString::Describe
-                    ? asSymbol(item)->tryGetDescriptiveString().value_or(String())
-                    : item.toWTFString(lexicalGlobalObject);
-                RETURN_IF_EXCEPTION(scope, );
+                String str;
+                if (item.isSymbol() && symbolToString == SymbolToString::Describe) {
+                    auto description = asSymbol(item)->tryGetDescriptiveString();
+                    if (!description) [[unlikely]] {
+                        throwOutOfMemoryError(lexicalGlobalObject, scope);
+                        return;
+                    }
+                    str = WTF::move(*description);
+                } else {
+                    str = item.toWTFString(lexicalGlobalObject);
+                    RETURN_IF_EXCEPTION(scope, );
+                }
                 out.append(str.isolatedCopy());
             }
         };
@@ -289,7 +295,13 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         if (argvValue && argvValue.pureToBoolean() != TriState::False) {
             Bun::V::validateArray(throwScope, globalObject, argvValue, "options.argv"_s, jsNumber(0));
             RETURN_IF_EXCEPTION(throwScope, {});
-            appendStrings(asObject(argvValue), options.argv, SymbolToString::Describe);
+            auto* argvObject = asObject(argvValue);
+            uint64_t argvLength = toLength(lexicalGlobalObject, argvObject);
+            RETURN_IF_EXCEPTION(throwScope, {});
+            // Only a Proxy can report more than an array holds. Node's Array.prototype.map throws a RangeError for it.
+            if (argvLength > std::numeric_limits<uint32_t>::max()) [[unlikely]]
+                return Bun::ERR::OUT_OF_RANGE(throwScope, globalObject, "options.argv.length"_s, 0, std::numeric_limits<uint32_t>::max(), jsNumber(static_cast<double>(argvLength)));
+            appendStrings(argvObject, argvLength, options.argv, SymbolToString::Describe);
             RETURN_IF_EXCEPTION(throwScope, {});
         }
 
@@ -301,7 +313,7 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
             // validateArray accepts a Proxy of an Array (JSC::isArray). Node's native IsArray() does not: the worker inherits the parent's execArgv.
             if (auto* execArgvArray = dynamicDowncast<JSC::JSArray>(execArgvValue)) {
                 Vector<String> execArgv;
-                appendStrings(execArgvArray, execArgv, SymbolToString::Throw);
+                appendStrings(execArgvArray, execArgvArray->length(), execArgv, SymbolToString::Throw);
                 RETURN_IF_EXCEPTION(throwScope, {});
                 options.execArgv.emplace(WTF::move(execArgv));
             }

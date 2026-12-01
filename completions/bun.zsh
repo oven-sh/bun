@@ -1175,6 +1175,7 @@ _bun() {
             'check\:"Type check a TypeScript project" '
             'lint\:"Lint JavaScript and TypeScript" '
             'fmt\:"Format code the way Prettier does" '
+            'hooks\:"Install and run the git hooks in bunfig.toml" '
             'dedupe\:"Remove duplicate versions from the lockfile" '
             'prune\:"Remove packages that are not in the lockfile from node_modules" '
             'outdated\:"Display the latest versions of outdated dependencies" '

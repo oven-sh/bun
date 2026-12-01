@@ -20,6 +20,7 @@ pub enum Tag {
     DiscordCommand,
     GetCompletionsCommand,
     HelpCommand,
+    HooksCommand,
     InitCommand,
     InfoCommand,
     InstallCommand,
@@ -67,6 +68,7 @@ impl Tag {
             Tag::DiscordCommand => b'D',
             Tag::GetCompletionsCommand => b'g',
             Tag::HelpCommand => b'h',
+            Tag::HooksCommand => b'H',
             Tag::InitCommand => b'j',
             Tag::InfoCommand => b'v',
             Tag::InstallCommand => b'i',
@@ -156,6 +158,7 @@ impl Tag {
         Self::DiscordCommand,
         Self::GetCompletionsCommand,
         Self::HelpCommand,
+        Self::HooksCommand,
         Self::InitCommand,
         Self::InfoCommand,
         Self::InstallCommand,
@@ -228,6 +231,7 @@ pub static LOADS_CONFIG: TagTable<bool> = TagTable({
     a[Tag::TestCommand as usize] = true;
     a[Tag::LintCommand as usize] = true;
     a[Tag::FormatCommand as usize] = true;
+    a[Tag::HooksCommand as usize] = true;
     a[Tag::InstallCommand as usize] = true;
     a[Tag::AddCommand as usize] = true;
     a[Tag::RemoveCommand as usize] = true;
@@ -255,6 +259,7 @@ pub static ALWAYS_LOADS_CONFIG: TagTable<bool> = TagTable({
     a[Tag::TestCommand as usize] = true;
     a[Tag::LintCommand as usize] = true;
     a[Tag::FormatCommand as usize] = true;
+    a[Tag::HooksCommand as usize] = true;
     a[Tag::InstallCommand as usize] = true;
     a[Tag::AddCommand as usize] = true;
     a[Tag::RemoveCommand as usize] = true;
@@ -282,6 +287,7 @@ pub static USES_GLOBAL_OPTIONS: TagTable<bool> = TagTable({
     a[Tag::CheckCommand as usize] = false;
     a[Tag::LintCommand as usize] = false;
     a[Tag::FormatCommand as usize] = false;
+    a[Tag::HooksCommand as usize] = false;
     a[Tag::CreateCommand as usize] = false;
     a[Tag::InfoCommand as usize] = false;
     a[Tag::InstallCommand as usize] = false;

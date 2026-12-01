@@ -1,5 +1,5 @@
 import zlib from "node:zlib";
-import type { Check } from "./replay";
+import { lastBytes, lastRoom, type Check } from "./replay";
 
 export interface Stream {
   /** As for inflateInit2(). */
@@ -32,12 +32,12 @@ function write(
   piece: number,
   between: (read: number, len: number) => void,
 ) {
-  const out = Buffer.alloc(chunkSize);
+  const out = lastRoom(chunkSize);
   let [read, end, at, len, crc] = [0, Math.min(piece, input.length), 0, 0, 0];
   engine.on("error", () => {});
   for (;;) {
     const flush = end === input.length ? zlib.constants.Z_FINISH : zlib.constants.Z_NO_FLUSH;
-    engine._handle.writeSync(flush, input, read, end - read, out, at, chunkSize - at);
+    engine._handle.writeSync(flush, lastBytes(input.subarray(read, end)), 0, end - read, out, at, chunkSize - at);
     if (engine.errored) return engine.errored.message;
     const [room, unread] = engine._writeState;
     crc = zlib.crc32(out.subarray(at, chunkSize - room), crc);
@@ -71,7 +71,10 @@ function waysToInflate({ windowBits, expected }: Stream, dictionary: Buffer, inp
   const atOnce = (maxOutputLength?: number, bytes = input) => {
     try {
       return describe(
-        (zlib as any)[name[0].toLowerCase() + name.slice(1) + "Sync"](bytes, { ...options, maxOutputLength }),
+        (zlib as any)[name[0].toLowerCase() + name.slice(1) + "Sync"](lastBytes(bytes), {
+          ...options,
+          maxOutputLength,
+        }),
         read,
       );
     } catch (error: any) {

@@ -203,4 +203,12 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn entries_from_long_ago_are_forgotten() {
+        let mut memory = Memory::default();
+        (memory.entries, memory.next) = (vec![1000], (1 << 32) + 20);
+        memory.lower_indices(10);
+        assert_eq!(memory.entries, [0]);
+    }
 }

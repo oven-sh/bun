@@ -557,6 +557,14 @@ mod tests {
     }
 
     #[test]
+    fn counts_do_not_overflow() {
+        let mut model = Model::EMPTY;
+        (0..9000).for_each(|_| model.add_literal(0));
+        model.set_literal_costs(&[0; _]);
+        assert_eq!(model.any_literals[0], 3 << 14);
+    }
+
+    #[test]
     fn what_is_frequent_gets_cheap() {
         let mut model = Model::EMPTY;
         assert_eq!(prices(&mut model, true, 500)[0], [BIT, 12 * BIT]);

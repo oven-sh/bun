@@ -1,6 +1,6 @@
 import zlib from "node:zlib";
 import { Random, describe, drive } from "./brotli";
-import { replay } from "./replay";
+import { lastBytes, replay } from "./replay";
 
 /** The sizes of input pieces and output chunks. */
 const drives = [
@@ -58,7 +58,7 @@ replay<{ dictionaryLen: number; params: Record<number, number> }>("unbrotli", 51
   const options = { params, ...(dictionaryLen && { dictionary }) };
   const out = expected.replace(/ \d+$/, "");
   check(
-    attempt(() => describe(zlib.brotliDecompressSync(input, options))),
+    attempt(() => describe(zlib.brotliDecompressSync(lastBytes(input), options))),
     out,
     "sync",
   );

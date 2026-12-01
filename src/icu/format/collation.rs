@@ -36,7 +36,7 @@ pub struct Root<'a> {
     pub options: u32,
     pub scripts: &'a [u8],
     pub fast_latin: &'a [u8],
-    /// The start of the values of all tries.
+    /// The start of both arrays of values.
     pub shared_values: &'a [u8],
     /// It is read as CEs, as CE32s and as contexts.
     pub pool: &'a [u8],
@@ -70,7 +70,7 @@ impl<'a> Root<'a> {
     }
 }
 
-/// The tries are like `UTrie2`. They have their values in one array, and their supplementary indexes in another.
+/// The tries are like `UTrie2`. The root has an array of values, the tailorings share one, and all share the supplementary indexes.
 pub mod trie {
     use core::ops::Range;
 
@@ -85,10 +85,14 @@ pub mod trie {
 
     /// The entries of the first index from here on lead to `Mappings::sparse`.
     pub const INDEX_2_LENGTH: usize = 0x4000;
+    /// The lengths of the arrays of values, which have room for all blocks.
+    pub const ROOT_VALUES: usize = 0x2_3000;
     /// The entries from here on lead to `Mappings::primaries`.
-    pub const VALUES: usize = (1 << 18) - (UNIFIED_HAN.end - UNIFIED_HAN.start);
-    /// The rest is kept for the layers of the tailorings.
-    pub const LAZY_LIMIT: usize = VALUES - 0xf000;
+    pub const TAILORED_VALUES: usize = 0x1_c000;
+
+    const MAX_VALUES: usize = GRANULARITY << u16::BITS;
+    const _: () = assert!(ROOT_VALUES <= MAX_VALUES);
+    const _: () = assert!(TAILORED_VALUES + UNIFIED_HAN.end - UNIFIED_HAN.start <= MAX_VALUES);
 
     /// An entry that is still 0 leads to it.
     pub const LAZY_BLOCK: usize = 0;
@@ -99,8 +103,8 @@ pub mod trie {
     pub const LEAD_BLOCK: usize = 0xc0;
     pub const ASCII_BLOCKS: usize = 0xe0;
     pub const LATIN_1_BLOCKS: usize = 0x160;
-    /// The blocks of all tries end here, with the number of values that are in use.
-    pub const USED: usize = 0x1a0;
+    /// The blocks of all tries end here.
+    pub const SHARED_VALUES: usize = 0x1a0;
 
     pub const ASCII: Range<usize> = 0..0x80;
     pub const LATIN_1: Range<usize> = 0xc0..0x100;
@@ -210,7 +214,7 @@ impl Trie<'_> {
     /// `unit` is a UTF-16 code unit.
     fn set(&mut self, unit: usize, value: u32) -> Option<()> {
         use trie::*;
-        if self.block_of(unit) < USED {
+        if self.block_of(unit) < SHARED_VALUES {
             let length = if unit < ASCII.end {
                 ASCII.end
             } else {
@@ -303,7 +307,7 @@ impl<'a> Mappings<'a> {
         let last_block = self.hangul_block + BLOCK_LENGTH - last_syllables;
         trie.point(HANGUL.end..HANGUL.end + BLOCK_LENGTH, last_block, 0);
         if !self.primaries.is_empty() {
-            trie.point(UNIFIED_HAN, VALUES, BLOCK_LENGTH);
+            trie.point(UNIFIED_HAN, TAILORED_VALUES, BLOCK_LENGTH);
         }
         for segment in self.runs.segments() {
             let [first, count] = [segment.first_block, segment.blocks]

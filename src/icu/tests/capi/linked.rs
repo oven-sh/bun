@@ -237,3 +237,23 @@ fn threads_that_read_the_same_data_first() {
         }
     });
 }
+
+/// There is no room for many blocks twice.
+#[test]
+#[cfg_attr(miri, ignore = "takes minutes to interpret")]
+fn threads_that_read_all_blocks_of_the_root_collation() {
+    set_up();
+    let one_of_each_block = (0..0x3_3500).step_by(32).filter_map(char::from_u32);
+    let [lower, upper] = ['q', 'Q']
+        .map(|first| String::from_iter([first].into_iter().chain(one_of_each_block.clone())));
+    order(c"en", &[]).unwrap();
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                assert_eq!(order(c"en", &[(&lower, &upper)]).unwrap(), [-1]);
+            });
+        }
+    });
+}

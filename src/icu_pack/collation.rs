@@ -444,7 +444,7 @@ fn write_shared_values(root: &BTreeMap<u32, u32>) -> Vec<u32> {
     uniform.for_each(|(block, value)| values[block..][..trie::BLOCK_LENGTH].fill(value));
     values.extend(trie::ASCII.chain(trie::LATIN_1).map(|c| root[&(c as u32)]));
     (values.iter_mut()).for_each(|it| *it = it.wrapping_sub(LAZY_CE32));
-    values.push((trie::USED + trie::GRANULARITY) as u32);
+    assert!(values.len() == trie::SHARED_VALUES);
     values
 }
 
@@ -625,7 +625,6 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
     let (root_ce32s, root_jamo) = pool.add_values(&root);
     let [empty_of_tailorings, empty_of_root, mut next_index_2] =
         [0, 1, 2].map(|it| it * trie::INDEX_2_BLOCK_LENGTH);
-    let mut all_values = 0;
 
     let (mut all_changes, mut all_layers) = (Vec::new(), Vec::<Vec<Vec<u8>>>::new());
     let mut tailorings = BTreeMap::new();
@@ -659,7 +658,6 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
             };
             let blocks: BTreeSet<_> = ce32s.keys().map(block_of).collect();
             let values = blocks.iter().map(|it| it.1).sum();
-            all_values += values;
             for number in [all_changes.len() + 1, values, jamo, hangul] {
                 push_number(&mut packed, number);
             }
@@ -681,7 +679,7 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
         }
         tailorings.insert(*file, packed);
     }
-    assert!(all_changes.len() < MAX_TRIES && all_values <= trie::VALUES - trie::LAZY_LIMIT);
+    assert!(all_changes.len() < MAX_TRIES);
 
     let shared = write_shared_values(&root_ce32s)
         .into_iter()
@@ -752,6 +750,7 @@ fn verify(
         ce32s: packed.pool,
         contexts: packed.pool,
     };
+    // Returns the number of values that the trie adds to its array.
     let check = |mappings: &Mappings, source: &Source| {
         let shared = packed
             .shared_values
@@ -760,13 +759,12 @@ fn verify(
             .iter()
             .map(|&it| u32::from_le_bytes(it));
         let mut values: Vec<_> = shared.map(AtomicU32::new).collect();
-        let first_block = values.len().next_multiple_of(trie::GRANULARITY);
-        values.resize_with(first_block + mappings.values, AtomicU32::default);
+        values.resize_with(trie::SHARED_VALUES + mappings.values, AtomicU32::default);
         let mut index: Vec<_> = (0..trie::BMP_INDEX_LENGTH)
             .map(|_| AtomicU16::new(0))
             .collect();
-        mappings.expand_trie(packed, &mut index, &values, first_block);
-        let value = |at: usize| match at.checked_sub(trie::VALUES) {
+        mappings.expand_trie(packed, &mut index, &values, trie::SHARED_VALUES);
+        let value = |at: usize| match at.checked_sub(trie::TAILORED_VALUES) {
             Some(index) => ce32_of_primary(Words::of(mappings.primaries).at(index)),
             None => values[at].load(Relaxed).wrapping_add(LAZY_CE32),
         };
@@ -776,7 +774,7 @@ fn verify(
             Words::of(mappings.index_1).index_at((c as usize - 0x10000) >> trie::INDEX_1_SHIFT)
                 + (c as usize >> trie::BLOCK_SHIFT) % trie::INDEX_2_BLOCK_LENGTH
         };
-        let get = |c: u32| {
+        let get_unfilled = |c: u32| {
             let block = match c {
                 ..0x10000 => index[c as usize >> trie::BLOCK_SHIFT].load(Relaxed).into(),
                 _ if c >= high_start => return initial,
@@ -785,33 +783,44 @@ fn verify(
                     None => trie::LAZY_BLOCK,
                 },
             };
-            match value(block * trie::GRANULARITY + c as usize % trie::BLOCK_LENGTH) {
-                LAZY_CE32 => mappings.runs.block(c).map_or(initial, |block| {
-                    let mut half = [None; trie::BLOCK_LENGTH];
-                    let put = |i: usize, value| assert!(half[i].replace(value).is_none());
-                    block.expand_half(c, initial, 0, put);
-                    let ce32 = half[c as usize % trie::BLOCK_LENGTH].expect("a value");
-                    assert!(ce32 == block.get(c).unwrap_or(initial));
-                    ce32
-                }),
-                ce32 => ce32,
-            }
+            value(block * trie::GRANULARITY + c as usize % trie::BLOCK_LENGTH)
+        };
+        let get = |c: u32| match get_unfilled(c) {
+            LAZY_CE32 => mappings.runs.block(c).map_or(initial, |block| {
+                let mut half = [None; trie::BLOCK_LENGTH];
+                let put = |i: usize, value| assert!(half[i].replace(value).is_none());
+                block.expand_half(c, initial, 0, put);
+                let ce32 = half[c as usize % trie::BLOCK_LENGTH].expect("a value");
+                assert!(ce32 == block.get(c).unwrap_or(initial));
+                ce32
+            }),
+            ce32 => ce32,
         };
         assert!(read_values(get, initial, tables) == source.values);
         assert!(read_jamo(Some(mappings.jamo).filter(|&it| it != 0), tables) == source.jamo);
+        let is_added = |&c: &u32| {
+            let block = (mappings.runs.block(c)).filter(|_| get_unfilled(c) == LAZY_CE32);
+            let is_first = || mappings.runs.with_block_of(c).expect("a block").start == c;
+            block.is_some_and(|it| !it.is_uniform() || c < 0x10000 || is_first())
+        };
+        let blocks = (0..high_start).step_by(trie::BLOCK_LENGTH);
+        mappings.values + trie::BLOCK_LENGTH * blocks.filter(is_added).count()
     };
-    check(&packed.mappings(), root);
+    assert!(packed.mappings().primaries.is_empty());
+    assert!(trie::SHARED_VALUES + check(&packed.mappings(), root) <= trie::ROOT_VALUES);
     let unsafe_backward: Vec<_> = Words::of(root.unsafe_backward).iter().collect();
     let known = code_points(&collunsafe::UNSAFE_SERIALIZED_DATA);
     assert!(code_points(&unsafe_backward).is_subset(&known));
-    crate::parallel::map(sources, |(file, source)| {
+    let added = crate::parallel::map(sources, |(file, source)| {
         let Some(mappings) = Tailoring::new(&tailorings[file], packed).mappings else {
-            return assert!(source.values.is_empty());
+            assert!(source.values.is_empty());
+            return 0;
         };
-        check(&mappings, source);
         let mut fast_latin = vec![[0; 2]; mappings.fast_latin_units()];
         mappings.expand_fast_latin(packed, &mut fast_latin);
         assert!(fast_latin.as_flattened() == source.fast_latin);
         assert!(mappings.unsafe_backward == source.unsafe_backward);
+        check(&mappings, source)
     });
+    assert!(trie::SHARED_VALUES + added.iter().sum::<usize>() <= trie::TAILORED_VALUES);
 }

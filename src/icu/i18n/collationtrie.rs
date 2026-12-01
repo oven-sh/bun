@@ -3,20 +3,58 @@
 use crate::common::bytes::U16s;
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
 use crate::common::soft_assert;
-use crate::common::umutex::LoadOnly;
+use crate::common::umutex::{LoadOnly, Mutex};
 use crate::common::utrie2::{UTrie2, UTrie2ValueBits};
 use crate::i18n::collation::FALLBACK_CE32;
 use bun_icu_format::collation::trie::*;
 use bun_icu_format::collation::{LAZY_CE32, Mappings, Root, SparsePrimaries, ce32_of_primary};
-use bun_icu_format::runs::{Block, Runs};
+use bun_icu_format::runs::Runs;
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::sync::atomic::{AtomicU16, AtomicU32};
 
 pub(crate) type BmpIndex = [AtomicU16; BMP_INDEX_LENGTH];
 
-static PACKED_VALUES: [AtomicU32; VALUES] = [const { AtomicU32::new(0) }; _];
+struct Values<T: ?Sized = [AtomicU32]> {
+    /// How many are in use.
+    used: Mutex<usize>,
+    all: T,
+}
+
+impl<const N: usize> Values<[AtomicU32; N]> {
+    const fn new() -> Self {
+        Self {
+            used: Mutex::new(0),
+            all: [const { AtomicU32::new(0) }; _],
+        }
+    }
+}
+
+impl Values {
+    fn of(mappings: &Mappings) -> &'static Self {
+        static OF_ROOT: Values<[AtomicU32; ROOT_VALUES]> = Values::new();
+        static OF_TAILORINGS: Values<[AtomicU32; TAILORED_VALUES]> = Values::new();
+        match mappings.number {
+            0 => &OF_ROOT,
+            _ => &OF_TAILORINGS,
+        }
+    }
+
+    /// Returns the first of `count` values that no trie uses.
+    fn reserve(&self, count: usize, root: &Root) -> usize {
+        let mut used = self.used.lock();
+        if *used == 0 {
+            for (value, &shared) in self.all.iter().zip(root.shared_values.as_chunks().0) {
+                value.store(u32::from_le_bytes(shared), Relaxed);
+            }
+            *used = SHARED_VALUES;
+        }
+        *used += count;
+        soft_assert!(*used <= self.all.len());
+        *used - count
+    }
+}
+
 static PACKED_INDEX_2: [AtomicU16; INDEX_2_LENGTH] = [const { AtomicU16::new(0) }; _];
 
 /// A `UTrie2` in a file, or a trie in which `LAZY_CE32` stands for what has not been read yet.
@@ -48,39 +86,16 @@ pub(crate) enum Mapping {
 #[derive(Clone, Copy)]
 struct Packed {
     index: &'static BmpIndex,
+    values: &'static Values,
     null_entry: u16,
     runs: Runs<'static>,
 }
 
-/// Returns the first of `count` values that no trie uses.
-fn allocate(count: usize, limit: usize) -> Option<usize> {
-    let more = |used: u32| Some(used + count as u32).filter(|&end| end as usize <= limit);
-    let used = PACKED_VALUES.get(USED)?.try_update(Relaxed, Relaxed, more);
-    used.ok().map(|it| it as usize)
-}
-
-/// Returns the entry of a new block with the values around `c`. Each is written once, so other threads read it or `LAZY_CE32`.
-fn new_entry(block: Block, c: u32, absent: u32) -> Option<u16> {
-    let at = allocate(BLOCK_LENGTH, LAZY_LIMIT)?;
-    let values: &[_; BLOCK_LENGTH] = PACKED_VALUES.get(at..)?.first_chunk()?;
-    block.expand_half(c, absent, LAZY_CE32, |i, value| {
-        if let Some(slot) = values.get(i) {
-            slot.store(value, Relaxed);
-        }
-    });
-    Some((at / GRANULARITY) as u16)
-}
-
 /// There is room for one call for each trie.
 pub(crate) fn expand(mappings: &Mappings, root: &Root, index: &mut BmpIndex) {
-    static SHARED: OnceLock<()> = OnceLock::new();
-    SHARED.get_or_init(|| {
-        for (value, &shared) in PACKED_VALUES.iter().zip(root.shared_values.as_chunks().0) {
-            value.store(u32::from_le_bytes(shared), Relaxed);
-        }
-    });
-    let first_block = allocate(mappings.values, VALUES).soft_unwrap();
-    mappings.expand_trie(root, index, &PACKED_VALUES, first_block);
+    let values = Values::of(mappings);
+    let first_block = values.reserve(mappings.values, root);
+    mappings.expand_trie(root, index, &values.all, first_block);
 }
 
 const LEAD_CODE_POINTS_OFFSET: usize = 0x10000 - LEADS.start;
@@ -111,10 +126,8 @@ impl CollationTrie {
         mappings: &Mappings<'static>,
         index: &'static BmpIndex,
     ) -> Option<Self> {
-        let (values, index_1) = (
-            LoadOnly::slice_of(&PACKED_VALUES),
-            U16s::of(mappings.index_1),
-        );
+        let values = LoadOnly::slice_of(&Values::of(mappings).all);
+        let index_1 = U16s::of(mappings.index_1);
         let ascii = usize::from(index.first()?.load(Relaxed)) * GRANULARITY;
         Some(Self {
             index: LoadOnly::slice_of(index).first_chunk()?,
@@ -129,6 +142,7 @@ impl CollationTrie {
             high_value: (values.get(mappings.null_block())?.load()).wrapping_add(LAZY_CE32),
             packed: Some(Packed {
                 index,
+                values: Values::of(mappings),
                 null_entry: (mappings.null_block() / GRANULARITY) as u16,
                 runs: mappings.runs,
             }),
@@ -227,7 +241,7 @@ impl CollationTrie {
         value.soft_unwrap().wrapping_add(self.bias)
     }
 
-    /// Returns what `LAZY_CE32` stands for, and remembers the block if there is room. `c` is a code unit or supplementary.
+    /// Returns what `LAZY_CE32` stands for, and remembers the block. `c` is a code unit or supplementary.
     #[cold]
     #[inline(never)]
     pub(crate) fn fill(&self, c: u32) -> Option<u32> {
@@ -240,14 +254,25 @@ impl CollationTrie {
             entry.store(packed.null_entry, Relaxed);
             return Some(self.high_value);
         };
-        let Some(new) = new_entry(block, c, self.high_value) else {
-            return Some(block.get(c).unwrap_or(self.high_value));
-        };
-        entry.store(new, Release);
-        if block.is_uniform() && c >= 0x10000 {
-            self.share(new, packed.runs.with_block_of(c)?);
+        // There is no room for a block twice, so the lock is held until the entry leads to it.
+        let mut used = packed.values.used.lock();
+        if usize::from(entry.load(Relaxed)) == LAZY_BLOCK {
+            let free = packed.values.all.slice(*used..);
+            let values: &[_; BLOCK_LENGTH] = free.first_chunk().soft_some()?;
+            // Each is written once, so other threads read it or `LAZY_CE32`.
+            block.expand_half(c, self.high_value, LAZY_CE32, |i, value| {
+                if let Some(slot) = values.get(i) {
+                    slot.store(value, Relaxed);
+                }
+            });
+            let new = (*used / GRANULARITY) as u16;
+            *used += BLOCK_LENGTH;
+            entry.store(new, Release);
+            if block.is_uniform() && c >= 0x10000 {
+                self.share(new, packed.runs.with_block_of(c)?);
+            }
         }
-        Some(self.value(new, c))
+        Some(self.value(entry.load(Relaxed), c))
     }
 
     /// The entries of consecutive blocks with values are consecutive.

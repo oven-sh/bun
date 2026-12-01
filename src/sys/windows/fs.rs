@@ -14,7 +14,7 @@ use bun_windows_sys::externs as w;
 use super::nt::{self, NtPath};
 use super::{
     FILE_OPEN_FOR_BACKUP_INTENT, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
-    HANDLE, Interrupt, NTSTATUS, NtCreateFile, Win32Error, Win32ErrorExt as _, check, fd_table,
+    HANDLE, Interrupt, NTSTATUS, NtCreateFile, Win32Error, Win32ErrorExt as _, check, ntdll,
     sync_io,
 };
 use crate::windows_format::reparse::{self, JunctionError, LinkTarget};
@@ -48,12 +48,31 @@ fn map_path_error<T>(result: Result<T, Win32Error>, tag: Tag, path: &ZStr) -> Ma
     result.map_err(|error| Error::new(error.to_node_errno(), tag).with_path(path.as_bytes()))
 }
 
+fn check_handle(fd: Fd) -> Result<HANDLE, Win32Error> {
+    match fd.native() {
+        super::INVALID_HANDLE_VALUE => Err(Win32Error::INVALID_HANDLE),
+        handle => Ok(handle),
+    }
+}
+
+pub fn is_disk_file(fd: Fd) -> bool {
+    check_handle(fd).is_ok_and(|handle| GetFileType(handle) == FILE_TYPE_DISK)
+}
+
+/// Whether one is a duplicate of the other. Does not wait for requests in progress.
+pub fn is_same_object(a: Fd, b: Fd) -> bool {
+    match (check_handle(a), check_handle(b)) {
+        (Ok(a), Ok(b)) => ntdll::NtCompareObjects(a, b) == NTSTATUS::SUCCESS,
+        _ => false,
+    }
+}
+
 fn with_fd_handle<T>(
     fd: Fd,
     tag: Tag,
     call: impl FnOnce(HANDLE) -> Result<T, Win32Error>,
 ) -> Maybe<T> {
-    map_fd_error(fd_table::with_handle(fd, call), tag, fd)
+    map_fd_error(check_handle(fd).and_then(call), tag, fd)
 }
 
 fn map_fd_error<T>(result: Result<T, Win32Error>, tag: Tag, fd: Fd) -> Maybe<T> {
@@ -199,24 +218,15 @@ const WIN32_EISDIR: Win32Error = Win32Error::INVALID_FUNCTION;
 
 /// Transfers ownership of `handle` to a new CRT descriptor. Returns -1 and sets `errno` on failure.
 pub fn open_osfhandle(handle: HANDLE) -> i32 {
-    allocate_crt_fd(handle, false)
-}
-
-fn allocate_crt_fd(handle: HANDLE, is_synchronous: bool) -> i32 {
     unsafe extern "C" {
         /// Fails if the descriptor table is full or the file type of `handle` is unknown.
         safe fn _open_osfhandle(handle: HANDLE, flags: i32) -> i32;
     }
-    let crt_fd = _open_osfhandle(handle, 0);
-    if crt_fd != -1 {
-        fd_table::register(crt_fd, is_synchronous);
-    }
-    crt_fd
+    _open_osfhandle(handle, 0)
 }
 
-/// `file` was opened for synchronous I/O.
 fn into_crt_fd(file: OwnedHandle) -> Result<Fd, Win32Error> {
-    match allocate_crt_fd(file.as_raw_handle(), true) {
+    match open_osfhandle(file.as_raw_handle()) {
         -1 if crate::last_errno() == libc::EMFILE => Err(Win32Error::TOO_MANY_OPEN_FILES),
         -1 => Err(Win32Error::get()),
         crt_fd => {
@@ -261,16 +271,19 @@ impl IoPosition {
         fd: Fd,
         request: impl FnOnce(HANDLE, Option<i64>) -> Result<usize, Win32Error>,
     ) -> Result<usize, Win32Error> {
+        let handle = check_handle(fd)?;
         let result = match self {
-            Self::Current => fd_table::with_position_locked(fd, |handle| request(handle, None)),
+            Self::Current => request(handle, None),
             // NT gives negative offsets special meanings.
             Self::Offset(..0) | Self::OffsetNoRestore(..0) => Err(Win32Error::INVALID_PARAMETER),
-            Self::Offset(offset) => {
-                fd_table::with_position_preserved(fd, |handle| request(handle, Some(offset)))
+            // On a pipe, restoring the position would wait for the next read.
+            Self::Offset(offset) if GetFileType(handle) == FILE_TYPE_DISK => {
+                let position = nt::query_file_info::<w::FILE_POSITION_INFORMATION>(handle);
+                let result = request(handle, Some(offset));
+                _ = position.and_then(|position| nt::set_file_info(handle, position));
+                result
             }
-            Self::OffsetNoRestore(offset) => {
-                fd_table::with_handle(fd, |handle| request(handle, Some(offset)))
-            }
+            Self::Offset(offset) | Self::OffsetNoRestore(offset) => request(handle, Some(offset)),
         };
         result.map_err(|error| match error {
             // The handle was not opened for this direction.
@@ -293,7 +306,7 @@ fn read_with(
     let result = loop {
         let result = position.run_request(fd, |handle, offset| {
             let context = sync_io::Context {
-                is_synchronous: fd_table::is_synchronous(fd, true),
+                is_synchronous: false,
                 interrupt,
             };
             sync_io::readv(handle, vecs, offset, context)
@@ -322,7 +335,7 @@ fn write_with(
 ) -> Maybe<usize> {
     let result = position.run_request(fd, |handle, offset| {
         let context = sync_io::Context {
-            is_synchronous: fd_table::is_synchronous(fd, false),
+            is_synchronous: false,
             interrupt,
         };
         sync_io::writev(handle, vecs, offset, context)
@@ -395,14 +408,14 @@ pub fn pwritev(fd: Fd, vecs: &[IoVec<'_>], offset: i64) -> Maybe<usize> {
 }
 
 fn select_position(fd: Fd, offset: i64) -> IoPosition {
-    if fd_table::is_position_shared(fd) {
+    if fd.kind() == FdKind::Crt || fd.stdio_tag().is_some() {
         IoPosition::Offset(offset)
     } else {
         IoPosition::OffsetNoRestore(offset)
     }
 }
 
-/// `pread` that leaves the file position moved, unless JavaScript can observe it.
+/// `pread` that leaves the file position of a plain `HANDLE` moved.
 pub(crate) fn pread_no_restore(fd: Fd, buf: &mut [MaybeUninit<u8>], offset: i64) -> Maybe<usize> {
     read_impl(fd, &[IoVecMut::new(buf)], select_position(fd, offset))
 }
@@ -1159,4 +1172,34 @@ pub fn lutimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
 
 pub fn futimens(fd: Fd, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
     with_fd_handle(fd, Tag::futime, |file| set_times(file, atime, mtime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PipeDirection, PipeMode, create_pipe_pair};
+    use super::*;
+    use crate::{E, FdExt as _, File};
+
+    #[test]
+    fn duplicate_is_same_object() {
+        let mode = PipeMode::Synchronous;
+        let pair = create_pipe_pair(mode, mode, PipeDirection::Duplex).unwrap();
+        let [ours, theirs] = [pair.ours, pair.theirs].map(File::from);
+        let duplicate = File::from_fd(crate::dup(ours.fd()).unwrap());
+        assert!(is_same_object(ours.fd(), duplicate.fd()));
+        assert!(!is_same_object(ours.fd(), theirs.fd()));
+        assert!(!is_same_object(Fd::INVALID, Fd::INVALID));
+    }
+
+    #[test]
+    fn out_of_range_fd_fails_with_ebadf() {
+        super::super::configure_error_handling();
+        for fd in [-1, 8192, i32::MAX].map(Fd::from_crt) {
+            assert!(!is_disk_file(fd));
+            assert_eq!(write(fd, b"a").unwrap_err().get_errno(), E::EBADF);
+            assert_eq!(pwrite(fd, b"a", 0).unwrap_err().get_errno(), E::EBADF);
+            let close_error = fd.close_allowing_bad_file_descriptor(None).unwrap();
+            assert_eq!(close_error.get_errno(), E::EBADF);
+        }
+    }
 }

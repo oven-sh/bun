@@ -202,8 +202,6 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
     // After stdio::init, which opens any missing standard handle.
     #[cfg(windows)]
     bun_sys::windows::disable_stdio_inheritance();
-    #[cfg(windows)]
-    bun_sys::windows::register_inherited_descriptors();
     // After stdio::init (fd 0 is open even if we were exec'd with it closed), before any thread.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pregrow_fd_table();

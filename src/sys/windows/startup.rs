@@ -4,8 +4,7 @@ use core::ptr;
 
 use bun_core::windows_sys::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-use super::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, fd_table, inherited_descriptors, kernel32};
-use crate::Fd;
+use super::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, inherited_descriptors, kernel32};
 use crate::windows_format::crt_descriptors;
 
 type InvalidParameterHandler = extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
@@ -80,12 +79,4 @@ pub fn disable_stdio_inheritance() {
         .chain(descriptor_handles.map(ptr::without_provenance_mut))
         .filter(|&handle| handle != INVALID_HANDLE_VALUE)
         .for_each(|handle| _ = kernel32::SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0));
-}
-
-/// Registers the descriptors that the CRT opened before `main` with `fd_table`.
-pub fn register_inherited_descriptors() {
-    let inherited_count = crt_descriptors::handles(inherited_descriptors()).count();
-    (0..inherited_count.max(3) as i32)
-        .filter(|&fd| Fd::from_crt(fd).native() != INVALID_HANDLE_VALUE)
-        .for_each(|fd| fd_table::register(fd, false));
 }

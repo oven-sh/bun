@@ -696,6 +696,7 @@ pub mod ntdll {
     #[cfg(windows)]
     #[cfg_attr(windows, link(name = "ntdll"))]
     unsafe extern "system" {
+        pub safe fn NtCompareObjects(First: HANDLE, Second: HANDLE) -> NTSTATUS;
         pub fn RtlLookupFunctionEntry(
             ControlPc: u64,
             ImageBase: *mut u64,

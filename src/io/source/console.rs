@@ -1,6 +1,6 @@
 use core::cell::{Cell, OnceCell};
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::VecDeque;
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 use std::rc::{Rc, Weak};
@@ -36,8 +36,8 @@ struct Input {
     line_read_done: Condition,
     /// The input flags of the raw mode that was requested last, or 0 in normal mode.
     raw_flags: AtomicU32,
-    /// The descriptor of the last `set_mode`. Checking one is a round trip to the console.
-    checked_descriptor: Guarded<Option<(u64, usize)>>,
+    /// Checking a handle is a round trip to the console. Stdin is never closed, so the result holds.
+    is_stdin_checked: AtomicBool,
 }
 
 /// A process is attached to one console at a time, and all of its threads read from it.
@@ -59,7 +59,7 @@ impl Input {
             shared: Guarded::default(),
             line_read_done: Condition::new(),
             raw_flags: AtomicU32::new(0),
-            checked_descriptor: Guarded::default(),
+            is_stdin_checked: AtomicBool::new(false),
         };
         Ok(Arc::clone(current.insert(Arc::new(input))))
     }
@@ -439,17 +439,17 @@ fn set_mode(fd: Fd, mode: Mode) -> sys::Result<()> {
 
     let handle = fd.native();
     let map_error = |err| sys::Error::from_win32(err, Tag::uv_tty_set_mode);
-    let descriptor = Some((w::fd_identity(fd), handle.addr()));
+    let is_stdin = fd == Fd::from_crt(0);
     let current = CURRENT_INPUT.lock().clone();
     let input = match current {
-        Some(input) if *input.checked_descriptor.lock() == descriptor => input,
+        Some(input) if is_stdin && input.is_stdin_checked.load(Ordering::Relaxed) => input,
         _ if console::is_input(handle) => Input::open(handle).map_err(map_error)?,
         _ => {
             let errno = console::mode(handle).map_or(E::EBADF, |_| E::EINVAL);
             return Err(sys::Error::from_code(errno, Tag::uv_tty_set_mode));
         }
     };
-    *input.checked_descriptor.lock() = descriptor;
+    input.is_stdin_checked.fetch_or(is_stdin, Ordering::Relaxed);
     let flags = match mode {
         Mode::Normal => COOKED,
         Mode::Raw => w::ENABLE_WINDOW_INPUT,

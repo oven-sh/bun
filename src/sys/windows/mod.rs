@@ -2296,16 +2296,12 @@ pub fn SetEnvironmentVariableW(name: &WStr, value: Option<&WStr>) -> Result<(), 
 }
 
 pub mod console;
-mod device;
 pub mod env;
-pub use device::Device;
-pub(crate) mod fd_table;
-pub use fd_table::{fd_identity, find_device, is_disk_file, mark_concurrent_reader};
 pub(crate) mod fs;
 pub use fs::{
     HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
-    guess_handle, is_delete_pending, is_device_path, mkdtemp, open_osfhandle, reopen_buffered,
-    symlink_dir, verbatim_path,
+    guess_handle, is_delete_pending, is_device_path, is_disk_file, is_same_object, mkdtemp,
+    open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
 };
 mod interrupt;
 pub use interrupt::Interrupt;
@@ -2313,14 +2309,14 @@ pub mod named_pipe;
 mod nt;
 mod pipe;
 pub use pipe::{PipeDirection, PipeMode, PipePair, create_pipe_pair, open_pipe_file_system};
+mod pipe_readers;
+pub use pipe_readers::{PipeReaders, mark_concurrent_reader};
 pub mod private_folder;
 pub mod process;
 mod resolver;
 pub use resolver::AddrInfoList;
 mod startup;
-pub use startup::{
-    configure_error_handling, disable_stdio_inheritance, register_inherited_descriptors,
-};
+pub use startup::{configure_error_handling, disable_stdio_inheritance};
 pub(crate) mod sync_io;
 pub use sync_io::{StatusBlock, write_after_crash};
 

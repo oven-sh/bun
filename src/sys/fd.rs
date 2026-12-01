@@ -139,8 +139,7 @@ impl FdExt for Fd {
                         unsafe extern "C" {
                             safe fn _close(fd: c_int) -> c_int;
                         }
-                        let close = || _close(file_number) == 0;
-                        if sys::windows::fd_table::try_close(self, close) {
+                        if _close(file_number) == 0 {
                             None
                         } else {
                             Some(sys::Error::new(sys::E::EBADF, sys::Tag::close).with_fd(self))

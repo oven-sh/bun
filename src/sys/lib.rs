@@ -3552,7 +3552,9 @@ mod windows_impl {
     /// `DuplicateHandle` with `bInheritHandle = FALSE`, the equivalent of the
     /// POSIX arm's `F_DUPFD_CLOEXEC`.
     pub fn dup(fd: Fd) -> Maybe<Fd> {
-        w::fd_table::duplicate(fd).map_err(|er| Error::from_win32(er, Tag::dup).with_fd(fd))
+        w::duplicate_handle(fd.native())
+            .map(|handle| File::from(handle).into_raw())
+            .map_err(|er| Error::from_win32(er, Tag::dup).with_fd(fd))
     }
     pub fn getcwd(buf: &mut [u8]) -> Maybe<usize> {
         // GetCurrentDirectoryW + WTF16→UTF8.
@@ -3745,14 +3747,11 @@ mod windows_impl {
         w::guess_handle(fd) == w::HandleKind::Tty
     }
     pub fn lseek(fd: Fd, offset: i64, whence: i32) -> Maybe<i64> {
-        w::fd_table::with_position_locked(fd, |handle| {
-            let mut new: i64 = 0;
-            match w::SetFilePointerEx(handle, offset, &mut new, whence as u32) {
-                0 => Err(w::Win32Error::get()),
-                _ => Ok(new),
-            }
-        })
-        .map_err(|err| Error::from_win32(err, Tag::lseek).with_fd(fd))
+        let mut new: i64 = 0;
+        match w::SetFilePointerEx(fd.native(), offset, &mut new, whence as u32) {
+            0 => Err(Error::from_win32(w::Win32Error::get(), Tag::lseek).with_fd(fd)),
+            _ => Ok(new),
+        }
     }
     /// `SetFilePointerEx(.., FILE_END)`
     /// returning the new offset as `usize`.

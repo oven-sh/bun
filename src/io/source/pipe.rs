@@ -7,7 +7,9 @@ use bun_iocp::blocking::{self, CancelToken};
 use bun_iocp::{Completion, Handle, OverlappedFile, Port, Request};
 use bun_ptr::{CellExt as _, OptionCellExt as _};
 use bun_sys::windows::named_pipe::{self, Kind};
-use bun_sys::windows::{self as w, Device, NT_ERROR, NTSTATUS, Win32Error, Win32ErrorExt as _};
+use bun_sys::windows::{
+    self as w, NT_ERROR, NTSTATUS, PipeReaders, Win32Error, Win32ErrorExt as _,
+};
 use bun_sys::{self as sys, E, Fd, Tag};
 
 use super::Payload;
@@ -83,7 +85,7 @@ struct Inner {
     /// Others may read this end too, so data is consumed only when the reader is known to want it.
     is_input_shared: Cell<bool>,
     /// `None` for an end that is known to be overlapped.
-    device: Option<Arc<Device>>,
+    readers: Option<Arc<PipeReaders>>,
     is_last_read_large: Cell<bool>,
     /// The last read left data behind, or filled its buffer.
     has_unread_data: Cell<bool>,
@@ -105,15 +107,15 @@ impl Pipe {
         port: &Rc<Port>,
         handle: Arc<Handle>,
         max_transfer_len: usize,
-        device: Option<Arc<Device>>,
+        readers: Option<Arc<PipeReaders>>,
     ) -> Pipe {
         Pipe(Rc::new(Inner {
             state: SourceState::new(port),
             handle,
             max_transfer_len,
             io_mode: OnceCell::new(),
-            is_input_shared: Cell::new(device.is_some()),
-            device,
+            is_input_shared: Cell::new(readers.is_some()),
+            readers,
             is_last_read_large: Cell::new(false),
             has_unread_data: Cell::new(false),
             should_drain_eagerly: Cell::new(false),
@@ -160,7 +162,7 @@ impl Pipe {
         } else {
             Pipe::new_shared(port, end.into_raw(), None)
         };
-        pipe.0.device.iter().for_each(|it| it.add_stream_reader());
+        pipe.0.readers.iter().for_each(|it| it.add_stream_reader());
         Ok(pipe)
     }
 
@@ -191,8 +193,8 @@ impl Pipe {
 
     fn new_shared(port: &Rc<Port>, fd: Fd, kind: Option<Kind>) -> Pipe {
         let max_transfer_len = named_pipe::max_transfer_len(fd.native());
-        let device = w::find_device(fd).unwrap_or_default();
-        let pipe = Pipe::new(port, Handle::new(fd), max_transfer_len, Some(device));
+        let readers = PipeReaders::of(fd);
+        let pipe = Pipe::new(port, Handle::new(fd), max_transfer_len, Some(readers));
         if let Some(kind) = kind {
             pipe.0.init_io_mode(kind);
         }
@@ -317,10 +319,8 @@ impl Pipe {
     }
 
     fn is_stdout_or_stderr(&self) -> bool {
-        let mut devices = [Fd::stdout(), Fd::stderr()]
-            .into_iter()
-            .filter_map(w::find_device);
-        (self.0.device.as_ref()).is_some_and(|device| devices.any(|it| Arc::ptr_eq(device, &it)))
+        let fd = Fd::from_system(self.0.handle.raw());
+        w::is_same_object(fd, Fd::stdout()) || w::is_same_object(fd, Fd::stderr())
     }
 
     /// A thread that exits finishes a write to a synchronous pipe, or to the output of the process.
@@ -437,7 +437,7 @@ impl Inner {
             Some(IoMode::Synchronous) if self.inflight_write.is_some() => {}
             Some(IoMode::Synchronous)
                 if mode == ConsumeMode::Immediate
-                    && self.device.iter().all(|it| it.is_sole_reader(handle)) =>
+                    && self.readers.iter().all(|it| it.is_sole_reader(handle)) =>
             {
                 match named_pipe::peek_available(handle) {
                     Ok(Some(available)) => self.read_inline(available, max_len),
@@ -643,14 +643,14 @@ impl Inner {
         let cancel_token = worker_token.clone();
         let is_kind_known = self.io_mode.get().is_some();
         let is_remote = self.max_transfer_len != usize::MAX;
-        let device = self.device.clone();
+        let readers = self.readers.clone();
         blocking::spawn(move || {
             let kind = resolve_kind(&handle, is_kind_known);
             let read = match kind {
                 Kind::Synchronous => {
                     // A reader that waits for the handle goes first, and running JS may be about to pause.
                     let can_consume = || {
-                        (is_remote || !device.iter().any(|it| it.has_concurrent_reader()))
+                        (is_remote || !readers.iter().any(|it| it.has_concurrent_reader()))
                             && completer.is_port_parked()
                     };
                     read_synchronous(&handle, buffer, max_len, mode, &worker_token, can_consume)

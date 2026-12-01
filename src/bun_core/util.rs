@@ -619,15 +619,6 @@ pub struct Fd(pub FdBacking);
 const FD_KIND_BIT: u64 = 1u64 << 63;
 #[cfg(windows)]
 const FD_VALUE_MASK: u64 = FD_KIND_BIT - 1;
-// Handles fit in bits 0..32. With bit 61 set and bit 62 clear, bits 32..61 hold the origin.
-#[cfg(windows)]
-const FD_ORIGIN_BIT: u64 = 1u64 << 61;
-#[cfg(windows)]
-const FD_ORIGIN_TAG_MASK: u64 = FD_ORIGIN_BIT | (1u64 << 62);
-#[cfg(windows)]
-const FD_ORIGIN_SHIFT: u32 = 32;
-#[cfg(windows)]
-const FD_ORIGIN_MASK: u32 = (1 << 29) - 1;
 
 impl Fd {
     /// posix: minInt(c_int); windows: minInt(u63) = 0, kind=0 → all-zero u64.
@@ -666,19 +657,6 @@ impl Fd {
         // kind=.system (bit 63 = 0); WindowsHandleNumber is u63.
         debug_assert!((h as u64) <= FD_VALUE_MASK);
         Fd((h as u64) & FD_VALUE_MASK)
-    }
-    /// `origin` identifies the CRT descriptor that this handle duplicates.
-    #[cfg(windows)]
-    #[inline]
-    pub fn with_origin(self, origin: u32) -> Fd {
-        debug_assert!(self.0 & FD_VALUE_MASK < 1 << FD_ORIGIN_SHIFT && origin <= FD_ORIGIN_MASK);
-        Fd(self.0 | FD_ORIGIN_BIT | (u64::from(origin) << FD_ORIGIN_SHIFT))
-    }
-    #[cfg(windows)]
-    #[inline]
-    pub fn origin(self) -> Option<u32> {
-        let has_origin = self.0 & FD_ORIGIN_TAG_MASK == FD_ORIGIN_BIT;
-        has_origin.then_some((self.0 >> FD_ORIGIN_SHIFT) as u32 & FD_ORIGIN_MASK)
     }
     /// Native OS file descriptor (`fd_t`). On POSIX this is just the backing
     /// `c_int`. On Windows, when `kind == Crt`, calls `_get_osfhandle` to
@@ -826,7 +804,6 @@ impl Fd {
                 let h = match self.value_as_system() {
                     0 => usize::MAX as *mut core::ffi::c_void,
                     Self::WINDOWS_CWD => fd::windows_current_directory_handle(),
-                    n if self.origin().is_some() => n as u32 as usize as *mut core::ffi::c_void,
                     n => n as usize as *mut core::ffi::c_void,
                 };
                 DecodeWindows::Windows(h)

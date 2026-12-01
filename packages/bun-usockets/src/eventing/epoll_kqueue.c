@@ -435,7 +435,7 @@ static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
     }
 }
 
-/* Bound `timeout` (NULL == forever) by the loop's own pending work: parked TLS handshakes and the socket-timeout sweep deadline. */
+/* Bound `timeout` (NULL == forever) by the loop's own pending work: parked TLS handshakes, and the sweep and staggered-connect deadlines. */
 static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
     /* Only a loop iteration releases a parked socket (us_internal_handle_low_priority_sockets). */
     if (loop->data.low_prio_head) {

@@ -64,7 +64,7 @@ async function withH2Server(
 }
 
 // The same for https, raw TLS and plain TCP servers. Uses 127.0.0.1 so connection counts are exact:
-// "localhost" resolves to both loopback addresses and fetch races a connect to each.
+// "localhost" resolves to both loopback addresses and fetch can dial each.
 async function listenTcp(server: net.Server, scheme: "http" | "https", fn: (url: string) => Promise<void>) {
   const sockets = new Set<net.Socket>();
   server.on("connection", s => sockets.add(s));

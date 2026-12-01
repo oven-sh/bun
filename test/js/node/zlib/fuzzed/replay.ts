@@ -1,5 +1,6 @@
 // Test cases from scripts/fuzz-compression, picked for the mistakes in the machine code of the codecs that they notice
-// (mutate.ts there). What a decoder should do is from the C library. What an encoder writes changes with its tuning:
+// (mutate.ts there). What a decoder should do was checked against the C library.
+// What an encoder writes changes with its tuning:
 //
 //   RECORD=1 bun run build:release test test/js/node/zlib/fuzzed
 import { afterAll, expect, test } from "bun:test";

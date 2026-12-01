@@ -3,7 +3,7 @@
 // It runs under Node.js, as scripts/runner.node.ts does, and imports nothing but Node.
 
 import { spawn } from "node:child_process";
-import { constants, copyFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -138,6 +138,11 @@ static char *slurp(const char *path, size_t *size) {
 int main(int argc, char **argv) {
   const char *cmd = argc > 1 ? argv[1] : "";
   if (!strcmp(cmd, "noop")) return 0;
+
+  if (!strcmp(cmd, "clone") && argc == 4) {
+    if (clonefile(argv[2], argv[3], 0)) return fail("clonefile");
+    return 0;
+  }
 
   /* read <file> <bytes per read> <0 | 1: F_NOCACHE> */
   if (!strcmp(cmd, "read") && argc == 5) {
@@ -330,10 +335,20 @@ export async function probeFirstStart(bun: string): Promise<void> {
 
     const path = (name: string) => join(folder, name);
     const copy = (from: string, name: string) => (copyFileSync(from, path(name)), path(name));
-    const clone = (from: string, name: string) => (
-      copyFileSync(from, path(name), constants.COPYFILE_FICLONE_FORCE),
-      path(name)
-    );
+    const clone = async (from: string, name: string) => {
+      const failed = await tool("clone", from, path(name));
+      if (failed) say(`clonefile of ${from} failed: ${failed}`);
+      return path(name);
+    };
+    /** One part that fails does not end the probe. */
+    const part = async (title: string, body: () => Promise<void>) => {
+      say(`--- ${title}`);
+      try {
+        await body();
+      } catch (error) {
+        say(`this part failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+      }
+    };
 
     /** Starts `file` for the first time, then once more. */
     const first = async (what: string, file: string, args: string[] = []) => {
@@ -366,108 +381,120 @@ export async function probeFirstStart(bun: string): Promise<void> {
 
     await first(`bun as it was unpacked, ${bun} (${megabytes(bun)})`, bun, ["--revision"]);
     say(`bun --revision: ${await ask(bun, ["--revision"])}`);
+    const remove = (...files: string[]) => files.forEach(file => rmSync(file, { force: true }));
 
-    say(`--- The signature of bun, and of what it builds`);
-    say(`codesign -dvvv bun: ${await ask("/usr/bin/codesign", ["-dvvv", bun])}`);
-    say(`xattr -l bun: ${(await ask("/usr/bin/xattr", ["-l", bun])) || "none"}`);
-    {
+    await part("The signature of bun, and of what it builds", async () => {
+      say(`codesign -dvvv bun: ${await ask("/usr/bin/codesign", ["-dvvv", bun])}`);
+      say(`xattr -l bun: ${(await ask("/usr/bin/xattr", ["-l", bun])) || "none"}`);
       const { file } = await build(bun);
       say(`codesign -dvvv of an output: ${await ask("/usr/bin/codesign", ["-dvvv", file])}`);
       say(`xattr -l of an output: ${(await ask("/usr/bin/xattr", ["-l", file])) || "none"}`);
-    }
+      remove(file);
+    });
 
-    say(`--- The bytes of bun in a new file (same cdhash as bun, whose ticket lookup is cached)`);
-    await first("a copy of bun", copy(bun, "bun-copy"), ["--revision"]);
-    await first("a clone of bun", clone(bun, "bun-clone"), ["--revision"]);
-    {
-      const file = clone(bun, "bun-clone-read");
-      say(`  reading a clone of bun: ${await tool("read", file, "1048576", "0")}`);
-      await first("a clone of bun that was read", file, ["--revision"]);
-    }
-    {
+    await part("The bytes of bun in a new file (same cdhash as bun, whose ticket lookup is cached)", async () => {
+      await first("a copy of bun", copy(bun, "bun-copy"), ["--revision"]);
+      await first("a clone of bun", await clone(bun, "bun-clone"), ["--revision"]);
+      const read = await clone(bun, "bun-clone-read");
+      say(`  reading a clone of bun: ${await tool("read", read, "1048576", "0")}`);
+      await first("a clone of bun that was read", read, ["--revision"]);
       say(`  writing a copy of bun with F_NOCACHE: ${await tool("write", bun, path("bun-cold-copy"), "1", "0")}`);
       await first("a copy of bun that was written with F_NOCACHE", path("bun-cold-copy"), ["--revision"]);
-    }
+      remove(path("bun-copy"), path("bun-clone"), read, path("bun-cold-copy"));
+    });
 
-    say(`--- What bun build --compile writes (each has a cdhash of its own)`);
-    for (let pass = 0; pass < 2; pass++) {
-      {
-        const { file, ms } = await build(bun);
-        await first(`an output as bun wrote it (${megabytes(file)}, built in ${round(ms)})`, file);
+    await part("What bun build --compile writes (each has a cdhash of its own)", async () => {
+      for (let pass = 0; pass < 2; pass++) {
+        {
+          const { file, ms } = await build(bun);
+          await first(`an output as bun wrote it (${megabytes(file)}, built in ${round(ms)})`, file);
+          remove(file);
+        }
+        {
+          const { file } = await build(bun);
+          say(`  reading an output: ${await tool("read", file, "1048576", "0")}`);
+          await first("an output that was read", file);
+          remove(file);
+        }
+        {
+          const { file } = await build(bun);
+          const copied = copy(file, `${outputs}-copy`);
+          await first("a copy of an output", copied);
+          remove(file, copied);
+        }
       }
       {
         const { file } = await build(bun);
-        say(`  reading an output: ${await tool("read", file, "1048576", "0")}`);
-        await first("an output that was read", file);
+        const cloned = await clone(file, `${outputs}-clone`);
+        await first("a clone of an output", cloned);
+        remove(file, cloned);
       }
       {
         const { file } = await build(bun);
-        await first("a copy of an output", copy(file, `${outputs}-copy`));
+        say(`  F_RDADVISE for all of an output: ${await tool("rdadvise", file)}`);
+        await first("an output after F_RDADVISE, started at once", file);
+        remove(file);
       }
-    }
-    {
-      const { file } = await build(bun);
-      await first("a clone of an output", clone(file, `${outputs}-clone`));
-    }
-    {
-      const { file } = await build(bun);
-      say(`  F_RDADVISE for all of an output: ${await tool("rdadvise", file)}`);
-      await first("an output after F_RDADVISE, started at once", file);
-    }
-    {
-      const { file } = await build(bun);
-      const signed = await start("/usr/bin/codesign", ["-f", "-s", "-", file], { cwd: folder, timeout: 60_000 });
-      say(`  codesign -f -s - of an output: ${round(signed.ms)}${ended(signed)} ${oneLine(signed.out)}`);
-      await first("an output that codesign signed again", file);
-    }
-
-    say(`--- Reading files that nothing has started`);
-    const readings: [string, string, string][] = [
-      ["4096 bytes at a time with F_NOCACHE, as Security.framework validates", "4096", "1"],
-      ["65536 bytes at a time with F_NOCACHE", "65536", "1"],
-      ["4096 bytes at a time", "4096", "0"],
-      ["1048576 bytes at a time", "1048576", "0"],
-    ];
-    for (const [how, chunk, nocache] of readings) {
-      const cold = clone(bun, `read-clone-${chunk}-${nocache}`);
-      const warm = copy(bun, `read-copy-${chunk}-${nocache}`);
-      say(
-        `${how}: a clone of bun ${await tool("read", cold, chunk, nocache)}, ` +
-          `a copy of bun ${await tool("read", warm, chunk, nocache)}`,
-      );
-      say(
-        `  in memory afterwards: the clone ${await tool("resident", cold)}, the copy ${await tool("resident", warm)}`,
-      );
-    }
-    {
-      const cold = clone(bun, "verify-clone");
-      const warm = copy(bun, "verify-copy");
-      const verifyCold = await start("/usr/bin/codesign", ["-v", cold], { timeout: 60_000 });
-      const verifyWarm = await start("/usr/bin/codesign", ["-v", warm], { timeout: 60_000 });
-      say(
-        `codesign -v: a clone of bun ${round(verifyCold.ms)}${ended(verifyCold)} ${oneLine(verifyCold.out)}, ` +
-          `a copy of bun ${round(verifyWarm.ms)}${ended(verifyWarm)} ${oneLine(verifyWarm.out)}`,
-      );
-    }
-    {
-      const cold = clone(bun, "advised-clone");
-      const advised = await tool("rdadvise", cold);
-      const at = now();
-      const seen: string[] = [];
-      for (const wait of [0, 25, 50, 100, 200, 400]) {
-        await new Promise(resolve => setTimeout(resolve, Math.max(0, wait - (now() - at))));
-        seen.push(`${await tool("resident", cold)} after ${round(now() - at)}`);
+      {
+        const { file } = await build(bun);
+        const signed = await start("/usr/bin/codesign", ["-f", "-s", "-", file], { cwd: folder, timeout: 60_000 });
+        say(`  codesign -f -s - of an output: ${round(signed.ms)}${ended(signed)} ${oneLine(signed.out)}`);
+        await first("an output that codesign signed again", file);
+        remove(file);
       }
-      say(`F_RDADVISE for all of a clone of bun took ${advised}. In memory: ${seen.join(", ")}`);
-    }
-    say(
-      `writing every byte of bun to a clone of bun (1 MiB at a time, one thread): ` +
-        `${await tool("write", bun, path("rewritten-clone"), "0", "1")}`,
-    );
-    say(`writing every byte of bun to a new file: ${await tool("write", bun, path("rewritten-new"), "0", "0")}`);
+    });
 
-    say(`--- Bun 1.4.5, which writes every byte of the output`);
-    {
+    await part("Reading files that nothing has started", async () => {
+      const readings: [string, string, string][] = [
+        ["4096 bytes at a time with F_NOCACHE, as Security.framework validates", "4096", "1"],
+        ["65536 bytes at a time with F_NOCACHE", "65536", "1"],
+        ["4096 bytes at a time", "4096", "0"],
+        ["1048576 bytes at a time", "1048576", "0"],
+      ];
+      for (const [how, chunk, nocache] of readings) {
+        const cold = await clone(bun, `read-clone-${chunk}-${nocache}`);
+        const warm = copy(bun, `read-copy-${chunk}-${nocache}`);
+        say(
+          `${how}: a clone of bun ${await tool("read", cold, chunk, nocache)}, ` +
+            `a copy of bun ${await tool("read", warm, chunk, nocache)}`,
+        );
+        say(
+          `  in memory afterwards: the clone ${await tool("resident", cold)}, the copy ${await tool("resident", warm)}`,
+        );
+        remove(cold, warm);
+      }
+      {
+        const cold = await clone(bun, "verify-clone");
+        const warm = copy(bun, "verify-copy");
+        const verifyCold = await start("/usr/bin/codesign", ["-v", cold], { timeout: 60_000 });
+        const verifyWarm = await start("/usr/bin/codesign", ["-v", warm], { timeout: 60_000 });
+        say(
+          `codesign -v: a clone of bun ${round(verifyCold.ms)}${ended(verifyCold)} ${oneLine(verifyCold.out)}, ` +
+            `a copy of bun ${round(verifyWarm.ms)}${ended(verifyWarm)} ${oneLine(verifyWarm.out)}`,
+        );
+        remove(cold, warm);
+      }
+      {
+        const cold = await clone(bun, "advised-clone");
+        const advised = await tool("rdadvise", cold);
+        const at = now();
+        const seen: string[] = [];
+        for (const wait of [0, 25, 50, 100, 200, 400]) {
+          await new Promise(resolve => setTimeout(resolve, Math.max(0, wait - (now() - at))));
+          seen.push(`${await tool("resident", cold)} after ${round(now() - at)}`);
+        }
+        say(`F_RDADVISE for all of a clone of bun took ${advised}. In memory: ${seen.join(", ")}`);
+        remove(cold);
+      }
+      say(
+        `writing every byte of bun to a clone of bun (1 MiB at a time, one thread): ` +
+          `${await tool("write", bun, path("rewritten-clone"), "0", "1")}`,
+      );
+      say(`writing every byte of bun to a new file: ${await tool("write", bun, path("rewritten-new"), "0", "0")}`);
+      remove(path("rewritten-clone"), path("rewritten-new"));
+    });
+
+    await part("Bun 1.4.5, which writes every byte of the output", async () => {
       const zip = path("bun145.zip");
       const url = "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-aarch64.zip";
       const got = await start("/usr/bin/curl", ["-sSL", "--max-time", "90", "-o", zip, url], { timeout: 100_000 });
@@ -476,26 +503,31 @@ export async function probeFirstStart(bun: string): Promise<void> {
         say(
           `no Bun 1.4.5: curl${ended(got)} ${got.out.slice(0, 300)}, unzip${ended(unzipped)} ${unzipped.out.slice(0, 300)}`,
         );
-      } else {
-        const old = path("bun145/bun-darwin-aarch64/bun");
-        await first(`bun 1.4.5 as it was unpacked (${megabytes(old)})`, old, ["--revision"]);
-        say(`codesign -dvvv of bun 1.4.5: ${await ask("/usr/bin/codesign", ["-dvvv", old])}`);
-        for (let pass = 0; pass < 2; pass++) {
-          {
-            const { file, ms } = await build(old, "old");
-            await first(`an output as bun 1.4.5 wrote it (${megabytes(file)}, built in ${round(ms)})`, file);
-          }
-          {
-            const { file } = await build(old, "old");
-            await first("a copy of an output of bun 1.4.5", copy(file, `${outputs}-copy`));
-          }
-          {
-            const { file } = await build(old, "old");
-            await first("a clone of an output of bun 1.4.5", clone(file, `${outputs}-clone`));
-          }
+        return;
+      }
+      const old = path("bun145/bun-darwin-aarch64/bun");
+      await first(`bun 1.4.5 as it was unpacked (${megabytes(old)})`, old, ["--revision"]);
+      say(`codesign -dvvv of bun 1.4.5: ${await ask("/usr/bin/codesign", ["-dvvv", old])}`);
+      for (let pass = 0; pass < 2; pass++) {
+        {
+          const { file, ms } = await build(old, "old");
+          await first(`an output as bun 1.4.5 wrote it (${megabytes(file)}, built in ${round(ms)})`, file);
+          remove(file);
+        }
+        {
+          const { file } = await build(old, "old");
+          const copied = copy(file, `${outputs}-copy`);
+          await first("a copy of an output of bun 1.4.5", copied);
+          remove(file, copied);
+        }
+        {
+          const { file } = await build(old, "old");
+          const cloned = await clone(file, `${outputs}-clone`);
+          await first("a clone of an output of bun 1.4.5", cloned);
+          remove(file, cloned);
         }
       }
-    }
+    });
 
     say(`--- The system log of each first start`);
     const lines = await systemLog(began);

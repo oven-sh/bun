@@ -5,15 +5,16 @@ use core::ops::Range;
 use bun_core::strings;
 
 use crate::contents::Contents;
-use crate::end::{self, End, Tail};
-use crate::extra::{self, Wanted};
+use crate::end::{self, End, Standing, Tail};
+use crate::extra::{self, Wanted, Zip64};
 use crate::format::{
-    CentralRecord, LocalRecord, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, method, record_at,
+    CentralRecord, DIGITAL_SIGNATURE, Descriptor, EMPTY_STREAM_LEN, Field, LocalRecord,
+    SEE_ZIP64_16, SEE_ZIP64_32, WRAP, flag, method, record_at, take_bytes,
 };
 use crate::header::{EntryKind, Header};
 use crate::source::read_at;
 use crate::time::Modified;
-use crate::{Error, Problem, Source, append, text};
+use crate::{Error, Problem, Source, append, size_limit, text};
 
 /// What became of the header that is in front of the data.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,14 +22,20 @@ enum Local {
     Unread,
     Found {
         flags: u16,
+        crc32: u32,
         data_offset: u64,
         /// In `Archive::local_extras`.
         extra_at: usize,
         extra_len: u16,
+        /// Of [`Entry::local_names`], behind the extra fields.
+        name_lens: [u16; 2],
         has_one_type: bool,
+        hides_contents: bool,
     },
     /// The entry can be listed, and that is all.
     Refused(Problem),
+    /// The directory has the same header once more.
+    Repeated,
 }
 
 struct Place {
@@ -44,6 +51,30 @@ struct Place {
 impl Place {
     fn header<'a>(&self, directory: &'a [u8]) -> Result<Header<'a>, Problem> {
         Header::take(&mut directory.get(self.header_at..).unwrap_or_default())
+    }
+
+    /// Whether the size can be what is left of it in 32 bits.
+    fn may_be_longer(&self, header: &Header<'_>) -> bool {
+        let max_ratio = match header.method() {
+            method::STORE => 1,
+            method::DEFLATE => 1032,
+            _ => 0,
+        };
+        header.record.size != SEE_ZIP64_32
+            && self.compressed_size.saturating_mul(max_ratio) >= self.size + WRAP
+    }
+
+    /// Whether that is the only way to make sense of the compressed size.
+    fn must_be_longer(&self, header: &Header<'_>) -> bool {
+        /// A stream that is flushed after each byte takes less.
+        const MAX_GROWTH: u64 = 16;
+        let was_cut = self.compressed_size >= WRAP && header.record.compressed_size != SEE_ZIP64_32;
+        let most = match (header.method(), was_cut) {
+            (method::STORE, _) => self.size,
+            (_, true) => size_limit(self.size),
+            (_, false) => MAX_GROWTH * self.size,
+        };
+        most < self.compressed_size && self.may_be_longer(header)
     }
 
     /// `header_len` is that of the local header, or less.
@@ -66,6 +97,7 @@ pub struct Archive {
     comment: Vec<u8>,
     places: Vec<Place>,
     is_embedded: bool,
+    names_other_disks: bool,
 }
 
 fn of_entry(problem: Problem, header: &Header<'_>) -> Error {
@@ -82,7 +114,7 @@ fn by_offset<'a>(
     let mut sorted = Vec::new();
     sorted.try_reserve_exact(most).map_err(Problem::from)?;
     sorted.extend(places);
-    sorted.sort_unstable_by_key(|place| place.local_offset);
+    sorted.sort_unstable_by_key(|place| (place.local_offset, place.header_at));
     Ok(sorted)
 }
 
@@ -91,7 +123,7 @@ impl Archive {
     pub fn open<S: Source + ?Sized>(source: &S) -> Result<Self, S::Error> {
         let mut buffer = Vec::new();
         let tail = Tail::read(source, &mut buffer)?;
-        let end = end::find(source, &tail)?;
+        let end = end::find(source, &tail, Standing::Unknown)?;
 
         let Range { start, end: stop } = end.directory;
         let (len, mut directory) = ((stop - start) as usize, Vec::new());
@@ -99,11 +131,15 @@ impl Archive {
             Some(bytes) => append(&mut directory, bytes).map_err(Error::from)?,
             None => read_headers(source, start, len, &mut directory)?,
         }
-        let mut places = read_directory(source, &directory, &end)?;
+        let (mut places, names_other_disks) = read_directory(source, &directory, &end)?;
+        if end.wrapped != 0 {
+            unwrap_offsets(source, &mut places, end.wrapped)?;
+        }
         set_bounds(&mut places, &directory, &end, source.size())?;
         if has_other_directory(source, &places, &directory, &end)? {
             return Err(Error::from(Problem::AmbiguousEnd).into());
         }
+        places.retain(|place| place.local != Local::Repeated);
 
         let mut comment = Vec::new();
         append(&mut comment, end.comment).map_err(Error::from)?;
@@ -113,14 +149,18 @@ impl Archive {
             local_extras: Vec::new(),
             comment,
             places,
-            is_embedded: end.shift != 0 && end.is_followed,
+            // A script that sends it can add a line to both ends. Other archives have more in front of a file.
+            is_embedded: end.shift > 16 && end.is_followed,
+            names_other_disks,
         })
     }
 
-    /// The first step of [`open`](Self::open).
+    /// The first step of [`open`](Self::open), for what has just been written from start to end.
     pub fn check_end<S: Source + ?Sized>(source: &S) -> Result<(), S::Error> {
         let mut buffer = Vec::new();
-        end::find(source, &Tail::read(source, &mut buffer)?).map(drop)
+        let tail = Tail::read(source, &mut buffer)?;
+        let end = end::find(source, &tail, Standing::Preferred)?;
+        Ok(end.check_for_writing()?)
     }
 
     /// Reads the local headers of the entries whose index is `wanted`.
@@ -161,6 +201,46 @@ impl Archive {
                 place.local = read_local(source, bytes, place, &header, &mut self.local_extras)?;
             }
         }
+        Ok(self.refuse_names_of_others().map_err(Error::from)?)
+    }
+
+    /// To those who go by the local headers, a file must replace the same files as to the others.
+    fn refuse_names_of_others(&mut self) -> Result<(), Problem> {
+        let is_respelled =
+            |it: &Place| matches!(it.local, Local::Found { name_lens, .. } if name_lens != [0; 2]);
+        if !self.places.iter().any(is_respelled) {
+            return Ok(());
+        }
+        let (mut spellings, mut refused) = (Vec::new(), Vec::new());
+        let counts =
+            |it: &Entry<'_>| it.local_flags().is_some() && it.kind() != EntryKind::Directory;
+        for (index, entry) in self.entries().enumerate().filter(|it| counts(&it.1)) {
+            let (name, [spelled, path]) = (entry.header.name, entry.local_names);
+            let spelled = if spelled.is_empty() { name } else { spelled };
+            let central_path = entry.header.unicode_path().unwrap_or_default();
+            let all = [spelled, path, central_path].map(|it| (true, it));
+            let (all, at) = (all.into_iter().chain([(false, name)]), entry.local_offset());
+            let index = is_respelled(entry.place).then_some(index);
+            spellings.try_reserve(4)?;
+            spellings.extend(all.map(|spelling| (spelling, at, name, [spelled, path], index)));
+        }
+        spellings.retain(|it| !it.0.1.is_empty());
+        spellings.sort_unstable();
+        let slashed = |names: [_; 2]| names.map(text::with_slashes);
+        for same in spellings.chunk_by(|a, b| a.0 == b.0) {
+            let are_one = (same.array_windows())
+                .all(|[a, b]| core::iter::zip(slashed(a.3), slashed(b.3)).all(|(a, b)| a.eq(b)));
+            let mut is_taken = false;
+            refused.try_reserve(same.len())?;
+            for &((is_local, _), _, name, _, index) in same {
+                is_taken |= same.first().is_some_and(|first| first.2 != name);
+                refused.extend(index.filter(|_| if is_local { is_taken } else { !are_one }));
+            }
+        }
+        refused.sort_unstable();
+        (self.places.iter_mut().enumerate())
+            .filter(|(index, _)| refused.binary_search(index).is_ok())
+            .for_each(|(_, place)| place.local = Local::Refused(Problem::SharedPath));
         Ok(())
     }
 
@@ -169,17 +249,23 @@ impl Archive {
     }
 
     fn entry_at<'a>(&'a self, place: &'a Place) -> Option<Entry<'a>> {
-        let local_extra = match place.local {
+        let (local_extra, local_names) = match place.local {
             Local::Found {
                 extra_at,
                 extra_len,
+                name_lens: [name_len, path_len],
                 ..
-            } => self.local_extras.get(extra_at..)?.get(..extra_len.into())?,
-            Local::Unread | Local::Refused(_) => &[],
+            } => {
+                let mut kept = self.local_extras.get(extra_at..)?;
+                let mut take = |len| take_bytes(&mut kept, len);
+                (take(extra_len)?, [take(name_len)?, take(path_len)?])
+            }
+            _ => Default::default(),
         };
         Some(Entry {
             header: place.header(&self.directory).ok()?,
             local_extra,
+            local_names,
             place,
         })
     }
@@ -203,10 +289,20 @@ impl Archive {
         self.is_embedded
     }
 
-    /// From where on the input can be overwritten with more entries, unless the directory is in front of some.
+    /// Whether an entry is said to be on a disk that there is not. Erlang has counted from 1.
+    pub fn names_other_disks(&self) -> bool {
+        self.names_other_disks
+    }
+
+    /// From where on the input can be overwritten with more entries, unless the directory is in front of some or lacks their sizes.
     pub fn append_offset(&self) -> Option<u64> {
-        let is_last = |place: &Place| place.local_offset < self.directory_offset;
-        (self.places.iter().all(is_last)).then_some(self.directory_offset)
+        let is_noted = |size, narrow| size < WRAP || narrow == SEE_ZIP64_32;
+        let can_stay = |Entry { place, header, .. }: Entry<'_>| {
+            place.local_offset < self.directory_offset
+                && is_noted(place.size, header.record.size)
+                && is_noted(place.compressed_size, header.record.compressed_size)
+        };
+        (self.entries().all(can_stay)).then_some(self.directory_offset)
     }
 
     pub fn memory_cost(&self) -> usize {
@@ -240,7 +336,9 @@ fn read_headers<S: Source + ?Sized>(
                 break problem;
             }
         };
-        if problem == Problem::CentralSignature {
+        if problem == Problem::CentralSignature
+            && len - checked > DIGITAL_SIGNATURE.len() + 2 + usize::from(u16::MAX)
+        {
             return Err(Error::from(problem).into());
         }
     }
@@ -255,6 +353,17 @@ fn has_other_directory<S: Source + ?Sized>(
     end: &End<'_>,
 ) -> Result<bool, S::Error> {
     let Range { start, end: stop } = end.directory;
+    // Otherwise, there are two archives.
+    let is_continued = |at| places.iter().any(|place| place.local_offset < at);
+    if !end.superseded.is_none_or(is_continued) {
+        return Ok(true);
+    }
+    if let (Some(at), Some(last)) = (end.signpost, places.last()) {
+        let name = last.header(directory).map_err(Error::from)?.name;
+        if at < start + (last.header_at + CentralRecord::LEN + name.len()) as u64 {
+            return Ok(true);
+        }
+    }
     if stop != end.start
         && (places.iter().all(|place| place.local_offset < start)
             || end::has(source, stop, CentralRecord::SIGNATURE)?)
@@ -264,7 +373,8 @@ fn has_other_directory<S: Source + ?Sized>(
     let Some(from) = end.start_without_zip64 else {
         return Ok(false);
     };
-    let rest = directory.get((from - start) as usize..).unwrap_or_default();
+    let rest = (from.checked_sub(start)).and_then(|at| directory.get(at as usize..));
+    let rest = rest.unwrap_or_default();
     match strings::index_of(rest, CentralRecord::SIGNATURE) {
         Some(at) => {
             let at = directory.len() - rest.len() + at;
@@ -274,18 +384,54 @@ fn has_other_directory<S: Source + ?Sized>(
     }
 }
 
+/// Whether those who go by `other` come to other contents than those of `place`.
+fn leads_elsewhere<S: Source + ?Sized>(
+    source: &S,
+    other: &Zip64,
+    place: &Place,
+    method: u16,
+    shift: u64,
+) -> Result<bool, S::Error> {
+    let offsets = [other.values.local_offset, other.other_offset];
+    for offset in offsets.into_iter().flatten() {
+        let at = offset.saturating_add(shift);
+        if at != place.local_offset
+            && (place.compressed_size != 0 || offset != 0)
+            && end::has(source, at, LocalRecord::SIGNATURE)?
+        {
+            return Ok(true);
+        }
+    }
+    // A stream of DEFLATE ends where it ends.
+    let has_end = method == method::DEFLATE && place.compressed_size != 0;
+    let matters = |other, own| other < own || (other > own && other <= source.size() && !has_end);
+    let is_filled_in = |&it: &u64| it != SEE_ZIP64_32.into();
+    let lens = [other.values.compressed_size, other.other_compressed_size];
+    let mut lens = (lens.into_iter().flatten()).filter(|it| is_filled_in(it) || !has_end);
+    let size = other.values.size.filter(is_filled_in);
+    Ok(lens.any(|it| matters(it, place.compressed_size))
+        || size.is_some_and(|it| matters(it, place.size)))
+}
+
+/// And [`Archive::names_other_disks`]
 fn read_directory<S: Source + ?Sized>(
     source: &S,
     directory: &[u8],
     end: &End<'_>,
-) -> Result<Vec<Place>, S::Error> {
+) -> Result<(Vec<Place>, bool), S::Error> {
     let refused = |error| Error::from(Problem::from(error));
-    let mut places = Vec::new();
+    let (mut places, mut disks) = (Vec::new(), 0);
     let least = end.count.least(directory.len() as u64);
     places.try_reserve_exact(least as usize).map_err(refused)?;
 
     let mut rest = directory;
-    while !rest.is_empty() {
+    let is_signature = |rest: &[u8]| {
+        rest.strip_prefix(DIGITAL_SIGNATURE)
+            .is_some_and(|mut rest| {
+                u16::take(&mut rest).is_some_and(|len| usize::from(len) == rest.len())
+            })
+    };
+    while !rest.is_empty() && !is_signature(rest) {
         let header_at = directory.len() - rest.len();
         let header = Header::take(&mut rest).map_err(Error::from)?;
         let record = &header.record;
@@ -295,39 +441,55 @@ fn read_directory<S: Source + ?Sized>(
             local_offset: record.local_offset == SEE_ZIP64_32,
             disk: record.disk == SEE_ZIP64_16,
         };
-        let zip64 = extra::zip64(header.extra, wanted).map_err(|it| of_entry(it, &header))?;
-        let wide = zip64.values;
-        if wide.disk.unwrap_or_else(|| record.disk.into()) != 0 {
-            return Err(Error::from(Problem::MultiDisk).into());
-        }
-        let compressed_size = widest(record.compressed_size, wide.compressed_size);
-        if let Some(offset) = zip64.other_offset
-            && (compressed_size != 0 || offset != 0)
-            && end::has(
-                source,
-                offset.saturating_add(end.shift),
-                LocalRecord::SIGNATURE,
-            )?
-        {
-            return Err(of_entry(Problem::AmbiguousZip64Extra, &header).into());
-        }
-        if (zip64.other_compressed_size).is_some_and(|other| other <= source.size()) {
-            return Err(of_entry(Problem::AmbiguousZip64Extra, &header).into());
-        }
-        places.try_reserve(1).map_err(refused)?;
-        places.push(Place {
+        let zip64 = extra::zip64(header.extra, wanted).and_then(Zip64::checked);
+        let wide = zip64.map_err(|it| of_entry(it, &header))?.values;
+        disks |= wide.disk.unwrap_or_else(|| record.disk.into());
+        let place = Place {
             header_at,
-            compressed_size,
+            compressed_size: widest(record.compressed_size, wide.compressed_size),
             size: widest(record.size, wide.size),
             local_offset: widest(record.local_offset, wide.local_offset) + end.shift,
             bound: 0,
             local: Local::Unread,
-        });
+        };
+        for other in extra::each_zip64(header.extra, wanted).flatten() {
+            if leads_elsewhere(source, &other, &place, record.method, end.shift)? {
+                return Err(of_entry(Problem::AmbiguousZip64Extra, &header).into());
+            }
+        }
+        places.try_reserve(1).map_err(refused)?;
+        places.push(place);
     }
     if !end.count.matches(places.len()) {
         return Err(Error::from(Problem::WrongCount).into());
     }
-    Ok(places)
+    Ok((places, disks != 0))
+}
+
+/// macOS lists the entries in the order that they are in.
+fn unwrap_offsets<S: Source + ?Sized>(
+    source: &S,
+    places: &mut [Place],
+    wrapped: u64,
+) -> Result<(), S::Error> {
+    let mut earliest = 0u64;
+    for place in places {
+        let last = place.local_offset + wrapped;
+        let passed = earliest.saturating_sub(place.local_offset);
+        place.local_offset += passed.next_multiple_of(WRAP);
+        while place.local_offset < last
+            && !end::has(source, place.local_offset, LocalRecord::SIGNATURE)?
+        {
+            place.local_offset += WRAP;
+        }
+        // Others take what is missing for something in front of the archive.
+        if place.local_offset < last && end::has(source, last, LocalRecord::SIGNATURE)? {
+            return Err(Error::from(Problem::AmbiguousEnd).into());
+        }
+        let end = place.local_offset + LocalRecord::LEN as u64 + place.compressed_size;
+        earliest = end.min(source.size());
+    }
+    Ok(())
 }
 
 fn set_bounds(
@@ -339,6 +501,14 @@ fn set_bounds(
     let most = places.len();
     let mut sorted = by_offset(places.iter_mut(), most)?.into_iter().peekable();
     while let Some(place) = sorted.next() {
+        // Ant lists a file that it was given twice like that.
+        if let Some(next) = sorted.peek()
+            && next.local_offset == place.local_offset
+            && next.header(directory)? == place.header(directory)?
+        {
+            place.local = Local::Repeated;
+            continue;
+        }
         // Firefox has the directory in front of the entries.
         let limit = match place.local_offset < end.directory.end {
             true => end.directory.start,
@@ -347,6 +517,14 @@ fn set_bounds(
         place.bound = (sorted.peek()).map_or(limit, |next| limit.min(next.local_offset));
         if let Err(problem) = place.check_extent(LocalRecord::LEN, input_len) {
             return Err(of_entry(problem, &place.header(directory)?));
+        }
+        if end.wrapped != 0 {
+            let unused = place.bound - place.local_offset - place.compressed_size;
+            place.compressed_size += unused / WRAP * WRAP;
+        }
+        while place.size < place.compressed_size && place.must_be_longer(&place.header(directory)?)
+        {
+            place.size += WRAP;
         }
     }
     Ok(())
@@ -376,31 +554,140 @@ fn read_local<S: Source + ?Sized>(
         }
     };
     let (name, extra) = variable.split_at(record.name_len.into());
-    match compare(&record, name, extra, place, header) {
-        Ok(()) => {}
+    let data_offset = place.local_offset + len as u64;
+    let room = place.bound - data_offset;
+    let compared = compare(&record, extra, place, &header.record, room)
+        .and_then(|crc32| Ok((crc32, other_names(record.flags, name, extra, header)?)));
+    let (crc32, names) = match compared {
+        Ok(compared) => compared,
         Err(problem @ Problem::Alloc(_)) => return Err(Error::from(problem).into()),
         Err(problem) => return Ok(Local::Refused(problem)),
+    };
+    if ends_with_stream(&record) && place.compressed_size == 0 {
+        /// No stream starts like that. A descriptor need not have its signature.
+        const NO_STREAM: [&[u8; 4]; 4] = [
+            Descriptor::SIGNATURE,
+            LocalRecord::SIGNATURE,
+            CentralRecord::SIGNATURE,
+            &[0; 4],
+        ];
+        let mut buffer = Vec::new();
+        let next = match bytes.get(len..len + 4) {
+            Some(next) => next,
+            None => read_at(source, data_offset, 4, &mut buffer)?,
+        };
+        if !NO_STREAM.iter().any(|it| *it == next) {
+            return Ok(Local::Refused(Problem::SizesDisagree));
+        }
     }
+    if (names.iter()).any(|it| !it.is_empty() && text::last_part(it).is_empty())
+        && header.kind(place.size) != EntryKind::Directory
+    {
+        return Ok(Local::Refused(Problem::NamesDisagree));
+    }
+    let mut hides_contents = false;
+    if place.size == 0 && (1..=EMPTY_STREAM_LEN).contains(&place.compressed_size) {
+        let (mut buffer, stream_len) = (Vec::new(), place.compressed_size as usize);
+        let stream = match bytes.get(len..len + stream_len) {
+            Some(stream) => stream,
+            None => read_at(source, data_offset, stream_len, &mut buffer)?,
+        };
+        hides_contents = !inflates_to_nothing(stream);
+    }
+
     let extra_at = extras.len();
     extra::write_times_and_owners(extras, extra).map_err(Error::from)?;
+    let extra_len = (extras.len() - extra_at) as u16;
+    let kept = extras.split_at(extra_at).1;
+    let has_lost_target = header.is_symlink(place.size)
+        && header.link_target().is_none()
+        && extra::link_targets(kept).next() != extra::link_targets(extra).next();
+    let may_be_file = hides_contents
+        && header.kind(place.size) == EntryKind::Directory
+        && !header.name.ends_with(b"/");
+    (names.iter().try_for_each(|it| append(extras, it))).map_err(Error::from)?;
     Ok(Local::Found {
         flags: record.flags,
-        data_offset: place.local_offset + len as u64,
+        crc32,
+        data_offset,
         extra_at,
-        extra_len: (extras.len() - extra_at) as u16,
-        has_one_type: header.has_one_type(extra, place.size),
+        extra_len,
+        name_lens: names.map(|it| it.len() as u16),
+        has_one_type: header.has_one_type(extra, place.size) && !has_lost_target && !may_be_file,
+        hides_contents,
     })
 }
 
+/// For up to [`EMPTY_STREAM_LEN`] bytes, which have no room for a block with codes of its own.
+fn inflates_to_nothing(stream: &[u8]) -> bool {
+    let mut bits = (stream.iter().rev()).fold(u64::MAX, |bits, &byte| bits << 8 | u64::from(byte));
+    // Whether it is the last block, that it has the fixed codes, and the one for its end.
+    while bits & 0x3ff == 0b010 {
+        bits >>= 10;
+    }
+    bits & 0x3ff == 0b011 || matches!(stream, [first, 0, 0, 0xff, 0xff] if first & 7 == 1)
+}
+
+/// Whether those who start at the local header have nothing else to tell where the contents end.
+fn ends_with_stream(local: &LocalRecord) -> bool {
+    local.flags & flag::DESCRIPTOR != 0 && local.method != method::STORE
+}
+
+/// Some skip the contents by a size that was only expected, so it has to stay in the `room` up to the next entry.
+fn compare_sizes(
+    local: &LocalRecord,
+    zip64: &Zip64,
+    place: &Place,
+    central: &CentralRecord,
+    room: u64,
+    are_guesses: bool,
+) -> Result<(), Problem> {
+    if zip64.other_compressed_size.is_some() {
+        return Err(Problem::AmbiguousZip64Extra);
+    }
+    let agrees = |narrow: [u32; 2], wide: Option<u64>, expected: u64| match (narrow, wide) {
+        // -1, which was never filled in.
+        ([SEE_ZIP64_32, _], None | Some(u64::MAX)) => true,
+        ([local, central], None) if local == central => true,
+        ([narrow, _], _) => match widest(narrow, wide) {
+            0 if local.flags & flag::DESCRIPTOR != 0 => true,
+            found => found == expected || (are_guesses && found <= room),
+        },
+    };
+    let (wide, compressed) = (
+        zip64.values,
+        [local.compressed_size, central.compressed_size],
+    );
+    // zip does not count what encryption adds if it cannot go back.
+    const BOTH: u16 = flag::ENCRYPTED | flag::DESCRIPTOR;
+    match (are_guesses || agrees([local.size, central.size], wide.size, place.size))
+        && (agrees(compressed, wide.compressed_size, place.compressed_size)
+            || (local.flags & BOTH == BOTH && agrees(compressed, wide.compressed_size, place.size)))
+    {
+        true => Ok(()),
+        false => Err(Problem::SizesDisagree),
+    }
+}
+
+/// Returns the CRC-32.
 fn compare(
     local: &LocalRecord,
-    name: &[u8],
     extra: &[u8],
     place: &Place,
-    header: &Header<'_>,
-) -> Result<(), Problem> {
-    let central = &header.record;
-    if local.method != central.method {
+    central: &CentralRecord,
+    room: u64,
+) -> Result<u32, Problem> {
+    // .NET, SharpCompress and DotNetZip decide to store an empty file when a part of it is written.
+    let is_empty = place.size == 0
+        && place.compressed_size <= EMPTY_STREAM_LEN
+        && (ends_with_stream(local)
+            || (local.size == 0
+                && [0, place.compressed_size].contains(&local.compressed_size.into())))
+        && ([local.method, central.method].iter())
+            .all(|it| matches!(*it, method::STORE | method::DEFLATE));
+    // The "default" of libzip, in a header that was not written again. Nobody can go by that.
+    let is_unfinished = local.method == u16::MAX;
+    if local.method != central.method && !is_empty && !is_unfinished {
         return Err(Problem::MethodsDisagree);
     }
     if (local.flags ^ central.flags) & flag::ANY_ENCRYPTION != 0 {
@@ -410,77 +697,90 @@ fn compare(
         return Err(Problem::PatchData);
     }
 
+    // A writer that cannot go back fills in what it expects.
+    let are_guesses = ends_with_stream(local) || is_empty || is_unfinished;
+    let room = if is_unfinished { 0 } else { room };
     let wanted = Wanted {
         size: local.size == SEE_ZIP64_32,
         compressed_size: local.compressed_size == SEE_ZIP64_32,
         ..Wanted::default()
     };
-    let zip64 = extra::zip64(extra, wanted)?;
-    if zip64.other_compressed_size.is_some() {
-        return Err(Problem::AmbiguousZip64Extra);
+    // Python adds a field to those of the central header that it copies.
+    for zip64 in extra::each_zip64(extra, wanted) {
+        compare_sizes(local, &zip64?, place, central, room, are_guesses)?;
     }
-    let wide = zip64.values;
-    // A writer that cannot go back fills in what it knows beforehand.
-    let is_deferred = local.flags & flag::DESCRIPTOR != 0;
-    let agrees = |narrow: u32, wide: Option<u64>, central: u64| match wide {
-        None if narrow == SEE_ZIP64_32 => is_deferred || central >= narrow.into(),
-        _ => {
-            let local = widest(narrow, wide);
-            local == central || (is_deferred && local == 0)
-        }
-    };
-    // `zip` puts what checks the password there.
-    let has_no_crc32 = is_deferred && (local.crc32 == 0 || local.flags & flag::ENCRYPTED != 0);
-    let compressed_size = place.compressed_size;
-    if !(local.crc32 == central.crc32 || has_no_crc32)
-        || !agrees(local.size, wide.size, place.size)
-        || !agrees(local.compressed_size, wide.compressed_size, compressed_size)
-        // From here, the end of the stream is the only way to the sizes.
-        || (is_deferred && compressed_size == 0 && local.method != method::STORE)
-    {
-        return Err(Problem::SizesDisagree);
-    }
-
-    if name != header.name && !is_another_spelling(name, header) {
-        return Err(Problem::NamesDisagree);
-    }
-    if !header.has_one_name() || !extra::has_one_name(extra, name, local.flags) {
-        return Err(Problem::AmbiguousName);
-    }
-    // A copy has the name of the central header in front of these fields.
-    let paths = [name, header.name].map(|name| extra::unicode_paths(extra, name));
-    let mut paths = paths.into_iter().flatten().peekable();
-    if paths.peek().is_none() {
-        return Ok(());
-    }
-    let expected = match header.unicode_path() {
-        Some(path) => path.into(),
-        None if central.flags & flag::UTF8 != 0 => header.name.into(),
-        None => text::decode(header.name)?,
-    };
-    match paths.all(|path| *path == *expected) {
-        true => Ok(()),
-        false => Err(Problem::NamesDisagree),
+    match (local.crc32, central.crc32) {
+        _ if local.flags & flag::DESCRIPTOR != 0 || is_unfinished => Ok(central.crc32),
+        // Adobe AIR and Pixelmator leave it out.
+        (crc32, 0) => Ok(crc32),
+        (crc32, central) if crc32 == central => Ok(crc32),
+        _ => Err(Problem::SizesDisagree),
     }
 }
 
-fn is_another_spelling(local: &[u8], header: &Header<'_>) -> bool {
-    // PKZIP for Windows has the code page of DOS in one header and that of Windows in the other.
-    let mixes_code_pages = header.host() == host::FAT
-        && matches!(header.record.made_by & 0xff, 25..=40)
-        && header.flags() & flag::UTF8 == 0;
-    let is_same = |(&local, &central): (&u8, &u8)| match (local, central) {
-        (b'/' | b'\\', b'/' | b'\\') => true,
-        (0x80.., 0x80..) if mixes_code_pages => true,
-        _ => local == central,
-    };
-    local.len() == header.name.len() && local.iter().zip(header.name).all(is_same)
+/// For [`Entry::local_names`]
+fn other_names<'a>(
+    flags: u16,
+    name: &'a [u8],
+    extra: &'a [u8],
+    header: &Header<'a>,
+) -> Result<[&'a [u8]; 2], Problem> {
+    let is_same = name == header.name;
+    if !is_same && !is_another_spelling(flags, name, extra, header) {
+        return Err(Problem::NamesDisagree);
+    }
+    if !header.has_one_name() || !extra::has_one_name(extra, name, flags) {
+        return Err(Problem::AmbiguousName);
+    }
+    let other = if is_same { b"" } else { name };
+    // All fields have the same path. Not everybody checks it against the name in the same header.
+    let mut paths = [name, header.name].map(|name| extra::unicode_paths(extra, name));
+    match paths.iter_mut().flatten().next() {
+        Some(path) if *path != *header.name()? => {
+            // fastjar drops the field. Python before 3.12 changes the name, and leaves it.
+            match extra::unicode_paths(extra, name).next().is_some()
+                && extra::unicode_paths(header.extra, name).all(|it| it == path)
+                && header.unicode_path().is_none()
+                && (name.iter()).any(|it| matches!(it, b'?' | b'#' | b'%' | 0x80..=0xff))
+                && text::may_stand_for(name, path)
+            {
+                true => Ok([other, path]),
+                false => Err(Problem::NamesDisagree),
+            }
+        }
+        Some(path) if !is_same => Ok([other, path]),
+        _ => Ok([other, b""]),
+    }
+}
+
+/// What adds to an archive writes the directory again, and can put the names in another encoding.
+fn is_another_spelling(flags: u16, local: &[u8], extra: &[u8], header: &Header<'_>) -> bool {
+    if flags & header.flags() & flag::UTF8 != 0
+        && [local, header.name].into_iter().all(strings::is_valid_utf8)
+    {
+        return text::with_slashes(local).eq(text::with_slashes(header.name));
+    }
+    fn ascii_of(name: &[u8]) -> impl Iterator<Item = u8> {
+        let runs = name.chunk_by(|a, b| !a.is_ascii() && !b.is_ascii());
+        runs.filter_map(|run| run.first())
+            .map(|&first| match first {
+                b'\\' => b'/',
+                first => first.min(0x80),
+            })
+    }
+    let name = header.unicode_path().unwrap_or(header.name);
+    let paths = [extra, header.extra].map(|extra| extra::unicode_paths(extra, local));
+    ascii_of(local).eq(ascii_of(header.name))
+        || local == name
+        || (paths.into_iter().flatten().any(|path| path == name)
+            && text::may_stand_for(local, name))
 }
 
 #[derive(Clone, Copy)]
 pub struct Entry<'a> {
     pub header: Header<'a>,
     local_extra: &'a [u8],
+    local_names: [&'a [u8]; 2],
     place: &'a Place,
 }
 
@@ -501,12 +801,17 @@ impl<'a> Entry<'a> {
     pub fn local_flags(&self) -> Option<u16> {
         match self.place.local {
             Local::Found { flags, .. } => Some(flags),
-            Local::Unread | Local::Refused(_) => None,
+            _ => None,
         }
     }
 
     pub fn local_extra(&self) -> &'a [u8] {
         self.local_extra
+    }
+
+    /// As it is stored, and in Unicode. Empty unless the local header spells it in another way than the central one.
+    pub fn local_names(&self) -> [&'a [u8]; 2] {
+        self.local_names
     }
 
     pub fn kind(&self) -> EntryKind {
@@ -516,6 +821,11 @@ impl<'a> Entry<'a> {
     /// Some extract such contents, and some do not see them.
     pub fn has_contents_without_file(&self) -> bool {
         (self.header).has_contents_without_file(self.size(), self.compressed_size())
+    }
+
+    /// For a symlink without contents.
+    pub fn link_target(&self) -> Option<&'a [u8]> {
+        (self.header.link_target()).or_else(|| extra::link_targets(self.local_extra).next())
     }
 
     /// Whether no other [`kind`](Self::kind) that matters is noted anywhere. Once it has been [located](Archive::locate).
@@ -532,21 +842,50 @@ impl<'a> Entry<'a> {
         of_entry(problem, &self.header)
     }
 
+    /// Whether its size is 0, and the few bytes that it has say otherwise. Once it has been [located](Archive::locate).
+    pub fn hides_contents(&self) -> bool {
+        matches!(self.place.local, Local::Found { hides_contents, .. } if hides_contents)
+    }
+
+    /// Whether there is nothing to lose by leaving it out. Once it has been [located](Archive::locate).
+    pub fn is_empty_file(&self) -> bool {
+        (self.kind() == EntryKind::File && self.has_one_type())
+            && (self.size() == 0 && self.compressed_size() <= EMPTY_STREAM_LEN)
+            && !self.hides_contents()
+            && (self.contents()).is_ok_and(|it| it.crc32 == 0 && it.check().is_ok())
+    }
+
+    /// Whether only the contents can tell how much the size has lost by being cut to 32 bits.
+    pub fn has_guessed_size(&self) -> bool {
+        self.size() >= WRAP
+            && self.header.record.size != SEE_ZIP64_32
+            && self.header.method() != method::STORE
+    }
+
+    /// For [`Contents::size_step`]
+    pub fn size_step(&self) -> u64 {
+        WRAP * u64::from(self.place.may_be_longer(&self.header))
+    }
+
     /// After [`Archive::locate`].
     pub fn contents(&self) -> Result<Contents, Problem> {
         match self.place.local {
             Local::Found {
-                flags, data_offset, ..
+                flags,
+                crc32,
+                data_offset,
+                ..
             } => Ok(Contents {
                 method: self.header.method(),
                 flags: flags | self.header.flags(),
-                crc32: self.header.crc32(),
+                crc32,
                 size: self.place.size,
+                size_step: 0,
                 compressed_size: self.place.compressed_size,
                 offset: data_offset,
             }),
             Local::Refused(problem) => Err(problem),
-            Local::Unread => Err(Problem::InvalidLocalHeader),
+            Local::Unread | Local::Repeated => Err(Problem::InvalidLocalHeader),
         }
     }
 }

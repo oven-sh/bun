@@ -2,10 +2,11 @@
 
 use std::borrow::Cow;
 
-use bun_core::{S, strings};
+use bun_core::S;
 
 use crate::format::{
-    CentralRecord, DOS_DIRECTORY, DOS_VOLUME_LABEL, Field, LocalRecord, flag, host, take_bytes,
+    CentralRecord, DOS_DIRECTORY, DOS_READ_ONLY, DOS_VOLUME_LABEL, EMPTY_STREAM_LEN, Field,
+    LocalRecord, host, take_bytes,
 };
 use crate::time::{self, DosTime, Modified};
 use crate::{Problem, extra, text};
@@ -19,7 +20,7 @@ pub enum EntryKind {
     Symlink,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Header<'a> {
     pub(crate) record: CentralRecord,
     pub(crate) name: &'a [u8],
@@ -75,18 +76,11 @@ impl<'a> Header<'a> {
         extra::unicode_paths(self.extra, self.name).next()
     }
 
-    fn decode(&self, text: &'a [u8]) -> Result<Cow<'a, [u8]>, Problem> {
-        match self.record.flags & flag::UTF8 {
-            0 => text::decode(text),
-            _ => text::decode_utf8(text),
-        }
-    }
-
     /// UTF-8, and otherwise whatever the archive says: it need not be a path, let alone a harmless one.
     pub fn name(&self) -> Result<Cow<'a, [u8]>, Problem> {
         match self.unicode_path() {
-            Some(path) => text::decode_utf8(path),
-            None => self.fallback_name(),
+            Some(path) => Ok(path.into()),
+            None => text::decode_name(self.name),
         }
     }
 
@@ -95,65 +89,111 @@ impl<'a> Header<'a> {
         extra::has_one_name(self.extra, self.name, self.record.flags)
     }
 
-    /// Like [`name`](Self::name), to those who do not look at the extra fields.
-    pub fn fallback_name(&self) -> Result<Cow<'a, [u8]>, Problem> {
-        self.decode(self.name)
+    /// Whether those who do not look come to one that only differs outside of ASCII.
+    pub fn has_similar_names(&self) -> bool {
+        fn relative(mut name: &[u8]) -> &[u8] {
+            while let [b'.', b'/' | b'\\', rest @ ..] | [b'/' | b'\\', rest @ ..] = name {
+                name = rest;
+            }
+            name
+        }
+        (self.unicode_path())
+            .is_none_or(|path| text::may_stand_for(relative(self.name), relative(path)))
     }
 
     /// UTF-8
     pub fn comment(&self) -> Result<Cow<'a, [u8]>, Problem> {
-        self.decode(self.comment)
+        text::decode(self.comment)
+    }
+
+    fn is_from_unix(&self) -> bool {
+        matches!(self.host(), host::UNIX | host::OS_X)
     }
 
     /// `st_mode`, or 0 if the entry is from a system that has none.
     pub fn unix_mode(&self) -> u32 {
-        match self.host() {
-            host::UNIX | host::OS_X => self.record.external_attributes >> 16,
-            _ => 0,
+        match self.is_from_unix() {
+            true => self.record.external_attributes >> 16,
+            false => 0,
         }
     }
 
-    fn is_marked_as_directory_or(&self, dos_attributes: u32) -> bool {
+    /// Where the attributes of MS-DOS belong. Windows has no use for these bits together.
+    fn has_misplaced_mode(&self) -> bool {
+        let attributes = self.record.external_attributes;
+        attributes & 0o400 != 0 && attributes & 0o300 != 0
+    }
+
+    /// By the attributes of MS-DOS.
+    pub fn is_read_only(&self) -> bool {
+        self.record.external_attributes & DOS_READ_ONLY != 0 && !self.has_misplaced_mode()
+    }
+
+    /// `dos_attributes` are those that count, unless there is a mode in their place.
+    fn is_marked_as_directory(&self, dos_attributes: u32, has_misplaced_mode: bool) -> bool {
+        let attributes = self.record.external_attributes;
         match self.unix_mode() & S::IFMT {
-            0 => self.record.external_attributes & (DOS_DIRECTORY | dos_attributes) != 0,
+            0 if has_misplaced_mode => attributes & S::IFMT == S::IFDIR,
+            0 => attributes & dos_attributes != 0,
             file_type => file_type == S::IFDIR,
         }
     }
 
+    pub(crate) fn link_target(&self) -> Option<&'a [u8]> {
+        extra::link_targets(self.extra).next()
+    }
+
+    pub fn is_symlink(&self, size: u64) -> bool {
+        // PKZIP for Unix says that it is from MS-DOS.
+        (self.record.external_attributes >> 16) & S::IFMT == S::IFLNK
+            && (self.is_from_unix() || (size == 0 && self.link_target().is_some()))
+    }
+
     pub(crate) fn has_one_type(&self, local_extra: &[u8], size: u64) -> bool {
-        let is_symlink = self.unix_mode() & S::IFMT == S::IFLNK;
+        let mut targets = extra::link_targets(self.extra).chain(extra::link_targets(local_extra));
+        let target = targets.next();
+        let is_symlink = (self.is_symlink(size))
+            && (target.is_none() || (self.kind(size) == EntryKind::Symlink && self.names_file()));
         let in_fields = extra::unix_modes(self.extra).chain(extra::unix_modes(local_extra));
         // Some take the attributes for those of Unix whatever the host is.
         let mut all = (in_fields.map(u32::from)).chain([self.record.external_attributes >> 16]);
         all.all(|mode| match mode & S::IFMT {
-            S::IFDIR => size == 0 && !is_symlink,
+            S::IFDIR => (size == 0 || self.name.ends_with(b"/")) && !is_symlink,
             file_type => (file_type == S::IFLNK) == is_symlink,
-        })
+        }) && (!is_symlink || targets.all(|it| Some(it) == target))
+    }
+
+    fn names_file(&self) -> bool {
+        let last = text::last_part(self.unicode_path().unwrap_or(self.name));
+        !matches!(last, b"" | b"." | b"..")
     }
 
     pub(crate) fn has_contents_without_file(&self, size: u64, compressed_size: u64) -> bool {
-        let name = self.unicode_path().unwrap_or(self.name);
-        let last = match strings::last_index_of_any(name, b"/\\") {
-            // The second half of a character in Shift JIS, GBK or Big5.
-            _ if matches!(name, [.., 0x81..=0xff, b'\\']) && !strings::is_valid_utf8(name) => name,
-            Some(at) => name.split_at(at + 1).1,
-            None => name,
-        };
         let has_slash = self.name.last() == Some(&b'/');
-        // DEFLATE makes 2 bytes of nothing, and more of anything. With a slash, it would take another entry to be seen.
-        let nothing = if has_slash { LocalRecord::LEN } else { 2 };
-        (size != 0 || compressed_size > nothing as u64)
-            && (has_slash
-                || matches!(last, b"" | b"." | b"..")
-                || self.is_marked_as_directory_or(DOS_VOLUME_LABEL))
+        let nothing = match has_slash {
+            // It would take another entry to be seen.
+            true => LocalRecord::LEN as u64,
+            false => EMPTY_STREAM_LEN,
+        };
+        let is_marked = self.is_marked_as_directory(
+            DOS_DIRECTORY | DOS_VOLUME_LABEL,
+            self.is_from_unix() && self.has_misplaced_mode(),
+        );
+        let has_contents = match compressed_size {
+            0 => size != 0 && !has_slash,
+            _ => size != 0 || self.record.crc32 != 0 || compressed_size > nothing,
+        };
+        has_contents && (has_slash || !self.names_file() || is_marked)
     }
 
     pub(crate) fn kind(&self, size: u64) -> EntryKind {
-        let last = self.unicode_path().unwrap_or(self.name).last();
-        let is_marked = self.is_marked_as_directory_or(0);
-        if last == Some(&b'/') || (size == 0 && (is_marked || last == Some(&b'\\'))) {
+        let name = self.unicode_path().unwrap_or(self.name);
+        let is_marked = self.is_marked_as_directory(DOS_DIRECTORY, self.has_misplaced_mode());
+        let has_backslash =
+            || name.ends_with(b"\\") && text::parts(name).last() == Some((b"", None));
+        if name.ends_with(b"/") || (size == 0 && (is_marked || has_backslash())) {
             EntryKind::Directory
-        } else if self.unix_mode() & S::IFMT == S::IFLNK {
+        } else if self.is_symlink(size) {
             EntryKind::Symlink
         } else {
             // `zip` records the mode of the pipe that it read from.

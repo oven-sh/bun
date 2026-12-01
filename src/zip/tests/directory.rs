@@ -31,6 +31,7 @@ fn what_an_entry_tells() {
         flags: 6,
         crc32: entries[1].central.crc32,
         size: 5,
+        size_step: 0,
         compressed_size: 5,
         offset: 77,
     };
@@ -71,22 +72,18 @@ fn header_that_is_not_all_there() {
 }
 
 #[test]
-fn entry_on_another_disk() {
+fn disk_of_an_entry_is_the_only_one() {
     let on = |disk, extra: Vec<u8>| {
-        names(&archive(&[Raw::stored("a", "").with(|it| {
-            (it.disk, it.central.extra) = (disk, extra);
-        })]))
+        let entry = Raw::stored("a", "").with(|it| (it.disk, it.central.extra) = (disk, extra));
+        let bytes = archive(&[entry, Raw::stored("b", "")]);
+        names(&bytes).map(|_| Archive::open(&bytes[..]).unwrap().names_other_disks())
     };
-    assert_eq!(on(1, vec![]), Err(Problem::MultiDisk));
-    assert_eq!(on(u16::MAX, vec![]), Err(Problem::MultiDisk));
-    assert_eq!(
-        on(u16::MAX, field(1, &bytes![1u32])),
-        Err(Problem::MultiDisk)
-    );
-    assert_eq!(on(u16::MAX, field(1, &bytes![0u32])), Ok("a".into()));
-    let all = |disk: u32| field(1, &bytes![1u64, 1u64, 1u64, disk]);
-    assert_eq!(on(u16::MAX, all(0)), Ok("a".into()));
-    assert_eq!(on(u16::MAX, all(1)), Err(Problem::MultiDisk));
+    assert_eq!([on(0, vec![]), on(1, vec![])], [Ok(false), Ok(true)]);
+    let all = field(1, &bytes![1u64, 1u64, 1u64, 1u32]);
+    for extra in [vec![], field(1, &bytes![1u32]), all] {
+        assert_eq!(on(u16::MAX, extra), Ok(true));
+    }
+    assert_eq!(on(u16::MAX, field(1, &bytes![0u32])), Ok(false));
     let short = on(u16::MAX, field(1, &bytes![0u16]));
     assert_eq!(short, Err(Problem::TruncatedZip64Extra));
 }
@@ -162,6 +159,76 @@ fn zip64_field_that_is_missing_or_off() {
     let ambiguous = Err(Problem::AmbiguousZip64Extra);
     assert_eq!(widened(size, twice.clone()), ambiguous);
     assert_eq!(widened([false; 3], twice), Ok([5; 3]));
+
+    let in_small_archive = |fields: &[&[u8]]| {
+        names(&archive(&[Raw::stored("a", "12345").with(|it| {
+            (it.central.size, it.central.compressed_size) = (WIDE, WIDE);
+            it.central.extra = fields.concat();
+        })]))
+    };
+    let (kept, real) = (zip64(&[WIDE.into(); 2]), zip64(&[5, 5]));
+    assert_eq!(in_small_archive(&[&kept, &real, &real]), Ok("a".into()));
+    assert_eq!(in_small_archive(&[&kept]), Err(Problem::OutOfBounds));
+    assert_eq!(in_small_archive(&[&real[..]; 8]), Ok("a".into()));
+    assert!(in_small_archive(&[&real[..]; 9]).is_err());
+    for other in [&[WIDE.into(); 2][..], &[5], &[], &[999, 999], &[5, 5, 0]] {
+        assert_eq!(in_small_archive(&[&real, &zip64(other)]), Ok("a".into()));
+    }
+    for other in [[4, 5], [6, 5], [5, 4], [5, 6]] {
+        let fields = [&real[..], &real, &zip64(&other)];
+        assert_eq!(in_small_archive(&fields), Err(Problem::AmbiguousZip64Extra));
+    }
+    for wanted in [[false, true, false], [false, false, true]] {
+        let alone = zip64(&[WIDE.into()]);
+        assert!(widened(wanted, alone.clone()).is_ok());
+        assert_eq!(widened(wanted, alone.repeat(2)), ambiguous);
+    }
+    let deflated = |other: [u64; 2]| {
+        let entry = Raw::stored("a", "12345")
+            .both(|it| it.method = 8)
+            .with(|it| {
+                (it.central.size, it.central.compressed_size) = (WIDE, WIDE);
+                it.central.extra = bytes![real, zip64(&other)];
+            });
+        Archive::open(&archive(&[entry])[..]).is_ok()
+    };
+    let others = [[6, 5], [5, 6], [4, 5], [5, 4]];
+    assert_eq!(others.map(deflated), [true, true, false, false]);
+    let moved = |other: &[u64]| {
+        let second = Raw::stored("b", "-").with(|it| {
+            (it.offset, it.central.extra) = (Some(WIDE), bytes![zip64(&[31]), zip64(other)]);
+        });
+        names(&archive(&[Raw::stored("a", ""), second]))
+    };
+    for other in [&[31][..], &[30], &[1, 1, 30]] {
+        assert_eq!(moved(other), Ok("a b".into()));
+    }
+    for other in [&[0][..], &[1, 1, 0], &[0, 1, 30]] {
+        assert_eq!(moved(other), Err(Problem::AmbiguousZip64Extra));
+    }
+    assert_eq!(widened([true, true, false], bytes![kept, real]), ambiguous);
+    let large = Raw::stored("a", "").with(|it| {
+        (
+            it.central.method,
+            it.central.size,
+            it.central.compressed_size,
+        ) = (8, WIDE, WIDE);
+        it.central.extra = bytes![kept, zip64(&[5 * GIB; 2])];
+    });
+    let (header, at) = (large.central_header(0), 6 * GIB);
+    let record = end64(1, 87, at, b"");
+    let rest = bytes![header, record, locator(at + 87), end_for_zip64()];
+    assert!(Archive::open(&<Sparse>::new(vec![(at, rest)])).is_ok());
+
+    let opens = |method, sizes: [u64; 2]| {
+        let entry = Raw::stored("a", "12345").both(|it| it.method = method);
+        let entry = entry.with(|it| {
+            (it.central.compressed_size, it.central.extra) = (WIDE, zip64(&sizes));
+        });
+        Archive::open(&archive(&[entry])[..]).is_ok()
+    };
+    assert!(opens(8, [6, 5]) && !opens(8, [4, 5]) && !opens(8, [6, 0]));
+    assert!(!opens(0, [6, 5]) && !opens(93, [6, 5]));
 
     let most = (1 << 53) - 1;
     assert_eq!(widened(size, zip64(&[most])), Ok([most, 5, 5]));
@@ -247,6 +314,174 @@ fn entries_keep_to_themselves() {
     );
 }
 
+#[test]
+fn entry_that_is_listed_again() {
+    let [a, b] = two();
+    let (front, _) = halves(&two(), 0);
+    let listing = |headers: &[Vec<u8>]| {
+        let directory = headers.concat();
+        let last = end(headers.len() as u16, directory.len(), front.len(), b"");
+        names(&bytes![front, directory, last])
+    };
+    let (first, second) = (a.central_header(0), b.central_header(36));
+    let thrice = [&first, &first, &second, &first].map(Vec::clone);
+    assert_eq!(listing(&thrice), Ok("b a".into()));
+    let changes: [fn(&mut Raw); 4] = [
+        |it| it.attributes = 1,
+        |it| it.central.name = b"c".to_vec(),
+        |it| it.central.extra = field(9, b""),
+        |it| it.comment = b"-".to_vec(),
+    ];
+    for change in changes {
+        let other = a.clone().with(change).central_header(0);
+        let headers = [&first, &other, &first].map(Vec::clone);
+        assert_eq!(listing(&headers), Err(Problem::Overlap));
+    }
+}
+
+#[test]
+fn signature_at_the_end_of_the_directory() {
+    let signed = |entries: &[Raw], rest: &[u8]| {
+        let (front, directory) = halves(entries, 0);
+        let len = directory.len() + rest.len();
+        let last = end(entries.len() as u16, len, front.len(), b"");
+        names(&bytes![front, directory, rest, last])
+    };
+    let record = |len: u16, body: &[u8]| bytes!["PK\x05\x05", len, body];
+    for len in [0, 39, 40, u16::MAX] {
+        let body = vec![1; len.into()];
+        assert_eq!(signed(&two(), &record(len, &body)), Ok("a b".into()));
+        assert!(signed(&two(), &record(len ^ 1, &body)).is_err());
+    }
+    assert!(signed(&two(), &record(0, b"")[..5]).is_err());
+    assert!(signed(&two(), &record(0, b"").repeat(2)).is_err());
+
+    let long = vec![Raw::stored("a", "").with(|it| it.comment = vec![0; 65000]); 16];
+    assert!(signed(&long, &record(u16::MAX, &[1; 65535])).is_ok());
+}
+
+/// As it is written by those who cut every number to 32 bits. Each entry has its sizes, and what it starts with.
+fn without_zip64(method: u16, sizes: &[[u64; 2]]) -> Sparse {
+    let (mut pieces, mut directory, mut at) = (Vec::new(), Vec::new(), 0);
+    for (index, &[size, compressed_size]) in sizes.iter().enumerate() {
+        let entry = Raw::stored(index.to_string(), "").both(|it| {
+            (it.method, it.size, it.compressed_size) = (method, size as _, compressed_size as _);
+        });
+        directory.extend(entry.central_header(at as usize));
+        pieces.push((at, entry.local_header()));
+        at += 31 + compressed_size + 16;
+    }
+    let last = end(sizes.len() as u16, directory.len(), at as usize, b"");
+    pieces.push((at, bytes![directory, last]));
+    Sparse::new(pieces)
+}
+
+#[test]
+fn numbers_that_have_lost_their_high_bits() {
+    let found = |source: &Sparse| {
+        let archive = located(source).map_err(Failure::problem)?;
+        let contents = archive.entries().map(|it| it.contents());
+        let sizes = contents.map(|it| it.map(|it| [it.size, it.compressed_size]));
+        sizes.collect::<Result<Vec<_>, _>>()
+    };
+    let (small, big, more) = ([9, 5], 4 * GIB + 70_000, 9 * GIB);
+    let stored = |size| [size, size];
+    let cases: [(u16, &[[u64; 2]]); 8] = [
+        (8, &[small, stored(3 * GIB), stored(3 * GIB), small]),
+        (8, &[small, [big, big + 400_000], small]),
+        (8, &[small, [big, big - 400_000], small]),
+        (8, &[small, [big + GIB, big], small, [more, more + 1]]),
+        (8, &[[4 * GIB - 1000, 4 * GIB + 1000]]),
+        (0, &[stored(more), stored(0), stored(big), stored(5)]),
+        (0, &[stored(4 * GIB - 48), stored(5)]),
+        (0, &[stored(4 * GIB)]),
+    ];
+    for (method, sizes) in cases {
+        let source = without_zip64(method, sizes);
+        assert_eq!(found(&source), Ok(sizes.to_vec()));
+        let fit = sizes.as_flattened().iter().all(|&it| it < 4 * GIB);
+        assert_eq!(located(&source).unwrap().append_offset().is_some(), fit);
+    }
+
+    let second_at_the_mark = without_zip64(0, &[stored(4 * GIB - 47), stored(5)]);
+    assert_eq!(found(&second_at_the_mark), Err(Problem::AmbiguousEnd));
+    let mut lost = without_zip64(0, &[stored(5), stored(5), stored(big), stored(5)]);
+    lost.pieces.remove(1);
+    assert!(found(&lost).is_err());
+
+    let huge = Raw::stored("a", "").with(|it| {
+        (it.central.compressed_size, it.central.extra) = (WIDE, zip64(&[(1 << 53) - 1]));
+    });
+    let directory = huge.central_header(0).repeat(4096);
+    let rest = bytes![directory, end(4096, directory.len(), 31, b"")];
+    let source = Sparse::new(vec![(0, huge.local_header()), (4 * GIB + 31, rest)]);
+    assert_eq!(found(&source), Err(Problem::OutOfBounds));
+
+    let mut source = without_zip64(8, &[small, [big, big], small]);
+    assert!(located(&source).is_ok());
+    for reads in 0..source.reads.take() {
+        source.lasts_for = reads;
+        assert_eq!(located(&source).err(), Some(Failure::Io));
+        source.reads.set(0);
+    }
+
+    let start = (0, Raw::stored("a", "").local_header());
+    let [inner, wide] = [archive(&two()), archive64(&two(), b"")];
+    for (at, rest) in [
+        (4 * GIB + 1, inner),
+        (4 * GIB, wide),
+        (4 * GIB, end(0, 0, 0, b"")),
+    ] {
+        let source = <Sparse>::new(vec![start.clone(), (at, rest)]);
+        assert_eq!(found(&source), Err(Problem::AmbiguousEnd));
+    }
+}
+
+#[test]
+fn size_that_can_have_lost_its_high_bits() {
+    let size_and_step = |method, size: u64, compressed_size| {
+        let source = without_zip64(method, &[[size, compressed_size]]);
+        let archive = Archive::open(&source).unwrap();
+        let entry = archive.entry(0).unwrap();
+        let found = [entry.size(), entry.size_step()];
+        assert_eq!(entry.has_guessed_size(), found[0] >= 4 * GIB && method != 0);
+        found
+    };
+    assert_eq!(size_and_step(8, 0, GIB), [4 * GIB; 2]);
+    assert_eq!(size_and_step(0, 4 * GIB, 4 * GIB), [4 * GIB, 0]);
+    for (size, expected) in [
+        (1000, [4 * GIB + 1000, 0]),
+        (5_000_000, [5_000_000, 4 * GIB]),
+    ] {
+        let least = (4 * GIB + size).div_ceil(1032);
+        assert_eq!(size_and_step(8, size, least), expected);
+        assert_eq!(size_and_step(8, size, least - 1), [size, 0]);
+        for method in [0, 9, 93] {
+            assert_eq!(size_and_step(method, size, least), [size, 0]);
+        }
+    }
+    assert_eq!(size_and_step(8, 1000, GIB), [4 * GIB + 1000, 4 * GIB]);
+    let (size, grown) = (500_000, 8_000_000);
+    assert_eq!(size_and_step(8, size, grown), [size, 4 * GIB]);
+    assert_eq!(size_and_step(8, size, grown + 1), [4 * GIB + size, 0]);
+    let wide = Raw::stored("a", "").both(|it| {
+        (it.method, it.size) = (8, GIB as u32);
+        (it.compressed_size, it.extra) = (WIDE, zip64(&[5 * GIB]));
+    });
+    let at = 43 + 5 * GIB;
+    let directory = wide.central_header(0);
+    let record = end64(1, directory.len() as u64, at, b"");
+    let rest = bytes![directory, record, locator(at + 59), end_for_zip64()];
+    let source = <Sparse>::new(vec![(0, wide.local_header()), (at, rest)]);
+    assert_eq!(located(&source).unwrap().entry(0).unwrap().size(), GIB);
+    let noted = Raw::stored("a", "-").both(|it| {
+        (it.method, it.size, it.extra) = (8, WIDE, zip64(&[5 * GIB]));
+    });
+    let noted = located(&archive(&[noted])[..]).unwrap();
+    assert!(!noted.entry(0).unwrap().has_guessed_size());
+    assert_eq!(size_and_step(8, WIDE.into(), GIB), [WIDE.into(), 0]);
+}
+
 fn reads_to_locate(entries: &[Raw]) -> (usize, usize) {
     let source = <Sparse>::of(&archive(entries));
     let mut archive = Archive::open(&source).unwrap();
@@ -310,7 +545,8 @@ fn little_of_a_local_header_is_kept() {
         archive.entry(0).unwrap().local_extra().to_vec()
     };
     for id in [0x000a, 0x000d, 0x5455, 0x5855, 0x7855, 0x7875] {
-        let (fits, long) = (field(id, &[1; 48]), field(id, &[2; 49]));
+        let len = if id == 0x000d { 4096 } else { 48 };
+        let (fits, long) = (field(id, &vec![1; len]), field(id, &vec![2; len + 1]));
         assert_eq!(kept(bytes![field(0x99, b"-"), long, fits]), fits);
         assert_eq!(kept(fits.repeat(7)), fits.repeat(6));
     }

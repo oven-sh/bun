@@ -65,6 +65,8 @@ pub enum Problem {
     Encrypted,
     #[error("is patch data")]
     PatchData,
+    #[error("has a size that was cut to 32 bits")]
+    CutSize,
     #[error("uses compression method {0}")]
     UnknownMethod(u16),
 
@@ -100,7 +102,7 @@ pub enum Problem {
         "the entries add up to more than {0} bytes, the most that is read from an archive of this size"
     )]
     ContentsTooLarge(u64),
-    #[error("the archive comment must not contain an end of central directory record")]
+    #[error("the archive comment must not contain an end of central directory record or locator")]
     EndInComment,
 
     #[error("failed to compress")]
@@ -150,9 +152,11 @@ impl Problem {
             | Self::SizesDisagree
             | Self::NamesDisagree
             | Self::EndInComment => Kind::InvalidArchive,
-            Self::MultiDisk | Self::Encrypted | Self::PatchData | Self::UnknownMethod(_) => {
-                Kind::UnsupportedFeature
-            }
+            Self::MultiDisk
+            | Self::Encrypted
+            | Self::PatchData
+            | Self::CutSize
+            | Self::UnknownMethod(_) => Kind::UnsupportedFeature,
             Self::InflatesBeyond(_)
             | Self::DecompressesBeyond(_)
             | Self::WrongSize { .. }

@@ -44,6 +44,8 @@ pub enum Failure {
     /// With the name of the entry.
     #[error("The file for {} became shorter while it was being read", bun_core::fmt::quote(.0))]
     Shrank(Box<[u8]>),
+    #[error("The archive became shorter while it was being read")]
+    ArchiveShrank,
     #[error("The archive can be read as a tarball and as a zip archive")]
     TarOrZip,
     #[error("The archive has too many symlinks")]

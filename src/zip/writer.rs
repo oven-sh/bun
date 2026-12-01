@@ -1,8 +1,8 @@
-//! Writes headers. Not every reader knows Zip64, which is used where 32 bits are too few, or something else could be taken for it.
+//! Writes headers. Not every reader knows Zip64, which is used where 32 bits are too few, or nothing else keeps the end from being mistaken.
 
 use bun_core::{S, strings};
 
-use crate::end::{self, Candidate, TAIL_LEN};
+use crate::end::{self, Candidate, Standing, TAIL_LEN};
 use crate::format::{
     CentralRecord, DOS_DIRECTORY, Descriptor, Descriptor64, End64Record, EndRecord, LocalRecord,
     Locator, SEE_ZIP64_16, SEE_ZIP64_32, flag, host, method, narrow, needs_zip64, version,
@@ -132,18 +132,36 @@ impl Member<'_> {
         needs_zip64(self.size.max(self.compressed_size).max(self.size_limit))
     }
 
+    fn new_local_extra(&self, size: u64, compressed_size: u64) -> Result<Vec<u8>, Problem> {
+        let mut extra = Vec::new();
+        // 4.5.3: both or none.
+        let wide = |size| self.has_wide_sizes().then_some(size);
+        extra::write_zip64(&mut extra, [wide(size), wide(compressed_size), None])?;
+        let has_one_type = self.header.has_one_type(self.local_extra, self.size);
+        // It has room for another target.
+        let may_differ = !has_one_type || self.header.is_symlink(self.size);
+        let is_at_odds = |id| id == extra::id::ASI_UNIX && may_differ;
+        let has_target = self.header.link_target().is_some();
+        let is_central = |id| id == extra::id::PKWARE_UNIX && has_target;
+        extra::write_kept(&mut extra, self.local_extra, |id| {
+            is_at_odds(id) || is_central(id)
+        })?;
+        extra::write_kept(&mut extra, self.header.extra, |id| {
+            extra::is_summary(id)
+                || is_at_odds(id)
+                || (extra::fields(self.local_extra).any(|it| it.0 == id) && !is_central(id))
+        })?;
+        Ok(extra)
+    }
+
     /// It is as long for any sizes within [`Self::size_limit`].
     pub fn write_local_header(&self, out: &mut Vec<u8>) -> Result<(), Problem> {
         let (crc32, size, compressed_size) = match self.sizes {
             Sizes::InDescriptor => (0, 0, 0),
             Sizes::InHeader | Sizes::InBoth => (self.crc32, self.size, self.compressed_size),
         };
-        let (is_wide, mut extra) = (self.has_wide_sizes(), Vec::new());
-        // 4.5.3: both or none.
-        let wide = |size| is_wide.then_some(size);
-        extra::write_zip64(&mut extra, [wide(size), wide(compressed_size), None])?;
-        extra::write_kept(&mut extra, self.local_extra, b"")?;
-        extra::write_kept(&mut extra, self.header.extra, self.local_extra)?;
+        let is_wide = self.has_wide_sizes();
+        let extra = self.new_local_extra(size, compressed_size)?;
         let narrow = |size| if is_wide { SEE_ZIP64_32 } else { size as u32 };
 
         let record = &self.header.record;
@@ -196,6 +214,36 @@ fn at_least(field: u16, version: u16) -> u16 {
     (field & 0xff00) | (field & 0xff).max(version & 0xff)
 }
 
+/// See [`Standing`].
+fn is_objectionable(header: &Header<'_>) -> bool {
+    const AES: u16 = 99;
+    let is_control = |byte: &u8| *byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r');
+    let is_text = |it: &[u8]| !it.iter().any(is_control) && strings::is_valid_utf8(it);
+    header.method() == AES
+        || (header.flags() & flag::UTF8 != 0 && !(is_text(header.name) && is_text(header.comment)))
+}
+
+/// What says where the directory is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Classic,
+    /// With the Zip64 records in an extra field of the last header, for those who follow the last ones wherever they are.
+    Signposted,
+    Zip64,
+}
+
+const ZIP64_RECORDS_LEN: usize = End64Record::LEN + Locator::LEN;
+/// One byte more, or the locator would be where everybody looks.
+const SIGNPOST_LEN: usize = extra::START_LEN + ZIP64_RECORDS_LEN + 1;
+
+#[derive(Default, Clone, Copy)]
+struct LastHeader {
+    start: usize,
+    extra_len: u16,
+    comment_start: usize,
+    local_extra_len: usize,
+}
+
 /// The central directory in the making.
 #[derive(Default)]
 pub struct Directory {
@@ -204,6 +252,11 @@ pub struct Directory {
     len: usize,
     /// What `finish()` put in front.
     padding: usize,
+    is_signposted: bool,
+    last: LastHeader,
+    has_entry_at_start: bool,
+    has_kept_entries: bool,
+    is_objectionable: bool,
     count: u64,
 }
 
@@ -214,7 +267,11 @@ impl Directory {
         let mut extra = Vec::new();
         extra::write_zip64(&mut extra, wide)?;
         let version_needed = member.version_needed(!extra.is_empty() || member.has_wide_sizes());
-        extra::write_kept(&mut extra, member.header.extra, b"")?;
+        let has_one_type = member.header.has_one_type(b"", member.size);
+        let is_symlink = member.header.kind(member.size) == EntryKind::Symlink;
+        extra::write_kept(&mut extra, member.header.extra, |id| {
+            id == extra::id::ASI_UNIX && (!has_one_type || is_symlink)
+        })?;
 
         let Header {
             record,
@@ -232,13 +289,17 @@ impl Directory {
             size: narrow(member.size),
             extra_len: len_of(&extra, Problem::ExtraTooLong)?,
             disk: 0,
-            external_attributes: match member.header.has_one_type(b"", member.size) {
+            external_attributes: match has_one_type || is_symlink {
                 true => record.external_attributes,
-                false => (member.header.unix_mode() << 16) | (record.external_attributes & 0xffff),
+                false => {
+                    (member.header.unix_mode() << 16)
+                        | (record.external_attributes & !(S::IFMT << 16))
+                }
             },
             local_offset: narrow(local_offset),
             ..record
         };
+        let local_extra_len = member.new_local_extra(0, 0)?.len();
         let len = CentralRecord::LEN + name.len() + extra.len() + comment.len();
         self.reopen();
         self.bytes.try_reserve(len)?;
@@ -246,8 +307,22 @@ impl Directory {
         for part in [name, &extra, comment] {
             self.bytes.extend_from_slice(part);
         }
+        self.last = LastHeader {
+            start: self.len,
+            extra_len: record.extra_len,
+            comment_start: self.bytes.len() - comment.len(),
+            local_extra_len,
+        };
         (self.len, self.count) = (self.bytes.len(), self.count + 1);
+        self.has_entry_at_start |= local_offset == 0;
+        self.is_objectionable |= is_objectionable(&member.header);
         Ok(())
+    }
+
+    /// An entry whose local header somebody else may have written.
+    pub fn keep(&mut self, member: &Member<'_>, local_offset: u64) -> Result<(), Problem> {
+        self.has_kept_entries = true;
+        self.add(member, local_offset)
     }
 
     pub fn check_comment(comment: &[u8]) -> Result<u16, Problem> {
@@ -266,95 +341,171 @@ impl Directory {
     ) -> Result<&[u8], Problem> {
         // Contents can add up to the end of another archive, and so can an offset. Nobody looks so far back.
         for padding in [0, TAIL_LEN, 2 * TAIL_LEN] {
-            self.reopen();
-            match self.write_end(offset + padding as u64, in_front, comment) {
-                Err(Problem::AmbiguousEnd) => in_front = b"",
-                Err(problem) => return Err(problem),
-                Ok(()) => {
-                    self.bytes.try_reserve(padding)?;
-                    self.bytes.extend(core::iter::repeat_n(0, padding));
-                    self.bytes.rotate_right(padding);
-                    self.padding = padding;
-                    return Ok(&self.bytes);
+            for ending in [Ending::Classic, Ending::Signposted, Ending::Zip64] {
+                self.reopen();
+                match self.write_end(ending, offset + padding as u64, in_front, comment) {
+                    Err(Problem::AmbiguousEnd) => {}
+                    Err(problem) => return Err(problem),
+                    Ok(()) => {
+                        self.bytes.try_reserve(padding)?;
+                        self.bytes.extend(core::iter::repeat_n(0, padding));
+                        self.bytes.rotate_right(padding);
+                        self.padding = padding;
+                        return Ok(&self.bytes);
+                    }
                 }
             }
+            in_front = b"";
         }
         Err(Problem::AmbiguousEnd)
     }
 
     fn reopen(&mut self) {
-        self.bytes.truncate(self.padding + self.len);
         self.bytes.drain(..core::mem::take(&mut self.padding));
+        if core::mem::take(&mut self.is_signposted) {
+            let at = self.last.comment_start;
+            self.bytes.drain(at..at + SIGNPOST_LEN);
+            self.set_last_extra_len(self.last.extra_len);
+        }
+        self.bytes.truncate(self.len);
     }
 
-    fn write_end(&mut self, offset: u64, in_front: &[u8], comment: &[u8]) -> Result<(), Problem> {
-        let (bytes, len, count) = (&mut self.bytes, self.len as u64, self.count);
+    fn set_last_extra_len(&mut self, len: u16) {
+        const FIELD_AT: usize = 30;
+        let field = self.bytes.split_at_mut(self.last.start + FIELD_AT).1;
+        field.split_at_mut(2).0.copy_from_slice(&len.to_le_bytes());
+    }
+
+    /// For a directory at `offset`. They go to the end, and are going to be `at` bytes into it.
+    fn write_zip64_records(&mut self, offset: u64, at: usize) -> Result<(), Problem> {
+        End64Record {
+            rest_len: (End64Record::LEN - End64Record::START_LEN) as u64,
+            made_by: made_on_unix(version::ZIP64),
+            version_needed: version::ZIP64,
+            disk: 0,
+            directory_disk: 0,
+            count_on_disk: self.count,
+            count: self.count,
+            directory_len: at as u64,
+            directory_offset: offset,
+        }
+        .write(&mut self.bytes)?;
+        Locator {
+            disk: 0,
+            offset: offset + at as u64,
+            disks: 1,
+        }
+        .write(&mut self.bytes)
+    }
+
+    /// Returns where the Zip64 records are.
+    fn write_signpost(&mut self, offset: u64) -> Result<usize, Problem> {
+        let last = self.last;
+        // 4.4.12: Java insists on this limit.
+        if self.count == 0 || self.len - last.start + SIGNPOST_LEN > u16::MAX.into() {
+            return Err(Problem::AmbiguousEnd);
+        }
+        let body_len = (SIGNPOST_LEN - extra::START_LEN) as u16;
+        let start = [extra::id::SIGNPOST, body_len].map(u16::to_le_bytes);
+        let records_at = last.comment_start + extra::START_LEN;
+        append(&mut self.bytes, start.as_flattened())?;
+        self.write_zip64_records(offset, records_at)?;
+        append(&mut self.bytes, &[0])?;
+        (self.bytes.split_at_mut(last.comment_start).1).rotate_right(SIGNPOST_LEN);
+        self.set_last_extra_len(last.extra_len + SIGNPOST_LEN as u16);
+        self.is_signposted = true;
+        Ok(records_at)
+    }
+
+    fn write_end(
+        &mut self,
+        ending: Ending,
+        offset: u64,
+        in_front: &[u8],
+        comment: &[u8],
+    ) -> Result<(), Problem> {
         let comment_len = Self::check_comment(comment)?;
-        let record = |count, directory_len, directory_offset| EndRecord {
+        let records_at = match ending {
+            Ending::Classic => None,
+            Ending::Signposted => Some(self.write_signpost(offset)?),
+            Ending::Zip64 => {
+                self.write_zip64_records(offset, self.len)?;
+                Some(self.len)
+            }
+        };
+        let (bytes, count) = (&mut self.bytes, self.count);
+        let end_at = bytes.len();
+        let (count, directory_len) = match ending {
+            // Some only look for the other record if they have to. BusyBox makes do with the offset.
+            Ending::Zip64 => (SEE_ZIP64_16, SEE_ZIP64_32),
+            _ if count >= SEE_ZIP64_16.into() || needs_zip64(offset.max(end_at as u64)) => {
+                return Err(Problem::AmbiguousEnd);
+            }
+            _ => (count as u16, end_at as u32),
+        };
+        EndRecord {
             disk: 0,
             directory_disk: 0,
             count_on_disk: count,
             count,
             directory_len,
-            directory_offset,
+            directory_offset: narrow(offset),
             comment_len,
-        };
-        record(count as u16, len as u32, offset as u32).write(bytes)?;
-
-        // Readers search in all sorts of ways, and find the real ones first. An archive in an entry has an `EndRecord` too.
-        let search_start = self.len.saturating_sub(TAIL_LEN);
-        let (searched, classic) =
-            (bytes.split_at(search_start).1).split_at(self.len - search_start);
-        let numbers = classic.split_at(EndRecord::SIGNATURE.len()).1;
-        let lookbehind = offset.min((TAIL_LEN - searched.len()) as u64) as usize;
-        let in_front = (in_front.split_at(in_front.len().saturating_sub(lookbehind))).1;
-        let has =
-            |signature, parts: &[&[u8]]| parts.iter().any(|it| strings::contains(it, signature));
-        let has_zip64 = count >= SEE_ZIP64_16.into()
-            || needs_zip64(len.max(offset))
-            || has(EndRecord::SIGNATURE, &[searched, numbers])
-            || has(End64Record::SIGNATURE, &[searched, in_front])
-            || has(Locator::SIGNATURE, &[searched, numbers, in_front]);
-        if has_zip64 {
-            bytes.truncate(self.len);
-            End64Record {
-                rest_len: (End64Record::LEN - End64Record::START_LEN) as u64,
-                made_by: made_on_unix(version::ZIP64),
-                version_needed: version::ZIP64,
-                disk: 0,
-                directory_disk: 0,
-                count_on_disk: count,
-                count,
-                directory_len: len,
-                directory_offset: offset,
-            }
-            .write(bytes)?;
-            Locator {
-                disk: 0,
-                offset: offset + len,
-                disks: 1,
-            }
-            .write(bytes)?;
-            // Some only look for the other record if they have to.
-            record(SEE_ZIP64_16, SEE_ZIP64_32, SEE_ZIP64_32).write(bytes)?;
         }
-        let behind = bytes.len() - EndRecord::LEN + EndRecord::SIGNATURE.len();
+        .write(bytes)?;
+
+        let has_classic = |it: &[u8]| strings::contains(it, EndRecord::SIGNATURE);
+        let has_zip64 = |it: &[u8]| {
+            strings::contains(it, End64Record::SIGNATURE)
+                || strings::contains(it, Locator::SIGNATURE)
+        };
+        let numbers_at = end_at + EndRecord::SIGNATURE.len();
+        let numbers = bytes.split_at(numbers_at).1;
+        if has_classic(numbers) || has_zip64(numbers) {
+            return Err(Problem::AmbiguousEnd);
+        }
         append(bytes, comment)?;
 
-        let size = offset + bytes.len() as u64;
-        let mut candidates = Candidate::all_in(bytes.split_at(behind).1, offset + behind as u64);
-        if candidates.any(|it| it.leads_somewhere(size))
-            || strings::contains(bytes.split_at(behind).1, Locator::SIGNATURE)
-        {
+        let (size, behind) = (offset + bytes.len() as u64, bytes.split_at(numbers_at).1);
+        let mut candidates = Candidate::all_in(behind, offset + numbers_at as u64);
+        if candidates.any(|it| it.leads_somewhere(size)) || has_zip64(behind) {
             return Err(Problem::EndInComment);
         }
 
-        if has_zip64 || strings::contains(in_front, EndRecord::SIGNATURE) {
-            let (rest, mut known) = (bytes.split_at(search_start).1, Vec::new());
+        let search_start = self.len.saturating_sub(TAIL_LEN);
+        let rest = bytes.split_at(search_start).1;
+        let searched = rest.split_at(end_at - search_start).0;
+        let lookbehind = offset.min((TAIL_LEN - (self.len - search_start)) as u64) as usize;
+        let in_front = (in_front.split_at(in_front.len().saturating_sub(lookbehind))).1;
+        let last = |signature| strings::last_index_of(searched, signature);
+        let has_last_word = match records_at.map(|at| at - search_start) {
+            Some(at) => {
+                last(End64Record::SIGNATURE) == Some(at)
+                    && last(Locator::SIGNATURE) == Some(at + End64Record::LEN)
+            }
+            None => !has_zip64(searched) && !has_zip64(in_front),
+        };
+        if !has_last_word {
+            return Err(Problem::AmbiguousEnd);
+        }
+
+        // An archive in an entry has such a record too.
+        if has_classic(searched) || has_classic(in_front) {
+            let mut known = Vec::new();
             known.try_reserve_exact(in_front.len() + rest.len())?;
             known.extend_from_slice(in_front);
             known.extend_from_slice(rest);
-            end::check(size - known.len() as u64, &known)?;
+            // libzip leaves the extra fields out of its count. Another directory takes up so much.
+            let spans_most = self.has_entry_at_start
+                && !self.has_kept_entries
+                && self.last.local_extra_len < CentralRecord::LEN;
+            let standing = match spans_most {
+                _ if self.is_objectionable => Standing::Disapproved,
+                // PclZip searches from the front if there is one.
+                true if comment.is_empty() => Standing::Preferred,
+                _ => Standing::Unknown,
+            };
+            end::check(size - known.len() as u64, &known, standing)?;
         }
         Ok(())
     }

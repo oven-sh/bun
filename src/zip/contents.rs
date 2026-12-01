@@ -3,7 +3,7 @@
 use bun_zlib::{Inflater, inflate};
 
 use crate::deflate64::{self, Deflate64};
-use crate::format::{flag, method};
+use crate::format::{EMPTY_STREAM_LEN, LocalRecord, flag, method};
 use crate::source::read_at;
 use crate::{Error, Problem, Source};
 
@@ -15,6 +15,8 @@ pub struct Contents {
     pub flags: u16,
     pub crc32: u32,
     pub size: u64,
+    /// The contents may be longer by a multiple of it.
+    pub size_step: u64,
     pub compressed_size: u64,
     /// Where the compressed bytes are.
     pub offset: u64,
@@ -47,6 +49,24 @@ impl Contents {
         self.codec().map(drop)
     }
 
+    /// For another archive, in which an empty entry is written as all readers take it.
+    pub fn for_copy(self) -> Self {
+        let is_empty = (self.size, self.crc32) == (0, 0)
+            && self.check().is_ok()
+            && matches!(
+                (self.method, self.compressed_size),
+                (_, 0) | (method::STORE, ..=EMPTY_STREAM_LEN)
+            );
+        match is_empty {
+            true => Self {
+                method: method::STORE,
+                compressed_size: 0,
+                ..self
+            },
+            false => self,
+        }
+    }
+
     fn codec(&self) -> Result<Codec, Problem> {
         if self.flags & flag::ANY_ENCRYPTION != 0 {
             return Err(Problem::Encrypted);
@@ -55,6 +75,10 @@ impl Contents {
             return Err(Problem::PatchData);
         }
         let codec = match self.method {
+            // .NET changes the method of an empty entry, and leaves the rest.
+            method::STORE if self.size == 0 && self.compressed_size <= EMPTY_STREAM_LEN => {
+                Codec::Deflate
+            }
             method::STORE => Codec::Store,
             method::DEFLATE => Codec::Deflate,
             method::DEFLATE64 => Codec::Deflate64,
@@ -132,6 +156,7 @@ struct Position {
     pace: Pace,
     consumed: u64,
     produced: u64,
+    expected: u64,
     crc32: u32,
 }
 
@@ -188,12 +213,13 @@ impl Reader {
             pace,
             consumed: 0,
             produced: 0,
+            expected: contents.size,
             crc32: 0,
         });
         Ok(())
     }
 
-    /// Appends up to `max` bytes to `out`, and at least one unless it is done. An error ends the entry.
+    /// Appends up to `max` bytes to `out`, or one more at a step, and at least one unless it is done. An error ends the entry.
     pub fn read<S: Source + ?Sized>(
         &mut self,
         source: &S,
@@ -207,17 +233,18 @@ impl Reader {
         let reserved = out.try_reserve_exact(position.room_for(max));
         reserved.map_err(|refused| Error::from(Problem::from(refused)))?;
         loop {
-            let (start, missing) = (out.len(), position.contents.size - position.produced);
+            let (start, missing) = (out.len(), position.expected - position.produced);
+            let left = end.saturating_sub(start);
             let mut room = match missing {
                 // One byte more tells that there is too much.
-                _ if missing <= (end - start) as u64 => missing as usize + 1,
-                _ if start == end => break,
-                _ => end - start,
+                _ if missing <= left as u64 => missing as usize + 1,
+                _ if left == 0 => break,
+                _ => left,
             };
             // Left to itself, `out` would grow to up to twice the size. Zstandard can know it better.
             if !matches!(position.codec, Codec::Zstd) {
                 if out.capacity() - start <= inflate::SPARE_CAPACITY {
-                    let reserved = out.try_reserve_exact(position.room_for(end - start));
+                    let reserved = out.try_reserve_exact(position.room_for(left));
                     reserved.map_err(|refused| Error::from(Problem::from(refused)))?;
                 }
                 room = room.min(out.capacity() - start - inflate::SPARE_CAPACITY + 1);
@@ -252,7 +279,7 @@ impl Position {
     fn room_for(&self, max: usize) -> usize {
         /// A size that promises more is believed as it comes true.
         const PLAUSIBLE_RATIO: u64 = 16;
-        let missing = self.contents.size - self.produced;
+        let missing = self.expected - self.produced;
         let plausible = match missing / 8 <= self.produced {
             true => missing,
             false => (self.contents.compressed_size)
@@ -311,14 +338,18 @@ impl Position {
     }
 
     fn advance(&mut self, used: usize, new: &[u8], has_ended: bool) -> Result<Progress, Problem> {
-        let expected = self.contents.size;
+        let size = self.contents.size;
+        let too_long = match self.codec {
+            Codec::Zstd => Problem::DecompressesBeyond(size),
+            _ => Problem::InflatesBeyond(size),
+        };
         self.consumed += used as u64;
         self.produced += new.len() as u64;
-        if self.produced > expected {
-            return Err(match self.codec {
-                Codec::Zstd => Problem::DecompressesBeyond(expected),
-                _ => Problem::InflatesBeyond(expected),
-            });
+        if self.produced > self.expected {
+            self.expected += self.contents.size_step;
+        }
+        if self.produced > self.expected {
+            return Err(too_long);
         }
         if self.checksum == Checksum::Verify {
             self.crc32 = bun_highway::crc32(self.crc32, new);
@@ -330,11 +361,15 @@ impl Position {
                 .then_some(Progress::More)
                 .ok_or(Problem::IncompleteStream);
         }
-        if self.consumed != self.contents.compressed_size {
+        // Some writers leave the checksum of zlib or of gzip there.
+        if self.contents.compressed_size - self.consumed >= LocalRecord::LEN as u64 {
             return Err(Problem::DataBehindStream);
         }
-        if self.produced != expected {
-            return Err(self.pace.wrong_size(self.produced, expected));
+        if self.produced != self.expected {
+            return Err(match self.produced < size {
+                true => self.pace.wrong_size(self.produced, size),
+                false => too_long,
+            });
         }
         if self.checksum == Checksum::Verify && self.crc32 != self.contents.crc32 {
             return Err(Problem::WrongCrc32);

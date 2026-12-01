@@ -148,7 +148,10 @@ impl Input {
         loop {
             let bytes = self.view().read_up_to(done, PART_LEN as u64, &mut buffer)?;
             if bytes.is_empty() {
-                return Ok(done);
+                return match done == self.view().size() {
+                    true => Ok(done),
+                    false => Err(Failure::ArchiveShrank),
+                };
             }
             file.write_all(bytes).map_err(Failure::Write)?;
             done += bytes.len() as u64;

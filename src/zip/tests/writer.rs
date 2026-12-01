@@ -102,14 +102,12 @@ fn kinds_and_permissions() {
 
 #[test]
 fn precise_times() {
-    let (first, last) = (i64::from(i32::MIN) * 1000, i64::from(i32::MAX) * 1000 + 999);
+    let last = i64::from(i32::MAX) * 1000 + 999;
     let (year_1601, far) = (-11_644_473_600_000, i64::MAX / 10_000 - 11_644_473_600_000);
     let cases = [
         (0, 9, Some(0)),
-        (-1, 9, Some(-1000)),
-        (first, 9, Some(first)),
         (last, 9, Some(last - 999)),
-        (first - 1, 36, Some(first - 1)),
+        (-1, 36, Some(-1)),
         (last + 1, 36, Some(last + 1)),
         (year_1601 + 1, 36, Some(year_1601 + 1)),
         (far, 36, Some(far)),
@@ -164,7 +162,7 @@ fn too_long() {
         .err();
     assert_eq!(finished, Some(Problem::CommentTooLong));
 
-    let full = Raw::stored("a", "").with(|it| it.central.extra = field(9, &[0; 65531]));
+    let full = Raw::stored("a", "").with(|it| it.central.extra = field(99, &[0; 65531]));
     let header = full.central_header(0);
     for (size, expected) in [(0, Ok(())), (4 * GIB, Err(Problem::ExtraTooLong))] {
         let member = Member {
@@ -315,11 +313,12 @@ fn local_header_can_be_written_again() {
 #[test]
 fn copy_keeps_what_it_does_not_know() {
     let (first, second) = (field(0xcafe, b""), field(0x7875, b"owner"));
+    let summary = field(0x4453, &[9, 0, 0, 0]);
     let original = Raw::stored(b"\x94", "").with(|it| {
         (it.made_by, it.disk, it.attributes) = (11 << 8 | 20, u16::MAX, 0x21);
         (it.central.flags, it.central.time, it.central.date) = (DEFERRED | 6, 0xffff, 0);
-        let modes = bytes![field(0x6c78, b"-"), field(0x756e, b"-")];
-        it.central.extra = bytes![first, field(1, &[0; 4]), modes, second, "\x01\0\x09\0-"];
+        let known = bytes![field(1, &[0; 4]), field(0x6c78, b"-")];
+        it.central.extra = bytes![first, known, second, summary, "\x01\0\x09\0-"];
         it.comment = b"\x94".to_vec();
     });
     let mut header = original.central_header(99);
@@ -332,7 +331,7 @@ fn copy_keeps_what_it_does_not_know() {
     };
 
     let expected = original.with(|it| {
-        (it.disk, it.central.flags, it.central.extra) = (0, 6, bytes![first, second]);
+        (it.disk, it.central.flags, it.central.extra) = (0, 6, bytes![first, second, summary]);
         it.local = Fields {
             extra: bytes![in_detail, first],
             ..it.central.clone()
@@ -352,8 +351,10 @@ fn copy_is_a_symlink_to_all_or_to_none() {
     let file = field(0x756e, &bytes![0u32, 0o100644u16]);
     for (made_by, extra, attributes) in [
         (UNIX, vec![], symlink),
-        (UNIX, file, symlink),
-        (20, vec![], 0x21),
+        (UNIX, file.clone(), symlink),
+        (20, vec![], 0o777 << 16 | 0x21),
+        (20, field(0x000d, b"times, ownera"), symlink),
+        (20, bytes![field(0x000d, b"times, ownera"), file], symlink),
     ] {
         let with = |attributes| {
             let entry = Raw::stored("a", "").with(|it| it.central.extra = extra.clone());
@@ -363,6 +364,12 @@ fn copy_is_a_symlink_to_all_or_to_none() {
         let expected = with(attributes).central_header(0);
         assert_eq!(written(&member(&header), 0)[2][38..42], expected[38..42]);
     }
+    let link = field(0x756e, &bytes![0u32, 0o120777u16]);
+    let header = Raw::stored("a", "").with(|it| {
+        (it.made_by, it.attributes, it.central.extra) = (UNIX, 0o100644 << 16, link);
+    });
+    let header = header.central_header(0);
+    assert_eq!(written(&member(&header), 0)[2][38..42], header[38..42]);
 }
 
 #[test]
@@ -409,7 +416,7 @@ fn end_records() {
     for count in [65535, 65536] {
         directory.add(&member(&header), 0).unwrap();
         let len = 47 * count;
-        let classic = end_for_zip64();
+        let classic = end(u16::MAX, WIDE as usize, 5, b"");
         let wide = bytes![end64(count, len, 5, b""), locator(5 + len), classic];
         assert_eq!(
             directory.finish(5, b"", b"").unwrap()[len as usize..],
@@ -419,30 +426,191 @@ fn end_records() {
 }
 
 #[test]
-fn what_could_be_taken_for_an_end_record() {
-    let has_zip64 = |comment: &[u8], in_front: &[u8]| {
-        let entry = NewEntry {
-            comment,
-            ..new_entry("a")
+fn copy_keeps_a_mode_of_the_same_type() {
+    for (mode, len) in [(0o100755u16, 10), (0o120755, 0)] {
+        let extra = field(0x756e, &bytes![0u32, mode]);
+        let entry = Raw::stored("a", "").with(|it| it.central.extra = extra);
+        let [local, _, central] = written(&member(&entry.central_header(0)), 0);
+        assert_eq!([local.len(), central.len()], [31 + len, 47 + len]);
+    }
+    let link = Raw::stored("a", "").with(|it| {
+        it.central.extra = field(0x756e, &bytes![0u32, 0o120755u16]);
+        it.attributes = 0o120755 << 16;
+    });
+    let [local, _, central] = written(&member(&link.central_header(0)), 0);
+    assert_eq!([local.len(), central.len()], [31, 47]);
+}
+
+#[test]
+fn copy_has_the_target_of_the_central_header_in_both() {
+    let [none, b, c] = ["", "b", "c"].map(|target| field(0x000d, &bytes![vec![0; 12], target]));
+    for (local, central, expected) in [(&b, &b, &b), (&c, &b, &b), (&c, &none, &c), (&none, &b, &b)]
+    {
+        let entry = Raw::stored("a", "").with(|it| it.central.extra = central.clone());
+        let header = entry.central_header(0);
+        let member = Member {
+            local_extra: local,
+            ..member(&header)
         };
-        let mut directory = Directory::default();
-        directory.add(&member(&header_of(&entry)), 0).unwrap();
-        let rest = directory.finish(1 << 20, in_front, b"").unwrap();
-        rest.ends_with(&end_for_zip64())
+        let [local, _, listed] = written(&member, 0);
+        assert_eq!([&local[31..], &listed[47..]], [expected, central]);
+    }
+}
+
+#[test]
+fn what_could_be_taken_for_an_end_record() {
+    const CLASSIC: Result<[usize; 2], Problem> = Ok([0, 22]);
+    const SIGNPOSTED: Result<[usize; 2], Problem> = Ok([81, 22]);
+    const ZIP64: Result<[usize; 2], Problem> = Ok([0, 98]);
+    // How much is added to the last header, and behind it.
+    let added_at = |offset: u64, name: &[u8], comment: &[u8], in_front: &[u8]| {
+        let header = Raw::stored(name, "").with(|it| it.comment = comment.to_vec());
+        let (header, mut directory) = (header.central_header(0), Directory::default());
+        directory.add(&member(&header), 0).unwrap();
+        let mut rest = directory.finish(offset, in_front, b"")?;
+        let extra_len = Header::take(&mut rest)?.extra().len();
+        Ok([extra_len, rest.len()])
     };
-    assert!(!has_zip64(b"", b""));
-    for (signature, also_in_front) in [(END, false), (END64, true), (LOCATOR, true)] {
-        let around = bytes!["-", signature, "-"];
-        assert!(has_zip64(&around, b""));
-        assert_eq!(has_zip64(b"", &around), also_in_front);
+    let added =
+        |name: &[u8], comment: &[u8], in_front: &[u8]| added_at(1 << 20, name, comment, in_front);
+    assert_eq!(added(b"a", b"", b""), CLASSIC);
+    for (signature, in_front, in_comment) in [
+        (END, CLASSIC, CLASSIC),
+        (END64, SIGNPOSTED, ZIP64),
+        (LOCATOR, SIGNPOSTED, ZIP64),
+    ] {
+        let around = bytes!["-", signature, " is followed by text"];
+        assert_eq!(added(b"a", b"", &around), in_front);
+        assert_eq!(added(&around, b"", b""), in_front);
+        assert_eq!(added(b"a", &around, b""), in_comment);
     }
     for comment in [&[][..], &[0; 1000]] {
         let most = Directory::LOOKBEHIND - 47 - comment.len() - 4;
-        assert!(has_zip64(comment, &bytes![LOCATOR, vec![0; most]]));
-        assert!(!has_zip64(comment, &bytes![LOCATOR, vec![0; most + 1]]));
+        let at = |distance| added(b"a", comment, &bytes![LOCATOR, vec![0; distance]]);
+        assert_eq!([at(most), at(most + 1)], [SIGNPOSTED, CLASSIC]);
     }
+    let room = 65535 - 47 - 81;
+    assert_eq!(added(b"a", &vec![0; room], LOCATOR), SIGNPOSTED);
+    assert_eq!(added(b"a", &vec![0; room + 1], LOCATOR), ZIP64);
+    for signature in [*b"PK\x06\x06", *b"PK\x06\x07"] {
+        let spelled = u64::from(u32::from_le_bytes(signature));
+        assert_eq!(added_at(spelled - 47, b"a", b"", LOCATOR), SIGNPOSTED);
+        assert_eq!(added_at(spelled - 47 - 4, b"a", b"", LOCATOR), ZIP64);
+    }
+
+    let without_entries = |in_front| {
+        Directory::default()
+            .finish(9, in_front, b"")
+            .map(<[u8]>::len)
+    };
+    assert_eq!(without_entries(LOCATOR), Ok(98));
     let more_than_there_is = Directory::default().finish(3, END, b"").map(<[u8]>::len);
     assert_eq!(more_than_there_is, Ok(22));
+}
+
+#[test]
+fn signpost() {
+    let inner = archive64(&[Raw::stored("inner", "")], b"");
+    let last = Raw::stored("b", inner).with(|it| {
+        (it.central.extra, it.comment) = (field(0xcafe, b"-"), b"note".to_vec());
+    });
+    let entries = [Raw::stored("a", ""), last];
+    let (front, headers) = halves(&entries, 0);
+    let write = |headers: [&[u8]; 2]| {
+        let mut directory = Directory::default();
+        directory.add(&member(headers[0]), 0).unwrap();
+        directory.add(&member(headers[1]), 31).unwrap();
+        directory
+    };
+    let listed = |entry: &Raw| {
+        let entry = entry.clone().with(|it| it.central.size = 0);
+        (entry.with(|it| it.central.compressed_size = 0)).central_header(31)
+    };
+    let mut directory = write([&headers[..47], &headers[47..]]);
+    let (offset, at) = (front.len() as u64, 47 + 47 + 5 + 4);
+    let mut records = bytes![end64(2, at, offset, b""), locator(offset + at), 0u8];
+    records[12] = 45;
+    let signposted =
+        (entries[1].clone()).with(|it| it.central.extra.extend(field(0x6e42, &records)));
+    let both = bytes![&headers[..47], listed(&signposted)];
+    let expected = bytes![both, end(2, both.len(), front.len(), b"")];
+    for _ in 0..2 {
+        assert_eq!(directory.finish(offset, &front, b""), Ok(&expected[..]));
+    }
+    assert!(Archive::open(&bytes![front, expected][..]).is_ok());
+
+    let long = Raw::stored("a", "").with(|it| it.comment = vec![0; 40_000]);
+    let mut behind_long = write([&long.central_header(0), &headers[47..]]);
+    let rest = behind_long.finish(offset, &front, b"").unwrap();
+    assert_eq!(rest.len(), expected.len() + 40_000);
+
+    let plain = bytes![&headers[..47], listed(&entries[1])];
+    let plain = bytes![plain, end(2, plain.len(), front.len(), b"")];
+    assert_eq!(directory.finish(offset, b"", b""), Ok(&plain[..]));
+    let mut copy = write([&both[..47], &both[47..]]);
+    assert_eq!(copy.finish(offset, b"", b""), Ok(&plain[..]));
+    directory.finish(offset, &front, b"").unwrap();
+    directory.add(&member(&headers[..47]), 0).unwrap();
+    let more = directory.finish(offset, b"", b"").unwrap();
+    assert_eq!(more[..plain.len() - 22], plain[..plain.len() - 22]);
+}
+
+#[test]
+fn end_of_another_archive_that_nobody_follows() {
+    const FAR: usize = Directory::LOOKBEHIND;
+    let padding = |first: &Raw, start: u64, is_kept: bool, comment: &[u8], data: &[u8]| {
+        let (mut directory, header) = (Directory::default(), first.central_header(0));
+        match is_kept {
+            true => directory.keep(&member(&header), start).unwrap(),
+            false => directory.add(&member(&header), start).unwrap(),
+        }
+        directory.add(&member(&header), 1000).unwrap();
+        let rest = directory.finish(1 << 20, data, comment).unwrap();
+        assert_eq!(rest[rest.len() - comment.len() - 12], 2);
+        rest.iter().take_while(|&&it| it == 0).count()
+    };
+    let (usual, classic) = (Raw::stored("a", ""), end(1, 1000, (1 << 20) - 1022, b""));
+    for data in [archive64(&[Raw::stored("inner", "")], b""), classic.clone()] {
+        assert_eq!(padding(&usual, 0, false, b"", &data), 0);
+        assert_eq!(padding(&usual, 1, false, b"", &data), FAR);
+        assert_eq!(padding(&usual, 0, true, b"", &data), FAR);
+        assert_eq!(padding(&usual, 0, false, b"-", &data), FAR);
+        let with_field = |len| {
+            usual
+                .clone()
+                .both(|it| it.extra = field(0x7875, &vec![0; len]))
+        };
+        assert_eq!(padding(&with_field(41), 0, false, b"", &data), 0);
+        assert_eq!(padding(&with_field(42), 0, false, b"", &data), FAR);
+    }
+    let into_the_directory = patched(&classic, 2, 1u16);
+    assert_eq!(padding(&usual, 0, false, b"", &into_the_directory), FAR);
+
+    let flagged = |name: &[u8], comment: &[u8], flags| {
+        let entry = Raw::stored(name, "").with(|it| it.comment = comment.to_vec());
+        entry.both(|it| it.flags = flags)
+    };
+    let apart = end(1, 46, 5, b"");
+    for (first, expected) in [
+        (flagged("ö\t\n\r \x7f".as_bytes(), b"-", UTF8), 0),
+        (flagged(b"\x1f\xff", b"\x1f\xff", 0), 0),
+        (flagged(b"\x1f", b"", UTF8), FAR),
+        (flagged(b"\xff", b"", UTF8), FAR),
+        (flagged(b"a", b"\x01", UTF8), FAR),
+        (usual.both(|it| it.method = 99), FAR),
+    ] {
+        assert_eq!(padding(&first, 0, false, b"", &apart), expected);
+    }
+    let odd = flagged(b"\x1f", b"", UTF8);
+    for (data, expected) in [
+        (end(1, 46, 1 << 21, b""), 0),
+        (patched(&apart, 18, 1u16), 0),
+        (patched(&classic, 18, 1u16), FAR),
+        (end(0, 46, 1 << 21, b""), FAR),
+        (bytes![locator(1 << 21), patched(&apart, 18, 1u16)], FAR),
+    ] {
+        assert_eq!(padding(&odd, 0, false, b"", &data), expected);
+    }
 }
 
 #[test]
@@ -461,10 +629,9 @@ fn end_of_another_archive() {
         }
         assert_eq!(directory.finish(offset, in_front, &text), Ok(&rest[..]));
         let padding = rest.iter().take_while(|&&it| it == 0).count();
-        let first = &rest[padding..][..header.len()];
         directory.add(&member(&header), start).unwrap();
         let more = directory.finish(1 << 20, b"", b"").unwrap();
-        assert!(more.starts_with(&bytes![first, first]));
+        assert_eq!(more[..header.len()], more[header.len()..][..header.len()]);
         assert!(more.len() <= directory.memory_cost());
         Ok(padding)
     };
@@ -485,7 +652,12 @@ fn end_of_another_archive() {
         let locator = locator((offset + len) as u64);
         let wide = bytes![front, directory, record, locator, end_for_zip64()];
         let elsewhere = patched(&classic, len + 22, 0u32);
-        let reaching = patched(&archive(&inner), 2, (47 + 22 + text.len()) as u16);
+        let one = archive(&inner);
+        let reaching = |added: &[usize]| -> Vec<u8> {
+            let behind = |i: usize| (added.len() - 1 - i) * one.len() + 47 + 22 + text.len();
+            let each = added.iter().enumerate();
+            (each.flat_map(|(i, added)| patched(&one, 2, (behind(i) + added) as u16))).collect()
+        };
         for (data, known, expected) in [
             (&classic, usize::MAX, FAR),
             (&classic, 22, FAR),
@@ -493,17 +665,21 @@ fn end_of_another_archive() {
             (&elsewhere, len + 22, 0),
             (&elsewhere, len + 21, FAR),
             (&wide, usize::MAX, FAR),
-            (&reaching, usize::MAX, FAR),
+            (&reaching(&[0, 81]), usize::MAX, 0),
+            (&reaching(&[0, 76]), usize::MAX, 0),
+            (&reaching(&[0, 76, 81]), usize::MAX, FAR),
         ] {
             assert_eq!(padding(Raw::stored("a", data), start, known), Ok(expected));
         }
 
         let commented = |comment| Raw::stored("a", "").with(|it| it.comment = comment);
-        let ends = |count: usize| (0..count).flat_map(|i| end(1, 47 + 22 * i, at + FAR * i, b""));
+        let nth = |i: usize| end(1, 47 + 22 * i + 81 * (i % 2), at + FAR * (i / 2), b"");
+        let ends = |count: usize| (0..count).flat_map(nth);
         for (count, expected) in [
-            (1, Ok(FAR)),
-            (2, Ok(2 * FAR)),
-            (3, Err(Problem::AmbiguousEnd)),
+            (1, Ok(0)),
+            (2, Ok(FAR)),
+            (4, Ok(2 * FAR)),
+            (6, Err(Problem::AmbiguousEnd)),
         ] {
             let entry = commented(ends(count).collect());
             assert_eq!(padding(entry, start, usize::MAX), expected);
@@ -511,8 +687,9 @@ fn end_of_another_archive() {
     }
 
     let in_record = u64::from(u32::from_le_bytes(*b"PK\x05\x06")) - 35;
-    let needs_zip64 = Raw::stored("a", LOCATOR);
-    assert_eq!(padding(needs_zip64, in_record, usize::MAX), Ok(FAR));
+    let needs_zip64 = Raw::stored("a", "1234").with(|it| it.comment = LOCATOR.to_vec());
+    assert_eq!(padding(needs_zip64.clone(), in_record, usize::MAX), Ok(FAR));
+    assert_eq!(padding(needs_zip64, in_record - 51, usize::MAX), Ok(FAR));
 }
 
 fn single(entry: &NewEntry<'_>, comment: &[u8]) -> Result<Vec<u8>, Problem> {
@@ -546,6 +723,7 @@ fn what_is_written_can_be_read() {
         end(1, 1000, size, b""),
         wide,
         locator(0),
+        END64.to_vec(),
     ] {
         assert_eq!(single(&entry, &comment), Err(Problem::EndInComment));
     }
@@ -559,19 +737,18 @@ fn what_is_written_can_be_read() {
         (directory.finish(offset.into(), b"", comment)).map(|rest| rest.len() - comment.len())
     };
     assert_eq!(len_at(1 << 31, &nowhere), Err(Problem::EndInComment));
-    for signature in [*b"PK\x05\x06", *b"PK\x06\x07"] {
+    let padded = Ok(Directory::LOOKBEHIND + 22);
+    for signature in [*b"PK\x05\x06", *b"PK\x06\x06", *b"PK\x06\x07"] {
         let [low, high] = [[signature[0], signature[1]], [signature[2], signature[3]]];
         let [low, high] = [low, high].map(u16::from_le_bytes);
         let in_offset = u32::from_le_bytes(signature);
         let with_length = len_at(u32::from(low) << 16, &vec![0; high.into()]);
-        assert_eq!(with_length, Ok(56 + 20 + 22));
+        assert_eq!(with_length, padded);
+        assert_eq!(len_at(in_offset, &[0; 20]), padded);
         assert_eq!(len_at(in_offset + 1, &[0; 20]), Ok(22));
         let with_start = bytes![high, vec![0; usize::from(low) - 2]];
         assert_eq!(len_at(0, &with_start), Err(Problem::EndInComment));
     }
-    let [end, locator_like] = [*b"PK\x05\x06", *b"PK\x06\x07"].map(u32::from_le_bytes);
-    assert_eq!(len_at(end, &[0; 20]), Ok(Directory::LOOKBEHIND + 22));
-    assert_eq!(len_at(locator_like, &[0; 20]), Ok(56 + 20 + 22));
 
     let mut last_disk = locator(0);
     last_disk[16] = 2;

@@ -14,12 +14,12 @@ use bun_jsc::{
     Completion, JSGlobalObject, JSPromiseStrong, JSString, JSValue, Job, JobContext, JsCell,
     JsResult, JsThread,
 };
-use bun_sys::{Fd, File, S};
+use bun_sys::{Fd, File};
 use bun_threading::Guarded;
 use bun_zip::{
     Archive, Checksum, Compression, Compressor, Contents, Directory, EntryKind, Header, Member,
     Modified, NewEntry, PART_LEN, Problem, Progress, Reader, Sizes, Source, Sum, ZstdStream,
-    decode_comment, method, size_limit,
+    decode_comment, method,
 };
 
 use crate::api::archive::{dos_time_to_ms, error_to_js, ms_to_dos_time};
@@ -77,6 +77,9 @@ pub(crate) struct ZipIndex(Arc<Archive>);
 impl ZipIndex {
     fn read<S: Source + ?Sized>(source: &S) -> Result<Self, S::Error> {
         let mut archive = Archive::open(source)?;
+        if archive.names_other_disks() {
+            return Err(bun_zip::Error::from(Problem::MultiDisk).into());
+        }
         archive.locate(source, |_| true)?;
         Ok(Self(Arc::new(archive)))
     }
@@ -148,6 +151,7 @@ impl ZipIndex {
             flags: entry.header.flags(),
             crc32: entry.header.crc32(),
             size: entry.size(),
+            size_step: 0,
             compressed_size: entry.compressed_size(),
             offset: 0,
         };
@@ -270,15 +274,44 @@ impl ZipMember {
     }
 
     fn as_copy(&self) -> Result<Self, Failure> {
-        Ok(self.with_sizes(Sizes::of_copy(self.contents(true)?.flags), 0))
+        let entry = match &self.headers {
+            Headers::Read(archive, index) => archive.entry(*index),
+            Headers::New(_) => None,
+        };
+        if entry.is_some_and(|entry| entry.has_guessed_size()) {
+            return Err(self.name_in(Problem::CutSize.into()));
+        }
+        let contents = match entry.is_some_and(|entry| entry.hides_contents()) {
+            true => self.contents(true)?,
+            false => self.contents(true)?.for_copy(),
+        };
+        let copy = self.with_sizes(Sizes::of_copy(contents.flags), 0);
+        Ok(Self { contents, ..copy })
     }
 
     fn read_all(&self, source: View<'_>, checksum: Checksum) -> Result<Vec<u8>, Failure> {
         let (contents, mut out) = (self.contents(source.in_memory().is_none())?, Vec::new());
         (Reader::default().read_all(&source, contents, checksum, &mut out))
             .map_err(|error| self.name_in(error))?;
+        self.or_link_target(&mut out)?;
         out.try_shrink_to_fit()?;
         Ok(out)
+    }
+
+    /// PKZIP and minizip-ng have it in a header.
+    fn link_target(&self) -> &[u8] {
+        match &self.headers {
+            Headers::Read(archive, index) if self.contents.size == 0 && self.get_is_symlink() => {
+                let entry = archive.entry(*index);
+                entry.and_then(|it| it.link_target()).unwrap_or_default()
+            }
+            _ => b"",
+        }
+    }
+
+    fn or_link_target(&self, out: &mut Vec<u8>) -> Result<(), Failure> {
+        let target = self.link_target();
+        Ok(target.read_into(0, target.len(), out)?)
     }
 
     fn compressed(&self, data: &[u8], wanted: u16) -> Result<Compressed, Failure> {
@@ -328,7 +361,7 @@ impl ZipMember {
     }
 
     pub(crate) fn get_size(&self) -> f64 {
-        self.contents.size as f64
+        (self.contents.size + self.link_target().len() as u64) as f64
     }
 
     pub(crate) fn get_compressed_size(&self) -> f64 {
@@ -344,7 +377,7 @@ impl ZipMember {
     }
 
     pub(crate) fn get_is_symlink(&self) -> bool {
-        S::ISLNK(self.member().header.unix_mode() as _)
+        self.member().header.is_symlink(self.contents.size)
     }
 
     pub(crate) fn name_buffer<'a>(&self, heap: &JsHeap<'a>) -> Buffer<'a> {
@@ -446,8 +479,10 @@ impl ZipMember {
         method: u16,
         expected_size: u64,
     ) -> JsWrapper<'a, Self> {
+        // What does not shrink grows by less than that. With more to spare, Java fails on files that fit.
+        let size_limit = expected_size.saturating_add(expected_size / 4096);
         (self.with_sum(method, Sum::default(), 0))
-            .with_sizes(Sizes::InDescriptor, size_limit(expected_size))
+            .with_sizes(Sizes::InDescriptor, size_limit)
             .into_js(heap)
     }
 
@@ -488,9 +523,6 @@ pub(crate) fn create_member<'a>(
     let milliseconds = modified as i64;
     // SAFETY: looking up the time zone runs no JavaScript.
     let time_zone = unsafe { heap.global() }.local_time_zone_id();
-    // https://github.com/nodejs/node/blob/v26.13.0/doc/api/zlib.md#static-method-zlibzipentrycreatefilename-data-options
-    let has_extended_timestamp =
-        milliseconds % 2000 != 0 && i32::try_from(milliseconds.div_euclid(1000)).is_ok();
 
     let mut header = Vec::new();
     NewEntry {
@@ -503,7 +535,8 @@ pub(crate) fn create_member<'a>(
         },
         permissions: mode,
         modified: ms_to_dos_time(milliseconds, time_zone),
-        modified_precisely: has_extended_timestamp.then_some(milliseconds),
+        // https://github.com/nodejs/node/blob/v26.13.0/doc/api/zlib.md#static-method-zlibzipentrycreatefilename-data-options
+        modified_precisely: (milliseconds % 2000 != 0).then_some(milliseconds),
     }
     .write_header(&mut header)
     .map_err(|problem| thrown(heap, problem))?;
@@ -514,6 +547,7 @@ pub(crate) fn create_member<'a>(
             flags: 0,
             crc32: 0,
             size: 0,
+            size_step: 0,
             compressed_size: 0,
             offset: 0,
         },
@@ -555,6 +589,9 @@ impl Reading {
         if let Some(mut reader) = state.take() {
             let progress = (reader.read(&source, &mut out, PART_LEN))
                 .map_err(|error| self.member.name_in(error))?;
+            if progress == Progress::Done {
+                self.member.or_link_target(&mut out)?;
+            }
             *state = (progress == Progress::More).then_some(reader);
         }
         out.try_shrink_to_fit()?;
@@ -600,10 +637,10 @@ impl ZipEncoder {
         chunk: &[u8],
         from: usize,
     ) -> bindgen::Result<'a, usize> {
-        let mut taken = chunk.get(from..).unwrap_or_default();
+        let taken = chunk.get(from..).unwrap_or_default();
+        let taken = &taken[..taken.len().min(PART_LEN - self.part.get().len())];
         if self.member.contents.method != method::STORE {
             self.part.with_mut(|part| {
-                taken = &taken[..taken.len().min(PART_LEN - part.len())];
                 part.try_reserve(taken.len())
                     .map(|()| part.extend_from_slice(taken))
                     .map_err(|_| bun_alloc::AllocError)
@@ -718,7 +755,9 @@ impl ZipWriter {
         heap: &JsHeap<'a>,
         member: &ZipMember,
     ) -> bindgen::Result<'a, ()> {
-        self.add(heap, member, member.local_offset)
+        (self.directory)
+            .with_mut(|directory| directory.keep(&member.member(), member.local_offset))
+            .map_err(|problem| thrown(heap, member.name_in(problem.into())))
     }
 
     pub(crate) fn add_copy<'a>(

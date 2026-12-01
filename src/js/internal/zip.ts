@@ -25,8 +25,10 @@ const BufferAllocUnsafe = Buffer.allocUnsafe;
 const BufferByteLength = Buffer.byteLength;
 const BufferConcat = Buffer.concat;
 const BufferIsBuffer = Buffer.isBuffer;
+const DateNow = Date.now;
 const DatePrototypeGetTime = Date.prototype.getTime;
 const JSONStringify = JSON.stringify;
+const MathAbs = Math.abs;
 const MathFloor = Math.floor;
 const MathMin = Math.min;
 const ArrayPrototypeShift = Array.prototype.shift;
@@ -81,6 +83,12 @@ const kChunkLength = 64 * 1024;
 /** No less than `Directory::LOOKBEHIND`. */
 const kLookbehind = 70 * 1024;
 const kPartsAhead = 8;
+/** In milliseconds, without anything to show for the chunks of a source. */
+const kMaxSilence = 1000;
+/** A part does not refer to those in front of it. */
+const kMinPartLength = 64 * 1024;
+/** `fs.write()` takes less than twice as much. */
+const kMaxChunkLength = 2 ** 30;
 const kFilesAhead = 16;
 const kMaxNeedlessEntries = 16;
 const kEmpty = new $Buffer(0);
@@ -237,20 +245,33 @@ function methodOf(options: EntryOptions | undefined) {
 async function* encode(source: Source, encoder: $Bindgen.ZipEncoder, method: number) {
   const parts: Promise<Buffer>[] = [];
   const partsAhead = method === kZstd ? 1 : kPartsAhead;
+  let held = 0;
   const flush = (isLast: boolean) => {
+    held = 0;
     const part = encoder.flush(isLast) as Promise<Buffer>;
     $pokePromiseAsHandled(part);
     $arrayPush(parts, part);
   };
+  let silentSince = DateNow();
   for await (const chunk of source) {
     if (!isUint8Array(chunk)) throw $ERR_INVALID_ARG_TYPE("chunk", ["Uint8Array"], chunk);
+    const isOverdue = method !== kStore && MathAbs(DateNow() - silentSince) >= kMaxSilence;
+    // Not behind the last chunk, so that a file comes out the same however long it takes to read.
+    if (isOverdue && parts.length === 0 && held >= kMinPartLength) flush(false);
     for (let done = 0, taken; (taken = encoder.push(chunk, done)) !== 0; done += taken) {
       // The source may fill the chunk again while this waits to be read.
       if (method === kStore) yield new $Buffer(view(chunk, done, taken));
+      held += taken;
       if (!encoder.isFull) continue;
-      if (parts.length === partsAhead) yield await ArrayPrototypeShift.$call(parts);
+      if (parts.length === partsAhead) {
+        yield await ArrayPrototypeShift.$call(parts);
+        silentSince = DateNow();
+      }
       flush(false);
     }
+    if (!isOverdue || parts.length === 0) continue;
+    while (parts.length !== 0) yield await ArrayPrototypeShift.$call(parts);
+    silentSince = DateNow();
   }
   if (method === kStore) return;
   if (parts.length === partsAhead) yield await ArrayPrototypeShift.$call(parts);
@@ -460,7 +481,11 @@ class ZipEntry {
     const handle = this.#handle;
     yield member.localHeader() as Buffer;
     if (handle === null) {
-      if (member.compressedSize !== 0) yield this.#inMemory();
+      for (let done = 0, { compressedSize } = member; done < compressedSize; done += kMaxChunkLength) {
+        const content = this.#inMemory();
+        if (compressedSize <= kMaxChunkLength) yield content;
+        else yield view(content, done, MathMin(kMaxChunkLength, compressedSize - done));
+      }
     } else {
       for (let done = 0, { dataOffset, compressedSize } = member; done < compressedSize; done += kReadLength) {
         yield readFullySync(handle, dataOffset + done, MathMin(kReadLength, compressedSize - done));
@@ -1119,7 +1144,9 @@ class ZipFile {
     if (token !== kToken) throw $ERR_ILLEGAL_CONSTRUCTOR();
     const { appendOffset } = index;
     if (writable && appendOffset === undefined) {
-      throw $ERR_ZIP_UNSUPPORTED_FEATURE("writing to an archive whose central directory is in front of its entries");
+      throw $ERR_ZIP_UNSUPPORTED_FEATURE(
+        "writing to an archive whose central directory is in front of its entries, or has sizes that were cut to 32 bits",
+      );
     }
     const names = index.names();
     for (let i = 0; i < names.length; i++) this.#entries.$set(names[i], i);

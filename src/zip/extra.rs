@@ -1,7 +1,9 @@
 //! The extra fields of a header (4.5, 4.6, and `extrafld.txt` of Info-ZIP).
 
-use crate::format::{Field, flag, safe_integer, take_bytes};
-use crate::{Problem, append};
+use bun_core::strings;
+
+use crate::format::{Field, SEE_ZIP64_32, flag, safe_integer, take_bytes};
+use crate::{Problem, append, text};
 
 pub(crate) mod id {
     pub(crate) const ZIP64: u16 = 0x0001;
@@ -10,6 +12,7 @@ pub(crate) mod id {
     pub(crate) const EXTENDED_TIMESTAMP: u16 = 0x5455;
     pub(crate) const INFO_ZIP_UNIX: u16 = 0x5855;
     pub(crate) const LIBARCHIVE: u16 = 0x6c78;
+    pub(crate) const SIGNPOST: u16 = 0x6e42;
     pub(crate) const UNICODE_PATH: u16 = 0x7075;
     pub(crate) const ASI_UNIX: u16 = 0x756e;
     pub(crate) const INFO_ZIP_UNIX_2: u16 = 0x7855;
@@ -17,7 +20,7 @@ pub(crate) mod id {
 }
 
 /// An id and a length.
-const START_LEN: usize = 4;
+pub(crate) const START_LEN: usize = 4;
 
 /// Up to the first one that is not all there, which stays in `rest`.
 pub(crate) struct Fields<'a> {
@@ -62,9 +65,23 @@ pub(crate) type Values = Wide<Option<u64>, Option<u32>>;
 #[derive(Default)]
 pub(crate) struct Zip64 {
     pub(crate) values: Values,
+    lacks_some: bool,
     /// If the field can be read in two ways.
     pub(crate) other_offset: Option<u64>,
     pub(crate) other_compressed_size: Option<u64>,
+}
+
+impl Zip64 {
+    /// For what is to be relied on.
+    pub(crate) fn checked(self) -> Result<Self, Problem> {
+        if self.lacks_some {
+            return Err(Problem::TruncatedZip64Extra);
+        }
+        let values = &self.values;
+        let found = [values.size, values.compressed_size, values.local_offset];
+        (found.into_iter().flatten()).try_for_each(|value| safe_integer(value).map(drop))?;
+        Ok(self)
+    }
 }
 
 fn take_values(mut body: &[u8], present: Wanted, wanted: Wanted) -> Values {
@@ -80,23 +97,46 @@ fn take_values(mut body: &[u8], present: Wanted, wanted: Wanted) -> Values {
     }
 }
 
-/// None of the values if there is no such field: the largest number of 32 bits is a size like any other to some writers.
+/// Of the field that most go by. None of the values if there is no such field: the largest number of 32 bits is a size like any other to some writers.
 pub(crate) fn zip64(extra: &[u8], wanted: Wanted) -> Result<Zip64, Problem> {
-    let wide = [wanted.size, wanted.compressed_size, wanted.local_offset];
-    if !(wide.contains(&true) || wanted.disk) {
+    if !(wanted.size || wanted.compressed_size || wanted.local_offset || wanted.disk) {
         return Ok(Zip64::default());
     }
     let mut fields = fields(extra);
-    let Some((_, body)) = fields.find(|&(id, _)| id == id::ZIP64) else {
+    let Some((_, first)) = fields.find(|&(id, _)| id == id::ZIP64) else {
         return match fields.rest.len() {
             ..START_LEN => Ok(Zip64::default()),
             _ => Err(Problem::MalformedExtra),
         };
     };
-    if fields.any(|(id, other)| id == id::ZIP64 && other != body) {
-        return Err(Problem::AmbiguousZip64Extra);
+    let mut others = (fields.filter(|&(id, _)| id == id::ZIP64)).map(|(_, body)| body);
+    // zip-rs 7.2 leaves in front what it has kept the place with.
+    const PLACEHOLDERS: [[u8; 8]; 2] = [(SEE_ZIP64_32 as u64).to_le_bytes(); 2];
+    let second = (first == PLACEHOLDERS.as_flattened()).then(|| others.next());
+    let found = read_zip64(second.flatten().unwrap_or(first), wanted);
+    // Some take the next field for what looks as if it were still missing.
+    let looks_missing = [found.values.compressed_size, found.values.local_offset]
+        .contains(&Some(SEE_ZIP64_32.into()));
+    // Later versions leave one more behind with each copy.
+    match others.nth(if looks_missing { 0 } else { 7 }) {
+        None => Ok(found),
+        Some(_) => Err(Problem::AmbiguousZip64Extra),
     }
+}
 
+/// Each field as if it were the only one.
+pub(crate) fn each_zip64(
+    extra: &[u8],
+    wanted: Wanted,
+) -> impl Iterator<Item = Result<Zip64, Problem>> {
+    let mut all = fields(extra).filter(|&(id, _)| id == id::ZIP64).peekable();
+    let none = all.peek().is_none().then(|| zip64(extra, wanted));
+    none.into_iter()
+        .chain(all.map(move |(_, body)| Ok(read_zip64(body, wanted))))
+}
+
+fn read_zip64(body: &[u8], wanted: Wanted) -> Zip64 {
+    let wide = [wanted.size, wanted.compressed_size, wanted.local_offset];
     let all = Wanted {
         size: true,
         compressed_size: true,
@@ -116,18 +156,13 @@ pub(crate) fn zip64(extra: &[u8], wanted: Wanted) -> Result<Zip64, Problem> {
     }
 
     let found = [values.size, values.compressed_size, values.local_offset];
-    if found.map(|value| value.is_some()) != wide || values.disk.is_some() != wanted.disk {
-        return Err(Problem::TruncatedZip64Extra);
-    }
-    for value in found.into_iter().flatten() {
-        safe_integer(value)?;
-    }
     let if_not = |value, other: Option<u64>| other.filter(|_| other != value);
-    Ok(Zip64 {
+    Zip64 {
         values,
+        lacks_some: found.map(|it| it.is_some()) != wide || values.disk.is_some() != wanted.disk,
         other_offset: if_not(values.local_offset, other.local_offset),
         other_compressed_size: if_not(values.compressed_size, other.compressed_size),
-    })
+    }
 }
 
 pub(crate) fn write_zip64(out: &mut Vec<u8>, values: [Option<u64>; 3]) -> Result<(), Problem> {
@@ -142,12 +177,21 @@ pub(crate) fn write_zip64(out: &mut Vec<u8>, values: [Option<u64>; 3]) -> Result
     }
 }
 
-/// All but Zip64, which depends on where the entry is, [`unix_modes`], and what `except` has.
-pub(crate) fn write_kept(out: &mut Vec<u8>, extra: &[u8], except: &[u8]) -> Result<(), Problem> {
+/// All but what depends on where the entry is, what repeats the central header, and `except`.
+pub(crate) fn write_kept(
+    out: &mut Vec<u8>,
+    extra: &[u8],
+    except: impl Fn(u16) -> bool,
+) -> Result<(), Problem> {
     fields(extra)
-        .filter(|&(id, _)| !matches!(id, id::ZIP64 | id::LIBARCHIVE | id::ASI_UNIX))
-        .filter(|&(id, _)| fields(except).all(|(other, _)| id != other))
+        .filter(|&(id, _)| !matches!(id, id::ZIP64 | id::SIGNPOST | id::LIBARCHIVE))
+        .filter(|&(id, _)| !except(id))
         .try_for_each(|(id, body)| write(out, id, body))
+}
+
+/// Whether the central header only has the length of what the local one has, see `extrafld.txt`.
+pub(crate) fn is_summary(id: u16) -> bool {
+    matches!(id, 0x0009 | 0x334d | 0x4453 | 0x4c41 | 0x6542 | 0x7441)
 }
 
 /// What a local header tells in more detail than the central one.
@@ -160,11 +204,21 @@ pub(crate) fn write_times_and_owners(out: &mut Vec<u8>, extra: &[u8]) -> Result<
         id::INFO_ZIP_UNIX_2,
         id::INFO_ZIP_UNIX_3,
     ];
-    const MAX_LEN: usize = 48;
+    let max_len = |id| match id {
+        // It can have a path in it.
+        id::PKWARE_UNIX => 4096,
+        _ => 48,
+    };
     fields(extra)
-        .filter(|(id, body)| IDS.contains(id) && body.len() <= MAX_LEN)
+        .filter(|(id, body)| IDS.contains(id) && body.len() <= max_len(*id))
         .take(IDS.len())
         .try_for_each(|(id, body)| write(out, id, body))
+}
+
+/// 4.5.7
+pub(crate) fn link_targets(extra: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let bodies = fields(extra).filter(|it| it.0 == id::PKWARE_UNIX);
+    (bodies.filter_map(|it| it.1.get(12..))).filter(|target| !target.is_empty())
 }
 
 /// `st_mode`, in fields that few readers know.
@@ -210,7 +264,7 @@ fn all_unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item 
 pub(crate) fn unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
     const VERSION: u8 = 1;
     let known = all_unicode_paths(extra, name).filter(|it| it.version == VERSION && it.is_for_name);
-    known.map(|it| it.path)
+    (known.map(|it| it.path)).filter(|path| strings::is_valid_utf8(path))
 }
 
 /// Whether readers that look for a Unicode Path field all come to the same name.
@@ -220,13 +274,13 @@ pub(crate) fn has_one_name(extra: &[u8], name: &[u8], flags: u16) -> bool {
         return true;
     };
     // Some do not look if the name is flagged as UTF-8.
+    let is_utf8 = flags & flag::UTF8 != 0 && strings::is_valid_utf8(name);
     let taken = unicode_paths(extra, name).next();
-    let taken = taken.filter(|_| flags & flag::UTF8 == 0).unwrap_or(name);
-    // Every code page has ASCII, so there is no need for another name.
-    let slash = |&byte: &u8| if byte == b'\\' { b'/' } else { byte };
-    if taken.is_ascii() && !taken.iter().map(slash).eq(name.iter().map(slash)) {
-        return false;
-    }
+    let taken = taken.filter(|_| !is_utf8).unwrap_or(name);
+    // zip takes two bytes for the last character of ASCII.
+    let is_taken =
+        first == taken || strings::split(first, b"\xc1\xbf").eq(strings::split(taken, b"\x7f"));
     // Some take any version, and some take a field to be written for the one in front of it.
-    all.all(|it| it.path == first && (!it.is_for_name || it.path == taken))
+    (!taken.is_ascii() || text::may_stand_for(name, taken))
+        && all.all(|it| it.path == first && (!it.is_for_name || is_taken))
 }

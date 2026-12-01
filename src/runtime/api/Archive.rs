@@ -20,15 +20,15 @@ use bun_deflate::Level;
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
-    self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSValue, JsResult, JsThread,
-    Strong,
+    self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
+    JsThread, Strong,
 };
 use bun_jsc::{StringJsc as _, SysErrorJsc};
 use bun_paths::fs::FileSystem;
 use bun_paths::{OSPathChar, Path, from_portable, portable};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
-use bun_sys::{Dir, E, Fd, FdDirExt as _, File, Mode, O, S, Tmpfile};
+use bun_sys::{Dir, E, Fd, FdDirExt as _, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
 use bun_zip::{Compression, DosTime, Source as _};
 
 type Fallible<T> = Result<T, Failure>;
@@ -475,10 +475,23 @@ impl Contents {
                 gzip: options.gzip(global)?,
             },
         };
-        let Some(object) = data.get_object() else {
-            return Err(global.throw_invalid_arguments(format_args!("Expected {expected}")));
-        };
-        Self::from_object(global, object, recipe)
+        // What is in a `Map`, a `Response` or a `Promise` is not in its properties.
+        let mut target = data;
+        while target.js_type() == JSType::ProxyObject {
+            target = target.get_proxy_target();
+        }
+        let has_properties = matches!(recipe, Recipe::Tar { .. })
+            || matches!(
+                target.js_type(),
+                JSType::CompiledObject | JSType::ModuleNamespaceObject
+            )
+            || target.get_class_info_name() == Some(b"Object");
+        let contents = (data.get_object()).map(|object| Self::from_object(global, object, recipe));
+        match contents.transpose()? {
+            Some(Self::Loose { files, .. }) if files.is_empty() && !has_properties => None,
+            contents => contents,
+        }
+        .ok_or_else(|| global.throw_invalid_arguments(format_args!("Expected {expected}")))
     }
 
     fn from_object(
@@ -487,16 +500,16 @@ impl Contents {
         recipe: Recipe,
     ) -> JsResult<Self> {
         let now = bun_core::time::milli_timestamp();
+        let is_zip = matches!(recipe, Recipe::Zip(_));
         let iter = jsc::JSPropertyIterator::init(
             global,
             object,
             jsc::PropertyIteratorOptions {
-                skip_empty_name: true,
+                skip_empty_name: !is_zip,
                 include_value: true,
             },
         )?;
 
-        let is_zip = matches!(recipe, Recipe::Zip(_));
         let mut tarball = (!is_zip).then(Tarball::new);
         let mut files = Vec::new();
         // Writing to a `Vec` fails for want of memory only.
@@ -546,7 +559,10 @@ impl Contents {
                 Some(blob) => Utf8Bytes::Borrowed(blob.shared_view()),
                 None => get_entry_data(global, value, &mut array_buffer)?,
             };
-            if may_lack_data && &*data == b"[object Object]" {
+            let is_stringified = value.is_object() && !is_contents(value);
+            if (may_lack_data && &*data == b"[object Object]")
+                || (is_zip && is_stringified && data.starts_with(b"[object "))
+            {
                 return Err(refuse("needs a string, a Blob or a buffer for its data"));
             }
             let has_contents = || refuse("is a directory and cannot have contents");
@@ -1075,7 +1091,11 @@ impl Opened {
     }
 
     fn all<'a>(&'a self, buffer: &'a mut Vec<u8>) -> Fallible<&'a [u8]> {
-        self.input.view().read_up_to(0, u64::MAX, buffer)
+        let all = self.input.view().read_up_to(0, u64::MAX, buffer)?;
+        match all.len() as u64 == self.input.view().size() {
+            true => Ok(all),
+            false => Err(Failure::ArchiveShrank),
+        }
     }
 
     fn into_vec(self) -> Fallible<Vec<u8>> {
@@ -1193,6 +1213,28 @@ fn gzip(data: &[u8], level: Level) -> Fallible<Vec<u8>> {
 
 type Draft<'a> = Tmpfile<&'a ZStr, &'a Dir>;
 
+const DRAFT_FLAGS: i32 = O::CREAT | O::EXCL | O::RDWR | O::CLOEXEC;
+
+fn is_unsupported(err: &bun_sys::Error) -> bool {
+    matches!(
+        err.get_errno(),
+        E::EPERM | E::EINVAL | E::ESPIPE | E::EBADF | E::ENOSYS | E::ENOTSUP
+    ) || err.get_errno() == E::EOPNOTSUPP
+}
+
+/// An object store that is mounted takes a file from front to back, under its final name.
+fn try_out_drafts(dir: &Dir) -> bun_sys::Result<()> {
+    let mut buffers = [[0; 64]; 2];
+    let [first, second] = (buffers.each_mut())
+        .map(|it| FileSystem::tmpname(b"tmp", it, bun_core::fast_random()).expect("it is shorter"));
+    let draft = Tmpfile::open(dir, first, DRAFT_FLAGS, 0o600)?;
+    draft.file.pwrite_all(b"-", 1)?;
+    draft.file.pwrite_all(b"-", 0)?;
+    draft.file.pread_all(&mut [0], 0)?;
+    draft.close().rename_to(dir, second)?;
+    bun_sys::unlinkat(dir, second)
+}
+
 struct NewArchiveFile<'a> {
     path: &'a [u8],
     usual_mode: Mode,
@@ -1254,6 +1296,10 @@ impl NewArchiveFile<'_> {
         if name.is_empty() || !self.path.ends_with(&name) || self.is_regular() == Some(false) {
             return Ok(None);
         }
+        // Windows does not open it once more to rename it.
+        if cfg!(windows) && self.mode() & 0o200 == 0 {
+            return Ok(None);
+        }
         // The working directory can change in the meantime.
         let dir = match self.open_parent() {
             Ok(dir) => dir,
@@ -1268,41 +1314,85 @@ impl NewArchiveFile<'_> {
 
         let mut buffer = [0; 64];
         let draft_name = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
-        let flags = O::CREAT | O::EXCL | O::RDWR | O::CLOEXEC;
+        let draft_name = draft_name.expect("it is shorter");
         let mode = before.map_or_else(|| self.mode(), |_| 0o600);
-        let draft = match Tmpfile::open(&dir, draft_name.expect("it is shorter"), flags, mode) {
+        let draft = match Tmpfile::open(&dir, draft_name, DRAFT_FLAGS, mode) {
             Ok(draft) => draft,
             Err(_) if before.is_some() => return Ok(None),
+            Err(err) if is_unsupported(&err) && err.get_errno() != E::EPERM => return Ok(None),
             Err(err) => return Err(Failure::Write(err)),
         };
-        let len = write(&draft.file)?;
-        let placed = match (before, self.exact_mode) {
-            (Some(before), _) => self.copy(draft, &dir, &name, before),
-            (None, Some(mode)) if cfg!(unix) => bun_sys::fchmod(draft.file.fd(), mode)
-                .and_then(|()| draft.close().rename_to(&dir, &name)),
-            (None, _) => draft.close().rename_to(&dir, &name),
+        let failure = match write(&draft.file) {
+            Ok(len) => {
+                let placed = match (before, self.exact_mode) {
+                    // There is no way back once it has been emptied, as it can be one of the sources.
+                    (Some(before), _) => match draft.file.pread_all(&mut [0], 0) {
+                        Ok(0) if len != 0 => {
+                            Err(bun_sys::Error::from_code(E::ENOTSUP, bun_sys::Tag::read))
+                        }
+                        Ok(_) => return self.copy(draft, len, &dir, &name, before).map(Some),
+                        Err(err) => Err(err),
+                    },
+                    (None, Some(mode)) if cfg!(unix) => bun_sys::fchmod(draft.file.fd(), mode)
+                        .and_then(|()| draft.close().rename_to(&dir, &name)),
+                    (None, _) => draft.close().rename_to(&dir, &name),
+                };
+                match placed {
+                    Ok(()) => return Ok(Some(len)),
+                    Err(err) => Failure::Write(err),
+                }
+            }
+            Err(failure) => failure,
         };
-        placed.map(|()| Some(len)).map_err(Failure::Write)
+        match failure {
+            Failure::Read(ref err) | Failure::Write(ref err)
+                if is_unsupported(err)
+                    && try_out_drafts(&dir).is_err_and(|err| is_unsupported(&err)) =>
+            {
+                Ok(None)
+            }
+            failure => Err(failure),
+        }
     }
 
     /// To what is there, which keeps its owner, its permissions and its other names as with anything else that is written to it.
-    fn copy(&self, draft: Draft<'_>, dir: &Dir, name: &ZStr, mode: Mode) -> bun_sys::Result<()> {
-        draft.file.seek_to(0)?;
+    fn copy(
+        &self,
+        draft: Draft<'_>,
+        len: u64,
+        dir: &Dir,
+        name: &ZStr,
+        mode: Mode,
+    ) -> Fallible<u64> {
+        draft.file.seek_to(0).map_err(Failure::Write)?;
         // It can have become something else in the meantime.
         #[cfg(unix)]
         const FLAGS: i32 = O::NONBLOCK | O::NOCTTY;
         #[cfg(windows)]
         const FLAGS: i32 = 0;
-        let file = self.create_at(dir.fd(), name, FLAGS)?;
+        let file = (self.create_at(dir.fd(), name, FLAGS)).map_err(Failure::Write)?;
         let stat = bun_sys::fstat(file.fd());
         if cfg!(unix) && !stat.as_ref().is_ok_and(|it| S::ISREG(it.st_mode as _)) {
-            return Err(bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::write));
+            let err = bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::write);
+            return Err(Failure::Write(err));
         }
-        let err = match bun_sys::copy_file(draft.file.fd(), file.fd()) {
-            Err(err) if matches!(err.get_errno(), E::ENOSPC | E::EDQUOT) => err,
-            copied => return copied,
+        let is_short = || cfg!(unix) && file.stat().is_ok_and(|it| it.st_size as u64 != len);
+        let copied = match bun_sys::copy_file(draft.file.fd(), file.fd()) {
+            // `copy_file_range()` can take what it cannot do for the end of the file.
+            Ok(()) if is_short() => {
+                let all = Input::File {
+                    file: MaybeOwnedFile::Borrowed(draft.file.fd()),
+                    start: 0,
+                    size: len,
+                };
+                (file.seek_to(0).map_err(Failure::Write)).and_then(|()| all.copy_to(&file))
+            }
+            copied => copied.map(|()| len).map_err(Failure::Write),
         };
-        // There may be room for only one of them.
+        let Err(failure) = copied else {
+            return copied;
+        };
+        // What was there is gone.
         let replace = || {
             #[cfg(unix)]
             stat.and_then(|stat| {
@@ -1318,7 +1408,13 @@ impl NewArchiveFile<'_> {
             drop(file);
             draft.close().rename_to(dir, name)
         };
-        replace().map_err(|_| err)
+        match (replace(), failure) {
+            // There is room for only one of them.
+            (Ok(()), Failure::Write(err)) if matches!(err.get_errno(), E::ENOSPC | E::EDQUOT) => {
+                Ok(len)
+            }
+            (_, failure) => Err(failure),
+        }
     }
 
     fn name_in(&self, error: Failure) -> Failure {
@@ -1378,8 +1474,8 @@ impl Task {
         };
         let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
             Format::Zip => match zip::destination_of(name, pack::is_directory(name)) {
-                Ok(Some(destination)) => match_glob_patterns(globs, &destination),
-                Ok(None) | Err(_) => true,
+                Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
+                _ => true,
             },
             Format::Tar => {
                 // Any other name can read back in another form.

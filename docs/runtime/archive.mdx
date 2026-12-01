@@ -196,7 +196,7 @@ On Linux and macOS, `extract()` also stays inside the target directory when that
 - Bun follows a relative symlink that stays inside the target directory.
 - Bun creates a symlink entry only in a directory that it reaches without following a symlink, and skips the entry otherwise.
 
-For a zip archive, a glob makes no difference to these rules, and Bun replaces a symlink that is in the place of a file. See [Zip Archives](#zip-archives).
+A zip archive has its own rules for paths and symlinks, and a glob makes no difference to them. See [Zip Archives](#zip-archives).
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.
 
@@ -420,34 +420,40 @@ When Bun writes a zip archive:
 - Paths are UTF-8 and relative. Bun replaces `\` with `/`, removes a leading `/`, and resolves `.` and `..`, so `../a` becomes `a`. On Windows it removes the drive. On Linux and macOS, `C:/a` becomes `C_/a`. The constructor throws if that makes two paths the same, or if a path is that of a file and of a directory.
 - The entry of a `File` gets its `lastModified`.
 - Zstandard looks back at most 8 MiB, at any level, and compresses each file on one thread.
-- Bun uses Zip64 for files and archives of about 4 GiB or more, for 65,535 entries or more, and when the last files have Zip64 records in them.
-- If the last files end like another zip archive that starts where this one does, Bun puts 68 KiB of zeros behind them, so that no reader takes that end for the end of the archive. If that does not help, writing rejects.
+- Bun uses Zip64 for files and archives of about 4 GiB or more, and for 65,535 entries or more.
+- Some readers follow the last Zip64 records that they find. If the last files have such records in them, as a Zip64 archive does, Bun repeats where the index is in an extra field (`0x6e42`, 81 bytes) of the last entry.
+- If names or contents could still be taken for the end of the archive, Bun uses Zip64, or puts 68 KiB of zeros in front of the index. If that does not help, writing rejects.
 
-Bun reads Zip64, entries with data descriptors, archives with data in front of them (such as self-extracting executables), file names in UTF-8 and CP437, and the compression methods store, Deflate, Deflate64 and Zstandard. It checks each file against its CRC-32. It treats `\` in a path as `/`.
+Bun reads Zip64, entries with data descriptors, archives with data in front of them (such as self-extracting executables) or behind them, archives of more than 4 GiB that macOS wrote without Zip64, and the compression methods store, Deflate, Deflate64 and Zstandard. It checks each file against its CRC-32. Without Zip64, a header has room for the lower 32 bits of a size only, so a file can be longer than its header says by a multiple of 4 GiB.
 
-`files()` and `extract()` select the same entries for the same glob: both match it against the path that the entry is extracted to, so `lib/**` matches `./lib/a.ts`. `files()` returns the file under that path, `lib/a.ts`. Both skip an empty entry whose path is the target directory itself, such as `./`. On macOS and Windows, a pattern that starts with `!` ignores case, unless it has a `[` in it. They check the headers of the entries they select before they decompress anything. Use a glob to leave out entries that Bun cannot read.
+Bun treats `\` in a path as `/`. It takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise. An archive does not record any other code page, so names in Shift JIS, GBK or CP866 do not read as they were written, unless the entry also has its name in Unicode. In Shift JIS, Big5 and GBK, the byte of `\` can be the second half of a character. If the path has a `/` in it, such a byte becomes `＼`.
 
-Both reject an archive that zip tools read in different ways:
+`files()` and `extract()` select the same entries for the same glob: both match it against the path that the entry is extracted to, so `lib/**` matches `./lib/a.ts`. `files()` returns the file under that path, `lib/a.ts`. A pattern matches a directory with or without a `/` at its end. Both skip an empty entry whose path is the target directory itself, such as `./`. `files()` returns an entry without a name under `""`, and `extract()` rejects if it has contents. On macOS and Windows, a pattern that starts with `!` ignores case, unless it has a `[` in it. They check the headers of the entries they select before they decompress anything. Use a glob to leave out entries that Bun cannot read.
 
-- A path has a null byte in it, or `..` behind another name, as in `a/../b`.
-- An entry has a second name in an extra field that differs from the first in more than its characters outside of ASCII.
-- A directory has contents, or the headers of an entry disagree on its type.
-- Two entries have the same path, unless they have the same name, byte for byte, and the same type.
+Both reject an archive that zip tools read in different ways. An entry has two headers, and `files()` reads the second one for files only.
+
+- A path has `..` behind another name, as in `a/../b`, or a directory has contents. A glob that matches none of the paths that the entry can stand for leaves it out.
+- A path has a null byte in it.
+- An entry has a second name, in an extra field or in its other header, that does not look like the first one in another encoding.
+- The headers of an entry disagree on its type, its compression method, its size or, for a symlink, its target.
+- A file or a symlink has the path of another entry, unless both have the same name, byte for byte, and the same type. An empty file makes way for a directory.
 
 When Bun extracts a zip archive, with or without a glob:
 
 - Bun removes a file or symlink that is in the place of a file or symlink entry, and creates a new one. It does not write to the old file. A file entry does not replace a directory, or a symlink to one.
-- Of several entries with the same name, the last one wins. If the file system makes one file of entries with different paths, such as `a` and `A`, Bun removes that file, and `extract()` rejects with `"EEXIST"`.
+- Of several files or symlinks with the same name, the last one wins. If the file system makes one file of entries with different paths, such as `a` and `A`, Bun removes that file, and `extract()` rejects with `"EEXIST"`.
 - A symlink entry does not replace a directory or an extracted file. If Bun extracts an entry through a symlink that is already there, it replaces no symlink either.
 - With a glob, Bun skips a symlink entry whose target the glob does not select. A pattern that starts with `!` also applies to a symlink entry as if it were a directory, and to the path that existing symlinks lead an entry to.
-- On Linux and macOS, files and new directories get the permissions in the archive, less the umask and the setuid, setgid and sticky bits. The owner can always read, write and enter a new directory.
+- On Linux and macOS, files and new directories get the permissions in the archive, less the umask and the setuid, setgid and sticky bits. The owner can always read, write and enter a new directory, and whoever can read it can enter it. Without permissions in the archive, a file gets `0o666`, or `0o444` if Windows marked it as read-only, and a directory gets `0o777`, less the umask.
+- A directory that the glob does not select still gets its permissions if Bun creates it for an entry inside.
 - An absolute path becomes relative to the target directory. A path can have up to 256 names.
 - On Windows, Bun replaces the characters that a name cannot have (`<>:"|?*`, control characters, and dots and spaces at its end) with `_`, and also the `~` of a name like `PROGRA~1`. It puts `_` in front of the name of a device, such as `nul` or `aux.c`.
 - On macOS, `a/..namedfork/rsrc` becomes `a/_.namedfork/rsrc`.
 - Bun does not restore modification times.
 - `extract()` rejects when it cannot create a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry.
+- Bun skips a symlink entry whose target leads out of the target directory, that has no place where it belongs, or that the file system does not support. If the directory is not writable, or the disk is full or fails, `extract()` rejects.
 - When `extract()` fails in the middle of a file, it removes that file.
-- The returned count leaves out symlinks that Bun skipped.
+- The returned count is that of the entries, and leaves out symlinks that Bun skipped.
 
 Errors about the archive itself have one of these codes:
 

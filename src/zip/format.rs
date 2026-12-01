@@ -25,7 +25,6 @@ pub(crate) mod flag {
 
 /// 4.4.2.2
 pub(crate) mod host {
-    pub(crate) const FAT: u8 = 0;
     pub(crate) const UNIX: u8 = 3;
     pub(crate) const OS_X: u8 = 19;
 }
@@ -38,12 +37,22 @@ pub(crate) mod version {
 }
 
 /// 4.4.15: the low byte has the attributes of MS-DOS.
+pub(crate) const DOS_READ_ONLY: u32 = 0x01;
 pub(crate) const DOS_VOLUME_LABEL: u32 = 0x08;
 pub(crate) const DOS_DIRECTORY: u32 = 0x10;
 
 /// In a field whose value is in a Zip64 record.
 pub(crate) const SEE_ZIP64_16: u16 = u16::MAX;
 pub(crate) const SEE_ZIP64_32: u32 = u32::MAX;
+
+/// Where writers that do not know Zip64 go on counting at 0.
+pub(crate) const WRAP: u64 = 1 << 32;
+
+/// DEFLATE makes 2 bytes of nothing, or 5 in a stored block.
+pub(crate) const EMPTY_STREAM_LEN: u64 = 5;
+
+/// 4.3.13: it can end the central directory. The length of the rest follows, in 16 bits.
+pub(crate) const DIGITAL_SIGNATURE: &[u8; 4] = b"PK\x05\x05";
 
 /// A value that scripts get as a number.
 pub(crate) fn safe_integer(value: u64) -> Result<u64, Problem> {

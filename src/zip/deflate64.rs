@@ -10,7 +10,7 @@ const LONGEST_MATCH: usize = 3 + 0xffff;
 const ROUND_LEN: usize = 4 * WINDOW_LEN;
 const LONGEST_CODE: usize = 15;
 const END_OF_BLOCK: u16 = 256;
-const MAX_LENGTH_SYMBOLS: usize = 286;
+const MAX_LENGTH_SYMBOLS: usize = 288;
 const DISTANCE_SYMBOLS: usize = 32;
 /// In bytes, of the header of a block: 7 bits at most for each length that it lists.
 const LONGEST_HEADER: usize =
@@ -113,15 +113,6 @@ impl Code {
             (*code, *index) = (code.wrapping_add(1), *index + 1);
         }
         Some(unused)
-    }
-
-    /// As for zlib, a code may only be incomplete if it has one symbol, of one bit, or none.
-    fn set_for_block(&mut self, lens: &[u8], damage: Damage) -> Result<(), Problem> {
-        match self.set(lens) {
-            Some(0) => Ok(()),
-            Some(_) if lens.iter().all(|&len| len <= 1) => Ok(()),
-            _ => Err(damaged(damage)),
-        }
     }
 
     #[inline]
@@ -302,9 +293,6 @@ impl Deflate64 {
         ];
         self.has_fixed_codes = false;
         let (lengths, distances) = (257 + bits.take(5), 1 + bits.take(5));
-        if lengths > MAX_LENGTH_SYMBOLS {
-            return Err(damaged(Damage::TooManySymbols));
-        }
         let mut lens = [0u8; ORDER.len()];
         for symbol in ORDER.into_iter().take(4 + bits.take(4)) {
             *wrapped(&mut lens, symbol) = bits.take(3) as u8;
@@ -334,8 +322,14 @@ impl Deflate64 {
         if lengths.get(usize::from(END_OF_BLOCK)) == Some(&0) {
             return Err(damaged(Damage::MissingEndOfBlock));
         }
-        (self.lengths).set_for_block(lengths, Damage::LiteralLengthsSet)?;
-        (self.distances).set_for_block(distances, Damage::DistancesSet)
+        match self.lengths.set(lengths) {
+            Some(0) => {}
+            Some(_) if lengths.iter().all(|&len| len <= 1) => {}
+            _ => return Err(damaged(Damage::LiteralLengthsSet)),
+        }
+        // As for Info-ZIP and 7-Zip, it need not be complete.
+        let unused = self.distances.set(distances);
+        unused.map(drop).ok_or(damaged(Damage::DistancesSet))
     }
 
     #[inline]

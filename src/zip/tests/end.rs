@@ -155,11 +155,15 @@ fn bytes_in_front() {
 fn bytes_on_both_sides() {
     let is_embedded = |bytes: Vec<u8>| Archive::open(&bytes[..]).unwrap().is_embedded();
     let alone = commented(&named("a"), b"comment");
-    assert!(is_embedded(bytes!["-", alone, "-"]));
-    let (front, directory) = halves(&named("a"), 1);
-    let end = end(1, directory.len(), 1 + front.len(), b"");
-    let adjusted = bytes!["-", front, directory, end, "-"];
-    for bytes in [bytes!["-", alone], bytes![alone, "-"], alone, adjusted] {
+    assert!(is_embedded(bytes![zeros(17), alone, "-"]));
+    assert!(!is_embedded(bytes![zeros(16), alone, "-"]));
+    let adjusted = bytes![moved(&named("a"), 129), "-"];
+    for bytes in [
+        bytes![zeros(129), alone],
+        bytes![alone, "-"],
+        alone,
+        adjusted,
+    ] {
         assert!(!is_embedded(bytes));
     }
 }
@@ -196,6 +200,127 @@ fn bytes_around_the_directory() {
         names(&bytes!["-", &front[1..], gap, gap, before_gap]),
         Err(Problem::CentralSignature)
     );
+}
+
+#[test]
+fn directory_that_is_shorter_than_it_says() {
+    let entries = [Raw::stored("a", zeros(200)), Raw::stored("b", "")];
+    let (front, directory) = halves(&entries, 0);
+    let (offset, len) = (front.len(), directory.len());
+    let classic =
+        |front: &[u8], count, more| bytes![front, directory, end(count, len + more, offset, b"")];
+    let wide = |front: &[u8], more, last: Vec<u8>| {
+        let record = end64(2, (len + more) as u64, offset as u64, b"");
+        bytes![
+            front,
+            directory,
+            record,
+            locator((offset + len) as u64),
+            last
+        ]
+    };
+    for more in [1, 63, 98, offset, offset + 1, 1 << 30] {
+        assert_eq!(names(&classic(&front, 2, more)), ok("a b"));
+        assert_eq!(names(&classic(&front, 1, more)), Err(Problem::WrongCount));
+        assert_eq!(names(&wide(&front, more, end_for_zip64())), ok("a b"));
+        let both = end(2, len + more, offset, b"");
+        assert_eq!(names(&wide(&front, more, both)), ok("a b"));
+    }
+
+    let decoy = patched(&front, 98, CENTRAL);
+    let opens = |bytes: Vec<u8>| Archive::open(&bytes[..]).map(drop).map_err(|it| it.problem);
+    let ambiguous = Err(Problem::AmbiguousEnd);
+    assert_eq!(opens(classic(&decoy, 2, 98)), ambiguous);
+    assert_eq!(opens(classic(&decoy, 2, 97)), Ok(()));
+    for (more, expected) in [(98, ambiguous), (98 + 76, ambiguous), (98 + 75, Ok(()))] {
+        let both = end(2, len + more, offset, b"");
+        assert_eq!(opens(wide(&decoy, more, both)), expected);
+    }
+
+    let nested = [Raw::stored("b.zip", archive(&named("inner")))];
+    let bytes = archive(&nested);
+    assert_eq!(names(&patched(&bytes, 10, 52u32)), AMBIGUOUS);
+}
+
+#[test]
+fn archive_that_was_only_appended_to() {
+    let [a, b] = ["a", "b"].map(|name| Raw::stored(name, "contents"));
+    for (first, stub) in [
+        (archive(&named("a")), 0),
+        (archive64(&named("a"), b""), 0),
+        (moved(&named("a"), 100), 100),
+    ] {
+        let (added, listed) = halves(&[b.clone()], first.len());
+        let with = |directory: &[u8], count, behind: &str| {
+            let last = end(count, directory.len(), first.len() + added.len(), b"");
+            let record = end64(
+                count.into(),
+                directory.len() as u64,
+                (first.len() + added.len()) as u64,
+                b"",
+            );
+            let at = first.len() + added.len() + directory.len();
+            match first.ends_with(&end_for_zip64()) {
+                true => bytes![
+                    first,
+                    added,
+                    directory,
+                    record,
+                    locator(at as u64),
+                    end_for_zip64(),
+                    behind
+                ],
+                false => bytes![first, added, directory, last, behind],
+            }
+        };
+        let both = bytes![a.central_header(stub), listed];
+        assert_eq!(names(&with(&both, 2, "")), ok("a b"));
+        assert_eq!(names(&with(&a.central_header(stub), 1, "")), ok("a"));
+        assert_eq!(names(&with(&listed, 1, "")), AMBIGUOUS);
+        assert_eq!(names(&with(&both, 2, "-")), AMBIGUOUS);
+    }
+
+    let first = archive(&named("a"));
+    let again = |comment_len: u16| {
+        let last = end(1, 47, first.len(), b"");
+        bytes![patched(&first, 2, comment_len), a.central_header(0), last]
+    };
+    assert_eq!(names(&again(0)), ok("a"));
+    assert_eq!(names(&again(1)), AMBIGUOUS);
+}
+
+/// With zeros in front, which the offsets count.
+fn moved(entries: &[Raw], by: usize) -> Vec<u8> {
+    let (front, directory) = halves(entries, by);
+    let last = end(entries.len() as u16, directory.len(), by + front.len(), b"");
+    bytes![zeros(by), front, directory, last]
+}
+
+#[test]
+fn signature_in_the_numbers_of_zip64() {
+    let spelled = u64::from(u32::from_le_bytes(*b"PK\x05\x06"));
+    let header = Raw::stored("a", "").central_header(0);
+    let open = |offset: u64, extension: &[u8], behind: &str| {
+        let len = header.len() as u64;
+        let record = end64(1, len, offset, extension);
+        let tail = bytes![
+            header,
+            record,
+            locator(offset + len),
+            end_for_zip64(),
+            behind
+        ];
+        let source = <Sparse>::new(vec![(0, LOCAL.to_vec()), (offset, tail)]);
+        let is_fit_to_write = Archive::check_end(&source).is_ok();
+        (Archive::open(&source).is_ok(), is_fit_to_write)
+    };
+    assert_eq!(open(spelled + 1, b"", ""), (true, true));
+    for offset in [spelled, spelled << 8, spelled - 47, (spelled << 8) - 47] {
+        assert!(open(offset, b"", "").0);
+    }
+    assert_eq!(open(spelled, b"", ""), (true, false));
+    assert_eq!(open(spelled, b"", "-"), (false, false));
+    assert_eq!(open(1000, &end(0, 0, 0, b""), ""), (false, false));
 }
 
 #[test]
@@ -281,7 +406,10 @@ fn archive_in_an_entry_that_counts_from_the_start_of_the_file() {
     let (front, directory) = halves(&named("inner"), start);
     let (offset, len) = (start + front.len(), directory.len());
     let classic = bytes![front, directory, end(1, len, offset, b"")];
-    assert_eq!(names(&archive(&[Raw::stored("b.zip", classic)])), AMBIGUOUS);
+    let around = archive(&[Raw::stored("b.zip", classic)]);
+    assert_eq!(names(&around), ok("b.zip"));
+    assert!(Archive::check_end(&around[..]).is_ok());
+    assert_eq!(names(&bytes![around, "-"]), AMBIGUOUS);
 
     let locator = locator((offset + len) as u64);
     for extension in ["", "extension"] {
@@ -290,10 +418,9 @@ fn archive_in_an_entry_that_counts_from_the_start_of_the_file() {
         let longer = bytes![front, directory, record, "-", locator, end_for_zip64()];
         let [wide, longer] = [wide, longer].map(|it| [Raw::stored("b.zip", it)]);
         assert_eq!(names(&archive(&wide)), AMBIGUOUS);
-        assert_eq!(names(&archive64(&wide, b"")), AMBIGUOUS);
+        assert_eq!(names(&archive64(&wide, b"")), ok("b.zip"));
         assert_eq!(names(&archive64(&longer, b"")), ok("b.zip"));
         assert!(Archive::check_end(&archive(&wide)[..]).is_err());
-        assert!(Archive::check_end(&archive64(&longer, b"")[..]).is_ok());
     }
     for offset in [0, 55, 56] {
         let tight = bytes![zeros(55), crate::build::locator(start as u64 + offset)];
@@ -365,6 +492,11 @@ fn archive_in_front_of_or_around_another() {
 
     let unrelated = bytes![zeros(200), end(1, 46, 7, b"")];
     assert_eq!(names(&bytes![unrelated, second]), ok("other"));
+    let longer_than_what_is_there = bytes!["-", end(1, 46, 7, b"")];
+    assert_eq!(
+        names(&bytes![longer_than_what_is_there, second]),
+        ok("other")
+    );
 }
 
 #[test]
@@ -453,6 +585,31 @@ fn locator_that_leads_to_another_record() {
     let stored = |offset| archive(&[Raw::stored("a", bytes![other, locator(offset)])]);
     assert_eq!(names(&stored(start)), AMBIGUOUS);
     assert_eq!(names(&stored(start + 1)), ok("a"));
+
+    let signposted = |count, len, offset| {
+        let records = bytes![end64(count, len, offset, b""), locator(31 + 47), "-"];
+        names(&archive(&[
+            Raw::stored("a", "").with(|it| it.comment = records)
+        ]))
+    };
+    assert_eq!(signposted(1, 47, 31), ok("a"));
+    for (count, len, offset) in [(0, 47, 31), (1, 46, 31), (1, 79, 31), (1, 47, 30)] {
+        assert_eq!(signposted(count, len, offset), AMBIGUOUS);
+    }
+    let records = |len| bytes![end64(2, len, 62, b""), locator(62 + len), "-"];
+    let [a, b] = ["a", "b"].map(|name| Raw::stored(name, ""));
+    let in_comment = |entry: &Raw, len| entry.clone().with(|it| it.comment = records(len));
+    assert_eq!(names(&archive(&[a.clone(), in_comment(&b, 94)])), ok("a b"));
+    assert_eq!(names(&archive(&[in_comment(&a, 47), b])), AMBIGUOUS);
+    let name = bytes![end64(2, 93, 138, b""), locator(138 + 93), "-"];
+    assert_eq!(names(&archive(&[a, Raw::stored(name, "")])), AMBIGUOUS);
+    let empty = archive64(&[], b"");
+    assert_eq!(
+        names(&bytes![patched(&empty, 2, 20u16), locator(0)]),
+        ok("")
+    );
+    let cut_off = commented(&bytes![locator(wide.len() as u64 + 20), END64]);
+    assert_eq!(names(&cut_off), AMBIGUOUS);
 }
 
 #[test]
@@ -549,8 +706,13 @@ fn count_that_does_not_fit() {
     let entries = vec![Raw::stored("a", ""); 65537];
     for count in [65535, 65536, 65537] {
         let bytes = archive(&entries[..count]);
-        assert_eq!(Archive::open(&bytes[..]).unwrap().entry_count(), count);
+        for bytes in [patched(&bytes, 14, u32::MAX), bytes] {
+            assert_eq!(Archive::open(&bytes[..]).unwrap().entry_count(), count);
+        }
     }
+    let commented = vec![Raw::stored("a", "").with(|it| it.comment = zeros(1)); 65534];
+    let one_less = patched(&archive(&commented), 14, u32::MAX);
+    assert_eq!(names(&one_less), Err(Problem::WrongCount));
     let wide = patched(&archive64(&entries, b""), 74, &bytes![1u64, 1u64]);
     let error = Archive::open(&wide[..]).err().unwrap();
     assert_eq!(error.problem, Problem::WrongCount);
@@ -578,7 +740,10 @@ fn any_read_can_fail() {
     let adjusted = bytes![zeros(46), end(1, 46, 0, b""), front, directory, last];
     let wide = archive64(&entries, b"-");
     let text = commented(&entries, &bytes![END, " is followed by text here"]);
-    let small = [padded, extended, wide, far, unrelated, adjusted].map(|it| <Sparse>::of(&it));
+    let empty = Raw::stored("a", "").both(|it| (it.method, it.flags) = (8, DEFERRED));
+    let too_long = patched(&archive(&[empty]), 10, 48u32);
+    let small = [padded, extended, wide, far, unrelated, adjusted, too_long];
+    let small = small.map(|it| <Sparse>::of(&it));
     let large = Sparse::new(vec![(1 << 31, text)]);
     for mut source in small.into_iter().chain([large]) {
         assert!(located(&source).is_ok());

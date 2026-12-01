@@ -32,7 +32,7 @@ pub use error::{Error, Kind, Problem, Result};
 pub use format::method;
 pub use header::{EntryKind, Header};
 pub use source::Source;
-pub use text::decode as decode_comment;
+pub use text::{decode as decode_comment, decode_name};
 pub use time::{DosTime, Modified};
 pub use writer::{Directory, Member, NewEntry, Sizes};
 

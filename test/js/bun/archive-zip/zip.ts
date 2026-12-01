@@ -1,6 +1,7 @@
 // A writer that writes whatever it is told, and a reader that takes nothing but the simplest archive. Neither uses Bun's.
+import { closeSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { crc32, deflateRawSync, inflateRawSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { crc32, deflateRawSync, deflateSync, inflateRawSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 
 export const u16 = (value: number) => Buffer.from(new Uint16Array([value]).buffer);
 export const u32 = (value: number) => Buffer.from(new Uint32Array([value]).buffer);
@@ -41,6 +42,9 @@ export interface Raw extends Partial<Fields> {
   /** `st_mode`. With `host` 0, the attributes of DOS. */
   mode?: number;
   host?: number;
+  /** In the place of what `mode` and `host` make. */
+  attributes?: number;
+  disk?: number;
   time?: number;
   date?: number;
   comment?: string | Buffer;
@@ -82,7 +86,8 @@ export function build(entries: Raw[], comment: string | Buffer = "") {
     const listed = header(0x02014b50, 46, 6, central);
     listed.writeUInt16LE((host << 8) | 20, 4);
     listed.writeUInt16LE(entryComment.length, 32);
-    listed.writeUInt32LE((host ? mode << 16 : mode) >>> 0, 38);
+    listed.writeUInt16LE(entry.disk ?? 0, 34);
+    listed.writeUInt32LE(entry.attributes ?? (host ? mode << 16 : mode) >>> 0, 38);
     listed.writeUInt32LE(entry.offset ?? position, 42);
     directory.push(listed, entryComment);
     for (const part of [header(0x04034b50, 30, 4, { ...central, ...entry.local }), compressed, entry.behind]) {
@@ -107,6 +112,269 @@ export function archiveAt(start: number) {
   const bytes = build([{ name: "inner", offset: start }]);
   bytes.writeUInt32LE(bytes.readUInt32LE(bytes.length - 6) + start, bytes.length - 6);
   return bytes;
+}
+
+/** With another directory, at the same place unless something is put `between`. */
+export function relisted(
+  archive: Buffer,
+  change: (directory: Buffer) => Buffer[],
+  { count = 0, length = 0, between = Buffer.alloc(0) as Buffer } = {},
+) {
+  const end = Buffer.from(archive.subarray(-22));
+  const start = end.readUInt32LE(16);
+  const directory = Buffer.concat(change(archive.subarray(start, -22)));
+  for (const at of [8, 10]) end.writeUInt16LE(end.readUInt16LE(at) + count, at);
+  end.writeUInt32LE(directory.length + length, 12);
+  end.writeUInt32LE(start + between.length, 16);
+  return Buffer.concat([archive.subarray(0, start), between, directory, end]);
+}
+
+/** With every number cut to 32 bits, as by macOS. A string is a file that has its name in it, and a number is a hole of that length. */
+export function writeWithoutZip64(
+  path: string,
+  files: (string | number | [name: string, start: Buffer, length: number, size: number, crc32: number])[],
+) {
+  const wrap = 2 ** 32;
+  const fd = openSync(path, "w");
+  const directory: Buffer[] = [];
+  let at = 0;
+  for (let file of files) {
+    if (typeof file === "number") file = [`hole ${directory.length}`, Buffer.of(), file, file, 0];
+    if (typeof file === "string")
+      file = [file, deflateRawSync(file), deflateRawSync(file).length, file.length, crc32(file)];
+    const [name, compressed, length, size, sum] = file;
+    const sizes = { crc32: sum, size: size % wrap, compressedSize: length % wrap };
+    const local = { crc32: 0, size: 0, compressedSize: 0 };
+    const one = build([{ name, compressed, method: 8, flags: 8, ...sizes, local, offset: at % wrap }]);
+    const start = 30 + name.length;
+    writeSync(fd, one, 0, start + compressed.length, at);
+    writeSync(fd, Buffer.concat([0x08074b50, sum, length % wrap, size % wrap].map(u32)), 0, 16, at + start + length);
+    directory.push(one.subarray(start + compressed.length, -22));
+    at += start + length + 16;
+  }
+  const listed = Buffer.concat(directory);
+  const numbers = [u32(0), u16(files.length), u16(files.length), u32(listed.length), u32(at % wrap), u16(0)];
+  const rest = Buffer.concat([listed, u32(0x06054b50), ...numbers]);
+  writeSync(fd, rest, 0, rest.length, at);
+  closeSync(fd);
+}
+
+export const unicodePath = (name: string | Buffer, path: string | Buffer) =>
+  field(0x7075, Buffer.of(1), u32(crc32(name)), Buffer.from(path));
+
+/** Who writes it, the archive, and its files. */
+export function peculiarities(): [string, Buffer, Record<string, string>][] {
+  const hex = (digits: string) => Buffer.from(digits, "hex");
+  const data = "some text, some text, some text";
+  const descriptor = Buffer.concat([u32(0x08074b50), u32(crc32(data)), u32(deflateRawSync(data).length), u32(31)]);
+  const streamed = (local: Partial<Fields>): Raw => ({
+    name: "a",
+    data,
+    method: 8,
+    flags: 8,
+    local: { crc32: 0, size: 0, compressedSize: 0, ...local },
+    behind: descriptor,
+  });
+  const unknown = { size: 0xffffffff, compressedSize: 0xffffffff };
+  const nothing = { method: 8, flags: 8, compressed: Buffer.alloc(0) };
+  const [table, tableInShiftJIS] = ["表.txt", hex("955c2e747874")];
+  const two = build([
+    { name: "a", data },
+    { name: "b", data: "b" },
+  ]);
+  const one = (entry: Raw, name = String(entry.name)) =>
+    [build([entry]), { [name]: String(entry.data ?? "") }] as const;
+  const respelled = (name: string, local: Partial<Fields>, rest?: Partial<Raw>) =>
+    one({ name, data, local: { flags: 0, ...local }, ...rest });
+
+  return [
+    [
+      "Ant, given a file twice",
+      relisted(two, it => [it.subarray(0, 47), it, it.subarray(0, 47)], { count: 2 }),
+      { b: "b", a: data },
+    ],
+    ["PKZIP, signing", relisted(two, it => [it, u32(0x05054b50), u16(100), noise(100)]), { a: data, b: "b" }],
+    ["Adobe Animate", relisted(two, it => [it], { length: 63 }), { a: data, b: "b" }],
+    [
+      "SQLite, deleting",
+      relisted(two, it => [it.subarray(47)], { count: -1, between: two.subarray(-116) }),
+      { b: "b" },
+    ],
+    ["Adobe AIR", ...one({ name: "a", data, crc32: 0, local: { crc32: crc32(data) } })],
+    ["zip, with a file that grows", ...one(streamed({ size: 5 }))],
+    ["zip, with a file that is shorter than it says", ...one(streamed({ size: 4096 }))],
+    ["a writer that expects to gain nothing", ...one(streamed({ size: 31, compressedSize: 31 }))],
+    ["Commons Compress, compressing it again", ...one(streamed({ size: 31, compressedSize: 5 }))],
+    ["SharpZipLib 1.3", ...one(streamed({ ...unknown, extra: field(1, Buffer.alloc(16, 0xff)) }))],
+    ["ArchiveStream", ...one(streamed({ ...unknown, extra: Buffer.concat([u16(1), Buffer.alloc(16)]) }))],
+    ["SharpZipLib 0.86", ...one({ name: "a", data, method: 8, local: { compressedSize: 0xffffffff } })],
+    [
+      "libzip, in the .aar of a NuGet package",
+      ...one({ name: "a", data, method: 8, local: { method: 0xffff, crc32: 0, compressedSize: 0 } }),
+    ],
+    ["rubyzip, updating", ...one({ name: "a", data, local: { size: 0xffffffff, extra: field(1) } })],
+    [
+      "a writer that leaves the checksum of zlib",
+      ...one({ name: "a", data, method: 8, compressed: deflateSync(data).subarray(2) }),
+    ],
+    [
+      "a writer that flushes after every byte",
+      ...one({
+        name: "a",
+        data: Buffer.alloc(610_000, "a"),
+        method: 8,
+        compressed: Buffer.concat([Buffer.alloc(7 * 610_000, hex("4a04000000ffff")), hex("0300")]),
+      }),
+    ],
+    [
+      "ArchiveStream, for an empty file",
+      ...one({ name: "a", ...nothing, behind: Buffer.concat([u32(0x08074b50), Buffer.alloc(12)]) }),
+    ],
+    [".NET 10, updating an empty file", ...one({ name: "a", compressed: hex("0300"), local: { method: 8 } })],
+    [".NET 10, adding behind one", ...one({ name: "a", compressed: hex("0300"), local: { compressedSize: 0 } })],
+    ["Mono, updating an empty file", ...one({ name: "a", compressed: hex("010000ffff") })],
+    [
+      "SharpCompress, for an empty file",
+      ...one({ name: "a", flags: 8, local: { method: 8 }, behind: Buffer.concat([u32(0x08074b50), Buffer.alloc(12)]) }),
+    ],
+    [
+      "zip-rs 7.2",
+      ...one({
+        name: "a",
+        data,
+        ...unknown,
+        extra: Buffer.concat([0xffffffff, data.length].map(size => field(1, u64(size), u64(size)))),
+        local: { extra: field(1, u64(data.length), u64(data.length)) },
+      }),
+    ],
+    [
+      "zip-rs 9, copying",
+      ...one({
+        name: "a",
+        data,
+        offset: 0xffffffff,
+        extra: Buffer.concat([field(1, u64(0)), field(1, u64(6))]),
+        local: { extra: field(1, u64(6)) },
+      }),
+    ],
+    [
+      "Python, copying a large file",
+      ...one({
+        name: "a",
+        data,
+        local: {
+          ...unknown,
+          extra: Buffer.concat([field(1, u64(31), u64(31), u64(2 ** 32)), field(1, u64(31), u64(31))]),
+        },
+      }),
+    ],
+    ["python-zipstream, for a directory", build([{ name: "d/", ...nothing }, streamed({})]), { a: data }],
+    ["Python 3.12, appending to CP437", ...respelled("résumé", { name: hex("728273756d82") })],
+    ["Python 3.12, appending to UTF-8", ...respelled("r├⌐sum├⌐", { name: "résumé" })],
+    [
+      "Python 3.11, appending to CP866",
+      ...respelled("∩.txt", { name: hex("ef2e747874") }, { extra: unicodePath(hex("ef2e747874"), "я.txt") }),
+    ],
+    [
+      "fastjar, updating",
+      ...one({ name: hex("ef"), data, flags: 0, local: { extra: unicodePath(hex("ef"), "я") } }, "∩"),
+    ],
+    [
+      "7-Zip, with names that are not UTF-8",
+      build([hex("e8"), hex("e9")].map(name => ({ name, flags: 0, extra: unicodePath(name, name) }))),
+      { "Φ": "", "Θ": "" },
+    ],
+    ["zip, with the last character of ASCII", ...one({ name: "a\x7f", extra: unicodePath("a\x7f", hex("61c1bf")) })],
+    [
+      "Python 3.14, appending",
+      ...respelled(
+        table,
+        { name: tableInShiftJIS, extra: unicodePath(tableInShiftJIS, table) },
+        { extra: unicodePath(tableInShiftJIS, table) },
+      ),
+    ],
+    [
+      "zip-rs, appending",
+      ...respelled(
+        table,
+        { name: tableInShiftJIS, extra: Buffer.alloc(0) },
+        { extra: unicodePath(tableInShiftJIS, table) },
+      ),
+    ],
+    [
+      "zip, updating",
+      ...one(
+        {
+          name: tableInShiftJIS,
+          data,
+          flags: 0,
+          extra: unicodePath(tableInShiftJIS, table),
+          local: { name: table, flags: 0x800 },
+        },
+        table,
+      ),
+    ],
+    [
+      "two code pages",
+      ...one({ name: hex("689374656c"), data, flags: 0, local: { name: hex("68f474656c") } }, "hôtel"),
+    ],
+    ["adm-zip, updating", ...one({ name: tableInShiftJIS, data, extra: unicodePath(tableInShiftJIS, table) }, table)],
+    [
+      "bsdtar, with names in CP1251",
+      build([hex("c0eaf2"), hex("c1e0e3")].map(name => ({ name, data }))),
+      { "└Ω≥": data, "┴απ": data },
+    ],
+    [
+      "Windows in Japanese",
+      build([hex("955c2f8ea6"), hex("612f955c8ea6"), hex("612fb1955c")].map(name => ({ name, flags: 0 }))),
+      { "ò＼/Äª": "", "a/ò＼Äª": "", "a/▒ò＼": "" },
+    ],
+    [
+      "Windows, with what comes close in the code page",
+      build(
+        [
+          ["Wait..txt", "Wait….txt"],
+          ["AC/DC", "AC／DC"],
+          ["1/2", "1⁄2"],
+          ["./e", "é"],
+          [hex("8cea5c955c61"), "語/表a"],
+        ].map(([name, path]) => ({ name, flags: 0, extra: unicodePath(name, path as string) })),
+      ),
+      { "Wait….txt": "", "AC／DC": "", "1⁄2": "", "é": "", "語/表a": "" },
+    ],
+    [
+      "PKZIP for Windows, with names that change places between its code pages",
+      build([
+        { name: hex("e0"), flags: 0, local: { name: hex("f0") } },
+        { name: hex("a0"), flags: 0, local: { name: hex("e0") } },
+      ]),
+      { "α": "", "á": "" },
+    ],
+    ["zlib, flushed in part", build([{ name: "a", method: 8, compressed: hex("020c00") }]), { a: "" }],
+    ["two spellings of a directory", build([{ name: "a/b/" }, { name: "a\\b/", local: { name: "a/b/" } }]), {}],
+    [
+      "zlib without compression, flushed after each byte",
+      build([
+        {
+          name: "a",
+          data: Buffer.alloc(400_000, "a"),
+          method: 8,
+          compressed: Buffer.concat([Buffer.alloc(4_400_000, hex("000100feff61000000ffff")), hex("0300")]),
+        },
+      ]),
+      { a: Buffer.alloc(400_000, "a").toString() },
+    ],
+    [
+      "MS-DOS, with backslashes",
+      build(["4d656e81", "6369747485", "aee2a4a5ab", "81"].map(it => ({ name: hex(it + "5c61"), flags: 0 }))),
+      { "Menü/a": "", "città/a": "", "«ΓñÑ½/a": "", "ü/a": "" },
+    ],
+    [
+      "Windows in Chinese",
+      build([hex("cdbcc6ac2f31"), hex("cdbcc6ac2fd5d5")].map(name => ({ name, flags: 0 }))),
+      { "ͼƬ/1": "", "ͼƬ/╒╒": "" },
+    ],
+  ];
 }
 
 export interface Parsed {
@@ -139,7 +407,7 @@ export function parse(archive: Uint8Array, { gaps = false, base = 0 } = {}): Par
 
   const entries: Parsed[] = [];
   let next = 0;
-  for (let at = directory; at < end; ) {
+  for (let at = directory; at < end;) {
     check(bytes.readUInt32LE(at) === 0x02014b50, "central header");
     const [nameLength, extraLength, commentLength] = [28, 30, 32].map(offset => bytes.readUInt16LE(at + offset));
     const [crc, compressedSize, size] = [16, 20, 24].map(offset => bytes.readUInt32LE(at + offset));
@@ -161,7 +429,8 @@ export function parse(archive: Uint8Array, { gaps = false, base = 0 } = {}): Par
     check(inLocal.equals(sizes) || (!!(flags & 8) && inLocal.equals(Buffer.alloc(12))), `sizes of ${name}`);
 
     const compressed = bytes.subarray(dataOffset, dataOffset + compressedSize);
-    const data = method === 8 ? inflateRawSync(compressed) : method === 93 ? zstdDecompressSync(compressed) : compressed;
+    const data =
+      method === 8 ? inflateRawSync(compressed) : method === 93 ? zstdDecompressSync(compressed) : compressed;
     check(method === 9 || (data.length === size && crc32(data) === crc), `contents of ${name}`);
     const variable = at + 46 + nameLength;
     entries.push({
@@ -185,6 +454,18 @@ export function parse(archive: Uint8Array, { gaps = false, base = 0 } = {}): Par
   check(gaps || next === directory, "end of the last entry");
   check(entries.length === bytes.readUInt16LE(end + 10), "count");
   return entries;
+}
+
+/** Checks that who takes the last Zip64 records, wherever they are, gets to the same directory. */
+export function endingOf(archive: Uint8Array) {
+  const bytes = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
+  const end = bytes.lastIndexOf(u32(0x06054b50));
+  const directory = bytes.readUInt32LE(end + 16);
+  const [record, locator] = [0x06064b50, 0x07064b50].map(signature => bytes.lastIndexOf(u32(signature)));
+  if (Math.max(record, locator) < directory) return "plain";
+  const numbers = [record + 40, record + 48, locator + 8].map(at => Number(bytes.readBigUInt64LE(at)));
+  if (locator !== record + 56 || `${numbers}` !== `${[record - directory, directory, record]}`) return "misleading";
+  return locator === end - 20 ? "zip64" : "signposted";
 }
 
 export const contentsOf = (entries: Parsed[]) => Object.fromEntries(entries.map(it => [it.name, it.data.toString()]));
@@ -211,6 +492,7 @@ export async function madeByOthers() {
       name,
       bytes: Buffer.from(await file.arrayBuffer()),
       hasModes: !/^(fflate|jar|minizip|zip\.js)/.test(name),
+      usualMode: name === "zip.js.zip" ? 0o644 : 0o666,
       hasDirectory: !/^(fflate|minizip|perl)/.test(name),
       hasLink: /^(7zip|archiver|bsdtar|cmake|go|infozip(?!-pipe|-descriptors)|node|prefix)/.test(name),
       hasPreciseTime: !/^(adm-zip|archiver|fflate|infozip-no-extras|jar|jszip|libzip|minizip|python)/.test(name),

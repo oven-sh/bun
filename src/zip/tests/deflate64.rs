@@ -262,13 +262,15 @@ fn incomplete_codes() {
     };
     let complete = [(b'a'.into(), 1), (256, 2), (257, 2)];
     assert_eq!(block(&[(256, 1)], &[0]).symbol(256).result(), Ok(()));
-    let mut writer = block(&complete, &[1]);
-    writer.literal(b'a').copy((257, 3, 0, 3), (0, 1, 0, 1));
-    assert_eq!(writer.symbol(256).result(), Ok(()));
+    for distances in [&[1][..], &[2], &[15, 3]] {
+        let mut writer = block(&complete, distances);
+        writer.literal(b'a').copy((257, 3, 0, 3), (0, 1, 0, 1));
+        assert_eq!(writer.symbol(256).result(), Ok(()));
+    }
 
     let unused = block(&[(256, 1)], &[0]).put(0xffff, 16).result();
     assert_eq!(unused, damaged(Damage::LiteralLengthCode));
-    for distances in [[0], [1]] {
+    for distances in [[0], [1], [2], [15]] {
         let mut writer = block(&complete, &distances);
         writer
             .literal(b'a')
@@ -282,10 +284,6 @@ fn incomplete_codes() {
     let lengths = damaged(Damage::LiteralLengthsSet);
     assert_eq!(block(&[(256, 2)], &[0]).result(), lengths);
     assert_eq!(block(&[(0, 1), (1, 1), (256, 1)], &[0]).result(), lengths);
-    assert_eq!(
-        block(&complete, &[2]).result(),
-        damaged(Damage::DistancesSet)
-    );
     assert_eq!(
         block(&complete, &[1; 3]).result(),
         damaged(Damage::DistancesSet)
@@ -340,8 +338,17 @@ fn repeated_lengths() {
         let result = Writer::default().dynamic_start(257, 1, &lens).result();
         assert_eq!(result, damaged(Damage::CodeLengthsSet));
     }
-    let too_many = Writer::default().dynamic_start(287, 1, &code).result();
-    assert_eq!(too_many, damaged(Damage::TooManySymbols));
+}
+
+#[test]
+fn symbols_that_stand_for_nothing() {
+    let lengths = lens(288, [(b'a'.into(), 2), (256, 2), (286, 2), (287, 2)]);
+    let block = || Writer::default().dynamic(&lengths, &[1; 2]).clone();
+    assert_eq!(block().literal(b'a').symbol(256).result(), Ok(()));
+    for symbol in [286, 287] {
+        let used = block().symbol(symbol).put(0, 32).result();
+        assert_eq!(used, damaged(Damage::LiteralLengthCode));
+    }
 }
 
 #[test]

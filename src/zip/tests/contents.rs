@@ -11,6 +11,7 @@ pub(crate) fn contents(method: u16, compressed: &[u8], data: &[u8]) -> Contents 
         flags: 0,
         crc32: crc32(data),
         size: data.len() as u64,
+        size_step: 0,
         compressed_size: compressed.len() as u64,
         offset: 0,
     }
@@ -263,18 +264,84 @@ fn stream_that_does_not_fill_its_place() {
                 let results = decode(contents(method, short, &text), &compressed);
                 assert_eq!(results, [Problem::IncompleteStream; 2].map(Err));
             }
-            for more in [1, 4, 9, 1000] {
+            for more in [1, 4, 29, 30, 1000] {
                 let long = bytes![compressed, vec![0; more]];
                 let expected = match method {
-                    method::DEFLATE | method::DEFLATE64 => Problem::DataBehindStream,
-                    _ => Problem::Decompress(bun_zstd::Error::PrefixUnknown),
+                    method::DEFLATE | method::DEFLATE64 if more < 30 => Ok(text.clone()),
+                    method::DEFLATE | method::DEFLATE64 => Err(Problem::DataBehindStream),
+                    _ => Err(Problem::Decompress(bun_zstd::Error::PrefixUnknown)),
                 };
-                assert_eq!(
-                    decode(contents(method, &long, &text), &long),
-                    [expected; 2].map(Err)
-                );
+                let results = decode(contents(method, &long, &text), &long);
+                assert!(results == [expected.clone(), expected]);
             }
         }
+    }
+}
+
+#[test]
+fn nothing_in_all_its_forms() {
+    let empty = |method, compressed: &[u8]| contents(method, compressed, b"");
+    let stored = empty(method::STORE, b"");
+    for stream in [&b""[..], b"\x03\0", b"\x01\0\0\xff\xff"] {
+        for method in [method::STORE, method::DEFLATE] {
+            assert_eq!(
+                decode(empty(method, stream), stream),
+                [Ok(vec![]), Ok(vec![])]
+            );
+        }
+        assert_eq!(empty(method::STORE, stream).for_copy(), stored);
+    }
+    for method in [method::DEFLATE, method::ZSTD] {
+        assert_eq!(empty(method, b"").for_copy(), stored);
+    }
+    for stream in [&b"\x4b\x04\0"[..], b"ab", b"\x03\0\0\0\0\0"] {
+        assert!(
+            decode(empty(method::STORE, stream), stream)
+                .iter()
+                .all(Result::is_err)
+        );
+    }
+    let with = |change: fn(&mut Contents)| {
+        let mut contents = empty(method::STORE, b"\x03\0");
+        change(&mut contents);
+        contents.for_copy() == contents
+    };
+    assert!(with(|it| it.size = 1) && with(|it| it.crc32 = 1) && with(|it| it.flags = 1));
+    assert!(with(|it| it.compressed_size = 6) && with(|it| it.method = method::DEFLATE));
+}
+
+#[test]
+fn size_that_has_lost_its_high_bits() {
+    let text = Random(1).text(3500);
+    let compressed = deflated(&text);
+    let read = |size, size_step, max: usize| {
+        let (mut reader, mut out) = (Reader::default(), Vec::new());
+        let cut = Contents {
+            size,
+            size_step,
+            ..contents(method::DEFLATE, &compressed, &text)
+        };
+        reader.start(cut, Checksum::Verify)?;
+        loop {
+            let before = out.len();
+            let progress = reader.read(&compressed[..], &mut out, max);
+            assert!(out.len() - before <= max.saturating_add(1));
+            if progress.map_err(|it| it.problem)? == Progress::Done {
+                return Ok(out == text);
+            }
+        }
+    };
+    for max in [1, 499, 500, 501, 1000, usize::MAX] {
+        for size in [500, 1500, 3500] {
+            assert_eq!(read(size, 1000, max), Ok(true));
+        }
+        assert_eq!(read(0, 500, max), Ok(true));
+        for (size, step) in [(500, 0), (499, 1000), (501, 1000), (3499, 1000)] {
+            assert_eq!(read(size, step, max), Err(Problem::InflatesBeyond(size)));
+        }
+        let (produced, expected) = (3500, 4500);
+        let truncated = Problem::Truncated { produced, expected };
+        assert_eq!(read(expected, 1000, max), Err(truncated));
     }
 }
 

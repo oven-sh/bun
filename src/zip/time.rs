@@ -72,7 +72,8 @@ const HAS_MODIFICATION_TIME: u8 = 1;
 fn from_ntfs(mut body: &[u8]) -> Option<i64> {
     let _reserved = u32::take(&mut body)?;
     let (_, mut times) = extra::fields(body).find(|&(tag, _)| tag == NTFS_TIMES)?;
-    let ticks = u64::take(&mut times).filter(|&ticks| ticks != 0)?;
+    // Java has the highest bit for a time that it does not know.
+    let ticks = u64::take(&mut times).filter(|&ticks| ticks.cast_signed() > 0)?;
     Some((ticks / TICKS_PER_MILLISECOND) as i64 - MILLISECONDS_BEFORE_1970)
 }
 
@@ -97,9 +98,15 @@ pub(crate) fn modified(dos: DosTime, extras: [&[u8]; 2]) -> Modified {
     }
     let seconds = first(extras, &[id::EXTENDED_TIMESTAMP], from_extended_timestamp)
         .or_else(|| first(extras, &[id::INFO_ZIP_UNIX, id::PKWARE_UNIX], from_unix));
+    let is_near = |seconds: u32| {
+        DosTime::from_local_seconds(seconds.into())
+            .year()
+            .abs_diff(dos.year())
+            <= 1
+    };
     match seconds {
-        // As for Info-ZIP, the highest bit is a sign unless the date says that 31 bits were too few.
-        Some(seconds) if dos.year() >= 2038 => Modified::Utc(i64::from(seconds) * 1000),
+        // The highest bit is a sign unless the date says that 31 bits were too few. Go makes 2097 of 1969.
+        Some(seconds) if is_near(seconds) => Modified::Utc(i64::from(seconds) * 1000),
         Some(seconds) => Modified::Utc(i64::from(seconds.cast_signed()) * 1000),
         None => Modified::Local(dos),
     }
@@ -107,7 +114,7 @@ pub(crate) fn modified(dos: DosTime, extras: [&[u8]; 2]) -> Modified {
 
 /// Nothing for a time that no field can hold.
 pub(crate) fn write_extra(out: &mut Vec<u8>, milliseconds: i64) -> Result<(), Problem> {
-    if let Ok(seconds) = i32::try_from(milliseconds.div_euclid(1000)) {
+    if let Ok(seconds @ 0..) = i32::try_from(milliseconds.div_euclid(1000)) {
         let [a, b, c, d] = seconds.to_le_bytes();
         let body = [HAS_MODIFICATION_TIME, a, b, c, d];
         return extra::write(out, id::EXTENDED_TIMESTAMP, &body);

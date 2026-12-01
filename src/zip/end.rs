@@ -6,7 +6,7 @@ use core::ops::Range;
 use bun_core::strings;
 
 use crate::format::{
-    CentralRecord, End64Record, EndRecord, LocalRecord, Locator, SEE_ZIP64_16, SEE_ZIP64_32,
+    CentralRecord, End64Record, EndRecord, LocalRecord, Locator, SEE_ZIP64_16, SEE_ZIP64_32, WRAP,
     record_at, safe_integer,
 };
 use crate::source::read_at;
@@ -59,7 +59,7 @@ impl Source for Tail<'_> {
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
     Exact(u64),
-    /// Writers that do not know Zip64 go on counting at 0.
+    /// Writers that do not know Zip64 go on counting at 0, or stop counting.
     Low16(u16),
 }
 
@@ -67,6 +67,7 @@ impl Count {
     pub(crate) fn matches(self, count: usize) -> bool {
         match self {
             Self::Exact(exact) => exact == count as u64,
+            Self::Low16(u16::MAX) => count >= u16::MAX.into(),
             Self::Low16(low) => low == count as u16,
         }
     }
@@ -87,11 +88,30 @@ pub(crate) struct End<'a> {
     pub(crate) start: u64,
     /// How much is in front of the archive that its offsets do not count.
     pub(crate) shift: u64,
+    /// How much the offset of the directory has lost by being cut to 32 bits.
+    pub(crate) wrapped: u64,
     pub(crate) count: Count,
     pub(crate) comment: &'a [u8],
     pub(crate) is_followed: bool,
     /// From where on those look for the directory who pass over the Zip64 record.
     pub(crate) start_without_zip64: Option<u64>,
+    /// Some go on looking otherwise.
+    has_right_len: bool,
+    /// Whether another record can be followed by those who do not start with the last one.
+    has_loser: bool,
+    /// Where the first such record is that is in front of the directory.
+    pub(crate) superseded: Option<u64>,
+    /// Where the directory ends for those who take the last locator.
+    pub(crate) signpost: Option<u64>,
+}
+
+impl End<'_> {
+    pub(crate) fn check_for_writing(&self) -> Result<(), Error> {
+        match self.has_loser {
+            true => refuse(Problem::AmbiguousEnd),
+            false => Ok(()),
+        }
+    }
 }
 
 /// Bytes that look like an end of central directory record.
@@ -181,9 +201,18 @@ fn refuse<T, E: From<Error>>(problem: Problem) -> Result<T, E> {
     Err(Error::from(problem).into())
 }
 
+/// Of the last directory, with those who compare it to others: libzip before 1.11 takes the one that spans most of what it approves of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Unknown,
+    Preferred,
+    Disapproved,
+}
+
 pub(crate) fn find<'a, S: Source + ?Sized>(
     source: &S,
     tail: &Tail<'a>,
+    standing: Standing,
 ) -> Result<End<'a>, S::Error> {
     let first = tail.end().saturating_sub(TAIL_LEN as u64);
     let all = || Candidate::all_in(tail.bytes, tail.start).take_while(|it| it.position >= first);
@@ -203,7 +232,7 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
             None => break passed_over.ok_or(Problem::NoEnd).map_err(Error::from)?,
         }
     };
-    let end = follow(source, tail, &last)?;
+    let mut end = follow(source, tail, &last)?;
 
     // Some take the last locator, wherever it is.
     if let Some(at) = strings::last_index_of(tail.bytes, Locator::SIGNATURE)
@@ -211,18 +240,23 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
         && let Some(stray) = record_at::<Locator>(tail.bytes, at)
         && has(source, stray.offset, End64Record::SIGNATURE)?
     {
-        return refuse(Problem::AmbiguousEnd);
+        if !is_for(&end, source, stray.offset)? {
+            return refuse(Problem::AmbiguousEnd);
+        }
+        end.signpost = Some(stray.offset);
     }
 
-    let is_exact = last.end() == tail.end() && end.directory.end == end.start;
+    let is_exact = last.end() == tail.end() && end.directory.end == end.start && end.has_right_len;
     let mut is_convincing = is_exact;
+    let Range { start, end: stop } = end.directory;
     // Firefox has the directory in front of the entries, and the record behind both.
-    let is_copy = |it: &Candidate| it.position == end.directory.end && it.record == last.record;
+    let is_copy = |it: &Candidate| it.position == stop && it.record == last.record;
     for earlier in candidates.filter(|it| !is_copy(it)) {
         // Readers that distrust a record with anything but its directory and its comment around it look for these.
         is_convincing = is_convincing
-            || (!end.directory.is_empty()
-                && end.directory.end == last.position
+            || (start != stop
+                && stop == last.position
+                && end.has_right_len
                 && has(source, end.shift, LocalRecord::SIGNATURE)?);
         // An archive that is stored in an entry can have been cut off, and a name can end with the signature.
         let overruns = earlier.end() > tail.end();
@@ -231,22 +265,60 @@ pub(crate) fn find<'a, S: Source + ?Sized>(
             false => earlier.end(),
         };
         let is_content = earlier.position >= end.shift && reach <= end.start;
+        // SQLite only ever appends.
+        let is_superseded = is_content && earlier.position != 0 && earlier.end() <= start;
+        if is_superseded && standing == Standing::Preferred {
+            continue;
+        }
         let is_rival = match is_content && (is_convincing || overruns) {
             _ if earlier.position == 0 => earlier.has_zeros(),
-            true => ends_this_input(source, &earlier)?,
+            true => {
+                (standing == Standing::Disapproved && can_stand_in(source, &earlier)?)
+                    || ends_this_input(source, &earlier)?
+            }
             false => leads_to_signature(source, &earlier)? || ends_part_of_it(source, &earlier)?,
         };
-        if is_rival {
+        if !is_rival {
+            continue;
+        }
+        // The lengths and offsets in the Zip64 records can spell the signature.
+        let is_in_last = |len, end: u64| (end.saturating_sub(len)..end).contains(&earlier.position);
+        let is_number = (reach == earlier.position && reach >= end.start)
+            && (is_in_last(16, end.start + End64Record::LEN as u64)
+                || is_in_last(12, last.position));
+        if !(is_exact && (is_superseded || is_number)) {
             return refuse(Problem::AmbiguousEnd);
+        }
+        end.has_loser = true;
+        if is_superseded {
+            end.superseded = Some(earlier.position);
         }
     }
     Ok(end)
 }
 
 /// Fails if [`find`] can fail for an input whose last `bytes` are at `start`.
-pub(crate) fn check(start: u64, bytes: &[u8]) -> Result<(), Problem> {
+pub(crate) fn check(start: u64, bytes: &[u8], standing: Standing) -> Result<(), Problem> {
     let tail = Tail { start, bytes };
-    find(&tail, &tail).map(drop).map_err(|error| error.problem)
+    let checked = find(&tail, &tail, standing).and_then(|end| end.check_for_writing());
+    checked.map_err(|error| error.problem)
+}
+
+/// Whether the Zip64 record at `offset` leads to the directory of `end`, also for those who take it to be in front of the record.
+fn is_for<S: Source + ?Sized>(end: &End<'_>, source: &S, offset: u64) -> Result<bool, S::Error> {
+    let Range { start, end: stop } = end.directory;
+    let (len, mut buffer) = (source.size() - offset, Vec::new());
+    let bytes = read_at(
+        source,
+        offset,
+        len.min(End64Record::LEN as u64) as usize,
+        &mut buffer,
+    )?;
+    Ok(record_at::<End64Record>(bytes, 0).is_some_and(|record| {
+        record.count == end.count.least(stop - start)
+            && record.directory_offset == start
+            && offset.checked_sub(record.directory_len) == Some(start)
+    }))
 }
 
 /// Among archives that are stored in entries, that happens by chance.
@@ -256,6 +328,13 @@ fn leads_to_signature<S: Source + ?Sized>(
 ) -> Result<bool, S::Error> {
     let offset = earlier.record.directory_offset;
     has(source, offset.into(), CentralRecord::SIGNATURE)
+}
+
+/// See [`Standing::Disapproved`].
+fn can_stand_in<S: Source + ?Sized>(source: &S, earlier: &Candidate) -> Result<bool, S::Error> {
+    Ok(earlier.locator.is_some()
+        || (claim_of_classic(&earlier.record).is_ok()
+            && (earlier.record.count == 0 || leads_to_signature(source, earlier)?)))
 }
 
 /// Whether it ends another archive that starts where the input does.
@@ -402,10 +481,20 @@ fn follow<'a, S: Source + ?Sized>(
     };
     let Claim {
         count,
-        directory_len,
+        mut directory_len,
         directory_offset,
     } = claim.map_err(Error::from)?;
 
+    // Adobe Animate counts too much.
+    let has_right_len = !(directory_offset..directory_offset + directory_len).contains(&start);
+    if !has_right_len && has(source, directory_offset, CentralRecord::SIGNATURE)? {
+        if let Some(adjoining) = start.checked_sub(directory_len)
+            && has(source, adjoining, CentralRecord::SIGNATURE)?
+        {
+            return refuse(Problem::AmbiguousEnd);
+        }
+        directory_len = start - directory_offset;
+    }
     let Some(mut shift) = start.checked_sub(directory_offset + directory_len) else {
         return refuse(Problem::DirectoryDoesNotFit);
     };
@@ -419,8 +508,12 @@ fn follow<'a, S: Source + ?Sized>(
         // The bytes too many are behind the directory.
         shift = 0;
     }
+    let (directory_start, mut wrapped) = (directory_offset + shift, 0);
     if shift != 0 && has(source, 0, LocalRecord::SIGNATURE)? {
-        return refuse(Problem::AmbiguousEnd);
+        if shift % WRAP != 0 || zip64.is_some() || directory_len == 0 {
+            return refuse(Problem::AmbiguousEnd);
+        }
+        wrapped = core::mem::take(&mut shift);
     }
 
     let mut start_without_zip64 = None;
@@ -434,14 +527,18 @@ fn follow<'a, S: Source + ?Sized>(
         start_without_zip64 = last.adjoining_directory();
     }
 
-    let directory_start = directory_offset + shift;
     Ok(End {
         directory: directory_start..directory_start + directory_len,
         start,
         shift,
+        wrapped,
         count,
         comment,
         is_followed: last.end() != tail.end(),
         start_without_zip64,
+        has_right_len,
+        has_loser: false,
+        superseded: None,
+        signpost: None,
     })
 }

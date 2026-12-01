@@ -666,10 +666,14 @@ fn write_function_of_tested_names(
 declare function must(value: unknown): asserts value;
 declare function isText(value: unknown): value is string;
 declare function every(...values: unknown[]): boolean;
+declare function lastIsText(a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown, g: unknown, value: unknown): value is string;
+declare function lastIsOne(a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown, g: unknown, value: unknown): value is 1;
+declare function fail(): never;
 declare const flag: boolean;
 declare const key: \"n\" | \"m\";
 class Holder {
   n = 1;
+  early() { return this.n ? 1 : 0; }
   count(base: string | number | undefined, o: { n?: number; m?: string }, list: (string | number)[], plain: number) {
     let found = 0;
     let local = pick(-1);
@@ -694,20 +698,32 @@ class Holder {
     text
 }
 
-/// Nothing on the way is about any of them.
+/// Nothing on the way is about any of them. Another method tests `this.n`.
 const READS_THAT_NOTHING_NAMES: &[&str] = &["plain;", "o.m;", "this.n;", "found;"];
+
+/// One flow node that is about eight subjects, none of which is one of `READS_THAT_NOTHING_NAMES`, and an assertion
+/// that is.
+const ABOUT_MANY_OTHER_NAMES: &[&str] = &[
+    "",
+    "if (every(base, local, flag, key, list, o.n, pick, must)) list.pop();",
+    "must(lastIsText(base, local, flag, key, list, o.n, pick, base));",
+];
 
 /// A bit that another subject has set is no reason to walk.
 #[test]
 fn a_reference_that_nothing_names_is_not_walked_behind_tests_of_many_other_names() {
     for is_asserted in [false, true] {
-        let without = write_function_of_tested_names(is_asserted, "", "");
-        let (walks_without, codes_without) = walks_of_bun_check(&[("main.ts", &without)]);
-        for read in READS_THAT_NOTHING_NAMES {
-            let text = write_function_of_tested_names(is_asserted, read, "");
-            let (walks, codes) = walks_of_bun_check(&[("main.ts", &text)]);
-            assert_eq!(codes, codes_without, "{read}, asserted: {is_asserted}");
-            assert_eq!(walks, walks_without, "{read}, asserted: {is_asserted}");
+        for about_others in ABOUT_MANY_OTHER_NAMES {
+            let without = write_function_of_tested_names(is_asserted, about_others, "");
+            let (walks_without, codes_without) = walks_of_bun_check(&[("main.ts", &without)]);
+            for read in READS_THAT_NOTHING_NAMES {
+                let behind_each = format!("{about_others} {read}");
+                let text = write_function_of_tested_names(is_asserted, &behind_each, "");
+                let (walks, codes) = walks_of_bun_check(&[("main.ts", &text)]);
+                let case = format!("{behind_each}, asserted: {is_asserted}");
+                assert_eq!(codes, codes_without, "{case}");
+                assert_eq!(walks, walks_without, "{case}");
+            }
         }
     }
 }
@@ -761,6 +777,16 @@ const STATEMENTS_THAT_NAME_A_REFERENCE: &[&str] = &[
     "if (this.n > 1) this.n = 0;",
     "if (flag) { base = local; } else if (typeof base === \"number\") { local = base; }",
     "try { must(o.n); } finally { local = 0; }",
+    // One flow node is about eight subjects, and the reference is the last of them.
+    "if (lastIsText(v0, v1, v2, v3, v4, v5, v6, base)) return [base];",
+    "if (lastIsOne(v0, v1, v2, v3, v4, v5, v6, found)) return [found];",
+    "must(lastIsText(v0, v1, v2, v3, v4, v5, v6, base));",
+    // The number is read in a function that is evaluated behind its test.
+    "if (found === 3) { (async () => { list.push(found); })(); (function* () { list.push(found); })(); }",
+    "found = plain; if (found === 3) { const read = () => found; list.push(read()); }",
+    // Code that nothing reaches meets the code behind a test.
+    "if (typeof base === \"string\") return; if (o.n === undefined) return; if (flag) { local = (() => { throw 0; })(); fail(); }",
+    "if (flag) { fail(); } else { local = (() => { throw 0; })(); if (typeof base === \"string\") return; if (!o.m) return; }",
 ];
 
 /// The sets say that a reference may be named. What confirms it may only err towards a walk.

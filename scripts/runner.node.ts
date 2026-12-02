@@ -1852,7 +1852,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             "stream = null;",
             "stream = null; if (!got || n < 3 || n == 50) console.log(got ? 'took' : 'EMPTY', n, 'began', began.toFixed(2), 'after the last ended', (began - ended).toFixed(2), 'lasted', (performance.now() - began).toFixed(2)); ended = performance.now();",
           )
-          .replace("clearInterval(readInterval);", "console.log('exit at stream', n, 'chunks', got); clearInterval(readInterval);"),
+          .replace(
+            "clearInterval(readInterval);",
+            "console.log('exit at stream', n, 'chunks', got); clearInterval(readInterval);",
+          ),
       );
       const dump = process.env.BUILDKITE_PARALLEL_JOB === "0";
       for (let run = 0; run < 30; run++) {

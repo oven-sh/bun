@@ -7426,9 +7426,9 @@
   },
   "bundler/compile-aot-decimal.test.ts": {
     "default": 4400,
-    "asan": 22500,
-    "musl": 3700,
-    "windows": 13900,
+    "asan": 43200,
+    "musl": 4200,
+    "windows": 15400,
     "windows-aarch64": 11900
   },
   "bundler/compile-aot-heap-snapshot.test.ts": {

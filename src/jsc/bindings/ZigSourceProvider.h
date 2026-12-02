@@ -37,8 +37,11 @@ private:
 // A module can run without getting to a place.
 inline void countStartOfModule(const JSC::SourceCode& code)
 {
-    if (auto* counters = code.provider()->coverageCounters()) [[unlikely]]
-        ++counters->counts.back();
+    if (auto* counters = code.provider()->coverageCounters()) [[unlikely]] {
+        // No other thread writes it. The one that reports can be reading it.
+        auto& count = counters->counts.back();
+        WTF::atomicStore<MemoryOrder::Relaxed>(&count, count + 1);
+    }
 }
 
 } // namespace Bun

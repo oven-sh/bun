@@ -17,6 +17,13 @@ using server = Bun.listen({
 });
 using client = await Bun.connect({ unix, socket: { data() {} } });
 
+/** Without a turn of the event loop. */
+function waitUntilDone() {
+  for (const deadline = Date.now() + 30_000; !existsSync("done");) {
+    if (Date.now() > deadline) throw new Error("the child did not write `done`");
+  }
+}
+
 /** `cmd` runs behind the write to the socket, and has written the file `done` before the event loop runs again. */
 function child(cmd: string, stdout: "pipe" | "ignore") {
   const proc = Bun.spawn({ cmd: ["sh", "-c", `read line; ${cmd}`], stdin: "pipe", stdout, stderr: "inherit" });
@@ -26,7 +33,7 @@ function child(cmd: string, stdout: "pipe" | "ignore") {
       client.write("x");
       proc.stdin.write("\n");
       proc.stdin.flush();
-      while (!existsSync("done"));
+      waitUntilDone();
     },
   };
 }
@@ -84,7 +91,7 @@ switch (process.argv[2]) {
     client.write("x");
     peer.stdin.write("\n");
     peer.stdin.flush();
-    while (!existsSync("done"));
+    waitUntilDone();
     await returned.promise;
     peer.kill();
     break;

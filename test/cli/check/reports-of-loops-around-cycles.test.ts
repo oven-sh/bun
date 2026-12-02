@@ -26,7 +26,7 @@ export function copied() { let a = []; let b; for (let i = 0; i < n; i++) { b = 
 `;
 
 // The errors are those of TypeScript 7.0.2.
-test("what a loop reports around names that are made from themselves", async () => {
+test.concurrent("what a loop reports around names that are made from themselves", async () => {
   const { errors, exitCode } = await check(program);
   expect(errors).toEqual([
     "(3,50) TS7034",
@@ -55,7 +55,7 @@ export function first() { let e: L | undefined = l; var a; do { a = a.concat(a);
 `;
 
 // The errors are those of TypeScript 7.0.2 and 7.1: `b` in `once` has one TS2322, and the argument of `take` has its TS2345.
-test("what a loop reports below a name that was assigned another type meanwhile", async () => {
+test.concurrent("what a loop reports below a name that was assigned another type meanwhile", async () => {
   const { errors, exitCode } = await check(assignedMeanwhile);
   expect(errors).toEqual([
     "(4,109) TS7022",
@@ -109,7 +109,7 @@ export function run(ids: string[]) { let state = null; for (const id of ids) { i
 `;
 
 // The errors are those of TypeScript 7.1 and 7.0.2: `b` has one TS2322 in each call, `p` has no TS7006, and `"keep"` has no TS2322.
-test("what a loop reports about the callbacks of a call that it resolves more than once", async () => {
+test.concurrent("what a loop reports about the callbacks of a call that it resolves more than once", async () => {
   const programs = { assignedOnce, assignedOnceInEachCall, assignedOnceWithoutErrors, deferredCall, returnedOnce };
   const told = await Promise.all(Object.values(programs).map(check));
   expect(Object.fromEntries(Object.keys(programs).map((name, i) => [name, told[i]]))).toEqual({
@@ -167,7 +167,7 @@ export function f() { let d = null; let e = null; for (const x of [1, 2]) { d; e
 `;
 
 // The errors are those of TypeScript 7.1 and 7.0.2.
-test("what the first contextual check in a loop leaves to the next one", async () => {
+test.concurrent("what the first contextual check in a loop leaves to the next one", async () => {
   const programs = {
     reportedByFirstLook,
     behindNonNull,
@@ -212,7 +212,7 @@ export function f() { let d = null; let e = null; for (const x of [1, 2]) { d; e
 `;
 
 // The errors are those of TypeScript 7.1. `skipLibCheck` gives each file a task of its own.
-test.each([[[]], [["--threads=1"]]])(
+test.concurrent.each([[[]], [["--threads=1"]]])(
   "what the check of another file found out about a call in a loop %j",
   async args => {
     const checkB = async (program: string) => {
@@ -233,10 +233,8 @@ test.each([[[]], [["--threads=1"]]])(
       );
       return { errors: [...told].map(([, at, code, type]) => `${at} ${code}${type ? " " + type : ""}`), exitCode };
     };
-    expect({
-      deferred: await checkB(deferredByAnotherFile),
-      chosen: await checkB(chosenInAnotherFile),
-    }).toEqual({
+    const [deferred, chosen] = await Promise.all([checkB(deferredByAnotherFile), checkB(chosenInAnotherFile)]);
+    expect({ deferred, chosen }).toEqual({
       deferred: {
         errors: [
           "(10,162) TS2322 { v: A | B | C; }",

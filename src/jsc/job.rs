@@ -413,7 +413,7 @@ impl<C: OwnedJob> Job<C> {
         unsafe { WorkPool::schedule(Self::create(cx, off, js)) };
     }
 
-    /// Like [`schedule`](Self::schedule), for a `run` that only starts asynchronous work, or takes less time than the way to the pool and back.
+    /// Like [`schedule`](Self::schedule), for a `run` that takes less time than the way to the pool and back.
     #[track_caller]
     pub fn run_inline(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
         Self::run_on_pool(Self::create(cx, off, js));

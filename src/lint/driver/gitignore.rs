@@ -519,14 +519,16 @@ impl<'e> GlobalExcludes<'e> {
 
     /// Returns the file's rules for the working tree at `root`. `common` is [`common_directory`] of its `.git`.
     fn in_working_tree(&self, root: &[u8], common: &[u8]) -> Chain {
-        if let Some(known) = self.by_root.lock().get(root) {
+        // Held until the answer is in, so that threads that reach a working tree together read its files once.
+        let mut by_root = self.by_root.lock();
+        if let Some(known) = by_root.get(root) {
             return known.0.clone();
         }
         let is_for_oxc = !self.reads_like_prettier;
         let file = self.file_for(root, common).unwrap_or_default();
         let chain =
             (fs::read(&file).ok()).and_then(|text| with_excludes(None, root, &text, is_for_oxc));
-        (self.by_root.lock()).insert(root.to_vec(), (chain.clone(), file));
+        by_root.insert(root.to_vec(), (chain.clone(), file));
         chain
     }
 

@@ -109,7 +109,6 @@ if (process.platform === "win32") {
     "ntdll.dll",
     "ole32.dll",
     "oleaut32.dll",
-    "rpcrt4.dll",
     "shell32.dll",
     "user32.dll",
     "userenv.dll",

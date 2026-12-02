@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isCI, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 // Bun's GarbageCollectionController used to sample `blockBytesAllocated +
@@ -435,6 +435,10 @@ describe.skipIf(isDebug || isASAN)("the last idle collection drops code that can
     return { ...observed(), same, log, exitCode };
   }
 
+  // The child gives up after 12 s. In front of that are the build, and on macOS the system's check of a new executable,
+  // which waits for those of all other tests. CI has its own time for each test.
+  const timeout = isCI ? undefined : 30_000;
+
   test.concurrent(
     "the second of two drops it, and it comes back",
     async () => {
@@ -445,7 +449,7 @@ describe.skipIf(isDebug || isASAN)("the last idle collection drops code that can
       expect(same, log).toBe(true);
       expect(exitCode).toBe(0);
     },
-    15_000, // It may be the one that writes the executable, of 100 MB and more.
+    timeout,
   );
 
   // The first of two is a collection like any other: it has run, and the code is still there.
@@ -457,7 +461,7 @@ describe.skipIf(isDebug || isASAN)("the last idle collection drops code that can
       expect(idleCollections, log).toBe(1);
       expect(after, log).toBeGreaterThan(before - 40);
     },
-    15_000,
+    timeout,
   );
 });
 

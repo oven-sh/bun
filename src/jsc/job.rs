@@ -222,7 +222,7 @@ pub trait OwnedJob: Sized + 'static {
     /// Whether [`run`](Self::run) is also called during the VM's final wait.
     const SHOULD_RUN_DURING_TEARDOWN: bool = false;
 
-    /// Pool thread, or the caller of `Job::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
+    /// Pool thread. See `SHOULD_RUN_DURING_TEARDOWN`.
     fn run(job: Running<Self>);
     /// Pool thread.
     fn resume(job: Running<Self>, with: Self::Resume);
@@ -409,20 +409,6 @@ impl<C: OwnedJob> Job<C> {
     /// JS thread: build the job, keep the loop alive for it, hand it to the pool.
     #[track_caller]
     pub fn schedule(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
-        // SAFETY: the pool owns the job now.
-        unsafe { WorkPool::schedule(Self::create(cx, off, js)) };
-    }
-
-    /// Like [`schedule`](Self::schedule), for a `run` that only starts asynchronous work.
-    #[cfg(windows)]
-    #[track_caller]
-    pub fn run_inline(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
-        Self::run_on_pool(Self::create(cx, off, js));
-    }
-
-    /// The task has to run exactly once.
-    #[track_caller]
-    fn create(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) -> *mut WorkPoolTask {
         let job = heap::into_raw(Box::new(Self {
             header: JobHeader {
                 // SAFETY: (this and the entry below) the erased dispatchers are
@@ -459,18 +445,18 @@ impl<C: OwnedJob> Job<C> {
             off,
             js,
         }));
-        // SAFETY: live until completed/released on this thread.
+        // SAFETY: live until completed/released on this thread; the pool owns it now.
         unsafe {
             if C::Shared::CANCELLABLE {
                 cx.vm().jobs.with_mut(|j| j.push(&raw mut (*job).header));
             }
-            &raw mut (*job).pooled.task
+            WorkPool::schedule(&raw mut (*job).pooled.task);
         }
     }
 
     fn run_on_pool(task: *mut WorkPoolTask) {
-        // SAFETY: the pool, through the `task.callback` slot wired in `create`,
-        // or `run_inline` passes exactly that field of a live job.
+        // SAFETY: only reachable through the `task.callback` slot wired in
+        // `schedule`; the pool calls back with exactly that field of a live job.
         let this: *mut Self = unsafe {
             let pooled = from_field_ptr!(Pooled<C::Shared, C::Resume>, task, task);
             from_field_ptr!(Self, pooled, pooled)

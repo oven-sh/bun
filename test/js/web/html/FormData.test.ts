@@ -377,6 +377,17 @@ describe("FormData", () => {
         expect(file.name).toBe("a.txt");
         expect(await file.text()).toBe("hello");
       });
+
+      it(`${C.name}: preserves a file's Content-Type after Content-Disposition`, async () => {
+        const body = mk(
+          'Content-Disposition: form-data; name="audio"; filename="blob"\r\n' +
+            "Content-Type: audio/webm",
+        );
+        const fd = await make(body).formData();
+        const file = fd.get("audio") as File;
+        expect(file).toBeInstanceOf(File);
+        expect(file.type).toBe("audio/webm");
+      });
     }
   });
 

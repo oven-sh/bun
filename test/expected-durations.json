@@ -3296,6 +3296,14 @@
     "default": 63000,
     "asan": 120000
   },
+  "aot/runner-suites/coverage-7.test.ts": {
+    "default": 63000,
+    "asan": 120000
+  },
+  "aot/runner-suites/coverage-8.test.ts": {
+    "default": 63000,
+    "asan": 120000
+  },
   "aot/runner-suites/expect.test.ts": {
     "default": 10000,
     "asan": 73100

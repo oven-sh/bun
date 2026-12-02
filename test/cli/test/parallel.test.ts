@@ -910,8 +910,7 @@ test.each([
   expect(exitCode).toBe(1);
 });
 
-// On Windows a write to fd 3 breaks libuv's IPC framing and the worker is killed.
-test.skipIf(isWindows)("--parallel --coverage drops the counts that a test makes up if they do not fit", async () => {
+test("--parallel --coverage drops the counts that a test makes up if they do not fit", async () => {
   using dir = tempDir("parallel-coverage-frames", {
     "a.test.js": `import {test} from "bun:test"; import {writeSync} from "fs";
       const u32 = value => Buffer.from(new Uint32Array([value]).buffer);
@@ -951,18 +950,17 @@ test.skipIf(isWindows)("--parallel --coverage drops the counts that a test makes
     `warn: Failed to parse "/too-many.js". It is not in the coverage report.`,
   ]);
   const lcov = await Bun.file(String(dir) + "/coverage/lcov.info").text();
-  expect(lcov.match(/[^/]+\.\w+$|^DA:.*$/gm)).toEqual(["fits.js", `DA:1,${2n ** 64n - 2n}`]);
+  expect(lcov.match(/[^/\\]+\.\w+$|^DA:.*$/gm)).toEqual(["fits.js", `DA:1,${2n ** 64n - 2n}`]);
   expect(exitCode).toBe(0);
 });
 
-test.skipIf(isWindows).each([
-  ["interrupted", false],
-  ["interrupted", true],
-  ["crashed", false],
-  ["crashed", true],
-  ["exited", false],
-  ["exited", true],
-])("--parallel --coverage reports on a run that was %s only if there are counts: %p", async (end, hasCounts) => {
+test.each(
+  // SIGTERM cannot be caught on Windows.
+  [...(isWindows ? [] : ["interrupted"]), "crashed", "exited"].flatMap(end => [
+    [end, false],
+    [end, true],
+  ]),
+)("--parallel --coverage reports on a run that was %s only if there are counts: %p", async (end, hasCounts) => {
   const last = `test("last", () => ${end === "exited" ? "process.exit(0)" : "new Promise(() => {})"}, 999999);`;
   using dir = tempDir("parallel-coverage-cut-short", {
     "a.test.js": `import {test} from "bun:test"; import {writeSync} from "fs"; import {crash_handler} from "bun:internal-for-testing";

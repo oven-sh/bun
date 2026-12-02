@@ -1,3 +1,3 @@
 import { holdSuites } from "../harness/runner-suites";
 
-holdSuites("test/cli/test/coverage.test.ts 4/6");
+holdSuites("test/cli/test/coverage.test.ts 4/8");

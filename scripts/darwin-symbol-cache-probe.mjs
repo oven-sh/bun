@@ -186,7 +186,8 @@ function symbolscacheAsThisUser(title) {
   sh("", `echo "== symbolscache status"; symbolscache status 2>&1 | head -40`, { timeout: 120_000 });
   sh(
     "",
-    `echo "== symbolscache list: $(symbolscache list 2>/dev/null | wc -l) lines; the first 12:"; symbolscache list 2>&1 | head -12 | cut -c1-240`,
+    `echo "== symbolscache list: $(symbolscache list 2>/dev/null | wc -l) lines; the first 12:"; symbolscache list 2>&1 | head -12 | cut -c1-240
+     echo "== the largest 12 of this user"; symbolscache list --sort size 2>&1 | tail -13 | cut -c1-240`,
     { timeout: 240_000 },
   );
 }
@@ -442,6 +443,14 @@ const environment = {
   NO_COLOR: "1",
 };
 let reportWait = 90;
+// The crash reporter can give a report another name after it is listed.
+const sizeOf = file => {
+  try {
+    return lstatSync(file).size;
+  } catch {
+    return "size not read: it has another name now";
+  }
+};
 const crash = (label, file, wait = reportWait) => {
   const had = new Set(reportsNow());
   const before = reading(`before: ${label}`);
@@ -471,7 +480,7 @@ const crash = (label, file, wait = reportWait) => {
   const after = reading(`after: ${label}`);
   console.log(
     `  => exit ${ran.status ?? ran.signal} after ${((exited - began) / 1000).toFixed(1)} s; ` +
-      `${report ? `${report} (${lstatSync(report).size} bytes) ${((seen - exited) / 1000).toFixed(0)} s after the exit` : `no report in ${wait} s`}; ` +
+      `${report ? `${report} (${sizeOf(report)} bytes) ${((seen - exited) / 1000).toFixed(0)} s after the exit` : `no report in ${wait} s`}; ` +
       `${between(before, after)}`,
   );
   return after;
@@ -490,6 +499,12 @@ try {
   const three = another();
   crash("1d: a copy with a third UUID", three);
   asRoot("After three executables");
+  sh(
+    "The entries of the executables, and the entries that list shows only when it is asked for the replaced ones",
+    `echo "== the largest 8 that root lists"; sudo symbolscache list --sort size 2>&1 | tail -9 | cut -c1-200
+     echo "== list --replaced, as root: $(sudo symbolscache list --replaced 2>/dev/null | wc -l) lines; the largest 8:"; sudo symbolscache list --replaced --sort size 2>&1 | tail -9 | cut -c1-200`,
+    { timeout: 240_000 },
+  );
   capacity("The capacity of the Data volume, after three executables");
   purgeableByService();
 
@@ -569,6 +584,17 @@ try {
   const afterRootDelete = reading("after: sudo symbolscache delete");
   console.log(`  => ${between(beforeRootDelete, afterRootDelete)}`);
   asRoot("After symbolscache delete as root");
+  const beforeCompact = reading("before: sudo symbolscache compact");
+  sh(
+    "",
+    `sudo symbolscache compact > ${work}/said.txt 2>&1; echo "sudo symbolscache compact: exit $?"; head -20 ${work}/said.txt`,
+    {
+      timeout: 240_000,
+    },
+  );
+  pause(5);
+  console.log(`  => ${between(beforeCompact, reading("after: sudo symbolscache compact"))}`);
+  asRoot("After symbolscache compact as root");
   const seven = another();
   crash("7a: a copy with a seventh UUID, after symbolscache delete", seven);
   asRoot("After that crash");
@@ -612,8 +638,18 @@ try {
     pause(5);
     const afterNightly = reading("after: the nightly, the daemon was not stopped");
     console.log(`  => ${between(beforeNightly, afterNightly)}`);
-    sh("", `sudo killall coresymbolicationd 2>&1; echo "killall: exit $?"; sleep 5`);
-    console.log(`  => ${between(beforeNightly, reading("after: the daemon ended, as the restart ends it"))}`);
+    sh(
+      "",
+      `echo "the daemon before: $(pgrep -x coresymbolicationd | tr '\n' ' ')"
+       sudo symbolscache shutdown > ${work}/said.txt 2>&1; echo "sudo symbolscache shutdown: exit $?"; head -5 ${work}/said.txt
+       sleep 5; echo "the daemon 5 s later: $(pgrep -x coresymbolicationd | tr '\n' ' ')"`,
+    );
+    console.log(`  => ${between(beforeNightly, reading("after: symbolscache shutdown"))}`);
+    sh(
+      "",
+      `sudo killall -9 coresymbolicationd 2>&1; echo "killall -9: exit $?"; sleep 5; echo "the daemon 5 s later: $(pgrep -x coresymbolicationd | tr '\n' ' ')"`,
+    );
+    console.log(`  => ${between(beforeNightly, reading("after: the daemon was killed, as the restart ends it"))}`);
     sh(
       "",
       `sudo launchctl bootout system/com.buildkite.cleanup; echo "bootout: exit $?"; sudo rm -f /Library/LaunchDaemons/com.buildkite.cleanup.plist /usr/local/bin/shutdown /usr/local/bin/reboot`,
@@ -638,7 +674,9 @@ try {
      echo "== disabled now"; launchctl print-disabled system 2>&1 | grep -i crash; launchctl print-disabled user/$uid 2>&1 | grep -i crash; launchctl print-disabled gui/$uid 2>&1 | grep -i crash; true`,
   );
   const eight = another();
+  sh("", `sysctl kern.coredump kern.corefile 2>&1; ls -la /cores 2>&1 | head; du -sk ${work} 2>&1`);
   crash("9a: a copy with an eighth UUID, the crash reporter is off", eight, 45);
+  sh("", `ls -la /cores 2>&1 | head; du -sk ${work} 2>&1; ls -la ${work} | head -30`);
   asRoot("After the crash with the crash reporter off");
 } catch (error) {
   console.log(`the experiment failed: ${error?.stack ?? error}`);

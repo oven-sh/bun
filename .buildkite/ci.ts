@@ -1999,7 +1999,7 @@ async function probePipeline() {
         "bare-26-6-1",
         ":darwin: aarch64 bare 26.6.1 - symbol cache probe",
         { arch: "aarch64", "distro-version": "26.6.1" },
-        4,
+        5,
         3,
       ),
       bare(
@@ -2007,13 +2007,6 @@ async function probePipeline() {
         ":darwin: x64 bare 15.7.9 - symbol cache probe",
         { arch: "x64", "distro-version": "15.7.9" },
         1,
-        0,
-      ),
-      bare(
-        "bare-x64-14",
-        ":darwin: x64 bare 14.8.9 - symbol cache probe",
-        { arch: "x64", "distro-version": "14.8.9" },
-        2,
         0,
       ),
     ],

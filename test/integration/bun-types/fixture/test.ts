@@ -526,7 +526,11 @@ expectType<Matchers<undefined>>(expect());
     [{ id: 1 }],
     [{ x: 2 }],
   ]);
-  expect({ match: "abc".match(/b/) }).toEqual({ match: ["b"] });
+  // A literal `["b"]` is already a `RegExpMatchArray`, which only requires `0`. A `string[]` is not.
+  const words: string[] = ["b"];
+  expect("abc".match(/b/)!).toEqual(words);
+  expect({ match: "abc".match(/b/) }).toEqual({ match: words });
+  expect(["abc".match(/b/)!]).toStrictEqual([words]);
   // @ts-expect-error - Property 'id' is missing
   expect({ rows: typed }).toEqual({ rows: [{ nope: 1 }] });
   // @ts-expect-error - Type 'string' is not assignable to type 'number'

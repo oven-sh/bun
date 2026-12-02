@@ -1947,27 +1947,75 @@ async function main() {
 
 // TEMPORARY, not for merge: this branch runs only a probe of the disks of the bare macOS arm64 agents, and no test.
 async function probePipeline() {
-  // `hosts` agents have these tags. A job that lands on a host that another job has measured waits for the others
-  // (scripts/darwin-disk-probe.mjs), so there are more jobs than hosts.
-  const probe = (key: string, label: string, distroVersion: string, hosts: number, parallelism: number) => ({
-    key: `disk-probe-${key}`,
+  // A bare agent. A job that lands on a host that another job has measured waits for the others
+  // (scripts/darwin-symbol-cache-probe.mjs), so a step with `hosts` has more jobs than hosts.
+  const bare = (
+    key: string,
+    label: string,
+    agents: Record<string, string>,
+    parallelism: number,
+    hosts: number,
+    env: Record<string, string> = {},
+  ) => ({
+    key: `symbol-probe-${key}`,
     label,
-    agents: { queue: "test-darwin", os: "darwin", arch: "aarch64", ephemeral: false, "distro-version": distroVersion },
+    agents: { queue: "test-darwin", os: "darwin", ephemeral: false, ...agents },
     parallelism,
+    priority: 1,
+    timeout_in_minutes: 60,
+    retry: { automatic: false },
+    env: { BUN_PROBE_GROUP: key, BUN_PROBE_HOSTS: String(hosts), BUN_PROBE_HOLD_MINUTES: "6", ...env },
+    command: "node scripts/darwin-symbol-cache-probe.mjs host",
+  });
+  // The guest of a tart agent: a copy of the image that the end of the job removes.
+  const guest = (release: number) => ({
+    key: `symbol-probe-guest-${release}`,
+    label: `:darwin: aarch64 tart ${release} - symbol cache probe in the guest`,
+    agents: { queue: "test-darwin", os: "darwin", arch: "aarch64", tart: "true", release: String(release) },
     priority: 1,
     timeout_in_minutes: 45,
     retry: { automatic: false },
-    env: {
-      DISK_PROBE_GROUP: key,
-      DISK_PROBE_HOSTS: String(hosts),
-      DISK_PROBE_HOLD_MINUTES: "8",
-    },
-    command: "node scripts/darwin-disk-probe.mjs",
+    // The profile build of main build 144684.
+    env: { BUN_PROBE_CRASH_BUILD: "01a22b48-18b8-4931-af59-d911a5558723" },
+    // A tart host runs a command in its guest only when the command names the runner.
+    command: "node scripts/darwin-symbol-cache-probe.mjs guest # runner.node.mjs",
   });
   const pipeline = {
     steps: [
-      probe("26-6-2", ":darwin: aarch64 bare 26.6.2 - disk probe", "26.6.2", 1, 1),
-      probe("26-6-1", ":darwin: aarch64 bare 26.6.1 - disk probe", "26.6.1", 3, 4),
+      guest(26),
+      guest(15),
+      // hardtack, with the hours of 2026-12-01 in which its volume got 24.5 GiB back.
+      bare(
+        "bare-26-6-2",
+        ":darwin: aarch64 bare 26.6.2 - symbol cache probe",
+        { arch: "aarch64", "distro-version": "26.6.2" },
+        1,
+        0,
+        {
+          BUN_PROBE_LOG_WINDOWS: "1796163300-1796166900,1796157480-1796176020",
+        },
+      ),
+      bare(
+        "bare-26-6-1",
+        ":darwin: aarch64 bare 26.6.1 - symbol cache probe",
+        { arch: "aarch64", "distro-version": "26.6.1" },
+        4,
+        3,
+      ),
+      bare(
+        "bare-x64-15",
+        ":darwin: x64 bare 15.7.9 - symbol cache probe",
+        { arch: "x64", "distro-version": "15.7.9" },
+        1,
+        0,
+      ),
+      bare(
+        "bare-x64-14",
+        ":darwin: x64 bare 14.8.9 - symbol cache probe",
+        { arch: "x64", "distro-version": "14.8.9" },
+        2,
+        0,
+      ),
     ],
   };
   const contentPath = join(process.cwd(), ".buildkite", "ci.json");

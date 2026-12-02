@@ -485,7 +485,7 @@ describe("ModuleGraph matrix: hot code across instances", () => {
     }
   }
   // Once a second instance exists, the optimized code the instances share is instance-generic: creating
-  // and running further instances recompiles it once at most (no per-instance OSR-exit/jettison cycle) and each
+  // and running further instances must not recompile it (no per-instance OSR-exit/jettison cycle) and each
   // instance still reads its own bindings.
   for (const order of ["heatFirstInstanceThenAdd", "heatEachInstance"] as const) {
     test(`shared optimized code is stable across instances × ${order}`, async () => {
@@ -502,6 +502,8 @@ describe("ModuleGraph matrix: hot code across instances", () => {
         mods[i].viaNamespace(HOT);
       }
       const compiles = () => ["d0", "d2", "viaNamespace"].map(name => numberOfDFGCompiles(mods[0][name]));
+      // The loop of d2 is in a closure: only calls make d2 itself hot.
+      for (let i = 0; i < 5000; i++) mods[i % 2].d2(1);
       // What the second instance invalidated is compiled again after a back-off, and on another thread.
       let compilesAfterTwo = compiles();
       for (let round = 0, steady = 0; steady < whos.length - 2 && round < 30; round++) {
@@ -517,10 +519,9 @@ describe("ModuleGraph matrix: hot code across instances", () => {
         const n = order === "heatEachInstance" ? HOT : 1000;
         reads.push([mods[i].d0(n), mods[i].d2(n), mods[i].viaNamespace(n), mods[i].setThenRead(i, 10)]);
       }
-      const recompiles = Math.max(...compiles().map((count, i) => count - compilesAfterTwo[i]));
-      expect(recompiles).toBeLessThanOrEqual(1);
-      expect({ reads, firstTwo: [mods[0].d0(3), mods[1].d0(3)] }).toEqual({
+      expect({ reads, compilesAfterEight: compiles(), firstTwo: [mods[0].d0(3), mods[1].d0(3)] }).toEqual({
         reads: whos.slice(2).map((w, k) => [`${w}:0|K:${w}`, `${w}:0|K:${w}`, `${w}:0|K:${w}`, `${w}:${k + 2}|K:${w}`]),
+        compilesAfterEight: compilesAfterTwo,
         firstTwo: [`${whos[0]}:0|K:${whos[0]}`, `${whos[1]}:0|K:${whos[1]}`],
       });
       for (const g of graphs) g.dispose();

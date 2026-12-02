@@ -1415,7 +1415,10 @@ test.concurrent.skipIf(!isLinux)("a file that gets shorter while it is read fail
     return 0;
   }
   // No turn of the event loop: the other tests could take as long as the pack.
-  while (bytesRead() === 0 && readdirSync(`/proc/${proc.pid}/fd`).length > 0);
+  const deadline = performance.now() + 30_000;
+  while (bytesRead() === 0 && readdirSync(`/proc/${proc.pid}/fd`).length > 0) {
+    if (performance.now() > deadline) throw new Error("bundle.js was not read");
+  }
   truncateSync(bundle, 1024);
 
   const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

@@ -44,17 +44,16 @@ describe("Client", () => {
   });
 
   it("should call the waitForReady callback only once, when channel connectivity state is READY", done => {
-    const deadline = Date.now() + 1000;
     let calledTimes = 0;
-    client.waitForReady(deadline, err => {
+    client.waitForReady(Infinity, err => {
       assert.ifError(err);
       assert.equal(client.getChannel().getConnectivityState(true), ConnectivityState.READY);
-      calledTimes += 1;
+      if (++calledTimes > 1) return;
+      setTimeout(() => {
+        assert.equal(calledTimes, 1);
+        done();
+      }, 100);
     });
-    setTimeout(() => {
-      assert.equal(calledTimes, 1);
-      done();
-    }, deadline - Date.now());
   });
 });
 

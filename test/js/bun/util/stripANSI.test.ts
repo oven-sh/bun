@@ -521,14 +521,15 @@ describe("Bun.stripANSI", () => {
     test("large no-ANSI string returns the same object", () => {
       const input = Buffer.alloc(16 * 1024, "a").toString();
       Bun.stripANSI(input);
-      heapStats();
-      Bun.gc(true);
+      const strings = () => (Bun.gc(true), heapStats().objectTypeCounts.string);
+      // About a thousand strings of the other tests only go with the second collection.
+      strings();
 
-      const before = heapStats().objectTypeCounts.string;
-      const result = Bun.stripANSI(input);
-      const after = heapStats().objectTypeCounts.string;
-      expect(result).toBe(input);
-      expect(after).toBeLessThanOrEqual(before); // no copy made; a collection can lower it
+      const before = strings();
+      const results = Array.from({ length: 1000 }, () => Bun.stripANSI(input));
+      const after = strings();
+      expect(new Set(results)).toEqual(new Set([input]));
+      expect(Math.abs(after - before)).toBeLessThan(100); // copies would add 1000
     });
 
     // A standalone C1 ST (0x9C) stops the escape scan but introduces

@@ -686,7 +686,8 @@ describe("udpSocket()", () => {
         // kernel recv queue before the event loop polls, so recvmmsg yields a
         // multi-packet batch and on_data iterates more than once.
         client.sendMany(payload);
-        while (trace.length === 0) await new Promise(r => setImmediate(r));
+        const deadline = performance.now() + 3000;
+        while (trace.length === 0 && performance.now() < deadline) await new Promise(r => setImmediate(r));
         // Let the event loop drain any additional recvmmsg rounds.
         for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r));
         client.close();

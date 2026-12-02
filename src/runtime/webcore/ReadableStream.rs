@@ -825,7 +825,6 @@ pub struct NewSource<C: SourceContext> {
     pub cancelled: Cell<bool>,
     /// One ref is the JS wrapper's. The rest: a `FileReader` mid-read, a `ByteStream`'s producer, scoped `RefPtr`s.
     pub ref_count: Cell<u32>,
-    pub pending_err: Option<syscall::Error>,
     /// Upstream producer to notify on cancel/drain/consumer-attach. Replaces
     /// the per-signal fn-ptr + ctx-ptr pairs with one typed handle.
     pub producer: Cell<streams::SourceHandle>,
@@ -881,7 +880,6 @@ impl<C: SourceContext + Default> Default for NewSource<C> {
             context: C::default(),
             cancelled: Cell::new(false),
             ref_count: Cell::new(1),
-            pending_err: None,
             producer: Cell::new(streams::SourceHandle::None),
             global_this: Cell::new(None),
             this_jsvalue: JsCell::new(jsc::JsRef::empty()),

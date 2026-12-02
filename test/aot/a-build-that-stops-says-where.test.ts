@@ -93,7 +93,8 @@ describe("compile/aot/a build that stops says where", () => {
     "a build that takes long, ended by %s, says what it is still compiling",
     async signal => {
       expect(await endWhileItCompiles(signal)).toEqual({
-        stderr: expect.stringMatching(/^Still compiling .+ in (walk|sweep|emit|allocate|encode)\.$/m),
+        // It can begin in the middle of a line that a thread of the engine is writing.
+        stderr: expect.stringMatching(/Still compiling .+ in (walk|sweep|emit|allocate|encode)\.$/m),
         signal,
       });
     },

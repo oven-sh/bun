@@ -1633,7 +1633,7 @@ impl Run<'_> {
         }
 
         // These create undefined references to externally-defined C symbols
-        // (uv_* stubs, v8:: shims) so the linker pulls those archive
+        // (uv_* polyfills, v8:: shims) so the linker pulls those archive
         // members from libbun.a in CI's split link-only mode and keeps them
         // through `--gc-sections`. Without them, dlopen'd NAPI modules see
         // `undefined symbol: uv_*` instead of the friendly crash message.
@@ -1644,7 +1644,6 @@ impl Run<'_> {
             ReturnDefault,
             crate::napi::fix_dead_code_elimination
         );
-        bun_crash_handler::fix_dead_code_elimination();
         vm.global_exit();
     }
 }

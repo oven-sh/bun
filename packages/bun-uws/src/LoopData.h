@@ -19,17 +19,13 @@
 #define UWS_LOOPDATA_H
 
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
-#include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <thread>
-#include <vector>
 
 #include <wtf/Assertions.h>
 
-#include "MoveOnlyFunction.h"
 // clang-format off
 
 /* src/uws_sys/WebSocket.rs */
@@ -46,10 +42,6 @@ struct Loop;
 struct alignas(16) LoopData {
     friend struct Loop;
 private:
-    std::mutex deferMutex;
-    int currentDeferQueue = 0;
-    std::vector<MoveOnlyFunction<void()>> deferQueues[2];
-
     /* Called with their key, before and after an iteration */
     std::map<const void *, void (*)(const void *)> tickHandlers;
 

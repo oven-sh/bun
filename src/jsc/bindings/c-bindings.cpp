@@ -21,7 +21,6 @@
 #include <pthread.h>
 #include <termios.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
 #if OS(DARWIN)
 #include <mach-o/loader.h>
 #endif

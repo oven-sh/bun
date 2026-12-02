@@ -354,8 +354,7 @@ pub mod fault_inject {
     }
 }
 pub use socket::{
-    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS, Transport,
-    TransportHandle,
+    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, Transport, TransportHandle,
 };
 
 // ───────────────────────────── re-exports ────────────────────────────────────

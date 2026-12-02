@@ -113,7 +113,7 @@ impl Lazy {
                         break 'brk sys::File::from_fd(*pl_fd);
                     }
                 } else {
-                    let duped = sys::dup_with_flags(*pl_fd, 0);
+                    let duped = sys::dup(*pl_fd);
 
                     let fd: Fd = match duped {
                         Ok(fd) => fd,

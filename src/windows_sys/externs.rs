@@ -23,14 +23,12 @@ pub type UINT = c_uint;
 pub type ULONG = c_ulong;
 pub type LARGE_INTEGER = i64;
 pub type WCHAR = u16;
-pub type CHAR = c_char;
 /// A `safe fn` may take one if a bad value fails the call, and the call neither closes nor keeps it.
 pub type HANDLE = *mut c_void;
 pub type HMODULE = *mut c_void;
 pub type HRESULT = c_long;
 pub type LPVOID = *mut c_void;
 pub type LPCVOID = *const c_void;
-pub type LPSTR = *mut CHAR;
 pub type LPWSTR = *mut WCHAR;
 pub type LPCWSTR = *const WCHAR;
 pub type PWSTR = *mut WCHAR;
@@ -136,24 +134,6 @@ pub struct BY_HANDLE_FILE_INFORMATION {
     pub nFileIndexLow: DWORD,
 }
 
-/// `WIN32_FILE_ATTRIBUTE_DATA` — out-param of `GetFileAttributesExW` (fileapi.h).
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct WIN32_FILE_ATTRIBUTE_DATA {
-    pub dwFileAttributes: DWORD,
-    pub ftCreationTime: FILETIME,
-    pub ftLastAccessTime: FILETIME,
-    pub ftLastWriteTime: FILETIME,
-    pub nFileSizeHigh: DWORD,
-    pub nFileSizeLow: DWORD,
-}
-
-/// `GET_FILEEX_INFO_LEVELS` — enum(u32) selecting `GetFileAttributesExW` payload.
-pub(crate) type GET_FILEEX_INFO_LEVELS = u32;
-
-/// `FILE_INFO_BY_HANDLE_CLASS` (`winbase.h`), as a bare `u32`.
-pub type FILE_INFO_BY_HANDLE_CLASS = u32;
-
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct UNICODE_STRING {
@@ -209,7 +189,6 @@ pub struct IO_STATUS_BLOCK {
 pub const PATH_MAX_WIDE: usize = 32767;
 
 // `SetFilePointer` move methods.
-pub const FILE_BEGIN: DWORD = 0;
 pub const FILE_END: DWORD = 2;
 
 // `DuplicateHandle` options.
@@ -225,7 +204,6 @@ pub const FILE_ATTRIBUTE_READONLY: DWORD = 0x0000_0001;
 pub const FILE_ATTRIBUTE_HIDDEN: DWORD = 0x0000_0002;
 pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x0000_0010;
 pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
-pub const FILE_ATTRIBUTE_TEMPORARY: DWORD = 0x0000_0100;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
 
 // `NtCreateFile` CreateDisposition (`ntifs.h`).
@@ -821,7 +799,6 @@ pub mod ntdll {
             Length: ULONG,
             FsInformationClass: FS_INFORMATION_CLASS,
         ) -> NTSTATUS;
-        pub fn NtClose(Handle: HANDLE) -> NTSTATUS;
         pub fn RtlDosPathNameToRelativeNtPathName_U_WithStatus(
             DosFileName: LPCWSTR,
             NtFileName: *mut UNICODE_STRING,
@@ -894,14 +871,7 @@ pub mod ntdll {
             Key: *const ULONG,
         ) -> NTSTATUS;
     }
-    pub use super::RtlNtStatusToDosError;
 }
-pub use ntdll::NtClose;
-
-/// `user32` namespace (subset placeholder; fill in as needed).
-pub mod user32 {}
-/// `advapi32` namespace (subset placeholder; fill in as needed).
-pub mod advapi32 {}
 
 // ──────────────────────────────────────────────────────────────────────────
 // kernel32 namespace (subset).
@@ -1068,9 +1038,8 @@ pub mod kernel32 {
         GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, SetConsoleCP, SetConsoleMode,
         SetConsoleOutputCP,
     };
-    pub use super::{GetSystemInfo, SYSTEM_INFO, SetFilePointerEx};
 }
-pub use kernel32::{GetCurrentProcess, GetExitCodeProcess, GetLastError};
+pub use kernel32::GetCurrentProcess;
 
 pub const INFINITE: DWORD = 0xFFFF_FFFF;
 pub const WAIT_OBJECT_0: DWORD = 0;
@@ -1655,8 +1624,6 @@ unsafe extern "C" {
 // NOTE: These are the SINGLE canonical definitions. bun_sys::windows and
 // bun_core re-export these types directly; do NOT re-declare them downstream.
 
-/// `JOBOBJECTINFOCLASS::JobObjectAssociateCompletionPortInformation` (`winnt.h`).
-pub const JobObjectAssociateCompletionPortInformation: DWORD = 7;
 /// `JOBOBJECTINFOCLASS::JobObjectExtendedLimitInformation` (`winnt.h`).
 pub const JobObjectExtendedLimitInformation: DWORD = 9;
 
@@ -1680,14 +1647,6 @@ pub struct PROCESS_BASIC_INFORMATION {
 }
 /// `PROCESSINFOCLASS::ProcessBasicInformation` (`winternl.h`).
 pub const ProcessBasicInformation: ULONG = 0;
-
-/// `JOBOBJECT_ASSOCIATE_COMPLETION_PORT` (`winnt.h`).
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-    pub CompletionKey: LPVOID, // PVOID
-    pub CompletionPort: HANDLE,
-}
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1810,8 +1769,6 @@ pub struct RTL_USER_PROCESS_PARAMETERS {
     pub CommandLine: UNICODE_STRING,
     // (fields beyond CommandLine are not read by Bun)
 }
-/// CamelCase alias (`bun_core` callers).
-pub type ProcessParameters = RTL_USER_PROCESS_PARAMETERS;
 // `RTL_USER_PROCESS_PARAMETERS` places `StandardInput` at 0x20,
 // `CurrentDirectory.Handle` at 0x48, and `ImagePathName` at 0x60 on x64.
 #[cfg(target_pointer_width = "64")]
@@ -1937,8 +1894,6 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
-    pub fn SetStdHandle(nStdHandle: u32, hHandle: *mut c_void) -> u32;
-
     /// No preconditions.
     pub safe fn GetConsoleOutputCP() -> u32;
 
@@ -2016,12 +1971,6 @@ unsafe extern "system" {
         Context: LPVOID,
         dwMilliseconds: ULONG,
         dwFlags: ULONG,
-    ) -> BOOL;
-
-    pub fn GetFileAttributesExW(
-        lpFileName: LPCWSTR,
-        fInfoLevelId: GET_FILEEX_INFO_LEVELS,
-        lpFileInformation: LPVOID,
     ) -> BOOL;
 }
 

@@ -206,10 +206,6 @@ int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengt
 /* Creates a (heavy-weight) UDP socket with a user space ring buffer. Again, this one is heavy weight and
  * shoud be reused. One entire QUIC server can be implemented using only one single UDP socket so weight
  * is not a concern as is the case for TCP sockets which are 1-to-1 with TCP connections. */
-//struct us_udp_socket_t *us_create_udp_socket(us_loop_r loop, void (*read_cb)(struct us_udp_socket_t *), unsigned short port);
-
-//struct us_udp_socket_t *us_create_udp_socket(us_loop_r loop, void (*data_cb)(struct us_udp_socket_t *, struct us_udp_packet_buffer_t *, int), void (*drain_cb)(struct us_udp_socket_t *), char *host, unsigned short port);
-
 struct us_udp_socket_t *us_create_udp_socket(us_loop_r loop, void (*data_cb)(struct us_udp_socket_t *, void *, int), void (*drain_cb)(struct us_udp_socket_t *), void (*close_cb)(struct us_udp_socket_t *), void (*recv_error_cb)(struct us_udp_socket_t *, int, int), const char *host, unsigned short port, int flags, int *err, void *user);
 
 
@@ -570,8 +566,7 @@ void *us_socket_session_sink(us_socket_r s);
 /* Public interfaces for loops */
 
 /* Returns a new event loop with user data extension */
-struct us_loop_t *us_create_loop(void (*wakeup_cb)(us_loop_r loop),
-    void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
+struct us_loop_t *us_create_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
 
 /* Frees the loop immediately */
 void us_loop_free(us_loop_r loop) nonnull_fn_decl;
@@ -579,14 +574,13 @@ void us_loop_free(us_loop_r loop) nonnull_fn_decl;
 /* Returns the loop user data extension */
 void *us_loop_ext(us_loop_r loop) nonnull_fn_decl;
 
-/* Signals the loop from any thread to wake up and execute its wakeup handler from the loop's own running thread.
+/* Signals the loop from any thread to wake up.
  * This is the only fully thread-safe function and serves as the basis for thread safety */
 void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
 
 /* Public interfaces for polls */
 
-/* A fallthrough poll does not keep the loop running, it falls through */
-struct us_poll_t *us_create_poll(us_loop_r loop, int fallthrough, unsigned int ext_size);
+struct us_poll_t *us_create_poll(us_loop_r loop, unsigned int ext_size);
 
 /* After stopping a poll you must manually free the memory */
 void us_poll_free(us_poll_r p, struct us_loop_t *loop);
@@ -594,9 +588,7 @@ void us_poll_free(us_poll_r p, struct us_loop_t *loop);
 /* Associate this poll with a socket descriptor and poll type */
 void us_poll_init(us_poll_r p, LIBUS_SOCKET_DESCRIPTOR fd, int poll_type);
 
-/* Start, change and stop polling for events */
-void us_poll_start(us_poll_r p, us_loop_r loop, int events) nonnull_fn_decl;
-/* Returns 0 if successful */
+/* Start, change and stop polling for events. Returns 0 if successful */
 int us_poll_start_rc(us_poll_r p, us_loop_r loop, int events) nonnull_fn_decl;
 /* Returns 0 unless the fd had to be registered anew (a poll parked by the
  * dispatcher while paused) and that registration failed; errno is set then. */
@@ -761,15 +753,13 @@ void us_socket_read_now(us_socket_r s);
 }
 #endif
 
-/* Decide what eventing system to use by default */
-#if !defined(LIBUS_USE_EPOLL) && !defined(LIBUS_USE_IOCP) && !defined(LIBUS_USE_GCD) && !defined(LIBUS_USE_KQUEUE) && !defined(LIBUS_USE_ASIO)
+/* Decide what eventing system to use */
 #if defined(_WIN32)
 #define LIBUS_USE_IOCP
 #elif defined(__APPLE__) || defined(__FreeBSD__)
 #define LIBUS_USE_KQUEUE
 #else
 #define LIBUS_USE_EPOLL
-#endif
 #endif
 
 #endif // LIBUSOCKETS_H

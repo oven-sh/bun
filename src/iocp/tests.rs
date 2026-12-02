@@ -63,8 +63,14 @@ fn run_until(port: &Port, is_done: impl Fn() -> bool) {
     }
 }
 
-const FILE_CONSTRUCTORS: [fn(&Rc<Port>, Arc<Handle>) -> OverlappedFile; 2] =
-    [OverlappedFile::new_exclusive, OverlappedFile::new_shared];
+fn file_constructors() -> Vec<fn(&Rc<Port>, Arc<Handle>) -> OverlappedFile> {
+    let mut constructors: Vec<fn(&_, _) -> _> =
+        vec![OverlappedFile::new_exclusive, OverlappedFile::new_shared];
+    if has_wait_packets() {
+        constructors.push(OverlappedFile::new_serial);
+    }
+    constructors
+}
 
 fn create_pipe(
     port: &Rc<Port>,
@@ -122,7 +128,7 @@ fn wakes_are_coalesced() {
 #[test]
 fn pipe_reads_and_writes_complete() {
     let port = Port::new().unwrap();
-    for new_file in FILE_CONSTRUCTORS {
+    for new_file in file_constructors() {
         let (file, peer) = create_pipe(&port, new_file);
         for is_data_first in [true, false] {
             let read_result = Rc::default();
@@ -167,7 +173,7 @@ fn pipe_reads_and_writes_complete() {
 #[test]
 fn pipe_flush_completes_once_peer_has_read() {
     let port = Port::new().unwrap();
-    for new_file in FILE_CONSTRUCTORS {
+    for new_file in file_constructors() {
         let (file, peer) = create_pipe(&port, new_file);
         let result = Rc::default();
         let write_and_flush = |bytes: &[u8]| {
@@ -218,7 +224,7 @@ fn sync_write_completes_in_port_order() {
 #[test]
 fn cancel_runs_callback_and_drop_does_not() {
     let port = Port::new().unwrap();
-    for new_file in FILE_CONSTRUCTORS {
+    for new_file in file_constructors() {
         let (file, peer) = create_pipe(&port, new_file);
         let result = Rc::default();
         let request = start_read(&file, &result);
@@ -239,7 +245,7 @@ fn cancel_runs_callback_and_drop_does_not() {
 #[test]
 fn try_take_completion_returns_completion_without_callback() {
     let port = Port::new().unwrap();
-    for new_file in FILE_CONSTRUCTORS {
+    for new_file in file_constructors() {
         let (file, peer) = create_pipe(&port, new_file);
         let result = Rc::default();
         port.waker().wake();
@@ -352,9 +358,9 @@ fn hangup_is_dispatched_after_buffered_data() {
     if !has_wait_packets() {
         return;
     }
-    for (new_file, is_endless) in FILE_CONSTRUCTORS
-        .map(|new_file| [(new_file, false), (new_file, true)])
-        .concat()
+    for (new_file, is_endless) in file_constructors()
+        .into_iter()
+        .flat_map(|new_file| [(new_file, false), (new_file, true)])
     {
         let port = Port::new().unwrap();
         let log = Rc::new(RefCell::new(String::new()));
@@ -765,9 +771,11 @@ fn shutdown_cancels_requests_and_polls() {
     let (socket, _peer) = create_socket_pair();
     let (registration, events) = register_socket(&port, &socket);
     registration.set_interest(Readiness::RECEIVE);
-    let pipes = FILE_CONSTRUCTORS.map(|new_file| create_pipe(&port, new_file));
+    let pipes = file_constructors().into_iter();
+    let pipes: Vec<_> = pipes.map(|new_file| create_pipe(&port, new_file)).collect();
     let result = Rc::default();
-    let _reads = pipes.each_ref().map(|(file, _)| start_read(file, &result));
+    let reads = pipes.iter().map(|(file, _)| start_read(file, &result));
+    let _reads: Vec<_> = reads.collect();
     run_iteration(&port, Duration::ZERO);
 
     port.shutdown();
@@ -1023,21 +1031,32 @@ fn request_is_cancelled_when_notifier_association_fails() {
         (Call::DuplicateHandle, WIN32_FAILURE)
     };
     let port = Port::new().unwrap();
-    let (file, peer) = create_pipe(&port, OverlappedFile::new_shared);
-    let read_result = Rc::default();
-    let _failure = fail(call, 1, result);
-    let read = start_read(&file, &read_result);
-    assert!(port.prepare() && read_result.borrow().is_none());
-    run_until(&port, || read_result.borrow().is_some());
-    assert_eq!(read_result.take().unwrap().status, NTSTATUS::CANCELLED);
-    read.cancel();
-    assert_pending_read_completes(&port, &file, &peer);
+    for &new_file in &file_constructors()[1..] {
+        let (file, peer) = create_pipe(&port, new_file);
+        let read_result = Rc::default();
+        let _failure = fail(call, 1, result);
+        let read = start_read(&file, &read_result);
+        assert!(port.prepare() && read_result.borrow().is_none());
+        run_until(&port, || read_result.borrow().is_some());
+        assert_eq!(read_result.take().unwrap().status, NTSTATUS::CANCELLED);
+        read.cancel();
+        assert_pending_read_completes(&port, &file, &peer);
+    }
+}
+
+#[test]
+fn serial_request_needs_wait_packets() {
+    let port = Port::new().unwrap();
+    let (file, _peer) = create_pipe(&port, OverlappedFile::new_serial);
+    let read = file.read(Vec::with_capacity(1), 1, |_| unreachable!());
+    let expected = (!has_wait_packets()).then_some(NTSTATUS::NOT_IMPLEMENTED);
+    assert_eq!(read.err().map(|completion| completion.status), expected);
 }
 
 #[test]
 fn try_take_completion_leaves_pending_read_in_flight() {
     let port = Port::new().unwrap();
-    for new_file in FILE_CONSTRUCTORS {
+    for new_file in file_constructors() {
         let (file, peer) = create_pipe(&port, new_file);
         let result = Rc::default();
         let _read = start_read(&file, &result)

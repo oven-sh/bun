@@ -31,7 +31,7 @@ pub struct InternalLoopData {
     sweep_tick: Cell<u32>,
     sweep_time_ms: Cell<u64>,
     accept_batches_ns: Cell<u64>,
-    pub(crate) wakeup_async: Cell<*mut us_internal_async>,
+    wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,
     quic_head: Cell<*mut c_void>,
     quic_walk_depth: Cell<c_int>,

@@ -97,7 +97,8 @@ FUZZ_HASH=all bun ../../scripts/fuzz-compression/mutate.ts plain-guard/deflate '
 - zlib: none, if it is built with `INFLATE_STRICT`, which refuses distances
   beyond the window in the header. Input left after an error is not compared.
 - Brotli: a call that fails may write a few bytes less, and report -10 for -9.
-  Input left after an error is not compared. -17 is as in 1.2.
+  Input left after an error is not compared. -17 is as in 1.2. There, 1.1 may
+  hang, which shows as a timeout in `ProcessCommands`.
 - zstd: refuses more (`may_slip_through` in `src/bin/unzstd.rs`). The error may
   differ if the output is too small as well. Both accept offsets beyond the
   window while the bytes are there, but not up to the same point.

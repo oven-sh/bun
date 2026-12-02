@@ -38,6 +38,7 @@ A file's record holds:
 - every question the file asked the module resolver, and its answer;
 - every module the file loaded, with a SHA-256 hash of its source;
 - what the file's own code read through `node:fs`, `Bun.file`, `Bun.Glob`, snapshots and `Bun.mmap`;
+- the native addons (`.node` files) the file loaded, and the libraries it opened with `dlopen()` of `bun:ffi`, each with a hash of its bytes;
 - the environment variables the file's own code read, each with a hash of its name and value, or as not set;
 - what each path the file wrote holds when the file ends;
 - the file's pass, fail, skip and todo counts.
@@ -53,12 +54,21 @@ Bun runs a file, and records it again, when any of these is true:
 - A question it asked the resolver now gets another answer.
 - An environment variable it read has another value, or is now set or unset.
 - A path it wrote no longer holds what it left there.
-- It did something a record cannot replay. Examples are starting a process, calling `Bun.which`, loading a native addon, using `bun:ffi`, starting a `Worker`, opening a SQLite database, and using a macro or `import.meta.glob`.
+- It did something a record cannot replay. Examples are starting a process, calling `Bun.which`, compiling C with `cc()` of `bun:ffi`, starting a `Worker`, opening a SQLite database, and using a macro or `import.meta.glob`.
 - A write it started was still under way when it ended.
 - A path it read changed while it ran, for example from a file in another `--parallel` worker.
 - A plugin answered one of its resolutions or served one of its sources.
 
 A run that collects coverage or uses `--aot` neither records nor reuses.
+
+## Native addons and `bun:ffi` libraries
+
+A file that loads a native addon with `require()` or `process.dlopen()`, or opens a library with `dlopen()` of `bun:ffi`, is reused until the addon or the library has other bytes. `--reuse=explain` names it: `reuse: hash.test.ts runs: changed build/Release/hash.node`.
+
+- This holds for a path that names the file, absolute or relative, in or outside `node_modules`.
+- A name without a directory, such as `dlopen("libcrypto.so.3", ...)`, is found by the system's loader in directories Bun does not know. A file that opens one always runs. So does a file that names a path where no file is.
+- Bun does not see what the native code does: the files and environment variables it reads, and the other libraries it loads. If one of them changes what your tests do, name it in `BUN_TEST_INPUT_RECORD_SALT` or `BUN_TEST_INPUT_RECORD_ENV`.
+- A file that calls `cc()` of `bun:ffi` always runs, because the compiler reads headers and libraries that Bun does not see.
 
 ## Environment variables a test reads
 
@@ -107,5 +117,6 @@ These variables work with or without `--reuse`. `BUN_TEST_INPUT_RECORD_DIR` and 
 - Bun sees a change to a path that a file read through the path's size and modification time while the file runs. Two writes of the same size within one timestamp tick can go unseen.
 - A file that reads a variable which differs on every run, such as a port that a setup script picks, runs every time. So does a file that lists the variables when one of them differs on every run, as the run id of a CI job does.
 - Bun does not record the environment variables that only its native code reads. See [Environment variables a test reads](#environment-variables-a-test-reads).
+- Bun does not record what a native addon or a `bun:ffi` library reads or loads. See [Native addons and `bun:ffi` libraries](#native-addons-and-bunffi-libraries).
 - After a file starts a `Worker` with `worker_threads.SHARE_ENV`, that file and the files that run after it in the same process are not reused.
 - A file keeps its last four distinct records.

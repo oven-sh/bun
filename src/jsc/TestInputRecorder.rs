@@ -602,6 +602,43 @@ fn own_read_with_slow(vm: &VirtualMachine, look: Look, path: &[u8], extra: &[u8]
     }
 }
 
+/// The current file has the system's loader open the library at `path`: a native addon, or
+/// `dlopen()` of `bun:ffi`. Called before the loader is asked. The library's bytes are an input
+/// like those of a file the code read, so the record holds until they change. Where the loader
+/// decides which file it opens, no record can name it, and the file gets `mark` instead: a name
+/// without a separator, which the loader searches for in its own directories, and a path where
+/// nothing is, for which macOS goes on to look for the name in its fallback directories. What the
+/// library reads or loads in turn is not seen.
+#[inline(always)]
+pub fn own_load(vm: &VirtualMachine, path: &[u8], mark: &[u8]) {
+    if enabled() {
+        own_load_slow(vm, path, mark);
+    }
+}
+
+#[cold]
+fn own_load_slow(vm: &VirtualMachine, path: &[u8], mark: &[u8]) {
+    let named = path.iter().any(|&c| bun_paths::is_sep(c));
+    if named && bun_sys::exists(&joined_now(path)) {
+        own_read_with_slow(vm, Look::Content, path, b"");
+    } else {
+        mark_slow(vm, mark);
+    }
+}
+
+/// [`own_load`] from C++; `mark` is a string literal.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Bun__TestInputRecorder__ownLoad(
+    vm: &VirtualMachine,
+    path: *const u8,
+    len: usize,
+    mark: *const c_char,
+) {
+    // SAFETY: the caller passes `len` bytes that live across the call, and a NUL-terminated literal.
+    let (path, mark) = unsafe { (core::slice::from_raw_parts(path, len), CStr::from_ptr(mark)) };
+    own_load(vm, path, mark.to_bytes());
+}
+
 /// Whether `process.env` of this VM is to report what is read of it. A `Worker`'s VM has no recorder.
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__TestInputRecorder__recordsEnv(vm: &VirtualMachine) -> bool {

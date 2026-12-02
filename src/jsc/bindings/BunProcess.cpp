@@ -624,9 +624,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         globalObject->napiModuleRegisterCallCount = outerRegisterCallCount;
     });
 
-    // Marked only when it loads: a refusal above depends on nothing but the file name and the run's settings.
+    // Only when it loads: a refusal above depends on nothing but the file name and the run's settings.
     if (Bun::TestInputRecorder::enabled()) [[unlikely]]
-        Bun__TestInputRecorder__mark(globalObject->bunVM(), "native-addon");
+        Bun__TestInputRecorder__ownLoad(globalObject->bunVM(), utf8.legacyCStringPointer(), utf8.length(), "native-addon");
     Bun__process_dlopen_count++;
 
 #if OS(WINDOWS)

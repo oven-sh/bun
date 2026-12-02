@@ -168,7 +168,12 @@ impl Watcher {
         if !self.running.load() {
             return;
         }
-        let events = &thread.watch_events[..event_count];
+        let events = &mut thread.watch_events[..event_count];
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let events = platform::keep_changes(&mut state.watchlist, events);
+        if events.is_empty() {
+            return;
+        }
         WatcherTrace::write_events(&state.watchlist, events, changed_files);
         thread.ctx.on_file_update(
             events,
@@ -272,7 +277,7 @@ impl Watcher {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     fn add_file_descriptor_to_kqueue_without_checks(&self, file: &File, watchlist_id: usize) {
         use libc::{EV_ADD, EV_CLEAR, EV_ENABLE, EVFILT_VNODE, kevent as KEvent};
-        use libc::{NOTE_DELETE, NOTE_RENAME, NOTE_WRITE};
+        use libc::{NOTE_ATTRIB, NOTE_DELETE, NOTE_RENAME, NOTE_WRITE};
 
         // https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kqueue.2.html
         let mut event: KEvent = bun_core::ffi::zeroed();
@@ -281,7 +286,7 @@ impl Watcher {
         // we want to know about the vnode
         event.filter = EVFILT_VNODE as _;
 
-        event.fflags = (NOTE_WRITE | NOTE_RENAME | NOTE_DELETE) as _;
+        event.fflags = (NOTE_WRITE | NOTE_RENAME | NOTE_DELETE | NOTE_ATTRIB) as _;
 
         // id
         event.ident = usize::try_from(file.fd().native()).expect("int cast");
@@ -295,6 +300,31 @@ impl Watcher {
         // our while(true) loop above receives notification of changes to any of the events created here.
         // SAFETY: only `watch_loop_cycle` waits on this kqueue, and it reads `udata` as an index.
         let _ = unsafe { bun_sys::kevent(self.platform.fd.fd(), &[event], &mut [], None) };
+    }
+
+    /// Returns the file that is at `file_path`, and its size. There are no events for one that was
+    /// replaced before its registration.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn add_file_to_kqueue(
+        &self,
+        mut file: CloseOnDrop,
+        file_path: &[u8],
+        watchlist_id: usize,
+    ) -> sys::Result<(CloseOnDrop, usize)> {
+        let path = bun_paths::Path::from(file_path);
+        // Some file systems have no stable inode numbers.
+        let mut attempts_left = 4;
+        loop {
+            self.add_file_descriptor_to_kqueue_without_checks(&file, watchlist_id);
+            let (watched, at_path) = (file.stat()?, sys::stat(&path)?);
+            attempts_left -= 1;
+            if (watched.st_dev, watched.st_ino) == (at_path.st_dev, at_path.st_ino)
+                || attempts_left == 0
+            {
+                return Ok((file, watched.st_size as usize));
+            }
+            file = File::open(&path, WATCH_OPEN_FLAGS, 0)?.into();
+        }
     }
 
     fn append_file_assume_capacity<'a>(
@@ -320,9 +350,13 @@ impl Watcher {
         }
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        if let Some(file) = &file {
-            self.add_file_descriptor_to_kqueue_without_checks(file, watchlist.len());
-        }
+        let (file, size) = match file {
+            Some(file) => {
+                let (file, size) = self.add_file_to_kqueue(file, file_path, watchlist.len())?;
+                (Some(file), size)
+            }
+            None => (None, 0),
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let eventlist_index = self
             .platform
@@ -334,6 +368,8 @@ impl Watcher {
             hash,
             parent_hash,
             kind: WatchItemKind::File,
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+            size,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             eventlist_index,
         });
@@ -388,6 +424,8 @@ impl Watcher {
             hash,
             parent_hash,
             kind: WatchItemKind::Directory,
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+            size: 0,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             eventlist_index,
         });
@@ -709,6 +747,9 @@ pub struct WatchItem {
     pub file: Option<CloseOnDrop>,
     pub parent_hash: u32,
     pub kind: WatchItemKind,
+    /// Of a file, at its last event.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub size: usize,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub eventlist_index: platform::EventListIndex,
 }

@@ -1984,6 +1984,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     parse_options.apply_aot_package_config(&own);
                 }
 
+                // Before the read, or a save between the two is lost.
+                if !disable_transpilying && virtual_source.is_none() && !is_node_override {
+                    auto_watch_file(jsc_vm, path.text);
+                }
+
                 // Both the file-only and transpiled arms hit the same
                 // `parse_maybe_return_file_only_allow_shared_buffer` body, so
                 // dispatch at runtime via the const-generic bool.
@@ -2648,7 +2653,7 @@ fn maybe_watch_file(
     let Some(watcher) = jsc_vm.bun_watcher.get() else {
         return;
     };
-    if input_file.is_none() {
+    if input_file.is_none() || !bun_core::feature_flags::ATOMIC_FILE_WATCHER {
         return;
     }
     if is_node_override
@@ -2660,7 +2665,7 @@ fn maybe_watch_file(
     let _ = watcher.add_file(input_file.take(), path.text, hash);
 }
 
-/// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
+/// Like `maybe_watch_file`, for a file that is not open.
 fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
     let Some(watcher) = jsc_vm.bun_watcher.get() else {
         return;
@@ -2669,18 +2674,7 @@ fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
     {
         return;
     }
-    // kqueue watchers need a file descriptor to receive event notifications on it; inotify/win32 watch by path.
-    let file = if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
-        let path = bun_paths::Path::from(path_text);
-        match bun_sys::File::open(&path, bun_watcher::WATCH_OPEN_FLAGS, 0) {
-            Ok(file) => Some(file),
-            Err(_) => return,
-        }
-    } else {
-        None
-    };
-    let hash = bun_watcher::Watcher::get_hash(path_text);
-    let _ = watcher.add_file(file, path_text, hash);
+    let _ = watcher.add_file_by_path_slow(path_text);
 }
 
 struct CssModuleHost<'a>(&'a VirtualMachine);

@@ -1,4 +1,4 @@
-import { spawn } from "bun";
+import { spawn, spawnSync } from "bun";
 import { dlopen } from "bun:ffi";
 import { beforeEach, expect, it } from "bun:test";
 import {
@@ -9,6 +9,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from "fs";
@@ -425,7 +426,7 @@ it(
       }
 
       var str = "";
-      for await (const line of runner.stdout) {
+      output: for await (const line of runner.stdout) {
         str += new TextDecoder().decode(line);
         var any = false;
         if (!/\[#!root\].*[0-9]\n/g.test(str)) continue;
@@ -438,7 +439,7 @@ it(
           if (reloadCounter === 3) {
             runner.unref();
             runner.kill();
-            break;
+            break output;
           }
 
           expect(line).toContain(`[#!root] Reloaded: ${reloadCounter}`);
@@ -455,6 +456,138 @@ it(
       // @ts-ignore
       runner?.kill?.(9);
     }
+  },
+  timeout,
+);
+
+it.skipIf(isWindows).each([
+  [
+    "all of its events come at once",
+    async (runner: Bun.Subprocess, root: string) => {
+      runner.kill("SIGSTOP");
+      // The wait that the watcher is in still takes one event.
+      writeFileSync(root + ".other", "");
+      const state = () =>
+        isLinux
+          ? readFileSync(`/proc/${runner.pid}/stat`, "utf8").split(") ")[1]
+          : spawnSync({ cmd: ["ps", "-o", "stat=", "-p", `${runner.pid}`] }).stdout.toString();
+      while (!state().startsWith("T")) await Bun.sleep(1);
+      writeFileSync(root + ".tmpfile", `console.log("second");`);
+      rmSync(root);
+      renameSync(root + ".tmpfile", root);
+      runner.kill("SIGCONT");
+    },
+  ],
+  [
+    "the directory changes while it is gone",
+    async (_: Bun.Subprocess, root: string, seen: (text: string) => Promise<void>) => {
+      rmSync(root);
+      await seen('"delete"');
+      writeFileSync(root + ".other", "");
+      await seen('"write"');
+      writeFileSync(root, `console.log("second");`);
+    },
+  ],
+])(
+  "should hot reload when the entry point is replaced and %s",
+  async (_, replace) => {
+    using dir = tempDir("hot-replaced", { "project/root.js": `console.log("first");`, "trace": "" });
+    const [root, trace] = [join(String(dir), "project", "root.js"), join(String(dir), "trace")];
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "root.js"],
+      env: { ...bunEnv, BUN_WATCHER_TRACE: trace },
+      cwd: join(String(dir), "project"),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    let read = 0;
+    async function seen(text: string) {
+      let events;
+      while (!(events = readFileSync(trace, "utf8")).includes(text, read)) await Bun.sleep(1);
+      read = events.length;
+    }
+
+    let stdout = "";
+    for await (const chunk of runner.stdout) {
+      stdout += Buffer.from(chunk);
+      if (stdout === "first\n") await replace(runner, root, seen);
+      else if (stdout.includes("second\n")) break;
+    }
+    expect(stdout).toStartWith("first\nsecond\n");
+  },
+  timeout,
+);
+
+it.each(["--hot", "--watch"])(
+  "%s sees a file that is cut short",
+  async flag => {
+    const second = `console.log("second");`;
+    using dir = tempDir("hot-truncated", {
+      "root.js": `${second}\nconsole.log("first"); setInterval(() => {}, 1e6);`,
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), flag, "--no-clear-screen", "root.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    let stdout = "";
+    for await (const chunk of runner.stdout) {
+      stdout += Buffer.from(chunk);
+      if (stdout === "second\nfirst\n") truncateSync(join(String(dir), "root.js"), second.length);
+      else if (stdout.includes("first\nsecond\n")) break;
+    }
+    expect(stdout).toStartWith("second\nfirst\nsecond\n");
+  },
+  timeout,
+);
+
+it.each(
+  ["--hot", "--watch"].flatMap(flag =>
+    [`require("./saved.js");`, `await import("./saved.js");`].flatMap(load => [
+      [flag, load, `writeFileSync("saved.js", second);`],
+      // Windows does not replace a file that is open.
+      ...(isWindows ? [] : [[flag, load, `writeFileSync("saved.tmp", second); renameSync("saved.tmp", "saved.js");`]]),
+    ]),
+  ),
+)(
+  "%s sees a file that is saved while it is transpiled: %s %s",
+  async (flag, load, save) => {
+    using dir = tempDir("hot-saved-while-transpiled", {
+      "root.js": `${load} setInterval(() => {}, 1e6);`,
+      "saved.js": `import { save } from "./macro.js" with { type: "macro" }; console.log(save());`,
+      "macro.js": `
+        import { readFileSync, renameSync, writeFileSync } from "node:fs";
+        export function save() {
+          const second = 'console.log("second");';
+          ${save}
+          // Until the watcher has dealt with what it has heard of the save.
+          while (!readFileSync(process.env.BUN_WATCHER_TRACE, "utf8").includes("saved.js")) Bun.sleepSync(1);
+          return "first";
+        }
+      `,
+    });
+    using unwatched = tempDir("hot-saved-while-transpiled-trace", {});
+    await using runner = spawn({
+      cmd: [bunExe(), flag, "--no-clear-screen", "root.js"],
+      env: { ...bunEnv, BUN_WATCHER_TRACE: join(String(unwatched), "trace") },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    let stdout = "";
+    for await (const chunk of runner.stdout) {
+      stdout += Buffer.from(chunk);
+      // It is the new file that is watched from then on.
+      if (stdout.endsWith("second\n")) writeFileSync(join(String(dir), "saved.js"), `console.log("third");`);
+      if (stdout.includes("third\n")) break;
+    }
+    expect(stdout).toContain("second\n");
+    expect(stdout).toContain("third\n");
   },
   timeout,
 );
@@ -489,7 +622,7 @@ it(
       }
 
       var str = "";
-      for await (const line of runner.stdout) {
+      output: for await (const line of runner.stdout) {
         str += new TextDecoder().decode(line);
         var any = false;
         if (!/\[#!root\].*[0-9]\n/g.test(str)) continue;
@@ -502,7 +635,7 @@ it(
           if (reloadCounter === 3) {
             runner.unref();
             runner.kill();
-            break;
+            break output;
           }
 
           expect(line).toContain(`[#!root] Reloaded: ${reloadCounter}`);

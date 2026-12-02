@@ -126,17 +126,9 @@ struct MainFile {
     file: &'static [u8],
     hash: bun_watcher::HashType,
 
-    /// On macOS, vim's atomic save triggers a race condition:
-    /// 1. Old file gets NOTE_RENAME (file renamed to temp name: a.js -> a.js~)
-    /// 2. We receive the event and would normally trigger reload immediately
-    /// 3. But the new file hasn't been created yet - reload fails with ENOENT
-    /// 4. New file gets created and written (a.js)
-    /// 5. Parent directory gets NOTE_WRITE
-    ///
-    /// To fix this: when the entrypoint gets NOTE_RENAME, we set this flag
-    /// and skip the reload. Then when the parent directory gets NOTE_WRITE,
-    /// we check if the file exists and trigger the reload.
-    is_waiting_for_dir_change: bool,
+    /// kqueue only. The entrypoint was removed or renamed away (vim's atomic save), and the reload
+    /// waits until there is a file at its path again, which writes to the watched directory.
+    is_waiting_for_file: bool,
 }
 
 impl MainFile {
@@ -425,23 +417,13 @@ impl bun_watcher::WatcherContext for HotReloader {
                         .intersects(WatchOp::WRITE | WatchOp::DELETE | WatchOp::RENAME)
                     {
                         self.changed_paths.record(file_path);
-                        if IS_KQUEUE {
-                            if event.op.contains(WatchOp::RENAME) {
-                                // Special case for entrypoint: defer reload until we get
-                                // a directory write event confirming the file exists.
-                                // This handles vim's save process which renames the old file
-                                // before the new file is re-created with a different inode.
-                                if self.main.hash == current_hash && !self.reload_immediately {
-                                    self.main.is_waiting_for_dir_change = true;
-                                    continue;
-                                }
-                            }
-
-                            // If we got a write event after rename, the file is back - proceed with reload
-                            if self.main.is_waiting_for_dir_change && self.main.hash == current_hash
-                            {
-                                self.main.is_waiting_for_dir_change = false;
-                            }
+                        if IS_KQUEUE
+                            && event.op.intersects(WatchOp::DELETE | WatchOp::RENAME)
+                            && self.main.hash == current_hash
+                            && !self.reload_immediately
+                        {
+                            self.main.is_waiting_for_file = true;
+                            continue;
                         }
 
                         changed = true;
@@ -468,18 +450,6 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     entries_option = Some(existing);
                                 } else if let Some(existing) = self.get_tombstone(file_path) {
                                     entries_option = Some(existing);
-                                }
-
-                                if event.op.contains(WatchOp::WRITE) {
-                                    // An atomic save (vim) renames the entrypoint away, then creates it again.
-                                    if self.main.is_waiting_for_dir_change
-                                        && self.main.dir_hash == current_hash
-                                        && files[event.index as usize].is_some()
-                                    {
-                                        self.main.is_waiting_for_dir_change = false;
-                                        self.changed_paths.record(self.main.file);
-                                        changed = true;
-                                    }
                                 }
 
                                 let mut affected_i: usize = 0;
@@ -531,10 +501,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                         // for the recreated entrypoint would be dropped and `--hot` would
                         // deadlock waiting for a reload that never happens.
                         //
-                        // Recover the same way the kqueue path does (see
-                        // `is_waiting_for_dir_change` above): if this directory event names
-                        // the entrypoint and the file now exists, enqueue an entrypoint
-                        // reload unconditionally — `main.hash` is a stored field, independent
+                        // If this directory event names the entrypoint and the file now
+                        // exists, enqueue an entrypoint reload
+                        // unconditionally — `main.hash` is a stored field, independent
                         // of whether the per-file watchlist entry survived. The per-file
                         // watch itself is re-armed on the JS thread by
                         // `VirtualMachine::add_main_to_watcher_if_needed` after the reload.
@@ -569,9 +538,6 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     .get(PathName::find_extname(changed_name))
                                     .copied()
                                     .unwrap_or(bun_ast::Loader::File);
-                                // Note: the post-assignment `_ = prev_entry_id`
-                                // below documents the intentional dead store.
-                                let mut prev_entry_id: usize = usize::MAX;
                                 if loader != bun_ast::Loader::File {
                                     // Both arms of `'brk` assign these before
                                     // any read.
@@ -603,31 +569,23 @@ impl bun_watcher::WatcherContext for HotReloader {
                                             }
                                             path_string = ent.abs_path();
                                             file_hash = Watcher::get_hash(path_string.as_bytes());
-                                            for (entry_id, hash) in hashes.iter().enumerate() {
-                                                if *hash == file_hash {
-                                                    if files[entry_id].is_some() {
-                                                        if prev_entry_id != entry_id {
-                                                            self.changed_paths
-                                                                .record(path_string.as_bytes());
-                                                            changed = true;
-                                                            if self.verbose {
-                                                                Self::debug(format_args!(
-                                                                    "Removing file: {}",
-                                                                    bstr::BStr::new(
-                                                                        path_string.as_bytes()
-                                                                    )
-                                                                ));
-                                                            }
-                                                            evictions.append_assume_capacity(
-                                                                entry_id
-                                                                    as bun_watcher::WatchItemIndex,
-                                                            );
-                                                        }
+                                            if let Some(entry_id) =
+                                                hashes.iter().position(|hash| *hash == file_hash)
+                                            {
+                                                // All there is to hear of a file that is
+                                                // replaced while the loader has it open.
+                                                self.changed_paths.record(path_string.as_bytes());
+                                                changed = true;
+                                                if files[entry_id].is_some() {
+                                                    if self.verbose {
+                                                        Self::debug(format_args!(
+                                                            "Removing file: {}",
+                                                            bstr::BStr::new(path_string.as_bytes())
+                                                        ));
                                                     }
-
-                                                    prev_entry_id = entry_id;
-                                                    _ = prev_entry_id;
-                                                    break;
+                                                    evictions.append_assume_capacity(
+                                                        entry_id as bun_watcher::WatchItemIndex,
+                                                    );
                                                 }
                                             }
 
@@ -670,6 +628,17 @@ impl bun_watcher::WatcherContext for HotReloader {
                     }
                 }
             }
+        }
+
+        // After the loop: the one event of the directory can be in front of the file's.
+        #[cfg(not(windows))]
+        if self.main.is_waiting_for_file && bun_sys::exists(self.main.file) {
+            self.main.is_waiting_for_file = false;
+            // The event of the file's return may still be queued.
+            if let Some(dir) = bun_paths::dirname(self.main.file) {
+                let _ = Resolver::bust_dir_cache_in(rfs, dir);
+            }
+            changed = true;
         }
 
         Output::flush();

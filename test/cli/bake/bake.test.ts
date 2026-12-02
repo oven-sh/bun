@@ -1,7 +1,7 @@
 import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { rmSync, symlinkSync } from "node:fs";
+import { rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const env = { ...bunEnv, BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1", NO_COLOR: "1" };
@@ -26,6 +26,13 @@ async function getServerUrl(proc: Subprocess<"ignore", "pipe", "pipe">) {
 async function get(url: string, path: string) {
   const res = await fetch(new URL(path, url));
   return `${res.status} ${await res.text()}`;
+}
+
+/** `Bun.write()` writes and then truncates. A process that starts again between the two starts once more. */
+async function save(path: string, contents: string) {
+  const size = statSync(path, { throwIfNoEntry: false })?.size;
+  if (size === undefined) await Bun.write(path, contents);
+  else writeFileSync(path, contents.padEnd(size), { flag: "r+" });
 }
 
 function spawnBake(dir: string, args: string[]) {
@@ -444,7 +451,7 @@ test.concurrent.each([
   await output.waitFor(/TS2322/);
   expect(output.text).not.toContain("url: ");
 
-  await Bun.write(
+  await save(
     join(String(dir), "app/server.ts"),
     `declare const Response: any;\nconst count: number = 1;\nexport default { fetch: () => new Response(String(count)) };\n`,
   );
@@ -522,7 +529,7 @@ test.concurrent("bun bake serves the new app/server.ts after a change, on the sa
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
   expect(await get(url, "/")).toBe("200 v1");
 
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
   // The reload prints the URL again.
   const [, next] = await output.waitFor(/url: http:\/\/\S+[\s\S]*url: (http:\/\/\S+)/);
 
@@ -549,7 +556,7 @@ test.concurrent("bun bake keeps one server across reloads when it started on a l
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
   expect(new URL(url).port).not.toBe(String(blocker.port));
 
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
   const [, next] = await output.waitFor(/url: http:\/\/\S+[\s\S]*url: (http:\/\/\S+)/);
 
   // The reload updated the server it started, instead of starting another one.
@@ -620,7 +627,7 @@ test.concurrent("bun bake accepts a frozen export of app/server.ts", async () =>
 test.concurrent.skipIf(isWindows)("bun bake keeps a unix socket from the export of app/server.ts", async () => {
   using dir = tempDir("bake-command-unix", {});
   const socket = join(String(dir), "s.sock");
-  await Bun.write(
+  await save(
     join(String(dir), "app/server.ts"),
     // `host` does not stop the socket: `bun bake` sets no address for it.
     `export default { unix: ${JSON.stringify(socket)}, host: "localhost", fetch: () => new Response("via unix") };`,
@@ -753,7 +760,7 @@ test.concurrent("bun bake starts again when bake.config.ts changes, and only the
   const [, , firstId] = (await get(url, "/missing")).split(" ");
 
   // A change to another file reloads in place, although it evaluates bake.config.ts again.
-  await Bun.write(join(String(dir), "app/server.ts"), server("v2"));
+  await save(join(String(dir), "app/server.ts"), server("v2"));
   let body = await get(url, "/missing");
   while (!body.includes("v2")) body = await get(url, "/missing");
   expect(body).toBe(`200 v2 ${firstId}`);
@@ -762,7 +769,7 @@ test.concurrent("bun bake starts again when bake.config.ts changes, and only the
   // place can print a URL after the write too, so the new process is the URL that answers with
   // another id. The URL of the old process may not answer at all.
   const before = output.text.length;
-  await Bun.write(join(String(dir), "bake.config.ts"), config("second"));
+  await save(join(String(dir), "bake.config.ts"), config("second"));
   let next: string;
   let nextBody: string;
   for (let count = 1; ; count++) {
@@ -788,7 +795,7 @@ test.concurrent("bun bake runs the SIGTERM handlers before it starts again for b
   const output = collectOutput(proc);
   await output.waitFor(/url: /);
 
-  await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+  await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
   await output.waitFor(/SIGTERM before restart/);
 });
 
@@ -836,11 +843,11 @@ test.concurrent.skipIf(isWindows)(
 
     const [, url] = await waitFor(/url: (http:\/\/\S+)/);
     // A reload in place adds the listener of v2 after the one of `bun bake`.
-    await Bun.write(join(String(dir), "app/server.ts"), server("v2"));
+    await save(join(String(dir), "app/server.ts"), server("v2"));
     let body = await get(url, "/");
     while (!body.includes("v2")) body = await get(url, "/");
 
-    await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+    await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
     await waitFor(/SIGTERM listener of v2/);
   },
 );
@@ -856,8 +863,8 @@ test.concurrent("bun bake exits when a start for a bake.config.ts change finds a
   await output.waitFor(/url: /);
 
   // No file that the new process loads could fix the page name, so it exits as at a first start.
-  await Bun.write(join(String(dir), "app/pages/[slug].html"), page);
-  await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+  await save(join(String(dir), "app/pages/[slug].html"), page);
+  await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
   await output.waitFor(/a page cannot have/);
 
   expect(await proc.exited).toBe(1);
@@ -883,7 +890,7 @@ test.concurrent.skipIf(isWindows)(
     const output = collectOutput(proc);
     await output.waitFor(/url: /);
 
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v2") };\n`,
     );
@@ -908,7 +915,7 @@ test.concurrent.skipIf(isWindows)(
     const output = collectOutput(proc);
     await output.waitFor(/url: /);
 
-    await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+    await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
     await output.waitFor(/SIGUSR2 before restart/);
     expect(output.text).not.toContain("SIGTERM before restart");
   },
@@ -923,7 +930,7 @@ test.concurrent("bun bake --port waits for a fix to an option of app/server.ts t
   const output = collectOutput(proc);
   await output.waitFor(/idleTimeout to be 255 or less/);
 
-  await Bun.write(
+  await save(
     join(String(dir), "app/server.ts"),
     `export default { idleTimeout: 30, fetch: () => new Response("v2") };`,
   );
@@ -943,8 +950,8 @@ test.concurrent("bun bake keeps serving when a reload finds a page it cannot ser
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
 
   // A page that `bun bake` rejects at the start: on a reload, it reports it instead of exiting.
-  await Bun.write(join(String(dir), "app/pages/[slug].html"), page);
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
+  await save(join(String(dir), "app/pages/[slug].html"), page);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
   await output.waitFor(/a page cannot have/);
 
   expect(proc.exitCode).toBeNull();
@@ -993,15 +1000,15 @@ test.concurrent.skipIf(isWindows)(
 
     // `--check` starts the process again on a change: the error must not end the session.
     const slug = join(String(dir), "app/pages/[slug].html");
-    await Bun.write(slug, page);
-    await Bun.write(
+    await save(slug, page);
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v2") };\n`,
     );
     await output.waitFor(/a page cannot have/);
 
     rmSync(slug);
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v3") };\n`,
     );
@@ -1045,14 +1052,14 @@ test.concurrent.skipIf(isWindows)(
     await output.waitFor(/TS2322/);
 
     // The fix restarts the process, which then finds the page it cannot serve: it must wait.
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v2") };\n`,
     );
     await output.waitFor(/a page cannot have/);
 
     rmSync(join(String(dir), "app/pages/[slug].html"));
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v3") };\n`,
     );
@@ -1262,7 +1269,7 @@ test.concurrent("bun bake sends a page's new code to a page load after an edit",
   };
   expect(await bundle()).toContain("first-version");
 
-  await Bun.write(
+  await save(
     join(String(dir), "app/pages/index.tsx"),
     `export default function Home() { return <h1>{"second-version"}</h1>; }`,
   );
@@ -1284,10 +1291,10 @@ test.concurrent("bun bake starts again for the first .tsx page, at the next relo
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
   expect(await get(url, "/about")).toBe("200 fallback");
 
-  await Bun.write(join(String(dir), "app/pages/about.tsx"), `export default () => <h1>about</h1>;`);
+  await save(join(String(dir), "app/pages/about.tsx"), `export default () => <h1>about</h1>;`);
   // A new file in app/pages/ does not reload; an edit to app/server.ts does.
   const before = output.text.length;
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("fallback 2") };`);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("fallback 2") };`);
   await output.waitFor(new RegExp(`^[\\s\\S]{${before}}[\\s\\S]*url: http`));
   const next = output.text.slice(before).match(/url: (http:\/\/\S+)/)![1];
   expect(await (await fetch(new URL("/about", next))).text()).toContain("<h1>about</h1>");

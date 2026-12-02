@@ -1,7 +1,9 @@
 use bun_core::output as Output;
 use bun_sys::CloseOnDrop;
 
-use crate::watcher_impl::{Op, WatchEvent, Watcher, WatcherThread};
+use crate::watcher_impl::{
+    Op, WatchEvent, WatchItemColumns, WatchItemKind, WatchList, Watcher, WatcherThread,
+};
 
 pub(crate) type Platform = KEventWatcher;
 
@@ -55,6 +57,34 @@ fn watch_event_from_kevent(kevent: &libc::kevent) -> WatchEvent {
         index: kevent.udata as _,
         ..Default::default()
     }
+}
+
+/// `ftruncate` is reported as `chmod` is. Turns the former into a write, and leaves out the latter.
+pub(crate) fn keep_changes<'a>(
+    watchlist: &mut WatchList,
+    events: &'a mut [WatchEvent],
+) -> &'a [WatchEvent] {
+    let mut kept = 0;
+    for i in 0..events.len() {
+        let mut event = events[i];
+        let index = event.index as usize;
+        if watchlist.items_kind().get(index) == Some(&WatchItemKind::File)
+            && let Some(file) = &watchlist.items_file()[index]
+            && let Ok(size) = file.get_end_pos()
+        {
+            let before =
+                core::mem::replace(&mut watchlist.items_mut::<"size", usize>()[index], size);
+            // Most saves start with `O_TRUNC`, and their write follows.
+            if size != before && size != 0 {
+                event.op |= Op::WRITE;
+            }
+        }
+        if event.op != Op::METADATA {
+            events[kept] = event;
+            kept += 1;
+        }
+    }
+    &events[..kept]
 }
 
 pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bun_sys::Result<()> {

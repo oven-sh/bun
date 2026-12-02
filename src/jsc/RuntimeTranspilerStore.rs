@@ -693,14 +693,21 @@ impl TranspilerJob {
         if let Some(own) = &this.aot_package_config {
             parse_options.apply_aot_package_config(own);
         }
+        let watcher = transpiler.resolver.watcher.clone().filter(|_| {
+            !is_node_override
+                && bun_paths::is_absolute(path.text)
+                && !strings::contains(path.text, b"node_modules")
+        });
+        // Before the read, or a save between the two is lost.
+        if let Some(watcher) = &watcher {
+            let _ = watcher.add_file_by_path_slow(path.text);
+        }
         let parse_result = transpiler
             .parse_maybe_return_file_only_allow_shared_buffer::<false, false>(parse_options, None);
 
-        if let Some(watcher) = &transpiler.resolver.watcher
+        if let Some(watcher) = &watcher
             && input_file.is_some()
-            && !is_node_override
-            && bun_paths::is_absolute(path.text)
-            && !strings::contains(path.text, b"node_modules")
+            && bun_core::feature_flags::ATOMIC_FILE_WATCHER
         {
             let _ = watcher.add_file(input_file, path.text, hash);
         }

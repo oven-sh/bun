@@ -69,10 +69,6 @@ impl ScratchManifests {
         let installed = &manager.lockfile;
         let buf = installed.buffers.string_bytes.as_slice();
         let (mut builder, scratch) = self.lockfile.string_builder_split();
-        for path in installed.workspace_paths.values() {
-            builder.count(path.slice(buf));
-        }
-        builder.allocate()?;
         for (name_hash, path) in installed
             .workspace_paths
             .keys()
@@ -82,7 +78,6 @@ impl ScratchManifests {
             let path = builder.append::<Semver::String>(path.slice(buf));
             scratch.workspace_paths.put(*name_hash, path)?;
         }
-        builder.clamp();
 
         self.parse_root(
             manager,

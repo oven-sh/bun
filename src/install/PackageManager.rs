@@ -1974,7 +1974,6 @@ fn find_workspace_root_above<'a>(
                 names,
                 &json_source,
                 prop.loc,
-                None,
                 Package::WorkspaceMap::MissingWorkspace::Skip,
             );
             drop(log);

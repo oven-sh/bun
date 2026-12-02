@@ -313,6 +313,15 @@ fn virtual_path_is_normalized() {
 }
 
 #[test]
+fn virtual_path_holds_the_path_that_the_plugin_gave() {
+    for path in ["/p/@scope/Name.vue", "./a/../b//", "a/%2f/%41", "C:\\größe"] {
+        let virtual_path = create_virtual_path(b"a/b", path.as_bytes());
+        assert_eq!(path_given_by_plugin(&virtual_path), Some(path.into()));
+    }
+    assert_eq!(path_given_by_plugin(b"/p/plugin/v/a"), None);
+}
+
+#[test]
 fn resolve_answers_without_virtual_path() {
     let provider = TestProvider {
         resolve_answer: resolve_specifier_in_namespace,

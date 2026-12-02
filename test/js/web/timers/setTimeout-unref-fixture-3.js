@@ -1,10 +1,7 @@
 process.exitCode = 1;
 setTimeout(() => {
-  setTimeout(() => {
-    process.exitCode = 1;
-  }, 999_999);
   process.exitCode = 1;
-}, 100).unref();
+}, 999_999).unref();
 
 setTimeout(() => {
   // this one should always run

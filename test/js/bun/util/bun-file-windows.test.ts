@@ -571,6 +571,34 @@ test.skipIf(!isWindows)("relative paths resolve against the cwd at call time", a
   expect(await proc.exited).toBe(0);
 });
 
+test.skipIf(!isWindows)(
+  "a relative path longer than MAX_PATH fails like in node:fs if long paths are off",
+  async () => {
+    const longName = Buffer.alloc(200, "a").toString();
+    using dir = tempDir("bun-file-long-paths-off", { source: "source" });
+    await Bun.write(join(String(dir), longName, longName), "old");
+    const script = `
+    const { dlopen, toArrayBuffer } = require("bun:ffi");
+    const { RtlGetCurrentPeb } = dlopen("ntdll.dll", { RtlGetCurrentPeb: { returns: "ptr" } }).symbols;
+    // IsLongPathAwareProcess, which is not set if LongPathsEnabled is 0.
+    new Uint8Array(toArrayBuffer(RtlGetCurrentPeb(), 3, 1))[0] &= 0x7f;
+    const path = "${longName}/${longName}";
+    const results = await Promise.allSettled([
+      fs.promises.lstat(path),
+      Bun.file(path).text(),
+      Bun.write(path, "new", { createPath: false }),
+      Bun.write(path, new Blob(["new"]), { createPath: false }),
+      Bun.write(path, Bun.file("source"), { createPath: false }),
+      Bun.write("copy", Bun.file(path)),
+    ]);
+    console.log(...results.map(result => result.reason?.code));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+    expect(await proc.stdout.text()).toBe("ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT\n");
+    expect(await Bun.file(join(String(dir), longName, longName)).text()).toBe("old");
+    expect(await proc.exited).toBe(0);
+  },
+);
+
 describe.concurrent("unawaited writes at exit", () => {
   async function run(script: string, stdoutKind: "pipe" | "file") {
     using dir = tempDir("write-then-exit", {});

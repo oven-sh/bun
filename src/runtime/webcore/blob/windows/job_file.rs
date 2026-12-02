@@ -28,11 +28,12 @@ impl Target {
             PathOrFileDescriptor::Fd(fd) => Self::Fd(*fd),
             PathOrFileDescriptor::Path(original_path) => {
                 let mut buf = bun_paths::Path::new();
-                let path = original_path.slice_z(&mut buf).as_bytes();
+                let path = original_path.slice_z(&mut buf);
                 // A bad path is reported by the job's own system call.
                 let verbatim_path = sys::windows::verbatim_path(path);
                 Self::Path {
-                    resolved_path: verbatim_path.unwrap_or_else(|| ZBox::from_bytes(path)),
+                    resolved_path: verbatim_path
+                        .unwrap_or_else(|| ZBox::from_bytes(path.as_bytes())),
                     original_path: original_path.slice().into(),
                 }
             }

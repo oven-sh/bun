@@ -119,15 +119,15 @@ impl CopyFile {
         };
         let stat = (source.stat().ok()).filter(|stat| sys::S::ISREG(stat.st_mode as _))?;
         let is_source = |path| sys::stat(path).is_ok_and(|other| other.is_same_file(&stat));
-        let path = w::verbatim_path(&sys::get_fd_path_owned(source.fd()).ok()?)?;
-        let has_path = || {
-            w::is_delete_pending(source.fd().native()) == Some(false) && is_source(path.as_zstr())
-        };
+        let mut path = sys::get_fd_path_owned(source.fd()).ok()?;
+        path.make_long_path();
+        let has_path =
+            || w::is_delete_pending(source.fd().native()) == Some(false) && is_source(&path);
         // `CopyFileW` refuses streams, and needs two different files.
         if !has_path() || !stream_name(path.as_bytes()).is_empty() || is_source(to.0) {
             return None;
         }
-        let result = self.copy_file((path.as_zstr(), path.as_bytes()), to, Some(&stat));
+        let result = self.copy_file((&path, path.as_bytes()), to, Some(&stat));
         // The descriptor still works if the file has been renamed or deleted meanwhile.
         let is_final = |err: &sys::Error| err.get_errno() != E::ECANCELED && has_path();
         Some(result).filter(|result| result.as_ref().err().is_none_or(is_final))

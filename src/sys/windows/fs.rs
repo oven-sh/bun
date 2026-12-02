@@ -103,26 +103,20 @@ fn resolve_nt_path(path: &ZStr) -> Result<NtPath, Win32Error> {
     NtPath::new(buf, len)
 }
 
-/// Resolves `path` against the current directory into `\\?\` form, which is not limited to `MAX_PATH`.
-pub fn verbatim_path(path: &[u8]) -> Option<ZBox> {
+/// Resolves `path` against the current directory into `\\?\` form, like the other calls here resolve it.
+pub fn verbatim_path(path: &ZStr) -> Option<ZBox> {
+    let nt_path = resolve_nt_path(path).ok()?;
+    if path_syntax::to_console_path(nt_path.full_name()).is_some()
+        && !path_syntax::is_device_path_or_stem(path.as_bytes())
+    {
+        return None;
+    }
+    let name = nt_path.full_name().strip_prefix(bun_core::w!("\\??\\"))?;
     let mut buf = path_buffer_pool::get();
-    let full_path = if path.starts_with(b"\\\\?\\") || path.starts_with(b"\\??\\") {
-        path
-    } else {
-        let mut wide_buf = w_path_buffer_pool::get();
-        let mut full_buf = w_path_buffer_pool::get();
-        let wide_path = wtf16::encode(path, &mut wide_buf[..]).ok()?;
-        let len = super::GetFullPathNameW(wide_path, &mut full_buf[..]).ok()?;
-        if path_syntax::is_console_path(&full_buf[..len])
-            && !path_syntax::is_device_path_or_stem(path)
-        {
-            return None;
-        }
-        let len = wtf16::decode(full_buf[..len].iter().copied(), &mut buf[..])?;
-        &buf[..len]
-    };
-    let [prefix, rest] = path_syntax::to_verbatim_parts(full_path);
-    Some(ZBox::from_vec_with_nul([prefix, rest, &[0]].concat()))
+    let len = wtf16::decode(name.iter().copied(), &mut buf[..])?;
+    Some(ZBox::from_vec_with_nul(
+        [b"\\\\?\\", &buf[..len], &[0]].concat(),
+    ))
 }
 
 /// Whether `path` names a pipe, a console or another device.
@@ -1188,6 +1182,20 @@ mod tests {
         assert!(is_same_object(ours.fd(), duplicate.fd()));
         assert!(!is_same_object(ours.fd(), theirs.fd()));
         assert!(!is_same_object(Fd::INVALID, Fd::INVALID));
+    }
+
+    #[test]
+    fn verbatim_path_keeps_the_kind_of_path() {
+        for (path, expected) in [
+            ("C:/a/../b", "\\\\?\\C:\\b"),
+            ("\\\\s\\t\\a", "\\\\?\\UNC\\s\\t\\a"),
+            ("\\\\.\\NUL", "\\\\?\\NUL"),
+            ("\\\\?\\C:\\a.", "\\\\?\\C:\\a."),
+            ("\\??\\C:\\a", "\\\\?\\C:\\a"),
+        ] {
+            let path = verbatim_path(&ZBox::from_bytes(path.as_bytes())).unwrap();
+            assert_eq!(path.as_bytes(), expected.as_bytes());
+        }
     }
 
     #[test]

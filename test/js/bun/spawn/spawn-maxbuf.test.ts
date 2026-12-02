@@ -12,7 +12,6 @@ async function toUtf8(out: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<str
   return result;
 }
 
-// `yes` does not end by itself. How soon the reading stops is asserted in bytes, by "caps the buffer" below.
 describe("yes is killed", () => {
   test("Bun.spawn", async () => {
     const proc = Bun.spawn([bunExe(), "exec", "yes"], {
@@ -43,6 +42,26 @@ describe("yes is killed", () => {
     const stderr = proc.stderr.toString("utf-8");
     expect(stderr).toBe("");
   });
+});
+
+// A busy machine is late in some runs, a kill that waits for something else to wake the event loop in all of them.
+test.each([
+  ["Bun.spawn", "maxBuffer", "yes", { maxBuffer: 256 }],
+  ["Bun.spawn", "timeout", "sleep 5", { timeout: 100 }],
+  ["Bun.spawnSync", "maxBuffer", "yes", { maxBuffer: 256 }],
+  ["Bun.spawnSync", "timeout", "sleep 5", { timeout: 100 }],
+])("%s kills at once for %s", async (api, _, command, limit) => {
+  const cmd = [bunExe(), "exec", command];
+  const options = { ...limit, env: bunEnv, killSignal: "SIGKILL", stdout: "pipe", stderr: "pipe" } as const;
+  let fastest = Infinity;
+  for (let run = 0; run < 3 && fastest >= 1000; run++) {
+    const start = performance.now();
+    const proc = api === "Bun.spawn" ? Bun.spawn(cmd, options) : Bun.spawnSync(cmd, options);
+    if ("exited" in proc) await proc.exited;
+    fastest = Math.min(fastest, performance.now() - start);
+    expect(proc.signalCode).toBe("SIGKILL");
+  }
+  expect(fastest).toBeLessThan(1000);
 });
 
 describe("Bun.spawnSync kills a child that it is told to kill before it waits", () => {
@@ -191,7 +210,6 @@ describe("maxBuffer infinity does not limit the number of bytes", () => {
   });
 });
 
-// The signal says that the child ended before its sleep did.
 describe("timeout kills the process", () => {
   test("Bun.spawn", async () => {
     const proc = Bun.spawn([bunExe(), "exec", "sleep 5"], {

@@ -6,24 +6,25 @@ use bun_windows_sys::{NT_ERROR, Win32Error};
 
 use crate::{Completion, Handle, OverlappedFile, Port, Request};
 
+#[derive(Default)]
 struct Reader {
-    file: OverlappedFile,
     request: Cell<Option<Request>>,
     contents: Cell<Vec<u8>>,
 }
 
 impl Reader {
-    fn read(self: &Rc<Self>, mut contents: Vec<u8>) {
+    /// Closes `file` after an error, so that its writer does not wait for room.
+    fn read(self: &Rc<Self>, file: &Rc<OverlappedFile>, mut contents: Vec<u8>) {
         contents.reserve(64 * 1024);
-        let this = Rc::clone(self);
+        let (this, next_file) = (Rc::clone(self), Rc::clone(file));
         let done = move |completion: Completion| {
             if NT_ERROR(completion.status) {
                 this.contents.set(completion.buffer);
             } else {
-                this.read(completion.buffer);
+                this.read(&next_file, completion.buffer);
             }
         };
-        match self.file.read(contents, usize::MAX, done) {
+        match file.read(contents, usize::MAX, done) {
             Ok(request) => self.request.set(Some(request)),
             Err(completion) => self.contents.set(completion.buffer),
         }
@@ -39,13 +40,9 @@ pub fn read_to_end<const N: usize>(
     }
     let port = Port::new()?;
     let readers = pipes.map(|pipe| {
-        let handle = Handle::from_owned(pipe?);
-        let reader = Rc::new(Reader {
-            file: OverlappedFile::new_exclusive(&port, handle),
-            request: Cell::new(None),
-            contents: Cell::default(),
-        });
-        reader.read(Vec::new());
+        let file = OverlappedFile::new_exclusive(&port, Handle::from_owned(pipe?));
+        let reader = Rc::new(Reader::default());
+        reader.read(&Rc::new(file), Vec::new());
         Some(reader)
     });
     while port.callback_count() > 0 {

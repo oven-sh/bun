@@ -1409,6 +1409,24 @@ fn try_take_completion_keeps_slot_until_packet_arrives() {
 }
 
 #[test]
+fn read_to_end_closes_pipe_after_failed_read() {
+    let ours = PipeMode::Overlapped;
+    let theirs = PipeMode::Synchronous;
+    let [failed, other] =
+        [(); 2].map(|()| w::create_pipe_pair(ours, theirs, PipeDirection::Inbound).unwrap());
+    let writer = std::thread::spawn(move || {
+        let [failed, other] = [failed.theirs, other.theirs].map(bun_sys::File::from);
+        let result = failed.write_all(&vec![1; 300_000]);
+        other.write_all(b"last").unwrap();
+        result
+    });
+    let _failure = fail(Call::NtReadFile, 1, NO_RESOURCES);
+    let contents = crate::read_to_end([Some(failed.ours), Some(other.ours)]).unwrap();
+    assert!(contents == [&b""[..], b"last"]);
+    assert!(writer.join().unwrap().is_err());
+}
+
+#[test]
 fn take_sync_completion_requires_completed_read() {
     let port = Port::new().unwrap();
     let (file, peer) = create_pipe(&port, OverlappedFile::new_exclusive);

@@ -148,6 +148,7 @@ define_calls! {
         NtCancelIoFileEx(a b c)
         NtCreateFile(a b c d e f g h i j k)
         NtDeviceIoControlFile(a b c d e f g h i j)
+        NtReadFile(a b c d e f g h i)
         NtRemoveIoCompletionEx(a b c d e f)
         NtSetIoCompletion(a b c d e)
         OpenThread(a b c)

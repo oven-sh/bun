@@ -4168,6 +4168,12 @@ pub(crate) mod __gated_printer {
                     self.print(&e.value[..]);
                     self.print(b'n');
                 }
+                ExprData::EDecimal(e) => {
+                    self.print_space_before_identifier();
+                    self.add_source_mapping(expr.loc);
+                    self.print(&e.value[..]);
+                    self.print(b'm');
+                }
                 ExprData::ENumber(e) => {
                     self.add_source_mapping(expr.loc);
                     self.print_number(e.value(), level);
@@ -4335,6 +4341,7 @@ pub(crate) mod __gated_printer {
                         // Never turn "typeof (0, x)" into "typeof x" or "delete (0, x)" into "delete x"
                         if (e.op == Op::Code::UnTypeof && !e.flags.contains(E::UnaryFlags::WAS_ORIGINALLY_TYPEOF_IDENTIFIER) && self.is_unbound_identifier(&e.value))
                         || (e.op == Op::Code::UnDelete && !e.flags.contains(E::UnaryFlags::WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS) && is_identifier_or_numeric_constant_or_property_access(&e.value))
+                        || (e.op == Op::Code::UnNeg && e.value.data.is_decimal_literal() && !expr.data.is_decimal_literal())
                     {
                         self.print(b"(0,");
                         self.print_space();

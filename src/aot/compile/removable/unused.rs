@@ -87,7 +87,11 @@ impl Removable<'_, '_> {
     fn is_written_as_object(&self, expression: ExprId) -> bool {
         matches!(
             self.hir[self.skip_operands_that_never_run(expression)].kind,
-            ExprKind::Regex { .. } | ExprKind::Fn(_) | ExprKind::Array(_) | ExprKind::Object(_)
+            ExprKind::Regex { .. }
+                | ExprKind::Decimal(_)
+                | ExprKind::Fn(_)
+                | ExprKind::Array(_)
+                | ExprKind::Object(_)
         )
     }
 
@@ -207,6 +211,7 @@ impl Removable<'_, '_> {
             | ExprKind::Number(_)
             | ExprKind::String(_)
             | ExprKind::BigInt(_)
+            | ExprKind::Decimal(_)
             | ExprKind::Fn(_)
             | ExprKind::ImportMeta
             | ExprKind::JsxText(_) => true,
@@ -228,6 +233,7 @@ impl Removable<'_, '_> {
             }
             ExprKind::Unary { op, operand } => match op {
                 UnOp::Void | UnOp::Not => self.simplify_unused(operand, simplified),
+                UnOp::Minus => hir.decimal_literal(operand).is_some(),
                 UnOp::Typeof => {
                     let name = hir.skip_type_assertions(operand);
                     if matches!(hir[name].kind, ExprKind::Ident(_)) {
@@ -348,7 +354,7 @@ impl Removable<'_, '_> {
     fn is_primitive_operand(&self, expression: ExprId) -> bool {
         let hir = self.hir;
         match hir[expression].kind {
-            ExprKind::Unary { .. } => true,
+            ExprKind::Unary { .. } => hir.decimal_literal(expression).is_none(),
             ExprKind::Assign { op, target, value } => match op {
                 None => false,
                 Some(BinOp::And | BinOp::Or | BinOp::Nullish) => {

@@ -837,6 +837,7 @@ impl_into_expr_data_boxed! {
     Spread => ESpread,
     Template => ETemplate,
     RegExp => ERegExp,
+    Decimal => EDecimal,
     Await => EAwait,
     Yield => EYield,
     If => EIf,
@@ -1043,6 +1044,7 @@ pub enum Tag {
     ESpecial,
     EInlinedEnum,
     ENameOfSymbol,
+    EDecimal,
 }
 
 impl Tag {
@@ -1065,7 +1067,9 @@ impl Tag {
         // no side effects. Array/object/class literals are omitted because
         // their elements, properties, and static initializers can run code.
         Some(match tag {
-            Tag::EArrayJSON | Tag::EObjectJSON | Tag::ENull | Tag::ERegExp => b"object",
+            Tag::EArrayJSON | Tag::EObjectJSON | Tag::ENull | Tag::ERegExp | Tag::EDecimal => {
+                b"object"
+            }
             Tag::EUndefined => b"undefined",
             Tag::EBoolean | Tag::EBranchBoolean => b"boolean",
             Tag::ENumber => b"number",
@@ -1108,6 +1112,7 @@ impl Tag {
             Tag::ESpread => "...",
             Tag::ETemplate => "template",
             Tag::ERegExp => "regexp",
+            Tag::EDecimal => "Decimal",
             Tag::EAwait => "await",
             Tag::EYield => "yield",
             Tag::EIf => "if",
@@ -1185,7 +1190,7 @@ impl Expr {
                     return Some(expr.at(E::Boolean { value: equal }));
                 }
             }
-            Data::EFunction(_) | Data::EArrow(_) | Data::ERegExp(_) => {
+            Data::EFunction(_) | Data::EArrow(_) | Data::ERegExp(_) | Data::EDecimal(_) => {
                 return Some(expr.at(E::Boolean { value: false }));
             }
             // "!!!a" => "!a"
@@ -1391,6 +1396,8 @@ pub enum Data {
     EInlinedEnum(StoreRef<E::InlinedEnum>),
 
     ENameOfSymbol(StoreRef<E::NameOfSymbol>),
+
+    EDecimal(StoreRef<E::Decimal>),
 }
 
 // ── Layout guards ─────────────────────────────────────────────────────────
@@ -1398,7 +1405,7 @@ pub enum Data {
 // structs — is ≤ 8 bytes at align 4, so `Data` = 1-byte discriminant + 8-byte
 // payload → 12 at align 4. `Expr` = `Data` (12, align 4) + `Loc` (i32) → 16.
 // `Option<Data>`/`Option<Expr>` niche-pack via spare discriminant values
-// (47 variants < 256); a `#[repr(C)]`/`#[repr(u32)]` on `Data` would break it.
+// (48 variants < 256); a `#[repr(C)]`/`#[repr(u32)]` on `Data` would break it.
 const _: () = assert!(core::mem::size_of::<Data>() == 12); // Do not increase the size of Expr
 const _: () = assert!(core::mem::align_of::<Data>() == 4);
 const _: () = assert!(core::mem::size_of::<Expr>() == 16);
@@ -2032,6 +2039,10 @@ impl Data {
                 });
                 Ok(Data::EImport(StoreRef::from_bump(item)))
             }
+            Data::EDecimal(el) => {
+                let item = bump.alloc(E::Decimal { value: el.value });
+                Ok(Data::EDecimal(StoreRef::from_bump(item)))
+            }
             Data::EBigInt(el) => {
                 let item = bump.alloc(E::BigInt { value: el.value });
                 Ok(Data::EBigInt(StoreRef::from_bump(item)))
@@ -2239,6 +2250,9 @@ impl Data {
             Data::ERegExp(e) => {
                 hasher.update(&e.value);
             }
+            Data::EDecimal(e) => {
+                hasher.update(&e.value);
+            }
             Data::EString(e) => {
                 // Only the *first* rope segment is hashed.
                 let current: &E::String = e;
@@ -2351,6 +2365,17 @@ impl Data {
 
     pub fn known_primitive(&self) -> PrimitiveType {
         self.known_primitive_with_check(bun_core::StackCheck::init())
+    }
+
+    /// `1.5m`, behind any number of `-`.
+    pub fn is_decimal_literal(&self) -> bool {
+        match self {
+            Data::EDecimal(_) => true,
+            Data::EUnary(unary) => {
+                (unary.flags).contains(E::UnaryFlags::IS_SIGN_OF_DECIMAL_LITERAL)
+            }
+            _ => false,
+        }
     }
 
     fn known_primitive_with_check(&self, stack_check: bun_core::StackCheck) -> PrimitiveType {
@@ -2477,6 +2502,7 @@ impl Data {
                 crate::OpCode::UnTypeof => PrimitiveType::String,
                 crate::OpCode::UnNot | crate::OpCode::UnDelete => PrimitiveType::Boolean,
                 crate::OpCode::UnPos => PrimitiveType::Number, // Cannot be bigint because that throws an exception
+                crate::OpCode::UnNeg if self.is_decimal_literal() => PrimitiveType::Unknown,
                 crate::OpCode::UnNeg | crate::OpCode::UnCpl => {
                     match unary.value.data.known_primitive_with_check(stack_check) {
                         PrimitiveType::Bigint => PrimitiveType::Bigint,
@@ -2825,6 +2851,7 @@ crate::new_store!(
         E::TemplatePart,
         E::Template,
         E::RegExp,
+        E::Decimal,
         E::Await,
         E::Yield,
         E::If,

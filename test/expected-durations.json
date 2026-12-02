@@ -7425,11 +7425,11 @@
     "windows-aarch64": 2700
   },
   "bundler/compile-aot-decimal.test.ts": {
-    "default": 3900,
-    "asan": 16900,
-    "musl": 3200,
-    "windows": 11300,
-    "windows-aarch64": 10800
+    "default": 4400,
+    "asan": 22500,
+    "musl": 3700,
+    "windows": 13900,
+    "windows-aarch64": 11900
   },
   "bundler/compile-aot-heap-snapshot.test.ts": {
     "default": 1000,

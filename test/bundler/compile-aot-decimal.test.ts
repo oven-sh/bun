@@ -303,3 +303,135 @@ test.skipIf(!!unsupported || isHardened).concurrent.each([
   expect(stderr).toContain(" 2 pass");
   expect(exitCode).toBe(0);
 });
+
+const literals = { ...env, BUN_JSC_useDecimalLiterals: "1" };
+
+// With "bun run" and "bun build", which share the program.
+describe.concurrent("literals", () => {
+  const files = {
+    "rate.cjs": `module.exports = { rate: .07m };`,
+    "main.js": `
+      import { rate } from "./rate.cjs";
+      class Decimal {}
+      const price = 19.99m, literal = () => 1m, negative = (sign = -1.50m) => sign;
+      class Account { balance = -0m; static limit = 1_000m; }
+      let total = 0m;
+      for (let i = 0; i < 10; i++) total = total.add(0.1m);
+      console.log([price.multiply(rate).round(2), total, negative(), - -1m, -(1m), (-1m).abs(), 1e6145m].join());
+      console.log(1m.divide(new Account().balance).toString(), Account.limit.toString(), { [1.50m]: 1 }[1.5]);
+      console.log(typeof 1m, typeof -1m, !0m, !-0m, -0m ? 1 : 2, 1m === 1m, literal() === literal(), price === price);
+      console.log(-1m instanceof Decimal, -1m instanceof globalThis.Decimal, new Array(-1m).length);
+      for (const f of [() => -1m.abs(), () => +1m, () => 1m + 1m, () => "a" + -1m, () => -price, () => 1m.nothing()]) {
+        try {
+          console.log(f());
+        } catch (error) {
+          console.log(error.name);
+        }
+      }
+    `,
+  };
+  const printed = [
+    "1.4,1,-1.5,1,-1,1,Infinity",
+    "-Infinity 1000 1",
+    "object object false false 1 false false true",
+    "false true 1",
+    ...Array(6).fill("TypeError"),
+    "",
+  ].join("\n");
+
+  test("bun run", async () => {
+    using dir = tempDir("decimal-literal", files);
+    expect(await spawn([bunExe(), "main.js"], String(dir), literals)).toEqual({
+      stdout: printed,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([[["--format=esm"]], [["--format=cjs"]], [["--minify"]], [["--format=cjs", "--bytecode"]]])(
+    "bun build %j",
+    async flags => {
+      using dir = tempDir("decimal-literal", files);
+      const built = await spawn(
+        [bunExe(), "build", "--target=bun", "--outdir=out", ...flags, "main.js"],
+        String(dir),
+        literals,
+      );
+      expect(built.stderr).toBe("");
+      expect(await spawn([bunExe(), "out/main.js"], String(dir), literals)).toEqual({
+        stdout: printed,
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test("an executable has them without the variables", async () => {
+    const result = await compileAndRun(["--bytecode", "--format=esm"], files, literals);
+    expect(result).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+  });
+
+  test("also in what it loads from disk", async () => {
+    const sources = {
+      "main.js": `console.log(String(-1m), String((await import(process.cwd() + "/late.ts")).default));`,
+      "late.ts": `export default 1.50m as unknown;`,
+    };
+    const result = await compileAndRun(["--compile-jit-policy=2"], sources, literals);
+    expect(result).toEqual({ stdout: "-1 1.5\n", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!!unsupported)("--aot", async () => {
+    expect(await runCompiled(files, literals)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!!unsupported || locksEnvironment)("--aot: the variable of the run does not take them away", async () => {
+    const sources = { "main.js": `console.log(String(eval("1.50m")));` };
+    const result = await compileAndRun(["--aot"], sources, literals, { ...off, BUN_JSC_useDecimalLiterals: "0" });
+    expect(result).toEqual({ stdout: "1.5\n", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!!unsupported || !canTrim)("--aot --trim", async () => {
+    const sources = { "main.js": `console.log(1234.5m.toLocaleString("en-US"), -0.125m.round(2).toString());` };
+    const result = await compileAndRun(["--aot", "--trim"], sources, literals);
+    expect(result).toEqual({ stdout: "1,234.5 -0.12\n", stderr: "", exitCode: 0 });
+  });
+
+  describe("a negative one is an object, also where nothing uses the result", () => {
+    const sources = {
+      "texts.js": `
+        export let calls = 0;
+        Decimal.prototype.toString = () => String(++calls);
+        export const once = \`\${-1m}\`, twice = \`\${- -1m}\`;
+      `,
+      "main.js": `
+        import { calls } from "./texts.js";
+        const f = () => 1;
+        // Without a mark --aot looks for nothing to remove.
+        /* @__PURE__ */ f();
+        const throws = f => { try { f(); } catch (error) { return error.name; } };
+        console.log(calls, ...[
+          () => { -1m < 1; }, () => { - -1m == 1; }, () => { 1 >= -(-(-1m)); }, () => { (calls ? -1m : 1) != 1; },
+          // These are no literals.
+          () => -(f(), 1m), () => -(true ? 1m : 2m), () => -(1m || 2), () => -(0, -1m), () => { -(0, 1m); },
+        ].map(throws));
+      `,
+    };
+    const expected = { stdout: `2${" TypeError".repeat(9)}\n`, stderr: "", exitCode: 0 };
+
+    test("bun run", async () => {
+      using dir = tempDir("decimal-literal", sources);
+      expect(await spawn([bunExe(), "main.js"], String(dir), literals)).toEqual(expected);
+    });
+
+    test.each([[[]], [["--minify"]]])("bun build %j", async flags => {
+      using dir = tempDir("decimal-literal", sources);
+      const built = await spawn([bunExe(), "build", "--outdir=out", ...flags, "main.js"], String(dir), literals);
+      expect(built.stderr).toBe("");
+      expect(await spawn([bunExe(), "out/main.js"], String(dir), literals)).toEqual(expected);
+    });
+
+    test.skipIf(!!unsupported)("--aot", async () => {
+      expect(await runCompiled(sources, literals)).toEqual(expected);
+    });
+  });
+});

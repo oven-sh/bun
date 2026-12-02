@@ -630,7 +630,7 @@ async function spawn(cmd: string[], cwd: string, variables: Record<string, strin
   return { stdout, stderr, exitCode };
 }
 
-test.concurrent("there is no literal", async () => {
+test.concurrent("there is no literal without its option", async () => {
   using dir = tempDir("decimal-literal", { "a.js": "f(1.5m);" });
   for (const command of ["run", "build", "fmt"]) {
     const { stderr, exitCode } = await spawn([bunExe(), command, "a.js"], String(dir));
@@ -638,4 +638,201 @@ test.concurrent("there is no literal", async () => {
     expect(exitCode).not.toBe(0);
   }
   expect(await evaluate("", [`(0, eval)("1.5m")`])).toEqual(["throws SyntaxError"]);
+});
+
+test.concurrent("bytecode is used with the BUN_JSC_useDecimalLiterals it was made with", async () => {
+  using dir = tempDir("decimal-bytecode", {
+    "write.js": `require("fs").writeFileSync(process.argv[2], new (require("vm").Script)("1 + 1").createCachedData());`,
+    "read.js": `
+      const isRejected = file => new (require("vm").Script)("1 + 1", { cachedData: require("fs").readFileSync(file) }).cachedDataRejected;
+      console.write(isRejected("0") + " " + isRejected("1"));
+    `,
+  });
+  const runWith = (value: string, ...args: string[]) =>
+    spawn([bunExe(), ...args], String(dir), { ...env, BUN_JSC_useDecimalLiterals: value });
+  await Promise.all([runWith("0", "write.js", "0"), runWith("1", "write.js", "1")]);
+  expect(await Promise.all([runWith("0", "read.js"), runWith("1", "read.js")])).toEqual([
+    { stdout: "false true", stderr: "", exitCode: 0 },
+    { stdout: "true false", stderr: "", exitCode: 0 },
+  ]);
+});
+
+// 1.5m. It is not in the proposal.
+const literals = { ...env, BUN_JSC_useDecimalLiterals: "1" };
+
+async function transform(source: string, name = "in.js", flags = ["--minify-syntax", "--minify-whitespace"]) {
+  using dir = tempDir("decimal-literal", { [name]: source });
+  return await spawn([bunExe(), "build", "--no-bundle", ...flags, name], String(dir), literals);
+}
+
+const invalid = ["010m", "08m", "08.5m", "00m", "0_1m", "0x1m", "0b1m", "0o1m", "1_m", "1.5_m", "1em", "1M", "1mm"];
+invalid.push("1m1", "1mn", "1nm", "1m\\u0061", "1m = 2", "1m++", "-1m ** 2m", "({ 1m: 2 })", "class A { 1m }");
+invalid.push("var { 1m: a } = b");
+
+describe.concurrent("literals, in the front ends", () => {
+  test.each([
+    ["1m, 1.50m, .5m, 1.m, 0m, 0.5m, 1e3m, 1E-3m", "1m,1.50m,.5m,1.m,0m,0.5m,1e3m,1E-3m"],
+    ["1_000.000_1m, 1e1_0m", "1000.0001m,1e10m"],
+    ["12345678901234567890.12345678901234m", "12345678901234567890.12345678901234m"],
+    [
+      "-1m, - -1m, -(1m), (-1m).a, -1m.a, (-1m) ** a, a - -1m, a - 1m",
+      "-1m,- -1m,-1m,(-1m).a,-1m.a,(-1m)**a,a- -1m,a-1m",
+    ],
+    ["(1m).a, 1m['a'], 1m?.a, new (1m).a, 1m in a, a in 1m", "1m.a,1m.a,1m.a,new 1m.a,1m in a,a in 1m"],
+    ["-(0, 1m), -(1 ? -1m : a), -(a, 1m)", "-(0,1m),-(0,-1m),(a,-(0,1m))"],
+    // It is an object.
+    ["typeof 1m, !0m, 0m ? a : b, 0m ?? a, 0m || a, 0m && a, void 1m", '"object",!1,a,0m,0m,a,void 0'],
+    ["typeof -1m, !-0m, -0m ? a : b", "typeof-1m,!-0m,-0m?a:b"],
+    ["1m === 1m, 1m == 1m, 1m !== 1m, -1m === -1m, 1m == 1", "1m===1m,1m==1m,1m!==1m,-1m===-1m,1m==1"],
+    ["1m + 2m, 1m * 2, +1m, ~1m, 'a' + 1m, 1m + '', `${1.50m}`", '1m+2m,1m*2,+1m,~1m,"a"+1m,1m+"",`${1.50m}`'],
+    ["{ [1.50m]: a }, a[1m], [1.50m] + ''", '{[1.50m]:a},a[1m],[1.50m]+""'],
+  ])("prints %s", async (source, expected) => {
+    const { stdout, stderr, exitCode } = await transform(`f(${source})`);
+    expect({ stdout, stderr }).toEqual({ stdout: `f(${expected});`, stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test("a statement of one goes, with any number of signs", async () => {
+    const { stdout, exitCode } = await transform("1m; -1m; - -1m; -(0, 2m);", "in.js", ["--minify-whitespace"]);
+    expect(stdout).toBe("-(0,2m);");
+    expect(exitCode).toBe(0);
+  });
+
+  test("a constant stays one object", async () => {
+    const { stdout, exitCode } = await transform(`function f() { const a = 1m; return [a, a]; }`);
+    expect(stdout).toBe("function f(){const a=1m;return[a,a]}");
+    expect(exitCode).toBe(0);
+  });
+
+  test("behind keywords", async () => {
+    const source = `export default 1m; async function* f() { yield 1m; await 2m; switch (a) { case 3m: throw 4m; } return 5m; }`;
+    const { stdout, exitCode } = await transform(source);
+    expect(stdout).toBe("export default 1m;async function*f(){yield 1m;await 2m;switch(a){case 3m:throw 4m}return 5m}");
+    expect(exitCode).toBe(0);
+  });
+
+  test("TypeScript and JSX", async () => {
+    const source = `const a: unknown = 1m as any, b = 2m!, c = f<T>(3m), d = e < g > 4m, h = <i j={5m}>6m{7m}</i>;`;
+    const { stdout, exitCode } = await transform(source, "in.tsx", ["--minify-whitespace", "--jsx-runtime=classic"]);
+    expect(stdout).toBe(`const a=1m,b=2m,c=f(3m),d=e<g>4m,h=React.createElement("i",{j:5m},"6m",7m);`);
+    expect(exitCode).toBe(0);
+  });
+
+  test("the bundler removes those that are not used", async () => {
+    using dir = tempDir("decimal-literal", {
+      "main.js": `import { used } from "./rates.js"; console.log(used);`,
+      "rates.js": `export const used = 1.5m, unused = 2.5m, negative = -3.5m, twice = - -6.5m, nested = { a: [4.5m] }, throws = +5.5m;`,
+    });
+    const { stdout, exitCode } = await spawn([bunExe(), "build", "main.js"], String(dir), literals);
+    expect(stdout.match(/\d\.5m/g)).toEqual(["1.5m", "5.5m"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(invalid)("bun build rejects %s", async source => {
+    const { stdout, stderr, exitCode } = await transform(source);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("error: ");
+    expect(exitCode).toBe(1);
+  });
+
+  test("bun fmt rejects the same", async () => {
+    // It leaves the targets of assignments to others.
+    const sources = invalid.filter(source => !/^1m( = 2|\+\+)$/.test(source));
+    using dir = tempDir("decimal-literal", Object.fromEntries(sources.map((source, i) => [`${i}.js`, source])));
+    const { stderr, exitCode } = await spawn([bunExe(), "fmt"], String(dir), literals);
+    expect(sources.filter((_, i) => !stderr.includes(`at ${i}.js:`))).toEqual([]);
+    expect(exitCode).not.toBe(0);
+  });
+
+  test("bun fmt", async () => {
+    using dir = tempDir("decimal-literal", {
+      "a.ts": `f(1.50m,.5m,1.m,1E+3m,1_000m,(-1m).abs(),(1m).add(2m),- -1m,-(1m), 12345678901234567890.123m)`,
+    });
+    const { exitCode } = await spawn([bunExe(), "fmt", "a.ts"], String(dir), literals);
+    expect(await Bun.file(path.join(String(dir), "a.ts")).text()).toBe(
+      "f(\n  1.5m,\n  0.5m,\n  1m,\n  1e3m,\n  1_000m,\n  (-1m).abs(),\n  1m.add(2m),\n  -(-1m),\n  -1m,\n  12345678901234567890.123m,\n);\n",
+    );
+    expect(exitCode).toBe(0);
+  });
+
+  test("bun lint", async () => {
+    using dir = tempDir("decimal-literal", {
+      "a.js": `export const a = 1m.add(-2m);\nif (0m) a === 1m.abs();\nexport const b = a === 1m;\n`,
+    });
+    const { stdout, stderr } = await spawn([bunExe(), "lint", "a.js"], String(dir), literals);
+    expect((stdout + stderr).match(/no-constant-[a-z-]+/g)).toEqual([
+      "no-constant-condition",
+      "no-constant-binary-expression",
+    ]);
+  });
+
+  test("bun check", async () => {
+    using dir = tempDir("decimal-literal", {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "skipLibCheck": true, "types": [], "lib": ["es5"] } }`,
+      "a.ts": `export const a = 1m.add(2m), b = (-1m).abs(), c = (- -1m).abs();\nexport const d = a === 1m, e = a == 1m, f = (-(1m as number)).abs(), g = a !== -1m, h = a === -a;\n`,
+    });
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), "check"], String(dir), literals);
+    expect((stdout + stderr).match(/TS\d+/g)).toEqual(["TS2839", "TS2839", "TS2839"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    [undefined, "1"],
+    ["0", "1"],
+    ["false", "1"],
+    ["1", "0"],
+    ["1", "false"],
+  ])("a syntax error with BUN_JSC_useDecimal=%s and BUN_JSC_useDecimalLiterals=%s", async (decimal, literal) => {
+    const variables = { ...off, BUN_JSC_useDecimal: decimal, BUN_JSC_useDecimalLiterals: literal };
+    using dir = tempDir("decimal-literal", { "a.js": "f(1.5m);" });
+    for (const command of ["build", "fmt"]) {
+      const { stderr, exitCode } = await spawn([bunExe(), command, "a.js"], String(dir), variables);
+      expect(stderr).toContain("error: ");
+      expect(exitCode).not.toBe(0);
+    }
+  });
+});
+
+describe.concurrent("literals", () => {
+  // The bytecode has the code of a function for calls only, so `new` would be the first to meet the syntax.
+  test("--bytecode does not start without the variable", async () => {
+    using dir = tempDir("decimal-literal", {
+      "main.js": `function Money() { this.value = 0m; } console.log("started"); new Money();`,
+    });
+    const flags = ["--target=bun", "--outdir=out", "--format=cjs", "--bytecode"];
+    expect((await spawn([bunExe(), "build", ...flags, "main.js"], String(dir), literals)).stderr).toBe("");
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), "out/main.js"], String(dir), env);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("SyntaxError");
+    expect(exitCode).toBe(1);
+  });
+
+  test("Bun.Transpiler, eval and node:vm", async () => {
+    using dir = tempDir("decimal-literal", {
+      "main.js": `
+        console.write(new Bun.Transpiler({ loader: "ts" }).transformSync("f(1_0.5m as any)"));
+        console.log(String(eval("-1.50m")), String(require("node:vm").runInNewContext("2.50m")));
+      `,
+    });
+    expect(await spawn([bunExe(), "main.js"], String(dir), literals)).toEqual({
+      stdout: "f(10.5m);\n-1.5 2.5\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("the transpiler cache does not hand them to a process without the option", async () => {
+    using dir = tempDir("decimal-literal", { "main.js": `console.log(String(1.5m)); // ${Buffer.alloc(60_000, "x")}` });
+    const cache = {
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(String(dir), "cache"),
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    for (let i = 0; i < 2; i++) {
+      const { stdout } = await spawn([bunExe(), "main.js"], String(dir), { ...literals, ...cache });
+      expect(stdout).toBe("1.5\n");
+    }
+    const { stderr, exitCode } = await spawn([bunExe(), "main.js"], String(dir), { ...env, ...cache });
+    expect(stderr).toContain("error: Syntax Error");
+    expect(exitCode).toBe(1);
+  });
 });

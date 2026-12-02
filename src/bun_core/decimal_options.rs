@@ -15,10 +15,14 @@ static OF_EXECUTABLE: AtomicU8 = AtomicU8::new(0);
 impl DecimalOptions {
     // `JSCInitialize` reads these bits.
     const DECIMAL: u8 = 1 << 0;
+    const LITERALS: u8 = 1 << 1;
     /// The program was compiled ahead of time for these options, and takes no variable.
     const ARE_FIXED: u8 = 1 << 7;
 
-    const NAMES: &[(u8, &[u8])] = &[(Self::DECIMAL, b"useDecimal=")];
+    const NAMES: &[(u8, &[u8])] = &[
+        (Self::DECIMAL, b"useDecimal="),
+        (Self::LITERALS, b"useDecimalLiterals="),
+    ];
 
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
@@ -87,5 +91,14 @@ impl DecimalOptions {
 
     pub const fn has_decimal(self) -> bool {
         self.0 & Self::DECIMAL != 0
+    }
+
+    /// The other options do nothing without `Decimal`.
+    const fn has(self, option: u8) -> bool {
+        self.has_decimal() && self.0 & option != 0
+    }
+
+    pub const fn has_literals(self) -> bool {
+        self.has(Self::LITERALS)
     }
 }

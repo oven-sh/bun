@@ -167,8 +167,8 @@ pub(crate) struct UvLoop {
     /// True while a pass is on the stack. A nested event loop run skips the pass.
     in_pass: Cell<bool>,
     has_skipped_pass: Cell<bool>,
-    /// The [`UvWorkJob`]s of this thread.
-    work_count: Cell<u32>,
+    /// The addon callbacks on the stack.
+    callback_depth: Cell<u32>,
     /// libuv calls `async_cb` and `after_work_cb` from its poll, so the check handles run right after them.
     is_check_due: Cell<bool>,
     /// Handles taken from [`UvLoopShared::closing`].
@@ -188,6 +188,8 @@ struct UvLoopShared {
     dispatch_state: AtomicU8,
     /// Even. The next send gets the number after it.
     send_order: AtomicI32,
+    /// The requests whose `after_work_cb` is due on this loop's thread.
+    work_count: AtomicU32,
     /// A stack, as in libuv.
     closing: Guarded<Vec<Closing>>,
 }
@@ -385,12 +387,13 @@ impl UvLoop {
                 handle,
                 dispatch_state: AtomicU8::new(DispatchState::Idle as u8),
                 send_order: AtomicI32::new(0),
+                work_count: AtomicU32::new(0),
                 closing: Guarded::default(),
             },
             asyncs: HandleList::new(),
             in_pass: Cell::new(false),
             has_skipped_pass: Cell::new(false),
-            work_count: Cell::new(0),
+            callback_depth: Cell::new(0),
             is_check_due: Cell::new(false),
             closing_batch: Cell::default(),
             idles: WatcherList::new(),
@@ -474,7 +477,8 @@ impl UvLoop {
             .dispatch_state
             .store(DispatchState::Idle as u8, Ordering::SeqCst);
         // A stopping VM runs callbacks only while it waits for a `work_cb`, which may wait for them.
-        if vm.script_allowed() || (self.work_count.get() > 0 && completes_work_at_exit(vm)) {
+        let has_work = self.shared.work_count.load(Ordering::SeqCst) > 0;
+        if vm.script_allowed() || (has_work && completes_work_at_exit(vm)) {
             self.run_pass(vm.global());
         }
         self.in_pass.set(false);
@@ -1411,6 +1415,8 @@ impl WorkRef {
     }
 
     fn complete(self, global: &JSGlobalObject) -> JsResult<()> {
+        let uv_loop = &runtime_state().uv_loop;
+        uv_loop.shared.work_count.fetch_sub(1, Ordering::SeqCst);
         let state = (self.work().state).swap(WorkState::Running as u32, Ordering::SeqCst);
         let status = if state == WorkState::Cancelled as u32 {
             UV_ECANCELED
@@ -1419,7 +1425,7 @@ impl WorkRef {
         };
         let (after_work_cb, req) = (self.work().after_work_cb, self.0.as_ptr());
         bun_output::scoped_log!(uv, "uv_work_t {:?}: after_work_cb({})", req, status);
-        runtime_state().uv_loop.is_check_due.set(true);
+        uv_loop.is_check_due.set(true);
         // The callback usually frees the request.
         if let Some(after_work_cb) = after_work_cb {
             let _handles = CallbackScope::open(global);
@@ -1441,11 +1447,12 @@ impl WorkRef {
     }
 
     /// For a thread without a VM, which cannot make a [`Job`].
-    fn schedule_for(self, vm: &VmHandle) -> c_int {
-        let Some(ticket) = vm.try_ticket(LoopKind::Regular) else {
+    fn schedule_for(self, shared: &UvLoopShared) -> c_int {
+        let Some(ticket) = shared.handle.try_ticket(LoopKind::Regular) else {
             return UV_ECANCELED;
         };
-        vm.add_keep_alive(LoopKind::Regular, 1);
+        shared.work_count.fetch_add(1, Ordering::SeqCst);
+        shared.handle.add_keep_alive(LoopKind::Regular, 1);
         let _ = WorkPool::go((self, ticket), |(req, ticket)| {
             req.run();
             ticket.post(ConcurrentTask::create::<WorkRef>(req));
@@ -1501,12 +1508,10 @@ impl OwnedJob for UvWorkJob {
     }
 
     fn then(req: WorkRef, _: (), cx: &JsThread<'_>) -> JsResult<()> {
-        runtime_state().uv_loop.work_count.update(|count| count - 1);
         req.complete(cx.global())
     }
 
     fn release(req: WorkRef, _: ()) {
-        runtime_state().uv_loop.work_count.update(|count| count - 1);
         req.release();
     }
 }
@@ -1554,9 +1559,9 @@ pub(crate) unsafe extern "C" fn uv_queue_work(
     unsafe { (&raw mut (*req.as_ptr()).fields).write(fields) };
     let Some(vm) = vm else {
         // SAFETY: fn contract.
-        return WorkRef(req).schedule_for(unsafe { &(*loop_.as_ptr()).shared.handle });
+        return WorkRef(req).schedule_for(unsafe { &(*loop_.as_ptr()).shared });
     };
-    runtime_state().uv_loop.work_count.update(|count| count + 1);
+    (runtime_state().uv_loop.shared.work_count).fetch_add(1, Ordering::SeqCst);
     Job::<UvWorkJob>::schedule(&vm.global().js_thread_of_caller(), WorkRef(req), ());
     0
 }

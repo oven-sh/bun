@@ -1120,14 +1120,29 @@ static void blocking_work_cb(uv_work_t *req) {
   }
 }
 
-// Returns once both requests occupy a thread.
-static napi_value queue_blocking_works(napi_env env, napi_callback_info info) {
+static void *queue_blocking_works_on(void *loop) {
   for (int i = 0; i < 2; i++) {
-    uv_queue_work(get_loop(env, false), &work_pair[i], blocking_work_cb, NULL);
+    uv_queue_work(loop, &work_pair[i], blocking_work_cb, NULL);
   }
   while (atomic_load(&works_running) < 2) {
     usleep(1000);
   }
+  return NULL;
+}
+
+// queueBlockingWorks(fromThread) returns once both requests occupy a thread.
+static napi_value queue_blocking_works(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  pthread_t thread;
+  get_args(env, info, args, 1);
+  if (!as_bool(env, args[0]))
+    return queue_blocking_works_on(get_loop(env, false));
+  if (pthread_create(&thread, NULL, queue_blocking_works_on,
+                     get_loop(env, false)) != 0) {
+    napi_throw_error(env, NULL, "pthread_create failed");
+    return NULL;
+  }
+  pthread_join(thread, NULL);
   return NULL;
 }
 

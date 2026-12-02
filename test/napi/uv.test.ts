@@ -582,6 +582,11 @@ describe("uv stubs", () => {
       "work\nafter 0\n",
     ],
     ["waits for an async callback", `addon.queueBlockingWorks(); addon.sendReleasingAsync();`, "async\n"],
+    [
+      "an addon thread queued and that waits for an async callback",
+      `addon.queueBlockingWorks(true); addon.sendReleasingAsync();`,
+      "async\n",
+    ],
   ])("a Worker that exits completes work that %s", async (_, setup, expected) => {
     const script = `const addon = require(${JSON.stringify(addonPath)}); ${setup} process.exit();`;
     const { stdout, stderr, exitCode } = await runInChild(

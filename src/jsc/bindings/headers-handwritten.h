@@ -472,6 +472,7 @@ extern "C" bool Bun__resolveAndFetchBuiltinModule(
 extern "C" bool Bun__VM__useIsolationSourceProviderCache(void* bunVM);
 extern "C" bool Bun__VM__isMainModule(void* bunVM, const BunString* key);
 extern "C" bool Bun__VM__isTestEntryPoint(void* bunVM, const BunString* key);
+extern "C" void Bun__VM__willLoadNativeCode(void* bunVM);
 
 // Used in process.version
 extern "C" const char* Bun__version;

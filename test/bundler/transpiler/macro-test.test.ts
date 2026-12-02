@@ -1486,13 +1486,16 @@ describe.concurrent("the thread that runs macros", () => {
           `,
           "calls.ts": calls("m"),
           "index.ts": `
+            import { existsSync } from "node:fs";
             require("./calls.ts");
-            while (!require("node:fs").existsSync("stopped")) Bun.sleepSync(1);
+            const deadline = performance.now() + 30_000;
+            while (!existsSync("stopped") && performance.now() < deadline) Bun.sleepSync(1);
+            console.log(existsSync("stopped"));
           `,
         },
         env,
       );
-      expect(result).toEqual(ok(""));
+      expect(result).toEqual(ok("true"));
     });
 
     test("counted from the last call", async () => {
@@ -1631,9 +1634,11 @@ describe.concurrent("the thread that runs macros", () => {
         await new Bun.Transpiler().transform(text("m.get(" + JSON.stringify(server.url) + ")"));
         console.log(waits());
         resolve();
-        while (waits()) await Bun.sleep(1);
+        const deadline = performance.now() + 30_000;
+        while (waits() && performance.now() < deadline) await Bun.sleep(1);
+        console.log(waits());
       `;
-      expect(await bun(["index.ts"], { ...files, "index.ts": program(code) }, env)).toEqual(ok("true"));
+      expect(await bun(["index.ts"], { ...files, "index.ts": program(code) }, env)).toEqual(ok("true", "false"));
     });
   });
 

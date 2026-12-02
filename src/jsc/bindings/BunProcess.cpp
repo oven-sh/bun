@@ -479,7 +479,6 @@ extern "C" size_t Bun__process_dlopen_count;
 
 extern "C" DlOpenAction* CrashHandler__beginDlOpenAction(const char* path);
 extern "C" bool Bun__VM__allowAddons(void* vm);
-extern "C" void Bun__VM__didLoadNativeCode(void* vm);
 extern "C" int32_t Bun__addonNeedsGlibcOnMusl(const char* path, size_t len, char* soname_out, size_t soname_cap);
 
 // Drops only this load's reference. A library that registered modules on an earlier load is still referenced by that load.
@@ -620,6 +619,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     });
 
     Bun__process_dlopen_count++;
+    Bun__VM__willLoadNativeCode(globalObject->bunVM());
 
 #if OS(WINDOWS)
     BunString filename_str = Bun::toString(filename);
@@ -690,8 +690,6 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, makeString("Cannot load native addon "_s, filename, ": "_s, unresolved));
     }
 #endif
-
-    Bun__VM__didLoadNativeCode(globalObject->bunVM());
 
     if (globalObject->napiModuleRegisterCallCount != 0) {
         // Module self-registered via static constructor(s).

@@ -1137,6 +1137,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
             selectedSQLitePath = requestedPath;
             sqlite3_lib_path = selectedSQLitePath.legacyCStringPointer();
             WTF::String msg;
+            Bun__VM__willLoadNativeCode(bunVM(vm));
             if (lazyLoadSQLiteUnlocked(&msg) == -1) {
                 throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, msg));
                 return {};
@@ -1288,6 +1289,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementLoadExtensionFunction, (JSC::JSGlobalObje
     }
 
     SqlitePtr<char> error;
+    Bun__VM__willLoadNativeCode(bunVM(vm));
     int rc = sqlite3_load_extension(db, extensionPath.legacyCStringPointer(), entryPoint.isEmpty() ? nullptr : entryPoint.legacyCStringPointer(), outPtr(error));
 
     // TODO: can we disable loading extensions after this?

@@ -4,7 +4,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -169,6 +169,8 @@ struct Shared {
     depth: u8,
     state: Guarded<State>,
     vm_is_gone: ResetEvent,
+    /// Not every library survives the end of a VM that used it. Only for the thread.
+    has_native_code: AtomicBool,
 }
 
 struct State {
@@ -228,6 +230,7 @@ impl Shared {
                 shares: None,
             }),
             vm_is_gone: ResetEvent::default(),
+            has_native_code: AtomicBool::new(false),
         }
     }
 
@@ -576,10 +579,11 @@ impl VirtualMachine {
         Ok(())
     }
 
-    #[unsafe(export_name = "Bun__VM__didLoadNativeCode")]
-    pub extern "C" fn did_load_native_code(&self) {
+    /// Before, because a load that fails can leave the library loaded.
+    #[unsafe(export_name = "Bun__VM__willLoadNativeCode")]
+    pub extern "C" fn will_load_native_code(&self) {
         if let Some(host) = self.macro_host.as_deref() {
-            host.has_native_code.set(true);
+            host.shared.has_native_code.store(true, Ordering::Relaxed);
         }
     }
 
@@ -707,7 +711,8 @@ impl Start {
         let libraries = DynLib::loaded_count();
         self.run();
         // A library with mimalloc in it, such as @swc/core, crashes once the thread that loaded it has exited.
-        let never_exits = DynLib::loaded_count() > libraries;
+        let never_exits =
+            shared.has_native_code.load(Ordering::Relaxed) && DynLib::loaded_count() > libraries;
         shared.state.lock().thread_never_exits = never_exits;
         shared.vm_is_gone.set();
         drop(shared);
@@ -860,8 +865,6 @@ pub struct HostThread {
     holds_owner: Cell<bool>,
     is_released: Cell<bool>,
     idle_timer: OwnedTimer,
-    /// Not every library survives the end of a VM that used it.
-    has_native_code: Cell<bool>,
 }
 
 struct Module {
@@ -911,7 +914,6 @@ impl HostThread {
             holds_owner: Cell::new(false),
             is_released: Cell::new(false),
             idle_timer: OwnedTimer::init_paused(TimerTag::MacroThreadIdle),
-            has_native_code: Cell::new(false),
         }
     }
 
@@ -942,7 +944,7 @@ impl HostThread {
                 self.hold_owner(false);
                 match self.idle_timer.state.get() {
                     TimerState::ACTIVE => {}
-                    _ if self.has_native_code.get() => {}
+                    _ if self.shared.has_native_code.load(Ordering::Relaxed) => {}
                     TimerState::FIRED if !has_threads(vm) && self.stop_taking_calls() => return,
                     _ => self.arm_idle_timer(vm),
                 }

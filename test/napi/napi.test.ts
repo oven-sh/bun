@@ -7,6 +7,7 @@ import {
   canBuildNodeAddons,
   isASAN,
   isCI,
+  isLinux,
   isMacOS,
   isMusl,
   isWindows,
@@ -2078,14 +2079,39 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
   describe("a macro that loads an addon", () => {
     const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/loader_thread_addon.node"));
     const calls = (from: string) => `import { m } from "${from}" with { type: "macro" };\nexport const value = m();`;
-    async function run(code: string) {
+    async function run(code: string, load = `require(${addon})`) {
       using dir = tempDir("napi-macro", {
-        "loads.ts": `let count = 0;\nexport const m = () => (import.meta.require(${addon}), ++count);`,
+        "loads.ts": `
+          const { require } = import.meta;
+          let count = 0;
+          export function m() {
+            ${load};
+            return ++count;
+          }
+        `,
         "calls-loads.ts": calls("./loads.ts"),
         "requires.ts": `require("./calls-loads.ts");`,
         "plain.ts": `export const m = () => void process.on("exit", () => new BroadcastChannel("macro").postMessage(0));`,
         "calls-plain.ts": calls("./plain.ts"),
         "waits.ts": `new BroadcastChannel("macro").onmessage = () => process.exit();\nrequire("./calls-plain.ts");`,
+        "thread.ts": `
+          import { readlinkSync } from "node:fs";
+          export async function m() {
+            const channel = new BroadcastChannel("macro");
+            channel.postMessage("started");
+            await new Promise(resolve => (channel.onmessage = resolve));
+            return readlinkSync("/proc/thread-self");
+          }
+        `,
+        "calls-thread.ts": calls("./thread.ts"),
+        "exits.ts": `
+          import { existsSync } from "node:fs";
+          export async function exits(thread) {
+            const deadline = performance.now() + 30_000;
+            while (existsSync("/proc/" + thread) && performance.now() < deadline) await Bun.sleep(1);
+            return !existsSync("/proc/" + thread);
+          }
+        `,
         "index.ts": code,
       });
       await using proc = spawn({
@@ -2098,22 +2124,74 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       return { stdout: stdout.trim(), stderr, exitCode };
     }
+    const prints = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
 
-    it.each([
-      ["a build is over", `await Bun.build({ entrypoints: ["calls-loads.ts"] });`],
-      ["a Worker exits", `new Worker("./requires.ts");`],
-    ])("ran on a thread that has not exited when %s", async (_, code) => {
-      const result = await run(`${code}\nprocess.on("exit", () => console.log(require(${addon}).loaderThreadExited));`);
-      expect(result).toEqual({ stdout: "false", stderr: "", exitCode: 0 });
+    const loaders = [
+      ["require()", `require(${addon})`],
+      ["bun:ffi", `require("bun:ffi").dlopen(${addon}, { sqlite_entry: { returns: "i32" } })`],
+    ];
+    // The SQLite of macOS cannot load extensions.
+    if (!isMacOS) {
+      const bunSqlite = `new (require("bun:sqlite").Database)()`;
+      const nodeSqlite = `new (require("node:sqlite").DatabaseSync)(":memory:", { allowExtension: true })`;
+      loaders.push(
+        ["bun:sqlite", `${bunSqlite}.loadExtension(${addon}, "sqlite_entry")`],
+        ["node:sqlite", `${nodeSqlite}.loadExtension(${addon}, "sqlite_entry")`],
+        ["bun:sqlite in vain", `try { ${bunSqlite}.loadExtension(${addon}, "missing") } catch {}`],
+        ["node:sqlite in vain", `try { ${nodeSqlite}.loadExtension(${addon}, "missing") } catch {}`],
+      );
+    }
+
+    describe.each(loaders)("through %s", (_, load) => {
+      it.each([
+        ["a build is over", `await Bun.build({ entrypoints: ["calls-loads.ts"] });`],
+        ["a Worker exits", `new Worker("./requires.ts");`],
+      ])("ran on a thread that has not exited when %s", async (_, code) => {
+        const print = `process.on("exit", () => console.log(require(${addon}).loaderThreadExited));`;
+        expect(await run(`${code}\n${print}`, load)).toEqual(prints("false"));
+      });
     });
 
-    it("keeps its state when a thread without one has stopped for being idle", async () => {
-      const result = await run(`
+    it.each([
+      ...loaders,
+      // Only macOS loads SQLite at run time.
+      ...(isMacOS
+        ? [["setCustomSQLite()", `require("bun:sqlite").Database.setCustomSQLite("/usr/lib/libsqlite3.dylib")`]]
+        : []),
+    ])("through %s keeps its state when another thread has stopped for being idle", async (_, load) => {
+      const code = `
         require("./calls-loads.ts?1");
         await new Promise(resolve => new Worker("./waits.ts").addEventListener("close", resolve));
         console.log(require("./calls-loads.ts?2").value);
-      `);
-      expect(result).toEqual({ stdout: "2", stderr: "", exitCode: 0 });
+      `;
+      expect(await run(code, load)).toEqual(prints("2"));
+    });
+
+    // These find the thread through /proc.
+    describe.skipIf(!isLinux)("does not keep a thread", () => {
+      it("that was only running when the program loaded it", async () => {
+        const code = `
+          import { exits } from "./exits.ts";
+          const channel = new BroadcastChannel("macro");
+          channel.onmessage = () => (require(${addon}), channel.postMessage("loaded"), channel.close());
+          console.log(await exits((await import("./calls-thread.ts")).value));
+        `;
+        expect(await run(code)).toEqual(prints("true"));
+      });
+
+      it("that found it loaded", async () => {
+        const code = `
+          import { exits } from "./exits.ts";
+          for (const _ of [1, 2]) await Bun.build({ entrypoints: ["calls-loads.ts"] });
+          console.log(await exits(await Bun.file("thread").text()));
+        `;
+        const load = `
+          const { readlinkSync, writeFileSync } = require("node:fs");
+          require(${addon});
+          writeFileSync("thread", readlinkSync("/proc/thread-self"));
+        `;
+        expect(await run(code, load)).toEqual(prints("true"));
+      });
     });
   });
 

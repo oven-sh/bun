@@ -1754,7 +1754,7 @@ pub(super) fn generate_symbol_for_function(
     function: &mut Function,
 ) -> JsResult<Option<JSValue>> {
     jsc::mark_binding();
-    global.bun_vm().did_load_native_code();
+    global.bun_vm().will_load_native_code();
 
     let mut abi_types: Vec<ABIType> = Vec::new();
 

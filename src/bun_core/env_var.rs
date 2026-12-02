@@ -69,6 +69,8 @@ new!(pub BUN_TEST_INPUT_RECORD_ROOT: string, "BUN_TEST_INPUT_RECORD_ROOT", {});
 new!(pub BUN_TEST_INPUT_RECORD_ENV: string, "BUN_TEST_INPUT_RECORD_ENV", {});
 // Internal: what a `--parallel` coordinator hands its workers, so they record its fingerprint.
 new!(pub BUN_TEST_INPUT_RECORD_FINGERPRINT: string, "BUN_TEST_INPUT_RECORD_FINGERPRINT", {});
+// Internal: the FORCE_COLOR a `--parallel` run was started with, after "=", or "-" when it had none: the coordinator may set its own for its workers.
+new!(pub BUN_TEST_INPUT_RECORD_FORCE_COLOR: string, "BUN_TEST_INPUT_RECORD_FORCE_COLOR", {});
 new!(pub BUN_COMPILE_TARGET_TARBALL_URL: string, "BUN_COMPILE_TARGET_TARBALL_URL", {});
 // JavaScriptCore's option of that name: the engine logs the phases of an AOT build. The front end logs its stages beside them.
 new!(pub BUN_JSC_logAOTPhaseTimes: boolean, "BUN_JSC_logAOTPhaseTimes", { default: false });

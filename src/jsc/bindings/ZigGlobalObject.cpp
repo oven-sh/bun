@@ -120,6 +120,7 @@
 #include "JSDOMOperation.h"
 #include "JSDOMURL.h"
 #include "JSEnvironmentVariableMap.h"
+#include "TestInputRecorder.h"
 #include "JSErrorEvent.h"
 #include "JSEvent.h"
 #include "JSEventEmitter.h"
@@ -949,6 +950,8 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
     if (auto* sharedEnvStore = oldContext->sharedEnvStore()) {
         globalObject->scriptExecutionContext()->setSharedEnvStore(*sharedEnvStore);
         globalObject->m_processEnvObject.set(vm, globalObject, Bun::createSharedEnvironmentVariablesMap(globalObject).getObject());
+        if (Bun::TestInputRecorder::enabled()) [[unlikely]]
+            Bun__TestInputRecorder__envIsShared(globalObject->bunVM());
     }
 
     // The plugin registries hold Strong<> roots into the old realm; owned by the global itself,
@@ -3546,6 +3549,10 @@ JSC::JSObject* GlobalObject::processEnvObject()
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* env = Bun::createEnvironmentVariablesMap(this);
     RETURN_IF_EXCEPTION(scope, nullptr);
+    if (Bun::TestInputRecorder::recordsEnv(bunVM())) [[unlikely]] {
+        env = Bun::recordedEnvironmentVariables(this, env);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
     // The Windows builtin can run user code that reads process.env and builds it first.
     if (JSObject* existing = m_processEnvObject.get())
         return existing;

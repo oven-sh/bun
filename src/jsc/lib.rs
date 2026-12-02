@@ -474,6 +474,8 @@ pub mod jsc_scheduler;
 pub mod process_auto_killer;
 #[path = "ScriptExecutionContext.rs"]
 pub mod script_execution_context;
+#[path = "TestEnvReads.rs"]
+pub mod test_env_reads;
 #[path = "TestInputRecorder.rs"]
 pub mod test_input_recorder;
 #[path = "TestInputStore.rs"]

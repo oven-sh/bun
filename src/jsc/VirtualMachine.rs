@@ -5649,7 +5649,10 @@ impl VirtualMachine {
             // The first call snapshots the globals. Later calls restore them.
             let global = self.global();
             let restore_globals = crate::cpp::Bun__TestGlobals__getRestoreFunction(global)?;
-            restore_globals.call(global, JSValue::UNDEFINED, &[])?;
+            {
+                let _by_bun = crate::test_input_recorder::bun_reads_env(self);
+                restore_globals.call(global, JSValue::UNDEFINED, &[])?;
+            }
             let id = Bun__TestFile__enterModuleGraph(global);
             state.file_context.set(crate::ContextId::from_raw(id));
         }

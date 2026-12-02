@@ -10013,6 +10013,8 @@ declare module "bun" {
      *   more than 100 scans rejects. A PNG with a wrong CRC or Adler-32 does
      *   not reject: Bun verifies neither. A PNG that ends before its last row,
      *   or inside the data of the `IDAT` chunk that holds it, rejects.
+     * - `ERR_IMAGE_BAD_EXTRACT_AREA` — an `extract()` region falls outside
+     *   the image bounds.
      * - `ERR_IMAGE_UNKNOWN_FORMAT` — input bytes didn't match any sniffer.
      * - `ERR_OUT_OF_MEMORY` — there is no memory for the image, or for a buffer
      *   that its decode or encode needs.
@@ -10026,6 +10028,7 @@ declare module "bun" {
       | "ERR_IMAGE_TOO_MANY_PIXELS"
       | "ERR_IMAGE_DECODE_FAILED"
       | "ERR_IMAGE_ENCODE_FAILED"
+      | "ERR_IMAGE_BAD_EXTRACT_AREA"
       | "ERR_IMAGE_UNKNOWN_FORMAT"
       | "ERR_OUT_OF_MEMORY"
       | "ERR_INVALID_STATE";
@@ -10068,6 +10071,23 @@ declare module "bun" {
       autoOrient?: boolean;
     }
 
+    /**
+     * Rectangle for {@link Bun.Image.extract | `extract()`}, in pixels of the
+     * source after auto-orientation, `rotate()` and `flip()`/`flop()`.
+     * `left`/`top` default to `0` and must be non-negative integers.
+     * `width`/`height` are required positive integers.
+     */
+    interface Region {
+      /** Left edge of the region. @default 0 */
+      left?: number;
+      /** Top edge of the region. @default 0 */
+      top?: number;
+      /** Width of the region, ≥ 1. */
+      width: number;
+      /** Height of the region, ≥ 1. */
+      height: number;
+    }
+
     interface ResizeOptions {
       /** Resampling kernel. @default "lanczos3" */
       filter?: Filter;
@@ -10106,7 +10126,7 @@ declare module "bun" {
    *
    * Chainables overwrite (calling `.resize()` twice keeps the second). Order
    * of execution is fixed regardless of call order:
-   * `autoOrient → rotate → flip/flop → resize → modulate`.
+   * `autoOrient → rotate → flip/flop → extract → resize → modulate`.
    *
    * The source ICC colour profile (Display P3, Adobe RGB, Jpegli XYB, etc.)
    * is preserved through re-encode to JPEG, PNG, and WebP so non-sRGB
@@ -10162,6 +10182,16 @@ declare module "bun" {
 
     /** Set target dimensions. Omit `height` to keep the source aspect ratio. */
     resize(width: number, height?: number, options?: Image.ResizeOptions): this;
+    /**
+     * Crop to an exact region. The crop runs after auto-orientation,
+     * `rotate()` and `flip()`/`flop()`, and before `resize()`, whatever the
+     * call order, so the region addresses the rotated and mirrored source and
+     * `resize()` scales the cropped pixels. `left`/`top` must be non-negative
+     * integers and `width`/`height` positive integers. A region that falls
+     * outside the image rejects with `ERR_IMAGE_BAD_EXTRACT_AREA`. Calling
+     * `extract()` again replaces the previous region.
+     */
+    extract(region: Image.Region): this;
     /** Rotate by a multiple of 90°. */
     rotate(degrees: number): this;
     /** Mirror about the x-axis (vertical). */

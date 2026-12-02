@@ -31,6 +31,7 @@ export const Image = b.class({
     bytes: settlingWith(table.instance("Uint8Array")),
     /** toBase64() with the `data:{mime};base64,` prefix. */
     dataurl: settlingWith(table.string),
+    extract: chainableWithOptions,
     flip: chainable,
     flop: chainable,
     heic: chainableWithOptions,

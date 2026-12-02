@@ -1682,6 +1682,23 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     }
   }
 
+  {
+    const step = getTestBunStep(testPlatforms.find(p => p.profile === "asan")!, options, {
+      buildId: "01a233c5-f0a4-41d5-8574-586f44edb750",
+      testFiles: ["aot/ci-lists."],
+    });
+    step.parallelism = 2;
+    step.command += " --shard=0 --max-shards=1 --vendor=false --retries=0";
+    return {
+      priority,
+      steps: ["r7i.2xlarge", "r8a.2xlarge"].map(type => ({
+        ...step,
+        key: `asan-${type.replace(".", "-")}-test-bun`,
+        label: type,
+        agents: { ...step.agents, "instance-type": type },
+      })),
+    };
+  }
   const includeEveryProfile = !isMainBranch() && !isReleaseBranch();
 
   // verify-baseline / trace-order: checks that run on a built binary on a

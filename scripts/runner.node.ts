@@ -1838,6 +1838,45 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       );
     const restSerialTests = unbucketedTests.filter(t => !buildingTests.includes(t));
 
+    {
+      const original = join(testsPath, "js/node/test/parallel/test-fs-read-stream-pos.js");
+      const copy = original.replace(".js", "-probe.js");
+      writeFileSync(
+        copy,
+        readFileSync(original, "utf8")
+          .replace("90000", "12000")
+          .replace("let stream;", "let stream, n = 0, got, began, ended = 0;")
+          .replace("if (stream) return;", "if (stream) return; n++; got = 0; began = performance.now();")
+          .replace("cur += chunk.length;", "cur += chunk.length; got++;")
+          .replace(
+            "stream = null;",
+            "stream = null; if (!got || n < 3 || n == 50) console.log(got ? 'took' : 'EMPTY', n, 'began', began.toFixed(2), 'after the last ended', (began - ended).toFixed(2), 'lasted', (performance.now() - began).toFixed(2)); ended = performance.now();",
+          )
+          .replace("clearInterval(readInterval);", "console.log('exit at stream', n, 'chunks', got); clearInterval(readInterval);"),
+      );
+      const dump = process.env.BUILDKITE_PARALLEL_JOB === "0";
+      for (let run = 0; run < 30; run++) {
+        const { ok, stdout, duration } = await spawnBun(execPath, {
+          cwd,
+          args: ["run", "--config=" + join(import.meta.dirname, "../bunfig.node-test.toml"), copy],
+          timeout: 60_000,
+          env: {
+            FORCE_COLOR: "0",
+            NO_COLOR: "1",
+            BUN_TEST_DRAIN_EVENT_LOOP: "1",
+            ...validatesExceptionChecks,
+            ...(dump && { BUN_JSC_dumpSimulatedThrows: "1" }),
+            BUN_DESTRUCT_VM_ON_EXIT: "1",
+            ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=1:abort_on_error=1",
+            LSAN_OPTIONS: `malloc_context_size=30:print_suppressions=0:suppressions=${process.cwd()}/test/leaksan.supp`,
+          },
+          stdout: () => {},
+          stderr: () => {},
+        });
+        const said = stdout.split("\n").filter(line => /^(took|EMPTY|exit)/.test(line));
+        console.log(`PROBE dump=${dump} ok=${ok} ${duration} ms | ${said.join(" | ")}`);
+      }
+    }
     if (aotPrograms.length) await runAotPrograms(aotPrograms);
     await Promise.all(modifiedSerialTests.map(t => limit(() => runOneTest(t, parallelism > 1))));
     await Promise.all(restSerialTests.map(t => limit(() => runOneTest(t, parallelism > 1))));

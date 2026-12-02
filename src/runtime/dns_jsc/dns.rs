@@ -9,7 +9,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 use bun_collections::{BoundedArray, IntegerBitSet};
-#[cfg(not(windows))]
 use bun_core::Output;
 use bun_core::ip_address::{self, IpText};
 use bun_core::{self as bun, Fd, env_var, fmt as bun_fmt};
@@ -32,9 +31,6 @@ use bun_jsc::{
     self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _,
 };
 use bun_ptr::RefPtr;
-#[cfg(windows)]
-use bun_sys::windows::LookupPool;
-#[cfg(not(windows))]
 use bun_sys::{self as sys};
 use bun_uws::{ConnectingSocket, Loop};
 use bun_wyhash::hash as wyhash;
@@ -109,13 +105,11 @@ fn normalize_dns_name<'a>(name: &'a [u8], backend: &mut GetAddrInfoBackend) -> &
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// LibC (blocking getaddrinfo on a worker thread; Windows: on a pool for lookups)
+// LibC (blocking getaddrinfo on a worker thread)
 // ──────────────────────────────────────────────────────────────────────────
 
 mod lib_c {
     use super::*;
-    use bun_jsc::job::{OwnedJob, Running};
-    use core::convert::Infallible;
 
     pub(crate) fn start(
         this: &Resolver,
@@ -128,13 +122,10 @@ mod lib_c {
             backend: LibcBackend::Query(query),
         };
         let request = LibcRequest(Some(pending));
-        #[cfg(windows)]
-        bun_jsc::Job::<LibcLookup>::run_inline(&cx, lookup, request);
-        #[cfg(not(windows))]
         bun_jsc::Job::<LibcLookup>::schedule(&cx, lookup, request);
     }
 
-    /// The `getaddrinfo` of one libc-backend lookup.
+    /// The blocking `getaddrinfo` of one libc-backend lookup, run on the pool.
     struct LibcLookup {
         backend: LibcBackend,
     }
@@ -149,36 +140,17 @@ mod lib_c {
         }
     }
 
-    impl OwnedJob for LibcLookup {
+    impl bun_jsc::JobContext for LibcLookup {
         type OffThread = Self;
         type Js = LibcRequest;
-        type Shared = ();
-        type Resume = Infallible;
         /// Lookups of the same name from any context wait on the one in flight.
         const OUTLIVES_SCRIPT: bool = true;
-        #[cfg(windows)]
-        fn run(mut job: Running<Self>) {
-            let backend = core::mem::replace(&mut job.off().backend, LibcBackend::Err(0));
-            let LibcBackend::Query(query) = backend else {
-                unreachable!()
-            };
-            let mut port_buf = [0u8; 5];
-            let port = bun_fmt::int_as_bytes(&mut port_buf, query.port);
-            let hints = query.options.to_libc();
-            let done = Box::new(move |result| {
-                job.off().backend = LibcBackend::from(result);
-                job.finish();
-            });
-            let (host, service) = (Some(&*query.name), Some(port));
-            AddrInfoList::lookup_async(LookupPool::Script, host, service, hints.as_ref(), done);
-        }
-        #[cfg(not(windows))]
-        fn run(mut job: Running<Self>) {
-            job.off().backend.run();
-            job.finish();
-        }
-        fn resume(_: Running<Self>, with: Infallible) {
-            match with {}
+        fn run(
+            this: &mut Self,
+            done: bun_jsc::Completion<Self>,
+        ) -> Option<bun_jsc::Completion<Self>> {
+            this.backend.run();
+            Some(done)
         }
         fn then(
             this: Self,
@@ -211,7 +183,6 @@ mod lib_c {
         }
     }
 
-    #[cfg(not(windows))]
     impl LibcBackend {
         fn run(&mut self) {
             let LibcBackend::Query(query) = self else {
@@ -1085,44 +1056,39 @@ pub(crate) mod internal {
         drop(guard);
     }
 
-    #[cfg(windows)]
-    fn lookup_async(req: Arc<Request>) {
-        let mut service_buf = [0u8; 5];
-        let caller_ref = Arc::clone(&req);
-        let key = &caller_ref.key;
-        let host = key.host.as_deref().map(ZStr::as_bytes);
-        let service = (key.port > 0).then(|| bun_fmt::int_as_bytes(&mut service_buf, key.port));
-        let mut hints: AddrInfo = bun_core::ffi::zeroed();
-        hints.ai_family = netc::AF_UNSPEC;
-        hints.ai_socktype = netc::SOCK_STREAM;
-        let done = Box::new(|result: Result<AddrInfoList, c_int>| {
-            after_result_entries(req, result.map(|list| process_results(list.addresses())));
-        });
-        AddrInfoList::lookup_async(LookupPool::Connection, host, service, Some(&hints), done);
-    }
-
-    #[cfg(not(windows))]
     fn work_pool_callback(req: Arc<Request>) {
         let mut service_buf = [0u8; 21];
         let key = &req.key;
         let host = key.host.as_deref();
         let service = (key.port > 0).then(|| bun_fmt::itoa_z(&mut service_buf, key.port as u64));
-        let mut hints = get_hints();
-        let mut result = AddrInfoList::lookup(host, service, Some(&hints));
 
-        // Chrome's retries: AI_ADDRCONFIG left nothing, or only one family's loopback.
-        if (hints.ai_flags & netc::AI_ADDRCONFIG) != 0
-            && match &result {
-                Ok(list) => is_all_loopback_of_one_family(list.addresses()),
-                Err(err) => *err == netc::EAI_NONAME,
+        #[cfg(windows)]
+        let result = {
+            let mut hints: AddrInfo = bun_core::ffi::zeroed();
+            hints.ai_family = netc::AF_UNSPEC;
+            hints.ai_socktype = netc::SOCK_STREAM;
+            AddrInfoList::lookup(host, service, Some(&hints))
+        };
+        #[cfg(not(windows))]
+        let result = {
+            let mut hints = get_hints();
+            let mut result = AddrInfoList::lookup(host, service, Some(&hints));
+
+            // Chrome's retries: AI_ADDRCONFIG left nothing, or only one family's loopback.
+            if (hints.ai_flags & netc::AI_ADDRCONFIG) != 0
+                && match &result {
+                    Ok(list) => is_all_loopback_of_one_family(list.addresses()),
+                    Err(err) => *err == netc::EAI_NONAME,
+                }
+            {
+                hints.ai_flags &= !netc::AI_ADDRCONFIG;
+                let unfiltered = AddrInfoList::lookup(host, service, Some(&hints));
+                if unfiltered.is_ok() || result.is_err() {
+                    result = unfiltered;
+                }
             }
-        {
-            hints.ai_flags &= !netc::AI_ADDRCONFIG;
-            let unfiltered = AddrInfoList::lookup(host, service, Some(&hints));
-            if unfiltered.is_ok() || result.is_err() {
-                result = unfiltered;
-            }
-        }
+            result
+        };
         after_result_entries(req, result.map(|list| process_results(list.addresses())));
     }
 
@@ -1409,9 +1375,6 @@ pub(crate) mod internal {
             "getaddrinfo({}) = cache miss (libc)",
             bstr::BStr::new(host.unwrap_or(b""))
         );
-        #[cfg(windows)]
-        lookup_async(req);
-        #[cfg(not(windows))]
         run_on_work_pool(req);
         caller_ref
     }
@@ -1420,7 +1383,6 @@ pub(crate) mod internal {
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).
-    #[cfg(not(windows))]
     pub(super) fn run_on_work_pool(req: Arc<Request>) {
         let _ = bun_threading::work_pool::WorkPool::go(req, work_pool_callback);
     }

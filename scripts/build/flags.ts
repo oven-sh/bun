@@ -1185,7 +1185,6 @@ export const linkerFlags: Flag[] = [
       "/delayload:WSOCK32.dll",
       "/delayload:ADVAPI32.dll",
       "/delayload:IPHLPAPI.dll",
-      "/delayload:RPCRT4.dll",
       "/delayload:CRYPT32.dll",
       "/delayload:USER32.dll",
       "/delayload:SHELL32.dll",

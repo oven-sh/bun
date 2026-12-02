@@ -6935,3 +6935,71 @@ describe.concurrent("a handler that closes its socket and then waits for a promi
     });
   });
 });
+
+// Sandboxes allow only the names under \Device\Afd that they know, which are those that Winsock opens.
+it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver", async () => {
+  using dir = tempDir("socket-driver-refused", {
+    "hook.c": String.raw`
+      typedef struct { unsigned short length, capacity; unsigned short *text; } Name;
+      typedef struct { unsigned size; void *root; Name *name; } Attributes;
+      static int (*original)(void *, unsigned, Attributes *, void *, void *, unsigned, unsigned, unsigned, unsigned, void *, unsigned);
+      static int hook(void *a, unsigned b, Attributes *c, void *d, void *e, unsigned f, unsigned g, unsigned h, unsigned i, void *j, unsigned k) {
+        const char *refused = "\\Device\\Afd";
+        int at = 0;
+        while (refused[at] && at < c->name->length / 2 && c->name->text[at] == refused[at]) at++;
+        return refused[at] ? original(a, b, c, d, e, f, g, h, i, j, k) : 0xC0000022; /* STATUS_ACCESS_DENIED */
+      }
+      void install(void **slot) {
+        original = *slot;
+        *slot = hook;
+      }
+    `,
+    "main.js": `
+      const { cc, dlopen, read, CString } = require("bun:ffi");
+      const { GetModuleHandleW, VirtualProtect } = dlopen("kernel32.dll", {
+        GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+        VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+      }).symbols;
+      const { install } = cc({ source: "hook.c", symbols: { install: { args: ["ptr"] } } }).symbols;
+      const image = GetModuleHandleW(null);
+      let isHooked = false;
+      for (let library = image + read.u32(image + read.u32(image, 0x3c) + 144); read.u32(library, 16); library += 20) {
+        for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+          if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "NtCreateFile") continue;
+          const slot = image + read.u32(library, 16) + i;
+          VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+          install(slot);
+          isHooked = true;
+        }
+      }
+      async function http(options) {
+        using server = Bun.serve({ ...options, fetch: () => new Response("served") });
+        return await (await fetch(server.url.href.replace("unix:", "http://localhost"), options)).text();
+      }
+      async function udp(hostname) {
+        const { promise, resolve } = Promise.withResolvers();
+        const socket = await Bun.udpSocket({ hostname, socket: { data: (_, data) => resolve(String(data)) } });
+        socket.send("received", socket.port, hostname);
+        return await promise.finally(() => socket.close());
+      }
+      const ways = [
+        http({ port: 0, hostname: "127.0.0.1" }),
+        http({ port: 0, hostname: "::1" }),
+        http({ unix: "server.sock" }),
+        udp("127.0.0.1"),
+        udp("::1"),
+      ];
+      Promise.all(ways.map(way => way.catch(error => error.code))).then(results => console.log(isHooked, ...results));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("true served served served received received\n");
+  expect(exitCode).toBe(0);
+});

@@ -1169,6 +1169,7 @@ pub mod ws2_32 {
     pub const IPPROTO_IPV6: c_int = 41;
     pub const SOL_SOCKET: c_int = 0xffff;
     pub const SO_RCVBUF: c_int = 0x1002;
+    pub const SO_PROTOCOL_INFOW: c_int = 0x2005;
     pub const SO_RANDOMIZE_PORT: c_int = 0x3005;
     pub const TCP_NODELAY: c_int = 1;
     pub const IPV6_V6ONLY: c_int = 27;
@@ -1257,6 +1258,28 @@ pub mod ws2_32 {
         pub s6_addr: [u8; 16],
     }
 
+    #[repr(C)]
+    pub struct WSAPROTOCOL_INFOW {
+        pub dwServiceFlags: [u32; 4],
+        pub dwProviderFlags: u32,
+        pub ProviderId: [u32; 4],
+        pub dwCatalogEntryId: u32,
+        pub ProtocolChain: [u32; 8],
+        pub iVersion: c_int,
+        pub iAddressFamily: c_int,
+        pub iMaxSockAddr: c_int,
+        pub iMinSockAddr: c_int,
+        pub iSocketType: c_int,
+        pub iProtocol: c_int,
+        pub iProtocolMaxOffset: c_int,
+        pub iNetworkByteOrder: c_int,
+        pub iSecurityScheme: c_int,
+        pub dwMessageSize: u32,
+        pub dwProviderReserved: u32,
+        pub szProtocol: [u16; 256],
+    }
+    const _: () = assert!(core::mem::size_of::<WSAPROTOCOL_INFOW>() == 628);
+
     #[cfg_attr(windows, link(name = "ws2_32"))]
     unsafe extern "system" {
         fn WSAStartup(wVersionRequested: u16, lpWSAData: *mut WSADATA) -> c_int;
@@ -1264,7 +1287,7 @@ pub mod ws2_32 {
             af: c_int,
             kind: c_int,
             protocol: c_int,
-            protocol_info: *const c_void,
+            protocol_info: *const WSAPROTOCOL_INFOW,
             group: u32,
             flags: u32,
         ) -> usize;
@@ -1273,6 +1296,13 @@ pub mod ws2_32 {
         pub fn bind(s: usize, name: *const sockaddr, len: socklen_t) -> c_int;
         pub fn connect(s: usize, name: *const sockaddr, len: socklen_t) -> c_int;
         pub fn getsockname(s: usize, name: *mut sockaddr, len: *mut socklen_t) -> c_int;
+        pub fn getsockopt(
+            s: usize,
+            level: c_int,
+            name: c_int,
+            value: *mut c_char,
+            len: *mut socklen_t,
+        ) -> c_int;
         pub fn setsockopt(
             s: usize,
             level: c_int,

@@ -5,16 +5,19 @@
 use core::cell::Cell;
 use core::convert::Infallible;
 use core::ffi::{c_int, c_void};
+use core::mem::MaybeUninit;
 use core::ptr;
 use std::os::windows::io::{
-    AsRawHandle as _, BorrowedHandle, FromRawHandle as _, HandleOrNull, OwnedHandle,
+    AsRawHandle as _, BorrowedHandle, FromRawHandle as _, FromRawSocket as _, HandleOrNull,
+    OwnedHandle, OwnedSocket, RawSocket,
 };
 use std::sync::OnceLock;
 
 use bun_sys::windows::{StatusBlock, find_export};
+use bun_windows_sys::ws2_32::{self, SO_PROTOCOL_INFOW, SOL_SOCKET, WSAPROTOCOL_INFOW};
 use bun_windows_sys::{
     BOOL, BOOLEAN, DWORD, FILETIME, HANDLE, INFINITE, INVALID_HANDLE_VALUE, IO_STATUS_BLOCK,
-    NT_SUCCESS, NTSTATUS, OBJECT_ATTRIBUTES, ULONG, UNICODE_STRING, Win32Error,
+    NT_SUCCESS, NTSTATUS, ULONG, Win32Error,
 };
 
 /// `FILE_IO_COMPLETION_INFORMATION`
@@ -180,7 +183,7 @@ pub(crate) fn find_base_socket(mut socket: usize) -> Result<usize, Win32Error> {
     const SIO_BSP_HANDLE_SELECT: DWORD = 0x4800_001C;
     const SIO_BSP_HANDLE_POLL: DWORD = 0x4800_001D;
     const MAX_LSP_DEPTH: u32 = 16;
-    bun_windows_sys::ws2_32::ensure_started();
+    ws2_32::ensure_started();
     for _ in 0..MAX_LSP_DEPTH {
         match query_bsp_socket(socket, SIO_BASE_HANDLE) {
             Ok(base_socket) => return Ok(base_socket),
@@ -200,39 +203,34 @@ pub(crate) fn find_base_socket(mut socket: usize) -> Result<usize, Win32Error> {
     Ok(socket)
 }
 
-/// Opens a handle for `IOCTL_AFD_POLL` requests.
-pub(crate) fn open_afd_device() -> Result<OwnedHandle, Win32Error> {
-    const NAME: &[u16] = bun_core::w!("\\Device\\Afd\\Bun");
-    let mut name = UNICODE_STRING {
-        Length: size_of_val(NAME) as u16,
-        MaximumLength: size_of_val(NAME) as u16,
-        Buffer: NAME.as_ptr().cast_mut(),
-    };
-    let mut attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as ULONG,
-        ObjectName: &raw mut name,
-        ..bun_core::ffi::zeroed()
-    };
-    let mut device = ptr::null_mut();
-    // SAFETY: the pointers refer to locals or are null, and on success `device` holds a new handle.
+pub(crate) fn get_protocol_info(socket: usize) -> Result<WSAPROTOCOL_INFOW, Win32Error> {
+    let mut info = MaybeUninit::<WSAPROTOCOL_INFOW>::zeroed();
+    let mut len = size_of_val(&info) as c_int;
+    // SAFETY: `info` has `len` bytes, and all of its fields are integers.
     unsafe {
-        let status = bun_windows_sys::ntdll::NtCreateFile(
-            &raw mut device,
-            bun_windows_sys::SYNCHRONIZE,
-            &raw mut attributes,
-            &mut bun_core::ffi::zeroed(),
-            ptr::null_mut(),
-            0,
-            bun_windows_sys::FILE_SHARE_READ | bun_windows_sys::FILE_SHARE_WRITE,
-            bun_windows_sys::FILE_OPEN,
-            0,
-            ptr::null_mut(),
-            0,
-        );
-        if !NT_SUCCESS(status) {
-            return Err(Win32Error::from_ntstatus(status));
+        let value = info.as_mut_ptr().cast();
+        if ws2_32::getsockopt(socket, SOL_SOCKET, SO_PROTOCOL_INFOW, value, &raw mut len) != 0 {
+            return Err(Win32Error::get());
         }
-        Ok(OwnedHandle::from_raw_handle(device))
+        Ok(info.assume_init())
+    }
+}
+
+pub(crate) fn create_socket(info: &WSAPROTOCOL_INFOW) -> Result<OwnedSocket, Win32Error> {
+    // SAFETY: `info` outlives the call, and a valid result is a new socket.
+    unsafe {
+        let socket = ws2_32::WSASocketW(
+            info.iAddressFamily,
+            info.iSocketType,
+            info.iProtocol,
+            info,
+            0,
+            ws2_32::WSA_FLAG_OVERLAPPED | ws2_32::WSA_FLAG_NO_HANDLE_INHERIT,
+        );
+        if socket == ws2_32::INVALID_SOCKET {
+            return Err(Win32Error::get());
+        }
+        Ok(OwnedSocket::from_raw_socket(socket as RawSocket))
     }
 }
 

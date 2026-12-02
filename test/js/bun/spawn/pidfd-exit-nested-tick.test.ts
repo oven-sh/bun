@@ -1,72 +1,55 @@
-// On Linux, a subprocess's pidfd is the only exit-notification poll when
-// stdio is ignored. It was registered with EPOLLONESHOT, so the kernel
-// disarms the fd the instant epoll_wait returns it — before user-space
-// has dispatched it. If the event is then dropped in user-space before
-// `onUpdate` reaches it, the fd is left permanently disarmed with no
-// re-arm path, and the subprocess's `'exit'` event arrives only when the
-// next unrelated timer happens to wake the loop.
-//
-// The drop happens when a poll callback re-enters `us_loop_run_bun_tick`
-// (e.g. `Bun.build()` with an async plugin `setup()` → `waitForPromise` → `autoTick`), which
-// overwrites the shared `loop->ready_polls` / `num_ready_polls` /
-// `current_ready_poll` while the outer dispatch is still mid-iteration.
-// The outer loop resumes with the inner tick's indices and silently skips
-// its own remaining events.
-//
-// Observed in the wild as a 5s `afterAll` timeout in
-// anthropic-experimental/sandbox-runtime on GH Actions ubuntu-24.04 x86
-// runners (two socat bridges SIGTERM'd together; one's event lost).
-//
-// Fix: register the pidfd level-triggered (no EPOLLONESHOT). A pidfd stays
-// readable from process exit until close, so a dropped ready_polls slot is
-// harmless — the next epoll_wait returns it again.
-import { test } from "bun:test";
-import { isLinux } from "harness";
+// A poll callback can run the event loop again (`Bun.build()` with an async plugin `setup()` → `waitForPromise` →
+// `autoTick`). The wait of that tick overwrites `loop->ready_polls`, where the outer tick has the rest of its events.
+// The kernel does not report a one-shot or edge-triggered event a second time.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
 
-// pidfd path is Linux-only; macOS/FreeBSD use EVFILT_PROC which is keyed
-// on pid and auto-removed by the kernel when the process is reaped.
-test.skipIf(!isLinux)(
-  "subprocess pidfd exit survives nested event-loop tick dropping its ready_polls slot",
-  async () => {
-    // Spawn a batch of short-lived children with stdio ignored so the pidfd
-    // is each one's only poll. They all exit ~together, so a single
-    // epoll_wait returns most of their pidfd events in one batch.
-    const N = 20;
-    const exits: Array<Promise<void>> = [];
-    let nested = false;
-
-    for (let i = 0; i < N; i++) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      exits.push(promise);
-      Bun.spawn({
-        cmd: ["true"],
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-        onExit() {
-          // First onExit to run forces a synchronous nested tick of the
-          // main uws loop. Bun.sleep(1) resolves via the timer queue, which
-          // only drains inside autoTick() AFTER us_loop_run_bun_tick — so
-          // waitForPromise must enter autoTick → epoll_wait to resolve it.
-          // That overwrites the outer dispatch's ready_polls state; any
-          // sibling pidfd events queued after this one in the outer batch
-          // are dropped. With EPOLLONESHOT those pidfds are now disarmed in
-          // the kernel with no re-arm path.
-          if (!nested) {
-            nested = true;
-            Bun.build({
-              entrypoints: ["./none.js"],
-              plugins: [{ name: "nested tick", setup: () => Bun.sleep(1) }],
-            }).catch(() => {});
-          }
-          resolve();
-        },
-      });
-    }
-
-    // Every child must report exit. With the EPOLLONESHOT bug, the children
-    // whose events were dropped never fire onExit and this await hangs until
-    // the test's own 5s timeout — there is no other wake source.
-    await Promise.all(exits);
+test.concurrent
+  .skipIf(isWindows)
+  .each(["a pipe is readable", "a child exits", "a socket is connected", "a socket is writable"])(
+  "a nested tick gets the event behind the one that started it: %s",
+  async event => {
+    using dir = tempDir("nested-tick", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(import.meta.dir, "nested-tick-fixture.ts"), event],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "returned\n", stderr: "", exitCode: 0 });
   },
 );
+
+test.skipIf(isWindows)("the exits of subprocesses survive a nested tick", async () => {
+  // Their exit is the only poll of each child. They exit about together, so one wait returns most of the events.
+  const N = 20;
+  const exits: Array<Promise<void>> = [];
+  let nested = false;
+
+  for (let i = 0; i < N; i++) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    exits.push(promise);
+    Bun.spawn({
+      cmd: ["true"],
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      onExit() {
+        // Timers run behind the wait, so the sleep takes a tick.
+        if (!nested) {
+          nested = true;
+          Bun.build({
+            entrypoints: ["./none.js"],
+            plugins: [{ name: "nested tick", setup: () => Bun.sleep(1) }],
+          }).catch(() => {});
+        }
+        resolve();
+      },
+    });
+  }
+
+  await Promise.all(exits);
+});

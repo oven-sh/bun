@@ -252,10 +252,71 @@ struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(struct us_loop_t 
     return loop;
 }
 
-/* Shared dispatch loop for both us_loop_run and us_loop_run_bun_tick */
-static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
+#ifdef LIBUS_USE_KQUEUE
+union kevent_flags {
+    struct {
+        uint8_t readable : 1;
+        uint8_t writable : 1;
+        uint8_t error    : 1;
+        uint8_t eof      : 1;
+        uint8_t send_eof : 1;
+        uint8_t send_eof_err : 1;
+        uint8_t eof_err  : 1;
+    };
+    uint8_t all;
+};
+
+_Static_assert(sizeof(union kevent_flags) == 1, "kevent_flags must be 1 byte");
+
+/* Kqueue delivers each filter (READ, WRITE, TIMER, etc.) as a separate kevent,
+ * so the same fd/poll can appear twice in ready_polls. We coalesce them into a
+ * single set of flags per poll before dispatching, matching epoll's behavior
+ * where each fd appears once with a combined bitmask. It replaces the fflags of the first. */
+static void us_internal_coalesce_ready_polls(struct us_loop_t *loop) {
+    for (int i = 0; i < loop->num_ready_polls; i++) {
+        struct us_poll_t *poll = GET_READY_POLL(loop, i);
+        if (!poll || CLEAR_POINTER_TAG(poll) != poll) {
+            continue;
+        }
+
+        const int16_t filter = loop->ready_polls[i].filter;
+        const uint16_t flags = loop->ready_polls[i].flags;
+        union kevent_flags bits = {
+#if defined(__APPLE__)
+            .readable = (filter == EVFILT_READ || filter == EVFILT_MACHPORT),
+#else
+            .readable = (filter == EVFILT_READ || filter == EVFILT_USER),
+#endif
+            .writable = (filter == EVFILT_WRITE),
+            .error = !!(flags & EV_ERROR),
+            /* EV_EOF on EVFILT_READ is the peer's FIN; on EVFILT_WRITE it is SS_CANTSENDMORE (peer gone, or our own shutdown) - not a read EOF (libuv kqueue.c ignores it there too). */
+            .eof = (flags & EV_EOF) && filter == EVFILT_READ,
+            .send_eof = (flags & EV_EOF) && filter == EVFILT_WRITE,
+            /* kevent(2): with EV_EOF, fflags carries the socket error. Nonzero
+             * alongside a write-filter EV_EOF means the connection died hard,
+             * not just that our own shutdown() set SS_CANTSENDMORE. */
+            .send_eof_err = (flags & EV_EOF) && filter == EVFILT_WRITE && loop->ready_polls[i].fflags != 0,
+            /* Same on the read filter: a reset, which epoll reports as EPOLLERR. */
+            .eof_err = (flags & EV_EOF) && filter == EVFILT_READ && loop->ready_polls[i].fflags != 0,
+        };
+
+        /* Look backward for a prior entry with the same poll to coalesce into.
+         * Kqueue returns at most 2 kevents per fd (READ + WRITE). */
+        loop->ready_polls[i].fflags = bits.all;
+        for (int j = i - 1; j >= 0; j--) {
+            if (GET_READY_POLL(loop, j) == poll) {
+                loop->ready_polls[j].fflags |= bits.all;
+                SET_READY_POLL(loop, i, 0);
+                break;
+            }
+        }
+    }
+}
+#endif
+
+static void us_internal_dispatch_ready_polls_from(struct us_loop_t *loop, int first) {
 #ifdef LIBUS_USE_EPOLL
-    for (loop->current_ready_poll = 0; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
+    for (loop->current_ready_poll = first; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
         struct us_poll_t *poll = GET_READY_POLL(loop, loop->current_ready_poll);
         if (LIKELY(poll)) {
             if (CLEAR_POINTER_TAG(poll) != poll) {
@@ -277,77 +338,7 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
         }
     }
 #else
-    /* Kqueue delivers each filter (READ, WRITE, TIMER, etc.) as a separate kevent,
-     * so the same fd/poll can appear twice in ready_polls. We coalesce them into a
-     * single set of flags per poll before dispatching, matching epoll's behavior
-     * where each fd appears once with a combined bitmask. */
-    struct kevent_flags {
-        uint8_t readable : 1;
-        uint8_t writable : 1;
-        uint8_t error    : 1;
-        uint8_t eof      : 1;
-        uint8_t send_eof : 1;
-        uint8_t send_eof_err : 1;
-        uint8_t eof_err  : 1;
-        uint8_t skip     : 1;
-    };
-
-    _Static_assert(sizeof(struct kevent_flags) == 1, "kevent_flags must be 1 byte");
-    struct kevent_flags coalesced[LIBUS_MAX_READY_POLLS]; /* no zeroing needed — every index is written in the first pass */
-
-    /* First pass: decode kevents and coalesce same-poll entries */
-    for (int i = 0; i < loop->num_ready_polls; i++) {
-        struct us_poll_t *poll = GET_READY_POLL(loop, i);
-        if (!poll || CLEAR_POINTER_TAG(poll) != poll) {
-            coalesced[i] = (struct kevent_flags){ .skip = 1 };
-            continue;
-        }
-
-        const int16_t filter = loop->ready_polls[i].filter;
-        const uint16_t flags = loop->ready_polls[i].flags;
-        struct kevent_flags bits = {
-#if defined(__APPLE__)
-            .readable = (filter == EVFILT_READ || filter == EVFILT_MACHPORT),
-#else
-            .readable = (filter == EVFILT_READ || filter == EVFILT_USER),
-#endif
-            .writable = (filter == EVFILT_WRITE),
-            .error = !!(flags & EV_ERROR),
-            /* EV_EOF on EVFILT_READ is the peer's FIN; on EVFILT_WRITE it is SS_CANTSENDMORE (peer gone, or our own shutdown) - not a read EOF (libuv kqueue.c ignores it there too). */
-            .eof = (flags & EV_EOF) && filter == EVFILT_READ,
-            .send_eof = (flags & EV_EOF) && filter == EVFILT_WRITE,
-            /* kevent(2): with EV_EOF, fflags carries the socket error. Nonzero
-             * alongside a write-filter EV_EOF means the connection died hard,
-             * not just that our own shutdown() set SS_CANTSENDMORE. */
-            .send_eof_err = (flags & EV_EOF) && filter == EVFILT_WRITE && loop->ready_polls[i].fflags != 0,
-            /* Same on the read filter: a reset, which epoll reports as EPOLLERR. */
-            .eof_err = (flags & EV_EOF) && filter == EVFILT_READ && loop->ready_polls[i].fflags != 0,
-        };
-
-        /* Look backward for a prior entry with the same poll to coalesce into.
-         * Kqueue returns at most 2 kevents per fd (READ + WRITE). */
-        int merged = 0;
-        for (int j = i - 1; j >= 0; j--) {
-            if (!coalesced[j].skip && GET_READY_POLL(loop, j) == poll) {
-                coalesced[j].readable |= bits.readable;
-                coalesced[j].writable |= bits.writable;
-                coalesced[j].error |= bits.error;
-                coalesced[j].eof |= bits.eof;
-                coalesced[j].send_eof |= bits.send_eof;
-                coalesced[j].send_eof_err |= bits.send_eof_err;
-                coalesced[j].eof_err |= bits.eof_err;
-                coalesced[i] = (struct kevent_flags){ .skip = 1 };
-                merged = 1;
-                break;
-            }
-        }
-        if (!merged) {
-            coalesced[i] = bits;
-        }
-    }
-
-    /* Second pass: dispatch everything in order — tagged pointers and coalesced events */
-    for (loop->current_ready_poll = 0; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
+    for (loop->current_ready_poll = first; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
         struct us_poll_t *poll = GET_READY_POLL(loop, loop->current_ready_poll);
         if (!poll) continue;
 
@@ -357,8 +348,7 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
             continue;
         }
 
-        struct kevent_flags bits = coalesced[loop->current_ready_poll];
-        if (bits.skip) continue;
+        const union kevent_flags bits = { .all = (uint8_t) loop->ready_polls[loop->current_ready_poll].fflags };
 
         int events = (bits.readable ? LIBUS_SOCKET_READABLE : 0)
                    | (bits.writable ? LIBUS_SOCKET_WRITABLE : 0);
@@ -402,6 +392,19 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
         }
     }
 #endif
+}
+
+/* Shared dispatch loop for both us_loop_run and us_loop_run_bun_tick */
+static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
+#ifdef LIBUS_USE_KQUEUE
+    us_internal_coalesce_ready_polls(loop);
+#endif
+    us_internal_dispatch_ready_polls_from(loop, 0);
+}
+
+/* True in a tick that a callback of the dispatch has started, in front of the last ready poll. */
+static int us_internal_has_undispatched_polls(struct us_loop_t *loop) {
+    return loop->current_ready_poll + 1 < loop->num_ready_polls;
 }
 
 /* If the kernel filled our entire buffer, more events are likely already queued.
@@ -476,13 +479,21 @@ extern unsigned int Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, uint64_t now_n
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
-    if (loop->num_polls == 0)
+    if (loop->num_polls == 0 && !us_internal_has_undispatched_polls(loop))
         return;
 
     loop->data.tick_depth++;
 
     /* Emit pre callback */
     us_internal_loop_pre(loop);
+
+    /* The wait below overwrites them, and the kernel does not report one-shot and edge-triggered
+     * events again. They may be what the caller waits for, so this tick does not idle. */
+    if (UNLIKELY(us_internal_has_undispatched_polls(loop))) {
+        static const struct timespec zero = {0, 0};
+        us_internal_dispatch_ready_polls_from(loop, loop->current_ready_poll + 1);
+        timeout = &zero;
+    }
 
     /* loop_pre runs lsquic_engine_process_conns and stores the soonest
      * earliest_adv_tick. The JS event loop folds this in via src/runtime/timer/mod.rs; other

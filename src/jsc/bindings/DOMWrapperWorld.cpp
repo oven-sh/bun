@@ -34,7 +34,6 @@ DOMWrapperWorld::DOMWrapperWorld(JSC::VM& vm)
 {
     VM::ClientData* clientData = m_vm.clientData;
     ASSERT(clientData);
-    // static_cast<JSVMClientData*>(clientData)->rememberWorld(*this);
 }
 
 DOMWrapperWorld::~DOMWrapperWorld()

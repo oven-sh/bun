@@ -464,7 +464,6 @@ JSC_DEFINE_HOST_FUNCTION(jsMIMETypeProtoFuncToString, (JSGlobalObject * globalOb
     JSValue paramsObject = thisObject->parameters();
     RETURN_IF_EXCEPTION(scope, {});
 
-    MarkedArgumentBuffer args;
     JSValue paramsStrValue = paramsObject.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     String paramsStr = paramsStrValue.toWTFString(globalObject);

@@ -85,7 +85,6 @@ public:
     static Ref<MessagePort> entangle(ScriptExecutionContext&, TransferredMessagePort&&);
     TransferredMessagePort disentangle();
 
-    bool started() const { return m_started; }
     bool isDetached() const { return m_isDetached; }
 
     // Called by the pipe on this port's context thread with one dequeued message.

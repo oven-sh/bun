@@ -3657,8 +3657,6 @@ private:
     {
         const uint8_t* preTagPtr = m_ptr;
         SerializationTag tag = readTag();
-        // if (!isTypeExposedToGlobalObject(*m_globalObject, tag))
-        //     return JSValue();
 
         switch (tag) {
         case UndefinedTag:

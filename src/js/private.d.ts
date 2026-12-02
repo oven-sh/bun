@@ -278,26 +278,6 @@ declare function $min(...values: number[]): number;
 /** Defined by the fuzzilli build; `src/js/eval/fuzzilli-reprl.ts` calls it and cannot declare it (see its header). */
 declare function resetCoverage(): void;
 
-interface LoaderEntry {
-  key: string;
-  state: number;
-  fetch: Promise<JSCSourceCodeObject>;
-  instantiate: Promise<any>;
-  satisfy: Promise<any>;
-  dependencies: string[];
-  module: LoaderModule;
-  linkError?: any;
-  linkSucceeded: boolean;
-  evaluated: boolean;
-  then?: any;
-  isAsync: boolean;
-  isSatisfied: boolean;
-}
-
-interface LoaderModule {
-  dependenciesMap: Map<string, LoaderEntry>;
-}
-
 declare interface Error {
   code?: string;
 }

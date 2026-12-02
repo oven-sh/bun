@@ -8,6 +8,7 @@ use crate::common::memory::{self, Appendable, oom_checked, try_box, try_to_vec};
 use crate::common::slice_ext::SliceExt;
 use crate::common::ucmndata::Package;
 use crate::common::umutex::{OnceBox, StaticMap};
+use crate::common::uresdata::Form;
 use crate::common::utypes::{
     U_FILE_ACCESS_ERROR, U_ILLEGAL_ARGUMENT_ERROR, U_INVALID_FORMAT_ERROR,
     U_MEMORY_ALLOCATION_ERROR, UErrorCode,
@@ -412,7 +413,7 @@ pub(crate) enum Data {
         keys: &'static [u8],
         root: u32,
         no_fallback: bool,
-        has_tailorings: bool,
+        form: Form,
     },
     Text(Box<Text>),
 }

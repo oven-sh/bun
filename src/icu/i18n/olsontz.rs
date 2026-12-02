@@ -3,6 +3,7 @@
 use crate::common::bytes::I32s;
 use crate::common::putil::uprv_get_utc_time;
 use crate::common::slice_ext::SliceExt;
+use crate::common::uresdata::Form;
 use crate::common::uresimp::UResourceBundle;
 use crate::common::utypes::{U_INVALID_FORMAT_ERROR, U_MISSING_RESOURCE_ERROR, UErrorCode};
 use crate::i18n::gregoimp::{
@@ -50,7 +51,7 @@ struct History {
 
 impl History {
     fn new(zone: &UResourceBundle) -> Result<Self, UErrorCode> {
-        if zone.get_value().get_data().is_image {
+        if zone.get_value().get_data().form == Form::Image {
             let [type_offsets, pre32, times32, post32, type_map] =
                 zone::parts(zone.get_value_by_key(b"typeMap")?.get_binary()?);
             return Ok(Self {

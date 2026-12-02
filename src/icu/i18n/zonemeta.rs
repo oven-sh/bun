@@ -3,12 +3,10 @@
 use crate::common::bytes::U16s;
 use crate::common::cstring::until_nul;
 use crate::common::maps::Map;
-use crate::common::memory::{
-    Appendable, check_oom, defer_oom, insert_within_capacity, oom_checked, try_to_vec,
-};
+use crate::common::memory::{Appendable, check_oom, defer_oom, insert_within_capacity, try_to_vec};
 use crate::common::uenum::StringEnumeration;
 use crate::common::uinvchar::uprv_is_invariant_ustring;
-use crate::common::umutex::{OnceBox, StaticMap};
+use crate::common::umutex::{OnceBox, StaticMap, StaticSet, hash_of};
 use crate::common::uresimp::*;
 use crate::common::utypes::{U_ILLEGAL_ARGUMENT_ERROR, U_MISSING_RESOURCE_ERROR, UErrorCode};
 use crate::i18n::gregoimp::{
@@ -160,38 +158,45 @@ pub(crate) fn is_primary_zone(tzid: &[u16], country: &[u8]) -> bool {
 
 /// Returns the periods of `tzid` in the order of the data.
 #[inline]
-fn meta_zone_periods(tzid: &'static [u16]) -> Option<&'static [MetaZonePeriod]> {
-    static PERIODS: StaticMap<&'static [u16], &'static [MetaZonePeriod]> = StaticMap::new();
-    PERIODS.get(tzid).or_else(|| {
-        let periods = oom_checked(load_meta_zone_periods(tzid)?).ok()?;
-        defer_oom(PERIODS.get_or_insert_with(tzid, || Vec::leak(periods)))
-    })
+fn meta_zone_periods(tzid: &'static [u16]) -> &'static [MetaZonePeriod] {
+    static PERIODS: StaticSet<(&[u16], &[MetaZonePeriod])> = StaticSet::new();
+    let hash = hash_of(tzid);
+    let found = PERIODS.find(hash, |(id, _)| id == tzid).or_else(|| {
+        let periods = load_meta_zone_periods(tzid);
+        let finish = |periods| (tzid, &*Vec::leak(periods));
+        defer_oom(PERIODS.find_or_insert(hash, periods, |(id, _), _| id == tzid, finish))
+    });
+    found.map_or(&[], |(_, periods)| periods)
 }
 
 /// Returns the meta zone of each period of `tzid`.
 pub(crate) fn meta_zone_ids(tzid: &'static [u16]) -> impl Iterator<Item = &'static [u16]> {
-    let periods = meta_zone_periods(tzid).unwrap_or_default();
-    periods.iter().map(|period| period.mzid)
+    meta_zone_periods(tzid).iter().map(|period| period.mzid)
 }
 
 /// Returns the meta zone of `tzid` at `date`.
 pub(crate) fn get_metazone_id(tzid: &'static [u16], date: UDate) -> Option<&'static [u16]> {
-    meta_zone_periods(tzid)?
+    meta_zone_periods(tzid)
         .iter()
         .find(|period| period.from <= date && period.to > date)
         .map(|period| period.mzid)
         .filter(|mzid| !mzid.is_empty())
 }
 
-/// Skips invalid periods. Returns `None` if no period is valid.
-fn load_meta_zone_periods(tzid: &[u16]) -> Option<Vec<MetaZonePeriod>> {
+fn meta_zone_info(tzid: &[u16]) -> Result<UResourceBundle, UErrorCode> {
     static METAZONE_INFO: Part = OnceBox::new();
-    let info = cached_part(&METAZONE_INFO, META_ZONES, &[b"metazoneInfo"]).ok()?;
-    let canonical = get_canonical_cldr_id(tzid).ok()?;
-    let mut periods = info
-        .get_by_key(&zone_key(canonical.iter().copied(), 0))
-        .ok()?;
+    let info = cached_part(&METAZONE_INFO, META_ZONES, &[b"metazoneInfo"])?;
+    let canonical = get_canonical_cldr_id(tzid)?;
+    info.get_by_key(&zone_key(canonical.iter().copied(), 0))
+}
 
+/// Skips invalid periods.
+#[cold]
+#[cfg_attr(mordant, allow(defaulted_failure))] // Zones like "Etc/GMT+5" have none.
+fn load_meta_zone_periods(tzid: &[u16]) -> Vec<MetaZonePeriod> {
+    let Ok(mut periods) = meta_zone_info(tzid) else {
+        return Vec::new();
+    };
     let count = periods.get_size();
     let entry = |_| {
         let period = periods.get_next_resource().ok()?;
@@ -211,7 +216,7 @@ fn load_meta_zone_periods(tzid: &[u16]) -> Option<Vec<MetaZonePeriod>> {
     };
     let mut valid = Vec::new();
     valid.add_each((0..count).filter_map(entry));
-    (!valid.is_empty()).then_some(valid)
+    valid
 }
 
 /// Parses "yyyy-MM-dd HH:mm" or "yyyy-MM-dd".

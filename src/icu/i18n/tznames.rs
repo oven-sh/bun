@@ -187,11 +187,7 @@ impl TimeZoneNames {
         .unwrap_or_default()
     }
 
-    pub(crate) fn time_zone_display_name(
-        &self,
-        tzid: &'static [u16],
-        name_type: NameType,
-    ) -> U16s<'static> {
+    fn time_zone_display_name(&self, tzid: &'static [u16], name_type: NameType) -> U16s<'static> {
         self.time_zone_name(&mut self.loaded.lock(), tzid, name_type)
             .unwrap_or_default()
     }
@@ -211,14 +207,25 @@ impl TimeZoneNames {
         name_type: NameType,
         date: UDate,
     ) -> U16s<'static> {
+        self.display_name_and_meta_zone(tzid, name_type, date).0
+    }
+
+    /// Also returns the meta zone if the name is not that of the zone. Perf: it locks once.
+    #[inline]
+    pub(crate) fn display_name_and_meta_zone(
+        &self,
+        tzid: &'static [u16],
+        name_type: NameType,
+        date: UDate,
+    ) -> (U16s<'static>, Option<&'static [u16]>) {
         let loaded = &mut self.loaded.lock();
         let own = self.time_zone_name(loaded, tzid, name_type);
         if let Some(own) = own.filter(|own| !own.is_empty()) {
-            return own;
+            return (own, None);
         }
-        zonemeta::get_metazone_id(tzid, date).map_or(U16s::EMPTY, |mzid| {
-            self.meta_zone_name(loaded, mzid, name_type)
-        })
+        let mzid = zonemeta::get_metazone_id(tzid, date);
+        let name = mzid.map(|mzid| self.meta_zone_name(loaded, mzid, name_type));
+        (name.unwrap_or_default(), mzid)
     }
 
     /// Falls back to the last segment of the ID if the zone has a country.

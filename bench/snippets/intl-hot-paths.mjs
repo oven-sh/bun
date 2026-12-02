@@ -161,6 +161,7 @@ const dateStyles = {
   "full": { dateStyle: "full", timeStyle: "full", timeZone },
   "fields": { weekday: "short", month: "long", day: "numeric", hour: "numeric" },
   "generic zone": { hour: "numeric", timeZoneName: "longGeneric", timeZone },
+  "generic zone, UTC": { hour: "numeric", timeZoneName: "longGeneric", timeZone: "UTC" },
   "day period": { hour: "numeric", dayPeriod: "long" },
 };
 const timeUnits = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
@@ -479,6 +480,8 @@ for (const name of [
   "Collator: sort Han in zh",
   "Collator: sort many scripts in en",
   "DateTimeFormat: format full de-DE",
+  "DateTimeFormat: format generic zone de-DE",
+  "DateTimeFormat: format generic zone, UTC de-DE",
   "DisplayNames: of language de-DE",
   "Segmenter: word long ja",
   "Segmenter: word long th",

@@ -8,6 +8,7 @@ use crate::common::memory::{
 use crate::common::slice_ext::SliceExt;
 use crate::common::udata::Data;
 use crate::common::umutex::{OnceBox, OnceUnits};
+use crate::common::uresdata::Form;
 use crate::common::utypes::{U_INVALID_FORMAT_ERROR, UErrorCode};
 use crate::sys::package::{abort_for_removed_language, linked};
 use bun_core::{slice_as_bytes, slice_as_bytes_mut};
@@ -59,7 +60,10 @@ pub(crate) fn find(
             keys: bundles.keys(tree.unwrap_or(0)),
             root,
             no_fallback,
-            has_tailorings: matches!(bundle, Some((b"coll", _))),
+            form: match bundle {
+                Some((b"coll", _)) => Form::Tailorings,
+                _ => Form::Image,
+            },
         }),
     })
 }

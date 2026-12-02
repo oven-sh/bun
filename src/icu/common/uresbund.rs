@@ -18,7 +18,7 @@ use crate::common::uloc::{
     Language, Script, Subtag, Subtags, UKeywordsContext, find_row, uloc_get_default,
     uloc_get_parent, uloc_get_script, ulocimp_get_base_name_to, ulocimp_get_keyword_value,
 };
-use crate::common::umutex::StaticMap;
+use crate::common::umutex::{Mutex, StaticMap, StaticSet, hash_of};
 use crate::common::unicode::uloc::{ULOC_FULLNAME_CAPACITY, ULOC_KEYWORD_AND_VALUES_CAPACITY};
 use crate::common::unicode::ures::*;
 use crate::common::uresdata::*;
@@ -47,7 +47,7 @@ pub(crate) type Tree = Option<&'static [u8]>;
 pub(crate) struct UResourceDataEntry {
     name: CString,
     tree: Tree,
-    /// Set under the lock of the cache, after the links of the ancestors and only if it closes no cycle.
+    /// Set under a lock, after the links of the ancestors and only if it closes no cycle.
     parent: OnceLock<Entry>,
     /// The final target of `%%ALIAS`.
     alias: Option<Entry>,
@@ -141,7 +141,7 @@ impl Hash for CacheKey<'_> {
     }
 }
 
-static CACHE: StaticMap<CacheKey<'static>, Entry> = StaticMap::new();
+static CACHE: StaticSet<Entry> = StaticSet::new();
 
 /// Set before a bundle that may come from a file enters the cache.
 static MAY_HAVE_FILES: AtomicBool = AtomicBool::new(false);
@@ -154,13 +154,11 @@ fn keeps_places() -> bool {
 
 /// Inserts `entry` unless the cache has its key by now, and returns the cached entry, resolved.
 fn insert_entry(entry: Box<UResourceDataEntry>) -> Result<Entry, UErrorCode> {
-    let entry = CACHE.get_or_insert_by(
+    let entry = CACHE.find_or_insert(
+        hash_of(entry.cache_key()),
         entry,
-        |cache, new| cache.get(&new.cache_key()).copied(),
-        |new| {
-            let entry: Entry = Box::leak(new);
-            (entry.cache_key(), entry)
-        },
+        |cached, new| cached.cache_key() == new.cache_key(),
+        |new| Box::leak(new),
     )?;
     Ok(entry.resolved())
 }
@@ -189,7 +187,8 @@ enum Found {
 }
 
 fn look_up(name: &[u8], tree: Tree) -> Result<Found, UErrorCode> {
-    if let Some(entry) = CACHE.with_lock(|cache| cache.get(&CacheKey { name, tree }).copied()) {
+    let key = CacheKey { name, tree };
+    if let Some(entry) = CACHE.find(hash_of(&key), |entry| entry.cache_key() == key) {
         return Ok(Found::Cached(entry.resolved()));
     }
     match res_load(tree, name, 0) {
@@ -362,14 +361,14 @@ fn load_parents_from(entry: Entry, name: Option<&[u8]>) -> Result<(), UErrorCode
     memory::check_oom()?;
     // From the root end, because readers do not take the lock.
     let links = parents.chain().array_windows().rev();
-    CACHE.with_lock(|_| {
-        for &[child, parent] in links {
-            // Another thread may have entered the same cycle at another entry.
-            if !parent.chain().any(|ancestor| std::ptr::eq(ancestor, child)) {
-                child.parent.get_or_init(|| parent);
-            }
+    static LINKING: Mutex<()> = Mutex::new(());
+    let _linking = LINKING.lock();
+    for &[child, parent] in links {
+        // Another thread may have entered the same cycle at another entry.
+        if !parent.chain().any(|ancestor| std::ptr::eq(ancestor, child)) {
+            child.parent.get_or_init(|| parent);
         }
-    });
+    }
     result
 }
 

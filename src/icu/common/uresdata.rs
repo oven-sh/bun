@@ -264,6 +264,15 @@ fn binary_search(length: usize, compare: impl Fn(usize) -> Option<Ordering>) -> 
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    File,
+    /// Keys and binaries are in the forms of the linked package.
+    Image,
+    /// An image in which all binaries are packed tailorings. An alias in a file can lead to any binary.
+    Tailorings,
+}
+
 pub(crate) struct ResourceData {
     bytes: &'static [u8],
     units: U16s<'static>,
@@ -276,10 +285,7 @@ pub(crate) struct ResourceData {
     pub(crate) no_fallback: bool,
     is_pool_bundle: bool,
     pub(crate) uses_pool_bundle: bool,
-    /// Keys and binaries are in the forms of the linked package.
-    pub(crate) is_image: bool,
-    /// All binaries are packed tailorings. An alias in a file can lead to any binary.
-    pub(crate) has_tailorings: bool,
+    pub(crate) form: Form,
     text: Option<Box<Text>>,
 }
 
@@ -301,8 +307,7 @@ impl ResourceData {
             no_fallback: false,
             is_pool_bundle: false,
             uses_pool_bundle: false,
-            is_image: false,
-            has_tailorings: false,
+            form: Form::File,
             text: None,
         }
     }
@@ -312,6 +317,7 @@ impl ResourceData {
         pool_keys: &'static [u8],
         root_res: Resource,
         no_fallback: bool,
+        form: Form,
     ) -> Self {
         Self {
             bytes,
@@ -319,7 +325,7 @@ impl ResourceData {
             pool_keys,
             root_res,
             no_fallback,
-            is_image: true,
+            form,
             ..Self::empty()
         }
     }
@@ -328,7 +334,7 @@ impl ResourceData {
         Self {
             pool_keys: text.keys(),
             root_res: host_resource(ROOT),
-            is_image: true,
+            form: Form::Image,
             text: Some(text),
             ..Self::empty()
         }
@@ -433,7 +439,7 @@ impl ResourceData {
                 let place = host.place_for(key)?;
                 (key.compare(self.pool_keys, host.child(place)?.0)?.is_eq()).then_some(place)
             }
-            (Keys::Offsets16(offsets), _) if self.is_image => {
+            (Keys::Offsets16(offsets), _) if self.form != Form::File => {
                 place_in_image(self.pool_keys, offsets, items.len(), key)
             }
             _ => binary_search(items.len(), |i| {
@@ -588,7 +594,7 @@ impl ResourceData {
         match (&self.text, res_get_type(table)) {
             (Some(text), URES_TABLE32) => self.item_of_host(text, offset, key),
             (Some(text), URES_TABLE16) => self.item_in_text(text, offset, key),
-            (None, _) if self.is_image => self.item_in_image(table, key),
+            (None, _) if self.form != Form::File => self.item_in_image(table, key),
             _ => self.item_in_file(table, key),
         }
     }
@@ -702,11 +708,8 @@ pub(crate) fn res_load(
             keys,
             root,
             no_fallback,
-            has_tailorings,
-        } => Ok(ResourceData {
-            has_tailorings,
-            ..ResourceData::of_image(bytes, keys, root, no_fallback)
-        }),
+            form,
+        } => Ok(ResourceData::of_image(bytes, keys, root, no_fallback, form)),
         Data::Text(text) => Ok(ResourceData::of_text(text)),
     }
 }

@@ -31,6 +31,8 @@ declare! {
     uldn_close(Handle);
     uldn_localeDisplayName(Handle, *const c_char, *mut u16, i32, *mut Status) -> i32;
     uldn_openForContext(*const c_char, *const i32, i32, *mut Status) -> Handle;
+    uloc_countAvailable() -> i32;
+    uloc_getAvailable(i32) -> *const c_char;
     uloc_setDefault(*const c_char, *mut Status);
     unumf_close(Handle);
     unumf_closeResult(Handle);
@@ -39,6 +41,8 @@ declare! {
     unumf_openResult(*mut Status) -> Handle;
     unumf_resultToString(Handle, *mut u16, i32, *mut Status) -> i32;
     ures_close(Handle);
+    ures_getByKey(Handle, *const c_char, Handle, *mut Status) -> Handle;
+    ures_getStringByKey(Handle, *const c_char, *mut i32, *mut Status) -> *const u16;
     ures_open(*const c_char, *const c_char, *mut Status) -> Handle;
 }
 
@@ -204,6 +208,7 @@ fn missing_bundles_are_remembered_up_to_a_limit() {
     for i in 0..1024 {
         allocates_more_than(usize::MAX, &format!("de__V{i:04}"));
     }
+    assert!(!allocates_more_than(usual, "de"));
     assert!(!allocates_more_than(usual, "de_QP"));
 }
 
@@ -322,6 +327,42 @@ fn threads_that_read_the_same_data_first() {
             });
         }
     });
+}
+
+/// The cache grows while it is read.
+#[test]
+#[cfg_attr(miri, ignore = "takes minutes to interpret")]
+fn threads_that_open_all_bundles_share_them() {
+    set_up();
+    // SAFETY: as above.
+    let address_of_a_string = |locale| unsafe {
+        let name = uloc_getAvailable(locale);
+        let mut table = open(ures_close, |status| ures_open(null(), name, status))?;
+        for key in [c"listPattern", c"standard"] {
+            table = open(ures_close, |status| {
+                ures_getByKey(table.0, key.as_ptr(), null_mut(), status)
+            })?;
+        }
+        call(|status| ures_getStringByKey(table.0, c"2".as_ptr(), &mut 0, status).addr())
+    };
+    // SAFETY: it has no arguments.
+    let count = unsafe { uloc_countAvailable() };
+    let start = std::sync::Barrier::new(4);
+    let found = std::thread::scope(|scope| {
+        let threads = [0, 0, count / 3, count / 2].map(|first| {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let locales = (first..count).chain(0..first);
+                let mut found = Vec::from_iter(locales.map(address_of_a_string));
+                found.rotate_right(first as usize);
+                found
+            })
+        });
+        threads.map(|thread| thread.join().unwrap())
+    });
+    assert!(found[0].iter().flatten().count() > 300);
+    assert!(found.iter().all(|it| *it == found[0]));
 }
 
 /// There is no room for many blocks twice.

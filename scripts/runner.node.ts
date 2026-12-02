@@ -516,8 +516,16 @@ const bunFor = (execPath: string, testPath: string) =>
 const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
 const probe = [
-  "base", "base", "nodump", "nodump,scripts", "shm", "alone", "ctx2", "procs2",
-  "nodump,scripts,alone,ctx8,procs2", "nodump,scripts,alone,shm,ctx2,procs2,wide",
+  "base",
+  "base",
+  "nodump",
+  "nodump,scripts",
+  "shm",
+  "alone",
+  "ctx2",
+  "procs2",
+  "nodump,scripts,alone,ctx8,procs2",
+  "nodump,scripts,alone,shm,ctx2,procs2,wide",
 ][Number(process.env.BUILDKITE_PARALLEL_JOB ?? 0)]!.split(",");
 if (probe.includes("scripts")) process.env.AOT_BUN_OF_SCRIPTS = which(["bun"]);
 if (probe.includes("alone")) process.env.AOT_PROGRAMS_ALONE = "1";
@@ -532,8 +540,14 @@ const probeStat = () => [
 function probeMicro(bun: string) {
   const dir = mkdtempSync(join(tmpdir(), "probe-"));
   writeFileSync(join(dir, "a.ts"), "function add(a: number, b: number) { return a + b }\nconsole.log(add(1, 2));\n");
-  writeFileSync(join(dir, "h.ts"), 'import http from "node:http";\nconsole.log(typeof http.createServer(() => {}).listen);\n');
-  writeFileSync(join(dir, "a_test.ts"), 'import { test, expect } from "bun:test";\ntest("a", () => expect(1).toBe(1));\n');
+  writeFileSync(
+    join(dir, "h.ts"),
+    'import http from "node:http";\nconsole.log(typeof http.createServer(() => {}).listen);\n',
+  );
+  writeFileSync(
+    join(dir, "a_test.ts"),
+    'import { test, expect } from "bun:test";\ntest("a", () => expect(1).toBe(1));\n',
+  );
   const script = `
     TIMEFORMAT="real %R user %U sys %S"; B=${bun}; T=$(dirname $B)/testaot
     ls -la $(dirname $B); which -a bun perf; readelf -SW $B | cut -c1-110; grep shm /proc/mounts; cat /sys/kernel/mm/transparent_hugepage/enabled
@@ -1869,10 +1883,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     const expectedDuration = (t: string) => expectedDurations[t.replaceAll("\\", "/")] ?? costOfNewTest(t);
     const buildingTests = unbucketedTests
       .filter(runsBesideBuildingFiles)
-      .sort(
-        (one, other) =>
-          expectedDuration(other) - expectedDuration(one),
-      );
+      .sort((one, other) => expectedDuration(other) - expectedDuration(one));
     const restSerialTests = unbucketedTests.filter(t => !buildingTests.includes(t));
 
     if (aotPrograms.length) await runAotPrograms(aotPrograms);
@@ -1883,11 +1894,21 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       const buildingFilesLimit = createLimit(probe.includes("wide") ? 5 : buildingFilesWidth);
       if (Number(process.env.BUILDKITE_PARALLEL_JOB) >= 8) probeMicro(bunFor(execPath, "aot/"));
       const calibration = Date.now();
-      spawnSync("bash", ["-c", `for i in 1 2 3 4 5 6 7 8; do (head -c 1500000000 /dev/zero | sha256sum; seq 1 20000000 | sort -n --parallel=1 | tail -1) & done; wait`]);
+      spawnSync("bash", [
+        "-c",
+        `for i in 1 2 3 4 5 6 7 8; do (head -c 1500000000 /dev/zero | sha256sum; seq 1 20000000 | sort -n --parallel=1 | tail -1) & done; wait`,
+      ]);
       console.log("PROBE calibration", Date.now() - calibration);
       const before = probeStat();
       await Promise.all(buildingTests.map(t => buildingFilesLimit(() => runOneTest(t, true, true))));
-      console.log("PROBE", probe.join(), "wall user nice sys idle iowait MBwritten", probeStat().map((n, i) => Math.round((n - before[i]!) / 100)).join(" "));
+      console.log(
+        "PROBE",
+        probe.join(),
+        "wall user nice sys idle iowait MBwritten",
+        probeStat()
+          .map((n, i) => Math.round((n - before[i]!) / 100))
+          .join(" "),
+      );
     }
     for (const files of buckets) await runParallelBucket(bunFor(execPath, files[0]!), files);
     // Concurrent tests log their title without opening a group (interleaved

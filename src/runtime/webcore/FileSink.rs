@@ -272,7 +272,9 @@ impl WriteHandler for FileSink {
             // What the pending operation accepted. `amount` is only what this drain wrote.
             let consumed = self.pending.get().consumed;
             // when "done" is true, we will never receive more data.
-            if self.done.get() || status == WriteStatus::EndOfFile {
+            if matches!(self.pending.get().result, streams::Writable::Err(_)) {
+                // An earlier write failed, and `start()` has opened another file since.
+            } else if self.done.get() || status == WriteStatus::EndOfFile {
                 self.pending
                     .with_mut(|p| p.result = streams::Writable::OwnedAndDone(consumed));
             } else {
@@ -1294,7 +1296,9 @@ impl FileSink {
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
                 // the outstanding promise gets the error and the caller gets that promise.
-                if self.pending.get().state == streams::PendingState::Pending {
+                if self.pending.get().state == streams::PendingState::Pending
+                    || self.end_after_failed_disk_write()
+                {
                     self.pending
                         .with_mut(|p| p.result = streams::Writable::Err(err));
                     self.run_pending_later();
@@ -1321,6 +1325,18 @@ impl FileSink {
                 self.to_pending_result(accepted)
             }
         }
+    }
+
+    /// `true` if it did, and a `flush()` or `end()` after an unawaited `write()` has to report the failure.
+    fn end_after_failed_disk_write(&self) -> bool {
+        #[cfg(windows)]
+        if self.writer.is_disk_file() && matches!(self.source.get(), streams::SourceHandle::None) {
+            self.done.set(true);
+            self.writer.discard_queued();
+            self.end_writer();
+            return true;
+        }
+        false
     }
 
     fn to_pending_result(&self, accepted: u64) -> streams::Writable {

@@ -1273,7 +1273,7 @@ impl WindowsStreamingWriter {
         }
     }
 
-    fn is_disk_file(&self) -> bool {
+    pub fn is_disk_file(&self) -> bool {
         self.base.with_source(WriteSource::is_disk_file) == Some(true)
     }
 

@@ -744,6 +744,47 @@ it("writing after end() fails during flush does not crash", async () => {
   await 1;
 });
 
+it.skipIf(!isWindows).concurrent.each([
+  ["end", [4096]],
+  ["flush", [4096]],
+  ["end", [4095, 4095, 4095]],
+  ["end", [100_000, 100_000]],
+  ["end", [100_000, 1]],
+] as const)("%s() rejects after write() calls of %j bytes that fail and are not awaited", async (finish, sizes) => {
+  using dir = tempDir("filesink-failed-write", { "read-only.txt": "" });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const writer = Bun.file(fs.openSync("read-only.txt", "r")).writer();
+       for (const size of ${JSON.stringify(sizes)}) writer.write(Buffer.alloc(size));
+       try { await writer.${finish}(); } catch (error) { console.log(error.code); }`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "EBADF\n", stderr: "", exitCode: 0 });
+});
+
+it("a failed write() rejects if start() opens another file before it is awaited", async () => {
+  using dir = tempDir("filesink-failed-write-restart", { "read-only.txt": "" });
+  const fd = fs.openSync(join(String(dir), "read-only.txt"), "r");
+  try {
+    const writer = Bun.file(fd).writer();
+    const failed = writer.write(Buffer.alloc(4096));
+    writer.start({ path: join(String(dir), "next.txt") } as any);
+    writer.write("next");
+    await expect(failed).rejects.toMatchObject({ code: "EBADF" });
+    await writer.end();
+    expect(fs.readFileSync(join(String(dir), "next.txt"), "utf8")).toBe("next");
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
 // On Windows a write completion runs JS that can end the sink. A subprocess makes a crash a non-zero exit code.
 it("Bun.file(fd).writer() write/end under GC pressure does not crash", async () => {
   const dir = tmpdirSync();

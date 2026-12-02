@@ -950,8 +950,10 @@ impl WindowsBufferedReader {
         let offset = self
             .has_flag(ReaderFlags::USE_PREAD)
             .then(|| self.offset.get() as u64);
+        // Stdin yields to the event loop after each chunk, whatever it is redirected from.
+        let is_stdin = file.fd().stdio_tag() == Some(bun_core::Stdio::StdIn);
         let source = ReadSource::open(ev.loop_().port(), file, offset)?;
-        self.update_flags(|f| f.set(ReaderFlags::DISK_FILE, source.is_disk_file()));
+        self.update_flags(|f| f.set(ReaderFlags::DISK_FILE, source.is_disk_file() && !is_stdin));
         self.set_source(source);
         self.start_with_current_source()?;
         sys::Result::Ok(ReadResult::Pending)

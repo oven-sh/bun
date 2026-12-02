@@ -164,7 +164,7 @@ impl Inner {
         }
         let this = Rc::downgrade(self);
         if self.is_on_disk || self.state.has_buffered_event() {
-            let request = Request::defer(&self.state.port, move || {
+            let request = Request::defer_read_completion(&self.state.port, move || {
                 let Some(this) = this.upgrade() else { return };
                 this.inflight_read.take();
                 if this.is_on_disk
@@ -175,6 +175,7 @@ impl Inner {
                 }
                 this.report_read();
             });
+            request.defer_to_next_iteration();
             return self.inflight_read.set(Some((request, None)));
         }
         let (request, completer) =

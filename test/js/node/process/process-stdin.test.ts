@@ -1196,6 +1196,32 @@ test("file stdin is read to EOF when paused after every chunk", async () => {
   expect(await proc.exited).toBe(0);
 });
 
+test.skipIf(!isWindows).concurrent.each([
+  ["process.stdin", `process.stdin.on("data", onChunk).on("end", onEnd)`],
+  ["Bun.stdin.stream()", `for await (const chunk of Bun.stdin.stream()) onChunk(); onEnd()`],
+])("the event loop turns between the chunks that %s reads from a file", async (_, read) => {
+  using dir = tempDir("stdin-file-turns", { input: Buffer.alloc(256 * 1024, "x") });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const ran = new Set();
+       const onChunk = () => {
+         setImmediate(() => ran.add("immediate"));
+         setTimeout(() => ran.add("timer"), 1);
+         Bun.sleepSync(2);
+       };
+       const onEnd = () => console.log([...ran].sort().join());
+       ${read}`,
+    ],
+    env: bunEnv,
+    stdin: Bun.file(`${dir}/input`),
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("immediate,timer\n");
+  expect(await proc.exited).toBe(0);
+});
+
 test.skipIf(!isWindows)("timers run between the chunks of a shell pipe that is refilled at once", async () => {
   using dir = tempDir("stdin-fast-writer", {
     "writer.js": `for (const block = Buffer.alloc(4096); ; ) require("fs").writeSync(1, block);`,

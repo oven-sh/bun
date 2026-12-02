@@ -651,17 +651,6 @@ fn run_exit_callbacks() {
     }
 }
 
-static IS_EXITING: AtomicBool = AtomicBool::new(false);
-
-#[unsafe(no_mangle)]
-extern "C" fn bun_is_exiting() -> c_int {
-    is_exiting() as c_int
-}
-
-fn is_exiting() -> bool {
-    IS_EXITING.load(Ordering::Relaxed)
-}
-
 // libc's ways to end or signal this process, for other crates and `exit` /
 // `raise_ignoring_panic_handler_raw` below. All take by-value `c_int` or no
 // args and are `noreturn`/kernel-validated — no memory-safety preconditions,
@@ -686,7 +675,6 @@ unsafe extern "C" {
 
 /// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code.
 pub fn exit(code: u32) -> ! {
-    IS_EXITING.store(true, Ordering::Relaxed);
     // MOVE_DOWN: bun_analytics::features → bun_core (move-in pass).
     crate::features::EXITED.fetch_add(1, Ordering::Relaxed);
 

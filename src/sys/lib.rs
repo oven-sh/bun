@@ -960,9 +960,6 @@ impl RenameMode {
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Tag(pub u8);
-pub mod syscall {
-    pub use super::Tag;
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // `bun.O` — open flags. cfg-per-platform; values match libc.
@@ -1007,19 +1004,12 @@ pub mod O {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const PATH: i32 = libc::O_PATH;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const NOATIME: i32 = libc::O_NOATIME;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const TMPFILE: i32 = libc::O_TMPFILE;
-    // Windows defines these (non-zero) so the `O.PATH` /
-    // `O.NOATIME` bit-tests in `openat_windows_impl` are meaningful.
+    // Non-zero on Windows so the bit-test in `openat_windows_impl` is meaningful.
     #[cfg(windows)]
     pub const PATH: i32 = 0o10000000;
-    #[cfg(windows)]
-    pub const NOATIME: i32 = 0o1000000;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     pub const PATH: i32 = 0;
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    pub const NOATIME: i32 = 0;
     // Defined for every platform; Darwin-only flags map to 0
     // elsewhere so `flags & O.EVTONLY` etc. compile and are no-ops.
     #[cfg(unix)]
@@ -1039,19 +1029,13 @@ pub mod O {
     #[cfg(windows)]
     pub const ACCMODE: i32 = 3;
     #[cfg(target_os = "macos")]
-    pub const SYMLINK: i32 = libc::O_SYMLINK;
-    #[cfg(not(target_os = "macos"))]
-    pub const SYMLINK: i32 = 0;
-    #[cfg(target_os = "macos")]
     pub const EVTONLY: i32 = libc::O_EVTONLY;
     #[cfg(not(target_os = "macos"))]
     pub const EVTONLY: i32 = 0;
     // Darwin-only: fail with ELOOP if *any* path component is a symlink, not
-    // just the final one like O_NOFOLLOW. 0 elsewhere so the bit-or is a no-op.
+    // just the final one like O_NOFOLLOW.
     #[cfg(target_os = "macos")]
     pub const NOFOLLOW_ANY: i32 = libc::O_NOFOLLOW_ANY;
-    #[cfg(not(target_os = "macos"))]
-    pub const NOFOLLOW_ANY: i32 = 0;
 }
 // ──────────────────────────────────────────────────────────────────────────
 // `File` / `Dir` — high-level handles. Extracted to file.rs / dir.rs.
@@ -1198,7 +1182,6 @@ impl Tag {
     pub const uv_pipe: Tag = Tag(90);
     pub const uv_tty_set_mode: Tag = Tag(91);
     pub const uv_os_homedir: Tag = Tag(93);
-    pub const WriteFile: Tag = Tag(94);
     pub const NtQueryDirectoryFile: Tag = Tag(95);
     #[cfg(windows)]
     pub(crate) const NtSetInformationFile: Tag = Tag(96);
@@ -1208,13 +1191,11 @@ impl Tag {
     pub(crate) const CloseHandle: Tag = Tag(98);
     #[cfg(windows)]
     pub(crate) const SetFilePointerEx: Tag = Tag(99);
-    pub const SetEndOfFile: Tag = Tag(100);
     // ── later additions — appended above the frozen range so existing
     // discriminants never shift.
     pub const dup2: Tag = Tag(101);
     #[cfg(not(windows))]
     pub(crate) const fchdir: Tag = Tag(102);
-    pub const fchownat: Tag = Tag(103);
     pub(crate) const ioctl: Tag = Tag(104);
     #[cfg(not(windows))]
     pub(crate) const getrlimit: Tag = Tag(105);
@@ -3212,12 +3193,6 @@ mod posix_impl {
     mod darwin_copy {
         use super::*;
         unsafe extern "C" {
-            fn copyfile(
-                from: *const i8,
-                to: *const i8,
-                state: *mut core::ffi::c_void,
-                flags: u32,
-            ) -> i32;
             fn fcopyfile(from: i32, to: i32, state: *mut core::ffi::c_void, flags: u32) -> i32;
         }
         pub fn clonefile_(from: &ZStr, to: &ZStr) -> Maybe<()> {
@@ -3242,16 +3217,6 @@ mod posix_impl {
             );
             Ok(())
         }
-        pub fn copyfile_(from: &ZStr, to: &ZStr, flags: u32) -> Maybe<()> {
-            check_p!(
-                // SAFETY: both `ZStr`s are valid NUL-terminated C strings;
-                // a null `copyfile_state_t` is documented as "use defaults".
-                unsafe { copyfile(from.as_ptr(), to.as_ptr(), core::ptr::null_mut(), flags) },
-                Tag::copyfile,
-                from
-            );
-            Ok(())
-        }
         pub fn fcopyfile_(from: Fd, to: Fd, flags: u32) -> Maybe<()> {
             check!(
                 // SAFETY: a null `copyfile_state_t` is documented as "use defaults".
@@ -3263,8 +3228,7 @@ mod posix_impl {
     }
     #[cfg(target_os = "macos")]
     pub use darwin_copy::{
-        clonefile_ as clonefile, clonefileat_ as clonefileat, copyfile_ as copyfile,
-        fcopyfile_ as fcopyfile,
+        clonefile_ as clonefile, clonefileat_ as clonefileat, fcopyfile_ as fcopyfile,
     };
 
     // ── mmap/munmap ──
@@ -3707,7 +3671,7 @@ mod windows_impl {
     pub fn get_file_size(fd: Fd) -> Maybe<u64> {
         // GetFileSizeEx.
         let mut size: i64 = 0;
-        let ok = unsafe { w::kernel32::GetFileSizeEx(fd.native() as w::HANDLE, &mut size) };
+        let ok = w::kernel32::GetFileSizeEx(fd.native(), &mut size);
         if ok == 0 {
             return Err(Error::from_win32(w::Win32Error::get(), Tag::fstat).with_fd(fd));
         }
@@ -3740,7 +3704,7 @@ mod windows_impl {
         let mut wpath = super::win32_path(path, Tag::chdir)?;
         // So that `C:` is the root of the drive, and not its saved working directory.
         wpath.push_trailing_sep();
-        if unsafe { w::SetCurrentDirectoryW(wpath.as_ptr()) } == 0 {
+        if w::kernel32::SetCurrentDirectoryW((&*wpath).into()) == 0 {
             return Err(
                 Error::from_win32(w::Win32Error::get(), Tag::chdir).with_path(path.as_bytes())
             );
@@ -4004,7 +3968,7 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
 #[path = "PosixStat.rs"]
 pub mod posix_stat;
 pub use posix_stat::PosixStat;
-pub use posix_stat::{stat_atime, stat_birthtime, stat_ctime, stat_mtime};
+pub use posix_stat::{stat_atime, stat_mtime};
 
 /// `std::io::Write` adapter for `Fd` (used by `File::buffered_writer`).
 /// Port of `File.Writer = std.Io.GenericWriter(File, anyerror, stdIoWrite)`.
@@ -4402,14 +4366,10 @@ pub mod linux {
     pub struct E(pub(crate) u16);
     impl E {
         pub const SUCCESS: E = E(0);
-        pub const PERM: E = E(libc::EPERM as u16);
-        pub const NOENT: E = E(libc::ENOENT as u16);
         pub const INTR: E = E(libc::EINTR as u16);
         pub const AGAIN: E = E(libc::EAGAIN as u16);
-        pub const NOMEM: E = E(libc::ENOMEM as u16);
         pub const FAULT: E = E(libc::EFAULT as u16);
         pub const INVAL: E = E(libc::EINVAL as u16);
-        pub const NOSYS: E = E(libc::ENOSYS as u16);
         pub const TIMEDOUT: E = E(libc::ETIMEDOUT as u16);
         /// Decode a raw Linux syscall return (`-errno` on failure, ≥0 on success).
         #[inline]
@@ -4438,7 +4398,6 @@ pub mod linux {
         pub const PRI: u32 = libc::EPOLLPRI as u32;
         pub const ERR: u32 = libc::EPOLLERR as u32;
         pub const HUP: u32 = libc::EPOLLHUP as u32;
-        pub const RDHUP: u32 = libc::EPOLLRDHUP as u32;
         pub const ET: u32 = libc::EPOLLET as u32;
         pub const ONESHOT: u32 = libc::EPOLLONESHOT as u32;
         pub const CTL_ADD: i32 = libc::EPOLL_CTL_ADD;
@@ -4475,12 +4434,8 @@ pub mod linux {
 
     /// inotify mask flags (`IN_*`).
     pub mod IN {
-        pub const ACCESS: u32 = libc::IN_ACCESS;
         pub const MODIFY: u32 = libc::IN_MODIFY;
         pub const ATTRIB: u32 = libc::IN_ATTRIB;
-        pub const CLOSE_WRITE: u32 = libc::IN_CLOSE_WRITE;
-        pub const CLOSE_NOWRITE: u32 = libc::IN_CLOSE_NOWRITE;
-        pub const OPEN: u32 = libc::IN_OPEN;
         pub const MOVED_FROM: u32 = libc::IN_MOVED_FROM;
         pub const MOVED_TO: u32 = libc::IN_MOVED_TO;
         pub const CREATE: u32 = libc::IN_CREATE;
@@ -4488,15 +4443,11 @@ pub mod linux {
         pub const DELETE_SELF: u32 = libc::IN_DELETE_SELF;
         pub const MOVE_SELF: u32 = libc::IN_MOVE_SELF;
         pub const ONLYDIR: u32 = libc::IN_ONLYDIR;
-        pub const DONT_FOLLOW: u32 = libc::IN_DONT_FOLLOW;
         pub const EXCL_UNLINK: u32 = libc::IN_EXCL_UNLINK;
-        pub const MASK_ADD: u32 = libc::IN_MASK_ADD;
         pub const ISDIR: u32 = libc::IN_ISDIR;
-        pub const ONESHOT: u32 = libc::IN_ONESHOT;
         pub const IGNORED: u32 = libc::IN_IGNORED;
         pub const Q_OVERFLOW: u32 = libc::IN_Q_OVERFLOW;
         pub const CLOEXEC: c_int = libc::IN_CLOEXEC;
-        pub const NONBLOCK: c_int = libc::IN_NONBLOCK;
         use core::ffi::c_int;
     }
 
@@ -4688,11 +4639,7 @@ pub mod darwin {
     pub mod EVFILT {
         pub const READ: i16 = libc::EVFILT_READ;
         pub const WRITE: i16 = libc::EVFILT_WRITE;
-        pub const VNODE: i16 = libc::EVFILT_VNODE;
         pub const PROC: i16 = libc::EVFILT_PROC;
-        pub const SIGNAL: i16 = libc::EVFILT_SIGNAL;
-        pub const TIMER: i16 = libc::EVFILT_TIMER;
-        pub const USER: i16 = libc::EVFILT_USER;
         pub const MACHPORT: i16 = libc::EVFILT_MACHPORT;
         /// xnu-private filter used by libdispatch's `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
         /// Not in `<sys/event.h>` (only `<sys/event_private.h>`), so hard-code the value.
@@ -4703,32 +4650,16 @@ pub mod darwin {
         pub const ADD: u16 = libc::EV_ADD;
         pub const DELETE: u16 = libc::EV_DELETE;
         pub const ENABLE: u16 = libc::EV_ENABLE;
-        pub const DISABLE: u16 = libc::EV_DISABLE;
         pub const ONESHOT: u16 = libc::EV_ONESHOT;
         pub const CLEAR: u16 = libc::EV_CLEAR;
-        pub const RECEIPT: u16 = libc::EV_RECEIPT;
         pub const DISPATCH: u16 = libc::EV_DISPATCH;
-        pub const EOF: u16 = libc::EV_EOF;
         pub const ERROR: u16 = libc::EV_ERROR;
     }
     /// kqueue fflags (Darwin).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
-        pub const EXITSTATUS: u32 = libc::NOTE_EXITSTATUS;
-        pub const SIGNAL: u32 = libc::NOTE_SIGNAL;
-        pub const FORK: u32 = libc::NOTE_FORK;
-        pub const EXEC: u32 = libc::NOTE_EXEC;
-        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
-        pub const DELETE: u32 = libc::NOTE_DELETE;
-        pub const WRITE: u32 = libc::NOTE_WRITE;
-        pub const EXTEND: u32 = libc::NOTE_EXTEND;
-        pub const ATTRIB: u32 = libc::NOTE_ATTRIB;
-        pub const LINK: u32 = libc::NOTE_LINK;
-        pub const RENAME: u32 = libc::NOTE_RENAME;
-        pub const REVOKE: u32 = libc::NOTE_REVOKE;
         /// `EVFILT_MEMORYSTATUS` fflags (xnu `<sys/event_private.h>`). Values are
         /// ABI-stable; libdispatch depends on them for `DISPATCH_MEMORYPRESSURE_*`.
-        pub const MEMORYSTATUS_PRESSURE_NORMAL: u32 = 0x00000001;
         pub const MEMORYSTATUS_PRESSURE_WARN: u32 = 0x00000002;
         pub const MEMORYSTATUS_PRESSURE_CRITICAL: u32 = 0x00000004;
     }
@@ -4736,9 +4667,8 @@ pub mod darwin {
     /// match `c::E::INTR` etc. against `__ulock_*` return codes.
     pub use bun_errno::E;
 
-    /// Thin re-exports so `bun.darwin.ftruncate`/`bun.darwin.truncate` call
-    /// sites (blob/copy_file.rs) resolve without a direct `libc` dep.
-    pub use libc::{ftruncate, truncate};
+    /// So blob/copy_file.rs resolves it without a direct `libc` dep.
+    pub use libc::ftruncate;
 
     /// `bun.darwin.COPYFILE` — packed-u32 set of <copyfile.h> flags.
     /// Kept as a plain struct + `.bits()` so call sites can use field-init
@@ -5137,7 +5067,6 @@ pub mod RTLD {
     // Windows `LoadLibrary` ignores these; provided so cross-platform call
     // sites compile. Values match POSIX so any bitmask logic stays inert.
     pub const LAZY: i32 = 0x1;
-    pub const LOCAL: i32 = 0;
 }
 
 // ── open helpers (posix arms) ──
@@ -6082,12 +6011,6 @@ pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
         Ok(())
     }
 }
-/// `fcntl(F_DUPFD_CLOEXEC)` (POSIX) / `DuplicateHandle` (Win).
-/// `_flags` is ignored.
-#[inline]
-pub fn dup_with_flags(fd: Fd, _flags: i32) -> Maybe<Fd> {
-    dup(fd)
-}
 
 /// `lseek(fd, offset, SEEK_SET)`; result discarded.
 pub fn set_file_offset(fd: Fd, offset: u64) -> Maybe<()> {
@@ -6671,11 +6594,6 @@ pub mod posix {
         Ok(())
     }
 
-    /// `uname(2)`. Returns a zeroed struct on the (POSIX-impossible) error
-    /// path so callers never observe uninitialised bytes.
-    #[cfg(unix)]
-    pub use bun_core::ffi::uname;
-
     /// `sysinfo(2)` (Linux).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[inline]
@@ -6702,10 +6620,6 @@ pub mod posix {
         use core::ffi::c_int;
         // Windows literals live in `bun_windows_sys::ws2_32` (leaf tier-0); route
         // through it so the hardcoded `2/23` exists in exactly one place.
-        #[cfg(windows)]
-        pub const UNSPEC: c_int = bun_windows_sys::ws2_32::AF_UNSPEC;
-        #[cfg(windows)]
-        pub const UNIX: c_int = bun_windows_sys::ws2_32::AF_UNIX;
         #[cfg(windows)]
         pub const INET: c_int = bun_windows_sys::ws2_32::AF_INET;
         #[cfg(windows)]
@@ -6737,11 +6651,6 @@ pub mod posix {
     #[inline]
     pub const fn s_islnk(m: u32) -> bool {
         (m & libc::S_IFMT as u32) == libc::S_IFLNK as u32
-    }
-    #[cfg(unix)]
-    #[inline]
-    pub const fn s_isdir(m: u32) -> bool {
-        (m & libc::S_IFMT as u32) == libc::S_IFDIR as u32
     }
 
     // ── signals ──
@@ -6805,8 +6714,6 @@ pub mod posix {
     #[repr(i32)]
     pub enum TCSA {
         Now = libc::TCSANOW,
-        Drain = libc::TCSADRAIN,
-        Flush = libc::TCSAFLUSH,
     }
     #[cfg(unix)]
     pub fn tcgetattr(fd: c_int) -> core::result::Result<Termios, super::Error> {
@@ -7579,29 +7486,19 @@ pub mod freebsd {
         pub const WRITE: i16 = libc::EVFILT_WRITE;
         pub const VNODE: i16 = libc::EVFILT_VNODE;
         pub const PROC: i16 = libc::EVFILT_PROC;
-        pub const SIGNAL: i16 = libc::EVFILT_SIGNAL;
-        pub const TIMER: i16 = libc::EVFILT_TIMER;
-        pub const USER: i16 = libc::EVFILT_USER;
     }
     /// kqueue event flags (FreeBSD).
     pub mod EV {
         pub const ADD: u16 = libc::EV_ADD;
         pub const DELETE: u16 = libc::EV_DELETE;
         pub const ENABLE: u16 = libc::EV_ENABLE;
-        pub const DISABLE: u16 = libc::EV_DISABLE;
         pub const ONESHOT: u16 = libc::EV_ONESHOT;
         pub const CLEAR: u16 = libc::EV_CLEAR;
-        pub const RECEIPT: u16 = libc::EV_RECEIPT;
         pub const DISPATCH: u16 = libc::EV_DISPATCH;
-        pub const EOF: u16 = libc::EV_EOF;
-        pub const ERROR: u16 = libc::EV_ERROR;
     }
     /// kqueue fflags (FreeBSD).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
-        pub const FORK: u32 = libc::NOTE_FORK;
-        pub const EXEC: u32 = libc::NOTE_EXEC;
-        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
         pub const DELETE: u32 = libc::NOTE_DELETE;
         pub const WRITE: u32 = libc::NOTE_WRITE;
         pub const EXTEND: u32 = libc::NOTE_EXTEND;

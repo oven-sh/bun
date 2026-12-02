@@ -1814,17 +1814,11 @@ mod draft {
             WINDOWS_EXE_IMAGE_BASE.store(range.start, Ordering::Relaxed);
             WINDOWS_EXE_IMAGE_END.store(range.end, Ordering::Relaxed);
 
-            // SAFETY: AddVectoredExceptionHandler is a valid Win32 call
+            // SAFETY: the handlers resume only the exception that names a thread.
             unsafe {
-                // SAFETY: ABI-identical `extern "system" fn(*mut _) -> i32` —
-                // `&EXCEPTION_POINTERS` vs the type-erased `*mut c_void` in
-                // the kernel32 binding, `c_long` == `i32` on Win64.
                 let handle = bun_sys::windows::kernel32::AddVectoredExceptionHandler(
                     0,
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_segfault_windows),
+                    handle_segfault_windows,
                 );
                 // Publish to T0 storage (single source of truth — see note above
                 // `reset_on_posix`). `HANDLE` is `*mut c_void`; cast is identity.
@@ -1838,10 +1832,7 @@ mod draft {
                 // (ZigGlobalObject.cpp -> setJITExceptionHandlerWin) catches
                 // the under-JIT case before this.
                 bun_sys::windows::kernel32::SetUnhandledExceptionFilter(Some(
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_unhandled_exception_windows),
+                    handle_unhandled_exception_windows,
                 ));
             }
         }
@@ -3675,15 +3666,6 @@ mod draft {
         INSIDE_NATIVE_PLUGIN.with(|c| c.set(if name.is_null() { None } else { Some(name) }));
     }
 
-    /// # Safety
-    /// `name` must be a valid NUL-terminated C string.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn CrashHandler__unsupportedUVFunction(name: *const c_char) -> ! {
-        // SAFETY: per the caller contract above, `name` is a valid NUL-terminated C string (non-null).
-        // This function never returns, so the string outlives every read on this thread.
-        unsupported_uv_function(unsafe { bun_core::ffi::cstr(name) }.to_bytes())
-    }
-
     pub fn unsupported_uv_function(name_bytes: &'static [u8]) -> ! {
         bun_analytics::features::unsupported_uv_function.fetch_add(1, Ordering::Relaxed);
         UNSUPPORTED_UV_FUNCTION.with(|c| c.set(Some(name_bytes)));
@@ -3727,9 +3709,4 @@ mod draft {
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
     extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
-
-    pub fn fix_dead_code_elimination() {
-        bun_core::keep_symbols!(CrashHandler__unsupportedUVFunction);
-    }
-    // Rust links #[no_mangle] symbols unconditionally.
 } // end mod draft

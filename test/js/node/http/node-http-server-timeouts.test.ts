@@ -252,6 +252,8 @@ describe("node:http server timeout enforcement", () => {
   test("server.setTimeout callback does not fire after the socket is destroyed (#39681)", async () => {
     const { promise: done, resolve: onDone } = Promise.withResolvers<void>();
     const server = http.createServer((req, res) => {
+      // The request can take more than 5ms to arrive. Its arrival starts the timer again.
+      timeoutCalls.length = 0;
       res.end();
       // Hold the event loop until the socket's 5ms inactivity timer is overdue,
       // so the destroy below races a 'timeout' that is already due.

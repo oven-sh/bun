@@ -3,6 +3,8 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, shellExe, tempDir } from "harness";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
+import "./analysis-scaling/measure-check";
+import { without } from "./harness/capabilities";
 import { buildEnvironment, withThreads } from "./harness/flags";
 import { test } from "./supported";
 
@@ -21,7 +23,7 @@ test.skipIf(!shellOpensDatagramSockets)("the lines that tools read are one write
     "program.js": `function double(value) { return value * 2; }\nconsole.log(double(21));\n`,
   });
   const writes: string[] = [];
-  const listener = createSocket("udp4");
+  const listener = createSocket({ type: "udp4", recvBufferSize: 1 << 20 });
   try {
     listener.on("message", message => writes.push(message.toString("utf8")));
     listener.bind(0, "127.0.0.1");
@@ -39,17 +41,20 @@ test.skipIf(!shellOpensDatagramSockets)("the lines that tools read are one write
       stderr: "inherit",
     });
     expect(await build.exited).toBe(0);
-    // What was sent earlier has arrived earlier.
+    // What was sent earlier has arrived earlier. A socket that is full drops what is sent to it.
     const last = "the build has ended";
-    listener.send(last, port, "127.0.0.1");
-    while (writes.at(-1) !== last) await once(listener, "message");
+    do {
+      listener.send(last, port, "127.0.0.1");
+      await once(listener, "message");
+    } while (writes.at(-1) !== last);
   } finally {
     listener.close();
   }
 
   const ofEngine = /^AOT instructions: |^AOT phase times: (?!front end \|)/;
   const begun = writes.filter(text => ofEngine.test(text));
-  expect(begun.filter(text => text.startsWith("AOT instructions: ")).length).toBeGreaterThan(0);
+  if (!without("a counter of instructions"))
+    expect(begun.filter(text => text.startsWith("AOT instructions: ")).length).toBeGreaterThan(0);
   expect(begun.filter(text => text.startsWith("AOT phase times: ")).length).toBeGreaterThan(0);
   expect(begun.filter(text => !text.endsWith("\n"))).toEqual([]);
 });

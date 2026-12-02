@@ -5668,8 +5668,10 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
     vm->sourceProviderCacheMap.clear();
 
     if (sync) {
+        // A compilation keeps the values of the call that started it until it is installed, which can be much later.
+        vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
-        // What the call above left on the stack must not be scanned by the collection below; see the helper's comment.
+        // What the calls above left on the stack must not be scanned by the collection below; see the helper's comment.
         clearStackBelowCaller();
         vm->heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)

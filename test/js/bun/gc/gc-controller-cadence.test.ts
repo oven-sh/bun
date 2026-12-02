@@ -532,6 +532,37 @@ describe("idle release lets FTL code age out", () => {
   });
 });
 
+test("Bun.gc(true) collects what was passed to a call that started a compilation", async () => {
+  // A file: `-e` compiles on the main thread.
+  using dir = tempDir("gc-compilation-in-flight", {
+    "main.mjs": `
+      const read = object => object.value;
+      function passOnce(value) {
+        const object = { value };
+        for (let i = 0; i < 10; i++) read(object);
+        return new WeakRef(object);
+      }
+      const kept = [];
+      for (let i = 0; i < 100; i++) {
+        const ref = passOnce(i);
+        await new Promise(resolve => setImmediate(resolve));
+        Bun.gc(true);
+        if (ref.deref()) kept.push(i);
+      }
+      console.log(JSON.stringify(kept));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[]\n", stderr: "", exitCode: 0 });
+});
+
 // A leak test reads the footprint right after Bun.gc(true). The allocator hands freed pages back after a purge delay, on
 // its own thread, so what the collection had just freed was still resident then: 250 MB of dead typed arrays left RSS
 // where it was. MADV_FREE (macOS) and ASAN's allocator do not show in RSS either way.

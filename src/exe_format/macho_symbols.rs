@@ -234,7 +234,9 @@ mod tests {
     use super::*;
     use crate::elf_symbols::tests::{CODE_OFFSET, encode_table, symbol};
     use crate::macho::MachoSigner;
-    use crate::macho_types::{CPU_TYPE_ARM64, MH_EXECUTE, MH_MAGIC_64, SuperBlob, load_command};
+    use crate::macho_types::{
+        CPU_TYPE_ARM64, CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC_64, SuperBlob, load_command,
+    };
     use crate::mapped_file::FileBytes;
 
     const N_EXT: u8 = 0x01;
@@ -631,6 +633,31 @@ mod tests {
                 symbol_name(&with_symbols, index)
             );
         }
+    }
+
+    #[test]
+    fn payload_writer_signs_symbols_where_signature_is_blank() {
+        let mut template = toy_macho();
+        let mut header: mach_header_64 = read_at(&template, 0);
+        header.cputype = CPU_TYPE_X86_64;
+        write_command(&mut template, 0, &header);
+        template[SIGNATURE_OFFSET..].fill(0);
+        let mut macho = MachoFile::init(&template, PAYLOAD.len()).unwrap();
+        assert_eq!(macho.add_symbols(&toy_table(), IMAGE_OFFSET), Some(()));
+        macho.write_section(&PAYLOAD, true).unwrap();
+        let mut signed = Vec::new();
+        macho.build_and_sign(&mut signed).unwrap();
+
+        let signature: linkedit_data_command = read_at(&signed, SIGNATURE_COMMAND);
+        let signature_offset = signature.dataoff as usize;
+        let super_blob: SuperBlob = read_at(&signed, signature_offset);
+        let symtab: symtab_command = read_at(&signed, SYMTAB_COMMAND);
+        let linkedit: segment_command_64 = read_at(&signed, LINKEDIT_COMMAND);
+        assert_eq!(u32::from_be(super_blob.magic), 0xfade0cc0);
+        assert_eq!(u32::from_be(super_blob.length), signature.datasize);
+        assert_eq!(symtab.stroff + symtab.strsize, signature.dataoff);
+        assert_eq!(signed.len(), signature_offset + signature.datasize as usize);
+        assert_eq!(linkedit.fileoff + linkedit.filesize, signed.len() as u64);
     }
 
     #[test]

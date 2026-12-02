@@ -142,6 +142,7 @@ impl MachoFile {
         let blob_alignment: u64 = 16 * 1024;
         const PAGE_SIZE: u64 = 1 << 12;
         const HASH_SIZE: usize = 32; // SHA256 = 32 bytes
+        let should_sign = self.should_sign();
 
         let header_size = size_of::<u64>() as u64;
         let total_size = header_size + data.len() as u64;
@@ -355,7 +356,7 @@ impl MachoFile {
         }
 
         if let Some(idx) = code_sign_cmd_idx {
-            if self.should_sign() {
+            if should_sign {
                 // `buildAndSign` replaces the template's signature with one built by
                 // `MachoSigner`, whose size depends only on the (possibly-shifted)
                 // `cs.dataoff` — not on the template signature's shape. Resize
@@ -549,8 +550,18 @@ impl MachoFile {
     }
 
     fn should_sign(&self) -> bool {
-        self.header.cputype == macho::CPU_TYPE_ARM64
-            && feature_flag::BUN_NO_CODESIGN_MACHO_BINARY.get() != Some(true)
+        let signs_architecture = self.header.cputype == macho::CPU_TYPE_ARM64
+            && feature_flag::BUN_NO_CODESIGN_MACHO_BINARY.get() != Some(true);
+        signs_architecture || self.has_blank_signature()
+    }
+
+    fn has_blank_signature(&self) -> bool {
+        self.iterator()
+            .filter(|command| command.cmd() == macho::LC::CODE_SIGNATURE)
+            .filter_map(|command| command.cast::<macho::linkedit_data_command>())
+            .last()
+            .and_then(|signature| self.data.get(signature.dataoff as usize..))
+            .is_some_and(|signature| signature.starts_with(&[0; size_of::<u32>()]))
     }
 
     // Returns the byte count written; callers writing over an existing file must truncate to it.

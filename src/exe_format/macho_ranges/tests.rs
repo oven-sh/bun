@@ -234,6 +234,49 @@ fn assert_signature_room(trimmed: &[u8]) {
     );
 }
 
+fn read_big_endian(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(bytes[offset..][..size_of::<u32>()].try_into().unwrap())
+}
+
+fn assert_ad_hoc_signature(signed: &[u8]) {
+    const PAGE_SIZE: usize = 1 << 12;
+    const HASH_SIZE: usize = 32;
+    let command: linkedit_data_command = read_command_of(signed, LC::CODE_SIGNATURE).unwrap();
+    let (hashed, signature) = signed.split_at(command.dataoff as usize);
+    let parsed = parse(signed).unwrap();
+    let linkedit = &parsed.segments[parsed.linkedit].command;
+    assert_eq!(command.datasize as usize, signature.len());
+    assert_eq!(linkedit.fileoff + linkedit.filesize, signed.len() as u64);
+
+    assert_eq!(read_big_endian(signature, 0), 0xfade0cc0);
+    assert_eq!(read_big_endian(signature, 4), command.datasize);
+    assert_eq!(read_big_endian(signature, 8), 1);
+    assert_eq!(read_big_endian(signature, 12), 0);
+    let directory = &signature[read_big_endian(signature, 16) as usize..];
+    assert_eq!(read_big_endian(directory, 0), 0xfade0c02);
+    assert_eq!(read_big_endian(directory, 4) as usize, directory.len());
+    assert_eq!(read_big_endian(directory, 12), 0x20002);
+    assert_eq!(read_big_endian(directory, 32), command.dataoff);
+
+    let hashes = &directory[read_big_endian(directory, 16) as usize..];
+    let pages = hashed.chunks(PAGE_SIZE);
+    assert_eq!(read_big_endian(directory, 28) as usize, pages.len());
+    assert_eq!(hashes.len(), pages.len() * HASH_SIZE);
+    for (page, expected) in pages.zip(hashes.chunks_exact(HASH_SIZE)) {
+        let mut hash = [0; HASH_SIZE];
+        bun_sha_hmac::sha::SHA256::hash(page, &mut hash);
+        assert_eq!(hash, *expected);
+    }
+}
+
+fn write_payload(template: &[u8], payload: &[u8], has_code: bool) -> Vec<u8> {
+    let mut written = Vec::new();
+    let mut file = MachoFile::init(template, payload.len()).unwrap();
+    file.write_section(payload, has_code).unwrap();
+    file.build_and_sign(&mut written).unwrap();
+    written
+}
+
 fn assert_removal_can_be_planned(bytes: &[u8]) {
     let parsed = parse(bytes).unwrap();
     assert!(compute_capacity(bytes, &parsed).is_ok());
@@ -651,6 +694,60 @@ fn unsupported_files_have_no_cuts() {
     }
 }
 
+#[test]
+fn cut_files_are_signed_on_both_architectures() {
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let mut template = toy_macho(architecture);
+        remove_ranges(&mut template, &[cut(3, 5)]).unwrap();
+        for has_code in [false, true] {
+            assert_ad_hoc_signature(&write_payload(&template, &PAYLOAD, has_code));
+            assert_ad_hoc_signature(&write_payload(&template, &[7; 8], has_code));
+        }
+    }
+}
+
+#[test]
+fn signature_of_cut_file_covers_payload_bigger_than_template() {
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let mut template = toy_macho(architecture);
+        remove_ranges(&mut template, &[cut(3, 5)]).unwrap();
+        let payload = vec![7; 2 * template.len()];
+        let written = write_payload(&template, &payload, true);
+        let command: linkedit_data_command = read_command_of(&written, LC::CODE_SIGNATURE).unwrap();
+        let old_size = find_blob(&template, LC::CODE_SIGNATURE).unwrap().len();
+        let size = MachoSigner::compute_signature_size(u64::from(command.dataoff));
+        assert!(command.dataoff as usize > payload.len());
+        assert!(size > 2 * old_size);
+        assert_eq!(command.datasize as usize, size);
+        assert_ad_hoc_signature(&written);
+    }
+}
+
+#[test]
+fn whole_x86_64_file_keeps_signature_of_template() {
+    let template = toy_macho(Architecture::X86_64);
+    for has_code in [false, true] {
+        let written = write_payload(&template, &PAYLOAD, has_code);
+        let signature = find_blob(&written, LC::CODE_SIGNATURE).unwrap();
+        assert_eq!(Some(signature), find_blob(&template, LC::CODE_SIGNATURE));
+    }
+}
+
+#[test]
+fn unsigned_x86_64_file_stays_unsigned() {
+    let mut template = create_toy(ToyOptions {
+        architecture: Architecture::X86_64,
+        has_signature: false,
+        ..LINKED_TOY
+    });
+    remove_ranges(&mut template, &[cut(3, 5)]).unwrap();
+    let written = write_payload(&template, &PAYLOAD, true);
+    let parsed = parse(&written).unwrap();
+    let linkedit = &parsed.segments[parsed.linkedit].command;
+    assert!(find_blob(&written, LC::CODE_SIGNATURE).is_none());
+    assert_eq!(linkedit.fileoff + linkedit.filesize, written.len() as u64);
+}
+
 #[cfg(not(windows))]
 mod files {
     use super::*;
@@ -718,9 +815,13 @@ mod files {
 
     #[test]
     fn cut_mapping_is_signed_like_a_cut_vector() {
-        let template = toy();
         let cuts = [cut(3, 5)];
-        assert!(sign_into("cut", &template, &cuts, None) == sign_in_memory(&template, &cuts));
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            let template = toy_macho(architecture);
+            let signed = sign_into("cut", &template, &cuts, None);
+            assert!(signed == sign_in_memory(&template, &cuts));
+            assert_ad_hoc_signature(&signed);
+        }
     }
 }
 

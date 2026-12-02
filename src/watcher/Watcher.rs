@@ -302,8 +302,8 @@ impl Watcher {
         let _ = unsafe { bun_sys::kevent(self.platform.fd.fd(), &[event], &mut [], None) };
     }
 
-    /// Returns the file that is at `file_path`, and its size. There are no events for one that was
-    /// replaced before its registration.
+    /// Returns the file that is at `file_path` if there is one, and its size. There are no events
+    /// for one that was replaced before its registration.
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     fn add_file_to_kqueue(
         &self,
@@ -316,14 +316,17 @@ impl Watcher {
         let mut attempts_left = 4;
         loop {
             self.add_file_descriptor_to_kqueue_without_checks(&file, watchlist_id);
-            let (watched, at_path) = (file.stat()?, sys::stat(&path)?);
+            let watched = file.stat()?;
             attempts_left -= 1;
-            if (watched.st_dev, watched.st_ino) == (at_path.st_dev, at_path.st_ino)
-                || attempts_left == 0
+            if attempts_left > 0
+                && sys::stat(&path)
+                    .is_ok_and(|it| (it.st_dev, it.st_ino) != (watched.st_dev, watched.st_ino))
+                && let Ok(replacement) = File::open(&path, WATCH_OPEN_FLAGS, 0)
             {
+                file = replacement.into();
+            } else {
                 return Ok((file, watched.st_size as usize));
             }
-            file = File::open(&path, WATCH_OPEN_FLAGS, 0)?.into();
         }
     }
 
@@ -600,8 +603,9 @@ impl Watcher {
                 // directory-event recovery sees a valid fd. A valid stored fd
                 // is never replaced.
                 let stored = &mut watchlist.items_file_mut()[index];
+                // inotify reports the end of a replaced file when it is closed.
                 if stored.is_none() {
-                    *stored = file;
+                    *stored = file.filter(|it| it.stat().is_ok_and(|stat| stat.st_nlink > 0));
                 }
             }
             return Ok(());

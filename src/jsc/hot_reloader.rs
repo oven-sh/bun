@@ -421,6 +421,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                             && event.op.intersects(WatchOp::DELETE | WatchOp::RENAME)
                             && self.main.hash == current_hash
                             && !self.reload_immediately
+                            && hashes.contains(&self.main.dir_hash)
                         {
                             self.main.is_waiting_for_file = true;
                             continue;

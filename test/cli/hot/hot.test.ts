@@ -13,7 +13,18 @@ import {
   unlinkSync,
   writeFileSync,
 } from "fs";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tmpdirSync, waitForFileToExist } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isWindows,
+  tempDir,
+  tmpdirSync,
+  waitForFileToExist,
+} from "harness";
 import { join } from "path";
 
 const timeout = isDebug ? Infinity : 10_000;
@@ -588,6 +599,63 @@ it.each(
     }
     expect(stdout).toContain("second\n");
     expect(stdout).toContain("third\n");
+  },
+  timeout,
+);
+
+// No directory is watched there.
+it.skipIf(isWindows)(
+  "--hot sees a file outside of the project that is replaced while it is transpiled",
+  async () => {
+    using dir = tempDir("hot-replaced-outside", {
+      "project/root.js": `require("../saved.js");`,
+      "saved.js": `import { save } from "./macro.js" with { type: "macro" }; console.log(save());`,
+      "macro.js": `
+        import { renameSync, writeFileSync } from "node:fs";
+        export function save() {
+          writeFileSync("../saved.tmp", 'console.log("second");');
+          renameSync("../saved.tmp", "../saved.js");
+          return "first";
+        }
+      `,
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "root.js"],
+      env: bunEnv,
+      cwd: join(String(dir), "project"),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    let stdout = "";
+    for await (const chunk of runner.stdout) {
+      stdout += Buffer.from(chunk);
+      if (stdout.endsWith("second\n")) writeFileSync(join(String(dir), "saved.js"), `console.log("third");`);
+      if (stdout.includes("third\n")) break;
+    }
+    expect(stdout).toContain("second\n");
+    expect(stdout).toContain("third\n");
+  },
+  timeout,
+);
+
+it.skipIf(!isMacOS)(
+  "--hot does not wait for an entry point outside of the project to come back",
+  async () => {
+    using dir = tempDir("hot-removed-outside", { "root.js": `console.log("first");`, "project/.keep": "" });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "../root.js"],
+      env: bunEnv,
+      cwd: join(String(dir), "project"),
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    await runner.stdout.getReader().read();
+    rmSync(join(String(dir), "root.js"));
+    let stderr = "";
+    for await (const chunk of runner.stderr) if ((stderr += Buffer.from(chunk)).includes("root.js")) break;
+    expect(stderr).toContain("error:");
   },
   timeout,
 );

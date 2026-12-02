@@ -30,9 +30,9 @@ const fetchH3 = (port: number, path: string, init: RequestInit = {}) =>
 
 // Over a connection of its own. With an `idleTimeout` of 4 or more, each request keeps it from timing out.
 const control = async (fx: { port: number }, path: string) =>
-  void (await (await fetch(`http://127.0.0.1:${fx.port}${path}`)).text());
-/** One socket timeout sweep in the server, as if 4 seconds had passed. A timeout is never early, so `idleTimeout` 4 outlives one sweep and ends at the second. */
-const sweep = (fx: { port: number }) => control(fx, "/sweep");
+  (await fetch(`http://127.0.0.1:${fx.port}${path}`)).text();
+/** One socket timeout sweep in the server, as if 4 seconds had passed. A timeout is never early, so `idleTimeout` 4 outlives one sweep and ends at the second. Returns how many other requests are still pending. */
+const sweep = async (fx: { port: number }) => Number(await control(fx, "/sweep"));
 const release = (fx: { port: number }, gate: string) => control(fx, "/release?gate=" + gate);
 /** Sweeps until `session` has closed, `limit` times at most. Returns whether it got there. */
 async function sweepUntilClosed(fx: { port: number }, session: Awaited<ReturnType<typeof connectH2>>, limit: number) {
@@ -382,13 +382,19 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
       // Control: a connection making real progress ahead of every sweep on the same server outlives it.
       const live = await RawH2.connect(fx.port, false);
       try {
-        for (let liveId = 1; liveId < 16 && !stalled.closed; liveId += 2) {
+        // Asks the server: a write to a connection that it has closed gets a reset, for which Windows drops the GOAWAY.
+        let pending = 1;
+        for (let liveId = 1; liveId < 16 && pending; liveId += 2) {
           keepalive(stalled);
+          // The server has read it. A close over unread bytes is a reset too.
+          stalled.write(frame(T.PING, 0, 0, Buffer.alloc(8, liveId)));
+          await stalled.waitFor(f => f.type === T.GOAWAY || (f.type === T.PING && f.payload[0] === liveId));
           live.headers(liveId, baseHeaders("/hello"));
           await live.body(liveId);
-          await sweep(fx);
+          pending = await sweep(fx);
         }
-        expect(stalled.closed).toBe(true);
+        expect(pending).toBe(0);
+        await stalled.waitForClose();
         expect(stalled.frames.some(f => f.type === T.GOAWAY)).toBe(true);
         expect(live.closed).toBe(false);
       } finally {

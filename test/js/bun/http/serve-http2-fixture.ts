@@ -251,7 +251,7 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
       const reader = req.body!.getReader();
       let n = (await reader.read()).value!.length;
       await gate(url.searchParams.get("until")!).promise;
-      for (let chunk; !(chunk = await reader.read()).done; ) n += chunk.value.length;
+      for (let chunk; !(chunk = await reader.read()).done;) n += chunk.value.length;
       return new Response(String(n));
     }
     case "/ip":
@@ -334,7 +334,7 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
       return new Response("released");
     case "/sweep":
       await sweep();
-      return new Response("swept");
+      return new Response(String(server.pendingRequests - 1));
   }
   return new Response("not found: " + url.pathname, { status: 404 });
 }

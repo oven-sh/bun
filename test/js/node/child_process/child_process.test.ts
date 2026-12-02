@@ -774,7 +774,7 @@ describe("spawn()", () => {
     },
   );
 
-  it.skipIf(isWindows)("small child.stdin writes report EPIPE when the child closes stdin", async () => {
+  it.skipIf(isWindows)("small child.stdin writes without a newline report EPIPE when the child closes stdin", async () => {
     const child = spawn(
       bunExe(),
       ["-e", `require("fs").closeSync(0); process.stdout.write("ready\\n"); setInterval(() => {}, 1e5);`],
@@ -792,7 +792,7 @@ describe("spawn()", () => {
       const errEv = Promise.withResolvers<any>();
       const cb = Promise.withResolvers<any>();
       child.stdin!.on("error", e => errEv.resolve(e));
-      child.stdin!.write("hello\n", e => cb.resolve(e));
+      child.stdin!.write("probe", e => cb.resolve(e));
 
       const cbErr = await cb.promise;
       expect(cbErr?.code).toBe("EPIPE");

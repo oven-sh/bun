@@ -4836,6 +4836,8 @@ console.log(foo, array);
       expectPrinted("(0, obj[key])()", "(0, obj[key])()");
       expectPrinted("(0, obj?.method)()", "(0, obj?.method)()");
       expectPrinted("(0, obj?.[key])()", "(0, obj?.[key])()");
+      expectPrinted("(0, obj.method)``", "(0, obj.method)``");
+      expectPrinted("(true ? obj.method : 0)``", "(0, obj.method)``");
 
       // Side effects should still be preserved in call context
       expectPrinted("(sideEffect(), obj.method)()", "(sideEffect(), obj.method)()");

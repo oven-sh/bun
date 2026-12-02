@@ -682,6 +682,10 @@ Object.defineProperty(exports, "__esModule", { value: true });`,
     "WHOLE()",
     "DEFAULT()",
   ],
+  "both-never.ts": [
+    `const one = (): number => 1;\nexport default one;\nif (Math.random() > 1) module.exports = one;`,
+    "DEFAULT()",
+  ],
   "both-frozen.ts": [
     `const one = Object.freeze({ a: 1 });\nexport default one;\nexport const b = 1;\nmodule.exports = one;`,
     "WHOLE.a",
@@ -838,6 +842,7 @@ export const a = one(), three = one;`,
     "ns.data.a",
     "ns.a",
   ],
+  "star-of-data.js": [`export * from "./data.json";`, "ns.a"],
 };
 const installed = (name: string, manifest: object, javascript: string, types?: string) => ({
   [`library/node_modules/${name}/package.json`]: JSON.stringify({ name, version: "1.0.0", ...manifest }),

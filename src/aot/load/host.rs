@@ -74,6 +74,7 @@ use crate::load::modules_with_queries::{
     ModulesWithQueries, find_worker_constructor, has_vite_suffix,
 };
 use crate::load::objects_created_below::construct_objects_created_below;
+use crate::load::parser_of_bun_run::is_taken_by_bun_run;
 use crate::load::plugin_modules::{DeferredReads, ModuleText, PluginModules, PluginResolution};
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
@@ -1939,6 +1940,8 @@ impl CodeHost for LoadHost<'_> {
             true => describe_parse_failure(&hir, text),
             false => None,
         };
+        let parse_failure = parse_failure
+            .filter(|_| !fails_where_loaded || !is_taken_by_bun_run(path, text, loader));
         if parse_failure.is_some()
             && !self.input.options.aot.runs_in_place
             && request.loader == BY_NAME

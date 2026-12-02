@@ -25,6 +25,7 @@ pub(crate) mod manual_mocks;
 pub(crate) mod module_paths;
 pub(crate) mod modules_with_queries;
 pub(crate) mod objects_created_below;
+mod parser_of_bun_run;
 pub(crate) mod plugin_modules;
 pub mod project;
 pub(crate) mod react_compiler;

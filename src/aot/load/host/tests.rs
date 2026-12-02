@@ -1384,6 +1384,20 @@ fn query_string_import_in_test_run_is_left_to_run_time() {
 }
 
 #[test]
+fn test_file_that_typescript_alone_refuses_keeps_its_tree() {
+    let refused = "export const h = 3;\nexport const k = h << (h > (1) ? h : 4);";
+    let files = [("main.ts", refused), ("both.ts", "export const h = ;")];
+    with_test_run_host(&files, |fixture| {
+        assert_eq!(fixture.parse_failure_of(MAIN), None);
+        let parsed = fixture.parse(MAIN, BY_NAME);
+        let first = syntax_errors_of(&parsed.hir).next();
+        assert_eq!(first.map(|it| it.code), Some(1005));
+        let said = fixture.parse_failure_of(b"/project/both.ts");
+        assert_eq!(said.as_deref(), Some(&b"Expression expected. (1:18)"[..]));
+    });
+}
+
+#[test]
 fn test_file_that_is_no_program_fails_where_it_is_loaded() {
     let files = [("main.ts", "this is no program")];
     with_test_run_host(&files, |fixture| {

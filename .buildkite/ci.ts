@@ -1646,17 +1646,19 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   if (measured) {
     return {
       priority,
-      steps: Array.from({ length: 16 }, (_, wave) => ({
-        key: `diagnose-machine-${wave}`,
-        label: `${getPlatformLabel(measured)} - diagnose ${wave}`,
-        agents: getTestAgent(measured),
-        retry: getRetry(),
-        depends_on: wave < 2 ? [] : [`diagnose-machine-${wave - 2}`],
-        allow_dependency_failure: true,
-        parallelism: 10,
-        timeout_in_minutes: 30,
-        command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 7",
-      })),
+      steps: ["D4pds_v7", "D4pds_v5", "E4pds_v6", "D8pds_v6", "D4pds_v6"].flatMap((size, index) =>
+        [0, 1, 2, 3].map(wave => ({
+          key: `diagnose-machine-${index}${wave}`,
+          label: `${getPlatformLabel(measured)} - diagnose ${size} ${wave}`,
+          agents: getEc2Agent(measured, { instanceType: `Standard_${size}` }),
+          retry: getRetry(),
+          depends_on: wave ? [`diagnose-machine-${index}${wave - 1}`] : [],
+          allow_dependency_failure: true,
+          parallelism: 6,
+          timeout_in_minutes: 15,
+          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 1",
+        })),
+      ),
     };
   }
 

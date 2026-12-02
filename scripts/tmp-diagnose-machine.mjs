@@ -110,6 +110,21 @@ if (!isMainThread) {
       value("HypervisorServiceNumber"),
     );
   }
+  console.log("CPU", process.env.PROCESSOR_IDENTIFIER);
+  // The few instructions ahead of the two addresses that the samples of slow machines land on.
+  for (const offset of [0x435200, 0x435494]) {
+    const hex = n => "0x" + (0x140000000 + n).toString(16);
+    const file = join(process.env.SystemRoot ?? "", "System32", "ntoskrnl.exe");
+    const args = [
+      "-d",
+      "--no-show-raw-insn",
+      `--start-address=${hex(offset - 20)}`,
+      `--stop-address=${hex(offset + 4)}`,
+      file,
+    ];
+    const lines = (spawnSync("llvm-objdump", args, { encoding: "utf8" }).stdout ?? "").trim().split(/\r?\n/).slice(-6);
+    console.log("CODE", lines.map(line => line.replace(/\s+/g, " ")).join(" ; "));
+  }
   // Nearly all machines are normal (14 to 20 ms): leave those at once.
   {
     const bun = spawnSync("where", ["bun.exe"], { encoding: "utf8" }).stdout?.split(/\r?\n/)[0];

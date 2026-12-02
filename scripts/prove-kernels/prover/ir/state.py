@@ -225,8 +225,9 @@ class State:
         if isinstance(by, int):
             start = pointer.start + by
             if by < 0 and pointer.stride and pointer.region and len(pointer.region.parts) > 1:
-                low = pointer.part.start
-                start = max(start, low + (start - low) % pointer.stride) if isinstance(low, int) else start
+                low, high = pointer.part.start, pointer.part.stop
+                if isinstance(low, int) and not (isinstance(high, int) and high - low < -by):
+                    start = max(start, low + (start - low) % pointer.stride)
             return replace(pointer, offset=offset, start=start)
         stop = pointer.start + stride * count if count and not pointer.stride else pointer.stop
         return replace(pointer, offset=offset, stride=gcd(pointer.stride, stride), stop=stop)
@@ -312,7 +313,7 @@ class State:
                 index = SignExt(64 - index.size(), index)
                 by, fits = index * type_.stride, product_fits(index, word(type_.stride), True)
                 pointer = self.moved(before, by, type_.stride, count)
-                if not count and (ahead := constant_part(z3.simplify(index))) < 1 << 31:
+                if not count and pointer.stride and (ahead := constant_part(z3.simplify(index))) < 1 << 31:
                     pointer = replace(pointer, start=pointer.start + ahead * type_.stride)
             if isinstance(by, int) and by == 0:
                 continue

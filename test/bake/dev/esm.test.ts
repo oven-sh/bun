@@ -817,6 +817,55 @@ devTest("a top-level name that is written more than once keeps the order of the 
     await c.expectMessage("a0a1b0b1 0 0 0 2,0,0,0,1");
   },
 });
+// A `var` of the module is a binding of the whole module, wherever its
+// statement is. The functions of the module are outside the closure of its
+// body, so each such `var` has to be declared outside it too.
+devTest("a function of a module reads each var that a nested statement declares", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { braced, braceless } from './nested';
+      console.log(braced() + ' ' + braceless());
+    `,
+    "nested.js": `
+      const seen = [];
+      if (seen.length === 0) { var inIf = 'if'; } else { var inElse = 'else'; }
+      for (var inForHead = 0; inForHead < 1; inForHead++) { var inForBody = 'for'; }
+      for (var inForIn in { key: 1 }) { var inForInBody = 'forin'; }
+      for (var inForOf of ['of']) {}
+      switch (seen.length) { case 0: var inSwitch = 'switch'; }
+      { var inBlock = 'block'; }
+      while (!seen.length) { var inWhile = 'while'; seen.push(1); }
+      do { var inDo = 'do'; } while (false);
+      label: { var inLabel = 'label'; }
+      try { var inTry = 'try'; } catch { var inCatch = 'catch'; } finally { var inFinally = 'finally'; }
+      if (seen.length) { if (true) { for (;;) { var deep = 'deep'; break; } } }
+      export function braced() {
+        return [inIf, inElse, inForHead, inForBody, inForIn, inForInBody, inForOf, inSwitch, inBlock, inWhile, inDo, inLabel, inTry, inCatch, inFinally, deep].join();
+      }
+
+      if (seen.length) var bareIf = 'if'; else var bareElse = 'else';
+      for (var bareForHead = 0; bareForHead < 1; bareForHead++) var bareFor = 'for';
+      for (var bareForIn in { key: 1 }) var bareForInBody = 'forin';
+      for (var bareForOf of ['of']) var bareForOfBody = 'forof';
+      while (!bareWhile) var bareWhile = 'while';
+      do var bareDo = 'do'; while (false);
+      bare: var bareLabel = 'label';
+      if (seen.length) while (!bareDeep) var bareDeep = 'deep';
+      export function braceless() {
+        return [bareIf, bareElse, bareForHead, bareFor, bareForIn, bareForInBody, bareForOf, bareForOfBody, bareWhile, bareDo, bareLabel, bareDeep].join();
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(
+      "if,,1,for,key,forin,of,switch,block,while,do,label,try,,finally,deep if,,1,for,key,forin,of,forof,while,do,label,deep",
+    );
+  },
+});
 devTest("a top-level function and a var of the same name", {
   files: {
     "index.html": emptyHtmlFile({
@@ -1505,6 +1554,22 @@ devTest("import cycle: a save of a module that the failed load did not reach", {
     await dev.fetch("/").equals("fixed b sees a c=8 runs=1");
   },
 });
+/** A module that stops in a top-level await until the test opens its gate through `gateRoute`. */
+const gatedModule = (name: string) => `
+  const gate = ((globalThis.gates ??= {}).${name} ??= { reached: Promise.withResolvers(), opened: Promise.withResolvers() });
+  gate.reached.resolve();
+  await gate.opened.promise;
+`;
+/** `/gate?reached=name` answers when the module of that gate waits. `/gate?open=name` lets it continue. */
+const gateRoute = `
+  const gate = name => ((globalThis.gates ??= {})[name] ??= { reached: Promise.withResolvers(), opened: Promise.withResolvers() });
+  export default async function (req, meta) {
+    const params = new URL(req.url).searchParams;
+    if (params.has('reached')) await gate(params.get('reached')).reached.promise;
+    if (params.has('open')) gate(params.get('open')).opened.resolve();
+    return new Response('ok');
+  }
+`;
 // `link` makes the record of `x.ts` for the cycle of `a.ts` and `b.ts`. The
 // loader then starts `x.ts`, which waits for `gate.ts`. A save at that moment
 // runs the new code of `x.ts`, and the runtime must not treat `x.ts` as a
@@ -1518,13 +1583,7 @@ devTest("import cycle: saves of a module that waits for a top-level await", {
         return new Response('x is version ' + globalThis.xVersion);
       }
     `,
-    "routes/gate.ts": `
-      export default function (req, meta) {
-        const state = typeof globalThis.openGate;
-        if (new URL(req.url).searchParams.has('open')) globalThis.openGate();
-        return new Response(state);
-      }
-    `,
+    "routes/gate.ts": gateRoute,
     "a.ts": `
       import './b';
       import './x';
@@ -1536,15 +1595,13 @@ devTest("import cycle: saves of a module that waits for a top-level await", {
       import './gate';
       globalThis.xVersion = 1;
     `,
-    "gate.ts": `
-      await new Promise(resolve => (globalThis.openGate = resolve));
-    `,
+    "gate.ts": gatedModule("x"),
   },
   async test(dev) {
     const first = dev.fetch("/").text();
-    while ((await dev.fetch("/gate").text()) !== "function");
+    await dev.fetch("/gate?reached=x").equals("ok");
     await dev.patch("x.ts", { find: "xVersion = 1", replace: "xVersion = 2" });
-    await dev.fetch("/gate?open").equals("function");
+    await dev.fetch("/gate?open=x").equals("ok");
     // The load that waited does not run the code that the save replaced.
     expect(await first).toBe("x is version 2");
     await dev.patch("x.ts", { find: "xVersion = 2", replace: "xVersion = 3" });
@@ -1564,14 +1621,7 @@ devTest("a load that a save replaced waits for the load of the save", {
         return new Response('w is ' + w);
       }
     `,
-    "routes/gate.ts": `
-      export default function (req, meta) {
-        const gates = globalThis.gates ?? {};
-        const names = Object.keys(gates).join();
-        gates[new URL(req.url).searchParams.get('open')]?.();
-        return new Response(names);
-      }
-    `,
+    "routes/gate.ts": gateRoute,
     "a.ts": `
       import { v } from './x';
       export const w = v + 1;
@@ -1580,16 +1630,12 @@ devTest("a load that a save replaced waits for the load of the save", {
       import './first';
       export const v = 1;
     `,
-    "first.ts": `
-      await new Promise(resolve => ((globalThis.gates ??= {}).first = resolve));
-    `,
-    "second.ts": `
-      await new Promise(resolve => ((globalThis.gates ??= {}).second = resolve));
-    `,
+    "first.ts": gatedModule("first"),
+    "second.ts": gatedModule("second"),
   },
   async test(dev) {
     const first = dev.fetch("/").text();
-    while ((await dev.fetch("/gate").text()) !== "first");
+    await dev.fetch("/gate?reached=first").equals("ok");
     await dev.write(
       "x.ts",
       `
@@ -1597,9 +1643,8 @@ devTest("a load that a save replaced waits for the load of the save", {
         export const v = 2;
       `,
     );
-    while ((await dev.fetch("/gate").text()) !== "first,second");
-    await dev.fetch("/gate?open=first").equals("first,second");
-    await dev.fetch("/gate?open=second").equals("first,second");
+    await dev.fetch("/gate?reached=second&open=first").equals("ok");
+    await dev.fetch("/gate?open=second").equals("ok");
     expect(await first).toBe("w is 3");
   },
 });

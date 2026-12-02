@@ -441,16 +441,22 @@ test("getter", () => {
 });
 ```
 
-You can also write to the mocked module, whether you got it from `import * as`, `import()` or `vi.importMock()`. The write changes the object the factory returned, so every importer sees it.
+You can also write to a module that was loaded as a mock, whether you got it from `import * as`, `import()` or `vi.importMock()`. The write changes the object the factory returned, so every importer sees it.
 
 ```ts
+vi.mock("./flags", () => ({ enabled: false }));
+
 const flags = await vi.importMock("./flags");
 flags.enabled = true;
 ```
 
+When a mock updates a loaded module in place, that module is still the real one. It keeps its own namespace object, so an assignment throws a `TypeError` in an ES module. To change an export there, mock the module again, or use `spyOn()` for a function.
+
 A mock made by a `--preload` script is shared by every test file, so a write to it is still there in the next file. With `--isolate`, each file gets a fresh one.
 
 If a module imports a name the factory didn't return, the module still loads. With `vi.mock()` and `vi.doMock()`, using that name throws an error that says which export is missing from which mock, as in Vitest. With `mock.module()`, `jest.mock()` and `jest.doMock()`, the name is `undefined`. As in Jest, a default import of a `jest.mock()` or `jest.doMock()` factory's object is the object itself, unless it has `__esModule: true`. A name that reaches the module through another module's `export * from` or `export { name } from` is `undefined` instead, as in Vitest.
+
+When a mock updates a loaded module in place, a name the factory didn't return keeps its value, and a name that only the factory has isn't added to the existing imports.
 
 ### Mocking a Package
 

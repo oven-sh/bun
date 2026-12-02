@@ -160,6 +160,107 @@ devTest("html references a json file that is cached as a module", {
     expect(html).not.toInclude('rel="manifest"');
   },
 });
+devTest("saving a json file that html links as a manifest keeps the link an asset", {
+  files: {
+    "index.html": `
+      <!DOCTYPE html><html><head><link rel="manifest" href="./manifest.json"></head><body>
+      <script type="module" src="script.ts"></script>
+      </body></html>
+    `,
+    "script.ts": `console.log("loaded");`,
+    "manifest.json": `{ "name": "first" }`,
+  },
+  async test(dev) {
+    // The url of the manifest link, and what that url serves.
+    const manifest = async () => {
+      const html = await (await dev.fetch("/")).text();
+      const href = html.match(/<link rel="manifest" href="([^"]*)">/)?.[1];
+      return { href, text: href && (await (await dev.fetch(href)).text()) };
+    };
+    const asset = expect.stringMatching(/^\/_bun\/asset\/.*\.json$/);
+    expect(await manifest()).toEqual({ href: asset, text: `{ "name": "first" }` });
+
+    // This save bundles the page again while the manifest is cached.
+    await dev.patch("index.html", { find: "<body>", replace: "<body><p>saved</p>" });
+    expect(await manifest()).toEqual({ href: asset, text: `{ "name": "first" }` });
+
+    // A save used to bundle manifest.json with the json loader, and the page lost the asset.
+    for (const name of ["second", "third"]) {
+      await dev.write("manifest.json", `{ "name": "${name}" }`);
+      expect(await manifest()).toEqual({ href: asset, text: `{ "name": "${name}" }` });
+    }
+  },
+});
+devTest("a json file that one page links and a script of another page imports stays a module on a save", {
+  files: {
+    "linked.html": `
+      <!DOCTYPE html><html><head><link rel="manifest" href="./manifest.json"></head><body>
+      <script type="module" src="linked.ts"></script>
+      </body></html>
+    `,
+    "linked.ts": `console.log("linked");`,
+    "imported.html": emptyHtmlFile({ scripts: ["imported.ts"] }),
+    "imported.ts": `
+      import manifest from "./manifest.json";
+      console.log("name:" + manifest.name);
+    `,
+    "manifest.json": `{ "name": "first" }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/imported");
+    await c.expectMessage("name:first");
+    await dev.fetch("/linked").expect.toInclude("<script");
+
+    // The link asks for the file loader and the import for the json loader. The dev server keeps one module for the file.
+    for (const name of ["second", "third", "fourth", "fifth"]) {
+      await c.expectReload(async () => {
+        await dev.write("manifest.json", JSON.stringify({ name }));
+      });
+      await c.expectMessage("name:" + name);
+    }
+  },
+});
+const pageWithHead = (head: string) => `
+  <!DOCTYPE html><html><head>${head}</head><body>
+  <script type="module" src="index.ts"></script>
+  </body></html>
+`;
+devTest("a link to a file that a script imports as text does not serve an older copy of the file", {
+  files: {
+    "index.html": pageWithHead(""),
+    "index.ts": `
+      import url from "./logo.svg";
+      console.log(url);
+    `,
+    "logo.svg": `<svg><!-- first --></svg>`,
+  },
+  async test(dev) {
+    // What the icon link of the served page serves.
+    const icon = async () => {
+      const html = await (await dev.fetch("/")).text();
+      const href = html.match(/<link rel="icon" href="([^"]*)">/)?.[1];
+      return href === undefined ? "no link" : await (await dev.fetch(href)).text();
+    };
+    // The first bundle copies logo.svg for the url that the script imports. The script then asks for its text.
+    await dev.fetch("/").expect.toInclude("<script");
+    await dev.write(
+      "index.ts",
+      `
+        import text from "./logo.svg" with { type: "text" };
+        console.log(text);
+      `,
+    );
+    await dev.write("logo.svg", `<svg><!-- second --></svg>`);
+
+    // The link asks for a copy of the file. The dev server keeps one module for the file, which is its text, and
+    // the copy of the first bundle is still there. The page has no link, or a link to the file as it is now.
+    await dev.write("index.html", pageWithHead(`<link rel="icon" href="./logo.svg">`));
+    expect(["no link", `<svg><!-- second --></svg>`]).toContain(await icon());
+    // The two imports ask for two loaders, so a save of the file takes the loader of its extension.
+    await dev.write("logo.svg", `<svg><!-- third --></svg>`);
+    expect(await icon()).toBe(`<svg><!-- third --></svg>`);
+  },
+});
 devTest("import then create", {
   files: {
     "index.html": `

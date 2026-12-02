@@ -4,12 +4,13 @@
 // The records are made with the front end of the Bun under test (../tools/answers-test-from-source.ts, ../tools/update-ir-tests.ts).
 // Then `testaot run` does what the head says: it holds what `walk`, `link` or `plan` print against the check lines; it builds a program that tells
 // its answers, runs it in the shell, has the shell run the text itself, and compares answer by answer.
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bunOfScripts } from "../harness/bun-of-scripts";
 import { slot } from "../harness/commands";
+import { test } from "../harness/default-timeout";
 import { expectEveryTestPasses, jsc, skipOrFail, testaot, whyNoShell } from "./testaot";
 
 // `--mechanisms=none`, say: then only the run in the shell runs, on code that no mechanism has touched.

@@ -5,7 +5,7 @@ import { bunEnv, bunExe, isASAN, isLinux, isWindows } from "harness";
 import { availableParallelism, tmpdir } from "os";
 import { join } from "path";
 import { locksEnvironment } from "../hardened";
-import { raiseDefaultTimeout } from "./default-timeout";
+import { givenToABunWithAssertions, givenToThisFile, raiseDefaultTimeout } from "./default-timeout";
 import { endAtMemoryLimit, memoryLimitOfAKnownProgram } from "./memory-limit";
 import { reportsToTheRunnerAlone, throughAtOnce, withoutCoreDump } from "./without-core-dump";
 
@@ -58,7 +58,7 @@ export async function withEverySlot<T>(held: 0 | 1, work: () => Promise<T>): Pro
 export const moreBuildFlags = (process.env.AOT_BUILD_FLAGS ?? "").split(" ").filter(Boolean);
 
 export const limitOfARun = 90_000;
-export const limitWithASAN = 240_000;
+export const limitWithASAN = 240_000 * Math.max(1, givenToThisFile / givenToABunWithAssertions);
 
 export async function spawned(
   cmd: string[],

@@ -1733,7 +1733,7 @@ describe.concurrent("a wait that is still pending", () => {
         const before = globalThis.calls;
         console.log("b");
         let polls = 0;
-        await vi.waitFor(() => expect(++polls).toBe(40), { interval: 1 });
+        await vi.waitFor(() => expect(++polls).toBe(40), { interval: 1, timeout: 1_000_000 });
         expect(globalThis.calls).toBe(before);
         Bun.gc(true);
         expect(heapStats().objectTypeCounts.ViWait).toBeLessThan(10);

@@ -7,13 +7,14 @@
 // By hand:
 //   testaot run <file or folder>.. --show-output      IR tests: a .ir file says what is run on it and what must be printed
 //   testaot native <part of a name>                   tests written in C++
-import { afterAll, expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isCI, isWindows, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { declare } from "../harness/capabilities";
 import { slot, slots } from "../harness/commands";
 import { unsupported } from "../harness/compiler";
+import { afterAll, test } from "../harness/default-timeout";
 import { sharedSlot } from "../harness/shared-slots";
 import { findTool } from "../shell/find-tools";
 

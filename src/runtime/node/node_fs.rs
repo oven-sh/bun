@@ -961,6 +961,28 @@ fn openat_os_path(dirfd: FD, path: &OSPathSliceZ, flags: i32, mode: Mode) -> May
     sys::openat_windows(dirfd, path.as_slice(), flags, mode)
 }
 
+/// `uv_fs_realpath`, which Node.js calls. That fails for all that is on a volume the mount manager does not name.
+#[cfg(windows)]
+fn realpath_windows(path: &[u8]) -> Maybe<Path> {
+    use std::os::windows::io::AsRawHandle as _;
+    let to_error = |err: windows::Win32Error| {
+        let errno = windows::translate_uv_error_to_e(uv::uv_translate_sys_error(err.0.into()));
+        sys::Error::from_code(errno, sys::Tag::realpath)
+    };
+    let file = windows::CreateFileW(
+        &OSPath::from(path),
+        0,
+        0,
+        windows::OPEN_EXISTING,
+        windows::FILE_FLAG_BACKUP_SEMANTICS,
+    )
+    .map_err(to_error)?;
+    let mut name = paths::w_path_buffer_pool::get();
+    let len =
+        windows::final_path_name(file.as_raw_handle(), path, &mut name[..]).map_err(to_error)?;
+    Ok(path_to_show(&name[..len]))
+}
+
 /// Check whether a directory exists at `(fd, path)` — dispatches on path element width. On
 /// Windows `OSPathSliceZ` is already `&WStr`, so forward to the wide overload
 /// instead of narrowing to UTF-8 and re-widening. POSIX is a forwarder.
@@ -2463,6 +2485,10 @@ mod _async_tasks {
             };
             let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (&src_path, &dest_path);
 
+            #[cfg(not(windows))]
+            let follow_src = false;
+            #[cfg(windows)]
+            let follow_src;
             #[cfg(windows)]
             {
                 let Ok(attributes) = windows::GetFileAttributesW(src) else {
@@ -2479,8 +2505,13 @@ mod _async_tasks {
                     this.finish_concurrently(copied);
                     return;
                 };
+                let is_reparse_point = (attributes & bun_sys::c::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                // A folder that leads onto a volume is a reparse point and no link.
+                follow_src = is_reparse_point
+                    && sys::lstat(&Path::from(&src_path))
+                        .is_ok_and(|stat| sys::S::ISDIR(stat.st_mode as _));
                 let file_or_symlink = (attributes & bun_sys::c::FILE_ATTRIBUTE_DIRECTORY) == 0
-                    || (attributes & bun_sys::c::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    || (is_reparse_point && !follow_src);
                 if file_or_symlink {
                     let r = nodefs.copy_single_file_sync(
                         src,
@@ -2570,6 +2601,7 @@ mod _async_tasks {
                 *_done,
                 &mut src_path,
                 &mut dest_path,
+                follow_src,
             ) {
                 this.finish_concurrently(Err(err));
             }
@@ -2582,10 +2614,12 @@ mod _async_tasks {
             this: *mut Self,
             src: &mut OSPath,
             dest: &mut OSPath,
+            mut follow: bool,
         ) -> Maybe<()> {
             let mut pending = CpPendingDirs::default();
             loop {
-                Self::cp_async_one_directory(nodefs, this, src, dest, &mut pending)?;
+                let follow = core::mem::take(&mut follow);
+                Self::cp_async_one_directory(nodefs, this, src, dest, follow, &mut pending)?;
                 if !pending.pop_into(src, dest) {
                     return Ok(());
                 }
@@ -2599,6 +2633,7 @@ mod _async_tasks {
             this: *mut Self,
             src_path: &mut OSPath,
             dest_path: &mut OSPath,
+            follow: bool,
             pending: &mut CpPendingDirs,
         ) -> Maybe<()> {
             // SAFETY: `this` is the live Box-leaked task. Shared borrow only — spawned
@@ -2634,7 +2669,8 @@ mod _async_tasks {
                 }
             }
 
-            let open_flags = sys::O::DIRECTORY | sys::O::RDONLY | sys::O::NOFOLLOW;
+            let open_flags =
+                sys::O::DIRECTORY | sys::O::RDONLY | if follow { 0 } else { sys::O::NOFOLLOW };
             let dir = openat_os_path(FD::cwd(), src, open_flags, 0)
                 .map(sys::File::from_fd)
                 .map_err(|err| err.with_path(&path_to_show(src)))?;
@@ -7465,38 +7501,17 @@ impl NodeFS {
     ) -> Maybe<ret::Realpath> {
         #[cfg(windows)]
         {
-            let mut req = uv::fs_t::uninitialized();
-            let rc = unsafe {
-                uv::uv_fs_realpath(
-                    bun_io::Loop::get(),
-                    &raw mut req,
-                    args.path.slice_z(&mut self.sync_error_buf).as_ptr(),
-                    None,
-                )
-            };
-            if let Some(err) = rc.to_error(sys::Tag::realpath) {
-                if err.get_errno() == E::ENOENT
-                    && (is_source_path(args.path.slice())
-                        || is_embedded_in_compiled_program(args.path.slice()))
+            let buf: &[u8] = &match realpath_windows(args.path.slice_z(&mut self.sync_error_buf)) {
+                Err(err)
+                    if err.get_errno() == E::ENOENT
+                        && (is_source_path(args.path.slice())
+                            || is_embedded_in_compiled_program(args.path.slice())) =>
                 {
                     return Ok(encode_path_result(args.path.slice(), args.encoding));
                 }
-                return Err(err.with_path(args.path.slice()));
-            }
-            // `fs_t.ptr` *is* the nullable C
-            // string pointer (libuv stores the realpath result directly), so
-            // `ptr_as::<c_char>()` yields the value, not a pointer-to-Option.
-            let ptr = req.ptr_as::<c_char>();
-            if ptr.is_null() {
-                return Err(sys::Error {
-                    errno: E::ENOENT as _,
-                    syscall: sys::Tag::realpath,
-                    path: args.path.slice().into(),
-                    ..Default::default()
-                });
-            }
-            // SAFETY: on success `req.ptr` is a NUL-terminated string that `req` owns.
-            let buf = unsafe { bun_core::ffi::cstr(ptr) }.to_bytes();
+                Err(err) => return Err(err.with_path(args.path.slice())),
+                Ok(real) => real,
+            };
             let _ = variant;
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
@@ -8718,7 +8733,7 @@ impl NodeFS {
                 let file =
                     sys::File::from_fd(sys::openat_windows(FD::INVALID, src, sys::O::RDONLY, 0)?);
                 let mut wbuf = paths::w_path_buffer_pool::get();
-                let len = windows::GetFinalPathNameByHandleW(file.fd().native(), &mut wbuf[..], 0)
+                let len = windows::final_path_name(file.fd().native(), src, &mut wbuf[..])
                     .map_err(|err| {
                         sys::Error::from_win32(err, sys::Tag::copyfile)
                             .with_path(&path_to_show(src))

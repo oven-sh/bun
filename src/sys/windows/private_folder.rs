@@ -17,7 +17,6 @@ const LOCAL_SYSTEM: c_int = 22;
 const BUILTIN_ADMINISTRATORS: c_int = 26;
 const ACCESS_ALLOWED_ACE: u8 = 0;
 const ACCESS_DENIED_ACE: u8 = 1;
-const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
 
 #[repr(C)]
 struct Acl {
@@ -222,7 +221,7 @@ pub fn make_or_find(path: &[u8]) -> bool {
         win32::FILE_LIST_DIRECTORY | win32::READ_CONTROL,
         win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE,
         win32::OPEN_EXISTING,
-        win32::FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
     ) else {
         return false;
     };

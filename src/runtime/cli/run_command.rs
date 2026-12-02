@@ -2808,10 +2808,12 @@ impl RunCommand {
 
             // With symlinks resolved.
             let mut script_name_buf = bun_paths::path_buffer_pool::get();
-            let Ok(resolved) = file.get_path(&mut script_name_buf) else {
+            let Ok(resolved) =
+                sys::get_fd_path_opened_by(file.fd(), &to_open, &mut script_name_buf)
+            else {
                 return false;
             };
-            resolved.into()
+            (&*resolved).into()
         };
 
         Self::boot_and_handle_error(ctx, &absolute_script_path, None)

@@ -1154,7 +1154,8 @@ pub mod fs {
                 }
 
                 let mut buf2 = bun_paths::path_buffer_pool::get();
-                if let Ok(real) = bun_sys::get_fd_path(Fd::from_system(handle), &mut buf2) {
+                let fd = Fd::from_system(handle);
+                if let Ok(real) = bun_sys::get_fd_path_opened_by(fd, absolute_path_c, &mut buf2) {
                     cache.symlink =
                         Interned::from_static(FilenameStore::instance().append_slice(real)?);
                 }

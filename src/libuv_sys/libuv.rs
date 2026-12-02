@@ -2972,12 +2972,6 @@ unsafe extern "C" {
         path: *const c_char,
         cb: uv_fs_cb,
     ) -> ReturnCode;
-    pub fn uv_fs_realpath(
-        loop_: *mut Loop,
-        req: *mut fs_t,
-        path: *const c_char,
-        cb: uv_fs_cb,
-    ) -> ReturnCode;
     pub fn uv_fs_fchmod(
         loop_: *mut Loop,
         req: *mut fs_t,

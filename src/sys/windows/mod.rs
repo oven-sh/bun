@@ -14,7 +14,8 @@ use std::os::windows::io::{
     OwnedHandle,
 };
 
-use bun_core::WStr;
+use bun_core::{WStr, w};
+use bun_paths::OSPath;
 use bun_windows_sys as win32;
 use bun_windows_sys as windows;
 use bun_windows_sys::externs;
@@ -949,12 +950,16 @@ fn final_name_raw(h: HANDLE, flags: DWORD, buf: &mut [u16]) -> Result<usize, Fin
 /// and the smallest ACL surface — don't add access bits.
 /// `FILE_FLAG_BACKUP_SEMANTICS` covers directories, harmless on files.
 fn attr_only_open(path: &WStr) -> Option<OwnedHandle> {
+    attr_only_open_with(path, 0)
+}
+
+fn attr_only_open_with(path: &WStr, flags: DWORD) -> Option<OwnedHandle> {
     CreateFileW(
         path,
         0,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_BACKUP_SEMANTICS | flags,
     )
     .ok()
 }
@@ -1068,36 +1073,175 @@ fn lowbox_dos_name_fallback(
     Ok(&mut out_buffer[..total])
 }
 
-/// This module's spelling of `GetFinalPathNameByHandleW`: returns the length
-/// written (`FILENAME_EXCED_RANGE` if `out` is too small) plus, inside an
-/// AppContainer, the same lowbox fallback as [`GetFinalPathNameByHandle`]. The
-/// fallback output keeps the `\\?\` prefix the raw API produces for
-/// `VOLUME_NAME_DOS`, and any failure of it is `ACCESS_DENIED`.
-pub fn GetFinalPathNameByHandleW(
-    hFile: HANDLE,
-    out: &mut [u16],
-    flags: DWORD,
-) -> Result<usize, Win32Error> {
-    let err = match final_name_raw(hFile, flags, out) {
+/// `GetFinalPathNameByHandleW` plus, inside an AppContainer, [`lowbox_dos_name_fallback`].
+fn final_name(file: HANDLE, out: &mut [u16], flags: DWORD) -> Result<usize, Win32Error> {
+    let err = match final_name_raw(file, flags, out) {
         Ok(len) => return Ok(len),
         Err(FinalNameError::BufferTooSmall) => return Err(Win32Error::FILENAME_EXCED_RANGE),
         Err(FinalNameError::LastError(err)) => err,
     };
-    let volume_kind =
-        flags & (win32::VOLUME_NAME_GUID | win32::VOLUME_NAME_NT | win32::VOLUME_NAME_NONE);
     if err != u32::from(Win32Error::ACCESS_DENIED.0)
-        || volume_kind != win32::VOLUME_NAME_DOS
+        || flags != win32::VOLUME_NAME_DOS
         || !is_app_container()
         || out.len() <= LONG_PATH_PREFIX.len()
     {
         return Err(Win32Error::from_u32(err));
     }
-    let Ok(rest) = lowbox_dos_name_fallback(hFile, &mut out[LONG_PATH_PREFIX.len()..]) else {
-        return Err(Win32Error::ACCESS_DENIED);
+    let rest_len = match lowbox_dos_name_fallback(file, &mut out[LONG_PATH_PREFIX.len()..]) {
+        Ok(rest) => rest.len(),
+        Err(GetFinalPathNameByHandleError::NameTooLong) => {
+            return Err(Win32Error::FILENAME_EXCED_RANGE);
+        }
+        Err(GetFinalPathNameByHandleError::FileNotFound) => return Err(Win32Error::ACCESS_DENIED),
     };
-    let rest_len = rest.len();
     out[..LONG_PATH_PREFIX.len()].copy_from_slice(&LONG_PATH_PREFIX);
     Ok(LONG_PATH_PREFIX.len() + rest_len)
+}
+
+fn final_name_owned(file: HANDLE, volume_name: DWORD) -> Option<OSPath> {
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let len = final_name(file, &mut buf[..], volume_name).ok()?;
+    Some(OSPath::from(&buf[..len]))
+}
+
+/// A folder that leads onto a volume. Neither name ends with a separator.
+struct MountFolder {
+    dos_name: OSPath,
+    /// Of what it leads to.
+    nt_name: OSPath,
+}
+
+fn dos_name_below(folders: &[MountFolder], nt_name: &[u16]) -> Option<OSPath> {
+    folders.iter().find_map(|folder| {
+        let rest = nt_name.strip_prefix(folder.nt_name.as_slice())?;
+        if !rest.is_empty() && !bun_paths::has_leading_sep(rest) {
+            return None;
+        }
+        let mut name = OSPath::from(&folder.dos_name);
+        name.extend_from_slice(rest);
+        if name.ends_with(w!(":")) {
+            name.push_trailing_sep();
+        }
+        Some(name)
+    })
+}
+
+/// The name of `file` below the outermost [`MountFolder`] of `path`: its root, or a junction that is no link for
+/// `readlink`. The mount manager gives the same name once it has seen a junction to the root of a volume.
+fn dos_name_along(path: &[u16], file: HANDLE) -> Option<OSPath> {
+    const SEP: &[u16] = w!("\\");
+    /// https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points
+    const MAX_REPARSE_POINTS: usize = 63;
+
+    let nt_name = final_name_owned(file, win32::VOLUME_NAME_NT)?;
+    let mut path = {
+        let mut cwd = bun_paths::w_path_buffer_pool::get();
+        let len = GetCurrentDirectoryW(&mut cwd[..]).ok()?;
+        OSPath::resolve(&[&cwd[..len], path])
+    };
+    let mut folders = Vec::new();
+    'links: for _ in 0..=MAX_REPARSE_POINTS {
+        path.strip_nt_prefix();
+        // `cmd.exe`, Git and file URLs take no `\\?\Volume{..}\a`.
+        if path[2..].starts_with(w!("?\\")) || path[2..].starts_with(w!(".\\")) {
+            return None;
+        }
+        path.make_long_path();
+        let root_len = bun_paths::root(&path).len();
+        let ancestors: Vec<&[u16]> = bun_paths::ancestors(&path).collect();
+        for &ancestor in ancestors.iter().rev() {
+            let folder = OSPath::from(ancestor);
+            let dos_name = if ancestor.len() <= root_len {
+                OSPath::from(ancestor.strip_suffix(SEP).unwrap_or(ancestor))
+            } else if GetFileAttributesW(&folder)
+                .is_ok_and(|attributes| attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            {
+                let link = attr_only_open_with(&folder, win32::FILE_FLAG_OPEN_REPARSE_POINT)?;
+                let link = link.as_raw_handle();
+                let dos_name = final_name_owned(link, win32::VOLUME_NAME_DOS).or_else(|| {
+                    dos_name_below(&folders, &final_name_owned(link, win32::VOLUME_NAME_NT)?)
+                })?;
+                let mut target = bun_paths::path_buffer_pool::get();
+                match crate::readlink(&bun_paths::Path::from(&dos_name), &mut target[..]) {
+                    Ok(len) => {
+                        let mut next = OSPath::from(dos_name.dirname()?);
+                        next.resolve_in_place(&[&target[..len]]);
+                        next.push(&path[ancestor.len()..]);
+                        path = next;
+                        continue 'links;
+                    }
+                    Err(err) if err.get_errno() == E::EINVAL => dos_name,
+                    Err(_) => return None,
+                }
+            } else {
+                continue;
+            };
+            let Some(mut leads_to) = attr_only_open(&folder)
+                .and_then(|opened| final_name_owned(opened.as_raw_handle(), win32::VOLUME_NAME_NT))
+            else {
+                continue;
+            };
+            if leads_to.ends_with(SEP) {
+                leads_to.truncate(leads_to.len() - 1);
+            }
+            folders.push(MountFolder {
+                dos_name,
+                nt_name: leads_to,
+            });
+            if let Some(name) = dos_name_below(&folders, &nt_name) {
+                return Some(name);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// The name of `file`, which was opened by `path`, with the `\\?\` prefix. Returns the length written.
+/// `FILENAME_EXCED_RANGE` if `out` is too small.
+///
+/// `VOLUME_NAME_DOS` fails on a volume for which the mount manager has no drive letter or folder.
+pub fn final_path_name<C: bun_paths::PathUnit>(
+    file: HANDLE,
+    path: &[C],
+    out: &mut [u16],
+) -> Result<usize, Win32Error> {
+    final_name(file, out, win32::VOLUME_NAME_DOS)
+        .or_else(|err| write_dos_name_along(&OSPath::from(path), file, out, err))
+}
+
+#[cold]
+fn write_dos_name_along(
+    path: &[u16],
+    file: HANDLE,
+    out: &mut [u16],
+    err: Win32Error,
+) -> Result<usize, Win32Error> {
+    // The volume may have a name that this process is not told.
+    if err == Win32Error::ACCESS_DENIED {
+        return Err(err);
+    }
+    let name = dos_name_along(path, file).ok_or(err)?;
+    let (nul, out) = (out.get_mut(..=name.len()))
+        .and_then(<[u16]>::split_last_mut)
+        .ok_or(Win32Error::FILENAME_EXCED_RANGE)?;
+    out.copy_from_slice(&name);
+    *nul = 0;
+    Ok(name.len())
+}
+
+/// This module's spelling of `GetFinalPathNameByHandleW`: returns the length
+/// written (`FILENAME_EXCED_RANGE` if `out` is too small). For `VOLUME_NAME_DOS`
+/// it is [`final_path_name`] along the working directory.
+pub fn GetFinalPathNameByHandleW(
+    hFile: HANDLE,
+    out: &mut [u16],
+    flags: DWORD,
+) -> Result<usize, Win32Error> {
+    match flags {
+        win32::VOLUME_NAME_DOS => final_path_name(hFile, b".", out),
+        _ => final_name(hFile, out, flags),
+    }
 }
 
 pub(crate) fn GetFinalPathNameByHandle(
@@ -1110,26 +1254,13 @@ pub(crate) fn GetFinalPathNameByHandle(
         win32::VolumeName::Nt => win32::FILE_NAME_NORMALIZED | win32::VOLUME_NAME_NT,
         win32::VolumeName::None => win32::FILE_NAME_NORMALIZED | win32::VOLUME_NAME_NONE,
     };
-    let return_length = match final_name_raw(hFile, flags, out_buffer) {
-        Ok(len) => len,
-        Err(FinalNameError::BufferTooSmall) => {
-            bun_sys::syslog!("GetFinalPathNameByHandleW({:p}) = NAMETOOLONG", hFile);
-            return Err(GetFinalPathNameByHandleError::NameTooLong);
+    let return_length = GetFinalPathNameByHandleW(hFile, out_buffer, flags).map_err(|err| {
+        bun_sys::syslog!("GetFinalPathNameByHandleW({:p}) = {:?}", hFile, err);
+        match err {
+            Win32Error::FILENAME_EXCED_RANGE => GetFinalPathNameByHandleError::NameTooLong,
+            _ => GetFinalPathNameByHandleError::FileNotFound,
         }
-        Err(FinalNameError::LastError(err)) => {
-            bun_sys::syslog!("GetFinalPathNameByHandleW({:p}) = {:?}", hFile, err);
-            // An AppContainer (lowbox) token is denied the mount-manager lookup
-            // behind the DOS volume-name translation while the NT form still
-            // works; rebuild `X:\…` from the NT name (system volume only).
-            if fmt.volume_name == win32::VolumeName::Dos
-                && err == u32::from(Win32Error::ACCESS_DENIED.0)
-                && is_app_container()
-            {
-                return lowbox_dos_name_fallback(hFile, out_buffer);
-            }
-            return Err(GetFinalPathNameByHandleError::FileNotFound);
-        }
-    };
+    })?;
 
     let mut ret = &mut out_buffer[0..return_length];
 

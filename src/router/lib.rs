@@ -735,7 +735,7 @@ impl Route {
             };
 
             let mut fd_path_buf = bun_paths::path_buffer_pool::get();
-            let _abs = match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
+            let _abs = match bun_sys::get_fd_path_opened_by(fd, &abs_path, &mut fd_path_buf) {
                 Ok(p) => &p[..],
                 Err(err) => {
                     log.add_error_fmt(

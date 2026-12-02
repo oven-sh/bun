@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { bunExe, isWindows, tempDirWithFiles } from "harness";
 import { dirname, join } from "path";
 
 // Launches bun inside a real Windows AppContainer (lowbox token) and asserts
 // the sandbox-only behaviors: spawn with piped stdio, the LOCAL\ pipe
-// namespace, realpath denial, and the rewritten TEMP. No admin rights needed.
+// namespace, realpath, and the rewritten TEMP. No admin rights needed.
 //
 // The launch is done with bun:ffi (CreateAppContainerProfile +
 // PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES); results are written by the
@@ -252,12 +252,9 @@ async function main() {
   const s = Bun.spawnSync({ cmd: [process.execPath, "-e", "console.log('SPAWN_OK')"], stdio: ["inherit", "pipe", "pipe"] });
   r.spawnPiped = s.exitCode === 0 && s.stdout.toString().includes("SPAWN_OK");
 
-  // User-facing fs.realpath stays Node-parity: the component walk lstats the
-  // drive root (denied), and uv_fs_realpath's mount-manager query is denied.
-  // Bun internals go through get_fd_path, not these.
   r.realpath = (() => {
-    const errno = fn => { try { fn(); return "OK"; } catch (e) { return e.code || e.name; } };
-    return { sync: errno(() => fs.realpathSync(".")), native: errno(() => fs.realpathSync.native(".")) };
+    const result = fn => { try { return fn(); } catch (e) { return e.code || e.name; } };
+    return { sync: result(() => fs.realpathSync(".")), native: result(() => fs.realpathSync.native(".")) };
   })();
 
   r.pipeNonLocal = await new Promise(resolve => {
@@ -367,7 +364,10 @@ main().then(
       // AppContainer children to the package's AC\Temp.
       expect(r.tempRewritten).toBe(true);
       expect(r.spawnPiped).toBe(true);
-      expect(r.realpath).toEqual({ sync: "EPERM", native: "EPERM" });
+      // The root of the drive and the mount manager are denied. The letter of the system drive is known without them.
+      const real = realpathSync.native(workDir);
+      const isOnSystemDrive = real[0].toUpperCase() === process.env.SystemRoot![0].toUpperCase();
+      expect(r.realpath).toEqual({ sync: "EPERM", native: isOnSystemDrive ? real : "EPERM" });
       // Namespace denial vs name collision both surface as ERROR_ACCESS_DENIED;
       // stock uv_pipe_bind2 maps that to EADDRINUSE. Tighten to EACCES once
       // the disambiguation probe lands on the libuv side.

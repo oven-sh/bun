@@ -318,6 +318,7 @@ pub const FILE_READ_ATTRIBUTES: ACCESS_MASK = 0x0080;
 pub const OPEN_EXISTING: DWORD = 3;
 
 // `CreateFileW` dwFlagsAndAttributes (`winbase.h`).
+pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
 pub const FILE_FLAG_OVERLAPPED: DWORD = 0x4000_0000;
 
@@ -509,7 +510,6 @@ pub const FILE_RENAME_IGNORE_READONLY_ATTRIBUTE: ULONG = 0x0000_0040;
 // `GetFinalPathNameByHandleW` flag bits (fileapi.h).
 pub const FILE_NAME_NORMALIZED: DWORD = 0x0;
 pub const VOLUME_NAME_DOS: DWORD = 0x0;
-pub const VOLUME_NAME_GUID: DWORD = 0x1;
 pub const VOLUME_NAME_NT: DWORD = 0x2;
 pub const VOLUME_NAME_NONE: DWORD = 0x4;
 

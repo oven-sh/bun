@@ -490,7 +490,7 @@ impl BuildCommand {
                 }
             };
 
-            let result = match bun_sys::get_fd_path(dir.fd, &mut src_root_dir_buf) {
+            let result = match bun_sys::get_fd_path_opened_by(dir.fd, path, &mut src_root_dir_buf) {
                 Ok(p) => p,
                 Err(err) => {
                     bun_core::pretty_errorln!(

@@ -1402,7 +1402,11 @@ pub(crate) mod js_bundler {
                 };
 
                 let mut rootdir_buf = bun_paths::path_buffer_pool::get();
-                let rootdir = match bun_sys::get_fd_path(dir.fd(), &mut rootdir_buf) {
+                let rootdir = match bun_sys::get_fd_path_opened_by(
+                    dir.fd(),
+                    path.slice(),
+                    &mut rootdir_buf,
+                ) {
                     Ok(p) => p,
                     Err(err) => {
                         return Err(global_this.throw(format_args!(

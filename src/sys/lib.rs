@@ -4067,7 +4067,7 @@ mod windows_impl {
     pub fn realpath<'a>(path: &ZStr, buf: &'a mut bun_core::PathBuffer) -> Maybe<&'a [u8]> {
         // sys_uv.rs:216 — open + GetFinalPathNameByHandle (uv_fs_realpath edge cases).
         let file = super::CloseOnDrop::new(open(path, O::RDONLY, 0)?);
-        super::get_fd_path(file.fd(), buf).map(|s| &*s)
+        super::get_fd_path_opened_by(file.fd(), path, buf).map(|s| &*s)
     }
     pub fn pipe() -> Maybe<[Fd; 2]> {
         // uv_pipe(fds, 0, 0).
@@ -6735,19 +6735,7 @@ pub fn get_fd_path<'a>(fd: Fd, out: &'a mut bun_paths::PathBuffer) -> Maybe<&'a 
     }
     #[cfg(windows)]
     {
-        // `GetFinalPathNameByHandle` into a wide buffer,
-        // then transcode WTF-16 → UTF-8 into `out`.
-        let mut wide_buf = bun_paths::w_path_buffer_pool::get();
-        let wide_slice = match crate::windows::GetFinalPathNameByHandle(
-            fd.native(),
-            Default::default(),
-            &mut wide_buf.0[..],
-        ) {
-            Ok(p) => p,
-            Err(_) => return Err(Error::from_code(E::EBADF, Tag::GetFinalPathNameByHandle)),
-        };
-        let len = write_path_from_windows(&mut out.0, wide_slice, Tag::GetFinalPathNameByHandle)?;
-        return Ok(&mut out.0[..len]);
+        return get_fd_path_opened_by(fd, b".", out);
     }
     #[cfg(target_os = "freebsd")]
     {
@@ -6779,6 +6767,35 @@ pub fn get_fd_path<'a>(fd: Fd, out: &'a mut bun_paths::PathBuffer) -> Maybe<&'a 
     {
         let _ = (fd, out);
         Err(Error::from_code_int(libc::ENOSYS, Tag::readlink))
+    }
+}
+
+/// [`get_fd_path`] for an `fd` that was opened by `path`. On Windows that may be the only way to name it: see
+/// `windows::final_path_name`.
+pub fn get_fd_path_opened_by<'a>(
+    fd: Fd,
+    path: &[u8],
+    out: &'a mut bun_paths::PathBuffer,
+) -> Maybe<&'a mut [u8]> {
+    #[cfg(windows)]
+    {
+        let mut name = bun_paths::w_path_buffer_pool::get();
+        let len = windows::final_path_name(fd.native(), path, &mut name[..]).map_err(|err| {
+            syslog!("GetFinalPathNameByHandleW({:p}) = {:?}", fd.native(), err);
+            Error::from_code(E::EBADF, Tag::GetFinalPathNameByHandle)
+        })?;
+        syslog!(
+            "GetFinalPathNameByHandleW({:p}) = {}",
+            fd.native(),
+            bun_core::fmt::utf16(&name[..len])
+        );
+        let len = write_path_from_windows(&mut out.0, &name[..len], Tag::GetFinalPathNameByHandle)?;
+        Ok(&mut out.0[..len])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        get_fd_path(fd, out)
     }
 }
 

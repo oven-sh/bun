@@ -19,6 +19,8 @@
  *
  * BUN_UNDER_TEST=<bun>: beside the crates it builds and runs the programs of test/aot/library-sweeps, which compile all of
  * Bun's library or much of it. This step has the processors for them, and no shard of the tests waits for it.
+ *
+ * Windows has a list of its own, which needs neither.
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -28,8 +30,10 @@ import { createInterface } from "node:readline";
 import { isBuildkite } from "./buildkite.ts";
 
 const repo = resolve(import.meta.dirname, "..");
+const isWindows = process.platform === "win32";
 
 // To add a crate it must have at least one `#[test]` and link by itself.
+const windowsCrates = ["bun_iocp"];
 const crates = [
   "bun_aot",
   "bun_base64",
@@ -98,14 +102,14 @@ async function run(cmd: string, args: string[], env: NodeJS.ProcessEnv = process
   process.exit(status ?? 1);
 }
 
-const requiresEngine = !!process.env.TESTAOT || !!process.env.CI;
+const requiresEngine = !!process.env.TESTAOT || (!!process.env.CI && !isWindows);
 if (requiresEngine && !process.env.TESTAOT) {
   console.error("TESTAOT is not set: in CI the step downloads testaot from the build (.buildkite/ci.ts)");
   process.exit(1);
 }
 
 const bunUnderTest = process.env.BUN_UNDER_TEST;
-if (process.env.CI && !bunUnderTest) {
+if (process.env.CI && !isWindows && !bunUnderTest) {
   console.error("BUN_UNDER_TEST is not set: in CI the step downloads Bun from the build (.buildkite/ci.ts)");
   process.exit(1);
 }
@@ -153,10 +157,12 @@ if (bunUnderTest && !extraArgs.length) {
   const args = ["test/aot/run-parallel.ts", `--root=${sweeps}`, ...files.map(name => join(sweeps, name))];
   programs.push(start(sweeps, bunUnderTest, args, { cwd: repo, env: process.env }));
 }
+// `windowsCrates` include only what configuring the build writes.
+const targets = [...(isWindows && !extraArgs.length ? [] : ["codegen"]), "clone-lolhtml", "clone-rust-argon2"];
 await run(
   // A CI machine runs the build with the node of its image, and the build checks the version of what runs it.
   isBuildkite ? "node" : "bun",
-  ["scripts/build.ts", ...["codegen", "clone-lolhtml", "clone-rust-argon2"].map(name => `--target=${name}`)],
+  ["scripts/build.ts", ...targets.map(name => `--target=${name}`)],
   { BUN_WEBKIT_GENERATORS_ONLY: "1", ...process.env },
 );
 
@@ -175,14 +181,17 @@ const env = {
   // Without optimization a frame is several times as large, and the tests of the nesting limits reach the end of the
   // stack before the limit.
   CARGO_PROFILE_DEV_OPT_LEVEL: "1",
+  // The linkers of Windows resolve symbols before they drop unused functions, so rustc has to drop those first.
+  ...(isWindows && { CARGO_PROFILE_DEV_LTO: "fat" }),
   // With optimization the frame pointer goes unless it is forced, as scripts/build/rust.ts does:
   // `bun_core::return_address()` reads it. The two largest crates are compiled one behind the other, each with most of
   // the processors idle until it generates code: see `-Zthreads` there.
   [flagsOfHost]: "-Cforce-frame-pointers=yes -Zthreads=8",
 };
 
-if (extraArgs.length) {
-  await run("cargo", ["test", "--no-fail-fast", ...extraArgs], env);
+if (extraArgs.length || isWindows) {
+  const args = extraArgs.length ? extraArgs : ["--lib", ...windowsCrates.flatMap(crate => ["-p", crate])];
+  await run("cargo", ["test", "--no-fail-fast", ...args], env);
   process.exit(0);
 }
 

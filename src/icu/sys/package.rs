@@ -1,6 +1,7 @@
 //! The linked package of data. Its length is not known and `--trim` removes pages from it, so no slice covers more than one item.
 
-use crate::common::memory::set_oom;
+use crate::common::memory::{set_oom, take_oom};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ffi::c_void;
 
@@ -23,12 +24,15 @@ unsafe fn bytes_at<const N: usize>(data: *const u8) -> [u8; N] {
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
-/// Returns the item with its header. Returns `None` if it is missing, or if allocation fails.
-pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
+/// What `--trim` leaves of the items of a language that it removes (src/trim/icu_data.rs).
+const TOMBSTONE: [u8; 16] = *b"BUNICUREMOVED\0\0\0";
+
+/// Returns the address of the item and the distance to the next one, which is -1 for the last.
+fn locate(name: &[u8]) -> Option<(*const u8, i32)> {
     let package = &raw const icudt79_dat;
     // SAFETY: the symbol has the layout above. The names are sorted, so each is at least as long as the prefix that the
     // search skips.
-    let (item, mut length) = unsafe {
+    unsafe {
         let toc = package.add(u16::from_ne_bytes(bytes_at(package)).into());
         let word = |index: usize| u32::from_ne_bytes(bytes_at(toc.add(4 * index)));
         let count = word(0) as usize;
@@ -42,10 +46,57 @@ pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
         } else {
             -1
         };
-        (toc.add(start as usize), length)
-    };
-    // SAFETY: `item` is an item of the package. What replaces it has `length` bytes for good.
+        Some((toc.add(start as usize), length))
+    }
+}
+
+/// Returns `None` if the item is missing.
+pub(crate) fn is_removed(name: &[u8]) -> Option<bool> {
+    // SAFETY: each item has 16 bytes or more.
+    locate(name).map(|(item, _)| unsafe { bytes_at(item) } == TOMBSTONE)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    None,
+    Running,
+    Failed,
+}
+
+thread_local! {
+    static TRIAL: Cell<Trial> = const { Cell::new(Trial::None) };
+}
+
+/// Returns `None` if `open` comes to an item that `--trim` removed, which ends the process elsewhere.
+pub(crate) fn unless_removed<T>(open: impl FnOnce() -> T) -> Option<T> {
+    let outer = TRIAL.replace(Trial::Running);
+    let result = open();
+    if TRIAL.replace(outer) == Trial::Failed {
+        take_oom();
+        return None;
+    }
+    Some(result)
+}
+
+/// Fails like an allocation, so that nothing is cached.
+#[cold]
+fn fail_trial() -> bool {
+    let is_running = TRIAL.get() != Trial::None;
+    if is_running {
+        TRIAL.set(Trial::Failed);
+        set_oom(());
+    }
+    is_running
+}
+
+/// Returns the item with its header. Returns `None` if it is missing, or if allocation fails.
+pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
+    let (item, mut length) = locate(name)?;
+    // SAFETY: `item` is an item of the package, so it has 16 bytes or more. What replaces it has `length` bytes for good.
     unsafe {
+        if bytes_at(item) == TOMBSTONE && fail_trial() {
+            return None;
+        }
         let result = bun_icu_maybe_decompress(item.cast(), &mut length).cast::<u8>();
         let length = if result != item {
             length as usize

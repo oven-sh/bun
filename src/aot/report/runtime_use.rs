@@ -1,8 +1,8 @@
 use bun_options_types::aot_options::ExplainSet;
 use bun_sema::util::SharedSort;
 use bun_trim::{
-    Decision, Feature, FeatureSet, RetainReason, Retained, UnseenCodeCause, UsedFeature,
-    UsedLocales, WitnessIndex, can_run_unseen_code,
+    Decision, Feature, FeatureSet, LocaleFallback, LocaleTag, RetainReason, Retained,
+    UnseenCodeCause, UsedFeature, UsedLocales, WitnessIndex, can_run_unseen_code,
 };
 
 use super::format::write_parts;
@@ -251,12 +251,35 @@ fn write_item(line: &mut Vec<u8>, id: BuiltinId) -> bool {
 }
 
 fn locale_line(input: &ReportInput<'_>, positions: &mut Positions<'_>) -> ReportEntry {
-    if let Some(tags) = &input.options.trim.locales {
+    let fallback = input.decision.and_then(|it| it.locale_fallback.as_ref());
+    let mut ending_with_fallback = |mut line: Vec<u8>| {
+        let Some(fallback) = fallback else {
+            return entry_at(line, None);
+        };
+        let (why, LocaleTag(tag)) = explain_fallback(fallback);
+        write_parts(&mut line, &[why, tag]);
+        let mut records = input.engine.locales_used().iter();
+        let record = records.find(|record| input.engine.text(record.tag) == &tag[..]);
+        let position = record.and_then(|record| {
+            let location = record.witness.location;
+            write_witness(&mut line, record.builtin, location, positions)
+        });
+        entry_at(line, position)
+    };
+    if fallback.is_some_and(|it| !matches!(it, LocaleFallback::English(_))) {
+        return ending_with_fallback(line_from(&[b"locales: all"]));
+    }
+    let trim = &input.options.trim;
+    if let Some(tags) = &trim.locales {
         let tags = match tags.is_empty() {
             true => b"none".to_vec(),
             false => tags.join(&b", "[..]),
         };
         let line = line_from(&[b"locales: ", &tags, b": listed in compile.trim.locales"]);
+        return ending_with_fallback(line);
+    }
+    if trim.is_enabled() && !trim.removes_unused {
+        let line = line_from(&[b"locales: all: not selected for removal"]);
         return entry_at(line, None);
     }
     let requirements = input.decision.map_or(&[][..], |it| &it.requirements);
@@ -270,13 +293,15 @@ fn locale_line(input: &ReportInput<'_>, positions: &mut Positions<'_>) -> Report
         }
         UsedLocales::Listed(tags) => {
             let tags: Vec<&[u8]> = tags.iter().map(|tag| &tag.0[..]).collect();
-            entry_at(line_from(&[b"locales: ", &tags.join(&b", "[..])]), None)
+            ending_with_fallback(line_from(&[b"locales: ", &tags.join(&b", "[..])]))
         }
         UsedLocales::Unknown(witness) => {
             let Some(record) = record_at(input.engine.locales_used(), *witness) else {
                 return entry_at(line_from(&[b"locales: all"]), None);
             };
+            let is_key = builtin_of(record.builtin) == Some(BuiltinId::IntlSupportedValuesOf);
             let why: &[u8] = match record.kind {
+                _ if is_key => b"a call lists values that can come from any locale",
                 LocaleUseKind::HostDefault => b"a call passes no locale, so the system's applies",
                 LocaleUseKind::Unknown | LocaleUseKind::Constant => b"the locale isn't a constant",
             };
@@ -284,6 +309,23 @@ fn locale_line(input: &ReportInput<'_>, positions: &mut Positions<'_>) -> Report
             let location = record.witness.location;
             let position = write_witness(&mut line, record.builtin, location, positions);
             entry_at(line, position)
+        }
+    }
+}
+
+fn explain_fallback(fallback: &LocaleFallback) -> (&'static [u8], &LocaleTag) {
+    match fallback {
+        LocaleFallback::English(tag) => (b", and en because Intl can use en-US in place of ", tag),
+        LocaleFallback::All(tag) => (
+            b", because Intl can use the system's locale in place of ",
+            tag,
+        ),
+        LocaleFallback::AllForCollator(tag) => (
+            b", because Intl.Collator stays and can use the system's locale in place of ",
+            tag,
+        ),
+        LocaleFallback::AllWithoutData(tag) => {
+            (b", because there's no data for a locale named ", tag)
         }
     }
 }

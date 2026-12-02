@@ -13,6 +13,7 @@ use crate::common::utypes::{
 };
 use crate::sys::file::{self, Mapping, ok_or_oom};
 use crate::sys::package;
+pub(crate) use crate::sys::package::unless_removed;
 use bun_core::{ZStr, strings, zstr};
 use bun_paths::{DELIMITER, SEP, to_native_in_place};
 use bun_sys::CloseOnDrop;
@@ -280,6 +281,19 @@ impl<'a> DataPath<'a> {
             tree: tree.unwrap_or_default(),
         }
     }
+
+    /// "icudt79l/coll/ar.res"
+    fn entry_name(&self, type_: &[u8], name: &[u8]) -> SmallChars {
+        let mut entry = SmallChars::new();
+        entry.add_all(self.package);
+        for (separator, part) in [(b'/', self.tree), (b'/', name), (b'.', type_)] {
+            if !part.is_empty() {
+                entry.add(separator);
+                entry.add_all(part);
+            }
+        }
+        entry
+    }
 }
 
 struct Search {
@@ -366,6 +380,11 @@ pub(crate) fn bundle_may_be_replaced(name: &[u8]) -> Result<bool, UErrorCode> {
         || (is_time_zone_bundle(name) && !time_zone_files_directories()?.is_empty()))
 }
 
+/// Returns whether `--trim` removed the item from the linked package, or `None` if that has no such item.
+pub(crate) fn is_removed(path: &[u8], type_: &[u8], name: &[u8]) -> Option<bool> {
+    package::is_removed(&DataPath::parse(path).entry_name(type_, name))
+}
+
 /// `udata_openChoice`
 pub(crate) fn open_choice(
     path: Option<&[u8]>,
@@ -395,15 +414,7 @@ fn do_open_choice(
         return Err(U_ILLEGAL_ARGUMENT_ERROR);
     }
     let path = DataPath::parse(path.unwrap_or(U_ICUDATA_ALIAS));
-    // "icudt79l/coll/ar.res"
-    let mut entry = SmallChars::new();
-    entry.add_all(path.package);
-    for (separator, part) in [(b'/', path.tree), (b'/', name), (b'.', type_)] {
-        if !part.is_empty() {
-            entry.add(separator);
-            entry.add_all(part);
-        }
-    }
+    let entry = path.entry_name(type_, name);
     memory::check_oom()?;
     let suffix = entry.slice(path.package.len() + 1..);
     let mut search = Search {

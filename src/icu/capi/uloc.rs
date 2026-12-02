@@ -5,7 +5,7 @@ use crate::capi::ffi::{self, Dest, ErrorCode, NulStr, Out, UBool};
 use crate::capi::uenum::{self, UEnumeration};
 use crate::common::charstr::ByteSink;
 use crate::common::locavailable::{uloc_count_available, uloc_get_available};
-use crate::common::locid::uloc_set_default;
+use crate::common::locid::{Locale, is_language_removed, uloc_set_default};
 use crate::common::loclikely::{ulocimp_add_likely_subtags_to, ulocimp_minimize_subtags_to};
 use crate::common::locresdata::uloc_get_character_orientation;
 use crate::common::memory::try_box;
@@ -153,6 +153,14 @@ fn uloc_setDefault(new_default_locale: NulStr<u8>, err: ErrorCode) {
     err.run((), |_| {
         uloc_set_default(new_default_locale.get());
         Ok(())
+    })
+}
+
+/// Not in ICU4C.
+#[capi]
+fn bun_isLanguageRemoved(locale_id: NulStr<u8>, status: ErrorCode) -> UBool {
+    status.run(0, |_| {
+        is_language_removed(&Locale::from_name(non_null(locale_id)?)).map(UBool::from)
     })
 }
 

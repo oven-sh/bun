@@ -15,8 +15,8 @@ use bun_removable_features::{
 };
 use bun_trim::table::{TABLE_VERSION, TRIMMED_MAGIC};
 use bun_trim::{
-    ExecutableSettings, LocaleTag, TrimError, TrimInput, TrimInternalError, TrimPlan, TrimSummary,
-    UnseenCodeCause, UnsupportedReason, UsedFeatures, UsedLocales,
+    ExecutableSettings, LocaleFallback, LocaleTag, TrimError, TrimInput, TrimInternalError,
+    TrimPlan, TrimSummary, UnseenCodeCause, UnsupportedReason, UsedFeatures, UsedLocales,
 };
 use support::loaded_image::{LoadedImage, MemoryByte};
 use support::toy_executable::{
@@ -1152,6 +1152,56 @@ fn check_icu_items(label: &str, toy: &IcuToy, trimmed: &Trimmed, expected: [IcuI
                 assert!(listed_offset.is_none(), "{label}: {name} is still listed");
                 check_dead_bytes(label, &new, AddressRange { start, end });
             }
+        }
+    }
+}
+
+#[test]
+fn icu_items_of_display_language_stay() {
+    use IcuItem::{Retained, Tombstoned};
+
+    const LANGUAGES: [(&str, u16); 4] = [("de", 0), ("en", 1), ("eu", 2), ("tl", 3)];
+    let [german, english, basque, tagalog] = LANGUAGES.map(|(_, group)| group + 1);
+    let (formats, collations) = (0, 1);
+    let runs = vec![
+        (0, 1, collations, german),
+        (1, 1, collations, english),
+        (2, 1, formats, german),
+        (3, 1, formats, english),
+        (4, 1, formats, basque),
+        (5, 1, formats, tagalog),
+    ];
+    let tag = |text: &str| LocaleTag(Box::from(text.as_bytes()));
+    for target in ALL_TARGETS {
+        let mut toy = create_icu_toy(target, runs.clone(), LANGUAGES.to_vec());
+        toy.table.sets = vec![
+            vec![Feature::IntlNumberFormat],
+            vec![Feature::IntlCollation],
+        ];
+        let check = |text: &str, unwanted: &[u16], items, fallback: Option<LocaleFallback>| {
+            let label = format!("{target:?} {text}");
+            let used = UsedFeatures {
+                locales: UsedLocales::Listed(vec![tag(text)]),
+                ..UsedFeatures::from_features(&[Feature::IntlNumberFormat, Feature::IntlCollation])
+            };
+            let trimmed = toy.trim(&label, &used, &removing_unused(), unwanted);
+            check_icu_items(&label, &toy, &trimmed, items);
+            assert_eq!(trimmed.plan.decision().locale_fallback, fallback, "{label}");
+        };
+        if target.format != ExecutableFormat::Elf {
+            let all = [Retained; 6];
+            check("tl", &[], all, Some(LocaleFallback::All(tag("tl"))));
+            let for_collator = LocaleFallback::AllForCollator(tag("eu"));
+            check("eu", &[], all, Some(for_collator));
+        } else {
+            check(
+                "tl",
+                &[german, basque],
+                [
+                    Tombstoned, Retained, Tombstoned, Retained, Tombstoned, Retained,
+                ],
+                Some(LocaleFallback::English(tag("tl"))),
+            );
         }
     }
 }

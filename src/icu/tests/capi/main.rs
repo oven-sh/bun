@@ -32,6 +32,7 @@ macro_rules! declare {
     };
 }
 declare! {
+    bun_isLanguageRemoved(*const c_char, *mut Status) -> i8;
     u_strToLower(*mut u16, i32, *const u16, i32, *const c_char, *mut Status) -> i32;
     u_strToUpper(*mut u16, i32, *const u16, i32, *const c_char, *mut Status) -> i32;
     ubrk_open(i32, *const c_char, *const u16, i32, *mut Status) -> Handle;
@@ -39,12 +40,14 @@ declare! {
     ucal_clone(Handle, *mut Status) -> Handle;
     ucal_close(Handle);
     ucal_get(Handle, i32, *mut Status) -> i32;
+    ucal_getAttribute(Handle, i32) -> i32;
     ucal_open(*const u16, i32, *const c_char, i32, *mut Status) -> Handle;
     ucal_setMillis(Handle, f64, *mut Status);
     ucfpos_close(Handle);
     ucfpos_constrainField(Handle, i32, i32, *mut Status);
     ucfpos_getIndexes(Handle, *mut i32, *mut i32, *mut Status);
     ucfpos_open(*mut Status) -> Handle;
+    ucol_getKeywordValues(*const c_char, *mut Status) -> Handle;
     ucol_open(*const c_char, *mut Status) -> Handle;
     uenum_close(Handle);
     uenum_next(Handle, *mut i32, *mut Status) -> *const c_char;
@@ -382,6 +385,65 @@ fn names_of_locales_stay() {
     }
 }
 
+fn check_removed(expected: bool, locales: &[&CStr]) {
+    for locale in locales {
+        check((locale, expected), || {
+            // SAFETY: as above.
+            let is_removed =
+                call(|status| unsafe { bun_isLanguageRemoved(locale.as_ptr(), status) })?;
+            Ok((locale, is_removed != 0))
+        });
+    }
+}
+
+#[test]
+fn removed_languages() {
+    check_removed(
+        true,
+        &[
+            c"en",
+            c"en-GB",
+            c"en_US_POSIX",
+            c"sv-SE",
+            c"swe",
+            c"sv@collation=trad",
+            c"sv__EURO",
+            c"sv-SE-variant1-variant2-variant3-variant4-variant5-variant6-variant7-variant8",
+        ],
+    );
+    check_removed(
+        false,
+        &[c"en-US", c"fr-CA", c"de", c"zz", c"root", c"", c"_SE"],
+    );
+}
+
+#[test]
+fn collations_of_removed_languages_are_left_out() {
+    check("trad", || {
+        items(&open(uenum_close, |status| {
+            // SAFETY: as above.
+            unsafe { ucol_getKeywordValues(c"collation".as_ptr(), status) }
+        })?)
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "reads the clock, which isolation forbids")]
+fn weeks_do_not_need_the_language() {
+    const FIRST_DAY_OF_WEEK: i32 = 1;
+    const MONDAY: i32 = 2;
+    let (zone, length) = utf16("GMT+0530");
+    check(MONDAY, || {
+        // SAFETY: as above.
+        unsafe {
+            let calendar = open(ucal_close, |status| {
+                ucal_open(zone.as_ptr(), length, c"yi".as_ptr(), 0, status)
+            })?;
+            Ok(ucal_getAttribute(calendar.0, FIRST_DAY_OF_WEEK))
+        }
+    });
+}
+
 fn decimal_separator(name: &CStr) -> Result<String> {
     // SAFETY: as above. A string is in the data, so it outlives its bundle.
     unsafe {
@@ -402,6 +464,7 @@ fn decimal_separator(name: &CStr) -> Result<String> {
     }
 }
 
+/// The default locale, which "zz" falls back to, was removed.
 #[test]
 fn bundles() {
     for (name, decimal) in [(c"de", ","), (c"nomagic", "."), (c"zz", ".")] {
@@ -414,7 +477,7 @@ fn bundles() {
 #[cfg(not(miri))]
 #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 fn files() {
-    use package::{german, german_of, package};
+    use package::{german, german_of, link, package};
     use std::{env, fs, process};
     let names = |prefix| (100..300).map(move |number| format!("{prefix}{number}"));
     if env::var_os("ICU_DATA").is_some() {
@@ -425,10 +488,13 @@ fn files() {
                 decimal_separator(&std::ffi::CString::new(name).unwrap())
             });
         }
+        check_removed(false, &[c"fi-FI", c"mo", c"pt-BR"]);
+        check_removed(true, &[c"yi", c"yi-Latn", c"da", c"iw", c"nb-NO", c"pt-AO"]);
         return;
     }
+    check_removed(true, &[c"fi-FI", c"mo", c"pt-BR"]);
     let directory = env::temp_dir().join(format!("bun_icu-{}", process::id()));
-    fs::create_dir_all(directory.join("icudt79l")).unwrap();
+    fs::create_dir_all(directory.join("icudt79l/curr")).unwrap();
     let write = |path: String, bytes| fs::write(directory.join(path), bytes).unwrap();
     for name in names("alias") {
         write(format!("icudt79l/{name}.res"), german_of(&name));
@@ -441,6 +507,18 @@ fn files() {
     write("icudt79l/de.res".into(), vec![0; 64]);
     for name in names("loose") {
         write(format!("icudt79l/{name}.res"), german());
+    }
+    // All of Finnish and Romanian, a part of Portuguese and Yiddish, a file that is passed over, and links.
+    for name in ["curr/fi", "fi", "curr/pt", "curr/ro", "curr/yi"] {
+        write(format!("icudt79l/{name}.res"), german());
+    }
+    write("icudt79l/curr/da.res".into(), vec![0; 64]);
+    for (name, key, target) in [
+        ("iw", "%%ALIAS", "he"),
+        ("mo", "%%ALIAS", "ro"),
+        ("nb", "%%Parent", "no"),
+    ] {
+        write(format!("icudt79l/curr/{name}.res"), link(key, target));
     }
     let packed: Vec<_> = names("packed")
         .map(|name| (name + ".res", german()))

@@ -206,6 +206,17 @@ pub struct Retained {
     pub reason: RetainReason,
 }
 
+/// What stays for a tag that `Intl` can replace by its default locale.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LocaleFallback {
+    English(LocaleTag),
+    All(LocaleTag),
+    /// Only `Intl.Collator` replaces the tag.
+    AllForCollator(LocaleTag),
+    /// `maximize()` can replace the tag too: "cmn" by "zh-Hans-CN".
+    AllWithoutData(LocaleTag),
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Decision {
     pub unused: FeatureSet,
@@ -215,6 +226,7 @@ pub struct Decision {
     pub unretained: FeatureSet,
     pub retained: Vec<Retained>,
     pub requirements: Vec<OptionRequirement>,
+    pub locale_fallback: Option<LocaleFallback>,
 }
 
 impl Decision {
@@ -225,6 +237,7 @@ impl Decision {
             unretained: FeatureSet::EMPTY,
             retained: Vec::new(),
             requirements: Vec::new(),
+            locale_fallback: None,
         }
     }
 

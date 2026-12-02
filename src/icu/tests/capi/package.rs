@@ -213,11 +213,28 @@ const INDEX: Resource = Table(&[(
     Table(&[("de", Str("")), ("en", Str(""))]),
 )]);
 
+const COLLATION_INDEX: Resource = Table(&[(
+    "InstalledLocales",
+    Table(&[
+        ("cs", Str("")),
+        ("fr", Str("")),
+        ("pl", Str("")),
+        ("sv_", Str("")),
+    ]),
+)]);
+
+const COLLATIONS: Resource = Table(&[("collations", Table(&[("trad", Str(""))]))]);
+
+/// "cs" comes to it after the default locale.
+const ROOT_COLLATIONS: Resource = Table(&[("collations", Alias("/ICUDATA-coll/fr/collations"))]);
+
 /// Stands for an item that the hook decompresses.
 const COMPRESSED: &[u8; 16] = b"compressed de\0\0\0";
 
+const REMOVED: &[u8; 16] = b"BUNICUREMOVED\0\0\0";
+
 #[repr(C, align(16))]
-struct Package(UnsafeCell<[u8; 4096]>);
+struct Package(UnsafeCell<[u8; 8192]>);
 
 // SAFETY: `install` writes it once, before anything reads it.
 unsafe impl Sync for Package {}
@@ -232,7 +249,9 @@ unsafe extern "C" fn bun_icu_maybe_decompress(
     length: &mut i32,
 ) -> *const c_void {
     // SAFETY: each item has 16 bytes or more.
-    if unsafe { item.cast::<[u8; 16]>().read() } != *COMPRESSED {
+    let start = unsafe { item.cast::<[u8; 16]>().read() };
+    assert_ne!(start, *REMOVED);
+    if start != *COMPRESSED {
         return item;
     }
     let bytes = DECOMPRESSED.get().unwrap();
@@ -271,14 +290,40 @@ pub(crate) fn german_of(package: &str) -> Vec<u8> {
     bundle(Table(vec![("NumberElements", alias)].leak()), 0)
 }
 
+#[cfg(not(miri))]
+pub(crate) fn link(key: &'static str, name: &'static str) -> Vec<u8> {
+    bundle(Table(vec![(key, Str(name))].leak()), 0)
+}
+
 /// Each test calls it first.
 pub(crate) fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         DECOMPRESSED.set(bundle(GERMAN, 0)).unwrap();
         let items = [
+            ("coll/fr.res", REMOVED.to_vec()),
+            ("coll/pl.res", bundle(COLLATIONS, 0)),
+            ("coll/res_index.res", bundle(COLLATION_INDEX, NO_FALLBACK)),
+            ("coll/root.res", bundle(ROOT_COLLATIONS, 0)),
+            ("coll/sv.res", REMOVED.to_vec()),
+            ("coll/sv_.res", bundle(INDEX, 0)),
+            ("curr/da.res", REMOVED.to_vec()),
+            ("curr/en.res", REMOVED.to_vec()),
+            ("curr/fi.res", REMOVED.to_vec()),
+            ("curr/fr.res", bundle(CURRENCIES, 0)),
+            ("curr/he.res", REMOVED.to_vec()),
+            ("curr/iw.res", REMOVED.to_vec()),
+            ("curr/mo.res", REMOVED.to_vec()),
+            ("curr/nb.res", REMOVED.to_vec()),
+            ("curr/no.res", REMOVED.to_vec()),
+            ("curr/pt.res", REMOVED.to_vec()),
+            ("curr/pt_PT.res", REMOVED.to_vec()),
+            ("curr/ro.res", REMOVED.to_vec()),
             ("curr/root.res", bundle(CURRENCIES, 0)),
+            ("curr/yi.res", REMOVED.to_vec()),
             ("de.res", COMPRESSED.to_vec()),
+            ("en.res", REMOVED.to_vec()),
+            ("fi.res", REMOVED.to_vec()),
             ("frame.res", [0x28, 0xb5, 0x2f, 0xfd].repeat(4)),
             ("nomagic.res", vec![0; 16]),
             (
@@ -290,6 +335,7 @@ pub(crate) fn install() {
             ("res_index.res", bundle(INDEX, NO_FALLBACK)),
             ("root.res", bundle(ROOT, 0)),
             ("supplementalData.res", bundle(SUPPLEMENTAL, NO_FALLBACK)),
+            ("yi.res", REMOVED.to_vec()),
         ];
         let package = package("icudt79l", &items);
         // SAFETY: nothing has read it yet.

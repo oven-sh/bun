@@ -1,6 +1,8 @@
 // --trim keeps the data of the locales that the program passes as constants. One that is no constant, or that is left to the system, keeps every language.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
+import "../bundler/compile-trim-features";
+import { without } from "./harness/capabilities";
 import { describe, test } from "./supported";
 
 // The text of a program starts in line 2.
@@ -21,6 +23,7 @@ async function localesOf(text: string) {
     .map(line => line.slice(prefix.length));
 }
 const notConstant = "all, because the locale isn't a constant";
+const listsValues = "all, because a call lists values that can come from any locale";
 const leftOut = "all, because a call passes no locale, so the system's applies";
 
 describe.concurrent("locales", () => {
@@ -109,7 +112,12 @@ describe.concurrent("locales", () => {
     [
       "a text that is no tag",
       `console.log(Intl.supportedValuesOf("collation").length);`,
-      `${notConstant} (Intl.supportedValuesOf) at main.ts:2:36`,
+      `${listsValues} (Intl.supportedValuesOf) at main.ts:2:36`,
+    ],
+    [
+      "a key that looks like a tag",
+      `console.log(Intl.supportedValuesOf("calendar").length);`,
+      `${listsValues} (Intl.supportedValuesOf) at main.ts:2:36`,
     ],
     [
       "arguments that are spread",
@@ -157,6 +165,37 @@ describe.concurrent("locales", () => {
       `${leftOut} (Intl.DateTimeFormat) at main.ts:2:20`,
     ],
   ])("all with %s", async (_, text, locales) => {
+    expect(await localesOf(text)).toEqual([locales]);
+  });
+
+  // The default locale of Intl takes the place of these: the display language of Windows, en-US elsewhere.
+  const allFor = (service: string, tag: string) =>
+    `all, because ${service} can use the system's locale in place of ${tag}`;
+  test.skipIf(!!without("a Bun that trims") || isMacOS).each([
+    [
+      "that Intl doesn't support",
+      `console.log(process.pid.toLocaleString("tl"), process.pid.toLocaleString("de"));`,
+      (isWindows ? allFor("Intl", "tl") : "de, tl, and en because Intl can use en-US in place of tl") +
+        " (Number.prototype.toLocaleString) at main.ts:2:40",
+    ],
+    [
+      "that Intl doesn't support, beside English",
+      `console.log(process.pid.toLocaleString("tl"), process.pid.toLocaleString("en-GB"));`,
+      isWindows ? allFor("Intl", "tl") + " (Number.prototype.toLocaleString) at main.ts:2:40" : "en-GB, tl",
+    ],
+    [
+      "without data",
+      `console.log(process.pid.toLocaleString("zh-hakka"));`,
+      "all, because there's no data for a locale named hak (Number.prototype.toLocaleString) at main.ts:2:40",
+    ],
+    [
+      "without a collator",
+      `console.log(String(process.pid).localeCompare("b", "eu"));`,
+      isWindows ? allFor("Intl.Collator stays and", "eu") + " (String.prototype.localeCompare) at main.ts:2:52" : "eu",
+    ],
+    ["without a collator, where nothing is compared", `console.log(process.pid.toLocaleString("eu"));`, "eu"],
+    ["with a collator", `console.log(String(process.pid).localeCompare("b", "sv"));`, "sv"],
+  ])("a locale %s", async (_, text, locales) => {
     expect(await localesOf(text)).toEqual([locales]);
   });
 });

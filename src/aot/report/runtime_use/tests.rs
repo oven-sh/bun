@@ -404,6 +404,80 @@ fn locale_line_lists_requested_tags_alone() {
 }
 
 #[test]
+fn locale_line_says_all_where_only_named_features_go() {
+    let mut fixture = ReportFixture::new(ResultRecords::default());
+    fixture.used_features.locales = UsedLocales::Listed(vec![LocaleTag((&b"fr"[..]).into())]);
+    fixture.options.trim.remove_internal = vec![Feature::Ffi];
+    let text = "locales: all: not selected for removal";
+    assert_eq!(locale_text(&fixture), line(text, None));
+    fixture.options.trim.removes_unused = true;
+    assert_eq!(locale_text(&fixture), line("locales: fr", None));
+}
+
+#[test]
+fn locale_line_says_what_stays_for_unsupported_tag() {
+    let tag = |text: &str| LocaleTag(text.as_bytes().into());
+    let text_with = |fixture: &ReportFixture<'_>, fallback: LocaleFallback| {
+        let decision = Decision {
+            locale_fallback: Some(fallback),
+            ..Decision::empty()
+        };
+        let entry = with_positions(fixture, |input, positions| {
+            let decision = Some(&decision);
+            locale_line(&ReportInput { decision, ..*input }, positions)
+        });
+        lines_and_positions(&[entry]).remove(0)
+    };
+    let record = |offset, position| LocaleUseRecord {
+        kind: LocaleUseKind::Constant,
+        tag: TextRange { offset, length: 2 },
+        builtin: BuiltinId::ConsoleLog.to_wire(),
+        witness: witness(ABSENT_WORD, location(PROGRAM, position)),
+    };
+    let records = [record(0, LINE_1_COLUMN_5), record(2, LINE_2_COLUMN_14)];
+    let mut fixture = ReportFixture::new(ResultRecords {
+        text: b"eutl",
+        locales_used: &records,
+        ..ResultRecords::default()
+    });
+    fixture.used_features.locales = UsedLocales::Listed(vec![tag("eu"), tag("tl")]);
+    let cases = [
+        (
+            LocaleFallback::English(tag("tl")),
+            "locales: eu, tl, and en because Intl can use en-US in place of tl (console.log) at src/a.ts:2:14",
+            LINE_2_COLUMN_14,
+        ),
+        (
+            LocaleFallback::All(tag("tl")),
+            "locales: all, because Intl can use the system's locale in place of tl (console.log) at src/a.ts:2:14",
+            LINE_2_COLUMN_14,
+        ),
+        (
+            LocaleFallback::AllForCollator(tag("eu")),
+            "locales: all, because Intl.Collator stays and can use the system's locale in place of eu (console.log) at src/a.ts:1:5",
+            LINE_1_COLUMN_5,
+        ),
+        (
+            LocaleFallback::AllWithoutData(tag("eu")),
+            "locales: all, because there's no data for a locale named eu (console.log) at src/a.ts:1:5",
+            LINE_1_COLUMN_5,
+        ),
+    ];
+    for (fallback, text, position) in cases {
+        assert_eq!(
+            text_with(&fixture, fallback),
+            line(text, at(PROGRAM, position))
+        );
+    }
+    fixture.options.trim.locales = Some(vec![(&b"sh"[..]).into()]);
+    let text = "locales: sh: listed in compile.trim.locales, and en because Intl can use en-US in place of sh";
+    assert_eq!(
+        text_with(&fixture, LocaleFallback::English(tag("sh"))),
+        line(text, None)
+    );
+}
+
+#[test]
 fn locale_line_says_all_where_unseen_code_can_run() {
     let mut fixture = ReportFixture::new(ResultRecords::default());
     fixture.used_features.locales = UsedLocales::Listed(vec![LocaleTag((&b"fr"[..]).into())]);

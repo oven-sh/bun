@@ -440,6 +440,7 @@ const aotTestsThatAskWindows = [
   "aot/process-env-opens-nothing",
   "aot/a-build-that-stops-says-where",
   "aot/parallel/closed-world/names-of-the-host-bring-little-of-the-library",
+  "aot/trim-report-locales",
 ];
 // Under a sanitizer the compiler itself is what is tested, and a sanitizer finds by which code runs over which input, never by a
 // verdict. There every test runs but those that feed it nothing new: they compile one text again and again with a line or a flag

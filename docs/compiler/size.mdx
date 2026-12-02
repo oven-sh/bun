@@ -57,10 +57,14 @@ With the last two, `--trim` keeps almost every API. With the others, unused Bun 
 ## Make it smaller
 
 - `--disallow-code-generation-from-strings` removes the parser and the interpreter. `eval` and `new Function` then throw.
-- `--trim-locales en,de` removes the `Intl` data for every other locale. Using another locale exits the process.
+- `--trim-locales en,de` removes the `Intl` data for every other locale. A call that needs the data of another locale exits the process.
 - `--no-compile-function-source` removes the source text of functions. `fn.toString()` then returns `[native code]`, and an error message [quotes less](/compiler/compatibility) of the code that failed.
 
 Without `--trim-locales`, Bun keeps the locales that your code passes as constants, as in `toLocaleString("de")`. One call with a computed locale, or with none, keeps them all. The flag has no effect on macOS, where Bun uses the system's ICU library.
+
+`Intl` uses its default locale in place of a locale that it doesn't support, such as `tl`. On Linux the default locale is `en-US`, so Bun keeps English for that constant. On Windows it is the display language, so Bun keeps all locales. The same goes for a locale that only `Intl.Collator` doesn't support, such as `eu`, if your code compares strings. A locale that Bun has no data for, such as `und`, keeps all locales on both. `--explain=trim` shows why English or all locales stay.
+
+With `--trim-locales`, the default locale is `en-US` on a system whose language was removed, also for `toLocaleUpperCase()` and `toLocaleLowerCase()`. List `en` if a call passes no locale, or a locale that Bun has no data for. Bun adds `en` when you list a locale such as `tl`. `Intl.supportedValuesOf("collation")` returns the collations of the locales that stay.
 
 ### Turn off code from strings
 

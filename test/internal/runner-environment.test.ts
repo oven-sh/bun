@@ -3,7 +3,7 @@
 // ~/Library/Caches/com.apple.python, with the path of the source below it, and nothing empties that folder. So on
 // macOS the runner tells Python to write none.
 import { expect, test } from "bun:test";
-import { bunEnv, isCI, isMacOS, tempDir } from "harness";
+import { bunEnv, isMacOS, tempDir } from "harness";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
@@ -17,9 +17,15 @@ function python3Runs(): boolean {
   }
 }
 
-// Only where the runner starts the tests: a developer's shell does not have its environment. And only where there is
-// a Python to tell: without one, nothing writes bytecode.
-test.skipIf(!isMacOS || !isCI || !python3Runs())("Python that a test starts on macOS writes no bytecode", async () => {
+// The runner sets this variable for every process that it starts. A developer's shell does not have the runner's
+// environment, with `CI` set or not.
+const startedByTheRunner = process.env.TEST_TMPDIR !== undefined;
+
+// Only where the runner starts the tests, and only where there is a Python to tell: without one, nothing writes
+// bytecode.
+const nothingToCheck = !isMacOS || !startedByTheRunner || !python3Runs();
+
+test.skipIf(nothingToCheck)("Python that a test starts on macOS writes no bytecode", async () => {
   using dir = tempDir("python-bytecode", { "imported_by_the_test.py": "value = 1\n" });
   /** Imports the module with `python3`, and says where this Python keeps the module's bytecode and whether it is there. */
   const importIt = async (env: typeof bunEnv) => {

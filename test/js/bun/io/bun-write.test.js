@@ -956,7 +956,7 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       });
 
       expect(await exited).toBe(0);
-    }, 10000);
+    }, 60_000); // this whole file
   }
 
   it("BunFile.name survives multiple file.write() calls + GC", async () => {

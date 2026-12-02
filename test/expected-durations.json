@@ -16,13 +16,45 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
+    "default": 1200,
+    "asan": 4800
+  },
+  "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/the-actual-file-after-a-mock-over-a-hooks-mock.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-factory-that-imports-what-a-run-time-name-imports.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-factory-that-imports-what-the-test-imports-twice.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-file-kept-above-a-mocked-data-file-is-named.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/an-import-by-name-waits-for-a-pending-factory.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/many-mocks-whose-factories-import-their-importers.test.ts": {
     "default": 2200,
-    "asan": 13700
+    "asan": 2400
   },
   "aot/the-children-after-a-delete-from-require-cache.test.ts": {
     "default": 1800,
-    "asan": 19500
+    "asan": 6400
   },
   "aot/the-mocks-that-a-load-comes-to.test.ts": {
     "default": 2700,
@@ -34,7 +66,7 @@
   },
   "aot/a-file-that-a-hook-ran-behind-a-mock-is-kept-where-the-test-file-asked-first.test.ts": {
     "default": 38800,
-    "asan": 26700
+    "asan": 5600
   },
   "aot/a-require-beside-a-mock-runs-a-file-that-was-let-go.test.ts": {
     "default": 550,
@@ -50,7 +82,7 @@
   },
   "aot/the-parent-of-a-restored-module.test.ts": {
     "default": 2000,
-    "asan": 19300
+    "asan": 3000
   },
   "aot/a-build-goes-on-without-a-file-of-its-project-that-it-cannot-read.test.ts": {
     "default": 1000,
@@ -58,7 +90,7 @@
   },
   "aot/a-factory-imports-an-importer-of-the-module-that-it-mocks.test.ts": {
     "default": 5200,
-    "asan": 20400
+    "asan": 7800
   },
   "aot/a-file-that-an-import-under-way-ran-beside-its-mock-runs-again-for-the-next-mock.test.ts": {
     "default": 2100,
@@ -70,19 +102,19 @@
   },
   "aot/a-mock-over-what-a-preload-hook-ran-in-repeated-runs.test.ts": {
     "default": 5200,
-    "asan": 15400
+    "asan": 4200
   },
   "aot/a-mock-whose-ranking-waits-for-no-load.test.ts": {
     "default": 2200,
-    "asan": 44100
+    "asan": 8800
   },
   "aot/a-mocked-built-in-module-is-imported-by-a-file-run-from-source-under-a-require.test.ts": {
     "default": 10100,
-    "asan": 39300
+    "asan": 12200
   },
   "aot/a-module-is-mocked-while-a-load-that-has-it-waits-for-a-factory.test.ts": {
     "default": 35700,
-    "asan": 102700
+    "asan": 42500
   },
   "aot/a-module-is-required-while-the-factory-of-a-module-that-it-imports-is-pending.test.ts": {
     "default": 11300,
@@ -98,7 +130,7 @@
   },
   "aot/a-require-beside-an-unsettled-mock-of-what-a-preload-hook-ran-is-told.test.ts": {
     "default": 20200,
-    "asan": 17000
+    "asan": 5500
   },
   "aot/a-reset-after-an-unmock-keeps-the-run-of-the-preload.test.ts": {
     "default": 580,
@@ -114,14 +146,14 @@
   },
   "aot/an-executable-goes-on-behind-an-external-file-that-asks-for-next-tick.test.ts": {
     "default": 8200,
-    "asan": 30000,
+    "asan": 12900,
     "musl": 9600,
     "windows": 8900,
     "windows-aarch64": 7500
   },
   "aot/an-import-in-flight-keeps-a-mock-that-ends.test.ts": {
     "default": 10800,
-    "asan": 33300
+    "asan": 14000
   },
   "aot/an-import-of-a-path-that-was-required-as-text.test.ts": {
     "default": 470,
@@ -133,7 +165,7 @@
   },
   "aot/process-in-other-hands.test.ts": {
     "default": 8500,
-    "asan": 38700
+    "asan": 13200
   },
   "aot/the-heap-behind-constructor-functions-of-files-that-run-again.test.ts": {
     "default": 2100,
@@ -141,7 +173,7 @@
   },
   "aot/the-requirer-of-a-file-that-was-released.test.ts": {
     "default": 10600,
-    "asan": 21800
+    "asan": 8300
   },
   "aot/what-a-mock-of-a-preload-is-linked-to-is-told-where-a-test-file-mocks-again.test.ts": {
     "default": 4500,
@@ -149,11 +181,11 @@
   },
   "aot/what-a-preload-loaded-below-a-mocked-module-is-named-where-a-test-file-mocks-again.test.ts": {
     "default": 7700,
-    "asan": 25600
+    "asan": 6800
   },
   "aot/what-a-preload-ran-is-the-original-of-its-hooks-mock-in-the-next-test-file.test.ts": {
     "default": 5400,
-    "asan": 17700
+    "asan": 5400
   },
   "aot/a-file-behind-one-that-throws-runs-before-an-import-call-settles.test.ts": {
     "default": 1100,
@@ -161,11 +193,11 @@
   },
   "aot/a-package-that-a-plugin-makes-is-not-found-by-a-require-of-a-made-name.test.ts": {
     "default": 2100,
-    "asan": 15000
+    "asan": 3400
   },
   "aot/one-file-under-several-types-and-queries.test.ts": {
     "default": 4000,
-    "asan": 16000
+    "asan": 4900
   },
   "aot/resolved-urls-keep-their-queries.test.ts": {
     "default": 520,
@@ -181,7 +213,7 @@
   },
   "aot/a-build-reads-the-members-of-one-object-in-linear-time.test.ts": {
     "default": 17500,
-    "asan": 31800
+    "asan": 14700
   },
   "aot/the-build-warns-where-the-options-of-a-require-may-name-a-type-that-it-cannot-read.test.ts": {
     "default": 2700,
@@ -227,7 +259,7 @@
   },
   "aot/require-resolve-of-a-whole-path-answers-where-the-file-lies.test.ts": {
     "default": 9100,
-    "asan": 39000
+    "asan": 12700
   },
   "aot/what-a-build-says-is-written-at-once.test.ts": {
     "default": 300,
@@ -235,11 +267,11 @@
   },
   "aot/an-import-in-a-text-calls-the-replaced-eval.test.ts": {
     "default": 8900,
-    "asan": 81900
+    "asan": 29000
   },
   "aot/a-file-that-only-asks-about-evaluators-is-built-where-code-from-disk-is-allowed.test.ts": {
     "default": 4800,
-    "asan": 35700
+    "asan": 11300
   },
   "aot/type-errors-that-several-projects-are-asked-about.test.ts": {
     "default": 500,
@@ -247,7 +279,7 @@
   },
   "aot/order-file.test.ts": {
     "default": 74000,
-    "asan": 248500
+    "asan": 182400
   },
   "aot/a-constructor-inside-what-an-entry-exports-keeps-its-features.test.ts": {
     "default": 2000,
@@ -255,7 +287,7 @@
   },
   "aot/options-of-the-run-that-need-nothing.test.ts": {
     "default": 910,
-    "asan": 16200
+    "asan": 5100
   },
   "aot/cli/frames-of-built-in-modules.test.ts": {
     "default": 1100,
@@ -274,99 +306,99 @@
   },
   "aot/wide-lists-in-parts.test.ts": {
     "default": 7200,
-    "asan": 70900
+    "asan": 81100
   },
   "aot/engine/from-source-49.test.ts": {
     "default": 14800,
-    "asan": 53600
+    "asan": 36800
   },
   "aot/engine/from-source-50.test.ts": {
     "default": 15200,
-    "asan": 82700
+    "asan": 28100
   },
   "aot/engine/from-source-51.test.ts": {
     "default": 27600,
-    "asan": 240000
+    "asan": 34700
   },
   "aot/engine/from-source-52.test.ts": {
     "default": 37100,
-    "asan": 391400
+    "asan": 63700
   },
   "aot/engine/from-source-53.test.ts": {
     "default": 29400,
-    "asan": 116600
+    "asan": 78600
   },
   "aot/engine/from-source-54.test.ts": {
     "default": 60000,
-    "asan": 190100
+    "asan": 130800
   },
   "aot/engine/from-source-55.test.ts": {
     "default": 36100,
-    "asan": 187700
+    "asan": 141000
   },
   "aot/engine/from-source-56.test.ts": {
     "default": 17700,
-    "asan": 125700
+    "asan": 41900
   },
   "aot/engine/from-source-57.test.ts": {
     "default": 31000,
-    "asan": 93000
+    "asan": 109000
   },
   "aot/engine/from-source-58.test.ts": {
     "default": 33400,
-    "asan": 368300
+    "asan": 111200
   },
   "aot/engine/from-source-59.test.ts": {
     "default": 32300,
-    "asan": 249600
+    "asan": 47700
   },
   "aot/engine/from-source-60.test.ts": {
     "default": 21600,
-    "asan": 80200
+    "asan": 45800
   },
   "aot/engine/from-source-61.test.ts": {
     "default": 28700,
-    "asan": 250500
+    "asan": 101300
   },
   "aot/engine/from-source-62.test.ts": {
     "default": 13700,
-    "asan": 108900
+    "asan": 47700
   },
   "aot/engine/from-source-63.test.ts": {
     "default": 44100,
-    "asan": 163600
+    "asan": 100200
   },
   "aot/engine/from-source-64.test.ts": {
     "default": 39400,
-    "asan": 169600
+    "asan": 83500
   },
   "aot/a-few-of-every-sweep-5.test.ts": {
     "default": 174400,
-    "asan": 358300
+    "asan": 128400
   },
   "aot/a-few-of-every-sweep-6.test.ts": {
     "default": 120900,
-    "asan": 336200
+    "asan": 109100
   },
   "aot/a-few-of-every-sweep-7.test.ts": {
     "default": 176700,
-    "asan": 907500
+    "asan": 134100
   },
   "aot/a-few-of-every-sweep-8.test.ts": {
     "default": 221900,
-    "asan": 466100
+    "asan": 204800
   },
   "aot/engine/from-source-33.test.ts": {
     "default": 30800,
-    "asan": 240000
+    "asan": 60600
   },
   "aot/engine/from-source-34.test.ts": {
     "default": 27400,
-    "asan": 93800
+    "asan": 60500
   },
   "aot/engine/from-source-35.test.ts": {
     "default": 40100,
-    "asan": 131600
+    "asan": 59200
   },
   "aot/engine/from-source-36.test.ts": {
     "default": 22500,
@@ -374,51 +406,51 @@
   },
   "aot/engine/from-source-37.test.ts": {
     "default": 20000,
-    "asan": 122900
+    "asan": 62300
   },
   "aot/engine/from-source-38.test.ts": {
     "default": 27900,
-    "asan": 77200
+    "asan": 61500
   },
   "aot/engine/from-source-39.test.ts": {
     "default": 39100,
-    "asan": 251700
+    "asan": 57200
   },
   "aot/engine/from-source-40.test.ts": {
     "default": 21300,
-    "asan": 58000
+    "asan": 39100
   },
   "aot/engine/from-source-41.test.ts": {
     "default": 26000,
-    "asan": 224500
+    "asan": 36100
   },
   "aot/engine/from-source-42.test.ts": {
     "default": 15400,
-    "asan": 112100
+    "asan": 56400
   },
   "aot/engine/from-source-43.test.ts": {
     "default": 38300,
-    "asan": 187300
+    "asan": 120700
   },
   "aot/engine/from-source-44.test.ts": {
     "default": 21000,
-    "asan": 281700
+    "asan": 92200
   },
   "aot/engine/from-source-45.test.ts": {
     "default": 19300,
-    "asan": 83300
+    "asan": 33600
   },
   "aot/engine/from-source-46.test.ts": {
     "default": 21200,
-    "asan": 170200
+    "asan": 49900
   },
   "aot/engine/from-source-47.test.ts": {
     "default": 39600,
-    "asan": 244900
+    "asan": 114400
   },
   "aot/engine/from-source-48.test.ts": {
     "default": 31300,
-    "asan": 265600
+    "asan": 147200
   },
   "aot/a-damaged-list-of-package-names-says-so.test.ts": {
     "default": 1400,
@@ -434,11 +466,11 @@
   },
   "aot/a-build-holds-little-of-the-room-that-a-store-makes.test.ts": {
     "default": 2200,
-    "asan": 46200
+    "asan": 3800
   },
   "aot/a-build-holds-little-of-what-a-loop-of-the-program-makes.test.ts": {
     "default": 3300,
-    "asan": 15500
+    "asan": 3600
   },
   "aot/a-build-holds-little-of-what-json-parse-would-make.test.ts": {
     "default": 1500,
@@ -446,7 +478,7 @@
   },
   "aot/a-build-reports-no-type-error-that-bun-check-does-not.test.ts": {
     "default": 30500,
-    "asan": 155600
+    "asan": 55200
   },
   "aot/a-build-takes-four-times-as-long-for-twice-the-names-that-files-take-back-from-a-barrel.test.ts": {
     "default": 3600,
@@ -474,7 +506,7 @@
   },
   "aot/a-built-in-object-that-a-test-writes-on-is-not-handed-on.test.ts": {
     "default": 6200,
-    "asan": 22600
+    "asan": 11100
   },
   "aot/a-built-in-that-moves-the-bytes-of-a-small-view-has-a-row-that-says-so.test.ts": {
     "default": 460,
@@ -482,11 +514,11 @@
   },
   "aot/a-built-in-that-refuses-an-operand-asks-the-others-as-plain-bun-does.test.ts": {
     "default": 16000,
-    "asan": 77900
+    "asan": 22200
   },
   "aot/a-built-in-that-the-build-has-folded-by-stays-locked-in-a-test-run.test.ts": {
     "default": 12200,
-    "asan": 55900
+    "asan": 18800
   },
   "aot/a-call-behind-a-failed-look-asks-no-other-class.test.ts": {
     "default": 1200,
@@ -522,7 +554,7 @@
   },
   "aot/a-class-laid-in-the-place-of-map-is-made-safe-by-what-it-owns.test.ts": {
     "default": 5300,
-    "asan": 17000
+    "asan": 6300
   },
   "aot/a-class-of-buns-modules-over-a-constructor-function-names-it-as-its-base.test.ts": {
     "default": 1700,
@@ -538,11 +570,11 @@
   },
   "aot/a-commonjs-test-file-that-takes-names-out-of-bun-test.test.ts": {
     "default": 6400,
-    "asan": 29700
+    "asan": 12800
   },
   "aot/a-comparison-that-the-build-did-not-follow-hands-out-no-object-of-a-private-field.test.ts": {
     "default": 2900,
-    "asan": 14100
+    "asan": 3900
   },
   "aot/a-compiled-program-needs-half-a-megabyte-of-stack.test.ts": {
     "default": 410,
@@ -554,7 +586,7 @@
   },
   "aot/a-computed-import-embeds-the-data-files-that-its-written-name-asks-for.test.ts": {
     "default": 49600,
-    "asan": 527800
+    "asan": 196100
   },
   "aot/a-constant-literal-holds-a-name-that-its-type-does-not-list.test.ts": {
     "default": 640,
@@ -570,7 +602,7 @@
   },
   "aot/a-data-file-behind-a-mock-that-has-ended-is-required-afresh.test.ts": {
     "default": 9600,
-    "asan": 29300
+    "asan": 15300
   },
   "aot/a-data-file-required-before-the-loader-comes-to-its-import-in-a-test-run.test.ts": {
     "default": 4000,
@@ -594,7 +626,7 @@
   },
   "aot/a-database-imported-by-a-statement-is-looked-up-where-the-program-was-started.test.ts": {
     "default": 4900,
-    "asan": 25600
+    "asan": 8700
   },
   "aot/a-database-that-the-program-makes-beside-its-file-is-opened-though-it-was-absent-at-the-build.test.ts": {
     "default": 1900,
@@ -610,19 +642,19 @@
   },
   "aot/a-few-of-every-sweep-1.test.ts": {
     "default": 151400,
-    "asan": 356800
+    "asan": 173800
   },
   "aot/a-few-of-every-sweep-2.test.ts": {
     "default": 165000,
-    "asan": 686600
+    "asan": 155300
   },
   "aot/a-few-of-every-sweep-3.test.ts": {
     "default": 132900,
-    "asan": 389700
+    "asan": 86400
   },
   "aot/a-few-of-every-sweep-4.test.ts": {
     "default": 144600,
-    "asan": 201900
+    "asan": 89500
   },
   "aot/a-field-that-leaves-its-slot-and-comes-back-each-turn-costs-little.test.ts": {
     "default": 870,
@@ -646,7 +678,7 @@
   },
   "aot/a-file-of-the-product-that-overwrites-a-built-in-throws-as-in-the-executable.test.ts": {
     "default": 11900,
-    "asan": 35100
+    "asan": 24900
   },
   "aot/a-file-of-the-run-that-a-helper-imports-back-is-handed-on-once.test.ts": {
     "default": 330,
@@ -654,7 +686,7 @@
   },
   "aot/a-file-outside-the-executable-is-read-again-behind-a-deletion-from-require-cache.test.ts": {
     "default": 7400,
-    "asan": 25200
+    "asan": 12600
   },
   "aot/a-file-runs-as-often-as-under-bun-test-where-a-second-mock-follows-one-that-was-imported.test.ts": {
     "default": 440,
@@ -686,7 +718,7 @@
   },
   "aot/a-file-that-hands-its-module-object-on-is-compiled-as-in-the-executable.test.ts": {
     "default": 6900,
-    "asan": 24800
+    "asan": 12900
   },
   "aot/a-file-that-many-ways-lead-to-is-asked-once-whether-it-may-leave.test.ts": {
     "default": 340,
@@ -698,7 +730,7 @@
   },
   "aot/a-file-that-may-start-a-worker.test.ts": {
     "default": 17600,
-    "asan": 132200
+    "asan": 95400
   },
   "aot/a-file-that-one-test-file-alone-reaches-is-compiled-alike-wherever-the-test-file-stands.test.ts": {
     "default": 3700,
@@ -706,7 +738,7 @@
   },
   "aot/a-file-that-the-build-only-guesses-is-left-out-where-it-would-decide-what-another-file-is.test.ts": {
     "default": 31700,
-    "asan": 94900
+    "asan": 57600
   },
   "aot/a-file-that-the-test-runner-is-asked-for-finds-the-names-it-imports.test.ts": {
     "default": 1600,
@@ -742,7 +774,7 @@
   },
   "aot/a-free-name-that-a-member-of-the-library-has-too-is-compiled.test.ts": {
     "default": 6900,
-    "asan": 26900
+    "asan": 8700
   },
   "aot/a-function-in-a-field-of-an-object-of-an-earlier-test-file-runs-in-its-own-realm.test.ts": {
     "default": 570,
@@ -774,7 +806,7 @@
   },
   "aot/a-global-below-which-the-build-took-a-constant-stays-locked-in-a-test-run.test.ts": {
     "default": 12300,
-    "asan": 38800
+    "asan": 17500
   },
   "aot/a-graph-held-behind-an-earlier-call-is-let-go.test.ts": {
     "default": 660,
@@ -818,7 +850,7 @@
   },
   "aot/a-list-made-by-map-off-what-nobody-knows-is-seen-to-hold-what-the-callback-gives.test.ts": {
     "default": 900,
-    "asan": 17000
+    "asan": 2200
   },
   "aot/a-literals-member-owes-what-the-literals-own-type-promises.test.ts": {
     "default": 460,
@@ -830,11 +862,11 @@
   },
   "aot/a-load-written-in-the-product-finds-in-a-test-run-what-it-finds-in-the-executable.test.ts": {
     "default": 22700,
-    "asan": 49400
+    "asan": 22100
   },
   "aot/a-loader-that-a-call-reads-under-a-written-key-loads-files-in-a-test-run.test.ts": {
     "default": 9600,
-    "asan": 34000
+    "asan": 11100
   },
   "aot/a-long-list-mapped-to-numbers-keeps-them-as-numbers.test.ts": {
     "default": 540,
@@ -842,11 +874,11 @@
   },
   "aot/a-look-for-the-handle-may-send-what-a-response-holds.test.ts": {
     "default": 14700,
-    "asan": 57100
+    "asan": 23300
   },
   "aot/a-made-name-requires-an-es-module-of-the-graph-that-is-being-loaded-where-every-file-is-found-by-name.test.ts": {
     "default": 10200,
-    "asan": 26700
+    "asan": 10300
   },
   "aot/a-manifest-that-lists-a-file-speaks-for-its-side-effects.test.ts": {
     "default": 1200,
@@ -882,11 +914,11 @@
   },
   "aot/a-module-that-mocks-alone-make-is-asked-for-at-each-read.test.ts": {
     "default": 6500,
-    "asan": 19800
+    "asan": 9500
   },
   "aot/a-name-from-the-rows-of-each-and-a-hint-in-a-message-open-no-test-run.test.ts": {
     "default": 5000,
-    "asan": 18800
+    "asan": 5100
   },
   "aot/a-name-is-not-looked-for-below-the-working-directory-of-an-executable.test.ts": {
     "default": 880,
@@ -894,11 +926,11 @@
   },
   "aot/a-name-left-out-of-a-file-of-data-refuses-to-be-read.test.ts": {
     "default": 8500,
-    "asan": 40400
+    "asan": 11800
   },
   "aot/a-name-left-to-the-host-is-answered-with-a-file-of-the-image.test.ts": {
     "default": 24100,
-    "asan": 67700
+    "asan": 25700
   },
   "aot/a-name-of-the-runner-that-no-file-imports-opens-no-test-run.test.ts": {
     "default": 7100,
@@ -934,11 +966,11 @@
   },
   "aot/a-name-that-an-executable-lacks-is-looked-for-from-the-working-directory-too.test.ts": {
     "default": 3100,
-    "asan": 40700
+    "asan": 9200
   },
   "aot/a-name-that-finds-another-file-on-the-disk-of-the-build.test.ts": {
     "default": 3400,
-    "asan": 24900
+    "asan": 8500
   },
   "aot/a-name-that-only-a-mock-has-comes-through-export-star.test.ts": {
     "default": 630,
@@ -954,15 +986,15 @@
   },
   "aot/a-neighbor-that-stores-under-the-same-name-changes-nothing-of-what-is-expected-of-an-appended-field.test.ts": {
     "default": 3400,
-    "asan": 26400
+    "asan": 9400
   },
   "aot/a-neighbor-that-treats-its-own-record-changes-nothing-of-a-read-that-finds-nothing.test.ts": {
     "default": 46800,
-    "asan": 60500
+    "asan": 35200
   },
   "aot/a-package-left-out-lies-below-a-cycle-that-the-loader-walks.test.ts": {
     "default": 6100,
-    "asan": 16000
+    "asan": 3500
   },
   "aot/a-package-of-test-helpers-mocks-a-module-by-a-path-that-it-is-handed.test.ts": {
     "default": 2700,
@@ -978,11 +1010,11 @@
   },
   "aot/a-package-whose-folder-lay-nearer-on-the-disk-of-the-build.test.ts": {
     "default": 5800,
-    "asan": 79600
+    "asan": 28600
   },
   "aot/a-package-whose-name-is-handed-to-a-helper-that-loads-it-is-in-the-executable.test.ts": {
     "default": 33100,
-    "asan": 272200
+    "asan": 166900
   },
   "aot/a-path-made-by-one-climb-out-of-the-root-is-for-the-files-in-the-root.test.ts": {
     "default": 3800,
@@ -990,7 +1022,7 @@
   },
   "aot/a-path-made-from-the-working-directory-names-the-file-on-disk.test.ts": {
     "default": 8100,
-    "asan": 56500
+    "asan": 33900
   },
   "aot/a-path-that-climbs-above-all-that-an-executable-holds-names-nothing.test.ts": {
     "default": 1700,
@@ -1006,7 +1038,7 @@
   },
   "aot/a-plugin-that-no-compiled-file-names-is-refused-aloud.test.ts": {
     "default": 30300,
-    "asan": 74800
+    "asan": 30600
   },
   "aot/a-polyfill-behind-a-test-for-its-member-costs-no-second-build.test.ts": {
     "default": 760,
@@ -1030,7 +1062,7 @@
   },
   "aot/a-program-that-is-nested-or-chained-very-deeply-ends-no-build-by-a-signal.test.ts": {
     "default": 14400,
-    "asan": 158700
+    "asan": 28300
   },
   "aot/a-public-field-laid-by-the-bundlers-helper-sees-what-a-test-lays-above-every-object.test.ts": {
     "default": 1500,
@@ -1038,7 +1070,7 @@
   },
   "aot/a-query-behind-a-spelled-path-copies-that-file-alone-in-a-test-run.test.ts": {
     "default": 23700,
-    "asan": 59700
+    "asan": 25800
   },
   "aot/a-query-where-code-may-come-from-disk.test.ts": {
     "default": 3000,
@@ -1078,7 +1110,7 @@
   },
   "aot/a-require-made-for-the-root-of-the-file-system.test.ts": {
     "default": 3500,
-    "asan": 46900
+    "asan": 12500
   },
   "aot/a-require-of-a-patched-file-while-a-later-mock-waits-is-told.test.ts": {
     "default": 6700,
@@ -1090,7 +1122,7 @@
   },
   "aot/a-require-that-goes-through-the-host-keeps-no-module-object.test.ts": {
     "default": 6100,
-    "asan": 19700
+    "asan": 9400
   },
   "aot/a-requirer-that-is-no-file-of-the-executable-keeps-one-object-for-a-file.test.ts": {
     "default": 3200,
@@ -1102,7 +1134,7 @@
   },
   "aot/a-row-filled-once-by-a-definition-keeps-what-it-is-held-to.test.ts": {
     "default": 4200,
-    "asan": 23200
+    "asan": 8700
   },
   "aot/a-run-goes-on-without-the-tsconfig-that-the-override-names.test.ts": {
     "default": 320,
@@ -1114,7 +1146,7 @@
   },
   "aot/a-server-exported-by-default-keeps-what-its-literal-names.test.ts": {
     "default": 8000,
-    "asan": 25700
+    "asan": 11300
   },
   "aot/a-server-honors-an-option-laid-on-object-prototype.test.ts": {
     "default": 1700,
@@ -1138,11 +1170,11 @@
   },
   "aot/a-spy-follows-a-name-that-is-left-to-the-loader.test.ts": {
     "default": 19600,
-    "asan": 52500
+    "asan": 27100
   },
   "aot/a-spy-or-a-mock-that-is-refused-to-a-file-outside-the-build-names-that-file.test.ts": {
     "default": 21800,
-    "asan": 67800
+    "asan": 37100
   },
   "aot/a-spy-takes-an-accessor-under-an-index-of-an-object-of-compiled-code.test.ts": {
     "default": 1100,
@@ -1158,15 +1190,15 @@
   },
   "aot/a-statement-that-hands-a-name-on-hides-the-name-in-the-stars-of-its-own-file.test.ts": {
     "default": 10000,
-    "asan": 97600
+    "asan": 21600
   },
   "aot/a-store-between-two-reads-of-one-list-is-seen-by-the-second-read.test.ts": {
     "default": 4800,
-    "asan": 20600
+    "asan": 6600
   },
   "aot/a-store-that-nobody-followed-replaces-a-member-above-a-view.test.ts": {
     "default": 9800,
-    "asan": 43200
+    "asan": 13200
   },
   "aot/a-store-through-a-second-name-is-seen-by-the-second-read.test.ts": {
     "default": 3400,
@@ -1226,7 +1258,7 @@
   },
   "aot/a-test-stores-an-entry-in-require-cache-under-a-key-that-it-puts-together.test.ts": {
     "default": 23500,
-    "asan": 68400
+    "asan": 36000
   },
   "aot/a-test-that-replaced-methods-and-classes-counts-the-same-calls-while-a-module-loads.test.ts": {
     "default": 2400,
@@ -1242,7 +1274,7 @@
   },
   "aot/a-testing-word-lets-a-net-build-a-program-with-type-errors.test.ts": {
     "default": 1600,
-    "asan": 15800
+    "asan": 3100
   },
   "aot/a-text-in-front-of-a-loop-that-runs-no-turn.test.ts": {
     "default": 410,
@@ -1254,7 +1286,7 @@
   },
   "aot/a-text-that-nobody-has-read-comes-in-and-nothing-is-taken-out.test.ts": {
     "default": 11400,
-    "asan": 26400
+    "asan": 16000
   },
   "aot/a-text-with-a-broken-import.test.ts": {
     "default": 860,
@@ -1266,7 +1298,7 @@
   },
   "aot/a-tsconfig-that-a-dependency-ships-is-not-the-programs.test.ts": {
     "default": 7200,
-    "asan": 64800
+    "asan": 15100
   },
   "aot/a-type-error-in-a-text-that-the-build-was-given-stops-the-build.test.ts": {
     "default": 820,
@@ -1294,7 +1326,7 @@
   },
   "aot/a-worker-started-by-unseen-code.test.ts": {
     "default": 3300,
-    "asan": 16700
+    "asan": 4600
   },
   "aot/a-worker-starts-from-a-path-made-of-dirname-or-filename.test.ts": {
     "default": 1000,
@@ -1326,11 +1358,11 @@
   },
   "aot/an-accessor-on-a-request-itself-is-asked-as-often-as-plain-bun-asks-it.test.ts": {
     "default": 14700,
-    "asan": 54600
+    "asan": 32400
   },
   "aot/an-accessor-that-a-test-lays-on-object-prototype-is-handed-the-built-in.test.ts": {
     "default": 13900,
-    "asan": 30800
+    "asan": 17400
   },
   "aot/an-accessor-under-get-color-depth-hears-one-store.test.ts": {
     "default": 1600,
@@ -1338,11 +1370,11 @@
   },
   "aot/an-addon-in-the-executable-is-loaded-under-any-name.test.ts": {
     "default": 3600,
-    "asan": 23600
+    "asan": 10800
   },
   "aot/an-alternative-that-is-left-outside-does-not-take-the-written-files-with-it.test.ts": {
     "default": 10300,
-    "asan": 23700
+    "asan": 12300
   },
   "aot/an-ask-without-a-type-does-not-find-a-file-that-the-executable-holds-under-a-type-alone.test.ts": {
     "default": 6400,
@@ -1378,7 +1410,7 @@
   },
   "aot/an-error-in-a-function-that-is-one-long-line-quotes-what-bun-run-quotes.test.ts": {
     "default": 3800,
-    "asan": 15300
+    "asan": 5000
   },
   "aot/an-error-thrown-by-a-function-of-an-earlier-test-file-is-caught-in-this-one.test.ts": {
     "default": 530,
@@ -1414,11 +1446,11 @@
   },
   "aot/an-object-that-only-leads-to-a-loader-hands-on-no-module.test.ts": {
     "default": 14200,
-    "asan": 29800
+    "asan": 18900
   },
   "aot/an-option-of-the-run-that-reads-what-the-executable-lacks-is-refused-at-the-start.test.ts": {
     "default": 2400,
-    "asan": 36000
+    "asan": 13200
   },
   "aot/an-unhandled-rejection-in-a-file-that-a-test-imports-by-a-call.test.ts": {
     "default": 860,
@@ -1446,7 +1478,7 @@
   },
   "aot/assigned-literal-frames.test.ts": {
     "default": 1400,
-    "asan": 19000
+    "asan": 5200
   },
   "aot/augmented-package.test.ts": {
     "default": 1800,
@@ -1462,15 +1494,15 @@
   },
   "aot/builds-on-one-thread-and-on-several-give-the-same-bytes.test.ts": {
     "default": 14800,
-    "asan": 396200
+    "asan": 73600
   },
   "aot/built-ins-from-packages.test.ts": {
     "default": 3800,
-    "asan": 19600
+    "asan": 7400
   },
   "aot/builtins/a-quiet-row-leaves-the-bytes-of-a-view-where-they-are.test.ts": {
     "default": 5700,
-    "asan": 48200
+    "asan": 37100
   },
   "aot/builtins/exports.test.ts": {
     "default": 3300,
@@ -1502,15 +1534,15 @@
   },
   "aot/bun-ignore-comments.test.ts": {
     "default": 130900,
-    "asan": 260600
+    "asan": 131000
   },
   "aot/bunfig-preload-ignored.test.ts": {
     "default": 2800,
-    "asan": 15900
+    "asan": 4800
   },
   "aot/byte-literals-in-test-runs.test.ts": {
     "default": 13200,
-    "asan": 41400
+    "asan": 20000
   },
   "aot/callback-results-end-loop-iterations.test.ts": {
     "default": 470,
@@ -1538,7 +1570,7 @@
   },
   "aot/class-fields-by-the-tsconfig-that-each-takes.test.ts": {
     "default": 7000,
-    "asan": 77900
+    "asan": 5900
   },
   "aot/cli/an-external-source-map-leaves-names-alone.test.ts": {
     "default": 2700,
@@ -1546,7 +1578,7 @@
   },
   "aot/cli/obfuscate-paths.test.ts": {
     "default": 36500,
-    "asan": 314900
+    "asan": 121400
   },
   "aot/closed-bugs-in-test-runs.test.ts": {
     "default": 5200,
@@ -1578,42 +1610,42 @@
   },
   "aot/compiler/a-written-program-brings-the-options-of-its-build.test.ts": {
     "default": 7100,
-    "asan": 14900,
+    "asan": 4700,
     "musl": 4000,
     "windows": 2200,
     "windows-aarch64": 2200
   },
   "aot/compiler/budgets.test.ts": {
     "default": 31300,
-    "asan": 197500,
+    "asan": 120700,
     "musl": 35100,
     "windows": 100,
     "windows-aarch64": 120
   },
   "aot/compiler/determinism.test.ts": {
     "default": 19200,
-    "asan": 96200,
+    "asan": 46900,
     "musl": 15800,
     "windows": 22800,
     "windows-aarch64": 19000
   },
   "aot/compiler/files-that-merely-lie-in-the-folder-change-nothing.test.ts": {
     "default": 6700,
-    "asan": 27700,
+    "asan": 7300,
     "musl": 3400,
     "windows": 8000,
     "windows-aarch64": 8900
   },
   "aot/compiler/independence.test.ts": {
     "default": 73800,
-    "asan": 617300,
+    "asan": 169300,
     "musl": 101700,
     "windows": 66500,
     "windows-aarch64": 66100
   },
   "aot/compiler/independent-statements-change-places.test.ts": {
     "default": 31700,
-    "asan": 150000,
+    "asan": 86100,
     "musl": 41700,
     "windows": 49900,
     "windows-aarch64": 60700
@@ -1634,7 +1666,7 @@
   },
   "aot/compiler/names-compared-as-text.test.ts": {
     "default": 2900,
-    "asan": 23200,
+    "asan": 4000,
     "musl": 780,
     "windows": 2300,
     "windows-aarch64": 2100
@@ -1731,7 +1763,7 @@
   },
   "aot/dom-environment.test.ts": {
     "default": 13800,
-    "asan": 27000
+    "asan": 13700
   },
   "aot/dot-folder-paths.test.ts": {
     "default": 2600,
@@ -1751,19 +1783,19 @@
   },
   "aot/engine/answers-10.test.ts": {
     "default": 14200,
-    "asan": 83600
+    "asan": 40400
   },
   "aot/engine/answers-11.test.ts": {
     "default": 25900,
-    "asan": 198400
+    "asan": 36100
   },
   "aot/engine/answers-12.test.ts": {
     "default": 8700,
-    "asan": 78300
+    "asan": 36200
   },
   "aot/engine/answers-13.test.ts": {
     "default": 15800,
-    "asan": 53400
+    "asan": 26100
   },
   "aot/engine/answers-14.test.ts": {
     "default": 14200,
@@ -1771,11 +1803,11 @@
   },
   "aot/engine/answers-15.test.ts": {
     "default": 11600,
-    "asan": 145900
+    "asan": 30900
   },
   "aot/engine/answers-16.test.ts": {
     "default": 16300,
-    "asan": 121600
+    "asan": 55700
   },
   "aot/engine/answers-2.test.ts": {
     "default": 22700,
@@ -1787,151 +1819,151 @@
   },
   "aot/engine/answers-4.test.ts": {
     "default": 9700,
-    "asan": 54500
+    "asan": 22200
   },
   "aot/engine/answers-5.test.ts": {
     "default": 15300,
-    "asan": 129700
+    "asan": 58900
   },
   "aot/engine/answers-6.test.ts": {
     "default": 18700,
-    "asan": 350700
+    "asan": 79300
   },
   "aot/engine/answers-7.test.ts": {
     "default": 14400,
-    "asan": 106800
+    "asan": 31500
   },
   "aot/engine/answers-8.test.ts": {
     "default": 13200,
-    "asan": 64800
+    "asan": 50100
   },
   "aot/engine/answers-9.test.ts": {
     "default": 16200,
-    "asan": 273400
+    "asan": 79100
   },
   "aot/engine/from-source-1.test.ts": {
     "default": 36400,
-    "asan": 351700
+    "asan": 107700
   },
   "aot/engine/from-source-10.test.ts": {
     "default": 20600,
-    "asan": 141000
+    "asan": 61700
   },
   "aot/engine/from-source-11.test.ts": {
     "default": 32900,
-    "asan": 134200
+    "asan": 67200
   },
   "aot/engine/from-source-12.test.ts": {
     "default": 37100,
-    "asan": 251000
+    "asan": 106100
   },
   "aot/engine/from-source-13.test.ts": {
     "default": 60000,
-    "asan": 214300
+    "asan": 78500
   },
   "aot/engine/from-source-14.test.ts": {
     "default": 37600,
-    "asan": 167500
+    "asan": 37900
   },
   "aot/engine/from-source-15.test.ts": {
     "default": 21700,
-    "asan": 57900
+    "asan": 44400
   },
   "aot/engine/from-source-16.test.ts": {
     "default": 16600,
-    "asan": 157700
+    "asan": 50300
   },
   "aot/engine/from-source-17.test.ts": {
     "default": 29900,
-    "asan": 141200
+    "asan": 63900
   },
   "aot/engine/from-source-18.test.ts": {
     "default": 60000,
-    "asan": 318100
+    "asan": 133300
   },
   "aot/engine/from-source-19.test.ts": {
     "default": 41100,
-    "asan": 308400
+    "asan": 102700
   },
   "aot/engine/from-source-2.test.ts": {
     "default": 25100,
-    "asan": 80900
+    "asan": 30800
   },
   "aot/engine/from-source-20.test.ts": {
     "default": 18300,
-    "asan": 59000
+    "asan": 25700
   },
   "aot/engine/from-source-21.test.ts": {
     "default": 30100,
-    "asan": 216400
+    "asan": 70000
   },
   "aot/engine/from-source-22.test.ts": {
     "default": 27500,
-    "asan": 148800
+    "asan": 56000
   },
   "aot/engine/from-source-23.test.ts": {
     "default": 23400,
-    "asan": 76700
+    "asan": 52100
   },
   "aot/engine/from-source-24.test.ts": {
     "default": 27500,
-    "asan": 76600
+    "asan": 105600
   },
   "aot/engine/from-source-25.test.ts": {
     "default": 13000,
-    "asan": 87100
+    "asan": 18800
   },
   "aot/engine/from-source-26.test.ts": {
     "default": 17800,
-    "asan": 99500
+    "asan": 40500
   },
   "aot/engine/from-source-27.test.ts": {
     "default": 22500,
-    "asan": 69500
+    "asan": 35000
   },
   "aot/engine/from-source-28.test.ts": {
     "default": 29600,
-    "asan": 298300
+    "asan": 95800
   },
   "aot/engine/from-source-29.test.ts": {
     "default": 45800,
-    "asan": 172400
+    "asan": 56400
   },
   "aot/engine/from-source-3.test.ts": {
     "default": 23100,
-    "asan": 239100
+    "asan": 40900
   },
   "aot/engine/from-source-30.test.ts": {
     "default": 17900,
-    "asan": 78000
+    "asan": 45200
   },
   "aot/engine/from-source-31.test.ts": {
     "default": 39000,
-    "asan": 182200
+    "asan": 86100
   },
   "aot/engine/from-source-32.test.ts": {
     "default": 60000,
-    "asan": 292700
+    "asan": 97200
   },
   "aot/engine/from-source-4.test.ts": {
     "default": 22200,
-    "asan": 150400
+    "asan": 58500
   },
   "aot/engine/from-source-5.test.ts": {
     "default": 18700,
-    "asan": 146900
+    "asan": 37100
   },
   "aot/engine/from-source-6.test.ts": {
     "default": 15800,
-    "asan": 66100
+    "asan": 37800
   },
   "aot/engine/from-source-7.test.ts": {
     "default": 37800,
-    "asan": 286200
+    "asan": 124500
   },
   "aot/engine/from-source-8.test.ts": {
     "default": 20900,
-    "asan": 159500
+    "asan": 39100
   },
   "aot/engine/from-source-9.test.ts": {
     "default": 27000,
@@ -1945,37 +1977,37 @@
   },
   "aot/engine/ir-11.test.ts": {
     "default": 20600,
-    "asan": 112300,
+    "asan": 72200,
     "windows": 39600,
     "windows-aarch64": 27500
   },
   "aot/engine/ir-12.test.ts": {
     "default": 20800,
-    "asan": 76500,
+    "asan": 24300,
     "windows": 26400,
     "windows-aarch64": 23700
   },
   "aot/engine/ir-7.test.ts": {
     "default": 22700,
-    "asan": 104400,
+    "asan": 54200,
     "windows": 27700,
     "windows-aarch64": 23300
   },
   "aot/engine/ir-8.test.ts": {
     "default": 18600,
-    "asan": 60800,
+    "asan": 30500,
     "windows": 20400,
     "windows-aarch64": 15800
   },
   "aot/engine/ir-9.test.ts": {
     "default": 19500,
-    "asan": 123400,
+    "asan": 25500,
     "windows": 22200,
     "windows-aarch64": 20300
   },
   "aot/engine/ir-alone-1.test.ts": {
     "default": 11600,
-    "asan": 284700,
+    "asan": 130900,
     "windows": 16500,
     "windows-aarch64": 5900
   },
@@ -2008,14 +2040,14 @@
   },
   "aot/engine/native-9.test.ts": {
     "default": 5900,
-    "asan": 21600,
+    "asan": 8900,
     "musl": 6800,
     "windows": 5600,
     "windows-aarch64": 5000
   },
   "aot/engine/the-tests-that-run-as-users-build-were-run.test.ts": {
     "default": 7500,
-    "asan": 49300
+    "asan": 15900
   },
   "aot/engine/what-a-todo-of-an-ir-test-stands-for.test.ts": {
     "default": 610,
@@ -2027,7 +2059,7 @@
   },
   "aot/env-file-pipe.test.ts": {
     "default": 19100,
-    "asan": 26400
+    "asan": 12900
   },
   "aot/evaluated-text-reads-every-own-name-of-a-host-object.test.ts": {
     "default": 1100,
@@ -2066,7 +2098,7 @@
   },
   "aot/every-stored-program-is-built-once-more-where-guesses-fail.test.ts": {
     "default": 60000,
-    "asan": 280100
+    "asan": 250300
   },
   "aot/every-way-to-change-the-prototype-of-a-generator-function.test.ts": {
     "default": 750,
@@ -2074,15 +2106,15 @@
   },
   "aot/everyday-awaiting-programs-1.test.ts": {
     "default": 16100,
-    "asan": 60300
+    "asan": 12300
   },
   "aot/everyday-awaiting-programs-2.test.ts": {
     "default": 13500,
-    "asan": 54000
+    "asan": 24300
   },
   "aot/everyday-awaiting-programs-3.test.ts": {
     "default": 16900,
-    "asan": 36300
+    "asan": 8700
   },
   "aot/everyday-awaiting-programs-4.test.ts": {
     "default": 14800,
@@ -2094,47 +2126,47 @@
   },
   "aot/everyday-failing-tests-1.test.ts": {
     "default": 36400,
-    "asan": 103900
+    "asan": 49100
   },
   "aot/everyday-failing-tests-2.test.ts": {
     "default": 60000,
-    "asan": 59400
+    "asan": 27600
   },
   "aot/everyday-failing-tests-3.test.ts": {
     "default": 39300,
-    "asan": 49100
+    "asan": 27600
   },
   "aot/everyday-failing-tests-4.test.ts": {
     "default": 43600,
-    "asan": 100900
+    "asan": 42700
   },
   "aot/everyday-gathering-programs-1.test.ts": {
     "default": 21200,
-    "asan": 47800
+    "asan": 13000
   },
   "aot/everyday-gathering-programs-2.test.ts": {
     "default": 20200,
-    "asan": 59300
+    "asan": 19900
   },
   "aot/everyday-gathering-programs-3.test.ts": {
     "default": 20800,
-    "asan": 55000
+    "asan": 18100
   },
   "aot/everyday-gathering-programs-4.test.ts": {
     "default": 19700,
-    "asan": 69200
+    "asan": 19800
   },
   "aot/everyday-mocks-1.test.ts": {
     "default": 46700,
-    "asan": 114500
+    "asan": 44400
   },
   "aot/everyday-mocks-2.test.ts": {
     "default": 38800,
-    "asan": 95600
+    "asan": 35200
   },
   "aot/everyday-mocks-3.test.ts": {
     "default": 38400,
-    "asan": 107700
+    "asan": 31400
   },
   "aot/everyday-mocks-4.test.ts": {
     "default": 38500,
@@ -2142,27 +2174,27 @@
   },
   "aot/everyday-mocks-5.test.ts": {
     "default": 37700,
-    "asan": 64000
+    "asan": 30000
   },
   "aot/everyday-mocks-6.test.ts": {
     "default": 34300,
-    "asan": 104900
+    "asan": 45300
   },
   "aot/everyday-programs-1.test.ts": {
     "default": 20500,
-    "asan": 42600
+    "asan": 17300
   },
   "aot/everyday-programs-2.test.ts": {
     "default": 19200,
-    "asan": 25900
+    "asan": 11600
   },
   "aot/everyday-programs-3.test.ts": {
     "default": 18000,
-    "asan": 25900
+    "asan": 14200
   },
   "aot/everyday-programs-4.test.ts": {
     "default": 15500,
-    "asan": 47900
+    "asan": 21000
   },
   "aot/explain-guards.test.ts": {
     "default": 750,
@@ -2198,7 +2230,7 @@
   },
   "aot/files-above-the-entry-point-start-workers-from-code.test.ts": {
     "default": 30300,
-    "asan": 163300
+    "asan": 38700
   },
   "aot/files-that-load-again-by-module.test.ts": {
     "default": 5200,
@@ -2206,7 +2238,7 @@
   },
   "aot/files-written-by-child-processes.test.ts": {
     "default": 3100,
-    "asan": 41900
+    "asan": 8700
   },
   "aot/fixed-runs-closed.test.ts": {
     "default": 3900,
@@ -2246,7 +2278,7 @@
   },
   "aot/fixed.test.ts": {
     "default": 61400,
-    "asan": 450500
+    "asan": 75400
   },
   "aot/flags-answered.test.ts": {
     "default": 570,
@@ -2270,7 +2302,7 @@
   },
   "aot/guessed-worker-files.test.ts": {
     "default": 11600,
-    "asan": 50100
+    "asan": 23400
   },
   "aot/harness/where-a-child-is.test.ts": {
     "default": 160,
@@ -2294,7 +2326,7 @@
   },
   "aot/helper-loads.test.ts": {
     "default": 18300,
-    "asan": 92000
+    "asan": 34800
   },
   "aot/hoisted-bare-import.test.ts": {
     "default": 1300,
@@ -2342,7 +2374,7 @@
   },
   "aot/installed-types-that-the-program-leads-to-are-its-own.test.ts": {
     "default": 4300,
-    "asan": 39300
+    "asan": 11500
   },
   "aot/isip-tests-with-one-object-for-each-pattern.test.ts": {
     "default": 1300,
@@ -2382,7 +2414,7 @@
   },
   "aot/large-javascript-files-are-lowered-in-parts.test.ts": {
     "default": 4000,
-    "asan": 29600
+    "asan": 4200
   },
   "aot/late-rejections.test.ts": {
     "default": 7100,
@@ -2406,7 +2438,7 @@
   },
   "aot/locked-built-in-write-warnings.test.ts": {
     "default": 50000,
-    "asan": 45600
+    "asan": 16400
   },
   "aot/long-flat-texts-asked-as-keys-in-turns.test.ts": {
     "default": 340,
@@ -2434,7 +2466,7 @@
   },
   "aot/many-small-files-beside-one-long-file.test.ts": {
     "default": 3300,
-    "asan": 21300
+    "asan": 4400
   },
   "aot/many-written-paths.test.ts": {
     "default": 12000,
@@ -2494,7 +2526,7 @@
   },
   "aot/mock-commonjs-sites.test.ts": {
     "default": 11400,
-    "asan": 59300
+    "asan": 27800
   },
   "aot/mock-cost-beside-other-modules.test.ts": {
     "default": 4900,
@@ -2506,15 +2538,15 @@
   },
   "aot/mock-ends.test.ts": {
     "default": 3600,
-    "asan": 22600
+    "asan": 11300
   },
   "aot/mock-factories-in-helper.test.ts": {
     "default": 2700,
-    "asan": 122000
+    "asan": 45900
   },
   "aot/mock-factories-in-test.test.ts": {
     "default": 2700,
-    "asan": 122000
+    "asan": 63100
   },
   "aot/mock-factory-awaits.test.ts": {
     "default": 2900,
@@ -2542,51 +2574,51 @@
   },
   "aot/mock-laid-over-1.test.ts": {
     "default": 60000,
-    "asan": 71700
+    "asan": 54600
   },
   "aot/mock-laid-over-10.test.ts": {
     "default": 29400,
-    "asan": 79200
+    "asan": 29000
   },
   "aot/mock-laid-over-11.test.ts": {
     "default": 36400,
-    "asan": 47300
+    "asan": 27900
   },
   "aot/mock-laid-over-12.test.ts": {
     "default": 81800,
-    "asan": 120500
+    "asan": 60900
   },
   "aot/mock-laid-over-2.test.ts": {
     "default": 29700,
-    "asan": 85000
+    "asan": 33300
   },
   "aot/mock-laid-over-3.test.ts": {
     "default": 60000,
-    "asan": 129700
+    "asan": 71800
   },
   "aot/mock-laid-over-4.test.ts": {
     "default": 94500,
-    "asan": 137600
+    "asan": 81100
   },
   "aot/mock-laid-over-5.test.ts": {
     "default": 78900,
-    "asan": 132800
+    "asan": 44700
   },
   "aot/mock-laid-over-6.test.ts": {
     "default": 76200,
-    "asan": 104900
+    "asan": 58600
   },
   "aot/mock-laid-over-7.test.ts": {
     "default": 60000,
-    "asan": 160300
+    "asan": 32600
   },
   "aot/mock-laid-over-8.test.ts": {
     "default": 78500,
-    "asan": 87500
+    "asan": 59100
   },
   "aot/mock-laid-over-9.test.ts": {
     "default": 29200,
-    "asan": 88400
+    "asan": 30000
   },
   "aot/mock-manual-folder.test.ts": {
     "default": 1000,
@@ -2650,7 +2682,7 @@
   },
   "aot/mock-ways.test.ts": {
     "default": 22700,
-    "asan": 341900
+    "asan": 107200
   },
   "aot/mock-without-default.test.ts": {
     "default": 1000,
@@ -2666,39 +2698,39 @@
   },
   "aot/mocks-are-hoisted-above-the-imports.test.ts": {
     "default": 52800,
-    "asan": 109200
+    "asan": 46700
   },
   "aot/mocks-from-one-test-file-to-the-next-1.test.ts": {
     "default": 60000,
-    "asan": 202100
+    "asan": 52200
   },
   "aot/mocks-from-one-test-file-to-the-next-2.test.ts": {
     "default": 60000,
-    "asan": 96000
+    "asan": 55600
   },
   "aot/mocks-from-one-test-file-to-the-next-3.test.ts": {
     "default": 35400,
-    "asan": 153600
+    "asan": 44600
   },
   "aot/mocks-from-one-test-file-to-the-next-4.test.ts": {
     "default": 69600,
-    "asan": 101900
+    "asan": 85500
   },
   "aot/mocks-in-a-chain-1.test.ts": {
     "default": 51000,
-    "asan": 84600
+    "asan": 53700
   },
   "aot/mocks-in-a-chain-2.test.ts": {
     "default": 60000,
-    "asan": 119300
+    "asan": 33300
   },
   "aot/mocks-in-a-chain-3.test.ts": {
     "default": 43300,
-    "asan": 100400
+    "asan": 35200
   },
   "aot/mocks-in-a-chain-4.test.ts": {
     "default": 45700,
-    "asan": 61200
+    "asan": 38400
   },
   "aot/mocks-in-run-text.test.ts": {
     "default": 530,
@@ -2706,7 +2738,7 @@
   },
   "aot/mocks-laid-twice.test.ts": {
     "default": 37600,
-    "asan": 44000
+    "asan": 28400
   },
   "aot/mocks-of-deferred-imports.test.ts": {
     "default": 12900,
@@ -2714,95 +2746,95 @@
   },
   "aot/mocks-over-failing-module-1.test.ts": {
     "default": 35500,
-    "asan": 48600
+    "asan": 24300
   },
   "aot/mocks-over-failing-module-10.test.ts": {
     "default": 33000,
-    "asan": 74100
+    "asan": 31700
   },
   "aot/mocks-over-failing-module-11.test.ts": {
     "default": 31100,
-    "asan": 86600
+    "asan": 29300
   },
   "aot/mocks-over-failing-module-12.test.ts": {
     "default": 33900,
-    "asan": 52500
+    "asan": 20100
   },
   "aot/mocks-over-failing-module-2.test.ts": {
     "default": 32900,
-    "asan": 98600
+    "asan": 32500
   },
   "aot/mocks-over-failing-module-3.test.ts": {
     "default": 32800,
-    "asan": 102100
+    "asan": 38200
   },
   "aot/mocks-over-failing-module-4.test.ts": {
     "default": 47300,
-    "asan": 49300
+    "asan": 28000
   },
   "aot/mocks-over-failing-module-5.test.ts": {
     "default": 45500,
-    "asan": 103900
+    "asan": 20100
   },
   "aot/mocks-over-failing-module-6.test.ts": {
     "default": 27500,
-    "asan": 69500
+    "asan": 37000
   },
   "aot/mocks-over-failing-module-7.test.ts": {
     "default": 28600,
-    "asan": 73400
+    "asan": 30600
   },
   "aot/mocks-over-failing-module-8.test.ts": {
     "default": 29700,
-    "asan": 75300
+    "asan": 26400
   },
   "aot/mocks-over-failing-module-9.test.ts": {
     "default": 40300,
-    "asan": 77800
+    "asan": 23500
   },
   "aot/module-identity-1.test.ts": {
     "default": 30900,
-    "asan": 143300
+    "asan": 80500
   },
   "aot/module-identity-10.test.ts": {
     "default": 30900,
-    "asan": 152300
+    "asan": 55100
   },
   "aot/module-identity-11.test.ts": {
     "default": 32000,
-    "asan": 138000
+    "asan": 65100
   },
   "aot/module-identity-12.test.ts": {
     "default": 30100,
-    "asan": 85600
+    "asan": 65500
   },
   "aot/module-identity-13.test.ts": {
     "default": 32300,
-    "asan": 123000
+    "asan": 55700
   },
   "aot/module-identity-14.test.ts": {
     "default": 38200,
-    "asan": 198600
+    "asan": 50900
   },
   "aot/module-identity-15.test.ts": {
     "default": 32700,
-    "asan": 92600
+    "asan": 54200
   },
   "aot/module-identity-16.test.ts": {
     "default": 47000,
-    "asan": 146600
+    "asan": 66600
   },
   "aot/module-identity-2.test.ts": {
     "default": 28500,
-    "asan": 98900
+    "asan": 63800
   },
   "aot/module-identity-3.test.ts": {
     "default": 31200,
-    "asan": 180900
+    "asan": 68200
   },
   "aot/module-identity-4.test.ts": {
     "default": 31400,
-    "asan": 102600
+    "asan": 60400
   },
   "aot/module-identity-5.test.ts": {
     "default": 30800,
@@ -2810,35 +2842,35 @@
   },
   "aot/module-identity-6.test.ts": {
     "default": 41500,
-    "asan": 109900
+    "asan": 59700
   },
   "aot/module-identity-7.test.ts": {
     "default": 31100,
-    "asan": 84500
+    "asan": 67000
   },
   "aot/module-identity-8.test.ts": {
     "default": 31200,
-    "asan": 157100
+    "asan": 77700
   },
   "aot/module-identity-9.test.ts": {
     "default": 30600,
-    "asan": 139600
+    "asan": 68900
   },
   "aot/module-identity-held-1.test.ts": {
     "default": 18200,
-    "asan": 78900
+    "asan": 35000
   },
   "aot/module-identity-held-2.test.ts": {
     "default": 18900,
-    "asan": 104200
+    "asan": 45700
   },
   "aot/module-identity-held-3.test.ts": {
     "default": 18600,
-    "asan": 64000
+    "asan": 39200
   },
   "aot/module-identity-held-4.test.ts": {
     "default": 14300,
-    "asan": 62100
+    "asan": 25600
   },
   "aot/modules-above-an-evicted-file-are-checked-once.test.ts": {
     "default": 3400,
@@ -2846,7 +2878,7 @@
   },
   "aot/modules-run-in-the-order-of-plain-bun.test.ts": {
     "default": 22600,
-    "asan": 41700
+    "asan": 17800
   },
   "aot/more-places-want-a-wide-record-than-the-room-holds.test.ts": {
     "default": 940,
@@ -2878,7 +2910,7 @@
   },
   "aot/natives-find-what-tests-replace.test.ts": {
     "default": 22000,
-    "asan": 26200
+    "asan": 14400
   },
   "aot/new-target-written-with-an-escape-stops-the-build.test.ts": {
     "default": 420,
@@ -2886,7 +2918,7 @@
   },
   "aot/node-http-calls-what-another-file-laid-over-a-method-of-a-request.test.ts": {
     "default": 60000,
-    "asan": 120500
+    "asan": 58600
   },
   "aot/objects-of-an-earlier-test-file-find-what-that-file-has-replaced.test.ts": {
     "default": 2200,
@@ -2910,7 +2942,7 @@
   },
   "aot/options-that-are-no-literal-keep-what-they-name.test.ts": {
     "default": 34700,
-    "asan": 108000
+    "asan": 33000
   },
   "aot/originals-ask-load-plugins.test.ts": {
     "default": 5500,
@@ -2926,7 +2958,7 @@
   },
   "aot/originals-of-mocks-run-compiled.test.ts": {
     "default": 10600,
-    "asan": 25100
+    "asan": 14100
   },
   "aot/originals-outlive-later-runs.test.ts": {
     "default": 5600,
@@ -2938,7 +2970,7 @@
   },
   "aot/package-worker-file.test.ts": {
     "default": 4300,
-    "asan": 22900
+    "asan": 12400
   },
   "aot/packages-of-code-from-disk.test.ts": {
     "default": 2100,
@@ -3017,7 +3049,7 @@
   },
   "aot/plain-json-ring.test.ts": {
     "default": 4500,
-    "asan": 51200
+    "asan": 15700
   },
   "aot/plain-write-to-defined-field.test.ts": {
     "default": 2800,
@@ -3029,7 +3061,7 @@
   },
   "aot/plugins-are-asked-where-plain-bun-asks.test.ts": {
     "default": 60000,
-    "asan": 100400
+    "asan": 71600
   },
   "aot/plugins-by-name.test.ts": {
     "default": 5600,
@@ -3037,7 +3069,7 @@
   },
   "aot/preload-back.test.ts": {
     "default": 7600,
-    "asan": 20000
+    "asan": 8600
   },
   "aot/preload-imports.test.ts": {
     "default": 2900,
@@ -3045,7 +3077,7 @@
   },
   "aot/product-package-builtins.test.ts": {
     "default": 8900,
-    "asan": 31300
+    "asan": 10900
   },
   "aot/prototype-lookups-keep-flow-monotone.test.ts": {
     "default": 2800,
@@ -3093,11 +3125,11 @@
   },
   "aot/records-expected-beside-a-promise-are-asked-for-the-sight-of-the-file-too.test.ts": {
     "default": 60000,
-    "asan": 336400
+    "asan": 133600
   },
   "aot/records-written-in-the-files-that-a-file-imports-are-expected-there.test.ts": {
     "default": 28600,
-    "asan": 199300
+    "asan": 79700
   },
   "aot/reflect-set-prototype-of-throws-in-a-test-run-where-a-built-in-refuses.test.ts": {
     "default": 1500,
@@ -3105,7 +3137,7 @@
   },
   "aot/refusal-note.test.ts": {
     "default": 23800,
-    "asan": 41800
+    "asan": 24700
   },
   "aot/refused-spies-and-mocks.test.ts": {
     "default": 3000,
@@ -3121,7 +3153,7 @@
   },
   "aot/replaced-constructor-prototypes.test.ts": {
     "default": 10900,
-    "asan": 26200
+    "asan": 11800
   },
   "aot/reports-of-a-failure-behind-requires-that-gave-up.test.ts": {
     "default": 2400,
@@ -3133,7 +3165,7 @@
   },
   "aot/require-in-vm.test.ts": {
     "default": 7600,
-    "asan": 36300
+    "asan": 12500
   },
   "aot/rerun-import-back.test.ts": {
     "default": 1000,
@@ -3149,7 +3181,31 @@
   },
   "aot/result-freshness-check.test.ts": {
     "default": 5300,
-    "asan": 49800
+    "asan": 7800
+  },
+  "aot/a-declaration-file-in-a-run-that-may-mock-any-module.test.ts": {
+    "default": 1100,
+    "asan": 4400
+  },
+  "aot/a-name-that-a-declaration-file-does-not-export.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/array-moves-across-realms.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/low-pages.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/collection-keys-across-realms.test.ts": {
+    "default": 600,
+    "asan": 2400
+  },
+  "aot/a-declaration-file-that-a-test-mocks.test.ts": {
+    "default": 900,
+    "asan": 3600
   },
   "aot/rope-reads-without-memory-throw.test.ts": {
     "default": 360,
@@ -3161,7 +3217,7 @@
   },
   "aot/run-parallel-time-limit-message.test.ts": {
     "default": 37400,
-    "asan": 67100
+    "asan": 49400
   },
   "aot/runner-globals.test.ts": {
     "default": 900,
@@ -3185,43 +3241,43 @@
   },
   "aot/runner-suites.test.ts": {
     "default": 49500,
-    "asan": 96400
+    "asan": 40400
   },
   "aot/runner-suites/bun-test-1.test.ts": {
     "default": 34000,
-    "asan": 120200
+    "asan": 64900
   },
   "aot/runner-suites/bun-test-2.test.ts": {
     "default": 25300,
-    "asan": 81500
+    "asan": 53700
   },
   "aot/runner-suites/bun-test-3.test.ts": {
     "default": 35400,
-    "asan": 215900
+    "asan": 142800
   },
   "aot/runner-suites/bundler-10.test.ts": {
     "default": 55000,
-    "asan": 153400
+    "asan": 88800
   },
   "aot/runner-suites/bundler-11.test.ts": {
     "default": 2100,
-    "asan": 22100
+    "asan": 8700
   },
   "aot/runner-suites/bundler-8.test.ts": {
     "default": 29000,
-    "asan": 183500
+    "asan": 131800
   },
   "aot/runner-suites/coverage.test.ts": {
     "default": 13800,
-    "asan": 120000
+    "asan": 75100
   },
   "aot/runner-suites/expect.test.ts": {
     "default": 19400,
-    "asan": 45500
+    "asan": 20200
   },
   "aot/runner-suites/isolation.test.ts": {
     "default": 89800,
-    "asan": 292100
+    "asan": 148400
   },
   "aot/runner-suites/mock-module-1.test.ts": {
     "default": 14800,
@@ -3229,47 +3285,47 @@
   },
   "aot/runner-suites/mock-module-2.test.ts": {
     "default": 22400,
-    "asan": 69100
+    "asan": 46300
   },
   "aot/runner-suites/mock-module-3.test.ts": {
     "default": 26100,
-    "asan": 100200
+    "asan": 43300
   },
   "aot/runner-suites/mock-module-4.test.ts": {
     "default": 25700,
-    "asan": 56500
+    "asan": 27000
   },
   "aot/runner-suites/mock-module-5.test.ts": {
     "default": 21800,
-    "asan": 120600
+    "asan": 42400
   },
   "aot/runner-suites/mock-module-6.test.ts": {
     "default": 22200,
-    "asan": 68500
+    "asan": 45400
   },
   "aot/runner-suites/mock-module-runs-1.test.ts": {
     "default": 15000,
-    "asan": 46200
+    "asan": 24900
   },
   "aot/runner-suites/mock-module-runs-2.test.ts": {
     "default": 28100,
-    "asan": 112400
+    "asan": 37900
   },
   "aot/runner-suites/mock-module-runs-3.test.ts": {
     "default": 23500,
-    "asan": 73700
+    "asan": 87100
   },
   "aot/runner-suites/mock-module-runs-4.test.ts": {
     "default": 22200,
-    "asan": 53400
+    "asan": 41500
   },
   "aot/runner-suites/mock-module-runs-5.test.ts": {
     "default": 26700,
-    "asan": 119800
+    "asan": 34500
   },
   "aot/runner-suites/mock-module-runs-6.test.ts": {
     "default": 23500,
-    "asan": 122100
+    "asan": 59300
   },
   "aot/runner-suites/others.test.ts": {
     "default": 2300,
@@ -3277,55 +3333,55 @@
   },
   "aot/runner-suites/plugins-1.test.ts": {
     "default": 11600,
-    "asan": 55600
+    "asan": 25900
   },
   "aot/runner-suites/plugins-2.test.ts": {
     "default": 17200,
-    "asan": 92600
+    "asan": 37200
   },
   "aot/runner-suites/plugins-3.test.ts": {
     "default": 18300,
-    "asan": 36100
+    "asan": 12600
   },
   "aot/runner-suites/plugins-4.test.ts": {
     "default": 17600,
-    "asan": 43400
+    "asan": 25000
   },
   "aot/runner-suites/programs-1.test.ts": {
     "default": 41900,
-    "asan": 119600
+    "asan": 71500
   },
   "aot/runner-suites/programs-2.test.ts": {
     "default": 89500,
-    "asan": 168300
+    "asan": 101800
   },
   "aot/runner-suites/programs-3.test.ts": {
     "default": 7400,
-    "asan": 36900
+    "asan": 23300
   },
   "aot/runner-suites/programs-4.test.ts": {
     "default": 42000,
-    "asan": 104100
+    "asan": 89600
   },
   "aot/runner-suites/programs-of-the-fake-timers.test.ts": {
     "default": 39500,
-    "asan": 147100
+    "asan": 71600
   },
   "aot/runner-suites/programs-of-the-matchers.test.ts": {
     "default": 28100,
-    "asan": 92200
+    "asan": 37100
   },
   "aot/runner-suites/vi-utils.test.ts": {
     "default": 35000,
-    "asan": 175000
+    "asan": 102700
   },
   "aot/runner-suites/vitest-flavor-1.test.ts": {
     "default": 31700,
-    "asan": 85200
+    "asan": 56200
   },
   "aot/runner-suites/vitest-flavor-2.test.ts": {
     "default": 44400,
-    "asan": 153100
+    "asan": 54600
   },
   "aot/runs-at-once-1.test.ts": {
     "default": 4300,
@@ -3353,23 +3409,23 @@
   },
   "aot/shards-are-dealt-by-what-the-test-files-reach.test.ts": {
     "default": 6700,
-    "asan": 27600
+    "asan": 10800
   },
   "aot/sites-that-can-never-be-filled-take-no-room-from-the-others.test.ts": {
     "default": 16100,
-    "asan": 90600
+    "asan": 36200
   },
   "aot/sites-that-run-once-take-no-room-from-the-others.test.ts": {
     "default": 15300,
-    "asan": 82000
+    "asan": 62500
   },
   "aot/small-generated-functions-answer-as-plain-bun.test.ts": {
     "default": 10700,
-    "asan": 72000
+    "asan": 22600
   },
   "aot/sources-removed-by-child-processes.test.ts": {
     "default": 4600,
-    "asan": 28900
+    "asan": 16100
   },
   "aot/spies-in-joined-text.test.ts": {
     "default": 3300,
@@ -3413,7 +3469,7 @@
   },
   "aot/stored-strings-of-an-executable.test.ts": {
     "default": 9900,
-    "asan": 43300
+    "asan": 27400
   },
   "aot/strict-functions.test.ts": {
     "default": 2700,
@@ -3453,7 +3509,7 @@
   },
   "aot/tail-calls-with-lists-in-test-runs.test.ts": {
     "default": 2600,
-    "asan": 51500
+    "asan": 3300
   },
   "aot/test-extend.test.ts": {
     "default": 600,
@@ -3489,11 +3545,11 @@
   },
   "aot/test-runs-in-folders-1.test.ts": {
     "default": 160300,
-    "asan": 194300
+    "asan": 128400
   },
   "aot/test-runs-in-folders-10.test.ts": {
     "default": 114900,
-    "asan": 329000
+    "asan": 139800
   },
   "aot/test-runs-in-folders-11.test.ts": {
     "default": 154800,
@@ -3501,11 +3557,11 @@
   },
   "aot/test-runs-in-folders-12.test.ts": {
     "default": 128400,
-    "asan": 420400
+    "asan": 120700
   },
   "aot/test-runs-in-folders-13.test.ts": {
     "default": 138900,
-    "asan": 282900
+    "asan": 192100
   },
   "aot/test-runs-in-folders-14.test.ts": {
     "default": 221900,
@@ -3513,11 +3569,11 @@
   },
   "aot/test-runs-in-folders-15.test.ts": {
     "default": 183400,
-    "asan": 404500
+    "asan": 210400
   },
   "aot/test-runs-in-folders-16.test.ts": {
     "default": 236000,
-    "asan": 296200
+    "asan": 237800
   },
   "aot/test-runs-in-folders-17.test.ts": {
     "default": 122600,
@@ -3525,63 +3581,63 @@
   },
   "aot/test-runs-in-folders-18.test.ts": {
     "default": 136100,
-    "asan": 264500
+    "asan": 165300
   },
   "aot/test-runs-in-folders-19.test.ts": {
     "default": 162800,
-    "asan": 449100
+    "asan": 186800
   },
   "aot/test-runs-in-folders-2.test.ts": {
     "default": 200000,
-    "asan": 431300
+    "asan": 214400
   },
   "aot/test-runs-in-folders-20.test.ts": {
     "default": 156100,
-    "asan": 421800
+    "asan": 236600
   },
   "aot/test-runs-in-folders-21.test.ts": {
     "default": 161000,
-    "asan": 281100
+    "asan": 144200
   },
   "aot/test-runs-in-folders-22.test.ts": {
     "default": 142000,
-    "asan": 264800
+    "asan": 241600
   },
   "aot/test-runs-in-folders-23.test.ts": {
     "default": 153100,
-    "asan": 240000
+    "asan": 164300
   },
   "aot/test-runs-in-folders-24.test.ts": {
     "default": 163400,
-    "asan": 413800
+    "asan": 144900
   },
   "aot/test-runs-in-folders-3.test.ts": {
     "default": 209700,
-    "asan": 357200
+    "asan": 130400
   },
   "aot/test-runs-in-folders-4.test.ts": {
     "default": 162100,
-    "asan": 391800
+    "asan": 193900
   },
   "aot/test-runs-in-folders-5.test.ts": {
     "default": 121300,
-    "asan": 203700
+    "asan": 123900
   },
   "aot/test-runs-in-folders-6.test.ts": {
     "default": 124900,
-    "asan": 328300
+    "asan": 199600
   },
   "aot/test-runs-in-folders-7.test.ts": {
     "default": 145900,
-    "asan": 282800
+    "asan": 163600
   },
   "aot/test-runs-in-folders-8.test.ts": {
     "default": 150900,
-    "asan": 321200
+    "asan": 219000
   },
   "aot/test-runs-in-folders-9.test.ts": {
     "default": 115100,
-    "asan": 269400
+    "asan": 193300
   },
   "aot/test-setup-import.test.ts": {
     "default": 600,
@@ -3625,7 +3681,7 @@
   },
   "aot/the-build-points-at-a-deletion-from-require-cache-only-where-the-key-may-name-a-file-of-the-program.test.ts": {
     "default": 13000,
-    "asan": 51600
+    "asan": 17800
   },
   "aot/the-cells-that-never-die-are-kept-over-many-pages.test.ts": {
     "default": 540,
@@ -3645,7 +3701,7 @@
   },
   "aot/the-end-of-a-test-run-names-every-file-that-did-not-run-again-behind-a-mock.test.ts": {
     "default": 13500,
-    "asan": 35100
+    "asan": 16900
   },
   "aot/the-error-for-a-workers-file-that-is-not-in-the-executable-names-the-cure.test.ts": {
     "default": 1800,
@@ -3689,7 +3745,7 @@
   },
   "aot/the-frames-of-a-stack-trace-are-not-held-to-plain-bun.test.ts": {
     "default": 4600,
-    "asan": 39300
+    "asan": 22100
   },
   "aot/the-functions-of-a-written-object-are-asked-once-whether-they-can-see-it.test.ts": {
     "default": 830,
@@ -3713,7 +3769,7 @@
   },
   "aot/the-library-compiled-from-the-texts-that-bun-run-evaluates.test.ts": {
     "default": 8100,
-    "asan": 19900
+    "asan": 7800
   },
   "aot/the-library-is-written-in-forms-that-the-schema-names.test.ts": {
     "default": 3600,
@@ -3721,18 +3777,18 @@
   },
   "aot/the-listener-for-the-size-of-a-terminal.test.ts": {
     "default": 13000,
-    "asan": 21900,
+    "asan": 11700,
     "musl": 13400,
     "windows": 130,
     "windows-aarch64": 80
   },
   "aot/the-memory-of-the-machine-does-not-choose-the-patterns-of-an-image.test.ts": {
     "default": 6100,
-    "asan": 36900
+    "asan": 21300
   },
   "aot/the-module-object-of-a-file-that-turns-to-the-host-takes-its-exports-along.test.ts": {
     "default": 5200,
-    "asan": 28500
+    "asan": 7100
   },
   "aot/the-names-behind-layers-of-files-that-take-a-name-back-are-gathered-in-one-walk.test.ts": {
     "default": 4600,
@@ -3744,11 +3800,11 @@
   },
   "aot/the-original-of-a-partial-mock-runs-compiled.test.ts": {
     "default": 7500,
-    "asan": 25300
+    "asan": 9600
   },
   "aot/the-plain-stores-into-a-written-object-are-gathered-in-time-that-grows-with-their-number.test.ts": {
     "default": 10200,
-    "asan": 143600
+    "asan": 21900
   },
   "aot/the-reason-of-a-signal-brings-no-class-that-nobody-made.test.ts": {
     "default": 510,
@@ -3768,11 +3824,11 @@
   },
   "aot/the-short-dispatcher-of-node-http-hears-what-is-laid-on-the-server-object.test.ts": {
     "default": 7100,
-    "asan": 32300
+    "asan": 9500
   },
   "aot/the-short-roads-of-node-http-stand-under-a-tracing-patch.test.ts": {
     "default": 44800,
-    "asan": 136700
+    "asan": 100100
   },
   "aot/the-size-of-a-map-or-a-set-read-closed.test.ts": {
     "default": 800,
@@ -3788,7 +3844,7 @@
   },
   "aot/the-source-of-a-file-imported-with-options-is-held-only-where-a-type-may-ask-for-it.test.ts": {
     "default": 7300,
-    "asan": 24800
+    "asan": 5600
   },
   "aot/the-stage-log-says-what-each-step-of-binding-took.test.ts": {
     "default": 800,
@@ -3832,11 +3888,11 @@
   },
   "aot/the-variables-that-a-turn-of-a-loop-stores-first-are-found-in-time-that-grows-with-their-number.test.ts": {
     "default": 10200,
-    "asan": 48900
+    "asan": 24000
   },
   "aot/the-warnings-of-a-rejection-come-where-nothing-names-promise.test.ts": {
     "default": 27900,
-    "asan": 173900
+    "asan": 32400
   },
   "aot/the-word-unlikely-is-read-in-the-modules-of-bun-alone.test.ts": {
     "default": 620,
@@ -3852,7 +3908,7 @@
   },
   "aot/throw-below-many-evaluations.test.ts": {
     "default": 21200,
-    "asan": 87300
+    "asan": 15500
   },
   "aot/tool-loads-a-plugin.test.ts": {
     "default": 1200,
@@ -3860,7 +3916,7 @@
   },
   "aot/trim-keeps-a-native-module-whose-name-is-written-out.test.ts": {
     "default": 27100,
-    "asan": 38800
+    "asan": 25700
   },
   "aot/trim-keeps-the-test-runner-only-when-named.test.ts": {
     "default": 26700,
@@ -3880,23 +3936,23 @@
   },
   "aot/turns-of-three-statements-1.test.ts": {
     "default": 11500,
-    "asan": 26800
+    "asan": 12700
   },
   "aot/turns-of-three-statements-2.test.ts": {
     "default": 18800,
-    "asan": 50500
+    "asan": 14300
   },
   "aot/turns-of-three-statements-3.test.ts": {
     "default": 18900,
-    "asan": 80400
+    "asan": 13700
   },
   "aot/turns-of-three-statements-4.test.ts": {
     "default": 18300,
-    "asan": 89000
+    "asan": 14700
   },
   "aot/turns-of-three-statements-by-name.test.ts": {
     "default": 7000,
-    "asan": 534000
+    "asan": 6900
   },
   "aot/two-calls-left-in-flight-where-the-mock-is-taken-away-share-one-run-of-the-file.test.ts": {
     "default": 870,
@@ -3940,7 +3996,7 @@
   },
   "aot/unread-library-import.test.ts": {
     "default": 2400,
-    "asan": 15800
+    "asan": 4300
   },
   "aot/unsorted-function-source-entries.test.ts": {
     "default": 840,
@@ -3956,7 +4012,7 @@
   },
   "aot/verifier-rejects-hole-as-nan.test.ts": {
     "default": 3400,
-    "asan": 24400
+    "asan": 11200
   },
   "aot/vitest-globals.test.ts": {
     "default": 3800,
@@ -3964,7 +4020,7 @@
   },
   "aot/vitest-libs-1.test.ts": {
     "default": 8600,
-    "asan": 18500
+    "asan": 8400
   },
   "aot/vitest-mock.test.ts": {
     "default": 700,
@@ -3980,7 +4036,7 @@
   },
   "aot/wasm-nested-build.test.ts": {
     "default": 5000,
-    "asan": 25100
+    "asan": 9100
   },
   "aot/wasm-same-bytes.test.ts": {
     "default": 300,
@@ -3988,7 +4044,7 @@
   },
   "aot/what-a-constant-of-the-build-rules-out-is-not-in-the-executable.test.ts": {
     "default": 7700,
-    "asan": 92300
+    "asan": 8300
   },
   "aot/what-a-data-file-holds-and-what-a-script-declares-is-checked-as-tsc-checks-it.test.ts": {
     "default": 840,
@@ -4000,7 +4056,7 @@
   },
   "aot/what-a-file-served-by-a-run-time-plugin-imports-has-run.test.ts": {
     "default": 3700,
-    "asan": 16000
+    "asan": 5400
   },
   "aot/what-a-folder-on-disk-does-not-hold-is-not-looked-for-in-the-executable.test.ts": {
     "default": 1200,
@@ -4012,7 +4068,7 @@
   },
   "aot/what-a-loop-asks-of-a-variable-in-front-of-its-turns-decides-which-copy-runs.test.ts": {
     "default": 5200,
-    "asan": 408000
+    "asan": 19400
   },
   "aot/what-a-package-left-out-of-an-executable-reaches-of-the-program.test.ts": {
     "default": 8600,
@@ -4024,7 +4080,7 @@
   },
   "aot/what-a-promise-of-the-host-settles-with-is-asked-before-a-typed-place-takes-it.test.ts": {
     "default": 2100,
-    "asan": 19000
+    "asan": 6900
   },
   "aot/what-a-suspended-generator-let-go-of-is-collected.test.ts": {
     "default": 940,
@@ -4044,15 +4100,15 @@
   },
   "aot/what-bun-ffi-deletes-is-gone-for-compiled-code-too-where-code-from-disk-loads-it.test.ts": {
     "default": 3300,
-    "asan": 15800
+    "asan": 4900
   },
   "aot/what-is-bound-as-this-of-a-function-that-never-looks-at-it-goes-nowhere.test.ts": {
     "default": 15900,
-    "asan": 47700
+    "asan": 14900
   },
   "aot/what-is-compiled-only-because-a-worker-may-start-it-stops-no-build.test.ts": {
     "default": 8300,
-    "asan": 25400
+    "asan": 12600
   },
   "aot/what-is-declared-of-a-test-run.test.ts": {
     "default": 800,
@@ -4064,7 +4120,7 @@
   },
   "aot/what-is-laid-on-a-prototype-is-honored-where-a-server-is-not-listened-to.test.ts": {
     "default": 5500,
-    "asan": 98000
+    "asan": 18200
   },
   "aot/what-native-code-keeps-describes-or-reads-of-an-operand-has-a-row-that-says-so.test.ts": {
     "default": 200,
@@ -4092,7 +4148,7 @@
   },
   "aot/what-rests-on-a-brought-declaration-stops-no-build.test.ts": {
     "default": 15200,
-    "asan": 87300
+    "asan": 48700
   },
   "aot/what-the-build-makes-for-the-folder-of-a-database-shows-nowhere.test.ts": {
     "default": 1400,
@@ -4112,7 +4168,7 @@
   },
   "aot/what-the-program-asks-for-inside-a-request-to-the-host-the-program-asks-for.test.ts": {
     "default": 51500,
-    "asan": 108100
+    "asan": 39900
   },
   "aot/what-this-lane-can.test.ts": {
     "default": 7100,
@@ -4124,7 +4180,7 @@
   },
   "aot/where-nothing-speaks-for-the-product-a-file-is-the-tests.test.ts": {
     "default": 21500,
-    "asan": 62700
+    "asan": 36400
   },
   "aot/whether-a-module-has-run-costs-the-same-beside-a-larger-cycle-that-awaits.test.ts": {
     "default": 1300,
@@ -4148,7 +4204,7 @@
   },
   "aot/worker-behind-dead-code.test.ts": {
     "default": 11100,
-    "asan": 16500
+    "asan": 3400
   },
   "aot/worker-module-by-parameter.test.ts": {
     "default": 1800,
@@ -4202,7 +4258,7 @@
   },
   "aot/a-file-that-is-no-program-fails-where-it-is-loaded.test.ts": {
     "default": 5800,
-    "asan": 18100,
+    "asan": 6100,
     "musl": 10500,
     "windows": 5800,
     "windows-aarch64": 5600
@@ -4251,7 +4307,7 @@
   },
   "aot/a-module-that-has-run-keeps-no-record.test.ts": {
     "default": 5500,
-    "asan": 42200,
+    "asan": 17200,
     "musl": 5400,
     "windows": 7800,
     "windows-aarch64": 8500
@@ -4370,7 +4426,7 @@
   },
   "aot/aot-flag-runs-from-source.test.ts": {
     "default": 21900,
-    "asan": 72100,
+    "asan": 34300,
     "musl": 13900,
     "windows": 13400,
     "windows-aarch64": 16400
@@ -4416,35 +4472,35 @@
   },
   "aot/backend-packages/dd-trace.test.ts": {
     "default": 76300,
-    "asan": 53400,
+    "asan": 39500,
     "musl": 91000,
     "windows": 46500,
     "windows-aarch64": 53500
   },
   "aot/backend-packages/fastify-plugins.test.ts": {
     "default": 20400,
-    "asan": 21000,
+    "asan": 9800,
     "musl": 45200,
     "windows": 18000,
     "windows-aarch64": 28000
   },
   "aot/backend-packages/newrelic.test.ts": {
     "default": 67600,
-    "asan": 61100,
+    "asan": 31900,
     "musl": 114400,
     "windows": 47500,
     "windows-aarch64": 58400
   },
   "aot/backend-packages/opentelemetry.test.ts": {
     "default": 45200,
-    "asan": 36600,
+    "asan": 13300,
     "musl": 47000,
     "windows": 21300,
     "windows-aarch64": 32500
   },
   "aot/backend-packages/programs.test.ts": {
     "default": 47300,
-    "asan": 27600,
+    "asan": 17300,
     "musl": 73100,
     "windows": 62000,
     "windows-aarch64": 58600
@@ -4458,7 +4514,7 @@
   },
   "aot/backend-packages/small-tools.test.ts": {
     "default": 26700,
-    "asan": 28600,
+    "asan": 12300,
     "musl": 36700,
     "windows": 15600,
     "windows-aarch64": 24600
@@ -4472,7 +4528,7 @@
   },
   "aot/backend/backend-with-a-database.test.ts": {
     "default": 8600,
-    "asan": 30900,
+    "asan": 20100,
     "musl": 4300,
     "windows": 100,
     "windows-aarch64": 600
@@ -4486,7 +4542,7 @@
   },
   "aot/blocks-freed-between-live-ones-leave-a-bounded-number-of-mappings.test.ts": {
     "default": 2300,
-    "asan": 40400,
+    "asan": 11700,
     "musl": 5700,
     "windows": 600,
     "windows-aarch64": 300
@@ -4542,7 +4598,7 @@
   },
   "aot/build-plugins-aliases-and-odd-names.test.ts": {
     "default": 6900,
-    "asan": 38300,
+    "asan": 17800,
     "musl": 9100,
     "windows": 7700,
     "windows-aarch64": 5500
@@ -4563,7 +4619,7 @@
   },
   "aot/build-plugins-assets.test.ts": {
     "default": 7900,
-    "asan": 27100,
+    "asan": 7000,
     "musl": 4100,
     "windows": 4600,
     "windows-aarch64": 3800
@@ -4724,7 +4780,7 @@
   },
   "aot/builtins/native-contract.test.ts": {
     "default": 20600,
-    "asan": 216700,
+    "asan": 133200,
     "musl": 36200,
     "windows": 36200,
     "windows-aarch64": 49800
@@ -4815,7 +4871,7 @@
   },
   "aot/checker-queries-diagnostics.test.ts": {
     "default": 4600,
-    "asan": 33400,
+    "asan": 12500,
     "musl": 9100,
     "windows": 2400,
     "windows-aarch64": 3000
@@ -4843,7 +4899,7 @@
   },
   "aot/checker-queries-types.test.ts": {
     "default": 4800,
-    "asan": 31800,
+    "asan": 19500,
     "musl": 13300,
     "windows": 4200,
     "windows-aarch64": 3900
@@ -4871,7 +4927,7 @@
   },
   "aot/cli/compile-command.test.ts": {
     "default": 8200,
-    "asan": 66100,
+    "asan": 36400,
     "musl": 3200,
     "windows": 8300,
     "windows-aarch64": 6900
@@ -4913,7 +4969,7 @@
   },
   "aot/cli/obfuscate.test.ts": {
     "default": 2200,
-    "asan": 31400,
+    "asan": 5400,
     "musl": 1000,
     "windows": 4200,
     "windows-aarch64": 3400
@@ -4934,14 +4990,14 @@
   },
   "aot/cli/written-names-with-an-external-source-map.test.ts": {
     "default": 4600,
-    "asan": 92600,
+    "asan": 24700,
     "musl": 1500,
     "windows": 2900,
     "windows-aarch64": 2800
   },
   "aot/code-from-disk.test.ts": {
     "default": 4800,
-    "asan": 92300,
+    "asan": 40500,
     "musl": 8400,
     "windows": 24300,
     "windows-aarch64": 22300
@@ -4955,7 +5011,7 @@
   },
   "aot/code-the-compiler-never-saw.test.ts": {
     "default": 66500,
-    "asan": 350400,
+    "asan": 74500,
     "musl": 28200,
     "windows": 21000,
     "windows-aarch64": 18200
@@ -4990,7 +5046,7 @@
   },
   "aot/compiled-code-mapping.test.ts": {
     "default": 9000,
-    "asan": 65800,
+    "asan": 53700,
     "musl": 68700,
     "windows": 100,
     "windows-aarch64": 100
@@ -5071,21 +5127,21 @@
   },
   "aot/embedded-assets-by-flag.test.ts": {
     "default": 34000,
-    "asan": 144400,
+    "asan": 61300,
     "musl": 37600,
     "windows": 28300,
     "windows-aarch64": 25100
   },
   "aot/embedded-assets-of-packages.test.ts": {
     "default": 35400,
-    "asan": 109300,
+    "asan": 49300,
     "musl": 33000,
     "windows": 32200,
     "windows-aarch64": 28300
   },
   "aot/embedded-assets.test.ts": {
     "default": 32000,
-    "asan": 94900,
+    "asan": 61300,
     "musl": 34400,
     "windows": 35700,
     "windows-aarch64": 29800
@@ -5099,7 +5155,7 @@
   },
   "aot/engine/ir-1.test.ts": {
     "default": 23700,
-    "asan": 97200,
+    "asan": 72000,
     "musl": 28700,
     "windows": 39700,
     "windows-aarch64": 24800
@@ -5113,7 +5169,7 @@
   },
   "aot/engine/ir-3.test.ts": {
     "default": 24400,
-    "asan": 106600,
+    "asan": 49600,
     "musl": 27200,
     "windows": 29800,
     "windows-aarch64": 26500
@@ -5127,28 +5183,28 @@
   },
   "aot/engine/ir-5.test.ts": {
     "default": 20400,
-    "asan": 51700,
+    "asan": 33400,
     "musl": 71200,
     "windows": 34700,
     "windows-aarch64": 25900
   },
   "aot/engine/ir-6.test.ts": {
     "default": 21100,
-    "asan": 62100,
+    "asan": 25900,
     "musl": 41000,
     "windows": 34100,
     "windows-aarch64": 20800
   },
   "aot/engine/native-1.test.ts": {
     "default": 44200,
-    "asan": 156400,
+    "asan": 95900,
     "musl": 40300,
     "windows": 38500,
     "windows-aarch64": 54800
   },
   "aot/engine/native-2.test.ts": {
     "default": 7200,
-    "asan": 69000,
+    "asan": 14300,
     "musl": 10200,
     "windows": 16600,
     "windows-aarch64": 25600
@@ -5162,14 +5218,14 @@
   },
   "aot/engine/native-4.test.ts": {
     "default": 9000,
-    "asan": 120000,
+    "asan": 32900,
     "musl": 12800,
     "windows": 21400,
     "windows-aarch64": 6300
   },
   "aot/engine/native-5.test.ts": {
     "default": 10400,
-    "asan": 153800,
+    "asan": 92500,
     "musl": 14200,
     "windows": 10600,
     "windows-aarch64": 6000
@@ -5281,7 +5337,7 @@
   },
   "aot/fastify-validators-written-to-files.test.ts": {
     "default": 7800,
-    "asan": 23200,
+    "asan": 8600,
     "musl": 25400,
     "windows": 12300,
     "windows-aarch64": 11800
@@ -5344,7 +5400,7 @@
   },
   "aot/frameworks/next.test.ts": {
     "default": 72000,
-    "asan": 264100,
+    "asan": 51900,
     "musl": 128600,
     "windows": 100,
     "windows-aarch64": 81500
@@ -5372,7 +5428,7 @@
   },
   "aot/fuzzer-judging.test.ts": {
     "default": 44400,
-    "asan": 262800,
+    "asan": 61300,
     "musl": 31300,
     "windows": 27700,
     "windows-aarch64": 27600
@@ -5435,7 +5491,7 @@
   },
   "aot/heap-limit-worker-console.test.ts": {
     "default": 2300,
-    "asan": 16600,
+    "asan": 5000,
     "musl": 1600,
     "windows": 2800,
     "windows-aarch64": 2300
@@ -5456,7 +5512,7 @@
   },
   "aot/in-place-executables.test.ts": {
     "default": 12100,
-    "asan": 43600,
+    "asan": 23200,
     "musl": 10900,
     "windows": 16100,
     "windows-aarch64": 24900
@@ -5505,14 +5561,14 @@
   },
   "aot/libraries-known-not-to-work.test.ts": {
     "default": 9500,
-    "asan": 27500,
+    "asan": 17100,
     "musl": 13800,
     "windows": 17800,
     "windows-aarch64": 11200
   },
   "aot/library-from-npm.test.ts": {
     "default": 9300,
-    "asan": 35500,
+    "asan": 12900,
     "musl": 6200,
     "windows": 16900,
     "windows-aarch64": 13300
@@ -5533,7 +5589,7 @@
   },
   "aot/literal-types-in-executables.test.ts": {
     "default": 1700,
-    "asan": 30300,
+    "asan": 7200,
     "musl": 1600,
     "windows": 5400,
     "windows-aarch64": 3200
@@ -5610,7 +5666,7 @@
   },
   "aot/loader-access-in-unreachable-code.test.ts": {
     "default": 9600,
-    "asan": 33500,
+    "asan": 6000,
     "musl": 6800,
     "windows": 6500,
     "windows-aarch64": 5600
@@ -5785,7 +5841,7 @@
   },
   "aot/memory-deny-write-execute-is-inherited.test.ts": {
     "default": 7600,
-    "asan": 24800,
+    "asan": 10700,
     "musl": 11800,
     "windows": 100,
     "windows-aarch64": 100
@@ -5820,7 +5876,7 @@
   },
   "aot/missing-bun-types.test.ts": {
     "default": 16100,
-    "asan": 55800,
+    "asan": 20600,
     "musl": 9100,
     "windows": 13800,
     "windows-aarch64": 11800
@@ -5862,14 +5918,14 @@
   },
   "aot/names-that-only-types-spell-in-executables.test.ts": {
     "default": 2400,
-    "asan": 54900,
+    "asan": 5900,
     "musl": 5000,
     "windows": 3900,
     "windows-aarch64": 3300
   },
   "aot/nans-of-every-pattern-of-bits-in-fields.test.ts": {
     "default": 2900,
-    "asan": 22000,
+    "asan": 4200,
     "musl": 11900,
     "windows": 6800,
     "windows-aarch64": 5200
@@ -5883,7 +5939,7 @@
   },
   "aot/native-addons.test.ts": {
     "default": 7100,
-    "asan": 14200,
+    "asan": 4100,
     "musl": 2600,
     "windows": 8300,
     "windows-aarch64": 18600
@@ -5904,7 +5960,7 @@
   },
   "aot/no-leak-records-at-exit.test.ts": {
     "default": 100,
-    "asan": 42700,
+    "asan": 19800,
     "musl": 100,
     "windows": 100,
     "windows-aarch64": 100
@@ -6009,7 +6065,7 @@
   },
   "aot/plain-bun-is-unchanged.test.ts": {
     "default": 6000,
-    "asan": 23500,
+    "asan": 3300,
     "musl": 200,
     "windows": 100,
     "windows-aarch64": 200
@@ -6023,7 +6079,7 @@
   },
   "aot/plugin-answer-timing.test.ts": {
     "default": 10000,
-    "asan": 87800,
+    "asan": 5000,
     "musl": 7400,
     "windows": 10600,
     "windows-aarch64": 8400
@@ -6058,7 +6114,7 @@
   },
   "aot/react-compiler.test.ts": {
     "default": 41200,
-    "asan": 316800,
+    "asan": 38000,
     "musl": 4400,
     "windows": 6200,
     "windows-aarch64": 5300
@@ -6148,9 +6204,9 @@
     "windows-aarch64": 900
   },
   "aot/repeated-builds.test.ts": {
-    "default": 10000,
+    "default": 30000,
     "asan": 36500,
-    "musl": 5600,
+    "musl": 14000,
     "windows": 5500,
     "windows-aarch64": 3700
   },
@@ -6268,7 +6324,7 @@
   },
   "aot/run-aot-same-messages-every-iteration.test.ts": {
     "default": 5700,
-    "asan": 162700,
+    "asan": 42100,
     "musl": 4600,
     "windows": 2300,
     "windows-aarch64": 2900
@@ -6282,7 +6338,7 @@
   },
   "aot/run-aot.test.ts": {
     "default": 8000,
-    "asan": 76300,
+    "asan": 52600,
     "musl": 8900,
     "windows": 10000,
     "windows-aarch64": 7900
@@ -6366,35 +6422,35 @@
   },
   "aot/servers/budgets-of-hono.test.ts": {
     "default": 3100,
-    "asan": 49200,
+    "asan": 38800,
     "musl": 100,
     "windows": 100,
     "windows-aarch64": 100
   },
   "aot/servers/bun.test.ts": {
     "default": 4400,
-    "asan": 44500,
+    "asan": 21400,
     "musl": 5900,
     "windows": 6200,
     "windows-aarch64": 14900
   },
   "aot/servers/express.test.ts": {
     "default": 8400,
-    "asan": 79300,
+    "asan": 26800,
     "musl": 38600,
     "windows": 14200,
     "windows-aarch64": 19600
   },
   "aot/servers/fastify.test.ts": {
     "default": 11500,
-    "asan": 130300,
+    "asan": 59500,
     "musl": 42200,
     "windows": 21100,
     "windows-aarch64": 27900
   },
   "aot/servers/node.test.ts": {
     "default": 3800,
-    "asan": 27400,
+    "asan": 15500,
     "musl": 19700,
     "windows": 9900,
     "windows-aarch64": 16300
@@ -6471,7 +6527,7 @@
   },
   "aot/symbols-of-compiled-functions.test.ts": {
     "default": 600,
-    "asan": 23100,
+    "asan": 8600,
     "musl": 1000,
     "windows": 100,
     "windows-aarch64": 200
@@ -6772,7 +6828,7 @@
   },
   "aot/typed-packages.test.ts": {
     "default": 3700,
-    "asan": 30700,
+    "asan": 16100,
     "musl": 4800,
     "windows": 6000,
     "windows-aarch64": 5900
@@ -6828,14 +6884,14 @@
   },
   "aot/without-executable-memory.test.ts": {
     "default": 3100,
-    "asan": 49200,
+    "asan": 8600,
     "musl": 4900,
     "windows": 7300,
     "windows-aarch64": 7600
   },
   "aot/work-that-data-causes.test.ts": {
     "default": 9100,
-    "asan": 51400,
+    "asan": 11100,
     "musl": 12500,
     "windows": 3900,
     "windows-aarch64": 3300
@@ -6849,7 +6905,7 @@
   },
   "aot/workers-from-embedded-files.test.ts": {
     "default": 14800,
-    "asan": 69100,
+    "asan": 17500,
     "musl": 14600,
     "windows": 17800,
     "windows-aarch64": 14800
@@ -6891,7 +6947,7 @@
   },
   "bake/dev/bundle.test.ts": {
     "default": 19400,
-    "asan": 33400,
+    "asan": 21900,
     "musl": 26500,
     "windows": 24400,
     "windows-aarch64": 36400
@@ -7052,7 +7108,7 @@
   },
   "bundler/bun-build-api.test.ts": {
     "default": 12200,
-    "asan": 46300,
+    "asan": 20700,
     "musl": 11900,
     "windows": 15400,
     "windows-aarch64": 15800
@@ -7073,7 +7129,7 @@
   },
   "bundler/bun-build-compile.test.ts": {
     "default": 64400,
-    "asan": 158200,
+    "asan": 118300,
     "musl": 39500,
     "windows": 47100,
     "windows-aarch64": 44600
@@ -7150,7 +7206,7 @@
   },
   "bundler/bundler_compile.test.ts": {
     "default": 8400,
-    "asan": 31500,
+    "asan": 20200,
     "musl": 8700,
     "windows": 31600,
     "windows-aarch64": 31000
@@ -7164,28 +7220,28 @@
   },
   "bundler/bundler_compile_autoload.test.ts": {
     "default": 6700,
-    "asan": 24400,
+    "asan": 13700,
     "musl": 6000,
     "windows": 21600,
     "windows-aarch64": 16000
   },
   "bundler/bundler_compile_embedded.test.ts": {
     "default": 13000,
-    "asan": 31700,
+    "asan": 17600,
     "musl": 10600,
     "windows": 29800,
     "windows-aarch64": 23900
   },
   "bundler/bundler_compile_imports.test.ts": {
     "default": 8200,
-    "asan": 31500,
+    "asan": 18500,
     "musl": 12600,
     "windows": 24300,
     "windows-aarch64": 19500
   },
   "bundler/bundler_compile_splitting.test.ts": {
     "default": 13300,
-    "asan": 55200,
+    "asan": 28100,
     "musl": 11500,
     "windows": 31900,
     "windows-aarch64": 26100
@@ -7213,14 +7269,14 @@
   },
   "bundler/bundler_dynamic_import_dce.test.ts": {
     "default": 3200,
-    "asan": 57100,
+    "asan": 29800,
     "musl": 4000,
     "windows": 9100,
     "windows-aarch64": 15700
   },
   "bundler/bundler_edgecase.test.ts": {
     "default": 6200,
-    "asan": 33700,
+    "asan": 15700,
     "musl": 31400,
     "windows": 16800,
     "windows-aarch64": 31200
@@ -7339,7 +7395,7 @@
   },
   "bundler/bundler_splitting.test.ts": {
     "default": 8600,
-    "asan": 36400,
+    "asan": 20500,
     "musl": 18800,
     "windows": 14900,
     "windows-aarch64": 24800
@@ -7612,14 +7668,14 @@
   },
   "bundler/esbuild/default.test.ts": {
     "default": 1400,
-    "asan": 18500,
+    "asan": 8200,
     "musl": 1600,
     "windows": 3800,
     "windows-aarch64": 5600
   },
   "bundler/esbuild/extra.test.ts": {
     "default": 1300,
-    "asan": 25400,
+    "asan": 13100,
     "musl": 1600,
     "windows": 4000,
     "windows-aarch64": 6300
@@ -7785,7 +7841,7 @@
   },
   "bundler/transpiler/es-decorators.test.ts": {
     "default": 800,
-    "asan": 19500,
+    "asan": 6600,
     "musl": 800,
     "windows": 2000,
     "windows-aarch64": 2700
@@ -7862,7 +7918,7 @@
   },
   "bundler/transpiler/react-compiler.test.ts": {
     "default": 1800,
-    "asan": 39200,
+    "asan": 17200,
     "musl": 5500,
     "windows": 44500,
     "windows-aarch64": 47700
@@ -7974,7 +8030,7 @@
   },
   "cli/aot-builtin-modules-of-a-small-program.test.ts": {
     "default": 7800,
-    "asan": 39800,
+    "asan": 21900,
     "musl": 8900,
     "windows": 11800,
     "windows-aarch64": 14500
@@ -7988,14 +8044,14 @@
   },
   "cli/aot-compile-executable-path.test.ts": {
     "default": 2100,
-    "asan": 16300,
+    "asan": 4300,
     "musl": 2000,
     "windows": 1100,
     "windows-aarch64": 1700
   },
   "cli/aot-docs.test.ts": {
     "default": 3700,
-    "asan": 21800,
+    "asan": 8400,
     "musl": 3500,
     "windows": 100,
     "windows-aarch64": 100
@@ -8016,7 +8072,7 @@
   },
   "cli/aot-refused-changes-in-the-test-summary.test.ts": {
     "default": 2300,
-    "asan": 21200,
+    "asan": 6300,
     "musl": 4000,
     "windows": 2600,
     "windows-aarch64": 4200
@@ -8044,7 +8100,7 @@
   },
   "cli/check/check.test.ts": {
     "default": 31400,
-    "asan": 61000,
+    "asan": 29600,
     "musl": 36500,
     "windows": 55700,
     "windows-aarch64": 51600
@@ -8058,7 +8114,7 @@
   },
   "cli/compile/compile-library-ecosystem.test.ts": {
     "default": 16300,
-    "asan": 56600,
+    "asan": 40500,
     "musl": 18100,
     "windows": 17900,
     "windows-aarch64": 16400
@@ -8072,7 +8128,7 @@
   },
   "cli/compile/compile-library.test.ts": {
     "default": 3400,
-    "asan": 27500,
+    "asan": 13200,
     "musl": 5000,
     "windows": 4300,
     "windows-aarch64": 6400
@@ -8086,7 +8142,7 @@
   },
   "cli/crash-if-interpreter-is-used.test.ts": {
     "default": 10700,
-    "asan": 111600,
+    "asan": 29900,
     "musl": 14300,
     "windows": 200,
     "windows-aarch64": 800
@@ -8114,7 +8170,7 @@
   },
   "cli/format/format.test.ts": {
     "default": 22800,
-    "asan": 90600,
+    "asan": 38100,
     "musl": 21800,
     "windows": 37000,
     "windows-aarch64": 37200
@@ -8142,7 +8198,7 @@
   },
   "cli/format/tailwind/tailwind.test.ts": {
     "default": 1000,
-    "asan": 26600,
+    "asan": 14900,
     "musl": 1200,
     "windows": 1900,
     "windows-aarch64": 2700
@@ -8275,14 +8331,14 @@
   },
   "cli/install/bun-add.test.ts": {
     "default": 1800,
-    "asan": 29400,
+    "asan": 14400,
     "musl": 2500,
     "windows": 10800,
     "windows-aarch64": 22000
   },
   "cli/install/bun-audit.test.ts": {
     "default": 1800,
-    "asan": 24800,
+    "asan": 12700,
     "musl": 1800,
     "windows": 4900,
     "windows-aarch64": 8800
@@ -8331,7 +8387,7 @@
   },
   "cli/install/bun-install-lifecycle-scripts.test.ts": {
     "default": 5000,
-    "asan": 29400,
+    "asan": 15900,
     "musl": 14500,
     "windows": 22200,
     "windows-aarch64": 32600
@@ -8373,7 +8429,7 @@
   },
   "cli/install/bun-install-registry.test.ts": {
     "default": 3500,
-    "asan": 36600,
+    "asan": 17100,
     "musl": 33800,
     "windows": 19100,
     "windows-aarch64": 25000
@@ -8415,7 +8471,7 @@
   },
   "cli/install/bun-install.test.ts": {
     "default": 4500,
-    "asan": 36600,
+    "asan": 16300,
     "musl": 4900,
     "windows": 14600,
     "windows-aarch64": 28200
@@ -8429,7 +8485,7 @@
   },
   "cli/install/bun-lock.test.ts": {
     "default": 2800,
-    "asan": 45700,
+    "asan": 20800,
     "musl": 3100,
     "windows": 9300,
     "windows-aarch64": 26800
@@ -8450,14 +8506,14 @@
   },
   "cli/install/bun-patch.test.ts": {
     "default": 2500,
-    "asan": 23400,
+    "asan": 11800,
     "musl": 2300,
     "windows": 8600,
     "windows-aarch64": 16900
   },
   "cli/install/bun-pm-diff.test.ts": {
     "default": 4000,
-    "asan": 21100,
+    "asan": 10800,
     "musl": 3400,
     "windows": 5100,
     "windows-aarch64": 6000
@@ -8604,7 +8660,7 @@
   },
   "cli/install/bun-update-transitive.test.ts": {
     "default": 2200,
-    "asan": 32100,
+    "asan": 15400,
     "musl": 4200,
     "windows": 7200,
     "windows-aarch64": 15400
@@ -8632,14 +8688,14 @@
   },
   "cli/install/bun-workspaces.test.ts": {
     "default": 2000,
-    "asan": 27000,
+    "asan": 12900,
     "musl": 8200,
     "windows": 7400,
     "windows-aarch64": 12300
   },
   "cli/install/bunx.test.ts": {
     "default": 4300,
-    "asan": 20100,
+    "asan": 9700,
     "musl": 5100,
     "windows": 8600,
     "windows-aarch64": 14600
@@ -8709,7 +8765,7 @@
   },
   "cli/install/isolated-install.test.ts": {
     "default": 1800,
-    "asan": 20600,
+    "asan": 9600,
     "musl": 4600,
     "windows": 9100,
     "windows-aarch64": 16300
@@ -8807,7 +8863,7 @@
   },
   "cli/install/nested-overrides.test.ts": {
     "default": 1400,
-    "asan": 19500,
+    "asan": 9400,
     "musl": 4600,
     "windows": 5100,
     "windows-aarch64": 10400
@@ -8877,7 +8933,7 @@
   },
   "cli/lint/config-files.test.ts": {
     "default": 7400,
-    "asan": 78400,
+    "asan": 45500,
     "musl": 9000,
     "windows": 20700,
     "windows-aarch64": 28100
@@ -8898,7 +8954,7 @@
   },
   "cli/lint/js-plugins.test.ts": {
     "default": 6200,
-    "asan": 68300,
+    "asan": 37500,
     "musl": 6800,
     "windows": 9800,
     "windows-aarch64": 10400
@@ -9066,7 +9122,7 @@
   },
   "cli/run/require-cache.test.ts": {
     "default": 12200,
-    "asan": 41600,
+    "asan": 17500,
     "musl": 18100,
     "windows": 15100,
     "windows-aarch64": 26000
@@ -9080,7 +9136,7 @@
   },
   "cli/run/run-aot.test.ts": {
     "default": 17300,
-    "asan": 112000,
+    "asan": 43100,
     "musl": 15500,
     "windows": 29000,
     "windows-aarch64": 17700
@@ -9094,7 +9150,7 @@
   },
   "cli/run/run-autoinstall.test.ts": {
     "default": 8900,
-    "asan": 31300,
+    "asan": 20600,
     "musl": 8900,
     "windows": 10500,
     "windows-aarch64": 12000
@@ -9234,7 +9290,7 @@
   },
   "cli/test/bun-test.test.ts": {
     "default": 7500,
-    "asan": 24900,
+    "asan": 14300,
     "musl": 7700,
     "windows": 9500,
     "windows-aarch64": 10300
@@ -9556,7 +9612,7 @@
   },
   "integration/vite-build/vite-build.test.ts": {
     "default": 9400,
-    "asan": 27300,
+    "asan": 16700,
     "musl": 64800,
     "windows": 27700,
     "windows-aarch64": 52600
@@ -9864,7 +9920,7 @@
   },
   "js/bun/cron/in-process-cron.test.ts": {
     "default": 40600,
-    "asan": 110200,
+    "asan": 93100,
     "musl": 10500,
     "windows": 22000,
     "windows-aarch64": 35200
@@ -10095,7 +10151,7 @@
   },
   "js/bun/ffi/ffi.test.js": {
     "default": 6400,
-    "asan": 71400,
+    "asan": 33800,
     "musl": 8900,
     "windows": 15200,
     "windows-aarch64": 22300
@@ -10144,7 +10200,7 @@
   },
   "js/bun/glob/scan.test.ts": {
     "default": 6500,
-    "asan": 48400,
+    "asan": 16200,
     "musl": 6000,
     "windows": 18500,
     "windows-aarch64": 20000
@@ -10298,7 +10354,7 @@
   },
   "js/bun/http/bun-serve-static-stress-access-body.test.ts": {
     "default": 38300,
-    "asan": 26300,
+    "asan": 12100,
     "musl": 41100,
     "windows": 1200,
     "windows-aarch64": 900
@@ -10501,7 +10557,7 @@
   },
   "js/bun/http/serve-body-leak.test.ts": {
     "default": 43100,
-    "asan": 47800,
+    "asan": 22200,
     "musl": 49400,
     "windows": 51200,
     "windows-aarch64": 118100
@@ -10550,7 +10606,7 @@
   },
   "js/bun/http/serve-http2-lifecycle.test.ts": {
     "default": 10000,
-    "asan": 16000
+    "asan": 59400
   },
   "js/bun/http/serve-http2-protocol.test.ts": {
     "default": 1000,
@@ -10617,7 +10673,7 @@
   },
   "js/bun/http/serve-response-stream-sink-leak.test.ts": {
     "default": 3200,
-    "asan": 18500,
+    "asan": 7900,
     "musl": 3100,
     "windows": 6400,
     "windows-aarch64": 9000
@@ -11688,7 +11744,7 @@
   },
   "js/bun/shell/leak.test.ts": {
     "default": 7900,
-    "asan": 22000,
+    "asan": 10900,
     "musl": 12300,
     "windows": 14000,
     "windows-aarch64": 15600
@@ -12108,7 +12164,7 @@
   },
   "js/bun/spawn/spawn.test.ts": {
     "default": 16300,
-    "asan": 121400,
+    "asan": 58900,
     "musl": 17700,
     "windows": 41800,
     "windows-aarch64": 42900
@@ -12367,7 +12423,7 @@
   },
   "js/bun/test/expect.test.js": {
     "default": 2900,
-    "asan": 22800,
+    "asan": 8200,
     "musl": 2800,
     "windows": 3000,
     "windows-aarch64": 18500
@@ -12549,7 +12605,7 @@
   },
   "js/bun/test/mock-fn.test.js": {
     "default": 10200,
-    "asan": 33100,
+    "asan": 13800,
     "musl": 8600,
     "windows": 14100,
     "windows-aarch64": 16200
@@ -13263,7 +13319,7 @@
   },
   "js/bun/test/snapshot-tests/snapshots/snapshot.test.ts": {
     "default": 3600,
-    "asan": 32100,
+    "asan": 13900,
     "musl": 4000,
     "windows": 7700,
     "windows-aarch64": 10300
@@ -13669,7 +13725,7 @@
   },
   "js/bun/util/highway-strings.test.ts": {
     "default": 500,
-    "asan": 20200,
+    "asan": 2500,
     "musl": 400,
     "windows": 600,
     "windows-aarch64": 400
@@ -13865,7 +13921,7 @@
   },
   "js/bun/util/zstd.test.ts": {
     "default": 5300,
-    "asan": 30400,
+    "asan": 8200,
     "musl": 5200,
     "windows": 6700,
     "windows-aarch64": 3300
@@ -14320,7 +14376,7 @@
   },
   "js/node/buffer-jit.test.ts": {
     "default": 800,
-    "asan": 20700,
+    "asan": 3800,
     "musl": 1000,
     "windows": 900,
     "windows-aarch64": 900
@@ -14348,7 +14404,7 @@
   },
   "js/node/buffer.test.js": {
     "default": 5600,
-    "asan": 25000,
+    "asan": 12000,
     "musl": 6900,
     "windows": 8100,
     "windows-aarch64": 15800
@@ -14803,7 +14859,7 @@
   },
   "js/node/fs/fs.test.ts": {
     "default": 9400,
-    "asan": 41800,
+    "asan": 20800,
     "musl": 9100,
     "windows": 42600,
     "windows-aarch64": 33800
@@ -15132,7 +15188,7 @@
   },
   "js/node/http2/node-http2.test.js": {
     "default": 8100,
-    "asan": 27100,
+    "asan": 12800,
     "musl": 9300,
     "windows": 11600,
     "windows-aarch64": 16500
@@ -15272,7 +15328,7 @@
   },
   "js/node/net/node-net.test.ts": {
     "default": 7000,
-    "asan": 31700,
+    "asan": 15300,
     "musl": 7100,
     "windows": 5700,
     "windows-aarch64": 5900
@@ -42539,7 +42595,7 @@
   },
   "js/node/worker_threads/worker_threads.test.ts": {
     "default": 4800,
-    "asan": 20900,
+    "asan": 10700,
     "musl": 5200,
     "windows": 6600,
     "windows-aarch64": 6800
@@ -44184,7 +44240,7 @@
   },
   "js/web/fetch/blob-oom.test.ts": {
     "default": 100,
-    "asan": 17100,
+    "asan": 6200,
     "musl": 30300,
     "windows": 22400,
     "windows-aarch64": 14200
@@ -44233,7 +44289,7 @@
   },
   "js/web/fetch/body-stream.test.ts": {
     "default": 24500,
-    "asan": 77200,
+    "asan": 38400,
     "musl": 26800,
     "windows": 31900,
     "windows-aarch64": 55000
@@ -44415,7 +44471,7 @@
   },
   "js/web/fetch/fetch-leak.test.ts": {
     "default": 53200,
-    "asan": 73200,
+    "asan": 58300,
     "musl": 53400,
     "windows": 54800,
     "windows-aarch64": 76000
@@ -44520,7 +44576,7 @@
   },
   "js/web/fetch/fetch.test.ts": {
     "default": 38200,
-    "asan": 50700,
+    "asan": 38600,
     "musl": 38200,
     "windows": 42200,
     "windows-aarch64": 42200
@@ -44702,7 +44758,7 @@
   },
   "js/web/request/request-method-getter.test.ts": {
     "default": 500,
-    "asan": 17700,
+    "asan": 4300,
     "musl": 600,
     "windows": 900,
     "windows-aarch64": 600
@@ -44779,7 +44835,7 @@
   },
   "js/web/streams/streams.test.js": {
     "default": 3600,
-    "asan": 17900,
+    "asan": 7200,
     "musl": 2800,
     "windows": 4600,
     "windows-aarch64": 5100
@@ -44877,7 +44933,7 @@
   },
   "js/web/timers/setTimeout.test.js": {
     "default": 5800,
-    "asan": 34000,
+    "asan": 21800,
     "musl": 8800,
     "windows": 8000,
     "windows-aarch64": 8700
@@ -45290,7 +45346,7 @@
   },
   "napi/napi.test.ts": {
     "default": 15800,
-    "asan": 30000,
+    "asan": 17500,
     "musl": 21600,
     "windows": 34700,
     "windows-aarch64": 18700
@@ -47523,7 +47579,7 @@
   },
   "regression/issue/26387.test.ts": {
     "default": 2600,
-    "asan": 15200,
+    "asan": 4500,
     "musl": 1800,
     "windows": 4700,
     "windows-aarch64": 6000
@@ -48664,7 +48720,7 @@
   },
   "v8/v8.test.ts": {
     "default": 19100,
-    "asan": 31000,
+    "asan": 17800,
     "musl": 100,
     "windows": 42000,
     "windows-aarch64": 98700
@@ -48690,7 +48746,7 @@
   },
   "aot/builtins/differential.test.ts": {
     "default": 95000,
-    "asan": 77900,
+    "asan": 19700,
     "musl": 2100
   },
   "aot/the-build-under-test-is-the-one-its-step-names.test.ts": {
@@ -48714,7 +48770,7 @@
   },
   "bundler/bundler_compile_prelinked.test.ts": {
     "default": 37300,
-    "asan": 118200,
+    "asan": 66400,
     "musl": 15400,
     "windows": 54300,
     "windows-aarch64": 37200
@@ -48927,7 +48983,7 @@
   },
   "cli/check/conformance/1.test.ts": {
     "default": 46500,
-    "asan": 31900,
+    "asan": 17000,
     "musl": 52500,
     "windows": 46800,
     "windows-aarch64": 37600
@@ -49060,14 +49116,14 @@
   },
   "cli/compile/compile-library-aot-condition.test.ts": {
     "default": 4200,
-    "asan": 44200,
+    "asan": 15600,
     "musl": 4600,
     "windows": 7700,
     "windows-aarch64": 6100
   },
   "cli/compile/compile.test.ts": {
     "default": 43100,
-    "asan": 161900,
+    "asan": 122700,
     "musl": 29100,
     "windows": 42400,
     "windows-aarch64": 51900
@@ -49298,7 +49354,7 @@
   },
   "cli/install/frozen-lockfile-workspace-names.test.ts": {
     "default": 1300,
-    "asan": 20200,
+    "asan": 10200,
     "musl": 1600,
     "windows": 4800,
     "windows-aarch64": 7200
@@ -49326,7 +49382,7 @@
   },
   "cli/lint/bunfig.test.ts": {
     "default": 3200,
-    "asan": 65100,
+    "asan": 32700,
     "musl": 4600,
     "windows": 7400,
     "windows-aarch64": 11400
@@ -49389,7 +49445,7 @@
   },
   "cli/lint/js-parsers.test.ts": {
     "default": 2700,
-    "asan": 26800,
+    "asan": 14000,
     "musl": 3000,
     "windows": 5200,
     "windows-aarch64": 6000
@@ -49403,7 +49459,7 @@
   },
   "cli/lint/lint.test.ts": {
     "default": 13200,
-    "asan": 97600,
+    "asan": 51000,
     "musl": 27800,
     "windows": 28900,
     "windows-aarch64": 39800
@@ -49627,7 +49683,7 @@
   },
   "internal/builtins-manifest.test.ts": {
     "default": 8200,
-    "asan": 22200,
+    "asan": 10000,
     "musl": 8600,
     "windows": 7800,
     "windows-aarch64": 10700
@@ -49662,7 +49718,7 @@
   },
   "internal/builtins-table/direct-functions-belong-to-their-features.test.ts": {
     "default": 7100,
-    "asan": 73600,
+    "asan": 49800,
     "musl": 16200,
     "windows": 9200,
     "windows-aarch64": 12400
@@ -49900,28 +49956,28 @@
   },
   "internal/trim/link-elf.test.ts": {
     "default": 49100,
-    "asan": 250800,
+    "asan": 83200,
     "musl": 69500,
     "windows": 100,
     "windows-aarch64": 100
   },
   "internal/trim/link-macho-layout.test.ts": {
     "default": 6100,
-    "asan": 59200,
+    "asan": 29300,
     "musl": 15300,
     "windows": 100,
     "windows-aarch64": 100
   },
   "internal/trim/link-macho-reach.test.ts": {
     "default": 6300,
-    "asan": 61100,
+    "asan": 26200,
     "musl": 18300,
     "windows": 100,
     "windows-aarch64": 100
   },
   "internal/trim/link-macho.test.ts": {
     "default": 28700,
-    "asan": 124100,
+    "asan": 62500,
     "musl": 56100,
     "windows": 100,
     "windows-aarch64": 100
@@ -50110,7 +50166,7 @@
   },
   "js/bun/jsonl/json-from-utf8-bytes.test.ts": {
     "default": 6600,
-    "asan": 52000,
+    "asan": 11500,
     "musl": 7000,
     "windows": 7000,
     "windows-aarch64": 7300
@@ -50145,7 +50201,7 @@
   },
   "js/bun/module-graph/module-graph-workers.test.ts": {
     "default": 16000,
-    "asan": 42400,
+    "asan": 21500,
     "musl": 19300,
     "windows": 88800,
     "windows-aarch64": 58100
@@ -50474,7 +50530,7 @@
   },
   "js/first_party/ws/ws-server-compat-send.test.ts": {
     "default": 2000,
-    "asan": 18300,
+    "asan": 6500,
     "musl": 2300,
     "windows": 1500,
     "windows-aarch64": 2300
@@ -50649,7 +50705,7 @@
   },
   "js/node/http/node-http-fast-path-regressions.test.ts": {
     "default": 500,
-    "asan": 18000,
+    "asan": 6500,
     "musl": 600,
     "windows": 700,
     "windows-aarch64": 800
@@ -50866,7 +50922,7 @@
   },
   "js/node/http/probes/node-http-probes.test.ts": {
     "default": 4600,
-    "asan": 35400,
+    "asan": 17400,
     "musl": 5600,
     "windows": 6300,
     "windows-aarch64": 7500
@@ -50915,7 +50971,7 @@
   },
   "js/node/path/string-forms.test.ts": {
     "default": 2200,
-    "asan": 27000,
+    "asan": 9800,
     "musl": 4400,
     "windows": 4900,
     "windows-aarch64": 4000
@@ -51503,7 +51559,7 @@
   },
   "aot/a-program-that-a-signal-ends-is-judged-at-once.test.ts": {
     "default": 5800,
-    "asan": 36800,
+    "asan": 14200,
     "musl": 5900,
     "windows": 100,
     "windows-aarch64": 100
@@ -51537,15 +51593,15 @@
   },
   "aot/fields-under-names-past-the-front-table.test.ts": {
     "default": 26600,
-    "asan": 127800
+    "asan": 79700
   },
   "aot/loops-inside-a-try-that-fill-the-memory.test.ts": {
     "default": 1700,
-    "asan": 61300
+    "asan": 26100
   },
   "aot/the-driver-of-generated-programs-judges-what-waits.test.ts": {
     "default": 30500,
-    "asan": 88600
+    "asan": 29200
   },
   "cli/watch/restart-after-crash.test.ts": {
     "default": 100,
@@ -51591,7 +51647,7 @@
   },
   "aot/a-compiled-test-run-calls-the-getters-of-library-modules.test.ts": {
     "default": 7800,
-    "asan": 27500
+    "asan": 8700
   },
   "aot/a-computed-import-in-a-project-with-tsconfig-paths-2.test.ts": {
     "default": 5500,
@@ -51659,7 +51715,7 @@
   },
   "aot/a-loader-that-is-read-off-an-object-loads-files-where-code-from-disk-is-allowed.test.ts": {
     "default": 9200,
-    "asan": 136600
+    "asan": 53800
   },
   "aot/a-map-made-from-pairs-that-the-program-writes.test.ts": {
     "default": 1300,
@@ -51675,11 +51731,11 @@
   },
   "aot/a-mock-of-a-built-in-module-that-import-alone-reaches-is-what-runs.test.ts": {
     "default": 16700,
-    "asan": 34600
+    "asan": 9000
   },
   "aot/a-mock-of-a-built-in-module-that-was-required-first-is-what-require-answers.test.ts": {
     "default": 8300,
-    "asan": 53100
+    "asan": 36000
   },
   "aot/a-mock-of-a-commonjs-file-waits-for-its-first-load.test.ts": {
     "default": 540,
@@ -51691,7 +51747,7 @@
   },
   "aot/a-mock-of-a-module-that-the-bundler-imports.test.ts": {
     "default": 3600,
-    "asan": 23600
+    "asan": 7900
   },
   "aot/a-mock-that-goes-somewhere-as-a-value-still-mocks.test.ts": {
     "default": 5300,
@@ -51731,11 +51787,11 @@
   },
   "aot/a-program-of-thousands-of-files-loads-any-of-them-by-name.test.ts": {
     "default": 3800,
-    "asan": 20500
+    "asan": 8900
   },
   "aot/a-proxy-is-described-and-defined-on-by-its-traps.test.ts": {
     "default": 19400,
-    "asan": 77400
+    "asan": 22700
   },
   "aot/a-row-of-thousands-of-classes-builds-and-runs.test.ts": {
     "default": 2000,
@@ -51759,7 +51815,7 @@
   },
   "aot/a-spy-that-no-file-names-still-spies.test.ts": {
     "default": 12700,
-    "asan": 58900
+    "asan": 17500
   },
   "aot/a-sqlite-file-exports-its-database-as-db-too.test.ts": {
     "default": 2400,
@@ -51823,7 +51879,7 @@
   },
   "aot/a-test-run-that-starts-workers-loads-its-files-once.test.ts": {
     "default": 31700,
-    "asan": 67200
+    "asan": 28900
   },
   "aot/a-test-run-with-a-proxy-above-a-prototype-keeps-the-elements-of-arrays.test.ts": {
     "default": 2200,
@@ -51922,11 +51978,11 @@
   },
   "aot/deep-tail-calls-between-a-test-file-and-what-it-imports.test.ts": {
     "default": 900,
-    "asan": 17900
+    "asan": 6300
   },
   "aot/each-load-of-a-commonjs-file-keeps-its-own-exports.test.ts": {
     "default": 2200,
-    "asan": 16200
+    "asan": 4600
   },
   "aot/engine/a-native-test-that-starts-many-processes-is-not-taken-for-hung.test.ts": {
     "default": 200,
@@ -51941,7 +51997,7 @@
   },
   "aot/external-package-whose-files-are-compiled-too.test.ts": {
     "default": 5700,
-    "asan": 26100
+    "asan": 11500
   },
   "aot/failures-printed-by-compiled-tests.test.ts": {
     "default": 700,
@@ -51953,7 +52009,7 @@
   },
   "aot/functions-that-call-one-another-in-a-long-ring-answer-as-in-plain-bun.test.ts": {
     "default": 16000,
-    "asan": 37600
+    "asan": 18200
   },
   "aot/hardened-libraries-loaded-late.test.ts": {
     "default": 200,
@@ -51976,7 +52032,7 @@
   },
   "aot/helpers-that-a-test-file-reaches-by-other-ways.test.ts": {
     "default": 8000,
-    "asan": 28000
+    "asan": 6600
   },
   "aot/import-attributes-of-files-outside-the-program.test.ts": {
     "default": 2400,
@@ -51992,11 +52048,11 @@
   },
   "aot/members-of-bun-named-through-code-that-the-build-cannot-see.test.ts": {
     "default": 24500,
-    "asan": 100900
+    "asan": 40000
   },
   "aot/mock-module-of-compiled-modules.test.ts": {
     "default": 17900,
-    "asan": 41100
+    "asan": 16200
   },
   "aot/mock-module-of-data-files.test.ts": {
     "default": 2000,
@@ -52008,7 +52064,7 @@
   },
   "aot/modules-in-a-test-run.test.ts": {
     "default": 19100,
-    "asan": 60400
+    "asan": 24700
   },
   "aot/names-made-at-run-time-out-of-dirname-find-the-files-of-the-executable.test.ts": {
     "default": 13400,
@@ -52020,7 +52076,7 @@
   },
   "aot/one-file-imported-under-two-types-beside-a-plugin-of-another-test-file.test.ts": {
     "default": 2600,
-    "asan": 16600
+    "asan": 5600
   },
   "aot/one-file-under-two-spellings-that-may-be-taken-out-of-require-cache.test.ts": {
     "default": 630,
@@ -52032,7 +52088,7 @@
   },
   "aot/process-env-opens-nothing.test.ts": {
     "default": 4000,
-    "asan": 18600,
+    "asan": 8100,
     "windows": 9000,
     "windows-aarch64": 8400
   },
@@ -52049,11 +52105,11 @@
   },
   "aot/require-cache-in-test-runs-3.test.ts": {
     "default": 10400,
-    "asan": 23700
+    "asan": 12000
   },
   "aot/require-cache-in-test-runs-4.test.ts": {
     "default": 7900,
-    "asan": 21800
+    "asan": 8200
   },
   "aot/require-cache-in-test-runs.test.ts": {
     "default": 7700,
@@ -52073,11 +52129,11 @@
   },
   "aot/servers/a-test-run-compiles-what-an-executable-compiles.test.ts": {
     "default": 14800,
-    "asan": 52000
+    "asan": 31600
   },
   "aot/spies-on-exports.test.ts": {
     "default": 10500,
-    "asan": 19700
+    "asan": 8300
   },
   "aot/spies-through-helpers.test.ts": {
     "default": 4400,
@@ -52113,7 +52169,7 @@
   },
   "aot/test-run-over-a-shared-program.test.ts": {
     "default": 5700,
-    "asan": 33300
+    "asan": 7600
   },
   "aot/test-run-query-gives-fresh-instance.test.ts": {
     "default": 23900,
@@ -52133,7 +52189,7 @@
   },
   "aot/tests-replace-members-of-built-ins.test.ts": {
     "default": 36800,
-    "asan": 46900
+    "asan": 29800
   },
   "aot/text-made-at-run-time-opens-no-export-where-files-are-loaded-by-name.test.ts": {
     "default": 1900,
@@ -52141,7 +52197,7 @@
   },
   "aot/the-default-time-limit-never-lowers-what-the-runner-gave.test.ts": {
     "default": 4900,
-    "asan": 125300
+    "asan": 7000
   },
   "aot/the-file-of-a-worker-goes-through-a-class-require-or-a-package.test.ts": {
     "default": 13200,
@@ -52169,7 +52225,7 @@
   },
   "aot/three-layers-agree.test.ts": {
     "default": 10100,
-    "asan": 180000
+    "asan": 42200
   },
   "aot/what-a-preload-stores-on-built-in-objects.test.ts": {
     "default": 1500,
@@ -52670,7 +52726,7 @@
   },
   "cli/test/test-environment.test.ts": {
     "default": 7400,
-    "asan": 23300,
+    "asan": 12000,
     "musl": 7400,
     "windows": 7300,
     "windows-aarch64": 9000
@@ -52705,14 +52761,14 @@
   },
   "internal/builtins-table/a-prebuilt-engine-with-another-position-for-a-built-in-is-refused.test.ts": {
     "default": 10100,
-    "asan": 79500,
+    "asan": 35200,
     "musl": 13400,
     "windows": 23600,
     "windows-aarch64": 29600
   },
   "internal/builtins-table/a-prebuilt-engine-with-this-table-is-accepted.test.ts": {
     "default": 10800,
-    "asan": 87000,
+    "asan": 32100,
     "musl": 8100,
     "windows": 7700,
     "windows-aarch64": 20900
@@ -52754,7 +52810,7 @@
   },
   "internal/builtins-table/the-table-that-a-prebuilt-engine-was-linked-with-is-not-compared.test.ts": {
     "default": 9400,
-    "asan": 86200,
+    "asan": 30300,
     "musl": 8800,
     "windows": 27100,
     "windows-aarch64": 31800
@@ -52789,7 +52845,7 @@
   },
   "js/bun/diff/diff.test.ts": {
     "default": 4500,
-    "asan": 22200,
+    "asan": 9400,
     "musl": 5700,
     "windows": 5000,
     "windows-aarch64": 5100

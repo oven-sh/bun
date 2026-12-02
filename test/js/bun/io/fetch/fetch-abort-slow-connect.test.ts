@@ -41,16 +41,10 @@ test.concurrent("fetch aborts immediately during EINPROGRESS connect", async () 
 });
 
 test.concurrent("pre-aborted signal prevents connection attempt", async () => {
-  const start = performance.now();
-  try {
-    // Nothing listens on port 1, so a connection attempt would fail with ECONNREFUSED instead.
-    await fetch("http://127.0.0.1:1/", {
-      signal: AbortSignal.abort(),
-    });
-    expect.unreachable("Fetch should have aborted");
-  } catch (e: any) {
-    const elapsed = performance.now() - start;
-    expect(e.name).toBe("AbortError");
-    expect(elapsed).toBeLessThan(10); // Should fail immediately
-  }
+  // Nothing listens on port 1, so a connection attempt would fail with ECONNREFUSED instead.
+  const promise = fetch("http://127.0.0.1:1/", {
+    signal: AbortSignal.abort(),
+  });
+  expect(Bun.peek.status(promise)).toBe("rejected");
+  expect(await promise.catch(e => e.name)).toBe("AbortError");
 });

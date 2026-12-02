@@ -430,7 +430,7 @@ pub(crate) struct GitCommitRequest {
 pub enum Subject {
     /// A URL, a file or a repository. What arrives becomes the package of the dependency.
     Dependency(DependencyID),
-    /// A package that the lockfile has, and one dependency that reaches it.
+    /// A package that the lockfile has. `reached_by` may resolve to another package, or to none.
     Package {
         id: PackageID,
         reached_by: DependencyID,
@@ -444,9 +444,11 @@ impl Subject {
         }
     }
 
-    /// What the dependency resolves to now. For a peer in the isolated linker, not always `id`.
     pub(crate) fn package(self, lockfile: &Lockfile) -> PackageID {
-        lockfile.buffers.resolutions[self.dependency() as usize]
+        match self {
+            Subject::Dependency(id) => lockfile.buffers.resolutions[id as usize],
+            Subject::Package { id, .. } => id,
+        }
     }
 
     pub(crate) fn stays_unpinned(self, manager: &PackageManager) -> bool {

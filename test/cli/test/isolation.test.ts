@@ -50,7 +50,8 @@ async function runTests(
   env: Record<string, string | undefined> = bunEnv,
 ) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", ...extraArgs, ...files],
+    // Some wait for a server in this process, which the other tests keep busy.
+    cmd: [bunExe(), "test", "--timeout=30000", ...extraArgs, ...files],
     env,
     cwd: dir,
     stderr: "pipe",
@@ -572,17 +573,13 @@ describe.concurrent("bun test --isolate", () => {
         });
       `,
       "b-check.test.ts": `
-        import { test, expect } from "bun:test";
+        import { test } from "bun:test";
         import fs from "node:fs";
 
         test("server saw the disconnect", async () => {
           const closeFile = process.env.CLOSE_FILE!;
-          for (let i = 0; i < 200; i++) {
-            if (fs.existsSync(closeFile)) break;
-            await Bun.sleep(10);
-          }
-          expect(fs.existsSync(closeFile)).toBe(true);
-        });
+          while (!fs.existsSync(closeFile)) await Bun.sleep(10);
+        }, 20_000);
       `,
     });
 

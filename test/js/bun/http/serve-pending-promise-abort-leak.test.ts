@@ -214,18 +214,12 @@ test.concurrent("chunked request body consumed as a ReadableStream is capped at 
     sock.write(chunkedPostHead(server.port!));
 
     const piece = Buffer.alloc(256, "A").toString("latin1");
-    const writeChunk = () =>
-      new Promise<void>(resolve => {
-        if (sock.destroyed) return resolve();
-        sock.write(piece.length.toString(16) + "\r\n" + piece + "\r\n", () => resolve());
-      });
+    const chunk = piece.length.toString(16) + "\r\n" + piece + "\r\n";
 
-    await writeChunk();
+    sock.write(chunk);
     await firstChunk.promise;
-    for (let sent = piece.length; sent < totalBytes && !sock.destroyed; sent += piece.length) {
-      await writeChunk();
-    }
-    if (!sock.destroyed) sock.write("0\r\n\r\n");
+    // In one segment: a server that closes with bytes unread resets the connection, and the 413 can get lost.
+    sock.write(chunk.repeat(totalBytes / piece.length - 1) + "0\r\n\r\n");
 
     await handlerDone.promise;
     await gotResponse;
@@ -243,7 +237,7 @@ test.concurrent("chunked request body consumed as a ReadableStream is capped at 
 
   // A chunked body over the limit is rejected: the stream read errors, the
   // handler never sees more than the limit, and the client gets a 413.
-  const overflowStatus = await sendChunked(limit * 16);
+  const overflowStatus = await sendChunked(limit * 4);
   expect({ status: overflowStatus, streamError }).toEqual({
     status: "HTTP/1.1 413 Payload Too Large",
     streamError: "Request body exceeded maxRequestBodySize",

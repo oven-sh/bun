@@ -526,9 +526,10 @@ function getTestAgent(platform: Platform): Agent {
   }
 
   if (profile === "asan") {
-    // Same rationale as the aarch64 asan branch above.
+    // Same rationale as the aarch64 asan branch above. test/aot keeps every vCPU
+    // busy: one of r8a is a core, one of r7i half a core.
     return getEc2Agent(platform, {
-      instanceType: "r7i.2xlarge",
+      instanceType: "r8a.2xlarge",
     });
   }
   return getEc2Agent(platform, {
@@ -918,9 +919,9 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
             ? 8
             : 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
-    // The beta lane runs the whole suite as one shard on one box, and an ASAN shard takes as long (~35 min).
+    // The beta lane runs the whole suite as one shard on one box (~35 min).
     // The runner ends a batch 5 minutes before the limit.
-    timeout_in_minutes: platform.tier === "beta" || profile === "asan" ? 60 : 45,
+    timeout_in_minutes: platform.tier === "beta" ? 60 : 45,
     env: {
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
       // Platform smoke check: runner.node.ts asserts the agent matches what

@@ -2129,14 +2129,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let outermost = self.active_mappers.serial_of_outermost();
         if self.instantiation_limit_hits != 0
-            && let Some(&(under, known)) = self.mapped_constraints_up_to_a_limit.get(&key)
-            && (under == 0 || under == outermost)
+            && let Some(&(under, known, tainted_under)) =
+                self.mapped_constraints_up_to_a_limit.get(&key)
+            && (under == 0 || under == outermost && tainted_under == self.serial_of_outermost())
         {
             // A cache hit records the same marks as recomputing it would.
             self.instantiation_limit_hits += 1;
             if under != 0 {
-                self.note_limit();
-                self.mark_tainted_from(0);
+                self.mark_tainted_by_limit();
             }
             return match (self.p.circular_mapped_constraints).get(&self.task, &key) {
                 Some(()) => TypeId::ERROR,
@@ -2154,7 +2154,8 @@ impl<'p, 's> Checker<'p, 's> {
             && (!is_tainted || outermost != 0)
         {
             let under = if is_tainted { outermost } else { 0 };
-            (self.mapped_constraints_up_to_a_limit).insert(key, (under, constraint));
+            let entry = (under, constraint, self.serial_of_outermost());
+            (self.mapped_constraints_up_to_a_limit).insert(key, entry);
         }
         // `!popTypeResolution()` in `getResolvedBaseConstraint`
         if (self.mapped_constraints_in_progress.pop()).is_some_and(|it| it.2) {

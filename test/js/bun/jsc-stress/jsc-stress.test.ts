@@ -128,12 +128,28 @@ const jsFixtures = [
   // Keyed access
   "get-by-val-megamorphic-string-base.js",
   "array-profile-hole-store-that-converts-indexing-type.js",
+  "put-by-val-nullish-base-before-to-property-key.js",
+  // Strings of one character
+  "string-from-char-code-non-latin1-single-character-cache.js",
+  "array-indexof-cow-atom-strings-non-latin1-single-character.js",
   // Bytecode
   "bytecode-basic-block-successors.js",
   "bytecode-basic-block-successors-many-blocks.js",
+  // Baseline
+  "baseline-reuse-result-register-across-bytecodes.js",
+  "baseline-reuse-result-register-scope-and-conversions.js",
+  // Generators: the locals that live across a suspension
+  "generator-save-restore-locals-many-locals.js",
+  "generator-save-restore-locals-mixed-types.js",
+  "generator-save-restore-locals-exceptions.js",
+  "generator-save-restore-locals-captured.js",
+  "generator-save-restore-locals-varying-live-sets.js",
+  "generator-save-restore-locals-tier-up.js",
+  "generator-save-restore-locals-tdz.js",
   // Allocation sinking / OSR / LICM
   "varargs-inlined-simple-exit.js",
   "loop-unrolling.js",
+  "loop-unrolling-tuple-node-aliasing.js",
   "licm-no-pre-header.js",
   // RegExp
   "regexp-greedy-group-in-tail-position.js",

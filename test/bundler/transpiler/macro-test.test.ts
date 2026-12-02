@@ -1,6 +1,6 @@
 import { escapeHTML } from "bun" with { type: "macro" };
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, forEachLine, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, forEachLine, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { existsSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import defaultMacro, {
@@ -1353,6 +1353,287 @@ describe.concurrent("the thread that runs macros", () => {
       "index.ts": `console.log("before");\nrequire("./calls.ts");\nconsole.log("after");`,
     });
     expect(result).toEqual(ok("before", "console.log", "process.stdout", "microtask", "after"));
+  });
+
+  describe("stops when the program has called no macro for a while", () => {
+    const env = { BUN_DEBUG_TEST_MACRO_IDLE_TIMEOUT_MS: "1" };
+    const farApart = `[m.next(), () => [${Buffer.alloc(200_000, "a,").toString()}], m.next()].at(-1)`;
+    const files = {
+      "m.ts": `
+        import { JSCallback } from "bun:ffi";
+        const channel = new BroadcastChannel("macro");
+        let lastCall;
+        process.on("exit", () => channel.postMessage(lastCall ? performance.now() - lastCall : "stopped"));
+        let count = 0;
+        export const next = () => ++count;
+        export const slow = async () => (await Bun.sleep(50), ++count);
+        export async function wait() {
+          channel.postMessage("waits");
+          await new Promise(resolve => (new BroadcastChannel("reloaded").onmessage = resolve));
+          return next();
+        }
+        export const env = () => [process.env.A, (process.env.B ??= process.env.A)].join();
+        export function open() {
+          setInterval(() => {}, 1);
+          Bun.serve({ port: 0, fetch() {} });
+        }
+        export function last() {
+          lastCall = performance.now();
+        }
+        export const ffi = () => void new JSCallback(() => {}, {});
+        export function worker() {
+          new Worker("data:text/javascript,new BroadcastChannel('end').onmessage = () => process.exit()");
+        }
+        export function nested() {
+          new Bun.Transpiler().transformSync('import { ffi } from "./m.ts" with { type: "macro" }; ffi();');
+        }
+        export function get(url) {
+          fetch(url).then(response => response.text()).then(text => channel.postMessage(text));
+        }
+      `,
+      "calls.ts": calls("next"),
+      "worker.ts": `new Worker("./index.ts");`,
+      "helpers.ts": `
+        const channel = new BroadcastChannel("macro");
+        export const message = () => new Promise(resolve => (channel.onmessage = ({ data }) => resolve(data)));
+        export const done = () => channel.close();
+        export const text = code => 'import * as m from "./m.ts" with { type: "macro" }; value = ' + code + ";";
+        export const value = code => JSON.stringify((0, eval)(code));
+        export const run = code => value(new Bun.Transpiler().transformSync(text(code)));
+      `,
+    };
+    const program = (code: string) =>
+      `import { done, message, run, text, value } from "./helpers.ts";\n${code}\ndone();`;
+
+    describe.each(["the main thread", "a Worker"])("on %s", thread => {
+      test.each([
+        ["require()", `require("./calls.ts?" + i).value`],
+        ["import()", `(await import("./calls.ts?" + i)).value`],
+        ["transformSync()", `run("m.next()")`],
+        ["transform()", `value(await new Bun.Transpiler().transform(text("m.next()")))`],
+      ])("and starts afresh for the next %s", async (_, call) => {
+        const result = await bun(
+          [thread === "a Worker" ? "worker.ts" : "index.ts"],
+          {
+            ...files,
+            "index.ts": program(`
+              for (const i of [1, 2]) {
+                const stopped = message();
+                console.log(String(${call}), await stopped);
+              }
+            `),
+          },
+          env,
+        );
+        expect(result).toEqual(ok("1 stopped", "1 stopped"));
+      });
+    });
+
+    test.each([
+      [
+        "whatever a macro left open",
+        `const stopped = message(); run("m.open()"); console.log(await stopped);`,
+        ["stopped"],
+      ],
+      ["but not during a call", `console.log(run("[m.next(), m.slow(), m.next()]"));`, ["[1,2,3]"]],
+      ["but not between the calls of a file", `console.log(run(${JSON.stringify(farApart)}));`, ["2"]],
+      [
+        "but not before a fetch() has finished",
+        `
+          using server = Bun.serve({ port: 0, fetch: async () => (await Bun.sleep(50), new Response("fetched")) });
+          const first = message();
+          run("m.get(" + JSON.stringify(server.url) + ")");
+          console.log(await first);
+          console.log(await message());
+        `,
+        ["fetched", "stopped"],
+      ],
+      [
+        "and copies process.env again",
+        `
+          for (const a of ["1", "2"]) {
+            const stopped = message();
+            process.env.A = a;
+            console.log(run("m.env()"), await stopped);
+          }
+        `,
+        [`"1,1" stopped`, `"2,2" stopped`],
+      ],
+      [
+        "as often as it has to",
+        `
+          const values = new Set();
+          for (let i = 0; i < ${isDebug || isASAN ? 15 : 150}; i++) {
+            const until = performance.now() + (i % 5) / 2;
+            while (performance.now() < until);
+            values.add(typeof (i % 2 ? require("./calls.ts?" + i) : await import("./calls.ts?" + i)).value);
+          }
+          console.log([...values].join());
+        `,
+        ["number"],
+      ],
+    ])("%s", async (_, code, lines) => {
+      expect(await bun(["index.ts"], { ...files, "index.ts": program(code) }, env)).toEqual(ok(...lines));
+    });
+
+    test("even if the program is blocked", async () => {
+      const result = await bun(
+        ["index.ts"],
+        {
+          "m.ts": `
+            import { writeFileSync } from "node:fs";
+            export const m = () => void process.on("exit", () => writeFileSync("stopped", ""));
+          `,
+          "calls.ts": calls("m"),
+          "index.ts": `
+            require("./calls.ts");
+            while (!require("node:fs").existsSync("stopped")) Bun.sleepSync(1);
+          `,
+        },
+        env,
+      );
+      expect(result).toEqual(ok(""));
+    });
+
+    test("counted from the last call", async () => {
+      const code = `
+        const sinceLastCall = message();
+        for (let i = 0; i < 2; i++) run("m.last()"), Bun.sleepSync(150);
+        console.log((await sinceLastCall) >= 299);
+      `;
+      const result = await bun(
+        ["index.ts"],
+        { ...files, "index.ts": program(code) },
+        { BUN_DEBUG_TEST_MACRO_IDLE_TIMEOUT_MS: "300" },
+      );
+      expect(result).toEqual(ok("true"));
+    });
+
+    test.each(["ffi", "worker", "nested"])("unless native code can be using it: %s()", async name => {
+      const result = await bun(
+        ["index.ts"],
+        {
+          ...files,
+          "waits.ts": `new BroadcastChannel("macro").onmessage = () => process.exit();\nrequire("./calls.ts");`,
+          "index.ts": program(`
+            run("[m.next(), m.${name}()]");
+            await new Promise(resolve => new Worker("./waits.ts").addEventListener("close", resolve));
+            console.log(run("m.next()"));
+          `),
+        },
+        env,
+      );
+      expect(result).toEqual(ok("2"));
+    });
+
+    test("once the Worker that a macro started has ended", async () => {
+      const code = `
+        const stopped = message();
+        run("m.worker()");
+        const end = new BroadcastChannel("end");
+        const timer = setInterval(() => end.postMessage(1), 5);
+        console.log(await stopped);
+        clearInterval(timer);
+        end.close();
+      `;
+      expect(await bun(["index.ts"], { ...files, "index.ts": program(code) }, env)).toEqual(ok("stopped"));
+    });
+
+    test("without failing a call that comes at that moment", async () => {
+      const code = `
+        // Comparing these before each parse takes long enough for the time to run out meanwhile.
+        process.env = { ...process.env };
+        for (let i = 0; i < ${isDebug || isASAN ? 5_000 : 100_000}; i++) process.env["v" + i] = null;
+        for (let i = 0; i < 10; i++) Bun.sleepSync(i * 2), run("m.next()");
+      `;
+      const result = await bun(
+        ["index.ts"],
+        { ...files, "index.ts": program(code) },
+        { BUN_DEBUG_TEST_MACRO_IDLE_TIMEOUT_MS: "20" },
+      );
+      expect(result).toEqual(ok(""));
+    });
+
+    test("but not between the calls of a file that --hot reloads over", async () => {
+      const code = `
+        import { appendFileSync } from "node:fs";
+        import { message, text, value } from "./helpers.ts";
+        if (!globalThis.pending) {
+          const waits = message();
+          globalThis.pending = new Bun.Transpiler().transform(text(${JSON.stringify(farApart)}.replace("next", "wait")));
+          await waits;
+          appendFileSync("index.ts", ";");
+        } else {
+          setInterval(() => new BroadcastChannel("reloaded").postMessage(1), 5);
+          console.log(value(await globalThis.pending));
+          process.exit(0);
+        }
+      `;
+      const { lines, exitCode } = await bun(
+        ["--hot", "--no-clear-screen", "index.ts"],
+        { ...files, "index.ts": code },
+        env,
+      );
+      expect({ lines, exitCode }).toEqual({ lines: ["2"], exitCode: 0 });
+    });
+
+    test.each(["index.ts", "worker.ts"])("and does not keep %s waiting for an 'exit' listener", async entry => {
+      const result = await bun(
+        [entry],
+        {
+          ...files,
+          "spins.ts": `
+            export function spin() {
+              process.on("exit", () => {
+                new BroadcastChannel("macro").postMessage("spins");
+                for (;;);
+              });
+            }
+          `,
+          "spin.ts": calls("spin", "./spins.ts"),
+          "index.ts": program(`
+            const spins = message();
+            require("./spin.ts");
+            console.log(await spins, require("./calls.ts").value);
+          `),
+        },
+        env,
+      );
+      expect(result).toEqual(ok("spins 1"));
+    });
+
+    test("but not in a build", async () => {
+      const result = await bun(
+        ["index.ts"],
+        {
+          ...files,
+          "first.ts": `${calls("next")}import "./second.ts";`,
+          "second.ts": `${calls("next")}console.log(value);`,
+          "index.ts": `
+            const setup = build => build.onLoad({ filter: /second/ }, () => Bun.sleep(50));
+            const { outputs } = await Bun.build({ entrypoints: ["first.ts"], plugins: [{ name: "slow", setup }] });
+            console.log((await outputs[0].text()).match(/= \\d/g).sort().join());
+          `,
+        },
+        env,
+      );
+      expect(result).toEqual(ok("= 1,= 2"));
+    });
+
+    test.skipIf(!isLinux)("and so do the threads that waited for it", async () => {
+      const code = `
+        import { readdirSync, readFileSync } from "node:fs";
+        const name = id => { try { return readFileSync("/proc/self/task/" + id + "/comm", "utf8"); } catch {} };
+        const waits = () => readdirSync("/proc/self/task").some(id => name(id)?.startsWith("Bun Macro Wait"));
+        using server = Bun.serve({ port: 0, fetch: () => promise.then(() => new Response()) });
+        const { promise, resolve } = Promise.withResolvers();
+        await new Bun.Transpiler().transform(text("m.get(" + JSON.stringify(server.url) + ")"));
+        console.log(waits());
+        resolve();
+        while (waits()) await Bun.sleep(1);
+      `;
+      expect(await bun(["index.ts"], { ...files, "index.ts": program(code) }, env)).toEqual(ok("true"));
+    });
   });
 
   test("keeps running timers between calls", async () => {

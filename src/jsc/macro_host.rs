@@ -11,14 +11,17 @@ use std::thread::JoinHandle;
 use bstr::BStr;
 use bun_ast::ToJSError;
 use bun_bundler::options::{Env, TransformOptions};
-use bun_bundler::transpiler::MacroThread;
+use bun_bundler::transpiler::{MacroThread, MacroThreadShares};
 use bun_collections::{ArrayHashMap, AutoBitSet, HashMap, StringHashMap};
-use bun_core::{Output, StringView, WTFStringImplExt as _, handle_oom};
+use bun_core::env_var::BUN_DEBUG_TEST_MACRO_IDLE_TIMEOUT_MS;
+use bun_core::{Output, StringView, Timespec, TimespecMockMode, WTFStringImplExt as _, handle_oom};
 use bun_dotenv::{Loader, Map};
+use bun_event_loop::EventLoopTimer::{OwnedTimer, State as TimerState, Tag as TimerTag};
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 use bun_ptr::JsCell;
 use bun_resolver::StandaloneModuleGraph;
-use bun_threading::{Futex, Guarded};
+use bun_sys::DynLib;
+use bun_threading::{Futex, Guarded, ResetEvent};
 use bun_watcher::Watcher;
 
 use crate::ConsoleObject::formatter::Tag;
@@ -165,6 +168,7 @@ struct Shared {
     refusal: Option<&'static str>,
     depth: u8,
     state: Guarded<State>,
+    vm_is_gone: ResetEvent,
 }
 
 struct State {
@@ -172,8 +176,11 @@ struct State {
     seed: Option<Seed>,
     phase: Phase,
     thread: Option<JoinHandle<()>>,
+    thread_never_exits: bool,
     /// What a macro passed to `process.exit()`, until the owner exits with it.
     exit_code: Option<u8>,
+    /// While one of them is [`Program::thread`], which no parse uses.
+    shares: Option<MacroThreadShares>,
 }
 
 enum Phase {
@@ -216,8 +223,11 @@ impl Shared {
                 seed: Some(seed),
                 phase: Phase::Starting(Vec::new()),
                 thread: None,
+                thread_never_exits: false,
                 exit_code: None,
+                shares: None,
             }),
+            vm_is_gone: ResetEvent::default(),
         }
     }
 
@@ -247,7 +257,7 @@ impl Shared {
                 };
                 std::thread::Builder::new()
                     .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
-                    .spawn(move || start.run())
+                    .spawn(move || start.thread_main())
             }
         };
         match spawned {
@@ -292,7 +302,10 @@ impl Shared {
     fn join(&self) {
         let thread = self.state.lock().thread.take();
         if let Some(thread) = thread {
-            let _ = thread.join();
+            self.vm_is_gone.wait();
+            if !self.state.lock().thread_never_exits {
+                let _ = thread.join();
+            }
         }
     }
 
@@ -441,11 +454,15 @@ impl OwnedHosts {
     fn join(&self, shared: &Arc<Shared>) {
         shared.join();
         (self.all).with_mut(|all| all.retain(|other| !Arc::ptr_eq(other, shared)));
+        let has_ended = |it: &mut Program| Arc::ptr_eq(&MacroHost::of(&it.thread).0, shared);
+        drop(self.program.with_mut(|program| program.take_if(has_ended)));
     }
 
     /// The next macro starts afresh.
     pub(crate) fn release_program(&self) {
-        drop(self.program.take());
+        if let Some(program) = self.program.take() {
+            MacroHost::of(&program.thread).0.state.lock().shares = None;
+        }
     }
 
     /// `bun test --isolate` is done with a file.
@@ -508,6 +525,8 @@ impl VirtualMachine {
     pub fn macro_thread(&self) -> MacroThread {
         let hosts = &self.macro_hosts;
         let mut program = hosts.program.take();
+        // Before the phase is read: `HostThread::stop_taking_calls` either counts this or has changed that.
+        let _share = program.as_ref().map(|program| program.thread.clone());
         program.take_if(|program| {
             let state = MacroHost::of(&program.thread).0.state.lock();
             matches!(state.phase, Phase::Exiting(_) | Phase::Stopped)
@@ -519,10 +538,10 @@ impl VirtualMachine {
                 env: handle_oom(self.env_loader().clone_loaded()),
                 watcher: transpiler.resolver.watcher.clone(),
             };
-            Program {
-                env: handle_oom(options.env.map.clone_with_allocator()),
-                thread: hosts.add(self, Seed::of(self, Some(options), Vec::new())),
-            }
+            let env = handle_oom(options.env.map.clone_with_allocator());
+            let thread = hosts.add(self, Seed::of(self, Some(options), Vec::new()));
+            MacroHost::of(&thread).0.state.lock().shares = Some(thread.shares());
+            Program { thread, env }
         });
         let Some(edits) = env_edits_since(self.global(), &program.env) else {
             hosts.program.set(Some(program));
@@ -555,6 +574,13 @@ impl VirtualMachine {
             return Err(Stopped.throw(global));
         }
         Ok(())
+    }
+
+    #[unsafe(export_name = "Bun__VM__didLoadNativeCode")]
+    pub extern "C" fn did_load_native_code(&self) {
+        if let Some(host) = self.macro_host.as_deref() {
+            host.has_native_code.set(true);
+        }
     }
 
     /// `process.exit()` in a macro is that of whoever the macro runs for. `false` on any other thread.
@@ -676,6 +702,24 @@ struct Start {
 }
 
 impl Start {
+    fn thread_main(self) {
+        let shared = Arc::clone(&self.shared);
+        let libraries = DynLib::loaded_count();
+        self.run();
+        // A library with mimalloc in it, such as @swc/core, crashes once the thread that loaded it has exited.
+        let never_exits = DynLib::loaded_count() > libraries;
+        shared.state.lock().thread_never_exits = never_exits;
+        shared.vm_is_gone.set();
+        drop(shared);
+        if never_exits {
+            // SAFETY: nothing below allocates or frees.
+            unsafe { bun_alloc::mimalloc::mi_on_thread_idle_start() };
+            loop {
+                Futex::wait_forever(&AtomicU32::new(0), 0);
+            }
+        }
+    }
+
     fn run(self) {
         let Start {
             shared,
@@ -815,6 +859,9 @@ pub struct HostThread {
     answered: JsCell<Vec<Sleeper>>,
     holds_owner: Cell<bool>,
     is_released: Cell<bool>,
+    idle_timer: OwnedTimer,
+    /// Not every library survives the end of a VM that used it.
+    has_native_code: Cell<bool>,
 }
 
 struct Module {
@@ -863,6 +910,8 @@ impl HostThread {
             answered: JsCell::default(),
             holds_owner: Cell::new(false),
             is_released: Cell::new(false),
+            idle_timer: OwnedTimer::init_paused(TimerTag::MacroThreadIdle),
+            has_native_code: Cell::new(false),
         }
     }
 
@@ -891,6 +940,12 @@ impl HostThread {
                 }
             } else if !self.shared.is_build && !has_work_in_flight(vm) {
                 self.hold_owner(false);
+                match self.idle_timer.state.get() {
+                    TimerState::ACTIVE => {}
+                    _ if self.has_native_code.get() => {}
+                    TimerState::FIRED if !has_threads(vm) && self.stop_taking_calls() => return,
+                    _ => self.arm_idle_timer(vm),
+                }
             }
             // They run before the poll, which must not sleep on what was decided above.
             if event_loop.immediate_task_count() > 0 {
@@ -900,12 +955,32 @@ impl HostThread {
         }
     }
 
+    fn arm_idle_timer(&self, vm: &VirtualMachine) {
+        let ms = BUN_DEBUG_TEST_MACRO_IDLE_TIMEOUT_MS.get().unwrap();
+        let now = Timespec::now(TimespecMockMode::ForceRealTime);
+        (self.idle_timer.next).set(now.add_ms(ms as i64));
+        // SAFETY: unlinked, and in a box of `vm`, whose teardown unlinks it.
+        unsafe { vm.timer_insert(OwnedTimer::node(&raw const self.idle_timer)) };
+    }
+
+    /// Unless a parse is under way, which can get to a call at any time.
+    fn stop_taking_calls(&self) -> bool {
+        let state = &mut *self.shared.state.lock();
+        match (&state.phase, &state.shares) {
+            (Phase::Running(handle), Some(shares)) if shares.count() == 1 => {
+                state.phase = Phase::Exiting(handle.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Returns whether the owner is still held.
     fn finish(&self) -> bool {
         {
             let phase = &mut self.shared.state.lock().phase;
             *phase = match core::mem::replace(phase, Phase::Stopped) {
-                Phase::Running(handle) => Phase::Exiting(handle),
+                Phase::Running(handle) | Phase::Exiting(handle) => Phase::Exiting(handle),
                 _ => Phase::Stopped,
             };
         }
@@ -926,6 +1001,8 @@ impl HostThread {
     fn start_call(&self, vm: &VirtualMachine, sleeper: Sleeper) -> JsResult<()> {
         self.wake_answered();
         self.hold_owner(true);
+        self.idle_timer.disarm();
+        self.idle_timer.state.set(TimerState::PENDING);
         let module = self.import(vm.global(), &sleeper.0.specifier);
         let invocation = Invocation {
             sleeper,
@@ -1091,6 +1168,12 @@ fn has_work_in_flight(vm: &VirtualMachine) -> bool {
         || cpp::Bun__hasDeferredWorkKeepingEventLoopAlive(vm.global())
         || !vm.event_loop().is_drained()
         || vm.event_loop().has_yield_tasks()
+}
+
+/// They end with this one, and can have native code.
+fn has_threads(vm: &VirtualMachine) -> bool {
+    !vm.child_workers.get().is_empty()
+        || (vm.macro_hosts.all.get().iter()).any(|it| it.state.lock().thread.is_some())
 }
 
 /// `Err` if it is the termination of the VM.

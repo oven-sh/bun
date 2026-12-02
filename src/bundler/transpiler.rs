@@ -24,7 +24,7 @@ pub(crate) type ResolveResults = HashMap<u64, ()>;
 pub(crate) type ResolveQueue = std::collections::VecDeque<resolver::Result<'static>>;
 
 use js_ast::Macro::MacroContext;
-pub use js_ast::Macro::{MacroThread, Macros};
+pub use js_ast::Macro::{MacroThread, Macros, Shares as MacroThreadShares};
 
 /// This structure was the JavaScript transpiler before bundle_v2 was written. It
 /// now acts mostly as a configuration object, but it also contains stateful

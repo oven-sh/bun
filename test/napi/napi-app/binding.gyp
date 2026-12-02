@@ -341,6 +341,10 @@
             ],
         },
         {
+            "target_name": "loader_thread_addon",
+            "sources": ["loader_thread_addon.cpp"],
+        },
+        {
             "target_name": "external_buffer_finalizer_thread",
             "sources": ["external_buffer_finalizer_thread.c"],
             "include_dirs": ["<!@(node -p \"require('node-addon-api').include\")"],

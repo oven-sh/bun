@@ -2075,6 +2075,48 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     expect(bun).toEqual({ stdout: ["create_error_status=0", "worker exited with 1"], stderr: "", exitCode: 0 });
   });
 
+  describe("a macro that loads an addon", () => {
+    const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/loader_thread_addon.node"));
+    const calls = (from: string) => `import { m } from "${from}" with { type: "macro" };\nexport const value = m();`;
+    async function run(code: string) {
+      using dir = tempDir("napi-macro", {
+        "loads.ts": `let count = 0;\nexport const m = () => (import.meta.require(${addon}), ++count);`,
+        "calls-loads.ts": calls("./loads.ts"),
+        "requires.ts": `require("./calls-loads.ts");`,
+        "plain.ts": `export const m = () => void process.on("exit", () => new BroadcastChannel("macro").postMessage(0));`,
+        "calls-plain.ts": calls("./plain.ts"),
+        "waits.ts": `new BroadcastChannel("macro").onmessage = () => process.exit();\nrequire("./calls-plain.ts");`,
+        "index.ts": code,
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "index.ts"],
+        cwd: String(dir),
+        env: { ...bunEnv, BUN_DEBUG_TEST_MACRO_IDLE_TIMEOUT_MS: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim(), stderr, exitCode };
+    }
+
+    it.each([
+      ["a build is over", `await Bun.build({ entrypoints: ["calls-loads.ts"] });`],
+      ["a Worker exits", `new Worker("./requires.ts");`],
+    ])("ran on a thread that has not exited when %s", async (_, code) => {
+      const result = await run(`${code}\nprocess.on("exit", () => console.log(require(${addon}).loaderThreadExited));`);
+      expect(result).toEqual({ stdout: "false", stderr: "", exitCode: 0 });
+    });
+
+    it("keeps its state when a thread without one has stopped for being idle", async () => {
+      const result = await run(`
+        require("./calls-loads.ts?1");
+        await new Promise(resolve => new Worker("./waits.ts").addEventListener("close", resolve));
+        console.log(require("./calls-loads.ts?2").value);
+      `);
+      expect(result).toEqual({ stdout: "2", stderr: "", exitCode: 0 });
+    });
+  });
+
   // Bun.spawnSync waits on a loop of its own. The ref that queued work takes on the event loop used to land on
   // whichever loop was being waited on, and the one its completion released was always the thread's: that loop ended
   // up short of a ref per work item, and the process exited without waiting for this child.

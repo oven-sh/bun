@@ -146,6 +146,7 @@ pub enum Tag {
     /// An N-API addon's `uv_timer_t`.
     UvTimer,
     WorkerWaitsForRoom,
+    MacroThreadIdle,
 }
 
 impl Tag {
@@ -167,7 +168,8 @@ impl Tag {
             | Tag::DateHeaderTimer
             | Tag::BunTest
             | Tag::EventLoopDelayMonitor
-            | Tag::GcRepeating => true,
+            | Tag::GcRepeating
+            | Tag::MacroThreadIdle => true,
             Tag::TimeoutObject
             | Tag::ImmediateObject
             | Tag::StatWatcherScheduler

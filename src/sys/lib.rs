@@ -5084,6 +5084,29 @@ impl DynLib {
         }
         Some(Self { handle })
     }
+    /// How many the process has, whoever loaded them.
+    pub fn loaded_count() -> usize {
+        #[cfg(target_os = "macos")]
+        return c::_dyld_image_count() as usize;
+        #[cfg(windows)]
+        return windows::loaded_module_count();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            extern "C" fn count(
+                _: *mut libc::dl_phdr_info,
+                _: libc::size_t,
+                total: *mut c_void,
+            ) -> c_int {
+                // SAFETY: the `total` below, which nothing else uses during the call.
+                unsafe { *total.cast::<usize>() += 1 };
+                0
+            }
+            let mut total = 0usize;
+            // SAFETY: `count` is only called during the call.
+            unsafe { libc::dl_iterate_phdr(Some(count), (&raw mut total).cast()) };
+            total
+        }
+    }
     /// The library stays loaded.
     pub fn leak(self) -> core::mem::ManuallyDrop<Self> {
         core::mem::ManuallyDrop::new(self)

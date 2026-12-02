@@ -118,16 +118,18 @@ Macros run synchronously in the transpiler during the visiting phase, after the 
 
 Bun runs macros on a dedicated thread, which it starts at the first macro call. All macros on that thread share one global object and one copy of each module. They run one at a time, but while a macro awaits a Promise, macros from other files can run.
 
-| Where the macro is called                         | The thread stops                      |
-| ------------------------------------------------- | ------------------------------------- |
-| `bun build`, `Bun.build()`, the dev server        | At the end of each build              |
-| `bun --hot`                                       | On each reload                        |
-| `bun test --isolate`                              | After each test file                  |
-| `bun run`, `bun test`, `Bun.Transpiler`, `Worker` | When the process or the `Worker` ends |
+| Where the macro is called                         | The thread stops                         |
+| ------------------------------------------------- | ---------------------------------------- |
+| `bun build`, `Bun.build()`, the dev server        | At the end of each build                 |
+| `bun run`, `bun test`, `Bun.Transpiler`, `Worker` | 15 seconds after the last macro finished |
+| `bun --hot`                                       | Also on each reload                      |
+| `bun test --isolate`                              | Also after each test file                |
 
-`bun test --isolate=modules` keeps the thread for all test files.
+The next macro call starts a new thread, with a new global object and new copies of the modules. The thread also stops when the process or the `Worker` ends. `bun test --isolate=modules` does not stop it between test files. After a build, a reload, or the 15 seconds, it runs the `process.on("exit")` listeners that macros added.
 
-Timers, servers, and other handles that a macro leaves open do not keep the process alive. File system calls that a macro starts and does not await do, until they finish. So do `fetch()` calls, except in a build, which aborts them when it ends.
+The 15 seconds do not apply to a thread that has used a native addon or `bun:ffi`, or while a `Worker` that a macro started is running. As the other rows do apply, an addon has to support worker threads.
+
+Timers, servers, and other handles that a macro leaves open keep neither the thread nor the process alive. File system calls that a macro starts and does not await do, until they finish. So do `fetch()` calls, except in a build, which aborts them when it ends.
 
 ### What macros share with your application
 

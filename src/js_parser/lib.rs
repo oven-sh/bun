@@ -39,7 +39,7 @@ pub mod Macro {
     use bun_threading::thread_pool::{Config, ThreadPool};
     use core::any::Any;
     use core::cell::Cell;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, OnceLock, Weak};
 
     pub const NAMESPACE: &[u8] = b"macro";
     pub const NAMESPACE_WITH_COLON: &[u8] = b"macro:";
@@ -60,7 +60,20 @@ pub mod Macro {
         waiting_pool: OnceLock<ThreadPool>,
     }
 
+    /// Counts the clones of a [`MacroThread`] without being one.
+    pub struct Shares(Weak<Threads>);
+
+    impl Shares {
+        pub fn count(&self) -> usize {
+            self.0.strong_count()
+        }
+    }
+
     impl MacroThread {
+        pub fn shares(&self) -> Shares {
+            Shares(Arc::downgrade(&self.0))
+        }
+
         pub fn host<T: Any + Send + Sync>(&self, init: impl FnOnce() -> T) -> &T {
             let host = self.0.host.get_or_init(|| Box::new(init()));
             host.downcast_ref().expect("one type of host")

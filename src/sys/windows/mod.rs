@@ -1328,6 +1328,22 @@ pub fn get_module_handle_from_address(addr: usize) -> Option<HMODULE> {
     if rc != 0 { Some(module) } else { None }
 }
 
+pub(crate) fn loaded_module_count() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32EnumProcessModules(
+            hProcess: HANDLE,
+            lphModule: *mut HMODULE,
+            cb: DWORD,
+            lpcbNeeded: &mut DWORD,
+        ) -> BOOL;
+    }
+    let mut bytes = 0;
+    // SAFETY: with no room in the array, it only writes the size that the array needs.
+    unsafe { K32EnumProcessModules(GetCurrentProcess(), ptr::null_mut(), 0, &mut bytes) };
+    bytes as usize / size_of::<HMODULE>()
+}
+
 pub fn get_module_name_w(module: HMODULE, buf: &mut [u16]) -> Option<&[u16]> {
     // SAFETY: buf valid for buf.len()
     let rc = unsafe {

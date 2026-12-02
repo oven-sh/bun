@@ -23,6 +23,16 @@ fn to_syscall_path(path: &[u8]) -> Path {
     path.check_len().unwrap_or_default()
 }
 
+/// `os.homedir()`
+pub(crate) fn home() -> Option<Vec<u8>> {
+    let home = paths::from_native(bun_core::env_var::HOME::get().filter(|it| !it.is_empty())?);
+    // `resolve` takes the style of its base: `C:/Users/a` below `/` would be `/C:/Users/a`.
+    Some(match paths::Style::of(&home) {
+        paths::Style::Windows => paths::resolve(&home, b""),
+        paths::Style::Posix => paths::resolve(b"/", &home),
+    })
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     File,

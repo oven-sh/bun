@@ -357,7 +357,8 @@ fn search(
             }
         } else if reads_ignore_files && !directory.relative.is_empty() {
             let has = |name: &[u8]| entries.iter().any(|it| it.name == name);
-            ignores = ignores.and_in(&directory.path, loader.ignore_file_name(&own), has);
+            let (name, global) = (loader.ignore_file_name(&own), loader.global_excludes(&own));
+            ignores = ignores.and_in(&directory.path, name, has, global);
         }
         let (mut files, mut directories) = (Vec::new(), Vec::new());
         let seen = match &directory.seen {

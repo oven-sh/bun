@@ -73,7 +73,7 @@ const FILES: &[Param] = &[
         "--stdin-filepath <path>         Format standard input as this file and print the result"
     ),
     clap::param!(
-        "--ignore-path <path>...         Read ignore patterns from these files <d>(default: .gitignore, .prettierignore, .git/info/exclude)<r>"
+        "--ignore-path <path>...         Read ignore patterns from these files <d>(default: .gitignore, .prettierignore, .git/info/exclude, core.excludesFile)<r>"
     ),
     clap::param!("--ignore-pattern <pattern>...   Skip files that match this pattern"),
     clap::param!("--with-node-modules             Format files in <b>node_modules<r> too"),

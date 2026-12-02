@@ -52,8 +52,6 @@ pub enum Error {
     InvalidYarnBerryLockfile,
     #[error("InvalidPackageJSON")]
     InvalidPackageJSON,
-    #[error("LockfileResolveFailed")]
-    LockfileResolveFailed,
     #[error("DistTagNotFound")]
     DistTagNotFound,
     #[error("NoMatchingVersion")]
@@ -277,7 +275,6 @@ impl Error {
             Self::UnsupportedYarnLockfileVersion => "UnsupportedYarnLockfileVersion",
             Self::InvalidYarnBerryLockfile => "InvalidYarnBerryLockfile",
             Self::InvalidPackageJSON => "InvalidPackageJSON",
-            Self::LockfileResolveFailed => "LockfileResolveFailed",
             Self::DistTagNotFound => "DistTagNotFound",
             Self::NoMatchingVersion => "NoMatchingVersion",
             Self::TooRecentVersion => "TooRecentVersion",

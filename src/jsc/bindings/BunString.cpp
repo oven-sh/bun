@@ -636,10 +636,22 @@ extern "C" BunString URL__getHrefFromJS(EncodedJSValue encodedValue, JSC::JSGlob
     return Bun::toStringRef(url.string()).leak();
 }
 
+extern "C" void Bun__noteRefusedAllocation();
+
+// Not valid if the copy of `input` is refused, which would otherwise resolve to `base`.
+static WTF::URL parseURL(const BunString* input, const WTF::URL& base = {})
+{
+    auto string = input->toWTFString();
+    if (string.isNull() && !input->isEmpty()) [[unlikely]] {
+        Bun__noteRefusedAllocation();
+        return {};
+    }
+    return WTF::URL(base, string);
+}
+
 extern "C" BunString URL__getHref(const BunString* input)
 {
-    auto&& str = input->toWTFString();
-    auto url = WTF::URL(str);
+    auto url = parseURL(input);
     if (!url.isValid() || url.isEmpty())
         return { BunStringTag::Dead };
 
@@ -648,8 +660,7 @@ extern "C" BunString URL__getHref(const BunString* input)
 
 extern "C" BunString URL__pathFromFileURL(const BunString* input)
 {
-    auto&& str = input->toWTFString();
-    auto url = WTF::URL(str);
+    auto url = parseURL(input);
     if (!url.isValid() || url.isEmpty())
         return { BunStringTag::Dead };
 
@@ -658,9 +669,7 @@ extern "C" BunString URL__pathFromFileURL(const BunString* input)
 
 extern "C" BunString URL__getHrefJoin(const BunString* baseStr, const BunString* relativeStr)
 {
-    auto base = baseStr->toWTFString();
-    auto relative = relativeStr->toWTFString();
-    auto url = WTF::URL(WTF::URL(base), relative);
+    auto url = parseURL(relativeStr, parseURL(baseStr));
     if (!url.isValid() || url.isEmpty())
         return { BunStringTag::Dead };
 
@@ -673,10 +682,7 @@ static_assert(sizeof(WTF::URL) == 40 && alignof(WTF::URL) == 8);
 // Leaves a URL in `storage` exactly when it returns true.
 extern "C" bool URL__fromString(void* storage, const BunString* input, const WTF::URL* base)
 {
-    auto string = input->toWTFString();
-    auto* url = base
-        ? new (NotNull, storage) WTF::URL(*base, string.isNull() ? emptyString() : string)
-        : new (NotNull, storage) WTF::URL(WTF::move(string));
+    auto* url = new (NotNull, storage) WTF::URL(base ? parseURL(input, *base) : parseURL(input));
     if (url->isValid())
         return true;
     url->~URL();

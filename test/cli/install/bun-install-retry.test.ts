@@ -1442,15 +1442,28 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       });
       // It fits, but not with the third that BoringSSL adds to a buffer that grows.
       const skipped = Buffer.alloc(65 * 1024 * 15 * CAP, Buffer.alloc(64, "A") + "\n");
-      using app = project(
-        { "ca.pem": `-----BEGIN PUBLIC KEY-----\n${skipped}-----END PUBLIC KEY-----\n${tls.cert}` },
-        `https://127.0.0.1:${server.port}/bar.tgz`,
-      );
+      const url = `https://127.0.0.1:${server.port}/bar.tgz`;
+      const pem = `-----BEGIN PUBLIC KEY-----\n${skipped}-----END PUBLIC KEY-----\n${tls.cert}`;
+      using app = project({ "ca.pem": pem }, url);
       const more = { NODE_EXTRA_CA_CERTS: app.path("ca.pem") };
-      const result = await app.withoutMemory(["install"], { ...capped, ...more });
-      expect(result).toEqual(fails("mmap", ...result.said.slice(0, -1)));
+      expect(await app.withoutMemory(["install"], { ...capped, ...more })).toEqual(
+        fails("mmap", "warn: DEPTH_ZERO_SELF_SIGNED_CERT downloading tarball bar@" + url),
+      );
       expect(await app.run(["install"], more)).toEqual({ said: [], exitCode: 0 });
       expect(existsSync(app.path("node_modules", "bar", "package.json"))).toBeTrue();
+    });
+
+    it("the copy of its URL that is parsed", async () => {
+      // It fits in UTF-8, but not in UTF-16. `Malloc` puts the strings of WTF under the cap.
+      const url = "http://localhost:PORT/bar-1.0.0.tgz#é" + Buffer.alloc(0.6 * CAP * 1024 * 1024, "a");
+      using app = project({}, url);
+      expect(await app.withoutMemory(["install"], { ...capped, Malloc: "1" })).toEqual(
+        fails(
+          "mmap",
+          `error: moving "bar" to cache dir failed: ${ENOMEM} (mmap())`,
+          "warn: InstallFailed extracting tarball from bar",
+        ),
+      );
     });
 
     it.each(Object.keys(encoders) as (keyof typeof encoders)[])("manifest, %s", async encoding => {

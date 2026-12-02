@@ -920,9 +920,7 @@ pub(crate) fn migrate_yarn_lockfile(
     crate::migration::warn_unlocked_dependencies(this, manager, "yarn.lock", &unlocked);
 
     this.tag_workspace_links(manager.options.link_workspace_packages);
-    if this.resolve(log).is_err() {
-        return Err(crate::Error::LockfileResolveFailed);
-    }
+    this.resolve(log)?;
 
     this.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(
         manager, true,  // update_os_cpu

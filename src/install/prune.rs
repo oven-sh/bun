@@ -807,7 +807,7 @@ struct SavedTree {
 fn hoist_install_tree(
     manager: &mut PackageManager,
     all_rows: bool,
-) -> Result<SavedTree, tree::SubtreeError> {
+) -> Result<SavedTree, crate::Error> {
     hoist_tree(manager, all_rows, true, &[], tree::Layout::Locked)
 }
 
@@ -817,7 +817,7 @@ fn hoist_tree(
     install_root_dependencies: bool,
     workspace_filters: &[WorkspaceFilter],
     layout: tree::Layout,
-) -> Result<SavedTree, tree::SubtreeError> {
+) -> Result<SavedTree, crate::Error> {
     let saved = SavedTree {
         trees: core::mem::take(&mut manager.lockfile.buffers.trees),
         hoisted_dependencies: core::mem::take(&mut manager.lockfile.buffers.hoisted_dependencies),
@@ -843,7 +843,7 @@ fn hoist_tree(
         Ok(_) => Ok(saved),
         Err(err) => {
             restore_tree(&mut manager.lockfile, saved);
-            Err(err)
+            Err(err.into())
         }
     }
 }
@@ -1189,7 +1189,7 @@ fn plan_hoisted(
     }
 
     if hoist_install_tree(manager, false).is_err() {
-        manager.crash();
+        return;
     }
 
     let quiet = manager.options.log_level == LogLevel::Silent;

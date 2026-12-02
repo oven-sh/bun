@@ -1374,9 +1374,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     crate::migration::clear_non_registry_platform_constraints(this);
 
     this.tag_workspace_links(manager.options.link_workspace_packages);
-    if this.resolve(log).is_err() {
-        return Err(Error::LockfileResolveFailed);
-    }
+    this.resolve(log)?;
 
     // bins and os/cpu that older lockfiles did not record, and tarball integrity
     this.fetch_necessary_package_metadata_after_yarn_or_pnpm_migration(

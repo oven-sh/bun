@@ -270,6 +270,26 @@ it.each([
   }
 });
 
+it("fetch() rejects a relative Location that it cannot make a string of", async () => {
+  const limit = 64 * 1024;
+  const requests: string[] = [];
+  using server = Bun.serve({
+    port: 0,
+    fetch({ url }) {
+      requests.push(new URL(url).pathname);
+      return new Response(null, { status: 302, headers: { Location: "/to#" + Buffer.alloc(limit, "a") } });
+    },
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `fetch("${server.url}from").catch(error => console.log(error.code))`],
+    env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(limit) },
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, requests }).toEqual({ stdout: "InvalidRedirectURL\n", requests: ["/from"] });
+  expect(exitCode).toBe(0);
+});
+
 // The HTTP client allocates a new URL buffer for every Location hop and stores
 // it in HTTPClient.redirect so HTTPClient.url can borrow slices from it. Prior
 // to the fix, assigning the new buffer did not free the previous one, so only

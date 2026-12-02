@@ -26,6 +26,12 @@ extern "C" fn Bun__outOfMemory() -> ! {
     bun_core::out_of_memory()
 }
 
+/// For C callers that go on, with a failure that does not say why.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__noteRefusedAllocation() {
+    bun_sys::note_out_of_memory(bun_sys::Tag::mmap);
+}
+
 /// Called by `uWS::Loop::create` when it can't create a thread's event loop.
 /// Running out of file descriptors isn't a bug in Bun, so print an error instead of a crash report.
 #[cfg(unix)]

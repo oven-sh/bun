@@ -75,16 +75,10 @@ pub fn ssl_ctx_setup(ctx: &boring::OwnedSslCtx) {
 }
 
 /// What comes of it is a connection that ends, or a certificate that is not trusted.
-#[cold]
-#[unsafe(no_mangle)]
-extern "C" fn Bun__noteRefusedAllocation() {
-    bun_sys::note_out_of_memory(bun_sys::Tag::mmap);
-}
-
 #[inline]
 fn noted_if_refused(block: *mut c_void) -> *mut c_void {
     if block.is_null() {
-        Bun__noteRefusedAllocation();
+        bun_sys::note_out_of_memory(bun_sys::Tag::mmap);
     }
     block
 }

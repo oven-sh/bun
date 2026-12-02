@@ -555,15 +555,23 @@ impl Console {
         &self.0.state
     }
 
-    /// Starts in the next loop iteration, by which time JS may have paused or changed the mode.
     pub(super) fn read(&self, max_len: usize) {
-        self.0.state.set_read_limit(Some(max_len));
-        if self.0.inflight_read.is_none() && self.0.notification.is_none() {
-            let callback = self.0.make_read_callback(|this| this.process_read(false));
-            self.0
-                .inflight_read
-                .set(Some(Request::defer(&self.0.state.port, callback)));
+        let this = &self.0;
+        this.state.set_read_limit(Some(max_len));
+        if this.inflight_read.is_some() || this.notification.is_some() {
+            return;
         }
+        // A line read starts in the next loop iteration, by which time JS may have paused or changed the mode.
+        let is_raw = (CURRENT_INPUT.lock().as_ref()).is_some_and(|input| input.is_raw());
+        if is_raw && !this.state.has_buffered_event() {
+            match this.poll_input(false) {
+                Some(event) => this.state.buffer_event(event),
+                None => return,
+            }
+        }
+        let callback = this.make_read_callback(Inner::process_read);
+        this.inflight_read
+            .set(Some(Request::defer(&this.state.port, callback)));
     }
 
     pub(super) fn pause(&self) {
@@ -664,17 +672,17 @@ impl Inner {
         }
     }
 
-    fn process_read(self: Rc<Self>, has_waited: bool) {
+    fn process_read(self: Rc<Self>) {
         if !self.state.has_buffered_event()
-            && let Some(event) = self.poll_input(has_waited)
+            && let Some(event) = self.poll_input(true)
         {
             self.state.buffer_event(event);
         }
         self.report_read();
     }
 
-    /// On `None`, `process_read` runs again when there may be input.
-    fn poll_input(self: &Rc<Self>, has_waited: bool) -> Option<ReadEvent> {
+    /// On `None`, `process_read` runs when there may be input. Only the loop takes keys, so that a held key cannot starve it.
+    fn poll_input(self: &Rc<Self>, is_dispatched: bool) -> Option<ReadEvent> {
         let make_error_event =
             |errno| Some(ReadEvent::Err(sys::Error::from_code(errno, Tag::recv)));
         let handle = self.file.fd().native();
@@ -691,7 +699,7 @@ impl Inner {
         shared.readers.retain(|reader| reader.0 != address);
         let should_read_keys = input.is_raw() && !shared.is_reading_line();
         shared.translate_records();
-        if should_read_keys && has_waited && shared.untranslated_records.is_empty() {
+        if should_read_keys && is_dispatched && shared.untranslated_records.is_empty() {
             shared.read_keys(input);
         }
         if !shared.buffered_text.is_empty() {
@@ -712,7 +720,7 @@ impl Inner {
         if !shared.is_reading_line() {
             shared.forget_taken_wake_keys(input);
         }
-        let make_callback = || self.make_read_callback(|this| this.process_read(true));
+        let make_callback = || self.make_read_callback(Self::process_read);
         if should_read_keys {
             match Request::wait(&self.state.port, input.handle.as_handle(), make_callback()) {
                 Ok(request) => self.inflight_read.set(Some(request)),

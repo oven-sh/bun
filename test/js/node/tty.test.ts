@@ -1559,6 +1559,51 @@ describe.concurrent("stdio in a terminal", () => {
       }
     });
 
+    it.each([
+      ["in a timer", "", "setTimeout", `stdin.setRawMode(true).on("data", onData)`],
+      ["in an immediate", "", "setImmediate", `stdin.setRawMode(true).on("data", onData)`],
+      ["before setRawMode()", "", "setTimeout", `stdin.on("data", onData).setRawMode(true)`],
+      [
+        "with resume()",
+        `stdin.setRawMode(true).on("data", onData); await settleEventLoop(); stdin.pause();`,
+        "setTimeout",
+        `stdin.resume()`,
+      ],
+    ])("a queued key arrives before a due timer when reading starts %s", async (_, setup, schedule, start) => {
+      await using child = await spawnChild(`
+        const { stdin } = process;
+        const onData = () => send("data");
+        ${setup}
+        await settleEventLoop();
+        writeKeyEvents([[1, 0x41, 0x61]]);
+        ${schedule}(() => {
+          ${start};
+          setTimeout(send, 0, "timer");
+          Bun.sleepSync(2);
+        });
+      `);
+      expect([await child.receive(), await child.receive()]).toEqual(["data", "timer"]);
+    });
+
+    it("keys that keep coming are read once per turn", async () => {
+      await using child = await spawnChild(`
+        let reads = 0;
+        process.stdin.setRawMode(true).on("data", () => {
+          reads++;
+          writeKeyEvents([[1, 0x41, 0x61]]);
+        });
+        writeKeyEvents([[1, 0x41, 0x61]]);
+        let most = 0;
+        for (let total = 0; total < 50; total += reads) {
+          reads = 0;
+          await new Promise(setImmediate);
+          most = Math.max(most, reads);
+        }
+        send(most);
+      `);
+      expect(await child.receive()).toBe(1);
+    });
+
     it("echoes input while the event loop is blocked", async () => {
       await using child = await spawnChild(`
         forwardData(process.stdin);

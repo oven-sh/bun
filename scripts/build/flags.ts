@@ -527,11 +527,6 @@ export const globalFlags: Flag[] = [
     when: c => c.unix,
     desc: "Skip unwind tables (we don't use C++ exceptions)",
   },
-  {
-    // libuv stubs use C23 anonymous parameters
-    flag: "-Wno-c23-extensions",
-    desc: "Allow C23 extensions (libuv stubs use anonymous parameters)",
-  },
 
   // ─── Sections (enables dead-code stripping at link) ───
   {
@@ -867,7 +862,6 @@ export const defines: Flag[] = [
   {
     flag: [
       "_HAS_EXCEPTIONS=0",
-      "LIBUS_USE_OPENSSL=1",
       "STATICALLY_LINKED_WITH_JavaScriptCore=1",
       "BUILDING_WITH_CMAKE=1",
       "JSC_OBJC_API_ENABLED=0",
@@ -1179,15 +1173,12 @@ export const linkerFlags: Flag[] = [
       "/FILEALIGN:0x200",
       "/DEBUG:FULL",
       "/delayload:ole32.dll",
-      "/delayload:WINMM.dll",
-      "/delayload:dbghelp.dll",
       "/delayload:WS2_32.dll",
       "/delayload:WSOCK32.dll",
       "/delayload:ADVAPI32.dll",
       "/delayload:IPHLPAPI.dll",
       "/delayload:CRYPT32.dll",
       "/delayload:USER32.dll",
-      "/delayload:SHELL32.dll",
       "/delayload:OLEAUT32.dll",
       "/delayload:USERENV.dll",
     ],

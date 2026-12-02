@@ -158,7 +158,8 @@ pub enum SystemErrno {
 }
 
 impl SystemErrno {
-    pub const MAX: u16 = 135;
+    #[cfg(test)]
+    pub(crate) const MAX: u16 = 135;
 
     /// On Linux `EOPNOTSUPP` and `ENOTSUP` share value 95; the enum defines
     /// only `ENOTSUP`. Provide this alias so cross-platform call sites

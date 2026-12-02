@@ -1,6 +1,6 @@
-// The line that ends the report of `--explain` says how many of the program's property accesses are one load or store. A build
-// without that report prints no such line. They are counted in the optimized program, so no count is written down here: a test
-// says whether its program has typed and untyped accesses, and computes the line from the numbers of `--explain=json`.
+// The lines that end the report of `--explain` say how many of the program's property accesses run at full speed, which is one
+// load or store. A build without that report prints no such line. They are counted in the optimized program, so no count is
+// written down here: a test says whether its program has typed and untyped accesses, and computes the line from `--explain=json`.
 // The read of `console.log` is one of the typed accesses, so only a program that prints nothing has none. An object that never
 // leaves its function is not allocated. So a program that is to be typed keeps its objects in an array.
 // The `No type errors` line of `bun check --aot` also gives the number of files and the number of lines.
@@ -16,6 +16,8 @@ interface Program {
   /** Left out where it depends on what the optimizer removes. */
   hasTyped?: boolean;
   hasUntyped: boolean;
+  /** What the first entry is. Code that needs no fix has none. */
+  firstEntry?: "warn" | "note";
 }
 
 /** How each property access was compiled. Every access is counted in exactly one of the three. */
@@ -23,6 +25,8 @@ interface AccessCounts {
   free: number;
   tested: number;
   byName: number;
+  /** How many of the last two the line leaves out. */
+  needNoFix: number;
 }
 
 /** The first line of `--explain=json`. */
@@ -93,6 +97,7 @@ console.log(visits, visitor);
   },
   "parsed data that reaches a type": {
     hasUntyped: true,
+    firstEntry: "warn",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock } from "./stock";
@@ -104,6 +109,7 @@ ${ends}`,
   },
   "parsed data cast to a type": {
     hasUntyped: true,
+    firstEntry: "warn",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock, type Item } from "./stock";
@@ -160,6 +166,7 @@ console.log(session, process.env.PORT);
   },
   "a server": {
     hasUntyped: true,
+    firstEntry: "note",
     files: {
       "main.ts": `interface Todo {
   id: number;
@@ -189,10 +196,9 @@ export default greeting;
   },
 };
 
-const nothingToExplain = "note: Every property access is typed. Nothing to fix.";
-const summaryLine =
-  /^((Dependencies: )?[\d.]+% of property accesses are one load: |Untyped code works, but runs slower\. Run)/;
-const entryLine = /^note: \d+\. [a-z-]+: /;
+const nothingToExplain = "Nothing to fix. The compiler found no slow code.";
+const summaryLine = /^[\d.]+% of property accesses in (your code|packages) run at full speed /;
+const entryLine = /^(warn|note): /;
 const placeInProgram = /^ +at (.*[\\/])?(main\.ts|stock\.ts|helper\.js):\d+:\d+$/;
 const buildTimeout = 300_000;
 
@@ -218,11 +224,11 @@ const countAccesses = ({ free, tested, byName }: AccessCounts) => free + tested 
 const count = (number: number) => number.toLocaleString("en-US");
 
 function summaryOf({ accesses }: ExplainNumbers) {
-  const [typed, total] = [accesses.free, countAccesses(accesses)];
+  const [typed, total] = [accesses.free, countAccesses(accesses) - accesses.needNoFix];
   if (total === 0) return [];
   const tenths = Math.max(Math.floor((typed * 1000) / total), typed > 0 ? 1 : 0);
-  const columns = `${count(accesses.free)} free, ${count(accesses.tested)} tested, ${count(accesses.byName)} by name`;
-  return [`${tenths / 10}% of property accesses are one load: ${columns} (${count(total)})`];
+  const shown = `(${count(typed)} of ${count(total)}), not counting those that need no fix`;
+  return [`${tenths / 10}% of property accesses in your code run at full speed ${shown}.`];
 }
 
 describe.concurrent("typed percentage", () => {
@@ -230,7 +236,7 @@ describe.concurrent("typed percentage", () => {
     "%s",
     name =>
       slot(async () => {
-        const { files, ...expected } = programs[name]!;
+        const { files, firstEntry, ...expected } = programs[name]!;
         const numbers = await numbersOf(files);
         const typed = numbers.accesses.free;
         expect({ hasTyped: typed > 0, hasUntyped: typed < countAccesses(numbers.accesses) }).toMatchObject(expected);
@@ -241,9 +247,14 @@ describe.concurrent("typed percentage", () => {
         expect(summary).toEqual(summaryOf(numbers));
         expect(lines.includes(nothingToExplain)).toBe(!expected.hasUntyped);
         expect({
-          hasEntry: lines.some(line => entryLine.test(line)),
+          firstEntry: lines.find(line => entryLine.test(line))?.match(entryLine)![1],
           hasEntryInProgram: lines.some(line => placeInProgram.test(line)),
-        }).toEqual({ hasEntry: expected.hasUntyped, hasEntryInProgram: expected.hasUntyped });
+          accountsForUntypedCode: lines.some(line => line.startsWith("Not shown: ")) || firstEntry !== undefined,
+        }).toEqual({
+          firstEntry,
+          hasEntryInProgram: firstEntry !== undefined,
+          accountsForUntypedCode: expected.hasUntyped,
+        });
       }),
     buildTimeout,
   );

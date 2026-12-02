@@ -351,19 +351,28 @@ impl Text for FcdUtf16Text<'_> {
     }
 
     #[inline(always)]
-    fn skip_checked_unit_backward(&mut self) -> bool {
+    fn step_back_in_checked_text(&mut self) -> bool {
         if self.check == CheckDirection::Backward || self.pos == self.start {
             return false;
         }
-        let (limit, c) = (self.pos, self.unit(self.pos - 1));
-        if utf16::is_surrogate(c.into()) {
-            return false;
-        }
+        let (limit, is_forward) = (self.pos, self.check == CheckDirection::Forward);
         self.pos -= 1;
-        // What `next_unit` returns without a check does not need a segment.
-        if self.check == CheckDirection::Forward && self.may_fail_fcd_after(c) {
-            (self.segment_limit, self.limit, self.check) =
-                (limit, limit, CheckDirection::InSegment);
+        let c = u32::from(self.unit(self.pos));
+        if !utf16::is_surrogate(c) {
+            // `next_unit` returns it without a check.
+            if !is_forward || !collationfcd::has_tccc(c) {
+                return true;
+            }
+        } else if utf16::is_trail(c)
+            && self.pos != self.start
+            && utf16::is_lead(self.unit(self.pos - 1).into())
+        {
+            self.pos -= 1;
+        }
+        // Perf: it would pass the check again.
+        if is_forward {
+            (self.segment_limit, self.limit) = (limit, limit);
+            self.check = CheckDirection::InSegment;
         }
         true
     }

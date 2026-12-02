@@ -22,6 +22,8 @@ declare! {
     ucal_setMillis(Handle, f64, *mut Status);
     ucol_close(Handle);
     ucol_open(*const c_char, *mut Status) -> Handle;
+    ucol_setAttribute(Handle, i32, i32, *mut Status);
+    ucol_strcoll(Handle, *const u16, i32, *const u16, i32) -> i32;
     ucol_strcollUTF8(Handle, *const u8, i32, *const u8, i32, *mut Status) -> i32;
     udat_close(Handle);
     udat_format(Handle, f64, *mut u16, i32, Handle, *mut Status) -> i32;
@@ -220,6 +222,58 @@ fn collation() {
     check("collation", expected, || {
         Ok([order(c"sv", &PAIRS)?, order(c"zh", &PAIRS)?])
     });
+}
+
+/// For `Bun__collateUTF8`. What JavaScript passes as UTF-8 is ASCII.
+#[test]
+#[cfg_attr(miri, ignore = "takes minutes to interpret")]
+fn utf8_has_the_order_of_utf16() {
+    const NORMALIZATION_MODE: i32 = 4;
+    const NUMERIC_COLLATION: i32 = 7;
+    const OFF: i32 = 16;
+    const ON: i32 = 17;
+    set_up();
+    let characters = "ch1éия٢٣\u{301}\u{323}\u{306}កเก\u{f73}가中がー𞤀𞥑𞥒\u{1d165}";
+    let texts = characters.chars().map(String::from);
+    let texts = texts.chain([String::new(), "\u{301}\u{323}".repeat(20)]);
+    let cut_off = (b"\xe4\xb8".to_vec(), vec![0xfffd]);
+    let pieces = texts.map(|it| (it.as_bytes().to_vec(), utf16(&it).0));
+    let pieces = Vec::from_iter(pieces.chain([cut_off]));
+    let count = pieces.len();
+    let text = |indexes: [usize; 3]| {
+        let pieces = indexes.map(|i| &pieces[i % count]);
+        (
+            pieces.map(|it| &*it.0).concat(),
+            pieces.map(|it| &*it.1).concat(),
+        )
+    };
+    for (locale, numeric) in [(c"en", OFF), (c"en", ON), (c"cs", OFF), (c"ja", ON)] {
+        // SAFETY: as above.
+        unsafe {
+            let collator = open(ucol_close, |status| ucol_open(locale.as_ptr(), status)).unwrap();
+            for (attribute, value) in [(NORMALIZATION_MODE, ON), (NUMERIC_COLLATION, numeric)] {
+                call(|status| ucol_setAttribute(collator.0, attribute, value, status)).unwrap();
+            }
+            for i in 0..count.pow(3) {
+                let [x, y, z] = [i / count / count, i / count % count, i % count];
+                let others = [[x, y, z + x], [x, y + z, z], [x + y, y, z], [x, z, y]];
+                for other in others {
+                    let [(a8, a16), (b8, b16)] = [[x, y, z], other].map(text);
+                    let [m, n] = [a8.len(), b8.len()].map(|it| it as i32);
+                    let found = call(|status| {
+                        ucol_strcollUTF8(collator.0, a8.as_ptr(), m, b8.as_ptr(), n, status)
+                    });
+                    let [m, n] = [a16.len(), b16.len()].map(|it| it as i32);
+                    let expected = ucol_strcoll(collator.0, a16.as_ptr(), m, b16.as_ptr(), n);
+                    assert_eq!(
+                        found,
+                        Ok(expected),
+                        "{locale:?} {numeric} {a16:x?} {b16:x?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

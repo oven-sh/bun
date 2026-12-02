@@ -42,17 +42,17 @@ pub(crate) trait Text {
 
     /// Moves backward over at most `n` code points that have been read before.
     fn backward(&mut self, n: usize) {
-        let mut left = n;
-        while left > 0
-            && (self.skip_checked_unit_backward() || or_set_oom(self.previous()).is_some())
-        {
-            left -= 1;
+        // Perf: setting up the loop takes longer than the usual single step.
+        if n == 1 {
+            step_backward(self);
+        } else {
+            step_backward_repeatedly(self, n);
         }
     }
 
     /// Perf: moves to where `previous` would if that is cheap, or else returns false.
     #[inline(always)]
-    fn skip_checked_unit_backward(&mut self) -> bool {
+    fn step_back_in_checked_text(&mut self) -> bool {
         false
     }
 
@@ -66,6 +66,19 @@ pub(crate) trait Text {
 
     /// Returns the current buffer and the index in it. Equal results denote the same position in the same code units.
     fn position(&self) -> (BufferId, usize);
+}
+
+#[inline(always)]
+fn step_backward(text: &mut (impl Text + ?Sized)) -> bool {
+    text.step_back_in_checked_text() || or_set_oom(text.previous()).is_some()
+}
+
+#[inline(never)]
+fn step_backward_repeatedly(text: &mut (impl Text + ?Sized), n: usize) {
+    let mut left = n;
+    while left > 0 && step_backward(text) {
+        left -= 1;
+    }
 }
 
 /// Identifies a buffer: `INPUT_BUFFER`, or the normalized form of the input between two offsets.
@@ -574,15 +587,10 @@ impl CollationIterator<dyn Text + '_> {
         &mut self,
         d: &CollationData,
         c: u32,
-        mut ce32: u32,
+        ce32: u32,
         data: &CollationData,
     ) -> Result<u64, UErrorCode> {
-        // Only damaged data give a lead surrogate a tag that reads text.
-        let context_tags = collation::PREFIX_TAG..=collation::HANGUL_TAG;
-        if utf16::is_lead(c) && context_tags.contains(&collation::tag_from_ce32(ce32)) {
-            ce32 = collation::FALLBACK_CE32;
-        }
-        Appender::new(self, data, 0).append_ces_from_ce32(d, c, ce32)?;
+        Appender::new(self, data, 0).append_ces_of_unit(d, c, ce32)?;
         check_oom()?;
         Ok(self.next_fetched())
     }
@@ -603,7 +611,64 @@ impl<'a, 't> Appender<'a, 't> {
         }
     }
 
+    /// Perf: it only jumps, and the comparison has one call less to set up.
+    #[inline(never)]
+    fn append_ces_of_unit(
+        &mut self,
+        d: &'a CollationData,
+        c: u32,
+        ce32: u32,
+    ) -> Result<(), UErrorCode> {
+        if utf16::is_lead(c) {
+            self.append_ces_of_lead(d, c, ce32)
+        } else {
+            self.append_ces_from_ce32(d, c, ce32)
+        }
+    }
+
+    #[inline(never)]
+    fn append_ces_of_lead(
+        &mut self,
+        mut d: &'a CollationData,
+        mut c: u32,
+        mut ce32: u32,
+    ) -> Result<(), UErrorCode> {
+        match collation::tag_from_ce32(ce32) {
+            collation::LEAD_SURROGATE_TAG
+                if let Some(trail) = self.iter.text.next_trail_surrogate() =>
+            {
+                c = utf16::get_supplementary(c, trail);
+                ce32 = match ce32 & collation::LEAD_TYPE_MASK {
+                    collation::LEAD_ALL_UNASSIGNED => collation::UNASSIGNED_CE32,
+                    collation::LEAD_ALL_FALLBACK => collation::FALLBACK_CE32,
+                    _ => d.trie.get_from_supp(c),
+                };
+                if ce32 == collation::FALLBACK_CE32 {
+                    (d, ce32) = d.fall_back(c);
+                }
+            }
+            collation::LAZY_TAG
+                if let (d, ce32) = d.fill(c)
+                    && collation::has_ce32_tag(ce32, collation::LEAD_SURROGATE_TAG) =>
+            {
+                return self.append_ces_of_lead(d, c, ce32);
+            }
+            // Only damaged data give a lead surrogate a tag that reads text.
+            collation::PREFIX_TAG..=collation::HANGUL_TAG => ce32 = collation::FALLBACK_CE32,
+            _ => {}
+        }
+        self.iter.ces.add(match ce32 as u8 {
+            low_byte if low_byte < collation::SPECIAL_CE32_LOW_BYTE => {
+                collation::ce_from_simple_ce32(ce32)
+            }
+            collation::LONG_PRIMARY_CE32_LOW_BYTE => collation::ce_from_long_primary_ce32(ce32),
+            _ => return self.append_ces_from_ce32(d, c, ce32),
+        });
+        Ok(())
+    }
+
     /// Appends the CEs of `ce32` and of the marks skipped by a top-level discontiguous contraction.
+    #[inline(never)]
     fn append_ces_from_ce32(
         &mut self,
         mut d: &'a CollationData,
@@ -752,26 +817,7 @@ impl<'a, 't> Appender<'a, 't> {
                     // The other Jamo may have read text. This is not repeated, because `c` is no syllable now.
                     (c, ce32, self.steps) = (NO_CODE_POINT, t_ce32, 0);
                 }
-                collation::LEAD_SURROGATE_TAG => {
-                    let trail = if utf16::is_lead(c) {
-                        self.iter.text.next_trail_surrogate()
-                    } else {
-                        None
-                    };
-                    let Some(trail) = trail else {
-                        ce32 = collation::UNASSIGNED_CE32;
-                        continue;
-                    };
-                    (c, self.steps, is_first) = (utf16::get_supplementary(c, trail), 1, true);
-                    ce32 = match ce32 & collation::LEAD_TYPE_MASK {
-                        collation::LEAD_ALL_UNASSIGNED => collation::UNASSIGNED_CE32,
-                        collation::LEAD_ALL_FALLBACK => collation::FALLBACK_CE32,
-                        _ => d.trie.get_from_supp(c),
-                    };
-                    if ce32 == collation::FALLBACK_CE32 {
-                        (d, ce32) = d.fall_back(c);
-                    }
-                }
+                collation::LEAD_SURROGATE_TAG => ce32 = collation::UNASSIGNED_CE32,
                 collation::OFFSET_TAG => break d.ce_from_offset_ce32(c, ce32),
                 collation::IMPLICIT_TAG => break collation::unassigned_ce_from_code_point(c),
                 _ => return Err(U_INTERNAL_PROGRAM_ERROR),

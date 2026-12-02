@@ -101,6 +101,7 @@ impl RuleBasedCollator {
         self.change_settings(|settings, data| settings.set_reordering(data, codes))
     }
 
+    /// Takes the `index` that `Unit::back_up` takes.
     /// Perf: out of line, as it can write to the trie, after which the caller has to read its fields again.
     #[inline(never)]
     fn back_up_over_number<U: Unit>(&self, left: &[U], right: &[U], index: usize) -> usize {
@@ -138,11 +139,13 @@ impl RuleBasedCollator {
         let (start, order) = if equal_prefix_length == 0 {
             (0, compare_first(settings, left, right, 0))
         } else {
-            let start = if settings.is_numeric() {
-                self.back_up_over_number(left, right, equal_prefix_length)
+            let index = || U::back_up_to_lead_byte(left, right, equal_prefix_length);
+            let start = if !settings.is_numeric() {
+                U::back_up(left, right, index(), |c| data.is_unsafe_backward(c))
+            } else if let index @ 1.. = index() {
+                self.back_up_over_number(left, right, index)
             } else {
-                let is_unsafe = |c| data.is_unsafe_backward(c);
-                U::back_up(left, right, equal_prefix_length, is_unsafe)
+                0
             };
             (start, compare_first(settings, left, right, start))
         };
@@ -228,7 +231,10 @@ pub(crate) trait Unit: CodeUnit {
     /// Returns the code point before `index`, and steps back.
     fn previous(s: &[Self], index: &mut usize) -> u32;
 
-    /// Moves `index`, which is not 0, back to where `is_unsafe` does not hold.
+    /// `index` is not 0. The result is not 0 for UTF-16.
+    fn back_up_to_lead_byte(left: &[Self], right: &[Self], index: usize) -> usize;
+
+    /// Moves `index`, which has to come from `back_up_to_lead_byte`, back to where `is_unsafe` does not hold.
     fn back_up(
         left: &[Self],
         right: &[Self],
@@ -247,6 +253,11 @@ impl Unit for u16 {
 
     fn previous(s: &[u16], index: &mut usize) -> u32 {
         utf16::prev(s, index)
+    }
+
+    #[inline(always)]
+    fn back_up_to_lead_byte(_: &[u16], _: &[u16], index: usize) -> usize {
+        index
     }
 
     #[inline(always)]
@@ -282,12 +293,7 @@ impl Unit for u8 {
     }
 
     #[inline(always)]
-    fn back_up(
-        left: &[u8],
-        right: &[u8],
-        mut index: usize,
-        is_unsafe: impl Fn(u32) -> bool,
-    ) -> usize {
+    fn back_up_to_lead_byte(left: &[u8], right: &[u8], mut index: usize) -> usize {
         let is_trail_at = |s: &[u8], index: usize| s.get(index).is_some_and(|&b| utf8::is_trail(b));
         if is_trail_at(left, index) || is_trail_at(right, index) {
             index -= 1;
@@ -295,6 +301,16 @@ impl Unit for u8 {
                 index -= 1;
             }
         }
+        index
+    }
+
+    #[inline(always)]
+    fn back_up(
+        left: &[u8],
+        right: &[u8],
+        mut index: usize,
+        is_unsafe: impl Fn(u32) -> bool,
+    ) -> usize {
         let is_unsafe_at = |s: &[u8], mut index: usize| {
             index != s.len() && is_unsafe(utf8::next_or_fffd(s, &mut index))
         };

@@ -68,6 +68,7 @@ function makeInputs() {
     ["emoji", 0x1f300, 0x350],
     ["symbols", 0x2190, 0x900],
     ["many scripts", 0x250, 0x1b00],
+    ["Adlam", 0x1e900, 0x44],
   ]) {
     words[name] = some(1024, () => String.fromCodePoint(...some(1 + random(3), () => first + random(count))));
   }
@@ -191,6 +192,7 @@ const collations = [
   ...["en", "en-u-co-emoji"].map(locale => [locale, "emoji"]),
   ["en", "symbols"],
   ["en", "many scripts"],
+  ...["en", "ff-Adlm"].map(locale => [locale, "Adlam"]),
   ["de-u-co-phonebk", "de"],
   ["fr-CA", "fr"],
 ];

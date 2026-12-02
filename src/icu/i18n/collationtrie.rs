@@ -1,11 +1,14 @@
 //! Maps code points to CE32s. ICU4C: utrie2.h
 
 use crate::common::bytes::U16s;
+use crate::common::memory::try_filled;
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
 use crate::common::soft_assert;
-use crate::common::umutex::{LoadOnly, Mutex};
+use crate::common::umutex::{LoadOnly, Mutex, StaticMap};
 use crate::common::utrie2::{UTrie2, UTrie2ValueBits};
+use crate::common::utypes::{U_INVALID_FORMAT_ERROR, UErrorCode};
 use crate::i18n::collation::FALLBACK_CE32;
+use bun_core::{slice_as_bytes, slice_as_bytes_mut};
 use bun_icu_format::collation::trie::*;
 use bun_icu_format::collation::{LAZY_CE32, Mappings, Root, SparsePrimaries, ce32_of_primary};
 use bun_icu_format::runs::Runs;
@@ -100,12 +103,39 @@ pub(crate) fn expand(mappings: &Mappings, root: &Root, index: &mut BmpIndex) {
 
 const LEAD_CODE_POINTS_OFFSET: usize = 0x10000 - LEADS.start;
 
+/// Returns `bytes`, or a copy of them that is aligned.
+fn aligned(bytes: &'static [u8]) -> Result<&'static [u8], UErrorCode> {
+    static COPIES: StaticMap<(usize, usize), &[u32]> = StaticMap::new();
+    let key = (bytes.as_ptr().addr(), bytes.len());
+    if key.0.is_multiple_of(align_of::<u32>()) {
+        return Ok(bytes);
+    }
+    let copy = match COPIES.get(&key) {
+        Some(copy) => copy,
+        None => {
+            let mut copy = try_filled(0, bytes.len().div_ceil(size_of::<u32>()))?;
+            (slice_as_bytes_mut(&mut copy).slice_mut(..bytes.len())).copy_from_slice(bytes);
+            COPIES.get_or_insert_with(key, || copy.leak())?
+        }
+    };
+    Ok(slice_as_bytes(copy).slice(..bytes.len()))
+}
+
 impl CollationTrie {
-    /// Returns `None` if `bytes` is not aligned, too.
-    pub(crate) fn open_from_serialized(bytes: &'static [u8]) -> Option<Self> {
-        let trie = UTrie2::open_from_serialized(UTrie2ValueBits::Bits32, bytes)?;
-        let index = LoadOnly::<AtomicU16>::slice_in(trie.index.as_bytes())?;
-        let values = LoadOnly::<AtomicU32>::slice_in(trie.data32.as_bytes())?;
+    pub(crate) fn open_from_serialized(bytes: &'static [u8]) -> Result<Self, UErrorCode> {
+        let trie = UTrie2::open_from_serialized(UTrie2ValueBits::Bits32, bytes);
+        let trie = trie.ok_or(U_INVALID_FORMAT_ERROR)?;
+        let (index, values) = (trie.index.as_bytes(), trie.data32.as_bytes());
+        Self::of_file(&trie, aligned(index)?, aligned(values)?).ok_or(U_INVALID_FORMAT_ERROR)
+    }
+
+    fn of_file(
+        trie: &UTrie2<'static>,
+        index: &'static [u8],
+        values: &'static [u8],
+    ) -> Option<Self> {
+        let index = LoadOnly::<AtomicU16>::slice_in(index)?;
+        let values = LoadOnly::<AtomicU32>::slice_in(values)?;
         Some(Self {
             index: index.first_chunk()?,
             values,

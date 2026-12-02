@@ -5,7 +5,7 @@ use crate::common::cstring::{find_byte, find_last_byte, split_once};
 use crate::common::linked::{Child, Text};
 use crate::common::resource::{ResourceArray, ResourceTable};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap, to_index};
-use crate::common::udata::{self, Data, Places, UDataInfo, UDataMemory};
+use crate::common::udata::{self, Data, UDataInfo, UDataMemory};
 use crate::common::unicode::ures::*;
 use crate::common::uresbund::Entry;
 use crate::common::utypes::*;
@@ -278,6 +278,8 @@ pub(crate) struct ResourceData {
     pub(crate) uses_pool_bundle: bool,
     /// Keys and binaries are in the forms of the linked package.
     pub(crate) is_image: bool,
+    /// All binaries are packed tailorings. An alias in a file can lead to any binary.
+    pub(crate) has_tailorings: bool,
     text: Option<Box<Text>>,
 }
 
@@ -300,6 +302,7 @@ impl ResourceData {
             is_pool_bundle: false,
             uses_pool_bundle: false,
             is_image: false,
+            has_tailorings: false,
             text: None,
         }
     }
@@ -685,21 +688,25 @@ impl ResourceData {
 pub(crate) fn res_load(
     path: Option<&[u8]>,
     name: &[u8],
-    places: Places,
+    rejected: usize,
 ) -> Result<ResourceData, UErrorCode> {
     let is_acceptable = |info: &UDataInfo| {
         info.sizeof_uchar == 2
             && &info.data_format == b"ResB"
             && matches!(info.format_version, [1..=3, ..])
     };
-    match udata::open_bundle(path, name, is_acceptable, places)? {
+    match udata::open_bundle(path, name, is_acceptable, rejected)? {
         Data::Item(item) => ResourceData::new(item),
         Data::Image {
             bytes,
             keys,
             root,
             no_fallback,
-        } => Ok(ResourceData::of_image(bytes, keys, root, no_fallback)),
+            has_tailorings,
+        } => Ok(ResourceData {
+            has_tailorings,
+            ..ResourceData::of_image(bytes, keys, root, no_fallback)
+        }),
         Data::Text(text) => Ok(ResourceData::of_text(text)),
     }
 }

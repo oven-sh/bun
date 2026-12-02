@@ -9,7 +9,7 @@ const some = (first: number) =>
   fewerIfDebug(Object.values(anywhere).flatMap(topic => topic.filter((_, i) => i % 40 === first)));
 
 /** In a new process, which has read nothing yet. */
-async function inFourWorkers(casesOf: (worker: number) => Case[]) {
+async function checkInFourWorkers(casesOf: (worker: number) => Case[]) {
   const lists = [0, 1, 2, 3].map(casesOf);
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(import.meta.dir, "worker-fixture.ts")],
@@ -19,14 +19,16 @@ async function inFourWorkers(casesOf: (worker: number) => Case[]) {
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  if (exitCode !== 0) throw new Error(`exit code ${exitCode}, signal ${proc.signalCode}\n${stderr}`);
+  const end = `exit code ${exitCode}, signal ${proc.signalCode}\n${stderr}`;
+  if (!stdout.endsWith("\n")) throw new Error(end);
   const results: string[][] = JSON.parse(stdout);
-  return lists.map((cases, i) => differencesFrom(cases, results[i]));
+  expect(lists.map((cases, i) => differencesFrom(cases, results[i]))).toEqual(["", "", "", ""]);
+  expect(end).toStartWith("exit code 0,");
 }
 
 test.skipIf(!hasVersion)("four workers that start together get what was recorded", async () => {
   const cases = some(0);
-  expect(await inFourWorkers(() => cases)).toEqual(["", "", "", ""]);
+  await checkInFourWorkers(() => cases);
 });
 
 test.skipIf(!hasVersion)("the order in which they expand the data does not matter", async () => {
@@ -36,7 +38,7 @@ test.skipIf(!hasVersion)("the order in which they expand the data does not matte
     const turned = [...cases.slice(start), ...cases.slice(0, start)];
     return worker % 2 ? turned.reverse() : turned;
   };
-  expect(await inFourWorkers(order)).toEqual(["", "", "", ""]);
+  await checkInFourWorkers(order);
 });
 
 // The room for the blocks is fixed.
@@ -57,5 +59,5 @@ test.skipIf(!hasVersion)("they can expand all blocks of all collations", async (
   }
   const short = anywhere["text collation"].filter(([source]) => !source.includes("range("));
   const all = [...cases, ...fewerIfDebug(fewerIfDebug(short))];
-  expect(await inFourWorkers(worker => all.filter((_, i) => i % 4 === worker))).toEqual(["", "", "", ""]);
+  await checkInFourWorkers(worker => all.filter((_, i) => i % 4 === worker));
 });

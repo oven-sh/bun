@@ -1,6 +1,6 @@
 //! Finds a data item in files and packages. ICU4C: udata.cpp, udatamem.cpp
 
-use crate::common::bytes::{U_IS_BIG_ENDIAN, U32s};
+use crate::common::bytes::{U_IS_BIG_ENDIAN, U16s, U32s};
 use crate::common::charstr::SmallChars;
 use crate::common::cstring::{find_last_byte, split_once};
 use crate::common::linked::{self, Text};
@@ -14,6 +14,7 @@ use crate::common::utypes::{
 };
 use crate::sys::file::{self, Mapping, ok_or_oom};
 use bun_core::{ZStr, strings, zstr};
+use bun_icu_format::collation::DATA_FORMAT as PACKED_COLLATION;
 use bun_paths::{DELIMITER, SEP, to_native_in_place};
 use bun_sys::CloseOnDrop;
 use std::ffi::{CStr, CString};
@@ -209,8 +210,20 @@ fn open_with_size(path: &CStr) -> Result<Option<(CloseOnDrop, usize)>, UErrorCod
     }))
 }
 
-/// Returns whether `item` is shorter than its indexes state. ICU4C does not check, and reads past the end.
-fn is_cut_off(item: &[u8]) -> bool {
+/// `ranges` is the last part of `unames.icu`.
+fn has_all_name_ranges(ranges: &[u8]) -> Option<()> {
+    let mut rest = ranges.get(4..)?;
+    for _ in 0..U32s::of(ranges).get(0)? {
+        match U16s::of(rest).get(5)? {
+            ..12 => break,
+            size => rest = rest.get(size.into()..)?,
+        }
+    }
+    Some(())
+}
+
+/// Returns whether `item` is shorter than its indexes state, which ICU4C does not check, or claims to be the linked root collation.
+fn is_unusable(item: &[u8]) -> bool {
     let split = UDataInfo::split_item(item).filter(|(info, _)| info.matches_platform());
     split.is_some_and(|(info, memory)| {
         let word = |at| (U32s::of(memory).get(at)).map_or(usize::MAX, |word| word as usize);
@@ -222,13 +235,17 @@ fn is_cut_off(item: &[u8]) -> bool {
             (b"Layo" | b"Nrm2", _) => word(7),
             (b"Emoj", _) => word(13),
             (b"UCol", _) => word(19),
+            (b"unam", _) => {
+                (memory.get(word(3)..).and_then(has_all_name_ranges)).map_or(usize::MAX, |()| 0)
+            }
+            (&PACKED_COLLATION, _) => usize::MAX,
             _ => 0,
         };
         memory.len() < length
     })
 }
 
-/// Returns a copy of the file, so that it can be replaced while the process runs. Only what `accepts` is kept.
+/// Returns a copy of the file, so that it can be replaced while the process runs. Only what `accepts` is kept, as empty if it is unusable.
 fn read_item_file(
     path: CString,
     accepts: &dyn Fn(&UDataInfo) -> bool,
@@ -249,8 +266,8 @@ fn read_item_file(
     let mut contents = memory::try_filled(0, size)?;
     if ok_or_oom(file.pread_all(&mut contents, 0)) != Some(size) {
         return oom_checked(None);
-    } else if is_cut_off(&contents) {
-        return Err(U_INVALID_FORMAT_ERROR);
+    } else if is_unusable(&contents) {
+        contents = Vec::new();
     }
     FILES.get_or_insert_with(path, || contents.leak()).map(Some)
 }
@@ -306,6 +323,8 @@ impl<'a> DataPath<'a> {
 struct Search {
     /// `None` accepts any item, also one for another platform.
     is_acceptable: Option<fn(&UDataInfo) -> bool>,
+    /// How many acceptable items are still to be passed over.
+    rejected: usize,
     /// The error if no item is accepted.
     error: Option<UErrorCode>,
 }
@@ -319,8 +338,11 @@ impl Search {
 
     /// C reads strings where they are, so an odd address is not accepted.
     fn accept(&mut self, item: &'static [u8]) -> Option<UDataMemory> {
-        let accepted = UDataInfo::split_item(item)
+        let mut accepted = UDataInfo::split_item(item)
             .filter(|(info, memory)| self.accepts(info) && memory.as_ptr().addr() % 2 == 0);
+        if accepted.take_if(|_| self.rejected != 0).is_some() {
+            self.rejected -= 1;
+        }
         if accepted.is_none() {
             self.error = Some(U_INVALID_FORMAT_ERROR);
         }
@@ -358,7 +380,7 @@ impl Search {
             self.keep_error(package_by_name(path.package))?
         };
         let item = package.and_then(|package| package.find(entry));
-        Ok((item.filter(|item| !is_cut_off(item))).and_then(|item| self.accept(item)))
+        Ok(item.and_then(|item| self.accept(if is_unusable(item) { &[] } else { item })))
     }
 }
 
@@ -390,6 +412,7 @@ pub(crate) enum Data {
         keys: &'static [u8],
         root: u32,
         no_fallback: bool,
+        has_tailorings: bool,
     },
     Text(Box<Text>),
 }
@@ -411,27 +434,22 @@ pub(crate) fn open_choice(
     name: &[u8],
     is_acceptable: fn(&UDataInfo) -> bool,
 ) -> Result<UDataMemory, UErrorCode> {
-    do_open_choice(path, type_, name, Some(is_acceptable), Places::All)?.into_item()
+    do_open_choice(path, type_, name, Some(is_acceptable), 0)?.into_item()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Places {
-    All,
-    ExceptDirectories,
-}
-
+/// Passes over the first `rejected` items that are acceptable.
 pub(crate) fn open_bundle(
     path: Option<&[u8]>,
     name: &[u8],
     is_acceptable: fn(&UDataInfo) -> bool,
-    places: Places,
+    rejected: usize,
 ) -> Result<Data, UErrorCode> {
-    do_open_choice(path, b"res", name, Some(is_acceptable), places)
+    do_open_choice(path, b"res", name, Some(is_acceptable), rejected)
 }
 
 /// Ends the search at the first whole item, and fails if that is for another platform.
 pub(crate) fn open(path: &[u8], type_: &[u8], name: &[u8]) -> Result<UDataMemory, UErrorCode> {
-    let data = do_open_choice(Some(path), type_, name, None, Places::All)?.into_item()?;
+    let data = do_open_choice(Some(path), type_, name, None, 0)?.into_item()?;
     (data.info.matches_platform())
         .then_some(data)
         .ok_or(U_INVALID_FORMAT_ERROR)
@@ -443,7 +461,7 @@ fn do_open_choice(
     type_: &[u8],
     name: &[u8],
     is_acceptable: Option<fn(&UDataInfo) -> bool>,
-    places: Places,
+    rejected: usize,
 ) -> Result<Data, UErrorCode> {
     if name.is_empty() {
         return Err(U_ILLEGAL_ARGUMENT_ERROR);
@@ -462,25 +480,28 @@ fn do_open_choice(
     let suffix = entry.slice(path.package.len() + 1..);
     let mut search = Search {
         is_acceptable,
+        rejected,
         error: None,
     };
     if path.is_icu_data
         && type_ == b"res"
         && is_time_zone_bundle(name)
-        && places == Places::All
         && let Some(data) = search.in_files(time_zone_files_directories()?, b"", suffix)?
     {
         return Ok(Data::Item(data));
     }
     let directories = data_directories()?;
     if (!directories.is_empty() || !path.is_icu_data)
-        && places == Places::All
         && let Some(data) = search.in_files(directories, path.package, suffix)?
     {
         return Ok(Data::Item(data));
     }
     if path.is_icu_data {
-        let bundle = (type_ == b"res").then_some((path.tree, name));
+        // `%%ALIAS` and `%%Parent` in a file can name "coll/de".
+        let bundle = (type_ == b"res").then(|| match split_once(name, b'/') {
+            (tree, Some(name)) if path.tree.is_empty() => (tree, name),
+            _ => (path.tree, name),
+        });
         let accept = &mut |item| search.accept(item).map(Data::Item);
         if let Some(data) = linked::find(suffix, bundle, accept)? {
             return Ok(data);

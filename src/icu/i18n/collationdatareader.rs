@@ -141,10 +141,10 @@ pub(crate) fn read_tailoring(
     check(numeric_primary(image.options()) == base.data.numeric_primary)?;
 
     let data = match image.part(TRIE)? {
-        Some(trie) => read_data(
-            CollationData::for_tailoring(&base.data, open(trie)?),
-            &image,
-        )?,
+        Some(trie) => {
+            let trie = CollationTrie::open_from_serialized(trie)?;
+            read_data(CollationData::for_tailoring(&base.data, trie), &image)?
+        }
         None => Arc::clone(&base.data),
     };
 
@@ -295,7 +295,7 @@ fn read_packed_root(root: &Root<'static>) -> Result<Arc<CollationData>, UErrorCo
 fn read_root(image: &Image) -> Result<Arc<CollationData>, UErrorCode> {
     let trie = image.part(TRIE)?.ok_or(U_INVALID_FORMAT_ERROR)?;
     check(image.index(IX_JAMO_CE32S_START) >= 0 && image.has(UNSAFE_BWD))?;
-    let mut data = CollationData::new(open(trie)?);
+    let mut data = CollationData::new(CollationTrie::open_from_serialized(trie)?);
     data.numeric_primary = numeric_primary(image.options());
     read_data(data, image)
 }
@@ -332,10 +332,6 @@ fn set_options(
     settings.variable_top =
         data.last_primary_for_group(UCOL_REORDER_CODE_FIRST + settings.max_variable());
     check(settings.variable_top != 0)
-}
-
-fn open(trie: &'static [u8]) -> Result<CollationTrie, UErrorCode> {
-    CollationTrie::open_from_serialized(trie).ok_or(U_INVALID_FORMAT_ERROR)
 }
 
 /// Overwrites the defaults in `data` with the parts that `image` has.

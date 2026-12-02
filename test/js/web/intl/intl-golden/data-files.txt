@@ -289,6 +289,46 @@ root{
         }
     }
 }
+-- collation-aliases/coll/et.txt --
+et{
+    collations:alias{"swedish/types"}
+}
+-- collation-aliases/coll/fi.txt --
+fi{
+    collations:alias{"zone/types"}
+}
+-- collation-aliases/coll/is.txt --
+is{
+    collations:alias{"other/types"}
+}
+-- collation-aliases/coll/lv.txt --
+lv{
+    collations:alias{"/ICUDATA/danish/collations"}
+}
+-- collation-aliases/coll/other.txt --
+other{
+    types{ traditional{ %%CollationBin:alias{"/ICUDATA/zoneinfo64/Zones/20/typeMap"} } }
+}
+-- collation-aliases/coll/swedish.txt --
+swedish{
+    types{ standard{ %%CollationBin:alias{"/ICUDATA-coll/sv/collations/standard/%%CollationBin"} } }
+}
+-- collation-aliases/coll/zone.txt --
+zone{
+    types{ traditional{ %%CollationBin:alias{"/ICUDATA/zoneinfo64/Zones/5/typeMap"} } }
+}
+-- collation-aliases/danish.txt --
+danish{
+    "%%ALIAS"{"coll/da"}
+}
+-- collation-aliases/money.txt --
+money{
+    "%%ALIAS"{"curr/supplementalData"}
+}
+-- collation-aliases/region/et.txt --
+et{
+    Countries{ JP:alias{"/ICUDATA/money/CurrencyMap/JP/0/id"} }
+}
 -- collation-bare-root/coll/res_index.txt --
 res_index:table(nofallback){
     InstalledLocales{

@@ -178,7 +178,7 @@ impl Loader {
 
     fn load_from_data(&self, data: &UResourceBundle) -> LoadResult {
         let binary = data.get_by_key(b"%%CollationBin")?.get_value();
-        let mut tailoring = if binary.get_data().is_image {
+        let mut tailoring = if binary.get_data().has_tailorings {
             collationdatareader::read_packed_tailoring(self.root, binary.get_binary()?)?
         } else {
             collationdatareader::read_tailoring(self.root, binary.get_binary()?)?

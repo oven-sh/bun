@@ -12,7 +12,7 @@ use crate::common::memory::{
 };
 use crate::common::resource::{ResourceSink, ResourceValue};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
-use crate::common::udata::{Places, bundle_may_be_replaced};
+use crate::common::udata::bundle_may_be_replaced;
 use crate::common::uinvchar::{append_invariant_chars, invariant_chars, invariant_prefix};
 use crate::common::uloc::{
     Language, Script, Subtag, Subtags, UKeywordsContext, find_row, uloc_get_default,
@@ -192,7 +192,7 @@ fn look_up(name: &[u8], tree: Tree) -> Result<Found, UErrorCode> {
     if let Some(entry) = CACHE.with_lock(|cache| cache.get(&CacheKey { name, tree }).copied()) {
         return Ok(Found::Cached(entry.resolved()));
     }
-    match res_load(tree, name, Places::All) {
+    match res_load(tree, name, 0) {
         Ok(data) => UResourceDataEntry::new(name, tree, data).map(Found::New),
         Err(U_MEMORY_ALLOCATION_ERROR) => Err(U_MEMORY_ALLOCATION_ERROR),
         Err(_) => Ok(Found::Missing),
@@ -272,13 +272,17 @@ fn prepare_entry(
 #[cold]
 fn attach_pool(entry: &mut UResourceDataEntry) -> Result<(), UErrorCode> {
     let pool = init_entry(POOL, entry.tree, true)?;
-    if pool.data.is_pool_of(&entry.data) {
-        entry.data.use_pool(&pool.data);
-        return Ok(());
+    let mut rejected = 0;
+    while !pool.data.is_pool_of(&entry.data) {
+        rejected += 1;
+        entry.data = ResourceData::empty();
+        let next = res_load(entry.tree, entry.name(), rejected);
+        entry.data = next.or(Err(U_MISSING_RESOURCE_ERROR))?;
+        if !entry.data.uses_pool_bundle {
+            return Ok(());
+        }
     }
-    entry.data = ResourceData::empty();
-    let linked = res_load(entry.tree, entry.name(), Places::ExceptDirectories).ok();
-    entry.data = (linked.filter(|it| !it.uses_pool_bundle)).ok_or(U_MISSING_RESOURCE_ERROR)?;
+    entry.data.use_pool(&pool.data);
     Ok(())
 }
 

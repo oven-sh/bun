@@ -59,6 +59,7 @@ pub(crate) fn find(
             keys: bundles.keys(tree.unwrap_or(0)),
             root,
             no_fallback,
+            has_tailorings: matches!(bundle, Some((b"coll", _))),
         }),
     })
 }

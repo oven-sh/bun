@@ -319,8 +319,7 @@ extern "C" int WTF__numberOfProcessorCores()
 extern "C" size_t pas_scavenger_decommit_free_memory(void);
 #endif
 
-// A JavaScriptCore built with libpas (an ASAN build, a debug build of Linux or Windows) keeps a freed page resident until
-// its scavenger thread decommits it, 300 ms after the last use. This decommits every free page now, on the calling thread.
+// libpas is in ASAN builds and most debug builds, not in a shipped build. Its scavenger thread decommits 300 ms late.
 extern "C" void Bun__Libpas__decommitFreeMemory()
 {
 #if BENABLE(LIBPAS)

@@ -1702,8 +1702,7 @@ impl VirtualMachine {
     }
 
     /// `Bun.gc(force)` and `gc()`. Whoever asks for a synchronous collection reads the footprint next: what the collection
-    /// freed goes back to the OS now, not whenever the allocator's purge delay has passed. That is what mimalloc and
-    /// JavaScriptCore's allocator hold. What was freed into an ASAN build's own allocator stays in its quarantine.
+    /// freed goes back to the OS now, not whenever the allocator's purge delay has passed.
     pub fn garbage_collect_from_js(&self, sync: bool) -> usize {
         let size = self.garbage_collect(sync);
         if sync {

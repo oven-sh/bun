@@ -137,7 +137,7 @@ describe.each([true, false])("a request outlives the writable callback it ends i
   });
 });
 
-describe("Bun.serve http2 lifecycle", () => {
+describe.concurrent("Bun.serve http2 lifecycle", () => {
   test("graceful stop: GOAWAY, in-flight stream completes, process exits", async () => {
     await using fx = await startFixture({ tls: true });
     const session = await connectH2(fx.port, true);

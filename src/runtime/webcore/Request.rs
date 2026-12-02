@@ -100,11 +100,7 @@ bun_core::comptime_string_map! {
     };
 }
 
-// A `#[repr(C)]` 5-byte struct for direct
-// field access — `Request` is only ever passed to C++ by **pointer**, so the absolute size is
-// not ABI-locked. `#[repr(C)]` + `assert_ffi_layout!` make the layout
-// deterministic and grep-discoverable. It sits in the 7 bytes between `method` and
-// `request_context`, so a field up to that size does not grow `Request`.
+// C++ gets a `Request` by pointer only, so the size of `Flags` is not ABI-locked.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Flags {
@@ -1222,9 +1218,7 @@ impl Request {
                 }
             }
 
-            // Converted as WebIDL converts an enum: undefined is absent, any other value becomes
-            // a string, and a string outside the enum throws. redirect, cache and mode are
-            // WebIDL enums too, and still take null as absent and refuse a non-string.
+            // Only undefined is absent, as for a WebIDL enum: null throws here, unlike its siblings.
             if !fields.contains(Fields::Credentials) {
                 if let Some(credentials_value) = value
                     .get_common_string(cx.global(), bun_jsc::CommonString::FetchOptionCredentials)?

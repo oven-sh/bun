@@ -594,6 +594,15 @@ pub(crate) fn are_all_in_repositories<'p>(
     searched.all(|it| is_in_one(it) || is_skipped(it)) && argument_directories.all(is_in_one)
 }
 
+/// What a directory has of Git's.
+struct GitEntries {
+    /// The path of `.git`, and what it is.
+    dot_git: Option<(Vec<u8>, fs::Kind)>,
+    /// The directory is a repository root that stops the walk.
+    starts_over: bool,
+    has_gitignore: bool,
+}
+
 /// `.gitignore` and `info/exclude` for a search like oxlint's and oxfmt's, read the way the `ignore` crate reads them.
 /// The functions that read them take the run's [`GlobalExcludes`], or `None` for the tools that don't read that file.
 #[derive(Clone, Default)]
@@ -689,13 +698,11 @@ impl GitIgnores {
     /// an entry with that name.
     /// Without `global`, what was read of the global excludes file further up no longer applies: oxlint reads none.
     pub(crate) fn and_in(
-        mut self,
+        self,
         directory: &[u8],
         has: impl Fn(&[u8]) -> bool,
         global: Option<&GlobalExcludes<'_>>,
     ) -> Self {
-        let is_for_oxc = !self.reads_like_prettier;
-        let own = |chain, file: &[u8]| with_file(chain, directory, file, is_for_oxc);
         let dot_git = has(b".git").then(|| paths::join(directory, b".git"));
         let kind = match &dot_git {
             Some(dot_git) if self.stops_at_roots || !self.is_for_oxc => fs::kind(dot_git),
@@ -705,13 +712,30 @@ impl GitIgnores {
         };
         let has_jj = || has(b".jj") && bun_sys::exists(&paths::join(directory, b".jj"));
         let starts_over = self.stops_at_roots && (kind.is_some() || has_jj());
-        if starts_over {
+        let found = GitEntries {
+            dot_git: dot_git.zip(kind),
+            starts_over,
+            has_gitignore: has(b".gitignore"),
+        };
+        self.and_read(directory, found, global)
+    }
+
+    /// [`GitIgnores::and_in`], given what `directory` has.
+    fn and_read(
+        mut self,
+        directory: &[u8],
+        found: GitEntries,
+        global: Option<&GlobalExcludes<'_>>,
+    ) -> Self {
+        let is_for_oxc = !self.reads_like_prettier;
+        let own = |chain, file: &[u8]| with_file(chain, directory, file, is_for_oxc);
+        if found.starts_over {
             (self.ignores, self.excludes) = (None, None);
         }
-        if starts_over || global.is_none() {
+        if found.starts_over || global.is_none() {
             self.global = None;
         }
-        if let (Some(dot_git), Some(kind)) = (dot_git, kind)
+        if let Some((dot_git, kind)) = found.dot_git
             && let Some(common) = common_directory(dot_git, kind, self.is_for_oxc)
         {
             self.excludes = own(self.excludes, &paths::join(&common, b"info/exclude"));
@@ -720,7 +744,7 @@ impl GitIgnores {
                 self.global = global.in_working_tree(directory, &common);
             }
         }
-        if has(b".gitignore") {
+        if found.has_gitignore {
             self.ignores = own(self.ignores, &paths::join(directory, b".gitignore"));
         }
         self

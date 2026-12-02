@@ -10,6 +10,7 @@ import {
   isRoot,
   isWindows,
   libcPathForDlopen,
+  substDrive,
   tempDir,
 } from "harness";
 import { mkfifo } from "mkfifo";
@@ -1011,8 +1012,8 @@ describe.each([
       "x\\": [true, { "x": "kept", "x\\": archive }],
       "new\\": [true, { "new\\": archive, "x": "kept" }],
     };
-    // Behind a junction, Windows overlooks the separator.
-    const onWindows = cwd === "junction" ? {} : { "x/ ": refused, "x/...": refused, "x\\": refused, "new\\": refused };
+    const onWindows = { ...onPosix, "x\\": refused, "new\\": refused };
+    const withDrive = { ...onWindows, "x/": everywhere.x, "new/": everywhere.new };
     const script = `
       const fs = require("fs"), { join, parse, sep } = require("path");
       const rooted = process.cwd().slice(parse(process.cwd()).root.length - 1);
@@ -1042,13 +1043,100 @@ describe.each([
       console.log(JSON.stringify(all));`;
     const { stdout, stderr, exitCode } = await run([bunExe(), "-e", script], join(String(dir), cwd));
     expect(stderr).toBe("");
-    const all = JSON.parse(stdout);
-    expect(all).toHaveLength(isWindows ? 3 : 2);
-    for (const { packed, plain } of all) {
-      expect(packed).toEqual(plain);
-      expect(packed).toEqual({ ...(isWindows ? { ...plain, ...onWindows } : onPosix), ...everywhere });
-    }
+    const all: Record<"packed" | "plain", {}>[] = JSON.parse(stdout);
+    const [packed, plain] = [all.map(it => it.packed), all.map(it => it.plain)];
+    expect(packed).toEqual(plain);
+    const expected = isWindows ? [onWindows, onWindows, withDrive] : [onPosix, onPosix];
+    // Behind a junction, Windows overlooks the separator.
+    expect(packed).toEqual(expected.map((it, i) => ({ ...(cwd === "junction" ? plain[i] : it), ...everywhere })));
     expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.skipIf(!isWindows)("goes by the working directory at the time of the call", async () => {
+    using dir = tempDir("archive-chdir", { "in": "in", "target": "", "other/in": "other" });
+    symlinkSync("target", join(String(dir), "link"), "file");
+    using drive = substDrive(join(String(dir), "other"));
+    const script = `
+      import { rmSync } from "node:fs";
+      import { parse } from "node:path";
+      const [options, cwd] = [${JSON.stringify(options)}, process.cwd()];
+      const inMemory = new Bun.Archive({ in: "in" }, options);
+      await Bun.write("whole", inMemory);
+      await Bun.write("padded", new Blob(["-", await inMemory.bytes()]));
+      const leaving = async call => {
+        const promise = call();
+        process.chdir(${JSON.stringify(drive.root)});
+        return await promise.finally(() => process.chdir(cwd));
+      };
+      for (const start of ["", cwd.slice(parse(cwd).root.length - 1) + "/"]) {
+        for (const archive of [
+          inMemory,
+          new Bun.Archive({ in: Bun.file(start + "in") }, options),
+          new Bun.Archive(Bun.file(start + "whole")),
+          new Bun.Archive(Bun.file(start + "padded").slice(1)),
+        ]) {
+          rmSync("new", { recursive: true, force: true });
+          await Bun.write("target", "");
+          await leaving(() => Bun.write(start + "new/out", archive, { mode: 0o644 }));
+          await leaving(() => Bun.write(start + "link", archive));
+          await leaving(() => Bun.Archive.write(cwd + "/new/static", archive));
+          await leaving(() => archive.extract(cwd + "/new"));
+          const all = [await leaving(() => archive.files()), new Map([["in", Bun.file("new/in")]])];
+          for (const path of ["new/out", "new/static", "target"]) all.push(await new Bun.Archive(Bun.file(path)).files());
+          console.log(...(await Promise.all(all.map(files => files.get("in").text()))));
+        }
+      }`;
+    expect(await run([bunExe(), "-e", script], String(dir))).toEqual({
+      stdout: Buffer.alloc(120, "in in in in in\n").toString(),
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(listing(join(String(dir), "other"))).toEqual(["in"]);
+  });
+
+  test.concurrent.skipIf(!isWindows)("takes a long path only with a drive if long paths are off", async () => {
+    const [folder, file] = [Buffer.alloc(100, "a").toString(), Buffer.alloc(160, "b").toString()];
+    using dir = tempDir("archive-long", { in: "in" });
+    await Bun.write(join(String(dir), folder, file), "kept");
+    const script = `
+      import { dlopen, toArrayBuffer } from "bun:ffi";
+      import { resolve } from "node:path";
+      const { RtlGetCurrentPeb } = dlopen("ntdll.dll", { RtlGetCurrentPeb: { returns: "ptr" } }).symbols;
+      // IsLongPathAwareProcess, which is not set if LongPathsEnabled is 0.
+      new Uint8Array(toArrayBuffer(RtlGetCurrentPeb(), 3, 1))[0] &= 0x7f;
+      const [options, long] = [${JSON.stringify(options)}, "${folder}/${file}"];
+      const show = async (path, call) =>
+        console.log(await call(path).then(String, error => [error.code, error.syscall, error.path === path].join()));
+      const archive = new Bun.Archive({ in: Bun.file(resolve("in")) }, options);
+      const entry = async path => (await new Bun.Archive({ in: Bun.file(path) }, options).files()).get("in").text();
+      await show(long, path => Bun.write(path, archive));
+      await show("new/" + long, path => Bun.write(path, archive));
+      await show(long, entry);
+      await show(long, path => new Bun.Archive(Bun.file(path)).files());
+      await show("${file}-", path => {
+        process.chdir("${folder}");
+        const written = Bun.write(path, archive);
+        process.chdir("..");
+        return written;
+      });
+      await show(resolve(long), entry);
+      await show(resolve("made", long), async path => {
+        await Bun.write(path, archive);
+        return (await new Bun.Archive(Bun.file(path)).files()).get("in").text();
+      });`;
+    expect(await run([bunExe(), "-e", script], String(dir))).toEqual({
+      stdout: Buffer.alloc(85, "ENOENT,open,true\n").toString() + "kept\nin\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(listing(String(dir))).toEqual([
+      folder,
+      `${folder}/${file}`,
+      "in",
+      "made",
+      `made/${folder}`,
+      `made/${folder}/${file}`,
+    ]);
   });
 
   test.concurrent.skipIf(!isWindows)("leaves a file alone that has the name of a share or a stream", async () => {
@@ -1305,12 +1393,16 @@ describe.each([
         await Bun.Archive.write(join(String(dir), name, name), new Bun.Archive(Bun.file(join(String(dir), "short"))));
       }
       await check(Bun.file(join(String(dir), name, name)), String(dir));
-      const script = `console.log([...(await new Bun.Archive(Bun.file("${name}/${name}")).files()).keys()].join())`;
-      expect(await run([bunExe(), "-e", script], String(dir))).toEqual({
-        stdout: "a.txt,sub/b.txt\n",
-        stderr: "",
-        exitCode: 0,
-      });
+      const script = `
+        import { lstatSync } from "node:fs";
+        const path = "${name}/${name}";
+        const names = new Bun.Archive(Bun.file(path)).files().then(files => [...files.keys()].join());
+        console.log(await names.catch(error => error.code), !!lstatSync(path, { throwIfNoEntry: false }));`;
+      const { stdout, stderr, exitCode } = await run([bunExe(), "-e", script], String(dir));
+      expect(stderr).toBe("");
+      // For a relative one, Windows goes by LongPathsEnabled.
+      expect(stdout).toBeOneOf(["a.txt,sub/b.txt true\n", ...(isWindows ? ["ENOENT false\n"] : [])]);
+      expect(exitCode).toBe(0);
     });
 
     test.concurrent.each(["in.", "in "])("a Bun.file() called %j", async name => {

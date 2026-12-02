@@ -5,14 +5,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::node::types::{PathOrFileDescriptor, Valid};
+use crate::node::types::{PathLike, PathOrFileDescriptor, Valid};
+use crate::webcore::blob::store::StoreExt as _;
 use crate::webcore::blob::{
     MAX_SIZE, ReadBytesHandler, ReadBytesResult, Store, WriteFileOptions, creating_parents, store,
     write_file_with_source_destination,
 };
 use crate::webcore::s3::credentials_jsc::copy_options;
 use crate::webcore::{Blob, BlobExt as _};
-use bun_archive::input::{FileRange, Input, Location, SharedBytes, View};
+use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View};
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, tar, zip};
 use bun_core::{self, Output, Utf8Bytes, ZStr, strings};
@@ -60,7 +61,7 @@ impl Known {
 enum Contents {
     Packed {
         /// See [`contents_of`].
-        data: Blob,
+        data: Located,
         known: Known,
         /// Applied on the way out.
         gzip: Option<Level>,
@@ -83,7 +84,10 @@ impl Clone for Contents {
                 gzip,
                 is_drained,
             } => Self::Packed {
-                data: data.dupe(),
+                data: Located {
+                    blob: data.dupe(),
+                    on_disk: data.on_disk.clone(),
+                },
                 known: *known,
                 gzip: *gzip,
                 is_drained: Arc::clone(is_drained),
@@ -123,12 +127,53 @@ fn file_range(blob: &Blob) -> Option<FileRange> {
     };
     Some(FileRange {
         location: match &file.pathlike {
-            PathOrFileDescriptor::Path(path) => Location::Path(path.slice().into()),
+            PathOrFileDescriptor::Path(path) => Location::Path(FilePath::new(path.slice())),
             PathOrFileDescriptor::Fd(fd) => Location::Fd(*fd),
         },
         offset: blob.offset.get(),
         max_len: blob.size.get(),
     })
+}
+
+struct Located {
+    blob: Blob,
+    on_disk: Option<FileRange>,
+}
+
+impl core::ops::Deref for Located {
+    type Target = Blob;
+
+    fn deref(&self) -> &Blob {
+        &self.blob
+    }
+}
+
+impl Located {
+    fn new(blob: Blob) -> Self {
+        Self {
+            on_disk: file_range(&blob),
+            blob,
+        }
+    }
+
+    fn pin(&mut self) {
+        self.on_disk.iter_mut().for_each(FileRange::pin);
+    }
+
+    fn path(&self) -> Option<&FilePath> {
+        self.on_disk.as_ref()?.path()
+    }
+
+    /// For what resolves the path anew.
+    fn to_blob(&self) -> Blob {
+        let blob = self.dupe();
+        if let Some(path) = self.path().and_then(FilePath::left_behind) {
+            let path = PathLike::owned(bun_paths::without_nt_prefix(path).to_vec());
+            let store = Store::init_file(PathOrFileDescriptor::Path(path), None);
+            blob.store.set(Some(bun_core::handle_oom(store)));
+        }
+        blob
+    }
 }
 
 fn try_to_vec(bytes: &[u8]) -> Result<Vec<u8>, bun_alloc::AllocError> {
@@ -151,7 +196,7 @@ impl Archive {
                 known: Known::Nothing | Known::Certain(_),
                 gzip: None,
                 ..
-            } if !data.needs_to_read_file() => Some(data),
+            } if !data.needs_to_read_file() => Some(&data.blob),
             _ => None,
         }
     }
@@ -433,10 +478,25 @@ pub(crate) fn dos_time_to_ms(global: &JSGlobalObject, time: DosTime) -> JsResult
 impl Contents {
     fn packed(data: Blob, known: Known, gzip: Option<Level>) -> Self {
         Self::Packed {
-            data,
+            data: Located::new(data),
             known,
             gzip,
             is_drained: Arc::default(),
+        }
+    }
+
+    fn pin(&mut self) {
+        let needs_pin = |it: &NewFile| matches!(&it.origin, Origin::File(it) if it.needs_pin());
+        match self {
+            Self::Packed { data, .. } => data.pin(),
+            Self::Loose { files, .. } if files.iter().any(needs_pin) => {
+                for file in Arc::make_mut(files) {
+                    if let Origin::File(range) = &mut file.origin {
+                        range.pin();
+                    }
+                }
+            }
+            Self::Loose { .. } => {}
         }
     }
 
@@ -874,6 +934,8 @@ impl Archive {
         bun_removable_features::removable_definition!(Archive, Self::write_to_blob);
         let of_s3 = options.extra_options.filter(|_| destination.is_s3());
         let of_s3 = of_s3.map(|it| copy_options(it, cx.global())).transpose()?;
+        let mut destination = Located::new(destination);
+        destination.pin();
         let operation = Operation::WriteToBlob {
             destination,
             mkdirp: options.mkdirp_if_not_exists,
@@ -1039,7 +1101,7 @@ enum Operation {
         path: Box<[u8]>,
     },
     WriteToBlob {
-        destination: Blob,
+        destination: Located,
         mkdirp: Option<bool>,
         mode: Option<Mode>,
     },
@@ -1077,8 +1139,8 @@ struct Opened {
 }
 
 impl Opened {
-    fn new(data: &Blob, known: Known) -> Fallible<Option<Self>> {
-        let input = match file_range(data) {
+    fn new(data: &Located, known: Known) -> Fallible<Option<Self>> {
+        let input = match &data.on_disk {
             Some(range) if !range.is_stream().map_err(Failure::Read)? => range.open()?.0,
             None if !data.is_s3() => Input::Memory(Arc::new(BlobBytes(data.dupe()))),
             _ => return Ok(None),
@@ -1469,10 +1531,16 @@ struct TaskJs {
 impl Task {
     fn start(
         cx: &JsThread<'_>,
-        contents: Contents,
+        mut contents: Contents,
         operation: Operation,
         options: Option<Strong>,
     ) -> JSValue {
+        match &operation {
+            // It is resolved later on, and what is read has to go by the same directory.
+            Operation::Extract { path, .. } | Operation::Write { path }
+                if !bun_paths::is_fully_qualified(path) => {}
+            _ => contents.pin(),
+        }
         let promise = JSPromiseStrong::init(cx.global());
         let value = promise.value();
         let task = Self {
@@ -1566,7 +1634,7 @@ impl Task {
         }
     }
 
-    fn ready_blob(&self) -> &Blob {
+    fn ready_blob(&self) -> &Located {
         match &self.contents {
             Contents::Packed { data, .. } => data,
             Contents::Loose { .. } => unreachable!("they are always packed first"),
@@ -1606,15 +1674,17 @@ impl Task {
     }
 
     /// By `Bun.write()`, which copies all of a file, and empties the destination first.
-    fn can_be_copied_to(&self, destination: &Blob) -> Fallible<bool> {
+    fn can_be_copied_to(&self, destination: &Located) -> Fallible<bool> {
+        // On Windows, it spares the source, and to follow a symlink to a pipe is to connect to it.
+        let destination = destination.on_disk.as_ref().filter(|_| cfg!(unix));
         if let Contents::Packed {
             data,
             known,
             gzip: None,
             ..
         } = &self.contents
-            && let Some(source) = file_range(data)
-            && source.is_whole_file_besides(file_range(destination).as_ref())
+            && let Some(source) = &data.on_disk
+            && source.is_whole_file_besides(destination)
             && let Some(opened) = Opened::new(data, *known)?
         {
             return opened.check_claim().map(|()| true);
@@ -1649,18 +1719,20 @@ impl Task {
                 };
                 self.write(&file).map_err(|error| file.name_in(error))
             }
-            Operation::WriteToBlob { destination, .. } if self.can_be_copied_to(destination)? => {
-                Ok(Outcome::Ready)
-            }
             Operation::WriteToBlob {
                 destination,
                 mkdirp,
                 mode,
             } => {
-                let path = (destination.store_path()).filter(|_| destination.needs_to_read_file());
-                let file = path.map(|path| NewArchiveFile {
-                    path,
-                    resolved: bun_archive::input::resolved(path),
+                let path = destination.path();
+                let resolved = path.map(FilePath::resolved).transpose();
+                let resolved = resolved.map_err(Failure::Write)?;
+                if self.can_be_copied_to(destination)? {
+                    return Ok(Outcome::Ready);
+                }
+                let file = path.zip(resolved).map(|(path, resolved)| NewArchiveFile {
+                    path: path.given(),
+                    resolved,
                     usual_mode: crate::node::fs::DEFAULT_PERMISSION,
                     exact_mode: *mode,
                     mkdirp: mkdirp.unwrap_or(true),
@@ -1675,7 +1747,7 @@ impl Task {
 
     fn name_in(&self, error: Failure) -> Failure {
         match &self.contents {
-            Contents::Packed { data, .. } if let Some(range) = file_range(data) => {
+            Contents::Packed { data, .. } if let Some(range) = &data.on_disk => {
                 range.name_in(error)
             }
             _ => error,
@@ -1712,6 +1784,7 @@ impl Task {
                 let Operation::WriteToBlob { destination, .. } = &self.operation else {
                     return Ok(JSValue::UNDEFINED);
                 };
+                let destination = destination.to_blob();
                 let path = destination.store_path().unwrap_or_default();
                 crate::node::fs::note_opened_for_write(path, true);
                 return Ok(JSValue::js_number(len as f64));
@@ -1720,10 +1793,10 @@ impl Task {
                 return JSValue::create_buffer(global, bytes);
             }
             Outcome::Bytes(bytes) => blob_of(bytes, global),
-            Outcome::Ready => self.ready_blob().dupe(),
+            Outcome::Ready => self.ready_blob().to_blob(),
         };
         let Operation::WriteToBlob {
-            mut destination,
+            destination,
             mkdirp,
             mode,
         } = self.operation
@@ -1735,6 +1808,7 @@ impl Task {
             extra_options,
             mode,
         };
+        let mut destination = destination.to_blob();
         // No more of a file is copied than the destination is known to hold.
         destination.offset.set(0);
         destination.size.set(MAX_SIZE);
@@ -1768,7 +1842,7 @@ impl bun_jsc::JobContext for Task {
                     .reject_with_async_stack(global, Ok(error.to_js()))
             }
             Ok(Outcome::NotReadYet) => {
-                let blob = task.ready_blob().dupe();
+                let blob = task.ready_blob().to_blob();
                 let waiting = Box::new(WaitingForBytes {
                     task,
                     js,
@@ -1806,7 +1880,7 @@ impl ReadBytesHandler for WaitingForBytes {
         match result {
             ReadBytesResult::Ok(bytes) => {
                 if let Contents::Packed { data, .. } = &mut self.task.contents {
-                    *data = blob_of(bytes, global);
+                    *data = Located::new(blob_of(bytes, global));
                 }
                 let cx = global.js_thread(global.bun_vm().context_of(self.context));
                 bun_jsc::Job::<Task>::schedule(&cx, self.task, self.js);

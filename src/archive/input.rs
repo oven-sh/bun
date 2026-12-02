@@ -16,26 +16,63 @@ pub type SharedBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 #[derive(Clone)]
 pub enum Location {
-    Path(Box<[u8]>),
+    Path(FilePath),
     Fd(Fd),
 }
 
-/// As `Bun.file()` and `Bun.write()` hand it to the system.
-pub fn resolved(path: &[u8]) -> Path {
-    let mut resolved = Path::from(path);
-    if bun_paths::has_leading_sep(path) {
-        resolved.add_current_drive();
-    } else if bun_paths::is_absolute(path) {
-        resolved.make_long_path();
-        if path.ends_with(b"\\") {
-            resolved.push_trailing_sep();
+#[derive(Clone)]
+pub struct FilePath {
+    given: Box<[u8]>,
+    pinned: Option<Box<bun_sys::Result<Box<[u8]>>>>,
+}
+
+impl FilePath {
+    pub fn new(given: &[u8]) -> Self {
+        Self {
+            given: given.into(),
+            pinned: None,
         }
     }
-    #[cfg(windows)]
-    if let Some(full) = bun_sys::windows::verbatim_path(&resolved) {
-        resolved.set(full.as_bytes());
+
+    pub fn given(&self) -> &[u8] {
+        &self.given
     }
-    resolved
+
+    #[cfg(unix)]
+    fn resolve(&self) -> bun_sys::Result<Path> {
+        Ok(Path::from(self.given()))
+    }
+
+    #[cfg(windows)]
+    fn resolve(&self) -> bun_sys::Result<Path> {
+        let given = self.given();
+        let mut path = Path::from(given);
+        if bun_paths::has_leading_sep(given) {
+            path.add_current_drive();
+        } else if bun_paths::is_absolute(given) {
+            path.make_long_path();
+            if given.ends_with(b"\\") {
+                path.push_trailing_sep();
+            }
+        }
+        let full = bun_sys::windows::verbatim_path(&path).map_err(|err| err.with_path(given))?;
+        path.set(full.as_bytes());
+        Ok(path)
+    }
+
+    /// As `Bun.file()` and `Bun.write()` hand it to the system.
+    pub fn resolved(&self) -> bun_sys::Result<Path> {
+        match self.pinned.as_deref() {
+            Some(pinned) => pinned.as_deref().map(Path::from).map_err(Clone::clone),
+            None => self.resolve(),
+        }
+    }
+
+    /// What it has been pinned to, if it stands for something else by now.
+    pub fn left_behind(&self) -> Option<&[u8]> {
+        let pinned = self.pinned.as_deref()?.as_deref().ok()?;
+        (!self.resolve().is_ok_and(|now| now.as_bytes() == pinned)).then_some(pinned)
+    }
 }
 
 /// By its name: to ask about a pipe is to connect to it.
@@ -79,9 +116,29 @@ pub struct FileRange {
 }
 
 impl FileRange {
+    pub fn path(&self) -> Option<&FilePath> {
+        match &self.location {
+            Location::Path(path) => Some(path),
+            Location::Fd(_) => None,
+        }
+    }
+
+    pub fn needs_pin(&self) -> bool {
+        cfg!(windows) && (self.path()).is_some_and(|it| !bun_paths::is_fully_qualified(it.given()))
+    }
+
+    /// On Windows, `Bun.file()` and `Bun.write()` go by the working directory at the time of the call.
+    pub fn pin(&mut self) {
+        if self.needs_pin()
+            && let Location::Path(path) = &mut self.location
+        {
+            path.pinned = Some(Box::new(path.resolve().map(|it| it.as_bytes().into())));
+        }
+    }
+
     fn with_path(&self, err: &bun_sys::Error) -> bun_sys::Error {
         match &self.location {
-            Location::Path(path) => err.with_path(path),
+            Location::Path(path) => err.with_path(path.given()),
             Location::Fd(fd) => err.with_fd(*fd),
         }
     }
@@ -96,7 +153,7 @@ impl FileRange {
 
     fn stat(&self) -> bun_sys::Result<Stat> {
         let stat = match &self.location {
-            Location::Path(path) => stat(&resolved(path)),
+            Location::Path(path) => path.resolved().and_then(|it| stat(&it)),
             Location::Fd(fd) => bun_sys::fstat(*fd),
         };
         stat.map_err(|err| self.with_path(&err))
@@ -122,7 +179,7 @@ impl FileRange {
     fn open_file(&self) -> bun_sys::Result<(MaybeOwnedFile, Stat)> {
         let file = match &self.location {
             Location::Path(path) => {
-                let file = open(&resolved(path));
+                let file = path.resolved().and_then(|it| open(&it));
                 file.map_err(|err| self.with_path(&err))?.into()
             }
             Location::Fd(fd) => MaybeOwnedFile::Borrowed(*fd),

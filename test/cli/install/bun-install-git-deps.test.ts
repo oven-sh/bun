@@ -21,9 +21,12 @@ import {
   writeFileSync,
 } from "fs";
 import { lstat, readdir, readlink } from "fs/promises";
-import { bunEnv, bunExe, hostedGitRepository, isLinux, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, hostedGitRepository, isCI, isLinux, isWindows, normalizeBunSnapshot, tempDir } from "harness";
 import { dirname, join, resolve } from "path";
 import { pathToFileURL } from "url";
+
+// CI has a limit of its own.
+const timeout = isCI ? undefined : 30_000;
 
 const gitEnv: NodeJS.Dict<string> = {
   ...bunEnv,
@@ -371,7 +374,7 @@ test.concurrent(
       expect(exitCode).toBe(0);
     }
   },
-  30_000,
+  timeout,
 );
 
 // same mechanism as above but for tarball-URL dependencies (issues #10915,
@@ -433,7 +436,7 @@ test.concurrent(
       expect(exitCode).toBe(0);
     }
   },
-  30_000,
+  timeout,
 );
 
 // issue #11348: same mechanism for `github:` dependencies. The root and a
@@ -502,7 +505,7 @@ test.concurrent(
       expect(exitCode).toBe(0);
     }
   },
-  30_000,
+  timeout,
 );
 
 // The URL parser returns the committish of a GitHub dependency percent-decoded. A committish that was written with an
@@ -733,7 +736,7 @@ for (const linker of ["isolated", "hoisted"] as const) {
         expect(exitCode).toBe(0);
       }
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -823,7 +826,7 @@ test.concurrent(
     expect(await lockedPackages(project)).toEqual({ a: github.ghDep, b: github.ghDep, "gh-leaf": github.ghLeaf });
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // `bun update` fetches the git and `github:` dependencies of the project again.
@@ -863,7 +866,7 @@ for (const parent of ["github:", "git+"] as const) {
       expect(await lockedPackages(project)).toEqual({ a: parentRow, "gh-leaf": github.ghLeafMoved });
       expect(exitCode).toBe(0);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -908,7 +911,7 @@ test.concurrent(
     expect(await lockedPackages(project)).toEqual({ a: gitDep, b: gitDep });
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // The tarball-URL twin. A dependency has no package name before its first
@@ -981,7 +984,7 @@ test.concurrent(
     });
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // issue #35420 bug 2: installing from a complete lockfile with a cold cache
@@ -1021,7 +1024,7 @@ test.concurrent(
     expect(await lockedPackages(project)).toEqual(locked);
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // With the isolated linker, a cold-cache frozen install re-enqueued each
@@ -1092,7 +1095,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       expect(await lockedPackages(project)).toEqual(locked);
       expect(exitCode).toBe(0);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -1711,32 +1714,36 @@ exec ${quote(Bun.which("git", { PATH: gitEnv.PATH })!)} "$@"
         .sort(),
     ).toEqual(["<clone id>.git", `@G@${sharedCommits["pkg-c"]}`]);
   },
-  30_000,
+  timeout,
 );
 
 // Another install uses a clone as soon as it is in the cache.
-test.concurrent.skipIf(isWindows)("a clone does not enter the cache before its config is written", async () => {
-  using dir = tempDir("git-dep-config-first", {});
-  const root = String(dir);
-  const bin = join(root, "bin");
-  mkdirSync(bin);
-  writeFileSync(
-    join(bin, "git"),
-    `#!/bin/sh
+test.concurrent.skipIf(isWindows)(
+  "a clone does not enter the cache before its config is written",
+  async () => {
+    using dir = tempDir("git-dep-config-first", {});
+    const root = String(dir);
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh
 ${quote(Bun.which("git", { PATH: gitEnv.PATH })!)} "$@" || exit
 for folder; do :; done
 case "$*" in *" clone "*" --bare "*) rm "$folder/config" && mkdir "$folder/config" ;; esac
 `,
-    { mode: 0o755 },
-  );
-  const project = writeProject(root, { [nameOf("c")]: `git+${pathToFileURL(sharedBare)}#pkg-c` });
-  const cache = join(root, "cache");
+      { mode: 0o755 },
+    );
+    const project = writeProject(root, { [nameOf("c")]: `git+${pathToFileURL(sharedBare)}#pkg-c` });
+    const cache = join(root, "cache");
 
-  const { stderr, exitCode } = await runInstall(project, cache, { PATH: `${bin}:${gitEnv.PATH}` });
-  expect(stderr).toContain(`error: writing "config" for "${nameOf("c")}" failed: EISDIR`);
-  expect(readdirSync(cache)).toEqual([]);
-  expect(exitCode).toBe(1);
-});
+    const { stderr, exitCode } = await runInstall(project, cache, { PATH: `${bin}:${gitEnv.PATH}` });
+    expect(stderr).toContain(`error: writing "config" for "${nameOf("c")}" failed: EISDIR`);
+    expect(readdirSync(cache)).toEqual([]);
+    expect(exitCode).toBe(1);
+  },
+  timeout,
+);
 
 // The same race on Windows, where a script can't replace git, so nothing orders the installs. There, the install that
 // lost the race deleted the published folder by name, and three of four installs failed with "fatal:
@@ -1768,7 +1775,7 @@ test.concurrent.skipIf(!isWindows)(
       expect(readdirSync(cache).filter(name => name.endsWith(".tmp"))).toEqual([]);
     }
   },
-  30_000,
+  timeout,
 );
 
 // Only a folder with `.bun-tag` is a complete checkout. A folder without it (left by a killed install of an older
@@ -1971,7 +1978,7 @@ for (const { name, commit, linker } of committedNodeModules) {
       });
       expect({ install: install.exitCode, reinstall: reinstall.exitCode }).toEqual({ install: 0, reinstall: 0 });
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -2077,7 +2084,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       expect(await state()).toEqual({ ...bundled, cached: [...kept, "added-later"].sort() });
       expect({ install: install.exitCode, reinstall: reinstall.exitCode }).toEqual({ install: 0, reinstall: 0 });
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -2252,7 +2259,7 @@ test.concurrent.each([
     expect(saved()).toEqual(before);
     expect(exitCode).toBe(1);
   },
-  30_000,
+  timeout,
 );
 
 test.concurrent(
@@ -2317,7 +2324,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
         ]);
         expect(exitCode).toBe(1);
       },
-      30_000,
+      timeout,
     );
   }
 
@@ -2372,7 +2379,7 @@ exec '${Bun.which("git")}' "$@"
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -3078,7 +3085,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       const silent = await runInstall(project, join(root, "cache-silent"), {}, `--linker=${linker}`, "--silent");
       expect(silent).toEqual({ stdout: "", stderr: "", exitCode: 0 });
     },
-    30_000,
+    timeout,
   );
 
   // The commit in bun.lock is gone from the repository, so the clone works and `git checkout` fails. That's still an
@@ -3110,7 +3117,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 
   // The package that depends on it is optional, the dependency itself is not.
@@ -3148,7 +3155,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 
   // The root's optional dependency comes first and requests the package. `req` also depends on the package, which still
@@ -3186,7 +3193,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 
   // One clone serves both packages. The optional one does not make its failure a warning.
@@ -3227,7 +3234,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -3276,7 +3283,7 @@ test.concurrent(
     );
     expect(exitCode).toBe(1);
   },
-  30_000,
+  timeout,
 );
 
 // `file:` folder dependencies declared by a git or tarball package are relative
@@ -3382,7 +3389,7 @@ test.concurrent(
     expect(exitCode).toBe(0);
     await expectFileDepsInstalled(project);
   },
-  30_000,
+  timeout,
 );
 
 test.concurrent("a file: folder that's missing from a tarball package is an error", async () => {
@@ -4146,7 +4153,7 @@ test.concurrent.skipIf(isWindows).each<{ what: string; change(at: Places): void 
     expect(await installedVersionOf(project, "dep")).toBe("main-v2");
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // Only a file of the repository itself is read as its package.json.
@@ -4352,7 +4359,7 @@ test.concurrent(
     }
     expect(cpuTime.chain).toBeLessThan(3 * cpuTime.star);
   },
-  30_000,
+  timeout,
 );
 
 // For the other kinds of entry, Bun installs whatever git itself writes.

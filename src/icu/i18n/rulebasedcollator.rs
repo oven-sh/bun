@@ -9,7 +9,7 @@ use crate::common::{utf8, utf16};
 use crate::i18n::collationcompare::compare_up_to_quaternary;
 use crate::i18n::collationdata::CollationData;
 use crate::i18n::collationdatareader::CollationTailoring;
-use crate::i18n::collationfastlatin::{self, CodeUnit};
+use crate::i18n::collationfastlatin::{self, CodeUnit, compare_first};
 use crate::i18n::collationiterator::{CollationIterator, Text};
 use crate::i18n::collationsettings::{CollationSettings, strength};
 use crate::i18n::unicode::ucol::*;
@@ -133,13 +133,20 @@ impl RuleBasedCollator {
         if left.get(equal_prefix_length) == right.get(equal_prefix_length) {
             return Ok(UCOL_EQUAL);
         }
-        let start = match equal_prefix_length {
-            0 => 0,
-            length if self.settings.is_numeric() => self.back_up_over_number(left, right, length),
-            length => U::back_up(left, right, length, |c| self.data().is_unsafe_backward(c)),
-        };
         let (data, settings) = (self.data(), &*self.settings);
-        if let Some(order) = collationfastlatin::compare_first(settings, left, right, start) {
+        // Perf: the index 0 gets code of its own.
+        let (start, order) = if equal_prefix_length == 0 {
+            (0, compare_first(settings, left, right, 0))
+        } else {
+            let start = if settings.is_numeric() {
+                self.back_up_over_number(left, right, equal_prefix_length)
+            } else {
+                let is_unsafe = |c| data.is_unsafe_backward(c);
+                U::back_up(left, right, equal_prefix_length, is_unsafe)
+            };
+            (start, compare_first(settings, left, right, start))
+        };
+        if let Some(order) = order {
             return Ok(order as UCollationResult);
         }
         let is_latin = |s: &[U]| s.get(start).is_none_or(|&unit| unit.into() <= U::LATIN_MAX);

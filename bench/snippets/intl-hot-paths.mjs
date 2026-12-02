@@ -16,7 +16,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { domainToASCII, domainToUnicode, fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { inspect, promisify } from "node:util";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 
 const sentences = {
@@ -336,6 +336,14 @@ for (const locale of ["fr", "tr", "ru", "el"]) {
     add("String", `${method} ${locale} long`, () => () => text[method](locale));
   }
 }
+for (const name of ["fr", "ru", "ja", "emoji"]) {
+  const all = words[name].slice(0, 100);
+  add("String", `util.inspect ${name}`, () => () => inspect(all));
+}
+add("String", "identifiers", () => {
+  const names = [...words.Han, ...words.Hangul].join();
+  return i => new Function(`var ${names}, _${i};`);
+});
 
 add("Date", "getHours", () => i => new Date(at(times, i)).getHours());
 add("Date", "getTimezoneOffset", () => i => new Date(at(times, i)).getTimezoneOffset());

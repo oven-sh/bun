@@ -515,53 +515,15 @@ const bunFor = (execPath: string, testPath: string) =>
 // With AddressSanitizer what has failed is tried again on the Bun that has its debug information in it. An executable is a copy of it, so its reports too then name files, lines and inlined functions.
 const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
-const probe = ["nodump", "scripts", "alone"];
-if (probe.includes("scripts")) process.env.AOT_BUN_OF_SCRIPTS = which(["bun"]);
-if (probe.includes("alone")) process.env.AOT_PROGRAMS_ALONE = "1";
-if (probe.includes("ctx2")) process.env.PROBE_CTX = "2";
-if (probe.includes("ctx8")) process.env.PROBE_CTX = "8";
-if (probe.includes("procs2")) process.env.PROBE_PROCS = "2";
-const probeStat = () => [
-  Date.now() / 10,
-  ...readFileSync("/proc/stat", "utf8").split("\n")[0]!.split(/ +/).slice(1, 6).map(Number),
-  Number(/nvme0n1 (?:\d+ ){6}(\d+)/.exec(readFileSync("/proc/diskstats", "utf8"))?.[1]) / 20.48,
-];
-function probeMicro(bun: string) {
-  const dir = mkdtempSync(join(tmpdir(), "probe-"));
-  writeFileSync(join(dir, "a.ts"), "function add(a: number, b: number) { return a + b }\nconsole.log(add(1, 2));\n");
-  writeFileSync(
-    join(dir, "h.ts"),
-    'import http from "node:http";\nconsole.log(typeof http.createServer(() => {}).listen);\n',
-  );
-  writeFileSync(
-    join(dir, "a_test.ts"),
-    'import { test, expect } from "bun:test";\ntest("a", () => expect(1).toBe(1));\n',
-  );
-  const script = `
-    TIMEFORMAT="real %R user %U sys %S"; B=${bun}; T=$(dirname $B)/testaot
-    lscpu | grep -E "Model name|Thread|MHz|^CPU.s" | sed "s/^/PROBE /"; echo PROBE $(which -a bun perf gdb valgrind)
-    export BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=1 BUN_GARBAGE_COLLECTOR_LEVEL=1 BUN_JSC_validateExceptionChecks=1 BUN_DESTRUCT_VM_ON_EXIT=1
-    A=allow_user_segv_handler=1:detect_leaks=0
-    many() { for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do "$@" $i >/dev/null 2>&1 & done; wait; }
-    exe() { $B build --compile --aot $F --outfile out$1; rm -f out$1; }
-    noexe() { $B build --compile --aot --aot-testing=NoExecutable $X $F; }
-    tst() { $B test --aot ./a_test.ts; }
-    plain() { $B test ./a_test.ts; }
-    for v in "Malloc=1 ASAN_OPTIONS=$A"; do
-      echo "PROBE == $v"; ( export $v
-      for F in a.ts h.ts; do echo -n "PROBE noexe16 $F "; time many noexe; done
-      X=--aot-threads=1; F=a.ts; echo -n "PROBE noexe16 1thread "; time many noexe
-      echo -n "PROBE test-aot16 "; time many tst;  echo -n "PROBE test-plain16 "; time many plain )
-    done
-    export Malloc=1 ASAN_OPTIONS=$A; F=a.ts
-    BUN_JSC_logAOTPhaseTimes=1 $B build --compile --aot --aot-threads=1 --aot-testing=NoExecutable h.ts 2>&1 | grep "wall" | sed -E 's/^AOT phase times: (.*) [|] wall ([0-9]+).*/\\2 \\1/' | grep -E "^[0-9]" | sort -rn | head -70 | sed "s/^/PROBE phase /"
-    printf '#!/bin/bash\\nTIMEFORMAT="%s $1 %%R %%U %%S"; { time %s "$@" 2>&3; } 3>&2 2>>%s/steps\\n' fe $B $PWD > fe; printf '#!/bin/bash\\nTIMEFORMAT="%s $1 %%R %%U %%S"; { time %s "$@" 2>&3; } 3>&2 2>>%s/steps\\n' ta $T $PWD > ta; chmod +x fe ta
-    for f in $(find ${cwd}/test/aot/from-source -name '*.ir' | sort | awk 'NR%100==1'); do
-      : > steps; FRONT_END=$PWD/fe TESTAOT=$PWD/ta JSC=$(dirname $B)/jsc $AOT_BUN_OF_SCRIPTS ${cwd}/test/aot/tools/update-ir-tests.ts --print-anew $f > made.ir
-      ./ta run made.ir > /dev/null; echo PROBE step $(wc -c < made.ir) $(grep -c "^# RUN" made.ir) $(cat steps) $(basename $f)
-    done
-  `;
-  spawnSync("bash", ["-c", `exec 2>&1; ${script}`], { cwd: dir, stdio: "inherit" });
+// dumpSimulatedThrows calls backtrace() at the end of every ThrowScope. On Linux that needs unwind tables, which Bun is compiled without: it finds no frame.
+const validatesExceptionChecks = {
+  BUN_JSC_validateExceptionChecks: "1",
+  ...(!isLinux && { BUN_JSC_dumpSimulatedThrows: "1" }),
+};
+/** See bun-of-scripts.ts and program-alone.ts in test/aot/harness. An executable is 650 MB here, and the disk takes 125 MB a second. */
+function envOfAotTestUnderSanitizer(path: string): SpawnEnv {
+  const asksTheSystem = aotTestsThatAskTheSystem.some(beginning => path.startsWith(beginning));
+  return { AOT_BUN_OF_SCRIPTS: which(["bun"]), AOT_PROGRAMS_ALONE: asksTheSystem ? undefined : "1" };
 }
 const spawnTimeout = 5_000;
 const spawnBunTimeout = 20_000; // when running with ASAN/LSAN bun can take a bit longer to exit, not a bug.
@@ -1519,8 +1481,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           env.BUN_FEATURE_FLAG_NO_ORPHANS = "1";
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(testPath)) {
-          env.BUN_JSC_validateExceptionChecks = "1";
-          env.BUN_JSC_dumpSimulatedThrows = "1";
+          Object.assign(env, validatesExceptionChecks);
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(testPath)) {
           env.BUN_DESTRUCT_VM_ON_EXIT = "1";
@@ -1600,8 +1561,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       const perTestTimeout = Math.ceil(testTimeout / 2) * (isAsan ? 3 : 1);
       const env: SpawnEnv = {};
       if (validationApplies) {
-        env.BUN_JSC_validateExceptionChecks = "1";
-        env.BUN_JSC_dumpSimulatedThrows = "1";
+        Object.assign(env, validatesExceptionChecks);
         env.BUN_DESTRUCT_VM_ON_EXIT = "1";
         env.ASAN_OPTIONS = "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=1:abort_on_error=1";
         env.LSAN_OPTIONS = `malloc_context_size=30:print_suppressions=0:suppressions=${process.cwd()}/test/leaksan.supp`;
@@ -1872,7 +1832,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     const expectedDuration = (t: string) => expectedDurations[t.replaceAll("\\", "/")] ?? costOfNewTest(t);
     const buildingTests = unbucketedTests
       .filter(runsBesideBuildingFiles)
-      .sort((one, other) => expectedDuration(other) - expectedDuration(one));
+      .sort(
+        (one, other) =>
+          Number(isModified(other)) - Number(isModified(one)) || expectedDuration(other) - expectedDuration(one),
+      );
     const restSerialTests = unbucketedTests.filter(t => !buildingTests.includes(t));
 
     if (aotPrograms.length) await runAotPrograms(aotPrograms);
@@ -1880,24 +1843,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     await Promise.all(restSerialTests.map(t => limit(() => runOneTest(t, parallelism > 1))));
     if (buildingTests.length) {
       startGroup(`Running ${buildingTests.length} files that build many executables (${buildingFilesWidth}-wide)`);
-      const buildingFilesLimit = createLimit(probe.includes("wide") ? 5 : buildingFilesWidth);
-      probeMicro(bunFor(execPath, "aot/"));
-      const calibration = Date.now();
-      spawnSync("bash", [
-        "-c",
-        `for i in 1 2 3 4 5 6 7 8; do (head -c 1500000000 /dev/zero | sha256sum; seq 1 20000000 | sort -n --parallel=1 | tail -1) & done; wait`,
-      ]);
-      console.log("PROBE calibration", Date.now() - calibration);
-      const before = probeStat();
+      const buildingFilesLimit = createLimit(buildingFilesWidth);
       await Promise.all(buildingTests.map(t => buildingFilesLimit(() => runOneTest(t, true, true))));
-      console.log(
-        "PROBE",
-        probe.join(),
-        "wall user nice sys idle iowait MBwritten",
-        probeStat()
-          .map((n, i) => Math.round((n - before[i]!) / 100))
-          .join(" "),
-      );
     }
     for (const files of buckets) await runParallelBucket(bunFor(execPath, files[0]!), files);
     // Concurrent tests log their title without opening a group (interleaved
@@ -2533,7 +2480,7 @@ async function spawnBun(
   { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr }: SpawnBunOptions,
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
-  const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(probe.includes("shm") ? "/dev/shm" : tmpdir(), "buntmp-")));
+  const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
   // See test/aot/harness/without-installing-packages.ts.
   mkdirSync(join(tmpdirPath, "node_modules"));
   const { username, homedir } = userInfo();
@@ -2742,13 +2689,14 @@ async function spawnBunTest(
   const isAsan = basename(execPath).includes("asan");
   const perTestTimeout = Math.ceil(timeout / 2) * (isAsan ? 3 : 1);
   const absPath = join(opts.cwd, testPath);
+  const pathInTests = relative(testsPath, absPath);
   const isReallyTest = isTestStrict(testPath) || absPath.includes("vendor");
   const args = opts.args ?? [];
 
   const testArgs = ["test", ...args, `--timeout=${perTestTimeout}`, "--reporter=dots"];
   // A test holds the executables that it has built until it ends, and `bun test` has twenty tests under way. More of them than
   // there are processors end no sooner: their executables only lie there together.
-  if (buildsManyExecutables(relative(testsPath, absPath)))
+  if (buildsManyExecutables(pathInTests))
     testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
 
   // This will be set if a JUnit file is generated
@@ -2773,11 +2721,11 @@ async function spawnBunTest(
 
   const env: SpawnEnv = {
     GITHUB_ACTIONS: "true", // always true so annotations are parsed
+    ...(isCI && isAsan && pathInTests.startsWith("aot/") && envOfAotTestUnderSanitizer(pathInTests)),
     ...opts.env,
   };
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(relative(cwd, absPath))) {
-    env.BUN_JSC_validateExceptionChecks = "1";
-    if (!probe.includes("nodump")) env.BUN_JSC_dumpSimulatedThrows = "1";
+    Object.assign(env, validatesExceptionChecks);
   }
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(relative(cwd, absPath))) {
     env.BUN_DESTRUCT_VM_ON_EXIT = "1";
@@ -2787,7 +2735,7 @@ async function spawnBunTest(
   }
   // A file that builds many executables is ended at its time limit in the middle of a build that keeps every processor busy,
   // or beside a server that it has started, and the next try begins seconds later.
-  if (basename(execPath).includes("asan") || buildsManyExecutables(relative(testsPath, absPath))) {
+  if (basename(execPath).includes("asan") || buildsManyExecutables(pathInTests)) {
     // ASAN test processes are slow and memory-heavy; if the bun test runner is
     // SIGKILLed (timeout, OOM) its spawned subprocesses keep running and pile
     // up, eventually OOM-killing the agent. --no-orphans makes every spawned

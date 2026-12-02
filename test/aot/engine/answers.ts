@@ -52,6 +52,7 @@ function testsMadeOf(folderName: string, tool: string[], isTest: RegExp, title: 
         slot(async () => {
           await using child = Bun.spawn({
             cmd: [bunOfScripts, join(import.meta.dir, "..", "tools", tool[0]), tool[1], join(folder, name)],
+            // What is not named, ../shell/tools looks for in and beside the Bun that runs the tool.
             env: { ...bunEnv, FRONT_END: bunExe(), TESTAOT: testaot, JSC: jsc },
             stdin: "ignore",
             stdout: "pipe",

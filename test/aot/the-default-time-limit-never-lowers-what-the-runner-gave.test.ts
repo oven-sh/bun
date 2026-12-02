@@ -9,6 +9,7 @@ import {
   givenToABunWithAssertions,
   isGivenThatMuchByTheRunner,
   noLongerThan,
+  raiseDefaultTimeout,
   raisingLimits,
 } from "./harness/default-timeout";
 import { test } from "./supported";
@@ -204,10 +205,11 @@ test("no test file here hands a limit of its own to what it took straight from b
   expect(direct).toEqual([]);
 });
 
+if (isASAN || isDebug) raiseDefaultTimeout(1_000);
 test.skipIf(!isASAN && !isDebug)(
-  "a case of a Bun with assertions outlasts the 120 seconds of the other lanes",
+  "a case of a Bun with assertions outlasts a default that is under the runner's",
   async () => {
-    await Bun.sleep(125_000);
+    await Bun.sleep(3_000);
   },
 );
 

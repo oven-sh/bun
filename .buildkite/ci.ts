@@ -524,9 +524,10 @@ function getTestAgent(platform: Platform): Agent {
   }
 
   if (profile === "asan") {
-    // Same rationale as the aarch64 asan branch above.
+    // Same rationale as the aarch64 asan branch above. test/aot keeps every vCPU
+    // busy: one of r8a is a core, one of r7i half a core.
     return getEc2Agent(platform, {
-      instanceType: "r7i.2xlarge",
+      instanceType: "r8a.2xlarge",
     });
   }
   return getEc2Agent(platform, {
@@ -1681,28 +1682,6 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     }
   }
 
-  {
-    const step = getTestBunStep(testPlatforms.find(p => p.profile === "asan")!, options, {
-      buildId: "01a233c5-f0a4-41d5-8574-586f44edb750",
-      testFiles: [
-        "engine/from-source-1.", "engine/from-source-19.", "engine/answers-9.", "engine/ir-10.", "test-runs-in-folders-9.",
-        "a-few-of-every-sweep-3.", "module-identity-1.", "mock-ways.", "runner-suites/mock-module-6.", "code-from-disk.",
-        "three-layers-agree.", "fixed.test", "what-a-loop-asks-of-a-variable", "servers/fastify.",
-      ].map(name => `aot/${name}`),
-    });
-    step.parallelism = 1;
-    step.command += " --shard=0 --max-shards=1 --vendor=false --retries=0";
-    const types = ["r7i.2xlarge", "r7a.2xlarge", "r8a.2xlarge", "r8i.2xlarge", "m7a.4xlarge", "m8a.4xlarge"];
-    return {
-      priority,
-      steps: types.map(type => ({
-        ...step,
-        key: `asan-${type.replace(".", "-")}-test-bun`,
-        label: type,
-        agents: { ...step.agents, "instance-type": type },
-      })),
-    };
-  }
   const includeEveryProfile = !isMainBranch() && !isReleaseBranch();
 
   // verify-baseline / trace-order: checks that run on a built binary on a

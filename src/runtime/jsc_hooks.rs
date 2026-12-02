@@ -444,14 +444,14 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         CliDebugger::Enable(_) => Some("--inspect"),
         CliDebugger::Unspecified => None,
     };
-    let asked_by = flag.unwrap_or("BUN_INSPECT");
     if !crate::cli::startup_options::is_debugger_admitted() {
-        // `BUN_INSPECT_CONNECT_TO` does not say that anybody asked to debug this process: see below.
-        if debugger.mode != Mode::Connect {
+        // The variables may be set for every process of a terminal. Only a flag is meant for this one.
+        if let Some(flag) = flag {
             crate::cli::startup_options::exit_for_unadmitted_debugger(flag);
         }
         return;
     }
+    let asked_by = flag.unwrap_or("BUN_INSPECT");
     if bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
         if debugger.mode != Mode::Connect {
             bun_core::warn!(
@@ -540,12 +540,12 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
 }
 
 /// `loadPreloads()` — runs `--preload` scripts. Returns the first rejected
-/// preload promise if any, else null.
+/// preload promise if any.
 ///
 /// Error mapping: resolver `Failure` returns the resolver error,
 /// `NotFound` returns `error.ModuleNotFound`,
 /// `JSModuleLoader.import` throwing returns a rejected promise.
-fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPromise> {
+fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<Option<&JSInternalPromise>> {
     // ── is_in_preload guard ─────────────────────────────────────────────
     let global = vm.global();
     vm.is_in_preload.set(true);
@@ -641,25 +641,20 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPro
             unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
             bun_core::StringView::from_bytes(path_text)
         };
-        // Note: use `import_ptr` (not `import`) so the `*mut` we store in
-        // `pending_internal_promise` keeps the FFI's mutable provenance instead
-        // of being laundered through `&JSInternalPromise -> *const -> *mut`
-        // (UB to write through under Stacked Borrows).
-        let promise: *mut JSInternalPromise = match JSModuleLoader::import_ptr(global, &module_name)
-        {
-            Ok(p) => p.as_ptr(),
+        let promise = match JSModuleLoader::import(global, &module_name) {
+            Ok(p) => p,
             // Report a preload that fails to resolve the same way as one that fails to load.
             Err(err) => {
                 let rejected =
                     JSInternalPromise::rejected_promise_with_caught_exception(global, err)?;
                 // The caller reports the error, so don't also report it as an unhandled rejection.
                 rejected.set_handled();
-                return Ok(ptr::from_mut(rejected));
+                return Ok(Some(rejected));
             }
         };
 
         vm.set_pending_internal_promise(Some(promise));
-        let _protected = JSValue::from_cell(promise).protected();
+        let _protected = promise.to_js().protected();
 
         // ── wait ────────────────────────────────────────────────────────
         if crate::test_runner::jest::Jest::runner().is_some() {
@@ -668,20 +663,19 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPro
                 bun_core::fmt::format_json_string_latin1(preload_slice),
             ));
             if let Some(rejected) = never_loads {
-                return Ok(rejected);
+                return Ok(Some(rejected));
             }
         } else {
-            let _ = vm.wait_for_promise(AnyPromise::Internal(promise));
+            let _ = vm.wait_for_promise(AnyPromise(promise));
         }
 
-        // SAFETY: `promise` is a live (still-protected) JSC heap cell.
-        if unsafe { &*promise }.status() == PromiseStatus::Rejected {
-            return Ok(promise);
+        if promise.status() == PromiseStatus::Rejected {
+            return Ok(Some(promise));
         }
         // A stop was requested (worker terminate()/exit) while it loaded: the
         // caller checks the same and shuts down; load nothing more.
         if !vm.script_allowed() {
-            return Ok(core::ptr::null_mut());
+            return Ok(None);
         }
         // `_protected` drops here → unprotect.
     }
@@ -709,7 +703,7 @@ fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JSInternalPro
         }
     }
 
-    Ok(ptr::null_mut())
+    Ok(None)
 }
 
 /// `ensureDebugger(block_until_connected)` — no-op when no debugger.
@@ -952,7 +946,7 @@ fn print_exception(
 
     let global = vm_ref.global();
 
-    if let Some(exception) = value.as_exception(vm_ref.jsc_vm.get()) {
+    if let Some(exception) = value.as_exception(vm_ref.jsc_vm()) {
         // SAFETY: `as_exception` returned a live `*mut Exception` owned by the
         // JSC heap; we only read through it for the duration of this call.
         let exception = unsafe { &*exception };
@@ -1295,7 +1289,7 @@ pub(crate) fn hot_reload_generation() -> f64 {
 /// `only`, just those script of that (stopped) context set.
 /// `timer::All` lives in `bun_runtime`; callers (`global_exit`,
 /// `WebWorker::shutdown`) are in `bun_jsc`, hence the hook.
-fn cancel_timers(vm: &VirtualMachine, only: Option<bun_jsc::ContextId>) {
+fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionContext>) {
     let Some(all) = try_timer_all() else {
         return;
     };
@@ -1313,10 +1307,7 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<bun_jsc::ContextId>) {
     }
     if let Some(context) = only {
         // A graph's context keeps the set of its own live timers.
-        let Some(timers) = vm.timer_context(context).map(|c| c.take_timers()) else {
-            return;
-        };
-        for &timer in timers.keys() {
+        for &timer in context.take_timers().keys() {
             // SAFETY: tracked ⇒ live (each untracks itself when it drops); a
             // discard may free the one it discards, never another tracked one.
             unsafe { timer::discard_js_timer(timer) };
@@ -1401,7 +1392,7 @@ fn stop_active_handles(vm: &VirtualMachine, reason: bun_jsc::StopReason) -> Swee
 /// Returns `next_test_id` advanced past every ID assigned (the caller writes
 /// it back into `TestReporterAgent::next_test_id`).
 fn retroactively_report_discovered_tests(
-    agent: &mut bun_jsc::debugger::TestReporterHandle,
+    agent: &bun_jsc::debugger::TestReporterHandle,
     next_test_id: i32,
 ) -> i32 {
     use crate::test_runner::bun_test::{Phase, ScopeId, TestScheduleEntry, clone_active_strong};
@@ -3535,6 +3526,7 @@ fn loader_refusal_error<const DATA_ONLY: bool>(
     let is_read_from_disk = loader.is_java_script_like()
         && lr.virtual_source.is_none()
         && !lr.path.text.starts_with(b"data:")
+        && !bun_options_types::standalone_path::is_bun_standalone_file_path(lr.path.text)
         && !bun_jsc::compiled_program::is_compiled_module(lr.path.text);
     if is_read_from_disk
         && let Some(error) = unreadable_file_error(global, specifier, referrer, log, lr.path.text)

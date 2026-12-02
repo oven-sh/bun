@@ -1,5 +1,4 @@
 use crate::lockfile::package::PackageColumns as _;
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use crate::bun_fs::FileSystem;
@@ -8,6 +7,7 @@ use bun_core::{Output, UnwrapOrOom, fmt as bun_fmt};
 use bun_core::{StringOrTinyString, strings};
 use bun_paths::portable::from_portable_rooted;
 use bun_paths::{Path, from_portable};
+use bun_ptr::Unique;
 use bun_semver::{self as Semver, String as SemverString};
 use bun_sys::Fd;
 use bun_threading::thread_pool as ThreadPool;
@@ -325,11 +325,13 @@ fn enqueue_download(
         task_id,
         github_url.as_deref(),
         is_required,
-        dependency_id,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         &package,
     )? {
-        let request = task.take_request();
-        this.network_tarball_batch.push(request);
+        this.network_tarball_batch.push(task.into_request());
         let _ = run_tasks::schedule_tasks(this);
     }
     Ok(())
@@ -350,18 +352,18 @@ fn enqueue_tarball_for_reading(
         return Ok(());
     }
 
-    let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
-
     let alias = this.lockfile.buffers.dependencies[dependency_id as usize].name;
     let task = enqueue_local_tarball(
         this,
         task_id,
-        dependency_id,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         alias,
         &resolution,
-        Some(&integrity),
     );
-    this.task_batch.push(ThreadPool::Batch::from(task));
+    this.task_batch.push(task.into_batch());
     Ok(())
 }
 
@@ -404,7 +406,10 @@ fn enqueue_git_for_checkout(
             this,
             checkout_id,
             repo_fd,
-            dependency_id,
+            Task::Subject::Package {
+                id: package_id,
+                reached_by: dependency_id,
+            },
             alias,
             &resolution,
             resolved,
@@ -533,27 +538,19 @@ fn offline_git_miss(
     true
 }
 
-/// # Safety
-/// `network_task` must point to a live, exclusively-owned `NetworkTask` pool
-/// slot for the duration of the enqueued resolve task.
-pub unsafe fn enqueue_parse_npm_package(
+pub fn enqueue_parse_npm_package(
     this: &mut PackageManager,
     task_id: Task::Id,
     name: StringOrTinyString,
-    network_task: *mut NetworkTask,
-) -> *mut ThreadPool::Task {
-    // SAFETY: `network_task` is a live pool slot, and it is not returned to the pool
-    // before this task is done, which is what the `'static` stands for.
-    let network = unsafe { &mut *network_task };
+    network: Unique<NetworkTask>,
+) -> Unique<Task::Task> {
     let job = Task::Job::PackageManifest {
         name,
         network,
         temp_dir: this.manifest_cache_temporary_directory(),
         manifest: None,
     };
-    let task = Task::Task::create(this, task_id, job);
-    // SAFETY: `task` points to a freshly initialized pool slot.
-    unsafe { &raw mut (*task.as_ptr()).threadpool_task }
+    Task::Task::create(this, task_id, job)
 }
 
 pub enum DependencyToEnqueue {
@@ -596,11 +593,6 @@ pub fn enqueue_dependency_to_root(
             version: version.clone(),
             behavior,
         };
-        dummy.count_with_different_buffers(name, version_buf, &mut builder);
-
-        if let Err(err) = builder.allocate() {
-            return DependencyToEnqueue::Failure(err.into());
-        }
 
         // The importing file can belong to any package, so no `npm:` alias is registered for this
         // import. The project's own aliases were registered when its package.json was parsed.
@@ -612,7 +604,6 @@ pub fn enqueue_dependency_to_root(
                 &mut builder,
             )
             .expect("unreachable");
-        builder.clamp();
         let index = lf.dependencies.len();
         lf.dependencies.push(dep);
         lf.resolutions.push(invalid_package_id);
@@ -784,12 +775,12 @@ fn wait_for_tasks(this: &mut PackageManager) -> crate::Result<()> {
     result
 }
 
-pub fn enqueue_network_task(this: &mut PackageManager, task: *mut NetworkTask) {
+pub fn enqueue_network_task(this: &mut PackageManager, task: Unique<NetworkTask>) {
     if this.network_task_fifo.writable_length() == 0 {
         run_tasks::flush_network_queue(this);
     }
 
-    this.network_task_fifo.write_item_assume_capacity(task);
+    (this.network_task_fifo.write_item(task)).expect("there is room");
 }
 
 pub fn enqueue_patch_task(this: &mut PackageManager, task: Box<PatchTask>) {
@@ -852,26 +843,15 @@ fn enqueue_manifest_download(
     // A list for the task, even an empty one, tells `run_tasks` that a dependency wants it.
     task_callback_list(this, task_id);
 
-    let network_task = run_tasks::get_network_task(this);
-    // SAFETY: `network_task` is the unique handle to a
-    // freshly-vended pool slot. `write_init` resets every
-    // defaulted field (callback is uninitialized and
-    // overwritten by `for_manifest`).
-    unsafe {
-        NetworkTask::write_init(network_task, task_id, bun_ptr::ParentRef::new(this));
-    }
-
-    let scope = this.scope_for_package_name(name);
-    // SAFETY: network_task points to a valid initialized NetworkTask slot
-    let built = unsafe {
-        (*network_task).for_manifest(
-            name,
-            scope,
-            cached,
-            is_optional,
-            this.options.minimum_release_age_ms.is_some(),
-        )
-    };
+    let mut network_task = NetworkTask::create(this, task_id);
+    let built = network_task.for_manifest(
+        this,
+        name,
+        this.scope_for_package_name(name),
+        cached,
+        is_optional,
+        this.options.minimum_release_age_ms.is_some(),
+    );
     if let Err(err) = built {
         // `for_manifest` has logged why. The next dependency on this package must not wait for a
         // request that was never sent.
@@ -2266,7 +2246,7 @@ fn bind_row_without_manifest(
                     this,
                     checkout_id,
                     repo_fd,
-                    id,
+                    Task::Subject::Dependency(id),
                     alias,
                     &res,
                     stored_string(&resolved),
@@ -2432,34 +2412,35 @@ fn bind_row_without_manifest(
                     return Ok(());
                 }
                 if !this.has_created_network_task(task_id, dependency.behavior.is_required()) {
-                    let task =
-                        enqueue_local_tarball(this, task_id, id, dependency.name, &res, None);
-                    this.task_batch.push(ThreadPool::Batch::from(task));
+                    let task = enqueue_local_tarball(
+                        this,
+                        task_id,
+                        Task::Subject::Dependency(id),
+                        dependency.name,
+                        &res,
+                    );
+                    this.task_batch.push(task.into_batch());
                 }
                 return Ok(());
             }
 
-            // Convert to `*mut` right away, so the borrow of `this` ends before
-            // `enqueue_network_task` reborrows it.
-            let network_task: Option<*mut NetworkTask> =
-                match run_tasks::generate_network_task_for_tarball(
-                    this,
-                    task_id,
-                    github_url.as_deref(),
-                    dependency.behavior.is_required(),
-                    id,
-                    &Package {
-                        name: dependency.name,
-                        name_hash: dependency.name_hash,
-                        resolution: res,
-                        ..Package::default()
-                    },
-                ) {
-                    // An `--offline` miss. It was already reported if required, or skipped if
-                    // optional.
-                    Err(ForTarballError::Offline) => return Ok(()),
-                    other => other?.map(std::ptr::from_mut::<NetworkTask>),
-                };
+            let network_task = match run_tasks::generate_network_task_for_tarball(
+                this,
+                task_id,
+                github_url.as_deref(),
+                dependency.behavior.is_required(),
+                Task::Subject::Dependency(id),
+                &Package {
+                    name: dependency.name,
+                    name_hash: dependency.name_hash,
+                    resolution: res,
+                    ..Package::default()
+                },
+            ) {
+                // An `--offline` miss. It was already reported if required, or skipped if optional.
+                Err(ForTarballError::Offline) => return Ok(()),
+                other => other?,
+            };
             if let Some(network_task) = network_task {
                 enqueue_network_task(this, network_task);
             }
@@ -2752,34 +2733,38 @@ fn requires_local_target(
     !omitted && dependency.behavior.is_required()
 }
 
+fn tarball_to_extract(this: &PackageManager, network: &NetworkTask) -> ExtractTarball {
+    let tarball = network.tarball();
+    ExtractTarball {
+        skip_verify: this.skips_verify(tarball.resolution.tag),
+        ..*tarball
+    }
+}
+
 /// Allocated up front on the main thread, because `preallocated_resolve_tasks` isn't thread-safe.
 pub(crate) fn create_extract_task_for_streaming(
     this: &mut PackageManager,
-    network_task: *mut NetworkTask,
-) -> *mut Task::Task {
-    // SAFETY: `network_task` is a live pool slot, and it is not returned to the pool
-    // before this task is done, which is what the `'static` stands for.
-    let network = unsafe { &mut *network_task };
-    let id = network.task_id;
-    let tarball = network.tarball();
+    network: &NetworkTask,
+) -> Unique<Task::Task> {
     let job = Task::Job::Extract {
-        tarball: ExtractTarball {
-            skip_verify: this.skips_verify(tarball.resolution.tag),
-            ..*tarball
-        },
-        source: Task::TarballSource::Network(network),
+        tarball: tarball_to_extract(this, network),
+        source: Task::TarballSource::Network(None),
         data: None,
     };
-    Task::Task::create(this, id, job).as_ptr()
+    Task::Task::create(this, network.task_id, job)
 }
 
 pub fn enqueue_extract_npm_package(
     this: &mut PackageManager,
-    network_task: *mut NetworkTask,
-) -> *mut ThreadPool::Task {
-    let task = create_extract_task_for_streaming(this, network_task);
-    // SAFETY: a valid, initialized pool slot
-    unsafe { &raw mut (*task).threadpool_task }
+    network: Unique<NetworkTask>,
+) -> Unique<Task::Task> {
+    let id = network.task_id;
+    let job = Task::Job::Extract {
+        tarball: tarball_to_extract(this, &network),
+        source: Task::TarballSource::Network(Some(network)),
+        data: None,
+    };
+    Task::Task::create(this, id, job)
 }
 
 fn enqueue_git_clone(
@@ -2787,7 +2772,7 @@ fn enqueue_git_clone(
     task_id: Task::Id,
     name: SemverString,
     repository: &Repository,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     let job = Task::Job::GitClone {
         request: Task::GitCloneRequest {
             name: stored_string(this.lockfile.str(&name)),
@@ -2805,7 +2790,7 @@ fn enqueue_git_commit(
     clone_id: Task::Id,
     name: SemverString,
     committish: SemverString,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     let job = Task::Job::GitCommit {
         request: Task::GitCommitRequest {
             clone_id,
@@ -2821,13 +2806,13 @@ pub fn enqueue_git_checkout(
     this: &mut PackageManager,
     task_id: Task::Id,
     dir: Fd,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
     resolved: StringOrTinyString,
     // the package to patch and its name-and-version hash, if an apply step follows the checkout
     patch: Option<(PackageID, u64)>,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     // The patched-dependency entry can be missing (or its hash not yet
     // computed) when install state went stale — e.g. the patch was removed
     // from package.json, leaving the hash only in
@@ -2847,7 +2832,7 @@ pub fn enqueue_git_checkout(
         request: Task::GitCheckoutRequest {
             repo_dir: dir,
             resolution: *resolution,
-            dependency_id,
+            subject,
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&resolution.git().repo)),
             resolved,
@@ -2865,22 +2850,26 @@ pub fn enqueue_git_checkout(
 fn enqueue_local_tarball(
     this: &mut PackageManager,
     task_id: Task::Id,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
-    // Of the package in the loaded lockfile.
-    locked_integrity: Option<&Integrity>,
-) -> *mut ThreadPool::Task {
+) -> Unique<Task::Task> {
     let temp_dir = get_temporary_directory(this);
+    let integrity = match subject {
+        Task::Subject::Dependency(_) => Integrity::default(),
+        Task::Subject::Package { id, .. } => {
+            this.lockfile.packages.items_meta()[id as usize].integrity
+        }
+    };
     let path = this.lockfile.str(resolution.local_tarball());
     // Resolve the on-disk tarball path here on the main thread. The task
     // callback runs on a ThreadPool worker and must not read
     // `lockfile.packages` / `lockfile.buffers.string_bytes`: those buffers
     // can be reallocated concurrently by the main thread while processing
-    // other dependencies (e.g. `appendPackage` / `StringBuilder.allocate`
+    // other dependencies (e.g. `appendPackage` / `StringBuilder.append`
     // in `Package.fromNPM`).
     let (tarball_path, normalize) =
-        match local_tarball_base_dir(&this.lockfile, dependency_id, path) {
+        match local_tarball_base_dir(&this.lockfile, subject.dependency(), path) {
             None => (stored_string(&from_portable_rooted(path)), true),
             Some(base_dir) => (
                 stored_string(&Path::resolve(&[
@@ -2898,9 +2887,9 @@ fn enqueue_local_tarball(
             name: stored_string(this.lockfile.str(&name)),
             resolution: *resolution,
             temp_dir,
-            dependency_id,
-            integrity: locked_integrity.copied().unwrap_or_default(),
-            stays_unpinned: locked_integrity.is_some() && !this.pins_tarballs(),
+            subject,
+            integrity,
+            stays_unpinned: subject.stays_unpinned(this),
             url: stored_string(path),
             skip_verify: false,
             in_trusted_dependencies: false,
@@ -2912,9 +2901,7 @@ fn enqueue_local_tarball(
         },
         data: None,
     };
-    let task = Task::Task::create(this, task_id, job).as_ptr();
-    // SAFETY: `task` points to a freshly initialized pool slot.
-    unsafe { &raw mut (*task).threadpool_task }
+    Task::Task::create(this, task_id, job)
 }
 
 /// The workspace or `file:` folder directory that `path` is relative to; `None` is the top-level dir.
@@ -3039,7 +3026,7 @@ fn is_bare_add_request(this: &PackageManager, dependency: &Dependency, id: Depen
 
 pub(crate) enum ResolvedPackageTask {
     /// Pending network task to schedule
-    NetworkTask(*mut NetworkTask),
+    NetworkTask(Unique<NetworkTask>),
 
     /// Apply patch task or calc patch hash task
     PatchTask(Box<PatchTask>),
@@ -3176,7 +3163,10 @@ fn tarball_task(
         task_id,
         None,
         behavior.is_required(),
-        dependency_id,
+        Task::Subject::Package {
+            id: package.meta.id,
+            reached_by: dependency_id,
+        },
         package,
     )?;
     Ok(Some(ResolvedPackageTask::NetworkTask(
@@ -3281,7 +3271,7 @@ fn get_or_put_resolved_package_with_find_result(
         find_result.version,
         find_result.package,
         Features::NPM,
-    )?;
+    );
     // appendPackage sets the PackageID on the package
     let package = this.lockfile.append_package(&package)?;
 
@@ -3768,14 +3758,9 @@ fn get_or_put_resolved_package(
                 let mut package = Package::default();
 
                 {
-                    // Copied out of `string_bytes`, which `StringBuilder::allocate` may grow.
+                    // Copied out of `string_bytes`, which `append` may grow.
                     let name_slice: Vec<u8> = this.lockfile.str(&name).to_vec();
                     let mut builder = this.lockfile.string_builder();
-
-                    builder.count(&name_slice);
-                    builder.count(&folder_path);
-
-                    builder.allocate().unwrap_or_oom();
 
                     package.name = builder.append::<SemverString>(&name_slice);
                     package.name_hash = name_hash;
@@ -3786,8 +3771,6 @@ fn get_or_put_resolved_package(
 
                     package.scripts.filled = true;
                     package.meta.set_has_install_script(false);
-
-                    builder.clamp();
                 }
 
                 package = this.lockfile.append_package(&package).unwrap_or_oom();

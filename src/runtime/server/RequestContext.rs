@@ -1863,9 +1863,6 @@ where
                     if let Some(response) = self.response_mut() {
                         if let Some(mut headers_) = response.swap_init_headers() {
                             self.do_write_headers(&mut headers_);
-                            // `HeadersRef` releases the +1 ref in Drop; do NOT
-                            // call `.deref()` explicitly (would double-free).
-                            drop(headers_);
                         }
                     }
                     let cr = RangeRequest::format_content_range(
@@ -2103,8 +2100,7 @@ where
         let mut effective_result = assignment_result;
         if effective_result.is_empty_or_undefined_or_null() {
             if let Some(flush) = response_stream.pending_flush() {
-                // S008: `JSPromise` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-                effective_result = jsc::JSPromise::opaque_ref(flush).to_js();
+                effective_result = flush;
             }
         }
 
@@ -2144,8 +2140,7 @@ where
                         let body_value = this.response_mut().unwrap().get_body_value();
                         *body_value = Body::Value::Locked(Body::PendingValue {
                             readable: readable_stream::Strong::init(*stream, global_this),
-                            global: std::ptr::from_ref(global_this),
-                            ..Default::default()
+                            ..Body::PendingValue::new(global_this)
                         });
                         let cell = this.create_promise_cell(global_this);
                         effective_result.then_with_value(
@@ -2260,7 +2255,6 @@ where
         // we have to clone the request headers here since they will soon belong to a different request
         if !request_object.has_fetch_headers() {
             if !MUX {
-                // `HeadersRef::create_from_uws` adopts the freshly-allocated +1 ref.
                 request_object.set_fetch_headers(Some(response::HeadersRef::create_from_uws(req)));
             }
         }
@@ -2691,8 +2685,7 @@ where
                     debug_assert!(self.server.get().is_some());
                     let global_this = self.server().global_this();
                     let cell = self.create_promise_cell(global_this);
-                    // S008: `JSPromise` is an `opaque_ffi!` ZST — safe `*const → &` deref.
-                    jsc::JSPromise::opaque_ref(flush).to_js().then_with_value(
+                    flush.then_with_value(
                         global_this,
                         cell,
                         Self::ON_RESOLVE_STREAM,
@@ -3634,11 +3627,6 @@ where
 
             self.do_write_status(status);
             self.do_write_headers(&mut headers_);
-            // `HeadersRef` is RAII — its Drop
-            // already calls `WebCore__FetchHeaders__deref`, so an explicit
-            // `.deref()` here would resolve (via DerefMut) to the inherent
-            // `FetchHeaders::deref` and double-free the C++ object.
-            drop(headers_);
         } else if needs_content_range {
             status = 206;
             self.do_write_status(status);

@@ -28,7 +28,7 @@ use crate::js_promise::Status;
 use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, runtime_hooks};
 use crate::web_worker::ReservedPages;
 use crate::{
-    AnyPromise, BuildMessage, JSArrayIterator, JSGlobalObject, JSModuleLoader, JSPropertyIterator,
+    BuildMessage, JSArrayIterator, JSGlobalObject, JSModuleLoader, JSPropertyIterator,
     JSPropertyIteratorOptions, JSType, JSValue, JsError, JsResult, ProtectedJSValue,
     ResolveMessage, Stopped, Strong, VmHandle, WebCore, cpp,
 };
@@ -267,14 +267,14 @@ impl Shared {
     fn send(&self, event: Event) {
         match &mut self.state.lock().phase {
             Phase::Starting(queue) => queue.push(event),
-            Phase::Running(handle) => drop(handle.post(Box::new(Message(event)))),
+            Phase::Running(handle) => drop(handle.post::<Message>(Box::new(Message(event)))),
             Phase::Exiting(_) | Phase::Stopped => {}
         }
     }
 
     fn tell_owner(&self, event: Event) {
         if let Some(owner) = &self.owner {
-            drop(owner.post(Box::new(Message(event))));
+            drop(owner.post::<Message>(Box::new(Message(event))));
         }
     }
 
@@ -827,7 +827,8 @@ struct Invocation {
 
 /// Why an [`Invocation`] has no result.
 enum Interruption {
-    Pending(AnyPromise),
+    /// The promise to wait for.
+    Pending(JSValue),
     Failed(Failure),
     Js(JsError),
 }
@@ -936,8 +937,7 @@ impl HostThread {
         if let Some(module) = self.modules.get().get(specifier) {
             return Ok(module.promise.get());
         }
-        let promise = JSModuleLoader::import_ptr(global, &StringView::from_bytes(specifier))?;
-        let promise = AnyPromise::Internal(promise.as_ptr()).as_value();
+        let promise = JSModuleLoader::import(global, &StringView::from_bytes(specifier))?.to_js();
         let module = Module {
             promise: Strong::create(promise, global),
             did_print_error: Cell::new(false),
@@ -967,7 +967,7 @@ impl HostThread {
                 Err(Failure::Threw)
             }
             Err(Interruption::Pending(promise)) => {
-                self.suspend(vm.global(), invocation, promise.as_value());
+                self.suspend(vm.global(), invocation, promise);
                 return Ok(());
             }
         };
@@ -984,7 +984,7 @@ impl HostThread {
         let global = vm.global();
         let module = module.as_any_promise().expect("made by import");
         let exports = match module.status() {
-            Status::Pending => return Err(Interruption::Pending(module)),
+            Status::Pending => return Err(Interruption::Pending(module.as_value())),
             Status::Fulfilled => module.result(vm.jsc_vm()),
             Status::Rejected => {
                 module.set_handled(vm.jsc_vm());
@@ -1190,7 +1190,7 @@ impl Conversion {
             Tag::Promise => {
                 let promise = value.as_any_promise().expect("has the tag");
                 return match promise.status() {
-                    Status::Pending => Err(Interruption::Pending(promise)),
+                    Status::Pending => Err(Interruption::Pending(value)),
                     Status::Rejected => {
                         promise.set_handled(vm.jsc_vm());
                         threw(promise.result(vm.jsc_vm()))
@@ -1208,11 +1208,11 @@ impl Conversion {
                 return Ok(None);
             }
             Tag::Object => {
-                let properties = JSPropertyIterator::init(
-                    global,
-                    value.get_object().expect("has the tag"),
-                    JSPropertyIteratorOptions::new(false, true),
-                )?;
+                let object = value.get_object().expect("has the tag");
+                // SAFETY: `open` roots it for as long as `self`, which owns the iterator.
+                let object = unsafe { bun_ptr::detach_lifetime_ref(object) };
+                let options = JSPropertyIteratorOptions::new(false, true);
+                let properties = JSPropertyIterator::init(global, object, options)?;
                 let node = self.open(global, value, Node::Object(Vec::new()));
                 self.stack.push(Container::Object {
                     node,

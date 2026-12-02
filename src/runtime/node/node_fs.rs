@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::webcore;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 use bun_core::{String as BunString, Utf8WithString, ZBox, ZStr};
-use bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext;
+use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_io::JsKeepAlive;
 use bun_jsc::AbortSignal;
 use bun_jsc::debugger::AsyncTaskTracker;
@@ -2200,6 +2200,12 @@ mod _async_tasks {
         }
     }
 
+    impl<const IS_SHELL: bool> MiniTask for NewAsyncCpTask<IS_SHELL> {
+        fn run_from_main_thread(self: Box<Self>) {
+            self.report_to_shell();
+        }
+    }
+
     impl<const IS_SHELL: bool> NewAsyncCpTask<IS_SHELL> {
         /// May be called from any thread (the subtasks).
         fn record_written(&self, dest: &OSPathSliceZ) {
@@ -2306,8 +2312,8 @@ mod _async_tasks {
                 shelltask,
             });
 
-            let raw = bun_core::heap::release(task);
-            WorkPool::schedule(&raw mut raw.task);
+            // SAFETY: a field of the box, which `on_subtask_done` takes back.
+            unsafe { WorkPool::schedule(&raw mut (*bun_core::heap::into_raw(task)).task) };
         }
 
         fn work_pool_callback(task: *mut WorkPoolTask) {
@@ -2369,15 +2375,14 @@ mod _async_tasks {
                 .poster
                 .take()
                 .expect("fs.cp in flight holds its poster");
-            // Only the shell's task can have a mini loop.
-            if !IS_SHELL || poster.is_js() {
-                poster.post_js(ConcurrentTask::ConcurrentTask::create_boxed(this));
-            } else {
-                let at = AnyTaskWithExtraContext::from_callback_auto_deinit(this, |task, _| {
-                    task.report_to_shell();
+            // Only the shell's task can have a mini loop. Its node is free once a copy has started.
+            if IS_SHELL {
+                poster.post_intrusive(this, |this| {
+                    let shelltask = this.shelltask.as_mut().expect("IS_SHELL ⇒ shelltask");
+                    &mut shelltask.task.concurrent_task
                 });
-                // `from_callback_auto_deinit` heap-allocates; never null.
-                poster.post_mini(core::ptr::NonNull::new(at).expect("heap task"));
+            } else {
+                poster.post_js(ConcurrentTask::ConcurrentTask::create_boxed(this));
             }
         }
 
@@ -2404,7 +2409,7 @@ mod _async_tasks {
             self.note_written();
             let success = (*self.result.get_mut()).is_ok();
             let promise_value = self.promise.value();
-            let promise = self.promise.get();
+            let promise = promise_value.as_promise().unwrap();
             let result = match core::mem::replace(self.result.get_mut(), Ok(())) {
                 Err(err) => match err.to_js_with_async_stack(global_object, promise) {
                     Ok(v) => v,
@@ -2419,13 +2424,11 @@ mod _async_tasks {
 
             let _dispatch = self.tracker.dispatch(global_object);
 
-            // Raw: the drop releases the `Strong` this was borrowed from before the resolve/reject.
-            let promise: *mut bun_jsc::JSPromise = promise;
             drop(self);
             if success {
-                bun_jsc::JSPromise::opaque_mut(promise).resolve(global_object, result)?;
+                promise.resolve(global_object, result)?;
             } else {
-                bun_jsc::JSPromise::opaque_mut(promise).reject(global_object, Ok(result))?;
+                promise.reject(global_object, Ok(result))?;
             }
             Ok(())
         }
@@ -2701,7 +2704,7 @@ mod _async_tasks {
         /// A lockless queue of result lists.
         ///
         /// Using a lockless queue instead of mutex + joining the lists as we go was a meaningful performance improvement
-        pub(crate) result_list_queue: UnboundedQueue<ResultListEntry>,
+        pub(crate) result_list_queue: UnboundedQueue<Box<ResultListEntry>>,
 
         /// `ReaddirState::root_dir`, for the subtasks to open files with.
         pub(crate) root_fd: FD,
@@ -2791,17 +2794,7 @@ mod _async_tasks {
         pub value: ResultListEntryValue,
     }
 
-    // SAFETY: all four accessors route through the same `next` field; the atomic
-    // variants reinterpret it in-place as `AtomicPtr<Self>` (identical layout/
-    // alignment to `*mut Self`). `UnboundedQueue` only ever calls these with a
-    // live, properly aligned `*mut ResultListEntry` it previously had pushed.
-    unsafe impl bun_threading::Linked for ResultListEntry {
-        #[inline]
-        unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-            // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-            unsafe { core::ptr::addr_of!((*item).next) }
-        }
-    }
+    bun_core::intrusive_field!(ResultListEntry, next: bun_threading::Link<Self>);
 
     pub(super) struct ReaddirSubtask {
         pub readdir_task: bun_ptr::ParentRef<AsyncReaddirRecursiveTask>,
@@ -2946,12 +2939,10 @@ mod _async_tasks {
                 self.result_list_count
                     .fetch_add(clone.len(), Ordering::Relaxed);
                 // `IntoResultListEntry::into_variant` (trait dispatch on `T`).
-                let list = Box::new(ResultListEntry {
+                self.result_list_queue.push(Box::new(ResultListEntry {
                     next: bun_threading::Link::new(),
                     value: ResultListEntryValue::from_vec(clone),
-                });
-                self.result_list_queue
-                    .push(bun_core::heap::into_raw_nn(list));
+                }));
             }
         }
 
@@ -2964,14 +2955,7 @@ mod _async_tasks {
                 let count = self.result_list_count.load(Ordering::Relaxed);
                 state.result_list.reserve_exact(count);
             }
-            let mut iter = self.result_list_queue.pop_batch().iterator();
-            loop {
-                let val = iter.next();
-                if val.is_null() {
-                    break;
-                }
-                // SAFETY: boxed in `write_results`; `next` read its link before returning it.
-                let mut entry = unsafe { bun_core::heap::take(val) };
+            for mut entry in self.result_list_queue.pop_batch() {
                 if success {
                     state.result_list.append_from(&mut entry.value);
                 }
@@ -4382,7 +4366,7 @@ pub(crate) mod args {
                     Some(-1),
                     Some(bun_jsc::MAX_SAFE_INTEGER),
                 )?
-            } else if let Some(position) = bun_jsc::JSBigInt::from_js(position_value) {
+            } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
                 // const maxPosition = 2n ** 63n - 1n - BigInt(length)
                 let max_position = i64::MAX - length_int;
                 if position.order(-1i64) == core::cmp::Ordering::Less
@@ -7062,19 +7046,16 @@ impl NodeFS {
         };
         let mut heap_buffer: Vec<u8> = Vec::new();
         let pre_stat_max = args.max_size.map_or(usize::MAX, |v| v as usize);
-        let mut pre_stat_buf = match &mut scratch {
-            Some(scratch) => {
-                let scratch = scratch.as_mut_slice();
-                let len = scratch.len().min(pre_stat_max);
-                BorrowedBuf::from(&mut scratch[..len])
-            }
+        let pre_stat_buf = match &mut scratch {
+            Some(scratch) => scratch.empty_buffer(),
             None => {
                 let _ = heap_buffer.try_reserve_exact(256 * 1024);
-                let spare = heap_buffer.spare_capacity_mut();
-                let len = spare.len().min(pre_stat_max);
-                BorrowedBuf::from(&mut spare[..len])
+                &mut heap_buffer
             }
         };
+        let spare = pre_stat_buf.spare_capacity_mut();
+        let len = spare.len().min(pre_stat_max);
+        let mut pre_stat_buf = BorrowedBuf::from(&mut spare[..len]);
         while pre_stat_buf.len() < pre_stat_buf.capacity() {
             if read_descriptor(file.fd(), pre_stat_buf.unfilled())? == 0 {
                 did_succeed = true;

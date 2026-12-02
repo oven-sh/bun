@@ -274,9 +274,7 @@ void ScriptExecutionContext::willDestroyActiveDOMObject(ActiveDOMObject& activeD
 
 static void postThroughHandle(const BunVmHandleRef* handle, Function<void(ScriptExecutionContext&)>&& lambda)
 {
-    auto task = makeUnique<EventLoopTask>(WTF::move(lambda));
-    if (Bun__VmHandle__post(handle, task.get()))
-        task.release();
+    Bun__VmHandle__post(handle, new EventLoopTask(WTF::move(lambda)));
 }
 
 bool ScriptExecutionContext::postTaskTo(ScriptExecutionContextIdentifier identifier, Function<void(ScriptExecutionContext&)>&& task)

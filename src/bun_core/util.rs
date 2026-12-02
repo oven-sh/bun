@@ -439,26 +439,6 @@ macro_rules! null_device {
     };
 }
 
-/// Nomicon-style opaque FFI handle. Expands to a zero-sized `#[repr(C)]`
-/// struct whose address is the only thing Rust ever observes.
-///
-/// `_p: UnsafeCell<[u8; 0]>` makes the type `!Freeze`, so a `&T` does **not**
-/// carry `readonly`/`noalias` at the ABI boundary — the C side mutates through
-/// these handles regardless of whether Rust holds `&` or `&mut`, and a
-/// `readonly` attribute would license LLVM to cache loads across the FFI call.
-/// `PhantomData<(*mut u8, PhantomPinned)>` makes the type `!Send + !Sync +
-/// !Unpin`, matching the conservative defaults for foreign-owned state.
-///
-/// Thin re-export of [`bun_opaque::opaque_ffi!`] under the legacy name. The
-/// canonical macro lives in the zero-dep `bun_opaque` crate so tier-0 `*_sys`
-/// leaves (`mimalloc_sys`, …) can reach it without pulling
-/// `bun_core` into their build graph; this alias just keeps existing
-/// `bun_core::opaque_extern!(...)` callers compiling.
-#[macro_export]
-macro_rules! opaque_extern {
-    ($($t:tt)*) => { ::bun_opaque::opaque_ffi!($($t)*); };
-}
-
 // ─── Mutex / RwLock (poison-free std::sync wrappers) ──────────────────────
 //
 // LAYERING: `bun_core` sits *below* `bun_threading` in the crate graph, so it
@@ -3280,13 +3260,13 @@ impl SensitiveCString {
         Self(p.cast())
     }
 
-    pub fn as_ptr(&self) -> *const core::ffi::c_char {
-        self.0.as_ptr()
+    pub(crate) fn as_non_null(&self) -> core::ptr::NonNull<core::ffi::c_char> {
+        self.0
     }
 
     pub fn as_cstr(&self) -> &core::ffi::CStr {
         // SAFETY: `new` has terminated it, and it lives until `drop`.
-        unsafe { core::ffi::CStr::from_ptr(self.as_ptr()) }
+        unsafe { core::ffi::CStr::from_ptr(self.0.as_ptr()) }
     }
 
     pub fn as_bytes(&self) -> &[u8] {

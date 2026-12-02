@@ -399,17 +399,7 @@ fn create_module_source(
     let types = erased_ranges_by_file.get(&program_file).cloned();
     let path = view.sources.diagnostic_path(file);
     let path_on_disk = files.module(file).file_name();
-    let mut origin = find_module_origin(view, program_file);
-    let package_name = match origin {
-        ModuleOrigin::Dependency => packages.name_of_package_with(path_on_disk),
-        ModuleOrigin::Program | ModuleOrigin::Runtime => None,
-    };
-    if origin == ModuleOrigin::Dependency
-        && package_name.is_none()
-        && !is_loose_in_node_modules(path_on_disk)
-    {
-        origin = ModuleOrigin::Program;
-    }
+    let (origin, package_name) = find_origin_and_package(view, packages, program_file);
     // Whoever wants a text that is held apart from its function source compares it with what is on disk then.
     let is_on_disk = project == ProjectId::Application
         && match types {
@@ -423,6 +413,22 @@ fn create_module_source(
     };
     let source = source.with_function_source(types).with_origin(origin);
     Some(source.with_package_name(package_name))
+}
+
+pub(super) fn find_origin_and_package(
+    view: ProgramView<'_, '_>,
+    packages: &InstalledPackages<'_>,
+    file: ProgramFile,
+) -> (ModuleOrigin, Option<Box<[u8]>>) {
+    let origin = find_module_origin(view, file);
+    if origin != ModuleOrigin::Dependency {
+        return (origin, None);
+    }
+    let path = view.files().module(file.file).file_name();
+    match packages.name_of_package_with(path) {
+        None if !is_loose_in_node_modules(path) => (ModuleOrigin::Program, None),
+        name => (origin, name),
+    }
 }
 
 fn find_module_origin(view: ProgramView<'_, '_>, file: ProgramFile) -> ModuleOrigin {

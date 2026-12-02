@@ -72,7 +72,7 @@ describe.concurrent("bun compile", () => {
     "prints four aligned rows, and --explain says how much is typed and why the rest is not",
     async () => {
       using dir = tempDir("compile-explain", {
-        "app.ts": `function first(text: string): number {\n  return JSON.parse(text).head;\n}\nconsole.log(first('{"head":1}'));`,
+        "app.ts": `const rows = JSON.parse('[{"head":1}]');\nlet sum = 0;\nfor (let i = 0; i < 9; i++) for (const row of rows) sum += row.head;\nconsole.log(sum);`,
       });
       const said = ({ stdout, stderr }: { stdout: string; stderr: string }) => (stdout + stderr).split("\n");
       const built = await compile(String(dir), "app.ts");
@@ -97,7 +97,7 @@ describe.concurrent("bun compile", () => {
       const explained = await compile(String(dir), "app.ts", "--explain");
       const summary = said(explained).filter(line => /of property accesses/.test(line));
       expect(summary).toEqual([
-        expect.stringMatching(/^[\d.]+% of property accesses in your code run at full speed \(\d+ of \d+\)\.$/),
+        expect.stringMatching(/^[\d.]+% of property accesses in your code run at full speed \(\d+ of \d+\), /),
       ]);
       expect(said(explained)).toContainEqual(expect.stringMatching(/^(warn|note): The compiler can't tell /));
       expect(said(explained)).toContainEqual(expect.stringMatching(/^ fix: /));
@@ -118,8 +118,8 @@ describe.concurrent("bun compile", () => {
         rank: 1,
         reason: expect.any(String),
         file: "app.ts",
-        line: 2,
-        source: "  return JSON.parse(text).head;",
+        line: 1,
+        source: `const rows = JSON.parse('[{"head":1}]');`,
       });
       expect(await bun(String(dir), "compile", "app.ts", "--explain=nonsense")).toEqual({
         stdout: "",

@@ -286,6 +286,7 @@ async function compileAheadOfTime(app: string, entry: string) {
     "--compile",
     "--aot",
     "--explain",
+    "--explain=json",
     ...withoutDebugInformation,
     entry,
     "--outfile",
@@ -297,11 +298,10 @@ async function compileAheadOfTime(app: string, entry: string) {
     said: null,
     exitCode: 0,
   });
+  const { free, tested, byName } = JSON.parse(built.stdout.match(/^\{.*$/m)![0]).dependencyAccesses;
   return {
     read: javascriptOfPackage(Object.keys(json(join(app, meta)).inputs)),
-    accessesOfPackages: built.stderr.match(
-      /^[\d.]+% of property accesses in packages run at full speed \((.*)\)\.$/m,
-    )?.[1],
+    accessesOfPackages: `${free} of ${free + tested + byName}`,
     ran: await run(app, [executable(app, compiled)]),
   };
 }

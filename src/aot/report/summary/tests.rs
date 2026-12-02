@@ -11,7 +11,7 @@ use crate::ir::generated::{
     LimitId, TypeSiteKind, UnseenCodeCause as EngineCause, UserDiagnosticKind, Witness,
 };
 use crate::ir::ids::{ABSENT_WORD, Id};
-use crate::report::levels::totals_of;
+use crate::report::levels::{CostCounts, totals_of};
 use crate::report::source_texts::ModuleOrigin;
 use crate::report::testing::{self, LINE_2_COLUMN_14, ReportFixture};
 
@@ -55,7 +55,7 @@ impl Modules {
     }
 
     fn speed_lines(&self) -> BString {
-        written(|out| write_speed_lines(&self.totals(), out))
+        written(|out| write_speed_lines(&self.totals(), OriginCounts::default(), out))
     }
 }
 
@@ -104,7 +104,7 @@ fn trim_causes(fixture: &ReportFixture<'_>) -> BString {
 fn untyped_program_gets_one_line() {
     assert_eq!(
         speed_lines(&[(MAIN, [2, 0, 6])]),
-        "75% of property accesses in your code run at full speed (6 of 8).\n"
+        "75% of property accesses in your code run at full speed (6 of 8), not counting those that need no fix.\n"
     );
 }
 
@@ -112,7 +112,7 @@ fn untyped_program_gets_one_line() {
 fn typed_program_gets_one_line() {
     assert_eq!(
         speed_lines(&[(MAIN, [0, 0, 1])]),
-        "100% of property accesses in your code run at full speed (1 of 1).\n"
+        "100% of property accesses in your code run at full speed (1 of 1), not counting those that need no fix.\n"
     );
 }
 
@@ -120,15 +120,17 @@ fn typed_program_gets_one_line() {
 fn program_line_is_last() {
     let files = [(MAIN, [99, 0, 1204]), (DEPENDENCY, [6564, 0, 210])];
     let expected = [
-        "3.1% of property accesses in packages run at full speed (210 of 6,774).\n",
-        "92.4% of property accesses in your code run at full speed (1,204 of 1,303).\n",
+        "3.1% of property accesses in packages run at full speed (210 of 6,774), not counting those that need no fix.\n",
+        "92.4% of property accesses in your code run at full speed (1,204 of 1,303), not counting those that need no fix.\n",
     ];
     assert_eq!(speed_lines(&files), expected.concat());
 }
 
 #[test]
 fn dependencies_alone_get_one_line() {
-    let expected = ["3.1% of property accesses in packages run at full speed (210 of 6,774).\n"];
+    let expected = [
+        "3.1% of property accesses in packages run at full speed (210 of 6,774), not counting those that need no fix.\n",
+    ];
     assert_eq!(
         speed_lines(&[(DEPENDENCY, [6564, 0, 210])]),
         expected.concat()
@@ -145,11 +147,11 @@ fn runtime_modules_are_not_counted() {
 fn percentage_has_at_most_one_decimal() {
     assert_eq!(
         speed_lines(&[(MAIN, [1, 0, 19])]),
-        "95% of property accesses in your code run at full speed (19 of 20).\n"
+        "95% of property accesses in your code run at full speed (19 of 20), not counting those that need no fix.\n"
     );
     assert_eq!(
         speed_lines(&[(MAIN, [51, 0, 949])]),
-        "94.9% of property accesses in your code run at full speed (949 of 1,000).\n"
+        "94.9% of property accesses in your code run at full speed (949 of 1,000), not counting those that need no fix.\n"
     );
 }
 
@@ -157,7 +159,7 @@ fn percentage_has_at_most_one_decimal() {
 fn program_without_free_access_gets_one_line() {
     assert_eq!(
         speed_lines(&[(MAIN, [2, 0, 0])]),
-        "0% of property accesses in your code run at full speed (0 of 2).\n"
+        "0% of property accesses in your code run at full speed (0 of 2), not counting those that need no fix.\n"
     );
 }
 
@@ -167,7 +169,7 @@ fn access_behind_test_of_another_access_is_free() {
     modules.records[0].access_costs = [1, 1, 2, 4];
     assert_eq!(
         modules.speed_lines(),
-        "50% of property accesses in your code run at full speed (4 of 8).\n"
+        "50% of property accesses in your code run at full speed (4 of 8), not counting those that need no fix.\n"
     );
 }
 
@@ -175,7 +177,20 @@ fn access_behind_test_of_another_access_is_free() {
 fn tested_access_is_not_free() {
     assert_eq!(
         speed_lines(&[(MAIN, [0, 1, 1])]),
-        "50% of property accesses in your code run at full speed (1 of 2).\n"
+        "50% of property accesses in your code run at full speed (1 of 2), not counting those that need no fix.\n"
+    );
+}
+
+#[test]
+fn access_that_needs_no_fix_is_not_counted() {
+    let totals = Modules::new(&[(MAIN, [3, 0, 1]), (DEPENDENCY, [2, 0, 0])]).totals();
+    let without_fix = OriginCounts {
+        program: 2,
+        dependencies: 2,
+    };
+    assert_eq!(
+        written(|out| write_speed_lines(&totals, without_fix, out)),
+        "50% of property accesses in your code run at full speed (1 of 2), not counting those that need no fix.\n"
     );
 }
 
@@ -186,7 +201,7 @@ fn calls_change_no_percentage() {
     assert_eq!(modules.totals().program.calls.total(), 16);
     assert_eq!(
         modules.speed_lines(),
-        "50% of property accesses in your code run at full speed (1 of 2).\n"
+        "50% of property accesses in your code run at full speed (1 of 2), not counting those that need no fix.\n"
     );
 }
 
@@ -273,8 +288,8 @@ fn hardening_is_named_by_its_public_names() {
 fn speed_line_matches_documented_form() {
     let accesses = CostCounts::from_words([38, 41, 20, 1204]);
     assert_eq!(
-        written(|out| write_speed_line(out, b"your code", &accesses)),
-        "92.4% of property accesses in your code run at full speed (1,204 of 1,303).\n"
+        written(|out| write_speed_line(out, b"your code", &accesses, 0)),
+        "92.4% of property accesses in your code run at full speed (1,204 of 1,303), not counting those that need no fix.\n"
     );
 }
 
@@ -289,19 +304,19 @@ fn level_counts_have_three_members_in_order() {
 }
 
 #[test]
-fn access_counts_have_columns_then_two_counts_of_their_own() {
+fn access_counts_have_columns_then_three_counts_of_their_own() {
     let totals = SiteTotals {
         accesses: LevelCounts::from_words([1, 9, 5]),
         access_costs: CostCounts::from_words([1, 2, 4, 8]),
         ..SiteTotals::default()
     };
     let mut json = JsonWriter::object();
-    write_access_counts(&mut json, "accesses", &totals);
+    write_access_counts(&mut json, "accesses", &totals, 3);
     assert_eq!(
         BString::from(json.finish()),
         concat!(
             r#"{"accesses":{"byName":1,"tested":6,"free":8,"#,
-            r#""testedSlotOnly":4,"provenWithoutAnyTest":5}}"#,
+            r#""testedSlotOnly":4,"provenWithoutAnyTest":5,"needNoFix":3}}"#,
         )
     );
 }

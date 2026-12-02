@@ -9,7 +9,7 @@ use crate::ir::generated::KnowledgeLevel;
 use crate::ir::ids::ABSENT_WORD;
 use crate::report::testing::{
     BODY_OF_PROGRAM, DEPENDENCY, LINE_1_COLUMN_5, LINE_2_COLUMN_14, PROGRAM, RUNTIME,
-    ReportFixture, outline_of,
+    ReportFixture, text_and_places, unlinked_outlines_of,
 };
 use crate::report::{ModuleSource, SourceTexts};
 
@@ -112,30 +112,37 @@ fn module_counts(module: u32, access_costs: [u32; 4]) -> AccessCountRecord {
     }
 }
 
-fn collect_with(records: &[AccessRecord], origins: &[TypeOriginRecord]) -> Vec<Cause> {
-    ReportFixture::new(ResultRecords::default())
-        .with_input(|input| collect_causes(records, origins, Names::new(input)))
+fn ranked_causes(
+    records: &[AccessRecord],
+    origins: &[TypeOriginRecord],
+    names: Names<'_>,
+) -> Vec<Cause> {
+    let causes = collect_causes(records, origins, names, &run_serially);
+    let ranked = rank(causes.iter().flatten(), names);
+    ranked.into_iter().cloned().collect()
 }
 
-/// A program whose places have a `$` in front of their names. Its one layout has the fields `price` and `size`.
+fn collect_with(records: &[AccessRecord], origins: &[TypeOriginRecord]) -> Vec<Cause> {
+    ReportFixture::new(ResultRecords::default())
+        .with_input(|input| ranked_causes(records, origins, Names::new(input)))
+}
+
+/// The one layout of the program has the fields `price` and `size`.
 struct Marked {
     texts: SourceTexts,
     places: Vec<u32>,
 }
 
 impl Marked {
-    fn new(text: &str) -> Marked {
-        let places = (0..).zip(text.bytes()).filter(|&(_, byte)| byte == b'$');
+    fn new(marked: &str) -> Marked {
+        let (text, places) = text_and_places(marked);
         let source = ModuleSource::new(b"a.ts", text.as_bytes());
         let mut texts = SourceTexts::new(vec![Some(source)]);
-        texts.set_outlines(vec![Some(outline_of(text, &[]))]);
+        texts.set_outlines(unlinked_outlines_of(&[text.as_bytes()], &[]), &run_serially);
         let fields: [&[u8]; 2] = [b"price", b"size"];
         let module = Some(ModuleId::from_word(PROGRAM));
         texts.add_layout(b"Item", module, fields.into_iter());
-        Marked {
-            texts,
-            places: places.map(|(offset, _)| offset).collect(),
-        }
+        Marked { texts, places }
     }
 
     /// `text` is what the names of the origins lie in.
@@ -156,7 +163,7 @@ impl Marked {
         records: &[AccessRecord],
         origins: &[TypeOriginRecord],
     ) -> Vec<Cause> {
-        self.with_names(names, |names| collect_causes(records, origins, names))
+        self.with_names(names, |names| ranked_causes(records, origins, names))
     }
 }
 
@@ -171,6 +178,7 @@ fn counted(records: &[AccessRecord]) -> Vec<Cause> {
         .map(|cause| Cause {
             advice: Advice::Fix,
             affected: Vec::new(),
+            accesses_that_add_up: OriginCounts::default(),
             ..cause
         })
         .collect()
@@ -199,8 +207,11 @@ fn expected_cause(position: Option<Position>, accesses: OriginCounts) -> Cause {
         position,
         is_in_package: accesses.dependencies > 0,
         origin: None,
+        exposure: Exposure::Unknown,
+        similar_places: Vec::new(),
         uses: Vec::new(),
         affected: Vec::new(),
+        accesses_that_add_up: OriginCounts::default(),
         shared: 0,
         freed: accesses,
         freed_in_loops: OriginCounts::default(),
@@ -310,6 +321,12 @@ fn closing_of(entries: &[ReportEntry]) -> BString {
     let closing = entries.last().expect("a report has a last line");
     assert_eq!(closing.level, EntryLevel::Plain);
     text_of(closing)
+}
+
+fn speed_line(percentage: &str, counts: &str) -> String {
+    format!(
+        "{percentage} of property accesses in your code run at full speed ({counts}), not counting those that need no fix."
+    )
 }
 
 fn fix_for(topic: Topic) -> &'static str {
@@ -762,35 +779,485 @@ fn advice_follows_from_how_often_it_runs_and_who_can_change_it() {
     }
 }
 
+fn expect_advice_on_parsed_value(advice: Advice, cases: &[(&str, &[Operation])]) {
+    for (text, operations) in cases {
+        let found = judged(text, made_by(BuiltinId::JSONParse), b"", operations).1;
+        assert_eq!(found, advice, "{text}");
+    }
+}
+
 #[test]
-fn first_read_of_a_value_from_outside_is_no_warning() {
-    let advice = |text, operations| judged(text, made_by(BuiltinId::JSONParse), b"", operations).1;
-    let first_reads: [(&str, &[Operation]); 8] = [
-        ("$a(); for (;;) $b.c", &[LOOKUP]),
-        ("$a(); for ($b of c) $b.d", &[LOOKUP, CHECK]),
-        ("$a(); for (;;) $b + $c.d", &[OPERATOR, LOOKUP]),
-        ("$a(); for (;;) $b.c[$d].e", &[LOOKUP, CHECK]),
-        ("for (;;) { b = $a(); $b.c }", &[CHECK]),
-        ("function f() { b = $a(); return $b.c }", &[CHECK]),
-        ("$a(); for (;;) f({ b: $c.d })", &[CHECK]),
-        ("$a(); for (;;) new F(Number($c.d))", &[CHECK]),
+fn value_from_outside_that_is_read_once_needs_no_copy() {
+    let cases: [(&str, &[Operation]); 8] = [
+        ("for (const b of ^a()) ^b.c", &[LOOKUP]),
+        ("for (const b of ^a()) ^b.c", &[CHECK]),
+        ("const a = ^f(); for (const ^b of a) ^b.c", &[LOOKUP, CHECK]),
+        ("for (const b of ^a()) { ^b.c; ^b.d }", &[LOOKUP, LOOKUP]),
+        ("for (const b of ^a()) ^t + ^b.c", &[OPERATOR, LOOKUP]),
+        ("for (;;) { const b = ^a(); ^b.c }", &[CHECK]),
+        ("^a(); for (const b of this.c) f({ d: ^b.e })", &[CHECK]),
+        (
+            "^a(); for (const b of this.c) new F(Number(^b.d))",
+            &[CHECK],
+        ),
     ];
-    for (text, operations) in first_reads {
-        assert_eq!(advice(text, operations), Advice::FixIfReadAgain, "{text}");
-    }
-    let repeated: [(&str, &[Operation]); 8] = [
-        ("$a(); for (;;) $b.c", &[CHECK]),
-        ("$a(); for (;;) { $b.c; $d.e }", &[LOOKUP, CHECK]),
-        ("$a(); for (;;) b += Number($c.d)", &[CHECK]),
-        ("$a(); for ($b of c); for (d of e) $d.f", &[LOOKUP, CHECK]),
-        ("$a(); for ($b of c) for (;;) $b.d", &[LOOKUP, CHECK]),
-        ("for (;;) { b = $a(); for (;;) $b.c }", &[CHECK]),
-        ("for (b of $a()) $b.c", &[CHECK]),
-        ("for (;;) { b = $a(); f({ c: $b + 1 }) }", &[OPERATOR]),
+    expect_advice_on_parsed_value(Advice::ReadsOnce, &cases);
+}
+
+#[test]
+fn value_from_outside_that_is_read_again_needs_a_copy() {
+    let cases: [(&str, &[Operation]); 9] = [
+        (
+            "const a = this.b.^filter(f); for (;;) for (const c of a) ^c.d",
+            &[CHECK],
+        ),
+        ("const b = ^a(); for (;;) ^b.c", &[LOOKUP]),
+        ("const b = ^a(); for (;;) ^b.c", &[CHECK]),
+        (
+            "const b = ^a(); for (;;) for (const c of b) ^c.d",
+            &[LOOKUP],
+        ),
+        ("const b = JSON.^parse(a); for (;;) f(^b.c)", &[LOOKUP]),
+        ("const b = [{}, ^a()]; for (const c of b) ^c.d", &[LOOKUP]),
+        (
+            "const b = ^a().map(c => ({})); for (const c of b) ^c.d",
+            &[LOOKUP],
+        ),
+        ("^a(); for (const b of this.c) d += Number(^b.e)", &[CHECK]),
+        ("for (;;) { const b = ^a(); f({ c: ^b + 1 }) }", &[OPERATOR]),
     ];
-    for (text, operations) in repeated {
-        assert_eq!(advice(text, operations), Advice::Fix, "{text}");
+    expect_advice_on_parsed_value(Advice::Fix, &cases);
+}
+
+#[test]
+fn copy_is_up_to_the_reader_where_the_text_does_not_tell() {
+    let cases: [(&str, &[Operation]); 7] = [
+        ("Array.from(^this.a.values()).some(b => ^b.c)", &[CHECK]),
+        (
+            "const a = this.b.^filter(f); for (const c of a) ^c.d",
+            &[CHECK],
+        ),
+        (
+            "function f(a) { for (const b of a.^slice(1)) ^b.c } f(1); f(2)",
+            &[CHECK],
+        ),
+        ("^a(); for (const b of this.c) ^b.d", &[LOOKUP]),
+        ("^a(); for (const ^b of this.c) ^b.d", &[LOOKUP, CHECK]),
+        ("for (const b of ^a()) { ^b.c; ^b.c }", &[LOOKUP, LOOKUP]),
+        ("const b = [{}, ...^a()]; for (const c of b) ^c.d", &[CHECK]),
+    ];
+    expect_advice_on_parsed_value(Advice::FixIfReadAgain, &cases);
+    let among_calls: [(&str, &[Operation]); 2] = [
+        ("const b = ^a(); for (;;) f(^b.c)", &[LOOKUP]),
+        (
+            "const b = ^a(); for (;;) { ^b.c; ^b.send() }",
+            &[LOOKUP, LOOKUP],
+        ),
+    ];
+    expect_advice_on_parsed_value(Advice::FixIfUnchanged, &among_calls);
+}
+
+#[test]
+fn map_of_an_unknown_list_is_the_place_of_the_fix() {
+    let program = Marked::new("const b = ^a().^map(c => ({})); for (const c of b) ^c.d");
+    let [parse, map, read] = program.places[..] else {
+        panic!("three places");
+    };
+    let origins = [result_of(BuiltinId::JSONParse, location(PROGRAM, parse))];
+    let records = [in_loop(with_origin(LOOKUP(read), 0))];
+    program.with_names(b"", |names| {
+        let cause = ranked_causes(&records, &origins, names).remove(0);
+        assert_eq!(map_of_unknown_list(&cause), at(PROGRAM, map));
+        assert_eq!(
+            fix_of(&cause, names),
+            FIX_FOR_MAP_OF_UNKNOWN_LIST.as_bytes()
+        );
+    });
+}
+
+#[test]
+fn text_tells_how_often_code_outside_loops_runs() {
+    use Frequency::{BesideWait, EachCall, EachIteration, Once};
+    let frequency = |text, others: &[Operation]| {
+        let program = Marked::new(text);
+        let (&place, places) = program.places.split_first().expect("a place");
+        let others = places.iter().zip(others).map(|(&at, it)| AccessRecord {
+            cost: AccessCost::Free,
+            ..it(at)
+        });
+        let records: Vec<_> = others.chain([OPERATOR(place)]).collect();
+        program.causes(b"", &records, &[])[0].worst().frequency
+    };
+    let looped: Operation = |offset| in_loop(LOOKUP(offset));
+    let cases: [(&str, &[Operation], _); 7] = [
+        ("function f() { ^a } f()", &[], Once),
+        ("function f() { ^a } f(); f()", &[], EachCall),
+        ("async function f() { ^a; await b }", &[], BesideWait),
+        ("b.forEach(() => ^a)", &[], EachIteration),
+        ("b.forEach(() => { ^a; ^c.d })", &[looped], Once),
+        ("function f() { ^a } for (;;) f()", &[], Once),
+        ("function f() { ^a } for (;;) ^f()", &[CALL], EachCall),
+    ];
+    for (text, others, expected) in cases {
+        assert_eq!(frequency(text, others), expected, "{text}");
     }
+}
+
+#[test]
+fn unknown_callee_is_shown_if_it_may_be_an_own_function() {
+    let cases = [
+        ("function f(b = ^a()) { for (;;) ^b() }", Advice::Optional),
+        ("function step() {} ^a().^step()", Advice::Optional),
+        ("f((b = ^a()) => { for (;;) ^b() })", Advice::LeaveToRuntime),
+        ("function step() {} ^a().^send()", Advice::LeaveToRuntime),
+    ];
+    for (text, advice) in cases {
+        let found = judged(text, because(TypeOriginReason::CallResult), b"", &[CALL]);
+        let topic = Topic::Cause(UnprovenCause::UnknownCallee);
+        assert_eq!(found, (topic, advice), "{text}");
+    }
+}
+
+#[test]
+fn what_a_load_returns_is_followed_through_variables() {
+    let program = Marked::new("const a = ^require(b); for (;;) a.^step()");
+    let causes = program.causes(b"", &[in_loop(CALL(program.places[1]))], &[]);
+    assert_eq!(
+        (causes[0].topic, causes[0].position),
+        (Topic::DynamicImport, at(PROGRAM, program.places[0]))
+    );
+}
+
+#[test]
+fn method_of_a_global_is_no_choice_among_own_functions() {
+    let many = because(TypeOriginReason::ManyFunctions);
+    let topic = |text| judged(text, &many, b"", &[CALL]).0;
+    assert_eq!(
+        topic("process.^^nextTick(a)"),
+        Topic::Cause(UnprovenCause::UnknownCallee)
+    );
+    assert_eq!(
+        topic("const a = f(); a.^^b(c)"),
+        Topic::Origin(TypeOriginReason::ManyFunctions)
+    );
+}
+
+/// The engine blames the first place for the read of an `A` at the second. `others` are at the next places.
+fn blamed_on(text: &str, reason: TypeOriginReason, others: &[Operation]) -> (Marked, Vec<Cause>) {
+    let program = Marked::new(text);
+    let origin = origin_at(reason, location(PROGRAM, program.places[0]));
+    let read = in_loop(with_origin(CHECK(program.places[1]), 0));
+    let others = (program.places[2..].iter().zip(others)).map(|(&at, it)| it(at));
+    let records: Vec<_> = others.chain([read]).collect();
+    let causes = program.causes(b"A", &records, &[named(origin, b"A")]);
+    (program, causes)
+}
+
+#[test]
+fn exposed_object_is_reported_where_it_leaves() {
+    use Exposure::{Decorated, PassedOn, SeenByEval, TypeIsShared};
+    let cases: [(&str, &[Operation], _); 10] = [
+        (
+            "class ^A {} for (;;) ^b.c; class D { e: A } interface F { e: A } throw ^g.e",
+            &[],
+            PassedOn,
+        ),
+        (
+            "class A { d(e) {} } const a = new A(); a.^d(1); for (;;) ^b.c; throw ^a",
+            &[],
+            PassedOn,
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; const a = new A(), f = g(); ^f(^a)",
+            &[CALL],
+            PassedOn,
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; const a = new A(); ^d.e = ^a",
+            &[STORE],
+            PassedOn,
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; console.log(^new A())",
+            &[],
+            PassedOn,
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; console.log(new A()); throw ^new A()",
+            &[],
+            PassedOn,
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; console.log(new A()); d.json() as ^A",
+            &[],
+            TypeIsShared,
+        ),
+        (
+            "^a; for (;;) ^b.c; @^d class A {} console.log(new A())",
+            &[],
+            Decorated,
+        ),
+        (
+            "class A {} ^f(new A()); for (;;) ^b.c; console.log(new A())",
+            &[],
+            PassedOn,
+        ),
+        (
+            "const ^a = new A(); for (;;) ^b.c; eval(d); console.log(a)",
+            &[],
+            SeenByEval,
+        ),
+    ];
+    for (text, others, exposure) in cases {
+        let (program, causes) = blamed_on(text, TypeOriginReason::ExposedObject, others);
+        let place = program.places.get(2 + others.len());
+        let place = at(PROGRAM, *place.unwrap_or(&program.places[0]));
+        let found = (causes[0].advice, causes[0].position, causes[0].exposure);
+        assert_eq!(found, (Advice::Fix, place, exposure), "{text}");
+    }
+}
+
+#[test]
+fn exposed_object_is_no_warning_if_nothing_shows_where_it_leaves() {
+    let cases: [(&str, &[Operation]); 5] = [
+        (
+            "class ^A {} for (;;) ^b.c; class D { e: A } class F { e: number } throw g.e",
+            &[],
+        ),
+        ("class ^A {} ^b.c", &[]),
+        ("class ^A {} for (;;) ^b.c; const f = g(); f(new A())", &[]),
+        ("const d = []; d.^push(new A()); ^b.c", &[]),
+        (
+            "class ^A {} for (;;) ^b.c; const d = {}; ^d.e = new A()",
+            &[STORE],
+        ),
+    ];
+    for (text, others) in cases {
+        let (program, causes) = blamed_on(text, TypeOriginReason::ExposedObject, others);
+        let place = at(PROGRAM, program.places[0]);
+        let cause = causes.iter().find(|it| it.position == place);
+        assert_eq!(
+            cause.map(|it| it.advice),
+            Some(Advice::FixIfCalledOften),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn own_method_of_an_exposed_object_is_not_to_blame_for_its_arguments() {
+    let advice = |method: &str| {
+        let text = format!(
+            "class ^A {{ d(e) {{}} }} class ^B {{}} const a = new A(); ^a.^{method}(new B()); for (;;) ^b.c"
+        );
+        let program = Marked::new(&text);
+        let [holder, class, lookup, call, read] = program.places[..] else {
+            panic!("five places");
+        };
+        let exposed = |at, offset| TypeOriginRecord {
+            name: TextRange { offset, length: 1 },
+            ..origin_at(TypeOriginReason::ExposedObject, location(PROGRAM, at))
+        };
+        let records = [
+            with_origin(LOOKUP(lookup), 0),
+            CALL(call),
+            in_loop(with_origin(CHECK(read), 1)),
+        ];
+        program.causes(b"AB", &records, &[exposed(holder, 0), exposed(class, 1)])[0].advice
+    };
+    assert_eq!(advice("d"), Advice::FixIfCalledOften);
+    assert_eq!(advice("f"), Advice::Fix);
+}
+
+#[test]
+fn object_that_is_stored_by_key_shares_the_entry_of_the_store() {
+    use TypeOriginReason::{ComputedName, ExposedObject};
+    let program = Marked::new("class ^A {} for (;;) ^b.c; const d = {}; ^d[e] = new A()");
+    let [class, read, store] = program.places[..] else {
+        panic!("three places");
+    };
+    let origins = [
+        named(origin_at(ExposedObject, location(PROGRAM, class)), b"A"),
+        origin_at(ComputedName, NO_LOCATION),
+    ];
+    let records = [with_origin(CHECK(read), 0), with_origin(STORE(store), 1)].map(in_loop);
+    let causes = program.causes(b"A", &records, &origins);
+    let found: Vec<_> = causes.iter().map(|it| (it.topic, it.position)).collect();
+    assert_eq!(found, [(Topic::Origin(ComputedName), at(PROGRAM, store))]);
+}
+
+#[test]
+fn check_without_origin_is_due_to_a_cast() {
+    let program = Marked::new("^b.c; d.json() as ^Item");
+    let read = AccessRecord {
+        level: KnowledgeLevel::Proven,
+        ..in_loop(CHECK_FOR_ITEM(program.places[0]))
+    };
+    let cause = program.causes(b"", &[read], &[]).remove(0);
+    assert_eq!(
+        (cause.position, cause.exposure),
+        (at(PROGRAM, program.places[1]), Exposure::TypeIsShared)
+    );
+}
+
+#[test]
+fn name_of_a_class_can_have_any_letter() {
+    let name = "Größe".as_bytes();
+    let program = Marked::new("class ^A {} for (;;) ^b.c; d.json() as ^Größe");
+    let exposed = origin_at(
+        TypeOriginReason::ExposedObject,
+        location(PROGRAM, program.places[0]),
+    );
+    let read = in_loop(with_origin(CHECK(program.places[1]), 0));
+    let causes = program.causes(name, &[read], &[named(exposed, name)]);
+    assert_eq!(causes[0].position, at(PROGRAM, program.places[2]));
+}
+
+#[test]
+fn what_decorators_return_shares_their_entry() {
+    let program = Marked::new("^@^d class A { ^b() { ^this.c; ^e.f } } ^g.h");
+    let [class, decorator, method, this, argument, read] = program.places[..] else {
+        panic!("six places");
+    };
+    let helper = BuiltinId::CompilerHelpersApplyClassDecorators;
+    let origins = [
+        result_of(helper, location(PROGRAM, class)),
+        origin_at(TypeOriginReason::OutsideCaller, location(PROGRAM, method)),
+    ];
+    let records = [(read, 0), (this, 1), (argument, 1)];
+    let records = records.map(|(offset, origin)| in_loop(with_origin(CHECK(offset), origin)));
+    let causes = program.causes(b"", &records, &origins);
+    let found = causes
+        .iter()
+        .map(|it| (it.topic, it.position, it.uses.len()));
+    let outside = Topic::Origin(TypeOriginReason::OutsideCaller);
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        [
+            (Topic::Decorator, at(PROGRAM, decorator), 2),
+            (outside, at(PROGRAM, method), 1),
+        ]
+    );
+}
+
+#[test]
+fn places_with_the_same_effect_are_named() {
+    use TypeOriginReason::{ChangedShape, ExposedObject};
+    const DELETE: Operation = |offset| of_kind(AccessKind::Delete, offset);
+    let cases: [(&str, _, &[Operation], &[usize]); 6] = [
+        (
+            "class ^A {} for (;;) ^b.c; function f(d: A) { console.log(d) } f(new A()); f(new A())",
+            ExposedObject,
+            &[],
+            &[],
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; function f(d) { console.log(d) } f(new A()); f(^new A())",
+            ExposedObject,
+            &[],
+            &[2],
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; throw new A(); console.log(^new A())",
+            ExposedObject,
+            &[],
+            &[2],
+        ),
+        (
+            "class ^A {} for (;;) ^b.c; d.json() as A; console.log(new A())",
+            ExposedObject,
+            &[],
+            &[],
+        ),
+        (
+            "Object.^assign(new A(), d); for (;;) ^b.c; const a = new A(); Reflect.^set(a); Reflect.set(e)",
+            ChangedShape,
+            &[],
+            &[2],
+        ),
+        (
+            "delete ^^^a.b; delete ^c.d; ^e[f] = 1; ^g.h = 1; Object.^assign(i, j)",
+            ChangedShape,
+            &[DELETE, DELETE, STORE, STORE],
+            &[3, 4, 6],
+        ),
+    ];
+    for (text, reason, others, similar) in cases {
+        let (program, causes) = blamed_on(text, reason, others);
+        let found = causes[0].similar_places.iter().map(|it| it.offset);
+        let expected = similar.iter().map(|&it| program.places[it]);
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            expected.collect::<Vec<_>>(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn what_an_exposed_object_holds_shares_its_entry() {
+    use TypeOriginReason::{ExposedObject, PropertyRead};
+    let text = "const l = [new A()]; for (const ^a of l) t += ^a.b; console.log(^l)";
+    let program = Marked::new(text);
+    let [step, read, argument] = program.places[..] else {
+        panic!("three places");
+    };
+    let origins = [
+        named(origin_at(ExposedObject, NO_LOCATION), b"A"),
+        origin_at(PropertyRead, location(PROGRAM, read)),
+        result_of(BuiltinId::ArrayPrototypeValues, location(PROGRAM, step)),
+    ];
+    let records = [
+        with_origin(LOOKUP(step), 2),
+        with_origin(OPERATOR(read), 1),
+        with_origin(CHECK(read), 0),
+    ];
+    let causes = program.causes(b"A", &records.map(in_loop), &origins);
+    assert_eq!(causes.len(), 1);
+    assert_eq!(causes[0].position, at(PROGRAM, argument));
+    assert_eq!(causes[0].worst().record.cost, AccessCost::TestsReceiver);
+}
+
+#[test]
+fn accessor_of_a_literal_has_its_own_fix() {
+    let text = "({ get ^a() {} }); ^b.c";
+    let (program, causes) = blamed_on(text, TypeOriginReason::ChangedShape, &[]);
+    let fix = program.with_names(b"A", |names| fix_of(&causes[0], names));
+    assert_eq!(fix, WORDING_OF_ACCESSOR_IN_LITERAL.fix.as_bytes());
+}
+
+#[test]
+fn records_of_many_tasks_are_grouped_like_those_of_one() {
+    let origins = [10, 20].map(|at| array_argument(location(PROGRAM, at), NO_LOCATION));
+    let count = 3 * RECORDS_IN_TASK as u32;
+    let records = (0..count).map(|index| match index % 3 {
+        2 => unknown_object(PROGRAM, 100 + index / 6),
+        origin => with_origin(unknown_object(PROGRAM, 100 + index), origin),
+    });
+    let causes = collect_with(&records.collect::<Vec<_>>(), &origins);
+    let mut sizes: Vec<u64> = causes.iter().map(|it| it.accesses.program).collect();
+    sizes.sort_unstable();
+    let (small, large) = sizes.split_at(RECORDS_IN_TASK / 2);
+    assert!(small.iter().all(|&it| it == 2));
+    assert_eq!(large, [RECORDS_IN_TASK as u64; 2]);
+}
+
+#[test]
+fn percentage_leaves_out_what_needs_no_fix() {
+    let records = [
+        in_loop(unknown_object(PROGRAM, LINE_1_COLUMN_5)),
+        at_top_level(unknown_object(PROGRAM, LINE_2_COLUMN_14)),
+        warned_of(PROGRAM, LINE_3_COLUMN_1),
+    ];
+    let access_counts = [module_counts(PROGRAM, [2, 0, 0, 3])];
+    let entries = text_entries(ResultRecords {
+        access_counts: &access_counts,
+        ..accesses(&records)
+    });
+    assert_eq!(
+        strings::split(&closing_of(&entries), b"\n").next(),
+        Some(speed_line("75%", "3 of 4").as_bytes())
+    );
 }
 
 #[test]
@@ -877,11 +1344,18 @@ fn use_of_a_value_can_change_the_topic() {
 #[test]
 fn place_of_an_origin_can_change_the_topic() {
     use TypeOriginReason::{
-        BuiltinProperty, ChangedShape, ComputedName, ExposedObject, OtherValue, PropertyRead,
+        BuiltinProperty, CallResult, ChangedShape, ComputedName, ExposedObject, OtherValue,
+        PropertyRead,
     };
     let unknown_object = Topic::Cause(UnprovenCause::UnknownObject);
     let unknown_callee = Topic::Cause(UnprovenCause::UnknownCallee);
-    let cases: [(_, _, &[u8], _); 15] = [
+    let cases: [(_, _, &[u8], _); 16] = [
+        (
+            "class A extends B { constructor() { ^super(); ^this.c } }",
+            CallResult,
+            b"",
+            Topic::Inheritance,
+        ),
         (
             "const { $a } = require('./b.json'); $c.d",
             PropertyRead,
@@ -1203,7 +1677,7 @@ fn second_pass_over_a_built_in_value_can_use_a_copy() {
 #[test]
 fn variable_of_a_data_file_is_data_from_outside() {
     let mut program = Marked::new("");
-    program.texts.set_outlines(vec![Some(Outline::of_data())]);
+    (program.texts).set_outlines(vec![Some(Outline::of_data())], &run_serially);
     let variable = origin_at(TypeOriginReason::ExposedVariable, location(PROGRAM, 0));
     let found = |operation: Operation| {
         let records = [in_loop(with_origin(operation(9), 0))];
@@ -1237,7 +1711,7 @@ fn package_that_changes_an_object_of_the_program_gets_a_copy() {
         });
         fixture.with_input(|input| {
             let names = Names::new(input);
-            let cause = collect_causes(&records, &[named(change, name)], names).remove(0);
+            let cause = ranked_causes(&records, &[named(change, name)], names).remove(0);
             (cause.advice, BString::from(fix_of(&cause, names)))
         })
     };
@@ -1339,7 +1813,7 @@ fn read_with_a_key_may_need_a_map() {
         let origins = [origin_at(TypeOriginReason::PropertyRead, place)];
         let records = [in_loop(with_origin(OPERATOR(program.places[1]), 0))];
         program.with_names(b"", |names| {
-            let cause = collect_causes(&records, &origins, names).remove(0);
+            let cause = ranked_causes(&records, &origins, names).remove(0);
             fix_of(&cause, names).ends_with(b"use a Map")
         })
     };
@@ -1392,7 +1866,7 @@ fn class_of_bun_is_left_to_bun() {
         });
         fixture.with_input(|input| {
             let names = Names::new(input);
-            BString::from(fix_of(&collect_causes(&records, &origins, names)[0], names))
+            BString::from(fix_of(&ranked_causes(&records, &origins, names)[0], names))
         })
     };
     let of_bun = "Nothing to fix. The class belongs to Bun";
@@ -1407,6 +1881,7 @@ fn class_of_bun_is_left_to_bun() {
     ];
     for (name, layout) in others {
         let fix = fix_for(Topic::Origin(TypeOriginReason::ExposedObject));
+        let fix = format!("Only worth it if this code runs a lot. {fix}");
         assert_eq!(fix_of(name, layout), fix);
     }
 }
@@ -1539,7 +2014,7 @@ fn text_matches_the_example_in_the_documentation() {
     );
     assert_eq!(
         closing_of(&entries),
-        format!("50% of property accesses in your code run at full speed (1 of 2).\n{ONE_WARNING}")
+        format!("{}\n{ONE_WARNING}", speed_line("50%", "1 of 2"))
     );
 }
 
@@ -1685,10 +2160,8 @@ fn named_lines_are_capped() {
     let lines = [at(PROGRAM, 0).expect("a position"); 5];
     let list = |count: usize| {
         ReportFixture::new(ResultRecords::default()).with_input(|input| {
-            let mut out = Vec::new();
             let mut positions = Positions::new(input, PathStyle::Posix);
-            write_other_slow_lines(&mut out, &lines[..count], &mut positions);
-            BString::from(out)
+            BString::from(list_lines(b"Slows down ", &lines[..count], &mut positions))
         })
     };
     let three = "Slows down src/a.ts:1:1, src/a.ts:1:1, src/a.ts:1:1";
@@ -1708,14 +2181,23 @@ fn fix_that_may_lead_nowhere_is_no_warning() {
         collect_with(&[record], &[origin_at(reason, place)])[0].advice
     };
     let here = location(PROGRAM, LINE_1_COLUMN_5);
-    for reason in [CallResult, OutsideCaller, PropertyRead] {
+    for reason in [BuiltinResult, CallResult, OutsideCaller, PropertyRead] {
         assert_eq!(
             [advice(reason, here, 0), advice(reason, here, 1)],
             [Advice::Fix, Advice::FixIfCalledOften],
             "{reason:?}"
         );
     }
-    assert_eq!(advice(BuiltinResult, here, 1), Advice::Fix);
+    let shared = AccessRecord {
+        has_other_origins: 1,
+        ..in_loop(with_origin(OPERATOR(LINE_2_COLUMN_14), 0))
+    };
+    let after = |builtin| collect_with(&[shared], &[result_of(builtin, here)])[0].advice;
+    assert_eq!(after(BuiltinId::JSONParse), Advice::Fix);
+    assert_eq!(
+        after(BuiltinId::ArrayPrototypeSlice),
+        Advice::FixIfCalledOften
+    );
     assert_eq!(advice(ManyShapes, here, 1), Advice::Fix);
     assert_eq!(advice(ManyShapes, NO_LOCATION, 1), Advice::FixIfCalledOften);
 }
@@ -1930,7 +2412,7 @@ fn what_needs_no_fix_is_only_counted() {
     assert_eq!(
         closing_of(&alone),
         format!(
-            "{hidden}\nNothing to fix. The slower code runs once, costs little or belongs to Bun."
+            "{hidden}\nNothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."
         )
     );
     let records = [once, warned_of(PROGRAM, LINE_2_COLUMN_14)];
@@ -2000,9 +2482,9 @@ fn json_has_numbers_then_every_member_of_a_cause() {
         json[0],
         concat!(
             r#"{"accesses":{"byName":10,"tested":1,"free":5,"#,
-            r#""testedSlotOnly":1,"provenWithoutAnyTest":5},"#,
+            r#""testedSlotOnly":1,"provenWithoutAnyTest":5,"needNoFix":2},"#,
             r#""dependencyAccesses":{"byName":4,"tested":0,"free":0,"#,
-            r#""testedSlotOnly":0,"provenWithoutAnyTest":0},"#,
+            r#""testedSlotOnly":0,"provenWithoutAnyTest":0,"needNoFix":0},"#,
             r#""calls":{"unknown":1,"guarded":0,"proven":2},"causes":1}"#,
         )
     );
@@ -2012,8 +2494,13 @@ fn json_has_numbers_then_every_member_of_a_cause() {
         r#""rank":1,"level":"note","runs":"in-loop""#,
         r#""reason":"unknown-callee","file":"src/a.ts","line":2,"column":14"#,
         r#""inDependency":false,"source":"let second = first.size;""#,
-        &format!(r#""message":"{}","fix":"{}""#, wording.unnamed, wording.fix),
-        r#""url":"https://bun.com/docs/compiler/explain#unknown-callee","why":"","uses":[]"#,
+        &format!(r#""message":"{}""#, wording.unnamed),
+        &format!(
+            r#""fix":"Nothing to fix if the function belongs to Bun or Node.js. {}""#,
+            wording.fix
+        ),
+        r#""url":"https://bun.com/docs/compiler/explain#unknown-callee","why":"""#,
+        r#""uses":[],"similar":[]"#,
         r#""accesses":2,"dependencyAccesses":0,"calls":1,"operators":1,"inLoops":2"#,
         r#""withOtherCauses":0"#,
         r#""function":"double","types":["Item","Order"]"#,

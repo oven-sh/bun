@@ -1,3 +1,4 @@
+use bstr::ByteSlice;
 use bun_core::identifier::is_identifier_part;
 
 use super::ReportInput;
@@ -10,6 +11,12 @@ use crate::ir::ids::{FunctionId, LayoutId, ModuleId};
 pub(super) struct Names<'a> {
     engine: &'a EngineResult,
     texts: &'a SourceTexts,
+}
+
+fn first_word(text: &[u8]) -> &[u8] {
+    let parts = text.char_indices();
+    let parts = parts.take_while(|&(_, _, it)| is_identifier_part(it as i32));
+    &text[..parts.last().map_or(0, |(_, end, _)| end)]
 }
 
 impl<'a> Names<'a> {
@@ -59,12 +66,19 @@ impl<'a> Names<'a> {
         self.texts.is_field_name(name)
     }
 
-    pub(super) fn layout_name(&self, layout: LayoutId) -> &'a [u8] {
+    pub(super) fn range_of_layout_name(&self, layout: LayoutId) -> Option<TextRange> {
         let records = self.engine.layout_names();
-        match records.binary_search_by_key(&layout.to_word(), |record| record.layout) {
-            Ok(index) => self.engine.text(records[index].name),
-            Err(_) => &[],
-        }
+        let index = records.binary_search_by_key(&layout.to_word(), |record| record.layout);
+        Some(records[index.ok()?].name)
+    }
+
+    pub(super) fn layout_name(&self, layout: LayoutId) -> &'a [u8] {
+        let range = self.range_of_layout_name(layout);
+        range.map_or(&[], |range| self.engine.text(range))
+    }
+
+    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &'a Outline)> {
+        self.texts.outlines_of_program()
     }
 
     pub(super) fn text(&self, range: TextRange) -> &'a [u8] {
@@ -102,7 +116,13 @@ impl<'a> Names<'a> {
         let text = self.texts.get(position.module).and_then(|it| it.text());
         let rest = text.and_then(|text| text.get(position.offset as usize..));
         let behind = rest.and_then(|rest| rest.strip_prefix(name));
-        behind.is_some_and(|it| !it.first().is_some_and(|&it| is_identifier_part(it.into())))
+        behind.is_some_and(|it| first_word(it).is_empty())
+    }
+
+    pub(super) fn word_at(&self, position: Position) -> &'a [u8] {
+        let text = self.texts.get(position.module).and_then(|it| it.text());
+        let rest = text.and_then(|text| text.get(position.offset as usize..));
+        first_word(rest.unwrap_or_default())
     }
 
     /// The name of the member that an access reports at `position`, and whether it's called.

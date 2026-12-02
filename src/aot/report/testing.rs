@@ -2,17 +2,20 @@ use std::borrow::Cow;
 
 use bun_options_types::aot_options::AotOptions;
 use bun_sema::atom::Interner;
+use bun_sema::bind::{BindOptions, RuntimeBindOptions, bind};
 use bun_sema::hir::FnId;
+use bun_sema::program::FileId;
 use bun_sema::session::Session;
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 use bun_trim::{UsedFeatures, UsedLocales};
 
-use super::{ModuleOrigin, ModuleSource, Outline, ReportInput, SourceTexts};
+use super::{Links, ModuleOrigin, ModuleSource, Outline, ReportInput, SourceTexts};
 use crate::engine::testing::ResultRecords;
 use crate::engine::{
     FunctionNameRecord, LayoutNameRecord, Position, SourceLocation, TextRange, Witness,
 };
 use crate::ir::ids::{ABSENT_WORD, FunctionId, ModuleId};
+use crate::ir::parallel::run_serially;
 use crate::statistics::Statistics;
 
 pub(super) const PROGRAM: u32 = 0;
@@ -82,13 +85,36 @@ fn texts() -> SourceTexts {
     for (name, module) in classes {
         texts.add_layout(name, module, [&b"size"[..]].into_iter());
     }
-    let outlines = [PROGRAM_TEXT, DEPENDENCY_TEXT].map(|text| Some(outline_of(text, &[])));
-    texts.set_outlines(outlines.into());
+    let outlines = unlinked_outlines_of(&[PROGRAM_TEXT, DEPENDENCY_TEXT], &[]);
+    texts.set_outlines(outlines, &run_serially);
     texts
 }
 
+/// A place has a `$` at the start of its name, or a `^` in front of it, which isn't part of the text.
+pub(super) fn text_and_places(marked: &str) -> (String, Vec<u32>) {
+    let (mut text, mut places) = (String::new(), Vec::new());
+    for character in marked.chars() {
+        if matches!(character, '$' | '^') {
+            places.push(text.len() as u32);
+        }
+        if character != '^' {
+            text.push(character);
+        }
+    }
+    (text, places)
+}
+
 pub(super) fn outline_of(text: impl AsRef<[u8]>, inner_modules: &[FnId]) -> Outline {
-    let text = text.as_ref();
+    let mut outlines = unlinked_outlines_of(&[text.as_ref()], inner_modules);
+    Outline::link(&mut outlines, &run_serially);
+    outlines.remove(0).expect("an outline")
+}
+
+/// The first text is the program's, and the others are in packages.
+pub(super) fn unlinked_outlines_of(
+    texts: &[&[u8]],
+    inner_modules: &[FnId],
+) -> Vec<Option<Outline>> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let options = CompileParseOptions {
@@ -100,9 +126,33 @@ pub(super) fn outline_of(text: impl AsRef<[u8]>, inner_modules: &[FnId]) -> Outl
         ignores_pure_comments: false,
         accepts_legacy_octal: false,
     };
-    let mut hir = parse_for_compile(session.arena(), &options, text, &atoms);
-    hir.text = Cow::Owned(text.into());
-    Outline::of(&hir, inner_modules)
+    let outline_of = |(file, &text): (u32, &&[u8])| {
+        let mut hir = parse_for_compile(session.arena(), &options, text, &atoms);
+        hir.text = Cow::Owned(text.into());
+        let runtime = RuntimeBindOptions {
+            jsx_factory_root: None,
+            jsx_fragment_root: None,
+            jsx_paths: [None; 2],
+            emits_decorator_metadata: false,
+            hoists_top_level_variables: false,
+            object_prototype_takes_names: false,
+        };
+        let options = BindOptions {
+            runtime: Some(runtime),
+            ..BindOptions::default()
+        };
+        let bound = bind(&hir, options, &atoms, session.arena());
+        let links = Links {
+            file: FileId(file),
+            is_in_program: file == 0,
+            inner_modules,
+            export_behind_import: &|_| None,
+            export_behind_member: &|_| None,
+            exports_read_from_object: &[],
+        };
+        Some(Outline::of(&hir, &bound, &links))
+    };
+    (0..).zip(texts).map(outline_of).collect()
 }
 
 fn append_name(text: &mut Vec<u8>, name: &[u8]) -> TextRange {

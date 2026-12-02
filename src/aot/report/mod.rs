@@ -3,6 +3,7 @@ pub mod build_rows;
 pub mod obfuscation_map;
 
 mod allocations;
+mod blocks;
 mod causes;
 mod code_forms;
 mod entry;
@@ -38,7 +39,7 @@ pub use self::levels::{
 pub use self::message::{
     ReportMessage, is_json_report, is_message_report, write_lines, write_messages,
 };
-pub use self::outline::Outline;
+pub use self::outline::{Links, Outline};
 pub use self::source_texts::{
     FunctionSources, ModuleLocator, ModuleOrigin, ModuleSource, SourceTexts,
 };

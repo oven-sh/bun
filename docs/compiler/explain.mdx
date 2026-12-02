@@ -48,7 +48,7 @@ slow: This read needs an extra check on every iteration of a loop
 docs: https://bun.com/docs/compiler/explain#builtin-result
 
 
-50% of property accesses in your code run at full speed (1 of 2).
+50% of property accesses in your code run at full speed (1 of 2), not counting those that need no fix.
 1 warning: it slows down a loop. Fix it, then run this again.
 ```
 
@@ -78,13 +78,17 @@ Warnings come first, starting with the one whose fix speeds up the most operatio
 
 The report shows up to 20 entries, and up to 5 that only the author of a package can change. It leaves out code that needs no fix:
 
-- Code at the top level of a file, outside of loops. It runs once.
-- Calls that the compiler can't follow, like `request.json()`, and objects of Bun's own classes.
+- Code that runs once: the top level of a file outside of loops, and functions that only such code calls, once.
+- Code that reads each value from outside once. A copy would have to read it too.
+- Code that only runs together with an `await`, `console.log()` or file access, which takes much longer.
+- Calls into Bun or Node.js, like `request.json()`, and objects of Bun's own classes.
 - Checks that cost little where they are.
 
 A line of your code gets one entry, because one change tends to fix all of it. Only a warning about something else, or a bug in Bun, gets an entry of its own.
 
 A `Not shown:` line counts every entry that the report leaves out.
+
+Several lines can have the same effect, such as two calls that get objects of the same class. The entry points at one of them and lists the others after `It may take the same fix at`.
 
 ## JSON
 
@@ -97,16 +101,17 @@ A `Not shown:` line counts every entry that the report leaves out.
 | `file`, `line`, `column` | The place to change                                                 |
 | `message`, `fix`, `url`  | The first line of the entry, and its `fix:` and `docs:` lines       |
 | `uses`                   | The places that run slower, if the entry is at another place        |
+| `similar`                | Other places that may need the same fix                             |
 | `reason`, `why`          | What the compiler doesn't know, and how that came about             |
 | `withOtherCauses`        | How many operations need another fix as well                        |
 
 ## What is counted
 
-The report ends with the share of your property accesses that run at full speed. Code in `node_modules` gets a line of its own. The packages of your workspace count as your code.
+The report ends with the share of your property accesses that run at full speed. Slower accesses that [need no fix](#what-comes-first-and-whats-left-out) aren't part of it, so it's 100% when nothing is left to do. Code in `node_modules` gets a line of its own. The packages of your workspace count as your code.
 
 ```txt
-3.1% of property accesses in packages run at full speed (210 of 6,774).
-92.4% of property accesses in your code run at full speed (1,204 of 1,303).
+3.1% of property accesses in packages run at full speed (210 of 6,774), not counting those that need no fix.
+92.4% of property accesses in your code run at full speed (1,204 of 1,303), not counting those that need no fix.
 ```
 
 | In the text            | In JSON  | The compiled code                                               |
@@ -121,7 +126,7 @@ Only the code that usually runs counts. When the lookup is the failing side of a
 
 A property access is a read, a write, an `in` test or a `delete`. Reads and writes of array elements count too, `Map` operations don't. Bun counts after optimization, so the total moves when you change code nearby.
 
-Don't aim for 100%. Each access counts once, however often it runs. Properties of objects that Bun gives you, such as `req.params.id` or `process.env.PORT`, are always lookups, so a small server has a low percentage. Aim for no warnings.
+Aim for no warnings, not for 100%. Each access counts once, however often it runs, and the accesses of notes count too. The first line of `--explain=json` has the totals with nothing left out, and `needNoFix` says how many the percentage leaves out.
 
 ## Other reports
 
@@ -166,7 +171,7 @@ const rows = parsed.map(row => ({ size: Number(row.size) })); // [!code --]
 const rows = [...parsed].map(row => ({ size: Number(row.size) })); // [!code ++]
 ```
 
-The copy has to read each value once, so a note remains for that line. If your code reads each value only once anyway, a copy gains nothing.
+The copy has to read each value once. If your code reads each value only once anyway, a copy gains nothing, and the report leaves the entry out. A copy also gets out of date, so don't copy an object whose fields change while your loop runs, like a child process.
 
 If the slow line is an operator such as `+` or `<`, convert the value instead.
 
@@ -177,7 +182,7 @@ total += Number(stats.size); // [!code ++]
 
 ### call-result
 
-The compiler can't see the function, so it doesn't know what comes back. That's the case for rows from a database, and for code that loads at run time. The fix is the same as for [`builtin-result`](#builtin-result).
+The compiler doesn't know what comes back from the function. It can't see the code behind rows from a database, or code that loads at run time. A function of your own gets this entry if it passes on a value of unknown type. The fix is the same as for [`builtin-result`](#builtin-result).
 
 ### data-file
 
@@ -220,7 +225,7 @@ The compiler doesn't know the shape of the object, and can't point to the line w
 
 ### unknown-callee
 
-The compiler can't tell which function a call reaches, so the call is indirect. There's nothing to fix if the function belongs to Bun or Node.js. Otherwise import it with a static `import`. Only `--explain=json` lists these.
+The compiler can't tell which function a call reaches, so the call is indirect. There's nothing to fix if the function belongs to Bun or Node.js, so only `--explain=json` lists those calls. A call in a loop that may reach one of your own functions gets a note. Call the function by its name, with a static `import` if it's in another file.
 
 ### dynamic-import
 
@@ -253,7 +258,7 @@ handler({ ...account }); // [!code --]
 handler({ balance: account.balance }); // [!code ++]
 ```
 
-If the entry points at the class, look for the calls that get one of its objects. `console.log()` can be one of them.
+`console.log()`, `structuredClone()`, `throw` and a store into an object from outside pass an object on too. If the report can't find the line that does it, the entry is a note. Look for the calls that get one of these objects.
 
 A cast of parsed data to one of your types has the same effect. Take the data as `unknown` or `any`, and copy it.
 
@@ -331,6 +336,8 @@ delete session.token; // [!code --]
 session.token = undefined; // [!code ++]
 ```
 
+A getter or a setter in an object literal has the same effect. Use a class, where they run at full speed, or a plain property.
+
 If a package changes your object, pass it only the values that it needs, as for [`exposed-object`](#exposed-object).
 
 ### missing-field
@@ -359,13 +366,24 @@ The same goes for `handlers[name]()`, `cache[key] = object` and `delete cache[ke
 
 ### inheritance
 
-The class extends a built-in class like `Array`, `Error` or `EventEmitter`, so its fields have no fixed place. Hold the built-in object in a field instead. For an error class, leave it.
+The class extends a built-in class like `Array`, `Error` or `EventEmitter`, or a class that the compiler can't see, so its fields have no fixed place. Hold an object of that class in a field instead. For an error class, leave it.
 
 ```ts
 class Stack extends Array<number> {} // [!code --]
 class Stack {
   items: number[] = [];
 } // [!code ++]
+```
+
+### decorator
+
+A decorator gets the class or one of its members, and can replace it. The compiler can't rely on the fields and methods that you wrote. Move what your loops use to a class without decorators. Where you need a decorated object, copy the values into it.
+
+```ts
+@entity // [!code --]
+class Point {
+  x = 0;
+}
 ```
 
 ### checked-element

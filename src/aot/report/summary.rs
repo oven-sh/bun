@@ -9,6 +9,7 @@ use super::json::JsonWriter;
 use super::levels::{
     ASCENDING_LEVELS, AccessColumn, CostCounts, LevelCounts, ProgramTotals, SiteTotals,
 };
+use super::model::OriginCounts;
 use super::positions::{PathStyle, Positions, write_shown_position};
 use super::runtime_use::record_at;
 use super::wording::{column_key, level_label, unseen_code_sentence};
@@ -38,7 +39,12 @@ pub(super) fn write_level_counts(json: &mut JsonWriter, key: &str, counts: &Leve
     json.end_object();
 }
 
-pub(super) fn write_access_counts(json: &mut JsonWriter, key: &str, totals: &SiteTotals) {
+pub(super) fn write_access_counts(
+    json: &mut JsonWriter,
+    key: &str,
+    totals: &SiteTotals,
+    without_fix: u64,
+) {
     let costs = &totals.access_costs;
     json.begin_object(key);
     for column in AccessColumn::ALL.into_iter().rev() {
@@ -46,18 +52,23 @@ pub(super) fn write_access_counts(json: &mut JsonWriter, key: &str, totals: &Sit
     }
     json.number("testedSlotOnly", costs.get(AccessCost::TestsSlot));
     json.number("provenWithoutAnyTest", totals.accesses.typed());
+    json.number("needNoFix", without_fix);
     json.end_object();
 }
 
-fn write_speed_line(out: &mut Vec<u8>, whose: &[u8], costs: &CostCounts) {
-    let tenths = format::percent_tenths(costs.free(), costs.total());
-    format::write_percent(out, tenths);
+fn write_speed_line(out: &mut Vec<u8>, whose: &[u8], accesses: &CostCounts, without_fix: u64) {
+    let fast = accesses.free();
+    let counted = fast + accesses.not_free().saturating_sub(without_fix);
+    if counted == 0 {
+        return;
+    }
+    format::write_percent(out, format::percent_tenths(fast, counted));
     format::write_parts(out, &[b" of property accesses in ", whose]);
     out.extend_from_slice(b" run at full speed (");
-    format::write_count(out, costs.free());
+    format::write_count(out, fast);
     out.extend_from_slice(b" of ");
-    format::write_count(out, costs.total());
-    out.extend_from_slice(b").\n");
+    format::write_count(out, counted);
+    out.extend_from_slice(b"), not counting those that need no fix.\n");
 }
 
 /// `--aot-harden` is a public flag, so the words that it stands for are not listed.
@@ -85,15 +96,15 @@ pub fn write_developer_options(options: &AotOptions, out: &mut Vec<u8>) {
     write_developer_words(options, out);
 }
 
-pub(super) fn write_speed_lines(totals: &ProgramTotals, out: &mut Vec<u8>) {
-    let program = &totals.program.access_costs;
-    let dependencies = &totals.dependencies.access_costs;
-    if dependencies.total() > 0 {
-        write_speed_line(out, b"packages", dependencies);
-    }
-    if program.total() > 0 {
-        write_speed_line(out, b"your code", program);
-    }
+pub(super) fn write_speed_lines(
+    totals: &ProgramTotals,
+    without_fix: OriginCounts,
+    out: &mut Vec<u8>,
+) {
+    let accesses = &totals.dependencies.access_costs;
+    write_speed_line(out, b"packages", accesses, without_fix.dependencies);
+    let accesses = &totals.program.access_costs;
+    write_speed_line(out, b"your code", accesses, without_fix.program);
 }
 
 fn write_slow_code_in_packages(input: &ReportInput<'_>, has_colors: bool, out: &mut Vec<u8>) {

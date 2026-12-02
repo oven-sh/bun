@@ -25,6 +25,8 @@ interface AccessCounts {
   free: number;
   tested: number;
   byName: number;
+  /** How many of the last two the line leaves out. */
+  needNoFix: number;
 }
 
 /** The first line of `--explain=json`. */
@@ -120,7 +122,6 @@ ${ends}`,
   "parsed data checked and built anew: only its own properties are looked up": {
     hasTyped: true,
     hasUntyped: true,
-    firstEntry: "note",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock, type Item } from "./stock";
@@ -154,7 +155,6 @@ console.log(code);
   },
   "objects of types that are imported from bun": {
     hasUntyped: true,
-    firstEntry: "note",
     files: {
       "main.ts": `import type { BunRequest } from "bun";
 export function session(request: BunRequest): string | null {
@@ -224,10 +224,10 @@ const countAccesses = ({ free, tested, byName }: AccessCounts) => free + tested 
 const count = (number: number) => number.toLocaleString("en-US");
 
 function summaryOf({ accesses }: ExplainNumbers) {
-  const [typed, total] = [accesses.free, countAccesses(accesses)];
+  const [typed, total] = [accesses.free, countAccesses(accesses) - accesses.needNoFix];
   if (total === 0) return [];
   const tenths = Math.max(Math.floor((typed * 1000) / total), typed > 0 ? 1 : 0);
-  const shown = `(${count(typed)} of ${count(total)})`;
+  const shown = `(${count(typed)} of ${count(total)}), not counting those that need no fix`;
   return [`${tenths / 10}% of property accesses in your code run at full speed ${shown}.`];
 }
 

@@ -3,6 +3,7 @@ use super::runtime_reach::{
     Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode,
     find_reached_runtime_code, find_uses_of_kept_code,
 };
+use super::summary::find_origin_and_package;
 use super::{BoundBuild, Build, LoadedBuild, LoadedProject};
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
@@ -22,8 +23,10 @@ use crate::lower::{
     FileInputs, KnownHelpersLowered, LibraryFunctions, LoweredFile, LoweringInputs,
     LoweringOptions, NamesCreatedOnExports, SaidTypes, lower_file, lower_file_that_throws,
 };
-use crate::modules::{Library, LinkedProject, ModuleGraph, ModuleKind};
-use crate::report::{self, Outline};
+use crate::modules::{
+    ExportBinding, ImportBinding, Library, LinkedProject, ModuleGraph, ModuleKind, ModuleRef,
+};
+use crate::report::{self, Links, ModuleOrigin, Outline};
 use crate::statistics::{Stage, StatisticId, instructions_of_all_threads, logs_stages};
 use bun_ast::runtime::ReactCompilerMode;
 use bun_core::current_work;
@@ -38,14 +41,18 @@ use bun_sema::hir_from_data::DataValue;
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::messages;
 use bun_sema::program::{FileId, FileRole, Files};
+use bun_sema::util::SharedSort;
 use bun_sema_driver::{
     self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
     RoleDecision, TextLocator, decide_roles, keep_verified_roles, run_on_one_thread_while,
+    run_on_threads_while,
 };
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::num::NonZeroUsize;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Above this, the checker's types are freed once, halfway through the files. Nine in ten of them are read by no later file.
@@ -64,7 +71,6 @@ pub(crate) struct LoweredUnit {
     pub known_helpers: KnownHelpersLowered,
     pub function_sources_reparsed: u64,
     pub written_function_names: Vec<u8>,
-    pub outline: Option<Outline>,
     pub thrown_at_load: Option<Vec<u8>>,
 }
 
@@ -118,7 +124,12 @@ struct ProjectToLower<'a, 'b, 's> {
     threads: NonZeroUsize,
     counts_instructions: bool,
     instructions_of_lowering: AtomicU64,
-    makes_outlines: bool,
+    outlines: Option<&'a OutlinesOfFiles<'a>>,
+}
+
+struct OutlinesOfFiles<'a> {
+    packages: InstalledPackages<'a>,
+    by_file: FxHashMap<FileId, OnceLock<Option<Outline>>>,
 }
 
 impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
@@ -143,7 +154,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             threads,
             counts_instructions,
             instructions_of_lowering: AtomicU64::new(0),
-            makes_outlines: false,
+            outlines: None,
         }
     }
 
@@ -203,25 +214,69 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             ranges.lock().extend(unchecked);
         }
         let path = self.loaded.loaded.files().module(file).file_name();
-        current_work::working_on(current_work::Step::Lower, path, || {
-            let mut lowered = self.lower_or_refuse(checker, file, parts)?;
-            if self.makes_outlines
-                && let Some(lowered) = &mut lowered
-            {
-                lowered.outline = Some(self.outline_of(file));
-            }
-            Some(lowered)
-        })
+        let lowered = current_work::working_on(current_work::Step::Lower, path, || {
+            self.lower_or_refuse(checker, file, parts)
+        });
+        self.make_outline_unless_made(file);
+        lowered
     }
 
-    fn outline_of(&self, file: FileId) -> Outline {
-        match self.loaded.sources.is_data(file) {
-            true => Outline::of_data(),
-            false => {
-                let hir = self.loaded.loaded.files().hir(file);
-                Outline::of(hir, self.keys.graph.inner_modules(file))
-            }
+    /// The trees of a file can go once its visit has ended, so the visit waits for the thread that is making the outline.
+    fn make_outline_unless_made(&self, file: FileId) {
+        let Some(OutlinesOfFiles { packages, by_file }) = self.outlines else {
+            return;
+        };
+        by_file[&file].get_or_init(|| {
+            let files = self.loaded.loaded.files();
+            let path = files.module(file).file_name();
+            current_work::working_on(current_work::Step::Lower, path, || {
+                (self.loaded.sources.is_data(file) || is_well_formed(files, file))
+                    .then(|| self.outline_of(file, packages))
+            })
+        });
+    }
+
+    /// Such a file keeps one thread busy while the others have nothing to do.
+    fn large_files_to_outline(&self) -> Vec<FileId> {
+        const BYTES_OF_LARGE_FILE: usize = 256 << 10;
+        let files = self.loaded.loaded.files();
+        let to_outline = self.outlines.map(|_| &self.decided.files_to_lower);
+        let mut large: Vec<FileId> = (to_outline.into_iter().flatten().copied())
+            .filter(|&file| files.hir(file).text.len() >= BYTES_OF_LARGE_FILE)
+            .collect();
+        large.shared_sort_unstable_by_key(|&file| Reverse(files.hir(file).text.len()));
+        large
+    }
+
+    fn outline_of(&self, file: FileId, packages: &InstalledPackages<'_>) -> Outline {
+        if self.loaded.sources.is_data(file) {
+            return Outline::of_data();
         }
+        let project = self.keys.project;
+        let program_file = ProgramFile { project, file };
+        let (origin, _) = find_origin_and_package(self.loaded.view(), packages, program_file);
+        let (files, graph) = (self.loaded.loaded.files(), self.keys.graph);
+        let variable = |binding| match binding {
+            ImportBinding::Variable(variable) => Some(variable),
+            _ => None,
+        };
+        let is_every_export_read = graph.is_every_export_asked_for(ModuleRef::File(file));
+        let exports = graph.exports(file).iter();
+        let read_from_object = exports.filter_map(|export| match export.binding {
+            ExportBinding::Variable(variable) => {
+                (is_every_export_read || export.is_read_from_object).then_some(variable)
+            }
+            _ => None,
+        });
+        let links = Links {
+            file,
+            is_in_program: origin == ModuleOrigin::Program,
+            inner_modules: graph.inner_modules(file),
+            export_behind_import: &|symbol| variable(graph.import_binding(file, symbol)),
+            export_behind_member: &|member| variable(graph.member_binding(file, member)?),
+            exports_read_from_object: &read_from_object.collect::<Vec<_>>(),
+        };
+        Outline::of(files.hir(file), files.bound(file), &links)
     }
 
     fn lower_or_refuse(
@@ -450,7 +505,20 @@ impl Build<'_> {
             application: bound.projects.application.left_out.functions.clone(),
             runtime: reached.left_out_functions.clone(),
         };
-        let checked = self.lower_projects(loaded, bound, &decided, left_out);
+        let outlines = self.explains_causes().then(|| {
+            let host = loaded.project(ProjectId::Application).host;
+            let files = decided.application.files_to_lower.iter();
+            OutlinesOfFiles {
+                packages: InstalledPackages::new(host, &self.options.load.project_root),
+                by_file: files.map(|&file| (file, OnceLock::new())).collect(),
+            }
+        });
+        let checked = self.lower_projects(loaded, bound, &decided, left_out, outlines.as_ref());
+        for (file, outline) in outlines.into_iter().flat_map(|it| it.by_file) {
+            let project = ProjectId::Application;
+            let outline = outline.into_inner().flatten();
+            (self.outlines).extend(outline.map(|it| (ProgramFile { project, file }, it)));
+        }
         LoweredApplication { decided, checked }
     }
 
@@ -513,6 +581,7 @@ impl Build<'_> {
         bound: &BoundBuild,
         decided: &PerProject<DecidedProject>,
         left_out: PerProject<FxHashSet<FunctionRef>>,
+        outlines: Option<&OutlinesOfFiles<'_>>,
     ) -> PerProject<CheckedProgram<Option<LoweredUnit>>> {
         let library = loaded.project(ProjectId::Runtime).loaded.files();
         library.let_no_more_trees_go();
@@ -532,7 +601,7 @@ impl Build<'_> {
             left_out.application,
             |inputs| {
                 let of_application = ProjectToLower {
-                    makes_outlines: self.explains_causes(),
+                    outlines,
                     ..ProjectToLower::new(
                         loaded,
                         bound,
@@ -564,11 +633,22 @@ impl Build<'_> {
                                 let application = of_application.lower();
                                 (of_runtime.lower(), application)
                             }
-                            false => run_on_one_thread_while(
-                                self.caches,
-                                || of_runtime.lower(),
-                                || of_application.lower(),
-                            ),
+                            false => {
+                                let large_files = of_application.large_files_to_outline();
+                                run_on_threads_while(
+                                    self.caches,
+                                    self.threads.get().div_ceil(4),
+                                    large_files.len(),
+                                    &|it| of_application.make_outline_unless_made(large_files[it]),
+                                    || {
+                                        run_on_one_thread_while(
+                                            self.caches,
+                                            || of_runtime.lower(),
+                                            || of_application.lower(),
+                                        )
+                                    },
+                                )
+                            }
                         };
                         if counts_instructions && instructions_of_all_threads().is_some() {
                             bun_core::print_errorln!(
@@ -704,9 +784,6 @@ impl Build<'_> {
             );
             self.written_function_names
                 .extend_from_slice(&lowered.written_function_names);
-            if let Some(outline) = lowered.outline {
-                self.outlines.insert(ProgramFile { project, file }, outline);
-            }
             lowered_units.push(lowered.unit);
         }
         extend_from_boxes(units, lowered_units, &in_parallel);
@@ -1397,7 +1474,6 @@ fn finish_lowered_file(
         known_helpers,
         function_sources_reparsed,
         written_function_names,
-        outline: None,
         thrown_at_load: None,
     }
 }

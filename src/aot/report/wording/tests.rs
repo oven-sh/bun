@@ -48,6 +48,7 @@ fn topics() -> Vec<Topic> {
         Topic::DynamicImport,
         Topic::DataFile,
         Topic::CommonJsExports,
+        Topic::Decorator,
     ];
     topics.chain(others).collect()
 }

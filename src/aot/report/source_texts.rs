@@ -9,6 +9,7 @@ use crate::diagnostics::{SourcePosition, new_driver_diagnostic};
 use crate::engine::Position;
 use crate::ir::StringTable;
 use crate::ir::ids::{FunctionId, Id, LayoutId, ModuleId};
+use crate::ir::parallel::InParallel;
 use crate::load::read_file_bytes;
 use std::cell::UnsafeCell;
 use std::ops::Range;
@@ -258,12 +259,23 @@ impl SourceTexts {
     }
 
     /// One for each module.
-    pub fn set_outlines(&mut self, outlines: Vec<Option<Outline>>) {
+    pub fn set_outlines(
+        &mut self,
+        mut outlines: Vec<Option<Outline>>,
+        in_parallel: InParallel<'_>,
+    ) {
+        Outline::link(&mut outlines, in_parallel);
         self.outlines = outlines;
     }
 
     pub(super) fn outline(&self, module: ModuleId) -> Option<&Outline> {
         self.outlines.get(module.index())?.as_ref()
+    }
+
+    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
+        let outlines = self.outlines.iter().enumerate();
+        let outlines = outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)));
+        outlines.filter(|it| self.origin(it.0) == ModuleOrigin::Program)
     }
 
     /// The layouts come in the order of their ids.

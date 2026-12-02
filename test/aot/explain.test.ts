@@ -17,6 +17,7 @@ interface AccessCounts {
   free: number;
   testedSlotOnly: number;
   provenWithoutAnyTest: number;
+  needNoFix: number;
 }
 
 interface Numbers {
@@ -48,6 +49,7 @@ interface Cause extends Place, Wording {
   why: string;
   /** Where the operations are, if the entry is at another place. */
   uses: string[];
+  similar: string[];
   accesses: number;
   dependencyAccesses: number;
   calls: number;
@@ -71,8 +73,8 @@ const buildTimeout = 300_000;
 const heading = "These lines make your compiled program slower, worst first. It works the same either way.";
 const textAndJSON = ["--explain", "--explain=json"];
 const membersOfCause =
-  "rank level runs reason file line column inDependency source message fix url why uses accesses dependencyAccesses " +
-  "calls operators inLoops withOtherCauses function types";
+  "rank level runs reason file line column inDependency source message fix url why uses similar accesses " +
+  "dependencyAccesses calls operators inLoops withOtherCauses function types";
 
 const pagePath = join(import.meta.dir, "..", "..", "docs", "compiler", "explain.mdx");
 const page = readFileSync(pagePath, "utf8").replaceAll("\r\n", "\n");
@@ -191,6 +193,8 @@ interface Origin {
   line: number;
   /** A use that the compiler learns to make free may go. */
   uses: number[];
+  /** The other lines that may need the fix. */
+  similar?: number[];
   level: Cause["level"];
   /** The section of the docs that the entry links to, if it isn't `why`. */
   section?: string;
@@ -376,11 +380,11 @@ console.log(total, errors);
     level: "warn",
     fix: [["items.push(error)", "errors.push(error)"]],
   },
-  "one loop fills a list with parsed objects, and another reads it": {
+  "one loop fills a list with parsed objects, and another reads it many times": {
     source: `${itemClass}const items: Item[] = [new Item(1)];
 for (const row of JSON.parse(String(process.argv))) items.push(row);
 let total = 0;
-for (const item of items) total += item.price;
+for (let round = 0; round < 100; round++) for (const item of items) total += item.price;
 console.log(total);
 `,
     why: "builtin-result",
@@ -543,7 +547,7 @@ console.log(total);
     why: "builtin-result",
     line: 1,
     uses: [3],
-    level: "note",
+    level: "warn",
     fix: [["JSON.parse(String(process.argv))", "[...JSON.parse(String(process.argv))].map(Number)"]],
   },
   "what pop() returns is checked": {
@@ -623,7 +627,7 @@ console.log(total);
     why: "property-read",
     line: 2,
     uses: [2],
-    level: "note",
+    level: "warn",
     fix: [
       ["let total = 0;", "const step = Number(process.env.STEP);\nlet total = 0;"],
       ["total += Number(process.env.STEP)", "total += step"],
@@ -638,13 +642,181 @@ console.log(total);
     why: "builtin-result",
     line: 1,
     uses: [3],
-    level: "note",
+    level: "warn",
     fix: [
       [
         `JSON.parse(process.argv[2] ?? "[]")`,
         `[...JSON.parse(process.argv[2] ?? "[]")].map(row => ({ size: Number(row.size) }))`,
       ],
     ],
+  },
+  "the map() that copies is that of the parsed list": {
+    source: `const rows = JSON.parse(String(process.argv)).map((row: any) => ({ size: Number(row.size) }));
+let total = 0;
+for (let round = 0; round < 100; round++) for (const row of rows) total += row.size;
+console.log(total);
+`,
+    why: "builtin-result",
+    line: 1,
+    uses: [1, 3],
+    level: "warn",
+    fix: [["JSON.parse(String(process.argv))", "[...JSON.parse(String(process.argv))]"]],
+  },
+  "parsed data is cast to a class": {
+    source: `${itemClass}const items: Item[] = [];
+for (let i = 0; i < 100; i++) items.push(new Item(i));
+const saved = JSON.parse(String(process.argv)) as Item;
+let total = saved.price;
+for (const item of items) total += item.price;
+console.log(total);
+`,
+    why: "exposed-object",
+    line: 6,
+    uses: [2, 8],
+    level: "warn",
+    fix: [
+      [" as Item", ""],
+      ["total = saved.price", "total = Number(saved.price)"],
+    ],
+  },
+  "an object is printed": {
+    source: `${words}class Parser {
+  stack: number[] = [];
+}
+const parser = new Parser();
+for (const word of words) parser.stack.push(word.length);
+console.log(parser);
+`,
+    why: "exposed-object",
+    line: 7,
+    uses: [3, 6],
+    level: "warn",
+    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+  },
+  "an object is printed by a function of the program": {
+    source: `${words}class Parser {
+  stack: number[] = [];
+}
+function log(label: string, value: unknown) {
+  console.log(label, value);
+}
+const parser = new Parser();
+for (const word of words) parser.stack.push(word.length);
+log("words", words.length);
+log("parser", parser);
+`,
+    why: "exposed-object",
+    line: 11,
+    uses: [3, 9],
+    level: "warn",
+    fix: [[`log("parser", parser)`, `log("parser", parser.stack.length)`]],
+  },
+  "an object literal with a method is printed": {
+    source: `${words}const parser = {
+  stack: [] as number[],
+  read(texts: string[]) {
+    for (const text of texts) this.stack.push(text.length);
+  },
+};
+parser.read(words);
+console.log(parser);
+`,
+    why: "exposed-object",
+    line: 9,
+    uses: [5],
+    level: "warn",
+    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+  },
+  "two calls get objects of one class": {
+    source: `${itemClass}const items = [new Item(1), new Item(2)];
+const hooks = JSON.parse(String(process.argv));
+hooks.first(items[0]);
+hooks.second(items[1]);
+let total = 0;
+for (let round = 0; round < 100; round++) for (const item of items) total += item.price;
+console.log(total);
+`,
+    why: "exposed-object",
+    line: 6,
+    uses: [2, 9],
+    similar: [7],
+    level: "warn",
+    fix: [
+      ["(items[0])", "({ price: items[0]!.price })"],
+      ["(items[1])", "({ price: items[1]!.price })"],
+    ],
+  },
+  "a class has a decorator": {
+    source: `function entity(value: any, context: ClassDecoratorContext) {
+  return value;
+}
+@entity
+class Point {
+  constructor(public x: number) {}
+}
+const points: Point[] = [];
+for (let i = 0; i < 100; i++) points.push(new Point(i));
+let total = 0;
+for (const point of points) total += point.x;
+console.log(total);
+`,
+    why: "exposed-object",
+    section: "decorator",
+    line: 4,
+    uses: [4, 5, 6, 9, 11],
+    level: "warn",
+    fix: [
+      ["@entity\n", ""],
+      ["const points", "@entity\nclass SavedPoint {\n  id = 0;\n}\nconsole.log(SavedPoint);\nconst points"],
+    ],
+  },
+  "an object literal has a getter": {
+    source: `const sizes = [];
+for (let i = 0; i < 100; i++)
+  sizes.push({
+    width: i,
+    get area() {
+      return this.width * 2;
+    },
+  });
+let total = 0;
+for (const size of sizes) total += size.area;
+console.log(total);
+`,
+    why: "changed-shape",
+    line: 5,
+    uses: [5, 6, 10],
+    level: "warn",
+    fix: [["get area() {\n      return this.width * 2;\n    }", "area: i * 2"]],
+  },
+  "the callback of forEach() is the body of a loop": {
+    source: `const counts: Record<string, number> = {};
+JSON.parse(String(process.argv)).forEach((word: string) => {
+  counts[word] = 1;
+});
+console.log(counts);
+`,
+    why: "computed-name",
+    line: 3,
+    uses: [3],
+    level: "warn",
+    fix: [
+      ["counts: Record<string, number> = {}", "counts = new Map<string, number>()"],
+      ["counts[word] = 1", "counts.set(word, 1)"],
+    ],
+  },
+  "a loop calls a function that it gets as an argument": {
+    source: `function repeat(step: (index: number) => void) {
+  for (let i = 0; i < 100; i++) step(i);
+}
+repeat(JSON.parse(String(process.argv)));
+repeat(JSON.parse(String(process.argv)));
+`,
+    why: "builtin-result",
+    section: "unknown-callee",
+    line: 4,
+    uses: [2],
+    level: "note",
   },
 };
 
@@ -663,6 +835,15 @@ const topLevelCode: Files = {
   "main.mjs": "await null;\n" + readsOfParsedValue,
   "wrapped.cjs": readsOfParsedValue + "console.log(arguments.length);\n",
   "called.mjs": `(async () => {\n${readsOfParsedValue}})();\n`,
+  "function.mjs": `function main() {\n${readsOfParsedValue}}\nmain();\n`,
+  "async.mjs": `async function main() {\n${readsOfParsedValue}}\nmain().catch(() => {});\n`,
+  "method.mjs": `class App {\n  run() {\n${readsOfParsedValue}}\n}\nnew App().run();\n`,
+  "umd.cjs": `(function (root, factory) {
+  typeof module === "object" ? (module.exports = factory()) : (root.library = factory());
+})(this, function () {
+  ${readsOfParsedValue}
+});
+`,
   "static.mjs": `class Settings {\n  static {\n${readsOfParsedValue}}\n}\nconsole.log(Settings);\n`,
   "bundle.cjs": `// @bun @bun-cjs
 (function (exports, require, module, __filename, __dirname) {
@@ -689,6 +870,67 @@ require_inner();
 
 // The reader can do nothing about these, or has done what there is to do.
 const withoutWarning: Record<string, { files: Files; hasNote: boolean }> = {
+  "one pass by index over a list that is parsed with types": {
+    hasNote: false,
+    files: {
+      "main.ts": `const rows: { size: number }[] = JSON.parse(String(process.argv));
+let total = 0;
+for (let i = 0; i < rows.length; i++) total += rows[i]!.size;
+console.log(total);
+`,
+    },
+  },
+  "one pass over a list with many parsed objects among own ones": {
+    hasNote: true,
+    files: {
+      "main.ts": `${itemClass}const items: Item[] = [new Item(1)];
+for (const row of JSON.parse(String(process.argv))) items.push(row);
+let total = 0;
+for (const item of items) total += item.price;
+console.log(total);
+`,
+    },
+  },
+  "a loop that waits for the network": {
+    hasNote: false,
+    files: {
+      "main.ts": `const jobs: { url: string }[] = [{ url: "a" }];
+jobs.push(JSON.parse(String(process.argv)));
+for (const job of jobs) await fetch(job.url);
+`,
+    },
+  },
+  "a loop that prints": {
+    hasNote: false,
+    files: {
+      "main.ts": `const jobs: { url: string }[] = [{ url: "a" }];
+jobs.push(JSON.parse(String(process.argv)));
+for (const job of jobs) console.log(job.url);
+`,
+    },
+  },
+  "a pattern in the head of a for await": {
+    hasNote: false,
+    files: {
+      "main.ts": `async function* rows() {
+  yield JSON.parse(String(process.argv));
+}
+let total = 0;
+for await (const { size, weight } of rows()) total += size * weight;
+console.log(total);
+`,
+    },
+  },
+  "the fields of an object that change while the loop runs": {
+    hasNote: true,
+    files: {
+      "main.ts": `const job = JSON.parse(String(process.argv));
+let total = 0;
+while (!job.isDone) total += Number(job.step());
+console.log(total);
+`,
+    },
+  },
   "the loop that copies what a package with types has parsed": {
     hasNote: true,
     files: {
@@ -705,7 +947,7 @@ console.log(total);
     },
   },
   "the chunks of a stream": {
-    hasNote: true,
+    hasNote: false,
     files: {
       "main.ts": `const reader = (await fetch(process.argv[2]!)).body!.getReader();
 let total = 0;
@@ -733,7 +975,7 @@ for (let i = 0; i < 100; i++) insert.run(i);
     },
   },
   "each way to copy a list that is parsed with types": {
-    hasNote: true,
+    hasNote: false,
     files: {
       "main.ts": `${words}${itemClass}type Row = { price: number };
 const copy = (row: Row) => new Item(Number(row.price));
@@ -757,37 +999,48 @@ console.log(total);
       "main.ts": `import { parseArgs } from "node:util";
 const path = require("node:path");
 ${words}const encoder = new TextEncoder();
+const seen: unknown[] = [];
 for (const word of words) {
-  console.log(encoder.encode(word), path.join(word, word));
-  console.log(new Bun.CryptoHasher("md5").update(word).digest("hex"));
+  seen.push(encoder.encode(word), path.join(word, word));
+  seen.push(new Bun.CryptoHasher("md5").update(word).digest("hex"));
   parseArgs({ args: [word], strict: false });
-  process.stdout.write(word);
+  process.emitWarning(word);
 }
-for await (const chunk of Bun.stdin.stream()) console.log(chunk);
-for (const entry of new Headers({ a: "b" })) console.log(entry);
+for await (const chunk of Bun.stdin.stream()) seen.push(chunk);
+for (const entry of new Headers({ a: "b" })) seen.push(entry);
 const client = JSON.parse(words.join());
-for (const word of words) console.log(client.query\`select \${word}\`);
+for (const word of words) seen.push(client.query\`select \${word}\`);
+console.log(seen);
 `,
     },
   },
   "the properties of built-in classes": {
     hasNote: true,
     files: {
-      "main.ts": `${words}for (const word of words) console.log(new Request(word).url, new TextDecoder().encoding, new Event(word).isTrusted);\n`,
+      "main.ts": `${words}const seen: unknown[] = [];
+for (const word of words) seen.push(new Request(word).url, new TextDecoder().encoding, new Event(word).isTrusted);
+console.log(seen);
+`,
     },
   },
   "one pass over a list in a JSON file": {
-    hasNote: true,
+    hasNote: false,
     files: {
       "prices.json": `{ "rows": [{ "price": 1 }, { "price": 2 }] }`,
-      "main.ts": `import prices from "./prices.json";\nfor (const row of prices.rows) console.log(row.price);\n`,
+      "main.ts": `import prices from "./prices.json";
+let total = 0;
+for (const row of prices.rows) total += row.price;
+console.log(total);
+`,
     },
   },
   "a second pass over what Array.from() returns": {
     hasNote: true,
     files: {
       "main.ts": `${itemClass}const items = Array.from(process.argv, (_, index) => new Item(index));
-for (let round = 0; round < 100; round++) for (const item of items) console.log(item);
+const seen: unknown[] = [];
+for (let round = 0; round < 100; round++) for (const item of items) seen.push(item);
+console.log(seen);
 `,
     },
   },
@@ -849,7 +1102,10 @@ console.log(stack.top);
 }
 const parser = new Parser();
 for (const word of words) parser.stack.push(word.length);
-console.log(parser);
+class Holder {
+  held: unknown = parser;
+}
+console.log(new Holder());
 `,
     },
   },
@@ -873,10 +1129,12 @@ console.log(total);
     files: {
       "main.ts": `${words}const config = JSON.parse(words.join());
 const run = config.run;
+const labels: unknown[] = [];
 for (const word of words) {
-  console.log(config.label);
+  labels.push(config.label);
   run(word);
 }
+console.log(labels);
 `,
     },
   },
@@ -893,7 +1151,9 @@ export function make(name) {
 `,
       "node_modules/reads-config/index.d.ts": `export declare function make(name: string): { size: number };\n`,
       "main.ts": `import { make } from "reads-config";
-${words}for (const word of words) console.log(make(word).size);
+${words}let total = 0;
+for (const word of words) total += Number(make(word).size);
+console.log(total);
 `,
     },
   },
@@ -903,7 +1163,7 @@ ${words}for (const word of words) console.log(make(word).size);
       ...withDependency,
       "node_modules/reads-config/index.js": `export const data = JSON.parse(String(process.argv));
 export let total = 0;
-for (const row of data.rows) total += row.price;
+for (let round = 0; round < 100; round++) for (const row of data.rows) total += row.price;
 `,
       "node_modules/reads-config/index.d.ts": `export declare const data: any;\nexport declare let total: number;\n`,
       "main.ts": `import { data, total } from "reads-config";\nconsole.log(data.name, total);\n`,
@@ -930,10 +1190,12 @@ console.log(total);
   },
   "a CommonJS file whose module object gets away": {
     files: {
-      "limits.cjs": `exports.limits = { size: 2 };\nglobalThis.hook?.(module);\n`,
-      "limits.mjs": `export const limits = { size: 2 };\n`,
+      "limits.cjs": `exports.limits = [{ size: 2 }, { size: 3 }];\nglobalThis.hook?.(module);\n`,
+      "limits.mjs": `export const limits = [{ size: 2 }, { size: 3 }];\n`,
       "main.ts": `import { limits } from "./limits.cjs";
-for (let i = 0; i < 100; i++) console.log(limits.size);
+let total = 0;
+for (let round = 0; round < 100; round++) for (const limit of limits) total += limit.size;
+console.log(total);
 `,
     },
     entry: "limits.cjs:1 commonjs-exports",
@@ -957,6 +1219,90 @@ console.log(total);
     },
     entry: "node_modules/reads-config/index.js:2 changed-shape",
     fix: [["mark(items[0]!)", "mark({ price: items[0]!.price })"]],
+  },
+  "a package that changes an object literal of the program": {
+    files: {
+      ...withDependency,
+      "node_modules/reads-config/index.js": `export function mark(value) {
+  Object.defineProperty(value, String(process.argv), { value: 1 });
+}
+`,
+      "node_modules/reads-config/index.d.ts": `export declare function mark(value: object): void;\n`,
+      "main.ts": `import { mark } from "reads-config";
+const items = [];
+for (let i = 0; i < 100; i++) items.push({ price: i, size: 1 });
+mark(items[0]!);
+let total = 0;
+for (let round = 0; round < 100; round++) for (const item of items) total += item.price;
+console.log(total);
+`,
+    },
+    entry: "node_modules/reads-config/index.js:2 changed-shape",
+    fix: [["mark(items[0]!)", "mark({ id: items[0]!.price })"]],
+  },
+  "a class in another file whose object is printed": {
+    files: {
+      "parser.ts": `export class Parser {
+  stack: number[] = [];
+  read(words: string[]) {
+    for (const word of words) this.stack.push(word.length);
+  }
+}
+`,
+      "main.ts": `import { Parser } from "./parser";
+${words}const parser = new Parser();
+parser.read(words);
+console.log(parser);
+`,
+    },
+    entry: "main.ts:5 exposed-object",
+    fix: [["console.log(parser)", "console.log(parser.stack.length)"]],
+  },
+  "a logger in another file that prints an object": {
+    files: {
+      "logger.ts": `class Logger {
+  info(...values: unknown[]) {
+    this.print(values);
+  }
+  print(values: unknown[]) {
+    console.log(...values);
+  }
+}
+export const logger = new Logger();
+`,
+      "main.ts": `import { logger } from "./logger";
+${words}class Parser {
+  stack: number[] = [];
+}
+const parser = new Parser();
+for (const word of words) parser.stack.push(word.length);
+logger.info("words", words.length);
+logger.info("parser", parser);
+`,
+    },
+    entry: "main.ts:9 exposed-object",
+    fix: [[`"parser", parser`, `"parser", parser.stack.length`]],
+  },
+  "a parsed object among the object literals of a JavaScript file": {
+    files: {
+      "items.js": `export const items = [{ sku: "A-1", price: 2.5 }];
+export function parse() {
+  return JSON.parse(String(process.argv));
+}
+export function sum() {
+  let total = 0;
+  for (let round = 0; round < 100; round++) for (const item of items) total += item.price;
+  return total;
+}
+`,
+      "main.ts": `import { items, parse, sum } from "./items.js";
+const saved = parse();
+items.push(saved);
+console.log(sum());
+`,
+    },
+    entry: "items.js:3 builtin-result",
+    fix: [["items.push(saved)", "items.push({ sku: String(saved.sku), price: Number(saved.price) })"]],
   },
 };
 
@@ -986,9 +1332,18 @@ const loadedAtRunTime: Files = {
   "main.ts": `const plugin = await import(String(process.argv));
 const { measure } = require(String(process.argv));
 const { show } = await import("./show.ts");
-for (let i = 0; i < 1000; i++) show(plugin.step(measure(i)));
+const tool = require(String(process.argv));
+for (let i = 0; i < 1000; i++) show(plugin.step(measure(tool.run(i))));
 `,
   "show.ts": `export function show(value: unknown) {\n  console.log(value);\n}\n`,
+};
+
+// The report is written in tasks of 1,024 operations.
+const manyReads: Files = {
+  "main.ts": Array.from({ length: 30 }, (_, index) => {
+    const reads = Array.from({ length: 40 }, (_, field) => `shared.a${field}, own${index}.b${field}`);
+    return `const own${index} = JSON.parse(String(process.argv));\nsetInterval(() => [${reads.join(", ")}], 1000);\n`;
+  }).reduce((text, part) => text + part, `const shared = JSON.parse(String(process.argv));\n`),
 };
 
 const workspace: Files = {
@@ -1091,14 +1446,16 @@ const untyped = ({ byName, tested }: AccessCounts) => byName + tested;
 const lineOf = ({ file, line }: Place) => `${file}:${line}`;
 
 function speedLine(whose: string, accesses: AccessCounts) {
-  const tenths = Math.max(Math.floor((accesses.free * 1000) / all(accesses)), accesses.free > 0 ? 1 : 0);
-  const shown = `(${count(accesses.free)} of ${count(all(accesses))})`;
-  return `${tenths / 10}% of property accesses in ${whose} run at full speed ${shown}.`;
+  const counted = all(accesses) - accesses.needNoFix;
+  if (counted === 0) return [];
+  const tenths = Math.max(Math.floor((accesses.free * 1000) / counted), accesses.free > 0 ? 1 : 0);
+  const shown = `(${count(accesses.free)} of ${count(counted)}), not counting those that need no fix`;
+  return [`${tenths / 10}% of property accesses in ${whose} run at full speed ${shown}.`];
 }
 
 const speedLines = ({ accesses, dependencyAccesses }: Numbers) => [
-  ...(all(dependencyAccesses) > 0 ? [speedLine("packages", dependencyAccesses)] : []),
-  ...(all(accesses) > 0 ? [speedLine("your code", accesses)] : []),
+  ...speedLine("packages", dependencyAccesses),
+  ...speedLine("your code", accesses),
 ];
 
 const placeOf = ({ file, line, column }: Place) => `${file}:${line}:${column}`;
@@ -1137,7 +1494,8 @@ function nextStep(causes: Cause[]) {
     return `${warnings} warnings: they slow down loops. Start with ${placeOf(causes[0]!)}, then run this again.`;
   if (warnings === 1) return "1 warning: it slows down a loop. Fix it, then run this again.";
   if (!causes.every(needsNoFix)) return "No warnings. Each note says when a fix is worth it.";
-  if (causes.length > 0) return "Nothing to fix. The slower code runs once, costs little or belongs to Bun.";
+  if (causes.length > 0)
+    return "Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun.";
   return "Nothing to fix. The compiler found no slow code.";
 }
 
@@ -1158,6 +1516,11 @@ function expectCountsToAgree({ lines, numbers, causes }: Report) {
   expect(causes.map(cause => cause.rank)).toEqual(causes.map((_, index) => index + 1));
   expect(sum(causes, cause => cause.accesses)).toBe(untyped(numbers.accesses));
   expect(sum(causes, cause => cause.dependencyAccesses)).toBe(untyped(numbers.dependencyAccesses));
+  for (const member of ["accesses", "dependencyAccesses"] as const) {
+    const { needNoFix } = numbers[member];
+    expect(needNoFix).toBeGreaterThanOrEqual(sum(causes.filter(needsNoFix), cause => cause[member]));
+    expect(needNoFix).toBeLessThanOrEqual(untyped(numbers[member]));
+  }
   for (const cause of causes) {
     const operations = cause.accesses + cause.dependencyAccesses + cause.calls + cause.operators;
     expect(operations).toBeGreaterThan(0);
@@ -1204,16 +1567,13 @@ describe.concurrent("--explain", () => {
     buildTimeout,
   );
 
-  test(
-    "the fix in the docs leaves nothing to fix",
-    () =>
-      slot(async () => {
-        const [, before, after] = page.match(/^(.*) \/\/ \[!code --\]\n(.*) \/\/ \[!code \+\+\]$/m)!;
-        const { lines } = await explain({ "main.ts": withFix(example["main.ts"]!, [[before!, after!]]) });
-        expect(lines.at(-1)).toStartWith("Nothing to fix");
-      }),
-    buildTimeout,
-  );
+  test("the fix in the docs leaves nothing to fix", () =>
+    slot(async () => {
+      const [, before, after] = page.match(/^(.*) \/\/ \[!code --\]\n(.*) \/\/ \[!code \+\+\]$/m)!;
+      const { lines } = await explain({ "main.ts": withFix(example["main.ts"]!, [[before!, after!]]) });
+      expect(lines[0]).toStartWith("100% ");
+      expect(lines.at(-1)).toStartWith("Nothing to fix");
+    }));
 
   // Both commands run the same build, and `bun check --aot` writes no executable. Their stdout differs: `bun compile`
   // says there what it wrote.
@@ -1237,7 +1597,9 @@ describe.concurrent("--explain", () => {
         expect(lines).toEqual([]);
         expect(Object.keys(numbers)).toEqual(["accesses", "dependencyAccesses", "calls", "causes"]);
         for (const accesses of [numbers.accesses, numbers.dependencyAccesses])
-          expect(Object.keys(accesses)).toEqual(["byName", "tested", "free", "testedSlotOnly", "provenWithoutAnyTest"]);
+          expect(Object.keys(accesses).join(" ")).toBe(
+            "byName tested free testedSlotOnly provenWithoutAnyTest needNoFix",
+          );
         expect(Object.keys(numbers.calls)).toEqual(["unknown", "guarded", "proven"]);
         expect(causes).not.toBeEmpty();
         for (const cause of causes) expect(Object.keys(cause).join(" ")).toBe(membersOfCause);
@@ -1287,7 +1649,7 @@ describe.concurrent("--explain", () => {
         expect(causes).toEqual([]);
         expect(numbers.accesses.free).toBeGreaterThan(0);
         expect(lines).toEqual([
-          expect.stringMatching(/^100% of property accesses in your code run at full speed \(\d+ of \d+\)\.$/),
+          expect.stringMatching(/^100% of property accesses in your code run at full speed \(\d+ of \d+\), /),
           "Nothing to fix. The compiler found no slow code.",
         ]);
       }),
@@ -1296,12 +1658,14 @@ describe.concurrent("--explain", () => {
 
   test.each(Object.entries(origins))(
     "why, and where to change it: %s",
-    (_, { source, why, line, uses, level, section = why }) =>
+    (_, { source, why, line, uses, similar = [], level, section = why }) =>
       slot(async () => {
         const [cause] = (await explain({ "main.ts": source })).causes;
         const found = { why: cause!.why, line: cause!.line, level: cause!.level, section: sectionOf(cause!) };
         expect(found).toEqual({ why, line, level, section });
-        for (const use of cause!.uses) expect(uses).toContain(Number(use.split(":")[1]));
+        const lineIn = (place: string) => Number(place.split(":")[1]);
+        for (const use of cause!.uses) expect(uses).toContain(lineIn(use));
+        expect(cause!.similar.map(lineIn)).toEqual(similar);
       }),
     buildTimeout,
   );
@@ -1314,172 +1678,171 @@ describe.concurrent("--explain", () => {
         const isLeft = (cause: Cause) => cause.why === why && cause.runs === "in-loop" && !needsNoFix(cause);
         expect(causes.filter(cause => cause.level === "warn" || isLeft(cause))).toEqual([]);
       }),
-    buildTimeout,
   );
 
-  test.each(Object.keys(topLevelCode))(
-    "code at the top level runs once: %s",
-    name =>
-      slot(async () => {
-        const files = { [name]: topLevelCode[name]! };
-        const report = await run(files, "check", "--aot", "--no-pretty", ...textAndJSON, name);
-        expectCountsToAgree(report);
-        expect([...new Set(report.causes.map(cause => cause.runs))]).toEqual(["once"]);
-      }),
-    buildTimeout,
+  test.each(Object.keys(topLevelCode))("code at the top level runs once: %s", name =>
+    slot(async () => {
+      const files = { [name]: topLevelCode[name]! };
+      const report = await run(files, "check", "--aot", "--no-pretty", ...textAndJSON, name);
+      expectCountsToAgree(report);
+      expect([...new Set(report.causes.map(cause => cause.runs))]).toEqual(["once"]);
+    }),
   );
 
-  test.each(Object.entries(withoutWarning))(
-    "no warning: %s",
-    (_, { files, hasNote }) =>
-      slot(async () => {
-        const { lines, causes } = await explain(files);
-        expect(causes.map(cause => cause.runs)).toContain("in-loop");
-        expect(lines.at(-1)).toStartWith(hasNote ? "No warnings. " : "Nothing to fix. ");
-      }),
-    buildTimeout,
+  test.each([
+    ["once", `main();`],
+    ["per-call", `main();\nmain();`],
+    ["per-call", `setInterval(main, 1000);`],
+  ])("an imported function runs %s after %j", (runs, use) =>
+    slot(async () => {
+      const { causes } = await explain({
+        "cli.ts": `export function main() {\n${readsOfParsedValue}}\n`,
+        "main.ts": `import { main } from "./cli";\n${use}\n`,
+      });
+      const inFunction = causes.filter(cause => cause.file === "cli.ts");
+      expect([...new Set(inFunction.map(cause => cause.runs))]).toEqual([runs]);
+    }),
   );
 
-  test.each(Object.entries(fixedInMain))(
-    "the fix removes the warning: %s",
-    (_, { files, entry, fix }) =>
-      slot(async () => {
-        const warningsFor = async (main: string) => {
-          const { causes } = await explain({ ...files, "main.ts": main });
-          return causes.filter(cause => cause.level === "warn").map(cause => `${lineOf(cause)} ${sectionOf(cause)}`);
-        };
-        expect(await warningsFor(files["main.ts"]!)).toEqual([entry]);
-        expect(await warningsFor(withFix(files["main.ts"]!, fix))).toEqual([]);
-      }),
-    buildTimeout,
+  test.each(Object.entries(withoutWarning))("no warning: %s", (_, { files, hasNote }) =>
+    slot(async () => {
+      const { lines, causes } = await explain(files);
+      expect(causes.map(cause => cause.runs)).toContain("in-loop");
+      expect(lines.at(-1)).toStartWith(hasNote ? "No warnings. " : "Nothing to fix. ");
+    }),
   );
 
-  test(
-    "the texts that a file evaluates are no part of its last statement",
-    () =>
-      slot(async () => {
-        const { causes } = await explain(evaluatesTexts);
-        const parsed = causes.filter(cause => cause.why === "builtin-result");
-        expect(parsed.map(cause => `${lineOf(cause)} ${cause.runs}`)).toEqual(["reads.cjs:1 per-call"]);
-      }),
-    buildTimeout,
+  test.each(Object.entries(fixedInMain))("the fix removes the warning: %s", (_, { files, entry, fix }) =>
+    slot(async () => {
+      const warningsFor = async (main: string) => {
+        const { causes } = await explain({ ...files, "main.ts": main });
+        return causes.filter(cause => cause.level === "warn").map(cause => `${lineOf(cause)} ${sectionOf(cause)}`);
+      };
+      expect(await warningsFor(files["main.ts"]!)).toEqual([entry]);
+      expect(await warningsFor(withFix(files["main.ts"]!, fix))).toEqual([]);
+    }),
   );
 
-  test(
-    "two warnings on one line that need a change each are both shown",
-    () =>
-      slot(async () => {
-        const { lines } = await explain(twoListsOnOneLine);
-        expect(entriesIn(lines).map(([, place]) => place!.trim())).toEqual(["at main.ts:4:14", "at main.ts:4:57"]);
-      }),
-    buildTimeout,
-  );
+  test("the texts that a file evaluates are no part of its last statement", () =>
+    slot(async () => {
+      const { causes } = await explain(evaluatesTexts);
+      const parsed = causes.filter(cause => cause.why === "builtin-result");
+      expect(parsed.map(cause => `${lineOf(cause)} ${cause.runs}`)).toEqual(["reads.cjs:1 per-call"]);
+    }));
 
-  test(
-    "a loop that calls into a module that is loaded at run time is listed",
-    () =>
-      slot(async () => {
-        const { causes } = await explain(loadedAtRunTime);
-        const shown = causes.filter(cause => !needsNoFix(cause));
-        expect(shown.map(cause => `${cause.line} ${cause.level} ${sectionOf(cause)}`).sort()).toEqual([
-          "1 note dynamic-import",
-          "2 note dynamic-import",
-          "3 note dynamic-import",
-        ]);
-      }),
-    buildTimeout,
-  );
+  test("two warnings on one line that need a change each are both shown", () =>
+    slot(async () => {
+      const { lines } = await explain(twoListsOnOneLine);
+      expect(entriesIn(lines).map(([, place]) => place!.trim())).toEqual(["at main.ts:4:14", "at main.ts:4:57"]);
+    }));
 
-  test(
-    "a package of the workspace is your code",
-    () =>
-      slot(async () => {
-        using dir = tempDirWithBunTypes("aot-explain-workspace", workspace);
-        symlinkSync(join(String(dir), "packages", "prices"), join(String(dir), "node_modules", "prices"), "junction");
-        const report = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
-        expectCountsToAgree(report);
-        expect({
-          inDependencies: all(report.numbers.dependencyAccesses),
-          causes: report.causes.map(cause => `${cause.level} ${lineOf(cause)}`),
-        }).toEqual({ inDependencies: 0, causes: ["warn packages/prices/index.ts:5"] });
-      }),
-    buildTimeout,
-  );
+  test("a loop that calls into a module that is loaded at run time is listed", () =>
+    slot(async () => {
+      const { causes } = await explain(loadedAtRunTime);
+      const shown = causes.filter(cause => !needsNoFix(cause));
+      expect(shown.map(cause => `${cause.line} ${cause.level} ${sectionOf(cause)}`).sort()).toEqual([
+        "1 note dynamic-import",
+        "2 note dynamic-import",
+        "3 note dynamic-import",
+        "4 note dynamic-import",
+      ]);
+    }));
 
-  test(
-    "a package that is linked from the cache of bun install is not, and is called by its name",
-    () =>
-      slot(async () => {
-        using dir = tempDirWithBunTypes("aot-explain-cache", linkedFromCache);
-        for (const [index, [folder]] of inCache.entries())
-          symlinkSync(join(String(dir), folder), join(String(dir), "node_modules", `linked${index}`), "junction");
-        const explained = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
-        const built = await runIn(String(dir), "compile", "./main.ts");
-        const withFix = explained.causes.filter(cause => !needsNoFix(cause));
-        expect({
-          inProgram: all(explained.numbers.accesses),
-          authors: withFix.map(cause => `${cause.file} ${cause.fix.split(" can change this")[0]}`).sort(),
-          notShown: explained.lines.at(-2)!.split("), ")[0],
-          counted: built.lines.flatMap(line => line.match(/1 regular expression in (\S+) is compiled/)?.[1] ?? []),
-        }).toEqual({
-          inProgram: 0,
-          authors: inCache
-            .flatMap(([folder, , name]) =>
-              ["index.ts", "lib/more.ts"].map(file => `${folder}/${file} Only the author of '${name}'`),
-            )
-            .sort(),
-          notShown: "Not shown: 21 places in packages (@G@0d1e2f 2, @G@4d5e6f 2, @G@7a8b9c 2 and 8 more",
-          counted: inCache.map(([, , name]) => name).sort(),
-        });
-      }),
-    buildTimeout,
-  );
+  // Another thread looks at such a file while its types are checked.
+  test("a large file gets the report of a small one", () =>
+    slot(async () => {
+      const padding = `// ${Buffer.alloc(256 << 10, "-").toString()}\n`;
+      const large = await explain({ "main.ts": example["main.ts"] + padding });
+      expect(large.lines).toEqual((await check(example, "--explain")).lines);
+    }));
 
-  test(
-    "a package that holds the project is one for the files outside the project",
-    () =>
-      slot(async () => {
-        const source = workspace["packages/prices/index.ts"]!;
-        const manifest = (name: string) => JSON.stringify({ name, type: "module", main: "index.ts" });
-        using dir = tempDirWithBunTypes("aot-explain-inside-package", {
-          "node_modules/outer/package.json": manifest("outer"),
-          "node_modules/outer/index.ts": source,
-          "node_modules/outer/packages/beside/package.json": manifest("beside"),
-          "node_modules/outer/packages/beside/index.ts": source,
-          "node_modules/outer/packages/app/package.json": manifest("app"),
-          "node_modules/outer/packages/app/packages/below/package.json": manifest("below"),
-          "node_modules/outer/packages/app/packages/below/index.ts": source,
-          "node_modules/outer/packages/app/node_modules/@app/loose.ts": `console.log(new RegExp(process.argv[2]!));\n`,
-          "node_modules/outer/packages/app/main.ts": `import "outer";\nimport "beside";\nimport "below";\nimport "@app/loose";\n`,
-        });
-        const app = join(String(dir), "node_modules/outer/packages/app");
-        symlinkSync(join(app, "../beside"), join(app, "node_modules/beside"), "junction");
-        symlinkSync(join(app, "packages/below"), join(app, "node_modules/below"), "junction");
-        const { causes } = await runIn(app, "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
-        const built = await runIn(app, "compile", "./main.ts");
-        expect({
-          inPackage: causes.filter(cause => !needsNoFix(cause)).map(cause => `${cause.file} ${cause.inDependency}`),
-          counted: built.lines.filter(line => line.includes("regular expression in ")),
-          listed: built.lines.filter(line => /^ +at /.test(line)).map(line => line.replace(/.*app\/node_modules/, "")),
-        }).toEqual({
-          inPackage: ["../beside/index.ts false", "packages/below/index.ts false", "../../index.ts true"],
-          counted: [],
-          listed: ["/@app/loose.ts:1:17"],
-        });
-      }),
-    buildTimeout,
-  );
+  test("the report is the same on one thread and on several", () =>
+    slot(async () => {
+      const reportOn = async (threads: number) => {
+        const { lines, numbers, causes } = await compile(manyReads, ...textAndJSON, `--aot-threads=${threads}`);
+        return { lines, numbers, causes };
+      };
+      const onOne = await reportOn(1);
+      expect(untyped(onOne.numbers.accesses)).toBeGreaterThan(2048);
+      expect(await reportOn(8)).toEqual(onOne);
+    }));
 
-  test(
-    "a module that a plugin loads from a package has the name of the package",
-    () =>
-      slot(async () => {
-        const { stdout } = await run(
-          {
-            "node_modules/@shop/Prices/package.json": JSON.stringify({ name: "@shop/Prices", main: "index.js" }),
-            "node_modules/@shop/Prices/index.js": `import "./more.custom";\n`,
-            "main.ts": `import "@shop/Prices";\n`,
-            "build.ts": `const result = await Bun.build({
+  test("a package of the workspace is your code", () =>
+    slot(async () => {
+      using dir = tempDirWithBunTypes("aot-explain-workspace", workspace);
+      symlinkSync(join(String(dir), "packages", "prices"), join(String(dir), "node_modules", "prices"), "junction");
+      const report = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+      expectCountsToAgree(report);
+      expect({
+        inDependencies: all(report.numbers.dependencyAccesses),
+        causes: report.causes.map(cause => `${cause.level} ${lineOf(cause)}`),
+      }).toEqual({ inDependencies: 0, causes: ["warn packages/prices/index.ts:5"] });
+    }));
+
+  test("a package that is linked from the cache of bun install is not, and is called by its name", () =>
+    slot(async () => {
+      using dir = tempDirWithBunTypes("aot-explain-cache", linkedFromCache);
+      for (const [index, [folder]] of inCache.entries())
+        symlinkSync(join(String(dir), folder), join(String(dir), "node_modules", `linked${index}`), "junction");
+      const explained = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+      const built = await runIn(String(dir), "compile", "./main.ts");
+      const withFix = explained.causes.filter(cause => !needsNoFix(cause));
+      expect({
+        inProgram: all(explained.numbers.accesses),
+        authors: withFix.map(cause => `${cause.file} ${cause.fix.split(" can change this")[0]}`).sort(),
+        notShown: explained.lines.at(-2)!.split("), ")[0],
+        counted: built.lines.flatMap(line => line.match(/1 regular expression in (\S+) is compiled/)?.[1] ?? []),
+      }).toEqual({
+        inProgram: 0,
+        authors: inCache
+          .flatMap(([folder, , name]) =>
+            ["index.ts", "lib/more.ts"].map(file => `${folder}/${file} Only the author of '${name}'`),
+          )
+          .sort(),
+        notShown: "Not shown: 21 places in packages (@G@0d1e2f 2, @G@4d5e6f 2, @G@7a8b9c 2 and 8 more",
+        counted: inCache.map(([, , name]) => name).sort(),
+      });
+    }));
+
+  test("a package that holds the project is one for the files outside the project", () =>
+    slot(async () => {
+      const source = workspace["packages/prices/index.ts"]!;
+      const manifest = (name: string) => JSON.stringify({ name, type: "module", main: "index.ts" });
+      using dir = tempDirWithBunTypes("aot-explain-inside-package", {
+        "node_modules/outer/package.json": manifest("outer"),
+        "node_modules/outer/index.ts": source,
+        "node_modules/outer/packages/beside/package.json": manifest("beside"),
+        "node_modules/outer/packages/beside/index.ts": source,
+        "node_modules/outer/packages/app/package.json": manifest("app"),
+        "node_modules/outer/packages/app/packages/below/package.json": manifest("below"),
+        "node_modules/outer/packages/app/packages/below/index.ts": source,
+        "node_modules/outer/packages/app/node_modules/@app/loose.ts": `console.log(new RegExp(process.argv[2]!));\n`,
+        "node_modules/outer/packages/app/main.ts": `import "outer";\nimport "beside";\nimport "below";\nimport "@app/loose";\n`,
+      });
+      const app = join(String(dir), "node_modules/outer/packages/app");
+      symlinkSync(join(app, "../beside"), join(app, "node_modules/beside"), "junction");
+      symlinkSync(join(app, "packages/below"), join(app, "node_modules/below"), "junction");
+      const { causes } = await runIn(app, "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+      const built = await runIn(app, "compile", "./main.ts");
+      expect({
+        inPackage: causes.filter(cause => !needsNoFix(cause)).map(cause => `${cause.file} ${cause.inDependency}`),
+        counted: built.lines.filter(line => line.includes("regular expression in ")),
+        listed: built.lines.filter(line => /^ +at /.test(line)).map(line => line.replace(/.*app\/node_modules/, "")),
+      }).toEqual({
+        inPackage: ["../beside/index.ts false", "packages/below/index.ts false", "../../index.ts true"],
+        counted: [],
+        listed: ["/@app/loose.ts:1:17"],
+      });
+    }));
+
+  test("a module that a plugin loads from a package has the name of the package", () =>
+    slot(async () => {
+      const { stdout } = await run(
+        {
+          "node_modules/@shop/Prices/package.json": JSON.stringify({ name: "@shop/Prices", main: "index.js" }),
+          "node_modules/@shop/Prices/index.js": `import "./more.custom";\n`,
+          "main.ts": `import "@shop/Prices";\n`,
+          "build.ts": `const result = await Bun.build({
   entrypoints: ["./main.ts"],
   compile: { aot: true, outfile: "./from-build", aotExplain: ["json"] },
   plugins: [{
@@ -1492,28 +1855,23 @@ describe.concurrent("--explain", () => {
 });
 for (const { message } of result.logs) console.log(message);
 `,
-          },
-          "build.ts",
-        );
-        expect(stdout.match(/Only the author of '[^']*'/g)).toEqual(["Only the author of '@shop/Prices'"]);
-      }),
-    buildTimeout,
-  );
+        },
+        "build.ts",
+      );
+      expect(stdout.match(/Only the author of '[^']*'/g)).toEqual(["Only the author of '@shop/Prices'"]);
+    }));
 
-  test.skipIf(isWindows)(
-    "a named pipe in place of the package.json of such a package is not read",
-    () =>
-      slot(async () => {
-        using dir = tempDirWithBunTypes("aot-explain-pipe", {
-          "cache/@G@1a2b3c/index.ts": workspace["packages/prices/index.ts"]!,
-          "main.ts": workspace["main.ts"]!,
-        });
-        mkfifo(join(String(dir), "cache/@G@1a2b3c/package.json"));
-        symlinkSync(join(String(dir), "cache/@G@1a2b3c"), join(String(dir), "node_modules", "prices"));
-        const { causes } = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
-        expect(causes.map(cause => cause.fix.split(" can change this")[0])).toEqual(["Only the author of '@G@1a2b3c'"]);
-      }),
-    buildTimeout,
+  test.skipIf(isWindows)("a named pipe in place of the package.json of such a package is not read", () =>
+    slot(async () => {
+      using dir = tempDirWithBunTypes("aot-explain-pipe", {
+        "cache/@G@1a2b3c/index.ts": workspace["packages/prices/index.ts"]!,
+        "main.ts": workspace["main.ts"]!,
+      });
+      mkfifo(join(String(dir), "cache/@G@1a2b3c/package.json"));
+      symlinkSync(join(String(dir), "cache/@G@1a2b3c"), join(String(dir), "node_modules", "prices"));
+      const { causes } = await runIn(String(dir), "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+      expect(causes.map(cause => cause.fix.split(" can change this")[0])).toEqual(["Only the author of '@G@1a2b3c'"]);
+    }),
   );
 
   test(

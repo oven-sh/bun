@@ -309,7 +309,7 @@ impl Build<'_> {
                 ProgramModule::File(file) => self.outlines.remove(file),
                 _ => None,
             });
-            texts.set_outlines(outlines.collect());
+            texts.set_outlines(outlines.collect(), &self.parallel_runner());
             for layout in &program.layouts {
                 let name = layout.name.map(|name| program.strings.get(name));
                 let keys = layout.fields.iter().filter_map(|field| field.key);

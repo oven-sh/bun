@@ -24,6 +24,7 @@ pub(super) enum Topic {
     DynamicImport,
     DataFile,
     CommonJsExports,
+    Decorator,
 }
 
 pub(super) struct Wording {
@@ -60,6 +61,7 @@ pub(super) fn topic_code(topic: Topic) -> &'static str {
         Topic::DynamicImport => "dynamic-import",
         Topic::DataFile => "data-file",
         Topic::CommonJsExports => "commonjs-exports",
+        Topic::Decorator => "decorator",
     }
 }
 
@@ -70,7 +72,7 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
         Topic::Inheritance => Wording {
             named: None,
             unnamed: "The compiler can't tell which fields this inherits",
-            fix: "Hold the built-in object in a field instead of extending its class. For an error class, leave it",
+            fix: "Hold an object of the parent class in a field instead of extending it. For an error class, leave it",
         },
         Topic::DynamicImport => Wording {
             named: None,
@@ -87,6 +89,11 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
             unnamed: "Code that the compiler can't see can change what this CommonJS file exports",
             fix: "Make it an ES module, with export in place of module.exports",
         },
+        Topic::Decorator => Wording {
+            named: None,
+            unnamed: "A decorator can replace or change this class, so the compiler can't rely on its members",
+            fix: "Move the fields and methods that this code uses to a class without decorators",
+        },
     }
 }
 
@@ -102,7 +109,7 @@ fn cause_wording(cause: UnprovenCause) -> Wording {
         ),
         UnprovenCause::UnknownCallee => (
             "The compiler can't tell which function gets called",
-            "Nothing to fix if the function belongs to Bun or Node.js. Otherwise import it with a static import",
+            "If it's one of yours, call it by its name, with a static import if it's in another file",
         ),
         UnprovenCause::Untracked => (
             "The compiler can't tell the type of a value that's used here",
@@ -121,16 +128,8 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::Unknown | TypeOriginReason::Untracked => {
             return cause_wording(UnprovenCause::Untracked);
         }
-        TypeOriginReason::BuiltinResult => (
+        TypeOriginReason::BuiltinResult | TypeOriginReason::CallResult => (
             Some(("The compiler can't tell what ", " returns")),
-            "The compiler can't tell what kind of value this is",
-            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()",
-        ),
-        TypeOriginReason::CallResult => (
-            Some((
-                "The compiler can't see inside ",
-                ", so it can't tell what it returns",
-            )),
             "The compiler can't tell what kind of value this is",
             "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()",
         ),
@@ -251,6 +250,25 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         fix,
     }
 }
+
+pub(super) const FIX_WHERE_OBJECTS_ARE_PASSED_ON: &str = "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it";
+pub(super) const FIX_WHERE_EVAL_SEES_OBJECTS: &str =
+    "eval() sees this variable. Read the fields before the loop";
+pub(super) const FIX_FOR_MAP_OF_UNKNOWN_LIST: &str = "Write [...list].map() in place of list.map(), so that the compiler knows the result is an array";
+pub(super) const WORDING_OF_SHARED_TYPE: Wording = Wording {
+    named: Some((
+        "Data from outside gets the type ",
+        ", so the compiler can't trust the fields of your own objects",
+    )),
+    unnamed: "Data from outside gets the type of your own objects, so the compiler can't trust their fields",
+    fix: "Type it as any or unknown, and copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class",
+};
+
+pub(super) const WORDING_OF_ACCESSOR_IN_LITERAL: Wording = Wording {
+    named: None,
+    unnamed: "A getter or a setter in an object literal has no fixed place in the object",
+    fix: "Use a class, or a plain property",
+};
 
 /// An operator needs the type of its operand, not an object of a known kind.
 pub(super) fn fix_for_operand(topic: Topic) -> Option<&'static str> {

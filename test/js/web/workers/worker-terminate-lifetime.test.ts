@@ -1472,3 +1472,64 @@ test("a worker can end while system lookups wait for a thread", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
 });
+
+test.concurrent.each([
+  `process.on("spin", spin); for (;;) process.emit("spin");`,
+  `addEventListener("spin", spin); for (;;) dispatchEvent(new Event("spin"));`,
+  `for (;;) { const it = new AbortController(); it.signal.onabort = spin; it.abort(); }`,
+])("terminate() that lands in a listener ends the script that called it: %s", async loop => {
+  const worker = `const spin = () => { require("node:worker_threads").parentPort.postMessage(1); for (;;); }; ${loop}`;
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const worker = new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true });
+      worker.once("message", async () => console.log(await worker.terminate()));
+    `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+});
+
+// cc() resolves napi_* from the host process, which is only tested on POSIX, and TinyCC conflicts with ASan.
+test.skipIf(isWindows || isASAN)(
+  "terminate() that lands in napi_run_script() ends the script that called it",
+  async () => {
+    using dir = tempDir("worker-terminate-napi-run-script", {
+      "run.c": `
+      extern int napi_run_script(void* env, void* script, void** result);
+      extern int napi_get_and_clear_last_exception(void* env, void** result);
+      void run(void* env, void* script) {
+        void* result;
+        napi_run_script(env, script, &result);
+        napi_get_and_clear_last_exception(env, &result);
+      }
+    `,
+      "worker.js": `
+      import { cc } from "bun:ffi";
+      const { run } = cc({ source: "./run.c", symbols: { run: { args: ["napi_env", "napi_value"] } } }).symbols;
+      for (;;) run(undefined, "postMessage(1); for (;;);");
+    `,
+      "index.js": `
+      const worker = new Worker("./worker.js");
+      worker.onerror = ({ message }) => console.log(message);
+      worker.onmessage = () => (console.log("spins"), worker.terminate());
+      worker.addEventListener("close", () => console.log("closed"));
+    `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "spins\nclosed\n", stderr: "", exitCode: 0 });
+  },
+);

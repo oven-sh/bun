@@ -1385,8 +1385,7 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
     Bun::ErrorHandlerContextScope inRealmsContext(globalObject, nullptr);
 
     // Node exits with code 6 (InvalidFatalExceptionMonkeyPatching) when process._fatalException
-    // is replaced with a non-callable. Top exception scope: no caller declares a ThrowScope
-    // around this call (Rust FFI and Process_functionFatalException).
+    // is replaced with a non-callable. Top exception scope: Rust declares no ThrowScope around this call.
     {
         auto fatalScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         JSValue fatalException = process->get(globalObject, Identifier::fromString(vm, "_fatalException"_s));
@@ -4917,7 +4916,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionReallyExit, (JSGlobalObject * globalObj
     // Main-thread Bun__Process__exit is noreturn. In a worker it returns; the
     // WebWorker exit path it called requests JSC termination (guarded so it's a
     // no-op when re-entered from a process.on('exit') handler).
-    throwScope.release();
+    RETURN_IF_EXCEPTION(throwScope, {});
     return JSC::JSValue::encode(jsUndefined());
 }
 
@@ -5610,8 +5609,11 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionFatalException, (JSC::JSGlobalObject * 
     // Node-compat: process._fatalException(err, fromPromise) runs the uncaught-exception
     // machinery and returns whether a handler claimed the error. fromPromise selects
     // origin 'unhandledRejection' vs 'uncaughtException'.
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     int isRejection = callFrame->argument(1).toBoolean(globalObject) ? 1 : 0;
-    return JSValue::encode(jsBoolean(Bun__handleUncaughtException(globalObject, callFrame->argument(0), isRejection) > 0));
+    bool isHandled = Bun__handleUncaughtException(globalObject, callFrame->argument(0), isRejection) > 0;
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(jsBoolean(isHandled));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionDrainMicrotaskQueue, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

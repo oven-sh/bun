@@ -279,7 +279,7 @@ JSC::EncodedJSValue builtinLoader(JSC::JSGlobalObject* globalObject, JSC::CallFr
         NakedPtr<JSC::Exception> returnedException = nullptr;
         JSC::profiledCall(global, JSC::ProfilingReason::API, requireESM, callData, mod, args, returnedException);
         if (returnedException) [[unlikely]] {
-            throwException(globalObject, scope, returnedException->value());
+            throwException(globalObject, scope, returnedException.get());
             return {};
         }
     }

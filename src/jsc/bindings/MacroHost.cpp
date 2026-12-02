@@ -33,14 +33,14 @@ static bool isListedWithoutScript(JSObject* object)
         || !(typeInfo.overridesGetOwnPropertySlot() || typeInfo.overridesAnyFormOfGetOwnPropertyNames() || typeInfo.hasStaticPropertyTable());
 }
 
-static bool forEachEnvVar(JSGlobalObject* globalObject, JSObject* object, JSObject* native, void* context, VisitEnvVar visit)
+// Skips what is in `names` already.
+static bool forEachEnvVar(JSGlobalObject* globalObject, JSObject* object, JSObject* native, PropertyNameArrayBuilder& names, bool& skippedTraps, void* context, VisitEnvVar visit)
 {
     // A Proxy can be the prototype of its own target.
     static constexpr unsigned maxObjects = 128;
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
     bool isPrototype = false;
     for (unsigned i = 0; object && object != globalObject->objectPrototype(); ++i) {
         if (i == maxObjects)
@@ -51,6 +51,8 @@ static bool forEachEnvVar(JSGlobalObject* globalObject, JSObject* object, JSObje
             object = proxy->target();
             if (proxy == native)
                 native = object;
+            else
+                skippedTraps = true;
             continue;
         }
         // Such as the prototype of a built-in class, which holds methods.
@@ -86,7 +88,7 @@ static bool forEachEnvVar(JSGlobalObject* globalObject, JSObject* object, JSObje
 
 enum class EnvListing : uint8_t {
     Listed,
-    NotMade,
+    NativeNotMade,
     Failed,
 };
 
@@ -105,9 +107,18 @@ extern "C" EnvListing Bun__MacroHost__forEachEnvVar(Zig::GlobalObject* globalObj
             object = asObject(env);
     }
     if (!object)
-        return EnvListing::NotMade;
+        return EnvListing::NativeNotMade;
 
-    bool isListed = forEachEnvVar(globalObject, object, native, context, visit);
+    PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    bool skippedTraps = false;
+    bool isListed = forEachEnvVar(globalObject, object, native, names, skippedTraps, context, visit);
+    // A trap can answer for a name that the target lacks.
+    if (isListed && skippedTraps) {
+        scope.assertNoException();
+        if (!native)
+            return EnvListing::NativeNotMade;
+        isListed = forEachEnvVar(globalObject, native, native, names, skippedTraps, context, visit);
+    }
     // The failure becomes the error of each macro call, so that a build which has none still succeeds.
     (void)scope.tryClearException();
     return isListed ? EnvListing::Listed : EnvListing::Failed;

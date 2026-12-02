@@ -1,6 +1,6 @@
 import { escapeHTML } from "bun" with { type: "macro" };
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, forEachLine, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, forEachLine, isLinux, isWindows, tempDir } from "harness";
 import { existsSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import defaultMacro, {
@@ -914,6 +914,42 @@ describe.concurrent("the thread that runs macros", () => {
       expect(await bun(["index.ts"], { ...files, "index.ts": program })).toEqual(ok(`["target",null,null]`));
     });
 
+    describe.each(["transformSync", "build"])("behind a Proxy in %s", route => {
+      test.each([
+        ["", `{}`, `["a",null,"c"]`],
+        ["", `{ A: "target" }`, `["target",null,"c"]`],
+        [`process.env.B = "set"; delete process.env.C;`, `{}`, `["a","set",null]`],
+        [`process.env.B = "set"; delete process.env.C;`, `{ A: "target" }`, `["target","set",null]`],
+      ])("falls back on the original: %s new Proxy(%s)", async (before, target, expected) => {
+        const program = `
+          import { ${route} as read } from "./helpers.ts";
+          ${before}
+          process.env = new Proxy(${target}, { get: (target, name) => target[name] ?? Bun.env[name] });
+          console.log(await read());
+          console.log(await read());
+        `;
+        expect(await bun(["index.ts"], { ...files, "index.ts": program }, { A: "a", C: "c" })).toEqual(
+          ok(expected, expected),
+        );
+      });
+    });
+
+    test.each([
+      `new Proxy({ ...process.env }, {})`,
+      `Object.create(process.env, { a: { writable: true }, b: { writable: true } })`,
+    ])("tells names apart by case like the system does in %s", async value => {
+      const program = `
+        import { transformSync } from "./helpers.ts";
+        process.env.b = "b";
+        process.env = ${value};
+        process.env.a = process.env.b = "set";
+        console.log(transformSync());
+        console.log(transformSync());
+      `;
+      const expected = isWindows ? `["set","set",null]` : `[null,null,null]`;
+      expect(await bun(["index.ts"], { ...files, "index.ts": program }, { a: "a" })).toEqual(ok(expected, expected));
+    });
+
     test("is read without running the traps of a node:vm context", async () => {
       const program = `
         import { createContext, runInContext } from "node:vm";
@@ -1463,16 +1499,63 @@ describe.concurrent("the thread that runs macros", () => {
     test.each([[["calls.ts"]], [["build", "calls.ts"]]])("ends bun %j", async args => {
       expect(await bun(args, files)).toEqual({ ...ok("macro"), exitCode: 7 });
     });
+
+    // Most native functions look for a termination before they do anything. abort() does not.
+    test.each([
+      `exit(); abort();`,
+      `process.reallyExit(7); abort();`,
+      `process.on("exit", exit); process.exit(1); abort();`,
+      `process.on("event", exit); process.emit("event"); abort();`,
+      `process.on("uncaughtException", exit); reportError(new Error()); abort();`,
+      `process._fatalException = 0; reportError(new Error()); abort();`,
+      `const fatal = process._fatalException; process._fatalException = 0; fatal(new Error()); abort();`,
+      `addEventListener("event", exit); dispatchEvent(new Event("event")); abort();`,
+      `onerror = exit; dispatchEvent(new ErrorEvent("error")); abort();`,
+      `signal.addEventListener("event", exit); signal.dispatchEvent(new Event("event")); abort();`,
+      `signal.onabort = exit; controller.abort(); abort();`,
+      `port1.onmessage = ({ data }) => (data && exit(), port1.close(), abort()); port2.postMessage(0); port2.postMessage(1);`,
+      `try { Module._extensions[".ts"](new Module("id"), import.meta.dir + "/exits.ts"); } catch {} abort();`,
+    ])("does not return in %s", async body => {
+      const result = await bun(["index.js"], {
+        "m.ts": `
+          import Module from "node:module";
+          const { abort } = process, exit = () => process.exit(7);
+          const controller = new AbortController(), { signal } = controller, { port1, port2 } = new MessageChannel();
+          export function m() { ${body} return new Promise(() => {}); }
+        `,
+        "exits.ts": `process.exit(7);\nexport {};`,
+        "calls.ts": calls("m"),
+        "index.js": `require("./calls.ts");`,
+      });
+      expect(result).toEqual({ ...ok(""), exitCode: body.includes("_fatalException") ? 6 : 7 });
+    });
+
+    test("only ends the 'exit' listeners that run at the end of a build", async () => {
+      const result = await bun(["build", "--outdir=out", "calls.ts"], {
+        "m.ts": `
+          export function m() {
+            process.on("exit", () => (console.error("first"), process.exit(7), console.error("returned")));
+            process.on("exit", () => console.error("second"));
+          }
+        `,
+        "calls.ts": calls("m"),
+      });
+      expect(result).toMatchObject({ stderr: "first\n", exitCode: 0 });
+    });
   });
 
   describe.each([
-    ["spins", `for (;;);`],
-    ["awaits", `setInterval(() => {}, 1000);\nawait new Promise(() => {});`],
+    ["spins", `started();\nfor (;;);`],
+    [
+      "spins in a listener",
+      `addEventListener("spin", () => { started(); for (;;); });\nfor (;;) dispatchEvent(new Event("spin"));`,
+    ],
+    ["awaits", `started();\nsetInterval(() => {}, 1000);\nawait new Promise(() => {});`],
   ])("while a macro %s", (_, body) => {
     const files = {
       "m.ts": `
+        const started = () => new BroadcastChannel("macro").postMessage("started");
         export async function stuck() {
-          new BroadcastChannel("macro").postMessage("started");
           ${body}
         }
         export const works = () => "works";

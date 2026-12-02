@@ -1986,7 +1986,9 @@ JSC_DEFINE_HOST_FUNCTION(functionReportError,
         return JSC::JSValue::encode(JSC::jsUndefined());
     }
     default: {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
         Bun__reportError(globalObject, JSC::JSValue::encode(callFrame->argument(0)));
+        RETURN_IF_EXCEPTION(scope, {});
     }
     }
 
@@ -2265,7 +2267,9 @@ static inline JSC::EncodedJSValue jsFunctionDispatchEventBody(JSC::JSGlobalObjec
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     auto event = convert<IDLInterface<Event>>(*lexicalGlobalObject, argument0.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 0, "event"_s, "EventTarget"_s, "dispatchEvent"_s, "Event"_s); });
     RETURN_IF_EXCEPTION(throwScope, {});
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(WebCore::toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, impl->dispatchEventForBindings(*event))));
+    auto result = impl->dispatchEventForBindings(*event);
+    RETURN_IF_EXCEPTION(throwScope, {});
+    RELEASE_AND_RETURN(throwScope, JSValue::encode(WebCore::toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, WTF::move(result))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionDispatchEvent, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))

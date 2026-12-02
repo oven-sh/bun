@@ -134,8 +134,8 @@ Timers, servers, and other handles that a macro leaves open do not keep the proc
 Only arguments and return values cross between a macro and the file that calls it.
 
 - **Globals, `mock.module()`, and `Bun.plugin()`** are not shared. A plugin that a macro registers applies to the modules that macros load afterwards.
-- **`process.env`** is copied from your application to macros, including later changes. Changes that a macro makes are only visible to other macros.
-- **`process.exit()`** exits the process, or the `Worker` that loaded the file.
+- **`process.env`** is copied from your application to macros, including later changes. Changes that a macro makes are only visible to other macros. If you assign another object to `process.env`, Bun copies it without running code: macros do not see its getters, they see the target of a `Proxy` on top of the original `process.env`, and they fail if the object cannot be read that way.
+- **`process.exit()`** exits the process, or the `Worker` that loaded the file. In an `exit` listener that runs because the thread stops, it only ends the listeners.
 
 <Warning>
   `require()`, `transformSync()`, and `scan()` block the calling thread until the macro finishes. A macro that waits for

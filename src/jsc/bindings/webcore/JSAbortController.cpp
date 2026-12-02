@@ -130,7 +130,9 @@ static inline JSC::EncodedJSValue jsAbortControllerPrototypeFunction_abortBody(J
     EnsureStillAliveScope argument0 = callFrame->argument(0);
     auto reason = convert<IDLAny>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.abort(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(reason)); })));
+    impl.abort(*uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject), WTF::move(reason));
+    RETURN_IF_EXCEPTION(throwScope, {});
+    return JSValue::encode(jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsAbortControllerPrototypeFunction_abort, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))

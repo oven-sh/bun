@@ -566,8 +566,8 @@ impl VirtualMachine {
             self.flush_writes_for_exit();
             host.shared.state.lock().exit_code = Some(code);
             host.shared.tell_owner(Event::Exit);
-            self.handle_ref().request_termination();
         }
+        self.handle_ref().request_termination();
         true
     }
 }
@@ -580,7 +580,8 @@ type VisitEnvVar = extern "C" fn(*mut c_void, &bun_core::String, &bun_core::Stri
 #[expect(dead_code, reason = "made in C++")]
 enum EnvListing {
     Listed,
-    NotMade,
+    /// So nothing has been deleted from it.
+    NativeNotMade,
     Failed,
 }
 
@@ -604,6 +605,10 @@ fn env_edits_since(global: &JSGlobalObject, base: &Map) -> Option<Vec<EnvEdit>> 
         let diff = unsafe { &mut *diff.cast::<Diff<'_>>() };
         let (name, value) = (name.to_utf8(), value.to_utf8());
         if let Some(index) = diff.base.map.get_index(&name) {
+            // Names that differ in case are one variable on Windows.
+            if diff.seen.is_set(index) {
+                return;
+            }
             diff.seen.set(index);
             if *diff.base.map.values()[index].value == *value {
                 return;
@@ -622,9 +627,12 @@ fn env_edits_since(global: &JSGlobalObject, base: &Map) -> Option<Vec<EnvEdit>> 
         edits: Vec::new(),
     };
     // SAFETY: `visit` is only called during the call.
-    match unsafe { Bun__MacroHost__forEachEnvVar(global, (&raw mut diff).cast(), visit) } {
+    let listing = unsafe { Bun__MacroHost__forEachEnvVar(global, (&raw mut diff).cast(), visit) };
+    // So that the first wins among those names where `base` has none of them.
+    diff.edits.reverse();
+    match listing {
         EnvListing::Listed => {}
-        EnvListing::NotMade => return Some(Vec::new()),
+        EnvListing::NativeNotMade => return Some(diff.edits),
         EnvListing::Failed => return None,
     }
     for (index, name) in names.iter().enumerate() {

@@ -21,6 +21,7 @@
 
 #include "root.h"
 
+#include "BunClientData.h"
 #include "ErrorCode.h"
 
 #include "DOMException.h"
@@ -40,12 +41,18 @@
 namespace WebCore {
 using namespace JSC;
 
+void requestTerminationAgainIfStopping(VM& vm)
+{
+    if (vm.isEntered() && !clientData(vm)->scriptAllowed())
+        vm.notifyNeedTermination();
+}
+
 void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception, CachedScript* cachedScript, bool fromModule, ExceptionDetails* exceptionDetails)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     RELEASE_ASSERT(vm.currentThreadIsHoldingAPILock());
     if (vm.isTerminationException(exception))
-        return;
+        return requestTerminationAgainIfStopping(vm);
 
     // We can declare a TopExceptionScope here because we will clear the exception below if it's
     // not a TerminationException. If it's a TerminationException, it'll remain sticky in

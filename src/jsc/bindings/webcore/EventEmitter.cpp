@@ -5,6 +5,7 @@
 
 #include "DOMWrapperWorld.h"
 #include "EventNames.h"
+#include "JSDOMExceptionHandling.h"
 #include "JSErrorHandler.h"
 #include "JSEventListener.h"
 #include <wtf/MainThread.h>
@@ -269,6 +270,7 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
         auto* exception = exceptionPtr.get();
 
         if (exception) [[unlikely]] {
+            requestTerminationAgainIfStopping(vm);
             auto errorIdentifier = vm.propertyNames->error;
             auto hasErrorListener = this->hasActiveEventListeners(errorIdentifier);
             if (!hasErrorListener || eventType == errorIdentifier) {

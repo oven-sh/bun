@@ -186,51 +186,46 @@ impl Shared {
         });
     }
 
+    /// Takes everything that is queued, so that no part of a paste is left for the next program.
     fn read_keys(&mut self, input: &Input) {
-        const BATCH_SIZE: usize = 256;
-        const MAX_BATCHES: usize = 32;
-        /// Pasted text is delivered in chunks of a few KiB, as from a terminal.
-        const CHUNK_THRESHOLD: usize = 4096;
-        let mut records = [InputRecord::default(); BATCH_SIZE];
-        let mut is_resized = false;
-        for _ in 0..MAX_BATCHES {
-            let records = match console::read_records(input.raw(), &mut records) {
-                Ok(records) => records,
-                Err(err) => return self.record_error(err),
-            };
-            // Changing the screen buffer empties the input buffer but leaves the handle signaled.
-            if records.is_empty() && input.is_signaled() {
-                let _ = input.write_noop_record();
-            }
-            for record in records {
-                is_resized |= record.event_type == key_input::WINDOW_BUFFER_SIZE_EVENT;
-                let is_synthetic_key = self.pending_wake_count > 0
-                    && [VK_END, VK_F4]
-                        .map(|key| make_key_record(key, 0))
-                        .contains(record);
-                if !is_synthetic_key
-                    && !(record.is_key_input() && self.try_consume_wake_char(record.character))
-                {
-                    self.untranslated_records.push_back(*record);
-                }
-            }
-            self.translate_records();
-            if records.len() < BATCH_SIZE || self.buffered_text.len() >= CHUNK_THRESHOLD {
-                break;
-            }
+        let mut records = Vec::new();
+        let read_count = console::queued_record_count(input.raw()).and_then(|count| {
+            records.resize(count.max(1) as usize, InputRecord::default());
+            console::read_records(input.raw(), &mut records).map(<[_]>::len)
+        });
+        match read_count {
+            Ok(read_count) => records.truncate(read_count),
+            Err(err) => return self.record_error(err),
         }
-        if is_resized {
+        // Changing the screen buffer empties the input buffer but leaves the handle signaled.
+        if records.is_empty() && input.is_signaled() {
+            let _ = input.write_noop_record();
+        }
+        let is_resize =
+            |record: &InputRecord| record.event_type == key_input::WINDOW_BUFFER_SIZE_EVENT;
+        if records.iter().any(is_resize) {
             crate::console_signals::check_window_size();
         }
+        let synthetic_keys = [VK_END, VK_F4].map(|key| make_key_record(key, 0));
+        records.retain(|record| {
+            record.is_key_input()
+                && !(self.pending_wake_count > 0 && synthetic_keys.contains(record))
+                && !self.try_consume_wake_char(record.character)
+        });
+        self.untranslated_records = records.into();
+        self.translate_records();
     }
 
-    /// Leaves the rest for the next read.
+    /// Repeated keys expand, so a series of them is spread over several reads.
     fn translate_records(&mut self) {
-        const MAX_CHUNK_LEN: usize = 64 * 1024;
-        while self.buffered_text.len() < MAX_CHUNK_LEN
-            && let Some(record) = self.untranslated_records.pop_front()
-        {
+        const MAX_LEN_BEFORE_REPEAT: usize = 64 * 1024;
+        while let Some(record) = self.untranslated_records.pop_front_if(|record| {
+            record.repeat_count <= 1 || self.buffered_text.len() < MAX_LEN_BEFORE_REPEAT
+        }) {
             key_input::translate(&record, &mut self.decoder, &mut self.buffered_text);
+        }
+        if self.untranslated_records.is_empty() {
+            self.untranslated_records.shrink_to_fit();
         }
     }
 

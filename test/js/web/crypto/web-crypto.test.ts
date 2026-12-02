@@ -1,7 +1,8 @@
 import { spawnSync } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, nodeExeAtLeast, tempDir } from "harness";
 import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
+import { join } from "node:path";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
 type HmacImportParams = webcrypto.HmacImportParams;
@@ -346,6 +347,141 @@ describe("oversized inputs", () => {
       });
     }
     expect(exitCode).toBe(0);
+  });
+});
+
+describe.each([
+  { runtime: "bun", exe: bunExe() },
+  // The oldest release that was checked.
+  { runtime: "node", exe: nodeExeAtLeast("24.20.0") },
+])("$runtime", ({ runtime, exe }) => {
+  it.skipIf(!exe)("copies the members of an algorithm before it runs more script", async () => {
+    await using proc = Bun.spawn({
+      cmd: [exe!, join(import.meta.dir, "copied-members-fixture.mjs")],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+
+    const both = (result: string) => ({ overwritten: result, detached: result });
+    const secret = both("05050505050505050505050505050505");
+    const cfb = runtime === "bun" ? secret : both("NotSupportedError");
+    expect(JSON.parse(stdout)).toEqual({
+      "deriveKey PBKDF2 salt[8]": both("60b95f36d8861995c5e6225b3dcc288a"),
+      "deriveKey PBKDF2 salt[8] from hash": "9b378574a42e2e9ec727c9284175e8e7",
+      "deriveKey HKDF salt[8]": both("94cfb5987142541ea82f125c15194d11"),
+      "deriveKey HKDF salt[8] from hash": "53afcdb7b3f2a08f267483ef910bec5c",
+      "deriveKey HKDF info[8]": both("94cfb5987142541ea82f125c15194d11"),
+      "deriveKey HKDF info[1025]": both("OperationError"),
+      "wrapKey AES-GCM iv[12]": secret,
+      "wrapKey AES-GCM additionalData[4]": secret,
+      "wrapKey ChaCha20-Poly1305 iv[12]": secret,
+      "wrapKey ChaCha20-Poly1305 additionalData[4]": secret,
+      "wrapKey AES-CBC iv[16]": secret,
+      "wrapKey AES-CFB-8 iv[16]": cfb,
+      "wrapKey AES-CTR counter[16]": secret,
+      "wrapKey RSA-OAEP label[4]": secret,
+      "unwrapKey AES-GCM iv[12]": secret,
+      "unwrapKey AES-GCM additionalData[4]": secret,
+      "unwrapKey ChaCha20-Poly1305 iv[12]": secret,
+      "unwrapKey ChaCha20-Poly1305 additionalData[4]": secret,
+      "unwrapKey AES-CBC iv[16]": secret,
+      "unwrapKey AES-CFB-8 iv[16]": cfb,
+      "unwrapKey AES-CTR counter[16]": secret,
+      "unwrapKey RSA-OAEP label[4]": secret,
+    });
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("a call stops when its promise cannot settle", () => {
+  async function run(files: Record<string, string>) {
+    using dir = tempDir("cannot-settle", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.mjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it("unwrapKey in a ShadowRealm that was collected", async () => {
+    const result = await run({
+      "index.mjs": `
+        import { fullGC } from "bun:jsc";
+        const iv = new Uint8Array(12);
+        const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, ["wrapKey"]);
+        const wrapped = new Uint8Array(await crypto.subtle.wrapKey("jwk", key, key, { name: "AES-GCM", iv }));
+        const start = \`started => {
+          crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["unwrapKey"]).then(key => {
+            const algorithm = { name: "AES-GCM", iv: new Uint8Array(12) };
+            crypto.subtle.unwrapKey("jwk", new Uint8Array([\${wrapped}]), key, algorithm, "AES-GCM", false, ["wrapKey"]);
+            started();
+          });
+        }\`;
+        // Only microtasks run here, so the results wait in the event loop's queue.
+        for (let i = 0; i < 24; i++) await new Promise(started => new ShadowRealm().evaluate(start)(started));
+        // Unlike Bun.gc(true), this leaves some SubtleCrypto wrappers to be swept later.
+        fullGC();
+        const shapes = Array.from({ length: 5000 }, (_, i) => ({ ["k" + i]: i }));
+        await crypto.subtle.digest("SHA-256", iv);
+        console.log(shapes.length);
+      `,
+    });
+    expect(result).toEqual({ stdout: "5000\n", stderr: "", exitCode: 0 });
+  });
+
+  const guest = `
+    export const call = (method, ...args) => {
+      const held = new FormData();
+      crypto.subtle[method](...args).then(console.log, console.log).then(() => held);
+    };
+  `;
+  const host = `
+    import { heapStats } from "bun:jsc";
+    const algorithm = { name: "AES-GCM", iv: new Uint8Array(12) };
+    const usages = ["encrypt", "wrapKey", "unwrapKey"];
+    const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, usages);
+    const count = () => heapStats().objectTypeCounts.FormData;
+    const keep = new FormData(), baseline = count();
+    const graph = new Bun.ModuleGraph();
+    const guest = await graph.import(import.meta.dir + "/guest.mjs");
+    process.once("beforeExit", async () => {
+      let kept;
+      for (let turn = 0; turn < 200 && kept !== 0; turn++) {
+        await new Promise(resolve => setImmediate(resolve));
+        Bun.gc(true);
+        kept = count() - baseline;
+      }
+      console.log("kept", kept, keep.constructor.name);
+    });
+  `;
+
+  it.each([
+    {
+      method: "unwrapKey",
+      body: `
+        const notADictionary = await crypto.subtle.encrypt(algorithm, key, Buffer.from("5"));
+        graph.run(() => guest.call("unwrapKey", "jwk", notADictionary, key, algorithm, "AES-GCM", false, usages));
+        graph.dispose();
+      `,
+    },
+    {
+      method: "wrapKey",
+      body: `
+        Object.prototype.toJSON = () => console.log("toJSON");
+        const disposes = { ...algorithm, get tagLength() { graph.dispose(); } };
+        graph.run(() => guest.call("wrapKey", "jwk", key, key, disposes));
+        delete Object.prototype.toJSON;
+      `,
+    },
+  ])("$method in a Bun.ModuleGraph that was disposed", async ({ body }) => {
+    const result = await run({ "guest.mjs": guest, "index.mjs": host + body });
+    expect(result).toEqual({ stdout: "kept 0 FormData\n", stderr: "", exitCode: 0 });
   });
 });
 

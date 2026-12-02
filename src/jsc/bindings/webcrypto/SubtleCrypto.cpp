@@ -653,6 +653,15 @@ static std::optional<Vector<uint8_t>> copyToVector(BufferSource&& data, Ref<Defe
     return Vector<uint8_t> { std::span { data.data(), data.length() } };
 }
 
+// For a method that runs script between normalizing the algorithm and using it.
+static bool copyBuffers(CryptoAlgorithmParameters& params, DeferredPromise& promise)
+{
+    if (params.tryCopyBuffers())
+        return true;
+    promise.reject(OperationError, "Input data is too large"_s);
+    return false;
+}
+
 static bool isSupportedExportKey(CryptoAlgorithmIdentifier identifier)
 {
     switch (identifier) {
@@ -741,6 +750,16 @@ RefPtr<DeferredPromise> getPromise(DeferredPromise* index, WeakPtr<SubtleCrypto>
 {
     if (weakThis)
         return weakThis->m_pendingPromises.take(index);
+    return nullptr;
+}
+
+// For a step that leaves the promise pending. What it returns has a globalObject().
+RefPtr<DeferredPromise> SubtleCrypto::peekPromise(DeferredPromise* index)
+{
+    RefPtr promise = m_pendingPromises.get(index);
+    if (!promise || !promise->isSuspended())
+        return promise;
+    m_pendingPromises.remove(index);
     return nullptr;
 }
 
@@ -1047,6 +1066,8 @@ void SubtleCrypto::deriveKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&& a
         return;
     }
     auto params = paramsOrException.releaseReturnValue();
+    if (!copyBuffers(*params, promise.get()))
+        return;
 
     auto importParamsOrException = normalizeCryptoAlgorithmParameters(state, derivedKeyType, Operations::ImportKey);
     RETURN_IF_EXCEPTION(scope, void());
@@ -1410,9 +1431,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
     WeakPtr weakThis { *this };
     auto callback = [index, weakThis, wrapAlgorithm, wrappingKey = Ref { wrappingKey }, wrapParams = WTF::move(wrapParams), isEncryption, context, workQueue = m_workQueue](SubtleCrypto::KeyFormat format, KeyData&& key) mutable {
         if (weakThis) {
-            // get() peeks the map's Ref as a raw pointer; the JWK error paths below remove that
-            // Ref before rejecting, so hold our own reference like the unwrapKey callback does.
-            if (RefPtr promise = weakThis->m_pendingPromises.get(index)) {
+            if (auto promise = weakThis->peekPromise(index)) {
                 auto& vm = promise->globalObject()->vm();
                 auto scope = DECLARE_THROW_SCOPE(vm);
                 Vector<uint8_t> bytes;
@@ -1431,6 +1450,10 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                     if (scope.exception()) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);
                         promise->reject(Exception { ExistingExceptionError });
+                        return;
+                    }
+                    if (!copyBuffers(*wrapParams, *promise)) [[unlikely]] {
+                        weakThis->m_pendingPromises.remove(index);
                         return;
                     }
                     String jwkString = JSONStringify(promise->globalObject(), jwk, 0);
@@ -1510,6 +1533,8 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
         isDecryption = true;
     }
     auto unwrapParams = unwrapParamsOrException.releaseReturnValue();
+    if (!copyBuffers(*unwrapParams, promise.get()))
+        return;
 
     auto unwrappedKeyAlgorithmOrException = normalizeCryptoAlgorithmParameters(state, unwrappedKeyAlgorithmIdentifier, Operations::ImportKey);
     RETURN_IF_EXCEPTION(scope, void());
@@ -1553,7 +1578,7 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
     WeakPtr weakThis { *this };
     auto callback = [index, weakThis, format, importAlgorithm, unwrappedKeyAlgorithm = crossThreadCopyImportParams(*unwrappedKeyAlgorithm), extractable, keyUsagesBitmap](const Vector<uint8_t>& bytes) mutable {
         if (weakThis) {
-            if (RefPtr promise = weakThis->m_pendingPromises.get(index)) {
+            if (auto promise = weakThis->peekPromise(index)) {
                 auto& state = *(promise->globalObject());
                 auto& vm = state.vm();
                 JSLockHolder locker(vm);

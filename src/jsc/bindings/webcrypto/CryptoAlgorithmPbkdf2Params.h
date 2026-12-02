@@ -53,6 +53,7 @@ public:
     }
 
     Class parametersClass() const final { return Class::Pbkdf2Params; }
+    bool tryCopyBuffers() final { return tryCopy(salt, m_saltVector); }
 
     CryptoAlgorithmPbkdf2Params isolatedCopy() const
     {

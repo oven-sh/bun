@@ -280,6 +280,7 @@
     "snippets"
   ],
   "excludeFiles": [
+    "aot/a-question-for-a-member-of-bun-makes-what-the-member-reads.test.ts",
     "aot/mock-commonjs-sites.test.ts",
     "aot/plain-bun.test.ts",
     "bundler/bundler_compile_aot.test.ts",

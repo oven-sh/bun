@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.buildkite.cleanup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string><![CDATA[PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; BASE_PREFIX=$([ "$(uname -m)" = "arm64" ] && echo "/opt/homebrew" || echo "/usr/local"); { rm -rf $BASE_PREFIX/{var,etc}/buildkite-agent/{builds,cache}/* /Users/administrator/Library/Services/buildkite-agent/{builds,cache}/* /tmp/* /var/tmp/* || true; } && { chown -R administrator:admin $BASE_PREFIX/var/buildkite-agent $BASE_PREFIX/etc/buildkite-agent || true; } && { chmod -R 755 $BASE_PREFIX/var/buildkite-agent $BASE_PREFIX/etc/buildkite-agent || true; } && { shutdown -r now || reboot; }]]></string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>27</integer></dict>
+</dict>
+</plist>

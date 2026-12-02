@@ -93,7 +93,7 @@ const pause = seconds => spawnSync("/bin/sleep", [String(seconds)]);
 // What both programs read.
 
 // Not in /tmp for the guest: the nightly that it runs at the end empties /tmp.
-const work = mkdtempSync(mode === "guest" ? join(homedir(), "symbol-cache-probe-") : "/tmp/symbol-cache-probe-");
+const work = mkdtempSync(mode === "host" ? "/tmp/symbol-cache-probe-" : join(homedir(), "symbol-cache-probe-"));
 
 /** The capacity of the Data volume as Foundation gives it. "Important usage" counts what macOS can purge as free. */
 function capacity(title) {
@@ -294,8 +294,8 @@ if (mode === "host") {
   process.exit(0);
 }
 
-if (mode !== "guest") {
-  console.log(`usage: ${process.argv[1]} host|guest`);
+if (mode !== "guest" && mode !== "handoff") {
+  console.log(`usage: ${process.argv[1]} host|guest|handoff`);
   process.exit(1);
 }
 
@@ -488,6 +488,96 @@ const crash = (label, file, wait = reportWait) => {
 
 const one = join(work, "probe-one");
 spawnSync("/bin/mv", [original, one]);
+
+// The stand-ins for the restart of the nightly, which has /usr/local/bin first in its PATH.
+const marker = join(homedir(), "nightly-probe.txt");
+const standIns = () => {
+  const stub = join(work, "stub");
+  writeFileSync(stub, `#!/bin/sh\necho "$(date -u +%FT%TZ) $(basename "$0") $* as uid $(id -u)" >> ${marker}\n`);
+  sh(
+    "",
+    `sudo install -m 755 ${stub} /usr/local/bin/shutdown && sudo install -m 755 ${stub} /usr/local/bin/reboot; echo "stand-ins: exit $?"
+     PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin command -v shutdown reboot`,
+  );
+  return (
+    spawnSync("/bin/sh", ["-c", "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin command -v shutdown"], {
+      encoding: "utf8",
+    }).stdout.trim() === "/usr/local/bin/shutdown"
+  );
+};
+
+if (mode === "handoff") {
+  // The two steps that the Notes of #49830 give to the person with root, from the files that have their text.
+  const step1 = fileURLToPath(new URL("darwin-symbol-cache-probe-handoff-1.sh", import.meta.url));
+  const step2 = fileURLToPath(new URL("darwin-symbol-cache-probe-handoff-2.sh", import.meta.url));
+  const mainPlist = fileURLToPath(new URL("darwin-symbol-cache-probe.main.plist", import.meta.url));
+  const plist = "/Library/LaunchDaemons/com.buildkite.cleanup.plist";
+  try {
+    group("1. A crash, so that the cache has an entry of this guest", true);
+    crash("1a: a new executable, first crash", one);
+    asRoot("Before step 1");
+
+    group("2. Step 1 of the handoff: the space", true);
+    const beforeStep1 = reading("before: step 1");
+    sh("", `cat ${step1}; echo "== it runs"; sh -x ${step1} 2>&1`, { timeout: 240_000 });
+    pause(5);
+    console.log(`  => ${between(beforeStep1, reading("after: step 1"))}`);
+    sh(
+      "",
+      `echo "entries left in the folder: $(sudo ls -A ${cache} | wc -l)"; echo "the daemon: $(pgrep -x coresymbolicationd | tr '\n' ' ')"`,
+    );
+    asRoot("After step 1");
+
+    group("3. A crash after step 1: the daemon starts again and writes a new file", true);
+    crash("3a: a copy with another UUID", another());
+    asRoot("After that crash");
+
+    group("4. Step 2 of the handoff: the nightly of main, as a host has it, becomes the nightly of #49830", true);
+    if (!standIns()) throw new Error("the stand-in for shutdown is not first in the PATH of the nightly");
+    sh(
+      "The guest gets the nightly of main, loaded as on a host",
+      `shasum -a 256 ${mainPlist}
+       sudo install -m 644 -o root -g wheel ${mainPlist} ${plist}; echo "install: exit $?"
+       sudo launchctl bootstrap system ${plist}; echo "bootstrap: exit $?"
+       ls -l ${plist}; sudo launchctl print system/com.buildkite.cleanup 2>&1 | grep -E '^[[:space:]]*(state|runs|last exit code) ' | head -4`,
+    );
+    sh("", `cat ${step2}; echo "== it runs"; sh -x ${step2} 2>&1; echo "step 2: exit $?"`, { timeout: 240_000 });
+    sh(
+      "Step 3 of the handoff: the check",
+      `ls -l ${plist} /var/root/com.buildkite.cleanup.plist.main 2>&1; sudo ls -l /var/root/com.buildkite.cleanup.plist.main
+       echo "lines with coresymbolicationd in the script: $(plutil -extract ProgramArguments.2 raw ${plist} | grep -c coresymbolicationd)"
+       cmp ${plist} ${fileURLToPath(new URL("darwin-symbol-cache-probe.plist", import.meta.url))} && echo "the file is the plist that install() of #49830 writes, byte for byte"
+       sudo launchctl print system/com.buildkite.cleanup 2>&1 | grep -E '^[[:space:]]*(state|runs|last exit code|program) ' | head -5`,
+    );
+
+    group("5. The new nightly runs once, with stand-ins for the restart", true);
+    sh(
+      "",
+      `mkdir -p /tmp/nightly-probe-folder && touch /var/tmp/nightly-probe-file; echo "entries in the cache folder: $(sudo ls -A ${cache} | wc -l)"`,
+    );
+    const beforeNightly = reading("before: the nightly");
+    sh(
+      "",
+      `sudo launchctl kickstart -p system/com.buildkite.cleanup; echo "kickstart: exit $?"
+       for i in $(seq 1 90); do [ -s ${marker} ] && break; sleep 1; done
+       echo "== what the stand-ins wrote"; cat ${marker} 2>&1
+       echo "== the job"; sudo launchctl print system/com.buildkite.cleanup 2>&1 | grep -E '^[[:space:]]*(state|runs|last exit code) ' | head -4
+       echo "entries in the cache folder: $(sudo ls -A ${cache} | wc -l)"
+       echo "left in /tmp: $(ls -A /tmp | wc -l) entries; left in /var/tmp: $(ls -A /var/tmp | wc -l) entries"`,
+      { timeout: 240_000 },
+    );
+    pause(5);
+    console.log(`  => ${between(beforeNightly, reading("after: the nightly, the daemon still runs"))}`);
+    sh("", `sudo symbolscache shutdown 2>&1; sleep 5; echo "the daemon: $(pgrep -x coresymbolicationd | tr '\n' ' ')"`);
+    console.log(`  => ${between(beforeNightly, reading("after: the daemon ended, as the restart ends it"))}`);
+    asRoot("After the nightly");
+  } catch (error) {
+    console.log(`the trial failed: ${error?.stack ?? error}`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  process.exit(0);
+}
 
 try {
   group("1. Crashes of executables that the guest has not seen", true);

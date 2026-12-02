@@ -1970,7 +1970,7 @@ async function probePipeline() {
   // The guest of a tart agent: a copy of the image that the end of the job removes.
   const guest = (release: number) => ({
     key: `symbol-probe-guest-${release}`,
-    label: `:darwin: aarch64 tart ${release} - symbol cache probe in the guest`,
+    label: `:darwin: aarch64 tart ${release} - the handoff of #49830 in the guest`,
     agents: { queue: "test-darwin", os: "darwin", arch: "aarch64", tart: "true", release: String(release) },
     priority: 1,
     timeout_in_minutes: 45,
@@ -1978,38 +1978,10 @@ async function probePipeline() {
     // The profile build of main build 144684.
     env: { BUN_PROBE_CRASH_BUILD: "01a22b48-18b8-4931-af59-d911a5558723" },
     // A tart host runs a command in its guest only when the command names the runner.
-    command: "node scripts/darwin-symbol-cache-probe.mjs guest # runner.node.mjs",
+    command: "node scripts/darwin-symbol-cache-probe.mjs handoff # runner.node.mjs",
   });
   const pipeline = {
-    steps: [
-      guest(26),
-      guest(15),
-      // hardtack, with the hours of 2026-12-01 in which its volume got 24.5 GiB back.
-      bare(
-        "bare-26-6-2",
-        ":darwin: aarch64 bare 26.6.2 - symbol cache probe",
-        { arch: "aarch64", "distro-version": "26.6.2" },
-        1,
-        0,
-        {
-          BUN_PROBE_LOG_WINDOWS: "1796163300-1796166900,1796157480-1796176020",
-        },
-      ),
-      bare(
-        "bare-26-6-1",
-        ":darwin: aarch64 bare 26.6.1 - symbol cache probe",
-        { arch: "aarch64", "distro-version": "26.6.1" },
-        5,
-        3,
-      ),
-      bare(
-        "bare-x64-15",
-        ":darwin: x64 bare 15.7.9 - symbol cache probe",
-        { arch: "x64", "distro-version": "15.7.9" },
-        1,
-        0,
-      ),
-    ],
+    steps: [guest(26), guest(15)],
   };
   const contentPath = join(process.cwd(), ".buildkite", "ci.json");
   writeFileSync(contentPath, JSON.stringify(pipeline, null, 2));

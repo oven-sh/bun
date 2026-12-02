@@ -3,6 +3,7 @@
 //
 //   bun test/aot/tools/ir-test-from-source.ts main.ts > main.ir        needs testaot: $TESTAOT, or beside the Bun that runs this
 //
+// The front end is $FRONT_END, or the Bun that runs this.
 // The source comes first, as comments, then a header that prints the code that the walk builds for every function, then the records with ids from 0: those of the
 // program's files, the library functions that Link does not call unreached, and what either names. A library function that is only named
 // has a body that ends at once.
@@ -77,7 +78,7 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
   const flags = /^\/\/ Flags:.* --aot-erase-types\b/m.test(sourceText) ? ["--aot-erase-types"] : [];
   run(
     // Only the program is wanted. The executable is as large as Bun, and writing it takes longer than the build.
-    [frontEnd ?? bunExe(), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
+    [resolve(frontEnd ?? bunExe()), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
     dirname(resolve(source)),
     bunEnv,
     program,

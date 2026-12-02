@@ -18,7 +18,8 @@ const moreFlags = (process.env.AOT_ANSWERS_FLAGS ?? "").split(" ").filter(Boolea
 export const answersTests = (part: number, parts: number) =>
   testsMadeOf(
     "answers",
-    ["answers-test-from-source.ts", "--stored"],
+    // It erases types with the transpiler of the Bun that runs it.
+    [bunExe(), "answers-test-from-source.ts", "--stored"],
     /\.(ts|js|mjs)$/,
     "programs that tell their answers",
     part,
@@ -28,7 +29,7 @@ export const answersTests = (part: number, parts: number) =>
 export const fromSourceTests = (part: number, parts: number) =>
   testsMadeOf(
     "from-source",
-    ["update-ir-tests.ts", "--print-anew"],
+    [bunOfScripts, "update-ir-tests.ts", "--print-anew"],
     /\.ir$/,
     "tests that hold their source",
     part,
@@ -51,7 +52,7 @@ function testsMadeOf(folderName: string, tool: string[], isTest: RegExp, title: 
       mine.map(name =>
         slot(async () => {
           await using child = Bun.spawn({
-            cmd: [bunOfScripts, join(import.meta.dir, "..", "tools", tool[0]), tool[1], join(folder, name)],
+            cmd: [tool[0], join(import.meta.dir, "..", "tools", tool[1]), tool[2], join(folder, name)],
             // What is not named, ../shell/tools looks for in and beside the Bun that runs the tool.
             env: { ...bunEnv, FRONT_END: bunExe(), TESTAOT: testaot, JSC: jsc },
             stdin: "ignore",

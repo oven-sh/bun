@@ -1,7 +1,7 @@
 // How the tests of test/aot start a command, and what they make of how it ended.
 import { expect } from "bun:test";
 import { closeSync, existsSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, utimesSync } from "fs";
-import { bunExe, isASAN, isLinux, isWindows } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows } from "harness";
 import { availableParallelism, tmpdir } from "os";
 import { join } from "path";
 import { locksEnvironment } from "../hardened";
@@ -200,6 +200,8 @@ export function namesOfSections(path: string) {
 // process and run, so no test removes it. Every use marks it, a test file takes minutes, and a machine that tests a new Bun every
 // few minutes would hold dozens: whoever makes one removes those that nobody has used for an hour.
 export function withoutDebugInformation(_folder?: string): string[] {
+  // With the flag a build writes an executable all the same.
+  if (bunEnv.BUN_AOT_WRITES_PROGRAM_ALONE) return [];
   const strip = isLinux && Bun.which("strip");
   const { ino, size, mtimeMs } = statSync(bunExe());
   // A Bun with AddressSanitizer is large without it too.

@@ -207,9 +207,9 @@ test("no test file here hands a limit of its own to what it took straight from b
 
 if (isASAN || isDebug) raiseDefaultTimeout(1_000);
 test.skipIf(!isASAN && !isDebug)(
-  "a case of a Bun with assertions outlasts a default that is under the runner's",
+  "a case of a Bun with assertions outlasts a default that is under the runner's, and the five seconds of bun:test",
   async () => {
-    await Bun.sleep(3_000);
+    await Bun.sleep(6_000);
   },
 );
 

@@ -7240,6 +7240,26 @@ for (const forceWaiterThread of isLinux ? [false, true] : [false]) {
         expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
       });
 
+      test("a script waits for another one to exit", async () => {
+        const pkg = { scripts: { postinstall: `if mkdir ../first; then ${bunExe()} -e 'Bun.sleepSync(1000)'; fi` } };
+        using ctx = await setupScriptPackages("hoisted", { a: pkg, b: pkg });
+        await writeFile(
+          ctx.packageJson,
+          JSON.stringify({ dependencies: { a: "1.0.0", b: "1.0.0" }, trustedDependencies: ["a", "b"] }),
+        );
+
+        await using proc = spawn({
+          cmd: [bunExe(), "install", "--concurrent-scripts=1"],
+          cwd: ctx.packageDir,
+          stdio: ["ignore", "ignore", "ignore"],
+          env: forceWaiterThread ? { ...ctx.env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" } : ctx.env,
+        });
+
+        expect(await proc.exited).toBe(0);
+        expect(existsSync(ctx.installed("first"))).toBeTrue();
+        expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
+      });
+
       test("bun pm trust", async () => {
         using ctx = await setupTest();
         const { packageDir, packageJson, env } = ctx;

@@ -1,32 +1,49 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs, { readdirSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import path from "path";
+import { TestRegistry } from "registry";
 
 // Whether `bun init` emits CLAUDE.md depends on a `claude` binary being on
 // PATH, which varies by CI machine — disable the detection so the directory
 // snapshots are stable everywhere.
-const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+const realInstallEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+
+// Every `bun init` runs `bun install`, and goes on if that fails. For the tests of what `bun init` itself writes, the
+// registry has empty packages for the blank template and nothing for the others.
+const storage = tempDir("bun-init-registry", {});
+const registry = new TestRegistry({ storage: String(storage) }).start();
+const initEnv = { ...realInstallEnv, BUN_CONFIG_REGISTRY: registry.url };
+
+beforeAll(async () => {
+  for (const [name, version] of [
+    ["typescript", "7.0.0"],
+    ["@types/bun", "1.0.0"],
+  ]) {
+    const manifest = { name, version };
+    const tarball = `${path.posix.basename(name)}-${version}.tgz`;
+    await Bun.write(
+      path.join(String(storage), name, "package.json"),
+      JSON.stringify({
+        name,
+        "dist-tags": { latest: version },
+        "versions": { [version]: { ...manifest, dist: { tarball: `${registry.url}${name}/-/${tarball}` } } },
+      }),
+    );
+    await Bun.Archive.write(
+      path.join(String(storage), name, tarball),
+      { "package/package.json": JSON.stringify(manifest) },
+      { compress: "gzip" },
+    );
+  }
+});
+
+afterAll(() => {
+  registry.stop();
+  storage[Symbol.dispose]();
+});
 
 (isWindows ? describe : describe.concurrent)("bun init", () => {
-  // Every test's `bun init` runs a real `bun install`. bun dedupes downloads
-  // within a process but not across them, so on a cold CI cache the concurrent
-  // inits each re-fetch the same tarballs. Prime the shared install cache once,
-  // serially: `--react=shadcn`'s lockfile is a superset of the other react
-  // templates', and `-y` covers the blank template (typescript + @types/bun).
-  beforeAll(async () => {
-    for (const flag of ["-y", "--react=shadcn"]) {
-      const temp = tempDirWithFiles("bun-init-cache-prime", {});
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "init", flag],
-        cwd: temp,
-        stdio: ["ignore", "ignore", "ignore"],
-        env: initEnv,
-      });
-      await proc.exited;
-    }
-  }, 240_000);
-
   test("bun init works", async () => {
     await using temp = tempDir("bun-init-works", {});
 
@@ -462,7 +479,7 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
         cmd: [bunExe(), "init", flag],
         cwd: temp,
         stdio: ["ignore", "pipe", "pipe"],
-        env: initEnv,
+        env: realInstallEnv,
       });
       const [initStdout, initStderr, initExited] = await Promise.all([
         init.stdout.text(),
@@ -563,7 +580,12 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
         cmd: [bunExe(), "init", "-y", "app"],
         cwd: temp,
         stdio: ["ignore", "ignore", "inherit"],
-        env: { ...bunEnv, PATH: `${path.join(String(temp), "bin")}:${bunEnv.PATH}`, CURSOR_AGENT_RULE_DISABLED: "1" },
+        env: {
+          ...initEnv,
+          BUN_AGENT_RULE_DISABLED: undefined,
+          PATH: `${path.join(String(temp), "bin")}:${bunEnv.PATH}`,
+          CURSOR_AGENT_RULE_DISABLED: "1",
+        },
       });
       expect(await init.exited).toBe(0);
       expect(fs.readFileSync(path.join(String(temp), "app/CLAUDE.md"), "utf8")).toStartWith("Default to using Bun");
@@ -616,7 +638,8 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
       cwd: temp,
       stdio: ["ignore", "inherit", "inherit"],
       env: {
-        ...bunEnv,
+        ...initEnv,
+        BUN_AGENT_RULE_DISABLED: undefined,
         // Simulate Cursor being installed via CURSOR_TRACE_ID env var
         CURSOR_TRACE_ID: "test-trace-id",
       },

@@ -131,7 +131,7 @@ const NARROWED: &str = "export const read = \"a\" in held ? held.b : held.a;\n";
 // tsc 7.0.2 reports each of these.
 #[test]
 fn a_checked_file_is_held_to_the_names_of_an_untyped_literal_however_it_uses_them() {
-    let uses: [(&str, u32); 15] = [
+    let uses: [(&str, u32); 19] = [
         ("export const read = held.b;\n", 2339),
         ("held.b = 1;\n", 2339),
         ("export const read = held[\"b\"];\n", 7053),
@@ -147,6 +147,19 @@ fn a_checked_file_is_held_to_the_names_of_an_untyped_literal_however_it_uses_the
             2537,
         ),
         ("export const read = held!.b;\n", 2339),
+        ("export const read = (held satisfies object).b;\n", 2339),
+        (
+            "declare function step(): void;\nexport const read = (step(), held).b;\n",
+            2339,
+        ),
+        (
+            "let copy = held;\nexport const read = (copy = held).b;\n",
+            2339,
+        ),
+        (
+            "export function read(this: typeof held) {\n  return this.b;\n}\n",
+            2339,
+        ),
         ("export const read = [held][0].b;\n", 2339),
         (
             "export const kept = held;\nexport type Read = (typeof held)[\"b\"];\n",
@@ -260,8 +273,24 @@ fn a_checked_file_is_held_to_the_names_of_a_literal_that_an_untyped_file_widens_
 fn a_checked_file_is_held_to_no_name_of_a_literal_that_tsc_widens_beside_others() {
     let inner =
         "const inner = held.inner;\nexport const read = \"a\" in inner ? inner.b : inner.a;\n";
-    let cases: [(&str, &str); 35] = [
+    let cases: [(&str, &str); 39] = [
         (ONE_OF_TWO, NARROWED),
+        (
+            ONE_OF_TWO,
+            "export function read(this: typeof held) {\n  return \"a\" in this ? this.b : this.a;\n}\n",
+        ),
+        (
+            ONE_OF_TWO,
+            "export const read = \"a\" in held ? (held satisfies object).b : 0;\n",
+        ),
+        (
+            ONE_OF_TWO,
+            "declare function step(): void;\nexport const read = \"a\" in held ? (step(), held).b : 0;\n",
+        ),
+        (
+            ONE_OF_TWO,
+            "let copy = held;\nexport const read = \"a\" in held ? (copy = held).b : 0;\n",
+        ),
         (
             ONE_OF_TWO,
             "export const read = \"a\" in held! ? held!.b : 0;\n",
@@ -499,6 +528,24 @@ fn a_name_that_some_literals_have_stops_no_build_where_they_are_declared_one_by_
         "const a = { a: 1 };\nconst b = { b: 2 };\nexport const held = [].length ? a : b;\n";
     let codes = codes_of_reader_of_held(untyped, "export const read = [held.a, held.b];\n");
     assert_eq!(codes, [0; 0]);
+}
+
+// tsc 7.0.2 accepts each of these. A stored literal does not say which union narrowing took it from.
+#[test]
+fn a_name_of_another_literal_is_an_error_once_what_narrowing_left_is_stored() {
+    let readers: [&str; 4] = [
+        "export function read() {\n  if (\"a\" in held) {\n    const one = held;\n    return one.b;\n  }\n}\n",
+        "export function read() {\n  if (\"a\" in held) {\n    const box = { one: held };\n    return box.one.b;\n  }\n}\n",
+        "function pick() {\n  if (\"a\" in held) return held;\n  throw 0;\n}\nexport const read = pick().b;\n",
+        "function id<T>(of: T): T {\n  return of;\n}\nexport const read = \"a\" in held ? id(held).b : 0;\n",
+    ];
+    for reader in readers {
+        assert_eq!(
+            codes_of_reader_of_held(ONE_OF_TWO, reader),
+            [2339],
+            "{reader}"
+        );
+    }
 }
 
 // tsc 7.0.2 reports TS2339. A build does not look up what an assignment pattern reads.

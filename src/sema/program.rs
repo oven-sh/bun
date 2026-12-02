@@ -10208,6 +10208,16 @@ impl<'s> Files<'s> {
         self.sym(file, self.bound(file).file_symbol)
     }
 
+    /// The `export=` of the JavaScript module `file`, if the module stores `name` beside it: `module.exports.b = b`.
+    pub fn module_exports_with_name_beside(&self, file: FileId, name: Atom) -> Option<Sym> {
+        if name == known::export_equals || !self.hir(file).is_js || !self.module(file).is_module() {
+            return None;
+        }
+        let module = self.file_symbol(file);
+        let assigned = self.export(module, known::export_equals)?;
+        self.export(module, name).map(|_| assigned)
+    }
+
     /// The module that `spec` resolves to in `file`, for callers that know the specifier but not
     /// its position: its resolution for a plain `import`, or else for whatever use requests it
     /// there.

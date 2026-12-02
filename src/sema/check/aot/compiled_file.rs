@@ -1,4 +1,4 @@
-use crate::atom::{Atom, known};
+use crate::atom::Atom;
 use crate::bind::PatParent;
 use crate::check::mapped::AccessNode;
 use crate::check::shape::{Access, Found};
@@ -144,16 +144,8 @@ impl<'s> Checker<'_, 's> {
         let Some((file, ..)) = declared else {
             return false;
         };
-        let files = self.files();
-        if name == known::export_equals || !files.hir(file).is_js || !files.module(file).is_module()
-        {
-            return false;
-        }
-        let module = files.file_symbol(file);
-        let Some(assigned) = files.export(module, known::export_equals) else {
-            return false;
-        };
-        files.export(module, name).is_some() && self.type_of_symbol(assigned) == ty
+        let assigned = (self.files()).module_exports_with_name_beside(file, name);
+        assigned.is_some_and(|assigned| self.type_of_symbol(assigned) == ty)
     }
 
     pub(in crate::check) fn follows_variables_that_start_empty(&self, file: FileId) -> bool {

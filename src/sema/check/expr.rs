@@ -4128,13 +4128,29 @@ impl<'p, 's> Checker<'p, 's> {
                     Unnarrowed::Type(declared)
                 };
             }
-            ExprKind::NonNull(inner) => return self.type_before_narrowing(file, inner),
+            ExprKind::This => {
+                let this = self.hir(file).node(e);
+                return match self.try_get_this_type_at(file, this) {
+                    Some(declared) => Unnarrowed::Type(declared),
+                    None => Unnarrowed::Same,
+                };
+            }
+            ExprKind::NonNull(inner)
+            | ExprKind::Satisfies { expr: inner, .. }
+            | ExprKind::Assign {
+                op: None,
+                value: inner,
+                ..
+            }
+            | ExprKind::Binary {
+                op: BinOp::Comma,
+                right: inner,
+                ..
+            } => return self.type_before_narrowing(file, inner),
             ExprKind::Dot { obj, name, .. } => (obj, name, ExprId::NONE),
             ExprKind::Index { obj, index, .. } => (obj, Atom::NONE, index),
-            ExprKind::Assign { .. }
-            | ExprKind::Binary {
-                op: BinOp::Comma, ..
-            } => return Unnarrowed::Unknown,
+            // `a ??= b` is `a` or `b`.
+            ExprKind::Assign { .. } => return Unnarrowed::Unknown,
             _ => return Unnarrowed::Same,
         };
         let object = match self.type_before_narrowing(file, object) {

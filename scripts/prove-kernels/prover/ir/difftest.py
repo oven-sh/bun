@@ -18,7 +18,7 @@ from .parse import Parser
 from .semantics import SEMANTICS, name_of, undefined
 from .state import State
 
-SLOT, SLOTS, OBJECT = 64, 4, 1 << 17
+SLOT, SLOTS, OBJECT = 64, 4, 1 << 18
 FEATURES = {"x64": "+avx2,+bmi,+bmi2,+lzcnt,+popcnt", "arm64": "+neon"}
 AVX512 = ",+avx512bw,+avx512vl,+avx512vbmi,+avx512vbmi2"
 EMULATORS = {"x64": [], "arm64": ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]}

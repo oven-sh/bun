@@ -1124,8 +1124,13 @@ test("--parallel work-stealing balances an uneven directory split", async () => 
   // worker 3 owns the three fast files and finishes first. It then steals
   // from the back of the largest a-range. Assertions: all 11 complete, and the
   // PID that ran d/ also ran at least one a/ file (the steal).
-  const slow = `import {test,expect} from "bun:test"; import {appendFileSync} from "fs";
-    test("t", async () => { appendFileSync(process.env.LOG, JSON.stringify({pid: process.pid, file: import.meta.path}) + "\\n"); await Bun.sleep(250); expect(1).toBe(1); });`;
+  // An a/ file ends once all four workers are in one.
+  const slow = `import {test} from "bun:test"; import {appendFileSync, mkdirSync, readdirSync} from "fs";
+    test("t", async () => {
+      appendFileSync(process.env.LOG, JSON.stringify({pid: process.pid, file: import.meta.path}) + "\\n");
+      mkdirSync("in-a/" + process.pid, { recursive: true });
+      while (readdirSync("in-a").length < 4) await Bun.sleep(5);
+    }, 30_000);`;
   const fast = `import {test,expect} from "bun:test"; import {appendFileSync} from "fs";
     test("t", () => { appendFileSync(process.env.LOG, JSON.stringify({pid: process.pid, file: import.meta.path}) + "\\n"); expect(1).toBe(1); });`;
   const files: Record<string, string> = {};

@@ -16,6 +16,38 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/two-captured-variables-that-hold-one-value-end-the-build-of-their-loop.test.ts": {
+    "default": 1200,
+    "asan": 4800
+  },
+  "aot/what-another-file-lays-on-a-module-object-is-what-require-answers.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/the-actual-file-after-a-mock-over-a-hooks-mock.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/the-end-of-a-mock-over-a-preloads-mock.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-factory-that-imports-what-a-run-time-name-imports.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-factory-that-imports-what-the-test-imports-twice.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-file-kept-above-a-mocked-data-file-is-named.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/an-import-by-name-waits-for-a-pending-factory.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/many-mocks-whose-factories-import-their-importers.test.ts": {
     "default": 2200,
     "asan": 2400
@@ -3151,6 +3183,30 @@
     "default": 5300,
     "asan": 7800
   },
+  "aot/a-declaration-file-in-a-run-that-may-mock-any-module.test.ts": {
+    "default": 1100,
+    "asan": 4400
+  },
+  "aot/a-name-that-a-declaration-file-does-not-export.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/array-moves-across-realms.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/low-pages.test.ts": {
+    "default": 700,
+    "asan": 2800
+  },
+  "aot/collection-keys-across-realms.test.ts": {
+    "default": 600,
+    "asan": 2400
+  },
+  "aot/a-declaration-file-that-a-test-mocks.test.ts": {
+    "default": 900,
+    "asan": 3600
+  },
   "aot/rope-reads-without-memory-throw.test.ts": {
     "default": 360,
     "asan": 350
@@ -6148,9 +6204,9 @@
     "windows-aarch64": 900
   },
   "aot/repeated-builds.test.ts": {
-    "default": 10000,
+    "default": 30000,
     "asan": 36500,
-    "musl": 5600,
+    "musl": 14000,
     "windows": 5500,
     "windows-aarch64": 3700
   },

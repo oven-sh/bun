@@ -1,3 +1,4 @@
+import { readWrites } from "_util/read-writes";
 import { spawn, spawnSync } from "bun";
 import { install_test_helpers } from "bun:internal-for-testing";
 import { beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -36,6 +37,18 @@ test("bad workspace path", () => {
 
   expect(text).toContain('Workspace not found "i-dont-exist"');
 
+  expect(exitCode).toBe(1);
+});
+
+test.skipIf(!isLinux)("each error is one write", async () => {
+  using dir = tempDir("bad-workspace-writes", {
+    "package.json": JSON.stringify({ name: "hey", workspaces: ["first", "second"] }, null, 2),
+  });
+  const { writes, exitCode } = await readWrites([bunExe(), "install"], String(dir));
+  expect(writes.filter(it => it.includes("Workspace not found"))).toEqual([
+    expect.stringMatching(/^4 \|.*\n.*\^\nerror: Workspace not found "first"\n +at .*package\.json:4:5\n$/),
+    expect.stringMatching(/^\n5 \|.*\n.*\^\nerror: Workspace not found "second"\n +at .*package\.json:5:5\n$/),
+  ]);
   expect(exitCode).toBe(1);
 });
 

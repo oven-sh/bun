@@ -1878,52 +1878,33 @@ impl Log {
         &self,
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
-        let mut needs_newline = false;
+        // One write for each message: other threads write their lines between two writes.
+        let mut text = String::new();
+        let mut print = |msg: &Msg| {
+            if !msg.kind.should_print(self.level) {
+                return Ok(());
+            }
+            let needs_newline = !text.is_empty();
+            text.clear();
+            if needs_newline {
+                text.push('\n');
+            }
+            msg.write_format::<ENABLE_ANSI_COLORS>(&mut text)?;
+            text.push('\n');
+            to.write_str(&text)
+        };
         if self.warnings > 0 && self.errors > 0 {
             // Print warnings at the top
             // errors at the bottom
             // This is so if you're reading from a terminal
             // and there are a bunch of warnings
             // You can more easily see where the errors are
-            for msg in &self.msgs {
-                if msg.kind != Kind::Err {
-                    if msg.kind.should_print(self.level) {
-                        if needs_newline {
-                            to.write_str("\n\n")?;
-                        }
-                        msg.write_format::<ENABLE_ANSI_COLORS>(to)?;
-                        needs_newline = true;
-                    }
-                }
-            }
-
-            for msg in &self.msgs {
-                if msg.kind == Kind::Err {
-                    if msg.kind.should_print(self.level) {
-                        if needs_newline {
-                            to.write_str("\n\n")?;
-                        }
-                        msg.write_format::<ENABLE_ANSI_COLORS>(to)?;
-                        needs_newline = true;
-                    }
-                }
-            }
+            let is_error = |msg: &&Msg| msg.kind == Kind::Err;
+            (self.msgs.iter().filter(|msg| !is_error(msg))).try_for_each(&mut print)?;
+            self.msgs.iter().filter(is_error).try_for_each(print)
         } else {
-            for msg in &self.msgs {
-                if msg.kind.should_print(self.level) {
-                    if needs_newline {
-                        to.write_str("\n\n")?;
-                    }
-                    msg.write_format::<ENABLE_ANSI_COLORS>(to)?;
-                    needs_newline = true;
-                }
-            }
+            self.msgs.iter().try_for_each(print)
         }
-
-        if needs_newline {
-            to.write_str("\n")?;
-        }
-        Ok(())
     }
 }
 

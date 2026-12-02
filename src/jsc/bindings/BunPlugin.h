@@ -117,6 +117,9 @@ public:
         Vector<RunningModuleMock> runningModuleMocks = {};
         // Numbers the import() calls of compiled code and the factory calls, in order.
         uint32_t moduleMockSequenceNumber = 0;
+#if ENABLE(AOT)
+        uint32_t moduleMockCount = 0;
+#endif
         // See waitForTurn().
         struct WaitingModuleMock {
             JSC::Strong<JSC::JSObject> mock;
@@ -157,6 +160,8 @@ public:
         // The modules that have called mock.module(), vi.mock() and the like since the running test file started.
         WTF::HashSet<String> mockingModules = {};
         WTF::HashMap<String, unsigned> testFileOfModule = {};
+        // A compiled file is in no require map. This is the file that required it first, if that runs from source.
+        WTF::HashMap<String, String> requirersOfCompiledFiles = {};
         // Data files that a reset has evicted under a mock whose end restores their original, with the test file in which their next load does not show it yet.
         WTF::HashMap<String, unsigned> dataFilesResetUnderMocks = {};
         WTF::ListHashSet<String> modulesToEvictOnceLoaded = {};
@@ -187,7 +192,7 @@ public:
 
         std::optional<String> resolveVirtualModule(const String& path, const String& from);
 
-        void clear()
+        void clearKeepingBodyMocks()
         {
             Base::clear();
             virtualModules = nullptr;
@@ -206,6 +211,7 @@ public:
             filesWithRestoredOriginal.clear();
 #if ENABLE(AOT)
             pendingCompiledMocks.clear();
+            compiledMocksOverPatches.clear();
             compiledMockFactories.clear();
             patchesOfRequiredMocks.clear();
             latestCompiledFactoryCalls.clear();
@@ -215,14 +221,28 @@ public:
             compiledImportersLinkedBeforeMocks.clear();
             mocksOutsideRegistry.clear();
             filesMockedOutsideRegistry.clearAll();
+#endif
+        }
+
+        void clear()
+        {
+            clearKeepingBodyMocks();
+#if ENABLE(AOT)
             bodyMocks.clear();
+            bodyMocksByFile.clear();
+            bodyMocksByImporter.clear();
+            forgottenBodyMockCount = 0;
+            ++bodyMockEpoch;
             modulesWithBodyMocks.clear();
+            mocksLeftInPlace.clear();
 #endif
         }
 
 #if ENABLE(AOT)
         // By module. Each factory runs when a load reaches its module.
         WTF::Vector<std::pair<uint32_t, JSC::Strong<JSC::JSObject>>> pendingCompiledMocks;
+        // By package that the mock of a preload has patched. Each factory runs in front of the load that reaches its package.
+        WTF::Vector<std::pair<uint32_t, JSC::Strong<JSC::JSObject>>> compiledMocksOverPatches;
         // The pending calls of those factories. Loads that reach the module wait for them.
         struct CompiledMockFactory {
             uint32_t module;
@@ -254,6 +274,8 @@ public:
             JSC::Strong<JSC::JSPromise> patched;
         };
         WTF::Vector<PatchOfRequiredMock> patchesOfRequiredMocks;
+        // By specifier. Bun.plugin.clearAll() removed the mock, and the evaluated file that it patched keeps its exports.
+        VirtualModuleMap mocksLeftInPlace;
         size_t stashedFactoryCount { 0 };
         // The fetches of compiled files (by key) that wait for the turn of a mock below them. rankWaitingModuleMocks() treats their loader entries as the mock.
         WTF::Vector<std::pair<String, JSC::Strong<JSC::JSObject>>> waitingMockFetches;
@@ -273,7 +295,7 @@ public:
         // By module, whether or not the call is still in the list above.
         WTF::Vector<std::pair<uint32_t, uint64_t>> latestCompiledFactoryCalls;
         // The mock.module(), vi.mock() and similar calls made by the bodies of compiled modules other than test files. `bun test` evaluates such a
-        // module again for the next test file that imports it. A compiled body runs once, so its calls are replayed.
+        // module again for the next test file that imports it, also after Bun.plugin.clearAll(). A compiled body runs once, so its calls are replayed.
         struct BodyMock {
             WTF::String file;
             uint32_t module;
@@ -289,10 +311,28 @@ public:
             WTF::Vector<uint32_t, 2> importersByCall;
             // The call threw. Unless the body caught it, later imports of the body's module fail with the same error.
             bool threw { false };
+            // What the call, or its newest replay, made.
+            JSC::Strong<JSC::JSObject> mock {};
+
+            bool isForgotten() const { return file.isNull(); }
         };
         WTF::Vector<BodyMock> bodyMocks;
-        // Each `module` of them, once.
-        WTF::Vector<uint32_t, 8> modulesWithBodyMocks;
+        using BodyMockIndices = WTF::Vector<size_t, 2>;
+        WTF::HashMap<WTF::String, BodyMockIndices> bodyMocksByFile;
+        WTF::HashMap<uint32_t, BodyMockIndices, WTF::DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> bodyMocksByImporter;
+        size_t forgottenBodyMockCount { 0 };
+        // Changes when the numbers of bodyMocks do.
+        uint64_t bodyMockEpoch { 0 };
+        size_t addBodyMock(BodyMock&&);
+        void forgetBodyMock(size_t index);
+        void indexBodyMock(size_t index);
+        void removeForgottenBodyMocks();
+        // Before Bun.plugin.clearAll(). A mock that was loaded stays in place, so the calls of its file are not replayed. They are whole or not at all.
+        void forgetBodyMocksOfFilesWithLoadedMock();
+        // The call being replayed, until it has made its mock.
+        std::optional<size_t> replayedBodyMock;
+        // Each `module` of them, and how many of them have it.
+        WTF::HashMap<uint32_t, size_t, WTF::DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> modulesWithBodyMocks;
         // During a replay: the file whose body made the call, and the frame of the call.
         WTF::String replayingFile;
         const void* replayFrame { nullptr };
@@ -361,6 +401,7 @@ bool hasMockOverFileOfPreload(Zig::GlobalObject*, const String& path);
 bool canRequireMockOriginalAt(Zig::GlobalObject*, const String& path);
 // In `bun test` the require map holds a restored preload mock, which is dropped with the key.
 void didDeleteModuleMockKey(Zig::GlobalObject*, const String& key);
+void willDeleteEntryOfModuleMock(Zig::GlobalObject*, const String& key);
 #endif
 // What jest.requireActual() returns for the mocked module.
 JSC::JSValue requireOriginalOfModuleMock(Zig::GlobalObject*, JSC::JSObject* moduleMock);

@@ -18,6 +18,7 @@
 #include "libusockets.h"
 #include "internal/internal.h"
 #include "quic.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -130,8 +131,10 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     loop->data.post_cb = post_cb;
     loop->data.wakeup_async = us_internal_create_async(loop);
     if (!loop->data.wakeup_async) {
+        int err = errno;
         us_free(loop->data.recv_buf);
         us_free(loop->data.send_buf);
+        errno = err;
         return -1;
     }
 #if ASSERT_ENABLED

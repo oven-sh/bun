@@ -63,38 +63,38 @@ describe.skipIf(!isPosix)("Bun.spawnSync event-loop creation under EMFILE", () =
   });
 });
 
-test.concurrent.skipIf(!isLinux || !fault.available())(
-  "Bun.spawnSync throws when epoll refuses the wakeup eventfd",
-  async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+test.concurrent.skipIf(!isLinux || !fault.available()).each([
+  [28, "ENOSPC -28 epoll_ctl"],
+  [12, "ENOMEM -12 epoll_create1"],
+])("Bun.spawnSync throws errno %d when epoll refuses the wakeup eventfd", async (errno, expected) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { socketFaultInjection: fault } = require("bun:internal-for-testing");
        const { readdirSync, readlinkSync } = require("node:fs");
        const loopFds = () => readdirSync("/proc/self/fd").filter(fd => {
          try { return /eventfd|eventpoll/.test(readlinkSync("/proc/self/fd/" + fd)); } catch { return false; }
        }).length;
        const run = () => Bun.spawnSync({ cmd: ["/bin/sh", "-c", ":"], stdio: ["ignore", "ignore", "ignore"] });
        const before = loopFds();
-       fault.set({ syscall: "poll_start", action: "errno", errno: "ENOMEM", repeat: 1 });
+       fault.set({ syscall: "poll_start", action: "errno", errno: ${errno}, repeat: 1 });
        try {
          run();
          console.log("did not throw");
        } catch (e) {
-         console.log(e.message);
+         console.log(e.code, String(e.errno), e.syscall, e.message);
        }
        console.log("leaked:", loopFds() - before);
        console.log("retry exit:", run().exitCode);`,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe(
-      "spawnSync failed to initialize its event loop (system resource exhaustion)\nleaked: 0\nretry exit: 0\n",
-    );
-    expect(exitCode).toBe(0);
-  },
-);
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe(
+    `${expected} spawnSync failed to initialize its event loop (system resource exhaustion)\nleaked: 0\nretry exit: 0\n`,
+  );
+  expect(exitCode).toBe(0);
+});

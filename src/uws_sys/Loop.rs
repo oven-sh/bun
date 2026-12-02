@@ -264,7 +264,7 @@ impl Loop {
         unsafe { c::us_quic_loop_flush_if_pending(self) };
     }
 
-    /// `None` if the epoll/kqueue descriptor or completion port cannot be created.
+    /// `None` if the epoll/kqueue descriptor or completion port cannot be created. On Linux `errno` says why.
     pub fn create() -> Option<NonNull<Loop>> {
         extern "C" fn noop(_: *mut Loop) {}
         // SAFETY: us_create_loop allocates and returns a new loop

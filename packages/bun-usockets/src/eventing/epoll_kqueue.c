@@ -229,15 +229,12 @@ struct us_loop_t *us_create_loop(void (*pre_cb)(struct us_loop_t *loop), void (*
 #else
     loop->fd = kqueue();
 #endif
-    /* EMFILE/ENFILE: the caller decides whether this is fatal. */
-    if (loop->fd == -1) {
+    /* The caller reads errno and decides whether this is fatal. */
+    if (loop->fd == -1 || us_internal_loop_data_init(loop, pre_cb, post_cb) != 0) {
+        int err = errno;
+        if (loop->fd != -1) close(loop->fd);
         us_free(loop);
-        return NULL;
-    }
-
-    if (us_internal_loop_data_init(loop, pre_cb, post_cb) != 0) {
-        close(loop->fd);
-        us_free(loop);
+        errno = err;
         return NULL;
     }
     return loop;

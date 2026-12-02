@@ -1682,20 +1682,28 @@ fn spawn_maybe_sync(
 }
 
 fn throw_spawn_sync_loop_init_failed(global_this: &JSGlobalObject) -> JsError {
-    // us_create_loop returns NULL without the errno; EMFILE is the common cause.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (code, errno, syscall) = {
+        let errno = sys::Errno::from_raw(sys::last_errno() as u16);
+        let syscall = match errno {
+            sys::Errno::ENOSPC => "epoll_ctl",
+            _ => "epoll_create1",
+        };
+        (<&'static str>::from(errno), errno as i32, syscall)
+    };
+    // A failure of mach or Win32 sets no errno; EMFILE is the common cause.
+    #[cfg(windows)]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "CreateIoCompletionPort");
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "kqueue");
     let err = SystemError {
         message: BunString::static_(
             b"spawnSync failed to initialize its event loop (system resource exhaustion)",
         ),
-        code: BunString::static_("EMFILE"),
-        errno: -UV_E::MFILE,
+        code: BunString::static_(code),
+        errno: -errno,
         path: BunString::EMPTY,
-        #[cfg(windows)]
-        syscall: BunString::static_("CreateIoCompletionPort"),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        syscall: BunString::static_("epoll_create1"),
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        syscall: BunString::static_("kqueue"),
+        syscall: BunString::static_(syscall),
         hostname: BunString::EMPTY,
         fd: -1,
         dest: BunString::EMPTY,

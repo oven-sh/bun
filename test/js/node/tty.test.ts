@@ -1659,6 +1659,31 @@ describe.concurrent("stdio in a terminal", () => {
       expect(await proc.exited).toBe(0);
     });
 
+    it("a resize right after the first SIGWINCH listener raises SIGWINCH", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const k32 = require("bun:ffi").dlopen("kernel32.dll", {
+             AllocConsole: { args: [], returns: "i32" },
+             CreateFileA: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
+             SetConsoleWindowInfo: { args: ["i64", "i32", "ptr"], returns: "i32" },
+           }).symbols;
+           k32.AllocConsole();
+           const output = k32.CreateFileA(Buffer.from("CONOUT$\\0"), 0xc0000000, 3, null, 3, 0, null);
+           process.on("SIGWINCH", () => { console.log("resized"); process.exit(); });
+           k32.SetConsoleWindowInfo(output, 1, new Int16Array([0, 0, 39, 9]));
+           process.stdin.resume();`,
+        ],
+        env: bunEnv,
+        detached: true,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "inherit"],
+      });
+      expect(await proc.stdout.text()).toBe("resized\n");
+      expect(await proc.exited).toBe(0);
+    });
+
     it("reads a line after the process moves to another console", async () => {
       await using child = await spawnChild(`
         const { AllocConsole, FreeConsole, CreateFileA, SetStdHandle } = require("bun:ffi").dlopen("kernel32.dll", {

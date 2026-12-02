@@ -183,6 +183,8 @@ pub fn run_resize_message_loop(on_layout_event: impl Fn()) {
     if hook.is_null() {
         return;
     }
+    // The window may have been resized before the hook was set.
+    on_layout_event();
     while wait_message() != 0 {
         while peek_message(&mut [0; 6], null, 0, 0, PM_REMOVE) != 0 {}
         on_layout_event();

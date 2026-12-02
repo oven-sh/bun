@@ -843,6 +843,19 @@ function getCargoTestStep(buildId: string | undefined): CommandStep {
   };
 }
 
+/** The unit tests of the Rust crates that only run on Windows (scripts/rust-test.ts). They need nothing of the build. */
+function getWindowsCargoTestStep(platform: Platform): CommandStep {
+  return {
+    key: `${getPlatformKey(platform)}-cargo-test`,
+    label: `${getPlatformLabel(platform)} - cargo-test`,
+    agents: getTestAgent(platform),
+    retry: getRetry(),
+    cancel_on_build_failing: isMergeQueue(),
+    timeout_in_minutes: 15,
+    command: "pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 bun run rust:test",
+  };
+}
+
 interface TestOptions {
   buildId?: string | undefined;
   testFiles?: string[] | undefined;
@@ -893,9 +906,9 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // PR's own build, and a cancel clears it.
     parallelism: platform.tier === "beta" || platform.tests ? 1 : os === "darwin" ? 4 : os === "windows" ? 8 : 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
-    // The beta lane runs the whole suite as one shard on one box (~35 min).
-    timeout_in_minutes:
-      platform.tier === "beta" ? 60 : profile === "asan" || os === "windows" || os === "darwin" ? 45 : 30,
+    // The beta lane runs the whole suite as one shard on one box, and an ASAN shard takes as long (~35 min).
+    // The runner ends a batch 5 minutes before the limit.
+    timeout_in_minutes: platform.tier === "beta" || profile === "asan" ? 60 : 45,
     env: {
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
       // Platform smoke check: runner.node.ts asserts the agent matches what
@@ -1833,6 +1846,18 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
             { key: getPlatformKey(cargoTestPlatform), group: getPlatformLabel(cargoTestPlatform), steps: [step] },
             ...getImageDependsOn(cargoTestPlatform, baking),
           ),
+          ...relevantTestPlatforms
+            .filter(({ os, profile = "release" }) => os === "windows" && profile === "release")
+            .map(platform =>
+              getStepWithDependsOn(
+                {
+                  key: getPlatformKey(platform),
+                  group: getPlatformLabel(platform),
+                  steps: [getWindowsCargoTestStep(platform)],
+                },
+                ...getImageDependsOn(platform, baking),
+              ),
+            ),
         );
       }
     }

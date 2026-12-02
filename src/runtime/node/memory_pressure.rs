@@ -84,7 +84,7 @@ mod posix {
     use bun_io::OwnedFilePoll;
     use bun_io::posix_event_loop::FlagsSet;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    use bun_io::posix_event_loop::{Flags, Owner, PollTag};
+    use bun_io::{Owner, PollFlag as Flags, PollTag};
     use bun_jsc::JSGlobalObject;
     use bun_jsc::virtual_machine::VirtualMachine;
 
@@ -303,6 +303,7 @@ mod windows {
     use core::ffi::c_void;
 
     use bun_jsc::JSGlobalObject;
+    use bun_sys::windows::kernel32::WaitForSingleObject;
     use std::os::windows::io::{AsRawHandle as _, HandleOrNull, OwnedHandle};
 
     use super::slot;
@@ -311,18 +312,19 @@ mod windows {
     type BOOL = i32;
     type DWORD = u32;
     const WAIT_OBJECT_0: DWORD = 0;
-    const LOW_MEMORY_RESOURCE_NOTIFICATION: i32 = 0;
+    #[repr(i32)]
+    enum MemoryResourceNotification {
+        Low = 0,
+    }
     /// The notification handle stays signalled while memory is low; after
     /// posting once we wait on `shutdown` alone for this long before
     /// re-checking, so sustained pressure fires at most every 30 s.
     const HOLDOFF_MS: DWORD = 30_000;
 
     unsafe extern "system" {
-        safe fn CreateMemoryResourceNotification(kind: i32) -> HANDLE;
+        safe fn CreateMemoryResourceNotification(kind: MemoryResourceNotification) -> HandleOrNull;
         /// A bad handle yields `FALSE`.
         safe fn SetEvent(h: HANDLE) -> BOOL;
-        /// A bad handle yields `WAIT_FAILED`.
-        safe fn WaitForSingleObject(h: HANDLE, ms: DWORD) -> DWORD;
         fn WaitForMultipleObjects(n: DWORD, h: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD;
     }
 
@@ -368,10 +370,8 @@ mod windows {
             return;
         }
 
-        let notify = CreateMemoryResourceNotification(LOW_MEMORY_RESOURCE_NOTIFICATION);
-        // SAFETY: a new handle, or null.
-        let Ok(notify) = OwnedHandle::try_from(unsafe { HandleOrNull::from_raw_handle(notify) })
-        else {
+        let notify = CreateMemoryResourceNotification(MemoryResourceNotification::Low);
+        let Ok(notify) = OwnedHandle::try_from(notify) else {
             return;
         };
         let Ok(shutdown) = bun_sys::windows::CreateEventW() else {

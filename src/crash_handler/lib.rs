@@ -403,7 +403,7 @@ impl Write for StderrWriter {
             // Not the C runtime, whose lock of the descriptor this thread may hold.
             let handle = kernel32::GetStdHandle(STD_ERROR_HANDLE);
             if handle != INVALID_HANDLE_VALUE && !bytes.is_empty() {
-                let _ = bun_sys::write(bun_sys::Fd::from_system(handle), bytes);
+                bun_sys::windows::write_after_crash(bun_sys::Fd::from_system(handle), bytes);
             }
         }
         #[cfg(not(windows))]
@@ -893,7 +893,7 @@ mod draft {
                                 .unwrap_or(b"<unknown>");
                             if write!(
                                 writer,
-                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                 bstr::BStr::new(name)
                             )
                             .is_err()
@@ -1107,7 +1107,7 @@ mod draft {
                                     .unwrap_or(b"<unknown>");
                                 if write!(
                                     writer,
-                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions for POSIX\nsystems, please see this issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
+                                    bun_core::pretty_fmt!("Bun encountered a crash when running a NAPI module that tried to call\nthe <red>{s}<r> libuv function.\n\nBun is actively working on supporting all libuv functions, please see\nthis issue to track our progress:\n\n<cyan>https://github.com/oven-sh/bun/issues/18546<r>\n\n", true),
                                     bstr::BStr::new(name)
                                 )
                                 .is_err()
@@ -1836,17 +1836,11 @@ mod draft {
             WINDOWS_EXE_IMAGE_BASE.store(range.start, Ordering::Relaxed);
             WINDOWS_EXE_IMAGE_END.store(range.end, Ordering::Relaxed);
 
-            // SAFETY: AddVectoredExceptionHandler is a valid Win32 call
+            // SAFETY: the handlers resume only the exception that names a thread.
             unsafe {
-                // SAFETY: ABI-identical `extern "system" fn(*mut _) -> i32` —
-                // `&EXCEPTION_POINTERS` vs the type-erased `*mut c_void` in
-                // the kernel32 binding, `c_long` == `i32` on Win64.
                 let handle = bun_sys::windows::kernel32::AddVectoredExceptionHandler(
                     0,
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_segfault_windows),
+                    handle_segfault_windows,
                 );
                 // Publish to T0 storage (single source of truth — see note above
                 // `reset_on_posix`). `HANDLE` is `*mut c_void`; cast is identity.
@@ -1860,10 +1854,7 @@ mod draft {
                 // (ZigGlobalObject.cpp -> setJITExceptionHandlerWin) catches
                 // the under-JIT case before this.
                 bun_sys::windows::kernel32::SetUnhandledExceptionFilter(Some(
-                    bun_ptr::cast_fn_ptr::<
-                        extern "system" fn(&bun_sys::windows::EXCEPTION_POINTERS<'_>) -> c_long,
-                        unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
-                    >(handle_unhandled_exception_windows),
+                    handle_unhandled_exception_windows,
                 ));
             }
         }

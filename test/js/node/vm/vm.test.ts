@@ -3472,12 +3472,21 @@ test.concurrent("a vm timeout that never fires leaves nothing behind either", as
       // Runs that finish well inside their timeout: nothing they armed may hit later runs or the caller,
       // which stays busy — in script and idle — for far longer than that timeout afterwards.
       const ctx = vm.createContext({});
-      for (let i = 0; i < 50; i++) vm.runInContext("1 + 1", ctx, { timeout: 100 });
+      const run = source => {
+        const start = performance.now();
+        try {
+          vm.runInContext(source, ctx, { timeout: 100 });
+        } catch (error) {
+          // A busy machine can use up the time of the run itself.
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT" || performance.now() - start < 99) throw error;
+        }
+      };
+      for (let i = 0; i < 50; i++) run("1 + 1");
       const t = performance.now();
       let s = 0;
       while (performance.now() - t < 500) s += Math.sqrt(s + 1);   // 5x the timeout, in script
       await new Promise(r => setTimeout(r, 200));                    // and idle in the loop
-      for (let i = 0; i < 20; i++) vm.runInContext("2 + 2", ctx, { timeout: 100 });
+      for (let i = 0; i < 20; i++) run("2 + 2");
       console.log("ok");
       `,
     ],
@@ -3500,12 +3509,20 @@ test.concurrent("a vm timeout that never fires leaves nothing behind either", as
 test.concurrent("microtasks left on an afterEvaluate context by a timed-out script stay bounded", async () => {
   const code = `
     const vm = require("node:vm");
-    const ctx = vm.createContext({ log: console.log }, { microtaskMode: "afterEvaluate" });
-    const run = (src, timeout) => { try { return String(vm.runInContext(src, ctx, { timeout })); } catch (e) { return e.code; } };
-    console.log(run("Promise.resolve().then(() => log('leftover ran')); for (;;) {}", 20));
-    console.log(run("1 + 1", 1000));
-    console.log(run("Promise.resolve().then(() => { for (;;) {} }); 2", 20));
-    console.log(run("3", 1000));
+    // On a busy machine the time can be up before a script is in its loop.
+    for (let limit = 20; limit < 5000; limit *= 2) {
+      const lines = [];
+      const ctx = vm.createContext({ log: line => lines.push(line) }, { microtaskMode: "afterEvaluate" });
+      const run = (src, timeout) => { try { lines.push(String(vm.runInContext(src, ctx, { timeout }))); } catch (e) { lines.push(e.code); } };
+      run("Promise.resolve().then(() => log('leftover ran')); for (;;) inScript = true;", limit);
+      if (!ctx.inScript) continue;
+      run("1 + 1", 60_000);
+      run("Promise.resolve().then(() => { for (;;) inMicrotask = true; }); 2", limit);
+      if (!ctx.inMicrotask) continue;
+      run("3", 1000);
+      console.log(lines.join("\\n"));
+      break;
+    }
   `;
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

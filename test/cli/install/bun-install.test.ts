@@ -16565,6 +16565,7 @@ describe.concurrent("registry manifest with an unexpected shape", () => {
 it.skipIf(isWindows)("the progress line of a running script keeps its name while another package arrives", async () => {
   const pack = (files: Record<string, string>) => new Bun.Archive(files, { compress: "gzip" }).bytes();
   const scriptStarted = Promise.withResolvers<void>();
+  const lineDrawn = Promise.withResolvers<void>();
   let hasLockfile = false;
   using server = Bun.serve({
     port: 0,
@@ -16572,6 +16573,7 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
       "/one.tgz": () => new Response(one),
       "/another.tgz": async () => (hasLockfile && (await scriptStarted.promise), new Response(another)),
       "/started": () => (scriptStarted.resolve(), new Response()),
+      "/drawn": async () => (await lineDrawn.promise, new Response()),
     },
   });
   using dir = tempDir("install-progress-two-names", {
@@ -16588,7 +16590,8 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
         while (!(await Bun.file(${JSON.stringify(join(String(dir), "node_modules/another/package.json"))}).exists())) {
           if (Date.now() > deadline) throw new Error("another/package.json did not appear");
           await Bun.sleep(1);
-        }`,
+        }
+        await fetch("${server.url}drawn");`,
     }),
     pack({ "package/package.json": JSON.stringify({ name: "another" }) }),
   ]);
@@ -16601,7 +16604,13 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
       stderr: "pipe",
       timeout: 30_000,
     });
-    return await Promise.all([proc.stderr.text(), proc.exited]);
+    let stderr = "";
+    for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+      stderr += chunk;
+      // The line is only drawn while the script runs.
+      if (hasLockfile && stderr.includes("... ")) lineDrawn.resolve();
+    }
+    return [stderr, await proc.exited] as const;
   }
   // With a lockfile the linker downloads the tarballs, so one can arrive while a script runs.
   expect((await install(".first", "--lockfile-only"))[1]).toBe(0);

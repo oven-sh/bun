@@ -863,6 +863,28 @@ const dir = String(
       console.log(JSON.stringify(out));
       process.exit(0);
     `,
+    "writes-endless-stream.mjs": `
+      const stream = new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(1)) });
+      export const write = path => void Bun.write(path, new Response(stream)).catch(() => {});
+    `,
+    "disposed-while-streaming.mjs": `
+      import { fileSinkInternals } from "bun:internal-for-testing";
+      import fs from "node:fs";
+      const path = import.meta.dir + "/streamed-" + process.pid;
+      const graph = new Bun.ModuleGraph();
+      const app = await graph.import(import.meta.dir + "/writes-endless-stream.mjs");
+      const baseline = fileSinkInternals.liveCount();
+      const countLeakedSinks = () => fileSinkInternals.liveCount() - baseline;
+      graph.run(() => app.write(path));
+      const { ino, dev } = fs.statSync(path);
+      const isTargetFd = fd => { try { const stats = fs.fstatSync(fd); return stats.ino === ino && stats.dev === dev; } catch { return false; } };
+      const fd = Array.from({ length: 256 }, (_, fd) => fd).find(isTargetFd);
+      graph.dispose();
+      // The loop allocates almost nothing, because a GC would close the fd too.
+      for (const deadline = Date.now() + 2000; (isTargetFd(fd) || countLeakedSinks()) && Date.now() < deadline; ) await Bun.sleep(5);
+      console.log(JSON.stringify({ isOpenBeforeDispose: fd !== undefined, isOpenAfterDispose: isTargetFd(fd), fileSinks: countLeakedSinks() }));
+      process.exit(0);
+    `,
     "wraps-commonjs-its-own-way.cjs": `
       const Module = require("node:module");
       // A wrapper that is not at the top level: the module function closes over another function's variable.
@@ -1816,8 +1838,7 @@ const dir = String(
         // Over 128 KB a chunk is coded on a thread pool, one step scheduling the next.
         "CompressionStream (off-thread)": () => new Response(new Blob([Buffer.alloc(1 << 20, "abcdefgh")]).stream().pipeThrough(new CompressionStream("gzip")).pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(),
         "Bun.write(file, Blob)": () => Bun.write(dataFile + ".big", new Blob([Buffer.alloc(1 << 20, "x")])),
-        // (On Windows a file sink's writes complete from the event loop.)
-        "Bun.file().writer(): write, end": async () => { const writer = Bun.file(dataFile + ".sink-" + Math.random().toString(36).slice(2)).writer(); // (end() while the write is in flight: a promise on Windows, a number on POSIX.)
+        "Bun.file().writer(): write, end": async () => { const writer = Bun.file(dataFile + ".sink-" + Math.random().toString(36).slice(2)).writer();
           writer.write(Buffer.alloc(1 << 20, "x"));
           await writer.end(); },
         "Bun.spawn stdin: write, end": async () => { const child = Bun.spawn({ cmd: [process.execPath, "-e", "process.stdin.resume()"], stdin: "pipe", stdout: "ignore", stderr: "ignore" }); child.stdin.write(Buffer.alloc(1 << 16, "x")); await child.stdin.end(); },
@@ -3838,6 +3859,12 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
       exitCode: 0,
     });
   });
+  test("closes the destination file of a streaming Bun.write()", async () => {
+    expect(await runsFixture("disposed-while-streaming.mjs")).toEqual({
+      stdout: `{"isOpenBeforeDispose":true,"isOpenAfterDispose":false,"fileSinks":0}`,
+      exitCode: 0,
+    });
+  });
   test("bun test --isolate: a graph's fetch that completes after its file was retired does not keep that file's realm", async () => {
     using neverEnding = Bun.serve({
       port: 0,
@@ -4339,8 +4366,9 @@ const mayStillSettle = [
   "CompressionStream",
   // Computed inside the call; the callback is a process.nextTick.
   "crypto.randomInt",
-  // A file sink's writes complete inside write() on POSIX, from the event loop on Windows.
-  ...(isWindows ? [] : ["Bun.file().writer(): write, end", "Bun.spawn stdin: write, end"]),
+  "Bun.file().writer(): write, end",
+  // Writes to a pipe complete inside write() on POSIX, from the event loop on Windows.
+  ...(isWindows ? [] : ["Bun.spawn stdin: write, end"]),
 ];
 
 describe.concurrent(

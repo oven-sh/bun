@@ -359,9 +359,9 @@ impl VmHandle {
     }
 
     /// As [`post`](Self::post), but a loop that is asleep stays asleep until something else wakes it.
-    pub fn post_without_waking<T: BoxedTask>(&self, task: Box<T>) -> Posted<Box<T>> {
+    pub fn post_without_waking<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
         self.0.post_with(T::TAG, task, |task| {
-            let node = ConcurrentTaskItem::create_boxed(task);
+            let node = ConcurrentTaskItem::create::<T>(task);
             self.0.event_loop().post(node);
         })
     }

@@ -1087,10 +1087,6 @@ pub(crate) fn on_settled<'a>(
 fn has_work_in_flight(vm: &VirtualMachine) -> bool {
     // Before the queues: work posts its completion, then returns its ticket.
     let tickets = vm.handle_ref().tickets_outstanding() as usize;
-    #[cfg(windows)]
-    if bun_sys::windows::libuv::Loop::has_requests() {
-        return true;
-    }
     tickets > vm.child_workers.get().len()
         || cpp::Bun__hasDeferredWorkKeepingEventLoopAlive(vm.global())
         || !vm.event_loop().is_drained()

@@ -325,6 +325,11 @@ export const roundtrip: Patches[] = [
   },
 ];
 
+/** How many loads there are must not depend on addresses. */
+export const race: Patches[] = [
+  { "src/zlib/checksum.rs": [["to.wrapping_sub(bytes.as_ptr().addr()) % 4096", "(bytes.len() | to & 0) % 64"]] },
+];
+
 /** MemorySanitizer does not see what assembly stores. */
 export const msan: Patches[] = [
   {

@@ -58,6 +58,7 @@ const partsOf = (has: (part: string) => boolean): Record<string, Part> => ({
     llvm: has("asan")
       ? ["-asan-instrumentation-with-call-threshold=0", "-asan-memory-access-callback-prefix=race_"]
       : ["-sanitizer-coverage-trace-loads"],
+    patches: patches.race,
   },
   coverage: {
     clang: ["-fprofile-instr-generate", "-fcoverage-mapping"],

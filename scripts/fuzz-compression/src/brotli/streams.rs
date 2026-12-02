@@ -567,6 +567,8 @@ struct Stream<'a> {
     window: usize,
     is_large: bool,
     is_sealed: bool,
+    /// Where the last word was of which nothing is left. At the end of a meta-block, its distance is not read as such.
+    empty_word: usize,
     dictionary: &'a [u8],
     out: Vec<u8>,
     recent: [usize; 4],
@@ -751,7 +753,13 @@ impl Stream<'_> {
         }
         match source {
             None => self.out.resize(self.out.len() + copy, 0),
-            Some(Source::Word(address)) => reference::append_word(copy, address, &mut self.out),
+            Some(Source::Word(address)) => {
+                let before = self.out.len();
+                reference::append_word(copy, address, &mut self.out);
+                if self.out.len() == before {
+                    self.empty_word = before;
+                }
+            }
             Some(Source::Dictionary(offset)) => self
                 .out
                 .extend_from_slice(&self.dictionary[offset..][..copy]),
@@ -896,6 +904,7 @@ pub fn make_up(program: &[u8], dictionary: &[u8], is_sealed: bool) -> MadeUp {
         window,
         is_large,
         is_sealed,
+        empty_word: 0,
         dictionary,
         out,
         recent,
@@ -940,8 +949,9 @@ pub fn make_up(program: &[u8], dictionary: &[u8], is_sealed: bool) -> MadeUp {
             w.put(2, 3);
             break usize::MAX;
         }
-        let is_last =
-            kind < 32 || program.0.is_empty() || is_sealed && length != stream.out.len() - before;
+        let end = stream.out.len();
+        let is_odd = length != end - before || stream.empty_word == end;
+        let is_last = kind < 32 || program.0.is_empty() || is_sealed && is_odd;
         w.put(1 + usize::from(is_last), usize::from(is_last));
         put_length(length, &mut w);
         w.put(usize::from(!is_last), 0);

@@ -23,7 +23,7 @@ export const isGivenThatMuchByTheRunner = (variable: string | undefined, executa
 const isStartedByTheRunner = isGivenThatMuchByTheRunner(process.env.TEST_TMPDIR, process.execPath);
 
 /** The runner multiplies its limits by the number of files that share the machine, so a limit that is handed on is multiplied too. */
-const filesOfTheRunnerAtATime = Number(process.env.TEST_FILES_AT_A_TIME ?? 1);
+const filesOfTheRunnerAtATime = Number(process.env.TEST_FILES_AT_A_TIME) || 1;
 
 /** Undefined: no limit is handed on, so that the flag of the runner holds. */
 export const atLeastWhatTheRunnerGave = (

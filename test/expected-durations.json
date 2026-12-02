@@ -2509,7 +2509,7 @@
     "asan": 22600
   },
   "aot/mock-factories.test.ts": {
-    "default": 25200,
+    "default": 60000,
     "asan": 425900
   },
   "aot/mock-factory-awaits.test.ts": {

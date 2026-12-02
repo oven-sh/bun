@@ -2919,7 +2919,8 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
     running.add(proc);
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     running.delete(proc);
-    return { stdout, stderr, exitCode };
+    // Debug builds also print "[macro] call <name>" to stdout.
+    return { stdout: isDebug ? stdout.replace(/^\[macro\] call .*\n/gm, "") : stdout, stderr, exitCode };
   }
   async function run(script: string, files: Record<string, string> = {}) {
     using dir = tempDir("bun-build-while-waiting", {

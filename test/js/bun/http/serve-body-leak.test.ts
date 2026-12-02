@@ -18,8 +18,9 @@ const warmupCount = 80;
 // Leak-free samples stay within a few MB. A debug build without ASAN links JSC against libpas, so
 // Bun.shrink() can't purge mimalloc's freed pages and a sample can include a batch of freed bodies.
 const maxGrowthMB = isDebug && !isASAN ? 64 : 32;
-// The release fixture sits near 50 MB, the debug one near 110 MB and the ASAN one near 400 MB.
-const maxRssMB = isASAN ? 512 : 256;
+// The release fixture sits near 50 MB, the debug one near 110 MB, the ASAN one near 400 MB
+// and the debug ASAN one near 550 MB.
+const maxRssMB = isASAN ? (isDebug ? 640 : 512) : 256;
 
 type Scenario = { name: string; path: string; body: Blob; expected: string };
 const scenarios: Scenario[] = [

@@ -242,6 +242,7 @@ struct RawInput {
 impl Input<'_> {
     fn raw(&self) -> RawInput {
         assert!(self.bytes.len() < 1 << 31 && self.stream_offset <= 1 << 30);
+        assert!(self.dictionary_end <= self.bytes.len());
         RawInput {
             bytes: self.bytes.as_ptr(),
             size: self.bytes.len(),
@@ -309,7 +310,7 @@ const STATE_LINES: usize = size_of::<State>() / size_of::<Line>();
 const COUNTS_LINES: usize = 84;
 const SCRATCH_LINES: usize = 3210;
 /// `kMaxWeight`, what one step adds to it, and the bytes at both ends of the input that are not parsed.
-const MAX_SYMBOLS: usize = 48000 + 8192;
+const MAX_SYMBOLS: usize = 48000 + 8704;
 
 /// A meta-block that is ready.
 pub struct Ready {
@@ -679,6 +680,8 @@ mod tests {
         assert!(index(MIN_BEFORE..1000));
         assert!(!index(MIN_BEFORE - 1..1000));
         assert!(!index(MIN_BEFORE..1001));
+        let past = input(0, 1001 + PADDING_AFTER);
+        assert!(!returns(|| resumed(0, 0).index(&past, MIN_BEFORE..1000)));
         let parse = |input, limit, end| returns(|| resumed(50, limit).parse(&input, end));
         assert!(parse(input(50, 50), 1000, 1000));
         assert!(!parse(input(50, 0), 999, 1000));

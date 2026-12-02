@@ -2176,6 +2176,16 @@ export const fileOverrides: FileOverride[] = [
     desc: "Positions are counted from addresses in front of or behind the buffers.",
   })),
   {
+    file: "src/jsc/bindings/highway_brotli_quick.cpp",
+    extraFlags: ["-fwrapv"],
+    desc: "Estimates of costs may overflow if another thread changes the input.",
+  },
+  {
+    file: "src/jsc/bindings/highway_zstd_ladder.cpp",
+    extraFlags: ["-fwrapv"],
+    desc: "Nothing limits sums of prices if the counts are odd.",
+  },
+  {
     file: "src/jsc/bindings/highway_inflate.cpp",
     extraFlags: ["-O2"],
     when: c => c.debug,

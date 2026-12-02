@@ -8057,12 +8057,15 @@ describe("a throw from a node-style callback is an uncaughtException", () => {
       const log = [];
       fs.stat(${file}, (err, st) => {
         log.push("fs-cb:" + (err === null) + ":" + st.isFile());
+        setTimeout(() => log.push("setTimeout"), 1);
         setImmediate(() => log.push("setImmediate"));
         process.nextTick(() => log.push("tick-from-fs-cb"));
+        // The timer is due now, so it would come first if this callback ran among the immediates.
+        Bun.sleepSync(5);
       });
       process.on("exit", () => console.log(log.join(",")));
     `);
-    expect(stdout).toBe("fs-cb:true:true,tick-from-fs-cb,setImmediate");
+    expect(stdout).toBe("fs-cb:true:true,tick-from-fs-cb,setImmediate,setTimeout");
     expect(exitCode).toBe(0);
   });
 

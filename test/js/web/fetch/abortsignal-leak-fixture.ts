@@ -1,6 +1,6 @@
 import { heapStats } from "bun:jsc";
 import { expect } from "bun:test";
-import { rss, tls } from "harness";
+import { isASAN, isDebug, rss, tls } from "harness";
 
 /** Same suite over HTTP/1.1 and HTTP/2 (server `http2: true`, client `protocol: "http2"`). */
 export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean } = {}) {
@@ -8,7 +8,7 @@ export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean 
   const fetch = (url: string, init: RequestInit = {}) => globalThis.fetch(url, { ...fetchOptions, ...init });
   const batchSize = 50;
   // The server ends an HTTP/2 connection whose client resets 1000 streams at once, and the requests on it fail.
-  const iterations = 15;
+  const iterations = http2 || isDebug || isASAN ? 15 : 50;
   const ignoreAbort = (error: Error) => {
     if (error.name !== "AbortError") throw error;
   };

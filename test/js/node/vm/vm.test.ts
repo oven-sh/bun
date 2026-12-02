@@ -3478,7 +3478,7 @@ test.concurrent("a vm timeout that never fires leaves nothing behind either", as
           vm.runInContext(source, ctx, { timeout: 100 });
         } catch (error) {
           // A busy machine can use up the time of the run itself.
-          if (performance.now() - start < 50) throw error;
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT" || performance.now() - start < 99) throw error;
         }
       };
       for (let i = 0; i < 50; i++) run("1 + 1");
@@ -3510,7 +3510,7 @@ test.concurrent("microtasks left on an afterEvaluate context by a timed-out scri
   const code = `
     const vm = require("node:vm");
     // On a busy machine the time can be up before a script is in its loop.
-    for (let limit = 20; ; limit *= 2) {
+    for (let limit = 20; limit < 5000; limit *= 2) {
       const lines = [];
       const ctx = vm.createContext({ log: line => lines.push(line) }, { microtaskMode: "afterEvaluate" });
       const run = (src, timeout) => { try { lines.push(String(vm.runInContext(src, ctx, { timeout }))); } catch (e) { lines.push(e.code); } };

@@ -201,6 +201,17 @@ sh(
   { timeout: 180_000 },
 );
 sh(
+  "The bytecode cache: the folders of the last day, by the time of their creation (UTC)",
+  `cache="$HOME/Library/Caches/com.apple.python/private/tmp"
+   date -u '+now %Y-%m-%d %H:%M:%S'
+   echo "folders: $(ls "$cache" 2>/dev/null | wc -l)"
+   echo "created in the last 26 hours, with the folders one level down:"
+   find "$cache" -mindepth 1 -maxdepth 1 -type d -Btime -26h 2>/dev/null | while read -r folder; do
+     echo "$(TZ=UTC stat -f '%SB' -t '%Y-%m-%d %H:%M:%S' "$folder") $(basename "$folder"): $(ls "$folder" | sed -E 's/_[A-Za-z0-9]{6}$//; s/^bun\\.test\\..*/bun.test.*/' | sort | uniq -c | tr -s ' ' | tr '\\n' ',')"
+   done | sort | tail -150`,
+  { timeout: 180_000, most: 400 },
+);
+sh(
   "What an earlier run of this probe left in the bytecode cache",
   `left="$HOME/Library/Caches/com.apple.python/tmp"
    ls -ld "$left" "$left"/disk-probe-gyp-* 2>&1 | head -30

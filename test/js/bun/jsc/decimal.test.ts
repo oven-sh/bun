@@ -631,7 +631,7 @@ async function spawn(cmd: string[], cwd: string, variables: Record<string, strin
   return { stdout, stderr, exitCode };
 }
 
-test.concurrent("there is no literal", async () => {
+test.concurrent("there is no literal without its option", async () => {
   using dir = tempDir("decimal-literal", { "a.js": "f(1.5m);" });
   for (const command of ["run", "build", "fmt"]) {
     const { stderr, exitCode } = await spawn([bunExe(), command, "a.js"], String(dir));
@@ -887,10 +887,10 @@ describe.concurrent("literals, in the front ends", () => {
   test("bun check", async () => {
     using dir = tempDir("decimal-literal", {
       "tsconfig.json": `{ "compilerOptions": { "strict": true, "skipLibCheck": true, "types": [], "lib": ["es5"] } }`,
-      "a.ts": `export const a = 1m.add(2m), b = (-1m).abs(), c = (- -1m).abs();\nexport const d = a === 1m, e = a == 1m, f = (-(1m as number)).abs();\n`,
+      "a.ts": `export const a = 1m.add(2m), b = (-1m).abs(), c = (- -1m).abs();\nexport const d = a === 1m, e = a == 1m, f = (-(1m as number)).abs(), g = a !== -1m, h = a === -a;\n`,
     });
     const { stdout, stderr, exitCode } = await spawn([bunExe(), "check"], String(dir), literals);
-    expect((stdout + stderr).match(/TS\d+/g)).toEqual(["TS2839"]);
+    expect((stdout + stderr).match(/TS\d+/g)).toEqual(["TS2839", "TS2839", "TS2839"]);
     expect(exitCode).toBe(1);
   });
 
@@ -934,6 +934,17 @@ describe.concurrent("literals", () => {
     expect(await spawn([bunExe(), "main.js"], String(dir), variables)).toEqual(expected);
     await spawn([bunExe(), "build", "--minify", "--outdir=out", "main.js"], String(dir), variables);
     expect(await spawn([bunExe(), "out/main.js"], String(dir), variables)).toEqual(expected);
+  });
+
+  test("with operators, bun check lets == compare one", async () => {
+    using dir = tempDir("decimal-literal", {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "skipLibCheck": true, "types": [], "lib": ["es5"] } }`,
+      "a.ts": `export const f = (a: any) => [a == 1m, 1m != a, a == -1m, a === 1m, a == {}, 1m == {}];\n`,
+    });
+    const variables = { ...literals, BUN_JSC_useDecimalOperators: "1" };
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), "check"], String(dir), variables);
+    expect((stdout + stderr).match(/TS\d+/g)).toEqual(["TS2839", "TS2839", "TS2839"]);
+    expect(exitCode).toBe(1);
   });
 
   test("with operators, a comparison that is not used still throws, whatever the transpiler cache holds", async () => {

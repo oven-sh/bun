@@ -438,6 +438,12 @@ describe.concurrent("literals", () => {
     expect(await runCompiled(files, literals)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(!!unsupported || locksEnvironment)("--aot: the variable of the run does not take them away", async () => {
+    const sources = { "main.js": `console.log(String(eval("1.50m")));` };
+    const result = await compileAndRun(["--aot"], sources, literals, { ...off, BUN_JSC_useDecimalLiterals: "0" });
+    expect(result).toEqual({ stdout: "1.5\n", stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(!!unsupported || !canTrim)("--aot --trim", async () => {
     const sources = { "main.js": `console.log(1234.5m.toLocaleString("en-US"), -0.125m.round(2).toString());` };
     const result = await compileAndRun(["--aot", "--trim"], sources, literals);

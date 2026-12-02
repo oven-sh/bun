@@ -3294,12 +3294,6 @@ impl<'a> Lexer<'a> {
 
                 // Store bigints as text to avoid precision loss;
                 self.identifier = text;
-            } else if self.code_point == 0x6D
-                && !is_invalid_legacy_octal_literal
-                && bun_ast::E::Decimal::is_enabled()
-            {
-                self.identifier = text;
-                self.token = T::TDecimalLiteral;
             } else if !has_dot_or_exponent && self.end - self.start < 10 {
                 // Parse a 32-bit integer (very fast path);
                 let mut number: u32 = 0;
@@ -3330,15 +3324,32 @@ impl<'a> Lexer<'a> {
         if self.code_point == 0x6E && !has_dot_or_exponent {
             self.token = T::TBigIntegerLiteral;
             self.step_with(contents);
-        } else if self.token == T::TDecimalLiteral {
-            self.step_with(contents);
         }
 
         // Identifiers can't occur immediately after numbers;
-        if is_identifier_start(self.code_point) {
+        if is_identifier_start(self.code_point) && !self.parse_decimal_suffix(contents) {
             self.syntax_error()?;
         }
         Ok(())
+    }
+
+    /// `1.5m`. After `false` the number is an error, which can lie behind the `m`.
+    #[cold]
+    fn parse_decimal_suffix(&mut self, contents: &[u8]) -> bool {
+        let text = self.raw();
+        let has_prefix = matches!(text, [b'0', next, ..] if !matches!(next, b'.' | b'e' | b'E'));
+        if self.code_point != 0x6D
+            || self.token != T::TNumericLiteral
+            || has_prefix
+            || !bun_ast::E::Decimal::is_enabled()
+        {
+            return false;
+        }
+        self.step_with(contents);
+        let number: Vec<u8> = text.iter().copied().filter(|&c| c != b'_').collect();
+        self.identifier = self.arena.alloc_slice_copy(&number);
+        self.token = T::TDecimalLiteral;
+        !is_identifier_start(self.code_point)
     }
 }
 

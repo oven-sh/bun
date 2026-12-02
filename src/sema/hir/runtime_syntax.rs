@@ -30,13 +30,6 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    pub fn is_decimal_token(&self, e: ExprId) -> bool {
-        matches!(
-            self[self.skip_type_assertions(e)].kind,
-            ExprKind::Decimal(_)
-        )
-    }
-
     fn runtime_key(&self, key: PropKey, name_pos: u32) -> PropKey {
         if self.bigint_names.is_empty() {
             return key;

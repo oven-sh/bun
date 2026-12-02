@@ -10,6 +10,7 @@ use super::infer::Inference;
 use super::shape::{Access, Found, SymbolOfSpread};
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
+use bun_core::decimal_options::DecimalOptions;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -5965,12 +5966,16 @@ impl<'p, 's> Checker<'p, 's> {
                 } else if !(is_type_only && self.is_rechecking()) {
                     let hir = self.hir(file);
                     let is_equality = matches!(op, BinOp::EqEq | BinOp::EqEqEq);
-                    // A JavaScript file reports only `===` and `!==`. `==` can compare the values of Decimals.
-                    let is_strict_only =
-                        hir.is_js || hir.is_decimal_token(left) || hir.is_decimal_token(right);
-                    if (is_literal_expression_of_object(hir, left)
-                        || is_literal_expression_of_object(hir, right))
-                        && (!is_strict_only || matches!(op, BinOp::EqEqEq | BinOp::NotEqEq))
+                    let is_strict = matches!(op, BinOp::EqEqEq | BinOp::NotEqEq);
+                    let is_compared_by_reference = |operand| {
+                        is_literal_expression_of_object(hir, operand)
+                            && (is_strict
+                                || hir.decimal_literal(operand).is_none()
+                                || !DecimalOptions::of_process().has_operators())
+                    };
+                    // A JavaScript file reports only `===` and `!==`.
+                    if (is_compared_by_reference(left) || is_compared_by_reference(right))
+                        && (!hir.is_js || is_strict)
                     {
                         let always = if is_equality { "false" } else { "true" };
                         self.error_at(self.span_of_expr(file, e), 2839, &[Arg::Text(always)]);

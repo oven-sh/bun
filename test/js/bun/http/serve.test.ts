@@ -6517,6 +6517,7 @@ describe("requests pipelined behind a pending response", () => {
       reply: "",
       closed: false,
       write: (data: string | Uint8Array) => void socket.write(data),
+      end: () => void socket.end(),
       // Resolves once `done()` returns true, or when the server closes the connection.
       async until(done: () => boolean) {
         while (!client.closed && !done()) await once(socket, "progress");
@@ -6589,6 +6590,87 @@ describe("requests pipelined behind a pending response", () => {
     handler.release("/hold/2");
     expect(await client.responses(3)).toEqual([ok("/hold/1"), ok("/hold/2"), ok("/last")]);
     expect(client.closed).toBe(false);
+  });
+
+  describe.each([
+    ["http", false],
+    ["https", true],
+  ] as const)("keeps the order of the wire while a handler runs the event loop (%s)", (_, secure) => {
+    const post = (framing: string) => `POST /waits HTTP/1.1\r\nHost: x\r\n${framing}\r\n\r\n`;
+    const large = Buffer.alloc(2 * 1024 * 1024, "0123456789").toString();
+    it.each([
+      ["a request", get("/waits") + get("/2"), get("/3"), ["/waits", "/2", "/3"]],
+      ["a request, in a replay", get("/slow") + get("/waits") + get("/2"), get("/3"), ["/slow", "/waits", "/2", "/3"]],
+      ["the rest of a head", get("/waits") + get("/2").slice(0, 9), get("/2").slice(9), ["/waits", "/2"]],
+      ["the rest of the body", post("Content-Length: 4") + "12", "34" + get("/2"), ["/waits1234", "/2"]],
+      ["a chunked body", post("Transfer-Encoding: chunked"), "4\r\n1234\r\n0\r\n\r\n", ["/waits1234"]],
+      ["more than a read holds", post(`Content-Length: ${large.length}`), large, ["/waits" + large]],
+      ["the end of the stream", post("Content-Length: 4") + "1234", null, ["/waits1234"]],
+    ])("and gets %s", async (_, first, later, expected) => {
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        async fetch(req, server) {
+          const path = new URL(req.url).pathname;
+          if (path === "/slow") await probe(server);
+          if (path === "/waits") {
+            later === null ? client.end() : client.write(later);
+            runEventLoopUntil(probe(server));
+          }
+          return new Response(path + (await req.text()));
+        },
+      });
+      using client = await connectRaw(server, secure);
+      client.write(first);
+      const bodies = (await client.responses(expected.length)).map(response => response.body);
+      expect(bodies.map(Bun.hash)).toEqual(expected.map(Bun.hash));
+    });
+
+    it("and leaves the idle timer off for a request whose body is complete", async () => {
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        idleTimeout: 4,
+        async fetch(req, server) {
+          if (req.method === "GET") return echoPath(req);
+          runEventLoopUntil(probe(server));
+          const body = await req.text();
+          await probe(server);
+          sweepSocketTimers(3);
+          return new Response(body);
+        },
+      });
+      using client = await connectRaw(server, secure);
+      // The writable event that follows a TLS handshake arms the timer.
+      client.write(get("/first"));
+      await client.responses(1);
+      client.write(post("Content-Length: 4") + "1234");
+      expect(await client.responses(2)).toEqual([ok("/first"), ok("1234")]);
+    });
+
+    it("and gets frames for the WebSocket that it becomes", async () => {
+      const text = (letter: string) => Buffer.from([0x81, 0x81, 0, 0, 0, 0, letter.charCodeAt(0)]);
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        fetch(req, server) {
+          if (!req.headers.has("upgrade")) return echoPath(req);
+          client.write(text("b"));
+          runEventLoopUntil(probe(server));
+          server.upgrade(req);
+        },
+        websocket: { message: (ws, message) => void ws.send(message) },
+      });
+      using client = await connectRaw(server, secure);
+      const upgrade =
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+      client.write(Buffer.concat([Buffer.from(get("/", upgrade)), text("a")]));
+      await client.until(() => /\r\n\r\n.{6}$/s.test(client.reply));
+      expect(client.reply).toEndWith("\r\n\r\n\x81\x01a\x81\x01b");
+    });
   });
 
   it("holds a request that arrives in a later read", async () => {

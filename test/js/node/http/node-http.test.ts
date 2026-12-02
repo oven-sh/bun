@@ -11078,36 +11078,6 @@ describe.skipIf(!isIPv6())("listen({ ipv6Only })", () => {
   });
 });
 
-it.each(["0\r\n\r\n", "0\r\na: b\r\n\r\n"])(
-  "a chunked request that ends under the listener of another takes nothing from the next one: %j",
-  async end => {
-    const script = `
-      const { runEventLoopUntil } = require("bun:internal-for-testing");
-      const nested = Promise.withResolvers();
-      const server = require("node:http").createServer((req, res) => {
-        console.log(req.method, req.url);
-        if (req.url === "/a") {
-          client.write("POST /c HTTP/1.1\\r\\nHost: x\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n" + ${JSON.stringify(end)});
-          runEventLoopUntil(nested.promise);
-        }
-        if (req.url === "/c") req.resume().on("end", nested.resolve);
-        if (req.url === "/b") process.exit(0);
-        res.end();
-      });
-      server.on("clientError", error => (console.log(error.code), process.exit(1)));
-      let client;
-      server.listen(0, "127.0.0.1", () => {
-        client = require("node:net").connect(server.address().port, "127.0.0.1");
-        client.write("GET /a HTTP/1.1\\r\\nHost: x\\r\\n\\r\\nUNLOCK /b HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
-      });
-    `;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("GET /a\nPOST /c\nUNLOCK /b\n");
-    expect(exitCode).toBe(0);
-  },
-);
-
 // Linux only: the send buffer has to take the tail whole once it has grown.
 it.skipIf(!isLinux)("a request behind the tail of a res.write() gets its body after socket.end()", async () => {
   const { setSocketOptions } = require("bun:internal-for-testing");

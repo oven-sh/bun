@@ -237,6 +237,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         READ_PAUSE_FLOOD = 4,
         /* node:http: the JS socket stopped reading. */
         READ_PAUSE_SOCKET = 8,
+        /* A handler ticks the loop under a read of this socket (LoopData::Read). */
+        READ_PAUSE_NESTED_TICK = 16,
     };
 
     /* What the head that was just parsed says about its response: HTTP/1.0 gets no keep-alive and no chunked framing, `Connection: close` no keep-alive. */

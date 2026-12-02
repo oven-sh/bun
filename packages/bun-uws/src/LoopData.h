@@ -69,6 +69,15 @@ private:
     unsigned int lastTouchedSlot1 : 1 = 0;
 
 public:
+    /* A read whose handlers are on the stack. If one of them ticks the loop, `hold` keeps the socket's next read from overtaking the rest of this one. */
+    struct Read {
+        struct us_socket_t *socket;
+        void (*hold)(struct us_socket_t *);
+        Read *outer;
+        bool isHeld = false;
+    };
+    Read *reading = nullptr;
+
     /* INVALID_CORK_SLOT means "not corked with us". */
     static constexpr int INVALID_CORK_SLOT = -1;
 

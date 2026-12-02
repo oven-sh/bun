@@ -1,7 +1,10 @@
+import { runEventLoopUntil } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
+import { isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
+import { join } from "node:path";
 
 // Security test: with two cork slots that can be stolen/evicted, a bug in slot
 // bookkeeping could cause bytes meant for socket A to land in socket B's
@@ -308,3 +311,101 @@ describe.concurrent("cork buffer: no cross-socket data bleed", () => {
     );
   });
 });
+
+describe.each(["tcp", ...(isWindows ? [] : ["unix"])])(
+  "keeps the order of the wire while a listener runs the event loop (%s)",
+  transport => {
+    const get = (path: string, headers = "") => `GET ${path} HTTP/1.1\r\nHost: x\r\n${headers}\r\n`;
+    const post = (path: string, framing: string) => `POST ${path} HTTP/1.1\r\nHost: x\r\n${framing}\r\n\r\n`;
+    const chunked = "Transfer-Encoding: chunked";
+    const length = "Content-Length: 4";
+    const upgrade = get("/upgrade", "Connection: Upgrade\r\nUpgrade: x\r\n");
+
+    const dispatched: string[] = [];
+
+    /** What the server got, once that is `count` things or its socket has closed. */
+    async function run(
+      first: string,
+      meanwhile: (client: Socket, other: Socket) => Promise<unknown> | void,
+      count: number,
+    ) {
+      using dir = tempDir("node-http-wire-order", {});
+      const seen: string[] = [];
+      dispatched.length = 0;
+      const done = Promise.withResolvers<void>();
+      const waited = Promise.withResolvers<void>();
+      const note = (what: string) => void (seen.push(what) === count && done.resolve());
+      await using server = createServer((req, res) => {
+        if (req.url === "/probe") return void req.resume().on("end", () => res.end());
+        dispatched.push(req.url!);
+        if (req.url === "/waits") {
+          req.socket.on("close", () => setImmediate(done.resolve));
+          if (!meanwhile(client, other)) other.write(get("/probe"));
+          // A round trip on another connection. The server has been through everything the client sent before it.
+          runEventLoopUntil(Promise.race([once(other, "data"), once(other, "close")]));
+          waited.resolve();
+        }
+        let body = "";
+        req.on("data", chunk => (body += chunk)).on("error", () => {});
+        req.on("end", () => (res.end(), note(req.method + req.url! + body)));
+      });
+      server.on("upgrade", (_, socket, head) => {
+        note("head " + head);
+        socket.on("data", data => (note("data " + data), socket.destroy()));
+      });
+      server.on("clientError", (error: NodeJS.ErrnoException, socket) => {
+        if (error.code !== "ECONNRESET") note(error.code!);
+        socket.destroy();
+      });
+      const unix = join(String(dir), "s.sock");
+      await once(transport === "unix" ? server.listen(unix) : server.listen(0, "127.0.0.1"), "listening");
+      const open = () =>
+        transport === "unix" ? connect(unix) : connect((server.address() as AddressInfo).port, "127.0.0.1");
+      const [client, other] = [open().on("error", () => {}), open().on("error", done.reject)];
+      try {
+        await Promise.all([once(client.resume(), "connect"), once(other, "connect")]);
+        client.write(first);
+        await Promise.all([done.promise, waited.promise]);
+        return seen;
+      } finally {
+        client.destroy();
+        other.destroy();
+        server.closeAllConnections();
+      }
+    }
+
+    test.each([
+      ["a request", get("/waits") + get("/2"), get("/3"), ["GET/waits", "GET/2", "GET/3"]],
+      ["the rest of a head", get("/waits") + get("/2").slice(0, 9), get("/2").slice(9), ["GET/waits", "GET/2"]],
+      ["the rest of the body", post("/waits", length) + "12", "34" + get("/2"), ["POST/waits1234", "GET/2"]],
+      ["a chunked body", post("/waits", chunked), "4\r\n1234\r\n0\r\n\r\n", ["POST/waits1234"]],
+      ["bytes for an upgrade", get("/waits") + upgrade + "a", "b", ["GET/waits", "data b", "head a"]],
+    ])("and gets %s", async (_, first, later, expected) => {
+      const seen = await run(first, client => void client.write(later), expected.length);
+      expect(first.includes(upgrade) ? seen.sort() : seen).toEqual(expected);
+    });
+
+    test.each([
+      ["end()", post("/waits", length) + "1234", (client: Socket) => void client.end()],
+      [
+        "the body and destroy()",
+        post("/waits", length),
+        (client: Socket) => (client.write("1234"), void client.destroy()),
+      ],
+    ])("and gets %s", async (_, first, meanwhile) => {
+      expect(await run(first, meanwhile, 1)).toEqual(["POST/waits1234"]);
+    });
+
+    test.skipIf(transport === "unix")("and gets a request and a reset", async () => {
+      const reset = (client: Socket) => (client.write(get("/3")), void client.resetAndDestroy());
+      await run(get("/waits") + get("/2"), reset, 3);
+      expect(["/waits", "/waits,/2", "/waits,/2,/3"]).toContain(dispatched.join());
+    });
+
+    test.each(["0\r\n\r\n", "0\r\na: b\r\n\r\n"])("and another connection ends a chunked request: %j", async end => {
+      const first = get("/waits") + "UNLOCK /2 HTTP/1.1\r\nHost: x\r\n\r\n";
+      const seen = await run(first, async (_, other) => void other.write(post("/probe", chunked) + end), 2);
+      expect(seen).toEqual(["GET/waits", "UNLOCK/2"]);
+    });
+  },
+);

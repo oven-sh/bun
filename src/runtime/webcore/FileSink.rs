@@ -39,7 +39,6 @@ pub(crate) struct FileSink {
     pub(crate) pending: JsCell<streams::WritablePending>,
     pub(crate) source: Cell<streams::SourceHandle>,
     pub(crate) done: Cell<bool>,
-    pub(crate) started: Cell<bool>,
     /// From a write that is pending, or a native source that is piped in, until the writer closes.
     keep_alive_ref: Cell<Option<RefPtr<FileSink>>>,
     /// `to_result` returned `Backpressure` to a ByteStream; drain callbacks resume it.
@@ -726,7 +725,6 @@ impl FileSink {
         }
 
         self.done.set(false);
-        self.started.set(true);
         self.source.get().start();
         sys::Result::Ok(())
     }
@@ -1351,7 +1349,6 @@ impl FileSink {
             }),
             source: Cell::default(),
             done: Cell::new(false),
-            started: Cell::new(false),
             keep_alive_ref: Cell::new(None),
             source_pending_pull: Cell::new(false),
             pollable: Cell::new(false),

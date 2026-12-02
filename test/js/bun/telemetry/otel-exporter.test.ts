@@ -121,6 +121,25 @@ describe.concurrent("OTLP/HTTP exporter", () => {
     expect(scopes).toEqual(["bun.http.client", "bun.http.server"]);
   });
 
+  test("a % that begins no escape stays in a header and in a resource attribute", async () => {
+    using c = collector();
+    const pairs = "a=abc%zz-rest,b=100%,c=x%20y%z%21,d=%PUBLIC_URL%x,e=%4";
+    const { stderr, exitCode } = await run(`Bun.otel.span("a", () => {});`, {
+      BUN_OTEL: "1",
+      OTEL_EXPORTER_OTLP_ENDPOINT: c.url,
+      OTEL_EXPORTER_OTLP_HEADERS: pairs,
+      OTEL_RESOURCE_ATTRIBUTES: pairs,
+    });
+    expect(stderr).toBe("");
+    const [{ headers, body }] = c.received;
+    const expected = { a: "abc%zz-rest", b: "100%", c: "x y%z!", d: "%PUBLIC_URL%x", e: "%4" };
+    expect(headers).toMatchObject(expected);
+    expect(
+      Object.fromEntries(body.resourceSpans[0].resource.attributes.map((a: any) => [a.key, a.value.stringValue])),
+    ).toMatchObject(expected);
+    expect(exitCode).toBe(0);
+  });
+
   test("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is used verbatim; gzip compression", async () => {
     using c = collector();
     const { stderr, exitCode } = await run(`Bun.otel.tracer("t").startSpan("s").end();`, {

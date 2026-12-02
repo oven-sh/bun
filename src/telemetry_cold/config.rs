@@ -228,7 +228,8 @@ pub fn parse_kv_list(v: &[u8]) -> Vec<(String, String)> {
             continue;
         };
         let k = s(&part[..eq]);
-        let val = percent_decode(part[eq + 1..].trim_ascii());
+        let val = bun_url::PercentEncoding::decode_lenient_alloc(part[eq + 1..].trim_ascii());
+        let val = bstr::ByteVec::into_string_lossy(val.into_vec());
         if !k.is_empty() {
             out.push((k, val));
         }
@@ -241,13 +242,6 @@ pub fn merge_headers(headers: &mut Vec<(String, String)>, winning: Vec<(String, 
         headers.retain(|(present, _)| !present.eq_ignore_ascii_case(&name));
         headers.push((name, value));
     }
-}
-
-fn percent_decode(v: &[u8]) -> String {
-    let mut out = Vec::with_capacity(v.len());
-    // OTel spec: header values are percent-decoded; malformed escapes are kept verbatim.
-    let _ = bun_url::PercentEncoding::decode_fault_tolerant::<_, true>(&mut out, v);
-    bstr::ByteVec::into_string_lossy(out)
 }
 
 /// Read configuration from the environment via `get`.

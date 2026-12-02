@@ -177,14 +177,14 @@ pub(crate) fn read_index<'a>(
 }
 
 pub(crate) fn open_index(cx: &mut JsScope<'_>, fd: i32) -> JSValue {
-    schedule(cx, Work::Open(Fd::from_uv(fd)))
+    schedule(cx, Work::Open(Fd::from_crt(fd)))
 }
 
 pub(crate) fn open_index_sync<'a>(
     heap: &JsHeap<'a>,
     fd: i32,
 ) -> bindgen::Result<'a, JsWrapper<'a, ZipIndex>> {
-    let index = ZipIndex::open(Fd::from_uv(fd)).map_err(|error| thrown(heap, error))?;
+    let index = ZipIndex::open(Fd::from_crt(fd)).map_err(|error| thrown(heap, error))?;
     Ok(index.into_js(heap))
 }
 
@@ -406,7 +406,7 @@ impl ZipMember {
     }
 
     pub(crate) fn content_of_file(&self, cx: &mut JsScope<'_>, fd: i32, verify: bool) -> JSValue {
-        self.content(cx, Input::File(Fd::from_uv(fd)), verify)
+        self.content(cx, Input::File(Fd::from_crt(fd)), verify)
     }
 
     pub(crate) fn content_of_bytes(
@@ -429,7 +429,7 @@ impl ZipMember {
         fd: i32,
         verify: bool,
     ) -> Buffer<'a> {
-        self.content_sync(heap, view_of_file(&Fd::from_uv(fd)), verify)
+        self.content_sync(heap, view_of_file(&Fd::from_crt(fd)), verify)
     }
 
     pub(crate) fn content_of_bytes_sync<'a>(
@@ -607,7 +607,7 @@ impl ZipReader {
     }
 
     pub(crate) fn read_file(&self, cx: &mut JsScope<'_>, fd: i32) -> JSValue {
-        let input = Input::File(Fd::from_uv(fd));
+        let input = Input::File(Fd::from_crt(fd));
         schedule(cx, Work::Read(Arc::clone(&self.0), input))
     }
 

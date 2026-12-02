@@ -28,17 +28,6 @@ fn build_argv(parts: &[&[u8]]) -> Vec<Box<[u8]>> {
     parts.iter().map(|p| Box::<[u8]>::from(*p)).collect()
 }
 
-#[cfg(windows)]
-#[inline]
-fn spawn_windows_options() -> crate::api::bun::process::WindowsOptions {
-    crate::api::bun::process::WindowsOptions {
-        loop_: bun_event_loop::EventLoopHandle::init_mini(
-            bun_event_loop::MiniEventLoop::init_global(None),
-        ),
-        ..Default::default()
-    }
-}
-
 // `bun_resolver::fs::FileSystem` (the inline canonical type surface
 // in `resolver/lib.rs`) does not yet expose `tmpdir()`; the full impl lives in
 // the un-exported `fs_full` module. Shim it locally — open
@@ -779,8 +768,6 @@ impl UpgradeCommand {
                         stdout: spawn_sync::SyncStdio::Buffer,
                         stderr: spawn_sync::SyncStdio::Ignore,
                         stdin: spawn_sync::SyncStdio::Ignore,
-                        #[cfg(windows)]
-                        windows: spawn_windows_options(),
                         ..Default::default()
                     });
                     // Any spawn-time failure (allocator/OOM surfaces as
@@ -1045,8 +1032,6 @@ impl UpgradeCommand {
                     stdout: spawn_sync::SyncStdio::Buffer,
                     stderr: spawn_sync::SyncStdio::Buffer,
                     stdin: spawn_sync::SyncStdio::Ignore,
-                    #[cfg(windows)]
-                    windows: spawn_windows_options(),
                     ..Default::default()
                 });
             }

@@ -6422,6 +6422,31 @@ module.exports = {};
     expect(result.exitCode).toBe(0);
   });
 
+  test.skipIf(!keepsAccessTime)("a file that is found last doesn't wait for the end of the search", async () => {
+    const all = {
+      // So little that one thread alone takes files.
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // By the time this is read, that thread has nothing left to do.
+      "y/.editorconfig": Buffer.alloc(8 << 20, "#\n").toString(),
+      "y/b.js": "b;\n",
+      "z/prettier.config.cjs": `const fs = require("fs");
+const isRead = () => fs.statSync(__dirname + "/../y/b.js").atimeMs > 1000;
+const end = Date.now() + 20_000;
+while (!isRead() && Date.now() < end) Bun.sleepSync(1);
+fs.writeFileSync(__dirname + "/was-read.txt", String(isRead()));
+module.exports = {};
+`,
+      "z/b.js": "b;\n",
+      ".prettierignore": "*.cjs\n",
+    };
+    const result = await format(all, ["--threads=4", "."], {
+      reads: ["z/was-read.txt"],
+      before: dir => unread(join(dir, "y/b.js")),
+    });
+    expect(result.files["z/was-read.txt"]).toBe("true");
+    expect(result.exitCode).toBe(0);
+  });
+
   test.each([
     ["arrays", (depth: number) => Buffer.alloc(depth, "[").toString() + Buffer.alloc(depth, "]").toString()],
     [

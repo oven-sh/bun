@@ -568,7 +568,8 @@ impl Inner {
             && let Ok(Some(available)) = named_pipe::peek_available(self.handle.raw())
         {
             let len = available.min(max_len.saturating_sub(buffered_len));
-            if len >= STREAM_READ_SIZE {
+            // `fill_buffer` drains the other ends.
+            if len >= STREAM_READ_SIZE || (len > 0 && self.is_input_shared.get()) {
                 let callback = self.make_read_callback(Inner::on_read_complete);
                 self.set_inflight_read(file.read_large(len, callback));
                 return true;

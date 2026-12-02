@@ -804,6 +804,35 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
     expect(received).toEqual(Array.from({ length: messageCount }, (_, i) => i));
   });
 
+  it("leaves messages to a process that the child has passed its channel to", async () => {
+    const grandchild = `process.once("message", message => process.send(message, () => process.exit())); process.send("ready");`;
+    const echoed = Promise.withResolvers<string>();
+    await using child = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `process.once("message", () => {
+           require("child_process").spawnSync(process.execPath, ["-e", ${JSON.stringify(grandchild)}], {
+             stdio: [0, 1, 2, 3],
+             env: { ...process.env, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "${serialization}" },
+           });
+           process.exit();
+         });`,
+      ],
+      env: bunEnv,
+      stdio: ["ignore", "inherit", "inherit"],
+      serialization,
+      ipc(message, child) {
+        if (message !== "ready") return echoed.resolve(message);
+        child.send("first");
+        child.send("second");
+      },
+      onDisconnect: () => echoed.reject(new Error("disconnected")),
+    });
+    child.send("start");
+    expect(await echoed.promise).toBe("first");
+  });
+
   it.each([
     ["exits normally", "process.send(lastMessage)"],
     ["disconnects", "process.send(lastMessage); process.disconnect()"],

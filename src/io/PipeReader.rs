@@ -994,6 +994,11 @@ impl WindowsBufferedReader {
         self.with_source(ReadSource::try_read)?.map(IoEvent::Read)
     }
 
+    /// See [`Pipe::enable_read_ahead`].
+    pub fn enable_read_ahead(&self) {
+        self.with_source(ReadSource::enable_read_ahead);
+    }
+
     pub fn release_handle(&self) {
         self.close_source();
     }

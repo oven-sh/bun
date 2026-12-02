@@ -175,6 +175,12 @@ impl ReadSource {
         }
     }
 
+    pub(crate) fn enable_read_ahead(&self) {
+        if let Source::Pipe(pipe) = &self.0 {
+            pipe.enable_read_ahead();
+        }
+    }
+
     pub(crate) fn is_disk_file(&self) -> bool {
         self.0.disk_file().is_some()
     }

@@ -1219,6 +1219,7 @@ impl SendQueue {
             }
             #[cfg(windows)]
             if self.read_before_close.get() {
+                self.windows.reader.enable_read_ahead();
                 // What was read ahead, then what is in the pipe.
                 for event in core::iter::from_fn(|| self.windows.reader.try_read()).take(2) {
                     self.on_io(event);
@@ -1886,7 +1887,6 @@ impl SendQueue {
         }
         let pipe = Pipe::open_duplex(VirtualMachine::get().uws_loop().port(), pipe_fd)?;
         pipe.set_exclusive();
-        pipe.enable_read_ahead();
         if let Some(pid) = pipe.peer_process_id().or_else(w::parent_process_id)
             && let Some(process) = w::open_parent_process(pid)
         {

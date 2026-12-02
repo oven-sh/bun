@@ -372,6 +372,20 @@ fn home_for_git() -> Option<Vec<u8>> {
     fs::home()
 }
 
+/// Where Git has its system-wide config if the system's package manager installed it, or Homebrew on macOS. Git for
+/// Windows has it in the directory that it's installed in.
+const SYSTEM_CONFIGS: &[&[u8]] = if cfg!(windows) {
+    &[]
+} else if cfg!(target_os = "macos") {
+    &[
+        b"/etc/gitconfig",
+        b"/opt/homebrew/etc/gitconfig",
+        b"/usr/local/etc/gitconfig",
+    ]
+} else {
+    &[b"/etc/gitconfig"]
+};
+
 /// What the user's own Git config says. It's the same for every repository.
 struct UserConfig {
     home: Option<Vec<u8>>,
@@ -395,21 +409,26 @@ impl UserConfig {
         };
         let mut answers = files.into_iter().flatten().filter_map(read);
         let excludes_file = answers.find(|it| *it != ExcludesFile::Unset);
-        // Below those files is the system-wide one. Where it is depends on where Git is installed: this is the place
-        // for `/usr`. So what it says is only a reason to ask Git. A Git that's elsewhere isn't asked.
+        // Below those files is the system-wide one. Where it is depends on where Git is installed, so what one of
+        // `SYSTEM_CONFIGS` says is only a reason to ask Git. A Git that's elsewhere isn't asked.
         let is_off = |it: &[u8]| {
             let off: [&[u8]; 5] = [b"", b"0", b"false", b"no", b"off"];
             off.iter().any(|off| it.eq_ignore_ascii_case(off))
         };
-        let system = match variable(b"GIT_CONFIG_NOSYSTEM").is_some_and(|it| !is_off(it)) {
-            true => None,
-            false => variable(b"GIT_CONFIG_SYSTEM")
-                .or_else(|| (!cfg!(windows)).then_some(&b"/etc/gitconfig"[..])),
+        let is_without = variable(b"GIT_CONFIG_NOSYSTEM").is_some_and(|it| !is_off(it));
+        let named = variable(b"GIT_CONFIG_SYSTEM");
+        let system = match &named {
+            _ if is_without => &[],
+            Some(named) => std::slice::from_ref(named),
+            None => SYSTEM_CONFIGS,
         };
         let excludes_file = excludes_file.unwrap_or_else(|| {
-            match system.and_then(|file| read(paths::from_native(file))) {
-                None | Some(ExcludesFile::Unset) => ExcludesFile::Unset,
-                Some(_) => ExcludesFile::AskGit,
+            let mut answers = system
+                .iter()
+                .filter_map(|file| read(paths::from_native(file)));
+            match answers.any(|it| it != ExcludesFile::Unset) {
+                true => ExcludesFile::AskGit,
+                false => ExcludesFile::Unset,
             }
         });
         let in_environment: [&[u8]; 2] = [b"GIT_CONFIG_COUNT", b"GIT_CONFIG_PARAMETERS"];
@@ -432,8 +451,9 @@ pub(crate) struct GlobalExcludes<'e> {
     reads_like_prettier: bool,
     run_git: &'e RunGit<'e>,
     user: OnceLock<UserConfig>,
-    /// Keyed by the root of the working tree, which the lines are relative to. With the file they are from.
-    by_root: Guarded<FxHashMap<Vec<u8>, (Chain, Vec<u8>)>>,
+    /// Keyed by the root of the working tree, which the lines are relative to. With the file they are from. Each is
+    /// read once, by the first thread that needs it.
+    by_root: Guarded<FxHashMap<Vec<u8>, Arc<OnceLock<(Chain, Vec<u8>)>>>>,
 }
 
 type RunGit<'e> = dyn Fn(&git::Command) -> Result<git::Finished, git::NotRun> + Sync + 'e;
@@ -456,7 +476,8 @@ impl<'e> GlobalExcludes<'e> {
             &git_directory,
             b"config",
             b"-z",
-            b"--type=path",
+            // `--type=path` is the same, but only since Git 2.18.
+            b"--path",
             b"--get",
             b"core.excludesFile",
         ];
@@ -519,24 +540,30 @@ impl<'e> GlobalExcludes<'e> {
 
     /// Returns the file's rules for the working tree at `root`. `common` is [`common_directory`] of its `.git`.
     fn in_working_tree(&self, root: &[u8], common: &[u8]) -> Chain {
-        // Held until the answer is in, so that threads that reach a working tree together read its files once.
-        let mut by_root = self.by_root.lock();
-        if let Some(known) = by_root.get(root) {
-            return known.0.clone();
-        }
-        let is_for_oxc = !self.reads_like_prettier;
-        let file = self.file_for(root, common).unwrap_or_default();
-        let chain =
-            (fs::read(&file).ok()).and_then(|text| with_excludes(None, root, &text, is_for_oxc));
-        by_root.insert(root.to_vec(), (chain.clone(), file));
-        chain
+        // The lock isn't held while Git runs, which can wait for another process of this run to end.
+        let slot = {
+            let mut by_root = self.by_root.lock();
+            match by_root.get(root) {
+                Some(slot) => Arc::clone(slot),
+                None => Arc::clone(by_root.entry(root.to_vec()).or_default()),
+            }
+        };
+        let read = || {
+            let is_for_oxc = !self.reads_like_prettier;
+            let file = self.file_for(root, common).unwrap_or_default();
+            let text = fs::read(&file).ok();
+            let chain = text.and_then(|text| with_excludes(None, root, &text, is_for_oxc));
+            (chain, file)
+        };
+        slot.get_or_init(read).0.clone()
     }
 
     /// Returns a line for `--doctor` about each file whose rules apply in a working tree that the run has seen. The
     /// file isn't part of the project, so nothing else tells why a run skips a file here and not on another machine.
     pub(crate) fn notes(&self) -> Vec<Vec<u8>> {
         let by_root = self.by_root.lock();
-        let applied = by_root.values().filter(|it| it.0.is_some());
+        let applied = by_root.values().filter_map(|it| it.get());
+        let applied = applied.filter(|it| it.0.is_some());
         let mut files: Vec<&[u8]> = applied.map(|it| &it.1[..]).collect();
         files.sort_unstable();
         files.dedup();

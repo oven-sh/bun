@@ -97,7 +97,7 @@ options = { printWidth = 120 }
 
 Every `.gitignore` in the repository counts, whichever directory you run `bun fmt` from. Outside a repository, those in the current directory and below it count. With a Prettier config, only the `.gitignore` in the current directory does, because that's the only one Prettier reads.
 
-In a repository, `bun fmt` also skips what your global Git excludes file ignores. That's the file `core.excludesFile` names in your Git config, or `~/.config/git/ignore` if it names none. Prettier and oxfmt don't read that file, so `bun fmt` only reads it without a Prettier or oxfmt config and without `--ignore-path`. A `core.excludesFile` that only Git's system-wide config sets (`git config --system`) is found if that config is `/etc/gitconfig`, which it isn't for a Git from Homebrew or on Windows.
+In a repository, `bun fmt` also skips what your global Git excludes file ignores. That's the file `core.excludesFile` names in your Git config, or `~/.config/git/ignore` if it names none. Prettier and oxfmt don't read that file, so `bun fmt` only reads it without a Prettier or oxfmt config and without `--ignore-path`. A `core.excludesFile` that only Git's system-wide config sets (`git config --system`) is found if that config is `/etc/gitconfig` or Homebrew's on macOS. It isn't found on Windows.
 
 The global excludes file belongs to your machine, not to the project. A file it matches is skipped on your machine and formatted wherever that file is missing, which includes CI. `bun fmt --doctor` names the file when it applies. To turn it off in one repository and keep `.gitignore`, run `git config core.excludesFile ""` there.
 

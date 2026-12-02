@@ -1207,6 +1207,14 @@ describe("Git's global excludes file", () => {
           ignored: ["home.js"],
         },
       ],
+      [
+        "is in its default place, if GIT_CONFIG_NOSYSTEM turns the system-wide config off",
+        {
+          user: { "system": sets("~/by-env") },
+          env: home => ({ ...systemWide(home), GIT_CONFIG_NOSYSTEM: "1" }),
+          ignored: ["default.js"],
+        },
+      ],
     ])("skips what the file ignores that %s", async (_, row) => {
       using user = home({ ...candidates, ...row.user });
       using repo = await untracked(all);
@@ -1245,6 +1253,18 @@ describe("Git's global excludes file", () => {
       const byGit = await run(["git", "ls-files", "--others", "--ignored", "--exclude-standard"], root, user.env);
       expect({ stdout: byGit.stdout, exitCode: byGit.exitCode }).toEqual({ stdout: "", exitCode: 128 });
       expect(await selected(root, root, [command], user.env)).toEqual(all);
+    });
+
+    // `git config --type` is from Git 2.18.
+    test.skipIf(isWindows)("asks a Git that is older than the --type option", async () => {
+      using user = home({ ...candidates, ".gitconfig": "[include]\n\tpath = more\n", "more": sets("~/by-home") });
+      using repo = await untracked(all);
+      const { root } = repo;
+      const refuses = `for arg; do case "$arg" in --type*) echo "error: unknown option" >&2; exit 129 ;; esac; done`;
+      using old = tempDir("bun-lint-git-old", { "git": `#!/bin/sh\n${refuses}\nexec "${Bun.which("git")}" "$@"\n` });
+      chmodSync(join(String(old), "git"), 0o755);
+      const withOldGit = { ...user.env, PATH: `${String(old)}:${process.env.PATH}` };
+      expect(await selected(root, root, [command], withOldGit)).toEqual(all.filter(it => it !== "home.js"));
     });
 
     test("lets .gitignore and info/exclude include what the file ignores", async () => {

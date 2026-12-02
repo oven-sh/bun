@@ -172,7 +172,7 @@ ignorePatterns = ["vendor/", "**/*.gen.ts"]
 
 The patterns use `.gitignore` syntax and are relative to `bunfig.toml`. With an `eslint.config.*` file they're [ESLint `ignores`](/runtime/bunfig#lint-ignorepatterns) instead.
 
-Without an ESLint or oxlint config, `bun lint` also skips what your global Git excludes file ignores in a repository. That's the file `core.excludesFile` names in your Git config, or `~/.config/git/ignore` if it names none. oxlint and ESLint don't read that file. A `core.excludesFile` that only Git's system-wide config sets (`git config --system`) is found if that config is `/etc/gitconfig`, which it isn't for a Git from Homebrew or on Windows.
+Without an ESLint or oxlint config, `bun lint` also skips what your global Git excludes file ignores in a repository. That's the file `core.excludesFile` names in your Git config, or `~/.config/git/ignore` if it names none. oxlint and ESLint don't read that file. A `core.excludesFile` that only Git's system-wide config sets (`git config --system`) is found if that config is `/etc/gitconfig` or Homebrew's on macOS. It isn't found on Windows.
 
 The global excludes file belongs to your machine, not to the project, so a file it matches is still linted wherever that file is missing, which includes CI. `bun lint --doctor` names the file when it applies. `--no-ignore` turns it off along with `.gitignore`. `--ignore-path` doesn't: it replaces `.eslintignore`, and Git's ignore files stay on. To turn it off in one repository and keep `.gitignore`, run `git config core.excludesFile ""` there.
 

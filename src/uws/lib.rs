@@ -13,8 +13,6 @@ use bun_core::{CStrRef, ZStr};
 // `bun_uws_sys` so this crate and `_sys` name the SAME `#[repr(C)]` types —
 // callers no longer shim-convert between two layout-identical structs.
 
-#[cfg(windows)]
-pub use bun_uws_sys::Timer;
 pub use bun_uws_sys::{
     AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, WebSocketBehavior,
     WebSocketUpgradeContext, us_socket_stream_buffer_t, us_socket_t, uws_res,
@@ -1458,7 +1456,7 @@ pub mod ssl_wrapper {
 // Loop / InternalLoopData
 // ═══════════════════════════════════════════════════════════════════════════
 // Mirrors `struct us_internal_loop_data_t` (packages/bun-usockets/src/internal/
-// loop_data.h) and `struct us_loop_t` (epoll_kqueue.h / libuv.h). Re-exported
+// loop_data.h) and `struct us_loop_t` (epoll_kqueue.h / iocp.h). Re-exported
 // from bun_uws_sys so `bun_uws::Loop` and `bun_uws_sys::Loop` are the same
 // type (bun_io's EventLoopCtxVTable is typed against the uws_sys version).
 pub use bun_uws_sys::loop_::{LoopHandler, us_internal_free_closed_sockets, us_wakeup_loop};

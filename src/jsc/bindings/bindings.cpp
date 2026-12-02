@@ -1091,7 +1091,7 @@ private:
     // Building the hash table only pays off from about 45 names on.
     static constexpr size_t maxSizeToScan = 32;
     std::span<const Identifier> m_names;
-    UncheckedKeyHashSet<UniquedStringImpl*> m_set;
+    HashSet<UniquedStringImpl*> m_set;
 };
 
 static NEVER_INLINE bool unpairedPropertiesOfSecondEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSObject* o1, const PropertyNameArrayBuilder& names1, JSObject* o2, const PropertyNameArrayBuilder& names2, size_t inSameOrder)
@@ -2620,7 +2620,14 @@ bool Bun__deepMatch(
     }
 
     PropertyNameArrayBuilder subsetProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
-    subsetObj->getPropertyNames(globalObject, subsetProps, DontEnumPropertiesMode::Exclude);
+#if ENABLE(AOT)
+    bool mayHavePrivateFieldsOfCompiledClasses = vm.aotState().someClassHasPrivateNames;
+    JSC::AOT::PropertyWalk::ObjectsOnChain chainOfSubset;
+    if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]]
+        JSC::AOT::PropertyWalk::getPropertyNames(globalObject, subsetObj, subsetProps, DontEnumPropertiesMode::Exclude, chainOfSubset);
+    else
+#endif
+        subsetObj->getPropertyNames(globalObject, subsetProps, DontEnumPropertiesMode::Exclude);
     RETURN_IF_EXCEPTION(throwScope, false);
 
     // TODO: add fast paths for:
@@ -2638,15 +2645,21 @@ bool Bun__deepMatch(
             return false;
         }
         PropertyNameArrayBuilder objProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
-        obj->getPropertyNames(globalObject, objProps, DontEnumPropertiesMode::Exclude);
+#if ENABLE(AOT)
+        JSC::AOT::PropertyWalk::ObjectsOnChain chainOfObject;
+        if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]]
+            JSC::AOT::PropertyWalk::getPropertyNames(globalObject, obj, objProps, DontEnumPropertiesMode::Exclude, chainOfObject);
+        else
+#endif
+            obj->getPropertyNames(globalObject, objProps, DontEnumPropertiesMode::Exclude);
         RETURN_IF_EXCEPTION(throwScope, false);
         size_t objCount = objProps.size();
         size_t subsetCount = subsetProps.size();
 #if ENABLE(AOT)
-        if (vm.aotState().someClassHasPrivateNames) [[unlikely]] {
-            objCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, obj);
+        if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]] {
+            objCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, obj, chainOfObject);
             RETURN_IF_EXCEPTION(throwScope, false);
-            subsetCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, subsetObj);
+            subsetCount += JSC::AOT::PropertyWalk::countPrivateFieldsOfCompiledClasses(globalObject, subsetObj, chainOfSubset);
             RETURN_IF_EXCEPTION(throwScope, false);
         }
 #endif
@@ -2746,8 +2759,8 @@ bool Bun__deepMatch(
 
 #if ENABLE(AOT)
     // No list shows the private fields that compiled classes laid. The engine hands over what each holds, beside what the same field of the other object holds.
-    if (vm.aotState().someClassHasPrivateNames) [[unlikely]] {
-        bool matched = JSC::AOT::PropertyWalk::matchPrivateFieldsOfCompiledClasses(globalObject, obj, subsetObj, [&](JSValue prop, JSValue subsetProp) -> bool {
+    if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]] {
+        bool matched = JSC::AOT::PropertyWalk::matchPrivateFieldsOfCompiledClasses(globalObject, obj, subsetObj, chainOfSubset, [&](JSValue prop, JSValue subsetProp) -> bool {
             return matchesPrivateFieldOfCompiledClass<enableAsymmetricMatchers>(globalObject, throwScope, state, isMatchingObjectContaining, prop, subsetProp);
         });
         RETURN_IF_EXCEPTION(throwScope, false);
@@ -3961,6 +3974,45 @@ extern "C" uint32_t JSC__JSString__firstCharacters(const JSC::JSString* string, 
             characters[count++] = leaf[i];
     }
     return count;
+}
+
+// How many pieces the rope has. 0 for no rope or a substring (resolving it copies nothing), more than `capacity` pieces, or a surrogate pair that may be split.
+extern "C" uint32_t JSC__JSString__leavesOfRope(const JSC::JSString* string, BunString* leaves, uint32_t capacity)
+{
+    if (!string->isRope() || string->isSubstring())
+        return 0;
+    static_assert(JSC::JSRopeString::CompactFibers::offsetOfLength() == 0 && JSC::JSRopeString::s_maxInternalRopeLength == 3);
+    // Not a LeafIterator over the whole rope, which goes all the way down a deep one for its first piece.
+    WTF::Vector<const JSC::JSString*, 16> pending;
+    pending.append(string);
+    uint32_t count = 0;
+    while (!pending.isEmpty()) {
+        // Each pending string has at least one piece.
+        if (count + pending.size() > capacity)
+            return 0;
+        const JSC::JSString* next = pending.takeLast();
+        if (next->isRope() && !next->isSubstring()) {
+            auto* cell = std::bit_cast<const uint8_t*>(next);
+            auto* fibers = std::bit_cast<const JSC::JSRopeString::CompactFibers*>(cell + JSC::JSRopeString::offsetOfLength());
+            auto fiber0 = *std::bit_cast<const uintptr_t*>(cell + JSC::JSString::offsetOfValue()) & JSC::JSRopeString::stringMask;
+            for (const JSC::JSString* fiber : { fibers->fiber2(), fibers->fiber1(), std::bit_cast<JSC::JSString*>(fiber0) }) {
+                if (fiber)
+                    pending.append(fiber);
+            }
+            continue;
+        }
+        WTF::StringView leaf = JSC::JSRopeString::LeafIterator { next }.next();
+        if (!pending.isEmpty() && !leaf.isEmpty() && U16_IS_LEAD(leaf[leaf.length() - 1]))
+            return 0;
+        leaves[count++] = Bun::toStringView(leaf);
+    }
+    return count;
+}
+
+// Another one after each collection. Until then, no string is made at the address of another.
+extern "C" uint32_t JSC__JSString__addressVersion(const JSC::JSString* string)
+{
+    return string->vm().heap.objectSpace().newlyAllocatedVersion();
 }
 
 extern "C" JSC::EncodedJSValue JSC__JSString__singleLatin1Character(JSC::JSGlobalObject* globalObject, uint8_t character)

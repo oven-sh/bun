@@ -214,7 +214,7 @@ impl From<Pipe> for WriteSource {
 
 impl WriteSource {
     pub(crate) fn open(port: &Rc<Port>, file: MaybeOwnedFile) -> sys::Result<WriteSource> {
-        let source = Source::open(port, file, w::guess_handle, Pipe::open)?;
+        let source = Source::open(port, file, w::guess_output_handle, Pipe::open)?;
         if let Source::Console(console) = &source {
             console.enable_escape_sequences();
         }

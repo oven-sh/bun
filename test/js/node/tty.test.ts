@@ -1135,6 +1135,20 @@ describe.concurrent("stdio in a terminal", () => {
       expect(after).toEqual(before);
     });
 
+    it.each([
+      ["Bun.file(path).writer()", `const writer = Bun.file("CONOUT$").writer(); writer.write(text); writer.flush()`],
+      ["tty.WriteStream", `new (require("tty").WriteStream)(fs.openSync("CONOUT$", "w")).write(text)`],
+      ["Bun.write(Bun.file(fd))", `Bun.write(Bun.file(fs.openSync("CONOUT$", "w")), text)`],
+    ])("%s prints to a console that is only open for writing before process.exit()", async (_, write) => {
+      await using child = await spawnChild(
+        `await Bun.spawn([process.execPath, "grandchild.js"], { stdio: ["ignore", "ignore", "ignore"], windowsHide: false }).exited;
+         console.log("exited");`,
+        { "grandchild.js": `const fs = require("fs"), text = "printed\\n"; ${write}; process.exit();` },
+      );
+      await child.waitForScreen("exited");
+      expect(child.screen()).toContain("printed");
+    });
+
     // Input typed before raw mode is enabled, or after another process changes the mode, arrives in this form.
     describe("KEY_EVENT records without ENABLE_VIRTUAL_TERMINAL_INPUT", () => {
       const keyEventPrelude = `

@@ -105,7 +105,7 @@ impl WriteFile {
         value
     }
 
-    /// Writes on this thread, except to a pipe, whose reader may be waiting for it. `None` leaves the write to `start`.
+    /// Writes to stdout, stderr, a disk file or a console on this thread. `None` leaves the write to `start`.
     pub(crate) fn start_small(
         pathlike: &PathOrFileDescriptor<'_>,
         bytes: &[u8],
@@ -116,6 +116,7 @@ impl WriteFile {
             Target::Fd(fd) => {
                 matches!(fd.stdio_tag(), Some(Stdio::StdOut | Stdio::StdErr))
                     || sys::windows::is_disk_file(*fd)
+                    || sys::windows::guess_output_handle(*fd) == sys::windows::HandleKind::Tty
             }
             Target::Path { resolved_path, .. } => !sys::windows::is_device_path(resolved_path),
         };

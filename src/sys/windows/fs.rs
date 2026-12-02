@@ -694,6 +694,15 @@ pub fn guess_handle(fd: Fd) -> HandleKind {
     query_handle_kind(fd.native())
 }
 
+/// Like `guess_handle`, but also recognizes a console that was opened without read access.
+pub fn guess_output_handle(fd: Fd) -> HandleKind {
+    let is_console = || super::console::mode(fd.native()) == Err(Win32Error::ACCESS_DENIED);
+    match guess_handle(fd) {
+        HandleKind::File if !is_disk_file(fd) && is_console() => HandleKind::Tty,
+        kind => kind,
+    }
+}
+
 pub fn fstat(fd: Fd) -> Maybe<Stat> {
     with_fd_handle(fd, Tag::fstat, |handle| {
         let (mode, device_type) = match query_handle_kind(handle) {

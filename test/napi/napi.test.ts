@@ -2081,14 +2081,16 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
   // BUN_JSC_slowPathAllocsBetweenGCs collects every few slow-path allocations. maxBuffer is the last option
   // Bun.spawnSync reads, so the collection that follows the drop runs once it is past them. Bun.gc() leaves every free
   // list empty, so what it allocates from there on takes the slow path, whatever ran before.
-  // Not every object: the frame of Bun.spawnSync has words that it never writes, and one can hold such an address.
+  // The native frame of Bun.spawnSync has words that it never writes. JSC zeroes the stack from the deepest call that it
+  // linked up to the next one, so after descend() no earlier collection has left an object's address there.
   it("async work queued by a finalizer during Bun.spawnSync keeps the event loop alive", async () => {
     const code = `
       const addon = require(${JSON.stringify(join(__dirname, "napi-app/build/Debug/test_queue_async_work_in_finalizer_experimental.node"))});
       // In a frame of its own: an object left in a register of this one would outlive the drop.
       (() => { globalThis.held = Array.from({ length: 8 }, () => addon.make()); })();
       let finalizedBeforeDrop;
-      Bun.spawnSync({
+      const { spawnSync } = Bun;
+      const options = {
         cmd: ["true"],
         stdout: "pipe",
         stderr: "pipe",
@@ -2097,12 +2099,15 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
           finalizedBeforeDrop = addon.finalized();
           globalThis.held = null;
         },
-      });
+      };
+      const descend = depth => (depth ? descend(depth - 1) : addon.finalized()) + 0;
+      descend(500);
+      spawnSync(options);
       const finalizedDuringCall = addon.finalized();
       const child = Bun.spawn({ cmd: ["cat"], stdin: "pipe", stdout: "ignore", stderr: "ignore" });
-      child.exited.then(() => console.log(JSON.stringify({ finalizedBeforeDrop, most: finalizedDuringCall > 4 })));
+      child.exited.then(() => console.log(JSON.stringify({ finalizedBeforeDrop, finalizedDuringCall })));
       const timer = setInterval(() => {
-        if (addon.completed() < finalizedDuringCall) return;
+        if (addon.completed() < 8) return;
         clearInterval(timer);
         child.stdin.end();
       }, 1);
@@ -2115,7 +2120,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
-      stdout: JSON.stringify({ finalizedBeforeDrop: 0, most: true }),
+      stdout: JSON.stringify({ finalizedBeforeDrop: 0, finalizedDuringCall: 8 }),
       stderr: "",
       exitCode: 0,
     });
@@ -2128,7 +2133,8 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       const addon = require(${JSON.stringify(join(__dirname, "napi-app/build/Debug/test_queue_async_work_in_finalizer_experimental.node"))});
       (() => { globalThis.held = Array.from({ length: 3 }, () => addon.makeThreadsafeFunction()); })();
       let finalizedBeforeDrop;
-      Bun.spawnSync({
+      const { spawnSync } = Bun;
+      const options = {
         cmd: ["true"],
         stdout: "pipe",
         stderr: "pipe",
@@ -2137,9 +2143,11 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
           finalizedBeforeDrop = addon.finalized();
           globalThis.held = null;
         },
-      });
-      console.log(JSON.stringify({ finalizedBeforeDrop, some: addon.finalized() > 0 }));
-      const timer = setInterval(() => (addon.finalized() < 3 ? Bun.gc(true) : clearInterval(timer)), 1);
+      };
+      const descend = depth => (depth ? descend(depth - 1) : addon.finalized()) + 0;
+      descend(500);
+      spawnSync(options);
+      console.log(JSON.stringify({ finalizedBeforeDrop, finalizedDuringCall: addon.finalized() }));
     `;
     await using proc = spawn({
       cmd: [bunExe(), "-e", code],
@@ -2149,7 +2157,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
-      stdout: JSON.stringify({ finalizedBeforeDrop: 0, some: true }),
+      stdout: JSON.stringify({ finalizedBeforeDrop: 0, finalizedDuringCall: 3 }),
       stderr: "",
       exitCode: 0,
     });

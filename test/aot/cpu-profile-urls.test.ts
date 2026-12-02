@@ -36,16 +36,16 @@ type ProfileNode = {
 function readNodes(file: string): ProfileNode[] {
   return JSON.parse(readFileSync(file, "utf8")).nodes;
 }
-async function buildProgramThatProfilesItself(cwd: string) {
-  const profilerFlags = "--compile-exec-argv=--cpu-prof --cpu-prof-name=own.cpuprofile";
-  built(
-    await spawned(
-      [bunExe(), "build", "--compile", "--aot", profilerFlags, "main.ts", "--outfile", "program"],
-      cwd,
-      bunEnv,
-    ),
-  );
+async function buildProgram(cwd: string, ...args: string[]) {
+  const build = await spawned([bunExe(), "build", "--compile", "--aot", ...args, "--outfile", "program"], cwd, {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  built(build);
+  return build.stderr;
 }
+const buildProgramThatProfilesItself = (cwd: string, ...args: string[]) =>
+  buildProgram(cwd, "--compile-exec-argv=--cpu-prof --cpu-prof-name=own.cpuprofile", ...args);
 type HitCountsByCall = Record<string, number>;
 // On a busy machine the thread that samples gets to run a few times in 100 ms, or not once. So this adds up runs until `check` passes,
 // or has seen too many samples to blame that.
@@ -158,61 +158,132 @@ test("a compiled function in a CPU profile", async () => {
 }, 120_000);
 
 // Compiled code runs one job after another without returning to the code that entered it.
+const jobs = `
+  async function firstAsync() { await 0; busy("firstAsync"); }
+  async function secondAsync() { await 0; busy("secondAsync"); }
+  function handler() { busy("handler"); }
+  function nextHandler() { busy("nextHandler"); }
+  function microtask() { busy("microtask"); }
+  async function* generator() { await 0; busy("generator"); yield 1; busy("consumer"); }
+  async function consumer() { for await (const _ of generator()) busy("consumer"); }
+  function timer() {
+    busy("timer");
+    firstAsync();
+    secondAsync();
+    Promise.resolve().then(handler).then(nextHandler);
+    Promise.resolve().then(function firstOfChain() { busy("firstOfChain"); }).then(function secondOfChain() { busy("secondOfChain"); });
+    queueMicrotask(microtask);
+    consumer();
+  }
+  setTimeout(timer, 1);`;
+const namesOfJobs = Array.from(jobs.matchAll(/busy\("(.+?)"\)/g), match => match[1]);
+const missesStacks = { ...bunEnv, BUN_JSC_forceSamplingProfilerToMissStacks: "1" };
+
 test("a job that returns before its stack is read belongs to its own function", async () => {
   using dir = tempDir("aot-cpu-profile-jobs", {
-    "main.ts": `
+    "main.mjs": `
       let calls = 0;
-      function busy(): void {
+      function busy() {
         calls++;
         for (const end = performance.now() + 60; performance.now() < end; );
       }
-      async function firstAsync(): Promise<void> { await 0; busy(); }
-      async function secondAsync(): Promise<void> { await 0; busy(); }
-      function handler(): void { busy(); }
-      function firstOfChain(): void { busy(); }
-      function secondOfChain(): void { busy(); }
-      function microtask(): void { busy(); }
-      async function* generator(): AsyncGenerator<number> { await 0; busy(); yield 1; busy(); }
-      async function consumer(): Promise<void> { for await (const _ of generator()) busy(); }
-      function timer(): void {
-        busy();
-        firstAsync();
-        secondAsync();
-        Promise.resolve().then(handler);
-        Promise.resolve().then(firstOfChain).then(secondOfChain);
-        queueMicrotask(microtask);
-        consumer();
-      }
-      setTimeout(timer, 1);
-      process.on("exit", () => console.log(calls === 10));`,
+      process.on("exit", () => console.log(calls === ${namesOfJobs.length}));
+      ${jobs}`,
   });
   const cwd = String(dir);
-  await buildProgramThatProfilesItself(cwd);
+  expect(await buildProgramThatProfilesItself(cwd, "--explain=statistics", "main.mjs")).toMatch(
+    /^ReactionChainsBuilt 1$/m,
+  );
 
   const names = new Set<string>();
   await checkSamples(
     cwd,
-    { ...bunEnv, BUN_JSC_forceSamplingProfilerToMissStacks: "1" },
+    missesStacks,
     () => {
-      expect([...names]).toEqual(
-        expect.arrayContaining([
-          "timer",
-          "firstAsync",
-          "secondAsync",
-          "handler",
-          "firstOfChain",
-          "secondOfChain",
-          "microtask",
-          "generator",
-          "consumer",
-        ]),
-      );
+      expect([...names]).toEqual(expect.arrayContaining(namesOfJobs));
       expect([...names]).not.toContain("busy");
     },
     nodes => {
-      for (const { callFrame } of nodes) if (callFrame.url.endsWith("/main.ts")) names.add(callFrame.functionName);
+      for (const { callFrame } of nodes) if (callFrame.url.endsWith("/main.mjs")) names.add(callFrame.functionName);
     },
   );
+});
+
+test("so does a job or a module that starts the profile", async () => {
+  const module = (name: string, imports = "") => `import { busy } from "./busy.mjs"; ${imports} busy("${name}");`;
+  using dir = tempDir("aot-cpu-profile-started-by-job", {
+    "busy.mjs": `
+      import { Session } from "node:inspector";
+      const session = new Session();
+      session.connect();
+      session.post("Profiler.enable");
+      const found = [];
+      export function busy(job) {
+        const names = new Set();
+        const deadline = Date.now() + 4000;
+        for (let ms = 5, samples = 0; !names.size && samples < 50 && Date.now() < deadline; ms = Math.min(ms * 2, 1000)) {
+          session.post("Profiler.start");
+          for (const end = performance.now() + ms; performance.now() < end; );
+          const { profile } = session.post("Profiler.stop");
+          samples += profile.samples.length;
+          for (const { hitCount, callFrame } of profile.nodes)
+            if (hitCount && callFrame.url) names.add(callFrame.functionName + "@" + callFrame.url.split("/").at(-1));
+        }
+        found.push(job + " is in " + [...names]);
+      }
+      process.on("exit", () => console.log(found.sort().join("\\n")));`,
+    "main.mjs": `
+      ${module("main.mjs", `import "./imported.mjs"; import one from "./one.cjs"; import two from "./two.cjs"; globalThis.used = one + two;`)}
+      ${jobs}
+      setTimeout(() => import("./late.mjs").then(() => import("./late.cjs")), 1);`,
+    "imported.mjs": module("imported.mjs"),
+    "late.mjs": module("late.mjs", `import "./lateImport.mjs";`),
+    "lateImport.mjs": module("lateImport.mjs"),
+    "one.cjs": `require("./busy.mjs").busy("one.cjs"); module.exports = 1;`,
+    "two.cjs": `require("./busy.mjs").busy("two.cjs"); module.exports = 2;`,
+    "late.cjs": `require("./busy.mjs").busy("late.cjs"); module.exports = arguments.length;`,
+  });
+  const cwd = String(dir);
+  await buildProgram(cwd, "main.mjs");
+
+  const expected = [
+    ...namesOfJobs.map(name => `${name} is in ${name}@main.mjs\n`),
+    ...["main.mjs", "imported.mjs", "late.mjs", "lateImport.mjs"].map(file => `${file} is in (module)@${file}\n`),
+    ...["one.cjs", "two.cjs", "late.cjs"].map(file => `${file} is in @${file}\n`),
+  ].sort();
+  for (const cmd of [[join(cwd, "program")], [bunExe(), "main.mjs"]]) {
+    const { stdout, exitCode } = await spawned(cmd, cwd, missesStacks);
+    expect({ stdout: stdout.replaceAll("\r\n", "\n"), exitCode }).toEqual({ stdout: expected.join(""), exitCode: 0 });
+  }
+});
+
+test("a job that calls no function is (program)", async () => {
+  using dir = tempDir("aot-cpu-profile-jobs-without-function", {
+    "main.mjs": `
+      import { Session } from "node:inspector";
+      const session = new Session();
+      session.connect();
+      session.post("Profiler.enable");
+      session.post("Profiler.setSamplingInterval", { interval: 100 });
+      async function before() { await 0; }
+      const resolved = Promise.resolve();
+      const hits = { "before": 0, "(program)": 0 };
+      const deadline = Date.now() + 30_000;
+      for (let jobs = 20_000; hits["before"] + hits["(program)"] < 50 && Date.now() < deadline; jobs = Math.min(jobs * 2, 1_000_000)) {
+        resolved.then(() => session.post("Profiler.start"));
+        before();
+        for (let i = 0; i < jobs; i++) resolved.then();
+        const { profile } = await resolved.then(() => session.post("Profiler.stop"));
+        for (const { callFrame, hitCount } of profile.nodes)
+          if (callFrame.functionName in hits) hits[callFrame.functionName] += hitCount;
+      }
+      console.log(hits["(program)"] > 5 * hits["before"] || hits);`,
+  });
+  const cwd = String(dir);
+  await buildProgram(cwd, "main.mjs");
+
+  const { stdout, exitCode } = await spawned([join(cwd, "program")], cwd, bunEnv);
+  expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: "true", exitCode: 0 });
 });
 
 test("a native function has a frame of its own", async () => {
@@ -238,7 +309,7 @@ test("a native function has a frame of its own", async () => {
       console.log(total > 0);`,
   });
   const cwd = String(dir);
-  await buildProgramThatProfilesItself(cwd);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
 
   await checkSamples(cwd, bunEnv, hits =>
     expect(Object.keys(hits)).toEqual(
@@ -290,7 +361,7 @@ test("what the runtime does for a function without a frame of its own belongs to
       console.log(total > 0);`,
   });
   const cwd = String(dir);
-  await buildProgramThatProfilesItself(cwd);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
 
   await checkSamples(
     cwd,
@@ -324,7 +395,7 @@ test("a slow allocation and the capture of a stack belong to the function that a
       console.log(total > 0);`,
   });
   const cwd = String(dir);
-  await buildProgramThatProfilesItself(cwd);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
 
   await checkSamples(cwd, bunEnv, areMostlyIn(["heirs > Base"], ["below > errors"]));
 });
@@ -352,7 +423,7 @@ test("a function is below the function that called it", async () => {
       console.log(total > 0);`,
   });
   const cwd = String(dir);
-  await buildProgramThatProfilesItself(cwd);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
 
   const callers: Record<string, string[]> = {
     repeats: ["(module)"],
@@ -412,7 +483,7 @@ test("an interpreted function has a frame of its own", async () => {
       console.log(total > 0);`,
   });
   const cwd = String(dir);
-  await buildProgramThatProfilesItself(cwd);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
 
   await checkSamples(cwd, bunEnv, allHits => {
     const calls = Object.entries(allHits);
@@ -460,7 +531,7 @@ test("a function of WebAssembly has a frame of its own", async () => {
       console.log(total !== 0);`,
   });
   const cwd = String(dir);
-  await buildProgramThatProfilesItself(cwd);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
 
   await checkSamples(cwd, { ...bunEnv, BUN_JSC_crashIfInterpreterIsUsed: "1" }, hits =>
     expect(
@@ -535,7 +606,7 @@ test.skipIf(!isLinux || process.arch !== "x64" || !!without("a C compiler"))(
         cwd,
         bunEnv,
       ),
-      buildProgramThatProfilesItself(cwd),
+      buildProgramThatProfilesItself(cwd, "main.ts"),
     ]);
     built(library);
 

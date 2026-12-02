@@ -925,12 +925,16 @@ export async function* candidateBuilds(ctx: OrderFileContext, lookups: BuildLook
       if (seen.size >= PREVIOUS_BUILDS_TO_TRY) break;
       // The newest build of the commit, on any branch. `finished`: of this commit, the newest build is this one,
       // which is still running. A build that failed its tests has still linked and published.
-      let build = await latestBuild(`commit=${commit}&state=finished`);
-      // Nothing: a picked commit that no build finished. A build of a branch that does not publish: ask main.
-      if (build && !publishes(build))
-        build = await latestBuild(`branch=${encodeURIComponent(branch)}&commit=${commit}`);
-      const candidate = offer(build, true);
+      const newest = await latestBuild(`commit=${commit}&state=finished`);
+      // Nothing: a picked commit that no build finished, and main has no build of it either.
+      if (!newest) continue;
+      const candidate = publishes(newest) ? offer(newest, true) : undefined;
       if (candidate) yield candidate;
+      // Not main's: a later build of the commit on another branch is in front of it. Asked only when the caller
+      // comes back, which is when the build above had no file.
+      if (newest.branch_name === branch) continue;
+      const onMain = offer(await latestBuild(`branch=${encodeURIComponent(branch)}&commit=${commit}`), true);
+      if (onMain) yield onMain;
     }
   }
 

@@ -462,6 +462,28 @@ describe("finding an earlier build to inherit from", () => {
       expect(asked).toContain("/builds/latest?branch=main&commit=v1.4.4");
     });
 
+    it("offers main's build of a commit after a later build of it on a release branch, and asks only then", async () => {
+      // The branch was made at a commit of main and built there: that build is the newest of the commit.
+      const built = { "v1.4.4": { main: 300, [release]: 996 } };
+      const { sources } = await walk({ main: [990], newestPassed: 990, from, history, built });
+      expect(sources).toEqual([`#996 ${release}, by commit`, "#300 main, by commit", "#990 main, by number"]);
+
+      const asked: string[] = [];
+      const lookups: BuildLookups = {
+        build: async url => ({ id: url, number: 996, branch_name: release }),
+        async redirect(url) {
+          asked.push(new URL(url).search);
+          return url.includes("commit=pick-2&") ? `${pipeline}/builds/996` : null;
+        },
+        async *ancestors() {},
+      };
+      const walked = candidateBuilds(ctx({ buildUrl: `${pipeline}/builds/1000`, buildNumber: 1000, ...from }), lookups);
+      expect((await walked.next()).value).toMatchObject({ number: 996, branch: release });
+      // #996 has the file: the caller stops, and main was not asked about the commit.
+      await walked.return(undefined);
+      expect(asked).toEqual(["?commit=pick-2&state=finished"]);
+    });
+
     it("reads no more of its history than the caller needs builds", async () => {
       const lookups: BuildLookups = {
         build: async url => ({ id: url, number: Number(/(\d+)\.json$/.exec(url)?.[1]), branch_name: "main" }),
@@ -514,9 +536,11 @@ describe("finding an earlier build to inherit from", () => {
 
 const git = Bun.which("git");
 describe.skipIf(!git)("reading the history of the commit being built", () => {
-  /** A repository with `count` commits on `main`, and with `merged` given, a merge of a side branch of that many on top. */
-  async function repository(count: number, merged = 0) {
-    const dir = tempDir("order-file-history", {});
+  /**
+   * Make `dir` a repository with `count` commits on `main`, and with `merged` given, a merge of a side branch of
+   * that many on top.
+   */
+  async function repository(dir: string, count: number, merged = 0) {
     const commit = (mark: number, parents: string) =>
       `commit refs/heads/main\nmark :${mark}\ncommitter T <t@example.com> ${1700000000 + mark} +0000\ndata 0\n${parents}\n`;
     let stream = "";
@@ -525,7 +549,7 @@ describe.skipIf(!git)("reading the history of the commit being built", () => {
     if (merged) stream += commit(count + merged + 1, `from :${count}\nmerge :${count + merged}\n`);
     const run = async (args: string[], stdin?: string) => {
       await using proc = Bun.spawn({
-        cmd: [git!, "-C", String(dir), ...args],
+        cmd: [git!, "-C", dir, ...args],
         env: bunEnv,
         stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
         stdout: "pipe",
@@ -540,7 +564,7 @@ describe.skipIf(!git)("reading the history of the commit being built", () => {
     await run(["config", "uploadpack.allowFilter", "true"]);
     await run(["fast-import", "--quiet"], stream);
     const log = (await run(["rev-list", "main"])).split("\n").filter(Boolean);
-    return { dir, url: pathToFileURL(String(dir)).href, head: log[0]!, log };
+    return { url: pathToFileURL(dir).href, head: log[0]!, log };
   }
 
   async function read(url: string, commit: string, take = Infinity) {
@@ -560,14 +584,14 @@ describe.skipIf(!git)("reading the history of the commit being built", () => {
   }
 
   it.concurrent("lists the commit and the commits before it, nearest first, and leaves nothing behind", async () => {
-    const { dir, url, head, log } = await repository(10);
-    using _ = dir;
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 10);
     expect(await read(url, head)).toEqual({ commits: log, failure: "", left: false });
   });
 
   it.concurrent("fetches further back when the caller asks for more than the first 64 commits", async () => {
-    const { dir, url, head, log } = await repository(70);
-    using _ = dir;
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 70);
     const { commits } = await read(url, head);
     // Each commit once, though the second fetch lists the first 64 again.
     expect(commits).toEqual(log);
@@ -575,22 +599,22 @@ describe.skipIf(!git)("reading the history of the commit being built", () => {
   });
 
   it.concurrent("lists both sides of a merge: the branch was cut from a commit of either", async () => {
-    const { dir, url, head, log } = await repository(3, 2);
-    using _ = dir;
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 3, 2);
     const { commits } = await read(url, head);
     expect(commits).toHaveLength(6);
     expect(commits.toSorted()).toEqual(log.toSorted());
   });
 
   it.concurrent("leaves nothing behind when the caller stops early", async () => {
-    const { dir, url, head, log } = await repository(10);
-    using _ = dir;
+    using dir = tempDir("order-file-history", {});
+    const { url, head, log } = await repository(String(dir), 10);
     expect(await read(url, head, 2)).toEqual({ commits: log.slice(0, 2), failure: "", left: false });
   });
 
   it.concurrent("fails with what git said when the commit cannot be fetched, and leaves nothing behind", async () => {
-    const { dir, url } = await repository(2);
-    using _ = dir;
+    using dir = tempDir("order-file-history", {});
+    const { url } = await repository(String(dir), 2);
     const noCommit = await read(url, "0123456789012345678901234567890123456789");
     expect(noCommit).toEqual({ commits: [], failure: expect.stringContaining("0123456789"), left: false });
     const noRepository = await read(`${url}-is-not-a-repository`, "main");

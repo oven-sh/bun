@@ -1206,6 +1206,16 @@ impl UpgradeCommand {
                     bun_v,
                     bstr::BStr::new(&*version.tag)
                 );
+
+                let minor = |version: &[u8]| {
+                    let version = bun_semver::Version::parse_utf8(version).version.min();
+                    (version.major, version.minor)
+                };
+                if minor(&version_name) > minor(Global::package_json_version.as_bytes()) {
+                    bun_core::pretty_errorln!(
+                        "\nRun this in your project to fix the code that breaks in this version:\n\n    <cyan>bun lint --upgrade<r>\n"
+                    );
+                }
             }
 
             Output::flush();

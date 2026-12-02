@@ -88,6 +88,14 @@ bun lint [flags] [files, directories, or globs]
   Show which rules of your ESLint or oxlint config run natively, and which packages you can remove
 </ParamField>
 
+<ParamField path="--upgrade" type="boolean">
+  Rewrite code that breaks in this version of Bun. `--no-fix` only lists it
+</ParamField>
+
+<ParamField path="--allow-dirty" type="boolean">
+  Let `--upgrade` rewrite files although git has uncommitted changes
+</ParamField>
+
 <ParamField path="--print-config" type="string">
   Print the resolved config for a file
 </ParamField>

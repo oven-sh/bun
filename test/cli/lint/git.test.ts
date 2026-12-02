@@ -1,4 +1,4 @@
-// Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`.
+// Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`, and for the check of `bun lint --upgrade`.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import {
@@ -997,4 +997,171 @@ test.concurrent("bun lint --staged and --changed don't warn that many files were
   expect(await warnings("--staged")).toEqual([]);
   expect(await warnings("--changed")).toEqual([]);
   expect(await warnings("--staged", "sub")).toEqual([]);
+});
+
+describe.concurrent("bun lint --upgrade", () => {
+  const broken = `import { expect, test } from "bun:test";\ntest("a", () => {\n  expect(a).resolves.toBe(1);\n});\n`;
+  const fixed = broken.replace("() =>", "async () =>").replace("  expect", "  await expect");
+  const files = { "app/a.test.js": broken, "app/notes.md": "a\n", "other/notes.md": "a\n", ".gitignore": "built\n" };
+  const upgrade = async (cwd: string, args: string[] = [], more?: Env) => {
+    const { stderr, exitCode } = await bun(cwd, ["lint", "--upgrade", ...args], more);
+    return { named: [...stderr.matchAll(/^ {4}(.+)$/gm)].map(it => it[1]), exitCode };
+  };
+
+  test("rewrites the files of a clean repository", async () => {
+    using repo = await repository(files);
+    write(repo.root, "untracked.md", "a\n");
+    expect(await upgrade(repo.root)).toEqual({ named: [], exitCode: 0 });
+    expect(read(repo.root, "app/a.test.js")).toBe(fixed);
+    // Its own changes don't stop a run that has nothing to write.
+    expect(await upgrade(repo.root)).toEqual({ named: [], exitCode: 0 });
+  });
+
+  test.each<[string, string, (root: string) => unknown, string[]?]>([
+    ["a modified file", "app/notes.md", root => write(root, "app/notes.md", "b\n")],
+    ["a modified file that it would write", "app/a.test.js", root => write(root, "app/a.test.js", broken + "\n")],
+    ["a staged file", "new.md", root => (write(root, "new.md", "a\n"), git(root, "add", "new.md"))],
+    ["a deleted file", "app/notes.md", root => rmSync(join(root, "app/notes.md"))],
+    ["an untracked file that it would write", "b.test.js", root => write(root, "b.test.js", broken)],
+    [
+      "an ignored file that it would write",
+      "built/b.test.js",
+      root => write(root, "built/b.test.js", broken),
+      ["app", "built/b.test.js"],
+    ],
+  ])("writes nothing with %s", async (_, name, change, args = []) => {
+    using repo = await repository(files);
+    await change(repo.root);
+    const before = read(repo.root, "app/a.test.js");
+    expect(await upgrade(repo.root, args)).toEqual({ named: [name], exitCode: 2 });
+    expect(read(repo.root, "app/a.test.js")).toBe(before);
+    expect(await upgrade(repo.root, [...args, "--allow-dirty"])).toEqual({ named: [], exitCode: 0 });
+    expect(read(repo.root, "app/a.test.js")).toStartWith(fixed);
+  });
+
+  test.each(["--skip-worktree", "--assume-unchanged"])("writes nothing with changes behind %s", async flag => {
+    using repo = await repository(files);
+    await git(repo.root, "update-index", flag, "app/a.test.js");
+    write(repo.root, "app/a.test.js", broken + "\n");
+    expect(await upgrade(repo.root)).toEqual({ named: ["app/a.test.js"], exitCode: 2 });
+  });
+
+  test("says what to do", async () => {
+    using repo = await repository(files);
+    write(repo.root, "app/notes.md", "b\n");
+    for (let i = 10; i < 22; i++) write(repo.root, `${i}.test.js`, broken);
+    const { stderr, exitCode } = await bun(repo.root, ["lint", "--upgrade", "--fix"]);
+    expect(stderr).toBe(
+      "error: --upgrade rewrites files, and git has uncommitted changes. Commit or stash them first.\n" +
+        "    app/notes.md\n" +
+        "  --upgrade would rewrite files that git doesn't track here, so it couldn't restore them.\n" +
+        Array.from({ length: 10 }, (_, i) => `    ${i + 10}.test.js\n`).join("") +
+        "    and 2 more\n" +
+        "  Use --allow-dirty to rewrite the files anyway, or --no-fix to only list the problems.\n",
+    );
+    expect(exitCode).toBe(2);
+  });
+
+  test.each([
+    [["--no-fix"], 1],
+    [["--no-fix", "--fix-dangerously"], 1],
+    [["--fix-dry-run"], 0],
+    [["--stdin", "--stdin-filename", "app/a.test.js"], 0],
+  ])("%j writes nothing, so it doesn't check", async (flags, exitCode) => {
+    using repo = await repository(files);
+    write(repo.root, "app/notes.md", "b\n");
+    expect((await upgrade(repo.root, flags)).exitCode).toBe(exitCode);
+    expect(read(repo.root, "app/a.test.js")).toBe(broken);
+  });
+
+  test("ignores changes outside the working directory, unless it would write there", async () => {
+    using repo = await repository({ ...files, "other/b.test.js": broken });
+    write(repo.root, "other/notes.md", "b\n");
+    write(repo.root, "other/b.test.js", broken + "\n");
+    const app = join(repo.root, "app");
+    expect(await upgrade(app, [".", "../other"])).toEqual({ named: ["../other/b.test.js"], exitCode: 2 });
+    expect(await upgrade(app)).toEqual({ named: [], exitCode: 0 });
+    expect(read(app, "a.test.js")).toBe(fixed);
+  });
+
+  test("looks into submodules", async () => {
+    using inner = await repository({ "b.test.js": broken, "notes.md": "a\n" });
+    using repo = await repository(files);
+    await git(repo.root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", inner.root, "sub");
+    await commit(repo.root);
+    write(repo.root, "sub/notes.md", "b\n");
+    expect(await upgrade(repo.root)).toEqual({ named: ["sub"], exitCode: 2 });
+    write(repo.root, "sub/notes.md", "a\n");
+    expect(await upgrade(repo.root)).toEqual({ named: [], exitCode: 0 });
+    expect(read(repo.root, "sub/b.test.js")).toBe(fixed);
+  });
+
+  test("finds the repository the way git does", async () => {
+    using repo = await repository(files);
+    using elsewhere = tempDir("bun-lint-git", {});
+    renameSync(join(repo.root, ".git"), join(String(elsewhere), "git"));
+    write(repo.root, "app/notes.md", "b\n");
+    const more = { GIT_DIR: join(String(elsewhere), "git"), GIT_WORK_TREE: repo.root };
+    expect(await upgrade(join(repo.root, "app"), [], more)).toEqual({ named: ["notes.md"], exitCode: 2 });
+  });
+
+  const withoutRepository = (files: Record<string, string>) => {
+    const dir = tempDir("bun-lint-git", files);
+    const root = realpathSync(String(dir));
+    return { root, more: { GIT_CEILING_DIRECTORIES: join(root, "..") }, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+  };
+
+  test.each([{}, { PATH: "/nowhere" }])("doesn't need a repository, with %j", async path => {
+    using dir = withoutRepository({ "package.json": "{}", "a.test.js": broken, ".bun/install/b.test.js": broken });
+    expect(await upgrade(dir.root, [], { ...dir.more, ...path })).toEqual({ named: [], exitCode: 0 });
+    expect(read(dir.root, "a.test.js")).toBe(fixed);
+    expect(read(dir.root, ".bun/install/b.test.js")).toBe(broken);
+  });
+
+  test("outside a project, it needs the files to be named", async () => {
+    using dir = withoutRepository({ "a.test.js": broken });
+    expect((await upgrade(dir.root, [], dir.more)).exitCode).toBe(2);
+    expect(read(dir.root, "a.test.js")).toBe(broken);
+    expect((await upgrade(dir.root, ["."], dir.more)).exitCode).toBe(0);
+  });
+
+  test("doesn't write to a repository below the working directory", async () => {
+    using dir = withoutRepository({ "package.json": "{}", "repo/a.test.js": broken, "b.test.js": broken });
+    await git(join(dir.root, "repo"), "init", "-q");
+    await commit(join(dir.root, "repo"));
+    expect(await upgrade(dir.root, [], dir.more)).toEqual({ named: ["repo/a.test.js"], exitCode: 2 });
+  });
+
+  test("writes nothing in a repository without git", async () => {
+    using repo = await repository(files);
+    const { stderr, exitCode } = await bun(repo.root, ["lint", "--upgrade"], { PATH: "/nowhere" });
+    expect(stderr).toStartWith("error: Cannot find git in PATH\n");
+    expect(read(repo.root, "app/a.test.js")).toBe(broken);
+    expect(exitCode).toBe(2);
+  });
+
+  test("writes nothing in another user's repository", async () => {
+    using repo = await repository(files);
+    expect((await upgrade(repo.root, [], { GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" })).exitCode).toBe(2);
+    expect(read(repo.root, "app/a.test.js")).toBe(broken);
+  });
+
+  test("writes nothing if git can't read the repository", async () => {
+    using repo = await repository(files);
+    write(repo.root, ".git/index", "broken");
+    const { stderr, exitCode } = await bun(repo.root, ["lint", "--upgrade"]);
+    expect(stderr).toStartWith("error: --upgrade cannot read the git repository\n");
+    expect(read(repo.root, "app/a.test.js")).toBe(broken);
+    expect(exitCode).toBe(2);
+  });
+
+  test.each([
+    [["--allow-dirty"], "The --allow-dirty option requires --upgrade."],
+    [["--upgrade", "--staged"], "with --staged it requires --allow-dirty or --no-fix."],
+  ])("rejects %j", async (args, message) => {
+    using dir = tempDir("bun-lint-git", { "a.js": "" });
+    const { stderr, exitCode } = await bun(String(dir), ["lint", ...args]);
+    expect(stderr).toContain(message);
+    expect(exitCode).toBe(2);
+  });
 });

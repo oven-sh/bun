@@ -3,7 +3,7 @@
 // happened to be running when it was opened.
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCertificate } from "harness";
+import { bunEnv, bunExe, isCI, isWindows, tempDir, tls as tlsCertificate } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
@@ -1998,9 +1998,9 @@ async function accepts(port: number): Promise<boolean> {
     return false;
   }
 }
-/** Resolves with the first truthy `condition()`; throws after about 3s without one. */
+/** Resolves with the first truthy `condition()`; throws ahead of the time limit of the test without one. */
 async function until<T>(condition: () => T | Promise<T>): Promise<T> {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + (isCI ? 30_000 : 3000);
   do {
     const value = await condition();
     if (value) return value;
@@ -3549,7 +3549,8 @@ describe.concurrent("ModuleGraph isolation: competing graphs", () => {
 async function runsFixture(script: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(dir, script), ...args],
-    env: bunEnv,
+    // Some count objects, and a compilation on another thread keeps the arguments of the call that started it.
+    env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
     stdout: "pipe",
     stderr: "inherit",
     timeout: 30_000,

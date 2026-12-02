@@ -229,7 +229,7 @@ impl Binding {
         };
         let vm: &VirtualMachine = global.bun_vm();
         let span = traced_fs::begin_promise(global, "cp", || Some(cp_args.src.slice()));
-        span.end_with(global, Ok(AsyncCpTask::create(&cx, self, cp_args, vm)))
+        span.end_with(global, Ok(AsyncCpTask::create(&cx, cp_args, vm)))
     }
 
     /// `callSync(.cp)`.

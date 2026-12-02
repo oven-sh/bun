@@ -1128,8 +1128,6 @@ pub enum WriteResult {
     Backpressure(usize),
 }
 
-pub use c::uws_res;
-
 pub mod c {
     use super::*;
 

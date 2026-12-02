@@ -179,6 +179,7 @@ pub(crate) mod pm_diff_normalize;
 pub(crate) mod pm_diff_profile;
 pub(crate) mod pm_diff_relayout;
 pub(crate) mod pm_diff_semantic;
+pub(crate) mod pm_diff_unseen;
 pub(crate) mod pm_fetch_command;
 #[path = "pm_licenses_command.rs"]
 pub(crate) mod pm_licenses_command;

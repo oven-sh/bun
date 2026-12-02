@@ -2715,12 +2715,11 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
-                // `test_filter_regex` is an erased `*mut RegularExpression` (see
-                // options_types::context).
+                // SAFETY: only `Arguments` stores it, from `RegularExpression::init`, and nothing frees it.
                 filter_regex: ctx
                     .test_options
                     .test_filter_regex()
-                    .map(|p| jsc::RegularExpression::opaque_ref(p.as_ptr().cast())),
+                    .map(|p| unsafe { p.cast::<jsc::RegularExpression>().as_ref() }),
                 snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
                 bun_test_root: bun_test::BunTestRoot::init(),
                 current_file: jest::CurrentFile::default(),
@@ -3901,11 +3900,11 @@ impl TestCommand {
             .expect("oom"))
     }
 
-    fn never_settled(
-        global: &jsc::JSGlobalObject,
+    fn never_settled<'a>(
+        global: &'a jsc::JSGlobalObject,
         what: &str,
         file_path: &[u8],
-    ) -> *mut jsc::JSInternalPromise {
+    ) -> &'a jsc::JSInternalPromise {
         let rejected = jsc::JSPromise::rejected_promise(
             global,
             global.create_error_instance(format_args!(
@@ -3915,7 +3914,7 @@ impl TestCommand {
             )),
         );
         rejected.set_handled();
-        std::ptr::from_mut(rejected)
+        rejected
     }
 
     fn undo_module_mocks(
@@ -4071,9 +4070,7 @@ impl TestCommand {
                 reporter.update_summary(|summary| summary.files += 1);
             }
 
-            if jsc::JSInternalPromise::opaque_mut(promise).status()
-                != jsc::js_promise::Status::Rejected
-            {
+            if promise.status() != jsc::js_promise::Status::Rejected {
                 vm.event_loop().tick();
 
                 // Tests start after top-level mock.module() calls with a pending factory have patched their module.
@@ -4089,16 +4086,10 @@ impl TestCommand {
                 }
             }
 
-            // S012: `JSInternalPromise` is an `opaque_ffi!` ZST — safe `*mut → &mut` deref.
-            let failed_to_load = jsc::JSInternalPromise::opaque_mut(promise).status()
-                == jsc::js_promise::Status::Rejected;
+            let failed_to_load = promise.status() == jsc::js_promise::Status::Rejected;
             if failed_to_load {
-                // `vm.global()` returns `&'static`, decoupled from `vm`'s borrow so
-                // `unhandled_rejection(&mut self, ...)` can reborrow.
                 let global = vm.global();
-                let p = jsc::JSInternalPromise::opaque_mut(promise);
-                let (result, promise_js) = (p.result(global.vm()), p.to_js());
-                vm.unhandled_rejection(global, result, promise_js);
+                vm.unhandled_rejection(global, promise.result(global.vm()), promise.to_js());
             }
 
             'blk: {
@@ -4139,9 +4130,7 @@ impl TestCommand {
                         && !vm.has_work_left()
                     {
                         let (what, waits_for) = Self::what_runner_waits_for(&buntest);
-                        let p = jsc::JSPromise::opaque_mut(Self::never_settled(
-                            global, what, file_path,
-                        ));
+                        let p = Self::never_settled(global, what, file_path);
                         vm.unhandled_rejection(global, p.result(global.vm()), p.to_js());
                         vm.event_loop().tick();
                         // The error ends a describe() or a test. Anything else stays stuck, so abandon the file.

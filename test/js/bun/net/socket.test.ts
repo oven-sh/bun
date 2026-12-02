@@ -509,7 +509,7 @@ describe.concurrent("socket", () => {
     expect(opened).toBe(true);
   });
 
-  it.skipIf(isWindows)("should not leak file descriptors when connecting", async () => {
+  it("should not leak file descriptors when connecting", async () => {
     expect(await bunRun(fileURLToPath(new URL("./socket-leak-fixture.js", import.meta.url)))).toSpawn();
   });
 
@@ -2267,11 +2267,9 @@ describe.skipIf(!isWindows)("Bun.connect named-pipe client Handlers lifecycle", 
     });
   });
 
-  // libuv reports a missing pipe from the connect callback, not from
-  // uv_pipe_connect itself. On that path the pipe was never handed to the
-  // writer, so closing the writer reported no close, and the native context
-  // (which holds a ref on the TCPSocket/TLSSocket, and for TLS the SSL_CTX)
-  // stayed alive once per failed attempt.
+  // A missing pipe is reported from the connect callback. The writer has no pipe yet and
+  // reports no close, but the native context (which holds a ref on the TCPSocket/TLSSocket,
+  // and for TLS the SSL_CTX) must still be released.
   it.concurrent.each([
     ["plain", "", 0],
     ["tls", "tls: true,", 1],
@@ -2365,7 +2363,7 @@ describe.skipIf(!isWindows)("Bun.connect named-pipe client Handlers lifecycle", 
 // that is queued when the socket closes. A handler can close the socket and
 // then spin the event loop before it returns (`Bun.build()` blocks on a plugin's
 // `setup()` promise and runs queued tasks), so the context is gone by the time the
-// libuv read callback that invoked the handler gets control back. The
+// read callback that invoked the handler gets control back. The
 // callback must keep the context alive until it is done with it.
 describe.concurrent.skipIf(!isWindows)("named-pipe socket closed and event loop spun inside a read callback", () => {
   // `trigger` is the server handler that tears the socket down: "end" runs
@@ -2611,6 +2609,77 @@ it("upgradeTLS() throws when an option getter re-enters upgradeTLS on the same s
   );
   if (exitCode !== 0) expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+describe.concurrent("upgradeTLS() pair", () => {
+  async function run(script: string) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const { once } = require("node:events");
+          const { TLSSocket } = require("node:tls");
+
+          const hostname = "127.0.0.1";
+          const quiet = { data() {}, error() {}, close() {}, connectError() {} };
+          const echo = Bun.listen({
+            hostname,
+            port: 0,
+            tls: ${JSON.stringify(tls)},
+            socket: { ...quiet, data: (socket, data) => void socket.write(data) },
+          });
+          const upgrade = (socket, handlers) =>
+            socket.upgradeTLS({ tls: { rejectUnauthorized: false }, socket: { ...quiet, ...handlers } });
+
+          async function establishedPair(handlers) {
+            const handshake = Promise.withResolvers();
+            const plain = await Bun.connect({ hostname, port: echo.port, socket: quiet });
+            const pair = upgrade(plain, { ...handlers, handshake: handshake.resolve });
+            await handshake.promise;
+            return pair;
+          }
+          async function connectWithHandle(handle) {
+            const socket = new TLSSocket();
+            socket._handle = handle;
+            socket.connect({ host: hostname, port: echo.port, rejectUnauthorized: false });
+            await once(socket, "secureConnect");
+          }
+          const print = socket => console.log(socket.readyState, socket.remotePort === echo.port, socket.write("x"));
+
+          ${script}
+          process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it("node:tls connect() with the TLS half as its handle detaches the raw half", async () => {
+    expect(
+      await run(`
+        const [raw, secure] = await establishedPair();
+        await connectWithHandle(secure);
+        print(raw);
+      `),
+    ).toEqual({ stdout: "-1 false -1\n", stderr: "", exitCode: 0 });
+  });
+
+  it("node:tls connect() with the raw half as its handle leaves the TLS half connected", async () => {
+    expect(
+      await run(`
+        const echoed = Promise.withResolvers();
+        const [raw, secure] = await establishedPair({ data: (_, data) => echoed.resolve(String(data)) });
+        await connectWithHandle(raw);
+        print(secure);
+        if (secure.readyState === 1) console.log(await echoed.promise);
+      `),
+    ).toEqual({ stdout: "1 true 1\nx\n", stderr: "", exitCode: 0 });
+  });
 });
 
 it("node:net connect() reusing a server-accepted handle keeps the listener's handlers working", async () => {
@@ -3867,54 +3936,48 @@ Reo=
       };
     }
 
-    it.skipIf(isWindows)(
-      "verifies the server certificate against localhost over a unix socket when no serverName is given",
-      async () => {
-        using t = await connectOverUnix("uds-tls-identity-reject", { ca: CA1_CRT });
-        expect(await t.handshake.promise).toEqual({
-          authorizedArg: false,
-          authorizedGetter: false,
-          callbackError: AGENT1_LOCALHOST_MISMATCH,
-          callbackCode: "ERR_TLS_CERT_ALTNAME_INVALID",
-          getterError: AGENT1_LOCALHOST_MISMATCH,
-          getterCode: "ERR_TLS_CERT_ALTNAME_INVALID",
-        });
-        await t.closed.promise;
-        expect(t.received).toEqual([]);
-        expect((t.client.getAuthorizationError() as any)?.code).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
+    it("verifies the server certificate against localhost over a unix socket when no serverName is given", async () => {
+      using t = await connectOverUnix("uds-tls-identity-reject", { ca: CA1_CRT });
+      expect(await t.handshake.promise).toEqual({
+        authorizedArg: false,
+        authorizedGetter: false,
+        callbackError: AGENT1_LOCALHOST_MISMATCH,
+        callbackCode: "ERR_TLS_CERT_ALTNAME_INVALID",
+        getterError: AGENT1_LOCALHOST_MISMATCH,
+        getterCode: "ERR_TLS_CERT_ALTNAME_INVALID",
+      });
+      await t.closed.promise;
+      expect(t.received).toEqual([]);
+      expect((t.client.getAuthorizationError() as any)?.code).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
 
-        using ok = await connectOverUnix("uds-tls-identity-match", { ca: CA1_CRT, serverName: "agent1" });
-        expect(await ok.handshake.promise).toEqual({
-          authorizedArg: true,
-          authorizedGetter: true,
-          callbackError: null,
-          callbackCode: null,
-          getterError: null,
-          getterCode: null,
-        });
-        ok.client.write("ping");
-        await ok.echoed.promise;
-        expect(ok.received.join("")).toBe("hello-from-server\nping");
-      },
-    );
+      using ok = await connectOverUnix("uds-tls-identity-match", { ca: CA1_CRT, serverName: "agent1" });
+      expect(await ok.handshake.promise).toEqual({
+        authorizedArg: true,
+        authorizedGetter: true,
+        callbackError: null,
+        callbackCode: null,
+        getterError: null,
+        getterCode: null,
+      });
+      ok.client.write("ping");
+      await ok.echoed.promise;
+      expect(ok.received.join("")).toBe("hello-from-server\nping");
+    });
 
-    it.skipIf(isWindows)(
-      "reports authorized=false over a unix socket with rejectUnauthorized: false when the certificate does not name localhost",
-      async () => {
-        using t = await connectOverUnix("uds-tls-identity-keep", { ca: CA1_CRT, rejectUnauthorized: false });
-        expect(await t.handshake.promise).toEqual({
-          authorizedArg: false,
-          authorizedGetter: false,
-          callbackError: AGENT1_LOCALHOST_MISMATCH,
-          callbackCode: "ERR_TLS_CERT_ALTNAME_INVALID",
-          getterError: AGENT1_LOCALHOST_MISMATCH,
-          getterCode: "ERR_TLS_CERT_ALTNAME_INVALID",
-        });
-        t.client.write("ping");
-        await t.echoed.promise;
-        expect(t.received.join("")).toBe("hello-from-server\nping");
-      },
-    );
+    it("reports authorized=false over a unix socket with rejectUnauthorized: false when the certificate does not name localhost", async () => {
+      using t = await connectOverUnix("uds-tls-identity-keep", { ca: CA1_CRT, rejectUnauthorized: false });
+      expect(await t.handshake.promise).toEqual({
+        authorizedArg: false,
+        authorizedGetter: false,
+        callbackError: AGENT1_LOCALHOST_MISMATCH,
+        callbackCode: "ERR_TLS_CERT_ALTNAME_INVALID",
+        getterError: AGENT1_LOCALHOST_MISMATCH,
+        getterCode: "ERR_TLS_CERT_ALTNAME_INVALID",
+      });
+      t.client.write("ping");
+      await t.echoed.promise;
+      expect(t.received.join("")).toBe("hello-from-server\nping");
+    });
   });
 
   // https://github.com/oven-sh/bun/issues/33754
@@ -5145,7 +5208,7 @@ describe("shutdown(true)", () => {
       for (const allowHalfOpen of [false, true]) {
         const socket = `${role === "accepted" ? "an accepted" : "a connected"}${secure ? " TLS" : ""} socket`;
 
-        it.skipIf(secure && isWindows)(`${socket} with allowHalfOpen: ${allowHalfOpen}`, async () => {
+        it(`${socket} with allowHalfOpen: ${allowHalfOpen}`, async () => {
           expect(await callsAfterShutdown({ role, allowHalfOpen, secure, handshakeDone: true })).toEqual(
             isWindows
               ? { calls: ["write 2", "write 2", "close"], peerGot: "W1W2" }
@@ -5616,7 +5679,7 @@ describe("allowHalfOpen socket whose peer resets behind pending writes", () => {
   // TLS) runs as test/js/bun/test/parallel/test-net-half-open-peer-reset-*.mjs;
   // this covers the shared usockets core in bun:test form. Unfixed, epoll
   // re-delivered end on every writable rearm, kqueue spun the writable
-  // dispatch forever, and the libuv backend stranded (the FIN consumed the
+  // dispatch forever, and Windows stranded (the FIN consumed the
   // only AFD event the reset could ride).
   it("delivers end exactly once and closes after the reset", async () => {
     const issued = Promise.withResolvers<void>();
@@ -5782,7 +5845,7 @@ function linuxSocketBufferLimit(name: "rmem_max" | "wmem_max") {
 const receiveBuffer = 8 * 1024 * 1024;
 const sendBuffer = 1024 * 1024;
 
-// setSocketOptions does nothing on Windows, where a readable event is at most two reads anyway.
+// setSocketOptions does nothing on Windows.
 it.skipIf(
   isWindows ||
     (isLinux &&
@@ -6266,12 +6329,17 @@ describe.concurrent("close() error after the peer resets the connection", () => 
 describe.concurrent("a socket closed by data() while its peer's reset is being dispatched", () => {
   it("does not consume the connect error of a socket opened from close()", async () => {
     const source = `
+      import { once } from "node:events";
       import { closeSync, openSync } from "node:fs";
+      import net from "node:net";
 
       // A port nothing listens on. The established connection keeps it bound, so no
-      // listener can take it while the test runs.
+      // listener can take it while the test runs. localAddress has bind() choose it: a port
+      // that connect() chose, Linux may also choose for the client that dials it, which then
+      // connects to itself.
       const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const holder = await Bun.connect({ hostname: "127.0.0.1", port: sink.port, socket: { data() {} } });
+      const holder = net.connect({ port: sink.port, host: "127.0.0.1", localAddress: "127.0.0.1" });
+      await once(holder, "connect");
       const refusedPort = holder.localPort;
 
       const outcome = Promise.withResolvers();
@@ -6310,7 +6378,7 @@ describe.concurrent("a socket closed by data() while its peer's reset is being d
       peer.terminate();
 
       console.log(await outcome.promise);
-      holder.terminate();
+      holder.destroy();
       sink.stop(true);
       server.stop(true);
     `;
@@ -6866,4 +6934,72 @@ describe.concurrent("a handler that closes its socket and then waits for a promi
       stderr: "",
     });
   });
+});
+
+// Sandboxes allow only the names under \Device\Afd that they know, which are those that Winsock opens.
+it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver", async () => {
+  using dir = tempDir("socket-driver-refused", {
+    "hook.c": String.raw`
+      typedef struct { unsigned short length, capacity; unsigned short *text; } Name;
+      typedef struct { unsigned size; void *root; Name *name; } Attributes;
+      static int (*original)(void *, unsigned, Attributes *, void *, void *, unsigned, unsigned, unsigned, unsigned, void *, unsigned);
+      static int hook(void *a, unsigned b, Attributes *c, void *d, void *e, unsigned f, unsigned g, unsigned h, unsigned i, void *j, unsigned k) {
+        const char *refused = "\\Device\\Afd";
+        int at = 0;
+        while (refused[at] && at < c->name->length / 2 && c->name->text[at] == refused[at]) at++;
+        return refused[at] ? original(a, b, c, d, e, f, g, h, i, j, k) : 0xC0000022; /* STATUS_ACCESS_DENIED */
+      }
+      void install(void **slot) {
+        original = *slot;
+        *slot = hook;
+      }
+    `,
+    "main.js": `
+      const { cc, dlopen, read, CString } = require("bun:ffi");
+      const { GetModuleHandleW, VirtualProtect } = dlopen("kernel32.dll", {
+        GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+        VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+      }).symbols;
+      const { install } = cc({ source: "hook.c", symbols: { install: { args: ["ptr"] } } }).symbols;
+      const image = GetModuleHandleW(null);
+      let isHooked = false;
+      for (let library = image + read.u32(image + read.u32(image, 0x3c) + 144); read.u32(library, 16); library += 20) {
+        for (let i = 0, name; (name = read.u64(image + read.u32(library), i)); i += 8) {
+          if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "NtCreateFile") continue;
+          const slot = image + read.u32(library, 16) + i;
+          VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+          install(slot);
+          isHooked = true;
+        }
+      }
+      async function http(options) {
+        using server = Bun.serve({ ...options, fetch: () => new Response("served") });
+        return await (await fetch(server.url.href.replace("unix:", "http://localhost"), options)).text();
+      }
+      async function udp(hostname) {
+        const { promise, resolve } = Promise.withResolvers();
+        const socket = await Bun.udpSocket({ hostname, socket: { data: (_, data) => resolve(String(data)) } });
+        socket.send("received", socket.port, hostname);
+        return await promise.finally(() => socket.close());
+      }
+      const ways = [
+        http({ port: 0, hostname: "127.0.0.1" }),
+        http({ port: 0, hostname: "::1" }),
+        http({ unix: "server.sock" }),
+        udp("127.0.0.1"),
+        udp("::1"),
+      ];
+      Promise.all(ways.map(way => way.catch(error => error.code))).then(results => console.log(isHooked, ...results));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("true served served served received received\n");
+  expect(exitCode).toBe(0);
 });

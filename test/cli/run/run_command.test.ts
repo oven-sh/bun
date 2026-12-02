@@ -189,6 +189,7 @@ const raiseCtrlC = `
 async function runInTerminal(cmd: string[], cwd: string) {
   let output = "";
   const decoder = new TextDecoder();
+  const eof = Promise.withResolvers<void>();
   await using proc = Bun.spawn({
     cmd,
     cwd,
@@ -200,9 +201,11 @@ async function runInTerminal(cmd: string[], cwd: string) {
       data(_t, chunk: Uint8Array) {
         output += decoder.decode(chunk, { stream: true });
       },
+      exit: () => eof.resolve(),
     },
   });
-  const exitCode = await proc.exited;
+  // The last frame of a pseudoconsole comes after the exit of the process.
+  const [exitCode] = await Promise.all([proc.exited, eof.promise]);
   proc.terminal?.close();
   output += decoder.decode();
   return { text: Bun.stripANSI(output), exitCode, signalCode: proc.signalCode };

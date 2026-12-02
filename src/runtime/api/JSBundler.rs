@@ -58,19 +58,13 @@ pub(crate) mod js_bundler {
     /// Expected format: `Record<string, string | Blob | File | TypedArray | ArrayBuffer>`.
     /// The bytes are copied: the bundler runs on a separate thread and must not
     /// borrow JS heap memory.
-    fn file_map_from_js(global_this: &JSGlobalObject, files_value: JSValue) -> JsResult<FileMap> {
+    fn file_map_from_js(global_this: &JSGlobalObject, files: &jsc::JSObject) -> JsResult<FileMap> {
         let mut this = FileMap::default();
         // errdefer this.deinit() — `FileMap` (Box<[u8]> values) drops on `?`.
 
-        let Some(files_obj) = files_value.get_object() else {
-            return Err(
-                global_this.throw_invalid_arguments(format_args!("Expected files to be an object"))
-            );
-        };
-
         let files_iter = jsc::JSPropertyIterator::init(
             global_this,
-            files_obj,
+            files,
             jsc::JSPropertyIteratorOptions {
                 skip_empty_name: true,
                 include_value: true,
@@ -1320,7 +1314,7 @@ pub(crate) mod js_bundler {
 
             // Parse the files option for in-memory files
             if let Some(files_obj) = config.get_own_object(global_this, "files")? {
-                this.files = file_map_from_js(global_this, JSValue::from_cell(files_obj))?;
+                this.files = file_map_from_js(global_this, files_obj)?;
             }
 
             if let Some(flag) =
@@ -2129,7 +2123,7 @@ pub(crate) mod js_bundler {
     // is what matters at the ABI.
     bun_core::assert_ffi_discr!(BunPluginTarget, u8; Bun = 0, Node = 1, Browser = 2);
 
-    // `Plugin` is an `opaque_ffi!` handle (`repr(C)` + `UnsafeCell` marker), so
+    // `Plugin` is an `opaque_handle!` type (`repr(C)` + `UnsafeCell` marker), so
     // `&mut Plugin`/`&Plugin` are ABI-identical to non-null pointers and the
     // validity proof lives in the type. `runSetupFunction` and `globalObject`
     // take `&Plugin` so `add_plugin` can hold a shared reborrow alongside the
@@ -2141,7 +2135,7 @@ pub(crate) mod js_bundler {
         ) -> *mut Plugin;
         safe fn JSBundlerPlugin__tombstone(plugin: &Plugin);
         safe fn JSBundlerPlugin__runOnEndCallbacks(
-            plugin: &mut Plugin,
+            plugin: &Plugin,
             build_promise: JSValue,
             build_result: JSValue,
             rejection: JSValue,
@@ -2186,7 +2180,8 @@ pub(crate) mod js_bundler {
         type Target = Plugin;
 
         fn deref(&self) -> &Plugin {
-            Plugin::opaque_ref(self.0.as_ptr())
+            // SAFETY: protected until `drop`; after the VM's last sweep only `drop` runs.
+            unsafe { self.0.as_ref() }
         }
     }
 
@@ -2207,7 +2202,7 @@ pub(crate) mod js_bundler {
     /// added as an extension trait rather than an inherent `impl`.
     pub(crate) trait PluginJscExt {
         fn run_on_end_callbacks(
-            &mut self,
+            &self,
             global_this: &JSGlobalObject,
             build_promise: &jsc::JSPromise,
             build_result: JSValue,
@@ -2238,7 +2233,7 @@ pub(crate) mod js_bundler {
 
     impl PluginJscExt for Plugin {
         fn run_on_end_callbacks(
-            &mut self,
+            &self,
             global_this: &JSGlobalObject,
             build_promise: &jsc::JSPromise,
             build_result: JSValue,

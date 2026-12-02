@@ -499,7 +499,7 @@ describe.concurrent("WebSocket", () => {
 
   // We want to test that the `onConnectError` callback gets called.
   it("should report failing websocket connection in onerror and onclose for connection refused", async () => {
-    const url = `ws://localhost:65412`;
+    const url = `ws://localhost:1`;
     const { promise, resolve, reject } = Promise.withResolvers();
     const { promise: promise2, resolve: resolve2, reject: reject2 } = Promise.withResolvers();
 

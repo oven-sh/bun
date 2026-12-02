@@ -211,7 +211,7 @@ describe.concurrent("socket", () => {
     connect({
       data,
       hostname: "localhost",
-      port: 55555,
+      port: 1,
       socket: {
         connectError(socket, error) {
           expect(socket).toBeDefined();
@@ -261,7 +261,7 @@ describe.concurrent("socket", () => {
       for (let i = 0; i < quantity; i++) {
         promises[i] = connect({
           hostname: "localhost",
-          port: 55555,
+          port: 1,
           socket: {
             connectError(socket, error) {},
             data() {},
@@ -286,7 +286,7 @@ describe.concurrent("socket", () => {
     connect({
       data,
       hostname: "localhost",
-      port: 55555,
+      port: 1,
       socket: {
         connectError(socket, error) {
           expect(socket).toBeDefined();

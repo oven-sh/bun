@@ -585,7 +585,14 @@ private:
 
             /* Route the method and URL */
             httpContextData->router.getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
-            if (!httpContextData->router.route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrlForRouting())) {
+            std::string_view path = httpRequest->getUrlForRouting();
+            if constexpr (IsNodeHttp) {
+                /* `CONNECT ?x`. The answer below would not wait for the responses ahead of it. */
+                if (path.empty()) {
+                    path = "/";
+                }
+            }
+            if (!httpContextData->router.route(httpRequest->getCaseSensitiveMethod(), path)) {
                 /* Same answers as HTTP/2 and HTTP/3. No handler reads this request's body, so the connection closes after the response. */
                 bool knownMethod = isKnownMethod(httpRequest->getCaseSensitiveMethod());
                 ((HttpResponse<SSL> *) s)->writeStatus(knownMethod ? "404 Not Found" : "501 Not Implemented")->end({}, true);

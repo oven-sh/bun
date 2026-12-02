@@ -1664,6 +1664,62 @@ describe("CONNECT pipelined behind a pending response", () => {
   });
 });
 
+describe.each(["http", "https"] as const)("%s: a CONNECT whose target has only a query", proto => {
+  const ways = [
+    ["alone", undefined],
+    ["behind a response that has not begun", ""],
+    ["behind a response that is being streamed", "part"],
+  ] as const;
+  async function send(part: string | undefined, listens: boolean) {
+    const events: string[] = [];
+    const handled = Promise.withResolvers<void>();
+    const listener: http.RequestListener = (req, res) => {
+      events.push(`request ${req.url}`);
+      if (part) res.write(part);
+      handled.resolve();
+    };
+    await using server = proto === "https" ? https.createServer(tlsCert, listener) : http.createServer(listener);
+    server.on("clientError", (err: NodeJS.ErrnoException) => events.push(err.code!));
+    if (listens) {
+      server.on("connect", (req, socket) => {
+        events.push(`connect ${req.url}`);
+        socket.destroy();
+      });
+    }
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const options = { port: (server.address() as AddressInfo).port, host: "127.0.0.1", rejectUnauthorized: false };
+    const client = proto === "https" ? tls.connect(options) : net.connect(options);
+    try {
+      let received = "";
+      const closed = new Promise(resolve => client.on("close", resolve));
+      client.on("data", chunk => (received += chunk)).on("error", () => {});
+      if (part !== undefined) {
+        client.write("GET /first HTTP/1.1\r\nHost: x\r\n\r\n");
+        await Promise.race([handled.promise, closed]);
+      }
+      client.write("CONNECT ?x HTTP/1.1\r\nHost: x\r\n\r\nGET /last HTTP/1.1\r\nHost: x\r\n\r\n");
+      await closed;
+      return { events, afterHead: received.replace(/^HTTP\/1\.1 200 OK\r\n(?:[^\r\n]+\r\n)*\r\n/, "") };
+    } finally {
+      client.destroy();
+    }
+  }
+
+  test.each(ways)("reaches the 'connect' listener %s", async (_, part) => {
+    expect(await send(part, true)).toEqual({
+      events: [...(part === undefined ? [] : ["request /first"]), "connect ?x"],
+      afterHead: part ? "4\r\npart\r\n" : "",
+    });
+  });
+
+  test.each(ways)("closes the connection of a server with no 'connect' listener %s", async (_, part) => {
+    expect(await send(part, false)).toEqual({
+      events: part === undefined ? [] : ["request /first"],
+      afterHead: part ? "4\r\npart\r\n" : "",
+    });
+  });
+});
+
 /**
  * Test variations using normal HTTP requests and res.socket
  * These tests should run in both Node.js and Bun

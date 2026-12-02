@@ -1262,6 +1262,19 @@ fn blocked_jobs_do_not_hold_up_later_jobs() {
 }
 
 #[test]
+fn busy_default_pool_does_not_hold_up_jobs() {
+    static RELEASE: OnceLock<()> = OnceLock::new();
+    for _ in 0..1000 {
+        sys::queue_on_default_pool(|| _ = RELEASE.wait());
+    }
+    let (ran_tx, ran_rx) = mpsc::channel();
+    blocking::spawn(move || _ = ran_tx.send(()));
+    let result = ran_rx.recv_timeout(Duration::from_secs(10));
+    RELEASE.set(()).unwrap();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn exit_handlers_are_stopped_once() {
     struct Handler {
         tag: char,
@@ -1394,21 +1407,6 @@ fn read_to_end_reads_pipes_concurrently() {
 }
 
 #[test]
-fn try_take_completion_keeps_slot_until_packet_arrives() {
-    if !has_wait_packets() {
-        return;
-    }
-    let port = Port::new().unwrap();
-    let (file, peer) = create_pipe(&port, OverlappedFile::new_shared);
-    let read = start_read(&file, &Rc::default());
-    let pending = to_return_value(NTSTATUS::PENDING);
-    let _failure = fail(Call::NtCancelWaitCompletionPacket, 1, pending);
-    peer.write_all(b"data").unwrap();
-    assert_eq!(read.try_take_completion().ok().unwrap().buffer, b"data");
-    assert_pending_read_completes(&port, &file, &peer);
-}
-
-#[test]
 fn read_to_end_closes_pipe_after_failed_read() {
     let ours = PipeMode::Overlapped;
     let theirs = PipeMode::Synchronous;
@@ -1424,6 +1422,21 @@ fn read_to_end_closes_pipe_after_failed_read() {
     let contents = crate::read_to_end([Some(failed.ours), Some(other.ours)]).unwrap();
     assert!(contents == [&b""[..], b"last"]);
     assert!(writer.join().unwrap().is_err());
+}
+
+#[test]
+fn try_take_completion_keeps_slot_until_packet_arrives() {
+    if !has_wait_packets() {
+        return;
+    }
+    let port = Port::new().unwrap();
+    let (file, peer) = create_pipe(&port, OverlappedFile::new_shared);
+    let read = start_read(&file, &Rc::default());
+    let pending = to_return_value(NTSTATUS::PENDING);
+    let _failure = fail(Call::NtCancelWaitCompletionPacket, 1, pending);
+    peer.write_all(b"data").unwrap();
+    assert_eq!(read.try_take_completion().ok().unwrap().buffer, b"data");
+    assert_pending_read_completes(&port, &file, &peer);
 }
 
 #[test]

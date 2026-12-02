@@ -96,10 +96,13 @@ unsafe extern "system" {
         CompletionKey: usize,
         NumberOfConcurrentThreads: DWORD,
     ) -> HANDLE;
-    fn QueueUserWorkItem(
-        Function: unsafe extern "system" fn(*mut c_void) -> DWORD,
-        Context: *mut c_void,
-        Flags: ULONG,
+    safe fn CreateThreadpool(reserved: Option<&Infallible>) -> usize;
+    fn SetThreadpoolThreadMaximum(ptpp: usize, cthrdMost: DWORD);
+    fn SetThreadpoolStackInformation(ptpp: usize, ptpsi: &TP_POOL_STACK_INFORMATION) -> BOOL;
+    fn TrySubmitThreadpoolCallback(
+        pfns: unsafe extern "system" fn(*mut c_void, *mut c_void),
+        pv: *mut c_void,
+        pcbe: Option<&TP_CALLBACK_ENVIRON_V3>,
     ) -> BOOL;
     safe fn SetFileCompletionNotificationModes(FileHandle: HANDLE, Flags: u8) -> BOOL;
     safe fn CreateWaitableTimerExW(
@@ -134,18 +137,78 @@ unsafe extern "system" {
     ) -> c_int;
 }
 
-/// Runs `job` on the process's default thread pool, which adds a thread if all are busy.
+#[repr(C)]
+struct TP_POOL_STACK_INFORMATION {
+    StackReserve: usize,
+    StackCommit: usize,
+}
+
+#[repr(C)]
+struct TP_CALLBACK_ENVIRON_V3 {
+    Version: DWORD,
+    Pool: usize,
+    unused: [usize; 5],
+    Flags: DWORD,
+    CallbackPriority: DWORD,
+    Size: DWORD,
+}
+const _: () = assert!(size_of::<TP_CALLBACK_ENVIRON_V3>() == 72);
+
+/// Pending name lookups can occupy every thread of the process's default pool.
+fn long_function_environment() -> TP_CALLBACK_ENVIRON_V3 {
+    const LONG_FUNCTION: DWORD = 1;
+    const TP_CALLBACK_PRIORITY_NORMAL: DWORD = 1;
+    /// That of the default pool.
+    const MAX_THREAD_COUNT: DWORD = 768;
+    let pool = CreateThreadpool(None);
+    if pool == 0 {
+        bun_core::out_of_memory();
+    }
+    let stack = TP_POOL_STACK_INFORMATION {
+        StackReserve: 4 * 1024 * 1024,
+        StackCommit: 4096,
+    };
+    // SAFETY: `pool` is never closed.
+    unsafe {
+        SetThreadpoolThreadMaximum(pool, MAX_THREAD_COUNT);
+        SetThreadpoolStackInformation(pool, &stack);
+    }
+    TP_CALLBACK_ENVIRON_V3 {
+        Version: 3,
+        Pool: pool,
+        unused: [0; 5],
+        Flags: LONG_FUNCTION,
+        CallbackPriority: TP_CALLBACK_PRIORITY_NORMAL,
+        Size: size_of::<TP_CALLBACK_ENVIRON_V3>() as DWORD,
+    }
+}
+
+/// Runs `job` on a system thread pool, which adds a thread if all are busy.
 pub(crate) fn queue_long_function<F: FnOnce() + Send + 'static>(job: F) {
-    const WT_EXECUTELONGFUNCTION: ULONG = 0x10;
-    unsafe extern "system" fn run<F: FnOnce()>(job: *mut c_void) -> DWORD {
-        // SAFETY: the box that `queue_long_function` gave up, and a work item runs once.
+    static ENVIRONMENT: OnceLock<TP_CALLBACK_ENVIRON_V3> = OnceLock::new();
+    submit_to_pool(
+        job,
+        Some(ENVIRONMENT.get_or_init(long_function_environment)),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn queue_on_default_pool<F: FnOnce() + Send + 'static>(job: F) {
+    submit_to_pool(job, None);
+}
+
+fn submit_to_pool<F: FnOnce() + Send + 'static>(
+    job: F,
+    environment: Option<&TP_CALLBACK_ENVIRON_V3>,
+) {
+    unsafe extern "system" fn run<F: FnOnce()>(_: *mut c_void, job: *mut c_void) {
+        // SAFETY: the box that `submit_to_pool` gave up, and a callback runs once.
         let job = unsafe { bun_core::heap::take(job.cast::<F>()) };
         job();
-        0
     }
     let job = bun_core::heap::into_raw(Box::new(job));
     // SAFETY: `run` takes `job`, which is `Send`.
-    if unsafe { QueueUserWorkItem(run::<F>, job.cast(), WT_EXECUTELONGFUNCTION) } == 0 {
+    if unsafe { TrySubmitThreadpoolCallback(run::<F>, job.cast(), environment) } == 0 {
         bun_core::out_of_memory();
     }
 }

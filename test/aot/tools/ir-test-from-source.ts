@@ -12,7 +12,7 @@
 import { bunEnv, bunExe, tempDir } from "harness";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { testaot, toolEnv } from "../shell/tools";
+import { frontEnd, testaot, toolEnv } from "../shell/tools";
 
 /** `written`: a file that counts as success where it is there, whatever the exit code. What a signal has ended has not succeeded. */
 function run(cmd: string[], cwd: string, env: typeof bunEnv, written?: string) {
@@ -77,7 +77,7 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
   const flags = /^\/\/ Flags:.* --aot-erase-types\b/m.test(sourceText) ? ["--aot-erase-types"] : [];
   run(
     // Only the program is wanted. The executable is as large as Bun, and writing it takes longer than the build.
-    [bunExe(), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
+    [frontEnd ?? bunExe(), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
     dirname(resolve(source)),
     bunEnv,
     program,

@@ -997,19 +997,23 @@ declare module "bun:test" {
 
     /**
      * The plain array that an array with more properties equals. `toEqual()` and `toStrictEqual()` compare the
-     * elements of an array and none of its other properties, so a `RegExpMatchArray`, an instance of a subclass of
-     * `Array` and the result of a `Bun.SQL` query each equal a plain array of their elements.
+     * elements of an array and its symbol properties, and none of its properties with a string name. So a
+     * `RegExpMatchArray`, an instance of a subclass of `Array` and the result of a `Bun.SQL` query each equal a plain
+     * array of their elements.
      *
-     * `never` for an array or a tuple without more properties, and for a tuple with a rest element.
+     * `never` for an array or a tuple without more properties, for one with a symbol property of its own, and for a
+     * tuple with a rest element.
      */
     type PlainArray<T> = T extends readonly unknown[]
       ? keyof T extends keyof unknown[] | `${number}`
         ? never
-        : number extends T["length"]
-          ? T extends readonly [unknown, ...unknown[]] | readonly [...unknown[], unknown]
-            ? never
-            : readonly T[number][]
-          : readonly unknown[] & { readonly [K in keyof T as K extends `${number}` | "length" ? K : never]: T[K] }
+        : Exclude<keyof T, keyof unknown[]> extends string | number
+          ? number extends T["length"]
+            ? T extends readonly [unknown, ...unknown[]] | readonly [...unknown[], unknown]
+              ? never
+              : readonly T[number][]
+            : readonly unknown[] & { readonly [K in keyof T as K extends `${number}` | "length" ? K : never]: T[K] }
+          : never
       : never;
 
     /**

@@ -1600,18 +1600,21 @@ describe("expect()", () => {
     expect(new Float32Array([0])).not.toEqual(new Uint8Array([0, 0, 0, 0]));
   });
 
-  // The types of toEqual() and toStrictEqual() take a plain array for such an array.
-  test("deepEquals compares the elements of an array and none of its other properties", async () => {
-    class Page extends Array {
-      total = 3;
-    }
-    const page = new Page();
-    page.push(1);
-    const counted = Object.assign([1], { count: 1 });
-    await using sql = new Bun.SQL("sqlite://:memory:");
-    const rows = await sql`SELECT 1 AS x`;
-    expect(rows.count).toBe(1);
-    for (const matcher of ["toEqual", "toStrictEqual"]) {
+  // The types of toEqual() and toStrictEqual() take a plain array for an array with more properties of a string name,
+  // and not for one with a symbol property. Jest and Vitest compare the properties of a string name too.
+  test_skipIf(!isBun).each(["toEqual", "toStrictEqual"])(
+    "%s compares the elements and the symbol properties of an array, and none of its other properties",
+    async matcher => {
+      class Page extends Array {
+        total = 3;
+      }
+      const page = new Page();
+      page.push(1);
+      const counted = Object.assign([1], { count: 1 });
+      await using sql = new Bun.SQL("sqlite://:memory:");
+      const rows = await sql`SELECT 1 AS x`;
+      expect(rows.count).toBe(1);
+
       expect(/b/.exec("abc"))[matcher](["b"]);
       expect(page)[matcher]([1]);
       expect(counted)[matcher]([1]);
@@ -1622,8 +1625,13 @@ describe("expect()", () => {
       expect([rows, counted])[matcher]([[{ x: 1 }], [1]]);
       expect(counted).not[matcher]([2]);
       expect(counted).not[matcher]({ 0: 1, length: 1, count: 1 });
-    }
-  });
+
+      const tagged = Object.assign([1], { [Symbol.for("tag")]: 1 });
+      expect(tagged)[matcher](Object.assign([1], { [Symbol.for("tag")]: 1 }));
+      expect(tagged).not[matcher]([1]);
+      expect([1]).not[matcher](tagged);
+    },
+  );
 
   test("deepEquals throw getters", () => {
     let a = {

@@ -479,6 +479,17 @@ expectType<Matchers<undefined>>(expect());
   // @ts-expect-error - an object is not an array
   expect(counted).toEqual({ count: 1 });
 
+  // The matchers compare a symbol property, so an array that has one of its own is not equal to a plain array
+  const tag = Symbol("tag");
+  const tagged = Object.assign([1], { [tag]: 1 });
+  expect(tagged).toEqual(tagged);
+  // @ts-expect-error
+  expect(tagged).toEqual([1]);
+  // @ts-expect-error
+  expect(tagged).toStrictEqual([1]);
+  // @ts-expect-error
+  expect({ tagged }).toEqual({ tagged: [1] });
+
   // An array or a tuple without more properties takes what it took before
   const pair: [number, string] = [1, "a"];
   expect(pair).toEqual([1, "a"]);

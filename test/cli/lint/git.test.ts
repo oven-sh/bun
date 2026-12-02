@@ -1163,6 +1163,24 @@ describe("Git's global excludes file", () => {
       expect(await selected(root, linked, [command], user.env)).toEqual(["linked/a.js"]);
     });
 
+    test("applies it in each repository below a working directory that isn't in one", async () => {
+      using user = home({ "one": "/a.js\n", "two": "/b.js\n" });
+      using dir = tempDir("bun-lint-git-outside", {});
+      const top = realpathSync(String(dir));
+      for (const directory of ["one/", "one/inner/", "two/"]) {
+        for (const name of ["a.js", "b.js"]) write(top, directory + name, before);
+      }
+      for (const [directory, file] of [
+        ["one", "one"],
+        ["one/inner", "two"],
+        ["two", "two"],
+      ]) {
+        await git(join(top, directory), "init", "-q", "-b", "main");
+        await git(join(top, directory), "config", "core.excludesFile", join(user.at, file));
+      }
+      expect(await selected(top, top, [command], user.env)).toEqual(["one/b.js", "one/inner/a.js", "two/a.js"]);
+    });
+
     test("skips a tracked file that the file matches, like one that .gitignore matches", async () => {
       using user = home({ ".config/git/ignore": "/generated.js\n" });
       using repo = await repository({ "generated.js": tidy, "a.js": tidy });

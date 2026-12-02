@@ -1,17 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import {
-  bunEnv,
-  bunExe,
-  compileFixture,
-  Heap,
-  isASAN,
-  isDebug,
-  isMacOS,
-  isWindows,
-  normalizeBunSnapshot,
-  tempDir,
-  tls,
-} from "harness";
+import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -53,6 +41,7 @@ const fixtures = {
 };
 
 const isolateFlags = ["--isolate", "--isolate=modules"];
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
 async function runTests(
   dir: string,
@@ -841,7 +830,7 @@ describe.concurrent("bun test --isolate", () => {
   });
 
   // Windows has no way to preload a library.
-  test.skipIf(isWindows || !(Bun.which("cc") || Bun.which("clang") || Bun.which("gcc"))).each(isolateFlags)(
+  test.skipIf(isWindows || !cc).each(isolateFlags)(
     "with %s, a DNS lookup that joins the previous file's in-flight lookup resolves",
     async isolate => {
       using dir = tempDir("isolate-dns-lookup", {
@@ -899,7 +888,9 @@ describe.concurrent("bun test --isolate", () => {
           });
         `,
       });
-      const hold = compileFixture(join(String(dir), "hold.c"), { flags: isMacOS ? [] : ["-ldl"] });
+      const [hold, source] = [join(String(dir), "hold.so"), join(String(dir), "hold.c")];
+      // Not `compileFixture()`, which blocks the servers of the other tests.
+      await Bun.$`${cc} -shared -fPIC -o ${hold} ${source} ${isMacOS ? [] : "-ldl"}`.env(bunEnv).quiet();
       const preload = isMacOS ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
       const { stdout, stderr, exitCode } = await runTests(String(dir), [isolate], ["./a.test.ts", "./b.test.ts"], {
         ...bunEnv,

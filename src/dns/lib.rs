@@ -128,6 +128,7 @@ mod eai {
     pub(crate) use bun_windows_sys::ws2_32::{
         EAI_AGAIN as AGAIN, EAI_FAIL as FAIL, EAI_NONAME as NONAME,
     };
+    pub(crate) const NODATA: core::ffi::c_int = bun_windows_sys::Win32Error::WSANO_DATA.0 as _;
 }
 
 /// `status` is an `EAI_*`, or 0.
@@ -200,6 +201,8 @@ fn to_uv_error(status: c_int) -> c_int {
         eai::FAIL => uv::UV_EAI_FAIL,
         ws2_32::EAI_FAMILY => uv::UV_EAI_FAMILY,
         ws2_32::EAI_MEMORY => uv::UV_EAI_MEMORY,
+        // libuv has `UV_ENOENT`.
+        eai::NODATA => uv::UV_EAI_NODATA,
         eai::NONAME => uv::UV_EAI_NONAME,
         ws2_32::EAI_SERVICE => uv::UV_EAI_SERVICE,
         ws2_32::EAI_SOCKTYPE => uv::UV_EAI_SOCKTYPE,

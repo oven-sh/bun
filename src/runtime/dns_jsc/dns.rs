@@ -206,7 +206,6 @@ mod lib_c {
         pending: PendingQuery,
         global: &JSGlobalObject,
     ) {
-        // The realm's: lookups of the same name from any context wait on the one in flight.
         let cx = global.js_thread(this.vm().root_context());
         let lookup = LibcLookup {
             backend: LibcBackend::Query(query),
@@ -238,8 +237,8 @@ mod lib_c {
         type Js = LibcRequest;
         type Shared = ();
         type Resume = Infallible;
-        /// With `true`, the microtasks run in the context of the callback that turns the loop.
-        const OUTLIVES_SCRIPT: bool = false;
+        /// Lookups of the same name from any context wait on the one in flight.
+        const OUTLIVES_SCRIPT: bool = true;
         #[cfg(not(windows))]
         fn pool() -> &'static ThreadPool {
             getaddrinfo_pool()
@@ -268,27 +267,19 @@ mod lib_c {
         fn resume(_: Running<Self>, with: Infallible) {
             match with {}
         }
-        fn then(this: Self, request: LibcRequest, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
-            this.complete(request);
-            Ok(())
-        }
-        fn release(this: Self, request: LibcRequest) {
-            // `bun test --isolate` has moved on, and the next file may have joined.
-            if VirtualMachine::get().script_allowed() {
-                this.complete(request);
-            }
-        }
-    }
-
-    impl LibcLookup {
-        fn complete(self, mut request: LibcRequest) {
+        fn then(
+            this: Self,
+            mut request: LibcRequest,
+            _: &bun_jsc::JsThread<'_>,
+        ) -> bun_jsc::JsResult<()> {
             bun_output::scoped_log!(DNSLookup, "then");
             let query = request.0.take().expect("query");
-            query.complete_native(match self.backend {
+            query.complete_native(match this.backend {
                 LibcBackend::Success(list) => Ok(list),
                 LibcBackend::Err(status) => Err(status),
                 LibcBackend::Query(_) => unreachable!(),
             });
+            Ok(())
         }
     }
 
@@ -346,6 +337,7 @@ mod lib_c {
 struct ServiceLookup {
     address: bun_dns::Address,
     result: Result<NameInfo, c_int>,
+    context: bun_jsc::ContextId,
 }
 
 impl bun_jsc::JobContext for ServiceLookup {
@@ -362,11 +354,11 @@ impl bun_jsc::JobContext for ServiceLookup {
         });
         Some(done)
     }
-    fn then(this: Self, (request, global): Self::Js, cx: &bun_jsc::JsThread<'_>) -> JsResult<()> {
+    fn then(this: Self, (request, global): Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
         let lookup = DNSLookup {
             global_this: global,
             caller: Caller::Node(request, Order::Verbatim),
-            context: cx.context().id(),
+            context: this.context,
         };
         let answered = Answered {
             kind: QueryKind::NameInfo,
@@ -404,12 +396,7 @@ impl NodeRequest {
         [error, JSValue::UNDEFINED, JSValue::UNDEFINED]
     }
 
-    fn complete(
-        self,
-        global: &JSGlobalObject,
-        context: bun_jsc::ContextId,
-        arguments: JsResult<[JSValue; 3]>,
-    ) {
+    fn complete(self, global: &JSGlobalObject, arguments: JsResult<[JSValue; 3]>) {
         let arguments = match arguments {
             Ok(arguments) => arguments,
             Err(err) if global.take_exception(err).is_termination_exception() => {
@@ -418,8 +405,11 @@ impl NodeRequest {
             }
             Err(_) => Self::failed(JSValue::js_number_from_int32(-bun_sys::UV_E::NOMEM)),
         };
-        let (oncomplete, req) = (self.oncomplete.get(), self.req.get());
-        (global.bun_vm().event_loop()).run_callback(context, oncomplete, global, req, &arguments);
+        let (vm, oncomplete, req) = (global.bun_vm(), self.oncomplete.get(), self.req.get());
+        // `oncomplete` carries its graph. Inside a graph's context that it disposes, the host could
+        // not be called back either.
+        let realm = vm.root_context().id();
+        (vm.event_loop()).run_callback(realm, oncomplete, global, req, &arguments);
     }
 }
 
@@ -482,8 +472,10 @@ impl DNSLookup {
                 crate::dispatch::fold(outcome.settle(promise, kind, name, global));
             }
             Caller::Node(request, order) => {
-                let arguments = outcome.to_arguments(kind, order, request.ttl, global);
-                request.complete(global, self.context, arguments);
+                if global.bun_vm().is_context_live(self.context) {
+                    let arguments = outcome.to_arguments(kind, order, request.ttl, global);
+                    request.complete(global, arguments);
+                }
             }
         }
     }
@@ -2418,11 +2410,14 @@ impl Resolver {
             address.set_scope_id(crate::socket::socket_address::scope_index(zone));
         }
         let global_this = cx.global();
+        let vm = global_this.bun_vm();
         bun_jsc::Job::<ServiceLookup>::schedule(
-            &global_this.js_thread_of_caller(),
+            // As in `NodeRequest::complete`.
+            &global_this.js_thread(vm.root_context()),
             ServiceLookup {
                 address,
                 result: Err(-bun_sys::UV_E::CANCELED),
+                context: vm.context_of_caller().id(),
             },
             (
                 NodeRequest::new(global_this, req),

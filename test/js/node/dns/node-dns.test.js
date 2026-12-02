@@ -1944,20 +1944,62 @@ describe("resolve record types", () => {
     expect(await bunRun(["-e", script], { BUN_GC_TIMER_DISABLE: "1" })).toSpawn("returned");
   });
 
-  test.concurrent.each(["dns.promises", "Bun.dns"])(
-    "%s.lookup() continues the host under a callback that disposed its graph and turns the event loop",
-    async api => {
+  describe.concurrent.each([
+    `lookup("localhost", callback)`,
+    `lookupService("127.0.0.1", 22, callback)`,
+    `resolve4("a..b", callback)`,
+  ])("%s and a module graph", call => {
+    test.each([
+      ["under the callback", `inHost(goOn)`],
+      ["after the callback", `resolve()`],
+      ["in a turn of the event loop", `inHost(() => (${turnEventLoopUntil})(new Promise(setImmediate).then(goOn)))`],
+    ])("the graph's callback disposes it, and the host goes on %s", async (_, afterDispose) => {
       const script = `
         const [graph, inHost] = [new Bun.ModuleGraph(), async_hooks.AsyncLocalStorage.snapshot()];
-        const server = Bun.serve({ port: 0, fetch: () => new Response("called") });
-        const call = async () => console.log(await (await server.fetch(server.url.href)).text());
-        const getaddrinfo = { backend: "libc", hints: dns.V4MAPPED };
-        const lookup = () => ${api}.lookup("localhost", getaddrinfo).then(call).finally(() => server.stop());
-        graph.run(() => dns.lookup("localhost", () => (graph.dispose(), inHost(() => (${turnEventLoopUntil})(lookup())))));
+        const server = Bun.serve({ port: 0, fetch: () => new Response("called") }).unref();
+        const goOn = async () => console.log(await (await server.fetch(server.url.href)).text());
+        const { promise, resolve } = Promise.withResolvers();
+        promise.then(goOn);
+        const callback = () => (graph.dispose(), ${afterDispose});
+        graph.run(() => dns.${call});
       `;
       expect(await bunRun(["-e", script])).toSpawn("called");
-    },
-  );
+    });
+
+    test("the host's callback is called under one of fs that disposed its graph", async () => {
+      const script = `
+        const [graph, inHost] = [new Bun.ModuleGraph(), async_hooks.AsyncLocalStorage.snapshot()];
+        const ask = () => new Promise(callback => dns.${call}).then(() => console.log("called"));
+        graph.run(() => fs.stat(".", () => (graph.dispose(), inHost(() => (${turnEventLoopUntil})(ask())))));
+      `;
+      expect(await bunRun(["-e", script])).toSpawn("called");
+    });
+
+    test("the graph's callback runs and throws in the graph", async () => {
+      const script = `
+        const graph = new Bun.ModuleGraph({ onError: console.log });
+        const callback = () => { throw Bun.ModuleGraph.current === graph; };
+        graph.run(() => dns.${call});
+      `;
+      expect(await bunRun(["-e", script])).toSpawn("true uncaughtException");
+    });
+
+    test.each([
+      ["its realm", "(0, eval)"],
+      ["a ShadowRealm", "new ShadowRealm().evaluate"],
+    ])("a disposed graph's callback in %s is not called", async (_, evaluate) => {
+      const script = `
+        const graph = new Bun.ModuleGraph();
+        const ask = ${JSON.stringify(`log => {
+          const callback = () => log();
+          process.getBuiltinModule("dns").${call};
+        }`)};
+        graph.run(() => ${evaluate}(ask)(() => console.log("called")));
+        graph.dispose();
+      `;
+      expect(await bunRun(["-e", script])).toSpawn("");
+    });
+  });
 
   test.concurrent("the callback of lookupService() has its async context in a ShadowRealm", async () => {
     const inRealm = `log => {
@@ -2786,10 +2828,10 @@ test("errno is libuv's for the system's resolver, and undefined for a query", as
 test("the status of the system's resolver becomes libuv's", async () => {
   const { getaddrinfo, GetAddrInfoReqWrap } = internalBinding("cares_wrap");
   const AI_NUMERICHOST = 4;
-  const req = new GetAddrInfoReqWrap();
-  const status = new Promise(resolve => (req.oncomplete = resolve));
+  const [req, { promise, resolve }] = [new GetAddrInfoReqWrap(), Promise.withResolvers()];
+  req.oncomplete = resolve;
   expect(getaddrinfo(req, "a.test", 0, AI_NUMERICHOST, 0)).toBe(0);
-  expect(util.getSystemErrorName(await status)).toBe("EAI_NONAME");
+  expect(util.getSystemErrorName(await promise)).toBe("EAI_NONAME");
 });
 
 // https://github.com/oven-sh/bun/issues/39553

@@ -1,7 +1,6 @@
 import { drainMicrotasks } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir, tls as tlsCert } from "harness";
-import http2 from "node:http2";
 import tls from "node:tls";
 import {
   F,

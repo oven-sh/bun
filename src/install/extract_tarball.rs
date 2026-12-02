@@ -12,7 +12,7 @@ use bun_sys as sys;
 use bun_archive::{ArchiveAppender, ExtractOptions};
 use bun_install::install::{self as Install, ExtractData};
 use bun_install::integrity::Integrity;
-use bun_install::npm::{self as Npm, registry::FolderCacheKey};
+use bun_install::npm::registry::FolderCacheKey;
 use bun_install::package_manager_real::PackageManager;
 use bun_install::package_manager_real::directories::{self, TemporaryDirectory};
 use bun_install::resolution::{Resolution, Tag as ResolutionTag};
@@ -295,50 +295,10 @@ impl ExtractTarball {
             };
 
             use bun_archive::Archiver;
-            let mut zlib_pool = Npm::Registry::BodyPool::get();
-            zlib_pool.reset();
-            // `defer Npm.Registry.BodyPool.release(zlib_pool)` → PoolGuard's Drop releases.
-
             let time_started_for_verbose_logs: u64 = if PackageManager::verbose_install() {
                 bun_core::Timespec::now_allow_mocked_time().ns()
             } else {
                 0
-            };
-
-            // `extract_to_dir` gunzips on the fly,
-            // so hand it the compressed bytes and never buffer the full tar.
-            // Small tarballs still try `bun_deflate` first for speed; the gzip
-            // ISIZE trailer (size mod 2^32) is only trusted when small.
-            let mut decompressed_in_memory = false;
-            if bun_core::FeatureFlags::is_libdeflate_enabled() && tgz_bytes.len() > 16 {
-                let isize: u32 = u32::from_le_bytes(
-                    tgz_bytes[tgz_bytes.len() - 4..][..4]
-                        .try_into()
-                        .expect("infallible: size matches"),
-                );
-                if isize > 16 && isize < 64 * 1024 * 1024 {
-                    if zlib_pool.list.capacity() == 0 {
-                        let _ = zlib_pool.list.try_reserve_exact(isize as usize);
-                    } else {
-                        let _ = zlib_pool.ensure_unused_capacity(isize as usize);
-                    }
-                    zlib_pool.list.clear();
-                    let output = bun_deflate::Output::Vec {
-                        limit: zlib_pool.list.capacity(),
-                        vec: &mut zlib_pool.list,
-                    };
-                    // `gunzip` reads one member. More members, or more layers, are left to `extract_to_dir`.
-                    decompressed_in_memory = bun_deflate::gunzip(tgz_bytes, output)
-                        .is_ok_and(|result| result.read == tgz_bytes.len())
-                        && !bun_archive::tar::gzip::starts_like_header(&zlib_pool.list);
-                }
-            }
-
-            let tar_input: &[u8] = if decompressed_in_memory {
-                &zlib_pool.list
-            } else {
-                zlib_pool.list.clear();
-                tgz_bytes
             };
 
             if PackageManager::verbose_install() {
@@ -377,7 +337,7 @@ impl ExtractTarball {
                     };
 
                     let _ = Archiver::extract_to_dir(
-                        tar_input,
+                        tgz_bytes,
                         extract_destination.fd(),
                         None,
                         &mut dirname_reader,
@@ -429,7 +389,7 @@ impl ExtractTarball {
                     let mut skipped_header = SkippedHeader(false);
 
                     let _ = Archiver::extract_to_dir(
-                        tar_input,
+                        tgz_bytes,
                         extract_destination.fd(),
                         None,
                         &mut skipped_header,

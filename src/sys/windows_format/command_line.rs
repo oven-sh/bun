@@ -80,9 +80,13 @@ pub(crate) fn is_batch_file(full_path: &[u16]) -> bool {
 }
 
 fn can_omit_cmd_quotes(argument: &[u16]) -> bool {
-    let is_unquoted = |&unit: &u16| {
-        char::from_u32(unit.into()).is_some_and(char::is_alphanumeric)
-            || is_one_of(unit, b"#$*+-./:=?@\\_")
+    const MONGOLIAN_VOWEL_SEPARATOR: char = '\u{180e}';
+    let is_unquoted = |&unit: &u16| match char::from_u32(unit.into()) {
+        Some(c) if c.is_ascii() => {
+            c.is_ascii_alphanumeric() || is_one_of(unit, b"#$'*+-./:=?@[\\]_`{}~")
+        }
+        Some(c) => !c.is_whitespace() && !c.is_control() && c != MONGOLIAN_VOWEL_SEPARATOR,
+        None => true,
     };
     let mut segments = argument.split(|&unit| unit == u16::from(b'='));
     !argument.is_empty()
@@ -360,6 +364,14 @@ mod tests {
         assert_eq!(
             build(r"C:\x.cmd", &["é", "日本", "a\u{a0}b"], false),
             Ok(" \"\"C:\\x.cmd\" é 日本 \"a\u{a0}b\"\"".to_owned())
+        );
+        assert_eq!(
+            build(
+                r"C:\x.cmd",
+                &[r"C:\A~1\[b]", "{'`}", "・😀", "\u{180e}"],
+                false
+            ),
+            Ok(" \"\"C:\\x.cmd\" C:\\A~1\\[b] {'`} ・😀 \"\u{180e}\"\"".to_owned())
         );
         assert_eq!(
             build(r"\\?\C:\x.cmd", &["%b%"], false),

@@ -254,6 +254,21 @@ describe.concurrent.skipIf(!isWindows)("Windows spawn path resolution", () => {
       ]);
     });
 
+    test.each([
+      "C:\\RUNNER~1\\x",
+      "pkg@~1.2",
+      "pages/[id].tsx",
+      "{a}",
+      "it's",
+      "`a`",
+      "e\u0301",
+      "\u30fb",
+      "\u{1f600}",
+    ])("receives %j without quotes", async argument => {
+      using dir = tempDir("spawn-batch", { "tool.cmd": "@if [%1]==[%~1] echo bare\r\n" });
+      expect(await run([`${dir}\\tool.cmd`, argument])).toBe("bare");
+    });
+
     test.each([...dirNames, "(parens)", "com,ma", "e=q", "x (86)"])(
       "is found through a PATH entry named %j",
       async dirName => {

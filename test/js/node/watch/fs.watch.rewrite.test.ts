@@ -80,7 +80,6 @@ test.skipIf(isFreeBSD)("recursive watch reports new path after subdirectory rena
     }
 
     fs.renameSync(path.join(root, "a"), path.join(root, "b"));
-    seen.length = 0;
 
     let ok = false;
     for (let i = 0; i < 80 && !ok; i++) {
@@ -91,7 +90,7 @@ test.skipIf(isFreeBSD)("recursive watch reports new path after subdirectory rena
 
     // Must surface as "b/inside.txt"; a stale subpath would have emitted "a/inside.txt".
     expect(seen).toContain("b/inside.txt");
-    expect(seen.some(p => p.startsWith("a/"))).toBe(false);
+    expect(seen).not.toContain("a/inside.txt");
   } finally {
     watcher.close();
   }

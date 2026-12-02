@@ -6,4 +6,5 @@ if (!process.env.WITHOUT_WAITER_THREAD) {
   }
 }
 
-spawn(process.argv0, ["-e", "Bun.sleepSync(999999999)"]);
+// It ends with this process, which has the other end of its stdin.
+spawn(process.argv0, ["-e", "await Bun.stdin.text()"]);

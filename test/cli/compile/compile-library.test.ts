@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isCI, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 async function run(cwd: string, cmd: string[]) {
@@ -1107,24 +1107,28 @@ console.log(new Canvas().add(square).add(square).total(), double(2));
     "app/wrong.ts": `import { double } from "@acme/shapes/extra";\nexport const wrong: string = double(2);\n`,
   };
 
-  test("is accepted by bun check and by tsc, with skipLibCheck off", async () => {
-    using dir = tempDir("library-checked", project);
-    const app = await install(String(dir));
-    const tsc = require.resolve("typescript/bin/tsc");
-    for (const check of [["check"], [tsc]]) {
-      const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
-      expect({ said: (stdout + stderr).match(/TS\d+/g), failed: exitCode !== 0 }).toEqual({
-        said: ["TS2322"],
-        failed: true,
-      });
-    }
-    writeFileSync(join(app, "wrong.ts"), "export {};\n");
-    for (const check of [["check"], [tsc]]) {
-      const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
-      expect({ said: (stdout + stderr).match(/TS\d+/g), exitCode }).toEqual({ said: null, exitCode: 0 });
-    }
-    // tsc runs twice.
-  }, 60_000);
+  test(
+    "is accepted by bun check and by tsc, with skipLibCheck off",
+    async () => {
+      using dir = tempDir("library-checked", project);
+      const app = await install(String(dir));
+      const tsc = require.resolve("typescript/bin/tsc");
+      for (const check of [["check"], [tsc]]) {
+        const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
+        expect({ said: (stdout + stderr).match(/TS\d+/g), failed: exitCode !== 0 }).toEqual({
+          said: ["TS2322"],
+          failed: true,
+        });
+      }
+      writeFileSync(join(app, "wrong.ts"), "export {};\n");
+      for (const check of [["check"], [tsc]]) {
+        const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
+        expect({ said: (stdout + stderr).match(/TS\d+/g), exitCode }).toEqual({ said: null, exitCode: 0 });
+      }
+      // tsc runs twice. CI has a limit of its own.
+    },
+    isCI ? undefined : 60_000,
+  );
 
   test("runs in Bun, and in Node.js where it is installed", async () => {
     using dir = tempDir("library-runs", project);

@@ -19,7 +19,7 @@ fn what_an_entry_tells() {
     assert!(archive.entry_count() == 2 && archive.entry(2).is_none());
     assert_eq!(archive.append_offset(), Some(82));
 
-    archive.locate(&bytes[..], |index| index == 1).unwrap();
+    archive.locate(&bytes[..], &|index| index == 1).unwrap();
     let [first, second] = [0, 1].map(|index| archive.entry(index).unwrap());
     assert_eq!((first.local_flags(), first.local_extra()), (None, &[][..]));
     assert_eq!(first.contents(), Err(Problem::InvalidLocalHeader));
@@ -38,7 +38,7 @@ fn what_an_entry_tells() {
     assert_eq!(second.contents(), Ok(contents));
 
     let before = archive.memory_cost();
-    archive.locate(&bytes[..], |_| true).unwrap();
+    archive.locate(&bytes[..], &|_| true).unwrap();
     assert_eq!(archive.entry(1).unwrap().contents(), Ok(contents));
     let extras: Vec<_> = archive.entries().map(|it| it.local_extra()).collect();
     assert_eq!(extras, [b"ux\x01\0a", b"ux\x01\0b"]);
@@ -486,7 +486,7 @@ fn reads_to_locate(entries: &[Raw]) -> (usize, usize) {
     let source = <Sparse>::of(&archive(entries));
     let mut archive = Archive::open(&source).unwrap();
     let before = (source.reads.get(), source.bytes_read.get());
-    archive.locate(&source, |_| true).unwrap();
+    archive.locate(&source, &|_| true).unwrap();
     assert!(archive.entries().all(|it| it.contents().is_ok()));
     (
         source.reads.get() - before.0,

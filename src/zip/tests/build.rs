@@ -280,7 +280,7 @@ impl<const MAX_READ: usize> Source for Sparse<MAX_READ> {
 
 pub(crate) fn located<S: Source + ?Sized>(source: &S) -> Result<Archive, S::Error> {
     let mut archive = Archive::open(source)?;
-    archive.locate(source, |_| true)?;
+    archive.locate(source, &|_| true)?;
     Ok(archive)
 }
 

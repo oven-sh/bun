@@ -361,7 +361,7 @@ fn spelling_that_is_the_name_of_another_entry() {
     assert_eq!(verdicts(&moved_up), [fine; 2]);
     let (bytes, unread) = (archive(&moved_up), Err(Problem::InvalidLocalHeader));
     let mut partly = bun_zip::Archive::open(&bytes[..]).unwrap();
-    partly.locate(&bytes[..], |index| index == 1).unwrap();
+    partly.locate(&bytes[..], &|index| index == 1).unwrap();
     let partly = partly.entries().map(|it| it.contents().map(drop));
     assert_eq!(Vec::from_iter(partly), [unread, fine]);
     let slashes = [spelled("a/b", "a\\b"), spelled("a/b", "a/b")];

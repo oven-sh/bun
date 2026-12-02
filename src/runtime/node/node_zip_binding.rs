@@ -75,12 +75,12 @@ fn view_of_file(fd: &Fd) -> View<'_> {
 pub(crate) struct ZipIndex(Arc<Archive>);
 
 impl ZipIndex {
-    fn read<S: Source + ?Sized>(source: &S) -> Result<Self, S::Error> {
-        let mut archive = Archive::open(source)?;
+    fn read(source: View<'_>) -> Result<Self, Failure> {
+        let mut archive = Archive::open(&source)?;
         if archive.names_other_disks() {
-            return Err(bun_zip::Error::from(Problem::MultiDisk).into());
+            return Err(Problem::MultiDisk.into());
         }
-        archive.locate(source, |_| true)?;
+        archive.locate(&source, &|_| true)?;
         Ok(Self(Arc::new(archive)))
     }
 
@@ -95,7 +95,7 @@ impl ZipIndex {
         if input.view().size() >= 1 << 52 {
             return Err(Problem::UnsafeInteger.into());
         }
-        Self::read(&input.view()).map_err(|error| file.name_in(error))
+        Self::read(input.view()).map_err(|error| file.name_in(error))
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
@@ -172,7 +172,7 @@ pub(crate) fn read_index<'a>(
     heap: &JsHeap<'a>,
     bytes: &[u8],
 ) -> bindgen::Result<'a, JsWrapper<'a, ZipIndex>> {
-    let index = ZipIndex::read(bytes).map_err(|error| thrown(heap, error))?;
+    let index = ZipIndex::read(View::Memory(bytes)).map_err(|error| thrown(heap, error))?;
     Ok(index.into_js(heap))
 }
 

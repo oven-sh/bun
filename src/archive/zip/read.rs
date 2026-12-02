@@ -1,10 +1,12 @@
-use core::cmp::Reverse;
+use core::cmp::{Ordering as Order, Reverse};
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+use bun_alloc::AllocError;
 use bun_collections::DynamicBitSet;
+use bun_collections::index_sort::{apply_permutation_in_place, sort_indices_unstable};
 use bun_core::{slice_as_bytes, strings};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, Path};
 use bun_sys::{E, Mode, S, Stat, Tag};
@@ -29,6 +31,20 @@ fn gathered<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
     all.try_reserve_exact(items.len())?;
     all.extend(items);
     Ok(all)
+}
+
+/// Without several KB of code for each caller.
+fn sort_by<T>(items: &mut [T], order: impl Fn(&T, &T) -> Order) -> Result<()> {
+    let mut sorted = gathered(0..u32::try_from(items.len()).map_err(|_| AllocError)?)?;
+    sort_indices_unstable(&mut sorted, &mut |a, b| {
+        order(&items[a as usize], &items[b as usize])
+    });
+    apply_permutation_in_place(items, &mut sorted);
+    Ok(())
+}
+
+fn sort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) -> Result<()> {
+    sort_by(items, |a, b| key(a).cmp(&key(b)))
 }
 
 /// A file up to this size is only created once it has turned out to be intact.
@@ -82,7 +98,7 @@ fn settle_shared_paths(
             };
             entries.push((destination_of(&name, false)?, claim.by, claim.index, entry));
         }
-        entries.sort_unstable_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+        sort_by(&mut entries, |a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)))?;
         for same in entries.chunk_by(|a, b| a.0 == b.0) {
             let files = same.partition_point(|it| it.1 == Claimant::FileOrSymlink);
             let (files, others) = same.split_at(files);
@@ -262,7 +278,7 @@ fn choose<T>(
             is_picked.set(index);
         }
     }
-    archive.locate(&input, |index| is_picked.is_set(index))?;
+    archive.locate(&input, &|index| is_picked.is_set(index))?;
     for (index, entry) in archive.entries().enumerate() {
         let names = entry.local_names().into_iter().enumerate();
         for (nth, name) in names.filter(|(_, name)| !name.is_empty()) {
@@ -353,7 +369,9 @@ impl<T> Queue<T> {
             }
         }
         // What takes long begins first.
-        weighed.sort_unstable_by_key(|(weight, batch)| (Reverse(weight / MIB), batch.start));
+        sort_by_key(&mut weighed, |(weight, batch)| {
+            (Reverse(weight / MIB), batch.start)
+        })?;
         Ok(Self {
             input,
             files,
@@ -493,7 +511,7 @@ fn follow_symlinks(
         _ => bun_paths::dirname(entry.with.path_in(paths)).unwrap_or_default(),
     };
     let mut by_folder = gathered(chosen.iter().map(folder).zip(0..chosen.len()))?;
-    by_folder.sort_unstable();
+    sort_by(&mut by_folder, Ord::cmp)?;
     let mut has_followed = false;
     for same in by_folder.chunk_by(|a, b| a.0 == b.0) {
         let folder = same[0].0;
@@ -559,7 +577,7 @@ fn identities(
         path.set(file.with.path_in(paths));
         all.extend(disk.identity_of(&path).map(|identity| (identity, at)));
     }
-    all.sort_unstable_by_key(|&(identity, at)| (identity, files[at].index));
+    sort_by_key(&mut all, |&(identity, at)| (identity, files[at].index))?;
     let mut first_failure: Option<&Chosen<Target>> = None;
     for &[(identity, first), (next_identity, next)] in all.array_windows() {
         let (first, next) = (files[first].with.path_in(paths), &files[next]);
@@ -600,14 +618,14 @@ fn on_the_way<'a>(
         sorted.try_reserve(1)?;
         sorted.push(path);
     }
-    sorted.sort_unstable();
+    sort_by(&mut sorted, Ord::cmp)?;
     directories.retain(|directory| {
         let slash = OSPathChar::from(b'/');
         let inside = || directory.path_in(paths).iter().chain([&slash]);
         let first = sorted.partition_point(|it| it.iter().lt(inside()));
         (sorted.get(first)).is_some_and(|it| it.iter().take(directory.path.len() + 1).eq(inside()))
     });
-    directories.sort_unstable_by_key(|it| (it.path.len(), it.path.start));
+    sort_by_key(&mut directories, |it| (it.path.len(), it.path.start))?;
     Ok(directories)
 }
 
@@ -649,11 +667,11 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
         && follow_symlinks(&mut chosen, &mut others, &paths, &disk, filter)?;
 
     // Otherwise a directory that is listed behind what it contains would not get its permissions.
-    chosen.sort_unstable_by_key(|entry| match entry.kind {
+    sort_by_key(&mut chosen, |entry| match entry.kind {
         EntryKind::File => (0, 0, entry.index),
         EntryKind::Directory => (1, entry.with.path.len(), entry.index),
         EntryKind::Symlink => (2, 0, entry.index),
-    });
+    })?;
     let count = chosen.partition_point(|it| it.kind != EntryKind::Symlink);
     let file_count = chosen.partition_point(|it| it.kind == EntryKind::File);
     let mut path = OSPath::new();
@@ -723,7 +741,7 @@ pub fn extract(input: Input, root: &[u8], filter: Option<Filter<'_>>) -> Result<
     for (file, first) in files.iter_mut().zip(first_of_each(&spellings)?) {
         file.with.first_alike = first;
     }
-    files.sort_unstable_by_key(|file| (file.with.first_alike, file.index));
+    sort_by_key(&mut files, |file| (file.with.first_alike, file.index))?;
 
     let queue = Queue::new(input, files, |a, b| a.first_alike == b.first_alike)?;
     let helpers = queue.helpers();

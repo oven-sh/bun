@@ -108,7 +108,7 @@ fn of_entry(problem: Problem, header: &Header<'_>) -> Error {
 }
 
 fn by_offset<'a>(
-    places: impl Iterator<Item = &'a mut Place>,
+    places: &mut dyn Iterator<Item = &'a mut Place>,
     most: usize,
 ) -> Result<Vec<&'a mut Place>, Error> {
     let mut sorted = Vec::new();
@@ -167,7 +167,7 @@ impl Archive {
     pub fn locate<S: Source + ?Sized>(
         &mut self,
         source: &S,
-        wanted: impl Fn(usize) -> bool,
+        wanted: &dyn Fn(usize) -> bool,
     ) -> Result<(), S::Error> {
         /// Enough for nearly every header.
         const GUESSED_LEN: u64 = 512;
@@ -178,10 +178,10 @@ impl Archive {
 
         let most = self.places.len();
         let places = self.places.iter_mut().enumerate();
-        let places = places.filter_map(|(index, place)| {
+        let mut places = places.filter_map(|(index, place)| {
             (place.local == Local::Unread && wanted(index)).then_some(place)
         });
-        let mut sorted = by_offset(places, most)?;
+        let mut sorted = by_offset(&mut places, most)?;
         let (mut buffer, mut rest) = (Vec::new(), sorted.as_mut_slice());
         while let Some(first) = rest.first() {
             let (start, mut end) = (first.local_offset, first.local_offset);
@@ -499,7 +499,9 @@ fn set_bounds(
     input_len: u64,
 ) -> Result<(), Error> {
     let most = places.len();
-    let mut sorted = by_offset(places.iter_mut(), most)?.into_iter().peekable();
+    let mut sorted = by_offset(&mut places.iter_mut(), most)?
+        .into_iter()
+        .peekable();
     while let Some(place) = sorted.next() {
         // Ant lists a file that it was given twice like that.
         if let Some(next) = sorted.peek()

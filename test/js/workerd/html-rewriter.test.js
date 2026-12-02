@@ -2128,19 +2128,28 @@ it.each([
   ["deleted", headers => headers.delete("content-type"), null],
 ])("transform(response) goes by the input's header list if the program %s its Content-Type", async (_, edit, type) => {
   using dir = tempDir("rewriter-content-type", { "page.html": "<p>hi</p>" });
-  const transform = () => {
+  const transform = (handlers = {}) => {
     const input = new Response(Bun.file(join(String(dir), "page.html")));
     edit(input.headers);
-    return new HTMLRewriter().transform(input);
+    return new HTMLRewriter().on("p", handlers).transform(input);
   };
-  await using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: transform });
-  // A body without a type is sent with the default type if the rewrite is over, and with none if it is streamed, as a file is on Windows.
-  const sentWithoutAType = isWindows ? null : "application/octet-stream";
+  await using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    routes: { "/over": () => transform(), "/streamed": () => transform({ element: setImmediatePromise }) },
+  });
+  const sent = async route => (await fetch(server.url + route)).headers.get("content-type");
   expect({
     inHeaders: transform().headers.get("content-type"),
-    sent: (await fetch(server.url)).headers.get("content-type"),
+    over: await sent("over"),
+    streamed: await sent("streamed"),
     ofBlob: (await transform().blob()).type,
-  }).toEqual({ inHeaders: type, sent: type ?? sentWithoutAType, ofBlob: type ?? "text/plain;charset=utf-8" });
+  }).toEqual({
+    inHeaders: type,
+    over: type ?? "application/octet-stream",
+    streamed: type,
+    ofBlob: type ?? "text/plain;charset=utf-8",
+  });
 });
 
 it("#3489", async () => {

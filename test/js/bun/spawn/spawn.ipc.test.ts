@@ -1080,7 +1080,8 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
       cmd: [
         bunExe(),
         "-e",
-        `const events = [];
+        `const { runEventLoopUntil } = require("bun:internal-for-testing");
+         const events = [];
          const script = "for (let i = 0; i < 6; i++) process.send(i); process.send(6, () => process.disconnect()); process.on('disconnect', console.log); process.stdin.resume()";
          const child = Bun.spawn([process.execPath, "-e", script], {
            serialization: "${serialization}",
@@ -1088,11 +1089,11 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
            ipc(message) {
              events.push(message);
              if (message !== 1) return;
-             const setup = async () => {
+             const wait = async () => {
                await child.stdout.getReader().read();
                for (let i = 0; i < 20; i++) await new Promise(setImmediate);
              };
-             Bun.build({ entrypoints: ["missing"], throw: false, plugins: [{ name: "wait", setup }] });
+             runEventLoopUntil(wait());
            },
            onDisconnect() {
              console.log(events.join("") + "D");
@@ -1119,15 +1120,16 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
         cmd: [
           bunExe(),
           "-e",
-          `const received = [];
+          `const { runEventLoopUntil } = require("bun:internal-for-testing");
+         const received = [];
          const script = "for (let i = 0; i < ${count}; i++) process.send([i, Buffer.alloc(4096, 'x').toString()])";
          Bun.spawn([process.execPath, "-e", script], {
            serialization: "${serialization}",
            ipc([message], child) {
              received.push(message);
              if (message !== ${at}) return;
-             const setup = () => child.exited.then(() => new Promise(setImmediate));
-             Bun.build({ entrypoints: ["missing"], throw: false, plugins: [{ name: "wait", setup }] });
+             runEventLoopUntil(child.exited.then(() => new Promise(setImmediate)));
+             console.log("exited with", child.exitCode);
            },
          });
          process.on("exit", () => console.log(received.join()));`,
@@ -1135,7 +1137,7 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
         env: bunEnv,
         stdio: ["ignore", "pipe", "inherit"],
       });
-      expect(await proc.stdout.text()).toBe(Array.from({ length: count }, (_, i) => i).join() + "\n");
+      expect(await proc.stdout.text()).toBe(`exited with 0\n${Array.from({ length: count }, (_, i) => i)}\n`);
       expect(await proc.exited).toBe(0);
     },
   );

@@ -6120,7 +6120,8 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
       ],
       [
         "connect() on a busy pipe completes while a 'connect' listener runs the event loop",
-        `const handle = createPipe(PIPE_ACCESS_DUPLEX);
+        `const { runEventLoopUntil } = require("bun:internal-for-testing");
+         const handle = createPipe(PIPE_ACCESS_DUPLEX);
          const firstClientFd = require("fs").openSync(name, "r+");
          const clients = [net.connect(name), net.connect(name)];
          await new Promise(setImmediate);
@@ -6129,8 +6130,7 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
            require("fs").closeSync(firstClientFd);
            k32.CloseHandle(handle);
            createPipe(PIPE_ACCESS_DUPLEX);
-           const setup = () => once(clients[1], "connect").then(() => {});
-           Bun.build({ entrypoints: ["missing.js"], plugins: [{ name: "wait", setup }] }).catch(() => {});
+           runEventLoopUntil(once(clients[1], "connect"));
            console.log(clients[1].connecting);
            clients.forEach(client => client.destroy());
          });`,

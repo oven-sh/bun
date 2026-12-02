@@ -3228,6 +3228,7 @@ mod posix_impl {
                 dst: *const i8,
                 flags: u32,
             ) -> i32;
+            fn fclonefileat(src: i32, dst_dir: i32, dst: *const i8, flags: u32) -> i32;
             fn copyfile(
                 from: *const i8,
                 to: *const i8,
@@ -3263,6 +3264,17 @@ mod posix_impl {
             );
             Ok(())
         }
+        /// As `clonefileat`, of the file that `from` is open on.
+        pub fn fclonefileat_(from: Fd, to_dir: Fd, to: &ZStr) -> Maybe<()> {
+            check_p!(
+                // SAFETY: both fds are live (or AT_FDCWD for the directory); the
+                // `ZStr` is a valid NUL-terminated C string.
+                unsafe { fclonefileat(from.native(), to_dir.native(), to.as_ptr(), 0) },
+                Tag::clonefile,
+                to
+            );
+            Ok(())
+        }
         pub fn copyfile_(from: &ZStr, to: &ZStr, flags: u32) -> Maybe<()> {
             check_p!(
                 // SAFETY: both `ZStr`s are valid NUL-terminated C strings;
@@ -3285,7 +3297,7 @@ mod posix_impl {
     #[cfg(target_os = "macos")]
     pub use darwin_copy::{
         clonefile_ as clonefile, clonefileat_ as clonefileat, copyfile_ as copyfile,
-        fcopyfile_ as fcopyfile,
+        fclonefileat_ as fclonefileat, fcopyfile_ as fcopyfile,
     };
 
     // ── mmap/munmap ──

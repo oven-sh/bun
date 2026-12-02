@@ -654,6 +654,8 @@ fn unsupported_files_have_no_cuts() {
 #[cfg(not(windows))]
 mod files {
     use super::*;
+    use crate::macho::TemplateInFile;
+    use crate::macho_types::{BlobIndex, CodeDirectory, SuperBlob};
     use crate::mapped_file::tests::TemporaryFile;
     use crate::mapped_file::{FileBytes, MappedFile};
 
@@ -667,14 +669,16 @@ mod files {
         signed
     }
 
+    /// `held`: what the output file has before it is written.
     fn sign_into(
         name: &str,
         template: &[u8],
         cuts: &[AddressRange],
-        held: Option<&[u8]>,
+        in_file: TemplateInFile,
+        held: &[u8],
     ) -> Vec<u8> {
         let template_file = TemporaryFile::create(&format!("{name}-template"), template);
-        let output = TemporaryFile::create(&format!("{name}-output"), held.unwrap_or(&[]));
+        let output = TemporaryFile::create(&format!("{name}-output"), held);
         let room = |size| MachoFile::room_for(size, PAYLOAD.len(), 0);
         let mapped = MappedFile::open_with_room(&template_file.0, room).unwrap();
         let mut bytes = FileBytes::Mapping(mapped);
@@ -683,13 +687,41 @@ mod files {
         file.write_section(&PAYLOAD, false).unwrap();
         let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
         let output_file = bun_sys::File::open(&output.0, flags, 0).unwrap();
-        let written = file
-            .build_and_sign_into(&output_file, held.is_some())
-            .unwrap();
+        let written = file.build_and_sign_into(&output_file, in_file).unwrap();
         assert!(template_file.read() == template);
         let mut signed = output.read();
         signed.truncate(written);
         signed
+    }
+
+    /// The pages of a signed file that do not have the hash that its signature gives them.
+    fn pages_signed_otherwise(signed: &[u8]) -> Vec<usize> {
+        let signature = find_blob(signed, LC::CODE_SIGNATURE).unwrap();
+        let directory = &signature[size_of::<SuperBlob>() + size_of::<BlobIndex>()..];
+        let header: CodeDirectory = read_struct(directory);
+        let hashes = &directory[u32::from_be(header.hash_offset) as usize..];
+        let pages =
+            signed[..u32::from_be(header.code_limit) as usize].chunks(1 << header.page_size);
+        assert_eq!(pages.len(), u32::from_be(header.n_code_slots) as usize);
+        let mut others = Vec::new();
+        for (index, (page, hash)) in pages.zip(hashes.as_chunks::<32>().0).enumerate() {
+            let mut actual = [0; 32];
+            bun_sha_hmac::sha::SHA256::hash(page, &mut actual);
+            if actual != *hash {
+                others.push(index);
+            }
+        }
+        others
+    }
+
+    /// A template, and what a file holds of it where the bytes that no writer touches are marked.
+    fn marked_template() -> (Vec<u8>, Vec<u8>, core::ops::Range<usize>) {
+        let template = toy();
+        let payload = find_section(&template, KnownSection::Payload).file_offset as usize;
+        let untouched = 2 * PAGE as usize..payload;
+        let mut held = template.clone();
+        held[untouched.clone()].fill(0xEE);
+        (template, held, untouched)
     }
 
     #[test]
@@ -697,30 +729,57 @@ mod files {
         for architecture in [Architecture::X86_64, Architecture::Aarch64] {
             let template = toy_macho(architecture);
             let expected = sign_in_memory(&template, &[]);
-            assert!(sign_into("whole", &template, &[], None) == expected);
-            assert!(sign_into("held", &template, &[], Some(&template)) == expected);
+            let sign = |name, in_file, held| sign_into(name, &template, &[], in_file, held);
+            assert!(sign("whole", TemplateInFile::Absent, &[]) == expected);
+            assert!(sign("held", TemplateInFile::Copied, &template) == expected);
+            assert!(sign("cloned", TemplateInFile::Cloned, &template) == expected);
         }
     }
 
     #[test]
     fn what_the_file_holds_is_not_written_again() {
-        let template = toy();
+        let (template, held, untouched) = marked_template();
         let expected = sign_in_memory(&template, &[]);
-        let payload = find_section(&template, KnownSection::Payload).file_offset as usize;
-        let untouched = 2 * PAGE as usize..payload;
-        let mut held = template.clone();
-        held[untouched.clone()].fill(0xEE);
-        let signed = sign_into("marked", &template, &[], Some(&held));
+        let signed = sign_into("marked", &template, &[], TemplateInFile::Copied, &held);
         assert!(signed[untouched.clone()].iter().all(|byte| *byte == 0xEE));
         assert!(signed[..untouched.start] == expected[..untouched.start]);
         assert!(signed[untouched.end..] == expected[untouched.end..]);
     }
 
     #[test]
+    fn what_a_clone_holds_is_signed_as_the_file_has_it() {
+        let (template, held, untouched) = marked_template();
+        let marked_pages = untouched.start / 4096..untouched.end / 4096;
+        assert!(!marked_pages.is_empty());
+
+        let copied = sign_into("copy", &template, &[], TemplateInFile::Copied, &held);
+        assert_eq!(
+            pages_signed_otherwise(&copied),
+            marked_pages.collect::<Vec<_>>()
+        );
+
+        let cloned = sign_into("clone", &template, &[], TemplateInFile::Cloned, &held);
+        assert!(cloned[untouched].iter().all(|byte| *byte == 0xEE));
+        assert_eq!(pages_signed_otherwise(&cloned), []);
+    }
+
+    #[test]
+    fn what_a_clone_does_not_hold_is_written() {
+        let template = toy();
+        let expected = sign_in_memory(&template, &[]);
+        let payload = find_section(&template, KnownSection::Payload).file_offset as usize;
+        // It ends one byte before the last block that a whole clone holds, and so inside the one before.
+        let short = &template[..payload - PAGE as usize - 1];
+        assert!(short.len() > 3 * PAGE as usize);
+        assert!(sign_into("short", &template, &[], TemplateInFile::Cloned, short) == expected);
+    }
+
+    #[test]
     fn cut_mapping_is_signed_like_a_cut_vector() {
         let template = toy();
         let cuts = [cut(3, 5)];
-        assert!(sign_into("cut", &template, &cuts, None) == sign_in_memory(&template, &cuts));
+        let signed = sign_into("cut", &template, &cuts, TemplateInFile::Absent, &[]);
+        assert!(signed == sign_in_memory(&template, &cuts));
     }
 }
 

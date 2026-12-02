@@ -61,6 +61,17 @@ pub enum MachoError {
 }
 bun_core::oom_from_alloc!(MachoError);
 
+/// What a file holds of its template before `MachoFile::build_and_sign_into` writes to it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TemplateInFile {
+    /// Nothing that can stay: every byte is written.
+    Absent,
+    /// A copy. The system has its bytes in memory, as it has what is written.
+    Copied,
+    /// A clone. Its bytes are on disk only, until they are read through the file.
+    Cloned,
+}
+
 pub struct MachoFile {
     pub(crate) header: macho::mach_header_64,
     pub(crate) data: FileBytes,
@@ -566,26 +577,48 @@ impl MachoFile {
         }
     }
 
-    /// As `build_and_sign`, at the start of `file`. `holds_template`: the file holds the bytes that `self` was made over.
+    /// As `build_and_sign`, at the start of `file`. `template`: what the file holds of the bytes that `self` was made over.
     /// A mapping is let go of as it is written, so the process never has the whole file in memory.
     pub fn build_and_sign_into(
         &mut self,
         file: &bun_sys::File,
-        holds_template: bool,
+        template: TemplateInFile,
     ) -> crate::Result<usize> {
-        let held = match holds_template {
-            true => self.bytes_of_template(),
-            false => 0..0,
+        let held = match template {
+            TemplateInFile::Absent => 0..0,
+            TemplateInFile::Copied | TemplateInFile::Cloned => self.bytes_of_template(),
         };
-        let output = FileOutput::new(file, held);
+        // TEMPORARY, the probe branch only: BUN_PROBE_HELD picks how what a clone holds gets into memory.
+        // Not set: the signer reads it. "skip": nothing does. "advise": one F_RDADVISE behind the writes.
+        // "advise+pread": one F_RDADVISE, then the signer reads it.
+        let probe = std::env::var("BUN_PROBE_HELD").unwrap_or_default();
+        let is_clone = template == TemplateInFile::Cloned;
+        let advise = |when: &str| {
+            #[cfg(target_os = "macos")]
+            if is_clone && probe == when && !held.is_empty() {
+                let advisory = libc::radvisory {
+                    ra_offset: held.start as libc::off_t,
+                    ra_count: (held.end - held.start) as core::ffi::c_int,
+                };
+                // SAFETY: `advisory` is a valid `struct radvisory` for the call, and the descriptor is open.
+                unsafe { libc::fcntl(file.handle().native(), libc::F_RDADVISE, &advisory) };
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = when;
+        };
+        let reads = is_clone && probe != "skip" && probe != "advise";
+        let output = FileOutput::new(file, held.clone(), reads);
+        advise("advise+pread");
         let data = if self.should_sign() {
             let mut signer = MachoSigner::init(core::mem::take(&mut self.data))?;
             let signed = signer.sign(Some(&output))?;
             output.write(&signer.data[signed..], signed);
+            advise("advise");
             signer.data
         } else {
             let mut data = core::mem::take(&mut self.data);
             let (bytes, _) = data.split_read_once(data.len());
+            // Nothing checks the pages of an unsigned file at its first start, so what a clone holds stays unread.
             for_each_run_in_parallel(bytes, &mut [], |run, _| {
                 for block in run.blocks(FileOutput::BLOCK_SIZE) {
                     output.write(&block, block.offset());
@@ -603,24 +636,63 @@ struct FileOutput<'a> {
     file: &'a bun_sys::File,
     /// The offsets at which the file holds the right bytes already.
     held: core::ops::Range<usize>,
+    /// The file holds them as a clone does: on disk, and not in the system's memory.
+    held_by_clone: bool,
     error: bun_core::Mutex<Option<bun_sys::Error>>,
 }
 
 impl<'a> FileOutput<'a> {
     const BLOCK_SIZE: usize = if cfg!(test) { 1 << 14 } else { 1 << 20 };
 
-    fn new(file: &'a bun_sys::File, held: core::ops::Range<usize>) -> Self {
+    fn new(file: &'a bun_sys::File, held: core::ops::Range<usize>, held_by_clone: bool) -> Self {
         FileOutput {
             file,
             held,
+            held_by_clone,
             error: bun_core::Mutex::new(None),
         }
     }
 
+    fn holds(&self, offset: usize, size: usize) -> bool {
+        self.held.start <= offset && offset + size <= self.held.end
+    }
+
     fn write(&self, bytes: &[u8], offset: usize) {
-        let is_held = self.held.start <= offset && offset + bytes.len() <= self.held.end;
-        if !is_held && let Err(error) = self.file.pwrite_all(bytes, offset as i64) {
+        if !self.holds(offset, bytes.len()) {
+            self.put(bytes, offset);
+        }
+    }
+
+    fn put(&self, bytes: &[u8], offset: usize) {
+        if let Err(error) = self.file.pwrite_all(bytes, offset as i64) {
             self.error.lock().get_or_insert(error);
+        }
+    }
+
+    /// Gives the file `block` and returns the bytes that the file then has at `offset`, which the system has in memory.
+    /// What a clone holds is read through the file into `buffer`: macOS checks every page of a signed file at its
+    /// first start, and reads a page that is not in memory from disk on its own.
+    fn bytes_in_file<'b>(
+        &self,
+        block: &'b [u8],
+        offset: usize,
+        buffer: &'b mut Vec<u8>,
+    ) -> &'b [u8] {
+        if !self.holds(offset, block.len()) {
+            self.put(block, offset);
+            return block;
+        }
+        if !self.held_by_clone {
+            return block;
+        }
+        buffer.resize(block.len().max(buffer.len()), 0);
+        let read = &mut buffer[..block.len()];
+        match self.file.pread_all(read, offset as u64) {
+            Ok(size) if size == block.len() => read,
+            _ => {
+                self.put(block, offset);
+                block
+            }
         }
     }
 
@@ -877,17 +949,19 @@ impl MachoSigner {
         let hashes = &mut signature[hashes_start - self.sig_off..];
         for_each_run_in_parallel(hashed, hashes, |pages, hashes| {
             const HASHES_OF_BLOCK: usize = FileOutput::BLOCK_SIZE / PAGE_SIZE * HASH_SIZE;
+            let mut read = Vec::new();
             let blocks = pages.blocks(FileOutput::BLOCK_SIZE);
             for (block, hashes) in blocks.zip(hashes.chunks_mut(HASHES_OF_BLOCK)) {
+                let bytes = match output {
+                    Some(output) => output.bytes_in_file(&block, block.offset(), &mut read),
+                    None => &block,
+                };
                 // The last partial page is hashed unpadded, as codesign does.
-                for (page, hash) in block
+                for (page, hash) in bytes
                     .chunks(PAGE_SIZE)
                     .zip(hashes.as_chunks_mut::<HASH_SIZE>().0)
                 {
                     bun_sha_hmac::sha::SHA256::hash(page, hash);
-                }
-                if let Some(output) = output {
-                    output.write(&block, block.offset());
                 }
             }
         });
@@ -995,7 +1069,7 @@ mod tests {
         let written = TemporaryFile::create("outgrown-output", &[]);
         let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
         let output_file = bun_sys::File::open(&written.0, flags, 0).unwrap();
-        let output = FileOutput::new(&output_file, 0..0);
+        let output = FileOutput::new(&output_file, 0..0, false);
         let mut signer = MachoSigner::init(core::mem::take(&mut file.data)).unwrap();
         let signed = signer.sign(Some(&output)).unwrap();
         output.finish().unwrap();

@@ -13,6 +13,7 @@ use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
+use bun_exe_format::macho::TemplateInFile;
 use bun_exe_format::mapped_file::FileBytes;
 use bun_exe_format::{macho as bun_macho, pe as bun_pe};
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
@@ -2345,6 +2346,15 @@ struct UnfinishedCopy<'a> {
     name: UnlinkOnDrop<&'a ZStr>,
 }
 
+/// How the temp copy came to hold the bytes of the template.
+enum TemplateCopy {
+    /// They were written to it.
+    Copied,
+    /// It is a clone of this open file: the two share their blocks on disk.
+    #[cfg(target_os = "macos")]
+    Cloned(bun_sys::File),
+}
+
 impl Injected {
     /// `copy` was opened relative to `cwd` (or by an absolute name); pin the name in
     /// `temp_path` so a later `chdir` cannot retarget the rename/unlink.
@@ -2418,7 +2428,7 @@ pub(crate) fn inject(
     #[cfg(windows)]
     let _ = output_directory;
 
-    let (cloned_executable_fd, copy) = 'brk: {
+    let (cloned_executable_fd, copy, template_copy) = 'brk: {
         #[cfg(windows)]
         {
             // copy self and then open it for writing
@@ -2454,18 +2464,30 @@ pub(crate) fn inject(
                 }
             };
 
-            break 'brk (file.fd(), UnfinishedCopy { file, name });
+            break 'brk (
+                file.fd(),
+                UnfinishedCopy { file, name },
+                TemplateCopy::Copied,
+            );
         }
 
         #[cfg(target_os = "macos")]
         {
             // if we're on a mac, use clonefile() if we can
             // failure is okay, clonefile is just a fast path.
-            if let bun_sys::Result::Ok(()) = Syscall::clonefile(self_exe, zname) {
+            // The clone is made of the open file that the Mach-O writer maps, so both have the same bytes.
+            let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
+            if let Ok(template) = bun_sys::File::open(self_exe, flags, 0)
+                && let Ok(()) = Syscall::fclonefileat(template.handle(), Fd::cwd(), zname)
+            {
                 let name = UnlinkOnDrop::new(Fd::cwd(), zname);
                 let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
                 if let Ok(file) = ExecutableFile::openat(Fd::cwd(), &name, flags, 0) {
-                    break 'brk (file.fd(), UnfinishedCopy { file, name });
+                    break 'brk (
+                        file.fd(),
+                        UnfinishedCopy { file, name },
+                        TemplateCopy::Cloned(template),
+                    );
                 }
             }
         }
@@ -2576,7 +2598,7 @@ pub(crate) fn inject(
                 return None;
             }
 
-            break 'brk (fd, copy);
+            break 'brk (fd, copy, TemplateCopy::Copied);
         }
     };
     #[cfg(windows)]
@@ -2587,18 +2609,42 @@ pub(crate) fn inject(
         CompileTargetOs::Mac => {
             let bytes = payload.joined();
             let symbols_size = additions.symbols.map_or(0, |symbols| symbols.table.len());
-            let mapped = MappedFile::open_with_room(self_exe, |template_size| {
+            let room = |template_size| {
                 bun_macho::MachoFile::room_for(template_size, bytes.len(), symbols_size)
-            });
+            };
+            let (mapped, mut template_in_file) = match template_copy {
+                TemplateCopy::Copied => (
+                    MappedFile::open_with_room(self_exe, room),
+                    TemplateInFile::Copied,
+                ),
+                #[cfg(target_os = "macos")]
+                TemplateCopy::Cloned(template) => (
+                    MappedFile::of_file_with_room(template, room),
+                    TemplateInFile::Cloned,
+                ),
+            };
             let mut template = match mapped {
                 Some(mapped) => FileBytes::Mapping(mapped),
-                None => match bun_sys::File::read_from(Fd::cwd(), self_exe.as_bytes()) {
-                    Ok(b) => FileBytes::Vector(b),
-                    Err(err) => {
-                        bun_core::pretty_errorln!("Error reading standalone module graph: {}", err);
-                        return None;
+                None => {
+                    // A clone is read through itself, which leaves it like a copy.
+                    let read = match template_in_file {
+                        TemplateInFile::Cloned => {
+                            template_in_file = TemplateInFile::Copied;
+                            bun_sys::File::borrow(&cloned_executable_fd).read_to_end()
+                        }
+                        _ => bun_sys::File::read_from(Fd::cwd(), self_exe.as_bytes()),
+                    };
+                    match read {
+                        Ok(b) => FileBytes::Vector(b),
+                        Err(err) => {
+                            bun_core::pretty_errorln!(
+                                "Error reading standalone module graph: {}",
+                                err
+                            );
+                            return None;
+                        }
                     }
-                },
+                }
             };
             if !additions.edit_template(&mut template) {
                 return None;
@@ -2617,8 +2663,10 @@ pub(crate) fn inject(
             }
 
             let file = bun_sys::File::borrow(&cloned_executable_fd);
-            let holds_template = !additions.has_code && !additions.trims();
-            let written = match macho_file.build_and_sign_into(file, holds_template) {
+            if additions.has_code || additions.trims() {
+                template_in_file = TemplateInFile::Absent;
+            }
+            let written = match macho_file.build_and_sign_into(file, template_in_file) {
                 Ok(n) => n,
                 Err(e) => {
                     bun_core::pretty_errorln!(

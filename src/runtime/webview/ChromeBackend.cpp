@@ -1719,6 +1719,21 @@ JSPromise* resize(JSGlobalObject* g, JSWebView* view, uint32_t width, uint32_t h
     auto& t = transport();
     view->m_width = width;
     view->m_height = height;
+    if (view->m_sessionId.isEmpty()) {
+        // No page target yet, so there is nothing to send
+        // Emulation.setDeviceMetricsOverride to. With no navigation in
+        // flight the size is already stashed above and the first navigate()
+        // passes it to Target.createTarget, so resolve. While a navigation
+        // is in flight its createTarget already went out with the old size,
+        // so fail loudly instead of silently dropping the resize.
+        auto& vm = g->vm();
+        if (view->m_loading) {
+            auto* promise = JSPromise::create(vm, g->promiseStructure());
+            promise->reject(vm, createError(g, "Cannot resize WebView while it is still navigating"_s));
+            return promise;
+        }
+        return JSPromise::resolvedPromise(g, jsUndefined());
+    }
     uint32_t id = t.nextId();
     return sendChromeOp(g, view, view->m_pendingMisc, PendingSlot::Misc,
         Method::EmulationSetDeviceMetricsOverride, id,

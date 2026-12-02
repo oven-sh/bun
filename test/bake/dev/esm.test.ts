@@ -1507,7 +1507,8 @@ devTest("import cycle: a save of a module that the failed load did not reach", {
 });
 // `link` makes the record of `x.ts` for the cycle of `a.ts` and `b.ts`. The
 // loader then starts `x.ts`, which waits for `gate.ts`. A save at that moment
-// must not make the runtime treat `x.ts` as a module that never ran.
+// runs the new code of `x.ts`, and the runtime must not treat `x.ts` as a
+// module that never ran.
 devTest("import cycle: saves of a module that waits for a top-level await", {
   framework: minimalFramework,
   files: {
@@ -1544,7 +1545,8 @@ devTest("import cycle: saves of a module that waits for a top-level await", {
     while ((await dev.fetch("/gate").text()) !== "function");
     await dev.patch("x.ts", { find: "xVersion = 1", replace: "xVersion = 2" });
     await dev.fetch("/gate?open").equals("function");
-    expect(await first).toStartWith("x is version ");
+    // The load that waited does not run the code that the save replaced.
+    expect(await first).toBe("x is version 2");
     await dev.patch("x.ts", { find: "xVersion = 2", replace: "xVersion = 3" });
     await dev.fetch("/").equals("x is version 3");
   },

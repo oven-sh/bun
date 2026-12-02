@@ -136,6 +136,8 @@ export class HMRModule {
   reexports: (string | number | null)[] | null = null;
   /** Between `link` and the body: the namespace object that each import is bound to. */
   bound: any[] | null = null;
+  /** Counts the loads of this record. A load that waited for an import checks it before it runs the body. */
+  generation = 0;
   /** When calling `import.meta.hot.dispose` */
   onDispose: HotDisposeFunction[] | null = null;
   /** When calling `import.meta.hot.accept` to self-accept */
@@ -360,6 +362,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     if (state === State.Error) throw mod.failure;
     if (state === State.Stale) {
       mod.state = State.Pending;
+      mod.generation++;
       linkOnly.delete(mod);
       isUserDynamic = false;
     } else {
@@ -422,6 +425,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     if (state === State.Error) throw mod.failure;
     if (state === State.Stale) {
       mod.state = State.Pending;
+      mod.generation++;
       linkOnly.delete(mod);
       isUserDynamic = false as IsUserDynamic;
     } else {
@@ -478,10 +482,12 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
       );
     }
     mod.state = State.Waiting;
+    // A hot update can load the module again while this load waits. Then this one has nothing left to run.
+    const { generation } = mod;
     return Promise.all(list).then(
-      list => evaluate(mod, loadOrEsmModule, list),
+      list => (mod.generation === generation ? evaluate(mod, loadOrEsmModule, list) : mod),
       e => {
-        abandon(mod);
+        if (mod.generation === generation) abandon(mod);
         throw e;
       },
     );

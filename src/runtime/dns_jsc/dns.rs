@@ -32,6 +32,8 @@ use bun_jsc::{
     self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _,
 };
 use bun_ptr::RefPtr;
+#[cfg(windows)]
+use bun_sys::windows::LookupPool;
 #[cfg(not(windows))]
 use bun_sys::{self as sys};
 use bun_uws::{ConnectingSocket, Loop};
@@ -107,7 +109,7 @@ fn normalize_dns_name<'a>(name: &'a [u8], backend: &mut GetAddrInfoBackend) -> &
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// LibC (blocking getaddrinfo on a worker thread; Windows: asynchronous GetAddrInfoExW)
+// LibC (blocking getaddrinfo on a worker thread; Windows: on a pool for lookups)
 // ──────────────────────────────────────────────────────────────────────────
 
 mod lib_c {
@@ -167,7 +169,8 @@ mod lib_c {
                 job.off().backend = LibcBackend::from(result);
                 job.finish();
             });
-            AddrInfoList::lookup_async(Some(&query.name), Some(port), hints.as_ref(), done);
+            let (host, service) = (Some(&*query.name), Some(port));
+            AddrInfoList::lookup_async(LookupPool::Script, host, service, hints.as_ref(), done);
         }
         #[cfg(not(windows))]
         fn run(mut job: Running<Self>) {
@@ -1095,7 +1098,7 @@ pub(crate) mod internal {
         let done = Box::new(|result: Result<AddrInfoList, c_int>| {
             after_result_entries(req, result.map(|list| process_results(list.addresses())));
         });
-        AddrInfoList::lookup_async(host, service, Some(&hints), done);
+        AddrInfoList::lookup_async(LookupPool::Connection, host, service, Some(&hints), done);
     }
 
     #[cfg(not(windows))]

@@ -1,15 +1,15 @@
-//! Host name resolution with `GetAddrInfoExW`.
+//! Host name resolution with `GetAddrInfoW`.
 
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use core::ptr::{self, NonNull};
-use std::sync::Once;
+use std::sync::OnceLock;
 
-use super::{DWORD, HANDLE, OVERLAPPED, Win32Error, ws2_32};
+use super::{BOOL, DWORD, ws2_32};
 use crate::windows_format::addr_info::{encode_name, extract_ip_sockaddr};
 
 #[repr(C)]
-struct ADDRINFOEXW {
+struct ADDRINFOW {
     ai_flags: c_int,
     ai_family: c_int,
     ai_socktype: c_int,
@@ -17,38 +17,92 @@ struct ADDRINFOEXW {
     ai_addrlen: usize,
     ai_canonname: *mut u16,
     ai_addr: *mut u8,
-    ai_blob: *mut c_void,
-    ai_bloblen: usize,
-    ai_provider: *mut c_void,
-    ai_next: *mut ADDRINFOEXW,
+    ai_next: *mut ADDRINFOW,
 }
-const _: () = assert!(size_of::<ADDRINFOEXW>() == 72);
-const _: () = assert!(offset_of!(ADDRINFOEXW, ai_addrlen) == 16);
-const _: () = assert!(offset_of!(ADDRINFOEXW, ai_addr) == 32);
-const _: () = assert!(offset_of!(ADDRINFOEXW, ai_next) == 64);
-
-type CompletionRoutine = unsafe extern "system" fn(DWORD, DWORD, *mut OVERLAPPED);
+const _: () = assert!(size_of::<ADDRINFOW>() == 48);
+const _: () = assert!(offset_of!(ADDRINFOW, ai_addrlen) == 16);
+const _: () = assert!(offset_of!(ADDRINFOW, ai_addr) == 32);
+const _: () = assert!(offset_of!(ADDRINFOW, ai_next) == 40);
 
 #[link(name = "ws2_32")]
 unsafe extern "system" {
-    fn GetAddrInfoExW(
-        pName: *const u16,
+    fn GetAddrInfoW(
+        pNodeName: *const u16,
         pServiceName: *const u16,
-        dwNameSpace: DWORD,
-        lpNspId: *const c_void,
-        hints: *const ADDRINFOEXW,
-        ppResult: *mut *mut ADDRINFOEXW,
-        timeout: *const c_void,
-        lpOverlapped: *mut OVERLAPPED,
-        lpCompletionRoutine: Option<CompletionRoutine>,
-        lpHandle: *mut HANDLE,
+        pHints: *const ADDRINFOW,
+        ppResult: *mut *mut ADDRINFOW,
     ) -> c_int;
-    fn FreeAddrInfoExW(pAddrInfoEx: *mut ADDRINFOEXW);
+    fn FreeAddrInfoW(pAddrInfo: *mut ADDRINFOW);
 }
 
-#[link(name = "rpcrt4")]
+#[repr(C)]
+struct TP_POOL_STACK_INFORMATION {
+    StackReserve: usize,
+    StackCommit: usize,
+}
+
+#[repr(C)]
+struct TP_CALLBACK_ENVIRON_V3 {
+    Version: DWORD,
+    Pool: usize,
+    unused: [usize; 5],
+    Flags: DWORD,
+    CallbackPriority: DWORD,
+    Size: DWORD,
+}
+const _: () = assert!(size_of::<TP_CALLBACK_ENVIRON_V3>() == 72);
+
+#[link(name = "kernel32")]
 unsafe extern "system" {
-    safe fn RpcMgmtSetServerStackSize(ThreadStackSize: u32) -> i32;
+    fn CreateThreadpool(reserved: *const c_void) -> usize;
+    fn SetThreadpoolThreadMaximum(ptpp: usize, cthrdMost: DWORD);
+    fn SetThreadpoolStackInformation(ptpp: usize, ptpsi: &TP_POOL_STACK_INFORMATION) -> BOOL;
+    fn TrySubmitThreadpoolCallback(
+        pfns: unsafe extern "system" fn(*mut c_void, *mut c_void),
+        pv: *mut c_void,
+        pcbe: &TP_CALLBACK_ENVIRON_V3,
+    ) -> BOOL;
+}
+
+/// A lookup occupies a thread until it ends. Each kind has its own threads.
+#[derive(Copy, Clone)]
+pub enum LookupPool {
+    Script,
+    Connection,
+}
+
+impl LookupPool {
+    fn environment(self) -> &'static TP_CALLBACK_ENVIRON_V3 {
+        static ENVIRONMENTS: [OnceLock<TP_CALLBACK_ENVIRON_V3>; 2] = [const { OnceLock::new() }; 2];
+        ENVIRONMENTS[self as usize].get_or_init(|| {
+            const MAX_THREAD_COUNT: DWORD = 256;
+            const LONG_FUNCTION: DWORD = 1;
+            const TP_CALLBACK_PRIORITY_NORMAL: DWORD = 1;
+            // The default is that of the main thread, which commits 2 MiB.
+            let stack = TP_POOL_STACK_INFORMATION {
+                StackReserve: 1024 * 1024,
+                StackCommit: 4096,
+            };
+            // SAFETY: the pool is never closed.
+            let pool = unsafe {
+                let pool = CreateThreadpool(ptr::null());
+                if pool == 0 {
+                    bun_core::out_of_memory();
+                }
+                SetThreadpoolThreadMaximum(pool, MAX_THREAD_COUNT);
+                SetThreadpoolStackInformation(pool, &stack);
+                pool
+            };
+            TP_CALLBACK_ENVIRON_V3 {
+                Version: 3,
+                Pool: pool,
+                unused: [0; 5],
+                Flags: LONG_FUNCTION,
+                CallbackPriority: TP_CALLBACK_PRIORITY_NORMAL,
+                Size: size_of::<TP_CALLBACK_ENVIRON_V3>() as DWORD,
+            }
+        })
+    }
 }
 
 const NI_MAXSERV: usize = 32;
@@ -56,7 +110,7 @@ const NI_MAXSERV: usize = 32;
 struct Query {
     host: Option<[u16; AddrInfoList::MAX_NAME_LEN + 1]>,
     service: Option<[u16; NI_MAXSERV]>,
-    hints: Option<ADDRINFOEXW>,
+    hints: Option<ADDRINFOW>,
 }
 
 impl Query {
@@ -73,7 +127,7 @@ impl Query {
         Ok(Query {
             host: host.map(encode).transpose()?,
             service: service.map(encode).transpose()?,
-            hints: hints.map(|hints| ADDRINFOEXW {
+            hints: hints.map(|hints| ADDRINFOW {
                 ai_flags: hints.ai_flags,
                 ai_family: hints.ai_family,
                 ai_socktype: hints.ai_socktype,
@@ -81,87 +135,72 @@ impl Query {
                 ai_addrlen: 0,
                 ai_canonname: ptr::null_mut(),
                 ai_addr: ptr::null_mut(),
-                ai_blob: ptr::null_mut(),
-                ai_bloblen: 0,
-                ai_provider: ptr::null_mut(),
                 ai_next: ptr::null_mut(),
             }),
         })
+    }
+
+    fn resolve(&self) -> Result<AddrInfoList, c_int> {
+        ws2_32::ensure_started();
+        let mut list = ptr::null_mut();
+        // SAFETY: each argument is null or valid for the call. The names are NUL-terminated.
+        let status = unsafe {
+            GetAddrInfoW(
+                (self.host.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
+                (self.service.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
+                self.hints.as_ref().map_or(ptr::null(), ptr::from_ref),
+                &raw mut list,
+            )
+        };
+        match NonNull::new(list) {
+            Some(list) if status == 0 => Ok(AddrInfoList(list)),
+            _ => Err(status),
+        }
     }
 }
 
 type Callback = Box<dyn FnOnce(Result<AddrInfoList, c_int>) + Send>;
 
-#[repr(C)]
 struct AsyncLookup {
-    overlapped: OVERLAPPED,
-    list: *mut ADDRINFOEXW,
     query: Query,
     done: Callback,
 }
 
 impl AsyncLookup {
-    fn start(query: Query, done: Callback) {
-        /// The namespace that `GetAddrInfoW` queries.
-        const NS_DNS: DWORD = 12;
-        static STACK_SIZE: Once = Once::new();
-        // Each pending lookup occupies a thread of the process's default pool, which otherwise commits as much stack as the main thread.
-        STACK_SIZE.call_once(|| _ = RpcMgmtSetServerStackSize(4096));
-        ws2_32::ensure_started();
-        let this = bun_core::heap::into_raw(Box::new(AsyncLookup {
-            overlapped: bun_core::ffi::zeroed(),
-            list: ptr::null_mut(),
-            query,
-            done,
-        }));
-        // SAFETY: `this` is live until `complete`, which Winsock calls for a pending lookup only. The names are NUL-terminated.
-        unsafe {
-            let status = GetAddrInfoExW(
-                ((*this).query.host.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
-                ((*this).query.service.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
-                NS_DNS,
-                ptr::null(),
-                ((*this).query.hints.as_ref()).map_or(ptr::null(), ptr::from_ref),
-                &raw mut (*this).list,
-                ptr::null(),
-                this.cast(),
-                Some(Self::complete),
-                ptr::null_mut(),
-            );
-            if status != Win32Error::IO_PENDING.0.into() {
-                Self::complete(status as DWORD, 0, this.cast());
-            }
+    fn start(self, pool: LookupPool) {
+        let this = bun_core::heap::into_raw(Box::new(self));
+        // SAFETY: `run` takes `this`. `done` is `Send`, and the pointers in `query` are null.
+        if unsafe { TrySubmitThreadpoolCallback(Self::run, this.cast(), pool.environment()) } == 0 {
+            bun_core::out_of_memory();
         }
     }
 
-    unsafe extern "system" fn complete(status: DWORD, _: DWORD, overlapped: *mut OVERLAPPED) {
+    unsafe extern "system" fn run(_: *mut c_void, this: *mut c_void) {
         if !cfg!(test) {
             bun_core::Output::Source::configure_thread_no_js();
         }
-        // SAFETY: `overlapped` is the first field of the box that `start` gave up, and a lookup ends once.
-        let this = unsafe { bun_core::heap::take(overlapped.cast::<AsyncLookup>()) };
-        (this.done)(match NonNull::new(this.list) {
-            Some(list) if status == 0 => Ok(AddrInfoList(list)),
-            _ => Err(status as c_int),
-        });
+        // SAFETY: the box that `start` gave up, and a callback runs once.
+        let this = unsafe { bun_core::heap::take(this.cast::<AsyncLookup>()) };
+        (this.done)(this.query.resolve());
     }
 }
 
-/// The list that `GetAddrInfoExW` returns.
-pub struct AddrInfoList(NonNull<ADDRINFOEXW>);
+/// The list that `GetAddrInfoW` returns.
+pub struct AddrInfoList(NonNull<ADDRINFOW>);
 
 impl AddrInfoList {
     pub const MAX_NAME_LEN: usize = 255;
 
-    /// Calls `done` on a thread of the system, or before it returns. `Err` is the `EAI_*` status, or 0 for an empty list.
+    /// Calls `done` on a thread of `pool`, or before it returns. `Err` is the `EAI_*` status, or 0 for an empty list.
     pub fn lookup_async(
+        pool: LookupPool,
         host: Option<&[u8]>,
         service: Option<&[u8]>,
         hints: Option<&ws2_32::addrinfo>,
         done: Callback,
     ) {
         match Query::new(host, service, hints) {
-            Ok(query) => AsyncLookup::start(query, done),
+            Ok(query) => AsyncLookup { query, done }.start(pool),
             Err(status) => done(Err(status)),
         }
     }
@@ -182,8 +221,8 @@ impl AddrInfoList {
 
 impl Drop for AddrInfoList {
     fn drop(&mut self) {
-        // SAFETY: the list is from `GetAddrInfoExW`.
-        unsafe { FreeAddrInfoExW(self.0.as_ptr()) }
+        // SAFETY: the list is from `GetAddrInfoW`.
+        unsafe { FreeAddrInfoW(self.0.as_ptr()) }
     }
 }
 
@@ -215,7 +254,13 @@ mod tests {
         let (result_tx, result_rx) = mpsc::channel();
         let done =
             Box::new(move |result: Result<_, _>| result_tx.send(result.map(to_vec)).unwrap());
-        AddrInfoList::lookup_async(Some(host), Some(service), Some(&hints), done);
+        AddrInfoList::lookup_async(
+            LookupPool::Script,
+            Some(host),
+            Some(service),
+            Some(&hints),
+            done,
+        );
         result_rx.recv().unwrap()
     }
 

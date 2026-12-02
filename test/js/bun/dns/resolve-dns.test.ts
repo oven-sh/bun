@@ -316,6 +316,139 @@ describe("dns", () => {
 
   // On macOS the system backend talks to mDNSResponder over a unix socket. These put a scripted responder
   // behind that socket, so each test sees the requests Bun makes and chooses the replies Bun gets.
+  // Replaces the function in the import table, like tools that redirect or filter name resolution.
+  describe.concurrent.skipIf(!isWindows)("with GetAddrInfoW hooked", () => {
+    async function run(script: string) {
+      using dir = tempDir("dns-hook", {
+        "hook.c": `
+          typedef unsigned short wchar;
+          static int (*original)(const wchar *, const wchar *, void *, void *);
+          static unsigned (*current_thread)(void);
+          static unsigned (*wait)(void *, unsigned);
+          static void *event;
+          static unsigned main_thread;
+          static int main_thread_calls;
+          static int hook(const wchar *name, const wchar *service, void *hints, void *result) {
+            static const wchar loopback[] = {'1', '2', '7', '.', '0', '.', '0', '.', '1', 0};
+            if (current_thread() == main_thread) main_thread_calls++;
+            if (name[0] == 'a') return 11002; /* WSATRY_AGAIN */
+            if (name[0] == 's') return wait(event, -1), 11001; /* WSAHOST_NOT_FOUND */
+            return original(loopback, service, hints, result);
+          }
+          void install(void **slot, void *function, void *get_current_thread, void *wait_for_object, void *release) {
+            original = function;
+            current_thread = get_current_thread;
+            wait = wait_for_object;
+            event = release;
+            main_thread = current_thread();
+            *slot = hook;
+          }
+          int calls_on_main_thread(void) { return main_thread_calls; }
+        `,
+        "main.js": `
+          const { cc, dlopen, read, CString } = require("bun:ffi");
+          const k32 = dlopen("kernel32.dll", {
+            GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+            VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+            GetCurrentThreadId: { returns: "u32" },
+            CreateEventW: { args: ["ptr", "i32", "i32", "ptr"], returns: "ptr" },
+            SetEvent: { args: ["ptr"], returns: "i32" },
+            WaitForSingleObject: { args: ["ptr", "u32"], returns: "u32" },
+          }).symbols;
+          const { GetAddrInfoW } = dlopen("ws2_32.dll", { GetAddrInfoW: {} }).symbols;
+          const hook = cc({
+            source: "hook.c",
+            symbols: {
+              install: { args: ["ptr", "ptr", "ptr", "ptr", "ptr"] },
+              calls_on_main_thread: { returns: "i32" },
+            },
+          }).symbols;
+          const event = k32.CreateEventW(null, 1, 0, null);
+          const image = k32.GetModuleHandleW(null);
+          // Release builds delay-load ws2_32.dll.
+          for (const [directory, size, names, slots] of [[1, 20, 0, 16], [13, 32, 16, 12]]) {
+            const first = read.u32(image + read.u32(image, 0x3c) + 24 + 112 + directory * 8);
+            for (let library = image + first; first && read.u32(library, slots); library += size) {
+              for (let i = 0, name; (name = read.u64(image + read.u32(library, names), i)); i += 8) {
+                if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "GetAddrInfoW") continue;
+                const slot = image + read.u32(library, slots) + i;
+                k32.VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+                hook.install(slot, GetAddrInfoW.ptr, k32.GetCurrentThreadId.ptr, k32.WaitForSingleObject.ptr, event);
+              }
+            }
+          }
+          const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("served") });
+          const socket = { data() {} };
+          const ways = {
+            lookup: name => require("dns").promises.lookup(name).then(result => result.address),
+            fetch: name => fetch("http://" + name + ":" + server.port).then(response => response.text()),
+            connect: name => Bun.connect({ hostname: name, port: server.port, socket }).then(it => (it.end(), "open")),
+          };
+          const all = name => Promise.all(Object.values(ways).map(way => way(name).catch(error => error.code)));
+          (async () => { ${script} })().then(result => console.log(JSON.stringify(result))).finally(() => server.stop(true));
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(exitCode).toBe(0);
+      return JSON.parse(stdout);
+    }
+
+    test("names resolve to what the hook returns, off the main thread", async () => {
+      expect(await run(`return [await all("redirected.invalid"), hook.calls_on_main_thread()]`)).toEqual([
+        ["127.0.0.1", "served", "open"],
+        0,
+      ]);
+    });
+
+    test("WSATRY_AGAIN is EAI_AGAIN", async () => {
+      expect(await run(`return ways.lookup("again.invalid").catch(error => error.code)`)).toBe("EAI_AGAIN");
+    });
+
+    test.each([
+      ["lookup", "connect"],
+      ["connect", "lookup"],
+    ])("slow names in %s() hold up neither %s() nor files", async (slow, other) => {
+      const result = await run(`
+        const pending = Array.from({ length: 300 }, (_, i) => ways.${slow}("slow" + i + ".invalid").catch(error => error.code));
+        await Promise.all([ways.${other}("redirected.invalid"), require("fs").promises.readFile("main.js")]);
+        k32.SetEvent(event);
+        return [...new Set(await Promise.all(pending))];
+      `);
+      expect(result).toEqual(["ENOTFOUND"]);
+    });
+  });
+
+  test.skipIf(!isWindows)("lookup() works while the thread impersonates at identification level", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { ImpersonateSelf, RevertToSelf } = require("bun:ffi").dlopen("advapi32.dll", {
+           ImpersonateSelf: { args: ["i32"], returns: "i32" },
+           RevertToSelf: { returns: "i32" },
+         }).symbols;
+         await dns.promises.lookup("localhost");
+         ImpersonateSelf(1);
+         const result = await dns.promises.lookup(os.hostname()).then(() => "found", error => error.code);
+         RevertToSelf();
+         console.log(result);`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("found\n");
+    expect(exitCode).toBe(0);
+  });
+
   describe.skipIf(!isMacOS || !cc)("system backend over the mDNSResponder socket", () => {
     // libsystem_dnssd has a DNSSD_UDS_PATH override of its own, but on macOS 26 only a setuid process reads it.
     const redirectConnect = /* c */ `

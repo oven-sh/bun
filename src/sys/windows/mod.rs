@@ -2314,7 +2314,7 @@ pub use pipe_readers::{PipeReaders, mark_concurrent_reader};
 pub mod private_folder;
 pub mod process;
 mod resolver;
-pub use resolver::AddrInfoList;
+pub use resolver::{AddrInfoList, LookupPool};
 mod startup;
 pub use startup::{configure_error_handling, disable_stdio_inheritance};
 pub(crate) mod sync_io;

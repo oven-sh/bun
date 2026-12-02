@@ -429,6 +429,74 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     expect(fx.proc.exitCode).toBe(0);
   });
 
+  test("client disconnect with many open streams", async () => {
+    await using fx = await startFixture({ tls: true });
+    for (let round = 0; round < 3; round++) {
+      const session = await connectH2(fx.port, true);
+      for (let i = 0; i < 20; i++) {
+        const r = session.request({ ":path": "/abort" });
+        r.on("error", () => {});
+      }
+      await request(session, { ":path": "/hello" });
+      session.destroy();
+    }
+    const session = await connectH2(fx.port, true);
+    expect((await request(session, { ":path": "/hello" })).body.toString()).toBe("hello");
+    while ((fx.stderr().match(/ABORTED/g) ?? []).length < 60) {
+      await request(session, { ":path": "/hello" });
+    }
+    session.close();
+  });
+
+  test("maxRequestBodySize applies without content-length", async () => {
+    using dir = tempDir("serve-http2-maxbody", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const server = Bun.serve({
+          port: 0, http2: true, maxRequestBodySize: 1000,
+          async fetch(req) { try { return new Response(String((await req.arrayBuffer()).byteLength)); } catch (e) { return new Response("too large", { status: 413 }); } },
+        });
+        console.log(server.port);
+        process.stdin.on("end", () => process.exit(0)); process.stdin.resume();`,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const reader = proc.stdout.getReader();
+    let line = "";
+    while (!line.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("server exited before printing its port");
+      line += new TextDecoder().decode(value);
+    }
+    const port = Number(line.trim());
+    const raw = await RawH2.connect(port, false);
+    await raw.waitFor(f => f.type === T.SETTINGS);
+    raw.headers(1, baseHeaders("/", "POST"), F.END_HEADERS);
+    raw.write(frame(T.DATA, 0, 1, Buffer.alloc(800)));
+    raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.alloc(800)));
+    const h = await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 1);
+    expect(decodeStatus(h.payload)).toBe(413);
+    raw.close();
+    // Fresh connection so `:status: 413` isn't served from the HPACK dynamic table.
+    const raw2 = await RawH2.connect(port, false);
+    await raw2.waitFor(f => f.type === T.SETTINGS);
+    raw2.headers(1, [...baseHeaders("/", "POST"), ["content-length", "5000"]], F.END_HEADERS);
+    const h2 = await raw2.waitFor(f => f.type === T.HEADERS && f.streamId === 1);
+    expect(decodeStatus(h2.payload)).toBe(413);
+    raw2.close();
+    proc.stdin.end();
+    await proc.exited;
+  });
+});
+
+describe("Bun.serve http2 responses", () => {
+  // On its own: what another test closes meanwhile would be reused first.
   test("requestIP() is null once the connection has closed", async () => {
     const options = { hostname: "127.0.0.1", socket: { data() {} } };
     using other = Bun.listen({ ...options, port: 0 });
@@ -628,70 +696,5 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     const bodies = [sha256(await raw.body(1)), String(await raw.body(3))];
     raw.close();
     expect(bodies).toEqual([sha256(Buffer.concat([..."abcd"].map(fill => Buffer.alloc(256 * 1024, fill)))), "e"]);
-  });
-
-  test("client disconnect with many open streams", async () => {
-    await using fx = await startFixture({ tls: true });
-    for (let round = 0; round < 3; round++) {
-      const session = await connectH2(fx.port, true);
-      for (let i = 0; i < 20; i++) {
-        const r = session.request({ ":path": "/abort" });
-        r.on("error", () => {});
-      }
-      await request(session, { ":path": "/hello" });
-      session.destroy();
-    }
-    const session = await connectH2(fx.port, true);
-    expect((await request(session, { ":path": "/hello" })).body.toString()).toBe("hello");
-    while ((fx.stderr().match(/ABORTED/g) ?? []).length < 60) {
-      await request(session, { ":path": "/hello" });
-    }
-    session.close();
-  });
-
-  test("maxRequestBodySize applies without content-length", async () => {
-    using dir = tempDir("serve-http2-maxbody", {});
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const server = Bun.serve({
-          port: 0, http2: true, maxRequestBodySize: 1000,
-          async fetch(req) { try { return new Response(String((await req.arrayBuffer()).byteLength)); } catch (e) { return new Response("too large", { status: 413 }); } },
-        });
-        console.log(server.port);
-        process.stdin.on("end", () => process.exit(0)); process.stdin.resume();`,
-      ],
-      env: bunEnv,
-      cwd: String(dir),
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const reader = proc.stdout.getReader();
-    let line = "";
-    while (!line.includes("\n")) {
-      const { value, done } = await reader.read();
-      if (done) throw new Error("server exited before printing its port");
-      line += new TextDecoder().decode(value);
-    }
-    const port = Number(line.trim());
-    const raw = await RawH2.connect(port, false);
-    await raw.waitFor(f => f.type === T.SETTINGS);
-    raw.headers(1, baseHeaders("/", "POST"), F.END_HEADERS);
-    raw.write(frame(T.DATA, 0, 1, Buffer.alloc(800)));
-    raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.alloc(800)));
-    const h = await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 1);
-    expect(decodeStatus(h.payload)).toBe(413);
-    raw.close();
-    // Fresh connection so `:status: 413` isn't served from the HPACK dynamic table.
-    const raw2 = await RawH2.connect(port, false);
-    await raw2.waitFor(f => f.type === T.SETTINGS);
-    raw2.headers(1, [...baseHeaders("/", "POST"), ["content-length", "5000"]], F.END_HEADERS);
-    const h2 = await raw2.waitFor(f => f.type === T.HEADERS && f.streamId === 1);
-    expect(decodeStatus(h2.payload)).toBe(413);
-    raw2.close();
-    proc.stdin.end();
-    await proc.exited;
   });
 });

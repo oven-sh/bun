@@ -1284,16 +1284,12 @@ impl WindowsStreamingWriter {
     }
 
     /// `None` unless it is a disk file.
-    fn write_outgoing_to_disk(&self) -> Option<WriteResult> {
-        (self.outgoing).with_taken(|outgoing| self.write_disk(outgoing.slice()))
-    }
-
-    /// `None` unless it is a disk file.
     fn drain_to_disk(&self) -> Option<WriteResult> {
-        (self.write_outgoing_to_disk()).inspect(|_| self.outgoing.reset())
+        let result = (self.outgoing).with_taken(|outgoing| self.write_disk(outgoing.slice()));
+        result.inspect(|_| self.outgoing.reset())
     }
 
-    /// As `PosixStreamingWriter::write` for a file that is not pollable.
+    /// As `PosixStreamingWriter::write` for a file that is not pollable, but an error drops the buffered bytes.
     fn write_chunk_to_disk(&self, chunk: WriteChunk<'_>) -> Option<WriteResult> {
         const CHUNK_SIZE: usize = 4096;
         let queued_len = self.queued_len();
@@ -1306,11 +1302,7 @@ impl WindowsStreamingWriter {
         if self.queued_len() < CHUNK_SIZE {
             return Some(WriteResult::Wrote(self.queued_len() - queued_len));
         }
-        let result = self.write_outgoing_to_disk();
-        if let Some(WriteResult::Wrote(_)) = result {
-            self.outgoing.reset();
-        }
-        result
+        self.drain_to_disk()
     }
 
     pub fn start_sync(&self, handler: &impl WriteHandler, file: MaybeOwnedFile) -> sys::Result<()> {

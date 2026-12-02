@@ -769,20 +769,42 @@ it.skipIf(!isWindows).concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "EBADF\n", stderr: "", exitCode: 0 });
 });
 
-it("a failed write() rejects if start() opens another file before it is awaited", async () => {
-  using dir = tempDir("filesink-failed-write-restart", { "read-only.txt": "" });
-  const fd = fs.openSync(join(String(dir), "read-only.txt"), "r");
-  try {
+describe.skipIf(!isWindows).each([
+  ["an empty buffer", ""],
+  ["buffered bytes", "x"],
+])("after a write() on top of %s has failed", (_, buffered) => {
+  function openReadOnly() {
+    const dir = tempDir("filesink-after-failed-write", { "read-only.txt": "" });
+    const fd = fs.openSync(join(String(dir), "read-only.txt"), "r");
     const writer = Bun.file(fd).writer();
-    const failed = writer.write(Buffer.alloc(4096));
-    writer.start({ path: join(String(dir), "next.txt") } as any);
-    writer.write("next");
-    await expect(failed).rejects.toMatchObject({ code: "EBADF" });
-    await writer.end();
-    expect(fs.readFileSync(join(String(dir), "next.txt"), "utf8")).toBe("next");
-  } finally {
-    fs.closeSync(fd);
+    writer.write(buffered);
+    return {
+      writer,
+      next: join(String(dir), "next.txt"),
+      [Symbol.dispose]() {
+        fs.closeSync(fd);
+        dir[Symbol.dispose]();
+      },
+    };
   }
+
+  it.concurrent("the next write() is tried", async () => {
+    using file = openReadOnly();
+    await expect(file.writer.write(Buffer.alloc(4096))).rejects.toMatchObject({ code: "EBADF" });
+    await expect(file.writer.write(Buffer.alloc(4096))).rejects.toMatchObject({ code: "EBADF" });
+    expect(await file.writer.end()).toBe(0);
+  });
+
+  it.concurrent("start() continues in another file without the rejected bytes", async () => {
+    using file = openReadOnly();
+    const failed = file.writer.write(Buffer.alloc(4096));
+    file.writer.start({ path: file.next } as any);
+    file.writer.write("next");
+    const ended = file.writer.end();
+    await expect(failed).rejects.toMatchObject({ code: "EBADF" });
+    expect(await ended).toBe(4);
+    expect(fs.readFileSync(file.next, "utf8")).toBe("next");
+  });
 });
 
 // On Windows a write completion runs JS that can end the sink. A subprocess makes a crash a non-zero exit code.

@@ -260,7 +260,8 @@ impl WriteHandler for FileSink {
             return;
         }
 
-        let was_pending = self.pending.get().state == streams::PendingState::Pending;
+        let was_pending = self.pending.get().state == streams::PendingState::Pending
+            && !self.has_undelivered_error();
         let resumes = was_pending || (status == WriteStatus::Drained && !has_pending_data);
         // Opened before `run_pending` so the settle and the resume share one checkpoint.
         let _entered = if resumes && self.source_pending_pull.get() {
@@ -272,9 +273,7 @@ impl WriteHandler for FileSink {
             // What the pending operation accepted. `amount` is only what this drain wrote.
             let consumed = self.pending.get().consumed;
             // when "done" is true, we will never receive more data.
-            if matches!(self.pending.get().result, streams::Writable::Err(_)) {
-                // An earlier write failed, and `start()` has opened another file since.
-            } else if self.done.get() || status == WriteStatus::EndOfFile {
+            if self.done.get() || status == WriteStatus::EndOfFile {
                 self.pending
                     .with_mut(|p| p.result = streams::Writable::OwnedAndDone(consumed));
             } else {
@@ -534,7 +533,7 @@ impl FileSink {
     fn settle_inflight_file_write(&self) {
         if self.pending.get().state == streams::PendingState::Pending
             && !self.writer.is_backed_up()
-            && self.writer.is_writing_to_file()
+            && (self.writer.is_writing_to_file() || self.has_undelivered_error())
         {
             self.pending.take().run();
             self.js_sink_ref.set(Default::default());
@@ -1297,7 +1296,7 @@ impl FileSink {
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
                 // the outstanding promise gets the error and the caller gets that promise.
                 if self.pending.get().state == streams::PendingState::Pending
-                    || self.end_after_failed_disk_write()
+                    || self.shares_error_with_next_call()
                 {
                     self.pending
                         .with_mut(|p| p.result = streams::Writable::Err(err));
@@ -1327,15 +1326,17 @@ impl FileSink {
         }
     }
 
-    /// `true` if it did, and a `flush()` or `end()` after an unawaited `write()` has to report the failure.
-    fn end_after_failed_disk_write(&self) -> bool {
+    /// `run_pending_later` delivers it.
+    fn has_undelivered_error(&self) -> bool {
+        matches!(self.pending.get().result, streams::Writable::Err(_))
+    }
+
+    /// Script that does not await `write()` learns of the failure from a `flush()` or `end()` in the same task.
+    fn shares_error_with_next_call(&self) -> bool {
         #[cfg(windows)]
-        if self.writer.is_disk_file() && matches!(self.source.get(), streams::SourceHandle::None) {
-            self.done.set(true);
-            self.writer.discard_queued();
-            self.end_writer();
-            return true;
-        }
+        return self.writer.is_disk_file()
+            && matches!(self.source.get(), streams::SourceHandle::None);
+        #[cfg(not(windows))]
         false
     }
 

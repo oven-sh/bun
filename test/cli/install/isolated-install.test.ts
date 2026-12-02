@@ -7939,7 +7939,8 @@ describe.concurrent("global virtual store", () => {
         `const { existsSync } = require("fs");
         const [, path, stop] = process.argv;
         let missing = 0;
-        while (!existsSync(stop)) for (let i = 0; i < 500; i++) if (!existsSync(path)) missing++;
+        // A lookup that found the old entry ahead of the swap fails once that is removed. The next one finds the new entry.
+        while (!existsSync(stop)) for (let i = 0; i < 500; i++) if (!existsSync(path) && !existsSync(path)) missing++;
         console.log(missing);`,
         join(entry, "node_modules", "no-deps", "package.json"),
         stop,

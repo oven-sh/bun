@@ -5,13 +5,13 @@ import { bunEnv, bunExe } from "harness";
 describe("issue #1632 - broken pipe behavior for process.stdout.write()", () => {
   test("process.stdout.write() should exit non-zero on broken pipe", async () => {
     // Use child_process.spawn to get proper Node-style streams with destroy()
-    const child = spawn(bunExe(), ["-e", 'process.stdout.write("testing\\n");'], {
+    const child = spawn(bunExe(), ["-e", 'await Bun.stdin.text(); process.stdout.write("testing\\n");'], {
       env: bunEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    // Destroy stdout immediately to create a broken pipe
-    child.stdout!.destroy();
+    // The child writes once the pipe is broken.
+    child.stdout!.on("close", () => child.stdin!.end()).destroy();
 
     const exitCode = await new Promise<number | null>(resolve => {
       child.on("exit", resolve);

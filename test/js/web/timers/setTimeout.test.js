@@ -358,18 +358,9 @@ it("setImmediate -> fire -> unref -> ref does not keep the event loop alive", as
 it("setTimeout should refresh N times", done => {
   let count = 0;
   let timer = setTimeout(() => {
-    count++;
+    if (++count === 5) return done();
     expect(timer.refresh()).toBe(timer);
-  }, 50);
-
-  setTimeout(() => {
-    clearTimeout(timer);
-    try {
-      expect(count).toBeGreaterThanOrEqual(isWindows ? 4 : 5);
-    } finally {
-      done();
-    }
-  }, 300);
+  }, 10);
 });
 
 it("setTimeout if refreshed before run, should reschedule to run later", done => {

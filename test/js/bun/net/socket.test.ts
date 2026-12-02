@@ -27,6 +27,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { Duplex } from "node:stream";
 import { createSecureContext, connect as tlsConnect, createServer as tlsCreateServer, type TlsOptions } from "node:tls";
+import { untilRefused } from "../../../_util/until-refused";
 describe.concurrent("socket", () => {
   it("should throw when a socket from a file descriptor has a bad file descriptor", async () => {
     const open = jest.fn();
@@ -514,16 +515,14 @@ describe.concurrent("socket", () => {
   });
 
   it("should not call open if the connection had an error", async () => {
-    using server = Bun.listen({
-      port: 0,
-      hostname: "0.0.0.0",
-      socket: {
-        open(socket) {
-          socket.end();
-        },
-        data(socket, data) {},
-      },
-    });
+    // The accepted end of a connection keeps the port from other servers.
+    const accepted = Promise.withResolvers<Socket>();
+    const server = Bun.listen({ port: 0, hostname: "127.0.0.1", socket: { open: accepted.resolve, data() {} } });
+    const { port } = server;
+    using holder = await Bun.connect({ port, hostname: "127.0.0.1", socket: { data() {} } });
+    using peer = await accepted.promise;
+    server.stop();
+    await untilRefused(port);
 
     const { resolve, reject, promise } = Promise.withResolvers();
 
@@ -531,8 +530,8 @@ describe.concurrent("socket", () => {
     let hadError = false;
     try {
       client = await Bun.connect({
-        port: server.port,
-        hostname: "::1",
+        port,
+        hostname: "127.0.0.1",
         socket: {
           open(socket) {
             expect().fail("open should not be called, the connection should fail");

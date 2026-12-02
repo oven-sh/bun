@@ -104,9 +104,8 @@ function takePackageName(segments: string[]): { name: PackageName; rest: string[
 }
 
 /**
- * The host of the URL of a registry that listens on `hostname`. `localhost` reaches the IPv4 loopback, which is
- * the default, and a registry that listens on every address. It does not reach another address: bun connects to
- * 127.0.0.1 for `localhost`.
+ * The host of the URL of a registry that listens on `hostname`. `localhost` reaches the loopback, which is the
+ * default, and a registry that listens on every address. It does not reach another address.
  */
 export function urlHost(hostname: string | undefined): string {
   if (hostname === undefined) return "localhost";
@@ -142,6 +141,7 @@ export class Registry {
   readonly requests: RecordedRequest[] = [];
   readonly options: Readonly<RegistryOptions>;
   #server: Server<undefined> | null = null;
+  #ipv6Server: Server<undefined> | null = null;
   /** The first error that is not an answer of the registry, for example a failed `expect()` in `intercept`. */
   #failure: { error: unknown } | null = null;
 
@@ -152,9 +152,27 @@ export class Registry {
 
   /** Opens the port. A second call does nothing. */
   start(): this {
-    this.#server ??= Bun.serve({
-      hostname: this.options.hostname ?? "127.0.0.1",
-      port: this.options.port ?? 0,
+    const { hostname = "127.0.0.1", port = 0 } = this.options;
+    for (let attempt = 1; this.#server === null; attempt++) {
+      this.#server = this.#listen(hostname, port);
+      if (hostname !== "127.0.0.1") break;
+      try {
+        // bun dials ::1 first for `localhost`, where the port could be another server's.
+        this.#ipv6Server = this.#listen("::1", this.port);
+      } catch (error: any) {
+        if (error.code !== "EADDRINUSE") break;
+        this.#server.stop(true);
+        this.#server = null;
+        if (port !== 0 || attempt === 20) throw error;
+      }
+    }
+    return this;
+  }
+
+  #listen(hostname: string, port: number) {
+    return Bun.serve({
+      hostname,
+      port,
       tls: this.options.tls,
       // The default of 128 MB is the size of the JSON body. A tarball in it is base64.
       maxRequestBodySize: 512 * 1024 * 1024,
@@ -167,7 +185,6 @@ export class Registry {
       reusePort: false,
       fetch: request => this.fetch(request),
     });
-    return this;
   }
 
   /**
@@ -178,7 +195,8 @@ export class Registry {
    */
   stop() {
     this.#server?.stop(true);
-    this.#server = null;
+    this.#ipv6Server?.stop(true);
+    this.#server = this.#ipv6Server = null;
     const failure = this.#failure;
     this.#failure = null;
     if (failure !== null) throw failure.error;

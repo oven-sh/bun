@@ -2243,6 +2243,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ["a file, with a script that needs `node`", "INSUFFICIENT_RESOURCES NtSetInformationFile bun[-a-z]*.exe$", "link"],
     ["git", "INSUFFICIENT_RESOURCES NtQueryAttributesFile git.exe$", "access"],
     ["git", "COMMITMENT_LIMIT NtCreateUserProcess ^$", "uv_spawn"],
+    ["git", "INSUFFICIENT_RESOURCES NtAssignProcessToJobObject ^$", "uv_spawn"],
     ["git", "INSUFFICIENT_RESOURCES NtReadFile ^$", "recv"],
   ];
 

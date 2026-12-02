@@ -92,6 +92,7 @@ function nameOfHandle(index = 0) {
   return out.toString("utf16le", 0, 2 * length);
 }
 const names = {
+  NtAssignProcessToJobObject: () => "",
   NtCreateFile: () => nameInAttributes(2),
   NtCreateIoCompletion: () => "",
   NtCreateUserProcess: () => "",

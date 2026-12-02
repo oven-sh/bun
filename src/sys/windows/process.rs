@@ -395,7 +395,8 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
     let child = create_process().map_err(to_errno)?;
     // Not at creation: a packaged app has to join the job that the processes of its package share first.
     for job in [global_job, options.job].into_iter().flatten() {
-        let _ = super::AssignProcessToJobObject(&job, child.handle.as_raw_handle());
+        let _ =
+            super::AssignProcessToJobObject(&job, child.handle.as_raw_handle()).map_err(to_errno);
     }
     Ok(child)
 }

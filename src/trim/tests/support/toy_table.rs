@@ -64,7 +64,7 @@ pub(crate) fn encode_table(table: &ToyTable) -> Vec<u8> {
 
     let mut bytes = vec![0u8; TABLE_HEADER_BYTES];
     bytes[..8].copy_from_slice(b"BUNTRIM\0");
-    bytes[8..12].copy_from_slice(&5u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&6u32.to_le_bytes());
     bytes[16..24].copy_from_slice(&table.features_hash.to_le_bytes());
     bytes[24..32].copy_from_slice(&base_address.to_le_bytes());
     for (index, section) in sections.iter().enumerate() {

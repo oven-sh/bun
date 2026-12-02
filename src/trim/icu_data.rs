@@ -142,6 +142,7 @@ fn find_read_items(package: Package, flags: &[u32]) -> Option<Vec<bool>> {
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 pub(crate) mod tests {
+    use bun_icu_format::bundles::MAX_LEVELS;
     use bun_icu_format::locales::{Link, Locale};
     use bun_icu_format::package::LOCALES;
 
@@ -252,6 +253,24 @@ pub(crate) mod tests {
         edit(&mut package);
         check_malformed(&package, &[1..2], &[]);
         check_malformed(&package, &[], &[1..2]);
+    }
+
+    /// Other versions of Bun read the package by these numbers. Raise `TABLE_VERSION` and `trimTableVersion` when one changes.
+    #[test]
+    fn the_layout_is_that_of_this_table_version() {
+        let locale = Locale {
+            unit: 1,
+            reference: 1,
+            record: 1,
+            trees: 1,
+            link: Link::default(),
+        };
+        let items = [HEADER_SIZE, ALIGNMENT, LOCALES, Locale::WORDS, MAX_LEVELS];
+        let columns = [MODEL_COLUMN, FIRST_TREE_COLUMN, COLUMNS];
+        let bits = [locale.pack(), REMOVED, TOMBSTONED];
+        assert_eq!((&MAGIC, items), (b"BICU", [12, 4, 1, 4, 3]));
+        assert_eq!(columns, [0, 1, 7]);
+        assert_eq!(bits, [0x80_2041, 1 << 30, 1 << 31]);
     }
 
     #[test]

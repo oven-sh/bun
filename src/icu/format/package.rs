@@ -1,4 +1,6 @@
 //! The container: a header, the offsets of the items, the items.
+//!
+//! `--trim` also reads the packages of other versions of Bun. What changes how it reads them needs a new version of its table.
 
 pub const MAGIC: [u8; 4] = *b"BICU";
 

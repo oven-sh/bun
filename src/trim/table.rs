@@ -17,7 +17,7 @@ pub use crate::model::{
 };
 
 pub const TABLE_MAGIC: [u8; 8] = *b"BUNTRIM\0";
-pub const TABLE_VERSION: u32 = 5;
+pub const TABLE_VERSION: u32 = 6;
 pub const TRIMMED_MAGIC: [u8; 8] = *b"BUNTRMD\0";
 pub const REMOVED_RANGES_HEADER_BYTES: usize = 16;
 pub const MAX_TABLE_BYTES: u64 = 16 << 20;

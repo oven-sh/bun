@@ -235,12 +235,12 @@ const read = (bytes: Buffer) => {
 
 describe("encodeTable", () => {
   test("byte layout of the small table", () => {
-    expect([trimTableMagic, trimTableVersion, trimTableHeaderBytes]).toEqual(["BUNTRIM\0", 5, 104]);
+    expect([trimTableMagic, trimTableVersion, trimTableHeaderBytes]).toEqual(["BUNTRIM\0", 6, 104]);
     const bytes = encodeTable(small);
     expect(bytes.length).toBe(248);
     expect(bytes.readUInt32LE(12)).toBe(248);
     expect(bytes.toString("latin1", 0, 8)).toBe("BUNTRIM\0");
-    expect(bytes.readUInt32LE(8)).toBe(5);
+    expect(bytes.readUInt32LE(8)).toBe(6);
     expect(bytes.readBigUInt64LE(16)).toBe(model.hash);
     expect(bytes.readBigUInt64LE(24)).toBe(0x200000n);
     expect(directoryOf(bytes)).toEqual([
@@ -460,7 +460,7 @@ describe("readTrimTable", () => {
     expect(() => read(elfWith(bytes))).toThrow("(FeatureListMismatch)");
   });
 
-  test.each([4, 6])("a table of version %d is unusable by this Bun", version => {
+  test.each([5, 7])("a table of version %d is unusable by this Bun", version => {
     const bytes = encodeTable(small);
     bytes.writeUInt32LE(version, 8);
     expect(() => read(elfWith(bytes))).toThrow("(FeatureListMismatch)");

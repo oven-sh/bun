@@ -2503,8 +2503,10 @@ fn parse_build_command_options(
     bun_removable_features::removable_definition!(BuildCommand, parse_build_command_options);
     let library = args.flag(b"--library");
     let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
-    let before = cli::script_or_command::count_before_command(args.positionals());
-    ctx.positionals.drain(..before);
+    if library || cmd == CommandTag::CompileCommand {
+        let before = cli::script_or_command::count_before_command(args.positionals());
+        ctx.positionals.drain(..before);
+    }
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {

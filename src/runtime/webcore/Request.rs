@@ -127,7 +127,7 @@ impl Default for Flags {
             cache: FetchCacheMode::Default,
             mode: FetchRequestMode::Cors,
             https: false,
-            credentials: Credentials::Include,
+            credentials: Credentials::SameOrigin,
         }
     }
 }

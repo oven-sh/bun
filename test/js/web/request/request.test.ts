@@ -254,7 +254,32 @@ describe("credentials", () => {
     expect(asked.filter(key => key === "credentials")).toEqual(["credentials"]);
   });
 
-  test("a copy of the request of a Bun.serve handler takes the value of init", async () => {
+  test("the default is same-origin", () => {
+    const request = new Request(url);
+    expect({
+      noInit: request.credentials,
+      emptyInit: new Request(url, {}).credentials,
+      undefinedMember: new Request(url, { credentials: undefined }).credentials,
+      otherMember: new Request(url, { method: "POST" }).credentials,
+      copy: new Request(request).credentials,
+      clone: request.clone().credentials,
+      subclass: new SubRequest(url).credentials,
+      objectWithUrl: new Request({ url } as any).credentials,
+      response: new Request(url, new Response("body") as any).credentials,
+    }).toEqual({
+      noInit: "same-origin",
+      emptyInit: "same-origin",
+      undefinedMember: "same-origin",
+      otherMember: "same-origin",
+      copy: "same-origin",
+      clone: "same-origin",
+      subclass: "same-origin",
+      objectWithUrl: "same-origin",
+      response: "same-origin",
+    });
+  });
+
+  test("the request of a Bun.serve handler has the default, and a copy takes the value of init", async () => {
     await using server = Bun.serve({
       port: 0,
       routes: {
@@ -264,15 +289,22 @@ describe("credentials", () => {
     });
     function credentialsOf(request: Request) {
       return {
-        same: [new Request(request).credentials, request.clone().credentials].every(
-          credentials => credentials === request.credentials,
-        ),
+        request: request.credentials,
+        copy: new Request(request).credentials,
+        clone: request.clone().credentials,
         omit: new Request(request, { credentials: "omit" }).credentials,
         sameOrigin: new Request(request, { credentials: "same-origin" }).credentials,
         include: new Request(request, { credentials: "include" }).credentials,
       };
     }
-    const expected = { same: true, omit: "omit", sameOrigin: "same-origin", include: "include" };
+    const expected = {
+      request: "same-origin",
+      copy: "same-origin",
+      clone: "same-origin",
+      omit: "omit",
+      sameOrigin: "same-origin",
+      include: "include",
+    };
     expect(await (await fetch(new URL("/", server.url))).json()).toEqual(expected);
     expect(await (await fetch(new URL("/route", server.url))).json()).toEqual(expected);
   });

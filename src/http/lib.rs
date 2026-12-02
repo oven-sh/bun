@@ -640,7 +640,7 @@ trait SocketTimeout {
 // The heavy `impl HTTPClient` (socket dispatch / state machine) remains
 // gated below until the missing
 // `bun_uws::NewSocketHandler` methods (`ext`/`timeout`/`raw_write`/`flush`/
-// `shutdown`/`connect_group`/…) land.
+// `shutdown`/…) land.
 
 use bun_url::URL;
 pub use bun_url::strip_ipv6_brackets;
@@ -847,7 +847,7 @@ pub(crate) fn http_thread() -> &'static mut HTTPThread {
 // TODO: this needs to be freed when Worker Threads are implemented
 // HTTP-thread-only; `RacyCell` is the alias-safe static cell.
 pub(crate) static SOCKET_ASYNC_HTTP_ABORT_TRACKER: bun_core::RacyCell<
-    Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocket>>,
+    Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocketCell>>,
 > = bun_core::RacyCell::new(None);
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1069,46 +1069,38 @@ pub enum AlpnOffer {
 /// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
 /// before a TLS socket's first handshake. It must run even when the hostname is an
 /// IP literal (with empty SNI) so ALPN is still advertised.
-///
-// `ssl` is the live SSL handle for a just-opened socket (BoringSSL never
-// returns null); `hostname` is null (no SNI for IP literals) or a
-// NUL-terminated buffer that outlives this call. The deref is null-guarded.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn configure_http_client_with_alpn(
-    ssl: &mut boringssl::c::SSL,
-    hostname: *const core::ffi::c_char,
+    ssl: &boringssl::c::SSL,
+    hostname: Option<bun_core::CStrRef<'_>>,
     offer: AlpnOffer,
 ) {
-    // SAFETY: `ssl` is a live `&mut SSL`; `hostname` is null-guarded before deref.
-    unsafe {
-        if !hostname.is_null() && *hostname != 0 {
-            boringssl::c::SSL_set_tlsext_host_name(ssl, hostname);
-        }
-        boringssl::c::SSL_clear_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
-        boringssl::c::SSL_set_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
-
-        const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
-        const ALPN_H2: &[u8] = &[2, b'h', b'2'];
-        const ALPN_H2_H1: &[u8] = &[
-            2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
-        ];
-        let alpns: &'static [u8] = match offer {
-            AlpnOffer::H1 => ALPN_H1,
-            AlpnOffer::H1OrH2 => ALPN_H2_H1,
-            AlpnOffer::H2Only => ALPN_H2,
-        };
-        let rc = boringssl::c::SSL_set_alpn_protos(ssl, alpns.as_ptr(), alpns.len());
-        debug_assert_eq!(rc, 0);
-
-        boringssl::c::SSL_enable_signed_cert_timestamps(ssl);
-        boringssl::c::SSL_enable_ocsp_stapling(ssl);
+    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
+        boringssl::c::SSL_set_tlsext_host_name(ssl, hostname);
     }
+    boringssl::c::SSL_clear_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
+    boringssl::c::SSL_set_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
+
+    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
+    const ALPN_H2_H1: &[u8] = &[
+        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let alpns: &'static [u8] = match offer {
+        AlpnOffer::H1 => ALPN_H1,
+        AlpnOffer::H1OrH2 => ALPN_H2_H1,
+        AlpnOffer::H2Only => ALPN_H2,
+    };
+    let accepted = ssl.set_alpn_protos(alpns);
+    debug_assert!(accepted);
+
+    boringssl::c::SSL_enable_signed_cert_timestamps(ssl);
+    boringssl::c::SSL_enable_ocsp_stapling(ssl);
 }
 
 // ── EntryList column accessors ──────────────────────────────────────────
 use bun_http_types::ETag::HeaderEntryColumns;
 
-impl<const SSL: bool> SocketTimeout for HttpSocket<SSL> {
+impl<const SSL: bool> SocketTimeout for HttpSocket<'_, SSL> {
     fn set_timeout(&self, seconds: c_uint) {
         // See `HTTPContext::take_request`.
         debug_assert!(!matches!(self.socket, uws::InternalSocket::Connecting(_)));
@@ -1123,7 +1115,7 @@ impl<const SSL: bool> SocketTimeout for HttpSocket<SSL> {
 /// `*mut` API imposed, now centralized here so 5 call sites drop their
 /// `unsafe` block).
 #[inline]
-fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocket> {
+fn abort_tracker() -> &'static mut ArrayHashMap<u32, uws::AnySocketCell> {
     // SAFETY: same single-thread invariant as http_thread(). Every call site
     // is a per-statement reborrow (audited in r3); no two `&mut` overlap.
     unsafe { (*SOCKET_ASYNC_HTTP_ABORT_TRACKER.get()).get_or_insert_with(ArrayHashMap::new) }
@@ -1144,7 +1136,7 @@ fn unregister_abort_tracker_for_socket(socket: uws::InternalSocket) {
     let tracker = abort_tracker();
     let mut i = 0usize;
     while i < tracker.count() {
-        if *tracker.values()[i].socket() == socket {
+        if *tracker.values()[i].get().socket() == socket {
             let _ = tracker.swap_remove_at(i);
         } else {
             i += 1;
@@ -1634,13 +1626,8 @@ impl<'a> HTTPClient<'a> {
     ) -> ControlFlow<NextStep> {
         if self.wants_server_identity_check() {
             let enforce = self.flags.reject_unauthorized;
-            // SAFETY: `ssl` is a live `&mut SSL` for the open TLS socket whose
-            // peer certificate is being verified.
-            let cert_chain = unsafe { boringssl::c::SSL_get_peer_cert_chain(ssl) };
-            if !cert_chain.is_null() {
-                // SAFETY: cert_chain is a live STACK_OF(X509) owned by the SSL session; index 0 is in bounds when non-null is returned
-                let x509 = unsafe { boringssl::c::sk_X509_value(cert_chain, 0) };
-                if !x509.is_null() {
+            if let Some(cert_chain) = boringssl::c::SSL_get_peer_cert_chain(ssl) {
+                if let Some(x509) = boringssl::c::sk_X509_value(cert_chain, 0) {
                     let hostname = get_tls_hostname(self, allow_proxy_url);
 
                     // check if we need to report the error (probably to `checkServerIdentity` was informed from JS side)
@@ -1653,17 +1640,7 @@ impl<'a> HTTPClient<'a> {
                     let is_proxy_certificate = allow_proxy_url && self.http_proxy.is_some();
                     if !is_proxy_certificate && self.signals.get(signals::Field::CertErrors) {
                         // clone the relevant data
-                        // SAFETY: x509 is a live *mut X509 borrowed from cert_chain; null out-ptr requests size-only
-                        let cert_size =
-                            unsafe { boringssl::c::i2d_X509(x509, core::ptr::null_mut()) };
-                        let mut cert = vec![0u8; usize::try_from(cert_size).expect("int cast")]
-                            .into_boxed_slice();
-                        let mut cert_ptr = cert.as_mut_ptr();
-                        // SAFETY: x509 is live; cert_ptr points at a writable buffer of cert_size bytes
-                        let result_size =
-                            unsafe { boringssl::c::i2d_X509(x509, &raw mut cert_ptr) };
-                        debug_assert!(result_size == cert_size);
-
+                        let cert = Box::<[u8]>::from(&*x509.to_der().expect("i2d_X509"));
                         self.state.certificate_info = Some(CertificateInfo {
                             cert,
                             hostname: Box::<[u8]>::from(hostname),
@@ -1707,12 +1684,9 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) {
         if self.signals.aborted.is_some() {
-            let any = if IS_SSL {
-                uws::AnySocket::SocketTls(uws::SocketTLS::from_any(socket.socket))
-            } else {
-                uws::AnySocket::SocketTcp(uws::SocketTCP::from_any(socket.socket))
-            };
-            // SAFETY: HTTP-thread only; per-statement reborrow.
+            // SAFETY: `on_open` replaces a connecting socket. The request leaves the tracker with
+            // its socket; `unregister_abort_tracker_for_socket` is the backstop.
+            let any = unsafe { uws::AnySocketCell::new(socket) };
             let _ = abort_tracker().put(self.async_http_id, any);
         }
     }
@@ -1778,44 +1752,31 @@ impl<'a> HTTPClient<'a> {
     /// Valid only before the handshake starts, so [`Self::on_connect`] is the only caller.
     fn configure_tls<const IS_SSL: bool>(&mut self, socket: HttpSocket<IS_SSL>) {
         if IS_SSL {
-            // SAFETY: socket.get_native_handle() returns a valid *mut SSL on TLS sockets
-            let ssl_ptr: *mut boringssl::c::SSL = socket
-                .get_native_handle()
-                .map(|p| p.cast())
-                .unwrap_or(core::ptr::null_mut());
-            if !ssl_ptr.is_null() {
+            if let Some(ssl) = socket.get_native_handle() {
+                // SAFETY: a TLS socket's handle is its `SSL`; it has just opened, and nothing in this block closes it.
+                let ssl = unsafe { &*ssl.cast::<boringssl::c::SSL>() };
                 let raw_hostname = get_tls_hostname(self, self.http_proxy.is_some());
 
                 // Build a NUL-terminated SNI string only when the hostname is not an
                 // IP literal (RFC 6066 forbids IP SNI). ALPN/SCT/OCSP must still be
                 // configured regardless, so the helper is called unconditionally
-                // below with `null` SNI in the IP case.
-                let mut owned: Vec<u8>; // drops on scope exit
-                let host_z: *const core::ffi::c_char =
-                    if !bun_core::ip_address::is_ip_host(raw_hostname) {
-                        // SAFETY: TEMP_HOSTNAME only accessed from HTTP thread
-                        let temp = scratch::temp_hostname();
-                        if raw_hostname.len() < temp.len() {
-                            temp[..raw_hostname.len()].copy_from_slice(raw_hostname);
-                            temp[raw_hostname.len()] = 0;
-                            temp.as_ptr().cast::<core::ffi::c_char>()
-                        } else {
-                            owned = Vec::with_capacity(raw_hostname.len() + 1);
-                            owned.extend_from_slice(raw_hostname);
-                            owned.push(0);
-                            owned.as_ptr().cast::<core::ffi::c_char>()
-                        }
+                // below with no SNI in the IP case.
+                let owned: bun_core::ZBox;
+                let host_z = if !bun_core::ip_address::is_ip_host(raw_hostname) {
+                    // SAFETY: TEMP_HOSTNAME only accessed from HTTP thread
+                    let temp = scratch::temp_hostname();
+                    if raw_hostname.len() < temp.len() {
+                        temp[..raw_hostname.len()].copy_from_slice(raw_hostname);
+                        Some(bun_core::ZStr::nul_terminate(temp, raw_hostname.len()).into())
                     } else {
-                        core::ptr::null()
-                    };
+                        owned = bun_core::ZBox::from_bytes(raw_hostname);
+                        Some(owned.as_zstr().into())
+                    }
+                } else {
+                    None
+                };
 
-                // SAFETY: `ssl_ptr` was null-checked above and is the live SSL
-                // handle for this just-opened socket.
-                configure_http_client_with_alpn(
-                    unsafe { &mut *ssl_ptr },
-                    host_z,
-                    self.alpn_offer(),
-                );
+                configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
 
                 if self.flags.reject_unauthorized {
                     socket.set_inline_reject();
@@ -1827,7 +1788,7 @@ impl<'a> HTTPClient<'a> {
                     .filter(|_| crate::session_cache::eligible(self))
                 {
                     let want_tunnel = self.http_proxy.is_some() && self.url.is_https();
-                    // SAFETY: `ssl_ptr` is live and pre-handshake (uSockets starts
+                    // SAFETY: `ssl` is pre-handshake (uSockets starts
                     // the handshake when the open callback returns); `get_ssl_ctx`
                     // returns the static `https_context` or the heap context this
                     // client holds a strong ref on, both of which outlive
@@ -1835,7 +1796,7 @@ impl<'a> HTTPClient<'a> {
                     unsafe {
                         crate::session_cache::install(
                             raw_socket,
-                            ssl_ptr,
+                            ssl,
                             self.get_ssl_ctx::<true>(),
                             self.connected_url.hostname,
                             self.connected_url.get_port_auto(),
@@ -1992,26 +1953,17 @@ impl<'a> HTTPClient<'a> {
         }
 
         if IS_SSL {
-            let ssl_ptr: *mut boringssl::c::SSL = socket
-                .get_native_handle()
-                .map(|p| p.cast())
-                .unwrap_or(core::ptr::null_mut());
-            let mut proto: *const u8 = core::ptr::null();
-            let mut proto_len: c_uint = 0;
-            // SAFETY: ssl_ptr is a live *mut SSL for this socket; out-params are
-            // valid stack locals. `proto[0..proto_len]` is the slice ALPN wrote
-            // (borrowed from the SSL session, valid while ssl_ptr is).
-            let alpn = unsafe {
-                boringssl::c::SSL_get0_alpn_selected(ssl_ptr, &raw mut proto, &raw mut proto_len);
-                bun_core::ffi::slice(proto, proto_len as usize)
-            };
-            if alpn == b"h2" {
+            // SAFETY: the socket is open, and `ssl` is used for this one comparison.
+            let ssl = unsafe { socket.ssl_mut() };
+            if ssl.is_some_and(|ssl| ssl.alpn_selected() == b"h2") {
                 bun_core::scoped_log!(fetch, "ALPN negotiated h2 {}", BStr::new(self.url.href));
                 // This arm needs HttpSocket<true>, but the const-generic isn't
                 // unified here, so rebuild from the InternalSocket.
                 let tls_socket = uws::SocketTLS::from_any(socket.socket);
                 let ctx = self.get_ssl_ctx::<true>();
-                let session = h2::ClientSession::create(ctx, tls_socket, self);
+                // SAFETY: only the registry or the pool stores the session, and lets go of it when the socket closes.
+                let cell = unsafe { uws::SocketCell::new(tls_socket) };
+                let session = h2::ClientSession::create(ctx, cell, self);
                 GenHttpContext::<true>::tag_as_h2(tls_socket, session.as_ptr());
                 self.resolve_pending_h2(PendingH2Resolution::H2(&session));
                 Self::ssl_ctx_mut(ctx).register_h2(session);
@@ -2133,16 +2085,13 @@ impl<'a> HTTPClient<'a> {
         }
         // Windows: only a WSA code names a cause. Below that range is the CRT's
         // `ECONNREFUSED` uSockets stores when every address of a name failed,
-        // a different number in `SystemErrno`; and WSAENOTCONN is its recv()
-        // probe finding the socket unconnected after SO_ERROR was consumed.
+        // a different number in `SystemErrno`.
         const WSA_FIRST: i32 = 10000;
-        const WSAENOTCONN: i32 = 10057;
-        self.state.connect_errno =
-            if cfg!(windows) && (connect_errno < WSA_FIRST || connect_errno == WSAENOTCONN) {
-                0
-            } else {
-                connect_errno
-            };
+        self.state.connect_errno = if cfg!(windows) && connect_errno < WSA_FIRST {
+            0
+        } else {
+            connect_errno
+        };
         self.fail(crate::Error::ConnectionRefused)
     }
 

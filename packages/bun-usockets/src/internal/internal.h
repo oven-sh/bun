@@ -59,8 +59,8 @@ void us_internal_loop_update_pending_ready_polls(struct us_loop_t *loop,
 #include "internal/eventing/epoll_kqueue.h"
 #endif
 
-#ifdef LIBUS_USE_LIBUV
-#include "internal/eventing/libuv.h"
+#ifdef LIBUS_USE_IOCP
+#include "internal/eventing/iocp.h"
 #endif
 
 #ifndef LIKELY
@@ -115,7 +115,7 @@ struct us_allocated_t {
 #define IS_EINTR(rc) (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR)
 #define LIBUS_ERR WSAGetLastError()
 #define LIBUS_ECONNRESET WSAECONNRESET
-/* What libuv translates to UV_ECANCELED (uv_translate_sys_error). */
+/* The Winsock code that the runtime maps to ECANCELED. */
 #define LIBUS_ECANCELED WSAEINTR
 #else
 #include <errno.h>
@@ -194,6 +194,11 @@ extern void Bun__addrinfo_set(struct addrinfo_request* ptr, struct us_connecting
 extern int Bun__addrinfo_cancel(struct addrinfo_request* ptr, struct us_connecting_socket_t* socket);
 extern void Bun__addrinfo_freeRequest(struct addrinfo_request* addrinfo_req, int error);
 extern struct addrinfo_result Bun__addrinfo_getRequestResult(struct addrinfo_request* addrinfo_req);
+/* BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS; 0 = dial the first four addresses at once. */
+extern int Bun__addrinfo_attemptDelayMs(void);
+/* The address that last connected through this cache entry: get returns 0 when none is recorded. */
+extern int Bun__addrinfo_getLastAddress(struct addrinfo_request* addrinfo_req, struct sockaddr_storage* out);
+extern void Bun__addrinfo_setLastAddress(struct addrinfo_request* addrinfo_req, const struct sockaddr_storage* addr);
 
 
 /* Loop related */
@@ -206,13 +211,15 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 void us_internal_timer_sweep(us_loop_r loop);
 void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
-#ifndef LIBUS_USE_LIBUV
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
  * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
 long long us_internal_sweep_timeout_ns(struct us_loop_t *loop);
 void us_internal_sweep_if_due(struct us_loop_t *loop);
-#endif
+/* Wake the loop no later than `ns` to start a staggered connect attempt. */
+void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns);
+/* Start every staggered attempt that is due and re-arm for the next one. */
+void us_internal_connect_sweep(struct us_loop_t *loop);
 void us_internal_free_closed_sockets(us_loop_r loop);
 /* Defers closing `s` with `code` to us_internal_loop_post. */
 void us_internal_loop_close_unresumable_socket(struct us_loop_t *loop, struct us_socket_t *s, int code);
@@ -261,10 +268,16 @@ void us_internal_async_wakeup(struct us_internal_async *a);
 size_t us_internal_accept_poll_event(struct us_poll_t *p);
 int us_internal_poll_type(struct us_poll_t *p);
 void us_internal_poll_set_type(struct us_poll_t *p, int poll_type);
-/* Closes a stopped poll's descriptor. On epoll/kqueue this is bsd_close_socket.
- * On libuv the descriptor must outlive the handle's uv_close, which can be
- * deferred (see us_poll_stop in eventing/libuv.c). */
-void us_internal_poll_close_fd(struct us_poll_t *p);
+#ifdef _WIN32
+void us_internal_poll_set_shared(struct us_poll_t *p);
+#endif
+struct timespec;
+int us_internal_loop_has_polls(us_loop_r loop);
+/* Nonzero if us_internal_loop_wait is known not to block. */
+int us_internal_loop_prepare_wait(us_loop_r loop);
+/* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
+void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
+void us_internal_loop_dispatch(us_loop_r loop);
 
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
@@ -486,6 +499,18 @@ struct us_connecting_socket_t {
     uint16_t port;
     int error;
     struct addrinfo *addrinfo_head;
+    /* Staggered dial (RFC 8305 §5), only when attempt_delay_ms != 0: `lead` is
+     * dialed first, then the families alternate and addrinfo_head stays at the
+     * head. next_attempt_ns is when the next address may start (0 = not armed). */
+    struct addrinfo *lead;
+    struct addrinfo *next_address;
+    struct addrinfo *next_of_other_family;
+    long long next_attempt_ns;
+    /* The loop's iteration_nr when a sweep found next_attempt_ns elapsed, or 0. */
+    size_t due_iteration;
+    int attempt_delay_ms;
+    /* Attempts opened and not yet failed. */
+    unsigned char pending_attempts;
     // this is used to track pending connecting sockets in the context
     struct us_connecting_socket_t* next_pending;
     struct us_connecting_socket_t* prev_pending;
@@ -531,9 +556,6 @@ struct us_internal_callback_t {
   int cb_expects_the_loop;
   int leave_poll_ready;
   void (*cb)(struct us_internal_callback_t *cb);
-#ifdef LIBUS_USE_LIBUV
-  unsigned has_added_timer_to_event_loop;
-#endif
 };
 
 #endif

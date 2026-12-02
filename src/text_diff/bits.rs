@@ -72,15 +72,18 @@ pub(crate) struct Bits {
 /// One row. Takes the top bit out of `carries_in` and shifts the carry into `carries_out`. Returns the sums.
 #[inline(always)]
 fn step(v: &mut Row, mask: &Row, carries_in: &mut u64, carries_out: &mut u64) -> Row {
+    let hit: Row = core::array::from_fn(|w| v[w] & mask[w]);
     let mut sum = ZEROS;
-    let mut carry = *carries_in >> 63 != 0;
-    *carries_in <<= 1;
-    for w in 0..WORDS {
-        (sum[w], carry) = (v[w] & mask[w]).carrying_add(v[w], carry);
+    // Added to itself as the low half of a wider sum, `carries_in` is shifted and its top bit is carried over.
+    let wide = |high: u64| u128::from(high) << 64 | u128::from(*carries_in);
+    let (first, mut carry) = wide(hit[0]).overflowing_add(wide(v[0]));
+    (*carries_in, sum[0]) = (first as u64, (first >> 64) as u64);
+    for w in 1..WORDS {
+        (sum[w], carry) = hit[w].carrying_add(v[w], carry);
     }
-    *carries_out = *carries_out << 1 | u64::from(carry);
+    *carries_out = carries_out.carrying_add(*carries_out, carry).0;
     for w in 0..WORDS {
-        v[w] = (v[w] & !mask[w]) | sum[w];
+        v[w] = (v[w] ^ hit[w]) | sum[w];
     }
     sum
 }
@@ -584,6 +587,33 @@ impl Bits {
                 x += 1;
                 y += 1;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_carries_from_the_strip_before_to_the_next() {
+        const WORDS_TO_TRY: [u64; 5] = [0, 1, 1 << 63, u64::MAX, 0x9E37_79B9_7F4A_7C15];
+        let row = |i: usize| -> Row {
+            core::array::from_fn(|w| WORDS_TO_TRY[i / 5usize.pow(w as u32 % 3) % 5])
+        };
+        for (i, j, carries) in (0..125 * 125 * 5).map(|n| (n % 125, n / 125 % 125, n / 15625)) {
+            let (before, mask, carries) = (row(i), row(j), WORDS_TO_TRY[carries]);
+            let (mut v, mut carries_in, mut carries_out) = (before, carries, carries);
+            let sum = step(&mut v, &mask, &mut carries_in, &mut carries_out);
+            let mut carry = u128::from(carries >> 63);
+            for w in 0..WORDS {
+                let wide = u128::from(before[w] & mask[w]) + u128::from(before[w]) + carry;
+                assert_eq!(sum[w], wide as u64);
+                assert_eq!(v[w], before[w] & !mask[w] | sum[w]);
+                carry = wide >> 64;
+            }
+            assert_eq!(carries_in, carries << 1);
+            assert_eq!(carries_out, carries << 1 | carry as u64);
         }
     }
 }

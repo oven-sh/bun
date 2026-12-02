@@ -21,7 +21,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject};
 use bun_ptr::{BackRef, JsCell, RefPtr};
 use bun_uws::{self as uws, NewSocketHandler, us_bun_verify_error_t};
-use bun_uws_sys::us_socket_t;
+use bun_uws_sys::{SocketCell, SocketKind, SocketOwner, UnownedSocket, us_socket_t};
 use bun_websocket::frame::{
     AUTO_PONG_BACKPRESSURE_LIMIT, MAX_CONTROL_PAYLOAD, Opcode, WebsocketHeader, is_valid_close_code,
 };
@@ -48,7 +48,7 @@ bun_core::declare_scope!(alloc, hidden);
 // WebSocket<const SSL: bool>
 // ──────────────────────────────────────────────────────────────────────────
 
-pub type Socket<const SSL: bool> = NewSocketHandler<SSL>;
+pub type Socket<'a, const SSL: bool> = NewSocketHandler<'a, SSL>;
 
 const STACK_FRAME_SIZE: usize = 1024;
 /// Minimum message size to compress (RFC 7692 recommendation)
@@ -144,10 +144,7 @@ enum Outcome {
 pub struct WebSocket<const SSL: bool> {
     pub(crate) ref_count: Cell<u32>,
 
-    pub(crate) tcp: Cell<Socket<SSL>>,
-    /// The I/O layer's ref (the adopted socket's userdata, or the tunnel
-    /// connection in proxy mode); released in `handle_close` / `clear_data`.
-    io_ref: Cell<Option<RefPtr<Self>>>,
+    pub(crate) tcp: SocketCell<SSL>,
     /// C++ `WebSocket::m_connectedWebSocket` and the ref held on its behalf;
     /// released together when C++ lets go.
     pub(crate) outgoing_websocket: JsCell<Option<(BackRef<CppWebSocket>, RefPtr<Self>)>>,
@@ -241,11 +238,6 @@ impl<const SSL: bool> WebSocket<SSL> {
         self.outgoing_websocket.set(None);
     }
 
-    /// Release the I/O layer's ref.
-    fn release_io_ref(&self) {
-        self.io_ref.set(None);
-    }
-
     fn max_payload_length(&self) -> usize {
         match self.options.max_payload_length {
             0 => usize::MAX,
@@ -265,17 +257,8 @@ impl<const SSL: bool> WebSocket<SSL> {
         self.message_is_compressed.set(false);
         self.deflate.replace(None);
         drop(self.secure.take());
-        if let Transport::Tunnel(tunnel) = self.transport.replace(Transport::Socket) {
-            drop(tunnel);
-            // Release the I/O-layer ref taken in init_with_tunnel() — the
-            // tunnel was this struct's socket-equivalent owner. In the
-            // non-tunnel path this same ref is released by handle_close()
-            // when the adopted uSockets socket fires its close event, but
-            // tunnel mode never adopts a socket so that callback never runs.
-            // Callers that touch `self` after clear_data() must hold a
-            // ref (see cancel/finalize).
-            self.release_io_ref();
-        }
+        // A tunnel gives up its ref on `self`: callers that go on hold one of their own.
+        self.transport.set(Transport::Socket);
     }
 
     /// Implements `terminate()`. In `ws_mode` this only closes the socket, so `handle_close` /
@@ -380,7 +363,7 @@ impl<const SSL: bool> WebSocket<SSL> {
 
     /// The upgrade client handles the first handshake. This gets the end of a renegotiation, and a
     /// read that failed (`success` is 0).
-    pub fn handle_handshake(
+    fn handle_handshake(
         self: RefPtr<Self>,
         socket: Socket<SSL>,
         success: i32,
@@ -398,7 +381,8 @@ impl<const SSL: bool> WebSocket<SSL> {
         }
         if !ws.accepts_tls_peer(
             TlsHandshake::Renegotiation,
-            socket.ssl_mut(),
+            // SAFETY: the socket that reports its handshake is open. No JS runs for a renegotiation.
+            unsafe { socket.ssl_mut() },
             success == 1 && ssl_error.error_no == 0,
             &self.verified_hostname,
         ) {
@@ -428,21 +412,11 @@ impl<const SSL: bool> WebSocket<SSL> {
         }
     }
 
-    fn detach_tcp(&self) {
-        let mut tcp = self.tcp.get();
-        tcp.detach();
-        self.tcp.set(tcp);
-    }
-
-    pub fn handle_close(self: RefPtr<Self>, code: i32) {
+    fn handle_close(self: RefPtr<Self>, socket: Socket<SSL>, code: i32) {
         log!("onClose");
-        self.report_close_error(self.tcp.get(), code);
-        self.detach_tcp();
+        self.report_close_error(socket, code);
         self.parse_initial_data();
         self.finish(Outcome::Closed);
-
-        // For the socket.
-        self.release_io_ref();
     }
 
     fn clear_receive_buffers(&self, free: bool) {
@@ -516,11 +490,15 @@ impl<const SSL: bool> WebSocket<SSL> {
                 out.did_receive_bytes(data, kind as u8);
             }
             Opcode::Text => {
-                // this function encodes to UTF-16 if > 127
-                // so we don't need to worry about latin1 non-ascii code points
                 // we avoid trim since we wanna keep the utf8 validation intact
-                let utf16_bytes = match strings::to_utf16_alloc(data, true, false) {
-                    Ok(v) => v,
+                let text = match strings::decode_utf8_alloc(data, true) {
+                    Ok(strings::DecodedUtf8::Ascii) => BunString::clone_latin1(data),
+                    Ok(strings::DecodedUtf8::Latin1(latin1)) => {
+                        BunString::create_external_globally_allocated_latin1(latin1)
+                    }
+                    Ok(strings::DecodedUtf8::Utf16(utf16)) => {
+                        BunString::create_external_globally_allocated_utf16(utf16)
+                    }
                     Err(strings::ToUTF16Error::InvalidByteSequence) => {
                         self.fail(ErrorCode::InvalidUtf8);
                         return;
@@ -529,10 +507,6 @@ impl<const SSL: bool> WebSocket<SSL> {
                         self.fail(ErrorCode::FailedToAllocateMemory);
                         return;
                     }
-                };
-                let text = match utf16_bytes {
-                    Some(utf16) => BunString::create_external_globally_allocated_utf16(utf16),
-                    None => BunString::clone_latin1(data),
                 };
                 jsc::mark_binding!();
                 out.did_receive_text(text);
@@ -638,10 +612,7 @@ impl<const SSL: bool> WebSocket<SSL> {
         self.message_is_compressed.set(false);
     }
 
-    // There is no `socket` parameter: the dispatch thunk wraps the same
-    // `us_socket_t*` that `adopt_group` stored into `self.tcp`, so the parse
-    // loop reads `self.tcp` directly.
-    pub fn handle_data(self: RefPtr<Self>, data: &[u8]) {
+    pub(crate) fn handle_data(self: RefPtr<Self>, data: &[u8]) {
         self.parse_initial_data();
         self.handle_data_loop(data);
     }
@@ -1347,13 +1318,13 @@ impl<const SSL: bool> WebSocket<SSL> {
         socket.socket == self.tcp.get().socket
     }
 
-    pub fn handle_writable(self: RefPtr<Self>, socket: Socket<SSL>) {
+    fn handle_writable(self: RefPtr<Self>, socket: Socket<SSL>) {
         debug_assert!(self.is_same_socket(&socket));
         self.flush_send_queue();
     }
 
     /// Only `arm_close_timeout` sets a timeout.
-    pub fn handle_timeout(self: RefPtr<Self>, _socket: Socket<SSL>) {
+    fn handle_timeout(self: RefPtr<Self>) {
         self.finish(Outcome::Closed);
     }
 
@@ -1392,7 +1363,7 @@ impl<const SSL: bool> WebSocket<SSL> {
     }
 
     /// In tunnel mode this is the socket to the proxy. `None` on the stream transport.
-    pub(crate) fn us_socket(&self) -> Option<*mut bun_uws_sys::us_socket_t> {
+    pub(crate) fn us_socket(&self) -> Option<&us_socket_t> {
         match self.tunnel() {
             Some(tunnel) => tunnel.us_socket(),
             None => self.tcp.get().socket.get(),
@@ -1533,9 +1504,7 @@ impl<const SSL: bool> WebSocket<SSL> {
         self.send_close(&payload[..payload_len]);
     }
 
-    /// Allocate a client with `ref_count == 1` (the I/O-layer ref, released by
-    /// `handle_close` for adopted sockets and by `clear_data` in tunnel mode)
-    /// and an optional permessage-deflate context.
+    /// Allocate a client with an optional permessage-deflate context.
     fn new_raw(
         global_this: &JSGlobalObject,
         deflate_params: Option<&websocket_deflate::Params>,
@@ -1546,8 +1515,7 @@ impl<const SSL: bool> WebSocket<SSL> {
     ) -> RefPtr<Self> {
         let ws = RefPtr::new(WebSocket::<SSL> {
             ref_count: Cell::new(1),
-            tcp: Cell::new(Socket::<SSL>::detached()),
-            io_ref: Cell::new(None),
+            tcp: SocketCell::default(),
             outgoing_websocket: JsCell::new(None),
             receive_state: Cell::new(ReceiveState::NeedHeader),
             receiving_type: Cell::new(Opcode::ResB),
@@ -1587,7 +1555,7 @@ impl<const SSL: bool> WebSocket<SSL> {
         ws
     }
 
-    /// Shared tail of `init`/`init_with_tunnel`: record the I/O-layer ref,
+    /// Shared tail of `init`/`init_with_tunnel`:
     /// reserve the I/O buffers, take the keep-alive ref, keep any
     /// handshake-buffered bytes, and take the C++-side ref. Returns the
     /// pointer handed back to C++.
@@ -1600,7 +1568,6 @@ impl<const SSL: bool> WebSocket<SSL> {
         // C++ holds the returned pointer as `m_connectedWebSocket`.
         self.outgoing_websocket
             .set(Some((BackRef::new(outgoing), self.clone())));
-        self.io_ref.set(Some(self.clone()));
         bun_core::handle_oom(self.send_buffer.borrow_mut().ensure_total_capacity(2048));
         bun_core::handle_oom(self.receive_buffer.borrow_mut().ensure_total_capacity(2048));
         self.poll_ref.r#ref(Self::vm_loop_ctx(global_this));
@@ -1613,7 +1580,7 @@ impl<const SSL: bool> WebSocket<SSL> {
 
     pub(crate) fn init(
         outgoing: &CppWebSocket,
-        input_socket: *mut us_socket_t,
+        input_socket: UnownedSocket<'_>,
         global_this: &JSGlobalObject,
         buffered_data: Option<Box<InitialData>>,
         deflate_params: Option<&websocket_deflate::Params>,
@@ -1630,27 +1597,13 @@ impl<const SSL: bool> WebSocket<SSL> {
             options,
         );
 
-        // `adopt_group` takes a closure to write the new socket.
         let loop_ = global_this.bun_vm().uws_loop();
-        // SAFETY: `input_socket` is the live upgraded socket, still in its
-        // context's upgrade group.
-        let group = unsafe {
-            bun_jsc::rare_data::SocketGroups::of((*input_socket).group())
-                .ws_client_group::<SSL>(loop_)
-        };
-        if !Socket::<SSL>::adopt_group(
-            input_socket,
-            group,
-            if SSL {
-                uws::DispatchKind::WsClientTls
-            } else {
-                uws::DispatchKind::WsClient
-            },
-            ws.as_ptr(),
-            |_, sock| ws.tcp.set(sock),
-        ) {
-            // The upgrade client still owns the socket but forgets it when this returns, so close it here.
-            CloseMode::Fin.close(Socket::<SSL>::from(input_socket));
+        let socket = input_socket.socket();
+        // SAFETY: the upgraded socket is still in its context's upgrade group.
+        let groups = unsafe { bun_jsc::rare_data::SocketGroups::of(socket) };
+        if !(groups.ws_client_group::<SSL>(loop_)).adopt(input_socket, ws.clone()) {
+            // The upgrade client has let go of the socket, so close it here.
+            CloseMode::Fin.close(Socket::<SSL>::from(socket));
             outgoing.did_fail(ErrorCode::Ended, 0, BunString::EMPTY, BunString::EMPTY);
             return core::ptr::null_mut();
         }
@@ -1669,7 +1622,6 @@ impl<const SSL: bool> WebSocket<SSL> {
         deflate_params: Option<&websocket_deflate::Params>,
         options: &ConnectedOptions,
     ) -> *mut Self {
-        // The I/O ref that `finish_init` takes is released in clear_data(), with the tunnel.
         let ws = Self::new_raw(
             global_this,
             deflate_params,
@@ -1772,6 +1724,38 @@ impl<const SSL: bool> WebSocket<SSL> {
     }
 }
 
+// SAFETY: the kinds of a connected client, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> SocketOwner<SSL> for WebSocket<SSL> {
+    const KIND: SocketKind = if SSL {
+        SocketKind::WsClientTls
+    } else {
+        SocketKind::WsClient
+    };
+    // No `on_end` override — the socket doesn't allow half-open, so uSockets closes it right after.
+    const HAS_ON_END: bool = false;
+
+    type Handle = Socket<'static, SSL>;
+    fn socket(&self) -> &SocketCell<SSL> {
+        &self.tcp
+    }
+
+    fn on_data(self: RefPtr<Self>, _s: Socket<SSL>, data: &[u8]) {
+        self.handle_data(data);
+    }
+    fn on_writable(self: RefPtr<Self>, s: Socket<SSL>) {
+        self.handle_writable(s);
+    }
+    fn on_close(self: RefPtr<Self>, s: Socket<SSL>, code: i32) {
+        self.handle_close(s, code);
+    }
+    fn on_timeout(self: RefPtr<Self>) {
+        self.handle_timeout();
+    }
+    fn on_handshake(self: RefPtr<Self>, s: Socket<SSL>, ok: i32, err: us_bun_verify_error_t) {
+        self.handle_handshake(s, ok, err);
+    }
+}
+
 impl<const SSL: bool> Drop for WebSocket<SSL> {
     fn drop(&mut self) {
         self.clear_data();
@@ -1781,7 +1765,7 @@ impl<const SSL: bool> Drop for WebSocket<SSL> {
 
 // HOST_EXPORT(Bun__WebSocket__addressOfSocket, c)
 pub fn bun__websocket__address_of_socket(
-    socket: *mut bun_uws_sys::us_socket_t,
+    socket: &bun_uws_sys::us_socket_t,
     is_local: bool,
     address: &mut bun_core::String,
     port: &mut u16,
@@ -1858,7 +1842,7 @@ pub fn bun__websocketclient__remote_address(
 pub fn bun__websocketclient__us_socket(
     this: &crate::websocket_client::WebSocketClient,
 ) -> *mut bun_uws_sys::us_socket_t {
-    this.us_socket().unwrap_or(core::ptr::null_mut())
+    (this.us_socket()).map_or(core::ptr::null_mut(), us_socket_t::as_mut_ptr)
 }
 // HOST_EXPORT(Bun__WebSocketClient__close, c)
 pub fn bun__websocketclient__close(
@@ -1875,7 +1859,7 @@ pub fn bun__websocketclient__finalize(this: RefPtr<crate::websocket_client::WebS
 // HOST_EXPORT(Bun__WebSocketClient__init, c)
 pub fn bun__websocketclient__init(
     outgoing: &crate::websocket_client::cpp_websocket::CppWebSocket,
-    input_socket: *mut bun_uws_sys::us_socket_t,
+    input_socket: bun_uws_sys::UnownedSocket<'_>,
     global_this: &JSGlobalObject,
     buffered_data: Option<Box<crate::websocket_client::InitialData>>,
     deflate_params: Option<&crate::websocket_client::websocket_deflate::Params>,
@@ -2001,7 +1985,7 @@ pub fn bun__websocketclienttls__remote_address(
 pub fn bun__websocketclienttls__us_socket(
     this: &crate::websocket_client::WebSocketClientTLS,
 ) -> *mut bun_uws_sys::us_socket_t {
-    this.us_socket().unwrap_or(core::ptr::null_mut())
+    (this.us_socket()).map_or(core::ptr::null_mut(), us_socket_t::as_mut_ptr)
 }
 // HOST_EXPORT(Bun__WebSocketClientTLS__close, c)
 pub fn bun__websocketclienttls__close(
@@ -2020,7 +2004,7 @@ pub fn bun__websocketclienttls__finalize(
 // HOST_EXPORT(Bun__WebSocketClientTLS__init, c)
 pub fn bun__websocketclienttls__init(
     outgoing: &crate::websocket_client::cpp_websocket::CppWebSocket,
-    input_socket: *mut bun_uws_sys::us_socket_t,
+    input_socket: bun_uws_sys::UnownedSocket<'_>,
     global_this: &JSGlobalObject,
     buffered_data: Option<Box<crate::websocket_client::InitialData>>,
     deflate_params: Option<&crate::websocket_client::websocket_deflate::Params>,

@@ -383,27 +383,42 @@ test("an interpreted function has a frame of its own", async () => {
     "main.ts": `
       const key = (name: string) => (process.argv.length > 50 ? "" : name);
       const text = Buffer.from(Buffer.alloc(200_000, "a").toString("latin1") + "b", "latin1").toString("latin1");
-      const { finds, sets, gets, evaluates } = (globalThis as any)[key("Function")]("text", "map", \`let next = 0; return {
-        finds() { let sum = 0; for (let i = 0; i < 20; i++) sum += text.indexOf("b"); return sum; },
-        sets() { for (let i = 0; i < 1000; i++) map.set((next = (next + 7919) & 0x3ffff) + 0.5, i); return 1; },
-        gets() { for (let i = 0; i < 1000; i++) map.get((next = (next + 7919) & 0x3ffff) + 0.5); return 1; },
-        evaluates() { return eval("let sum = 0; for (let i = 0; i < 10000; i++) sum += i & 3; sum"); },
-      }\`)(text, new Map());
-      function callsFinds(): number { return finds() + 1; }
-      function callsSets(): number { return sets() + 1; }
-      function callsGets(): number { return gets() + 1; }
-      function callsEvaluates(): number { return evaluates() + 1; }
+      const steps = (globalThis as any)[key("Function")]("text", "map", "compiled", "nothing", \`
+        let next = 0;
+        function interpreted() { return nothing | 0; }
+        return {
+          finds() { let sum = 0; for (let i = 0; i < 20; i++) sum += text.indexOf("b"); return sum; },
+          sets() { for (let i = 0; i < 1000; i++) map.set((next = (next + 7919) & 0x3ffff) + 0.5, i); return 1; },
+          gets() { for (let i = 0; i < 1000; i++) map.get((next = (next + 7919) & 0x3ffff) + 0.5); return 1; },
+          evaluates() { return eval("let sum = 0; for (let i = 0; i < 10000; i++) sum += i & 3; sum"); },
+          afterNative(end) { do for (let i = 0; i < 1000; i++) map.get(-1) | 0; while (Date.now() < end); return 1; },
+          afterInterpreted(end) { do for (let i = 0; i < 1000; i++) interpreted(), nothing | 0; while (Date.now() < end); return 1; },
+          afterCompiled(end) { do for (let i = 0; i < 1000; i++) compiled(i), nothing | 0; while (Date.now() < end); return 1; },
+        }\`)(text, new Map(), (x: number) => x + 1);
+      function callsFinds(): number { return steps.finds() + 1; }
+      function callsSets(): number { return steps.sets() + 1; }
+      function callsGets(): number { return steps.gets() + 1; }
+      function callsEvaluates(): number { return steps.evaluates() + 1; }
+      function callsAfterNative(end: number): number { return steps.afterNative(end) + 1; }
+      function callsAfterInterpreted(end: number): number { return steps.afterInterpreted(end) + 1; }
+      function callsAfterCompiled(end: number): number { return steps.afterCompiled(end) + 1; }
       let total = 0;
       for (const step of [callsFinds, callsSets, callsGets, callsEvaluates])
         for (const end = Date.now() + 200; Date.now() < end; ) for (let i = 0; i < 8; i++) total += step();
+      const stepsWithClock = [callsAfterNative, callsAfterInterpreted, callsAfterCompiled];
+      // The first call of each generates bytecode.
+      for (const step of stepsWithClock) step(0);
+      setImmediate(function outermost() { for (const step of stepsWithClock) step(Date.now() + 120); });
       console.log(total > 0);`,
   });
   const cwd = String(dir);
   await buildProgramThatProfilesItself(cwd);
 
   await checkSamples(cwd, bunEnv, allHits => {
+    const calls = Object.entries(allHits);
     // The share of the loop around a short call depends on the build.
-    const { "callsSets > sets": _sets, "callsGets > gets": _gets, ...hits } = allHits;
+    const isLeftOut = (call: string) => /after|> sets$|> gets$/.test(call);
+    const hits = Object.fromEntries(calls.filter(([call]) => !isLeftOut(call)));
     areMostlyIn(["finds > indexOf"], ["sets > set"], ["gets > get"], ["eval > "])(hits);
     expect(Object.keys(allHits)).toEqual(
       expect.arrayContaining([
@@ -414,6 +429,12 @@ test("an interpreted function has a frame of its own", async () => {
         "evaluates > eval",
       ]),
     );
+
+    // What it does between two calls goes neither to its caller nor, for want of a stack, to the outermost function.
+    const between = ["Native", "Interpreted", "Compiled"].map(kind => allHits[`callsAfter${kind} > after${kind}`]);
+    const inCallers = calls.reduce((sum, [call, count]) => sum + (call.includes("outermost") ? count : 0), 0);
+    const inSteps = between.reduce((sum, count) => sum + count);
+    expect(allHits).toSatisfy(() => between.every(count => count > inSteps / 10) && inCallers < inSteps / 40);
   });
 });
 

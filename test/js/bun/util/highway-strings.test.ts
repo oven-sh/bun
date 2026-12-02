@@ -370,9 +370,9 @@ describe("kernels for paths", () => {
       (at + 1 === p.length ||
         p[at + 1] === separator ||
         (p[at + 1] === DOT && (at + 2 === p.length || p[at + 2] === separator))));
-  function refIndexOfUntidy(p: Uint8Array, separator: number, ...stops: number[]) {
+  function refIndexOfUntidy(p: Uint8Array, separator: number, stop?: number, otherStop?: number) {
     for (let i = 0; i < p.length; i++) {
-      if (stops.includes(p[i])) return i;
+      if (p[i] === stop || p[i] === otherStop) return i;
       if (p[i] === separator && i + 1 < p.length && isUntidyPartAt(p, i + 1, separator)) return i;
     }
     return p.length;
@@ -389,8 +389,14 @@ describe("kernels for paths", () => {
     ["lastIndexOfSlashOrBackslash", enc("/\\")],
     ["lastIndexOfSlashOrBackslashOrDot", enc("/\\.")],
   ] as const;
-  const withBackslashes = (p: Uint8Array) =>
-    p.map(byte => (byte === SLASH ? BACKSLASH : byte === BACKSLASH ? SLASH : byte));
+  function withBackslashes(p: Uint8Array) {
+    const other = exact(p);
+    for (let i = 0; i < p.length; i++) {
+      if (p[i] === SLASH) other[i] = BACKSLASH;
+      else if (p[i] === BACKSLASH) other[i] = SLASH;
+    }
+    return other;
+  }
   /** The kernels for backslashes get `p` with the two separators swapped. */
   function checkUntidy(p: Uint8Array, at: () => string) {
     const other = withBackslashes(p);
@@ -466,12 +472,13 @@ describe("kernels for paths", () => {
     }
   });
 
-  it("a colon, the other separator or a byte outside ASCII at every position of a path of every length up to 100, in front of and behind an untidy part", () => {
-    for (let len = 1; len <= 100; len++) {
-      const tidy = new Uint8Array(len);
-      for (let i = 0; i < len; i++) tidy[i] = i % 7 === 0 ? SLASH : 0x61 + (i % 5);
-      tidy[len - 1] = 0x61;
-      for (const byte of [COLON, BACKSLASH, SLASH | 0x80, BACKSLASH | 0x80]) {
+  it.each([COLON, BACKSLASH, SLASH | 0x80, BACKSLASH | 0x80])(
+    "the byte %d at every position of a path of every length up to 100, in front of and behind an untidy part",
+    byte => {
+      for (let len = 1; len <= 100; len++) {
+        const tidy = new Uint8Array(len);
+        for (let i = 0; i < len; i++) tidy[i] = i % 7 === 0 ? SLASH : 0x61 + (i % 5);
+        tidy[len - 1] = 0x61;
         for (let pos = 0; pos < len; pos++) {
           const p = tidy.slice();
           p[pos] = byte;
@@ -484,8 +491,8 @@ describe("kernels for paths", () => {
           }
         }
       }
-    }
-  });
+    },
+  );
 
   it("commonPrefixLength: the first difference at every position, and none", () => {
     for (let len = 0; len <= 70; len++) {

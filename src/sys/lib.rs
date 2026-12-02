@@ -3769,7 +3769,7 @@ mod windows_impl {
         }
         Ok(())
     }
-    /// As `uv_chdir`: `SetCurrentDirectoryW` does not update the variable `=C:`, where `C:a` starts.
+    /// As libuv's `uv_chdir`: `SetCurrentDirectoryW` does not update the variable `=C:`, where `C:a` starts.
     pub fn save_working_directory_of_drive() {
         const COLON: u16 = b':' as u16;
         let mut cwd = bun_paths::w_path_buffer_pool::get();

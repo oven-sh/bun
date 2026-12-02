@@ -216,11 +216,34 @@ describe("credentials", () => {
     });
   });
 
-  test.each(["bogus", "", "Include", "OMIT", " omit", 1, null, {}, true])("%p throws a TypeError", credentials => {
+  test.each([
+    ["bogus", `"bogus"`],
+    ["", `""`],
+    ["Include", `"Include"`],
+    ["OMIT", `"OMIT"`],
+    [" omit", `" omit"`],
+    ['a "quoted"\nvalue', String.raw`"a \"quoted\"\nvalue"`],
+    [1, `"1"`],
+    [null, `"null"`],
+    [{}, `"[object Object]"`],
+    [true, `"true"`],
+  ])("%p throws a TypeError that names the value", (credentials, given) => {
     const request = new Request(url, { credentials: "omit" });
-    expect(() => new Request(url, { credentials } as any)).toThrow(TypeError);
-    expect(() => new Request(request, { credentials } as any)).toThrow(TypeError);
-    expect(() => new Request({ url, credentials } as any)).toThrow(TypeError);
+    const thrownBy = (construct: () => Request) => {
+      try {
+        construct();
+      } catch (error) {
+        return [(error as Error).constructor, (error as Error).message];
+      }
+    };
+    const expected = [TypeError, `credentials must be one of 'omit', 'same-origin' or 'include', got ${given}`];
+    expect(thrownBy(() => new Request(url, { credentials } as any))).toEqual(expected);
+    expect(thrownBy(() => new Request(request, { credentials } as any))).toEqual(expected);
+    expect(thrownBy(() => new Request({ url, credentials } as any))).toEqual(expected);
+  });
+
+  test("a symbol throws a TypeError", () => {
+    expect(() => new Request(url, { credentials: Symbol("omit") } as any)).toThrow(TypeError);
   });
 
   test("a value that is not a string is converted to one", () => {

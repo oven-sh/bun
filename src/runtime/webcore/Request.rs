@@ -25,7 +25,6 @@ use bun_http_types::FetchRedirect::FetchRedirect;
 use bun_http_types::FetchRequestMode::FetchRequestMode;
 use bun_http_types::Method::Method;
 use bun_jsc::AbortSignalRef;
-use bun_jsc::ComptimeStringMapExt as _;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
@@ -1230,10 +1229,11 @@ impl Request {
                 if let Some(credentials_value) = value
                     .get_common_string(cx.global(), bun_jsc::CommonString::FetchOptionCredentials)?
                 {
-                    let Some(credentials) = CREDENTIALS.from_js(cx.global(), credentials_value)?
-                    else {
+                    let given = BunString::from_js(credentials_value, cx.global())?.into_utf8();
+                    let Some(&credentials) = CREDENTIALS.get(given.slice()) else {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "credentials must be one of 'omit', 'same-origin' or 'include'"
+                            "credentials must be one of 'omit', 'same-origin' or 'include', got {}",
+                            bun_fmt::quote(given.slice())
                         )));
                     };
                     req.flags.credentials = credentials;

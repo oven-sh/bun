@@ -362,6 +362,9 @@ export function getFileUrl(filename: string, line?: number | string): string | u
   }
 
   const baseUrl = getRepositoryUrl(cwd);
+  if (baseUrl === undefined) {
+    return;
+  }
   const filePath = (cwd ? relative(cwd, filename) : filename).replace(/\\/g, "/");
   const commit = getCommit(cwd);
   const url = new URL(`blob/${commit}/${filePath}`, `${baseUrl}/`).toString();

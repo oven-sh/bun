@@ -507,7 +507,7 @@ pub(crate) struct Loader<'l> {
     /// Cache for [`Loader::detect_frameworks`], keyed by directory.
     frameworks: Guarded<FxHashMap<Vec<u8>, Frameworks>>,
     /// [`Loader::global_excludes`]
-    global_excludes: GlobalExcludes,
+    global_excludes: GlobalExcludes<'l>,
 }
 
 fn strings_of(items: &[Vec<u8>]) -> Json {
@@ -844,7 +844,7 @@ impl<'l> Loader<'l> {
             searched_from: Default::default(),
             tsconfigs: Default::default(),
             frameworks: Default::default(),
-            global_excludes: GlobalExcludes::new(false),
+            global_excludes: GlobalExcludes::new(false, environment),
         }
     }
 
@@ -2914,8 +2914,13 @@ impl<'l> Loader<'l> {
 
     /// Git's global excludes file, if it applies in a directory with the configuration `loaded`: only without another
     /// tool's config, where Git's other ignore files are read the way Git reads them.
-    pub(crate) fn global_excludes(&self, loaded: &Loaded) -> Option<&GlobalExcludes> {
+    pub(crate) fn global_excludes(&self, loaded: &Loaded) -> Option<&GlobalExcludes<'l>> {
         (loaded.flavor == Flavor::BuiltIn).then_some(&self.global_excludes)
+    }
+
+    /// [`GlobalExcludes::notes`]
+    pub(crate) fn ignore_notes(&self) -> Vec<Vec<u8>> {
+        self.global_excludes.notes()
     }
 
     /// The directory that patterns are relative to in the file given by `--ignore-path` or bunfig.toml's `ignorePath`.

@@ -385,7 +385,7 @@ complete -c bun -n "__fish_seen_subcommand_from fmt" -l "no-svelte" -d "Do not f
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "staged" -d "Only format files that are staged in git, and stage them again"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "changed" -d "Only format files that differ from a branch or commit (default: the default branch)"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "stdin-filepath" -r -F -d "Format standard input as this file and print the result"
-complete -c bun -n "__fish_seen_subcommand_from fmt" -l "ignore-path" -r -F -d "Read ignore patterns from these files (default: .gitignore, .prettierignore, .git/info/exclude)"
+complete -c bun -n "__fish_seen_subcommand_from fmt" -l "ignore-path" -r -F -d "Read ignore patterns from these files (default: .gitignore, .prettierignore, .git/info/exclude, core.excludesFile)"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "ignore-pattern" -r -d "Skip files that match this pattern"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "with-node-modules" -d "Format files in node_modules too"
 complete -c bun -n "__fish_seen_subcommand_from fmt" -l "no-error-on-unmatched-pattern" -d "Do not fail when an argument matches no file"

@@ -185,7 +185,6 @@ platform_specific_new!(pub DYLD_ROOT_PATH: string, posix = "DYLD_ROOT_PATH", win
 // indeed, an enum. The 80-20 is to make it an unsigned value (which also works well).
 new!(pub FORCE_COLOR: unsigned, "FORCE_COLOR", { deser: { error_handling: TruthyCast, empty_string_as: Value(1) } });
 platform_specific_new!(pub fpath: string, posix = "fpath", windows = None, {});
-new!(pub GIT_CONFIG_GLOBAL: string, "GIT_CONFIG_GLOBAL", {});
 new!(pub GIT_SHA: string, "GIT_SHA", {});
 new!(pub GITHUB_ACTIONS: boolean, "GITHUB_ACTIONS", { default: false });
 new!(pub GITHUB_REPOSITORY: string, "GITHUB_REPOSITORY", {});

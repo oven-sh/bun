@@ -7070,6 +7070,7 @@ describe.concurrent("a pattern that goes outside a working directory with no con
 
 // The skipped files are the ones that `git check-ignore` lists. oxlint 1.87.0 doesn't find a submodule's info/exclude,
 // and resolves a relative `gitdir` against its working directory.
+// The tests for Git's global excludes file are in git.test.ts, which runs Git to compare with.
 describe.concurrent("a repository's info/exclude, without an oxlint config", () => {
   const names = ["a.js", "gen/b.js", "kept.js", "sub/a.js", "sub/anchored.js", "sub/named.js"];
   const excludes = "/a.js\nnamed.js\ngen/\n/sub/anchored.js\n";

@@ -16,7 +16,11 @@ const running = new Set<{ kill(signal: "SIGKILL"): void }>();
 let machine: ReturnType<typeof tempDir> | undefined;
 function withoutGlobalGitConfig(given: Record<string, string | undefined>) {
   machine ??= tempDir("bun-cli-git-config", { "gitconfig": "" });
-  const nothing = { XDG_CONFIG_HOME: String(machine), GIT_CONFIG_GLOBAL: join(String(machine), "gitconfig") };
+  const nothing = {
+    XDG_CONFIG_HOME: String(machine),
+    GIT_CONFIG_GLOBAL: join(String(machine), "gitconfig"),
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
   const env = { ...given };
   for (const [name, value] of Object.entries(nothing)) {
     const isFromMachine = name in env ? env[name] !== undefined && env[name] === process.env[name] : true;

@@ -33,7 +33,7 @@ struct Set<'e> {
 
 struct Read<'e> {
     configs: Configs<'e>,
-    ignored: Ignored,
+    ignored: Ignored<'e>,
     with_node_modules: bool,
     /// `allowUnsupported` from `[fmt]`. Only `bun/format` uses it.
     allows_unsupported: bool,
@@ -108,13 +108,8 @@ impl<'e> Set<'e> {
                 return Err(Reason::Configuration);
             }
             Ok(Read {
-                ignored: Ignored::new(
-                    &options,
-                    &environment.cwd,
-                    configs.flavor,
-                    configs.is_native(),
-                )
-                .map_err(|_| Reason::Configuration)?,
+                ignored: Ignored::new(&options, environment, configs.flavor, configs.is_native())
+                    .map_err(|_| Reason::Configuration)?,
                 configs,
                 with_node_modules: options.with_node_modules,
                 allows_unsupported: request.formatter_kind == FormatterKind::BunFormat

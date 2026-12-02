@@ -7,7 +7,8 @@
 //! This module finds the files and tracks which directory each file's lines belong to. [`bun_lint::ignore`] decides
 //! what a line matches.
 
-use crate::{fs, paths};
+use crate::run::Environment;
+use crate::{fs, git, paths};
 use bun_core::strings;
 use bun_lint::ignore::{IgnoreOptions, IgnoreRules, Verdict};
 use bun_sema::util::{FxHashMap, FxHashSet};
@@ -209,78 +210,134 @@ pub(crate) fn root_of_exclude_file(file: &[u8], cwd: &[u8]) -> Option<Vec<u8>> {
     (paths::basename(dot_git) == b".git").then(|| paths::dirname(dot_git).to_vec())
 }
 
+/// What a Git config file says about `core.excludesFile`.
+#[derive(PartialEq, Eq, Debug)]
+enum ExcludesFile {
+    Unset,
+    /// The value of the last line that sets it. Empty for `excludesFile =`.
+    Set(Vec<u8>),
+    /// Only Git can tell: the file includes others, sets `extensions.worktreeConfig`, or Git rejects it.
+    AskGit,
+}
+
 /// Returns the text after the first line of `text`.
 fn after_line(text: &[u8]) -> &[u8] {
     (strings::split_once_char(text, b'\n').map(|it| it.1)).unwrap_or_default()
 }
 
-/// Parses what follows the `=` of a line in a Git config file. Returns the value, and the text after its last line.
-/// The value is `None` if it has an escape sequence that Git rejects.
-fn config_value_at(text: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
+/// Git's `parse_value`, for what follows the `=` of a line in a config file. Returns the value, and the text after its
+/// last line. `None` where Git rejects the file.
+fn config_value_at(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let (mut value, mut is_quoted) = (Vec::new(), false);
     // Unquoted whitespace after this length is trailing, unless something follows it.
     let mut kept = 0;
     let mut bytes = text.iter();
     let rest = loop {
         match bytes.next() {
+            None | Some(b'\n') if is_quoted => return None,
             None | Some(b'\n') => break bytes.as_slice(),
             Some(b'#' | b';') if !is_quoted => break after_line(bytes.as_slice()),
-            Some(&blank @ (b' ' | b'\t' | b'\r')) if !is_quoted => {
+            Some(&blank) if blank.is_ascii_whitespace() && !is_quoted => {
                 if !value.is_empty() {
                     value.push(blank);
                 }
                 continue;
             }
             Some(b'"') => is_quoted = !is_quoted,
-            Some(b'\\') => match bytes.next() {
-                Some(b'\n') => continue,
-                Some(b'n') => value.push(b'\n'),
-                Some(b't') => value.push(b'\t'),
-                Some(b'b') => value.push(8),
-                Some(&escaped @ (b'\\' | b'"')) => value.push(escaped),
-                _ => return (None, after_line(bytes.as_slice())),
+            Some(b'\\') => match bytes.next()? {
+                b'\n' => {}
+                b'n' => value.push(b'\n'),
+                b't' => value.push(b'\t'),
+                b'b' => value.push(8),
+                &escaped @ (b'\\' | b'"') => value.push(escaped),
+                _ => return None,
             },
             Some(&byte) => value.push(byte),
         }
         kept = value.len();
     };
     value.truncate(kept);
-    (Some(value), rest)
+    Some((value, rest))
 }
 
-/// Returns what `git config --file <file> <section>.<key>` prints for a file with the contents `text`: the value of
-/// the last line that sets `key` in a `[section]`. `Some` of nothing for `key =`. Git also reads the files that an
-/// `[include]` or `[includeIf]` names, which aren't followed here.
-fn config_value(text: &[u8], section: &[u8], key: &[u8]) -> Option<Vec<u8>> {
-    let (mut found, mut is_in_section) = (None, false);
+/// Reads `core.excludesFile` from `text`, the contents of a Git config file, the way Git parses one. It answers
+/// [`ExcludesFile::AskGit`] wherever that takes more than this file.
+fn excludes_file_in(text: &[u8]) -> ExcludesFile {
+    // Git reads `\r\n` as `\n`.
+    let unix;
+    let text = match strings::contains(text, b"\r\n") {
+        true => {
+            unix = strings::split(text, b"\r\n")
+                .collect::<Vec<_>>()
+                .join(&b'\n');
+            &unix[..]
+        }
+        false => text,
+    };
+    let mut found = ExcludesFile::Unset;
+    let mut section: &[u8] = b"";
     let mut rest = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
     loop {
         rest = rest.trim_ascii_start();
-        if let [b'[', header @ ..] = rest {
-            let end = strings::index_of_any(header, b"]\n").unwrap_or(header.len());
-            let (name, after) = header.split_at(end);
-            // `[core "name"]` is another section.
-            is_in_section = after.starts_with(b"]") && name.eq_ignore_ascii_case(section);
-            rest = after.strip_prefix(b"]").unwrap_or(after);
-            continue;
+        match rest {
+            [] => return found,
+            [b'#' | b';', ..] => rest = after_line(rest),
+            [b'[', header @ ..] => {
+                let end = strings::index_of_any(header, b"]\n").unwrap_or(header.len());
+                let (name, after) = header.split_at(end);
+                let Some(after) = after.strip_prefix(b"]") else {
+                    return ExcludesFile::AskGit;
+                };
+                // `[core "name"]` and `[core.name]` are other sections.
+                let is_in_name = |it: &u8| it.is_ascii_alphanumeric() || matches!(it, b'-' | b'.');
+                let (base, subsection) =
+                    name.split_at(name.iter().take_while(|it| is_in_name(it)).count());
+                let subsection = subsection.trim_ascii_start();
+                let is_named = subsection.starts_with(b"\"")
+                    && subsection.ends_with(b"\"")
+                    && strings::count_char(subsection, b'"') == 2
+                    && !strings::contains_char(subsection, b'\\');
+                let is_include = [&b"include"[..], b"includeIf"]
+                    .iter()
+                    .any(|it| base.eq_ignore_ascii_case(it));
+                if base.is_empty() || is_include || !(subsection.is_empty() || is_named) {
+                    return ExcludesFile::AskGit;
+                }
+                (section, rest) = (name, after);
+            }
+            [first, ..] if first.is_ascii_alphabetic() => {
+                let is_in_name = |it: &&u8| it.is_ascii_alphanumeric() || **it == b'-';
+                let (name, mut after) = rest.split_at(rest.iter().take_while(is_in_name).count());
+                while let [b' ' | b'\t', blank_trimmed @ ..] = after {
+                    after = blank_trimmed;
+                }
+                let is = |in_section: &[u8], key: &[u8]| {
+                    section.eq_ignore_ascii_case(in_section) && name.eq_ignore_ascii_case(key)
+                };
+                // Git has a second config file for each working tree then.
+                if is(b"extensions", b"worktreeConfig") {
+                    return ExcludesFile::AskGit;
+                }
+                let value = match after {
+                    // A key alone means `true`, which isn't a path.
+                    [] | [b'\n', ..] => None,
+                    [b'=', value @ ..] => match config_value_at(value) {
+                        Some(parsed) => Some(parsed),
+                        None => return ExcludesFile::AskGit,
+                    },
+                    _ => return ExcludesFile::AskGit,
+                };
+                match (value, is(b"core", b"excludesFile")) {
+                    (None, false) => rest = after_line(after),
+                    (Some((_, after)), false) => rest = after,
+                    (Some((value, after)), true) => {
+                        (found, rest) = (ExcludesFile::Set(value), after)
+                    }
+                    (None, true) => return ExcludesFile::AskGit,
+                }
+            }
+            _ => return ExcludesFile::AskGit,
         }
-        if rest.is_empty() {
-            return found;
-        }
-        let is_in_name = |it: &&u8| it.is_ascii_alphanumeric() || **it == b'-';
-        let (name, mut after) = rest.split_at(rest.iter().take_while(is_in_name).count());
-        while let [b' ' | b'\t', blank_trimmed @ ..] = after {
-            after = blank_trimmed;
-        }
-        let (value, after) = match after.strip_prefix(b"=") {
-            Some(value) => config_value_at(value),
-            // A comment, or a key without a value, which means `true`.
-            None => (None, after_line(after)),
-        };
-        if is_in_section && name.eq_ignore_ascii_case(key) && value.is_some() {
-            found = value;
-        }
-        rest = after;
     }
 }
 
@@ -293,36 +350,72 @@ fn xdg_git_file(home: Option<&[u8]>, name: &[u8]) -> Option<Vec<u8>> {
     Some(paths::join(&paths::join(&config, b"git"), name))
 }
 
+/// A variable in this process's environment. `None` if it's empty.
+fn variable(name: &[u8]) -> Option<&'static [u8]> {
+    bun_core::getenv_z(&bun_core::ZBox::from_bytes(name)).filter(|it| !it.is_empty())
+}
+
+/// The home directory that Git uses. Git for Windows prefers `HOME`, and then `HOMEDRIVE` with `HOMEPATH` if that
+/// directory exists, which can be on a network share.
+fn home_for_git() -> Option<Vec<u8>> {
+    if cfg!(windows) {
+        let share = || {
+            let share = [variable(b"HOMEDRIVE")?, variable(b"HOMEPATH")?].concat();
+            let is_there = fs::kind(&paths::from_native(&share)) == Some(fs::Kind::Directory);
+            is_there.then_some(share)
+        };
+        if let Some(home) = variable(b"HOME").map(<[u8]>::to_vec).or_else(share) {
+            return Some(paths::resolve(&paths::from_native(&home), b""));
+        }
+    }
+    fs::home()
+}
+
 /// What the user's own Git config says. It's the same for every repository.
 struct UserConfig {
     home: Option<Vec<u8>>,
-    /// The value of `core.excludesFile`, as written.
-    excludes_file: Option<Vec<u8>>,
+    excludes_file: ExcludesFile,
+    /// `git -c` and `GIT_CONFIG_COUNT` set variables on top of every file, a repository's too.
+    is_set_in_environment: bool,
 }
 
 impl UserConfig {
-    /// Git's system-wide config file, which depends on how Git was built, and `GIT_CONFIG_COUNT` aren't read.
     fn read() -> Self {
-        let home = fs::home();
-        let excludes_file_in = |file: Vec<u8>| {
-            let text = fs::read(&file).ok()?;
-            config_value(&text, b"core", b"excludesfile")
-        };
-        let excludes_file = match bun_core::env_var::GIT_CONFIG_GLOBAL::get() {
+        let home = home_for_git();
+        let read = |file: Vec<u8>| fs::read(&file).ok().map(|text| excludes_file_in(&text));
+        let files = match variable(b"GIT_CONFIG_GLOBAL") {
             // It replaces both of the others, even if nothing is there.
-            Some(file) => excludes_file_in(paths::from_native(file)),
+            Some(file) => [Some(paths::from_native(file)), None],
             // Git reads `~/.gitconfig` last, so what it says wins.
             None => [
                 home.as_deref().map(|it| paths::join(it, b".gitconfig")),
                 xdg_git_file(home.as_deref(), b"config"),
-            ]
-            .into_iter()
-            .flatten()
-            .find_map(excludes_file_in),
+            ],
         };
+        let mut answers = files.into_iter().flatten().filter_map(read);
+        let excludes_file = answers.find(|it| *it != ExcludesFile::Unset);
+        // Below those files is the system-wide one. Where it is depends on where Git is installed: this is the place
+        // for `/usr`. So what it says is only a reason to ask Git. A Git that's elsewhere isn't asked.
+        let is_off = |it: &[u8]| {
+            let off: [&[u8]; 4] = [b"0", b"false", b"no", b"off"];
+            off.iter().any(|off| it.eq_ignore_ascii_case(off))
+        };
+        let system = match variable(b"GIT_CONFIG_NOSYSTEM").is_some_and(|it| !is_off(it)) {
+            true => None,
+            false => variable(b"GIT_CONFIG_SYSTEM")
+                .or_else(|| (!cfg!(windows)).then_some(&b"/etc/gitconfig"[..])),
+        };
+        let excludes_file = excludes_file.unwrap_or_else(|| {
+            match system.and_then(|file| read(paths::from_native(file))) {
+                None | Some(ExcludesFile::Unset) => ExcludesFile::Unset,
+                Some(_) => ExcludesFile::AskGit,
+            }
+        });
+        let in_environment: [&[u8]; 2] = [b"GIT_CONFIG_COUNT", b"GIT_CONFIG_PARAMETERS"];
         Self {
             home,
             excludes_file,
+            is_set_in_environment: in_environment.iter().any(|name| variable(name).is_some()),
         }
     }
 }
@@ -331,52 +424,129 @@ impl UserConfig {
 /// `$XDG_CONFIG_HOME/git/ignore`. oxlint, oxfmt and Prettier don't read it, so it only applies when `bun fmt` and
 /// `bun lint` run without another tool's config. A run has one of these. The user's config files are read once, when
 /// the first repository is found. A repository's own config, which can also set `core.excludesFile`, and the file
-/// itself are read once per working tree.
-pub(crate) struct GlobalExcludes {
+/// itself are read once per working tree. No Git process runs for config files that [`excludes_file_in`] can answer
+/// for, which is nearly all of them.
+pub(crate) struct GlobalExcludes<'e> {
     /// Parse the lines the way Prettier does. See [`PRETTIER_OPTIONS`].
     reads_like_prettier: bool,
+    run_git: &'e RunGit<'e>,
     user: OnceLock<UserConfig>,
-    /// Keyed by the root of the working tree, which the lines are relative to.
-    by_root: Guarded<FxHashMap<Vec<u8>, Chain>>,
+    /// Keyed by the root of the working tree, which the lines are relative to. With the file they are from.
+    by_root: Guarded<FxHashMap<Vec<u8>, (Chain, Vec<u8>)>>,
 }
 
-impl GlobalExcludes {
-    pub(crate) fn new(reads_like_prettier: bool) -> Self {
+type RunGit<'e> = dyn Fn(&git::Command) -> Result<git::Finished, git::NotRun> + Sync + 'e;
+
+impl<'e> GlobalExcludes<'e> {
+    pub(crate) fn new(reads_like_prettier: bool, environment: &'e Environment<'e>) -> Self {
         Self {
             reads_like_prettier,
+            run_git: environment.run_git,
             user: OnceLock::new(),
             by_root: Guarded::default(),
         }
     }
 
+    /// Returns what `git config core.excludesFile` prints in the working tree at `root`. `None` if Git can't say.
+    fn ask_git(&self, root: &[u8]) -> Option<ExcludesFile> {
+        // In a hook, `GIT_DIR` names the repository that the hook is for, which can be another one.
+        let git_directory = [b"--git-dir=", &paths::join(root, b".git")[..]].concat();
+        let args: [&[u8]; 6] = [
+            &git_directory,
+            b"config",
+            b"-z",
+            b"--type=path",
+            b"--get",
+            b"core.excludesFile",
+        ];
+        let command = git::Command {
+            args: &args,
+            input: b"",
+            cwd: root,
+        };
+        let found = (self.run_git)(&command).ok()?;
+        match found.stdout.strip_suffix(b"\0") {
+            Some(value) if found.is_ok => Some(ExcludesFile::Set(value.to_vec())),
+            // Git prints nothing at all for a variable that isn't set.
+            _ if found.stderr.is_empty() => Some(ExcludesFile::Unset),
+            _ => None,
+        }
+    }
+
+    /// Returns the global excludes file for the working tree at `root`. `common` is [`common_directory`] of its
+    /// `.git`.
+    fn file_for(&self, root: &[u8], common: &[u8]) -> Option<Vec<u8>> {
+        let user = self.user.get_or_init(UserConfig::read);
+        let own = (fs::read(&paths::join(common, b"config")).ok())
+            .map_or(ExcludesFile::Unset, |text| excludes_file_in(&text));
+        let read = match own {
+            ExcludesFile::Unset => &user.excludes_file,
+            _ => &own,
+        };
+        let is_for_git = match read {
+            _ if user.is_set_in_environment => true,
+            ExcludesFile::AskGit => true,
+            // `~name/` is another user's home directory, and `%(prefix)/` is where Git is installed.
+            ExcludesFile::Set(value) => {
+                (value.starts_with(b"~") && !value.starts_with(b"~/"))
+                    || value.starts_with(b"%(prefix)/")
+            }
+            ExcludesFile::Unset => false,
+        };
+        let asked;
+        let answer = match is_for_git {
+            true => {
+                asked = self.ask_git(root)?;
+                &asked
+            }
+            false => read,
+        };
+        let ExcludesFile::Set(value) = answer else {
+            return xdg_git_file(user.home.as_deref(), b"ignore");
+        };
+        if value.is_empty() {
+            return None;
+        }
+        let value = paths::from_native(value);
+        // Git resolves a relative path from where it runs. The commands that read the file run in the root.
+        let (base, path) = match value.strip_prefix(b"~/") {
+            Some(in_home) => (user.home.as_deref()?, in_home),
+            None => (root, &value[..]),
+        };
+        Some(paths::resolve(base, path))
+    }
+
     /// Returns the file's rules for the working tree at `root`. `common` is [`common_directory`] of its `.git`.
     fn in_working_tree(&self, root: &[u8], common: &[u8]) -> Chain {
         if let Some(known) = self.by_root.lock().get(root) {
-            return known.clone();
+            return known.0.clone();
         }
-        let user = self.user.get_or_init(UserConfig::read);
-        let own = (fs::read(&paths::join(common, b"config")).ok())
-            .and_then(|text| config_value(&text, b"core", b"excludesfile"));
-        let file = match own.as_deref().or(user.excludes_file.as_deref()) {
-            // Set to nothing: Git then reads no file at all.
-            Some([]) => None,
-            Some(value) => {
-                let value = paths::from_native(value);
-                // Git resolves a relative path from where it runs. The commands that read the file run in the root.
-                let (base, path) = match value.strip_prefix(b"~/") {
-                    Some(in_home) => (user.home.as_deref(), in_home),
-                    None => (Some(root), &value[..]),
-                };
-                base.map(|base| paths::resolve(base, path))
-            }
-            None => xdg_git_file(user.home.as_deref(), b"ignore"),
-        };
         let is_for_oxc = !self.reads_like_prettier;
-        let chain = file
-            .and_then(|file| fs::read(&file).ok())
-            .and_then(|text| with_excludes(None, root, &text, is_for_oxc));
-        self.by_root.lock().insert(root.to_vec(), chain.clone());
+        let file = self.file_for(root, common).unwrap_or_default();
+        let chain =
+            (fs::read(&file).ok()).and_then(|text| with_excludes(None, root, &text, is_for_oxc));
+        (self.by_root.lock()).insert(root.to_vec(), (chain.clone(), file));
         chain
+    }
+
+    /// Returns a line for `--doctor` about each file whose rules apply in a working tree that the run has seen. The
+    /// file isn't part of the project, so nothing else tells why a run skips a file here and not on another machine.
+    pub(crate) fn notes(&self) -> Vec<Vec<u8>> {
+        let by_root = self.by_root.lock();
+        let applied = by_root.values().filter(|it| it.0.is_some());
+        let mut files: Vec<&[u8]> = applied.map(|it| &it.1[..]).collect();
+        files.sort_unstable();
+        files.dedup();
+        let note = |file: &&[u8]| {
+            let file = paths::to_native(file.to_vec());
+            [
+                &b"Files that "[..],
+                &file,
+                b" ignores are skipped (Git's global excludes file)",
+            ]
+            .concat()
+        };
+        files.iter().map(note).collect()
     }
 }
 
@@ -431,7 +601,7 @@ impl GitIgnores {
         directory: &[u8],
         is_for_oxc: bool,
         are_all_in_repositories: impl FnOnce() -> bool,
-        global: Option<&GlobalExcludes>,
+        global: Option<&GlobalExcludes<'_>>,
     ) -> Option<Self> {
         let own = Self::above_and_in(directory, true, is_for_oxc, global);
         if own.is_directory_ignored_anywhere(directory) {
@@ -448,7 +618,7 @@ impl GitIgnores {
         directory: &[u8],
         stops_at_roots: bool,
         is_for_oxc: bool,
-        global: Option<&GlobalExcludes>,
+        global: Option<&GlobalExcludes<'_>>,
     ) -> Self {
         Self {
             stops_at_roots,
@@ -464,7 +634,7 @@ impl GitIgnores {
     pub(crate) fn above_and_in_for_fmt(
         directory: &[u8],
         cwd: &[u8],
-        global: Option<&GlobalExcludes>,
+        global: Option<&GlobalExcludes<'_>>,
     ) -> Self {
         Self {
             stops_at_roots: true,
@@ -479,7 +649,7 @@ impl GitIgnores {
         mut self,
         directory: &[u8],
         top: Option<&[u8]>,
-        global: Option<&GlobalExcludes>,
+        global: Option<&GlobalExcludes<'_>>,
     ) -> Self {
         let mut directories: Vec<&[u8]> = paths::ancestors(directory).collect();
         let nearest = directories.iter().position(|it| is_root(it));
@@ -505,7 +675,7 @@ impl GitIgnores {
         mut self,
         directory: &[u8],
         has: impl Fn(&[u8]) -> bool,
-        global: Option<&GlobalExcludes>,
+        global: Option<&GlobalExcludes<'_>>,
     ) -> Self {
         let is_for_oxc = !self.reads_like_prettier;
         let own = |chain, file: &[u8]| with_file(chain, directory, file, is_for_oxc);
@@ -602,7 +772,7 @@ impl Files {
         directory: &[u8],
         name: Option<&[u8]>,
         has: impl Fn(&[u8]) -> bool,
-        global: Option<&GlobalExcludes>,
+        global: Option<&GlobalExcludes<'_>>,
     ) -> Self {
         if let Some(name) = name.filter(|it| has(it)) {
             let file = paths::join(directory, name);

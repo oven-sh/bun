@@ -9433,6 +9433,7 @@ describe.concurrent("ignored files are never written, however they're reached", 
   });
 });
 
+// The tests for Git's global excludes file are in ../lint/git.test.ts, which runs Git to compare with.
 // Prettier 3.9.9 doesn't read it. The skipped files are the ones that `git check-ignore` reports.
 describe.concurrent("the info/exclude of the working directory's repository", () => {
   const names = ["a.js", "gen/b.js", "kept.js", "sub/a.js", "sub/anchored.js", "sub/named.js"];

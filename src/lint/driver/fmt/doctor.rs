@@ -32,6 +32,8 @@ pub(super) struct Sorted<'s> {
     pub(super) left_for_plugins: usize,
     /// Packages to install so that more files can be sent to Prettier.
     pub(super) not_installed: &'s [&'s [u8]],
+    /// [`Ignored::notes`](super::files::Ignored::notes)
+    pub(super) ignore_notes: &'s [Vec<u8>],
 }
 
 /// The plugins that the config lists for the files in this run.
@@ -128,6 +130,7 @@ pub(super) fn report(
         notes.push(b"Some Svelte files are not formatted (svelte = false in an override)".to_vec());
     }
     notes.extend(configs.classes.note());
+    notes.extend_from_slice(files.ignore_notes);
 
     let loaded = modules.packages();
     let is_not_supported = |name: &[u8]| plugins.not_supported.iter().any(|it| it == name);

@@ -1028,6 +1028,12 @@ describe("Git's global excludes file", () => {
     return stdout.split("\n").filter(it => it !== "");
   }
 
+  /** Returns `variables` with a `PATH` that has only `directory` in it, where no `git` is. */
+  function withoutGit(variables: Env, directory: string): Env {
+    const paths = Object.keys(env).filter(name => name.toUpperCase() === "PATH");
+    return { ...variables, ...Object.fromEntries(paths.map(name => [name, undefined])), PATH: directory };
+  }
+
   const names = ["a.js", "gen/b.js", "kept.js", "sub/a.js", "sub/anchored.js", "sub/named.js"];
   const excludes = "# a comment\n/a.js\nnamed.js\ngen/\n/sub/anchored.js\n";
   const ignored = ["a.js", "gen/b.js", "sub/anchored.js", "sub/named.js"];
@@ -1070,8 +1076,9 @@ describe("Git's global excludes file", () => {
       "by-xdg": "/xdg.js\n",
       "by-own": "/own.js\n",
       "by-env": "/env.js\n",
+      "by #hash; and two  words": "/odd.js\n",
     };
-    const all = ["default.js", "env.js", "home.js", "own.js", "relative.js", "sub/default.js", "xdg.js"];
+    const all = ["default.js", "env.js", "home.js", "odd.js", "own.js", "relative.js", "sub/default.js", "xdg.js"];
     const sets = (value: string) => `[core]\n\texcludesFile = ${value}\n`;
     const both = { ".gitconfig": sets("~/by-home"), ".config/git/config": sets("~/by-xdg") };
     type Row = {
@@ -1081,8 +1088,20 @@ describe("Git's global excludes file", () => {
       own?: string;
       /** The file in the home directory that `GIT_CONFIG_GLOBAL` names. */
       global?: string;
+      /** The file in the home directory that the config of the working tree alone names. */
+      worktree?: string;
+      /** More variables, given the home directory. */
+      env?: (home: string) => Env;
+      /** True if the config files alone don't tell. Every other row gives the same result without Git. */
+      asksGit?: boolean;
       ignored: string[];
     };
+    const systemWide = (home: string) => ({ GIT_CONFIG_NOSYSTEM: undefined, GIT_CONFIG_SYSTEM: join(home, "system") });
+    const inEnvironment = (home: string) => ({
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.excludesFile",
+      GIT_CONFIG_VALUE_0: join(home, "by-env"),
+    });
     test.each<[string, Row]>([
       [
         "~/.gitconfig names, and not the default one",
@@ -1116,17 +1135,107 @@ describe("Git's global excludes file", () => {
           ignored: ["home.js"],
         },
       ],
+      // Git's parser, one rule per row.
+      [
+        "a value on two lines names",
+        { user: { ".gitconfig": "[core]\n\texcludesFile = ~/by-\\\nhome\n" }, ignored: ["home.js"] },
+      ],
+      [
+        "a value on two lines names, in a file with CRLF and a byte order mark",
+        { user: { ".gitconfig": "\uFEFF[core]\r\n\texcludesFile = ~/by-\\\r\nhome\r\n" }, ignored: ["home.js"] },
+      ],
+      [
+        "a value in quotes names, with what would start a comment",
+        {
+          user: { ".gitconfig": `[core]\n\texcludesFile = "~/by #hash; and two  words"  # not part of it\n` },
+          ignored: ["odd.js"],
+        },
+      ],
+      [
+        "a value with blanks names, less the ones around it",
+        {
+          user: { ".gitconfig": `[core]\n\texcludesFile = \t ~/by "#hash;" and two  words \t \n` },
+          ignored: ["odd.js"],
+        },
+      ],
+      [
+        "a [core] section names, among keys without a value and sections with a longer name",
+        {
+          user: {
+            ".gitconfig":
+              `[user]\n\tuseConfigOnly\n[core.other]\n\texcludesFile = ~/by-env\n; [include]\n` +
+              `[core]\n\tbare\n\texcludesFile = ~/by-home\n[corefile]\n\texcludesFile = ~/by-env\n`,
+          },
+          ignored: ["home.js"],
+        },
+      ],
+      // What takes more than the three config files: Bun asks Git.
+      [
+        "a config file that ~/.gitconfig includes names",
+        {
+          user: { ".gitconfig": "[include]\n\tpath = more\n", "more": sets("~/by-home") },
+          asksGit: true,
+          ignored: ["home.js"],
+        },
+      ],
+      [
+        "the working tree's own config names, and not the repository's",
+        { user: both, own: "by-own", worktree: "by-env", asksGit: true, ignored: ["env.js"] },
+      ],
+      [
+        "a variable in the environment names, and not the repository's config",
+        { user: both, own: "by-own", env: inEnvironment, asksGit: true, ignored: ["env.js"] },
+      ],
+      [
+        "the system-wide config names",
+        { user: { "system": sets("~/by-env") }, env: systemWide, asksGit: true, ignored: ["env.js"] },
+      ],
+      [
+        "~/.gitconfig names, and not the system-wide config",
+        {
+          user: { ".gitconfig": sets("~/by-home"), "system": sets("~/by-env") },
+          env: systemWide,
+          ignored: ["home.js"],
+        },
+      ],
     ])("skips what the file ignores that %s", async (_, row) => {
       using user = home({ ...candidates, ...row.user });
       using repo = await untracked(all);
       const { root } = repo;
       write(root, "by-relative", "/relative.js\n");
       if (row.own) await git(root, "config", "core.excludesFile", join(user.at, row.own));
-      const env = { ...user.env, ...(row.global && { GIT_CONFIG_GLOBAL: join(user.at, row.global) }) };
+      if (row.worktree) {
+        await git(root, "config", "extensions.worktreeConfig", "true");
+        await git(root, "config", "--worktree", "core.excludesFile", join(user.at, row.worktree));
+      }
+      const env = {
+        ...user.env,
+        ...(row.global && { GIT_CONFIG_GLOBAL: join(user.at, row.global) }),
+        ...row.env?.(user.at),
+      };
       expect(await ignoredByGit(root, env)).toEqual(row.ignored);
-      expect(await selected(root, join(root, "sub"), [command, ".."], env)).toEqual(
-        all.filter(it => !row.ignored.includes(it)),
-      );
+      const left = all.filter(it => !row.ignored.includes(it));
+      expect(await selected(root, join(root, "sub"), [command, ".."], env)).toEqual(left);
+      // Without Git, nothing tells which file it is. To skip what another file ignores would be worse than to skip nothing.
+      using nothing = tempDir("bun-lint-git-path", {});
+      expect(await selected(root, root, [command], withoutGit(env, String(nothing)))).toEqual(row.asksGit ? all : left);
+    });
+
+    // Git ends with an error then. The file in its default place doesn't apply either.
+    test.each([
+      ["a section name that doesn't end", "[core\n\texcludesFile = ~/by-home\n"],
+      ["a value in quotes that doesn't end", `[core]\n\texcludesFile = "~/by-home\n`],
+      ["an escape sequence that Git doesn't have", "[core]\n\texcludesFile = ~/by-\\home\\q\n"],
+      ["no value for the key", "[core]\n\texcludesFile\n"],
+      ["text after a key that isn't a value", "[user]\n\tname A\n"],
+      ["a mistake in another section", `[alias]\n\tlist = "ls-files\n[core]\n\texcludesFile = ~/by-home\n`],
+    ])("skips nothing if Git rejects the config: %s", async (_, config) => {
+      using user = home({ ...candidates, ".gitconfig": config });
+      using repo = await untracked(all);
+      const { root } = repo;
+      const byGit = await run(["git", "ls-files", "--others", "--ignored", "--exclude-standard"], root, user.env);
+      expect({ stdout: byGit.stdout, exitCode: byGit.exitCode }).toEqual({ stdout: "", exitCode: 128 });
+      expect(await selected(root, root, [command], user.env)).toEqual(all);
     });
 
     test("lets .gitignore and info/exclude include what the file ignores", async () => {
@@ -1163,6 +1272,36 @@ describe("Git's global excludes file", () => {
       expect(await selected(root, linked, [command], user.env)).toEqual(["linked/a.js"]);
     });
 
+    test("doesn't apply the file of the repository around a repository", async () => {
+      using user = home({ ".config/git/ignore": "y.js\n", "other": "z.js\n" });
+      using repo = await untracked(["y.js", "z.js", "plain/y.js"]);
+      const { root } = repo;
+      // In the first, no file applies. The second names one that doesn't exist.
+      const inner = {
+        "inner-none": "",
+        "inner-missing": join(user.at, "missing"),
+        "inner-other": join(user.at, "other"),
+      };
+      for (const [directory, file] of Object.entries(inner)) {
+        for (const name of ["y.js", "z.js"]) write(root, `${directory}/${name}`, before);
+        await git(join(root, directory), "init", "-q", "-b", "main");
+        await git(join(root, directory), "config", "core.excludesFile", file);
+      }
+      expect(await ignoredByGit(root, user.env)).toEqual(["plain/y.js", "y.js"]);
+      expect(await ignoredByGit(join(root, "inner-none"), user.env)).toEqual([]);
+      expect(await ignoredByGit(join(root, "inner-missing"), user.env)).toEqual([]);
+      expect(await ignoredByGit(join(root, "inner-other"), user.env)).toEqual(["z.js"]);
+      const left = [
+        "inner-missing/y.js",
+        "inner-missing/z.js",
+        "inner-none/y.js",
+        "inner-none/z.js",
+        "inner-other/y.js",
+      ];
+      expect(await selected(root, root, [command], user.env)).toEqual([...left, "z.js"]);
+      expect(await selected(root, join(root, "plain"), [command, ".."], user.env)).toEqual([...left, "z.js"]);
+    });
+
     test("applies it in each repository below a working directory that isn't in one", async () => {
       using user = home({ "one": "/a.js\n", "two": "/b.js\n" });
       using dir = tempDir("bun-lint-git-outside", {});
@@ -1193,13 +1332,38 @@ describe("Git's global excludes file", () => {
       using repo = await untracked(["a.js", "b.js"]);
       const { root } = repo;
       expect(await selected(root, root, [command], user.env)).toEqual(["b.js"]);
-      for (const config of { fmt: [".prettierrc", ".oxfmtrc.json"], lint: [".oxlintrc.json"] }[command]) {
-        write(root, config, "{}\n");
-        // `bun fmt` formats the config file too.
+      const configs = {
+        fmt: { ".prettierrc": "{}\n", ".oxfmtrc.json": "{}\n" },
+        lint: { ".oxlintrc.json": "{}\n", ".eslintrc.json": "{}\n", "eslint.config.mjs": "export default [{}];\n" },
+      };
+      for (const [config, text] of Object.entries(configs[command])) {
+        write(root, config, text);
+        // The config file is formatted too.
         const scripts = (await selected(root, root, [command], user.env)).filter(it => it.endsWith(".js"));
         expect(scripts).toEqual(["a.js", "b.js"]);
         rmSync(join(root, config));
       }
+    });
+
+    test("--doctor names the file, if it applies", async () => {
+      using user = home({ ".config/git/ignore": "/a.js\n", "nothing": "# no patterns\n" });
+      using repo = await untracked(["a.js", "b.js"]);
+      const { root } = repo;
+      const note = `Files that ${join(user.at, ".config/git/ignore")} ignores are skipped (Git's global excludes file)`;
+      const notes = async (more: Env = {}) => {
+        const results = await Promise.all([
+          bun(root, [command, "--doctor"], { ...user.env, ...more }),
+          bun(root, [command, "--doctor", "--format=json"], { ...user.env, ...more }),
+        ]);
+        expect(results.map(it => it.exitCode)).toEqual([0, 0]);
+        return [
+          results[0].stdout.split("\n").filter(it => it.startsWith("note: ")),
+          JSON.parse(results[1].stdout).notes,
+        ];
+      };
+      expect(await notes()).toEqual([[`note: ${note}`], [note]]);
+      await git(root, "config", "core.excludesFile", join(user.at, "nothing"));
+      expect(await notes()).toEqual([[], []]);
     });
   });
 
@@ -1227,23 +1391,16 @@ describe("Git's global excludes file", () => {
     },
   );
 
-  test.concurrent("bun lint doesn't apply it below a directory with an oxlint config", async () => {
+  test.concurrent.each([
+    ["an oxlint", ".oxlintrc.json", "{}\n"],
+    ["a legacy ESLint", ".eslintrc.json", '{ "root": true }\n'],
+    ["an ESLint", "eslint.config.mjs", "export default [{}];\n"],
+  ])("bun lint doesn't apply it below a directory with %s config", async (_, config, text) => {
     using user = home({ ".config/git/ignore": "gen.js\n" });
-    using repo = await untracked([
-      "gen.js",
-      "a.js",
-      "oxlint/gen.js",
-      "oxlint/a.js",
-      "oxlint/sub/gen.js",
-      "plain/gen.js",
-    ]);
+    using repo = await untracked(["gen.js", "a.js", "other/gen.js", "other/a.js", "other/sub/gen.js", "plain/gen.js"]);
     const { root } = repo;
-    write(root, "oxlint/.oxlintrc.json", "{}\n");
-    expect(await selected(root, root, ["lint"], user.env)).toEqual([
-      "a.js",
-      "oxlint/a.js",
-      "oxlint/gen.js",
-      "oxlint/sub/gen.js",
-    ]);
+    write(root, `other/${config}`, text);
+    const scripts = (await selected(root, root, ["lint"], user.env)).filter(it => it.endsWith(".js"));
+    expect(scripts).toEqual(["a.js", "other/a.js", "other/gen.js", "other/sub/gen.js"]);
   });
 });

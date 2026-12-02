@@ -2098,6 +2098,7 @@ impl Run<'_> {
                 others: &others,
                 left_for_plugins: left_for_plugins.0,
                 not_installed: &not_installed,
+                ignore_notes: &ignored.notes(),
             };
             let how = crate::doctor::How {
                 as_json: options.as_json,
@@ -2633,8 +2634,8 @@ impl Run<'_> {
         let mut out = if is_unnamed {
             self.format_unnamed_stdin(&configs)
         } else {
-            let (cwd, is_native) = (&environment.cwd, self.is_native);
-            let mut ignored = match Ignored::new(options, cwd, configs.flavor, is_native) {
+            let is_native = self.is_native;
+            let mut ignored = match Ignored::new(options, environment, configs.flavor, is_native) {
                 Ok(ignored) => ignored,
                 Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
             };

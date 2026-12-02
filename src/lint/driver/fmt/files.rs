@@ -5,7 +5,7 @@ use super::Finished;
 use super::cli::Options;
 use super::config::{Configs, Flavor, Scope, oxc_glob, prettier_glob};
 use crate::gitignore::{self, Chain, GitIgnores, GlobalExcludes};
-use crate::run::{Fatal, Pool};
+use crate::run::{Environment, Fatal, Pool};
 use crate::walk::{AwaitTurn, Worker, walk_and_work};
 use crate::{fs, paths};
 use bun_collections::index_sort;
@@ -472,7 +472,7 @@ impl Exclusions {
 }
 
 /// Decides which files are skipped.
-pub(crate) struct Ignored {
+pub(crate) struct Ignored<'e> {
     /// `.git`, `node_modules`, ..
     directories: Vec<&'static [u8]>,
     exclusions: Exclusions,
@@ -482,20 +482,21 @@ pub(crate) struct Ignored {
     /// keyed by directory.
     git_ignores: Option<Guarded<FxHashMap<Vec<u8>, GitIgnores>>>,
     /// `Some` under the same condition. Git's global excludes file then applies too.
-    global_excludes: Option<GlobalExcludes>,
+    global_excludes: Option<GlobalExcludes<'e>>,
     cwd: Vec<u8>,
     /// Set when a search skips a matching file, or a directory it would enter, because of an ignore file.
     skipped_a_match: AtomicBool,
 }
 
-impl Ignored {
+impl<'e> Ignored<'e> {
     /// `is_native` is [`Configs::is_native`].
     pub(crate) fn new(
         options: &Options,
-        cwd: &[u8],
+        environment: &'e Environment<'e>,
         flavor: Flavor,
         is_native: bool,
-    ) -> Result<Ignored, Fatal> {
+    ) -> Result<Ignored<'e>, Fatal> {
+        let cwd = &environment.cwd[..];
         let mut directories: Vec<&[u8]> = vec![b".git", b".sl", b".svn", b".hg", b".jj"];
         if !options.with_node_modules {
             directories.push(b"node_modules");
@@ -572,10 +573,15 @@ impl Ignored {
             exclusions: Exclusions::default(),
             files,
             git_ignores: follows_git.then(Guarded::default),
-            global_excludes: follows_git.then(|| GlobalExcludes::new(true)),
+            global_excludes: follows_git.then(|| GlobalExcludes::new(true, environment)),
             cwd: cwd.to_vec(),
             skipped_a_match: AtomicBool::new(false),
         })
+    }
+
+    /// [`GlobalExcludes::notes`]
+    pub(crate) fn notes(&self) -> Vec<Vec<u8>> {
+        (self.global_excludes.as_ref()).map_or_else(Vec::new, GlobalExcludes::notes)
     }
 
     /// `DirectoryIgnorer.shouldIgnore`

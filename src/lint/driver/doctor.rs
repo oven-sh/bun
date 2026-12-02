@@ -454,6 +454,7 @@ pub(crate) fn lint(
     });
     let mut notes = std::mem::take(&mut *loader.warnings.lock());
     notes.append(&mut *loader.advice.lock());
+    notes.append(&mut loader.ignore_notes());
 
     let ignored = loader.ignored_eslint_config().map(|it| &it.0[..]);
 

@@ -990,7 +990,7 @@ _bun_fmt_completion() {
         '--staged[Only format files that are staged in git, and stage them again]' \
         '--changed[Only format files that differ from a branch or commit (default\: the default branch)]' \
         '--stdin-filepath[Format standard input as this file and print the result]:stdin-filepath:_files' \
-        '--ignore-path[Read ignore patterns from these files (default\: .gitignore, .prettierignore, .git/info/exclude)]:ignore-path:_files' \
+        '--ignore-path[Read ignore patterns from these files (default\: .gitignore, .prettierignore, .git/info/exclude, core.excludesFile)]:ignore-path:_files' \
         '--ignore-pattern[Skip files that match this pattern]:ignore-pattern' \
         '--with-node-modules[Format files in node_modules too]' \
         '--no-error-on-unmatched-pattern[Do not fail when an argument matches no file]' \

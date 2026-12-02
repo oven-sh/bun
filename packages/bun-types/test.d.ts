@@ -773,13 +773,15 @@ declare module "bun:test" {
     /**
      * Takes the table as a tagged template. The first line names the columns, and each row is passed as an object.
      */
-    each(headings: TemplateStringsArray, ...values: any[]): Describe<[row: any]>;
+    each<T = any>(headings: TemplateStringsArray, ...values: any[]): Describe<[row: T]>;
     // Repeated because `Parameters<typeof describe.each>` and `ReturnType<typeof describe.each>` use the last overload.
     each<const T>(table: readonly T[]): Describe<[T]>;
     /**
      * Like `each()`, but an array row is passed as one argument instead of being spread.
      */
     for<const T>(table: readonly T[]): Describe<[row: T]>;
+    for<T = any>(headings: TemplateStringsArray, ...values: any[]): Describe<[row: T]>;
+    // Keep the non-generic overload last for `ReturnType<typeof describe.for>`.
     for(headings: TemplateStringsArray, ...values: any[]): Describe<[row: any]>;
   }
   /**
@@ -1187,7 +1189,7 @@ declare module "bun:test" {
      * });
      * ```
      */
-    each(headings: TemplateStringsArray, ...values: any[]): Test<[row: any]>;
+    each<T = any>(headings: TemplateStringsArray, ...values: any[]): Test<[row: T]>;
     // Repeated because `Parameters<typeof test.each>` and `ReturnType<typeof test.each>` use the last overload.
     each<const T>(table: readonly T[]): Test<[T]>;
     /**
@@ -1202,6 +1204,8 @@ declare module "bun:test" {
      * ```
      */
     for<const Row>(table: readonly Row[]): TestWithContext<object, [row: Row]>;
+    for<T = any>(headings: TemplateStringsArray, ...values: any[]): TestWithContext<object, [row: T]>;
+    // Keep the non-generic overload last for `ReturnType<typeof test.for>`.
     for(headings: TemplateStringsArray, ...values: any[]): TestWithContext<object, [row: any]>;
     /**
      * Returns a `test` whose callbacks receive the {@link TestContext} with `fixtures` added to it.
@@ -1428,8 +1432,12 @@ declare module "bun:test" {
     each<T extends Readonly<[unknown, ...unknown[]]>>(table: readonly T[]): TestOfRows<T>;
     each<T extends readonly unknown[]>(table: readonly T[]): TestOfRows<T>;
     each<const T>(table: readonly T[]): TestOfRows<[row: T]>;
+    each<T = any>(headings: TemplateStringsArray, ...values: any[]): TestOfRows<[row: T]>;
+    // Keep the non-generic overload last for `ReturnType<typeof test.each>`.
     each(headings: TemplateStringsArray, ...values: any[]): TestOfRows<[row: any]>;
     for<const T>(table: readonly T[]): TestWithContext<Context, [row: T]>;
+    for<T = any>(headings: TemplateStringsArray, ...values: any[]): TestWithContext<Context, [row: T]>;
+    // Keep the non-generic overload last for `ReturnType<typeof test.for>`.
     for(headings: TemplateStringsArray, ...values: any[]): TestWithContext<Context, [row: any]>;
     extend: ExtendTest<Context>;
     /**

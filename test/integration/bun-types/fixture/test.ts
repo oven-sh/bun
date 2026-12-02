@@ -562,6 +562,55 @@ extended.each`
   a    | b
   ${1} | ${2}
 `("$a $b", async ({ a, b }) => expectType<any>(a + b));
+
+type TemplateRow = { count: number; label: string };
+
+test.each<TemplateRow>`
+  count | label
+  ${1}  | ${"one"}
+`("$label", (row, done) => {
+  expectType(row).is<TemplateRow>();
+  expectType(done).is<(err?: unknown) => void>();
+});
+describe.each<TemplateRow>`
+  count | label
+  ${1}  | ${"one"}
+`("$label", row => {
+  expectType(row).is<TemplateRow>();
+});
+test.for<TemplateRow>`
+  count | label
+  ${1}  | ${"one"}
+`("$label", (row, context) => {
+  expectType(row).is<TemplateRow>();
+  expectType(context.task.name).is<string>();
+});
+describe.for<TemplateRow>`
+  count | label
+  ${1}  | ${"one"}
+`("$label", row => {
+  expectType(row).is<TemplateRow>();
+});
+extended.each<TemplateRow>`
+  count | label
+  ${1}  | ${"one"}
+`("$label", row => {
+  expectType(row).is<TemplateRow>();
+});
+extended.for<TemplateRow>`
+  count | label
+  ${1}  | ${"one"}
+`("$label", (row, context) => {
+  expectType(row).is<TemplateRow>();
+  expectType(context.port).is<number>();
+  expectType(context.task.name).is<string>();
+});
+
+expectType<Parameters<Parameters<ReturnType<typeof describe.for>>[1]>[0]>().is<any>();
+expectType<Parameters<Parameters<ReturnType<typeof test.for>>[1]>[0]>().is<any>();
+expectType<Parameters<Parameters<ReturnType<typeof extended.for>>[1]>[0]>().is<any>();
+expectType<Parameters<Parameters<ReturnType<typeof extended.each>>[1]>[0]>().is<any>();
+
 // `Parameters<>` must see the (label, fn, options?) overload, same as for `test`.
 expectType<Parameters<typeof extended>[2]>().is<number | TestOptions | undefined>();
 expectType<Parameters<typeof extended.skip>[2]>().is<number | TestOptions | undefined>();

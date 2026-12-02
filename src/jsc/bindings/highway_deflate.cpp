@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <functional>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -801,6 +802,7 @@ static HWY_NOINLINE size_t Choose(const Batch& batch, size_t count, size_t end, 
     // With a match but for its length, then without it.
     alignas(64) int32_t saved[2 * kept];
     // No match spans so many others, but this way nothing depends on that.
+    HWY_DASSERT(std::equal(scratch.ends + std::min(count, kept - 2 * group), scratch.ends + count, scratch.starts, std::less<>()));
     for (size_t i = kept - 2 * group; i < count; i += lanes16)
         hn::Store(hn::Min(hn::Load(du16, scratch.ends + i), hn::Sub(hn::Load(du16, scratch.starts + i - (kept - 2 * group)), hn::Set(du16, 1))), du16, scratch.ends + i);
     for (size_t i = count; i < count + group; i += lanes16) {
@@ -830,7 +832,6 @@ static HWY_NOINLINE size_t Choose(const Batch& batch, size_t count, size_t end, 
                 }
                 overlaps = !hn::AllFalse(d16, isInside);
             }
-            HWY_DASSERT(hn::AllTrue(d16, hn::Lt(hn::Sub(indices, endsIn), hn::Set(d16, kept - 2 * group))));
             hn::Store(hn::And(hn::BitCast(du16, endsIn), hn::Set(du16, kept - 1)), du16, to.endsIn + i);
             indices = hn::Add(indices, hn::Set(d16, lanes16));
 

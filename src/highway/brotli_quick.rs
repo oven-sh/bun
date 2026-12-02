@@ -309,7 +309,7 @@ struct Line([u8; 64]);
 const STATE_LINES: usize = size_of::<State>() / size_of::<Line>();
 const COUNTS_LINES: usize = 84;
 const SCRATCH_LINES: usize = 3210;
-/// `kMaxWeight`, what one step adds to it, and the bytes at both ends of the input that are not parsed.
+/// `kMaxWeight`, what one step and a held match add to it, and the bytes at both ends of the input that are not parsed.
 const MAX_SYMBOLS: usize = 48000 + 8704;
 
 /// A meta-block that is ready.

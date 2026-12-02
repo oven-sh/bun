@@ -3333,10 +3333,20 @@ it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TI
 // The writev fast path is `#[cfg(unix)]`, and on Windows the amount a send
 // accepts is machine dependent, so the buffered precondition cannot be built there.
 describe.skipIf(isWindows)("socket write while data is buffered natively", () => {
-  // Counts received bytes per fill value. STALL_ON_ACCEPT=1 blocks the loop on
-  // accept so the kernel buffers stay full while the client writes.
+  const blockUntil = /* js */ `
+    function blockUntil(file) {
+      for (const end = Date.now() + 60_000; !existsSync(file); Bun.sleepSync(1)) {
+        if (Date.now() > end) throw new Error("nobody wrote " + file);
+      }
+    }
+  `;
+
+  // Counts received bytes per fill value. It never reads while the client writes, or the kernel could take all of a
+  // write: it waits for the file "drain", reads as many bytes as that says, writes "drained", and waits for "rest".
   const serverFixture = /* js */ `
+    import { existsSync, readFileSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
     const KNOWN = [0x61, 0x69, 0x73]; // 'a', 'i', 's'
     const counts = { a: 0, i: 0, s: 0, other: 0 };
     const runs = [];
@@ -3376,9 +3386,14 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
       c.on("end", done);
       c.on("close", done);
       c.on("error", done);
-      if (process.env.STALL_ON_ACCEPT === "1") {
-        Bun.sleepSync(1500);
-      }
+      blockUntil("drain");
+      const toDrain = Number(readFileSync("drain", "utf8"));
+      c.on("data", function stall() {
+        if (total < toDrain) return;
+        c.off("data", stall);
+        writeFileSync("drained", "");
+        blockUntil("rest");
+      });
     });
     server.listen(0, "127.0.0.1", () => {
       console.log(JSON.stringify({ port: server.address().port }));
@@ -3389,7 +3404,13 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
   // layer while data is still buffered. A _write callback that does not fire
   // synchronously means the chunk is now buffered natively.
   const clientFixture = /* js */ `
+    import { existsSync, renameSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
+    const drain = bytes => {
+      writeFileSync("drain.tmp", String(bytes));
+      renameSync("drain.tmp", "drain");
+    };
     const phase = process.argv[2]; // "loss" | "dup"
     const port = Number(process.argv[3]);
     const sock = net.connect(port, "127.0.0.1", () => {
@@ -3415,15 +3436,16 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
         finalChunk = Buffer.alloc(64 * 1024, 0x73);
         sent.s = finalChunk.length;
       } else {
-        // Leave a small (< 1MB) native remainder...
-        for (let attempt = 0; attempt < 64 && !sawPartial; attempt++) {
-          const C = Buffer.alloc(1024 * 1024, 0x61);
+        // Leave a small native remainder...
+        const C = Buffer.alloc(32 * 1024, 0x61);
+        for (let attempt = 0; attempt < 2048 && !sawPartial; attempt++) {
           sawPartial = !writeDirect(C);
           sent.a += C.length;
         }
         // ...then block the loop while the peer drains, so the next writev takes
         // the whole remainder plus a prefix of the new chunk (written > buffered.len).
-        if (sawPartial) Bun.sleepSync(1500);
+        drain(sent.a - C.length);
+        blockUntil("drained");
         finalChunk = Buffer.alloc(32 * 1024 * 1024, 0x69);
         sent.i = finalChunk.length;
       }
@@ -3438,6 +3460,8 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
       sock._write(finalChunk, "buffer", () => resolve());
       // bytesWritten counts flushed plus still-buffered bytes.
       sent.bw = sock.bytesWritten;
+      writeFileSync("rest", "");
+      if (phase === "loss") drain(0);
       flushed.then(() => {
         console.log(JSON.stringify(sent));
         sock.end();
@@ -3475,7 +3499,7 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
 
       await using server = Bun.spawn({
         cmd: [bunExe(), "server-fixture.mjs"],
-        env: phase === "loss" ? { ...bunEnv, STALL_ON_ACCEPT: "1" } : bunEnv,
+        env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",
         stderr: "pipe",

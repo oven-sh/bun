@@ -1,10 +1,11 @@
-import { afterAll, describe as describeAnywhere, expect, test } from "bun:test";
+import { describe as describeAnywhere, expect } from "bun:test";
 import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { linkSync } from "node:fs";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { unsupported } from "./harness/compiler";
+import { afterAll, givenToThisFile, test } from "./harness/default-timeout";
 import { run as runCommand } from "./harness/run";
 import { inTurn } from "./harness/shared-builds";
 
@@ -298,7 +299,7 @@ export function addressSpaceForObjects(part: number, parts: number) {
   // The cases run at once, so one of them may take about as long as the file, and with a sanitizer the file takes over two minutes.
   const inPart = (define: typeof test) => (name: string, body: () => Promise<void>, timeout?: number) => {
     if (!isInPart()) return;
-    const limit = timeout && isASAN ? timeout * 2 : timeout;
+    const limit = timeout && Math.max(isASAN ? timeout * 2 : timeout, givenToThisFile);
     define(name, limit ? () => commandDeadline.run(performance.now() + limit * 0.9, body) : body, limit);
   };
 

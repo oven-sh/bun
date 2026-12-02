@@ -6311,6 +6311,36 @@ it("test syscall errno, issue#4198", () => {
   rmdirSync(path);
 });
 
+// Some versions of Windows open a directory by these names even if the open asks for a file.
+describe.skipIf(!isWindows).each(["::$INDEX_ALLOCATION", ":$I30:$INDEX_ALLOCATION"])('"directory%s"', suffix => {
+  it.each([
+    ["unlinkSync()", async (path: string) => unlinkSync(path)],
+    ["promises.unlink()", (path: string) => promises.unlink(path)],
+    ["Bun.file().delete()", (path: string) => Bun.file(path).delete()],
+  ])("%s does not remove the directory", async (_, unlink) => {
+    using dir = tempDir("unlink-index-allocation", { directory: {} });
+    const result = await unlink(join(String(dir), "directory") + suffix).catch(error => error.code);
+    expect({ result, entries: readdirSync(String(dir)) }).toEqual({ result: "EPERM", entries: ["directory"] });
+  });
+
+  it("unlinkSync() removes a junction and keeps its target", () => {
+    using dir = tempDir("unlink-index-allocation-junction", { target: {} });
+    symlinkSync(join(String(dir), "target"), join(String(dir), "junction"), "junction");
+    unlinkSync(join(String(dir), "junction") + suffix);
+    expect(readdirSync(String(dir))).toEqual(["target"]);
+  });
+});
+
+it.skipIf(!isWindows).each([
+  ["unlinkSync", "directory", "EPERM"],
+  ["rmdirSync", "directory", "EPERM"],
+  ["rmdirSync", "file", "ENOENT"],
+] as const)('%s("%s::$DATA") fails with %s', (method, name, code) => {
+  using dir = tempDir("remove-data-stream", { directory: {}, file: "" });
+  expect(() => fs[method](join(String(dir), name) + "::$DATA")).toThrow(expect.objectContaining({ code }));
+  expect(readdirSync(String(dir)).sort()).toEqual(["directory", "file"]);
+});
+
 describe("error.syscall is node's operation name, not the raw kernel syscall", () => {
   // Node documents err.syscall as a stable, platform-independent operation
   // name ("stat", "lstat", "utime", ...). On Linux, Bun implements stat via
@@ -8057,12 +8087,15 @@ describe("a throw from a node-style callback is an uncaughtException", () => {
       const log = [];
       fs.stat(${file}, (err, st) => {
         log.push("fs-cb:" + (err === null) + ":" + st.isFile());
+        setTimeout(() => log.push("setTimeout"), 1);
+        setImmediate(() => log.push("setImmediate"));
         process.nextTick(() => log.push("tick-from-fs-cb"));
+        // The timer is due now, so it would come first if this callback ran among the immediates.
+        Bun.sleepSync(5);
       });
-      setImmediate(() => log.push("setImmediate"));
       process.on("exit", () => console.log(log.join(",")));
     `);
-    expect(stdout).toBe("fs-cb:true:true,tick-from-fs-cb,setImmediate");
+    expect(stdout).toBe("fs-cb:true:true,tick-from-fs-cb,setImmediate,setTimeout");
     expect(exitCode).toBe(0);
   });
 

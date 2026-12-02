@@ -26,7 +26,7 @@ dns.prefetch("bun.com", 443);
 `Bun.dns.lookup()` accepts a `backend` option that selects the resolver implementation:
 
 - `"c-ares"`: Bun's own asynchronous resolver, which is named after the [c-ares](https://c-ares.org/) library that it is modeled on. It reads `/etc/resolv.conf` directly, so it does not consult NSS modules such as `systemd-resolved`. If a name server refuses or fails a query, Bun asks the next one. Bun sends names under `.local` and `.localhost` to `"system"`. It does the same for other names if `/etc/resolv.conf` has no `nameserver` line and you have not called `setServers()`. This backend is the default for `Bun.dns.lookup()` on Linux.
-- `"system"`: the platform's own resolver (the non-blocking system API on macOS and Windows, `getaddrinfo` on a thread pool everywhere else). This backend is the default on macOS, Windows, and Android.
+- `"system"`: the platform's own resolver (the non-blocking system API on macOS, `getaddrinfo` on a thread pool everywhere else). This backend is the default on macOS, Windows, and Android.
 - `"getaddrinfo"` (alias `"libc"`): the POSIX `getaddrinfo(3)` function on a thread pool. On Windows it is the same as `"system"`.
 
 ```ts

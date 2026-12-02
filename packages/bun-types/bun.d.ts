@@ -2603,8 +2603,8 @@ declare module "bun" {
          * On macOS, `"getaddrinfo"` shouldn't be necessary because
          * `"system"` uses the same API underneath (except non-blocking).
          *
-         * On Windows, the non-blocking `GetAddrInfoExW` is used by default, and
-         * when specifying backends "system", "libc", or "getaddrinfo".
+         * On Windows, `GetAddrInfoW` runs on the same threads. It is used by
+         * default, and when specifying backends "system", "libc", or "getaddrinfo".
          */
         backend?: "libc" | "c-ares" | "system" | "getaddrinfo";
       },

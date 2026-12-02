@@ -1259,10 +1259,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       let grouptitle = `${getAnsi("gray")}[${index}/${total}]${getAnsi("reset")} ${title}`;
       if (attempt > 1) grouptitle += ` ${getAnsi("gray")}[attempt #${attempt}]${getAnsi("reset")}`;
 
+      const startedAt = Date.now();
       if (concurrent && saysDuration) {
         // Where a further try begins. The title of the first alone would be taken for a file that took no time.
         if (attempt > 1) console.log(grouptitle);
-        const startedAt = Date.now();
         result = await fn(index);
         const seconds = ((Date.now() - startedAt) / 1000).toFixed(2);
         if (result.ok) console.log(`${grouptitle} ${getAnsi("gray")}(${seconds}s)${getAnsi("reset")}`);
@@ -1284,7 +1284,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         break;
       }
 
-      const color = attempt >= maxAttempts ? "red" : "yellow";
+      // A job that is ended at its limit does not say which file hung, so each further try may take less of what is left.
+      const isLastAttempt = attempt >= maxAttempts || Date.now() - startedAt > jobBudgetMs() / attempt;
+      const color = isLastAttempt ? "red" : "yellow";
       const label = `${getAnsi(color)}[${index}/${total}] ${title} - ${error}${getAnsi("reset")}`;
       if (concurrent) {
         // Don't open a group mid-phase: it would re-anchor the log viewer's
@@ -1301,7 +1303,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       failure ||= result;
       flaky ||= true;
 
-      if (attempt >= maxAttempts || isAlwaysFailure(error)) {
+      if (isLastAttempt || isAlwaysFailure(error)) {
         flaky = false;
         failedResults.push(failure);
         failedResultsTitles.push(title);
@@ -1694,13 +1696,12 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
               ? `\n\n\`\`\`terminal\n${cases.map(({ name, message }) => `✗ ${name}\n${message}`).join("\n\n")}\n\`\`\`\n\n`
               : "";
             const unlisted = !isKnownFlakyTest(title);
-            const url = getFileUrl(title);
             reportAnnotationToBuildkite({
               context: unlisted ? "flaky-new" : "flaky",
               label: title,
               style: "warning",
               priority: unlisted ? 4 : 3,
-              content: `<details><summary><a${url === undefined ? "" : ` href="${url}"`}><code>${title}</code></a> - ${reason} <i>(in the parallel batch on ${getBuildLabel()}; passed alone)</i>${unlisted ? " <b>(not in test/flaky-tests.txt)</b>" : ""}</summary>${detail}</details>`,
+              content: `<details><summary><a href="${getFileUrl(title)}"><code>${title}</code></a> - ${reason} <i>(in the parallel batch on ${getBuildLabel()}; passed alone)</i>${unlisted ? " <b>(not in test/flaky-tests.txt)</b>" : ""}</summary>${detail}</details>`,
             });
           }
         }
@@ -2713,6 +2714,7 @@ async function spawnBunTest(
 
   const env: SpawnEnv = {
     GITHUB_ACTIONS: "true", // always true so annotations are parsed
+    TEST_CASE_TIMEOUT: `${perTestTimeout}`, // for the limits that a file brings: test/aot/harness/default-timeout.ts
     ...opts.env,
   };
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(relative(cwd, absPath))) {

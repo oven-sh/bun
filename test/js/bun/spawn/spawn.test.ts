@@ -23,6 +23,7 @@ import {
   fstatSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
   rmSync,
@@ -712,10 +713,13 @@ describe("spawn unref and kill should not hang", () => {
   it("should not hang after unref", async () => {
     const proc = spawn({
       cmd: [bunExe(), path.join(import.meta.dir, "does-not-hang.js")],
+      env: bunEnv,
+      stdin: "pipe",
     });
 
-    await proc.exited;
-    expect().pass();
+    const exitCode = await proc.exited;
+    await proc.stdin.end();
+    expect(exitCode).toBe(0);
   });
 });
 
@@ -2626,6 +2630,46 @@ describe.concurrent("a child's stdio pipes reach EOF", () => {
     proc.stdin.write("123");
     await proc.stdin.end();
     expect(await collectOutput(proc)).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
+  });
+});
+
+// Comes with winget and runs until it is killed. The processes of a package share a job.
+const packagedAlias = join(process.env.LOCALAPPDATA ?? "", "Microsoft/WindowsApps/WindowsPackageManagerServer.exe");
+describe.skipIf(!isWindows || !existsSync(packagedAlias))("a packaged app that is spawned by its full path", () => {
+  const spawnUnrelated = () =>
+    spawn({ cmd: [packagedAlias], detached: true, stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
+
+  it("starts while another process of its package is running", async () => {
+    await using _ = spawnUnrelated();
+    await using child = spawn({ cmd: [readlinkSync(packagedAlias)], stdio: ["ignore", "ignore", "ignore"] });
+    child.kill();
+    expect(await child.exited).toBe(143);
+  });
+
+  it("does not make later processes of its package end with the parent", async () => {
+    await using parent = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `console.write(String(Bun.spawn([process.argv[1]], { stderr: "ignore" }).pid))`,
+        readlinkSync(packagedAlias),
+      ],
+      env: bunEnv,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const childPid = Number(new TextDecoder().decode((await parent.stdout.getReader().read()).value));
+    expect(childPid).toBeGreaterThan(0);
+    try {
+      await using unrelated = spawnUnrelated();
+      parent.kill();
+      await parent.exited;
+      unrelated.kill();
+      expect(await unrelated.exited).toBe(143);
+    } finally {
+      try {
+        process.kill(childPid);
+      } catch {}
+    }
   });
 });
 

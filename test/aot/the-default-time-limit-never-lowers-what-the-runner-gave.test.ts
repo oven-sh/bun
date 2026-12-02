@@ -218,7 +218,8 @@ test("no file here sets a default under the runner's number by itself", () => {
 test("no test file here hands a limit of its own to what it took straight from bun:test", () => {
   const limit = /^\s*\},\s*[\d_]+,?\s*\);?\s*$|^\s*[\d_]{4,},?\s*\n\s*\);|\),\s*[\d_]{4,}\s*\);\s*$/m;
   const direct: string[] = [];
-  for (const file of new Bun.Glob("**/*.test.ts").scanSync({ cwd: import.meta.dir })) {
+  for (const file of new Bun.Glob("**/*.ts").scanSync({ cwd: import.meta.dir })) {
+    if (!/\.test\.ts$|-cases\.ts$|^(?:engine|trimmed-is-whole)[\\/][^\\/]+$/.test(file)) continue;
     if (file.includes("node_modules") || /^parallel[\\/]/.test(file)) continue;
     const text = readFileSync(join(import.meta.dir, file), "utf8").replaceAll("\r\n", "\n");
     // Behind the first statement that imports nothing may stand the text of another test file.

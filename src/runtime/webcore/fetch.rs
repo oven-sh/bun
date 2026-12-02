@@ -1061,23 +1061,25 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
     headers = 'extract_headers: {
         // Holds the +1 from `create_from_js` until this block exits.
         let mut created_headers: Option<HeadersRef> = None;
+        let (headers_object, wrapped_headers);
 
-        let fetch_headers: Option<*mut FetchHeaders> = 'brk: {
+        let fetch_headers: Option<&FetchHeaders> = 'brk: {
             if let Some(options) = options_object {
                 if let Some(headers_value) =
                     options.fast_get(global_this, jsc::BuiltinName::Headers)?
                 {
                     if !headers_value.is_undefined() {
-                        if let Some(headers__) = FetchHeaders::cast(headers_value) {
-                            // `FetchHeaders` is an opaque ZST FFI handle (S008) — safe deref.
-                            if bun_opaque::opaque_deref_mut(headers__.as_ptr()).is_empty() {
+                        headers_object = headers_value;
+                        wrapped_headers = FetchHeaders::cast(&headers_object);
+                        if let Some(headers__) = wrapped_headers.as_deref() {
+                            if headers__.is_empty() {
                                 break 'brk None;
                             }
-                            break 'brk Some(headers__.as_ptr());
+                            break 'brk Some(headers__);
                         }
 
                         if let Some(headers__) = HeadersRef::create_from_js(ctx, headers_value)? {
-                            break 'brk Some(created_headers.insert(headers__).as_ptr());
+                            break 'brk Some(created_headers.insert(headers__));
                         }
 
                         break 'brk None;
@@ -1087,7 +1089,7 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
 
             if let Some(req) = &request {
                 if let Some(head) = req.get_fetch_headers_unless_empty() {
-                    break 'brk Some(head.as_ptr());
+                    break 'brk Some(head);
                 }
                 break 'brk None;
             }
@@ -1097,16 +1099,17 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
                     options.fast_get(global_this, jsc::BuiltinName::Headers)?
                 {
                     if !headers_value.is_undefined() {
-                        if let Some(headers__) = FetchHeaders::cast(headers_value) {
-                            // `FetchHeaders` is an opaque ZST FFI handle (S008) — safe deref.
-                            if bun_opaque::opaque_deref_mut(headers__.as_ptr()).is_empty() {
+                        headers_object = headers_value;
+                        wrapped_headers = FetchHeaders::cast(&headers_object);
+                        if let Some(headers__) = wrapped_headers.as_deref() {
+                            if headers__.is_empty() {
                                 break 'brk None;
                             }
-                            break 'brk Some(headers__.as_ptr());
+                            break 'brk Some(headers__);
                         }
 
                         if let Some(headers__) = HeadersRef::create_from_js(ctx, headers_value)? {
-                            break 'brk Some(created_headers.insert(headers__).as_ptr());
+                            break 'brk Some(created_headers.insert(headers__));
                         }
 
                         break 'brk None;
@@ -1117,11 +1120,7 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
             break 'extract_headers headers;
         };
 
-        let result = if let Some(headers_) = fetch_headers {
-            // `headers_` points to a live FetchHeaders (either JS-owned or
-            // refcounted via `created_headers` above). `FetchHeaders` is
-            // an opaque ZST FFI handle (S008) — safe `*mut → &mut` deref.
-            let headers_ref = bun_opaque::opaque_deref_mut(headers_);
+        let result = if let Some(headers_ref) = fetch_headers {
             if url.is_s3() {
                 if let Some(range_) = headers_ref.fast_get(HTTPHeaderName::Range) {
                     range = Some(range_.to_owned_slice_z());

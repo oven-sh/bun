@@ -585,13 +585,10 @@ where
         resp.on_aborted(|this, resp| Self::on_close(this, resp), self.as_ctx_ptr());
     }
 
-    pub(crate) fn set_cookies(&self, cookie_map: Option<*mut CookieMap>) {
-        // S008: `CookieMap` is an `opaque_ffi!` ZST — safe `*const → &` deref.
+    pub(crate) fn set_cookies(&self, cookie_map: Option<&CookieMap>) {
         // `new_ref` takes a ref for storage. Replacing drops (and so unrefs)
         // the old one.
-        drop(self.cookies.replace(
-            cookie_map.map(|p| CookieMapRef::new_ref(bun_opaque::opaque_deref(p.cast_const()))),
-        ));
+        drop(self.cookies.replace(cookie_map.map(CookieMapRef::new_ref)));
     }
 
     pub(crate) fn on_resolve(
@@ -1685,7 +1682,7 @@ where
         let Some(if_range) = self.if_range.as_deref() else {
             return true;
         };
-        let Some(headers) = self.response_mut().and_then(|r| r.get_init_headers_mut()) else {
+        let Some(headers) = self.response_mut().and_then(|r| r.get_init_headers()) else {
             return false;
         };
         let etag = headers
@@ -1829,7 +1826,7 @@ where
         // managing partial responses themselves.
         let user_handles_range = if let Some(r) = self.response_mut() {
             r.status_code() != 200
-                || r.get_init_headers_mut()
+                || r.get_init_headers()
                     .map(|h| h.fast_has(jsc::HTTPHeaderName::ContentRange))
                     .unwrap_or(false)
         } else {
@@ -2403,11 +2400,8 @@ where
                 Body::Value::Used | Body::Value::Null | Body::Value::Empty | Body::Value::Error(_)
             )
         };
-        // `fast_get`/`fast_has` take `&mut self` (FFI shim), so use the `_mut`
-        // accessor — `get_fetch_headers()` and `get_init_headers()` alias the
-        // same `init.headers` field.
         if !body_decides_framing {
-            if let Some(headers) = response.get_init_headers_mut() {
+            if let Some(headers) = response.get_init_headers() {
                 // first respect the headers
                 if !MUX {
                     if let Some(transfer_encoding) =
@@ -3220,7 +3214,7 @@ where
         let user_handles_range = self.response_mut().is_some_and(|response| {
             response.status_code() != 200
                 || response
-                    .get_init_headers_mut()
+                    .get_init_headers()
                     .is_some_and(|headers| headers.fast_has(jsc::HTTPHeaderName::ContentRange))
         });
         if user_handles_range || !self.if_range_matches_response() {
@@ -3317,7 +3311,7 @@ where
             let app_cl = (status == 304)
                 .then(|| {
                     let s = response
-                        .get_init_headers_mut()?
+                        .get_init_headers()?
                         .fast_get(jsc::HTTPHeaderName::ContentLength)?
                         .to_utf8();
                     bun_core::parse_int::<u64>(s.slice(), 10).ok()
@@ -3611,7 +3605,7 @@ where
         };
 
         let (content_type, needs_content_type) =
-            get_content_type(response.get_init_headers_mut(), blob);
+            get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
         if let Some(mut headers_) = response.swap_init_headers() {
@@ -3634,7 +3628,7 @@ where
             self.do_write_status(status);
         }
 
-        if let Some(mut cookies) = self.cookies.replace(None) {
+        if let Some(cookies) = self.cookies.replace(None) {
             let server = self.server();
             let global_this = server.global_this();
             let resp = self.resp.get().expect("infallible: resp bound");
@@ -4510,7 +4504,7 @@ impl<const DEBUG_MODE: bool> Flags<DEBUG_MODE> {
     }
 }
 
-fn get_content_type(headers: Option<&mut FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
+fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
     let mut needs_content_type = true;
 
     let content_type: MimeType = 'brk: {

@@ -43,6 +43,29 @@ pub(super) mod ffi {
     pub(crate) const NID_X25519: c_int = 948;
     pub(crate) const NID_kx_ecdhe: c_int = 952;
 
+    const LOOP_STATE_SLOTS: usize = 6; // US_SSL_LOOP_STATE_SLOTS
+
+    /// Restored on drop, which is a no-op while all slots are null.
+    #[repr(transparent)]
+    pub(crate) struct SavedLoopState([*mut c_void; LOOP_STATE_SLOTS]);
+
+    impl SavedLoopState {
+        pub(crate) fn empty() -> Self {
+            debug_assert_eq!(
+                LOOP_STATE_SLOTS as c_int,
+                us_internal_ssl_loop_state_slots(),
+                "loop-state snapshot size drifted from US_SSL_LOOP_STATE_SLOTS in internal.h"
+            );
+            Self([core::ptr::null_mut(); LOOP_STATE_SLOTS])
+        }
+    }
+
+    impl Drop for SavedLoopState {
+        fn drop(&mut self) {
+            us_internal_ssl_loop_state_restore(self);
+        }
+    }
+
     unsafe extern "C" {
         // ── SSL session/handshake info ───────────────────────────────────
         pub(crate) safe fn SSL_get_version(ssl: &SSL) -> bun_core::CStrRef<'static>;
@@ -100,12 +123,11 @@ pub(super) mod ffi {
         pub(crate) safe fn OBJ_nid2sn(nid: c_int) -> Option<bun_core::CStrRef<'static>>;
 
         /// Save/restore the per-loop BIO routing state around in-handshake JS
-        /// callbacks (defined in usockets' openssl.cpp). The caller's snapshot
-        /// array must have exactly `us_internal_ssl_loop_state_slots()`
-        /// elements (US_SSL_LOOP_STATE_SLOTS in internal.h).
-        pub(crate) safe fn us_internal_ssl_loop_state_slots() -> c_int;
-        pub(crate) safe fn us_internal_ssl_loop_state_save(ssl: &SSL, out: *mut *mut c_void);
-        pub(crate) safe fn us_internal_ssl_loop_state_restore(saved: *mut *mut c_void);
+        /// callbacks (defined in usockets' openssl.cpp).
+        safe fn us_internal_ssl_loop_state_slots() -> c_int;
+        /// SAFETY: `ssl` belongs to a uSockets socket, and `out` is dropped before the callback returns to BoringSSL.
+        pub(crate) fn us_internal_ssl_loop_state_save(ssl: &SSL, out: &mut SavedLoopState);
+        safe fn us_internal_ssl_loop_state_restore(saved: &SavedLoopState);
         pub(crate) safe fn SSL_is_server(ssl: &SSL) -> c_int;
         // Swaps the cert/key/chain (and session-related state) this connection
         // serves to those of `ctx`; takes its own reference to `ctx`.

@@ -170,15 +170,8 @@ impl BodyMixin for Response {
         Response::get_body_value(self)
     }
     #[inline]
-    fn get_fetch_headers(&self) -> Option<core::ptr::NonNull<FetchHeaders>> {
-        // Opaque C++ handle. Return the raw `*mut`
-        // directly (via `HeadersRef::as_ptr`) so the provenance is mutable;
-        // going through `as_deref()` would derive it from a `&FetchHeaders`
-        // and make the later `as_mut()` UB under Stacked Borrows.
-        self.init.get().headers.as_ref().map(|h| {
-            core::ptr::NonNull::new(h.as_ptr())
-                .expect("HeadersRef wraps a non-null *mut FetchHeaders")
-        })
+    fn get_fetch_headers(&self) -> Option<&FetchHeaders> {
+        self.get_init_headers()
     }
     #[inline]
     fn get_form_data_encoding(
@@ -247,14 +240,12 @@ impl Response {
     }
 
     /// R-2 `JsCell` escape hatch — single-JS-thread invariant. Centralises the
-    /// `unsafe { self.init.get_mut() }` deref so the four call sites
-    /// ([`get_init_headers_mut`], [`header`], [`get_or_create_headers`],
-    /// [`get_content_type`]) read it as a plain `&mut Init`.
+    /// `unsafe { self.init.get_mut() }` deref so the call sites read it as a plain `&mut Init`.
     ///
     /// # Safety (encapsulated)
     /// `Response` is JS-thread-affine (`!Sync`) and `init` is never reborrowed
     /// across re-entrant JS; the returned `&mut Init` is held only for FFI
-    /// out-param writes (`FetchHeaders::fast_get`/`put`) that do not call back
+    /// calls on its headers that do not call back
     /// into Response host-fns, so no overlapping `&mut Init` is live.
     #[inline]
     #[allow(clippy::mut_from_ref)]
@@ -274,7 +265,7 @@ impl Response {
         &self,
         global: &JSGlobalObject,
     ) -> JsResult<Option<HeadersRef>> {
-        match self.init_mut().headers.as_ref() {
+        match self.get_init_headers() {
             Some(headers) => headers.clone_this(global),
             None => Ok(None),
         }
@@ -397,10 +388,6 @@ impl Response {
 }
 
 impl Response {
-    pub(crate) fn get_fetch_headers(&self) -> Option<&FetchHeaders> {
-        self.init.get().headers.as_deref()
-    }
-
     #[inline]
     pub(crate) fn status_code(&self) -> u16 {
         self.init.get().status_code
@@ -479,9 +466,7 @@ impl Response {
     }
 
     pub(crate) fn get_content_type(&self) -> JsResult<Option<Utf8Bytes<'_>>> {
-        // R-2 escape hatch via `init_mut()` — `fast_get` (FFI out-param write)
-        // does not re-enter JS.
-        if let Some(headers) = self.init_mut().headers.as_mut() {
+        if let Some(headers) = self.get_init_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
                 return Ok(Some(value.to_utf8()));
             }
@@ -1104,10 +1089,7 @@ impl Init {
     }
 
     fn set_headers(&mut self, global_this: &JSGlobalObject, headers: JSValue) -> JsResult<()> {
-        // `JSValue::as_class_ref::<FetchHeaders>()` requires `JsClass`; FetchHeaders is a hand-bound opaque, so use its dedicated `cast()` (wraps `WebCore__FetchHeaders__cast_`).
-        if let Some(orig) = FetchHeaders::cast(headers) {
-            // `orig` is a live `WebCore::FetchHeaders*` borrowed from JS; `FetchHeaders` is an opaque ZST FFI handle (S008) — safe deref.
-            let orig = bun_opaque::opaque_deref_mut(orig.as_ptr());
+        if let Some(orig) = FetchHeaders::cast(&headers) {
             if !orig.is_empty() {
                 self.headers = orig.clone_this(global_this)?;
             }

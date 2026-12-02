@@ -38,7 +38,7 @@ int us_udp_packet_buffer_truncated(struct us_udp_packet_buffer_t *buf, int index
     return bsd_udp_packet_buffer_truncated((struct udp_recvbuf *)buf, index);
 }
 
-int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengths, void** addresses, int num) {
+int us_udp_socket_send(struct us_udp_socket_t *s, const struct us_udp_datagram_t *datagrams, int num) {
     if (num == 0) return 0;
     int fd = us_poll_fd((struct us_poll_t *) s);
 
@@ -46,10 +46,8 @@ int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengt
 
     int total_sent = 0;
     while (num > 0) {
-        int count = bsd_udp_setup_sendbuf(buf, LIBUS_SEND_BUFFER_LENGTH, payloads, lengths, addresses, num);
-        payloads += count;
-        lengths += count;
-        addresses += count;
+        int count = bsd_udp_setup_sendbuf(buf, LIBUS_SEND_BUFFER_LENGTH, datagrams, num);
+        datagrams += count;
         num -= count;
         // TODO nohang flag?
         int sent = bsd_sendmmsg(fd, buf, MSG_DONTWAIT);
@@ -86,24 +84,22 @@ int us_udp_socket_bound_port(struct us_udp_socket_t *s) {
     return s->port;
 }
 
-void us_udp_socket_bound_ip(struct us_udp_socket_t *s, char *buf, int *length) {
+size_t us_udp_socket_bound_ip(struct us_udp_socket_t *s, char buf[16]) {
   struct bsd_addr_t addr;
-  if (bsd_local_addr(us_poll_fd((struct us_poll_t *)s), &addr) || *length < bsd_addr_get_ip_length(&addr)) {
-    *length = 0;
-  } else {
-    *length = bsd_addr_get_ip_length(&addr);
-    memcpy(buf, bsd_addr_get_ip(&addr), *length);
+  if (bsd_local_addr(us_poll_fd((struct us_poll_t *)s), &addr) || !bsd_addr_get_ip_length(&addr)) {
+    return 0;
   }
+  memcpy(buf, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
+  return bsd_addr_get_ip_length(&addr);
 }
 
-void us_udp_socket_remote_ip(struct us_udp_socket_t *s, char *buf, int *length) {
+size_t us_udp_socket_remote_ip(struct us_udp_socket_t *s, char buf[16]) {
   struct bsd_addr_t addr;
-  if (bsd_remote_addr(us_poll_fd((struct us_poll_t *)s), &addr) || *length < bsd_addr_get_ip_length(&addr)) {
-    *length = 0;
-  } else {
-    *length = bsd_addr_get_ip_length(&addr);
-    memcpy(buf, bsd_addr_get_ip(&addr), *length);
+  if (bsd_remote_addr(us_poll_fd((struct us_poll_t *)s), &addr) || !bsd_addr_get_ip_length(&addr)) {
+    return 0;
   }
+  memcpy(buf, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
+  return bsd_addr_get_ip_length(&addr);
 }
 
 __attribute__((always_inline)) void *us_udp_socket_user(struct us_udp_socket_t *udp) {

@@ -325,13 +325,8 @@ pub(crate) extern "C" fn Bun__nodeQuic__processEndpoint(owner: &QuicEndpoint) {
 
 bun_event_loop::impl_timer_owner!(QuicEndpoint; from_timer_ptr => event_loop_timer);
 
-extern "C" fn on_drain(socket: *mut uws::udp::Socket) {
-    let user = uws::udp::Socket::opaque_mut(socket).user();
-    if user.is_null() {
-        return;
-    }
-    // SAFETY: `user` is the QuicEndpoint, live until close.
-    let this = unsafe { &*user.cast::<QuicEndpoint>() };
+extern "C" fn on_drain(socket: &uws::udp::WithUser<QuicEndpoint>) {
+    let this = socket.user();
     if this.closed.get() {
         return;
     }
@@ -343,13 +338,16 @@ extern "C" fn on_drain(socket: *mut uws::udp::Socket) {
     }
     this.schedule_process();
 }
-extern "C" fn on_close(socket: *mut uws::udp::Socket) {
-    let user = uws::udp::Socket::opaque_mut(socket).user();
-    // SAFETY: `user` is the QuicEndpoint, live until close.
-    let this = unsafe { &*user.cast::<QuicEndpoint>() };
+extern "C" fn on_close(socket: &uws::udp::WithUser<QuicEndpoint>) {
+    let this = socket.user();
     let _ = this.socket.take().map(uws::udp::OwnedSocket::into_raw);
 }
-extern "C" fn on_recv_error(_socket: *mut uws::udp::Socket, _errno: c_int, _is_errqueue: c_int) {}
+extern "C" fn on_recv_error(
+    _socket: &uws::udp::WithUser<QuicEndpoint>,
+    _errno: c_int,
+    _is_errqueue: c_int,
+) {
+}
 
 thread_local! {
     /// A server may advertise another local endpoint's address as its
@@ -360,20 +358,33 @@ thread_local! {
 
 const ENDPOINT_REGISTRY_INLINE_CAP: usize = 4;
 
-fn registry_socket_by_addr(addr: &PathAddr, not: &QuicEndpoint) -> Option<*mut uws::udp::Socket> {
+/// Sends from the other endpoint that is bound to `addr`, if there is one.
+fn registry_send(
+    addr: &PathAddr,
+    not: &QuicEndpoint,
+    datagrams: &[uws::udp::Datagram<'_>],
+) -> Option<c_int> {
     let want = addr.decode().map(|(f, p, ip)| (f, p, ip.to_vec()));
-    ENDPOINT_REGISTRY.with_borrow(|v| {
+    // `move`: freeing `want` after the send could overwrite its errno.
+    let socket = ENDPOINT_REGISTRY.with_borrow(move |v| {
         v.iter().copied().find_map(|e| {
             if core::ptr::eq(e, not) {
                 return None;
             }
-            // SAFETY: registered endpoints are unregistered in finish_close
-            // before they can be freed.
+            // SAFETY: registered endpoints are unregistered in release_native
+            // before they can be freed. Nothing here releases one.
             let e = unsafe { &*e };
             let theirs = e.local_addr.get();
             (theirs.decode().map(|(f, p, ip)| (f, p, ip.to_vec())) == want).then(|| e.socket())
         })?
-    })
+    })?;
+    Some(socket.send(datagrams))
+}
+
+fn udp_peer(addr: &PathAddr) -> uws::udp::Peer<'_> {
+    // SAFETY: `PathAddr` has the size and alignment of `sockaddr_in6`, and its family is always initialized.
+    let inet = unsafe { &*core::ptr::from_ref(addr).cast::<uws::udp::InetSockaddr>() };
+    uws::udp::Peer { inet }
 }
 
 /// Header byte 0 bit 7 (RFC 8999 sec 5.1): 1 = long header, 0 = short.
@@ -392,14 +403,8 @@ const VERNEG_PROBE_CID_LEN: usize = 8;
 const VERNEG_PROBE_LEN: usize = 1200;
 const SHORT_HEADER_DCID_LEN: usize = 8;
 
-fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
-    let user = uws::udp::Socket::opaque_mut(socket).user();
-    if user.is_null() {
-        return;
-    }
-    // SAFETY: `user` was set to the QuicEndpoint at bind time
-    // and stays live until close; all mutated fields are Cell-based.
-    let this = unsafe { &*user.cast::<QuicEndpoint>() };
+fn on_data(socket: &uws::udp::WithUser<QuicEndpoint>, packets: uws::udp::Packets<'_>) {
+    let this = socket.user();
     let global_ptr = this.global.get();
     if global_ptr.is_null() {
         return;
@@ -560,7 +565,7 @@ fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
                     payload.len(),
                     local.as_ptr().cast(),
                     core::ptr::from_ref(peer).cast(),
-                    user.cast(),
+                    core::ptr::from_ref(this).cast_mut().cast(),
                     0,
                 );
             }
@@ -665,16 +670,17 @@ impl QuicEndpoint {
                 sent += 1;
                 continue;
             }
-            let out_socket = if spec.local_sa.decode() != my_addr.decode() {
-                registry_socket_by_addr(spec.local_sa, this).unwrap_or(socket)
+            let datagrams = [uws::udp::Datagram {
+                payload: payload.into(),
+                address: udp_peer(spec.dest_sa),
+            }];
+            let rv = if spec.local_sa.decode() != my_addr.decode()
+                && let Some(rv) = registry_send(spec.local_sa, this, &datagrams)
+            {
+                rv
             } else {
-                socket
+                socket.send(&datagrams)
             };
-            let rv = uws::udp::Socket::opaque_mut(out_socket).send(
-                &[payload.as_ptr()],
-                &[payload.len()],
-                &[spec.dest_sa.as_ptr().cast()],
-            );
             if rv < 1 {
                 // SAFETY: `errno_ptr()` is this thread's errno slot.
                 unsafe {
@@ -1240,18 +1246,27 @@ impl QuicEndpoint {
         }
         let mut err: c_int = 0;
         let cfg = self.bind_config.get();
-        let socket = uws::udp::Socket::create(
-            uws::Loop::get(),
-            on_data,
-            on_drain,
-            on_close,
-            on_recv_error,
-            bun_core::ZStr::from_slice_with_nul(&cfg.host),
-            cfg.port,
-            0,
-            Some(&mut err),
-            core::ptr::from_ref(self).cast_mut().cast::<c_void>(),
-        );
+        let loop_ = uws::Loop::get();
+        let host_or_fd = uws::udp::HostOrFd::Host {
+            host: bun_core::ZStr::from_slice_with_nul(&cfg.host),
+            port: cfg.port,
+            options: 0,
+        };
+        // SAFETY: the wrapper is rooted by the caller, then by the strong `this_value`. Only
+        // `deliver_endpoint_close` downgrades it, after the close and outside these callbacks. `on_close`
+        // takes `socket`. `Drop` closes a socket that is still open at shutdown.
+        let socket = unsafe {
+            uws::udp::OwnedSocket::create(
+                loop_,
+                on_data,
+                on_drain,
+                on_close,
+                on_recv_error,
+                host_or_fd,
+                &mut err,
+                self,
+            )
+        };
         let Some(socket) = socket else {
             this_value.set_js_ref_strong(global);
             self.finish_close();
@@ -1261,13 +1276,10 @@ impl QuicEndpoint {
         };
         // Linked only while we hold a socket, so an idle endpoint costs the loop nothing.
         self.link_loop_driver();
-        let sock = uws::udp::Socket::opaque_mut(socket.as_ptr());
-        self.socket.set(Some(socket));
-        let port = sock.bound_port();
+        let port = socket.bound_port();
         let mut ip = [0u8; IPV6_ADDR_LEN];
-        let mut len: i32 = ip.len() as i32;
-        sock.bound_ip(ip.as_mut_ptr(), &mut len);
-        let addr = match len as usize {
+        let len = socket.bound_ip(&mut ip);
+        let addr = match len {
             IPV4_ADDR_LEN => {
                 crate::socket::SocketAddress::init_ipv4([ip[0], ip[1], ip[2], ip[3]], port as u16)
             }
@@ -1275,6 +1287,7 @@ impl QuicEndpoint {
             _ => crate::socket::SocketAddress::init_ipv4([127, 0, 0, 1], port as u16),
         };
         self.local_addr.set(PathAddr::from(&addr._addr));
+        self.socket.set(Some(socket));
         self.with_state(|s| {
             s.bound = 1;
             s.receiving = 1;
@@ -1290,8 +1303,8 @@ impl QuicEndpoint {
         Ok(true)
     }
 
-    fn socket(&self) -> Option<*mut uws::udp::Socket> {
-        Some(self.socket.get().as_ref()?.as_ptr())
+    fn socket(&self) -> Option<&uws::udp::Socket> {
+        self.socket.get().as_deref()
     }
 
     fn update_keepalive(&self) {
@@ -2302,11 +2315,10 @@ impl QuicEndpoint {
         self.sessions.with_mut(|v| v.push(session));
         self.add_stat(IDX_STATS_CLIENT_SESSIONS, 1);
         if let Some(socket) = self.socket() {
-            uws::udp::Socket::opaque_mut(socket).send(
-                &[probe.as_ptr()],
-                &[probe.len()],
-                &[remote.as_ptr().cast()],
-            );
+            socket.send(&[uws::udp::Datagram {
+                payload: probe.as_slice().into(),
+                address: udp_peer(&remote),
+            }]);
             self.add_stat(IDX_STATS_PACKETS_SENT, 1);
             self.add_stat(IDX_STATS_BYTES_SENT, probe.len() as u64);
         }

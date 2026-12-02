@@ -831,7 +831,7 @@ struct us_socket_t *us_socket_open(struct us_socket_t *s, int is_client, char *i
     return us_dispatch_open(s, is_client, ip, ip_length);
 }
 
-unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, const char **dest, int *port, int *is_ipv6)
+unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, const char **dest, int *port)
 {
     // This function is manual inlining + modification of
     //      us_socket_remote_address
@@ -852,7 +852,7 @@ unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, const 
     return length;
 }
 
-unsigned int us_get_local_address_info(char *buf, struct us_socket_t *s, const char **dest, int *port, int *is_ipv6)
+unsigned int us_get_local_address_info(char *buf, struct us_socket_t *s, const char **dest, int *port)
 {
     struct bsd_addr_t addr;
     if (bsd_local_addr(us_poll_fd(&s->p), &addr)) {

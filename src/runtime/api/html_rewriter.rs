@@ -1156,7 +1156,7 @@ impl RewriterPipe {
             return;
         };
         // For a waiting `.blob()`'s content type.
-        let headers = response.get_fetch_headers().map(NonNull::from);
+        let headers = response.get_init_headers();
         let body_value = response.get_body_value();
         let bytes = self.output_buffer.bytes.replace(Vec::new());
         let mut prev_value = core::mem::replace(

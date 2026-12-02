@@ -140,15 +140,8 @@ impl BodyMixin for Request {
         Request::get_body_value(self)
     }
     #[inline]
-    fn get_fetch_headers(&self) -> Option<core::ptr::NonNull<FetchHeaders>> {
-        // Opaque C++ handle. Return the raw `*mut`
-        // directly (via `HeadersRef::as_ptr`) so the provenance is mutable;
-        // going through `as_deref()` would derive it from a `&FetchHeaders`
-        // and make the later `as_mut()` UB under Stacked Borrows.
-        self.headers.get().as_ref().map(|h| {
-            core::ptr::NonNull::new(h.as_ptr())
-                .expect("HeadersRef wraps a non-null *mut FetchHeaders")
-        })
+    fn get_fetch_headers(&self) -> Option<&FetchHeaders> {
+        self.headers.get().as_deref()
     }
     #[inline]
     fn get_form_data_encoding(
@@ -207,14 +200,13 @@ impl Request {
     /// Returns the headers of the request. If the headers are not already cached, it will create a new FetchHeaders object.
     /// If the headers are empty, it will look at request_context to get the headers.
     /// If the headers are empty and request_context is null, it will create an empty FetchHeaders object.
-    #[allow(clippy::mut_from_ref)]
     pub(crate) fn ensure_fetch_headers(
         &self,
         global_this: &JSGlobalObject,
-    ) -> JsResult<&mut HeadersRef> {
-        if self.headers.get().is_some() {
+    ) -> JsResult<&FetchHeaders> {
+        if let Some(headers) = self.get_fetch_headers() {
             // headers is already set
-            return Ok(self.headers_mut().as_mut().unwrap());
+            return Ok(headers);
         }
 
         if let Some(req) = self.request_context.get().get_request() {
@@ -253,10 +245,10 @@ impl Request {
             }
         }
 
-        Ok(self.headers_mut().as_mut().unwrap())
+        Ok(self.get_fetch_headers().unwrap())
     }
 
-    pub(crate) fn get_fetch_headers_unless_empty(&self) -> Option<&mut HeadersRef> {
+    pub(crate) fn get_fetch_headers_unless_empty(&self) -> Option<&HeadersRef> {
         if self.headers.get().is_none() {
             if let Some(req) = self.request_context.get().get_request() {
                 // we have a request context, so we can get the headers from it
@@ -266,7 +258,7 @@ impl Request {
             }
         }
 
-        let headers = self.headers_mut().as_mut()?;
+        let headers = self.headers.get().as_ref()?;
         if headers.is_empty() {
             return None;
         }
@@ -291,7 +283,7 @@ impl Request {
             }
         }
 
-        if let Some(head) = self.headers_mut().as_mut() {
+        if let Some(head) = self.headers.get() {
             if head.is_empty() {
                 return Ok(None);
             }
@@ -311,7 +303,7 @@ impl Request {
             }
         }
 
-        if let Some(headers) = self.headers_mut().as_mut() {
+        if let Some(headers) = self.get_fetch_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
                 return Ok(Some(value.to_utf8()));
             }
@@ -337,9 +329,7 @@ impl Request {
 
     #[bun_uws::uws_callback(export = "Request__setCookiesOnRequestContext")]
     pub(crate) fn ffi_set_cookies_on_request_context(&self, cookie_map: Option<&CookieMap>) {
-        self.request_context
-            .get()
-            .set_cookies(cookie_map.map(|c| std::ptr::from_ref::<CookieMap>(c).cast_mut()));
+        self.request_context.get().set_cookies(cookie_map);
     }
 
     /// `BunRequest.prototype.clone` (the `Bun.serve` `routes:` subclass) goes
@@ -674,7 +664,7 @@ impl Request {
 
     pub(crate) fn get_referrer(&self, cx: &mut JsScope<'_>) -> JSValue {
         let global_object = cx.global();
-        if let Some(headers_ref) = self.headers_mut().as_mut() {
+        if let Some(headers_ref) = self.get_fetch_headers() {
             if let Some(referrer) = headers_ref.get(b"referrer", global_object) {
                 return referrer.to_js(global_object);
             }
@@ -1222,8 +1212,7 @@ impl Request {
                 let ct: &[u8] = blob.content_type_slice();
                 if !ct.is_empty()
                     && !req
-                        .headers_mut()
-                        .as_mut()
+                        .get_fetch_headers()
                         .unwrap()
                         .fast_has(HTTPHeaderName::ContentType)
                 {

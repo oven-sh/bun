@@ -136,24 +136,13 @@ extern "C" fn select_alpn_callback(
             // restore it on every path back to BoringSSL — after the scope guard
             // below has exited, since this guard is declared first. Connected
             // usockets only: the BIO_get_data of an UpgradedDuplex/Pipe is not loop_ssl_data.
-            const LOOP_STATE_SLOTS: usize = 6; // US_SSL_LOOP_STATE_SLOTS
-            debug_assert_eq!(
-                LOOP_STATE_SLOTS as core::ffi::c_int,
-                tls_socket_functions::ffi::us_internal_ssl_loop_state_slots(),
-                "loop-state snapshot size drifted from US_SSL_LOOP_STATE_SLOTS in internal.h"
-            );
-            let mut saved_loop_state: [*mut c_void; LOOP_STATE_SLOTS] =
-                [core::ptr::null_mut(); LOOP_STATE_SLOTS];
+            let mut saved = tls_socket_functions::ffi::SavedLoopState::empty();
             if matches!(this.socket.get().socket, uws::InternalSocket::Connected(_)) {
-                tls_socket_functions::ffi::us_internal_ssl_loop_state_save(
-                    ssl,
-                    saved_loop_state.as_mut_ptr(),
-                );
+                // SAFETY: the `SSL` of a uSockets socket, and `saved` is dropped before returning to BoringSSL.
+                unsafe {
+                    tls_socket_functions::ffi::us_internal_ssl_loop_state_save(ssl, &mut saved)
+                };
             }
-            // (A no-op for the all-null snapshot of a non-Connected socket.)
-            let _restore_loop_state = scopeguard::guard(saved_loop_state, |mut saved| {
-                tls_socket_functions::ffi::us_internal_ssl_loop_state_restore(saved.as_mut_ptr());
-            });
             // Exited (and, at loop entry, checkpointed) when this block ends or
             // returns, before the loop state is restored.
             let _scope = ScopeExit {

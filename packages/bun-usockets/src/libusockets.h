@@ -206,7 +206,14 @@ int us_udp_socket_receive(struct us_udp_socket_t *s, struct us_udp_packet_buffer
 
 void us_udp_buffer_set_packet_payload(struct us_udp_packet_buffer_t *send_buf, int index, int offset, void *payload, int length, void *peer_addr);
 
-int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengths, void** addresses, int num);
+/* address is a sockaddr, or NULL for the peer of a connected socket */
+struct us_udp_datagram_t {
+    void *payload;
+    size_t length;
+    void *address;
+};
+
+int us_udp_socket_send(struct us_udp_socket_t *s, const struct us_udp_datagram_t *datagrams, int num);
 
 /* Allocates a packet buffer that is reuable per thread. Mutated by us_udp_socket_receive. */
 struct us_udp_packet_buffer_t *us_create_udp_packet_buffer();
@@ -715,8 +722,8 @@ struct us_socket_t *us_socket_from_fd(us_socket_group_r group, unsigned char kin
 struct us_socket_t *us_socket_open(struct us_socket_t *s, int is_client, char *ip, int ip_length);
 /* The bundled Mozilla root certificates, DER-encoded, in static memory. Returns the count. */
 size_t us_bundled_root_certs_der(const uint8_t *const **out_certs, const size_t **out_lens);
-unsigned int us_get_remote_address_info(char *buf, us_socket_r s, const char **dest, int *port, int *is_ipv6);
-unsigned int us_get_local_address_info(char *buf, us_socket_r s, const char **dest, int *port, int *is_ipv6);
+unsigned int us_get_remote_address_info(char *buf, us_socket_r s, const char **dest, int *port);
+unsigned int us_get_local_address_info(char *buf, us_socket_r s, const char **dest, int *port);
 int us_socket_get_error(us_socket_r s);
 /* A writable event's write made zero progress: does that prove the peer is
  * gone? On epoll/kqueue a writable event implies real send-buffer space, so

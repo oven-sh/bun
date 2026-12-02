@@ -229,7 +229,7 @@ impl us_socket_t {
 
     fn endpoint(&self, get_address_info: c::GetAddressInfo) -> Option<SocketAddr> {
         let (mut ip, mut port) = ([0; 16], 0);
-        let ip = match get_address_info(&mut ip, self, &mut ptr::null(), &mut port, &mut false) {
+        let ip = match get_address_info(&mut ip, self, &mut ptr::null(), &mut port) {
             4 => IpAddr::from(*ip.first_chunk::<4>()?),
             16 => IpAddr::from(ip),
             _ => return None,
@@ -499,13 +499,8 @@ impl us_socket_t {
 pub(crate) mod c {
     use super::*;
 
-    pub(super) type GetAddressInfo = extern "C" fn(
-        &mut [u8; 16],
-        &us_socket_t,
-        &mut *const c_char,
-        &mut c_int,
-        &mut bool,
-    ) -> c_uint;
+    pub(super) type GetAddressInfo =
+        extern "C" fn(&mut [u8; 16], &us_socket_t, &mut *const c_char, &mut c_int) -> c_uint;
 
     // Every C-side decl takes `us_socket_r` (= `us_socket_t* nonnull_arg`), so
     // mirror that here — passing null is UB and the typed methods above never do.
@@ -529,20 +524,18 @@ pub(crate) mod c {
             buf: *mut u8,
             length: *mut i32,
         );
-        // Both write an `in_addr` or an `in6_addr` to `buf`. Neither follows `is_ipv6`: C++ passes a `bool*`.
+        // Both write an `in_addr` or an `in6_addr` to `buf`.
         pub(super) safe fn us_get_remote_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
             dest: &mut *const c_char,
             port: &mut c_int,
-            is_ipv6: &mut bool,
         ) -> c_uint;
         pub(super) safe fn us_get_local_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
             dest: &mut *const c_char,
             port: &mut c_int,
-            is_ipv6: &mut bool,
         ) -> c_uint;
         pub(super) safe fn us_socket_timeout(s: &us_socket_t, seconds: c_uint);
         pub(super) safe fn us_socket_long_timeout(s: &us_socket_t, minutes: c_uint);

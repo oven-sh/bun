@@ -16,7 +16,7 @@ type LoopDataMutex = *mut c_void;
 #[cfg(not(windows))]
 type LoopDataMutex = u32;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque C handle from `us_internal_create_async`.
     pub struct us_internal_async;
 }

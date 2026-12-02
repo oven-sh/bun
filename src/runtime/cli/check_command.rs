@@ -774,13 +774,15 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, shows_progress:
     if !check_entry_point_dirs(cwd, &paths, log) {
         return false;
     }
-    let (entry_points, inputs) = (
-        paths.iter().map(Vec::as_slice),
-        sources.iter().map(|it| it.0),
+    let build_files = declarations::build_files(
+        cwd,
+        outdir,
+        &mut paths.iter().map(Vec::as_slice),
+        &mut sources.iter().map(|it| it.0),
     );
     let provided = Provided {
         already_read: already_read(cwd, &mut sources.iter().copied()),
-        build_files: declarations::build_files(cwd, outdir, entry_points, inputs),
+        build_files,
         ..Default::default()
     };
     let paths = Paths::EntryPoints(Entries {

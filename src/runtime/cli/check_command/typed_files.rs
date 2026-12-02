@@ -341,12 +341,16 @@ pub(crate) fn typed_files_for_build(
             ..request(cwd, sources_tsconfig, &entries, options, 0, None)
         };
         let mut texts = emitted.iter().map(|file| (to_native(&file.0), &file.1[..]));
-        let entry_points = written.iter().filter_map(|it| it.entry_point);
         let inputs = modules.iter().map(|it| to_native(&it.path));
-        let inputs = inputs.filter(|it| javascript_path_beside(it).is_none());
+        let build_files = build_files(
+            cwd,
+            bundler_outdir,
+            &mut written.iter().filter_map(|it| it.entry_point),
+            &mut inputs.filter(|it| javascript_path_beside(it).is_none()),
+        );
         let provided = Provided {
             already_read: already_read(cwd, &mut texts),
-            build_files: build_files(cwd, bundler_outdir, entry_points, inputs),
+            build_files,
             ..Default::default()
         };
         bun_sema_driver::check_provided_then(&request, with_pages(cwd, provided), |_| ());

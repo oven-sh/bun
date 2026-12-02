@@ -90,6 +90,9 @@ pub(crate) fn add_declaration_files(
         .filter(|file| file.output_kind == entry_point_kind)
         .map(|file| Path::resolve(&[cwd, &file.src_path]).to_vec())
         .collect();
+    // With `allowJs`, a bundle that exports nothing has the globals of the scripts in it.
+    let bundles_a_script = (declarations.iter())
+        .any(|it| !it.is_module && (it.is_in_bundle || entry_points.contains(&it.source)));
     let mut placed: Vec<Placed> = Vec::with_capacity(declarations.len());
     // By source.
     let mut in_outdir: BTreeMap<Vec<u8>, (Vec<u8>, Vec<Import>)> = BTreeMap::new();
@@ -131,16 +134,18 @@ pub(crate) fn add_declaration_files(
         .map(|placed| (&placed.file.source[..], &placed.path[..]))
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
+    let bundles: BTreeSet<Vec<u8>> = (output_files.iter())
+        .filter(|file| file.output_kind == entry_point_kind)
+        .map(|file| Path::join(&[&file.dest_path]).into_portable().to_vec())
+        .collect();
     let added = placed.iter().map(|Placed { path, file, .. }| {
         let mut text = write_imports(&file.text, &file.imports, &|import| {
             written_import(import, path, &paths)
         });
-        if let Some(outdir) = outdir.filter(|_| file.declares_globals) {
-            name_source(
-                &mut text,
-                &Path::resolve(&[cwd, outdir, path]),
-                &file.source,
-            );
+        let is_beside_bundle = bundles_a_script && bundles.contains(&declared_path(path.clone()));
+        if let Some(outdir) = outdir.filter(|_| file.declares_globals || is_beside_bundle) {
+            let written_at = Path::resolve(&[cwd, outdir, path]);
+            name_source(&mut text, &written_at, &file.source, is_beside_bundle);
         }
         declaration_output_file(path.clone(), text)
     });
@@ -149,7 +154,12 @@ pub(crate) fn add_declaration_files(
 }
 
 /// `tsconfig.json` can include `outdir`, and then the next build finds each global twice.
-pub(super) fn name_source(text: &mut Vec<u8>, written_at: &[u8], source: &[u8]) {
+pub(super) fn name_source(
+    text: &mut Vec<u8>,
+    written_at: &[u8],
+    source: &[u8],
+    is_beside_bundle: bool,
+) {
     let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
     let (package_directory, package) = package_around(source).unwrap_or_default();
     // The path would have the names of the folders that are above the project.
@@ -164,7 +174,7 @@ pub(super) fn name_source(text: &mut Vec<u8>, written_at: &[u8], source: &[u8]) 
     if !text.is_empty() && !text.ends_with(b"\n") {
         text.push(b'\n');
     }
-    text.extend(written_by_build(&package, &source));
+    text.extend(written_by_build(&package, &source, is_beside_bundle));
     text.push(b'\n');
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join } from "path";
+import { join, relative } from "path";
 
 async function bun(cwd: string, ...args: string[]) {
   await using proc = Bun.spawn({
@@ -471,6 +471,48 @@ export declare const removed: Removed;
     const built = await bun(String(dir), "build", ...args);
     expect(built.stderr).toContain(code);
     expect(built.exitCode).toBe(1);
+  });
+
+  test.each(["public/build", "public", "."])(
+    "a script that no build wrote has its globals beside a bundle in %s",
+    async outdir => {
+      const from = relative(outdir, "src/index.ts").replaceAll("\\", "/");
+      using dir = tempDir("build-dts-script-beside-bundle", {
+        "tsconfig.json": allowJs,
+        "src/index.ts": `/// <reference path="./copied.ts" />\nfunction sum(): number {\n  return worker() + vendored() + copied();\n}\nsum();\n`,
+        "src/copied.ts": `interface Copied {}\n`,
+        "public/worker.js": `function worker() {\n  return 1;\n}\n`,
+        "public/vendor/index.js": `function vendored() {\n  return 2;\n}\n`,
+        "public/copied.js": `function copied() {\n  return 3;\n}\n`,
+        "public/copied.d.ts": `interface Copied {}\n// Written by bun build from ../src/copied.ts\n`,
+        [`${outdir}/index.js`]: `function sum() {}\n`,
+        [`${outdir}/index.d.ts`]: `declare function sum(): number;\n// Written by bun build, like the JavaScript beside it, from ${from}\n`,
+      });
+      const built = await bun(String(dir), "build", "src/index.ts", "--outdir", outdir, "--dts", "--minify");
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+    },
+  );
+
+  test.each([
+    [["src/cli.ts", "--outdir=out/esm"], ["src/cli.ts", "--outdir=out/cjs", "--format=cjs"], "--format other than esm"],
+    [["src/cli.ts", "--outdir=out", "--no-bundle"], ["src/cli.ts", "--outdir=out", "--no-bundle"], "--no-bundle"],
+    [["src/imports.ts", "--outdir=out", "--format=cjs"], ["src/imports.ts", "--outdir=out"], "--format other than esm"],
+    [["src/index.html", "--outdir=out"], ["src/index.html", "--outdir=out"], ""],
+    [["src/widget.js", "--outdir=out"], ["src/widget.js", "--outdir=out"], ""],
+  ])("the source counts, and not the bundle that %j wrote", async (first, second, unsupported) => {
+    using dir = tempDir("build-dts-earlier-bundle", {
+      "tsconfig.json": allowJs,
+      "src/index.html": `<script type="module" src="./cli.ts"></script>\n`,
+      "src/cli.ts": `var cached: string | undefined;\nclass Store<T> {\n  items: T[] = [];\n}\nnew Store().items.push(cached);\n${script}`,
+      "src/imports.ts": `import "./cli";\n`,
+      "src/widget.js": `class Widget {}\nnew Widget();\n`,
+      "src/widget.d.ts": `declare class Widget {}\n`,
+    });
+    for (const args of [first, second]) {
+      const built = await bun(String(dir), "build", ...args, "--dts");
+      const stderr = built.stderr.replace(noTypedFiles.replace("--minify-identifiers", unsupported), "");
+      expect({ stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
   });
 
   test("names no folder that is above the project", async () => {

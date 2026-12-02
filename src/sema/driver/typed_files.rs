@@ -4132,23 +4132,7 @@ impl<'a> Transfer<'_, 'a, '_> {
     }
 }
 
-const TYPED_EXTENSIONS: [(&[u8], &[u8]); 3] = [
-    (b".js", b".aot.ts"),
-    (b".mjs", b".aot.mts"),
-    (b".cjs", b".aot.cts"),
-];
-
-pub fn typed_path_beside(javascript: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(from, to)| Some([javascript.strip_suffix(*from)?, *to].concat()))
-}
-
-pub fn javascript_path_beside(typed: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(to, from)| Some([typed.strip_suffix(*from)?, *to].concat()))
-}
+pub use bun_sema::resolve::{javascript_path_beside, typed_path_beside};
 
 fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::successors(Some(path), |path| {

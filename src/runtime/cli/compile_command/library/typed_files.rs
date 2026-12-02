@@ -109,7 +109,7 @@ pub(crate) fn add_typed_files(
             && request.writes_to_outdir
             && declares_globals(&typed.path, &typed.text)
         {
-            name_source(&mut typed.text, &typed.path, source);
+            name_source(&mut typed.text, &typed.path, source, false);
         }
     }
     drop(javascript);

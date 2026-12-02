@@ -804,7 +804,7 @@ export = twice;
         "src/old.d.ts": `declare const old: number;\ndeclare class Old {}\n`,
       },
       {
-        "old.d.ts": `declare const old: number;\ndeclare class Old {}\n// Written by bun build for shapes from ../src/old.d.ts\n`,
+        "old.d.ts": `declare const old: number;\ndeclare class Old {}\n// Written by bun build, like the JavaScript beside it, for shapes from ../src/old.d.ts\n`,
       },
     ],
     [

@@ -121,8 +121,12 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &mut bun_as
     };
     let command_line = bun_sema_driver::parse_command_line(&[&flags, libs].concat(), cwd);
 
-    let paths = entry_points.iter().map(|it| &it.source[..]);
-    let build_files = build_files(cwd, outdir, paths, sources.iter().map(|it| it.0));
+    let build_files = build_files(
+        cwd,
+        outdir,
+        &mut entry_points.iter().map(|it| &it.source[..]),
+        &mut sources.iter().map(|it| it.0),
+    );
     let outdir = Outdir::open(cwd, outdir);
     let build = Build {
         is_external,
@@ -258,11 +262,11 @@ struct EntryPoint {
     source: Vec<u8>,
 }
 
-pub(super) fn build_files<'a>(
+pub(super) fn build_files(
     cwd: &[u8],
     outdir: &[u8],
-    entry_points: impl Iterator<Item = &'a [u8]>,
-    sources: impl Iterator<Item = &'a [u8]>,
+    entry_points: &mut dyn Iterator<Item = &[u8]>,
+    sources: &mut dyn Iterator<Item = &[u8]>,
 ) -> BuildFiles {
     if outdir.is_empty() {
         return BuildFiles::default();
@@ -286,8 +290,6 @@ pub(super) fn build_files<'a>(
         output_directories: (real.iter().map(|it| from_native(it)))
             .chain([from_native(outermost.unwrap_or(&written))])
             .collect(),
-        are_outputs_apart: (real.iter().chain([&written]))
-            .all(|it| may_only_have_outputs(&it.as_bytes())),
         inputs: (entry_points.iter().map(|it| from_native(it)))
             .chain(sources)
             .collect(),

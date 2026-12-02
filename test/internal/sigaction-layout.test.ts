@@ -1,4 +1,4 @@
-// bun.sys.Sigaction must match the host libc's `struct sigaction`. Zig's
+// bun_core::signal::Action must match the host libc's `struct sigaction`. Zig's
 // std.posix.Sigaction assumes the glibc/musl layout on Linux, which is wrong
 // for bionic (Android LP64 puts sa_flags first and sigset_t is a single
 // unsigned long). A layout mismatch means libc reads sa_handler from the
@@ -6,14 +6,14 @@
 // handler with an empty mask, or a wild pointer like 0x10000 when SIGCHLD
 // was in the mask.
 //
-// This test installs a known handler for SIGUSR2 via bun.sys.sigaction,
+// This test installs a known handler for SIGUSR2 via Action::replace,
 // reads the disposition back via sigaction(sig, NULL, &old), and checks the
-// handler pointer and flags round-trip. That property holds iff the Zig
+// handler pointer and flags round-trip. That property holds iff the
 // struct agrees with libc's on this platform.
 import { expect, test } from "bun:test";
 import { isPosix } from "harness";
 
-test.skipIf(!isPosix)("bun.sys.Sigaction matches the host libc's struct sigaction", () => {
+test.skipIf(!isPosix)("bun_core::signal::Action matches the host libc's struct sigaction", () => {
   // Resolve lazily so a build without the binding fails this test rather
   // than erroring at module load (which the junit reporter counts as 0
   // failures).

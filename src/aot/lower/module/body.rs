@@ -1,7 +1,8 @@
+use bun_core::strings;
 use bun_sema::atom::known;
 use bun_sema::bind::{Binding, Decl, ScopeId};
 use bun_sema::check::compute_ecma_line_starts;
-use bun_sema::hir::{ExprId, StmtId};
+use bun_sema::hir::{ExprId, ExprKind, StmtId};
 use bun_sema::program::FileId;
 
 use core::mem::take;
@@ -13,7 +14,7 @@ use crate::ir::generated::{
     ModuleInstance, ModuleLink, SourcePositions,
 };
 use crate::ir::{FunctionId, FunctionKey, ModuleId, TypeTable, ValueId, VariableKey};
-use crate::lower::fragment::ModuleFragment;
+use crate::lower::fragment::{AppendedText, ModuleFragment};
 use crate::lower::member::PropertyName;
 use crate::lower::{FileLowering, FunctionLowering, commonjs, function, scope};
 use crate::modules::{ExportBinding, ModuleKind, ModuleRef};
@@ -73,6 +74,30 @@ pub(in crate::lower) fn finish_body(
     let undefined = lowering.builder.undefined();
     lowering.emit_return(undefined, None);
     lowering.finish();
+}
+
+/// With where each piece starts in the value and in `literal`. Nothing if an escape is a number or a rare one.
+fn value_of_literal(literal: &[u8]) -> Option<(Vec<u8>, Vec<(u32, u32)>)> {
+    let (mut value, mut pieces, mut rest) = (Vec::new(), vec![(0, 0)], literal);
+    while let Some(index) = strings::index_of_any(rest, b"\\\r") {
+        value.extend_from_slice(&rest[..index]);
+        let (character, len) = match rest[index..] {
+            [b'\r', b'\n', ..] => (Some(b'\n'), 2),
+            [b'\r', ..] => (Some(b'\n'), 1),
+            [_, b'\r', b'\n', ..] => (None, 3),
+            [_, b'\r' | b'\n', ..] => (None, 2),
+            [_, b'n', ..] => (Some(b'\n'), 2),
+            [_, b'r', ..] => (Some(b'\r'), 2),
+            [_, b't', ..] => (Some(b'\t'), 2),
+            [_, it, ..] if it.is_ascii_punctuation() => (Some(it), 2),
+            _ => return None,
+        };
+        value.extend(character);
+        rest = &rest[index + len..];
+        pieces.push((value.len() as u32, (literal.len() - rest.len()) as u32));
+    }
+    value.extend_from_slice(rest);
+    Some((value, pieces))
 }
 
 impl FileLowering<'_, '_, '_, '_> {
@@ -344,6 +369,40 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    fn find_appended_texts(&self) -> Vec<AppendedText> {
+        let (hir, mut texts) = (self.hir, Vec::new());
+        let copy = |start, written_at| AppendedText {
+            start,
+            written_at,
+            is_copy: true,
+        };
+        for it in hir.known_evaluations.iter() {
+            let evaluated_from = |start| AppendedText {
+                is_copy: false,
+                ..copy(start, hir[hir[it.call].callee].pos)
+            };
+            texts.push(evaluated_from(it.start.min(hir[it.function].pos)));
+            let text = &hir.text[it.text_start as usize..it.end as usize];
+            let last = hir.ids(hir.written_args(it.call)).next_back();
+            if let Some(last) = last.map(|it| hir.skip_type_assertions(it))
+                && let ExprKind::String(_) | ExprKind::Template { .. } = hir[last].kind
+                && let Some([_, literal @ .., _]) =
+                    hir.text.get(hir[last].pos as usize..hir[last].end as usize)
+                && let Some((value, pieces)) = value_of_literal(literal)
+                && let value = strings::trim_right(&value, b"; \t\r\n")
+                && let Some(found) = strings::last_index_of(text, value)
+            {
+                let (start, len) = (it.text_start + found as u32, value.len() as u32);
+                let pieces = pieces.into_iter().filter(|it| it.0 < len);
+                texts.extend(pieces.map(|it| copy(start + it.0, hir[last].pos + 1 + it.1)));
+                texts.push(evaluated_from(start + len));
+            }
+        }
+        let factories = hir.copied_factories.iter();
+        texts.extend(factories.map(|it| copy(it.start, it.written_start)));
+        texts
+    }
+
     pub(crate) fn finish_module(&mut self, roots: ModuleRoots) -> ModuleFragment {
         self.add_instance_records();
         let is_placeholder = self.inputs.modules.is_placeholder(self.file);
@@ -363,6 +422,7 @@ impl FileLowering<'_, '_, '_, '_> {
             data: roots.data,
             positions,
             erased_type_ranges,
+            appended_texts: self.find_appended_texts(),
             throws_at_load: false,
         }
     }

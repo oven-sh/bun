@@ -44,7 +44,7 @@ warn: The compiler can't tell what JSON.parse() returns
 slow: This read needs an extra check on every iteration of a loop
    at main.ts:11:36
 
- fix: Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()
+ fix: Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a field that only holds 32-bit integers, write value.id | 0
 docs: https://bun.com/docs/compiler/explain#builtin-result
 
 
@@ -74,13 +74,15 @@ The report now ends with `Nothing to fix`. The two reads of `saved` are still lo
 
 ## What comes first, and what's left out
 
-Warnings come first, starting with the one whose fix speeds up the most operations in loops. The compiler doesn't measure anything, so it can't tell which loop runs most, or how much of a loop's time the slow line takes. To find out, [take a profile](/compiler/debugging#profiles).
+Warnings come first, starting with the one whose fix speeds up the most operations in loops. The compiler doesn't measure anything, so it can't tell which loop runs most, or how much of a loop's time the slow line takes. To find out, [take a profile](/compiler/debugging#profiles). Slow code in a loop that runs another loop on each iteration only gets a note, because the inner loop tends to take most of the time.
 
 The report shows up to 20 entries, and up to 5 that only the author of a package can change. It leaves out code that needs no fix:
 
 - Code that runs once: the top level of a file outside of loops, and functions that only such code calls, once.
 - Code that reads each value from outside once. A copy would have to read it too.
 - Code that only runs together with an `await`, `console.log()` or file access, which takes much longer.
+- Code in a `catch` block that only an error from Bun or a rejected promise leads to.
+- An operator on the result of a call that takes much longer, like `reduce()` or `JSON.parse()`.
 - Calls into Bun or Node.js, like `request.json()`, and objects of Bun's own classes.
 - Checks that cost little where they are.
 
@@ -89,6 +91,8 @@ A line of your code gets one entry, because one change tends to fix all of it. O
 A `Not shown:` line counts every entry that the report leaves out.
 
 Several lines can have the same effect, such as two calls that get objects of the same class. The entry points at one of them and lists the others after `It may take the same fix at`.
+
+For code that `eval` or `new Function` gets as a string, the entry points into the string. If your program puts the string together, it points at the call.
 
 ## JSON
 
@@ -163,21 +167,90 @@ items.push(saved); // [!code --]
 items.push(readItem(saved)); // [!code ++]
 ```
 
-For a list, spread it first. The compiler doesn't know that a parsed value is an array, so it doesn't know what its `map` returns either.
+For a list, push a copy of each item into a new array. The compiler doesn't know that a parsed value is an array, so it doesn't know what its `map` returns either.
 
 ```ts
 const parsed: any[] = JSON.parse(text);
 const rows = parsed.map(row => ({ size: Number(row.size) })); // [!code --]
-const rows = [...parsed].map(row => ({ size: Number(row.size) })); // [!code ++]
+const rows: Row[] = []; // [!code ++]
+for (const row of parsed) rows.push({ size: Number(row.size) }); // [!code ++]
 ```
 
-The copy has to read each value once. If your code reads each value only once anyway, a copy gains nothing, and the report leaves the entry out. A copy also gets out of date, so don't copy an object whose fields change while your loop runs, like a child process.
+The copy has to read each value once. If your code reads each value only once anyway, a copy gains nothing, and the report leaves the entry out. If it can't tell, as with an array that gets new items while the loop runs, the entry is a note. A copy also gets out of date, so don't copy an object whose fields change while your loop runs, like a child process.
 
-If the slow line is an operator such as `+` or `<`, convert the value instead.
+A spread doesn't count as such a copy. `{ ...saved }` is as unknown as `saved`, and takes long to make. Copy the value once, and spread your own object.
 
 ```ts
-total += stats.size; // [!code --]
-total += Number(stats.size); // [!code ++]
+const defaults = JSON.parse(text); // [!code --]
+const parsed = JSON.parse(text); // [!code ++]
+const defaults = { size: Number(parsed.size) }; // [!code ++]
+for (const id of ids) total += sizeOf({ ...defaults, id });
+```
+
+If your own objects only hold 32-bit integers in a field, convert with `| 0`. The result of `Number()` can have a fraction, so it makes all of them store the field as a floating-point number.
+
+```ts
+items.push(new Item(Number(saved.count))); // [!code --]
+items.push(new Item(saved.count | 0)); // [!code ++]
+```
+
+If the slow line is an operator such as `+` or `<`, convert the value instead. Do it once, where you get the value.
+
+```ts
+const limit = JSON.parse(text); // [!code --]
+const limit = Number(JSON.parse(text)); // [!code ++]
+for (const size of sizes) total += limit + size;
+```
+
+If you keep the value in one of your own objects or arrays, convert it where you put it there.
+
+```ts
+boxes.push(new Box(row.width, row.height)); // [!code --]
+boxes.push(new Box(Number(row.width), Number(row.height))); // [!code ++]
+```
+
+If the value is new on each iteration, the conversion has to run in the loop too. Then it depends on your data, so the entry is a note. The compiled code tries 32-bit integers first, which is faster than `Number()`. Numbers with a fraction, and sums that outgrow 32 bits, take the slow path. It's still a warning if the code itself adds such a number, like `value + 0.5`.
+
+A comparison with `===` or `==` only gets a note, because the values may be objects. Leave those as they are.
+
+For a BigInt, convert with `BigInt()`. That speeds up comparisons. Arithmetic creates a new BigInt each time, which takes longer than the slow code, so the entry is a note.
+
+A generator has to pause at each `yield`, unless the compiler can merge it into the `for...of` loop that runs it. That takes longer than a lookup too, so slow code next to such a `yield` gets a note.
+
+A short loop over an array of numbers, or over the characters of a string, may be fast already. The compiler builds extra versions of such a loop and picks one when the loop starts. It can't tell which one your data will take, so the entry is a note. Measure before you keep the change. A `Set`, a typed array in a `for...of` and a list with `null` in it take the slow version.
+
+To convert each item, push it into a new array. `.map(Number)` returns an array that's slower to read.
+
+```ts
+const sizes = parsed.map(Number); // [!code --]
+const sizes: number[] = []; // [!code ++]
+for (const size of parsed) sizes.push(Number(size)); // [!code ++]
+```
+
+For a list of lists, convert each row.
+
+```ts
+const grid: number[][] = [];
+for (const row of JSON.parse(text)) {
+  const cells: number[] = [];
+  for (const cell of row) cells.push(Number(cell));
+  grid.push(cells);
+}
+```
+
+If a short loop reads from the same object on each iteration, the compiler tends to do the slow part once, in front of the loop. The more iterations the loop has, the less a fix gains, so this entry is a note too. That doesn't go for a long loop, or if the only such read is behind a comparison in a loop that doesn't go through an array.
+
+```ts
+for (const row of rows) for (const cell of row) total += cell * config.scale;
+```
+
+A copy doesn't speed up `table[name]`, because it has to look up the name too. So that's a note. If you loop over the whole table more than once, copy the entries into an array.
+
+```ts
+for (const name in table) total += table[name]; // [!code --]
+const entries: Entry[] = []; // [!code ++]
+for (const [key, value] of Object.entries(table)) entries.push({ key: String(key), value: Number(value) }); // [!code ++]
+for (const entry of entries) total += entry.value; // [!code ++]
 ```
 
 ### call-result
@@ -191,12 +264,13 @@ The value comes from a JSON, TOML or YAML file that you import. The compiler doe
 ```ts
 import config from "./config.json";
 const rows = config.rows; // [!code --]
-const rows = [...config.rows].map(row => ({ price: Number(row.price) })); // [!code ++]
+const rows: Row[] = []; // [!code ++]
+for (const row of config.rows) rows.push({ price: Number(row.price) }); // [!code ++]
 ```
 
 ### property-read
 
-The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. If it doesn't change, read it once and convert it there. For a list, convert each item: `[...process.argv].map(String)`.
+The value comes from a property of an object that isn't yours, like `process.env` or `process.argv`. If it doesn't change, read it once and convert it there. For a list, push each converted item into a new array.
 
 ```ts
 for (let i = 0; i < 10; i++) total += Number(process.env.STEP); // [!code --]
@@ -204,7 +278,7 @@ const step = Number(process.env.STEP); // [!code ++]
 for (let i = 0; i < 10; i++) total += step; // [!code ++]
 ```
 
-A read like `object[name]` can return any property. Use a `Map`, as for [`computed-name`](#computed-name).
+A read like `object[name]` can return any property. A `Map` can be faster, as for [`computed-name`](#computed-name).
 
 ### builtin-property
 
@@ -217,7 +291,7 @@ The compiler doesn't know the shape of the object, and can't point to the line w
 | The object                                                                                   | What to do                                                 |
 | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | Comes from `JSON.parse`, `response.json()`, `eval` or a module loaded at run time            | [Copy what you need](#builtin-result) into your own object |
-| Comes from `Array.from(list, convert)`                                                       | Use `[...list].map(convert)`                               |
+| Comes from `Array.from(list, convert)`                                                       | Fill a new array with `push()`                             |
 | Comes from an array that's filled by index, like `list[i] = value`                           | Fill the array with `push()`                               |
 | Is an instance of a class in some places and an object literal in others                     | Create all of them with the class                          |
 | Comes from Bun or Node.js, like `process.env` or `fs.statSync()`                             | Read what you need outside your loops                      |
@@ -229,11 +303,18 @@ The compiler can't tell which function a call reaches, so the call is indirect. 
 
 ### dynamic-import
 
-The module comes from `import()`, or from a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.
+The module comes from `import()`, or from a `require()` that the compiler can't follow, so it can't tell what the module exports. `import.meta.require()` and the result of `createRequire()` count too. If you know the path, use a static `import`. A static `import` runs before the rest of the file, so check that the order doesn't matter. It's only a warning if the file waits for another file of your project before it does anything else.
 
 ### lost-track
 
-An operator such as `+`, `<` or `===` runs on a value whose type the compiler doesn't know. Convert the value first, like `Number(value)`, or check it with `typeof`.
+An operator such as `+`, `<` or `==` runs on a value whose type the compiler doesn't know. Check it with `typeof`, or convert it once, where you get it. For a `Date`, use `getTime()`, which is much faster than `Number(date)`.
+
+```ts
+if (date < limit) count++; // [!code --]
+if (date.getTime() < limit.getTime()) count++; // [!code ++]
+```
+
+It's a warning for a `Date`, for a value that you can convert in front of the loop, for a sum over a field of your own objects and for an addition like `value + 0.5`. Otherwise it's a note, because [32-bit integers are fast already](#builtin-result).
 
 ### outside-caller
 
@@ -248,6 +329,8 @@ function keep(key: string, held: any) {
 JSON.stringify(data, keep);
 ```
 
+The callback of `forEach()`, `map()` or the like gets this entry if the compiler doesn't know that the list is an array. A conversion in the callback doesn't help. [Copy the list](#builtin-result) once, and go through the copy with `for...of`.
+
 ### exposed-object
 
 You pass an object to code that the compiler can't see. That code can store anything in its fields, so each access to an object of that type needs a check. Pass on only the values that are needed. A spread doesn't help.
@@ -260,19 +343,36 @@ handler({ balance: account.balance }); // [!code ++]
 
 `console.log()`, `structuredClone()`, `throw` and a store into an object from outside pass an object on too. If the report can't find the line that does it, the entry is a note. Look for the calls that get one of these objects.
 
+A copy takes longer than a check. If the loop that reads the objects also passes them on, the copies can cost more than they save, so the entry is a note.
+
+A function from outside that you keep in a field gets the object as `this` when you call it. If it doesn't need that, store an arrow function.
+
+```ts
+const task = new Task(plugin.run); // [!code --]
+const task = new Task(input => plugin.run(input)); // [!code ++]
+task.run(input);
+```
+
 A cast of parsed data to one of your types has the same effect. Take the data as `unknown` or `any`, and copy it.
 
 ```ts
 const parsed = (await response.json()) as User[]; // [!code --]
 const parsed = (await response.json()) as any[]; // [!code ++]
-const users: User[] = [...parsed].map(user => ({ id: Number(user.id), name: String(user.name) }));
+const users: User[] = [];
+for (const user of parsed) users.push({ id: Number(user.id), name: String(user.name) });
 ```
 
-A direct `eval` sees every object in its scope. Read the fields that you need before the loop.
+A direct `eval` sees every variable, function and class in its scope, and the objects in them. An indirect one only sees global variables. If the code needs a value, pass it in.
+
+```ts
+eval(code); // [!code --]
+(0, eval)(code); // [!code ++]
+new Function("id", code)(user.id); // [!code ++]
+```
 
 ### exposed-variable
 
-Code that the compiler can't see, like a string passed to `eval`, can assign to the variable. Make it a `const`.
+The compiler can't follow a value past this variable, because code that it can't see decides what the variable holds. If that code assigns to the variable, make it a `const`. Otherwise [copy what you need](#builtin-result) into an object of your own. If your program has a direct `eval`, [make it an indirect one](#exposed-object).
 
 ### commonjs-exports
 
@@ -307,9 +407,25 @@ class Item {
 }
 ```
 
+A pair like `[key, item]` is such a place. Fill a `Map` with `set()`. Anywhere else, write an object like `{ key, item }`.
+
+```ts
+const byId = new Map(items.map(item => [item.id, item])); // [!code --]
+const byId = new Map<number, Item>(); // [!code ++]
+for (const item of items) byId.set(item.id, item); // [!code ++]
+```
+
 ### other-builtin
 
 A place that holds your own objects also gets a built-in value, like an array or a `Map`. Keep it in a variable or a field of its own, and don't add fields to it.
+
+The result of `flatMap()` is such a place, because an item may be an array that the callback returns. Fill a new array with `push()`.
+
+```ts
+const lines = orders.flatMap(order => order.lines); // [!code --]
+const lines: Line[] = []; // [!code ++]
+for (const order of orders) for (const line of order.lines) lines.push(line); // [!code ++]
+```
 
 ### other-function
 
@@ -326,6 +442,48 @@ Too many kinds of objects reach one place for the compiler to tell them apart. G
 ### many-functions
 
 More than one function can be called here, as with a list of callbacks. The call is indirect, which costs little. In a hot loop with a fixed set of functions, call each by its name in a `switch`.
+
+### list-method
+
+`forEach()`, `reduce()`, `map()` and the like are fast if the compiler knows that they get an array. Here it doesn't, so each element costs a slow call. That can happen when a function gets an array that `map()`, `filter()`, `sort()` or `Array.from()` returned earlier, or a `Buffer`. A `for...of` loop is faster.
+
+```ts
+function sum(prices: number[]) {
+  return prices.reduce((total, price) => total + price, 0); // [!code --]
+  let total = 0; // [!code ++]
+  for (const price of prices) total += price; // [!code ++]
+  return total; // [!code ++]
+}
+const prices = items.map(item => item.price);
+for (const order of orders) order.total = sum(prices);
+```
+
+The more work the function does, the less the slow call matters. If it has a loop or calls other code, the entry is a note. If the array is made once, you can also copy it there: `[...items.map(item => item.price)]`. A chain like `list.filter(isOpen).map(toRow)` only needs the fix if `list` itself gets this entry.
+
+### bound-function
+
+The compiler can't tell which function `bind()` returns, so each call of it is slow. It also loses track of the object that `bind()` gets, so each access to an object of that type needs a check. An arrow function has neither problem, and takes less time to create.
+
+```ts
+const api = { has: seen.has.bind(seen) }; // [!code --]
+const api = { has: (id: number) => seen.has(id) }; // [!code ++]
+```
+
+If a class binds its own method, keep the method as it is and pass on an arrow function. Keep that in a field if you need the same function again, for example to remove a listener.
+
+```ts
+class Counter {
+  onTick = () => this.tick(); // [!code ++]
+  constructor() {
+    this.tick = this.tick.bind(this); // [!code --]
+  }
+  tick() {}
+}
+```
+
+`bind()` reads the method once, and the arrow function reads it on each call. That only makes a difference if you assign another value to the method or to the variable.
+
+The more work the function does, the less the slow call matters. If it has a loop or belongs to Bun or Node.js, the entry tends to be a note.
 
 ### changed-shape
 
@@ -353,16 +511,40 @@ class Job {
 }
 ```
 
+If the class comes from a package, only its author can change that.
+
 ### computed-name
 
-The name of the property is only known at run time, so the access is a lookup. Use a `Map`.
+The name of the property is only known at run time, so the access is a lookup. A `Map` has to look up the key too. It tends to win with many keys and to lose with a few, so a plain read or write only gets a note. Measure before you keep the change.
+
+Use a `Map` if you delete keys, or if you store objects of your own. `cache[key] = object` makes each access to an object of that type need a check.
 
 ```ts
-counts[word] = (counts[word] ?? 0) + 1; // [!code --]
-counts.set(word, (counts.get(word) ?? 0) + 1); // [!code ++]
+delete sessions[id]; // [!code --]
+sessions.delete(id); // [!code ++]
 ```
 
-The same goes for `handlers[name]()`, `cache[key] = object` and `delete cache[key]`.
+`object[key] = value` does the same to the type of `object`. If the key is the name of a field, assign that field by its name.
+
+```ts
+user[key] = value; // [!code --]
+if (key === "age") user.age = value; // [!code ++]
+if (key === "score") user.score = value; // [!code ++]
+```
+
+If the keys are small integers, use an array. In an object literal, use fixed names.
+
+```ts
+changes.push({ [name]: value }); // [!code --]
+changes.push({ key: name, value }); // [!code ++]
+```
+
+For a fixed set of functions, call each by its name.
+
+```ts
+total = steps[name](total); // [!code --]
+total = name === "add" ? add(total) : double(total); // [!code ++]
+```
 
 ### inheritance
 
@@ -371,8 +553,8 @@ The class extends a built-in class like `Array`, `Error` or `EventEmitter`, or a
 ```ts
 class Stack extends Array<number> {} // [!code --]
 class Stack {
-  items: number[] = [];
-} // [!code ++]
+  items: number[] = []; // [!code ++]
+}
 ```
 
 ### decorator

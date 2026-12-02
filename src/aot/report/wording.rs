@@ -25,6 +25,9 @@ pub(super) enum Topic {
     DataFile,
     CommonJsExports,
     Decorator,
+    /// `forEach()` or the like makes a slow call for each element.
+    ListMethod,
+    BoundFunction,
 }
 
 pub(super) struct Wording {
@@ -62,6 +65,8 @@ pub(super) fn topic_code(topic: Topic) -> &'static str {
         Topic::DataFile => "data-file",
         Topic::CommonJsExports => "commonjs-exports",
         Topic::Decorator => "decorator",
+        Topic::ListMethod => "list-method",
+        Topic::BoundFunction => "bound-function",
     }
 }
 
@@ -77,7 +82,7 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
         Topic::DynamicImport => Wording {
             named: None,
             unnamed: "The compiler can't tell what this module exports, because it's loaded at run time",
-            fix: "If you know the path, use a static import",
+            fix: "If you know the path, use a static import. The module then runs before the code of this file",
         },
         Topic::DataFile => Wording {
             named: None,
@@ -94,6 +99,16 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
             unnamed: "A decorator can replace or change this class, so the compiler can't rely on its members",
             fix: "Move the fields and methods that this code uses to a class without decorators",
         },
+        Topic::ListMethod => Wording {
+            named: None,
+            unnamed: "The compiler can't tell what kind of list this method gets",
+            fix: "Write a for...of loop",
+        },
+        Topic::BoundFunction => Wording {
+            named: None,
+            unnamed: "The compiler can't follow a function or an object through bind()",
+            fix: "Write an arrow function in place of bind(), like value => object.method(value)",
+        },
     }
 }
 
@@ -105,7 +120,7 @@ fn cause_wording(cause: UnprovenCause) -> Wording {
         ),
         UnprovenCause::UnknownObject => (
             "The compiler can't tell what kind of object this is",
-            "Follow the object back to where it comes from. Copy data from outside with { id: Number(value.id) } or [...list].map(), fill arrays with push(), and don't mix instances of a class with literals",
+            "Follow the object back to where it comes from. Copy data from outside with { id: Number(value.id) }, fill arrays with push(), and don't mix instances of a class with literals",
         ),
         UnprovenCause::UnknownCallee => (
             "The compiler can't tell which function gets called",
@@ -113,7 +128,7 @@ fn cause_wording(cause: UnprovenCause) -> Wording {
         ),
         UnprovenCause::Untracked => (
             "The compiler can't tell the type of a value that's used here",
-            "Convert the value or check its type first, like Number(value) or typeof value === \"number\"",
+            "Check its type first, like typeof value === \"number\", or convert it once, where you get it. For a Date, use getTime()",
         ),
     };
     Wording {
@@ -131,12 +146,12 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::BuiltinResult | TypeOriginReason::CallResult => (
             Some(("The compiler can't tell what ", " returns")),
             "The compiler can't tell what kind of value this is",
-            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()",
+            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class",
         ),
         TypeOriginReason::PropertyRead => (
             Some(("The compiler can't tell what ", " holds")),
             "The compiler can't tell what kind of value is read here",
-            "If it doesn't change, read it once and convert it there, like Number(value), String(value) or [...list].map(String)",
+            "If it doesn't change, read it once and convert it there, like Number(value) or String(value). For a list, push each converted item into a new array",
         ),
         TypeOriginReason::OutsideCaller => (
             Some((
@@ -152,15 +167,12 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
                 " objects",
             )),
             "Code that the compiler can't see can change the fields of these objects",
-            "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it. Don't cast parsed data to this type. If eval() is what sees it, read the fields before the loop",
+            "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it. Don't cast parsed data to this type",
         ),
         TypeOriginReason::ExposedVariable => (
-            Some((
-                "Code that the compiler can't see, like eval(), can assign anything to ",
-                "",
-            )),
-            "Code that the compiler can't see, like eval(), can assign anything to this variable",
-            "Make it a const",
+            Some(("Code that the compiler can't see decides what ", " holds")),
+            "Code that the compiler can't see decides what this variable holds",
+            "If that code assigns to it, make it a const. Otherwise copy what you need into an object of your own, like { id: Number(value.id) }",
         ),
         TypeOriginReason::CaughtException => (
             None,
@@ -198,7 +210,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::ManyFunctions => (
             None,
             "More than one function can be called here",
-            "Call each function by its name, for example in a switch",
+            FIX_FOR_CALL_BY_KEY,
         ),
         TypeOriginReason::ChangedShape => (
             Some((
@@ -236,7 +248,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::ComputedName => (
             None,
             "The name of this property is only known at run time",
-            "Use a Map, or an array with numbers as indexes",
+            "Use a Map, or an array if the keys are small integers",
         ),
         TypeOriginReason::BuiltinProperty => (
             None,
@@ -252,9 +264,64 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
 }
 
 pub(super) const FIX_WHERE_OBJECTS_ARE_PASSED_ON: &str = "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it";
-pub(super) const FIX_WHERE_EVAL_SEES_OBJECTS: &str =
-    "eval() sees this variable. Read the fields before the loop";
-pub(super) const FIX_FOR_MAP_OF_UNKNOWN_LIST: &str = "Write [...list].map() in place of list.map(), so that the compiler knows the result is an array";
+pub(super) const FIX_WHERE_FUNCTION_GETS_THIS: &str = "The function in this field gets the object as this. If it doesn't need that, store an arrow function that calls it, like value => run(value)";
+pub(super) const FIX_FOR_REPLACED_METHOD: &str = "Remove this assignment. To pass the method on, keep an arrow function in a field of its own, like onAdd = value => this.add(value)";
+pub(super) const HINT_FOR_NAME_OF_FIELD: &str =
+    ". If the key is the name of a field, assign that field by its name, for example in a switch";
+pub(super) const FIX_FOR_CALL_BY_KEY: &str =
+    "Call each function by its name, for example in a switch";
+pub(super) const FIX_FOR_ACCESS_BY_KEY: &str = "If the keys are small integers, use an array. Otherwise a Map can be faster, above all if there are many keys. Measure it";
+pub(super) const FIX_FOR_KEY_IN_LITERAL: &str = "Use fixed names, like { key: name, value }";
+pub(super) const FIX_FOR_NAME: &str =
+    "A copy has to look up the name too. A Map can be faster if there are many keys. Measure it";
+pub(super) const FIX_FOR_UNKNOWN_KEY: &str = "If the key is an index, push each item into a new array once, before the loop, like copy.push(Number(item)) or copy.push({ id: Number(item.id) }). If it's a name, a copy has to look it up too, so leave it or measure a Map";
+pub(super) const FIX_FOR_ENTRIES: &str = "Push each item of Object.entries(table) into a new array once, before the loop, like copy.push({ key: String(key), value: Number(value) })";
+pub(super) const FIX_FOR_INNER_LISTS: &str = "Copy each row once, before the loop. Push its items into a new array, like copy.push(Number(item)) or copy.push({ id: Number(item.id) }), and push that array into another one. If the rows are text, push String(row)";
+pub(super) const FIX_FOR_ELEMENTS: &str = "Convert each item once, before the loop, and push it into a new array, like copy.push(Number(item)). For text write String(item), for an object { id: Number(item.id) }";
+pub(super) const FIX_FOR_EQUALITY: &str = "If it's a number or a string, convert it once, where you get it, like Number(value) or String(value). If it's an object, leave it";
+pub(super) const HINT_FOR_LIST: &str = ". For a list, push a copy of each item into a new array";
+pub(super) const HINT_FOR_INTEGERS: &str =
+    ". For a field that only holds 32-bit integers, write value.id | 0";
+pub(super) const FIX_FOR_FIELD: &str =
+    "Convert the field once, before the loop, like const id = Number(value.id)";
+pub(super) const FIX_FOR_BIGINT: &str =
+    "Convert the value once, where you get it, with BigInt(value)";
+pub(super) const HINT_FOR_BIGINT: &str = ". For a BigInt, write BigInt() in place of Number()";
+pub(super) const HINT_FOR_KEY: &str =
+    ". If the key is a name and not an index, a Map can be faster";
+pub(super) const DOUBT_ABOUT_NUMBERS: &str =
+    "A short loop over an array of numbers or over a string may be fast already, so measure it. ";
+pub(super) const DOUBT_ABOUT_INNER_LOOP: &str =
+    "It may gain little if the inner loop has many iterations, so measure it. ";
+pub(super) const DOUBT_ABOUT_FUNCTION: &str =
+    "It may gain little if the function does a lot of work, so measure it. ";
+pub(super) const DOUBT_ABOUT_COPIES: &str = "A copy takes longer than a check. If this line runs on many iterations, the copies cost more than they save, so measure it. ";
+pub(super) const DOUBT_ABOUT_BOUND_FUNCTION: &str =
+    "The compiler calls the function directly here, which may be fast already, so measure it. ";
+pub(super) const DOUBT_ABOUT_YIELD: &str = "It may gain little next to the yield, so measure it. ";
+pub(super) const DOUBT_ABOUT_BIGINTS: &str =
+    "It may gain little next to the arithmetic on BigInts, so measure it. ";
+pub(super) const DOUBT_ABOUT_INTEGERS: &str = "32-bit integers are fast already, and a conversion in the loop slows them down, so measure it. ";
+pub(super) const DOUBT_ABOUT_SAME_OBJECT: &str =
+    "The compiler tends to do the slow part once, in front of the loop, so measure it. ";
+pub(super) const FIX_FOR_MAP_OF_UNKNOWN_LIST: &str =
+    "Fill a new array with push() in place of this map(), so that the compiler knows it's an array";
+pub(super) const FIX_FOR_RESULT_OF_LIST_METHOD: &str =
+    "Wrap this call in [...], so that the compiler knows the result is an array";
+pub(super) const FIX_FOR_FLAT_MAP: &str = "Fill a new array with push() in place of this flatMap()";
+pub(super) const FIX_FOR_PAIR: &str = "Fill a Map with set(key, value) in a loop. Anywhere else, write an object like { key, value } in place of the pair";
+pub(super) const WORK_OF_LIST_METHOD: &str = "runs the function the slow way for each element,";
+pub(super) const WORDING_OF_ITEMS_IN_CALLBACK: Wording = Wording {
+    named: None,
+    unnamed: "The compiler can't tell what this method passes to the function",
+    fix: "Push a copy of each item into a new array once, where you get the list, like copy.push(Number(item)) or copy.push({ id: Number(item.id) }). Go through the copy with for...of",
+};
+
+pub(super) const WORDING_OF_SORTED_ITEMS: Wording = Wording {
+    fix: FIX_FOR_ELEMENTS,
+    ..WORDING_OF_ITEMS_IN_CALLBACK
+};
+
 pub(super) const WORDING_OF_SHARED_TYPE: Wording = Wording {
     named: Some((
         "Data from outside gets the type ",
@@ -262,6 +329,12 @@ pub(super) const WORDING_OF_SHARED_TYPE: Wording = Wording {
     )),
     unnamed: "Data from outside gets the type of your own objects, so the compiler can't trust their fields",
     fix: "Type it as any or unknown, and copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class",
+};
+
+pub(super) const WORDING_OF_DIRECT_EVAL: Wording = Wording {
+    named: None,
+    unnamed: "This eval() sees your variables, so it can change them and the objects in them",
+    fix: "Write (0, eval)(code), which doesn't see them. If the code needs a value, pass it in, like new Function(\"id\", code)(id)",
 };
 
 pub(super) const WORDING_OF_ACCESSOR_IN_LITERAL: Wording = Wording {
@@ -278,7 +351,15 @@ pub(super) fn fix_for_operand(topic: Topic) -> Option<&'static str> {
         Topic::DataFile | Topic::Origin(BuiltinResult | CallResult | PropertyRead)
     )
     .then_some(
-        "Convert the value before you use it, like Number(value), String(value) or [...list].map(String)",
+        "Convert the value once, where you get it, like Number(value) or String(value). For a list, push each converted item into a new array",
+    )
+}
+
+pub(super) fn is_fixed_by_copy(topic: Topic) -> bool {
+    use TypeOriginReason::{BuiltinResult, CallResult};
+    matches!(
+        topic,
+        Topic::DataFile | Topic::Origin(BuiltinResult | CallResult)
     )
 }
 

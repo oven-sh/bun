@@ -1,17 +1,22 @@
+use core::cell::OnceCell;
 use core::ops::Range;
 
+use bun_core::identifier::is_identifier_part;
 use bun_core::strings;
 use bun_sema::bind::{Binding, BindingInitializer, Bound, FnOwner, Parent, PatParent, SymbolId};
 use bun_sema::hir::{
-    BinOp, CallId, Chain, ExportSpecId, ExprId, ExprKind, File, FnBody, FnId, ImportEqualsId,
-    PatId, StmtId, StmtKind,
+    BinOp, CallId, Case, Chain, ExportSpecId, ExprId, ExprKind, File, FnBody, FnId, ImportEqualsId,
+    KnownEvaluation, PatId, StmtId, StmtKind, UnOp,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::builtins::table;
 use crate::report::blocks::{Blocks, sort_by_id};
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+const MAX_CASES_LOOKED_AT: usize = 32;
+const MAX_ARGUMENTS_LOOKED_AT: usize = 256;
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Node {
     Expr(ExprId),
     Stmt(StmtId),
@@ -34,8 +39,29 @@ pub(super) struct Tree<'a, 's> {
     references_by_symbol: Blocks,
     named_by_exports: FxHashSet<Binding>,
     named_without_expression: FxHashSet<Binding>,
+    evaluations_by_function: FxHashMap<ExprId, &'a KnownEvaluation>,
     pub mentions_callee: bool,
+    pub mentions_other_require: bool,
     pub refreshes_timers: bool,
+    end_of_first_effect: OnceCell<u32>,
+}
+
+/// And doesn't run it.
+pub(super) fn gives_function(evaluation: &KnownEvaluation) -> bool {
+    !evaluation.is_called() && !evaluation.is_script
+}
+
+fn has_word(text: &[u8], word: &[u8]) -> bool {
+    let goes_on = |next: Option<&u8>| next.is_some_and(|&it| is_identifier_part(it.into()));
+    let mut from = 0;
+    while let Some(found) = strings::index_of(&text[from..], word) {
+        let before = text[..from + found].last();
+        from += found + word.len();
+        if !goes_on(before) && !goes_on(text.get(from)) {
+            return true;
+        }
+    }
+    false
 }
 
 impl<'a, 's> Tree<'a, 's> {
@@ -52,8 +78,14 @@ impl<'a, 's> Tree<'a, 's> {
             named_without_expression: (aliases.map(|it| bound.entity_root_binding(it)))
                 .chain(implicit.map(|it| it.binding))
                 .collect(),
+            evaluations_by_function: (hir.known_evaluations.iter())
+                .map(|it| (it.function, it))
+                .collect(),
             mentions_callee: strings::contains(&hir.text, b"callee"),
-            refreshes_timers: strings::contains(&hir.text, b"refresh"),
+            mentions_other_require: strings::contains(&hir.text, b"createRequire")
+                || strings::contains(&hir.text, b".require"),
+            refreshes_timers: has_word(&hir.text, b"refresh"),
+            end_of_first_effect: OnceCell::new(),
         };
         let with_symbol = |it| Some((tree.symbol_of(it)?, it));
         let mut references: Vec<_> = tree.expressions().filter_map(with_symbol).collect();
@@ -66,7 +98,7 @@ impl<'a, 's> Tree<'a, 's> {
         (0..self.hir.exprs.len() as u32).map(ExprId)
     }
 
-    pub(super) fn statements(&self) -> impl Iterator<Item = StmtId> + use<> {
+    pub(super) fn statements(&self) -> impl Iterator<Item = StmtId> + Clone + use<> {
         (0..self.hir.stmts.len() as u32).map(StmtId)
     }
 
@@ -133,6 +165,9 @@ impl<'a, 's> Tree<'a, 's> {
     }
 
     pub(super) fn argument(&self, site: CallId, index: usize) -> Option<ExprId> {
+        if index >= MAX_ARGUMENTS_LOOKED_AT {
+            return None;
+        }
         let mut up_to_it = self.hir.ids(self.hir[site].args).take(index + 1);
         let is_spread = |it: ExprId| matches!(self.kind(it), ExprKind::Spread(_));
         match up_to_it.clone().any(is_spread) {
@@ -155,6 +190,14 @@ impl<'a, 's> Tree<'a, 's> {
         references.iter().map(|it| it.1)
     }
 
+    pub(super) fn symbols_named_without_expression(&self) -> impl Iterator<Item = SymbolId> {
+        let bindings = self.named_without_expression.iter();
+        bindings.filter_map(|&it| match it {
+            Binding::Symbol(symbol) => Some(symbol),
+            Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => None,
+        })
+    }
+
     pub(super) fn is_exported(&self, symbol: SymbolId) -> bool {
         self.bound.symbol(symbol).parent.is_some()
             || self.named_by_exports.contains(&Binding::Symbol(symbol))
@@ -175,12 +218,44 @@ impl<'a, 's> Tree<'a, 's> {
         if let ExprKind::Fn(function) = self.kind(expression) {
             return Some(function);
         }
-        let symbol = self.symbol_of(expression)?;
+        let Some(symbol) = self.symbol_of(expression) else {
+            return self.function_evaluated_by(expression);
+        };
         let initializer = match self.bound.is_stable_binding(symbol) {
             true => self.bound.binding_initializer(self.hir, symbol),
             false => BindingInitializer::Opaque,
         };
-        initializer.function(self.hir)
+        initializer
+            .function(self.hir)
+            .or_else(|| match initializer {
+                BindingInitializer::Expression(it) => self.function_evaluated_by(it),
+                _ => None,
+            })
+    }
+
+    fn function_evaluated_by(&self, call: ExprId) -> Option<FnId> {
+        let hir = self.hir;
+        if !self.evaluations_by_function.is_empty()
+            && let ExprKind::Call(site) | ExprKind::New(site) =
+                self.kind(hir.skip_type_assertions(call))
+            && let [only] = hir.known_evaluations_of(site)
+            && let ExprKind::Fn(function) = self.kind(hir.skip_type_assertions(only.function))
+        {
+            return gives_function(only).then_some(function);
+        }
+        None
+    }
+
+    /// The call whose string has `function` at its top. The loader makes it an argument of that call.
+    pub(super) fn evaluation_of(&self, function: ExprId) -> Option<(ExprId, &'a KnownEvaluation)> {
+        if self.evaluations_by_function.is_empty() {
+            return None;
+        }
+        let outer = self.bound.outermost_type_assertion(self.hir, function);
+        match self.bound.parent_of_expr(outer) {
+            Parent::Expr(call) => Some((call.some()?, self.evaluations_by_function.get(&outer)?)),
+            _ => None,
+        }
     }
 
     pub(super) fn root_of_pattern(&self, mut name: PatId) -> PatParent {
@@ -231,15 +306,20 @@ impl<'a, 's> Tree<'a, 's> {
     pub(super) fn is_handed_on(&self, function: FnId) -> bool {
         match self.bound.fns[function.idx()].owner {
             FnOwner::Expr(it) => {
-                self.call_with(it).is_some()
-                    || matches!(self.bound.parent_of_expr(it), Parent::Prop(_))
+                let parent = self.bound.parent_of_expr(self.user_of(it).0);
+                self.call_with(it).is_some() || matches!(parent, Parent::Prop(_))
             }
             _ => false,
         }
     }
 
     /// `expression` with the type assertions around it, and the expression that holds these.
-    pub(super) fn user_of(&self, expression: ExprId) -> (ExprId, Option<ExprId>) {
+    pub(super) fn user_of(&self, mut expression: ExprId) -> (ExprId, Option<ExprId>) {
+        if let Some((call, evaluation)) = self.evaluation_of(expression)
+            && gives_function(evaluation)
+        {
+            expression = call;
+        }
         let outer = self.bound.outermost_type_assertion(self.hir, expression);
         match self.bound.parent_of_expr(outer) {
             Parent::Expr(user) => (outer, user.some()),
@@ -263,8 +343,15 @@ impl<'a, 's> Tree<'a, 's> {
         let (ExprKind::Call(site) | ExprKind::New(site)) = self.kind(user?) else {
             return None;
         };
-        let index = (self.hir.ids(self.hir[site].args)).position(|it| it == outer)?;
-        Some((user?, site, index))
+        let arguments = &self.hir.ids[self.hir[site].args.range()];
+        let at = self.hir[outer].pos;
+        let index = arguments.partition_point(|&it| self.hir[ExprId(it)].pos < at);
+        match arguments.get(index) == Some(&outer.0) {
+            true => Some((user?, site, index)),
+            false if self.hir[site].callee == outer => None,
+            // The loader has written it.
+            false => Some((user?, site, arguments.iter().position(|&it| it == outer.0)?)),
+        }
     }
 
     pub(super) fn member_of(&self, object: ExprId) -> Option<ExprId> {
@@ -304,20 +391,52 @@ impl<'a, 's> Tree<'a, 's> {
         Some((above, self.way_between(above, node)))
     }
 
+    fn cases_of(&self, node: Node) -> &'a [Case] {
+        if let Node::Stmt(statement) = node
+            && let StmtKind::Switch { cases, .. } = self.hir[statement].kind
+        {
+            return &self.hir.cases[cases.range()];
+        }
+        &[]
+    }
+
     /// The range of the clause of a `switch`.
     fn case_with(&self, above: Node, below: Node) -> Option<Range<u32>> {
-        let Node::Stmt(statement) = above else {
-            return None;
-        };
-        let StmtKind::Switch { cases, .. } = self.hir[statement].kind else {
-            return None;
-        };
-        let (cases, at) = (
-            &self.hir.cases[cases.range()],
-            self.range_of_node(below).start,
-        );
+        let (cases, at) = (self.cases_of(above), self.range_of_node(below).start);
         let case = cases[..cases.partition_point(|it| it.pos <= at)].last()?;
         Some(case.pos..case.end)
+    }
+
+    /// The last one in it, if it's a block.
+    pub(super) fn last_statement_from(&self, mut last: Option<StmtId>) -> Option<StmtId> {
+        while let StmtKind::Block(body) = self.hir[last?].kind {
+            last = self.hir.ids(body).next_back();
+        }
+        last
+    }
+
+    fn ends_with_jump(&self, case: &Case) -> bool {
+        use StmtKind::{Break, Continue, Return, Throw};
+        let last = self.last_statement_from(self.hir.ids(case.body).next_back());
+        matches!(
+            last.map(|it| self.hir[it].kind),
+            Some(Break(_) | Continue(_) | Return(_) | Throw(_))
+        )
+    }
+
+    /// From one branch of `node` to another.
+    pub(super) fn falls_through(&self, node: Node, a: u32, b: u32) -> bool {
+        let cases = self.cases_of(node);
+        let up_to = |start| cases.partition_point(|it| it.pos < start);
+        let between = cases[up_to(a.min(b))..up_to(a.max(b))].iter();
+        !cases.is_empty() && !(between.take(MAX_CASES_LOOKED_AT)).any(|it| self.ends_with_jump(it))
+    }
+
+    /// From the clause in front of it.
+    pub(super) fn is_fallen_into(&self, node: Node, branch: u32) -> bool {
+        let cases = self.cases_of(node);
+        let in_front = cases[..cases.partition_point(|it| it.pos < branch)].last();
+        in_front.is_some_and(|it| !self.ends_with_jump(it))
     }
 
     /// The branch of `above` that holds `below`.
@@ -325,9 +444,8 @@ impl<'a, 's> Tree<'a, 's> {
         (self.case_with(above, below)).unwrap_or_else(|| self.range_of_node(below))
     }
 
-    /// The block of the `try` that catches what is thrown at `statement`.
-    pub(super) fn block_that_catches(&self, statement: StmtId) -> Option<Node> {
-        let mut below = Node::Stmt(statement);
+    /// The block of the `try` that catches what is thrown there.
+    pub(super) fn block_that_catches(&self, mut below: Node) -> Option<Node> {
         for (above, _) in self.ways_above(below) {
             if let Node::Stmt(it) = above
                 && let StmtKind::Try { block, handler, .. } = self.hir[it].kind
@@ -346,7 +464,7 @@ impl<'a, 's> Tree<'a, 's> {
         let (label, leaves_switch) = match self.hir[jump].kind {
             StmtKind::Break(label) => (label, true),
             StmtKind::Continue(label) => (label, false),
-            StmtKind::Throw(_) => return self.block_that_catches(jump),
+            StmtKind::Throw(_) => return self.block_that_catches(Node::Stmt(jump)),
             _ => return None,
         };
         if label.is_some() {
@@ -379,6 +497,10 @@ impl<'a, 's> Tree<'a, 's> {
                     target: left,
                     ..
                 } => unless(below == Node::Expr(left), Way::Sometimes),
+                ExprKind::Assign { value, .. } if below == Node::Expr(value) => {
+                    let pattern = self.bound.get_assignment_target(self.hir, expression);
+                    unless(pattern.is_none(), Way::Sometimes)
+                }
                 ExprKind::Call(site) if self.hir[site].chain != Chain::No => {
                     unless(below == Node::Expr(self.hir[site].callee), Way::Sometimes)
                 }
@@ -400,8 +522,11 @@ impl<'a, 's> Tree<'a, 's> {
                     unless(below == Node::Expr(expr), Way::Repeatedly)
                 }
                 StmtKind::While { .. } | StmtKind::DoWhile { .. } => Way::Repeatedly,
-                StmtKind::Switch { .. } => (self.case_with(above, below))
-                    .map_or(Way::Always, |case| Way::Branch(case.start)),
+                StmtKind::Switch { .. } => match (self.case_with(above, below), below) {
+                    (None, _) => Way::Always,
+                    (Some(_), Node::Expr(_)) => Way::Sometimes,
+                    (Some(case), Node::Stmt(_)) => Way::Branch(case.start),
+                },
                 _ => Way::Always,
             },
         }
@@ -411,9 +536,61 @@ impl<'a, 's> Tree<'a, 's> {
         core::iter::successors(self.above(node), |&(above, _)| self.above(above))
     }
 
-    /// The function whose body holds `expression`, with no other function in between.
-    pub(super) fn function_around(&self, expression: ExprId) -> Option<FnId> {
-        let node = Node::Expr(expression);
+    /// There's no way around it, and nothing catches its failure.
+    pub(super) fn is_awaited_at_top_level(&self, expression: ExprId) -> bool {
+        let mut top = Node::Expr(expression);
+        let is_try =
+            |it| matches!(it, Node::Stmt(it) if matches!(self.hir[it].kind, StmtKind::Try { .. }));
+        (self.user_of(expression).1).is_some_and(|it| matches!(self.kind(it), ExprKind::Await(_)))
+            && self.ways_above(top).all(|(above, way)| {
+                top = above;
+                way == Way::Always && !is_try(above)
+            })
+            && self.parent_of(top) == Parent::File
+    }
+
+    /// Of what another module may notice.
+    fn find_end_of_first_effect(&self) -> u32 {
+        use ExprKind::{Assign, Await, Call, ImportCall, New, TaggedTemplate, Unary};
+        use UnOp::{Delete, PostDec, PostInc, PreDec, PreInc};
+        let may_export = strings::contains(&self.hir.text, b"export");
+        let expressions = self.expressions().filter(|&it| match self.kind(it) {
+            Assign { .. } | Await(_) | Call(_) | ImportCall { .. } => true,
+            New(_) | TaggedTemplate(_) => true,
+            Unary { op, .. } => matches!(op, Delete | PostDec | PostInc | PreDec | PreInc),
+            _ => false,
+        });
+        let statements = self.statements().filter(|&it| match self.hir[it].kind {
+            StmtKind::Throw(_) => true,
+            StmtKind::Class(_) | StmtKind::Enum(_) | StmtKind::Var(_) => may_export,
+            StmtKind::ExportDefault(_) => true,
+            _ => false,
+        });
+        let mut first = u32::MAX;
+        for effect in (expressions.map(Node::Expr)).chain(statements.map(Node::Stmt)) {
+            let end = self.range_of_node(effect).end;
+            if end < first && self.function_around(effect).is_none() {
+                first = end;
+            }
+        }
+        first
+    }
+
+    /// And behind the static imports.
+    pub(super) fn is_before_first_effect(&self, expression: ExprId) -> bool {
+        let (hir, at) = (self.hir, self.hir[expression].pos);
+        let first = (self.end_of_first_effect).get_or_init(|| self.find_end_of_first_effect());
+        let loads_file = |it: StmtId| match hir[it].kind {
+            StmtKind::Import(it) => !hir[it].type_only,
+            StmtKind::ExportNamed(it) => hir[it].has_module_specifier && !hir[it].type_only,
+            StmtKind::ExportStar { type_only, .. } => !type_only,
+            _ => false,
+        };
+        at < *first && (self.statements()).all(|it| hir[it].start < at || !loads_file(it))
+    }
+
+    /// The function whose body holds `node`, with no other function in between.
+    pub(super) fn function_around(&self, node: Node) -> Option<FnId> {
         match self.parent_of(self.ways_above(node).last().map_or(node, |it| it.0)) {
             Parent::FnBody(function) => Some(function),
             _ => None,

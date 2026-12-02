@@ -3,10 +3,10 @@ use core::mem::take;
 use core::ops::Range;
 
 use bun_sema::atom::Atom;
-use bun_sema::bind::{BindingKind, Decl, FnOwner, Parent, PatParent, SymbolId};
+use bun_sema::bind::{BindingInitializer, BindingKind, Decl, FnOwner, Parent, PatParent, SymbolId};
 use bun_sema::hir::{
-    CallId, ExprId, ExprKind, File, Flags, FnId, ParamId, PatKind, PropKey, StmtKind, TypeNodeId,
-    TypeNodeKind,
+    CallId, ExprId, ExprKind, File, Flags, FnId, ImportId, ParamId, PatKind, PropKey, StmtKind,
+    TypeNodeId, TypeNodeKind,
 };
 use bun_sema::program::FileId;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,6 +17,7 @@ use super::values::{EntryKind, MAX_DEFINITIONS, Source, Tracer, entries_of, sort
 use super::{Links, Outline, last_token};
 use crate::builtins::{BuiltinId, table};
 use crate::ir::ids::ModuleId;
+use crate::lower::class_position;
 use crate::report::blocks::sort_by_offset;
 
 const MAX_RELAYS_FOLLOWED: usize = 3;
@@ -43,8 +44,11 @@ const STATIC_METHODS_THAT_CHANGE_SHAPE: [&[u8]; 6] = [
 pub(in crate::report) enum HandoverKind {
     Decorator,
     Cast,
+    Bind,
     /// An argument, or the result of a function that is one.
     Call,
+    /// The function in a field gets the object as its `this`.
+    Receiver,
     Store,
     /// Into an object that the compiler knows.
     StoreByKey,
@@ -81,6 +85,8 @@ pub(in crate::report) struct Recipient {
     file_of_import: Option<FileId>,
     /// The name that is called, and the index of the argument.
     argument: Option<(Atom, u32)>,
+    /// The method whose result is cast, if it can be one of the program's.
+    method: Option<Atom>,
 }
 
 impl Recipient {
@@ -92,12 +98,15 @@ impl Recipient {
             is_behind_relay: false,
             file_of_import: None,
             argument: None,
+            method: None,
         }
     }
 }
 
 pub(super) struct ForeignCall {
     at: u32,
+    has_arguments: bool,
+    is_builtin: bool,
     file_of_import: Option<FileId>,
     /// If the object can be one of the program's.
     method: Option<Atom>,
@@ -112,7 +121,7 @@ pub(super) struct Relay {
 
 pub(super) type RelaysByName = FxHashMap<Atom, Vec<Relay>>;
 
-fn is_method_of_collection(name: &[u8]) -> bool {
+pub(in crate::report) fn is_method_of_collection(name: &[u8]) -> bool {
     use BuiltinId::{ArrayPrototype, MapPrototype, SetPrototype};
     table::find_name(name).is_some_and(|name| {
         let has_it = |prototype| table::own_member(prototype, name).is_some();
@@ -130,7 +139,7 @@ type Handovers = (Vec<Handover>, Vec<Relay>, Vec<(u32, u32)>);
 /// Where they are written.
 pub(in crate::report) type NamesInType = SmallVec<[u32; 2]>;
 
-fn names_in_type(hir: &File<'_>, written: TypeNodeId) -> NamesInType {
+pub(super) fn names_in_type(hir: &File<'_>, written: TypeNodeId) -> NamesInType {
     let mut names = SmallVec::new();
     let mut pending: SmallVec<[TypeNodeId; 4]> = written.some().into_iter().collect();
     while let Some(next) = pending.pop() {
@@ -148,8 +157,39 @@ fn names_in_type(hir: &File<'_>, written: TypeNodeId) -> NamesInType {
 }
 
 impl Tree<'_, '_> {
+    /// With their types.
+    pub(super) fn declared_fields(&self) -> impl Iterator<Item = (Atom, TypeNodeId)> {
+        let hir = self.hir;
+        let members = hir.members.iter().filter_map(|it| match it.key {
+            PropKey::Name(name) | PropKey::Private(name) if it.func.is_none() => {
+                Some((name, it.ty))
+            }
+            _ => None,
+        });
+        let properties = (hir.params.iter()).filter_map(move |it| match hir[it.pat].kind {
+            PatKind::Ident(name) if it.flags.contains(Flags::PARAMETER_PROPERTY) => {
+                Some((name, it.ty))
+            }
+            _ => None,
+        });
+        members.chain(properties)
+    }
+
     fn is_own_class(&self, name: ExprId) -> bool {
         (self.symbol_of(name)).is_some_and(|it| self.bound.binding_kind(it) == BindingKind::Class)
+    }
+
+    /// A class expression may have a name of its own.
+    fn name_of_class(&self, callee: ExprId) -> u32 {
+        let hir = self.hir;
+        if let Some(symbol) = self.symbol_of(callee)
+            && let BindingInitializer::Expression(it) = self.bound.binding_initializer(hir, symbol)
+            && let ExprKind::Class(class) = self.kind(hir.skip_type_assertions(it))
+            && hir[class].name.is_some()
+        {
+            return hir[class].name_pos;
+        }
+        last_token(hir, callee)
     }
 
     fn recipient_of_arguments(&self, site: CallId, links: &Links<'_>) -> Option<Recipient> {
@@ -176,14 +216,17 @@ impl Tree<'_, '_> {
         Some(Recipient::at(at, kind))
     }
 
+    /// The first argument of `Object.assign()` or the like.
+    pub(super) fn object_reshaped_by(&self, site: CallId) -> Option<ExprId> {
+        let (object, method) = self.named_member(self.callee(site))?;
+        let changes_it = matches!(self.global(object), b"Object" | b"Reflect")
+            && STATIC_METHODS_THAT_CHANGE_SHAPE.contains(&method);
+        self.argument(site, 0).filter(|_| changes_it)
+    }
+
     fn changes_shape_of_argument(&self, site: CallId) -> bool {
         let is_new = |it| matches!(self.kind(it), ExprKind::Object(_) | ExprKind::New(_));
-        let method = self.named_member(self.callee(site));
-        let changes_it = method.is_some_and(|(object, method)| {
-            matches!(self.global(object), b"Object" | b"Reflect")
-                && STATIC_METHODS_THAT_CHANGE_SHAPE.contains(&method)
-        });
-        changes_it && !self.argument(site, 0).is_some_and(is_new)
+        (self.object_reshaped_by(site)).is_some_and(|it| !is_new(it))
     }
 
     /// The call that gets the function, or the object literal that it's a method of.
@@ -385,16 +428,24 @@ impl Tree<'_, '_> {
 }
 
 impl Tracer<'_, '_, '_> {
-    fn may_be_from_outside(&mut self, value: ExprId) -> bool {
-        let tree = self.tree;
-        match self.trace(value, 0).source {
-            Source::Made(it) => matches!(
-                tree.kind(it),
-                ExprKind::Call(site) if tree.function_at(tree.callee(site)).is_none()
-            ),
-            Source::Global(_) => true,
-            _ => false,
-        }
+    /// Nothing if the value isn't from outside.
+    fn cast_of(&mut self, value: ExprId, at: u32, links: &Links<'_>) -> Option<Recipient> {
+        let (tree, cast) = (self.tree, Recipient::at(at, HandoverKind::Cast));
+        let site = match self.trace(value, 0).source {
+            Source::Made(it) if let ExprKind::Call(site) = tree.kind(it) => site,
+            Source::Global(_) => return Some(cast),
+            _ => return None,
+        };
+        let (callee, maker) = (tree.callee(site), tree.recipient_of_arguments(site, links));
+        let method = match (maker.map(|it| it.kind), tree.kind(callee)) {
+            (Some(HandoverKind::Call), ExprKind::Dot { name, .. }) => Some(name),
+            _ => None,
+        };
+        tree.function_at(callee).is_none().then_some(Recipient {
+            file_of_import: maker.and_then(|it| it.file_of_import),
+            method: method.filter(|_| !tree.returns_data(site)),
+            ..cast
+        })
     }
 
     pub(super) fn find_handovers(&mut self, links: &Links<'_>) -> Handovers {
@@ -414,11 +465,12 @@ impl Tracer<'_, '_, '_> {
             add(at, to, class.into_iter().collect());
         }
         for (value, written) in tree.typed_values() {
-            let names = names_in_type(hir, written);
-            if !names.is_empty() && self.may_be_from_outside(value) {
-                let at = hir[written].pos;
+            let (names, at) = (names_in_type(hir, written), hir[written].pos);
+            if !names.is_empty()
+                && let Some(cast) = self.cast_of(value, at, links)
+            {
                 let subjects = names.into_iter().map(Subject::TypeNamedAt).collect();
-                add(at, Recipient::at(at, HandoverKind::Cast), subjects);
+                add(at, cast, subjects);
             }
         }
         let (mut sources, mut departures) = (Vec::new(), tree.departures(links));
@@ -462,7 +514,7 @@ impl Tracer<'_, '_, '_> {
                 let start = hir[object].pos;
                 match tree.kind(object) {
                     ExprKind::New(site) => {
-                        subjects.push(Subject::TypeNamedAt(last_token(hir, tree.callee(site))));
+                        subjects.push(Subject::TypeNamedAt(tree.name_of_class(tree.callee(site))));
                     }
                     ExprKind::Object(properties) => {
                         subjects.push(Subject::ObjectLiteralAt(start));
@@ -515,20 +567,44 @@ impl Outline {
             let fields = members.iter().map(|it| (name, hir[it].name_pos));
             self.fields_of_types.extend(fields);
         }
-        let members = hir.members.iter().filter_map(|it| match it.key {
-            PropKey::Name(name) | PropKey::Private(name) if it.func.is_none() => {
-                Some((name, it.ty))
-            }
-            _ => None,
-        });
-        let properties = hir.params.iter().filter_map(|it| match hir[it.pat].kind {
-            PatKind::Ident(name) if it.flags.contains(Flags::PARAMETER_PROPERTY) => {
-                Some((name, it.ty))
-            }
-            _ => None,
-        });
-        let fields = members.chain(properties);
+        let fields = tree.declared_fields();
         self.types_of_fields = (fields.map(|it| (it.0, names_in_type(hir, it.1)))).collect();
+    }
+
+    pub(super) fn add_names_of_types(&mut self, tree: &Tree<'_, '_>, links: &Links<'_>) {
+        let (hir, bound) = (tree.hir, tree.bound);
+        for symbol in (0..bound.symbols.len() as u32).map(SymbolId) {
+            let name = match bound.symbol(symbol).decls.first() {
+                Some(&Decl::Alias(it)) => hir[it].name_pos,
+                Some(&Decl::Class(it)) => class_position(&hir[it]),
+                Some(&Decl::Interface(it)) => hir[it].name_pos,
+                Some(Decl::Var(_)) => match bound.binding_initializer(hir, symbol) {
+                    BindingInitializer::Expression(it)
+                        if let value = hir.skip_type_assertions(it)
+                            && let ExprKind::Class(class) = tree.kind(value) =>
+                    {
+                        tree.name_of_class_expression(value, class)
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            self.names_of_types.push((symbol, name));
+        }
+        for (id, import) in (0..).map(ImportId).zip(hir.imports.iter()) {
+            let default = (import.default.is_some()).then_some(Decl::ImportDefault(id));
+            let named = import.named.iter();
+            let names = (default.map(|it| (it, import.default_pos)).into_iter())
+                .chain(named.map(|it| (Decl::ImportSpec(it), hir[it].pos)));
+            for (declaration, at) in names {
+                let symbol = bound.declared_symbol(declaration).some();
+                let target = symbol.and_then(|it| {
+                    (links.export_behind_import)(it)
+                        .or_else(|| (links.declaration_behind_import)(it))
+                });
+                self.imported_names.extend(target.map(|it| (at, it)));
+            }
+        }
     }
 
     pub(super) fn add_foreign_calls(&mut self, tree: &Tree<'_, '_>, links: &Links<'_>) {
@@ -536,7 +612,7 @@ impl Outline {
         for expression in tree.expressions() {
             if let ExprKind::Call(site) | ExprKind::New(site) | ExprKind::TaggedTemplate(site) =
                 tree.kind(expression)
-                && hir[site].args.len() > 0
+                && (hir[site].args.len() > 0 || links.is_in_program)
                 && tree.function_at(tree.callee(site)).is_none()
                 && !tree.is_own_class(tree.callee(site))
             {
@@ -544,6 +620,8 @@ impl Outline {
                 let at = last_token(hir, tree.callee(site));
                 self.foreign_calls.push(ForeignCall {
                     at,
+                    has_arguments: hir[site].args.len() > 0,
+                    is_builtin: to.is_none_or(|it| it.kind >= HandoverKind::Builtin),
                     file_of_import: to.and_then(|it| it.file_of_import),
                     method: match (to.map(|it| it.kind), tree.kind(tree.callee(site))) {
                         (Some(HandoverKind::Call), ExprKind::Dot { name, .. }) => Some(name),
@@ -582,11 +660,10 @@ impl Outline {
         own_names: &FxHashSet<Atom>,
     ) {
         let is_foreign = |file: Option<FileId>| !file.is_some_and(|it| own_files.contains(&it));
-        self.handovers.retain(|it| is_foreign(it.to.file_of_import));
+        let is_own = |method: Option<Atom>| method.is_some_and(|it| own_names.contains(&it));
+        (self.handovers).retain(|it| is_foreign(it.to.file_of_import) && !is_own(it.to.method));
         self.handovers.shrink_to_fit();
-        self.foreign_calls.retain(|it| {
-            is_foreign(it.file_of_import) && !it.method.is_some_and(|it| own_names.contains(&it))
-        });
+        (self.foreign_calls).retain(|it| is_foreign(it.file_of_import) && !is_own(it.method));
         self.foreign_calls.shrink_to_fit();
     }
 
@@ -595,9 +672,23 @@ impl Outline {
             .retain(|it| !matches!(it.subject, Subject::Field(it) if !typed.contains(&it)));
     }
 
+    fn foreign_call_at(&self, offset: u32) -> Option<&ForeignCall> {
+        let found = self.foreign_calls.binary_search_by_key(&offset, |it| it.at);
+        Some(&self.foreign_calls[found.ok()?])
+    }
+
     /// At a call with arguments, unless the function may be the program's.
     pub(in crate::report) fn is_foreign_call(&self, offset: u32) -> bool {
-        (self.foreign_calls.binary_search_by_key(&offset, |it| it.at)).is_ok()
+        (self.foreign_call_at(offset)).is_some_and(|it| it.has_arguments)
+    }
+
+    /// The object may be the program's.
+    pub(in crate::report) fn is_call_of_foreign_method(&self, offset: u32) -> bool {
+        (self.foreign_call_at(offset)).is_some_and(|it| it.method.is_some())
+    }
+
+    pub(in crate::report) fn is_call_of_builtin(&self, offset: u32) -> bool {
+        (self.foreign_call_at(offset)).is_some_and(|it| it.is_builtin)
     }
 
     /// `Object.assign()` and the like.

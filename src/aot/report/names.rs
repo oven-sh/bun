@@ -1,11 +1,74 @@
 use bstr::ByteSlice;
 use bun_core::identifier::is_identifier_part;
+use rustc_hash::FxHashSet;
+use smallvec::{SmallVec, smallvec};
 
 use super::ReportInput;
-use super::outline::Outline;
+use super::outline::{
+    CalledFrom, Exited, Outline, Reading, Repeater, Scope, Slot, Trail, Variations,
+};
 use super::source_texts::{ModuleOrigin, SourceTexts};
-use crate::engine::{EngineResult, FunctionNameRecord, Position, TextRange};
+use crate::engine::{
+    EngineResult, FunctionNameRecord, Position, SourceLocation, TextRange, position_of,
+};
 use crate::ir::ids::{FunctionId, LayoutId, ModuleId};
+
+const MAX_PLACES_FOLLOWED: usize = 64;
+const MAX_CHANGES_FOLLOWED: usize = 8;
+
+type Slots = SmallVec<[Slot; 4]>;
+
+/// What a value varies with, on one way from the code to its callers.
+#[derive(Clone, Default)]
+struct Way {
+    loops: SmallVec<[(ModuleId, Scope); 2]>,
+    slots: Slots,
+}
+
+/// The loops and the functions that may run some code more than once.
+#[derive(Default)]
+pub(super) struct Repeaters {
+    pub scopes: FxHashSet<(ModuleId, Scope)>,
+    pub have_loop: bool,
+    /// They may come back to what the code reads, unless one of the slots gets another value.
+    pub passes: Vec<((ModuleId, Scope), Slots)>,
+    /// On one way or another.
+    with_other_values: FxHashSet<(ModuleId, Scope)>,
+    slots_on_way: Slots,
+    /// While other code waits, or calls what it doesn't name.
+    pub may_run_any_time: bool,
+    pub are_incomplete: bool,
+}
+
+impl Repeaters {
+    fn go_on(&mut self, mut way: Way, module: ModuleId, variations: Variations) -> Way {
+        let loops = variations.loops.into_iter().map(|it| (module, it));
+        self.with_other_values.extend(loops.clone());
+        way.loops.extend(loops);
+        for slots in [&mut way.slots, &mut self.slots_on_way] {
+            for &slot in &variations.slots {
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        way
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Renewers {
+    pub scopes: FxHashSet<(ModuleId, Scope)>,
+    pub may_run_any_time: bool,
+    pub are_incomplete: bool,
+}
+
+#[derive(Copy, Clone)]
+pub(super) enum Start<'a> {
+    Place,
+    Read(&'a Reading),
+    Change,
+}
 
 #[derive(Copy, Clone)]
 pub(super) struct Names<'a> {
@@ -58,12 +121,25 @@ impl<'a> Names<'a> {
         }
     }
 
+    pub(super) fn has_foreign_class_named(&self, name: &[u8]) -> bool {
+        self.texts.has_foreign_class_named(name)
+    }
+
+    pub(super) fn layout_module(&self, layout: LayoutId) -> Option<ModuleId> {
+        self.texts.layout_module(layout)
+    }
+
     pub(super) fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {
         self.texts.layout_origin(layout)
     }
 
     pub(super) fn is_field_name(&self, name: &[u8]) -> bool {
         self.texts.is_field_name(name)
+    }
+
+    /// An object of the class, or of the layout if there's no name.
+    pub(super) fn has_field(&self, class: &[u8], layout: Option<LayoutId>, field: &[u8]) -> bool {
+        self.texts.has_field(class, layout, field)
     }
 
     pub(super) fn range_of_layout_name(&self, layout: LayoutId) -> Option<TextRange> {
@@ -108,8 +184,145 @@ impl<'a> Names<'a> {
         })
     }
 
+    /// The nearest ones, if they're many.
+    pub(super) fn repeaters_of(&self, place: Position, start: Start<'_>) -> Repeaters {
+        let (mut found, mut variations) = (Repeaters::default(), Variations::default());
+        let trails: SmallVec<[_; 2]> = match (self.outline(place.module), start) {
+            (Some(outline), Start::Read(reading)) => {
+                (outline.trails_from_read(reading, &mut variations)).collect()
+            }
+            (Some(outline), Start::Change) => {
+                let trail = outline.trail_from(place.offset, &mut variations);
+                smallvec![(place.offset, trail)]
+            }
+            _ => smallvec![(place.offset, Trail::default())],
+        };
+        let way = found.go_on(Way::default(), place.module, variations);
+        let mut places: Vec<_> = (trails.into_iter())
+            .map(|(offset, it)| (Position { offset, ..place }, it, way.clone()))
+            .collect();
+        let mut visited = FxHashSet::default();
+        for next in 0..MAX_PLACES_FOLLOWED {
+            let Some((place, trail, way)) = places.get(next).cloned() else {
+                break;
+            };
+            let Some(outline) = self.outline(place.module) else {
+                continue;
+            };
+            let add = |it: Repeater| {
+                let scope = (place.module, it.scope);
+                found.have_loop |= it.is_loop;
+                if it.is_loop && trail.counts_loops() && !way.loops.contains(&scope) {
+                    found.passes.push((scope, way.slots.clone()));
+                }
+                let is_new = found.scopes.insert(scope);
+                found.may_run_any_time |= it.is_out_of_sight || it.waits && (it.is_loop || !is_new);
+                visited.insert((scope, trail))
+            };
+            let only_call;
+            let (function, calls, is_found_by_name) =
+                match outline.add_scopes_that_repeat(place.offset, add) {
+                    CalledFrom::Nowhere => continue,
+                    CalledFrom::Place(function, site) => {
+                        only_call = [(place.module, site)];
+                        (function, &only_call[..], false)
+                    }
+                    CalledFrom::PlacesThatName(function, name) => {
+                        (function, self.texts.calls_of(name), true)
+                    }
+                };
+            let is_own = |it| self.module_origin(it) == ModuleOrigin::Program;
+            let calls = (calls.iter()).filter(|it| is_own(it.0) || !is_own(place.module));
+            for &(module, site) in calls.take(MAX_PLACES_FOLLOWED) {
+                let exited = Exited {
+                    function,
+                    is_in_file: module == place.module,
+                    is_found_by_name,
+                };
+                let Some(outline) = self.outline(module) else {
+                    continue;
+                };
+                found.may_run_any_time |= site.hands_function_over();
+                let mut variations = Variations::default();
+                let behind = outline.trail_behind(site, (trail, exited), &mut variations);
+                let reads_object = site.runs_accessor() && behind.depends_on_this();
+                let object = outline.reading_at(site.at).filter(|_| reads_object);
+                let trails: SmallVec<[_; 2]> = match object {
+                    Some(it) => outline.trails_from_read(it, &mut variations).collect(),
+                    None if reads_object => smallvec![(site.at, behind.without_passes())],
+                    None => smallvec![(site.at, behind)],
+                };
+                let way = found.go_on(way.clone(), module, variations);
+                let pass = object.and_then(|it| Some((module, it.pass?)));
+                let pass = pass.filter(|it| !way.loops.contains(it));
+                found.passes.extend(pass.map(|it| (it, way.slots.clone())));
+                for (offset, trail) in trails {
+                    places.push((Position { module, offset }, trail, way.clone()));
+                }
+            }
+        }
+        found.are_incomplete = places.len() > MAX_PLACES_FOLLOWED;
+        found
+    }
+
+    /// As far as the function goes.
+    pub(super) fn variations_of(&self, read: &Reading, module: ModuleId) -> Variations {
+        let mut variations = Variations::default();
+        if let Some(outline) = self.outline(module) {
+            _ = outline.trails_from_read(read, &mut variations);
+        }
+        variations
+    }
+
+    /// The loops that may put a value there that it hasn't had yet.
+    pub(super) fn renewers_of(&self, slot: Slot) -> Renewers {
+        let (mut found, mut slots) = (Renewers::default(), vec![slot]);
+        for next in 0..MAX_CHANGES_FOLLOWED {
+            let Some(changes) = slots.get(next).map(|&it| self.texts.changes_of(it)) else {
+                return found;
+            };
+            found.are_incomplete |= changes.len() > MAX_CHANGES_FOLLOWED;
+            for &(module, change) in changes.iter().take(MAX_CHANGES_FOLLOWED) {
+                let offset = change.at;
+                let repeaters = self.repeaters_of(Position { module, offset }, Start::Change);
+                let moves_on =
+                    change.is_assignment && repeaters.slots_on_way.contains(&slots[next]);
+                let scopes = repeaters.scopes.iter().filter(|it| {
+                    moves_on
+                        || repeaters.with_other_values.contains(it)
+                        || !repeaters.passes.iter().any(|pass| pass.0 == **it)
+                });
+                found.scopes.extend(scopes);
+                found.may_run_any_time |= repeaters.may_run_any_time;
+                found.are_incomplete |= repeaters.are_incomplete;
+                for slot in repeaters.slots_on_way {
+                    if !slots.contains(&slot) {
+                        slots.push(slot);
+                    }
+                }
+            }
+            if found.are_incomplete {
+                return found;
+            }
+        }
+        found.are_incomplete = slots.len() > MAX_CHANGES_FOLLOWED;
+        found
+    }
+
     pub(super) fn outline(&self, module: ModuleId) -> Option<&'a Outline> {
         self.texts.outline(module)
+    }
+
+    pub(super) fn have_evaluated_text(&self) -> bool {
+        self.texts.have_evaluated_text()
+    }
+
+    pub(super) fn usual_location(&self, reported: SourceLocation) -> SourceLocation {
+        let outline = position_of(reported).and_then(|it| self.outline(it.module));
+        SourceLocation {
+            position: outline.map_or(reported.position, |it| it.usual_place(reported.position)),
+            ..reported
+        }
     }
 
     pub(super) fn is_written_at(&self, name: &[u8], position: Position) -> bool {

@@ -22,7 +22,8 @@ use super::{CheckerTypeId, FileLowering};
 use crate::ir::generated::LimitId;
 use crate::ir::{DeclaredType, Id, LayoutId, LayoutKey, PropertyKeyId, TypeId};
 
-pub(in crate::lower) use self::classes::{class_position, define_class_layout, private_key};
+pub(crate) use self::classes::class_position;
+pub(in crate::lower) use self::classes::{define_class_layout, private_key};
 pub use self::containers::NamesCreatedOnExports;
 pub use self::object_types::ObjectTypeKey;
 use self::object_types::{DescribedNames, HolderInProgress, ListedFields, SortedMember};

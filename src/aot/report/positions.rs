@@ -28,7 +28,7 @@ impl<'a> Positions<'a> {
     pub(super) fn new(input: &ReportInput<'a>, style: PathStyle) -> Positions<'a> {
         Positions {
             names: Names::new(input),
-            locator: ModuleLocator::new(input.texts),
+            locator: ModuleLocator::of_written_text(input.texts),
             printer: PathPrinter::new(),
             style,
             last_shown_path: None,

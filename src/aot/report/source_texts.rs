@@ -1,16 +1,19 @@
 use bun_core::strings;
+use bun_sema::atom::Atom;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::messages::Category;
+use bun_sema::util::fx_hash;
 use bun_sema_driver::{self as driver, TextLocator};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::outline::Outline;
+use super::outline::{Change, Outline, Site, Slot};
 use crate::diagnostics::{SourcePosition, new_driver_diagnostic};
 use crate::engine::Position;
 use crate::ir::StringTable;
 use crate::ir::ids::{FunctionId, Id, LayoutId, ModuleId};
 use crate::ir::parallel::InParallel;
 use crate::load::read_file_bytes;
+use crate::lower::AppendedText;
 use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -67,6 +70,7 @@ pub struct ModuleSource {
     function_source: Option<(Arc<FunctionSources>, Range<usize>)>,
     origin: ModuleOrigin,
     package_name: Option<Box<[u8]>>,
+    appended_texts: Vec<AppendedText>,
 }
 
 impl ModuleSource {
@@ -78,6 +82,7 @@ impl ModuleSource {
             function_source: None,
             origin: ModuleOrigin::Program,
             package_name: None,
+            appended_texts: Vec::new(),
         }
     }
 
@@ -206,9 +211,16 @@ pub struct SourceTexts {
     written_names: Vec<u8>,
     module_bodies: Vec<FunctionId>,
     outlines: Vec<Option<Outline>>,
-    layout_origins: Vec<Option<ModuleOrigin>>,
+    layout_modules: Vec<Option<ModuleId>>,
     class_origins: FxHashMap<Box<[u8]>, Option<ModuleOrigin>>,
     field_names: FxHashSet<Box<[u8]>>,
+    hashes_of_own_fields: FxHashSet<u64>,
+    calls_by_name: OnceLock<FxHashMap<Atom, Vec<(ModuleId, Site)>>>,
+    changes_by_slot: OnceLock<FxHashMap<Slot, Vec<(ModuleId, Change)>>>,
+}
+
+fn hash_of_field(class: &[u8], layout: Option<usize>, field: &[u8]) -> u64 {
+    fx_hash(&(class, layout.filter(|_| class.is_empty()), field))
 }
 
 impl SourceTexts {
@@ -219,9 +231,12 @@ impl SourceTexts {
             written_names: Vec::new(),
             module_bodies: Vec::new(),
             outlines: Vec::new(),
-            layout_origins: Vec::new(),
+            layout_modules: Vec::new(),
             class_origins: FxHashMap::default(),
             field_names: FxHashSet::default(),
+            hashes_of_own_fields: FxHashSet::default(),
+            calls_by_name: OnceLock::new(),
+            changes_by_slot: OnceLock::new(),
         }
     }
 
@@ -258,6 +273,26 @@ impl SourceTexts {
         self.module_bodies.binary_search(&function).is_ok()
     }
 
+    pub fn set_appended_texts(&mut self, module: ModuleId, texts: Vec<AppendedText>) {
+        if let Some(Some(source)) = self.modules.get_mut(module.index()) {
+            source.appended_texts = texts;
+        }
+    }
+
+    /// Where the file has what the compiler has read at `position`.
+    pub(super) fn written_position(&self, position: Position) -> Position {
+        let source = self.get(position.module);
+        let (mut texts, mut offset) = (
+            source.map_or(&[][..], |it| &it.appended_texts),
+            position.offset,
+        );
+        while let [before @ .., text] = &texts[..texts.partition_point(|it| it.start <= offset)] {
+            let inside = if text.is_copy { offset - text.start } else { 0 };
+            (texts, offset) = (before, text.written_at + inside);
+        }
+        Position { offset, ..position }
+    }
+
     /// One for each module.
     pub fn set_outlines(
         &mut self,
@@ -272,6 +307,37 @@ impl SourceTexts {
         self.outlines.get(module.index())?.as_ref()
     }
 
+    pub(super) fn calls_of(&self, name: Atom) -> &[(ModuleId, Site)] {
+        let calls = self.calls_by_name.get_or_init(|| {
+            let mut calls: FxHashMap<_, Vec<_>> = FxHashMap::default();
+            for (index, outline) in self.outlines.iter().enumerate() {
+                let module = ModuleId::new(index);
+                for &(site, name) in outline.iter().flat_map(Outline::names_called) {
+                    calls.entry(name).or_default().push((module, site));
+                }
+            }
+            calls
+        });
+        calls.get(&name).map_or(&[], |it| it)
+    }
+
+    pub(super) fn changes_of(&self, slot: Slot) -> &[(ModuleId, Change)] {
+        let changes = self.changes_by_slot.get_or_init(|| {
+            let mut changes: FxHashMap<_, Vec<_>> = FxHashMap::default();
+            for (module, outline) in self.outlines_of_program() {
+                for &(slot, change) in outline.changes() {
+                    changes.entry(slot).or_default().push((module, change));
+                }
+            }
+            changes
+        });
+        changes.get(&slot).map_or(&[], |it| it)
+    }
+
+    pub(super) fn have_evaluated_text(&self) -> bool {
+        (self.outlines.iter().flatten()).any(Outline::has_evaluated_text)
+    }
+
     pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
         let outlines = self.outlines.iter().enumerate();
         let outlines = outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)));
@@ -283,10 +349,15 @@ impl SourceTexts {
         &mut self,
         name: &[u8],
         module: Option<ModuleId>,
-        fields: impl Iterator<Item = &'a [u8]>,
+        fields: impl Iterator<Item = &'a [u8]> + Clone,
     ) {
         let origin = module.map(|module| self.origin(module));
-        self.layout_origins.push(origin);
+        if origin == Some(ModuleOrigin::Program) {
+            let layout = Some(self.layout_modules.len());
+            let hashes = fields.clone().map(|it| hash_of_field(name, layout, it));
+            self.hashes_of_own_fields.extend(hashes);
+        }
+        self.layout_modules.push(module);
         if !name.is_empty() {
             let shared = self.class_origins.entry(name.into()).or_insert(origin);
             *shared = shared.filter(|_| *shared == origin);
@@ -296,8 +367,12 @@ impl SourceTexts {
         }
     }
 
+    pub fn layout_module(&self, layout: LayoutId) -> Option<ModuleId> {
+        *self.layout_modules.get(layout.index())?
+    }
+
     pub fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {
-        *self.layout_origins.get(layout.index())?
+        Some(self.origin(self.layout_module(layout)?))
     }
 
     /// Where all the classes of that name come from.
@@ -305,9 +380,18 @@ impl SourceTexts {
         *self.class_origins.get(name)?
     }
 
+    pub fn has_foreign_class_named(&self, name: &[u8]) -> bool {
+        (self.class_origins.get(name)).is_some_and(|&it| it != Some(ModuleOrigin::Program))
+    }
+
     /// An object of the program or of a package has a field of that name.
     pub fn is_field_name(&self, name: &[u8]) -> bool {
         self.field_names.contains(name)
+    }
+
+    pub fn has_field(&self, class: &[u8], layout: Option<LayoutId>, field: &[u8]) -> bool {
+        let hash = hash_of_field(class, layout.map(Id::index), field);
+        self.hashes_of_own_fields.contains(&hash)
     }
 
     pub fn get(&self, module: ModuleId) -> Option<&ModuleSource> {
@@ -340,6 +424,7 @@ impl SourceTexts {
 pub struct ModuleLocator<'t> {
     texts: &'t SourceTexts,
     locators: Vec<Option<TextLocator<'t>>>,
+    keeps_to_written_text: bool,
 }
 
 impl<'t> ModuleLocator<'t> {
@@ -347,6 +432,22 @@ impl<'t> ModuleLocator<'t> {
         ModuleLocator {
             texts,
             locators: Vec::new(),
+            keeps_to_written_text: false,
+        }
+    }
+
+    /// It finds lines that the files have.
+    pub(super) fn of_written_text(texts: &'t SourceTexts) -> ModuleLocator<'t> {
+        ModuleLocator {
+            keeps_to_written_text: true,
+            ..ModuleLocator::new(texts)
+        }
+    }
+
+    pub(super) fn shown(&self, position: Position) -> Position {
+        match self.keeps_to_written_text {
+            true => self.texts.written_position(position),
+            false => position,
         }
     }
 
@@ -355,8 +456,9 @@ impl<'t> ModuleLocator<'t> {
         position: Position,
         reported: driver::Diagnostic,
     ) -> driver::Diagnostic {
-        match self.locator_of(position.module) {
-            Some(locator) => locator.locate(position.offset, position.offset, reported),
+        let Position { module, offset } = self.shown(position);
+        match self.locator_of(module) {
+            Some(locator) => locator.locate(offset, offset, reported),
             None => reported,
         }
     }
@@ -377,12 +479,13 @@ impl<'t> ModuleLocator<'t> {
     }
 
     pub fn line(&mut self, position: Position) -> Option<u32> {
-        Some(self.locator_of(position.module)?.line(position.offset))
+        let Position { module, offset } = self.shown(position);
+        Some(self.locator_of(module)?.line(offset))
     }
 
     pub fn line_and_column(&mut self, position: Position) -> Option<(u32, u32)> {
-        let locator = self.locator_of(position.module)?;
-        Some(locator.line_and_column(position.offset))
+        let Position { module, offset } = self.shown(position);
+        Some(self.locator_of(module)?.line_and_column(offset))
     }
 
     fn locator_of(&mut self, module: ModuleId) -> Option<&TextLocator<'t>> {
@@ -436,6 +539,27 @@ mod tests {
     fn line_and_column(locator: &mut ModuleLocator<'_>, position: Position) -> Option<(u32, u32)> {
         let found = locator.position_of(position)?;
         Some((found.line, found.column))
+    }
+
+    #[test]
+    fn appended_text_is_shown_where_the_file_has_it() {
+        let text = b"a;\nb;\n\nevaluated\nnested\ncopy";
+        let mut texts = SourceTexts::new(vec![Some(ModuleSource::new(b"/p/a.ts", text))]);
+        let appended = [(7, 3, false), (17, 9, false), (24, 0, true)];
+        let appended = appended.map(|(start, written_at, is_copy)| AppendedText {
+            start,
+            written_at,
+            is_copy,
+        });
+        texts.set_appended_texts(ModuleId::new(0), appended.to_vec());
+        let mut written = ModuleLocator::of_written_text(&texts);
+        let found = [1, 7, 12, 20, 24, 25].map(|it| line_and_column(&mut written, at(0, it)));
+        let expected = [(1, 2), (2, 1), (2, 1), (2, 1), (1, 1), (1, 2)];
+        assert_eq!(found, expected.map(Some));
+        assert_eq!(written.line(at(0, 12)), Some(2));
+        assert_eq!(BString::from(written.source_line(at(0, 12))), "b;");
+        let mut compiled = ModuleLocator::new(&texts);
+        assert_eq!(line_and_column(&mut compiled, at(0, 12)), Some((4, 6)));
     }
 
     #[test]

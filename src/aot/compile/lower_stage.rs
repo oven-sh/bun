@@ -40,7 +40,7 @@ use bun_sema::check::aot::{
 use bun_sema::hir_from_data::DataValue;
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::messages;
-use bun_sema::program::{FileId, FileRole, Files};
+use bun_sema::program::{FileId, FileRole, Files, Sym};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::{
     self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
@@ -260,6 +260,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             ImportBinding::Variable(variable) => Some(variable),
             _ => None,
         };
+        let is_of_runtime = |module| matches!(module, ModuleRef::Runtime(_));
         let is_every_export_read = graph.is_every_export_asked_for(ModuleRef::File(file));
         let exports = graph.exports(file).iter();
         let read_from_object = exports.filter_map(|export| match export.binding {
@@ -268,13 +269,25 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             }
             _ => None,
         });
+        let for_jsx = (graph.jsx_bindings(file).iter()).filter_map(|it| variable(it.1));
         let links = Links {
             file,
             is_in_program: origin == ModuleOrigin::Program,
             inner_modules: graph.inner_modules(file),
             export_behind_import: &|symbol| variable(graph.import_binding(file, symbol)),
+            is_import_of_runtime: &|symbol| match graph.import_binding(file, symbol) {
+                ImportBinding::Builtin(_)
+                | ImportBinding::BuiltinMember { .. }
+                | ImportBinding::CapturedBuiltin { .. } => true,
+                ImportBinding::Exports { module }
+                | ImportBinding::Namespace { module, .. }
+                | ImportBinding::NamespaceRead { module, .. } => is_of_runtime(module),
+                ImportBinding::Synthetic(it) => is_of_runtime(graph.synthetic_export(it).module),
+                _ => false,
+            },
+            declaration_behind_import: &|id| files.resolve_alias(Sym { file, id }),
             export_behind_member: &|member| variable(graph.member_binding(file, member)?),
-            exports_read_from_object: &read_from_object.collect::<Vec<_>>(),
+            exports_used_without_name: &read_from_object.chain(for_jsx).collect::<Vec<_>>(),
         };
         Outline::of(files.hir(file), files.bound(file), &links)
     }

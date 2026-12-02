@@ -49,6 +49,8 @@ fn topics() -> Vec<Topic> {
         Topic::DataFile,
         Topic::CommonJsExports,
         Topic::Decorator,
+        Topic::ListMethod,
+        Topic::BoundFunction,
     ];
     topics.chain(others).collect()
 }

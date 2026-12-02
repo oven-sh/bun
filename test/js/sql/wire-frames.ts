@@ -32,6 +32,7 @@ export async function listeningServer(
 /**
  * What was written to a loopback socket of this process before the call has been read when it resolves: a read that
  * is due is done in the next turn of the event loop, and to open and close a connection takes more than one.
+ * Not to be left running: on macOS its connect never ends if a callback runs the event loop meanwhile.
  */
 export async function loopbackFence(): Promise<void> {
   const { port, server } = await listeningServer(socket => void socket.on("error", () => {}));
@@ -507,14 +508,14 @@ export async function pgMockServer(
         }
       });
       if (out.length) socket.write(Buffer.concat(out));
-      if (held && out.length) loopbackFence().then(holding.resolve);
+      if (held && out.length) holding.resolve();
     });
     socket.on("error", () => {});
   });
   return {
     port,
     server,
-    held: () => holding.promise,
+    held: () => holding.promise.then(loopbackFence),
     release() {
       holding = Promise.withResolvers();
       releases.forEach(release => release());
@@ -711,7 +712,7 @@ export async function pgHoldingProxy(
       }
       buffered = buffered.subarray(end);
       if (out.length) client.write(Buffer.concat(out));
-      if (held && out.length) loopbackFence().then(holding.resolve);
+      if (held && out.length) holding.resolve();
     });
     client.on("close", () => {
       releases.delete(release);
@@ -728,7 +729,7 @@ export async function pgHoldingProxy(
       armed = true;
       holding = Promise.withResolvers();
     },
-    held: () => holding.promise,
+    held: () => holding.promise.then(loopbackFence),
     release: () => releases.forEach(release => release()),
   };
 }

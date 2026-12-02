@@ -15,7 +15,6 @@ const HEADER_LEN: usize = 8;
 // Relative to the data that follows the header.
 const SYMLINK_PATH_BUFFER_OFFSET: usize = 12;
 const MOUNT_POINT_PATH_BUFFER_OFFSET: usize = 8;
-const LX_SYMLINK_VERSION: u32 = 2;
 
 pub(crate) fn is_link_tag(tag: u32) -> bool {
     matches!(
@@ -40,7 +39,6 @@ pub(crate) enum LinkTarget<'a> {
     Utf16(&'a [[u8; 2]]),
     /// `\server\share`: a UNC path without its first backslash.
     Unc(&'a [[u8; 2]]),
-    Utf8(&'a [u8]),
 }
 
 fn code_units(utf16le: &[[u8; 2]]) -> impl Iterator<Item = u16> {
@@ -53,7 +51,6 @@ impl LinkTarget<'_> {
         match self {
             Self::Utf16(path) => wtf16::decoded_len(code_units(path)),
             Self::Unc(path) => 1 + wtf16::decoded_len(code_units(path)),
-            Self::Utf8(bytes) => bytes.len(),
         }
     }
 
@@ -64,18 +61,8 @@ impl LinkTarget<'_> {
             Self::Unc(path) => {
                 wtf16::decode([b'\\'.into()].into_iter().chain(code_units(path)), buf)
             }
-            Self::Utf8(bytes) => {
-                buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
-                Some(bytes.len())
-            }
         }
     }
-}
-
-fn has_win32_prefix(path: &[u8]) -> bool {
-    matches!(path, [_, b':', ..])
-        || matches!(path, [a, b, ..] | [a, b'?', b'?', b, ..]
-            if is_sep(*a) && is_sep(*b))
 }
 
 /// `data` starts with `SubstituteNameOffset` and `SubstituteNameLength`.
@@ -115,7 +102,7 @@ fn split_header(buffer: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(tag), data))
 }
 
-/// `None` if the reparse point is not a link.
+/// `None` if the reparse point is not a link to a Windows path. The target of a WSL symlink is a Linux path.
 pub(crate) fn parse_link_target(buffer: &[u8]) -> Option<LinkTarget<'_>> {
     let (tag, data) = split_header(buffer)?;
     match tag {
@@ -154,11 +141,6 @@ pub(crate) fn parse_link_target(buffer: &[u8]) -> Option<LinkTarget<'_>> {
                 && starts_with_drive_letter(path))
             .then_some(LinkTarget::Utf16(path))
         }
-        IO_REPARSE_TAG_LX_SYMLINK => data
-            .strip_prefix(&LX_SYMLINK_VERSION.to_le_bytes())
-            .map(bun_core::slice_to_nul)
-            .filter(|path| !has_win32_prefix(path))
-            .map(LinkTarget::Utf8),
         _ => None,
     }
 }
@@ -265,7 +247,6 @@ mod tests {
     fn parses_link_targets() {
         let symlink = |name| encode_link(IO_REPARSE_TAG_SYMLINK, name);
         let mount_point = |name| encode_link(IO_REPARSE_TAG_MOUNT_POINT, name);
-        let lx_symlink = |data: &[u8]| encode_buffer(IO_REPARSE_TAG_LX_SYMLINK, data);
         for (buffer, expected) in [
             (symlink("..\\é"), Some("..\\é")),
             (symlink("\\??\\C:\\a"), Some("C:\\a")),
@@ -285,8 +266,10 @@ mod tests {
             (encode_app_exec_link(3, "p\0\0C:\\a.exe\0"), None),
             (encode_app_exec_link(3, "p\0e\0a.exe\0"), None),
             (encode_app_exec_link(3, "p\0e\0C:\0"), None),
-            (lx_symlink(b"\x02\0\0\0../a"), Some("../a")),
-            (lx_symlink(b"\x01\0\0\0../a"), None),
+            (
+                encode_buffer(IO_REPARSE_TAG_LX_SYMLINK, b"\x02\0\0\0a"),
+                None,
+            ),
             (encode_link(0x8000_0023, "a"), None),
         ] {
             assert_eq!(

@@ -9474,6 +9474,7 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
     const FileDispositionInfo = 4;
     const FSCTL_SET_REPARSE_POINT = 0x900a4;
     const IO_REPARSE_TAG_APPEXECLINK = 0x8000001b;
+    const IO_REPARSE_TAG_LX_SYMLINK = 0xa000001d;
     const openKernel32 = () =>
       dlopen("kernel32.dll", {
         CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
@@ -9634,6 +9635,22 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
           return result;
         },
         "EINVAL -4071 readlink",
+      ],
+      [
+        "a WSL symlink is as unreadable as it is for Windows",
+        tmpPath => {
+          fs.writeFileSync(tmpPath("full\\link"), "");
+          setReparsePoint(tmpPath("full\\link"), IO_REPARSE_TAG_LX_SYMLINK, Buffer.from("\x02\0\0\0x"));
+          const results = [
+            attempt(() => fs.readFileSync(tmpPath("full\\link"))),
+            attempt(() => fs.readlinkSync(tmpPath("full\\link"))),
+            attempt(() => fs.lstatSync(tmpPath("full\\link"))),
+            attempt(() => fs.cpSync(tmpPath("full"), tmpPath("copy"), { recursive: true })),
+          ];
+          fs.unlinkSync(tmpPath("full\\link"));
+          return results;
+        },
+        ["EACCES -4092 open", "EINVAL -4071 readlink", "EACCES -4092 lstat", "EACCES -4092 lstat"],
       ],
     ]);
 

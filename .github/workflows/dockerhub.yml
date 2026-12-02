@@ -1,0 +1,70 @@
+name: dockerhub
+
+permissions:
+  contents: read
+
+# `docker build` of each image in dockerhub/, by test/js/bun/test/parallel/test-docker-build*.
+#
+# A build downloads its base image, its packages and the latest release of bun. It never runs the bun that a pull
+# request builds, so it says nothing about a pull request that leaves dockerhub/ alone. The Buildkite test lanes ran
+# these files on every pull request, and every one failed for as long as github.com did not serve the release.
+# .buildkite/ci.ts leaves them out now, by the same path prefix. They run here when a change can break an image, and
+# once a day for what changes outside this repository.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 10 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "dockerhub/**"
+      - "test/js/bun/test/parallel/test-docker-build*"
+      - "bunfig.node-test.toml"
+      - ".github/actions/setup-bun/**"
+      - ".github/workflows/dockerhub.yml"
+  pull_request:
+    paths:
+      - "dockerhub/**"
+      - "test/js/bun/test/parallel/test-docker-build*"
+      - "bunfig.node-test.toml"
+      - ".github/actions/setup-bun/**"
+      - ".github/workflows/dockerhub.yml"
+
+env:
+  BUN_VERSION: "1.4.4"
+
+jobs:
+  build:
+    name: "Build images"
+    # The daily run is for this repository only.
+    if: github.event_name != 'schedule' || github.repository == 'oven-sh/bun'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      # A push to a pull request supersedes the run of the push before it. A run on main is not cancelled.
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      # No `bun install`: the files import only built-ins and `harness` (resolved via test/tsconfig.json `paths`).
+      - name: Build the images
+        run: |
+          status=0
+          for file in test/js/bun/test/parallel/test-docker-build*; do
+            echo "::group::$file"
+            # The command of scripts/runner.node.ts for a file of this folder. A build takes about 15 seconds here.
+            # `timeout` ends one that stalls after 5 minutes, with 124, so that the files after it still run.
+            timeout --kill-after=10 300 bun run --config=bunfig.node-test.toml "$file" && result=0 || result=$?
+            echo "::endgroup::"
+            if [ "$result" != 0 ]; then
+              echo "::error file=$file::$file exited with $result"
+              status=1
+            fi
+          done
+          exit $status

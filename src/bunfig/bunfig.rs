@@ -552,7 +552,7 @@ impl<'a> Parser<'a, '_> {
                                 return self.add_error_format(
                                     expr.loc,
                                     format_args!(
-                                        "expected \"reuse\" to be a boolean, \"explain\", \"check\" or \"list\" but received \"{}\"",
+                                        "expected \"reuse\" to be a boolean, \"explain\", \"check\", \"list\" or \"sample=N\" but received \"{}\"",
                                         bstr::BStr::new(name)
                                     ),
                                 );

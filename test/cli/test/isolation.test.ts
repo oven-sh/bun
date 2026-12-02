@@ -5731,6 +5731,91 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
     expect(check.stderr).toMatch(/3 pass/);
   });
 
+  test("--reuse=sample=2 runs about 1 in 2 of the files whose record held, and BUN_TEST_INPUT_SAMPLE_KEY picks which", async () => {
+    using dir = tempDir("reuse-flag-sample", files);
+    await runTests(String(dir), ["--reuse"], names);
+    const sample = (key: string) =>
+      runTests(String(dir), ["--reuse=sample=2"], names, { ...bunEnv, BUN_TEST_INPUT_SAMPLE_KEY: key });
+    const one = await sample("three");
+    const again = await sample("three");
+    const other = await sample("one");
+    const check = await runTests(String(dir), ["--reuse=check"], names);
+    const summary = (stderr: string) => stderr.match(/reuse: \d+ of \d+ files [a-z ]+;/)?.[0];
+    expect({
+      one: [reusedFiles(one.stderr), one.exitCode],
+      again: [reusedFiles(again.stderr), again.exitCode],
+      other: [reusedFiles(other.stderr), other.exitCode],
+      summary: [summary(one.stderr), summary(check.stderr)],
+    }).toEqual({
+      one: [["a.test.ts", "b.test.ts"], 0],
+      again: [["a.test.ts", "b.test.ts"], 0],
+      other: [["c.test.ts"], 0],
+      summary: [undefined, "reuse: 3 of 3 files would be reused;"],
+    });
+    expect(one.stderr).toContain("reuse check: would reuse 1, mismatches 0");
+  });
+
+  test('[test] reuse = "sample=1" and BUN_TEST_INPUT_REUSE=sample=1 check every file whose record held, and fail the run when one ends differently', async () => {
+    using dir = tempDir("reuse-flag-sample-all", {
+      ...files,
+      "bunfig.toml": `[test]\nreuse = true\n`,
+      "flavor.test.ts": `
+        import { expect, test } from "bun:test";
+        test("flavor", () => expect(process.env.FLAVOR).toBe("a"));
+      `,
+    });
+    const these = [...names, "./flavor.test.ts"];
+    const key = { ...bunEnv, BUN_TEST_INPUT_SAMPLE_KEY: "1" };
+    await runTests(String(dir), [], these, { ...key, FLAVOR: "a" });
+    const same = await runTests(String(dir), [], these, { ...key, BUN_TEST_INPUT_REUSE: "sample=1", FLAVOR: "a" });
+    fs.writeFileSync(join(String(dir), "bunfig.toml"), `[test]\nreuse = "sample=1"\n`);
+    const differs = await runTests(String(dir), [], these, { ...key, FLAVOR: "b" });
+    expect({
+      same: [reusedFiles(same.stderr), same.exitCode],
+      differs: [reusedFiles(differs.stderr), differs.exitCode],
+    }).toEqual({
+      same: [[], 0],
+      differs: [[], 1],
+    });
+    expect(same.stderr).toContain("reuse check: would reuse 4, mismatches 0");
+    expect(differs.stderr).toContain("reuse check: would reuse 4, mismatches 1");
+    expect(differs.stderr).toContain("flavor.test.ts would have been reused, but its outcome differs");
+  });
+
+  test("--reuse=sample needs a count from 1 to 4294967295 and BUN_TEST_INPUT_SAMPLE_KEY", async () => {
+    using dir = tempDir("reuse-flag-sample-errors", files);
+    const [zero, word, over, variable, noKey] = await Promise.all([
+      runTests(String(dir), ["--reuse=sample=0"], names),
+      runTests(String(dir), ["--reuse=sample=ten"], names),
+      runTests(String(dir), ["--reuse=sample=4294967296"], names),
+      runTests(String(dir), ["--reuse"], names, { ...bunEnv, BUN_TEST_INPUT_REUSE: "sample=0" }),
+      runTests(String(dir), ["--reuse=sample=4294967295"], names, { ...bunEnv, BUN_TEST_INPUT_SAMPLE_KEY: undefined }),
+    ]);
+    const expects = (value: string) =>
+      `error: --reuse expects "explain", "check", "list" or "sample=N", received "${value}"`;
+    expect({
+      zero: [zero.stderr.trim(), zero.exitCode],
+      word: [word.stderr.trim(), word.exitCode],
+      over: [over.stderr.trim(), over.exitCode],
+      variable: [variable.stderr.trim(), variable.exitCode],
+      noKey: [noKey.stderr.trim().split("\n").at(-1), noKey.exitCode],
+      stored: fs.existsSync(store(String(dir))),
+    }).toEqual({
+      zero: [expects("sample=0"), 1],
+      word: [expects("sample=ten"), 1],
+      over: [expects("sample=4294967296"), 1],
+      variable: [
+        "error: BUN_TEST_INPUT_REUSE=sample=0 is not one of 1, true, explain, check, list, sample=N, or 0, false, no, off",
+        1,
+      ],
+      noKey: [
+        "error: --reuse=sample needs BUN_TEST_INPUT_SAMPLE_KEY, such as the commit under test, to pick the files it checks",
+        1,
+      ],
+      stored: false,
+    });
+  });
+
   test("--reuse with --parallel records in every worker and reuses in the coordinator", async () => {
     using dir = tempDir("reuse-flag-parallel", files);
     const first = await runTests(String(dir), ["--reuse", "--parallel=2"], names);
@@ -5775,7 +5860,7 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
       noIsolate: [noIsolate.stderr.trim(), noIsolate.exitCode],
       stored: fs.existsSync(store(String(dir))),
     }).toEqual({
-      mode: ['error: --reuse expects "explain", "check" or "list", received "sometimes"', 1],
+      mode: ['error: --reuse expects "explain", "check", "list" or "sample=N", received "sometimes"', 1],
       noIsolate: ["error: --reuse needs --isolate and cannot be used with --no-isolate", 1],
       stored: false,
     });
@@ -5807,7 +5892,7 @@ describe.concurrent.skipIf(isWindows)("bun test --reuse", () => {
     });
     expect(explain.stderr).toContain("reuse: c.test.ts runs: changed only-c.ts");
     expect(invalid.stderr).toContain(
-      'expected "reuse" to be a boolean, "explain", "check" or "list" but received "sometimes"',
+      'expected "reuse" to be a boolean, "explain", "check", "list" or "sample=N" but received "sometimes"',
     );
   });
 });

@@ -971,7 +971,7 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--changed <STR>?                 Only run test files affected by changed files according to git. Optionally pass a commit or branch to compare against."
     ),
     parse_param!(
-        "--reuse <STR>?                   Skip test files whose recorded inputs are unchanged, and record the others. Implies --isolate. \"explain\": say why each other file runs. \"check\": run every file and fail if a skipped one would end differently. \"list\": say which files would run, and run none."
+        "--reuse <STR>?                   Skip test files whose recorded inputs are unchanged, and record the others. Implies --isolate. \"explain\": say why each other file runs. \"check\": run every file and fail if a skipped one would end differently. \"list\": say which files would run, and run none. \"sample=N\": skip them, but run about 1 in N to check, picked by BUN_TEST_INPUT_SAMPLE_KEY."
     ),
     parse_param!(
         "--isolate <STR>?                 Run each test file in a fresh global object. Leaked handles from one file cannot affect another. \"modules\": keep the global object and load each file's modules afresh (faster; files can see each other's changes to globals)."
@@ -2449,7 +2449,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     if let Some(mode) = args.option(b"--reuse") {
         let Some(reuse) = TestReuse::from_name(mode) else {
             bun_core::pretty_errorln!(
-                "<red>error<r>: --reuse expects \"explain\", \"check\" or \"list\", received \"{}\"",
+                "<red>error<r>: --reuse expects \"explain\", \"check\", \"list\" or \"sample=N\", received \"{}\"",
                 BStr::new(mode)
             );
             Global::exit(1);

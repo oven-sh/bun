@@ -2097,13 +2097,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
     }
 
-    /// The rebind after a decorated class is an assignment, so the dev server exports the name through a getter.
-    pub(crate) fn record_decorated_class(&mut self, class_ref: Ref) {
-        if self.options.features.hot_module_reloading {
-            self.record_assignment(class_ref);
-        }
-    }
-
     /// Marks the root of the link chain, the symbol `symbol::Map::follow`
     /// returns. A block `var n` hoisted onto a parameter `n` is a linked ref
     /// of the same variable.
@@ -7675,7 +7668,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let lhs = self.new_expr(E::Identifier::init(class_ref), class_name.loc);
                     let rhs = self.call_runtime(stmt.loc, b"__legacyDecorateClassTS", args);
                     stmts.push(Stmt::assign(lhs, rhs));
-                    self.record_decorated_class(class_ref);
 
                     self.record_usage(class_ref);
                     self.record_usage(class_ref);
@@ -8907,32 +8899,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let bundling = self.options.bundle;
 
-        // A direct eval at module scope can assign every top-level variable and
-        // reach every top-level name. Nested scopes are pinned in `pop_scope`;
-        // the module scope never pops. When the bundler wraps this file in a
-        // CommonJS closure those names stay private to it, so pin them too. A
-        // flat ESM file's top-level names share the chunk's scope with other
-        // files', so they stay renameable (as in esbuild) and eval may not see
-        // them. Import bindings are left out: the linker merges them into the
-        // exporting file's symbol, which would pin that name in every chunk
-        // that references it.
-        if self.module_scope().contains_direct_eval {
-            let pin = bundling && exports_kind == js_ast::ExportsKind::Cjs;
-            let module_scope = self.module_scope_ref();
-            for member in module_scope.members.values() {
-                let kind = self.symbols[member.ref_.inner_index() as usize].kind;
-                if kind == js_ast::symbol::Kind::Import {
-                    continue;
-                }
-                if kind != js_ast::symbol::Kind::Unbound {
-                    self.record_assignment(member.ref_);
-                }
-                if pin {
-                    self.symbols[member.ref_.inner_index() as usize].set_must_not_be_renamed(true);
-                }
-            }
-        }
-
         // When bundling with HMR, we need every module to be just a
         // single part, as we later wrap each module into a function,
         // which requires a single part. Otherwise, you'll end up with
@@ -9057,6 +9023,32 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         self.register_dynamic_import_items();
+
+        // A direct eval at module scope can assign every top-level variable and
+        // reach every top-level name. Nested scopes are pinned in `pop_scope`;
+        // the module scope never pops. When the bundler wraps this file in a
+        // CommonJS closure those names stay private to it, so pin them too. A
+        // flat ESM file's top-level names share the chunk's scope with other
+        // files', so they stay renameable (as in esbuild) and eval may not see
+        // them. Import bindings are left out: the linker merges them into the
+        // exporting file's symbol, which would pin that name in every chunk
+        // that references it.
+        if self.module_scope().contains_direct_eval {
+            let pin = bundling && exports_kind == js_ast::ExportsKind::Cjs;
+            let module_scope = self.module_scope_ref();
+            for member in module_scope.members.values() {
+                let kind = self.symbols[member.ref_.inner_index() as usize].kind;
+                if kind == js_ast::symbol::Kind::Import {
+                    continue;
+                }
+                if kind != js_ast::symbol::Kind::Unbound {
+                    self.record_assignment(member.ref_);
+                }
+                if pin {
+                    self.symbols[member.ref_.inner_index() as usize].set_must_not_be_renamed(true);
+                }
+            }
+        }
 
         if self.options.features.lists_loads && !self.options.features.remove_cjs_module_wrapper {
             let is_wrapped = wrap_mode == WrapMode::BunCommonjs;

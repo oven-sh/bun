@@ -7084,6 +7084,12 @@ pub(crate) mod __gated_printer {
                     self.print_block_body(&body_stmts[..body_stmts.len() - 1]);
                     self.print_semicolon_if_needed();
                     self.print_indent();
+                    // The first statement of the body is the nearest source position for this line.
+                    if let ExprData::EArrow(arrow) = body.data
+                        && let Some(first) = slice_of(arrow.body.stmts).first()
+                    {
+                        self.add_source_mapping(first.loc);
+                    }
                     self.print(b"return ");
                     // In parentheses, so that V8 compiles the body with this closure and does not parse it twice.
                     self.print_expr(body, Level::Assign, ExprFlag::none());

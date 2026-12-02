@@ -346,7 +346,7 @@ pub(crate) struct NamespaceStmts {
 }
 
 /// The object of the `[var namespace =] hmr.namespace = { ... }` statement of `ConvertESMExportsForHmr::finalize`.
-fn namespace_assignment(
+pub(super) fn namespace_assignment(
     stmt: &Stmt,
     hmr_api_ref: bun_ast::Ref,
 ) -> Option<bun_ast::StoreRef<E::Object>> {

@@ -19,7 +19,7 @@ use bun_js_parser::lexer as js_lexer;
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::{
-    NamespaceStmts, convert_stmts_for_chunk_for_dev_server,
+    NamespaceStmts, convert_stmts_for_chunk_for_dev_server, namespace_assignment,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -98,14 +98,18 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 stmts.inside_wrapper_prefix.stmts.len() + stmts.inside_wrapper_suffix.len() + 3,
             );
             closure_stmts.extend_from_slice(stmts.inside_wrapper_prefix.stmts.as_slice());
-            if declares {
+            let has_body = declares
+                && !stmts
+                    .inside_wrapper_suffix
+                    .iter()
+                    .all(Stmt::declares_without_running);
+            if has_body {
                 let mut hoist = ExportHoist {
                     decls: Vec::new(),
                     arena: temp_arena,
                     symbols: &c.graph.symbols,
-                    initialized: Some(Default::default()),
+                    for_dev_server: true,
                 };
-                hoist.declare_functions(stmts.inside_wrapper_suffix.as_slice());
                 let mut body: Vec<Stmt> = Vec::with_capacity(stmts.inside_wrapper_suffix.len());
                 for &stmt in stmts.inside_wrapper_suffix.iter() {
                     let stmt = match stmt.data {
@@ -129,6 +133,17 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         bun_ast::Loc::EMPTY,
                     ));
                 }
+                debug_assert!(
+                    namespace.assign.is_none_or(|stmt| {
+                        only_functions_are_declared(
+                            &stmt,
+                            hmr_api_ref,
+                            &closure_stmts,
+                            &c.graph.symbols,
+                        )
+                    }),
+                    "the parser and the linker do not agree on which exports the body initializes"
+                );
                 closure_stmts.extend(namespace.assign);
                 closure_stmts.extend(namespace.reexports);
                 if !body.is_empty() {
@@ -153,6 +168,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 }
             } else {
                 closure_stmts.extend_from_slice(stmts.inside_wrapper_suffix.as_slice());
+                closure_stmts.extend(namespace.assign);
+                closure_stmts.extend(namespace.reexports);
             }
             let inner = bun_ast::StoreSlice::new_mut(temp_arena.alloc_slice_copy(&closure_stmts));
 
@@ -641,7 +658,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     decls: Vec::new(),
                     arena: temp_arena,
                     symbols: &c.graph.symbols,
-                    initialized: None,
+                    for_dev_server: false,
                 };
 
                 let mut inner_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
@@ -819,14 +836,14 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     )
 }
 
-/// Moves top-level declarations out of the body closure. Keep in sync with `needs_wrapper_ref` and `resolve_local_exports`.
+/// Moves top-level declarations out of the closure that holds the body of an ES module.
 struct ExportHoist<'a> {
     /// One `var` statement outside the closure declares these.
     decls: Vec<G::Decl>,
     arena: &'a Bump,
     symbols: &'a bun_ast::symbol::Map,
-    /// Dev server only: names with an initializer seen. An initializer moves out only if it is the one write of its name.
-    initialized: Option<bun_collections::HashMap<Ref, ()>>,
+    /// No initializer leaves the body: in an import cycle the functions of a module run before its body.
+    for_dev_server: bool,
 }
 
 enum Hoisted {
@@ -849,10 +866,6 @@ impl ExportHoist<'_> {
 
     /// The pattern without the locals the linker bound to exports (`const { a } = await import(…)`).
     fn without_bound_items(&self, binding: Binding) -> Binding {
-        // The dev server binds no import to a local.
-        if self.initialized.is_some() {
-            return binding;
-        }
         let symbols = self.symbols;
         let bun_ast::binding::Data::BObject(object) = binding.data else {
             return binding;
@@ -886,60 +899,17 @@ impl ExportHoist<'_> {
         )
     }
 
-    /// A `var` with the name of a function declaration is a second write of that name.
-    fn declare_functions(&mut self, stmts: &[Stmt]) {
-        let Some(initialized) = &mut self.initialized else {
-            return;
-        };
-        for stmt in stmts {
-            if let StmtData::SFunction(function) = stmt.data
-                && let Some(name) = function.func.name
-            {
-                initialized.insert(self.symbols.follow(name.ref_), ());
-            }
-        }
-    }
-
-    /// Whether the initializer of `binding` can leave the closure. Keep in sync with `resolve_local_exports`.
-    fn is_only_write(&mut self, binding: Binding) -> bool {
-        let Some(initialized) = &mut self.initialized else {
-            return matches!(binding.data, B::B::BIdentifier(_));
-        };
-        match binding.data {
-            B::B::BMissing(_) => false,
-            B::B::BIdentifier(id) => {
-                // A second `var` of a name is another symbol, with a link to the first.
-                let ref_ = self.symbols.follow(id.r#ref);
-                let is_first = initialized.insert(ref_, ()).is_none();
-                is_first
-                    && !self
-                        .symbols
-                        .get_const(ref_)
-                        .is_some_and(|symbol| symbol.has_been_assigned_to())
-            }
-            B::B::BArray(array) => {
-                for item in array.items.iter() {
-                    self.is_only_write(item.binding);
-                }
-                false
-            }
-            B::B::BObject(object) => {
-                for property in object.properties.iter() {
-                    self.is_only_write(property.value);
-                }
-                false
-            }
-        }
-    }
-
     /// Declares the names of `local` outside the closure, and returns the assignments that stay in it.
-    fn hoist_local(&mut self, local: &S::Local, is_top_level: bool) -> Expr {
+    fn hoist_local(&mut self, local: &S::Local) -> Expr {
         let arena = self.arena;
         let mut value = Expr::EMPTY;
         for decl in local.decls.slice() {
             if let Some(initializer) = decl.value {
                 // Keep in sync with `needs_wrapper_ref` in the parser.
-                if self.is_only_write(decl.binding) && is_top_level && initializer.can_be_moved() {
+                if !self.for_dev_server
+                    && initializer.can_be_moved()
+                    && matches!(decl.binding.data, B::B::BIdentifier(_))
+                {
                     // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                     self.decls.push(G::Decl {
                         binding: decl.binding,
@@ -967,12 +937,12 @@ impl ExportHoist<'_> {
         value
     }
 
-    /// Dev server only: declares outside the closure each `var` under `stmt` (braceless `if`, the `try` of lowered `using`).
+    /// Declares outside the closure each `var` under `stmt`. The `__esm` wrapper needs this too, and does not do it yet.
     fn hoist_nested_locals(&mut self, stmt: Stmt) -> Stmt {
         let arena = self.arena;
         match stmt.data {
             StmtData::SLocal(local) if local.kind == S::Kind::KVar => {
-                let value = self.hoist_local(&local, false);
+                let value = self.hoist_local(&local);
                 if value.is_empty() {
                     Stmt::empty()
                 } else {
@@ -1054,7 +1024,7 @@ impl ExportHoist<'_> {
                 }
 
                 // Convert the declarations to assignments
-                let value = self.hoist_local(&local, true);
+                let value = self.hoist_local(&local);
                 if value.is_empty() {
                     return Hoisted::Removed;
                 }
@@ -1063,7 +1033,7 @@ impl ExportHoist<'_> {
             StmtData::SFunction(_) => Hoisted::Outside(stmt),
             StmtData::SClass(mut class) => {
                 // `class` is an arena-owned `StoreRef<S::Class>`, so a StoreRef to its `G::Class` is sound.
-                if class.class.can_be_moved() {
+                if !self.for_dev_server && class.class.can_be_moved() {
                     return Hoisted::Outside(stmt);
                 }
 
@@ -1085,6 +1055,28 @@ impl ExportHoist<'_> {
             _ => Hoisted::Inside(stmt),
         }
     }
+}
+
+/// Drift guard for `resolve_local_exports`: in a module with a body, `hmr.namespace = { ... }` reads no local but a function.
+fn only_functions_are_declared(
+    namespace_stmt: &Stmt,
+    hmr_api_ref: Ref,
+    declared: &[Stmt],
+    symbols: &bun_ast::symbol::Map,
+) -> bool {
+    let Some(object) = namespace_assignment(namespace_stmt, hmr_api_ref) else {
+        return false;
+    };
+    let is_function = |ref_: Ref| {
+        declared.iter().any(|stmt| {
+            matches!(stmt.data, StmtData::SFunction(function)
+                if function.func.name.is_some_and(|name| symbols.follow(name.ref_) == symbols.follow(ref_)))
+        })
+    };
+    object.properties.iter().all(|property| {
+        property.kind != G::PropertyKind::Normal
+            || !matches!(property.value, Some(Expr { data: ExprData::EIdentifier(id), .. }) if !is_function(id.ref_))
+    })
 }
 
 fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {

@@ -227,7 +227,8 @@ devTest("default export same-scope handling", {
     for (const file of filesExpectingMove) {
       await dev.writeNoChanges(file);
       const chunk = await c.getMostRecentHmrChunk();
-      expect(chunk).toMatch(/default:\s*(function|class)\s*MOVE/);
+      // A module with a body stores the class where the statement is: `namespace.default = class MOVE`.
+      expect(chunk).toMatch(/default\s*[:=]\s*(function|class)\s*MOVE/);
     }
 
     await dev.writeNoChanges("fixture7.ts");

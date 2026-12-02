@@ -155,6 +155,29 @@ for (const [name, reexport] of [
     },
   });
 }
+devTest("a hot update that removes the last re-export of a module", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import * as barrel from '../barrel';
+      export default function (req, meta) {
+        return new Response(Object.keys(barrel).sort().join());
+      }
+    `,
+    "barrel.ts": `
+      export { a } from './a';
+      export const own = 1;
+    `,
+    "a.ts": `
+      export const a = 1;
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a,own");
+    await dev.write("barrel.ts", `export const own = 2;`);
+    await dev.fetch("/").equals("own");
+  },
+});
 devTest("live bindings through export star (#29747)", {
   framework: minimalFramework,
   files: {
@@ -227,32 +250,6 @@ devTest("export star with direct export precedence", {
   async test(dev) {
     await using c = await dev.client();
     await c.expectMessage("PASS");
-  },
-});
-devTest("export star does not forward 'default'", {
-  files: {
-    "index.html": emptyHtmlFile({
-      scripts: ["index.ts"],
-    }),
-    "lib.ts": `
-      export default "DEFAULT";
-      export const x = 1;
-    `,
-    "lib.cjs": `
-      module.exports = { y: 2 };
-    `,
-    "barrel.ts": `
-      export * from './lib';
-      export * from './lib.cjs';
-    `,
-    "index.ts": `
-      import * as barrel from './barrel';
-      console.log(Object.keys(barrel).sort().join() + ' ' + barrel.x + barrel.y);
-    `,
-  },
-  async test(dev) {
-    await using c = await dev.client();
-    await c.expectMessage("x,y 12");
   },
 });
 devTest("export star chain (barrel -> barrel -> lib) preserves live bindings", {
@@ -931,15 +928,17 @@ devTest("a module with a direct eval exports the values that its body assigns", 
   },
 });
 // A class decorator can return another class. The statement after the class
-// assigns it to the name, and importers read that one.
+// assigns it to the name, and importers read that one. It is a value and not a
+// getter, so that a decorated component stays a fast refresh boundary.
 devTest("an exported class that its decorator replaces", {
   files: {
     "index.html": emptyHtmlFile({
       scripts: ["index.ts"],
     }),
     "index.ts": `
-      import Default, { Named } from './decorated';
-      console.log(new Named().kind + ' ' + new Default().kind);
+      import * as decorated from './decorated';
+      const isValue = name => 'value' in Object.getOwnPropertyDescriptor(decorated, name);
+      console.log([new decorated.Named().kind, new decorated.default().kind, isValue('Named'), isValue('default')].join(', '));
     `,
     "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
     "decorated.ts": `
@@ -952,7 +951,28 @@ devTest("an exported class that its decorator replaces", {
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("decorated named decorated default");
+    await c.expectMessage("decorated named, decorated default, true, true");
+  },
+});
+devTest("a module with a body initializes its top-level names in the order of its statements", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { early, K, arrow } from './ordered';
+      console.log([early, K, arrow()].join(' '));
+    `,
+    "ordered.js": `
+      export const early = [typeof K, typeof arrow, typeof hoisted].join();
+      export var K = 1;
+      export var arrow = () => 'arrow';
+      function hoisted() {}
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("undefined,undefined,function 1 arrow");
   },
 });
 devTest("an exported class, function or arrow without a name takes the name of its binding", {
@@ -1286,6 +1306,240 @@ devTest("import cycle: a CommonJS module that requires a module of the cycle whi
     await c.expectMessage("b sees function 42");
   },
 });
+// The same shape through `require()`, which loads with the synchronous loader.
+devTest("import cycle: a CommonJS module that requires a module of the cycle, loaded by require()", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      console.log(require('./a').fromB);
+    `,
+    "a.ts": `
+      import { value } from './c.cjs';
+      import { seen } from './b';
+      export function readC() { return value; }
+      export const fromB = seen;
+    `,
+    "b.ts": `
+      import { readC } from './a';
+      export const seen = 'b sees ' + readC();
+    `,
+    "c.cjs": `
+      const a = require('./a');
+      module.exports = { value: typeof a.readC + ' 42' };
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("b sees function 42");
+  },
+});
+// `c.cjs` gets the CommonJS view of `a.ts` before the body of `a.ts` ran. The
+// view has each export of `a.ts`, also the ones that the body adds.
+devTest("import cycle: require() of a module that still loads gives a live view of its exports", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './a';
+    `,
+    "a.ts": `
+      import c from './c.cjs';
+      export const value = 'a-value';
+      export function name() { return 'a'; }
+      console.log(c.early + ' | ' + c.late());
+    `,
+    "c.cjs": `
+      const a = require('./a');
+      module.exports = {
+        early: [a.name(), typeof a.value, Object.keys(a).sort().join()].join(' '),
+        late: () => a.value,
+      };
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a undefined name,value | a-value");
+  },
+});
+// `import()` closes the cycle while the body of `a.ts` runs.
+devTest("import cycle: import() of a module that imports the module that runs", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './a';
+    `,
+    "a.ts": `
+      export function name() { return 'a'; }
+      const { seen } = await import('./b');
+      console.log(seen);
+    `,
+    "b.ts": `
+      import { name } from './a';
+      export const seen = 'b sees ' + name();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("b sees a");
+  },
+});
+// A barrel that is instantiated for a cycle before its CommonJS star import
+// ran gives the same names as one outside a cycle: the later star import wins.
+devTest("import cycle: a later CommonJS star import wins for a duplicate name", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './loop';
+      import { shared, onlyB } from './barrel';
+      console.log(shared + ' ' + onlyB);
+    `,
+    "loop.ts": `
+      import './index';
+      import './barrel';
+    `,
+    "barrel.ts": `
+      export * from './a';
+      export * from './b.cjs';
+    `,
+    "a.ts": `
+      export const shared = 'from-a';
+    `,
+    "b.cjs": `
+      module.exports = { shared: 'from-b', onlyB: 'b' };
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("from-b b");
+  },
+});
+// A module that waits for a top-level await is not on the stack of the load
+// that finds it. The module that finds it does not wait yet and reads `null`,
+// not a namespace object that the body did not fill.
+devTest("a module that imports a module in a top-level await reads null", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { above } from './above';
+      import { seen as beside } from './beside';
+      import { seen as second } from './second';
+      import { waited } from './awaits';
+      console.log([waited, above(), beside, second].join(' '));
+    `,
+    "awaits.ts": `
+      export function early() { return 'early'; }
+      export const waited = await Promise.resolve('waited');
+    `,
+    "above.ts": `
+      import { waited } from './awaits';
+      export function above() { return 'above:' + waited; }
+    `,
+    "beside.ts": `
+      import * as above from './above';
+      let seen;
+      try { seen = 'beside:' + typeof above.above; } catch (error) { seen = 'beside:' + error.constructor.name; }
+      export { seen };
+    `,
+    "second.ts": `
+      import * as awaits from './awaits';
+      let seen;
+      try { seen = 'second:' + typeof awaits.early; } catch (error) { seen = 'second:' + error.constructor.name; }
+      export { seen };
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("waited above:waited beside:TypeError second:TypeError");
+  },
+});
+// `link` makes a record for `c.ts` when it instantiates the cycle. The load
+// stops at `b.ts`, so `c.ts` did not run, and a save of it does not run it.
+devTest("import cycle: a save of a module that the failed load did not reach", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { value } from '../a';
+      export default function (req, meta) {
+        return new Response(value + ' runs=' + globalThis.cRuns);
+      }
+    `,
+    "a.ts": `
+      import { helper } from './b';
+      import './p';
+      import { c } from './c';
+      export function name() { return 'a'; }
+      export const value = helper() + ' c=' + c;
+    `,
+    "b.ts": `
+      import { name } from './a';
+      export function helper() { return 'b sees ' + name(); }
+      throw new Error('b is broken');
+    `,
+    "p.ts": `
+      globalThis.env = { x: 7 };
+    `,
+    "c.ts": `
+      globalThis.cRuns = (globalThis.cRuns ?? 0) + 1;
+      export const c = globalThis.env.x;
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.patch("c.ts", { find: "env.x", replace: "env.x + 1" });
+    await dev.write(
+      "b.ts",
+      `
+        import { name } from './a';
+        export function helper() { return 'fixed b sees ' + name(); }
+      `,
+    );
+    await dev.fetch("/").equals("fixed b sees a c=8 runs=1");
+  },
+});
+// `b.ts` completes with the functions of the first instantiation of `a.ts`.
+// The load of `a.ts` stops at `c.cjs`. The next load instantiates `a.ts` again,
+// and `b.ts` has to call the functions of that one.
+devTest("import cycle: a module that ran calls into the module that loads again", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { value } from '../a';
+      export default function (req, meta) {
+        return new Response(value);
+      }
+    `,
+    "a.ts": `
+      import { callA } from './b';
+      import c from './c.cjs';
+      export function readC() { return c.value; }
+      export const value = callA();
+    `,
+    "b.ts": `
+      import { readC } from './a';
+      export function callA() { return 'b->' + readC(); }
+    `,
+    "c.cjs": `
+      if (!globalThis.cThrew) {
+        globalThis.cThrew = true;
+        throw new Error('c throws once');
+      }
+      module.exports = { value: 42 };
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.fetch("/").equals("b->42");
+  },
+});
 // The body of `b.ts` throws while `a.ts` waits for it. The next load runs
 // both again, with the code of the update.
 devTest("import cycle: a body that threw runs again after a fix", {
@@ -1524,10 +1778,9 @@ devTest("import cycle: each export form of the module inside the cycle", {
     await c.expectMessage("PASS");
   },
 });
-// The closure around the body declares a class that can be moved and a
-// function, so a module that reads them before the body runs gets them. It
-// gets `undefined` for a binding that the body initializes. `bun build` gives
-// the same values for a module that it wraps.
+// A module that runs before the body of its import reads the functions of that
+// import. Each other export of a module with a body is `undefined` until the
+// body initializes it.
 devTest("import cycle: a read of a binding before its declaration", {
   files: {
     "index.html": emptyHtmlFile({
@@ -1538,7 +1791,7 @@ devTest("import cycle: a read of a binding before its declaration", {
     "index.ts": `
       import { Shape, Sized, size, area } from './shapes';
       import { seen } from './reader';
-      if (seen !== 'function,undefined,undefined,function') throw new Error('wrong values: ' + seen);
+      if (seen !== 'undefined,undefined,undefined,function') throw new Error('wrong values: ' + seen);
       if (typeof Sized !== 'function' || size !== 2 || area() !== 4) throw new Error('the body did not store its exports');
       console.log('PASS');
     `,

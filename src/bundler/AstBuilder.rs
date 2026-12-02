@@ -289,6 +289,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             let mut hmr_stmts: Vec<Stmt> = Vec::with_capacity(prealloc_count);
             let mut export_props: Vec<G::Property> = Vec::new();
             let mut has_exports = false;
+            // As in `ConvertESMExportsForHmr::resolve_local_exports`: a module with a body stores its exports from the body.
+            let has_body = !self.stmts.iter().all(Stmt::declares_without_running);
 
             // Walk the input stmts once, mirroring what `ImportScanner.scan`
             // (with `hot_module_reloading_transformations=true`) followed by
@@ -338,7 +340,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                 self.record_export(binding.loc, original_name.slice(), ref_)?;
                                 has_exports = true;
                                 let local = Expr::init_identifier(ref_, binding.loc);
-                                if value.is_some_and(|value| !value.can_be_moved()) {
+                                if has_body && value.is_some() {
                                     hmr_stmts.push(
                                         self.store_in_namespace(original_name.slice(), local),
                                     );

@@ -20,6 +20,14 @@ pub(crate) struct ConvertESMExportsForHmr<'a> {
 
 pub(crate) enum HmrExport {
     Property(G::Property),
+    /// A value that the object can hold without its `binding`. In a module with a body, `stmts[at]` initializes it.
+    Moved {
+        key: Expr,
+        value: Expr,
+        binding: Option<Binding>,
+        at: usize,
+        stored: bool,
+    },
     /// A local that nothing assigns after its declaration: a property, or a store in the body.
     Local {
         key: Expr,
@@ -90,15 +98,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             // if the symbol is not used, we don't need to preserve
                             // a binding in this scope. we can move it to the exports object.
                             if is_unused(p, id_ref) && value.can_be_moved() {
-                                self.exports.push(HmrExport::Property(G::Property {
-                                    key: Some(Expr::init(
-                                        // SAFETY: arena-owned name slice valid for the parse.
-                                        E::EString::init(symbol.original_name.slice()),
-                                        binding.loc,
-                                    )),
-                                    value: Some(value),
-                                    ..Default::default()
-                                }));
+                                // SAFETY: arena-owned name slice valid for the parse.
+                                let name = E::EString::init(symbol.original_name.slice());
+                                let key = Expr::init(name, binding.loc);
+                                self.move_to_namespace(key, value, Some(binding));
                             } else {
                                 st.decls[new_len] = G::Decl {
                                     binding,
@@ -162,12 +165,17 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     js_ast::StmtOrExpr::Expr(e) => e.can_be_moved(),
                 };
                 if can_be_moved {
-                    self.exports.push(HmrExport::Property(G::Property {
-                        key: Some(default_key),
-                        value: Some(st.value.to_expr()),
-                        ..Default::default()
-                    }));
-                    // no statement emitted
+                    let value = st.value.to_expr();
+                    if matches!(value.data, js_ast::ExprData::EFunction(_)) {
+                        // A function declaration: it is there before the body of the module runs.
+                        self.exports.push(HmrExport::Property(G::Property {
+                            key: Some(default_key),
+                            value: Some(value),
+                            ..Default::default()
+                        }));
+                    } else {
+                        self.move_to_namespace(default_key, value, None);
+                    }
                     return Ok(());
                 }
 
@@ -447,6 +455,17 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         })
     }
 
+    fn move_to_namespace(&mut self, key: Expr, value: Expr, binding: Option<Binding>) {
+        self.exports.push(HmrExport::Moved {
+            key,
+            value,
+            binding,
+            at: self.stmts.len(),
+            stored: false,
+        });
+        self.stmts.push(Stmt::empty());
+    }
+
     fn visit_binding_to_export<'p, const TS: bool, const SCAN: bool>(
         &mut self,
         p: &mut P<'p, TS, SCAN>,
@@ -484,9 +503,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             E::EString::init(export_symbol_name.unwrap_or(symbol.original_name).slice()),
             loc,
         );
-        // `record_assignment` marks the symbol that the links of a second `var` lead to.
+        // `record_assignment` marks the symbol that the links of a second `var` lead to. A direct `eval` can assign too.
         let root = js_ast::symbol::follow_symbols(&p.symbols, ref_);
-        if !is_import && !p.symbols[root.inner_index() as usize].has_been_assigned_to() {
+        if !is_import
+            && !p.symbols[root.inner_index() as usize].has_been_assigned_to()
+            && !p.module_scope().contains_direct_eval
+        {
             self.exports.push(HmrExport::Local {
                 key,
                 ref_,
@@ -537,11 +559,77 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         ))
     }
 
-    /// Sets the state of each `HmrExport::Local` and adds the stores. Keep in sync with `ExportHoist` in the linker.
+    /// A module without a body declares each local export. With a body, it declares the functions and the body stores the rest.
     fn resolve_local_exports<'p, const TS: bool, const SCAN: bool>(
         &mut self,
         p: &mut P<'p, TS, SCAN>,
     ) -> Result<(), AllocError> {
+        let has_body = (p.options.features.react_fast_refresh && p.react_refresh.register_used)
+            || !self.stmts.iter().all(Stmt::declares_without_running);
+        let mut placeholders: Vec<usize> = Vec::new();
+        for i in 0..self.exports.len() {
+            let HmrExport::Moved {
+                key,
+                value,
+                binding,
+                at,
+                ..
+            } = self.exports[i]
+            else {
+                if let HmrExport::Local { state, .. } = &mut self.exports[i]
+                    && !has_body
+                {
+                    *state = LocalExport::Declared;
+                }
+                continue;
+            };
+            if !has_body || (binding.is_none() && is_anonymous_definition(&value)) {
+                // An anonymous default export takes the name "default" from the object.
+                placeholders.push(at);
+            } else if let Some(binding) = binding {
+                let B::B::BIdentifier(id) = binding.data else {
+                    unreachable!()
+                };
+                self.stmts[at] = Stmt::alloc(
+                    S::Local {
+                        decls: G::DeclList::init_one(G::Decl {
+                            binding,
+                            value: Some(value),
+                        }),
+                        ..Default::default()
+                    },
+                    binding.loc,
+                );
+                self.exports[i] = HmrExport::Local {
+                    key,
+                    ref_: id.r#ref,
+                    state: LocalExport::Unknown,
+                };
+            } else {
+                let target = self.namespace_property(p, b"default".into())?;
+                self.stmts[at] = Stmt::alloc(
+                    S::SExpr {
+                        value: Expr::assign(target, value),
+                        ..Default::default()
+                    },
+                    value.loc,
+                );
+                if let HmrExport::Moved { stored, .. } = &mut self.exports[i] {
+                    *stored = true;
+                }
+            }
+        }
+        if !placeholders.is_empty() {
+            let mut index = 0;
+            self.stmts.retain(|_| {
+                index += 1;
+                !placeholders.contains(&(index - 1))
+            });
+        }
+        if !has_body {
+            return Ok(());
+        }
+
         // A second `var` of a name is another symbol, with a link to the first.
         use js_ast::symbol::follow_symbols as root;
         let mut locals: HashMap<Ref, Vec<usize>> = HashMap::default();
@@ -571,20 +659,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             }
         }
 
+        // The names to store after the statement. A class that a decorator replaces is assigned by the next statement.
         let mut found: Vec<Ref> = Vec::new();
-        // Names that the declare closure initializes: the first movable initializer, and each function.
-        let mut initialized: HashMap<Ref, ()> = HashMap::default();
+        let mut decorated: Option<Ref> = None;
         let stmts = core::mem::take(&mut self.stmts);
-        for stmt in &stmts {
-            if let js_ast::StmtData::SFunction(func) = stmt.data
-                && let Some(name) = func.func.name
-            {
-                initialized.insert(root(&p.symbols, name.ref_), ());
-            }
-        }
         self.stmts.reserve(stmts.len() + locals.len());
-        for stmt in stmts {
+        for (i, stmt) in stmts.iter().copied().enumerate() {
             self.stmts.push(stmt);
+            found.extend(decorated.take());
             match stmt.data {
                 js_ast::StmtData::SFunction(func) => {
                     if let Some(name) = func.func.name {
@@ -597,14 +679,13 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 }
                 js_ast::StmtData::SClass(class) => {
                     if let Some(name) = class.class.class_name {
-                        if class.class.can_be_moved() {
-                            self.mark_local_exports(
-                                &locals,
-                                root(&p.symbols, name.ref_),
-                                LocalExport::Declared,
-                            );
+                        if stmts
+                            .get(i + 1)
+                            .is_some_and(|next| assigns(next, name.ref_))
+                        {
+                            decorated = Some(name.ref_);
                         } else {
-                            found.push(root(&p.symbols, name.ref_));
+                            found.push(name.ref_);
                         }
                     }
                 }
@@ -613,19 +694,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     for decl in local.decls.slice_mut() {
                         let Some(value) = decl.value else { continue };
                         let B::B::BIdentifier(id) = decl.binding.data else {
-                            let first = found.len();
                             visit_binding(decl.binding, &mut found);
-                            for ref_ in &mut found[first..] {
-                                *ref_ = root(&p.symbols, *ref_);
-                                initialized.insert(*ref_, ());
-                            }
                             continue;
                         };
                         let ref_ = root(&p.symbols, id.r#ref);
-                        let is_first = initialized.insert(ref_, ()).is_none();
-                        if is_first && !is_using && value.can_be_moved() {
-                            self.mark_local_exports(&locals, ref_, LocalExport::Declared);
-                        } else if is_using || is_anonymous_definition(&value) {
+                        if is_using || is_anonymous_definition(&value) {
                             // `x = namespace.x = class {}` would not name the class `x`.
                             found.push(ref_);
                         } else if let Some(exports) = locals.get(&ref_) {
@@ -643,7 +716,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             }
             // `namespace.x = x`, after a statement that cannot hold the store.
             for ref_ in found.drain(..) {
-                let Some(exports) = locals.get(&ref_) else {
+                let Some(exports) = locals.get(&root(&p.symbols, ref_)) else {
                     continue;
                 };
                 for &i in exports {
@@ -710,6 +783,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             for export in exports {
                 let property = match export {
                     HmrExport::Property(property) => property,
+                    HmrExport::Moved { stored: true, .. } => continue,
+                    HmrExport::Moved { key, value, .. } => G::Property {
+                        key: Some(key),
+                        value: Some(value),
+                        ..Default::default()
+                    },
                     HmrExport::Local { key, ref_, state } => {
                         let id = Expr::init_identifier(ref_, key.loc);
                         match state {
@@ -880,6 +959,14 @@ fn import_identifier(ref_: Ref, loc: bun_ast::Loc) -> Expr {
         },
         loc,
     )
+}
+
+/// `name = value;`
+fn assigns(stmt: &Stmt, name: Ref) -> bool {
+    matches!(stmt.data, js_ast::StmtData::SExpr(st)
+        if matches!(st.value.data, js_ast::ExprData::EBinary(bin)
+            if bin.op == js_ast::OpCode::BinAssign
+                && matches!(bin.left.data, js_ast::ExprData::EIdentifier(id) if id.ref_.eql(name))))
 }
 
 /// A class, function or arrow that takes its name from the binding it initializes.

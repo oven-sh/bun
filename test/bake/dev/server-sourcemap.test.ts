@@ -55,6 +55,37 @@ export async function getStaticPaths() {
   timeoutMultiplier: 2, // Give more time for the test
 });
 
+// The functions of a module print above its top-level statements.
+devTest("server-side source maps show the line of a top-level statement below the functions", {
+  files: {
+    "pages/index.tsx": `export default function Page() {
+  return <h1>page</h1>;
+}
+
+function helper() {
+  return 1;
+}
+
+function init() {
+  throw new Error("thrown from a top-level call");
+}
+
+init();
+
+export async function getStaticPaths() {
+  return { paths: [{ params: {} }] };
+}`,
+  },
+  framework: "react",
+  async test(dev) {
+    await dev.fetch("/").catch(() => {});
+    const output = dev.output.lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+    expect(output).toContain("thrown from a top-level call");
+    expect(output).toMatch(/pages\/index\.tsx:13:1\b/);
+  },
+  timeoutMultiplier: 2,
+});
+
 devTest("server-side source maps work with HMR updates", {
   files: {
     "pages/error-page.tsx": `export default function ErrorPage() {

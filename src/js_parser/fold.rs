@@ -57,9 +57,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let p = self;
         // Only do this when the scope is not already top-level and when we're not inside a function.
         if p.current_scope == p.module_scope {
-            if p.is_inside_single_stmt_body {
-                p.record_nested_var_writes(decls, mode);
-            }
             return RelocateVars {
                 ok: false,
                 ..Default::default()
@@ -81,8 +78,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 ..Default::default()
             };
         }
-
-        p.record_nested_var_writes(decls, mode);
 
         let mut value: Expr = Expr::EMPTY;
         for decl in decls {
@@ -158,35 +153,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 },
                 loc,
             ));
-        }
-    }
-
-    /// Dev server: a module `var` in a nested statement counts as a write (see `ExportHoist::is_only_write`).
-    fn record_nested_var_writes(&mut self, decls: &[G::Decl], mode: RelocateVarsMode) {
-        if !self.options.features.hot_module_reloading {
-            return;
-        }
-        for decl in decls {
-            if decl.value.is_some() || mode == RelocateVarsMode::ForInOrForOf {
-                self.record_binding_assignment(decl.binding);
-            }
-        }
-    }
-
-    fn record_binding_assignment(&mut self, binding: Binding) {
-        match binding.data {
-            js_ast::b::B::BMissing(_) => {}
-            js_ast::b::B::BIdentifier(id) => self.record_assignment(id.r#ref),
-            js_ast::b::B::BArray(array) => {
-                for item in array.items.iter() {
-                    self.record_binding_assignment(item.binding);
-                }
-            }
-            js_ast::b::B::BObject(object) => {
-                for property in object.properties.iter() {
-                    self.record_binding_assignment(property.value);
-                }
-            }
         }
     }
 

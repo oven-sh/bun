@@ -45,6 +45,22 @@ impl Stmt {
         false
     }
 
+    /// Dev server: this top-level statement reads no import and runs no code. A module of such statements has no body.
+    pub fn declares_without_running(&self) -> bool {
+        match self.data {
+            Data::SImport(_) | Data::SFunction(_) | Data::SEmpty(_) => true,
+            Data::SClass(class) => class.class.can_be_moved(),
+            Data::SLocal(local) => {
+                !local.kind.is_using()
+                    && local.decls.iter().all(|decl| {
+                        matches!(decl.binding.data, crate::b::B::BIdentifier(_))
+                            && decl.value.is_none_or(|value| value.can_be_moved())
+                    })
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_missing_expr(self) -> bool {
         if let Data::SExpr(s_expr) = self.data {
             return matches!(s_expr.value.data, expr::Data::EMissing(_));

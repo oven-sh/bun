@@ -119,6 +119,11 @@ if (isASAN) {
     bunEnv.Malloc = "1";
     // The slow unwinder aborts in a frame of compiled code and cuts the report off.
     bunEnv.ASAN_OPTIONS += ":detect_leaks=0:fast_unwind_on_fatal=1";
+    if (process.env.PROBE_CTX) {
+      bunEnv.ASAN_OPTIONS += ":malloc_context_size=" + process.env.PROBE_CTX;
+      delete bunEnv.LSAN_OPTIONS;
+    }
+    if (process.env.PROBE_PROCS) bunEnv.GOMAXPROCS = process.env.PROBE_PROCS;
   }
 }
 

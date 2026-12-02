@@ -515,6 +515,51 @@ const bunFor = (execPath: string, testPath: string) =>
 // With AddressSanitizer what has failed is tried again on the Bun that has its debug information in it. An executable is a copy of it, so its reports too then name files, lines and inlined functions.
 const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
+const probe = [
+  "base", "base", "nodump", "nodump,scripts", "shm", "alone", "ctx2", "procs2",
+  "nodump,scripts,alone,ctx8,procs2", "nodump,scripts,alone,shm,ctx2,procs2,wide",
+][Number(process.env.BUILDKITE_PARALLEL_JOB ?? 0)]!.split(",");
+if (probe.includes("scripts")) process.env.AOT_BUN_OF_SCRIPTS = which(["bun"]);
+if (probe.includes("alone")) process.env.AOT_PROGRAMS_ALONE = "1";
+if (probe.includes("ctx2")) process.env.PROBE_CTX = "2";
+if (probe.includes("ctx8")) process.env.PROBE_CTX = "8";
+if (probe.includes("procs2")) process.env.PROBE_PROCS = "2";
+const probeStat = () => [
+  Date.now() / 10,
+  ...readFileSync("/proc/stat", "utf8").split("\n")[0]!.split(/ +/).slice(1, 6).map(Number),
+  Number(/nvme0n1 (?:\d+ ){6}(\d+)/.exec(readFileSync("/proc/diskstats", "utf8"))?.[1]) / 20.48,
+];
+function probeMicro(bun: string) {
+  const dir = mkdtempSync(join(tmpdir(), "probe-"));
+  writeFileSync(join(dir, "a.ts"), "function add(a: number, b: number) { return a + b }\nconsole.log(add(1, 2));\n");
+  writeFileSync(join(dir, "h.ts"), 'import http from "node:http";\nconsole.log(typeof http.createServer(() => {}).listen);\n');
+  writeFileSync(join(dir, "a_test.ts"), 'import { test, expect } from "bun:test";\ntest("a", () => expect(1).toBe(1));\n');
+  const script = `
+    TIMEFORMAT="real %R user %U sys %S"; B=${bun}; T=$(dirname $B)/testaot
+    ls -la $(dirname $B); which -a bun perf; readelf -SW $B | cut -c1-110; grep shm /proc/mounts; cat /sys/kernel/mm/transparent_hugepage/enabled
+    export BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=1 BUN_GARBAGE_COLLECTOR_LEVEL=1 BUN_JSC_validateExceptionChecks=1 BUN_DESTRUCT_VM_ON_EXIT=1
+    A=allow_user_segv_handler=1:detect_leaks=0
+    many() { for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do "$@" $i >/dev/null 2>&1 & done; wait; }
+    exe() { $B build --compile --aot $F --outfile out$1; rm -f out$1; }
+    noexe() { $B build --compile --aot --aot-testing=NoExecutable $X $F; }
+    tst() { $B test --aot ./a_test.ts; }
+    plain() { $B test ./a_test.ts; }
+    for v in "Malloc=1 ASAN_OPTIONS=$A BUN_JSC_dumpSimulatedThrows=1" "Malloc=1 ASAN_OPTIONS=$A" "ASAN_OPTIONS=$A" "Malloc=1 ASAN_OPTIONS=$A:malloc_context_size=10" "Malloc=1 ASAN_OPTIONS=$A:malloc_context_size=2" "Malloc=1 ASAN_OPTIONS=$A GOMAXPROCS=2" "Malloc=1 ASAN_OPTIONS=$A:quarantine_size_mb=32" "Malloc=1 ASAN_OPTIONS=$A:max_malloc_fill_size=0" "Malloc=1 ASAN_OPTIONS=$A:report_globals=0" "Malloc=1 ASAN_OPTIONS=$A:detect_odr_violation=0:check_initialization_order=0"; do
+      echo "PROBE == $v"; ( export $v
+      for F in a.ts h.ts; do echo -n "PROBE noexe16 $F "; time many noexe; done
+      X=--aot-threads=1; F=a.ts; echo -n "PROBE noexe16 1thread "; time many noexe
+      echo -n "PROBE test-aot16 "; time many tst;  echo -n "PROBE test-plain16 "; time many plain )
+    done
+    export Malloc=1 ASAN_OPTIONS=$A; F=a.ts
+    echo -n "PROBE version "; time $B --version
+    echo -n "PROBE exe1 "; time exe 1; echo -n "PROBE exe16 "; time many exe
+    BUN_JSC_logAOTPhaseTimes=1 $B build --compile --aot --aot-threads=1 a.ts --outfile o --aot-out=p.aot; ls -la
+    echo -n "PROBE run exe "; time ./o
+    echo -n "PROBE print "; time $T print p.aot | wc; echo -n "PROBE link "; time $T link p.aot functions | wc
+    BUN_JSC_logAOTPhaseTimes=1 $B test --aot ./a_test.ts
+  `;
+  spawnSync("bash", ["-c", `exec 2>&1; ${script}`], { cwd: dir, stdio: "inherit" });
+}
 const spawnTimeout = 5_000;
 const spawnBunTimeout = 20_000; // when running with ASAN/LSAN bun can take a bit longer to exit, not a bug.
 const testTimeout = 3 * 60_000;
@@ -1826,7 +1871,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       .filter(runsBesideBuildingFiles)
       .sort(
         (one, other) =>
-          Number(isModified(other)) - Number(isModified(one)) || expectedDuration(other) - expectedDuration(one),
+          expectedDuration(other) - expectedDuration(one),
       );
     const restSerialTests = unbucketedTests.filter(t => !buildingTests.includes(t));
 
@@ -1835,8 +1880,14 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     await Promise.all(restSerialTests.map(t => limit(() => runOneTest(t, parallelism > 1))));
     if (buildingTests.length) {
       startGroup(`Running ${buildingTests.length} files that build many executables (${buildingFilesWidth}-wide)`);
-      const buildingFilesLimit = createLimit(buildingFilesWidth);
+      const buildingFilesLimit = createLimit(probe.includes("wide") ? 5 : buildingFilesWidth);
+      if (Number(process.env.BUILDKITE_PARALLEL_JOB) >= 8) probeMicro(bunFor(execPath, "aot/"));
+      const calibration = Date.now();
+      spawnSync("bash", ["-c", `for i in 1 2 3 4 5 6 7 8; do (head -c 1500000000 /dev/zero | sha256sum; seq 1 20000000 | sort -n --parallel=1 | tail -1) & done; wait`]);
+      console.log("PROBE calibration", Date.now() - calibration);
+      const before = probeStat();
       await Promise.all(buildingTests.map(t => buildingFilesLimit(() => runOneTest(t, true, true))));
+      console.log("PROBE", probe.join(), "wall user nice sys idle iowait MBwritten", probeStat().map((n, i) => Math.round((n - before[i]!) / 100)).join(" "));
     }
     for (const files of buckets) await runParallelBucket(bunFor(execPath, files[0]!), files);
     // Concurrent tests log their title without opening a group (interleaved
@@ -2472,7 +2523,7 @@ async function spawnBun(
   { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr }: SpawnBunOptions,
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
-  const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
+  const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(probe.includes("shm") ? "/dev/shm" : tmpdir(), "buntmp-")));
   // See test/aot/harness/without-installing-packages.ts.
   mkdirSync(join(tmpdirPath, "node_modules"));
   const { username, homedir } = userInfo();
@@ -2716,7 +2767,7 @@ async function spawnBunTest(
   };
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(relative(cwd, absPath))) {
     env.BUN_JSC_validateExceptionChecks = "1";
-    env.BUN_JSC_dumpSimulatedThrows = "1";
+    if (!probe.includes("nodump")) env.BUN_JSC_dumpSimulatedThrows = "1";
   }
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(relative(cwd, absPath))) {
     env.BUN_DESTRUCT_VM_ON_EXIT = "1";

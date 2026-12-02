@@ -1681,6 +1681,19 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     }
   }
 
+  {
+    const step = getTestBunStep(testPlatforms.find(p => p.profile === "asan")!, options, {
+      buildId: "01a233c5-f0a4-41d5-8574-586f44edb750",
+      testFiles: [
+        "engine/from-source-1.", "engine/from-source-19.", "engine/answers-9.", "engine/ir-10.", "test-runs-in-folders-9.",
+        "a-few-of-every-sweep-3.", "module-identity-1.", "mock-ways.", "runner-suites/mock-module-6.", "code-from-disk.",
+        "three-layers-agree.", "fixed.test", "what-a-loop-asks-of-a-variable", "servers/fastify.",
+      ].map(name => `aot/${name}`),
+    });
+    step.parallelism = 10;
+    step.command += " --shard=0 --max-shards=1 --vendor=false --retries=0";
+    return { priority, steps: [step] };
+  }
   const includeEveryProfile = !isMainBranch() && !isReleaseBranch();
 
   // verify-baseline / trace-order: checks that run on a built binary on a

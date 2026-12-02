@@ -996,6 +996,23 @@ declare module "bun:test" {
       : false; // Not an array at all
 
     /**
+     * The plain array that an array with more properties equals. `toEqual()` and `toStrictEqual()` compare the
+     * elements of an array and none of its other properties, so a `RegExpMatchArray`, an instance of a subclass of
+     * `Array` and the result of a `Bun.SQL` query each equal a plain array of their elements.
+     *
+     * `never` for an array or a tuple without more properties, and for a tuple with a rest element.
+     */
+    type PlainArray<T> = T extends readonly unknown[]
+      ? keyof T extends keyof unknown[] | `${number}`
+        ? never
+        : number extends T["length"]
+          ? T extends readonly [unknown, ...unknown[]] | readonly [...unknown[], unknown]
+            ? never
+            : readonly T[number][]
+          : readonly unknown[] & { readonly [K in keyof T as K extends `${number}` | "length" ? K : never]: T[K] }
+      : never;
+
+    /**
      * Accepts `[1, 2, 3] | ["a", "b", "c"]` and returns `[1 | "a", 2 | "b", 3 | "c"]`
      */
     type Flatten<T, Copy extends T = T> = { [Key in keyof T]: Copy[Key] };
@@ -2067,7 +2084,7 @@ declare module "bun:test" {
      * @param expected the expected value
      */
     toEqual(expected: T): R;
-    toEqual<X = T>(expected: NoInfer<X>): R;
+    toEqual<X = T | __internal.PlainArray<T>>(expected: NoInfer<X>): R;
 
     /**
      * Asserts that a value is deeply and strictly equal to
@@ -2093,7 +2110,7 @@ declare module "bun:test" {
      * @param expected the expected value
      */
     toStrictEqual(expected: T): R;
-    toStrictEqual<X = T>(expected: NoInfer<X>): R;
+    toStrictEqual<X = T | __internal.PlainArray<T>>(expected: NoInfer<X>): R;
 
     /**
      * Asserts that the value is deeply equal to an element in the expected array.

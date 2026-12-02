@@ -1172,6 +1172,74 @@ describe("@types/bun integration test", () => {
   });
 
   // Runs on debug builds too, same as the Bun.mmap block above.
+  describe("Bun.SQL", () => {
+    test("a query without a type argument resolves to rows with typed metadata", async () => {
+      const checkDir = join(TEMP_DIR, "sql-untyped-check");
+      const tsconfig = structuredClone(sourceTsconfig);
+      tsconfig.include = ["sql-untyped.ts"];
+      tsconfig.compilerOptions.typeRoots = [join(BASE_FIXTURE_DIR, "node_modules", "@types")];
+      await mkdir(checkDir, { recursive: true });
+      await makeTree(checkDir, {
+        "tsconfig.json": JSON.stringify(tsconfig, null, 2),
+        "sql-untyped.ts": `import { sql } from "bun";
+           import { expect } from "bun:test";
+
+           const rows = await sql\`SELECT * FROM users\`;
+           rows.count satisfies number;
+           // @ts-expect-error
+           rows.cuont;
+           const [first] = rows;
+           rows.map(row => row.id) satisfies any[];
+           expect(rows).toEqual([{ id: first.id }]);
+           // @ts-expect-error
+           expect(rows).toEqual({ id: 1 });
+           (await sql.unsafe("SELECT 1")).count satisfies number;
+           (await sql.file("query.sql")).count satisfies number;
+           (await sql.begin(async tx => await tx\`SELECT 1\`)).count satisfies number;
+           (await sql<any>\`SELECT 1\`).anything;`,
+      });
+
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
+        env: bunEnv,
+        cwd: checkDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect(stderr.trim()).toBe("");
+      expect(stdout.trim()).toBe("");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  describe("an array with more properties", () => {
+    // The types of toEqual() and toStrictEqual() take a plain array for such an array.
+    test("equals a plain array of its elements at run time", async () => {
+      class Page extends Array<number> {
+        total = 3;
+      }
+      const page = new Page();
+      page.push(1);
+      const counted = Object.assign([1], { count: 1 });
+      await using sql = new Bun.SQL("sqlite://:memory:");
+      const rows = await sql`SELECT 1 AS x`;
+      expect(rows.count).toBe(1);
+      for (const matcher of ["toEqual", "toStrictEqual"] as const) {
+        expect(/b/.exec("abc")!)[matcher](["b"]);
+        expect(page)[matcher]([1]);
+        expect(counted)[matcher]([1]);
+        expect(rows)[matcher]([{ x: 1 }]);
+        expect(rows).not[matcher]([{ x: 2 }]);
+        expect(counted).not[matcher]([2]);
+        expect(counted).not[matcher]<unknown>({ 0: 1, length: 1, count: 1 });
+      }
+    });
+  });
+
+  // Runs on debug builds too, same as the Bun.mmap block above.
   describe('"vitest" types', () => {
     async function check(fixtureDir: string, types: string[], files: string[]) {
       const tsconfig = structuredClone(sourceTsconfig);

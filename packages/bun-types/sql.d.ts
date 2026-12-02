@@ -261,7 +261,11 @@ declare module "bun" {
       [K in keyof T]: Awaited<T[K]>;
     };
 
-    type ContextCallbackResult<T> = T extends Array<PromiseLike<any>> ? AwaitPromisesArray<T> : Awaited<T>;
+    type ContextCallbackResult<T> = T extends ResultMetadata
+      ? T
+      : T extends Array<PromiseLike<any>>
+        ? AwaitPromisesArray<T>
+        : Awaited<T>;
     type ContextCallback<T, SQL> = (sql: SQL) => Bun.MaybePromise<T>;
 
     /**
@@ -954,6 +958,10 @@ declare module "bun" {
       /**
        * Executes the query as a simple query. Parameters are not allowed, but
        * the query can contain multiple commands separated by semicolons.
+       *
+       * With several commands, PostgreSQL and MySQL resolve to a plain array
+       * of results. The type does not show this: each inner array has the
+       * {@link ResultMetadata} and the outer array has none.
        */
       simple(): Query<T>;
 
@@ -1054,13 +1062,19 @@ declare module "bun" {
 
   interface SQL extends AsyncDisposable {
     /**
-     * Executes a SQL query using template literals
+     * Executes a SQL query using template literals.
+     *
+     * `T` is the type of the rows, which Bun does not check. Without it the
+     * query resolves to `any[]` with {@link SQL.ResultMetadata}. With `any`
+     * it resolves to `any`.
+     *
      * @example
      * ```ts
      * const [user] = await sql<Users[]>`select * from users where id = ${1}`;
+     * const { count } = await sql`delete from users where id = ${1}`;
      * ```
      */
-    <T = any>(strings: TemplateStringsArray, ...values: unknown[]): SQL.Query<T>;
+    <T = any[]>(strings: TemplateStringsArray, ...values: unknown[]): SQL.Query<T>;
 
     /**
      * Quotes a table, schema or column name as an identifier, to interpolate
@@ -1553,6 +1567,9 @@ declare module "bun" {
      * The string takes the database's own placeholders: `$1` on PostgreSQL, `?`
      * on MySQL, either on SQLite. Pass `values` as an array, which Bun copies
      * in the call. Without `values`, the string can hold several statements.
+     * Then PostgreSQL and MySQL resolve to a plain array of results. The type
+     * does not show this: each inner array has the {@link SQL.ResultMetadata}
+     * and the outer array has none.
      *
      * `sql.unsafe` can be nested inside a safe `sql` expression, for example
      * when only part of the query is unsafe. Bun adds the nested text as
@@ -1569,7 +1586,7 @@ declare module "bun" {
      * const row = await sql.unsafe("select * from users where id = :id", { id: 1 })
      * ```
      */
-    unsafe<T = any>(string: string, values?: any[] | Record<string, any>): SQL.Query<T>;
+    unsafe<T = any[]>(string: string, values?: any[] | Record<string, any>): SQL.Query<T>;
 
     /**
      * Reads a file and runs its contents as a query. The query is lazy: Bun
@@ -1579,12 +1596,16 @@ declare module "bun" {
      * With the SQLite adapter, `values` may also be an object of named
      * parameters (`:name`, `$name`, or `@name` placeholders). A key works with
      * or without the prefix.
+     * Without `values`, the file can hold several statements. Then PostgreSQL
+     * and MySQL resolve to a plain array of results. The type does not show
+     * this: each inner array has the {@link SQL.ResultMetadata} and the outer
+     * array has none.
      * @example
      * ```ts
      * const result = await sql.file("query.sql", [1, 2, 3]);
      * ```
      */
-    file<T = any>(filename: string, values?: any[] | Record<string, any>): SQL.Query<T>;
+    file<T = any[]>(filename: string, values?: any[] | Record<string, any>): SQL.Query<T>;
 
     /**
      * Subscribe to a PostgreSQL `LISTEN` channel. Resolves once the server has

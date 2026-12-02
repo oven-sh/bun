@@ -456,8 +456,8 @@ result.columns;
 //   { name: "data", type: 3802, table: 16388, number: 3 }, // jsonb
 // ]
 
-result.statement.string; // the text that Bun sent, with $1 for the parameter
-result.statement.types; // [23], the parameter types that the server reported
+result.statement?.string; // the text that Bun sent, with $1 for the parameter
+result.statement?.types; // [23], the parameter types that the server reported
 ```
 
 | Field             | PostgreSQL                                               | MySQL / MariaDB                                                      |
@@ -471,6 +471,28 @@ result.statement.types; // [23], the parameter types that the server reported
 - `columns` is also there for a result without rows, and with `.values()` and `.raw()`. It is `[]` for a statement that returns no rows, such as a plain `INSERT`.
 - `columns` lists every column, including the duplicate names that a row object cannot hold.
 - The runs of one prepared statement share one `statement` object, so treat it as read-only.
+
+### Types
+
+In TypeScript, a query resolves to `any[]` with the [result metadata](#result-metadata). Pass a type argument to type the rows. Bun does not check the rows against it.
+
+```ts
+interface User {
+  id: number;
+  name: string;
+}
+
+const users = await sql<User[]>`SELECT id, name FROM users`;
+users.map(user => user.name); // string[]
+users.count; // number
+
+const result = await sql`DELETE FROM users WHERE id = ${1}`;
+result.count; // number
+```
+
+- `sql<any>` resolves to `any`.
+- In `bun:test`, `expect(users).toEqual(rows)` and `toStrictEqual` take a plain array of rows. For a result inside another object or array, use `toEqual<unknown>(...)`, or spread the result: `expect({ users: [...users] })`.
+- For a query with several statements on PostgreSQL and MySQL, the type shows the metadata on the outer array. Only the inner arrays have it.
 
 ---
 

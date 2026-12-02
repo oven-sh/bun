@@ -126,12 +126,23 @@ impl FileLowering<'_, '_, '_, '_> {
         builtin.is_some_and(table::answers_query)
     }
 
+    fn has_type_arguments(&self, call: ExprId) -> bool {
+        let hir = self.hir;
+        let (ExprKind::Call(id) | ExprKind::TaggedTemplate(id)) = hir[call].kind else {
+            return false;
+        };
+        !hir.list_at(hir[id].type_args).is_empty()
+    }
+
     fn type_of_rows(&mut self, call: ExprId, query: CheckerTypeId) -> TypeId {
         let settled = match self.queries.awaited_type(query) {
             Ok(settled) => self.result_type(settled),
             Err(_) => TypeTable::ANYTHING,
         };
-        if settled != TypeTable::ANYTHING {
+        // A query without a type argument settles to the `any[]` that its declaration defaults to.
+        let says_nothing_of_rows = settled == TypeTable::ANYTHING
+            || (settled == TypeTable::ARRAY && !self.has_type_arguments(call));
+        if !says_nothing_of_rows {
             return settled;
         }
         match self.queries.contextual_type_of_settled_value(call) {

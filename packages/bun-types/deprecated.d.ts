@@ -94,7 +94,7 @@ declare module "bun" {
   type ServeOptions<T = undefined, R extends string = never> = Serve.Options<T, R>;
 
   /** @deprecated Use {@link SQL.Query Bun.SQL.Query} */
-  type SQLQuery<T = any> = SQL.Query<T>;
+  type SQLQuery<T = any[]> = SQL.Query<T>;
 
   /** @deprecated Use {@link SQL.TransactionContextCallback Bun.SQL.TransactionContextCallback} */
   type SQLTransactionContextCallback<T> = SQL.TransactionContextCallback<T>;

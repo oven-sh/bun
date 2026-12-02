@@ -3,7 +3,11 @@
 // CHECK: layout [[row]] {{*}}fields=[{key="id"
 // CHECK-NOT: IsNeverWritten
 // CHECK: {key="name" {{*}} flags=[IsRequired]}]
+// CHECK-LABEL: function {{*}}name="anyRows"
+// CHECK: = Call {{*}}calleeName="own" expectedResult=
 // CHECK-LABEL: function {{*}}name="declared"
+// CHECK: = Call {{*}}calleeName="own" expectedResult=
+// CHECK-LABEL: function {{*}}name="declaredUnknown"
 // CHECK: = Call {{*}}calleeName="own" expectedResult=
 // CHECK-LABEL: function {{*}}name="field"
 // CHECK: = Call {{*}}calleeName="holder.database" expectedResult=
@@ -74,6 +78,15 @@ export function returned() {
 export async function declared() {
   const rows: Row[] = await own`select`;
   return rows.length;
+}
+
+export async function declaredUnknown() {
+  const rows: unknown[] = await own`select`;
+  return rows.length;
+}
+
+export async function anyRows() {
+  return (await own<any[]>`select`).length;
 }
 
 export async function untyped() {

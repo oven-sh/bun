@@ -111,9 +111,9 @@ expectType(
   expectType(tx).is<readonly [[9] & Bun.SQL.ResultMetadata, [10] & Bun.SQL.ResultMetadata]>();
 }
 
-expectType(sql1.unsafe("SELECT * FROM users")).is<Bun.SQL.Query<any>>();
+expectType(sql1.unsafe("SELECT * FROM users")).is<Bun.SQL.Query<any[]>>();
 expectType(sql1.unsafe<{ id: string }[]>("SELECT * FROM users")).is<Bun.SQL.Query<{ id: string }[]>>();
-expectType(sql1.file("query.sql", [1, 2, 3])).is<Bun.SQL.Query<any>>();
+expectType(sql1.file("query.sql", [1, 2, 3])).is<Bun.SQL.Query<any[]>>();
 
 sql1.reserve().then(reserved => {
   expectType(reserved.release()).is<Promise<void>>();
@@ -162,7 +162,7 @@ expectType(sql1.json({ a: 1 })).is<Bun.SQLJSONParameter | string | undefined>();
 expectType(sql1.array([1, 2, 3])).is<Bun.SQLArrayParameter>();
 expectType(sql1.array(["a"], "TEXT").arrayType).is<Bun.ArrayType | undefined>();
 expectType(sql1.array(new Int32Array(2), "UUID")).is<Bun.SQLArrayParameter>();
-expectType(sql1.file("query.sql").values()).is<Bun.SQL.Query<any>>();
+expectType(sql1.file("query.sql").values()).is<Bun.SQL.Query<any[]>>();
 expectType(sql1 instanceof Bun.SQL).is<boolean>();
 
 new Bun.SQL({ filename: "./dev.db" });
@@ -225,8 +225,56 @@ expectType(sqlQueryString).is<Bun.SQL.Query<string>>();
 expectType(sqlQueryNumber).is<Bun.SQL.Query<number>>();
 
 const queryA = sql`SELECT 1`;
-expectType(queryA).is<Bun.SQL.Query<any>>();
-expectType(await queryA).is<any>();
+expectType(queryA).is<Bun.SQL.Query<any[]>>();
+expectType(await queryA).is<any[] & Bun.SQL.ResultMetadata>();
+
+// #49898: a query without a type argument resolves to rows of `any` with typed metadata
+{
+  const rows = await sql`SELECT * FROM users`;
+  const [first] = rows;
+  expectType(first).is<any>();
+  expectType(rows[0]).is<any>();
+  expectType(rows.map(row => row.id)).is<any[]>();
+  expectType(rows.length).is<number>();
+  for (const row of rows) expectType(row).is<any>();
+  expectType(rows.count).is<number>();
+  expectType(rows.command).is<string | null>();
+  expectType(rows.statement?.string).is<string | undefined>();
+  // @ts-expect-error
+  rows.cuont;
+  // @ts-expect-error - `statement` is null on SQLite
+  rows.statement.string;
+
+  expectType(await sql.unsafe("SELECT 1")).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.file("query.sql")).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql`SELECT 1`.values()).is<any[] & Bun.SQL.ResultMetadata>();
+  sql`SELECT 1`.then(result => expectType(result.count).is<number>());
+
+  // A query with several statements resolves to a plain array of results. The metadata is on each inner array.
+  const results = await sql`SELECT 1; SELECT 2`.simple();
+  expectType(results[0]).is<any>();
+
+  // `any` as the type argument gives the untyped result
+  expectType(await sql<any>`SELECT 1`).is<any>();
+
+  const deprecatedQuery: Bun.SQLQuery = sql`SELECT 1`;
+  expectType(await deprecatedQuery).is<any[] & Bun.SQL.ResultMetadata>();
+
+  // A transaction that returns a result resolves to the result, not to an array of awaited rows
+  expectType(await sql.begin(tx => tx`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.begin(async tx => await tx`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.begin("read write", async tx => await tx`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.transaction(async tx => await tx`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.beginDistributed("name", async tx => await tx`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.distributed("name", async tx => await tx`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  await sql.begin(async tx => {
+    expectType(await tx.savepoint(async sp => await sp`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+    expectType(await tx.savepoint("name", async sp => await sp`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  });
+  expectType(await sql.begin(async tx => await tx<{ id: number }[]>`SELECT 1`)).is<
+    { id: number }[] & Bun.SQL.ResultMetadata
+  >();
+}
 
 const queryB = sql({ foo: "bar" });
 expectType(queryB).is<Bun.SQL.Helper<{ foo: string }>>();
@@ -242,11 +290,11 @@ const spCb = (async sql => [sql<[2]>`SELECT 2`]) satisfies Bun.SQL.SavepointCont
 expectType(await sql.begin(txCb)).is<([1] & Bun.SQL.ResultMetadata)[]>();
 expectType(await sql.begin(spCb)).is<([2] & Bun.SQL.ResultMetadata)[]>();
 
-expectType(queryA.cancel()).is<Bun.SQL.Query<any>>();
-expectType(queryA.simple()).is<Bun.SQL.Query<any>>();
-expectType(queryA.execute()).is<Bun.SQL.Query<any>>();
-expectType(queryA.raw()).is<Bun.SQL.Query<any>>();
-expectType(queryA.values()).is<Bun.SQL.Query<any>>();
+expectType(queryA.cancel()).is<Bun.SQL.Query<any[]>>();
+expectType(queryA.simple()).is<Bun.SQL.Query<any[]>>();
+expectType(queryA.execute()).is<Bun.SQL.Query<any[]>>();
+expectType(queryA.raw()).is<Bun.SQL.Query<any[]>>();
+expectType(queryA.values()).is<Bun.SQL.Query<any[]>>();
 
 declare const queryNum: Bun.SQL.Query<number>;
 expectType(queryNum.cancel()).is<Bun.SQL.Query<number>>();

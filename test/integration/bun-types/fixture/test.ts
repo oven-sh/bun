@@ -456,6 +456,80 @@ expect(await query()).toEqual([{ x: 1 }]);
 expect(await query<number>()).toBe(1);
 expectType<Matchers<undefined>>(expect());
 
+// An array with more properties equals a plain array of its elements
+{
+  const execArray = /b/.exec("abc")!;
+  expect(execArray).toEqual(["b"]);
+  expect(execArray).toStrictEqual(["b"]);
+  // @ts-expect-error - Type 'number' is not assignable to type 'string'
+  expect(execArray).toEqual([1]);
+  // @ts-expect-error - toBe compares identity
+  expect(execArray).toBe(["b"]);
+
+  class Page extends Array<number> {
+    total = 0;
+  }
+  expect(new Page()).toEqual([1]);
+  expect(new Page()).toStrictEqual([1]);
+  // @ts-expect-error - Type 'string' is not assignable to type 'number'
+  expect(new Page()).toEqual(["1"]);
+
+  const counted = Object.assign([1], { count: 1 });
+  expect(counted).toEqual([1] as const);
+  // @ts-expect-error - an object is not an array
+  expect(counted).toEqual({ count: 1 });
+
+  // An array or a tuple without more properties takes what it took before
+  const pair: [number, string] = [1, "a"];
+  expect(pair).toEqual([1, "a"]);
+  // @ts-expect-error - the second element is missing
+  expect(pair).toEqual([1]);
+  // @ts-expect-error - an object with the indices is not an array
+  expect(pair).toEqual({ 0: 1, 1: "a", length: 2 });
+  const numberThenStrings: [number, ...string[]] = [1, "a"];
+  expect(numberThenStrings).toEqual([1, "a"]);
+  // @ts-expect-error - the number comes first
+  expect(numberThenStrings).toEqual(["a", 1]);
+}
+
+// #49898: the result of a SQL query is such an array
+{
+  const untyped = await Bun.sql`SELECT 1 AS x`;
+  expectType<Matchers<any[] & Bun.SQL.ResultMetadata>>(expect(untyped));
+  expect(untyped).toEqual([{ x: 1 }]);
+  expect(untyped).toStrictEqual([{ x: 1 }]);
+  expect(untyped).not.toEqual([{ x: 2 }]);
+  expect(untyped).toEqual(untyped);
+  // @ts-expect-error - an object is not an array of rows
+  expect(untyped).toEqual({ x: 1 });
+  // @ts-expect-error - toBe compares identity, and a plain array is never the result
+  expect(untyped).toBe([{ x: 1 }]);
+
+  const typed = await Bun.sql<{ id: number }[]>`SELECT 1 AS id`;
+  expect(typed).toEqual([{ id: 1 }]);
+  expect(typed).toStrictEqual([{ id: 1 }]);
+  // @ts-expect-error - Property 'id' is missing
+  expect(typed).toEqual([{ nope: 1 }]);
+  // @ts-expect-error - Property 'id' is missing
+  expect(typed).toStrictEqual([{ nope: 1 }]);
+
+  const tuple = await Bun.sql<[{ id: 1 }, { id: 2 }]>`SELECT 1 AS id UNION ALL SELECT 2`;
+  expect(tuple).toEqual([{ id: 1 }, { id: 2 }]);
+  // @ts-expect-error - the second row is missing
+  expect(tuple).toEqual([{ id: 1 }]);
+
+  // A result inside another value keeps its metadata in the expected type
+  // @ts-expect-error
+  expect({ rows: typed }).toEqual({ rows: [{ id: 1 }] });
+  expect({ rows: [...typed] }).toEqual({ rows: [{ id: 1 }] });
+  expect({ rows: typed }).toEqual<unknown>({ rows: [{ id: 1 }] });
+
+  // @ts-expect-error - the rows are in another order
+  expect(tuple).toEqual([{ id: 2 }, { id: 1 }]);
+  // @ts-expect-error
+  expect(untyped.count).toEqual("1");
+}
+
 // Advanced use case tests for #18511:
 
 // 1. => When assignable to, we should pass (e.g. new Set() is assignable to Set<string>).

@@ -456,7 +456,12 @@ impl EventLoop {
     ) -> Result<bool, Stopped> {
         jsc_vm.release_weak_refs();
 
-        match JSC__JSGlobalObject__drainMicrotasks(global_object) {
+        let drained = {
+            // `bun test` and `maybe_drain_microtasks` get here with a count of zero.
+            let _entered = self.enter_scope_without_checkpoint();
+            JSC__JSGlobalObject__drainMicrotasks(global_object)
+        };
+        match drained {
             drain_result::SUCCESS => {}
             drain_result::STOPPED => return Err(Stopped),
             // The exception is on its way to a fold, which drains after taking

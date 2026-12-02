@@ -504,18 +504,17 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
     };
 
     let mut src_root_dir_buf = bun_paths::path_buffer_pool::get();
-    let src_root_dir: &[u8] =
-        match bun_sys::get_fd_path_opened_by(dir.fd, path, &mut src_root_dir_buf) {
-            Ok(p) => &*p,
-            Err(err) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>{}<r> resolving root directory {}",
-                    bstr::BStr::new(err.name()),
-                    bun_fmt::quote(path),
-                );
-                Global::exit(1);
-            }
-        };
+    let src_root_dir: &[u8] = match bun_sys::get_fd_path(dir.fd, &mut src_root_dir_buf) {
+        Ok(p) => &*p,
+        Err(err) => {
+            bun_core::pretty_errorln!(
+                "<r><red>{}<r> resolving root directory {}",
+                bstr::BStr::new(err.name()),
+                bun_fmt::quote(path),
+            );
+            Global::exit(1);
+        }
+    };
 
     this_transpiler.options.root_dir = src_root_dir.into();
 }

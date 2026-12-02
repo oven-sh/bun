@@ -520,7 +520,7 @@ fn real_file_path(path: &[u8]) -> Option<Vec<u8>> {
 fn real_directory_path(directory: &[u8]) -> Option<Vec<u8>> {
     let opened = bun_sys::Dir::open(directory).ok()?;
     let mut buffer = bun_paths::path_buffer_pool::get();
-    let real_path = bun_sys::get_fd_path_opened_by(opened.fd(), directory, &mut buffer).ok()?;
+    let real_path = opened.get_fd_path(&mut buffer).ok()?;
     Some(real_path.to_vec())
 }
 

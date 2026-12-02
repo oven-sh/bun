@@ -665,7 +665,7 @@ pub(crate) fn compute_chunks<'a>(
                     break 'dir &in_memory[usize::from(!has_volume)..];
                 };
 
-                match bun_sys::get_fd_path_opened_by(dir_file.fd(), dir_path, &mut real_path_buf) {
+                match dir_file.get_path(&mut real_path_buf) {
                     Ok(p) => break 'dir p,
                     Err(err) => {
                         log.add_error_fmt(

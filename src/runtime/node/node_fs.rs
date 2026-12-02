@@ -2062,10 +2062,6 @@ mod _async_tasks {
             };
             let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (&src_path, &dest_path);
 
-            #[cfg(not(windows))]
-            let follow_src = false;
-            #[cfg(windows)]
-            let follow_src;
             #[cfg(windows)]
             {
                 let Ok(attributes) = windows::GetFileAttributesW(src) else {
@@ -2082,14 +2078,8 @@ mod _async_tasks {
                     this.finish_concurrently(copied);
                     return;
                 };
-                let is_directory = (attributes & bun_sys::c::FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let is_reparse_point = (attributes & bun_sys::c::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-                // A folder that leads onto a volume is a reparse point and no link.
-                follow_src = is_directory
-                    && is_reparse_point
-                    && sys::lstat(&Path::from(&src_path))
-                        .is_ok_and(|stat| sys::S::ISDIR(stat.st_mode as _));
-                let file_or_symlink = !is_directory || (is_reparse_point && !follow_src);
+                let file_or_symlink = (attributes & bun_sys::c::FILE_ATTRIBUTE_DIRECTORY) == 0
+                    || (attributes & bun_sys::c::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
                 if file_or_symlink {
                     let r = nodefs.copy_single_file_sync(
                         src,
@@ -2179,7 +2169,6 @@ mod _async_tasks {
                 *_done,
                 &mut src_path,
                 &mut dest_path,
-                follow_src,
             ) {
                 this.finish_concurrently(Err(err));
             }
@@ -2192,12 +2181,10 @@ mod _async_tasks {
             this: *mut Self,
             src: &mut OSPath,
             dest: &mut OSPath,
-            mut follow: bool,
         ) -> Maybe<()> {
             let mut pending = CpPendingDirs::default();
             loop {
-                let follow = core::mem::take(&mut follow);
-                Self::cp_async_one_directory(nodefs, this, src, dest, follow, &mut pending)?;
+                Self::cp_async_one_directory(nodefs, this, src, dest, &mut pending)?;
                 if !pending.pop_into(src, dest) {
                     return Ok(());
                 }
@@ -2211,7 +2198,6 @@ mod _async_tasks {
             this: *mut Self,
             src_path: &mut OSPath,
             dest_path: &mut OSPath,
-            follow: bool,
             pending: &mut CpPendingDirs,
         ) -> Maybe<()> {
             // SAFETY: `this` is the live Box-leaked task. Shared borrow only — spawned
@@ -2247,8 +2233,7 @@ mod _async_tasks {
                 }
             }
 
-            let open_flags =
-                sys::O::DIRECTORY | sys::O::RDONLY | if follow { 0 } else { sys::O::NOFOLLOW };
+            let open_flags = sys::O::DIRECTORY | sys::O::RDONLY | sys::O::NOFOLLOW;
             let dir = sys::openat_os_path(FD::cwd(), src, open_flags, 0)
                 .map(sys::File::from_fd)
                 .map_err(|err| err.with_path(&path_to_show(src)))?;
@@ -8058,7 +8043,7 @@ impl NodeFS {
                 let file =
                     sys::File::from_fd(sys::openat_windows(FD::INVALID, src, sys::O::RDONLY, 0)?);
                 let mut wbuf = paths::w_path_buffer_pool::get();
-                let len = windows::final_path_name(file.fd().native(), src, &mut wbuf[..])
+                let len = windows::GetFinalPathNameByHandleW(file.fd().native(), &mut wbuf[..], 0)
                     .map_err(|err| {
                         sys::Error::from_win32(err, sys::Tag::copyfile)
                             .with_path(&path_to_show(src))

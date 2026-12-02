@@ -1280,17 +1280,12 @@ fn dos_name_below(folders: &[MountFolder], nt_name: &[u16]) -> Option<OSPath> {
 /// The name of `file` below the outermost [`MountFolder`] of `path`: its drive, or a junction to the root of a volume
 /// that the mount manager knows, which gives the same name once it has seen the junction. Anyone can make one to a
 /// shadow copy or to a folder, and what is there must not seem to be in the folder that has the junction.
-fn dos_name_along(path: &[u16], file: HANDLE) -> Option<OSPath> {
+fn dos_name_along(mut path: OSPath, file: HANDLE) -> Option<OSPath> {
     const SEP: &[u16] = w!("\\");
     /// https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points
     const MAX_REPARSE_POINTS: usize = 63;
 
     let nt_name = final_name_owned(file, win32::VOLUME_NAME_NT)?;
-    let mut path = {
-        let mut cwd = bun_paths::w_path_buffer_pool::get();
-        let len = GetCurrentDirectoryW(&mut cwd[..]).ok()?;
-        OSPath::resolve(&[&cwd[..len], path])
-    };
     let mut folders = Vec::new();
     'links: for _ in 0..=MAX_REPARSE_POINTS {
         path.strip_nt_prefix();
@@ -1354,22 +1349,20 @@ fn dos_name_along(path: &[u16], file: HANDLE) -> Option<OSPath> {
     None
 }
 
-/// The name of `file`, which was opened by `path`, with the `\\?\` prefix. Returns the length written.
-/// `FILENAME_EXCED_RANGE` if `out` is too small.
-///
-/// `VOLUME_NAME_DOS` fails on a volume for which the mount manager has no drive letter or folder.
-pub fn final_path_name<C: bun_paths::PathUnit>(
+/// [`GetFinalPathNameByHandleW`] with `VOLUME_NAME_DOS`, which fails on a volume for which the mount manager has no
+/// drive letter or folder. Then it looks along `opened_by`, a full path, or else along the working directory.
+fn final_dos_name(
     file: HANDLE,
-    path: &[C],
+    opened_by: Option<&[u16]>,
     out: &mut [u16],
 ) -> Result<usize, Win32Error> {
     final_name(file, out, win32::VOLUME_NAME_DOS)
-        .or_else(|err| write_dos_name_along(&|| OSPath::from(path), file, out, err))
+        .or_else(|err| write_dos_name_along(opened_by, file, out, err))
 }
 
 #[cold]
 fn write_dos_name_along(
-    path: &dyn Fn() -> OSPath,
+    path: Option<&[u16]>,
     file: HANDLE,
     out: &mut [u16],
     err: Win32Error,
@@ -1382,7 +1375,14 @@ fn write_dos_name_along(
     {
         return Err(err);
     }
-    let name = dos_name_along(&path(), file).ok_or(err)?;
+    let path = match path {
+        Some(path) => OSPath::from(path),
+        None => {
+            let len = GetCurrentDirectoryW(out).map_err(|_| err)?;
+            OSPath::from(&out[..len])
+        }
+    };
+    let name = dos_name_along(path, file).ok_or(err)?;
     let (nul, out) = (out.get_mut(..=name.len()))
         .and_then(<[u16]>::split_last_mut)
         .ok_or(Win32Error::FILENAME_EXCED_RANGE)?;
@@ -1392,15 +1392,15 @@ fn write_dos_name_along(
 }
 
 /// This module's spelling of `GetFinalPathNameByHandleW`: returns the length
-/// written (`FILENAME_EXCED_RANGE` if `out` is too small). For `VOLUME_NAME_DOS`
-/// it is [`final_path_name`] along the working directory.
+/// written (`FILENAME_EXCED_RANGE` if `out` is too small), with the fallbacks of
+/// [`final_name`] and [`final_dos_name`].
 pub fn GetFinalPathNameByHandleW(
     hFile: HANDLE,
     out: &mut [u16],
     flags: DWORD,
 ) -> Result<usize, Win32Error> {
     match flags {
-        win32::VOLUME_NAME_DOS => final_path_name(hFile, b".", out),
+        win32::VOLUME_NAME_DOS => final_dos_name(hFile, None, out),
         _ => final_name(hFile, out, flags),
     }
 }

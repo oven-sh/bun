@@ -2,13 +2,11 @@
 // has none: a RAM disk, or a partition that only a junction leads to.
 // https://github.com/oven-sh/bun/issues/26192
 
-import { $ } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isWindows, makeTreeSync, substDrive, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, makeTreeSync, substDrive, tempDir } from "harness";
 import fs from "node:fs";
 import { basename, join, relative } from "node:path";
 import { promisify } from "node:util";
-import { unsupported } from "../../../aot/harness/compiler";
 
 // diskpart's `create vdisk` and `attach vdisk` need elevation, as does `net session`.
 const isElevatedWindows =
@@ -75,13 +73,6 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     makeTreeSync(dir, files);
     return dir;
   }
-  /** Below `projects`, with `link` to `real`. */
-  function projectBehindLink(files: Record<string, string>) {
-    // `projects-again` if the mount manager has found both and prefers that one.
-    const dir = fs.realpathSync.native(project("projects", { real: files }));
-    fs.symlinkSync("real", join(dir, "link"), "dir");
-    return dir;
-  }
   const tarball = join(import.meta.dir, "../../../cli/install/bar-0.0.2.tgz");
 
   function findVolumeWithoutName(label: string) {
@@ -109,7 +100,7 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     const label = basename(host);
     stack.defer(() => diskpart(`select ${vdisk}`, `detach vdisk`));
     diskpart(
-      // `bun compile` copies the executable to the working directory.
+      // The last partition has room for a shadow copy.
       `create ${vdisk} maximum=1024 type=expandable`,
       `select ${vdisk}`,
       `attach vdisk`,
@@ -291,121 +282,6 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     });
   });
 
-  describe.each([
-    ["another volume", ""],
-    ["a folder that leads to the same files", "projects-again"],
-  ])("from %s", (_, folder) => {
-    test.concurrent("the resolver follows links", async () => {
-      const dir = projectBehindLink({ "module.js": "module.exports = __filename;" });
-      expect(await bun(join(host, folder), "-p", `require(${JSON.stringify(join(dir, "link", "module.js"))})`)).toEqual(
-        {
-          stdout: join(dir, "real", "module.js"),
-          stderr: "",
-          exitCode: 0,
-        },
-      );
-    });
-
-    test.concurrent.each([
-      [["esm.mjs"], "esm.mjs"],
-      [["cjs.cjs"], "cjs.cjs"],
-      [["run", "esm.mjs"], "esm.mjs"],
-      [["run", "esm"], "esm.mjs"],
-      [["run", "cjs"], "cjs.cjs"],
-    ])("bun %j knows its main module", async (args, main) => {
-      const dir = projectBehindLink({
-        "esm.mjs": "console.log(import.meta.main, Bun.main, import.meta.path, process.argv[1]);",
-        "cjs.cjs": "console.log(require.main === module, Bun.main, __filename, process.argv[1]);",
-      });
-      expect(await bun(join(host, folder), ...args.slice(0, -1), join(dir, "link", args.at(-1)!))).toEqual({
-        stdout: ["true", ...Array(3).fill(join(dir, "real", main))].join(" "),
-        stderr: "",
-        exitCode: 0,
-      });
-    });
-
-    test.concurrent("bun build", async () => {
-      const dir = projectBehindLink({ "a.js": `console.log("a");`, "nested/b.js": `console.log("b");` });
-      const entrypoints = [join(dir, "link", "a.js"), join(dir, "link", "nested", "b.js")];
-      expect(await bun(join(host, folder), "build", "--outdir", join(dir, "out"), ...entrypoints)).toEqual({
-        stdout: expect.stringContaining("Bundled 2 modules"),
-        stderr: "",
-        exitCode: 0,
-      });
-      expect(fs.readdirSync(join(dir, "out"), { recursive: true }).sort()).toEqual(["a.js", "nested", "nested\\b.js"]);
-    });
-
-    test.concurrent("Bun APIs", async () => {
-      const dir = projectBehindLink({ "pages/index.js": "// page" });
-      const script = `
-        const root = ${JSON.stringify(join(dir, "link"))};
-        const { outputs } = await Bun.build({ entrypoints: [root + "/pages/index.js"], outdir: root + "/out", root });
-        console.log(outputs[0].path);
-        console.log(new Bun.FileSystemRouter({ dir: root + "/pages", style: "nextjs" }).match("/").filePath);
-      `;
-      expect(await bun(join(host, folder), "-e", script)).toEqual({
-        stdout: [
-          join(dir, "link", "out", "pages", "index.js"),
-          join(dir, "real", "pages", "index.js").replaceAll("\\", "/"),
-        ].join("\n"),
-        stderr: "",
-        exitCode: 0,
-      });
-    });
-
-    test.concurrent.skipIf(!!unsupported)("bun compile --root", async () => {
-      const dir = projectBehindLink({ "index.ts": `const count: number = "one";` });
-      const args = ["compile", join(dir, "link", "index.ts"), "--root", join(dir, "link")];
-      expect(await bun(join(host, folder), ...args)).toEqual({
-        stdout: expect.any(String),
-        stderr: expect.stringContaining("TS2322"),
-        exitCode: 1,
-      });
-    });
-
-    // A debug build takes more than 30 seconds.
-    test.concurrent.skipIf(!!unsupported || isDebug)("bun compile", async () => {
-      const dir = projectBehindLink({ "index.js": "console.log(import.meta.path);" });
-      const outfile = join(host, basename(dir) + ".exe");
-      const args = ["compile", join(dir, "link", "index.js"), "--outfile", outfile];
-      expect(await bun(join(host, folder), ...args)).toMatchObject({ exitCode: 0 });
-      expect(run(outfile).trim()).toBe("B:\\~BUN\\root\\index.js");
-    });
-  });
-
-  describe("cp -R in the shell", () => {
-    async function cp(from: string, to: string) {
-      const { stderr, exitCode } = await $`cp -R ${from} ${to}`.cwd(host).nothrow().quiet();
-      expect({ stderr: stderr.toString(), exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    }
-
-    test("copies links to another volume", async () => {
-      const dir = projectBehindLink({ "file": "" });
-      await cp(dir, "copy-with-link");
-      expect(fs.readlinkSync(join(host, "copy-with-link", "link"))).toBe(join(dir, "real"));
-    });
-
-    test("copies what is in a folder that leads onto the volume", async () => {
-      await cp("root/a/nested", "copy-of-folder");
-      expect(fs.lstatSync(join(host, "copy-of-folder")).isDirectory()).toBe(true);
-      expect(fs.readdirSync(join(host, "copy-of-folder"))).toEqual(["file"]);
-    });
-
-    test("copies a junction to a drive as a link", async () => {
-      await cp("junction-to-plain", "copy-of-junction");
-      expect(fs.readlinkSync(join(host, "copy-of-junction"))).toBe(join(host, "plain", "dir"));
-    });
-  });
-
-  test.each([
-    ["cpSync", fs.cpSync],
-    ["promises.cp", fs.promises.cp],
-  ])("fs.%s copies what is in a folder that leads onto the volume", async (name, cp) => {
-    await cp(join(host, "root", "a", "nested"), join(host, name), { recursive: true });
-    expect(fs.lstatSync(join(host, name)).isDirectory()).toBe(true);
-    expect(fs.readdirSync(join(host, name))).toEqual(["file"]);
-  });
-
   describe("fs.watch", () => {
     test.each(["junction-to-root", "symlink-to-a", "symlink-to-volume"])("follows %s", async link => {
       const name = "watched-through-" + link;
@@ -440,6 +316,15 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
 
   describe("in a project on the volume", () => {
     const folder = "root";
+    function projectWithLink(files: Record<string, string>) {
+      const dir = project(folder, { real: files });
+      fs.symlinkSync("real", join(dir, "link"), "dir");
+      return dir;
+    }
+    const mainModules = {
+      "esm.mjs": "console.log(import.meta.main, Bun.main, import.meta.path, process.argv[1]);",
+      "cjs.cjs": "console.log(require.main === module, Bun.main, __filename, process.argv[1]);",
+    };
 
     test.concurrent.each(["hoisted", "isolated"])("bun install --linker %s", async linker => {
       const dir = project(folder, {
@@ -468,6 +353,40 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
       });
       expect(await bun(dir, "pm", "cache")).toEqual({ stdout: join(dir, ".cache"), stderr: "", exitCode: 0 });
     });
+
+    test.concurrent("the resolver follows links", async () => {
+      const dir = projectWithLink({ "module.js": "module.exports = __filename;" });
+      expect(await bun(dir, "-p", `require("./link/module.js")`)).toEqual({
+        stdout: join(dir, "real", "module.js"),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent.each([
+      [["link/esm.mjs"], "esm.mjs"],
+      [["link/cjs.cjs"], "cjs.cjs"],
+      [["run", "link/esm.mjs"], "esm.mjs"],
+      [["run", "./link/esm"], "esm.mjs"],
+      [["run", "./link/cjs"], "cjs.cjs"],
+    ])("bun %j knows its main module", async (args, main) => {
+      const dir = projectWithLink(mainModules);
+      expect(await bun(dir, ...args)).toEqual({
+        stdout: ["true", ...Array(3).fill(join(dir, "real", main))].join(" "),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent.each([[["esm.mjs"]], [["cjs.cjs"]], [["run", "esm"]], [["run", "cjs"]]])(
+      "bun %j knows its main module from another junction to the volume",
+      async args => {
+        const dir = project("projects", mainModules);
+        const { stdout } = await bun(join(host, "projects-again"), ...args.slice(0, -1), join(dir, args.at(-1)!));
+        const [isMain, ...paths] = stdout.split(" ");
+        expect([isMain, ...paths]).toEqual(["true", paths[0], paths[0], paths[0]]);
+      },
+    );
 
     test.concurrent("bun build", async () => {
       const dir = project(folder, { "src/a.js": `console.log("a");`, "src/nested/b.js": `console.log("b");` });

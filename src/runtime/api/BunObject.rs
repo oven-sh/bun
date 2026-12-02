@@ -586,13 +586,10 @@ pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
             #[cfg(windows)]
             {
                 let mut wpath = bun_paths::w_path_buffer_pool::get();
-                let Ok(len) = sys::windows::final_path_name(fd.native(), main, &mut wpath[..])
-                else {
+                let Ok(fdpath) = bun_sys::get_fd_path_w(fd, &mut wpath) else {
                     break 'use_resolved_path;
                 };
-                let mut fdpath = bun_paths::OSPath::from(&wpath[..len]);
-                fdpath.strip_nt_prefix();
-                vm.main_resolved_path.set(BunString::clone_utf16(&fdpath));
+                vm.main_resolved_path.set(BunString::clone_utf16(fdpath));
             }
             #[cfg(not(windows))]
             {

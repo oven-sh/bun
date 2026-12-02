@@ -1010,8 +1010,8 @@ pub fn realpath<'a>(path: &ZStr, buf: &'a mut PathBuffer) -> Maybe<&'a [u8]> {
     let result = resolve_nt_path(path).and_then(|nt_path| {
         let file = open_synchronous(nt_path.root_and_name(), 0, 0)?;
         let mut wide_buf = w_path_buffer_pool::get();
-        let len =
-            super::final_path_name(file.as_raw_handle(), nt_path.full_name(), &mut wide_buf[..])?;
+        let opened_by = Some(nt_path.full_name());
+        let len = super::final_dos_name(file.as_raw_handle(), opened_by, &mut wide_buf[..])?;
         let final_path = path_syntax::strip_verbatim_prefix(&mut wide_buf[..len])
             .ok_or(Win32Error::INVALID_HANDLE)?;
         let decoded_len = wtf16::decode(final_path.iter().copied(), &mut buf[..]);

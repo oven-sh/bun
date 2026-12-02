@@ -1,10 +1,14 @@
+use core::mem::take;
+
 use bun_ast::Kind;
+use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
+use bun_core::strings;
 use bun_options_types::aot_options::ExplainSet;
 use bun_sema::messages::Category;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::{self as driver, log_message};
 
-use super::message::{NoteLabel, ReportMessage};
+use super::message::{NoteLabel, ReportMessage, is_json_report};
 use super::source_texts::{ModuleLocator, SourceTexts};
 use crate::diagnostics::new_driver_diagnostic;
 use crate::engine::Position;
@@ -59,12 +63,30 @@ impl ReportEntry {
     }
 }
 
+/// JSON has the `\u202e` of the escaper, but not its `\x7f`.
+fn printable_json(text: &[u8]) -> Vec<u8> {
+    if strings::is_all_ascii(text) {
+        return text.to_vec();
+    }
+    let parts = strings::split(text, b"\x7f").map(|it| escape_control_chars(it).to_string());
+    parts.collect::<Vec<_>>().join("\x7f").into()
+}
+
+/// The name of a property or a function can be any string.
+fn printable(text: &[u8], entry: &ReportEntry) -> Vec<u8> {
+    match entry.level {
+        _ if is_json_report(entry.kind) => printable_json(text),
+        EntryLevel::Plain => escape_control_chars_multiline(text).to_string().into(),
+        EntryLevel::Note | EntryLevel::Warning => escape_control_chars(text).to_string().into(),
+    }
+}
+
 pub fn to_messages(texts: &SourceTexts, entries: &[ReportEntry]) -> Vec<ReportMessage> {
-    let mut parts: Vec<(&[u8], Option<Position>)> = Vec::new();
+    let mut parts: Vec<(Vec<u8>, Option<Position>)> = Vec::new();
     for entry in entries {
-        parts.push((&entry.text[..], entry.position));
+        parts.push((printable(&entry.text, entry), entry.position));
         let notes = entry.notes.iter();
-        parts.extend(notes.map(|note| (&note.text[..], note.position)));
+        parts.extend(notes.map(|note| (printable(&note.text, entry), note.position)));
     }
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.shared_sort_unstable_by_key(|&index| parts[index].1);
@@ -72,8 +94,8 @@ pub fn to_messages(texts: &SourceTexts, entries: &[ReportEntry]) -> Vec<ReportMe
     let mut locator = ModuleLocator::new(texts);
     let mut located: Vec<Option<driver::Diagnostic>> = parts.iter().map(|_| None).collect();
     for index in order {
-        let (text, position) = parts[index];
-        let reported = new_driver_diagnostic(0, Category::Warning, text.to_vec(), &[]);
+        let (text, position) = take(&mut parts[index]);
+        let reported = new_driver_diagnostic(0, Category::Warning, text, &[]);
         located[index] = Some(match position {
             Some(position) => locator.locate(position, reported),
             None => reported,
@@ -106,9 +128,7 @@ mod tests {
     use bun_ast::Data;
     use bun_sema_standalone as _;
 
-    use super::super::message::{
-        has_line_label, is_json_report, is_message_report, write_lines, write_messages,
-    };
+    use super::super::message::{has_line_label, is_message_report, write_lines, write_messages};
     use super::super::source_texts::ModuleSource;
     use super::*;
     use crate::ir::ids::{Id, ModuleId};
@@ -284,6 +304,33 @@ mod tests {
         let mut entry = ReportEntry::at(ExplainSet::TEXT, b"cause".to_vec(), None);
         entry.add_note(NoteLabel::Fix, b"change".to_vec(), None);
         assert_eq!(printed(&[entry]), "note: cause\n fix: change\n");
+    }
+
+    #[test]
+    fn text_controls_no_terminal() {
+        let text = || Vec::from("a\n\x1b\u{9b}\u{202e}");
+        let mut entry = ReportEntry::at(ExplainSet::TEXT, text(), None);
+        entry.add_note(NoteLabel::Slow, text(), None);
+        let lines = [
+            r"note: a\n\x1b\u009b\u202e",
+            r"slow: a\n\x1b\u009b\u202e",
+            "",
+            "",
+            "a",
+            r"\x1b\u009b\u202e",
+            "",
+        ];
+        let closing = ReportEntry::line(ExplainSet::TEXT, text());
+        assert_eq!(printed(&[entry, closing]), lines.join("\n"));
+    }
+
+    #[test]
+    fn json_has_only_escapes_of_json() {
+        let text = "{\"function\":\"ö\\n\x7f\u{9b}\u{202e}\"}";
+        assert_eq!(
+            lines(&[(ExplainSet::JSON, text)], true),
+            "{\"function\":\"ö\\n\x7f\\u009b\\u202e\"}\n"
+        );
     }
 
     #[test]

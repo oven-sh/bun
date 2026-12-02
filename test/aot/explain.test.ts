@@ -1381,6 +1381,24 @@ const linkedFromCache: Files = {
   "main.ts": inCache.map((_, index) => `import "linked${index}";\n`).join(""),
 };
 
+const withControlCharacters: Files = {
+  "node_modules/a\u202e\u200bb/package.json": JSON.stringify({ type: "module", main: "index.ts" }),
+  "node_modules/a\u202e\u200bb/index.ts": workspace["packages/prices/index.ts"]!,
+  "c\u202ed.ts": `const rows = JSON.parse(String(process.argv));
+let total = 0;
+for (let round = 0; round < 100; round++) {
+  for (const row of rows) total += Number(row.price);
+  for (const row of rows) total += Number(row.size);
+}
+const counts: Record<string, number> = {};
+for (const word of [...process.argv].map(String)) counts[word] = total;
+const settings = JSON.parse(String(process.argv));
+setInterval({ "\\x1b[2J\\n"() { total += settings.a * settings.a; } }["\\x1b[2J\\n"], 1000);
+console.log(new RegExp(process.argv[2]!));
+`,
+  "main.ts": `import "a\u202e\u200bb";\nimport "./c\u202ed";\n`,
+};
+
 const buildScript = `const result = await Bun.build({
   entrypoints: ["./main.ts"],
   compile: { aot: true, outfile: "./from-build", aotExplain: ["text", "json"] },
@@ -1873,6 +1891,21 @@ for (const { message } of result.logs) console.log(message);
       expect(causes.map(cause => cause.fix.split(" can change this")[0])).toEqual(["Only the author of '@G@1a2b3c'"]);
     }),
   );
+
+  test("names and paths don't control the terminal", () =>
+    slot(async () => {
+      const { stdout, lines, causes } = await check(withControlCharacters, ...textAndJSON);
+      const withName = /^also: .*|^slow: .* call of .*|^ fix: Only the author of '.*?'|Start with .*/;
+      expect(lines.flatMap(line => line.match(withName)?.[0] ?? [])).toEqual([
+        String.raw`also: Slows down c\u202ed.ts:4:14`,
+        String.raw`slow: This read does a slow lookup on every call of \x1b[2J\n()`,
+        " fix: Only the author of 'a\ufffd\ufffdb'",
+        String.raw`Start with c\u202ed.ts:1:19, then run this again.`,
+      ]);
+      expect(stdout).toContain(String.raw`c\u202ed.ts(11,17): warning`);
+      expect([...lines, ...linesOf(stdout)].filter(line => /[\x1b\u202e]/.test(line))).toEqual([]);
+      expect(causes[0]!.uses).toContain("c\u202ed.ts:5:43");
+    }));
 
   test(
     "an access in a dependency counts for the dependencies",

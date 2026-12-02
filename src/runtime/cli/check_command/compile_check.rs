@@ -222,6 +222,7 @@ fn write_plain_message(
     indent: &[u8],
 ) {
     use bun_ast::Kind;
+    use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
     use std::io::Write;
     let label: &[u8] = match kind {
         Kind::Err => b"error ",
@@ -232,13 +233,10 @@ fn write_plain_message(
     out.extend_from_slice(indent);
     if let Some(location) = data.location.as_ref().filter(|it| it.line > 0) {
         let file: &[u8] = &location.file;
-        match bun_paths::is_absolute(file) {
-            true => out.extend_from_slice(&bun_paths::Path::relative(cwd, file)),
-            false => out.extend_from_slice(file),
-        }
-        let _ = write!(out, "({},{}): ", location.line, location.column);
+        let relative = bun_paths::is_absolute(file).then(|| bun_paths::Path::relative(cwd, file));
+        let file = escape_control_chars(relative.as_ref().map_or(file, |it| it.as_bytes()));
+        let _ = write!(out, "{file}({},{}): ", location.line, location.column);
     }
     out.extend_from_slice(label);
-    out.extend_from_slice(&data.text);
-    out.push(b'\n');
+    let _ = writeln!(out, "{}", escape_control_chars_multiline(&data.text));
 }

@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::blocks::sort_by_id;
 use super::entry::EntryLevel;
-use super::format::{write_count, write_counted, write_parts};
+use super::format::{write_count, write_counted, write_parts, write_printable};
 use super::json::JsonWriter;
 use super::levels::{ProgramTotals, compute_totals};
 use super::message::NoteLabel;
@@ -18,7 +18,9 @@ use super::outline::{
     ComputedUse, HandoverKind, Load, LoopHead, Member, Outline, Pace, Reading, Runner, Scope,
     Share, SourceKind, Subject,
 };
-use super::positions::{PathStyle, Positions, write_position_members, write_shown_position};
+use super::positions::{
+    PathStyle, Positions, text_of_position, write_position_members, write_shown_position,
+};
 use super::source_texts::ModuleOrigin;
 use super::summary::{write_access_counts, write_level_counts, write_speed_lines};
 use super::wording::{
@@ -2060,11 +2062,7 @@ fn json_entry(
     let why = cause.origin.map_or("", |origin| origin_code(origin.reason));
     json.string("why", why.as_bytes());
     for (key, places) in [("uses", &cause.uses), ("similar", &cause.similar_places)] {
-        let show = |&position| {
-            let mut shown = Vec::new();
-            write_shown_position(&mut shown, positions.resolve(position).as_ref());
-            shown
-        };
+        let show = |&position| text_of_position(positions.resolve(position).as_ref());
         let shown: Vec<Vec<u8>> = places.iter().take(MAX_LISTED_USES).map(show).collect();
         json.strings(key, shown.iter().map(|shown| &shown[..]));
     }
@@ -2160,7 +2158,9 @@ fn write_packages(out: &mut Vec<u8>, counts: &BTreeMap<&[u8], u64>) {
     packages.shared_sort_by_key(|&(_, count)| Reverse(count));
     let mut separator: &[u8] = b" (";
     for &(package, count) in packages.iter().take(MAX_NAMED_PACKAGES) {
-        write_parts(out, &[separator, package, b" "]);
+        out.extend_from_slice(separator);
+        write_printable(out, package);
+        out.push(b' ');
         write_count(out, count);
         separator = b", ";
     }

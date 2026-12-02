@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use bstr::{ByteSlice, ByteVec};
+use bun_core::identifier::is_identifier_part;
 use bun_core::strings;
 use bun_sema::resolve::{CodeHost, ancestors, basename, contains_path, inside, parent_directory};
 use bun_sema::session::Session;
@@ -95,9 +96,16 @@ fn find_package<'p>(
     found
 }
 
+fn is_allowed_in_name(character: char) -> bool {
+    match character {
+        '-' | '.' | '~' => true,
+        '\u{200c}' | '\u{200d}' => false,
+        _ => is_identifier_part(character as i32),
+    }
+}
+
 fn is_package_name(text: &[u8]) -> bool {
-    let is_allowed = |it: char| it.is_alphanumeric() || matches!(it, '-' | '.' | '_' | '~');
-    let is_part = |part: &[u8]| !part.is_empty() && part.chars().all(is_allowed);
+    let is_part = |part: &[u8]| !part.is_empty() && part.chars().all(is_allowed_in_name);
     text.len() <= MAX_NAME_LENGTH
         && match text {
             [b'@', scoped @ ..] => strings::split_once_char(scoped, b'/')
@@ -106,12 +114,14 @@ fn is_package_name(text: &[u8]) -> bool {
         }
 }
 
-fn without_control_characters(text: &[u8]) -> Name {
-    let mut printable = Vec::with_capacity(text.len());
-    for character in text.chars() {
-        printable.push_char(match character.is_control() {
-            true => char::REPLACEMENT_CHARACTER,
-            false => character,
+fn printable(name_in_path: &[u8]) -> Name {
+    let mut printable = Vec::with_capacity(name_in_path.len());
+    for character in name_in_path.chars() {
+        let is_quote = matches!(character, '\'' | '"' | '`');
+        let is_punctuation = character.is_ascii_punctuation() && !is_quote;
+        printable.push_char(match is_punctuation || is_allowed_in_name(character) {
+            true => character,
+            false => char::REPLACEMENT_CHARACTER,
         });
     }
     printable.into()
@@ -172,7 +182,7 @@ impl<'h> InstalledPackages<'h> {
             Place::CachedByName => None,
             Place::CachedBySource => self.name_in_manifest(package.folder),
         };
-        Some(in_manifest.unwrap_or_else(|| without_control_characters(in_path)))
+        Some(in_manifest.unwrap_or_else(|| printable(in_path)))
     }
 
     pub(crate) fn name_of_linked_package_with(&self, path: &[u8]) -> Option<Name> {
@@ -343,8 +353,23 @@ mod tests {
     }
 
     #[test]
-    fn name_of_a_folder_controls_no_terminal() {
-        let printable = without_control_characters("\x1b[2J\u{9b}größe".as_bytes());
-        assert_eq!(BStr::new(&printable), "\u{fffd}[2J\u{fffd}größe");
+    fn name_of_a_folder_is_one_visible_word() {
+        let names = [
+            "@scope/größe",
+            "gro\u{308}ße",
+            "@G@1a+2b_patch_hash=3c",
+            ".prisma",
+            "$app",
+            "a!b",
+        ];
+        for name in names {
+            assert_eq!(BStr::new(&printable(name.as_bytes())), name);
+        }
+        let invisible = "\u{ad}\u{200b}\u{200d}\u{200f}\u{2028}\u{202e}\u{2066}\u{feff}";
+        for character in " '\"`\x1b\n\x7f\u{9b}".chars().chain(invisible.chars()) {
+            let name = format!("a{character}b");
+            assert_eq!(BStr::new(&printable(name.as_bytes())), "a\u{fffd}b");
+        }
+        assert_eq!(BStr::new(&printable(b"a\xffb")), "a\u{fffd}b");
     }
 }

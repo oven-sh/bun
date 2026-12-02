@@ -1,5 +1,5 @@
 use bun_ast::Kind;
-use bun_core::fmt::QuotedFormatter;
+use bun_core::fmt::{QuotedFormatter, escape_control_chars};
 use bun_sema::atom::Interner;
 use bun_sema::check::aot::{Effect, FileOrigin};
 use bun_sema::fold::{FoldError, FoldErrorKind};
@@ -53,7 +53,9 @@ impl Diagnostics {
                 let path = &reported.diagnostic.path[..];
                 let package = (packages.name_of_package_with(path))
                     .or_else(|| packages.name_of_linked_package_with(path));
-                (package.unwrap_or_else(|| to_native(path).into()), path)
+                let shown_path = || escape_control_chars(to_native(path)).to_string();
+                let package = package.unwrap_or_else(|| shown_path().into_bytes().into());
+                (package, path)
             })
             .collect();
         places.sort_unstable();

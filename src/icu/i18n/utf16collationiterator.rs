@@ -10,10 +10,11 @@ use crate::i18n::collationdata::CollationData;
 use crate::i18n::collationfcd::{self, CacheLookup, SegmentCache};
 use crate::i18n::collationiterator::{BufferId, INPUT_BUFFER, Text};
 use crate::i18n::collationtrie::Mapping;
+use std::hint::cold_path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckDirection {
-    /// `segment_start..pos` has passed the check. `limit` is the end of the input.
+    /// `segment_start..pos` has passed the check. `start` is `segment_start`, `limit` is the end of the input.
     Forward,
     /// `pos..segment_limit` has passed the check. `start` is 0.
     Backward,
@@ -76,6 +77,7 @@ impl<'a> FcdUtf16Text<'a> {
     }
 
     /// Called when checking backward or at the end of a segment.
+    #[inline(always)]
     fn switch_to_forward(&mut self) {
         if self.check == CheckDirection::Backward {
             (self.segment_start, self.start) = (self.pos, self.pos);
@@ -254,10 +256,14 @@ impl<'a> FcdUtf16Text<'a> {
                     self.pos += 1;
                     return Ok(Some(c));
                 }
+                cold_path();
                 self.next_segment()?;
-            } else if self.check == CheckDirection::Backward || self.pos == self.limit {
-                self.switch_to_forward();
-                continue;
+            } else {
+                cold_path();
+                if self.check == CheckDirection::Backward || self.pos == self.limit {
+                    self.switch_to_forward();
+                    continue;
+                }
             }
             self.pos += 1;
             return Ok(Some(self.unit(self.pos - 1)));
@@ -305,7 +311,7 @@ impl Text for FcdUtf16Text<'_> {
     }
 
     fn is_before_lccc_zero(&self) -> bool {
-        // Moving back would change `Forward` to `InSegment`, which reads the same units up to its limit.
+        // Moving back may change `Forward` to `InSegment`, which reads the same units up to its limit.
         let is_checked = |unit| match self.check {
             CheckDirection::Forward => !self.may_fail_fcd_after(unit),
             CheckDirection::InSegment => !self.in_normalized && self.pos != self.limit,
@@ -342,6 +348,24 @@ impl Text for FcdUtf16Text<'_> {
             }
         }
         Ok(Some(c))
+    }
+
+    #[inline(always)]
+    fn skip_checked_unit_backward(&mut self) -> bool {
+        if self.check == CheckDirection::Backward || self.pos == self.start {
+            return false;
+        }
+        let (limit, c) = (self.pos, self.unit(self.pos - 1));
+        if utf16::is_surrogate(c.into()) {
+            return false;
+        }
+        self.pos -= 1;
+        // What `next_unit` returns without a check does not need a segment.
+        if self.check == CheckDirection::Forward && self.may_fail_fcd_after(c) {
+            (self.segment_limit, self.limit, self.check) =
+                (limit, limit, CheckDirection::InSegment);
+        }
+        true
     }
 
     fn position(&self) -> (BufferId, usize) {

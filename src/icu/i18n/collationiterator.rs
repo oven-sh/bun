@@ -43,9 +43,17 @@ pub(crate) trait Text {
     /// Moves backward over at most `n` code points that have been read before.
     fn backward(&mut self, n: usize) {
         let mut left = n;
-        while left > 0 && or_set_oom(self.previous()).is_some() {
+        while left > 0
+            && (self.skip_checked_unit_backward() || or_set_oom(self.previous()).is_some())
+        {
             left -= 1;
         }
+    }
+
+    /// Perf: moves to where `previous` would if that is cheap, or else returns false.
+    #[inline(always)]
+    fn skip_checked_unit_backward(&mut self) -> bool {
+        false
     }
 
     /// Consumes a trail surrogate after `next_ce32` has returned a lead surrogate.
@@ -504,6 +512,7 @@ impl<T: Text> CollationIterator<T> {
     #[inline(always)]
     pub(crate) fn next_ce(&mut self, data: &CollationData) -> Result<u64, UErrorCode> {
         if self.ces_index < self.ces.len() {
+            std::hint::cold_path();
             return Ok(self.next_fetched());
         }
         let ce = match self.text.next_ce32(data)? {

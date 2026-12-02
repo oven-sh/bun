@@ -36,7 +36,7 @@ const sentences = {
   my: "လူတိုင်းသည် တူညီလွတ်လပ်သော ဂုဏ်သိက္ခာဖြင့် လည်းကောင်း",
 };
 const withoutSpaces = ["ja", "zh", "th", "lo", "km", "my"];
-const sorted = ["de", "sv", "pl", "cs", "tr", "uk", "he", "zh-TW", ...Object.keys(sentences)];
+const sorted = ["de", "sv", "pl", "cs", "tr", "uk", "he", "dz", "zh-TW", ...Object.keys(sentences)];
 
 /** All executables get the same, whatever their version of ICU. */
 function makeInputs() {
@@ -201,6 +201,20 @@ for (const [locale, text] of collations) {
   reuse("Collator", locale, {}, `sort ${text} in`, (it, i) => at(parts, i).toSorted(it.compare));
   const [lower, upper] = ["q", "Q"].map(first => [first, ...parts[0]].join(" "));
   reuse("Collator", locale, {}, `compare long ${text} in`, it => it.compare(lower, upper));
+}
+// The same letters in two spellings, which are read to the end.
+const ligatures = words.en.map(word => word.replace(/[aeiou]/g, vowel => "æﬃǆ½㎒"["aeiou".indexOf(vowel)]));
+for (const [locale, name, all, respell] of [
+  ["en", "marks in order", words.vi, word => word.normalize("NFD")],
+  ["vi", "marks in order", words.vi, word => word.normalize("NFD")],
+  ["cs", "marks after contractions", words.cs, word => word.replace(/[rsz]|c(?!h)/g, "$&\u0323\u0301")],
+  ["he", "marks out of order", words.he, word => word.replace(/[א-ת]/g, "$&\u05bc\u05b8")],
+  ["en", "ligatures", ligatures, word => word.normalize("NFKD")],
+]) {
+  const respelled = all.map(respell);
+  reuse("Collator", locale, {}, `compare ${name} in`, (it, i) => it.compare(at(all, i), at(respelled, i)));
+  const [left, right] = [all, respelled].map(list => list.slice(0, 200).join(" "));
+  reuse("Collator", locale, {}, `compare long ${name} in`, it => it.compare(left, right));
 }
 for (const options of [{ numeric: true }, { sensitivity: "base" }, { ignorePunctuation: true }, { usage: "search" }]) {
   for (const locale of ["fr", "ru", "ja"]) {

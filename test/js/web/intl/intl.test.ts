@@ -133,6 +133,20 @@ describe("Intl.Collator", () => {
     expect([c.compare("a", "A"), c.compare("a", "á"), c.compare("a", "b"), c.compare("b", "a")]).toEqual([0, 0, -1, 1]);
   });
 
+  // The start of a contraction and a digit read on, a prefix reads back. The first units differ, so nothing is skipped.
+  test.each([
+    ["en", "aเ\u0331\u{1d165}"],
+    ["cs", "ac\u0331\u{1d165}"],
+    ["km", "កក\u0331\u{1d165}"],
+    ["my", "ကင\u0331\u{1d165}"],
+    ["en-u-kn", "11\u0331\u{1d165}"],
+    ["ja", "かかが\u0334ー"],
+    ["sk", "c\u0301\u0323a"],
+    ["hu", "cc\u0301\u0323a"],
+  ])("steps back in text that it had to normalize: %s", (locale, text) => {
+    expect(new Intl.Collator(locale).compare("\u00e9" + text, "e\u0301" + text.normalize("NFD"))).toBe(0);
+  });
+
   // The default locale must not be ICU's en_US_POSIX fallback (what an invalid
   // platform language tag degrades to; bionic's default "C.UTF-8" used to
   // produce exactly that): its case-first collation gives "a".localeCompare("B") === 1.

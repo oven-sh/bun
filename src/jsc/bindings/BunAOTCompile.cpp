@@ -26,6 +26,8 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <wtf/DataLog.h>
+#include <wtf/LockedPrintStream.h>
 #include <wtf/MainThread.h>
 #include <wtf/OptionSet.h>
 #include <wtf/Threading.h>
@@ -131,9 +133,35 @@ static void ensureHostBindings()
     });
 }
 
+#if defined(__GLIBC__)
+// Since 2.37, vfprintf() writes to an unbuffered stream 128 bytes at a time, and Bun's own lines come in between.
+class OneWritePrintStream final : public PrintStream {
+    void vprintf(const char* format, va_list arguments) final WTF_ATTRIBUTE_PRINTF(2, 0)
+    {
+        std::array<char, PIPE_BUF> text;
+        va_list copy;
+        va_copy(copy, arguments);
+        int length = vsnprintf(text.data(), text.size(), format, copy);
+        va_end(copy);
+        if (static_cast<unsigned>(length) < text.size())
+            fwrite(text.data(), 1, length, stderr);
+        else
+            vfprintf(stderr, format, arguments);
+    }
+};
+#endif
+
 extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::ExternalFunctionBodies* externalBodies, void (*releaseProgram)(void* owner), void (*releaseBytesOfProgram)(void* owner), void* programOwner, const Wire::CompileOptions* options, const JSC::AOT::HostThreadPool* threadPool, size_t (*functionSourceSize)(void* owner, uint32_t module), void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination), const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module), void (*releaseFunctionSources)(void* owner), BunAOTBytes orderFile)
 {
     ensureHostBindings();
+
+#if defined(__GLIBC__)
+    static std::once_flag onceFlag;
+    std::call_once(onceFlag, [] {
+        WTF::dataFile();
+        WTF::setDataFile(makeUnique<LockedPrintStream>(makeUnique<OneWritePrintStream>()));
+    });
+#endif
 
 #if OS(WINDOWS)
     _setmode(2, _O_BINARY);

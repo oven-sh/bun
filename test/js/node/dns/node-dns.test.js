@@ -1,6 +1,7 @@
 import { dnsGetaddrinfoError } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, isASAN, isLinux, isWindows, runWithError, tempDir } from "harness";
+import { internalBinding } from "internal/test/binding";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as dgram from "node:dgram";
 import * as dns from "node:dns";
@@ -148,7 +149,7 @@ async function withCompressedAnswerServer(type, rdata, fn) {
   }
 }
 
-test.skipIf(isWindows)("dns.resolveSrv accepts compressed target in RDATA", async () => {
+test("dns.resolveSrv accepts compressed target in RDATA", async () => {
   // priority=10, weight=50, port=80, target = "srv" + pointer to QNAME.
   // After decompression the target is srv.<query-name>.
   const rdata = ptr => Buffer.concat([Buffer.from([0x00, 0x0a, 0x00, 0x32, 0x00, 0x50, 0x03, 0x73, 0x72, 0x76]), ptr]);
@@ -160,7 +161,7 @@ test.skipIf(isWindows)("dns.resolveSrv accepts compressed target in RDATA", asyn
   expect(records).toEqual([{ name: "srv._test._tcp.example.test", priority: 10, weight: 50, port: 80, type: "SRV" }]);
 });
 
-test.skipIf(isWindows)("dns.resolveNaptr accepts compressed replacement in RDATA", async () => {
+test("dns.resolveNaptr accepts compressed replacement in RDATA", async () => {
   // order=100, preference=10, flags="s", service="SIP+D2T", regexp="",
   // replacement = "sip" + pointer to QNAME.
   const rdata = ptr =>
@@ -271,7 +272,7 @@ test("dns.resolveCaa (caa.socketify.dev)", () => {
   return promise;
 });
 
-test.skipIf(isWindows)("dns.Resolver#resolveCaa keeps a numeric CAA tag reachable by index", async () => {
+test("dns.Resolver#resolveCaa keeps a numeric CAA tag reachable by index", async () => {
   const socket = dgram.createSocket("udp4");
   try {
     socket.on("message", (query, rinfo) => {
@@ -516,8 +517,7 @@ test.skipIf(!isLinux)("dns.lookup uses getaddrinfo, not the c-ares resolver", as
   expect(exitCode).toBe(0);
 });
 
-// On Windows, the resolver closes the UDP socket from inside its uv_poll_t's poll callback. A nested uv_run
-// must not run the close callback that frees the handle while libuv is still dispatching to it.
+// The resolver closes the UDP socket from inside the callback that reports it readable.
 test("dns.Resolver: a query's promise reaction can re-enter the event loop", async () => {
   const rounds = 20;
   const fixture = `
@@ -1944,6 +1944,21 @@ describe("resolve record types", () => {
     expect(await bunRun(["-e", script], { BUN_GC_TIMER_DISABLE: "1" })).toSpawn("returned");
   });
 
+  test.concurrent.each(["dns.promises", "Bun.dns"])(
+    "%s.lookup() continues the host under a callback that disposed its graph and turns the event loop",
+    async api => {
+      const script = `
+        const [graph, inHost] = [new Bun.ModuleGraph(), async_hooks.AsyncLocalStorage.snapshot()];
+        const server = Bun.serve({ port: 0, fetch: () => new Response("called") });
+        const call = async () => console.log(await (await server.fetch(server.url.href)).text());
+        const getaddrinfo = { backend: "libc", hints: dns.V4MAPPED };
+        const lookup = () => ${api}.lookup("localhost", getaddrinfo).then(call).finally(() => server.stop());
+        graph.run(() => dns.lookup("localhost", () => (graph.dispose(), inHost(() => (${turnEventLoopUntil})(lookup())))));
+      `;
+      expect(await bunRun(["-e", script])).toSpawn("called");
+    },
+  );
+
   test.concurrent("the callback of lookupService() has its async context in a ShadowRealm", async () => {
     const inRealm = `log => {
       const storage = new (process.getBuiltinModule("async_hooks").AsyncLocalStorage)();
@@ -2768,6 +2783,15 @@ test("errno is libuv's for the system's resolver, and undefined for a query", as
   ]);
 });
 
+test("the status of the system's resolver becomes libuv's", async () => {
+  const { getaddrinfo, GetAddrInfoReqWrap } = internalBinding("cares_wrap");
+  const AI_NUMERICHOST = 4;
+  const req = new GetAddrInfoReqWrap();
+  const status = new Promise(resolve => (req.oncomplete = resolve));
+  expect(getaddrinfo(req, "a.test", 0, AI_NUMERICHOST, 0)).toBe(0);
+  expect(util.getSystemErrorName(await status)).toBe("EAI_NONAME");
+});
+
 // https://github.com/oven-sh/bun/issues/39553
 test.each(["a", "naptr", "", "toString", "__proto__"])("%j is no rrtype", rrtype => {
   const resolvers = [dns, new dns.Resolver(), dns_promises, new dns_promises.Resolver()];
@@ -3330,4 +3354,25 @@ describe.concurrent.skipIf(!isLinux || !cc)("the threads of the system's resolve
     );
     expect(result).toEqual({ stdout: "127.0.0.1 127.0.0.1\n", stderr: "refused\nrefused\n", exitCode: 0 });
   });
+});
+
+describe.skipIf(!isWindows)("lookup() on Windows", () => {
+  test("resolves concurrent lookups alongside file reads", async () => {
+    const families = Array.from({ length: 60 }, (_, i) => [0, 4, 6][i % 3]);
+    const [results] = await Promise.all([
+      Promise.all(
+        families.map((family, i) => dns_promises.lookup(i % 2 ? "localhost" : "LOCALHOST", { family, all: true })),
+      ),
+      Promise.all(families.map(() => Bun.file(import.meta.path).bytes())),
+    ]);
+    const loopbackByFamily = { 0: ["127.0.0.1", "::1"], 4: ["127.0.0.1"], 6: ["::1"] };
+    expect(results.map(addresses => addresses.map(({ address }) => address).sort())).toEqual(
+      families.map(family => loopbackByFamily[family]),
+    );
+  });
+});
+
+test.skipIf(!isWindows)("dns.promises.lookup maps a fullwidth hostname to ASCII", async () => {
+  const fullwidth = "localhost".replace(/./g, letter => String.fromCharCode(letter.charCodeAt(0) + 0xfee0));
+  expect(await dns.promises.lookup(fullwidth)).toEqual(await dns.promises.lookup("localhost"));
 });

@@ -297,7 +297,7 @@ fn system_error(this: Error, syscall: &'static [u8], hostname: Option<&[u8]>) ->
     let name = BStr::new(syscall);
     SystemError {
         errno: match this {
-            Error::ENOTFOUND => bun_dns::UV_EAI_NONAME,
+            Error::ENOTFOUND => bun_errno::uv::UV_EAI_NONAME,
             _ => this as i32,
         },
         code: bstr::String::static_(code),

@@ -2,18 +2,21 @@
 
 use core::ffi::c_int;
 use core::net::SocketAddr;
+#[cfg(not(windows))]
 use core::ptr::{self, NonNull};
 
+use bun_core::String as BunString;
+#[cfg(not(windows))]
+use bun_core::ZStr;
 use bun_core::ip_address::IpText;
-use bun_core::{String as BunString, ZStr};
 use bun_dns_client::Error;
+use bun_errno::uv;
 // `bun_wyhash` exports `Wyhash11` (iterative init/update/final_ surface).
 // Hash is in-memory dedupe only — algorithm identity is not load-bearing.
 use bun_wyhash::Wyhash11 as Wyhash;
 
 // `libc` does not expose winsock types/constants on Windows; route every
-// `libc::AF_*` / `addrinfo` reference through this shim so
-// the body of this crate stays cfg-free.
+// `libc::AF_*` / `addrinfo` reference through this shim.
 #[cfg(not(windows))]
 mod sock {
     pub use libc::addrinfo;
@@ -29,19 +32,22 @@ mod sock {
     pub use bun_windows_sys::ws2_32::addrinfo;
     pub(crate) use bun_windows_sys::ws2_32::{
         AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY, SO_RANDOMIZE_PORT,
-        SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY, freeaddrinfo, getaddrinfo,
-        getnameinfo,
+        SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY, getnameinfo,
     };
 }
 
 pub mod os;
 
 pub use bun_dns_client::Family;
+#[cfg(windows)]
+pub use bun_sys::windows::AddrInfoList;
 pub use sock::addrinfo;
 
 /// What `getaddrinfo` returns.
+#[cfg(not(windows))]
 pub struct AddrInfoList(NonNull<addrinfo>);
 
+#[cfg(not(windows))]
 impl AddrInfoList {
     /// `Err` is the `EAI_*` status, or 0 for an empty list.
     pub fn lookup(
@@ -70,12 +76,9 @@ impl AddrInfoList {
         // SAFETY: live until `drop`.
         Addresses(Some(unsafe { self.0.as_ref() }))
     }
-
-    pub fn to_list(&self) -> ResultList {
-        self.addresses().into_list()
-    }
 }
 
+#[cfg(not(windows))]
 impl Drop for AddrInfoList {
     fn drop(&mut self) {
         // SAFETY: from `getaddrinfo`.
@@ -84,21 +87,11 @@ impl Drop for AddrInfoList {
 }
 
 /// Iterator over the bytes of each non-null `ai_addr` of a `getaddrinfo` result.
+#[cfg(not(windows))]
 #[derive(Clone)]
 pub struct Addresses<'a>(Option<&'a addrinfo>);
 
-impl Addresses<'_> {
-    fn into_list(self) -> ResultList {
-        let mut list = ResultList::with_capacity(self.clone().count());
-        list.extend(self.map(|address| GetAddrInfoResult {
-            address: Address::from_bytes(address),
-            // no TTL in POSIX getaddrinfo()
-            ttl: 0,
-        }));
-        list
-    }
-}
-
+#[cfg(not(windows))]
 impl<'a> Iterator for Addresses<'a> {
     type Item = &'a [u8];
 
@@ -132,8 +125,8 @@ mod eai {
 }
 #[cfg(windows)]
 mod eai {
-    pub(crate) use bun_sys::windows::libuv::{
-        UV_EAI_AGAIN as AGAIN, UV_EAI_FAIL as FAIL, UV_EAI_NONAME as NONAME,
+    pub(crate) use bun_windows_sys::ws2_32::{
+        EAI_AGAIN as AGAIN, EAI_FAIL as FAIL, EAI_NONAME as NONAME,
     };
 }
 
@@ -159,47 +152,63 @@ pub fn getaddrinfo_error(status: c_int) -> Option<Error> {
     })
 }
 
-/// `status` is a `UV_EAI_*`, or 0.
+/// `status` is an `EAI_*`, or 0.
 #[cfg(windows)]
 pub fn getaddrinfo_error(status: c_int) -> Option<Error> {
-    use bun_sys::windows::libuv;
+    use bun_windows_sys::ws2_32;
     Some(match status {
         0 => return None,
         eai::AGAIN => Error::EAI_AGAIN,
-        libuv::UV_EAI_ADDRFAMILY | libuv::UV_EAI_FAMILY => Error::EBADFAMILY,
-        libuv::UV_EAI_BADFLAGS => Error::EBADFLAGS,
-        libuv::UV_EAI_BADHINTS => Error::EBADHINTS,
-        libuv::UV_EAI_CANCELED => Error::ECANCELLED,
-        libuv::UV_EAI_MEMORY | libuv::UV_EAI_OVERFLOW => Error::ENOMEM,
-        libuv::UV_EAI_PROTOCOL => Error::EBADQUERY,
-        libuv::UV_EAI_SERVICE => Error::ESERVICE,
-        libuv::UV_EAI_SOCKTYPE => Error::ECONNREFUSED,
+        ws2_32::EAI_BADFLAGS => Error::EBADFLAGS,
+        ws2_32::EAI_FAMILY => Error::EBADFAMILY,
+        ws2_32::EAI_MEMORY => Error::ENOMEM,
+        ws2_32::EAI_SERVICE => Error::ESERVICE,
+        ws2_32::EAI_SOCKTYPE => Error::ECONNREFUSED,
+        ws2_32::WSA_E_CANCELLED => Error::ECANCELLED,
         _ => Error::ENOTFOUND,
     })
 }
-
-pub const UV_EAI_NODATA: c_int = -3007;
-pub const UV_EAI_NONAME: c_int = -3008;
 
 /// Reads `errno`. https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/getaddrinfo.c#L39-L92
 #[cfg(unix)]
 fn to_uv_error(status: c_int) -> c_int {
     match status {
-        eai::ADDRFAMILY => -3000,
-        eai::AGAIN => -3001,
-        libc::EAI_BADFLAGS => -3002,
-        libc::EAI_FAMILY => -3005,
-        libc::EAI_MEMORY => -3006,
-        eai::NODATA => UV_EAI_NODATA,
-        eai::NONAME => UV_EAI_NONAME,
-        libc::EAI_OVERFLOW => -3009,
-        libc::EAI_SERVICE => -3010,
-        libc::EAI_SOCKTYPE => -3011,
-        eai::BADHINTS => -3013,
-        eai::PROTOCOL => -3014,
+        eai::ADDRFAMILY => uv::UV_EAI_ADDRFAMILY,
+        eai::AGAIN => uv::UV_EAI_AGAIN,
+        libc::EAI_BADFLAGS => uv::UV_EAI_BADFLAGS,
+        libc::EAI_FAMILY => uv::UV_EAI_FAMILY,
+        libc::EAI_MEMORY => uv::UV_EAI_MEMORY,
+        eai::NODATA => uv::UV_EAI_NODATA,
+        eai::NONAME => uv::UV_EAI_NONAME,
+        libc::EAI_OVERFLOW => uv::UV_EAI_OVERFLOW,
+        libc::EAI_SERVICE => uv::UV_EAI_SERVICE,
+        libc::EAI_SOCKTYPE => uv::UV_EAI_SOCKTYPE,
+        eai::BADHINTS => uv::UV_EAI_BADHINTS,
+        eai::PROTOCOL => uv::UV_EAI_PROTOCOL,
         libc::EAI_SYSTEM if bun_sys::last_errno() != 0 => -bun_sys::last_errno(),
-        // UV_EAI_FAIL
-        _ => -3004,
+        _ => uv::UV_EAI_FAIL,
+    }
+}
+
+/// https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/win/getaddrinfo.c#L35-L48
+#[cfg(windows)]
+fn to_uv_error(status: c_int) -> c_int {
+    use bun_windows_sys::ws2_32;
+    match status {
+        eai::AGAIN => uv::UV_EAI_AGAIN,
+        ws2_32::EAI_BADFLAGS => uv::UV_EAI_BADFLAGS,
+        eai::FAIL => uv::UV_EAI_FAIL,
+        ws2_32::EAI_FAMILY => uv::UV_EAI_FAMILY,
+        ws2_32::EAI_MEMORY => uv::UV_EAI_MEMORY,
+        eai::NONAME => uv::UV_EAI_NONAME,
+        ws2_32::EAI_SERVICE => uv::UV_EAI_SERVICE,
+        ws2_32::EAI_SOCKTYPE => uv::UV_EAI_SOCKTYPE,
+        ws2_32::WSA_E_CANCELLED => uv::UV_EAI_CANCELED,
+        _ => match bun_errno::uv_translate_sys_error(status) {
+            // As `getaddrinfo_error`.
+            uv::UV_UNKNOWN => uv::UV_EAI_NONAME,
+            error => error,
+        },
     }
 }
 
@@ -214,17 +223,14 @@ pub struct AddrInfoError {
 impl AddrInfoError {
     pub const NOT_FOUND: Self = Self {
         error: Error::ENOTFOUND,
-        uv: UV_EAI_NONAME,
+        uv: uv::UV_EAI_NONAME,
     };
 
     /// As [`getaddrinfo_error`]. Reads `errno`.
     pub fn new(status: c_int) -> Option<Self> {
         Some(Self {
             error: getaddrinfo_error(status)?,
-            #[cfg(unix)]
             uv: to_uv_error(status),
-            #[cfg(windows)]
-            uv: status,
         })
     }
 }
@@ -267,10 +273,9 @@ impl NameInfo {
     #[cfg(windows)]
     pub fn lookup(address: &Address) -> Result<Self, c_int> {
         use bun_core::strings::{index_of_scalar, to_utf8_alloc};
-        use bun_sys::windows::libuv;
-        use bun_windows_sys::ws2_32::{GetNameInfoW, NI_NAMEREQD};
+        use bun_windows_sys::ws2_32::{GetNameInfoW, NI_NAMEREQD, ensure_started};
 
-        libuv::uv__winsock_ensure();
+        ensure_started();
         let address = address.as_bytes();
         let (mut host, mut service) = ([0u16; Self::NI_MAXHOST], [0u16; Self::NI_MAXSERV]);
         // SAFETY: each buffer is passed with its length.
@@ -286,7 +291,7 @@ impl NameInfo {
             )
         };
         if status != 0 {
-            return Err(libuv::uv__getaddrinfo_translate_error(status));
+            return Err(to_uv_error(status));
         }
         let [host, service] = [&host[..], &service]
             .map(|it| to_utf8_alloc(&it[..index_of_scalar(it, 0).unwrap_or(it.len())]));
@@ -524,13 +529,15 @@ pub struct GetAddrInfoResult {
 
 pub type ResultList = Vec<GetAddrInfoResult>;
 
-#[cfg(windows)]
-impl GetAddrInfoResult {
-    /// # Safety
-    /// `addrinfo` is an entry of a `getaddrinfo` result.
-    pub unsafe fn to_list(addrinfo: &sock::addrinfo) -> ResultList {
-        Addresses(Some(addrinfo)).into_list()
-    }
+pub fn to_result_list(addr_info: &AddrInfoList) -> ResultList {
+    let addresses = addr_info.addresses();
+    let mut list = ResultList::with_capacity(addresses.clone().count());
+    list.extend(addresses.map(|address| GetAddrInfoResult {
+        address: Address::from_bytes(address),
+        // no TTL in POSIX getaddrinfo()
+        ttl: 0,
+    }));
+    list
 }
 
 pub fn address_to_string(address: &Address) -> BunString {
@@ -612,8 +619,35 @@ pub fn is_valid_hostname(name: &[u8]) -> bool {
         .all(|label| (1..=63).contains(&label.len()) && label.iter().all(|&b| is_hostname_byte(b)))
 }
 
+/// UTS #46 ToASCII. `None` if `name` is already ASCII or does not convert to a valid host name.
+#[cfg(windows)]
+pub fn to_ascii(name: &[u8]) -> Option<Vec<u8>> {
+    unsafe extern "C" {
+        /// Empty when `domain` does not convert.
+        safe fn Bun__idnaToASCII(domain: &BunString) -> BunString;
+    }
+    if name.len() > AddrInfoList::MAX_NAME_LEN || bun_core::strings::is_all_ascii(name) {
+        return None;
+    }
+    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(name)).to_owned_slice();
+    let is_dns_name =
+        bun_core::ip_address::to_ip_address(&ascii).is_none() && !has_numeric_last_label(&ascii);
+    (is_dns_name && is_valid_hostname(&ascii)).then_some(ascii)
+}
+
+/// https://url.spec.whatwg.org/#ends-in-a-number-checker
+#[cfg(windows)]
+fn has_numeric_last_label(name: &[u8]) -> bool {
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    let last_dot = bun_core::strings::last_index_of_char(name, b'.');
+    match &name[last_dot.map_or(0, |dot| dot + 1)..] {
+        [b'0', b'x', digits @ ..] => digits.iter().all(u8::is_ascii_hexdigit),
+        digits => digits.iter().all(u8::is_ascii_digit),
+    }
+}
+
 /// The process-wide DNS
-/// cache lives in `bun_runtime` (it owns libinfo/libuv worker threads + JSC
+/// cache lives in `bun_runtime` (it owns the resolver backends + JSC
 /// stat counters). `bun_install` reaches it via a link-time extern
 /// rather than a `bun_runtime` crate dep, which would cycle.
 pub mod internal {

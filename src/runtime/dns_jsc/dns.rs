@@ -18,16 +18,18 @@ use bun_core::Output;
 use bun_core::ip_address::{self, IpText};
 use bun_core::{self as bun, Fd, env_var, fmt as bun_fmt};
 use bun_core::{ZStr, strings};
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use bun_dns::GetAddrInfoResult;
 use bun_dns::os::Os;
 use bun_dns::{
     self, AddrInfoError, AddrInfoList, Backend as GetAddrInfoBackend, Family, GetAddrInfo,
-    NameInfo, Options as GetAddrInfoOptions, ResultList as GetAddrInfoResultList, UV_EAI_NODATA,
-    UV_EAI_NONAME,
+    NameInfo, Options as GetAddrInfoOptions, ResultList as GetAddrInfoResultList,
 };
 use bun_dns_client::{Answer, Answers, DEFAULT_PORT, Error, Events, RecordType, SocketId};
+use bun_errno::uv::{UV_EAI_NODATA, UV_EAI_NONAME};
 use bun_io::JsKeepAlive;
+#[cfg(windows)]
+use bun_iocp::Readiness;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -35,8 +37,6 @@ use bun_jsc::{
     self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _, Strong,
 };
 use bun_ptr::RefPtr;
-#[cfg(windows)]
-use bun_sys::windows::libuv;
 #[cfg(not(windows))]
 use bun_sys::{self as sys};
 use bun_threading::{Guarded, ThreadPool, WorkPool};
@@ -51,8 +51,7 @@ use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
 // `sockaddr_storage` / `addrinfo` / `AF_*` / `AI_*` are absent from `libc` on
 // the MSVC target; route through a single `netc` shim so call sites stay
-// target-agnostic. Windows values come from ws2def.h via the libuv-sys mirror
-// (layout-identical: `ADDRINFOA`, 128-byte 8-aligned `sockaddr_storage`).
+// target-agnostic.
 #[cfg(not(windows))]
 pub(crate) mod netc {
     pub(crate) use bun_dns::AI_ADDRCONFIG;
@@ -63,12 +62,10 @@ pub(crate) mod netc {
 }
 #[cfg(windows)]
 pub(crate) mod netc {
-    pub(crate) use bun_libuv_sys::{
-        addrinfo, sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage,
+    pub(crate) use bun_sys::windows::ws2_32::{
+        AF_INET, AF_INET6, AF_UNSPEC, EAI_NONAME, SOCK_STREAM, addrinfo, sockaddr, sockaddr_in,
+        sockaddr_in6, sockaddr_storage,
     };
-    pub(crate) use bun_sys::windows::ws2_32::{AF_INET, AF_INET6, AF_UNSPEC};
-    /// The libuv spelling: `bun_dns::getaddrinfo_error` reads UV_EAI_* codes on Windows.
-    pub(crate) const EAI_NONAME: core::ffi::c_int = bun_libuv_sys::UV_EAI_NONAME;
 }
 type SockaddrStorage = netc::sockaddr_storage;
 type AddrInfo = netc::addrinfo;
@@ -98,110 +95,6 @@ bun_output::declare_scope!(DNSResolver, visible);
 #[cfg(target_os = "macos")]
 #[path = "dns_sd.rs"]
 pub(crate) mod dns_sd;
-
-// ──────────────────────────────────────────────────────────────────────────
-// LibUVBackend (Windows uv_getaddrinfo)
-// ──────────────────────────────────────────────────────────────────────────
-
-#[cfg(windows)]
-pub(crate) mod lib_uv_backend {
-    use super::*;
-
-    /// libuv holds it until `on_raw_libuv_complete`, then the task queue.
-    #[repr(C)]
-    pub(crate) struct LibuvRequest {
-        uv: libuv::uv_getaddrinfo_t,
-        query: PendingQuery,
-    }
-
-    impl LibuvRequest {
-        pub(crate) fn run(self: Box<Self>) {
-            let (retcode, addrinfo) = (self.uv.retcode.int(), self.uv.addrinfo);
-            bun_output::scoped_log!(DNSLookup, "onLibUVComplete: status={}", retcode);
-            if addrinfo.is_null() {
-                let error = AddrInfoError::new(retcode);
-                return self
-                    .query
-                    .complete_native(error.map_or(Ok(Vec::new()), Err));
-            }
-            // SAFETY: libuv left a list from `uv__malloc`, which only `uv_freeaddrinfo` may free.
-            let list = unsafe {
-                let list = GetAddrInfoResult::to_list(&*addrinfo);
-                libuv::uv_freeaddrinfo(addrinfo.cast());
-                list
-            };
-            self.query.complete_native(Ok(list));
-        }
-    }
-    impl bun_event_loop::BoxedTask for LibuvRequest {
-        const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::GetAddrInfoLibuvComplete;
-        /// A uv_getaddrinfo the stop phase cancelled and drained into the queue:
-        /// its completion is what frees the request and its cache slot, and no
-        /// callback runs (script is forbidden), so run it.
-        fn release_unrun(self: Box<Self>) {
-            self.run();
-        }
-        /// A lookup is shared by the realm; each promise waiting on it is settled for its own context.
-        fn context(&self) -> bun_event_loop::ContextId {
-            bun_event_loop::ContextId::NONE
-        }
-    }
-
-    extern "C" fn on_raw_libuv_complete(
-        uv_info: *mut libuv::uv_getaddrinfo_t,
-        _status: c_int,
-        _res: *mut libuv::addrinfo,
-    ) {
-        // TODO: We schedule a task to run because otherwise the promise will not be solved, we need to investigate this
-        // SAFETY: `uv_info` is the first field of the box that `start` left to libuv. The task keeps it in place for `pending_uv_requests`.
-        let request = unsafe { bun_core::heap::take(uv_info.cast::<LibuvRequest>()) };
-        VirtualMachine::get().enqueue_task(jsc::Task::from_boxed(request));
-    }
-
-    pub(crate) fn start(this: &Resolver, query: &GetAddrInfo, pending: PendingQuery) {
-        let hints = query.options.to_libc();
-        let mut port_buf = [0u8; 128];
-        let port_len = bun_fmt::print_int(&mut port_buf, query.port);
-        let port_z = ZStr::nul_terminate(&mut port_buf, port_len);
-
-        let mut hostname = bun_paths::path_buffer_pool::get();
-        // Reserve the last byte for the NUL terminator so the index below can never
-        // exceed the buffer even if the upstream length guard in `doLookup` is bypassed.
-        let cap = hostname.len() - 1;
-        // `strings::copy` returns a slice borrowing `hostname`; take only its length
-        // so the mutable borrow ends immediately and `hostname` can be indexed again.
-        let copied_len = strings::copy(&mut hostname[..cap], query.name.as_ref()).len();
-        let host = ZStr::nul_terminate(&mut hostname, copied_len);
-
-        let slot = pending.slot();
-        let request = bun_core::heap::into_raw(Box::new(LibuvRequest {
-            uv: bun_core::ffi::zeroed(),
-            query: pending,
-        }));
-        // SAFETY: `uv` is the first field of `request`, which lives until its task runs; libuv copies the rest.
-        let rc = unsafe {
-            libuv::uv_getaddrinfo(
-                this.vm().uv_loop(),
-                request.cast(),
-                Some(on_raw_libuv_complete),
-                host.as_ptr(),
-                port_z.as_ptr(),
-                hints
-                    .as_ref()
-                    .map_or(ptr::null(), |h| (h as *const AddrInfo).cast()),
-            )
-        };
-        if rc.int() < 0 {
-            // SAFETY: libuv refused it before it queued any work (UV_EINVAL for a long name, UV_ENOMEM).
-            let request = unsafe { bun_core::heap::take(request) };
-            let result = AddrInfoError::new(rc.int()).map_or(Ok(Vec::new()), Err);
-            let answer = request.query.answer(Outcome::Native(result));
-            ReadyLookups::new(answer.into_iter()).complete_after_call(this.vm());
-        } else if let Some(slot) = slot {
-            this.pending_uv_requests[slot].set(request.cast());
-        }
-    }
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // normalizeDNSName
@@ -237,9 +130,9 @@ fn name_to_ascii(name: &[u8]) -> Option<Cow<'_, [u8]>> {
     bun_boringssl::idna_to_ascii(name).filter(|ascii| name.is_empty() || !ascii.is_empty())
 }
 
-/// Unlike in Node.js: mDNS takes UTF-8 (RFC 6762 §16).
+/// Unlike in Node.js: mDNS takes UTF-8 (RFC 6762 §16). `AddrInfoList::lookup_async` does not.
 fn to_ascii_unless_mdns(host: &[u8]) -> Option<Cow<'_, [u8]>> {
-    if is_mdns_name(host) {
+    if !cfg!(windows) && is_mdns_name(host) {
         return Some(Cow::Borrowed(host));
     }
     name_to_ascii(host)
@@ -251,6 +144,7 @@ fn has_hostname_bytes(name: &[u8]) -> bool {
     !matches!(name, [] | [b'-' | b'.', ..]) && name.iter().all(is_allowed)
 }
 
+#[cfg(not(windows))]
 fn getaddrinfo_pool() -> &'static ThreadPool {
     static POOL: ResolverPool = ResolverPool::new();
     POOL.get()
@@ -298,12 +192,13 @@ impl ResolverPool {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// LibC (blocking getaddrinfo on a worker thread; non-Windows)
+// LibC (blocking getaddrinfo on a worker thread; Windows: asynchronous GetAddrInfoExW)
 // ──────────────────────────────────────────────────────────────────────────
 
-#[cfg(not(windows))]
 mod lib_c {
     use super::*;
+    use bun_jsc::job::{OwnedJob, Running};
+    use core::convert::Infallible;
 
     pub(crate) fn start(
         this: &Resolver,
@@ -311,17 +206,19 @@ mod lib_c {
         pending: PendingQuery,
         global: &JSGlobalObject,
     ) {
-        bun_jsc::Job::<LibcLookup>::schedule(
-            // The realm's: lookups of the same name from any context wait on the one in flight.
-            &global.js_thread(this.vm().root_context()),
-            LibcLookup {
-                backend: LibcBackend::Query(query),
-            },
-            LibcRequest(Some(pending)),
-        );
+        // The realm's: lookups of the same name from any context wait on the one in flight.
+        let cx = global.js_thread(this.vm().root_context());
+        let lookup = LibcLookup {
+            backend: LibcBackend::Query(query),
+        };
+        let request = LibcRequest(Some(pending));
+        #[cfg(windows)]
+        bun_jsc::Job::<LibcLookup>::run_inline(&cx, lookup, request);
+        #[cfg(not(windows))]
+        bun_jsc::Job::<LibcLookup>::schedule(&cx, lookup, request);
     }
 
-    /// The blocking `getaddrinfo` of one libc-backend lookup, run on the pool.
+    /// The `getaddrinfo` of one libc-backend lookup.
     struct LibcLookup {
         backend: LibcBackend,
     }
@@ -336,42 +233,83 @@ mod lib_c {
         }
     }
 
-    impl bun_jsc::JobContext for LibcLookup {
+    impl OwnedJob for LibcLookup {
         type OffThread = Self;
         type Js = LibcRequest;
+        type Shared = ();
+        type Resume = Infallible;
+        /// With `true`, the microtasks run in the context of the callback that turns the loop.
+        const OUTLIVES_SCRIPT: bool = false;
+        #[cfg(not(windows))]
         fn pool() -> &'static ThreadPool {
             getaddrinfo_pool()
         }
-        fn run(
-            this: &mut Self,
-            done: bun_jsc::Completion<Self>,
-        ) -> Option<bun_jsc::Completion<Self>> {
-            this.backend.run();
-            Some(done)
+        #[cfg(windows)]
+        fn run(mut job: Running<Self>) {
+            let backend = LibcBackend::Success(Vec::new());
+            let backend = core::mem::replace(&mut job.off().backend, backend);
+            let LibcBackend::Query(query) = backend else {
+                unreachable!()
+            };
+            let mut port_buf = [0u8; 5];
+            let port = bun_fmt::int_as_bytes(&mut port_buf, query.port);
+            let hints = query.options.to_libc();
+            let done = Box::new(move |result| {
+                job.off().backend = LibcBackend::from(result);
+                job.finish();
+            });
+            AddrInfoList::lookup_async(Some(&query.name), Some(port), hints.as_ref(), done);
         }
-        fn then(
-            this: Self,
-            mut request: LibcRequest,
-            _: &bun_jsc::JsThread<'_>,
-        ) -> bun_jsc::JsResult<()> {
+        #[cfg(not(windows))]
+        fn run(mut job: Running<Self>) {
+            job.off().backend.run();
+            job.finish();
+        }
+        fn resume(_: Running<Self>, with: Infallible) {
+            match with {}
+        }
+        fn then(this: Self, request: LibcRequest, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
+            this.complete(request);
+            Ok(())
+        }
+        fn release(this: Self, request: LibcRequest) {
+            // `bun test --isolate` has moved on, and the next file may have joined.
+            if VirtualMachine::get().script_allowed() {
+                this.complete(request);
+            }
+        }
+    }
+
+    impl LibcLookup {
+        fn complete(self, mut request: LibcRequest) {
             bun_output::scoped_log!(DNSLookup, "then");
             let query = request.0.take().expect("query");
-            query.complete_native(match this.backend {
+            query.complete_native(match self.backend {
                 LibcBackend::Success(list) => Ok(list),
                 LibcBackend::Err(status) => Err(status),
                 LibcBackend::Query(_) => unreachable!(),
             });
-            Ok(())
         }
     }
 
-    /// Non-Windows libc backend (worker-thread blocking getaddrinfo).
     enum LibcBackend {
         Success(GetAddrInfoResultList),
         Err(AddrInfoError),
         Query(GetAddrInfo),
     }
 
+    impl From<Result<AddrInfoList, i32>> for LibcBackend {
+        /// Reads `errno`.
+        fn from(result: Result<AddrInfoList, i32>) -> Self {
+            match result.map_err(AddrInfoError::new) {
+                Ok(list) => LibcBackend::Success(bun_dns::to_result_list(&list)),
+                Err(Some(error)) => LibcBackend::Err(error),
+                Err(None) => LibcBackend::Success(Vec::new()),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
     impl LibcBackend {
         fn run(&mut self) {
             let LibcBackend::Query(query) = self else {
@@ -391,18 +329,15 @@ mod lib_c {
             let host = ZStr::nul_terminate(&mut hostname, copied_len);
             let debug_timer = Output::DebugTimer::start();
             let result = AddrInfoList::lookup(Some(host), Some(port_z), hints.as_ref());
-            let error = result.as_ref().err().copied().and_then(AddrInfoError::new);
+            let status = *result.as_ref().err().unwrap_or(&0);
+            *self = result.into();
             sys::syslog!(
                 "getaddrinfo({}, {}) = {} ({})",
                 bstr::BStr::new(&query_name),
                 bstr::BStr::new(port_z.as_bytes()),
-                result.as_ref().err().unwrap_or(&0),
+                status,
                 debug_timer,
             );
-            *self = match error {
-                Some(error) => LibcBackend::Err(error),
-                None => LibcBackend::Success(result.map(|it| it.to_list()).unwrap_or_default()),
-            };
         }
     }
 }
@@ -536,8 +471,14 @@ impl DNSLookup {
         let global = self.global_this.get();
         match self.caller {
             Caller::Bun(promise) => {
+                let vm = global.bun_vm();
+                if vm.test_isolation_enabled.get()
+                    && promise.value().is_from_retired_test_isolation_realm()
+                {
+                    return;
+                }
                 // The lookup continues the script that asked for it.
-                let _context = global.bun_vm().enter_context(self.context);
+                let _context = vm.enter_context(self.context);
                 crate::dispatch::fold(outcome.settle(promise, kind, name, global));
             }
             Caller::Node(request, order) => {
@@ -767,19 +708,11 @@ impl PendingQuery {
         lookup: DNSLookup,
     ) -> Option<Self> {
         let cache = &resolver.pending[kind];
-        let vm = resolver.vm();
-        let turn = vm.uws_loop().iteration_number();
-        let (hash, first_turn) = match kind {
-            // What a file that `bun test --isolate` has retired left on the pool completes nothing,
-            // and the program's is posted to a loop that does not turn while a macro waits. What
-            // libuv answers goes to the one that turns.
-            QueryKind::HostNative => {
-                let generation = u64::from(vm.test_isolation_generation.get());
-                let in_macro = !cfg!(windows) && vm.current_loop_kind() == jsc::LoopKind::Macro;
-                (hash ^ (generation << 1 | u64::from(in_macro)), 0)
-            }
+        let turn = resolver.vm().uws_loop().iteration_number();
+        let first_turn = match kind {
+            QueryKind::HostNative => 0,
             // The client joins later ones, and can ask again for them.
-            _ => (hash, turn),
+            _ => turn,
         };
         let first = cache.join(hash, name, first_turn, lookup).err()?;
         let waiters = Box::new(Waiters {
@@ -796,14 +729,6 @@ impl PendingQuery {
                 .put(hash, waiters)
                 .map_or_else(QueryWaiters::Owned, QueryWaiters::Slot),
         })
-    }
-
-    #[cfg(windows)]
-    fn slot(&self) -> Option<usize> {
-        match self.waiters {
-            QueryWaiters::Slot(slot) => Some(slot),
-            QueryWaiters::Owned(_) => None,
-        }
     }
 
     /// Removes the answered query from the pending cache: later lookups start a new one.
@@ -912,7 +837,10 @@ impl ReadyLookups {
 
     /// The loop checks for exceptions before it runs what was posted.
     fn post(self: &Rc<Self>, vm: &VirtualMachine) {
-        drop((vm.handle()).post_without_waking(vm.current_loop_kind(), self.task()));
+        drop(
+            (vm.handle())
+                .post_without_waking::<DeferredAnswers>(vm.current_loop_kind(), self.task()),
+        );
     }
 
     fn complete_after_call(self: Rc<Self>, vm: &VirtualMachine) {
@@ -954,23 +882,6 @@ impl bun_event_loop::BoxedTask for DeferredAnswers {
 }
 
 impl Resolver {
-    /// Windows: `uv_getaddrinfo` requests are uv *requests* on this thread's
-    /// loop, which the teardown drains before closing the loop; cancel the ones
-    /// still in flight so that drain is prompt (each completes through its
-    /// callback with UV_ECANCELED against the still-live VM).
-    #[cfg(windows)]
-    pub(crate) fn cancel_pending_uv_requests_for_teardown(&self) {
-        let mut used = self.pending[QueryKind::HostNative].used.get().iter_set();
-        while let Some(slot) = used.next() {
-            // Teardown runs several passes; cancel each request once.
-            let request = self.pending_uv_requests[slot].replace(ptr::null_mut());
-            if !request.is_null() {
-                // SAFETY: the request lives until its task runs, which frees the slot.
-                let _ = unsafe { libuv::uv_cancel(request) };
-            }
-        }
-    }
-
     /// `Stopped` if the client was open. The VM, its polls and its timers have to be alive.
     pub(crate) fn close_client_for_terminate(
         self: &RefPtr<Self>,
@@ -1010,6 +921,13 @@ pub(crate) mod internal {
             let value = env_var::BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS.get();
             value.unwrap_or(30) as u32
         })
+    }
+
+    fn get_connect_attempt_delay_ms() -> c_int {
+        let ms = env_var::BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS
+            .get()
+            .unwrap_or(250);
+        c_int::try_from(ms).unwrap_or(c_int::MAX)
     }
 
     // ───────────── Request ─────────────
@@ -1103,6 +1021,9 @@ pub(crate) mod internal {
 
         /// Only accessed with `GLOBAL_CACHE` locked, so `Relaxed` is enough.
         valid: AtomicBool,
+
+        /// The address that last connected through this entry; the staggered dial leads with it.
+        last_address: Guarded<Option<SockaddrStorage>>,
     }
 
     impl Request {
@@ -1113,6 +1034,7 @@ pub(crate) mod internal {
                 notify: Guarded::new(Vec::new()),
                 created_at,
                 valid: AtomicBool::new(true),
+                last_address: Guarded::new(None),
             }
         }
 
@@ -1354,7 +1276,7 @@ pub(crate) mod internal {
 
     // Pack getaddrinfo results into one allocation with address families
     // interleaved (RFC 8305 §4) so an unroutable family can never fill all
-    // CONCURRENT_CONNECTIONS parallel connect attempts. See #4938 / #33278.
+    // the pending connect attempts. See #4938 / #33278.
     fn process_results<'a>(addrs: impl Iterator<Item = &'a [u8]> + Clone) -> Box<[ResultEntry]> {
         let mut total = FamilyCounts::default();
         for addr in addrs.clone() {
@@ -1394,7 +1316,6 @@ pub(crate) mod internal {
             let len = addr.len().min(storage.len());
             self.info.ai_family = family_of(addr);
             self.info.ai_addrlen = len as _;
-            // Windows getaddrinfo may return other families than AF_INET and AF_INET6.
             if let netc::AF_INET | netc::AF_INET6 = self.info.ai_family {
                 storage[..len].copy_from_slice(&addr[..len]);
             }
@@ -1469,41 +1390,44 @@ pub(crate) mod internal {
         drop(guard);
     }
 
+    #[cfg(windows)]
+    fn lookup_async(req: Arc<Request>) {
+        let mut service_buf = [0u8; 5];
+        let caller_ref = Arc::clone(&req);
+        let key = &caller_ref.key;
+        let host = key.host.as_deref().map(ZStr::as_bytes);
+        let service = (key.port > 0).then(|| bun_fmt::int_as_bytes(&mut service_buf, key.port));
+        let mut hints: AddrInfo = bun_core::ffi::zeroed();
+        hints.ai_family = netc::AF_UNSPEC;
+        hints.ai_socktype = netc::SOCK_STREAM;
+        let done = Box::new(|result: Result<AddrInfoList, c_int>| {
+            after_result_entries(req, result.map(|list| process_results(list.addresses())));
+        });
+        AddrInfoList::lookup_async(host, service, Some(&hints), done);
+    }
+
+    #[cfg(not(windows))]
     fn work_pool_callback(req: Arc<Request>) {
         let mut service_buf = [0u8; 21];
         let key = &req.key;
         let host = key.host.as_deref();
         let service = (key.port > 0).then(|| bun_fmt::itoa_z(&mut service_buf, key.port as u64));
+        let mut hints = get_hints();
+        let mut result = AddrInfoList::lookup(host, service, Some(&hints));
 
-        #[cfg(windows)]
-        let result = {
-            use bun_sys::windows::ws2_32 as wsa;
-            libuv::uv__winsock_ensure();
-            let mut hints: wsa::addrinfo = bun_core::ffi::zeroed();
-            hints.ai_family = wsa::AF_UNSPEC;
-            hints.ai_socktype = wsa::SOCK_STREAM;
-            AddrInfoList::lookup(host, service, Some(&hints))
-        };
-        #[cfg(not(windows))]
-        let result = {
-            let mut hints = get_hints();
-            let mut result = AddrInfoList::lookup(host, service, Some(&hints));
-
-            // Chrome's retries: AI_ADDRCONFIG left nothing, or only one family's loopback.
-            if (hints.ai_flags & netc::AI_ADDRCONFIG) != 0
-                && match &result {
-                    Ok(list) => is_all_loopback_of_one_family(list.addresses()),
-                    Err(err) => *err == netc::EAI_NONAME,
-                }
-            {
-                hints.ai_flags &= !netc::AI_ADDRCONFIG;
-                let unfiltered = AddrInfoList::lookup(host, service, Some(&hints));
-                if unfiltered.is_ok() || result.is_err() {
-                    result = unfiltered;
-                }
+        // Chrome's retries: AI_ADDRCONFIG left nothing, or only one family's loopback.
+        if (hints.ai_flags & netc::AI_ADDRCONFIG) != 0
+            && match &result {
+                Ok(list) => is_all_loopback_of_one_family(list.addresses()),
+                Err(err) => *err == netc::EAI_NONAME,
             }
-            result
-        };
+        {
+            hints.ai_flags &= !netc::AI_ADDRCONFIG;
+            let unfiltered = AddrInfoList::lookup(host, service, Some(&hints));
+            if unfiltered.is_ok() || result.is_err() {
+                result = unfiltered;
+            }
+        }
         after_result_entries(req, result.map(|list| process_results(list.addresses())));
     }
 
@@ -1691,6 +1615,10 @@ pub(crate) mod internal {
         port: u16,
         is_cache_hit: Option<&mut bool>,
     ) -> Option<Arc<Request>> {
+        #[cfg(windows)]
+        let ascii_host = host.and_then(bun_dns::to_ascii);
+        #[cfg(windows)]
+        let host = ascii_host.as_deref().or(host);
         let key = RequestKey::init(host, port);
 
         let mut guard = global_cache().lock();
@@ -1786,7 +1714,9 @@ pub(crate) mod internal {
             "getaddrinfo({}) = cache miss (libc)",
             bstr::BStr::new(host.unwrap_or(b""))
         );
-        // schedule the request to be executed on the work pool
+        #[cfg(windows)]
+        lookup_async(req);
+        #[cfg(not(windows))]
         run_on_work_pool(req);
         caller_ref
     }
@@ -1795,6 +1725,7 @@ pub(crate) mod internal {
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).
+    #[cfg(not(windows))]
     pub(super) fn run_on_work_pool(req: Arc<Request>) {
         WorkPool::go_in(getaddrinfo_pool(), req, work_pool_callback);
     }
@@ -1892,6 +1823,31 @@ pub(crate) mod internal {
         }
     }
 
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__addrinfo_attemptDelayMs() -> c_int {
+        get_connect_attempt_delay_ms()
+    }
+
+    /// 0, with `out` not written, when no address is recorded.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__addrinfo_getLastAddress(
+        req: &Request,
+        out: &mut MaybeUninit<SockaddrStorage>,
+    ) -> c_int {
+        match *req.last_address.lock() {
+            Some(addr) => {
+                out.write(addr);
+                1
+            }
+            None => 0,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__addrinfo_setLastAddress(req: &Request, addr: &SockaddrStorage) {
+        *req.last_address.lock() = Some(*addr);
+    }
+
     /// QUIC analogue of `Bun__addrinfo_set`, declared in `bun_http`.
     #[unsafe(no_mangle)]
     fn __bun_dns_register_quic(pc: PendingConnect) {
@@ -1929,9 +1885,6 @@ pub(crate) struct Resolver {
     pending: enum_map::EnumMap<QueryKind, PendingCache>,
     /// The last turn of the event loop in which a promise was settled inside the call, and how many were.
     settled_in_call: Cell<(u64, u32)>,
-    /// Indexed by the slot in `pending[QueryKind::HostNative]`.
-    #[cfg(windows)]
-    pending_uv_requests: [Cell<*mut libuv::uv_req_t>; PENDING_CACHE_SLOTS],
 
     /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
     pub(crate) abort_handle: bun_jsc::AbortHandle,
@@ -1943,38 +1896,6 @@ bun_jsc::impl_abort_handle_owner!(Resolver, abort_handle, |this, _cause| {
     // SAFETY: trait contract.
     let _ = unsafe { RefPtr::init_ref(this) }.close_client_for_terminate();
 });
-
-#[cfg(windows)]
-pub(crate) struct UvDnsPoll {
-    // BACKREF — stored mut because the poll callback's ref may free `*this`.
-    pub parent: *mut Resolver,
-    pub socket: SocketId,
-    /// Number of `on_dns_poll_uv` calls for this handle on the stack. libuv
-    /// reads `poll` again after each one returns.
-    poll_cb_depth: u32,
-    /// True if a nested `uv_run` called `on_close_uv` while `poll_cb_depth` was
-    /// non-zero. The outermost `on_dns_poll_uv` call then queues the free.
-    closed: bool,
-    pub poll: libuv::uv_poll_t,
-}
-
-#[cfg(windows)]
-impl UvDnsPoll {
-    fn new(parent: *mut Resolver, socket: SocketId) -> bun_ptr::AliasableBox<Self> {
-        bun_ptr::AliasableBox::new(Self {
-            parent,
-            socket,
-            poll_cb_depth: 0,
-            closed: false,
-            poll: bun_core::ffi::zeroed(),
-        })
-    }
-
-    fn from_poll(poll: *mut libuv::uv_poll_t) -> *mut Self {
-        // SAFETY: poll points to UvDnsPoll.poll
-        unsafe { bun_core::from_field_ptr!(UvDnsPoll, poll, poll) }
-    }
-}
 
 /// The resolver whose client has the polls.
 struct PollOwner(*mut Resolver);
@@ -2007,64 +1928,50 @@ impl bun_dns::os::Poll for DnsPoll {
     }
 }
 
-/// Dropping it closes the handle, which `on_close_uv` frees.
 #[cfg(windows)]
-struct DnsPoll(*mut UvDnsPoll);
+struct DnsPoll {
+    registration: bun_iocp::SocketRegistration,
+    _loop_ref: bun_iocp::LoopRef,
+}
+
+#[cfg(windows)]
+impl DnsPoll {
+    const READ: Readiness = Readiness::RECEIVE
+        .union(Readiness::DISCONNECT)
+        .union(Readiness::ABORT);
+    const WRITE: Readiness = Readiness::SEND.union(Readiness::CONNECT_FAIL);
+}
 
 #[cfg(windows)]
 impl bun_dns::os::Poll for DnsPoll {
     type Owner = PollOwner;
 
     fn open(owner: &PollOwner, socket: Fd) -> Option<Self> {
-        let socket = bun_dns::os::socket_id(socket);
-        let poll = UvDnsPoll::new(owner.0, socket);
-        // SAFETY: a fresh heap allocation with a zeroed `uv_poll_t`.
-        let (rc, kind) = unsafe {
-            let handle = &raw mut (*poll.as_ptr()).poll;
-            let rc = libuv::uv_poll_init_socket(Loop::get().uv_loop(), handle, socket as _);
-            (rc, (*handle).type_)
+        let (resolver, socket) = (owner.0, bun_dns::os::socket_id(socket));
+        let on_ready = move |ready: Readiness| {
+            let events = Events {
+                readable: ready.intersects(Self::READ | Readiness::POLL_FAILED),
+                writable: ready.intersects(Self::WRITE),
+                failed: ready.contains(Readiness::POLL_FAILED),
+            };
+            // SAFETY: the registration is a part of `resolver`, so it is live when this runs.
+            unsafe { RefPtr::init_ref(resolver) }.on_dns_poll(socket, events);
         };
-        if kind != libuv::HandleType::Poll {
-            return None;
-        }
-        let closes_on_drop = Self(poll.into_raw());
-        (rc >= 0).then_some(closes_on_drop)
+        let handler = bun_iocp::ReadinessHandler::Callback(std::rc::Rc::new(on_ready));
+        let port = Loop::get().port();
+        let registration = bun_iocp::SocketRegistration::new(port, socket, handler).ok()?;
+        let loop_ref = bun_iocp::LoopRef::new(port);
+        loop_ref.set(true);
+        Some(Self {
+            registration,
+            _loop_ref: loop_ref,
+        })
     }
 
     fn watch(&self, writable: bool) {
-        let events = libuv::UV_READABLE | if writable { libuv::UV_WRITABLE } else { 0 };
-        // SAFETY: initialised by `open`, and not closed yet.
-        let _ = unsafe {
-            libuv::uv_poll_start(
-                &raw mut (*self.0).poll,
-                events,
-                Some(Resolver::on_dns_poll_uv),
-            )
-        };
-    }
-}
-
-#[cfg(windows)]
-impl Drop for DnsPoll {
-    fn drop(&mut self) {
-        // SAFETY: initialised by `open`, and not closed yet.
-        unsafe {
-            libuv::uv_close(
-                (&raw mut (*self.0).poll).cast(),
-                Some(Resolver::on_close_uv),
-            )
-        };
-    }
-}
-
-#[cfg(windows)]
-impl bun_event_loop::Taskable for UvDnsPoll {
-    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::UvDnsPollFree;
-    type Payload = bun_ptr::AliasableBox<Self>;
-    fn release_unrun(_: Self::Payload) {}
-    /// The task doesn't run JS.
-    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
-        bun_event_loop::ContextId::NONE
+        let mut interest = Self::READ;
+        interest.set(Self::WRITE, writable);
+        self.registration.set_interest(interest);
     }
 }
 
@@ -2129,8 +2036,6 @@ impl Resolver {
             timer_ref: Cell::new(None),
             pending: Default::default(),
             settled_in_call: Cell::default(),
-            #[cfg(windows)]
-            pending_uv_requests: [const { Cell::new(ptr::null_mut()) }; PENDING_CACHE_SLOTS],
             abort_handle: bun_jsc::AbortHandle::for_owner::<Resolver>(),
         }
     }
@@ -2272,50 +2177,6 @@ impl Resolver {
     }
 
     // ───────────── poll callbacks ─────────────
-
-    #[cfg(windows)]
-    pub(crate) extern "C" fn on_dns_poll_uv(
-        watcher: *mut libuv::uv_poll_t,
-        status: c_int,
-        events: c_int,
-    ) {
-        let poll = UvDnsPoll::from_poll(watcher);
-        // SAFETY: `on_close_uv` doesn't free `poll` while `poll_cb_depth` is non-zero, and leaves the free to this call then. An open poll's resolver is live.
-        unsafe {
-            (*poll).poll_cb_depth += 1;
-            let parent: *mut Resolver = (*poll).parent;
-            let vm = (*parent).vm.get();
-            let events = Events {
-                readable: status < 0 || events & libuv::UV_READABLE != 0,
-                writable: events & libuv::UV_WRITABLE != 0,
-                failed: status < 0,
-            };
-            RefPtr::init_ref(parent).on_dns_poll((*poll).socket, events);
-            (*poll).poll_cb_depth -= 1;
-            if (*poll).poll_cb_depth == 0 && (*poll).closed {
-                // The task queue isn't drained until this libuv callback returns.
-                let poll = ptr::NonNull::new_unchecked(poll);
-                let poll = bun_ptr::AliasableBox::from_non_null(poll);
-                vm.enqueue_task(jsc::Task::new::<UvDnsPoll>(poll));
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    pub(crate) unsafe extern "C" fn on_close_uv(watcher: *mut libuv::uv_handle_t) {
-        // SAFETY: libuv invokes the close cb with the same handle pointer passed
-        // to `uv_close`, which was `&mut UvDnsPoll::poll` (a `uv_poll_t` whose
-        // header is `uv_handle_t`); `from_poll` recovers the containing struct.
-        let poll = UvDnsPoll::from_poll(watcher.cast());
-        // SAFETY: only the code below and the task `on_dns_poll_uv` queues free the struct.
-        unsafe {
-            if (*poll).poll_cb_depth > 0 {
-                (*poll).closed = true;
-                return;
-            }
-            bun_core::heap::destroy(poll);
-        }
-    }
 
     pub(crate) fn on_dns_poll(self: RefPtr<Self>, socket: SocketId, events: Events) {
         let _exit = self.vm().enter_event_loop_scope();
@@ -2606,15 +2467,14 @@ impl Resolver {
             return self.ask(kind, hash, &query.name, lookup, send);
         }
 
-        #[cfg(not(windows))]
         let global_this = lookup.global_this;
-        let (kind, hash) = (QueryKind::HostNative, query.hash());
+        // The result is posted to the loop of the first lookup, and only the macro loop ticks while a macro runs.
+        let hash = query.hash() ^ self.vm().current_loop_kind() as u64;
+        let kind = QueryKind::HostNative;
         let Some(pending) = PendingQuery::join_or_create(self, kind, hash, &query.name, lookup)
         else {
             return;
         };
-        #[cfg(windows)]
-        lib_uv_backend::start(self, &query, pending);
         #[cfg(target_os = "macos")]
         let pending = match opts.backend {
             GetAddrInfoBackend::System => match dns_sd::start(&query, pending) {
@@ -2623,7 +2483,6 @@ impl Resolver {
             },
             _ => pending,
         };
-        #[cfg(not(windows))]
         lib_c::start(self, query, pending, &global_this);
     }
 

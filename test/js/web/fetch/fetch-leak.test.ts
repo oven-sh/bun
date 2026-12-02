@@ -958,7 +958,7 @@ test.concurrent("a fetch Response held only by its signal's abort listener is co
       Bun.gc(true);
       await new Promise(resolve => setImmediate(resolve));
       counts = heapStats().objectTypeCounts;
-      if ((counts.Response ?? 0) <= 2) break;
+      if ((counts.Response ?? 0) <= 2 && (counts.AbortSignal ?? 0) <= 2) break;
     }
     server.stop(true);
     console.log(JSON.stringify({ Response: counts.Response ?? 0, AbortSignal: counts.AbortSignal ?? 0 }));

@@ -18,21 +18,21 @@ use bun_wyhash::Wyhash11 as Wyhash;
 // `libc::AF_*` / `addrinfo` reference through this shim.
 #[cfg(not(windows))]
 mod sock {
-    pub use libc::addrinfo;
     pub(crate) use libc::{
         AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP, SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM,
         SOL_SOCKET, TCP_NODELAY, freeaddrinfo, getaddrinfo, getnameinfo,
     };
+    pub use libc::{EAI_MEMORY, addrinfo};
     #[cfg(target_os = "freebsd")]
     pub(crate) use libc::{IPPROTO_IPV6, IPV6_V6ONLY};
 }
 #[cfg(windows)]
 mod sock {
-    pub use bun_windows_sys::ws2_32::addrinfo;
     pub(crate) use bun_windows_sys::ws2_32::{
         AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY, SO_RANDOMIZE_PORT,
         SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY, getnameinfo,
     };
+    pub use bun_windows_sys::ws2_32::{EAI_MEMORY, addrinfo};
 }
 
 pub mod os;
@@ -40,13 +40,7 @@ pub mod os;
 pub use bun_dns_client::Family;
 #[cfg(windows)]
 pub use bun_sys::windows::AddrInfoList;
-pub use sock::addrinfo;
-
-#[cfg(not(windows))]
-pub use libc::EAI_MEMORY;
-/// `WSA_NOT_ENOUGH_MEMORY`
-#[cfg(windows)]
-pub const EAI_MEMORY: c_int = 8;
+pub use sock::{EAI_MEMORY, addrinfo};
 
 /// What `getaddrinfo` returns.
 #[cfg(not(windows))]
@@ -73,7 +67,6 @@ impl AddrInfoList {
         // `list` is unspecified on failure.
         match NonNull::new(list) {
             Some(list) if status == 0 => Ok(Self(list)),
-            #[cfg(unix)]
             _ if status == libc::EAI_SYSTEM && bun_sys::last_errno() == libc::ENOMEM => {
                 Err(EAI_MEMORY)
             }

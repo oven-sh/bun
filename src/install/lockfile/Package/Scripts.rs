@@ -97,12 +97,6 @@ impl Scripts {
         scripts
     }
 
-    pub(crate) fn count(&self, buf: &[u8], builder: &mut LockfileStringBuilder<'_>) {
-        for hook in self.hooks() {
-            builder.count(hook.slice(buf));
-        }
-    }
-
     pub(crate) fn has_any(&self) -> bool {
         for hook in self.hooks() {
             if !hook.is_empty() {
@@ -256,26 +250,6 @@ impl Scripts {
         None
     }
 
-    // Generic over `bun_semver::StringBuilder`
-    // so both `lockfile_real::StringBuilder` and `bun_semver::semver_string::Builder`
-    // are accepted (both impl the trait).
-    pub(crate) fn parse_count<B: bun_semver::StringBuilder>(builder: &mut B, json: Expr) {
-        if let Some(scripts_prop) = json.as_property(b"scripts") {
-            if scripts_prop.expr.is_object() {
-                for script_name in LockfileScripts::NAMES {
-                    if let Some(script) = scripts_prop.expr.get(script_name.as_bytes()) {
-                        // The JSON parser
-                        // produces UTF-8 `EString`s, so the alloc-free literal accessor
-                        // is sufficient here.
-                        if let Some(input) = script.as_utf8_string_literal() {
-                            builder.count(input);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     pub(crate) fn parse_alloc<B: bun_semver::StringBuilder>(
         &mut self,
         builder: &mut B,
@@ -341,8 +315,6 @@ impl Scripts {
         let parsed = bun_json::ParsedJson::parse_package_json(&json_src, log)?;
         let json: Expr = parsed.root;
 
-        Scripts::parse_count(string_builder, json);
-        string_builder.allocate()?;
         self.parse_alloc(string_builder, json);
         self.filled = true;
         Ok(gypfile_from_json(json))

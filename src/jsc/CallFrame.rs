@@ -6,7 +6,7 @@ use crate::{JSGlobalObject, JSValue};
 #[cfg(debug_assertions)]
 use bun_core::ZStr;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Call Frame for JavaScript -> Native function calls. The bindings
     /// generator decodes its arguments in C++: see `docs/project/bindgen.mdx`.
     pub struct CallFrame;
@@ -17,7 +17,7 @@ impl CallFrame {
         let mut str = bun_core::String::default();
         let mut line: c_uint = 0;
         let mut column: c_uint = 0;
-        Bun__CallFrame__getCallerSrcLoc(self, global_this, &mut str, &mut line, &mut column);
+        Bun__CallFrame__getCallerSrcLoc(Some(self), global_this, &mut str, &mut line, &mut column);
         CallerSrcLoc { str, line, column }
     }
 
@@ -101,7 +101,7 @@ impl<'a> ArgumentsSlice<'a> {
 // caller must NUL-scan, so it stays `unsafe fn`.
 unsafe extern "C" {
     safe fn Bun__CallFrame__getCallerSrcLoc(
-        cf: &CallFrame,
+        cf: Option<&CallFrame>,
         global: &JSGlobalObject,
         out_str: &mut bun_core::String,
         out_line: &mut c_uint,

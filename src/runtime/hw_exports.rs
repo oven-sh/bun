@@ -84,7 +84,7 @@ pub(crate) fn set_override_module_run_main(vm: &VirtualMachine, is_patched: bool
 // HOST_EXPORT(Bun__VirtualMachine__setOverrideModuleRunMainPromise, c)
 pub(crate) fn set_override_module_run_main_promise(
     vm: &VirtualMachine,
-    promise: *mut JSInternalPromise,
+    promise: &JSInternalPromise,
 ) {
     if vm.pending_internal_promise().is_none() {
         vm.set_pending_internal_promise(Some(promise));

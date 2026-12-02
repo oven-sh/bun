@@ -14,8 +14,8 @@ use crate::load::loaders::{
     to_host_loader,
 };
 use crate::load::plugin_modules::ENTRY_TEXT_NAMESPACE;
-use crate::load::sources::{ModulePaths, PluginModuleName, SourceKind};
-use crate::module_keys::path_of_form;
+use crate::load::sources::{ModulePaths, PluginModuleName, SourceKind, parsed_source};
+use crate::module_keys::{path_of_form, path_of_form_beside_queries};
 use crate::options::PathOptions;
 use crate::statistics::Stage;
 
@@ -33,6 +33,7 @@ pub(super) struct FileMaps<'s> {
     paths_with_multiple_forms: FxHashSet<&'s [u8]>,
     entry_point_indexes: FxHashMap<FileId, usize>,
     entry_point_paths: FxHashSet<Vec<u8>>,
+    paths_with_queries: FxHashSet<Vec<u8>>,
 }
 
 impl<'s> FileMaps<'s> {
@@ -49,6 +50,11 @@ impl<'s> FileMaps<'s> {
                 let path = files.modules[file.idx()].path.text;
                 let loader = files.compiled(file).map_or(BY_NAME, |it| it.loader);
                 maps.add_linkable_file(path, file, loader);
+            }
+            let source = parsed_source(files, file);
+            if let Some(it) = source.and_then(|it| it.file_with_query.as_ref()) {
+                maps.paths_with_queries
+                    .insert([&*it.file, &*it.query].concat());
             }
         }
         for (index, &file) in files.entry_points().iter().enumerate() {
@@ -161,10 +167,23 @@ pub(super) fn compute_public_path(context: &PathContext<'_>, input: &PathInput<'
     };
     let needs_suffix = maps.needs_suffix(input.file, input.canonical_path, &path)
         || is_data_that_only_an_attribute_asks_for(context, input);
-    match input.is_linkable && needs_suffix {
-        true => path_of_form(&path, requested_loader(input.host_loader, input.file_name)).into(),
-        false => path.into(),
+    if !input.is_linkable || !needs_suffix {
+        return path.into();
     }
+    let loader = requested_loader(input.host_loader, input.file_name);
+    if !matches!(loader, Loader::Js | Loader::Jsx | Loader::Ts | Loader::Tsx) {
+        return path_of_form(&path, loader).into();
+    }
+    let path_of_file = [input.file_name, input.query].concat();
+    let is_path_with_query = |marks| {
+        let form = path_of_form_beside_queries(&path_of_file, loader, marks);
+        maps.paths_with_queries.contains(&form)
+    };
+    let mut marks = 0;
+    while is_path_with_query(marks) {
+        marks += 1;
+    }
+    path_of_form_beside_queries(&path, loader, marks).into()
 }
 
 pub(super) fn compute_name_of_third_party_file(

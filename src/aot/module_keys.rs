@@ -141,6 +141,13 @@ pub fn path_of_form(path: &[u8], loader: Loader) -> Vec<u8> {
     [path, b"?", loader_name(loader).as_bytes()].concat()
 }
 
+pub fn path_of_form_beside_queries(path: &[u8], loader: Loader, marks: usize) -> Vec<u8> {
+    let marks = MARK_BESIDE_QUERIES.repeat(marks);
+    [path, b"?", &marks, loader_name(loader).as_bytes()].concat()
+}
+
+const MARK_BESIDE_QUERIES: &[u8] = b"type=";
+
 pub fn path_without_form(path: &[u8]) -> Option<&[u8]> {
     let mark = bun_core::strings::last_index_of_char(path, b'?')?;
     Some(&path[..mark])
@@ -149,7 +156,11 @@ pub fn path_without_form(path: &[u8]) -> Option<&[u8]> {
 pub fn is_path_of_form(path: &[u8], file_name: &[u8], query: &[u8], loader: Loader) -> bool {
     path_without_form(path).is_some_and(|file| {
         let suffix = &path[file.len()..];
-        suffix[1..] == *loader_name(loader).as_bytes()
+        let mut word = &suffix[1..];
+        while let Some(rest) = word.strip_prefix(MARK_BESIDE_QUERIES) {
+            word = rest;
+        }
+        *word == *loader_name(loader).as_bytes()
             && !file_name.ends_with(suffix)
             && file.ends_with(query)
     })

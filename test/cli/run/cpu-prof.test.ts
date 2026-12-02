@@ -1,3 +1,4 @@
+// Runs alone: it compares what a timer samples with a clock.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "fs";
 import { bunEnv, bunExe, isGlibc, isWindows, tempDir } from "harness";

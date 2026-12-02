@@ -2332,8 +2332,6 @@ static void spin(uint64_t milliseconds) {
   }
 }
 
-// Creates no handles: on Windows that aborts in a libuv callback (see the
-// uv_queue_work test).
 static void stop_cpu_profile_and_log_program_node() {
   int64_t elapsed = (uv_hrtime() - last_profile_started_at) / 1000;
   CpuProfile *profile = idle_test_profiler->Stop(last_profile_id);

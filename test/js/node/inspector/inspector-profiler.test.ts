@@ -1,3 +1,4 @@
+// Runs alone: it compares what a timer samples with a clock.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, tempDir } from "harness";
 import inspector from "node:inspector";
@@ -728,7 +729,6 @@ describe("node:inspector", () => {
       expect(waiting.idleSamples).toBeGreaterThan(0);
     });
 
-    // On Windows the handler runs inside the uv_run() that waited.
     test("ends where an I/O callback begins, also if that callback stops the profile", async () => {
       using peer = Bun.listen({
         hostname: "127.0.0.1",

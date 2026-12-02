@@ -217,6 +217,8 @@ impl Stdio {
                 to: d.to,
             }),
             Self::Capture | Self::Pipe | Self::ReadableStream(_) => SpawnOptionsStdio::Buffer,
+            // Only `net.connect({ fd })` can close the handle, so it stays ours until `.stdio` is read.
+            Self::SocketFd if cfg!(windows) => SpawnOptionsStdio::Buffer,
             Self::SocketFd => SpawnOptionsStdio::SocketFd,
             Self::Ipc => SpawnOptionsStdio::Ipc,
             Self::Fd(fd) => SpawnOptionsStdio::Pipe(*fd),

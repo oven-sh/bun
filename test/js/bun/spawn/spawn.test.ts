@@ -2743,6 +2743,27 @@ describe.concurrent.skipIf(!isWindows)("Windows child processes", () => {
     expect(handleGrowth).toBeLessThan(10);
   });
 
+  it.each(["pipe", "socket-fd"])("close the %j slots that were never read once collected", async kind => {
+    const { handleGrowth } = await run({
+      "main.js": `
+        ${handleCountSource}
+        const stdio = ["ignore", "ignore", "ignore", ...Array(8).fill("${kind}")];
+        const spawnAll = () =>
+          Promise.all(Array.from({ length: 8 }, () => Bun.spawn({ cmd: [process.execPath, "-v"], stdio }).exited));
+        (async () => {
+          const baseline = handleCount();
+          await spawnAll();
+          for (const deadline = Date.now() + 2000; handleCount() - baseline >= 32 && Date.now() < deadline; ) {
+            Bun.gc(true);
+            await new Promise(setImmediate);
+          }
+          console.log(JSON.stringify({ handleGrowth: handleCount() - baseline }));
+        })();
+      `,
+    });
+    expect(handleGrowth).toBeLessThan(32);
+  });
+
   it("accept a command line of at most 32766 characters", async () => {
     // The command line is `x -e 0 <filler>`.
     const spawnWithLength = (length: number) =>

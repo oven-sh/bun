@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs, { readdirSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import path from "path";
-import { TestRegistry } from "registry";
+import { installEnv, TestRegistry } from "registry";
 
 // Whether `bun init` emits CLAUDE.md depends on a `claude` binary being on
 // PATH, which varies by CI machine — disable the detection so the directory
@@ -13,7 +13,7 @@ const realInstallEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
 // registry has empty packages for the blank template and nothing for the others.
 const storage = tempDir("bun-init-registry", {});
 const registry = new TestRegistry({ storage: String(storage) }).start();
-const initEnv = { ...realInstallEnv, BUN_CONFIG_REGISTRY: registry.url };
+const initEnv = { ...installEnv(String(storage), realInstallEnv), BUN_CONFIG_REGISTRY: registry.url };
 
 beforeAll(async () => {
   for (const [name, version] of [

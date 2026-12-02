@@ -145,6 +145,7 @@ mod lib_c {
         type Js = LibcRequest;
         /// Lookups of the same name from any context wait on the one in flight.
         const OUTLIVES_SCRIPT: bool = true;
+        const IS_SLOW_IO: bool = true;
         fn run(
             this: &mut Self,
             done: bun_jsc::Completion<Self>,
@@ -1056,7 +1057,7 @@ pub(crate) mod internal {
         drop(guard);
     }
 
-    fn work_pool_callback(req: Arc<Request>) {
+    fn slow_io_pool_callback(req: Arc<Request>) {
         let mut service_buf = [0u8; 21];
         let key = &req.key;
         let host = key.host.as_deref();
@@ -1103,7 +1104,7 @@ pub(crate) mod internal {
             return Err(req);
         }
         let Some(host) = &req.key.host else {
-            // Null host: fall through to getaddrinfo(NULL, service) on the work pool.
+            // Null host: fall through to getaddrinfo(NULL, service) on the slow I/O pool.
             return Err(req);
         };
         // SAFETY: `loop_` is the live uSockets loop; `EventLoopHandle::set_as_parent_of` set its parent.
@@ -1357,7 +1358,7 @@ pub(crate) mod internal {
             return caller_ref;
         }
 
-        // if dns_sd is unavailable, fall back to the work pool
+        // if dns_sd is unavailable, fall back to the slow I/O pool
         #[cfg(target_os = "macos")]
         let Err(req) = lookup_dns_sd(req, loop_) else {
             bun_output::scoped_log!(
@@ -1375,16 +1376,16 @@ pub(crate) mod internal {
             "getaddrinfo({}) = cache miss (libc)",
             bstr::BStr::new(host.unwrap_or(b""))
         );
-        run_on_work_pool(req);
+        run_on_slow_io_pool(req);
         caller_ref
     }
 
-    /// getaddrinfo() on the work pool; the result reaches every waiter through
+    /// getaddrinfo() on the slow I/O pool; the result reaches every waiter through
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).
-    pub(super) fn run_on_work_pool(req: Arc<Request>) {
-        let _ = bun_threading::work_pool::WorkPool::go(req, work_pool_callback);
+    pub(super) fn run_on_slow_io_pool(req: Arc<Request>) {
+        bun_threading::work_pool::WorkPool::go_slow_io(req, slow_io_pool_callback);
     }
 
     pub(crate) fn prefetch_from_js(hostname: &[u8], port: u16) {

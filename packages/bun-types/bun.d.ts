@@ -2596,9 +2596,9 @@ declare module "bun" {
          *
          * [`getaddrinfo`](https://man7.org/linux/man-pages/man3/getaddrinfo.3.html)
          * is the POSIX standard function for blocking DNS resolution. Bun runs
-         * it in Bun's thread pool, which is limited to `cpus / 2`, so many
-         * concurrent DNS lookups can pause other concurrent IO until the
-         * lookups finish.
+         * it in a thread pool for slow calls, so many concurrent DNS lookups
+         * can delay other lookups, including those of new connections, but not
+         * file system or CPU-bound work.
          *
          * On macOS, `"getaddrinfo"` shouldn't be necessary because
          * `"system"` uses the same API underneath (except non-blocking).

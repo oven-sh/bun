@@ -1,6 +1,7 @@
 import { dlopen, read, type Pointer } from "bun:ffi";
 import { expect, test } from "bun:test";
-import { isCI, isMacOS, isWindows } from "harness";
+import { bunEnv, bunExe, compileFixture, isCI, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { join } from "node:path";
 
 // Helper to determine if we should use unrestricted keychain access
 // This is needed for macOS CI environments where user interaction is not available
@@ -363,4 +364,43 @@ test.todoIf(isCI && !isWindows)("Bun.secrets handles concurrent operations", asy
   }
 
   await Promise.all(promises);
+});
+
+test.skipIf(!isLinux || !Bun.which("cc"))("Bun.secrets does not hold up the work pool while it waits", async () => {
+  using dir = tempDir("secrets-slow", {
+    // The first call loads the library, and the others wait for it.
+    "hook.c": `
+      #define _GNU_SOURCE
+      #include <dlfcn.h>
+      #include <string.h>
+      #include <unistd.h>
+      static int gate[2];
+      __attribute__((constructor)) static void init(void) { (void)!pipe(gate); }
+      void *dlopen(const char *name, int flags) {
+        char byte;
+        if (!name || strncmp(name, "libglib", 7)) return ((typeof(&dlopen))dlsym(RTLD_NEXT, "dlopen"))(name, flags);
+        while (read(gate[0], &byte, 1)) {}
+        return 0;
+      }
+      void release(void) { close(gate[1]); }
+    `,
+    "main.mjs": `
+      const { release } = require("bun:ffi").dlopen(process.argv[2], { release: {} }).symbols;
+      const calls = ["a", "b"].map(name => Bun.secrets.get({ service: "bun-test", name }).catch(error => error.code));
+      await require("fs").promises.readFile("main.mjs");
+      release();
+      console.log(...(await Promise.all(calls)));
+    `,
+  });
+  const hook = compileFixture(join(String(dir), "hook.c"));
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs", hook],
+    env: { ...bunEnv, LD_PRELOAD: [hook, bunEnv.LD_PRELOAD].filter(Boolean).join(":"), UV_THREADPOOL_SIZE: "2" },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("ERR_SECRETS_PLATFORM_ERROR ERR_SECRETS_PLATFORM_ERROR\n");
+  expect(exitCode).toBe(0);
 });

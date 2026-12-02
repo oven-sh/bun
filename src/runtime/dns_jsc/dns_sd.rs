@@ -692,10 +692,10 @@ impl SharedConnection {
             match inf.request {
                 // A connect-path lookup lives in the process-wide cache and may
                 // have waiters on other threads (and its outcome is cached): this
-                // thread going away is not an answer. Finish it on the work pool.
+                // thread going away is not an answer. Finish it on the slow I/O pool.
                 Request::Internal(req) => {
                     drop(inf.query);
-                    internal::run_on_work_pool(req);
+                    internal::run_on_slow_io_pool(req);
                 }
                 // A dns.lookup() from this thread's script: only this VM waits on it.
                 Request::Jsc(_) => Self::fail(inf),

@@ -191,6 +191,8 @@ pub trait JobContext: Sized + 'static {
 
     /// Whether the job is queued under `ContextId::NONE`: [`then`](Self::then) also runs after the scheduling context stops or `bun test --isolate` moves on.
     const OUTLIVES_SCRIPT: bool = false;
+    /// Whether [`run`](Self::run) waits for the network or for the user, and so must not occupy the work pool.
+    const IS_SLOW_IO: bool = false;
 
     /// Pool thread, VM not yet in its final wait when the pool reached the job
     /// (a job reached later is handed back unrun, as Node's environment
@@ -219,6 +221,8 @@ pub trait OwnedJob: Sized + 'static {
 
     /// As [`JobContext::OUTLIVES_SCRIPT`].
     const OUTLIVES_SCRIPT: bool;
+    /// As [`JobContext::IS_SLOW_IO`]. It does not apply to [`resume`](Self::resume).
+    const IS_SLOW_IO: bool = false;
     /// Whether [`run`](Self::run) is also called during the VM's final wait.
     const SHOULD_RUN_DURING_TEARDOWN: bool = false;
 
@@ -286,6 +290,7 @@ impl<C: JobContext> OwnedJob for C {
     type Shared = ();
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = <C as JobContext>::OUTLIVES_SCRIPT;
+    const IS_SLOW_IO: bool = <C as JobContext>::IS_SLOW_IO;
 
     fn run(job: Running<Self>) {
         // SAFETY: live job, whose `off` is the pool's for this callback. A `Completion` does not reach it.
@@ -450,7 +455,12 @@ impl<C: OwnedJob> Job<C> {
             if C::Shared::CANCELLABLE {
                 cx.vm().jobs.with_mut(|j| j.push(&raw mut (*job).header));
             }
-            WorkPool::schedule(&raw mut (*job).pooled.task);
+            let task = &raw mut (*job).pooled.task;
+            if C::IS_SLOW_IO {
+                WorkPool::schedule_slow_io(task);
+            } else {
+                WorkPool::schedule(task);
+            }
         }
     }
 

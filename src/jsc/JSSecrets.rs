@@ -47,6 +47,8 @@ pub(crate) struct SecretsJob {
 impl crate::JobContext for SecretsJob {
     type OffThread = Self;
     type Js = Strong;
+    /// The keychain can ask the user for a password.
+    const IS_SLOW_IO: bool = true;
 
     fn run(this: &mut Self, done: crate::Completion<Self>) -> Option<crate::Completion<Self>> {
         Bun__SecretsJobOptions__runTask(&this.options);

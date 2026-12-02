@@ -127,22 +127,65 @@ impl Batch {
         // projected from the raw pointer, so that it covers the whole allocation.
         unsafe { Batch::from(T::field_of(raw)) }
     }
+
+    fn from_fn<C: Send + 'static>(context: C, function: fn(C)) -> Batch {
+        // PERF: `function` is stored as a runtime field rather than
+        // monomorphized into the callback — profile if it shows up on a hot path.
+        #[repr(C)]
+        struct TaskType<C> {
+            task: Task,
+            context: C,
+            function: fn(C),
+        }
+
+        intrusive_work_task!([C] TaskType<C>, task);
+        impl<C: Send + 'static> OwnedTask for TaskType<C> {
+            fn run(self: Box<Self>) {
+                (self.function)(self.context);
+            }
+        }
+
+        Batch::from_owned(Box::new(TaskType {
+            task: Task::default(),
+            context,
+            function,
+        }))
+    }
 }
 
 static POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 #[cold]
-fn create() -> ThreadPool {
+fn create(min_threads: u16) -> ThreadPool {
     ThreadPool::init(crate::thread_pool::Config {
-        max_threads: u32::from(bun_core::get_thread_count()),
+        max_threads: u32::from(bun_core::get_thread_count().max(min_threads)),
         stack_size: crate::thread_pool::POOL_THREAD_STACK_SIZE,
     })
+}
+
+/// The threads for what libuv calls `UV__WORK_SLOW_IO`, which would otherwise hold up all other work.
+fn slow_io_pool() -> &'static ThreadPool {
+    // A thread that waits needs no CPU, so small machines get more than one for each.
+    const MIN_THREADS: u16 = 16;
+    static SLOW_IO_POOL: OnceLock<ThreadPool> = OnceLock::new();
+    static HAS_THREAD: OnceLock<bool> = OnceLock::new();
+    let pool = SLOW_IO_POOL.get_or_init(|| {
+        create(MIN_THREADS)
+            .named("Bun Slow IO")
+            .without_spare_threads()
+    });
+    // If the OS cannot start the pool's first thread, what is scheduled on the pool never runs.
+    let has_thread = HAS_THREAD.get_or_init(|| {
+        pool.warm(1);
+        pool.has_workers()
+    });
+    if *has_thread { pool } else { WorkPool::get() }
 }
 
 impl WorkPool {
     #[inline]
     pub fn get() -> &'static ThreadPool {
-        POOL.get_or_init(create)
+        POOL.get_or_init(|| create(0))
     }
 
     /// SAFETY: as [`Batch::from`].
@@ -167,29 +210,21 @@ impl WorkPool {
     }
 
     pub fn go<C: Send + 'static>(context: C, function: fn(C)) -> Result<(), bun_alloc::AllocError> {
-        // PERF: `function` is stored as a runtime field rather than
-        // monomorphized into the callback — profile if it shows up on a hot path.
-        #[repr(C)]
-        struct TaskType<C> {
-            task: Task,
-            context: C,
-            function: fn(C),
-        }
-
-        intrusive_work_task!([C] TaskType<C>, task);
-        impl<C: Send + 'static> OwnedTask for TaskType<C> {
-            fn run(self: Box<Self>) {
-                (self.function)(self.context);
-            }
-        }
-
-        // `schedule_new` calls `get()` between the two stores to `task.callback`, so both would stay.
-        let batch = Batch::from_owned(Box::new(TaskType {
-            task: Task::default(),
-            context,
-            function,
-        }));
+        let batch = Batch::from_fn(context, function);
         Self::get().schedule(batch);
         Ok(())
+    }
+
+    /// As [`schedule`](Self::schedule), for a task that waits for the network or for the user.
+    ///
+    /// SAFETY: as [`Batch::from`].
+    pub unsafe fn schedule_slow_io(task: *mut Task) {
+        // SAFETY: fn contract.
+        slow_io_pool().schedule(unsafe { Batch::from(task) });
+    }
+
+    /// As [`go`](Self::go), for a function that waits for the network or for the user.
+    pub fn go_slow_io<C: Send + 'static>(context: C, function: fn(C)) {
+        slow_io_pool().schedule(Batch::from_fn(context, function));
     }
 }

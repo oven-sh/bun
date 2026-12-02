@@ -683,11 +683,12 @@ function reportFailures(failures: Set<Id>) {
 
   // For each failed boundary, re-compute the path to the root.
   for (const boundary of failures) {
-    DEBUG.ASSERT(!boundary.endsWith(".html")); // caller should have already reloaded
     const module = registry.get(boundary)!;
     DEBUG.ASSERT(module);
     DEBUG.ASSERT(module.selfAccept === null);
     if (module.importers.size === 0) {
+      // An html file with an importer is a module that a script imports as text.
+      DEBUG.ASSERT(!boundary.endsWith(".html")); // caller should have already reloaded
       message += `Module "${boundary}" is a root module that does not self-accept.\n`;
       continue;
     }

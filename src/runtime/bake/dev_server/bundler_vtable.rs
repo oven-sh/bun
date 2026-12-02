@@ -40,8 +40,8 @@ bun_bundler::link_impl_DevServerHandle! {
                 .track_resolution_failure(import_source, specifier, renderer, loader)
                 .map_err(Into::into)
         },
-        is_file_cached(abs_path, side) => {
-            (*this).is_file_cached(abs_path, side).map(|e| {
+        is_file_cached(abs_path, side, request) => {
+            (*this).is_file_cached(abs_path, side, request).map(|e| {
                 use bun_bundler::bake_types::CacheKind;
                 bun_bundler::bake_types::CacheEntry {
                     kind: match e.kind {
@@ -50,8 +50,12 @@ bun_bundler::link_impl_DevServerHandle! {
                         FileKind::Asset => CacheKind::Asset,
                         FileKind::Css => CacheKind::Css,
                     },
+                    exact: e.exact,
                 }
             })
+        },
+        bundle_again_for_import(abs_path, side, importer, request) => {
+            (*this).bundle_again_for_import(abs_path, side, importer, request)
         },
         asset_hash(abs_path) => (*this).graphs.assets.get_hash(abs_path),
         current_bundle_start_data() => {

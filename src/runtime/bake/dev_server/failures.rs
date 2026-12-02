@@ -345,11 +345,12 @@ impl DevServer {
         if matches!(err.name(), "ENOENT" | "FileNotFound" | "ModuleNotFound") {
             // Special-case files being deleted: the importers report them.
             match graph {
-                bake::Graph::Server | bake::Graph::Ssr => {
-                    self.graphs.server.on_file_deleted(abs_path, bv2)?
-                }
+                bake::Graph::Server | bake::Graph::Ssr => self
+                    .graphs
+                    .on_file_deleted::<{ Side::Server }>(&self.router, abs_path, bv2)?,
                 bake::Graph::Client => {
-                    self.graphs.client.on_file_deleted(abs_path, bv2)?;
+                    self.graphs
+                        .on_file_deleted::<{ Side::Client }>(&self.router, abs_path, bv2)?;
                     // The html file of a route has no importer.
                     if let Some(file) = self
                         .graphs

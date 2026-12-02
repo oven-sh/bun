@@ -52,7 +52,7 @@ impl DevServer {
                 // A router whose pages also run in the browser: the same files, in the client graph.
                 for path in self.client_page_files(bundle.route_index).iter() {
                     let stale = match self.graphs.client.get_file_index(path) {
-                        Some(index) => self.graphs.client.stale_files.is_set(index.get() as usize),
+                        Some(index) => self.graphs.client.is_stale_for_route(index.get() as usize),
                         None => true,
                     };
                     if stale {
@@ -82,10 +82,18 @@ impl DevServer {
 #[derive(Copy, Clone)]
 pub(crate) struct CacheEntry {
     pub(crate) kind: FileKind,
+    /// The module was made with what the import asks for: see `incremental_graph::Built::is`.
+    pub(crate) exact: bool,
 }
 
 impl DevServer {
-    pub(crate) fn is_file_cached(&mut self, path: &[u8], side: bake::Graph) -> Option<CacheEntry> {
+    /// `request` is what the import asks for: see `incremental_graph::Edge::request`.
+    pub(crate) fn is_file_cached(
+        &mut self,
+        path: &[u8],
+        side: bake::Graph,
+        request: Option<Loader>,
+    ) -> Option<CacheEntry> {
         // Barrel files with deferred records must always be re-parsed.
         if self.barrel_files_with_deferrals.contains_key(path) {
             return None;
@@ -108,6 +116,7 @@ impl DevServer {
                 }
                 return Some(CacheEntry {
                     kind: $file.file_kind(),
+                    exact: $file.built.is(request),
                 });
             }};
         }
@@ -123,6 +132,97 @@ impl DevServer {
                     }
             }),
         }
+    }
+
+    /// For an import in `importer` that `is_file_cached` answered with a module of another loader.
+    /// True when the file is bundled again with what the import asks for: see
+    /// `Graphs::import_changes_loader`. The file is then stale for the rest of the bundle.
+    pub(crate) fn bundle_again_for_import(
+        &mut self,
+        path: &[u8],
+        side: bake::Graph,
+        importer: &[u8],
+        request: Option<Loader>,
+    ) -> bool {
+        let _g = self.graph_safety_lock.guard();
+        macro_rules! check {
+            ($g:ident, $side:expr) => {{
+                let Some(index) = self.graphs.$g.get_file_index(path) else {
+                    return false;
+                };
+                if !self.graphs.import_changes_loader::<{ $side }>(
+                    &self.router,
+                    index,
+                    importer,
+                    request,
+                ) {
+                    return false;
+                }
+                self.graphs.$g.stale_files.set(index.get() as usize);
+                true
+            }};
+        }
+        match side {
+            bake::Graph::Client => check!(client, bake::Side::Client),
+            bake::Graph::Server | bake::Graph::Ssr => check!(server, bake::Side::Server),
+        }
+    }
+
+    /// The entry points as the bundler takes them, each with the loader that
+    /// `Graphs::rebundle_loader` gives it. A file that `Graphs::leaves_to_imports` is not one of
+    /// them: it stays stale, and the resolver reads its directory again, as the entry point of
+    /// the file does.
+    fn entry_points_for_bundler<'a>(
+        &mut self,
+        entry_points: &'a EntryPointList,
+    ) -> Vec<bundler::bake_types::EntryPoint<'a>> {
+        use bundler::bake_types::{EntryPoint, EntryPointFlags};
+        use entry_point_list::Flags;
+
+        let _g = self.graph_safety_lock.guard();
+        let has_requests = self.graphs.has_requests();
+        let mut list = Vec::with_capacity(entry_points.set.len());
+        for (path, &flags) in entry_points.set.iter() {
+            let mut entry = EntryPoint {
+                abs_path: path,
+                flags: EntryPointFlags(flags.difference(Flags::HTML).bits()),
+                client_loader: flags.contains(Flags::HTML).then_some(Loader::Html),
+                server_loader: None,
+            };
+            if has_requests {
+                let (graphs, router) = (&self.graphs, &self.router);
+                let mut left = Flags::empty();
+                if flags.contains(Flags::CLIENT)
+                    && !flags.contains(Flags::HTML)
+                    && let Some(index) = graphs.client.get_file_index(path)
+                {
+                    if graphs.leaves_to_imports(router, index, entry_points) {
+                        left |= Flags::CLIENT;
+                    } else {
+                        entry.client_loader = graphs.rebundle_loader(router, index);
+                    }
+                }
+                if flags.intersects(Flags::SERVER | Flags::SSR)
+                    && let Some(index) = graphs.server.get_file_index(path)
+                {
+                    if graphs.leaves_to_imports(router, index, entry_points) {
+                        left |= Flags::SERVER | Flags::SSR;
+                    } else {
+                        entry.server_loader = graphs.rebundle_loader(router, index);
+                    }
+                }
+                if !left.is_empty() {
+                    let dir = bun_paths::dirname(path).unwrap_or(path);
+                    let _ = self.server_transpiler.resolver.bust_dir_cache(dir);
+                    entry.flags.0 &= !left.bits();
+                    if entry.flags.0 == 0 {
+                        continue;
+                    }
+                }
+            }
+            list.push(entry);
+        }
+        list
     }
 
     fn append_opaque_entry_point<const SIDE: bake::Side>(
@@ -144,13 +244,11 @@ impl DevServer {
             bake::Side::Server => self
                 .graphs
                 .server
-                .stale_files
-                .is_set(file_index.get() as usize),
+                .is_stale_for_route(file_index.get() as usize),
             bake::Side::Client => self
                 .graphs
                 .client
-                .stale_files
-                .is_set(file_index.get() as usize),
+                .is_stale_for_route(file_index.get() as usize),
         };
         if stale {
             entry_points.append_js(&file_names[file_index.get() as usize], SIDE.graph())?;
@@ -345,6 +443,8 @@ impl DevServer {
         }
 
         self.graphs.incremental_result.reset();
+        // Before the bundle has the transpilers: this can read a directory again.
+        let bundler_entry_points = self.entry_points_for_bundler(&entry_points);
 
         let pending_request = self.server.map(PendingRequest::new);
 
@@ -411,20 +511,12 @@ impl DevServer {
             self.graphs.server.reset();
         }
 
-        // LAYERING: `bun_bundler::bake_types::EntryPointList` is the TYPE_ONLY
-        // mirror of this file's `EntryPointList` (moved down so `bun_bundler`
-        // can name it without depending on `bun_runtime`). Convert by value —
-        // both `Flags` are `#[repr(transparent)] u8` with identical bit layout.
-        let start_data = bv2.start_from_bake_dev_server(&{
-            let mut bt = bundler::bake_types::EntryPointList::empty();
-            for (k, v) in entry_points.set.iter() {
-                bun_core::handle_oom(
-                    bt.set
-                        .put(k, bundler::bake_types::EntryPointFlags(v.bits())),
-                );
-            }
-            bt
-        })?;
+        // LAYERING: `bun_bundler::bake_types::EntryPointFlags` is the TYPE_ONLY
+        // mirror of `entry_point_list::Flags` without `HTML` (moved down so
+        // `bun_bundler` can name it without depending on `bun_runtime`). Both are
+        // `#[repr(transparent)] u8` with identical bit layout.
+        let start_data = bv2.start_from_bake_dev_server(&bundler_entry_points)?;
+        drop(bundler_entry_points);
         drop(entry_points);
         // End the AST scope and move its state into the bundle so the small
         // `AstVec`s built during setup stay alive until the bundle completes.

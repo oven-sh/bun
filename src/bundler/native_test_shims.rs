@@ -48,6 +48,7 @@ not_called_by_tests! {
     __bun_dispatch__DevServerHandle__Bake__handle_parse_task_failure
     __bun_dispatch__DevServerHandle__Bake__finalize_bundle
     __bun_dispatch__DevServerHandle__Bake__current_bundle_start_data
+    __bun_dispatch__DevServerHandle__Bake__bundle_again_for_import
     __bun_dispatch__DevServerHandle__Bake__barrel_needed_exports
     __bun_dispatch__DevServerHandle__Bake__asset_hash
     URL__getFileURLString

@@ -9,6 +9,10 @@ pub(crate) struct HotUpdateContext<'a> {
     pub import_records: &'a [bun_ast::import_record::List<'a>],
     /// bundle_v2.Graph.input_files.items(.loader)
     pub loaders: &'a [Loader],
+    /// bundle_v2.Graph.input_files.items(.flags)
+    pub input_flags: &'a [bundler::Graph::InputFileFlags],
+    /// The loaders of the bundler's transpilers, by `bake::Graph`: see `built`.
+    pub path_loaders: [&'a bun_ast::LoaderHashTable; 3],
     /// Which files have a server-component boundary.
     pub server_to_client_bitset: DynamicBitSet,
     /// Used to reduce calls to the IncrementalGraph hash table.
@@ -63,6 +67,28 @@ impl<'a> HotUpdateContext<'a> {
         };
 
         &mut self.resolved_index_cache[start..][..len][i.get() as usize]
+    }
+
+    /// What the module of a source of this bundle was made with. `graph` is the graph of the
+    /// source.
+    pub(crate) fn built(
+        &self,
+        index: bun_ast::Index,
+        graph: bake::Graph,
+    ) -> incremental_graph::Built {
+        use bun_resolver::fs::PathResolverExt as _;
+        use incremental_graph::Built;
+        let i = index.get() as usize;
+        if self.input_flags[i].contains(bundler::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN) {
+            return Built::ByPlugin;
+        }
+        let (path, loader) = (&self.sources[i].path, self.loaders[i]);
+        let of_path = self.path_loaders[graph as usize];
+        if !path.is_file() || path.loader(of_path).unwrap_or(Loader::File) == loader {
+            Built::OfPath
+        } else {
+            Built::Asked(loader)
+        }
     }
 }
 
@@ -288,6 +314,12 @@ fn finalize_bundle_inner(
         import_records,
         sources: input_file_sources,
         loaders: input_file_loaders,
+        input_flags: bv2.graph.input_files.items_flags(),
+        path_loaders: [
+            bv2.loaders_for_target(bun_ast::Target::Browser),
+            bv2.loaders_for_target(bun_ast::Target::Bun),
+            bv2.loaders_for_target(bun_ast::Target::ServerComponentsSsr),
+        ],
         server_to_client_bitset: scb_bitset,
         resolved_index_cache: &mut resolved_index_cache,
         server_seen_bit_set: DynamicBitSet::default(), // assigned below
@@ -295,6 +327,8 @@ fn finalize_bundle_inner(
     };
 
     let quoted_source_contents = result.linker_graph.files.items_quoted_source_contents();
+    // Both passes set it: a file that starts or stops being a stylesheet, and an edge that comes or goes.
+    dev.graphs.incremental_result.had_adjusted_edges = false;
     // Pass 1, update the graph's nodes, resolving every bundler source
     // index into its `IncrementalGraph(...).FileIndex`
     let js_chunk = &chunks[0];
@@ -427,9 +461,10 @@ fn finalize_bundle_inner(
             // file follows those edges to rebundle this chunk.
             *ctx.get_cached_index(bake::Side::Client, index) =
                 CachedFileIndex::from(Some(file_index));
+            let built = ctx.built(index, bake::Graph::Client);
             dev.graphs
                 .client
-                .restore_failed_css_root(file_index, hash(entry_key));
+                .restore_failed_css_root(file_index, hash(entry_key), built);
             // This lets a server route's trace reach the failed client file.
             if metadata.imported_on_server {
                 dev.graphs
@@ -568,8 +603,6 @@ fn finalize_bundle_inner(
         0
     })?;
     ctx.server_seen_bit_set = DynamicBitSet::init_empty(dev.graphs.server.bundled_files.len())?;
-
-    dev.graphs.incremental_result.had_adjusted_edges = false;
 
     dev.prepare_and_log_resolution_failures()?;
     dev.report_html_routes_without_html()?;
@@ -894,8 +927,8 @@ fn finalize_bundle_inner(
             }
             w_int!(i32, i32::try_from(i).expect("int cast"));
 
-            // If no edges were changed, then it is impossible to
-            // change the list of CSS files.
+            // The list of CSS files is the same when no edge changed and no
+            // file started or stopped being a stylesheet.
             if had_adjusted_edges {
                 ctx.gts.clear();
                 dev.graphs.client.current_css_files.clear();

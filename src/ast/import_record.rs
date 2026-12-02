@@ -112,6 +112,18 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
+
+        /// Dev server: `loader` is not the loader of the resolved path. `with { type }` asks for it, or an html link to a url asset does.
+        const ASKS_FOR_LOADER = 1 << 22;
+    }
+}
+
+impl ImportRecord<'_> {
+    /// See `Flags::ASKS_FOR_LOADER`.
+    #[inline]
+    pub fn requested_loader(&self) -> Option<Loader> {
+        self.loader
+            .filter(|_| self.flags.contains(Flags::ASKS_FOR_LOADER))
     }
 }
 

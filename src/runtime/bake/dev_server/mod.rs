@@ -142,6 +142,7 @@ pub(crate) struct IncrementalResult {
     pub(crate) framework_routes_affected: Vec<RouteIndexAndRecurseFlag>,
     pub(crate) html_routes_soft_affected: Vec<route_bundle::Index>,
     pub(crate) html_routes_hard_affected: Vec<route_bundle::Index>,
+    /// Also set when a file starts or stops being a stylesheet: both change the stylesheets of a page.
     pub(crate) had_adjusted_edges: bool,
     pub(crate) client_components_added: Vec<incremental_graph::ServerFileIndex>,
     pub(crate) client_components_removed: Vec<incremental_graph::ServerFileIndex>,

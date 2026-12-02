@@ -542,28 +542,31 @@ describe("Bun.serve http2 lifecycle", () => {
       `new ReadableStream({ type: "direct", async pull(c) { while (left) await c.write(next()); c.close(); } })`,
     ],
     ["a generator", "(async function* () { while (left) yield next(); })()"],
-  ])(
-    "a body from %s goes on when the client has nothing to send",
-    async (_, body) => {
-      const [size, count, pattern] = [256 * 1024, 100, "abcdefghijklmnopqrstuvwxyz0123456789_"];
-      await using proc = spawnServer(
-        `let left = ${count};
-        // Views, because the collector wakes the event loop too.
-        const bytes = Buffer.alloc(${size + count}, "${pattern}");
-        const next = () => bytes.subarray(left, left-- + ${size});`,
-        `return new Response(${body});`,
-      );
-      const raw = await connectWithWideWindows(proc);
-      raw.headers(1, baseHeaders("/"));
-      const received = await raw.body(1);
-      raw.close();
-      const bytes = Buffer.alloc(size + count, pattern);
-      const chunks = Array.from({ length: count }, (_, i) => bytes.subarray(count - i, count - i + size));
-      expect(received.equals(Buffer.concat(chunks))).toBe(true);
-    },
-    // The timer of the Date header ends a stall within a second, and there were 40 of them.
-    20_000,
-  );
+  ])("a body from %s goes on when the client has nothing to send", async (_, body) => {
+    const [size, count, pattern] = [256 * 1024, 40, "abcdefghijklmnopqrstuvwxyz0123456789_"];
+    await using proc = spawnServer(
+      `let left = ${count}, stalls = 0, last = Infinity;
+      // Views, because the collector wakes the event loop too.
+      const bytes = Buffer.alloc(${size + count}, "${pattern}");
+      function next() {
+        // A stall lasts until the timer of the Date header fires, which is once a second.
+        if (performance.now() - last > 500) stalls++;
+        last = performance.now();
+        return bytes.subarray(left, left-- + ${size});
+      }`,
+      `return new Response(left ? ${body} : String(stalls));`,
+    );
+    const raw = await connectWithWideWindows(proc);
+    raw.headers(1, baseHeaders("/"));
+    const received = await raw.body(1);
+    raw.headers(3, baseHeaders("/"));
+    const stalls = Number(await raw.body(3));
+    raw.close();
+    const bytes = Buffer.alloc(size + count, pattern);
+    const chunks = Array.from({ length: count }, (_, i) => bytes.subarray(count - i, count - i + size));
+    expect(received.equals(Buffer.concat(chunks))).toBe(true);
+    expect(stalls).toBeLessThan(4);
+  });
 
   test.concurrent("a response that ends with its request unread does not hold back later ones", async () => {
     await using proc = spawnServer(

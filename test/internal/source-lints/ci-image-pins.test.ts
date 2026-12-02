@@ -59,13 +59,14 @@ test("scripts/agent.ts, which runs on the machines alone, puts the spec's Rust d
 
 // Not a pin. The nightly wipes the machine it runs on and reboots it, so no test runs it: its text is read.
 test("scripts/agent.ts: a Mac's nightly empties the symbol cache of coresymbolicationd", () => {
-  // The parts of the script that remove something. A comment with the same words is not one of them.
+  // The removals that the shell of the nightly runs, however the script around them is written. A comment with
+  // the same words is not one of them.
   const removals = readFileSync(join(root, "scripts/agent.ts"), "utf8")
     .split("\n")
     .map(line => line.trim())
-    .filter(line => line.startsWith("`{ rm -rf "));
-  expect(removals).toContain(
-    "`{ rm -rf /System/Volumes/Data/System/Library/Caches/com.apple.coresymbolicationd/* || true; } && ` +",
+    .filter(line => !line.startsWith("//") && line.includes("rm -rf "));
+  expect(removals.join("\n")).toContain(
+    "rm -rf /System/Volumes/Data/System/Library/Caches/com.apple.coresymbolicationd/*",
   );
 });
 

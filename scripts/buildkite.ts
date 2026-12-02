@@ -762,6 +762,11 @@ export function printEnvironment(): void {
       show("Limits", ["sh", "bash"], "ulimit -a");
       show("Disk (df)", ["sh", "bash"], "df");
     }
+    if (isMacOS) {
+      // The cache of coresymbolicationd, which only root can read and which the nightly of a bare agent empties
+      // (scripts/agent.ts). This tool of macOS says its size to any user.
+      show("Symbol cache", ["sh", "bash"], "symbolscache status");
+    }
     if (isLinux) {
       show("Memory", ["sh", "bash"], "free -m -w");
       show("Docker", ["sh", "bash"], "docker ps");

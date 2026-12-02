@@ -275,6 +275,24 @@ async function main() {
     });
   });
 
+  // A free instance does not end the wait for a LOCAL name here, so a new client has to try for itself.
+  r.pipeBusy = await new Promise(resolve => {
+    const { CreateNamedPipeW } = require("bun:ffi").dlopen("kernel32.dll", {
+      CreateNamedPipeW: { args: ["ptr", "u32", "u32", "u32", "u32", "u32", "u32", "ptr"], returns: "i64" },
+    }).symbols;
+    const name = "\\\\\\\\.\\\\pipe\\\\LOCAL\\\\bun-test-ac-busy-" + process.pid;
+    const create = () => CreateNamedPipeW(Buffer.from(name + "\\0", "utf16le"), 3, 0, 3, 0, 0, 0, null);
+    const connect = label => net.connect(name, () => resolve(label)).on("error", e => resolve(label + ":" + e.code));
+    create();
+    fs.openSync(name, "r+");
+    connect("waiting client");
+    setImmediate(() => {
+      create();
+      create();
+      connect("new client");
+    });
+  });
+
   r.forkIpc = await (async () => {
     fs.writeFileSync("fork-child.js", 'process.send("ping"); process.on("message", () => process.exit(0));');
     const cp = require("child_process");
@@ -369,6 +387,7 @@ main().then(
       // which maps to EADDRINUSE as in Node.js.
       expect(["EACCES", "EADDRINUSE"]).toContain(r.pipeNonLocal);
       expect(r.pipeLocal).toBe("LISTENED");
+      expect(r.pipeBusy).toBe("new client");
       expect(r.forkIpc).toBe("OK");
       // No network capability + no loopback exemption: the probe records a
       // classified outcome; this guards only an unset key, an unclassified

@@ -1,10 +1,10 @@
 use crate::atom::{Atom, known};
-use crate::bind::{JsDeclarationKind, Parent, PatParent, assignment_declaration_kind};
+use crate::bind::PatParent;
 use crate::check::mapped::AccessNode;
 use crate::check::shape::{Access, Found};
 use crate::check::{Checker, Program, root_declaration};
 use crate::fold::{Constant, FoldedValue};
-use crate::hir::{ExprId, ExprKind, PatId, StmtId, VarKind};
+use crate::hir::{ExprId, PatId, StmtId, VarKind};
 use crate::module_format::ModuleFormat;
 use crate::program::{FileId, FileRole, Files, Sym};
 use crate::resolve::Options;
@@ -133,38 +133,29 @@ impl<'s> Checker<'_, 's> {
         self.module_options(file).no_implicit_any && !self.is_inferred_file(file)
     }
 
-    /// True if `ty` is the object literal that an untyped file assigns to its `module.exports`, and the file stores `name`
-    /// beside it: `module.exports = { a }; module.exports.b = b;`. A build forgives a use of such a name
+    /// True if `ty` is what an untyped file assigns to its `module.exports`, and the file stores `name` beside it:
+    /// `module.exports = { a }; module.exports.b = b;`. A build forgives a use of such a name
     /// (`is_about_name_stored_beside_module_exports`).
-    pub(in crate::check) fn is_stored_beside_module_exports(&self, ty: TypeId, name: Atom) -> bool {
-        let Some((file, _, literal)) = self.symbol_declaration_of_object_type(ty) else {
+    pub(in crate::check) fn is_stored_beside_module_exports(
+        &mut self,
+        ty: TypeId,
+        name: Atom,
+    ) -> bool {
+        let declared =
+            (self.parts(ty).iter()).find_map(|&part| self.symbol_declaration_of_object_type(part));
+        let Some((file, ..)) = declared else {
             return false;
-        };
-        if literal.is_none() || name == known::export_equals {
-            return false;
-        }
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        // `module.exports = exports = {}`
-        let mut value = literal;
-        let assigns_module_exports = loop {
-            let assignment = match bound.parent_of_expr(value) {
-                Parent::Expr(parent) if parent.is_some() => parent,
-                _ => break false,
-            };
-            let is_assigned = matches!(
-                hir[assignment].kind,
-                ExprKind::Assign { op: None, value: assigned, .. } if assigned == value
-            );
-            if !is_assigned {
-                break false;
-            }
-            if assignment_declaration_kind(hir, assignment) == JsDeclarationKind::ModuleExports {
-                break true;
-            }
-            value = assignment;
         };
         let files = self.files();
-        assigns_module_exports && files.export(files.file_symbol(file), name).is_some()
+        if name == known::export_equals || !files.hir(file).is_js || !files.module(file).is_module()
+        {
+            return false;
+        }
+        let module = files.file_symbol(file);
+        let Some(assigned) = files.export(module, known::export_equals) else {
+            return false;
+        };
+        files.export(module, name).is_some() && self.type_of_symbol(assigned) == ty
     }
 
     pub(in crate::check) fn follows_variables_that_start_empty(&self, file: FileId) -> bool {

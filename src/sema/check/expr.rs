@@ -20,6 +20,26 @@ enum PatternKind {
     Assignment,
 }
 
+/// What an access reads that misses a name. See `Checker::type_under_missing_name`.
+#[derive(Copy, Clone)]
+pub(super) enum Accessed {
+    /// The object of a property access or an element access, or what a declaration destructures.
+    Expr(ExprId),
+    /// What a pattern inside another pattern destructures, or an assignment pattern. Its expression is not looked up.
+    InPattern,
+    /// A type, or a value that nothing narrows: a parameter, what a loop hands to its pattern.
+    Unnarrowed,
+}
+
+/// See `Checker::type_before_narrowing`.
+enum Unnarrowed {
+    /// The expression is no reference, so nothing narrows it.
+    Same,
+    Type(TypeId),
+    /// A reference whose type without narrowing is not found.
+    Unknown,
+}
+
 #[derive(Copy, Clone)]
 enum WalkOutwards {
     ConstContext,
@@ -1427,7 +1447,7 @@ impl<'p, 's> Checker<'p, 's> {
             let is_unchecked_js = self.is_unchecked_js_suggestion(file, e, left);
             if (!is_unchecked_js || self.p.files.is_compile_build())
                 && let Some(found) = self.type_under_missing_name(
-                    Some((file, Some(obj))),
+                    Some((file, Accessed::Expr(obj))),
                     left,
                     Some(name),
                     !target.written,
@@ -4031,14 +4051,14 @@ impl<'p, 's> Checker<'p, 's> {
     ///
     /// `ObjectFlagsJSLiteral` means nothing to tsc under noImplicitAny, which is one option of its whole program. A compile
     /// build has the option file by file and an untyped file never reports implicit any, so its literals keep the flag.
-    /// `reader` is the file that reads, and the object of its access if it has one. A file that reports implicit any
-    /// gets `None` too, which is tsc's error. But tsc gives each literal of a union the names of the others, as
-    /// `undefined`, and a build may not (`are_widened_each_by_itself`). So a name that a literal of the union has is no
-    /// error there. Narrowing leaves one literal of a union: then the type that the object has where nothing narrows it
-    /// says what the others have.
+    /// `reader` is the file that reads, and what its access reads. A file that reports implicit any gets `None` too,
+    /// which is tsc's error. But tsc gives each literal of a union the names of the others, as `undefined`, and a build
+    /// may not (`are_widened_each_by_itself`). So a name that a literal of the union has is no error there. Narrowing
+    /// leaves one literal of a union: then the type that the object has where nothing narrows it says what the others
+    /// have, and where that type is not found the name is anything.
     pub(super) fn type_under_missing_name(
         &mut self,
-        reader: Option<(FileId, Option<ExprId>)>,
+        reader: Option<(FileId, Accessed)>,
         ty: TypeId,
         name: Option<Atom>,
         is_read: bool,
@@ -4047,51 +4067,109 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         let read = name.filter(|_| is_read);
-        let of_some = read.and_then(|name| self.type_of_name_that_some_literals_have(ty, name));
         let held = reader.filter(|&(file, _)| self.reports_implicit_any(file));
-        let Some((file, object)) = held else {
+        let Some((file, accessed)) = held else {
+            let of_some = read.and_then(|name| self.type_of_name_that_some_literals_have(ty, name));
             return Some(of_some.unwrap_or(TypeId::ANY));
         };
         let name = name?;
-        if of_some.is_some() {
-            return of_some;
-        }
-        if self.property_that_some_literals_have(ty, name).is_some()
-            || self.is_stored_beside_module_exports(ty, name)
+        // A type parameter reads as its constraint.
+        let literals = if self.is_deferred(ty) {
+            self.base_constraint(ty)
+        } else {
+            ty
+        };
+        if self
+            .property_that_some_literals_have(literals, name)
+            .is_some()
         {
+            let of_some =
+                read.and_then(|name| self.type_of_name_that_some_literals_have(literals, name));
+            return Some(of_some.unwrap_or(TypeId::ANY));
+        }
+        if self.is_stored_beside_module_exports(literals, name) {
             return Some(TypeId::ANY);
         }
-        let unnarrowed = self.type_before_narrowing(file, object?)?;
-        let others_have = (self.parts(unnarrowed).iter())
-            .any(|&other| self.is_js_literal_type(other) && self.prop_ref(other, name).is_some());
-        others_have.then_some(if is_read {
-            TypeId::UNDEFINED
-        } else {
-            TypeId::ANY
+        let unnarrowed = match accessed {
+            Accessed::Unnarrowed => return None,
+            Accessed::InPattern => return Some(TypeId::ANY),
+            Accessed::Expr(object) => match self.type_before_narrowing(file, object) {
+                Unnarrowed::Same => return None,
+                Unnarrowed::Unknown => return Some(TypeId::ANY),
+                Unnarrowed::Type(unnarrowed) => unnarrowed,
+            },
+        };
+        self.has_literal_with_name(unnarrowed, name)
+            .then_some(if is_read {
+                TypeId::UNDEFINED
+            } else {
+                TypeId::ANY
+            })
+    }
+
+    /// True if an object literal of an untyped file in `ty` has the name `name`. A type parameter stands for its
+    /// constraint.
+    fn has_literal_with_name(&mut self, ty: TypeId, name: Atom) -> bool {
+        (self.parts(ty).iter()).any(|&part| {
+            if self.is_deferred(part) {
+                let constraint = self.base_constraint(part);
+                constraint != part && self.has_literal_with_name(constraint, name)
+            } else {
+                self.is_js_literal_type(part) && self.prop_ref(part, name).is_some()
+            }
         })
     }
 
-    /// The type of the reference `e` where no control flow narrows it or what it is a property of: the type of a name, or
-    /// of the property in `obj.name`. `None` for any other expression.
-    fn type_before_narrowing(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
-        match self.hir(file).exprs.get(e.idx())?.kind {
+    /// The type of the expression `e` where no control flow narrows it (`isNarrowableReference`).
+    fn type_before_narrowing(&mut self, file: FileId, e: ExprId) -> Unnarrowed {
+        let Some(expr) = self.hir(file).exprs.get(e.idx()) else {
+            return Unnarrowed::Same;
+        };
+        let (object, name, index) = match expr.kind {
             ExprKind::Ident(name) => {
-                let symbol = self.symbol_of_identifier(file, e, name)?;
-                Some(self.type_of_symbol(symbol))
-            }
-            ExprKind::Dot { obj, name, .. } => {
-                let object = match self.type_before_narrowing(file, obj) {
-                    Some(object) => object,
-                    None => self.type_of_expr(file, obj),
+                let Some(symbol) = self.symbol_of_identifier(file, e, name) else {
+                    return Unnarrowed::Same;
                 };
-                self.type_of_property(object, name)
+                let declared = self.type_of_symbol(symbol);
+                // A variable without a type and without a value has the type of what was assigned to it last.
+                return if self.is_automatic_type(declared) {
+                    Unnarrowed::Unknown
+                } else {
+                    Unnarrowed::Type(declared)
+                };
             }
-            _ => None,
+            ExprKind::NonNull(inner) => return self.type_before_narrowing(file, inner),
+            ExprKind::Dot { obj, name, .. } => (obj, name, ExprId::NONE),
+            ExprKind::Index { obj, index, .. } => (obj, Atom::NONE, index),
+            ExprKind::Assign { .. }
+            | ExprKind::Binary {
+                op: BinOp::Comma, ..
+            } => return Unnarrowed::Unknown,
+            _ => return Unnarrowed::Same,
+        };
+        let object = match self.type_before_narrowing(file, object) {
+            Unnarrowed::Type(object) => object,
+            Unnarrowed::Same => self.type_of_expr(file, object),
+            Unnarrowed::Unknown => return Unnarrowed::Unknown,
+        };
+        let index = index.is_some().then(|| self.type_of_expr(file, index));
+        // What `undefined` or another part lacks is read off the parts that have it.
+        let mut found: SmallVec<[TypeId; 4]> = SmallVec::new();
+        for &part in self.parts(object) {
+            found.extend(match index {
+                Some(index) => self.indexed_access_if_any(part, index),
+                None => self.type_of_property(part, name),
+            });
+        }
+        if found.is_empty() {
+            Unnarrowed::Unknown
+        } else {
+            Unnarrowed::Type(self.union(&found))
         }
     }
 
     /// `isJSLiteralType`. It does not ask who reads: see `type_under_missing_name`.
-    fn is_js_literal_type(&mut self, ty: TypeId) -> bool {
+    pub(super) fn is_js_literal_type(&mut self, ty: TypeId) -> bool {
         // The flag has no effect under noImplicitAny.
         if self.p.files.options.no_implicit_any && !self.p.files.is_compile_build() {
             return false;

@@ -1,6 +1,7 @@
 //! Types computed from other types: `keyof`, `T[K]`, conditional, mapped and template literal types.
 
 use super::alias::NewAlias;
+use super::expr::Accessed;
 use super::related::FileSpan;
 use super::shortcuts::task_fact;
 use super::*;
@@ -1167,25 +1168,33 @@ impl<'p, 's> Checker<'p, 's> {
         access_node: AccessNode,
         access_flags: AccessFlags,
     ) -> Option<TypeId> {
+        if !self.is_js_literal_type(object) {
+            return None;
+        }
         let reader = access_node.file().map(|file| {
             let (hir, bound) = (self.hir(file), self.bound(file));
             let accessed = match access_node {
                 // `a["b"]` is stored as `a.b`.
                 AccessNode::ElementAccess(_, e) => match hir[e].kind {
-                    ExprKind::Index { obj, .. } | ExprKind::Dot { obj, .. } => Some(obj),
-                    _ => None,
+                    ExprKind::Index { obj, .. } | ExprKind::Dot { obj, .. } => Accessed::Expr(obj),
+                    _ => Accessed::Unnarrowed,
                 },
-                // `const { b } = a`
                 AccessNode::PropertyName(_, property) => {
-                    match bound.pat_parent[hir[property].value.idx()] {
-                        PatParent::Prop(pattern, _) => match bound.pat_parent[pattern.idx()] {
-                            PatParent::Var(declaration) => Some(hir[declaration].init),
-                            _ => None,
-                        },
-                        _ => None,
+                    let pattern = match bound.pat_parent[hir[property].value.idx()] {
+                        PatParent::Prop(pattern, _) => bound.pat_parent[pattern.idx()],
+                        _ => PatParent::None,
+                    };
+                    match pattern {
+                        // `const { b } = a`
+                        PatParent::Var(declaration) if hir[declaration].init.is_some() => {
+                            Accessed::Expr(hir[declaration].init)
+                        }
+                        PatParent::Prop(..) | PatParent::Elem(..) => Accessed::InPattern,
+                        _ => Accessed::Unnarrowed,
                     }
                 }
-                _ => None,
+                AccessNode::Name(_) => Accessed::InPattern,
+                _ => Accessed::Unnarrowed,
             };
             (file, accessed)
         });

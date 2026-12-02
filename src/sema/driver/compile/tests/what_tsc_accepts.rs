@@ -133,7 +133,7 @@ const NARROWED: &str = "export const read = \"a\" in held ? held.b : held.a;\n";
 // each of these.
 #[test]
 fn a_checked_file_is_held_to_the_names_of_an_untyped_literal_however_it_uses_them() {
-    let uses: [(&str, u32); 14] = [
+    let uses: [(&str, u32); 15] = [
         ("export const read = held.b;\n", 2339),
         ("held.b = 1;\n", 2339),
         ("export const read = held[\"b\"];\n", 7053),
@@ -148,7 +148,8 @@ fn a_checked_file_is_held_to_the_names_of_an_untyped_literal_however_it_uses_the
             "declare const name: string;\nexport const { [name]: read } = held;\n",
             2537,
         ),
-        ("let b;\n({ b } = held);\n", 2339),
+        ("export const read = held!.b;\n", 2339),
+        ("export const read = [held][0].b;\n", 2339),
         (
             "export const kept = held;\nexport type Read = (typeof held)[\"b\"];\n",
             2339,
@@ -263,8 +264,36 @@ fn a_checked_file_is_held_to_the_names_of_a_literal_that_an_untyped_file_widens_
 fn a_checked_file_is_held_to_no_name_of_a_literal_that_tsc_widens_beside_others() {
     let inner =
         "const inner = held.inner;\nexport const read = \"a\" in inner ? inner.b : inner.a;\n";
-    let cases: [(&str, &str); 28] = [
+    let cases: [(&str, &str); 35] = [
         (ONE_OF_TWO, NARROWED),
+        (
+            ONE_OF_TWO,
+            "export const read = \"a\" in held! ? held!.b : 0;\n",
+        ),
+        (
+            "export const held = [{ a: 1 }, { b: 2 }];\n",
+            "export const read = \"a\" in held[0] ? held[0].b : 0;\n",
+        ),
+        (
+            ONE_OF_TWO,
+            "let last;\nlast = held;\nexport const read = \"a\" in last ? last.b : 0;\n",
+        ),
+        (
+            "export const held = [].length ? { inner: { a: 1 }, x: 1 } : { inner: { b: 2 }, y: 2 };\n",
+            "export function read() {\n  if (\"x\" in held) {\n    const { inner: { b } } = held;\n    return b;\n  }\n}\n",
+        ),
+        (
+            ONE_OF_TWO,
+            "let b;\nif (\"a\" in held) ({ b } = held);\nexport const read = b;\n",
+        ),
+        (
+            "export const held = { mode: [].length ? { dev: 1 } : { prod: 2 } };\n",
+            "export function read(from?: typeof held) {\n  if (!from) return 0;\n  return \"dev\" in from.mode ? from.mode.prod : from.mode.dev;\n}\n",
+        ),
+        (
+            ONE_OF_TWO,
+            "export const kept = held;\nexport const read = <T extends typeof held>(of: T) => of.b;\n",
+        ),
         (
             "export const held = [].length ? { inner: { p: { q: 1 } }, x: 1 } : { inner: { p: { r: 3 } }, y: 2 };\n",
             "export const read = \"x\" in held ? held.inner.p.r : 0;\n",
@@ -478,6 +507,17 @@ fn a_name_that_some_literals_have_stops_no_build_where_they_are_declared_one_by_
     assert_eq!(codes, [0; 0]);
 }
 
+// tsc 7.0.2 reports TS2339: the literal has no such name. A build does not look up what an assignment pattern reads, and
+// narrowing may have left this literal of a union whose other literals have the name.
+#[test]
+fn a_name_that_an_assignment_pattern_takes_stops_no_build() {
+    let codes = codes_of_reader_of_held(
+        "export const held = { a: 1 };\n",
+        "let b;\n({ b } = held);\nexport const read = b;\n",
+    );
+    assert_eq!(codes, [0; 0]);
+}
+
 // The name is there when the program runs, and a build stops for no use of it, as for a name that a file stores beside its
 // `module.exports` of any other kind. tsc 7.0.2 reports TS2551 or TS2339 for each use.
 #[test]
@@ -490,12 +530,19 @@ fn a_name_stored_beside_the_literal_of_module_exports_stops_nothing() {
     assert_eq!(codes_of_reader(untyped, reader), [0; 0]);
     let reader = "import held from \"./lib.cjs\";\nexport const read = [held.portz, held.other];\n";
     assert_eq!(codes_of_reader(untyped, reader), [2551, 2339]);
-    let chained = (
-        "lib.cjs",
-        "module.exports = exports = { port: 1 };\nexports.ports = [1, 2];\n",
-    );
     let reader = "import held from \"./lib.cjs\";\nexport const read = [held.port, held.ports];\n";
-    assert_eq!(codes_of_reader(chained, reader), [0; 0]);
+    let assigned: [&str; 3] = [
+        "module.exports = exports = { port: 1 };\nexports.ports = [1, 2];\n",
+        "const config = { port: 1 };\nmodule.exports = config;\nmodule.exports.ports = [1, 2];\n",
+        "module.exports = [].length ? { port: 1 } : { port: 2, extra: 1 };\nmodule.exports.ports = [1, 2];\n",
+    ];
+    for untyped in assigned {
+        assert_eq!(
+            codes_of_reader(("lib.cjs", untyped), reader),
+            [0; 0],
+            "{untyped}"
+        );
+    }
     // Nothing runs a file that is imported for its types, and its literal has the names that tsc gives it.
     let reader =
         "import type held from \"./lib.cjs\";\nexport type Read = (typeof held)[\"ports\"];\n";

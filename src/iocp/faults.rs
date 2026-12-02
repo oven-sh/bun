@@ -111,6 +111,7 @@ macro_rules! define_calls {
         imported { $($imported:ident $imported_args:tt)* }
         dynamic { $($dynamic:ident $dynamic_args:tt)* }
     ) => {
+        #[expect(non_camel_case_types)]
         #[derive(Copy, Clone, PartialEq, Eq, Debug)]
         pub(crate) enum Call { $($imported,)* $($dynamic,)* }
 
@@ -146,7 +147,6 @@ define_calls! {
         CreateWaitableTimerExW(a b c d)
         DuplicateHandle(a b c d e f g)
         NtCancelIoFileEx(a b c)
-        NtCreateFile(a b c d e f g h i j k)
         NtDeviceIoControlFile(a b c d e f g h i j)
         NtReadFile(a b c d e f g h i)
         NtRemoveIoCompletionEx(a b c d e f)
@@ -155,6 +155,8 @@ define_calls! {
         SetFileCompletionNotificationModes(a b)
         SetWaitableTimer(a b c d e f)
         WSAIoctl(a b c d e f g h i)
+        WSASocketW(a b c d e f)
+        getsockopt(a b c d e)
     }
     dynamic {
         NtCreateWaitCompletionPacket(a b c)

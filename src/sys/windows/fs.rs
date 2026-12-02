@@ -107,26 +107,25 @@ fn resolve_nt_path(path: &ZStr) -> Result<NtPath, Win32Error> {
     NtPath::new(buf, len)
 }
 
-/// Resolves `path` against the current directory into `\\?\` form, which is not limited to `MAX_PATH`.
-pub fn verbatim_path(path: &[u8]) -> Option<ZBox> {
-    let mut buf = path_buffer_pool::get();
-    let full_path = if path.starts_with(b"\\\\?\\") || path.starts_with(b"\\??\\") {
-        path
-    } else {
-        let mut wide_buf = w_path_buffer_pool::get();
-        let mut full_buf = w_path_buffer_pool::get();
-        let wide_path = wtf16::encode(path, &mut wide_buf[..]).ok()?;
-        let len = super::GetFullPathNameW(wide_path, &mut full_buf[..]).ok()?;
-        if path_syntax::is_console_path(&full_buf[..len])
-            && !path_syntax::is_device_path_or_stem(path)
-        {
-            return None;
-        }
-        let len = wtf16::decode(full_buf[..len].iter().copied(), &mut buf[..])?;
-        &buf[..len]
-    };
-    let [prefix, rest] = path_syntax::to_verbatim_parts(full_path);
-    Some(ZBox::from_vec_with_nul([prefix, rest, &[0]].concat()))
+fn resolve_nt_path_to_open(path: &ZStr) -> Result<NtPath, Win32Error> {
+    let nt_path = resolve_nt_path(path)?;
+    if path_syntax::to_console_path(nt_path.full_name()).is_some()
+        && !path_syntax::is_device_path_or_stem(path.as_bytes())
+    {
+        return Err(Win32Error::FILE_NOT_FOUND);
+    }
+    Ok(nt_path)
+}
+
+/// Resolves `path` against the current directory into `\\?\` form. Fails like [`open`].
+pub fn verbatim_path(path: &ZStr) -> Maybe<ZBox> {
+    let result = resolve_nt_path_to_open(path).and_then(|nt_path| {
+        let name = nt_path.full_name().strip_prefix(bun_core::w!("\\??\\"));
+        let name = name.ok_or(Win32Error::PATH_NOT_FOUND)?.iter().copied();
+        let prefix = bun_core::w!("\\\\?\\").iter().copied();
+        Ok(ZBox::from_vec(wtf16::decode_until_nul(prefix.chain(name))))
+    });
+    map_path_error(result, Tag::open, path)
 }
 
 /// Whether `path` names a pipe, a console or another device.
@@ -242,12 +241,7 @@ fn into_crt_fd(file: OwnedHandle) -> Result<Fd, Win32Error> {
 
 /// Returns a CRT descriptor.
 pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
-    let result = resolve_nt_path(path).and_then(|nt_path| {
-        if path_syntax::to_console_path(nt_path.full_name()).is_some()
-            && !path_syntax::is_device_path_or_stem(path.as_bytes())
-        {
-            return Err(Win32Error::FILE_NOT_FOUND);
-        }
+    let result = resolve_nt_path_to_open(path).and_then(|nt_path| {
         let params = open_flags::translate(flags, mode & !current_umask())
             .ok_or(Win32Error::INVALID_PARAMETER)?;
         let file = create_file(&nt_path, &params)?;
@@ -876,18 +870,12 @@ fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
         .inspect_err(|_| _ = nt::set_file_info(reopened, new_basic_info(old_attributes)))
 }
 
-fn unlink_directory_link(nt_path: &NtPath) -> Result<(), Win32Error> {
-    let options = w::FILE_DIRECTORY_FILE | w::FILE_OPEN_REPARSE_POINT;
-    let link = open_synchronous(nt_path.root_and_name(), w::DELETE, options)?;
-    let info: w::FILE_BASIC_INFORMATION = map_nt_error(nt::query_file_info(link.as_raw_handle()))?;
-    if info.FileAttributes & w::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return Err(Win32Error::ACCESS_DENIED);
-    }
-    match with_link_target(link.as_raw_handle(), |_| Ok(())) {
-        Ok(()) | Err(Win32Error::INVALID_DATA) => delete_by_handle(&link),
-        Err(Win32Error::SYMLINK_NOT_SUPPORTED) => Err(Win32Error::ACCESS_DENIED),
-        Err(error) => Err(error),
-    }
+/// Returns the attributes too: `dir::$INDEX_ALLOCATION` can get past `FILE_NON_DIRECTORY_FILE`.
+fn open_for_delete(nt_path: &NtPath) -> Result<(OwnedHandle, u32), Win32Error> {
+    let options = w::FILE_OPEN_REPARSE_POINT;
+    let file = open_synchronous(nt_path.root_and_name(), w::DELETE, options)?;
+    let info = super::GetFileInformationByHandle(file.as_raw_handle())?;
+    Ok((file, info.dwFileAttributes))
 }
 
 pub fn is_delete_pending(file: HANDLE) -> Option<bool> {
@@ -897,21 +885,27 @@ pub fn is_delete_pending(file: HANDLE) -> Option<bool> {
 
 pub fn unlink(path: &ZStr) -> Maybe<()> {
     let result = resolve_nt_path(path).and_then(|nt_path| {
-        if nt_path.full_name().ends_with(bun_core::w!("\\")) {
-            return unlink_directory_link(&nt_path);
+        let (file, attributes) = open_for_delete(&nt_path)?;
+        if attributes & w::FILE_ATTRIBUTE_DIRECTORY != 0 {
+            if attributes & w::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                return Err(Win32Error::ACCESS_DENIED);
+            }
+            match with_link_target(file.as_raw_handle(), |_| Ok(())) {
+                Ok(()) | Err(Win32Error::INVALID_DATA) => {}
+                Err(Win32Error::SYMLINK_NOT_SUPPORTED) => return Err(Win32Error::ACCESS_DENIED),
+                Err(error) => return Err(error),
+            }
         }
-        let options = w::FILE_NON_DIRECTORY_FILE | w::FILE_OPEN_REPARSE_POINT;
-        match open_existing(nt_path.root_and_name(), w::DELETE, options) {
-            Err(NTSTATUS::FILE_IS_A_DIRECTORY) => unlink_directory_link(&nt_path),
-            file => delete_by_handle(&map_nt_error(file)?),
-        }
+        delete_by_handle(&file)
     });
     map_path_error(result, Tag::unlink, path)
 }
 
 fn remove_directory(nt_path: &NtPath) -> Result<(), Win32Error> {
-    let options = w::FILE_DIRECTORY_FILE | w::FILE_OPEN_REPARSE_POINT;
-    let directory = map_nt_error(open_existing(nt_path.root_and_name(), w::DELETE, options))?;
+    let (directory, attributes) = open_for_delete(nt_path)?;
+    if attributes & w::FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(Win32Error::DIRECTORY);
+    }
     delete_by_handle(&directory)
 }
 
@@ -1192,6 +1186,20 @@ mod tests {
         assert!(is_same_object(ours.fd(), duplicate.fd()));
         assert!(!is_same_object(ours.fd(), theirs.fd()));
         assert!(!is_same_object(Fd::INVALID, Fd::INVALID));
+    }
+
+    #[test]
+    fn verbatim_path_keeps_the_kind_of_path() {
+        for (path, expected) in [
+            ("C:/a/../b", "\\\\?\\C:\\b"),
+            ("\\\\s\\t\\a", "\\\\?\\UNC\\s\\t\\a"),
+            ("\\\\.\\NUL", "\\\\?\\NUL"),
+            ("\\\\?\\C:\\a.", "\\\\?\\C:\\a."),
+            ("\\??\\C:\\a", "\\\\?\\C:\\a"),
+        ] {
+            let path = verbatim_path(&ZBox::from_bytes(path.as_bytes())).unwrap();
+            assert_eq!(path.as_bytes(), expected.as_bytes());
+        }
     }
 
     #[test]

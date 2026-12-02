@@ -6,6 +6,12 @@ import { isASAN, isDebug, rss, tls } from "harness";
 export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean } = {}) {
   const fetchOptions = http2 ? ({ protocol: "http2", tls: { rejectUnauthorized: false } } as const) : {};
   const fetch = (url: string, init: RequestInit = {}) => globalThis.fetch(url, { ...fetchOptions, ...init });
+  const batchSize = 50;
+  // The server ends an HTTP/2 connection whose client resets 1000 streams at once, and the requests on it fail.
+  const iterations = http2 || isDebug || isASAN ? 15 : 50;
+  const ignoreAbort = (error: Error) => {
+    if (error.name !== "AbortError") throw error;
+  };
   let abortEventCount = 0;
   let onAbortHandler = () => {};
   let onRequestContinuePromise = Promise.withResolvers();
@@ -52,8 +58,6 @@ export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean 
   // This test checks that calling req.signal doesn't cause the AbortSignal to be leaked.
   async function testReqSignalGetter() {
     const url = `${server.url}/req-signal-aborted`;
-    const batchSize = 50;
-    const iterations = isDebug || isASAN ? 15 : 50;
 
     async function batch() {
       onRequestContinuePromise = Promise.withResolvers();
@@ -69,9 +73,9 @@ export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean 
       for (let i = 0; i < batchSize; i++) {
         const controller = new AbortController();
         controllers[i] = controller;
-        promises[i] = fetch(url, { signal: controller.signal }).catch(() => {});
+        promises[i] = fetch(url, { signal: controller.signal }).catch(ignoreAbort);
       }
-      await onRequestContinuePromise.promise;
+      await Promise.race([onRequestContinuePromise.promise, Promise.all(promises)]);
 
       for (const controller of controllers) {
         controller.abort();
@@ -96,8 +100,6 @@ export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean 
   // doesn't cause the AbortSignal to be leaked after the request is aborted.
   async function testReqSignalAbortEvent() {
     const url = `${server.url}/req-signal-aborted`;
-    const batchSize = 50;
-    const iterations = isDebug || isASAN ? 15 : 50;
 
     async function batch() {
       onRequestContinuePromise = Promise.withResolvers();
@@ -124,10 +126,10 @@ export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean 
       for (let i = 0; i < batchSize; i++) {
         const controller = new AbortController();
         controllers[i] = controller;
-        promises[i] = fetch(url, { signal: controller.signal }).catch(() => {});
+        promises[i] = fetch(url, { signal: controller.signal }).catch(ignoreAbort);
       }
 
-      await waitForRequests.promise;
+      await Promise.race([waitForRequests.promise, Promise.all(promises)]);
       await Bun.sleep(1);
 
       for (const controller of controllers) {
@@ -154,8 +156,6 @@ export function createAbortSignalLeakSuite({ http2 = false }: { http2?: boolean 
   // This test checks that we decrement the pending activity count for the AbortSignal.
   async function testReqSignalAbortEventNeverResolves() {
     const url = `${server.url}/req-signal-aborted`;
-    const batchSize = 50;
-    const iterations = isDebug || isASAN ? 15 : 50;
 
     async function batch() {
       onRequestContinuePromise = Promise.withResolvers();

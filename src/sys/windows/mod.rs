@@ -483,15 +483,6 @@ fn fill_utf16_buf(mut call: impl FnMut(&mut [u16]) -> usize) -> Result<Vec<u16>,
     }
 }
 
-fn GetFullPathNameW(path: &WStr, buffer: &mut [u16]) -> Result<usize, Win32Error> {
-    let len = buffer.len() as DWORD;
-    // SAFETY: `path` is NUL-terminated; it writes at most `len` units.
-    let rc = unsafe {
-        kernel32::GetFullPathNameW(path.as_ptr(), len, buffer.as_mut_ptr(), ptr::null_mut())
-    };
-    check_len(rc, buffer.len())
-}
-
 pub fn get_full_path_name(path: &WStr) -> Result<Vec<u16>, Win32Error> {
     fill_utf16_buf(|buffer| {
         let len = buffer.len() as DWORD;

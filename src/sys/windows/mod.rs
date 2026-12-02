@@ -1277,8 +1277,9 @@ fn dos_name_below(folders: &[MountFolder], nt_name: &[u16]) -> Option<OSPath> {
     })
 }
 
-/// The name of `file` below the outermost [`MountFolder`] of `path`: its root, or a junction that is no link for
-/// `readlink`. The mount manager gives the same name once it has seen a junction to the root of a volume.
+/// The name of `file` below the outermost [`MountFolder`] of `path`: its drive, or a junction to the root of a volume
+/// that the mount manager knows, which gives the same name once it has seen the junction. Anyone can make one to a
+/// shadow copy or to a folder, and what is there must not seem to be in the folder that has the junction.
 fn dos_name_along(path: &[u16], file: HANDLE) -> Option<OSPath> {
     const SEP: &[u16] = w!("\\");
     /// https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points
@@ -1302,7 +1303,8 @@ fn dos_name_along(path: &[u16], file: HANDLE) -> Option<OSPath> {
         let ancestors: Vec<&[u16]> = bun_paths::ancestors(&path).collect();
         for &ancestor in ancestors.iter().rev() {
             let folder = OSPath::from(ancestor);
-            let dos_name = if ancestor.len() <= root_len {
+            let is_drive = ancestor.len() <= root_len;
+            let dos_name = if is_drive {
                 OSPath::from(ancestor.strip_suffix(SEP).unwrap_or(ancestor))
             } else if GetFileAttributesW(&folder)
                 .is_ok_and(|attributes| attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
@@ -1327,9 +1329,13 @@ fn dos_name_along(path: &[u16], file: HANDLE) -> Option<OSPath> {
             } else {
                 continue;
             };
-            let Some(mut leads_to) = attr_only_open(&folder)
-                .and_then(|opened| final_name_owned(opened.as_raw_handle(), win32::VOLUME_NAME_NT))
-            else {
+            let Some(mut leads_to) = attr_only_open(&folder).and_then(|opened| {
+                let name = |kind| final_name_owned(opened.as_raw_handle(), kind);
+                if !is_drive && !name(win32::VOLUME_NAME_GUID)?.ends_with(SEP) {
+                    return None;
+                }
+                name(win32::VOLUME_NAME_NT)
+            }) else {
                 continue;
             };
             if leads_to.ends_with(SEP) {

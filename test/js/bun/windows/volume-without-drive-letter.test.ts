@@ -60,6 +60,7 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
   let host: string;
   /** `\\?\Volume{..}\`, of which only folders have a junction. */
   let volume: string;
+  let volumeOfProjects: string;
 
   /** `fs.symlinkSync` only makes junctions to drive letters. */
   function junction(path: string, target: string) {
@@ -74,9 +75,10 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     makeTreeSync(dir, files);
     return dir;
   }
-  /** Below `inner`, which is also `a\Dir`, with `link` to `real`. */
+  /** Below `projects`, with `link` to `real`. */
   function projectBehindLink(files: Record<string, string>) {
-    const dir = project("inner", { real: files });
+    // `projects-again` if the mount manager has found both and prefers that one.
+    const dir = fs.realpathSync.native(project("projects", { real: files }));
     fs.symlinkSync("real", join(dir, "link"), "dir");
     return dir;
   }
@@ -111,44 +113,48 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
       `create ${vdisk} maximum=1024 type=expandable`,
       `select ${vdisk}`,
       `attach vdisk`,
-      `create partition primary size=32`,
-      `format fs=ntfs label="${label}-1" quick`,
+      ...[1, 2, 3].flatMap(it => [`create partition primary size=32`, `format fs=ntfs label="${label}-${it}" quick`]),
       `create partition primary`,
-      `format fs=ntfs label="${label}-2" quick`,
+      `format fs=ntfs label="${label}-4" quick`,
     );
 
-    // An event of any disk can make the mount manager find `root`, which would name everything on its volume.
+    // An event of any disk can make the mount manager find the junctions to a root, which changes no name.
     const volumeOfRoot = findVolumeWithoutName(label + "-1");
     junction(join(host, "root"), volumeOfRoot);
-    makeTreeSync(join(host, "root"), { "a/Dir/file": "", "ab/file": "", "ü😀/file": "" });
+    makeTreeSync(join(host, "root"), { "a/Dir/file": "", "a/d:stream": "", "ab/file": "", "ü😀/file": "" });
     junction(join(host, "root", "a", "nested"), volumeOfRoot + "ab");
 
-    volume = findVolumeWithoutName(label + "-2");
-    for (const name of ["a", "ab", "b"]) fs.mkdirSync(volume + name);
-    junction(join(host, "a"), volume + "a");
-    junction(join(host, "b"), volume + "b");
-    junction(join(host, "a", "nested"), volume + "ab");
-    makeTreeSync(host, { "a/Dir/file": "", "a/d:stream": "", "a/nested/file": "", "b/file": "" });
-    junction(join(host, "inner"), volume + "a\\Dir");
+    junction(join(host, "b"), findVolumeWithoutName(label + "-2"));
+    makeTreeSync(join(host, "b"), { "file": "" });
+
+    volume = findVolumeWithoutName(label + "-3");
+    fs.mkdirSync(volume + "folder");
+    junction(join(host, "folder"), volume + "folder");
+    junction(join(host, "root", "folder"), volume + "folder");
+    makeTreeSync(join(host, "folder"), { "Dir/file": "" });
+
+    volumeOfProjects = findVolumeWithoutName(label + "-4");
+    junction(join(host, "projects"), volumeOfProjects);
+    junction(join(host, "projects-again"), volumeOfProjects);
 
     const links: [path: string, target: string, type: fs.symlink.Type][] = [
       ["junction-to-root", join(host, "root"), "junction"],
       ["junction-to-junction-to-root", join(host, "junction-to-root"), "junction"],
       ["junction-to-host", host, "junction"],
-      ["symlink-to-a", "a", "dir"],
-      ["symlink-to-file", "a\\Dir\\file", "file"],
-      ["symlink-to-volume", volume + "a", "dir"],
-      ["a/to-dir", "Dir", "dir"],
-      ["a/to-b", join(host, "b"), "junction"],
-      ["a/to-plain", join(host, "plain"), "junction"],
-      ["a/up-to-b", "..\\b", "dir"],
-      ["root/a/up-to-ab", "..\\ab", "dir"],
+      ["junction-to-folder", join(host, "folder"), "junction"],
+      ["symlink-to-a", "root\\a", "dir"],
+      ["symlink-to-file", "root\\a\\Dir\\file", "file"],
+      ["symlink-to-volume", volume + "folder", "dir"],
+      ["root/a/to-dir", "Dir", "dir"],
       ["root/a/to-b", join(host, "b"), "junction"],
+      ["root/a/to-plain", join(host, "plain"), "junction"],
+      ["root/a/up-to-ab", "..\\ab", "dir"],
+      ["root/up-to-b", "..\\b", "dir"],
       ["junction-to-plain", join(host, "plain", "dir"), "junction"],
-      ["plain/dir/up-to-b", "..\\b", "dir"],
-      ["plain/b", join(host, "junction-to-plain", "up-to-b"), "dir"],
-      ["a/dangling", "missing", "file"],
-      ["a/loop", "loop", "file"],
+      ["plain/dir/up-to-folder", "..\\folder", "dir"],
+      ["plain/folder", join(host, "junction-to-plain", "up-to-folder"), "dir"],
+      ["root/dangling", "missing", "file"],
+      ["root/loop", "loop", "file"],
     ];
     for (const [path, target, type] of links) fs.symlinkSync(target, join(host, path), type);
   }, diskpartTimeout);
@@ -161,24 +167,20 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
       ["root/a/Dir/file", "root\\a\\Dir\\file"],
       ["ROOT\\A\\DIR\\FILE", "root\\a\\Dir\\file"],
       ["root\\ü😀\\file", "root\\ü😀\\file"],
-      ["a", "a"],
-      ["a\\Dir\\file", "a\\Dir\\file"],
 
       ["junction-to-root", "root\\"],
       ["junction-to-junction-to-root\\a", "root\\a"],
-      ["junction-to-host\\a\\Dir", "a\\Dir"],
-      ["symlink-to-a\\Dir", "a\\Dir"],
-      ["symlink-to-a\\d:stream", "a\\d:stream"],
-      ["symlink-to-file", "a\\Dir\\file"],
+      ["junction-to-host\\root\\a", "root\\a"],
+      ["symlink-to-a\\Dir", "root\\a\\Dir"],
+      ["symlink-to-a\\d:stream", "root\\a\\d:stream"],
+      ["symlink-to-file", "root\\a\\Dir\\file"],
 
-      ["a\\to-dir\\file", "a\\Dir\\file"],
-      ["a\\to-b\\file", "b\\file"],
-      ["a\\to-plain\\file", "plain\\file"],
-      ["a\\up-to-b\\file", "b\\file"],
-      ["a\\nested\\file", "a\\nested\\file"],
+      ["root\\a\\to-dir\\file", "root\\a\\Dir\\file"],
+      ["root\\a\\to-b\\file", "b\\file"],
+      ["root\\a\\to-plain\\file", "plain\\file"],
       ["root\\a\\nested\\file", "root\\ab\\file"],
       ["root\\a\\up-to-ab\\file", "root\\ab\\file"],
-      ["root\\a\\to-b\\file", "b\\file"],
+      ["root\\up-to-b\\file", "b\\file"],
     ])("%s is %s", async (path, expected) => {
       expect(await realpathNative(host + "\\" + path)).toEqual(forEveryVariant(host + "\\" + expected));
       expect(await realpathNative(relative(process.cwd(), host) + "\\" + path)).toEqual(
@@ -190,7 +192,7 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
       });
     });
 
-    test.each(["root\\a", "a", "a\\Dir\\file", "junction-to-root\\a", "a\\to-dir", "a\\to-b", "a\\nested"])(
+    test.each(["root\\a", "root\\a\\Dir\\file", "junction-to-root\\a", "root\\a\\to-dir", "root\\a\\to-b\\file"])(
       "%s is what realpathSync says",
       path => {
         expect(fs.realpathSync.native(join(host, path))).toBe(fs.realpathSync(join(host, path)));
@@ -198,37 +200,60 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     );
 
     test.each([
+      "folder",
+      "folder\\Dir\\file",
+      "root\\folder",
+      "junction-to-folder",
       "symlink-to-volume",
-      // Windows goes up from the junction. From its target, `up-to-b` and `plain\b` lead to each other.
-      "junction-to-plain\\up-to-b",
+      // Windows goes up from the junction. From its target, `up-to-folder` and `plain\folder` lead to each other.
+      "junction-to-plain\\up-to-folder",
     ])("%s has no name", async path => {
       expect(fs.existsSync(join(host, path))).toBe(true);
       expect(await realpathNative(join(host, path))).toEqual(forEveryVariant("ENOENT"));
     });
 
-    test.each(["\\\\?\\", "\\\\.\\"])("%sVolume{..}\\a has no name", async prefix => {
-      const path = prefix + volume.slice(4) + "a";
+    test.each(["\\\\?\\", "\\\\.\\"])("%sVolume{..}\\folder has no name", async prefix => {
+      const path = prefix + volume.slice(4) + "folder";
       expect(fs.existsSync(path)).toBe(true);
       expect(await realpathNative(path)).toEqual(forEveryVariant("ENOENT"));
     });
 
+    describe("a shadow copy", () => {
+      beforeAll(() => {
+        fs.mkdirSync(join(host, "projects", "in-shadow"));
+        const powershell = (script: string) => run("powershell.exe", "-NoProfile", "-Command", script).trim();
+        const [id, device] = powershell(`
+          $id = (Invoke-CimMethod Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = '${volumeOfProjects}' }).ShadowID
+          $id; (Get-CimInstance Win32_ShadowCopy -Filter "ID = '$id'").DeviceObject
+        `).split("\r\n");
+        stack.defer(() => run("vssadmin", "delete", "shadows", `/shadow=${id}`, "/quiet"));
+        junction(join(host, "shadow"), device + "\\");
+        junction(join(host, "shadow-folder"), device + "\\in-shadow");
+      }, diskpartTimeout);
+
+      test.each(["shadow", "shadow\\in-shadow", "shadow-folder"])("%s has no name", async path => {
+        expect(fs.existsSync(join(host, path))).toBe(true);
+        expect(await realpathNative(join(host, path))).toEqual(forEveryVariant("ENOENT"));
+      });
+    });
+
     test.each([
       ["root\\missing", "ENOENT"],
-      ["a\\dangling", "ENOENT"],
-      ["a\\Dir\\file\\below", "ENOENT"],
-      ["a\\loop", "ELOOP"],
+      ["root\\dangling", "ENOENT"],
+      ["root\\a\\Dir\\file\\below", "ENOENT"],
+      ["root\\loop", "ELOOP"],
       ["plain\\file\\", "ENOENT"],
     ])("%s is %s", async (path, code) => {
       expect(await realpathNative(host + "\\" + path)).toEqual(forEveryVariant(code));
     });
 
     test("a drive in the device namespace", async () => {
-      const path = join(host, "a", "Dir");
+      const path = join(host, "root", "a");
       expect(await realpathNative("\\\\.\\" + path)).toEqual(forEveryVariant(path));
     });
 
     test("a path longer than MAX_PATH", async () => {
-      const long = join(host, "a", ...Array(4).fill(Buffer.alloc(100, "x").toString()));
+      const long = join(host, "root", ...Array(4).fill(Buffer.alloc(100, "x").toString()));
       fs.mkdirSync(long, { recursive: true });
       expect(await realpathNative(long)).toEqual(forEveryVariant(long));
       expect(await realpathNative("\\\\?\\" + long)).toEqual(forEveryVariant(long));
@@ -236,27 +261,27 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
 
     test("a junction below a name that ends with a dot", async () => {
       fs.mkdirSync(join(host, "dot"));
-      run("cmd.exe", "/d", "/c", "mklink", "/J", join(host, "dot", "a"), volume + "a");
+      fs.symlinkSync(join(host, "root"), join(host, "dot", "to-root"), "junction");
       fs.renameSync(join(host, "dot"), join(host, "dot."));
-      stack.defer(() => fs.rmdirSync(join(host, "dot.", "a")));
-      const path = join(host, "dot.", "a", "Dir");
-      expect(await realpathNative(path)).toEqual(forEveryVariant(path));
+      expect(await realpathNative(join(host, "dot.", "to-root", "a"))).toEqual(
+        forEveryVariant(join(host, "root", "a")),
+      );
     });
 
     test("a drive letter that the mount manager does not know", async () => {
-      using drive = substDrive(join(host, "a"));
+      using drive = substDrive(join(host, "folder"));
       expect(await realpathNative(drive.root)).toEqual(forEveryVariant(drive.root));
       expect(await realpathNative(drive.root.toLowerCase() + "dir")).toEqual(forEveryVariant(drive.root + "Dir"));
     });
 
     test("a junction below a subst drive", async () => {
       using drive = substDrive(host);
-      expect(await realpathNative(drive.root + "a\\Dir")).toEqual(forEveryVariant(join(host, "a", "Dir")));
+      expect(await realpathNative(drive.root + "root\\a")).toEqual(forEveryVariant(join(host, "root", "a")));
     });
 
     test.each([
       ["root", "root\\"],
-      ["a", "a"],
+      ["root\\a", "root\\a"],
     ])("of the working directory %s", async (cwd, expected) => {
       expect(await bun(join(host, cwd), "-p", `require("fs").realpathSync.native(".")`)).toEqual({
         stdout: host + "\\" + expected,
@@ -268,7 +293,7 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
 
   describe.each([
     ["another volume", ""],
-    ["a folder that leads to the same files", "a"],
+    ["a folder that leads to the same files", "projects-again"],
   ])("from %s", (_, folder) => {
     test.concurrent("the resolver follows links", async () => {
       const dir = projectBehindLink({ "module.js": "module.exports = __filename;" });
@@ -361,7 +386,7 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     });
 
     test("copies what is in a folder that leads onto the volume", async () => {
-      await cp("a/nested", "copy-of-folder");
+      await cp("root/a/nested", "copy-of-folder");
       expect(fs.lstatSync(join(host, "copy-of-folder")).isDirectory()).toBe(true);
       expect(fs.readdirSync(join(host, "copy-of-folder"))).toEqual(["file"]);
     });
@@ -370,6 +395,15 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
       await cp("junction-to-plain", "copy-of-junction");
       expect(fs.readlinkSync(join(host, "copy-of-junction"))).toBe(join(host, "plain", "dir"));
     });
+  });
+
+  test.each([
+    ["cpSync", fs.cpSync],
+    ["promises.cp", fs.promises.cp],
+  ])("fs.%s copies what is in a folder that leads onto the volume", async (name, cp) => {
+    await cp(join(host, "root", "a", "nested"), join(host, name), { recursive: true });
+    expect(fs.lstatSync(join(host, name)).isDirectory()).toBe(true);
+    expect(fs.readdirSync(join(host, name))).toEqual(["file"]);
   });
 
   describe("fs.watch", () => {
@@ -383,7 +417,7 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     });
 
     test("throws for a link to nothing", () => {
-      expect(() => fs.watch(join(host, "a", "dangling"))).toThrow(expect.objectContaining({ code: "ENOENT" }));
+      expect(() => fs.watch(join(host, "root", "dangling"))).toThrow(expect.objectContaining({ code: "ENOENT" }));
     });
   });
 
@@ -391,20 +425,22 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     const dir = project("plain", { "package.json": JSON.stringify({ dependencies: { bar: "file:./bar-0.0.2.tgz" } }) });
     fs.copyFileSync(tarball, join(dir, "bar-0.0.2.tgz"));
     expect(await bun(dir, "install", "--linker", "hoisted")).toMatchObject({ exitCode: 0 });
-    fs.cpSync(join(dir, "node_modules"), join(host, "b", "node_modules"), { recursive: true });
-    fs.writeFileSync(join(host, "b", "node_modules", "bar", "kept"), "");
+    fs.cpSync(join(dir, "node_modules"), join(host, "folder", "node_modules"), { recursive: true });
+    fs.writeFileSync(join(host, "folder", "node_modules", "bar", "kept"), "");
     fs.rmSync(join(dir, "node_modules"), { recursive: true });
-    fs.symlinkSync(volume + "b\\node_modules", join(dir, "node_modules"), "dir");
+    fs.symlinkSync(volume + "folder\\node_modules", join(dir, "node_modules"), "dir");
 
     expect(await bun(dir, "patch", "bar")).toEqual({
       stdout: expect.any(String),
       stderr: expect.stringContaining("failed to resolve"),
       exitCode: 1,
     });
-    expect(fs.existsSync(join(host, "b", "node_modules", "bar", "kept"))).toBe(true);
+    expect(fs.existsSync(join(host, "folder", "node_modules", "bar", "kept"))).toBe(true);
   });
 
-  describe.each(["root", "a"])("in a project below %s", folder => {
+  describe("in a project on the volume", () => {
+    const folder = "root";
+
     test.concurrent.each(["hoisted", "isolated"])("bun install --linker %s", async linker => {
       const dir = project(folder, {
         "package.json": JSON.stringify({

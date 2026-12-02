@@ -550,6 +550,7 @@ pub const FILE_RENAME_IGNORE_READONLY_ATTRIBUTE: ULONG = 0x0000_0040;
 // `GetFinalPathNameByHandleW` flag bits (fileapi.h).
 pub const FILE_NAME_NORMALIZED: DWORD = 0x0;
 pub const VOLUME_NAME_DOS: DWORD = 0x0;
+pub const VOLUME_NAME_GUID: DWORD = 0x1;
 pub const VOLUME_NAME_NT: DWORD = 0x2;
 pub const VOLUME_NAME_NONE: DWORD = 0x4;
 

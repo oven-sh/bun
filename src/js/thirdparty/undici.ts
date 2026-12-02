@@ -207,7 +207,7 @@ async function request(
   },
 ) {
   let {
-    method = "GET",
+    method,
     headers: inputHeaders,
     query,
     signal,
@@ -238,8 +238,9 @@ async function request(
   if (typeof url === "string" && query) url = new URL(url);
   if (typeof url === "object" && url !== null && query) if (query) url.search = new URLSearchParams(query).toString();
 
+  // https://github.com/nodejs/undici/blob/v6.21.3/index.js#L99
+  if (!method) method = inputBody ? "PUT" : "GET";
   // https://github.com/nodejs/undici/blob/v6.21.3/lib/core/request.js#L59-L63
-  if (!method) method = "GET";
   else if (typeof method !== "string") throw new InvalidArgumentError("method must be a string");
   else if (!checkIsHttpToken(method)) throw new InvalidArgumentError("invalid request method");
   method = method.toUpperCase();

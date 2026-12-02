@@ -300,6 +300,12 @@ describe("undici", () => {
     //   expect(json.url).toBe(`${hostUrl}/get`);
     // });
 
+    it("sends a PUT if there is a body and no method", async () => {
+      using server = Bun.serve({ port: 0, fetch: async req => new Response(`${req.method} ${await req.text()}`) });
+      const sent = async (options: object) => (await request(server.url.href, options)).body.text();
+      expect([await sent({ body: "a" }), await sent({})]).toEqual(["PUT a", "GET "]);
+    });
+
     it("should prevent body from being attached to GET or HEAD requests", async () => {
       try {
         await request(`${hostUrl}/get`, {

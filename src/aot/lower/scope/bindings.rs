@@ -161,7 +161,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let local = self.scopes.find_local(binding);
         if let Some(local) = local {
             match &placement.storage {
-                Storage::Field { .. } => {
+                Storage::Field { .. } if !self.coroutine.held.contains(&binding) => {
                     self.builder
                         .write_variable_kept_in_field(local.variable, value);
                 }

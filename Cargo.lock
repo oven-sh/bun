@@ -662,7 +662,6 @@ name = "bun_errno"
 version = "0.0.0"
 dependencies = [
  "bun_core",
- "bun_libuv_sys",
  "bun_windows_sys",
  "enum-map",
  "strum",
@@ -1011,6 +1010,7 @@ dependencies = [
  "bun_core",
  "bun_dispatch",
  "bun_errno",
+ "bun_iocp",
  "bun_ptr",
  "bun_spawn_sys",
  "bun_sys",
@@ -1021,6 +1021,18 @@ dependencies = [
  "rustc-hash",
  "strum",
  "thiserror",
+]
+
+[[package]]
+name = "bun_iocp"
+version = "0.0.0"
+dependencies = [
+ "bitflags",
+ "bun_core",
+ "bun_ptr",
+ "bun_sys",
+ "bun_threading",
+ "bun_windows_sys",
 ]
 
 [[package]]
@@ -1130,6 +1142,7 @@ dependencies = [
  "bun_http_types",
  "bun_install",
  "bun_io",
+ "bun_iocp",
  "bun_js_parser",
  "bun_js_printer",
  "bun_jsc_macros",
@@ -1165,16 +1178,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "bun_libuv_sys"
-version = "0.0.0"
-dependencies = [
- "bun_core",
- "bun_windows_sys",
- "bun_wyhash",
- "strum",
 ]
 
 [[package]]
@@ -1490,7 +1493,6 @@ dependencies = [
  "bstr",
  "bun_core",
  "bun_errno",
- "bun_event_loop",
  "bun_paths",
  "bun_spawn",
  "bun_sys",
@@ -1714,12 +1716,12 @@ dependencies = [
  "bun_install_jsc",
  "bun_install_types",
  "bun_io",
+ "bun_iocp",
  "bun_jpeg",
  "bun_js_parser",
  "bun_js_parser_jsc",
  "bun_js_printer",
  "bun_jsc",
- "bun_libuv_sys",
  "bun_lint",
  "bun_lint_driver",
  "bun_lsquic_sys",
@@ -1992,7 +1994,7 @@ dependencies = [
  "bun_errno",
  "bun_event_loop",
  "bun_io",
- "bun_opaque",
+ "bun_iocp",
  "bun_output",
  "bun_ptr",
  "bun_spawn_sys",
@@ -2010,7 +2012,6 @@ dependencies = [
  "bstr",
  "bun_analytics",
  "bun_core",
- "bun_libuv_sys",
  "bun_sys",
  "enumset",
  "libc",
@@ -2104,7 +2105,6 @@ dependencies = [
  "bun_alloc",
  "bun_core",
  "bun_errno",
- "bun_libuv_sys",
  "bun_opaque",
  "bun_paths",
  "bun_windows_sys",
@@ -2230,7 +2230,7 @@ dependencies = [
  "bun_hpack",
  "bun_http1",
  "bun_http_types",
- "bun_libuv_sys",
+ "bun_iocp",
  "bun_opaque",
  "bun_paths",
  "bun_ptr",

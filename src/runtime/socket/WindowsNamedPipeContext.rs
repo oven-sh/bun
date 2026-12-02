@@ -8,7 +8,6 @@ use crate::socket::SSLConfig;
 use crate::socket::windows_named_pipe::{Handlers as NamedPipeHandlers, WindowsNamedPipe};
 use crate::socket::{NewSocket, TCPSocket, TLSSocket};
 use bun_boringssl_sys as boringssl;
-use bun_core::ZStr;
 use bun_event_loop::Task;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, SysErrorJsc};
@@ -36,7 +35,7 @@ pub(crate) struct WindowsNamedPipeContext {
     /// `on_close` and `fail_connect` hand it to the socket's last event. Drops before `named_pipe`.
     socket: OwnedSocket,
     /// `pub(super)` so `WindowsNamedPipeListeningContext::on_client_connect`
-    /// (sibling module) can call `get_accepted_by` on the freshly-created
+    /// (sibling module) can call `accept` on the freshly-created
     /// client.
     pub(super) named_pipe: WindowsNamedPipe,
 
@@ -228,7 +227,6 @@ impl WindowsNamedPipeContext {
         >::new_uninit())
         .cast();
 
-        // named_pipe owns the pipe (PipeWriter owns the pipe and will close and deinit it)
         // Non-capturing closures coerce to `fn(*mut c_void, …)`; each casts the
         // erased ctx ptr back to `*mut Self`.
         let handlers = NamedPipeHandlers {
@@ -308,15 +306,7 @@ impl WindowsNamedPipeContext {
         // TODO: reuse the same context for multiple connections when possibles
 
         let this = WindowsNamedPipeContext::create(cx, socket);
-        let named_pipe = &this.named_pipe;
-
-        let connecting = if path[path.len() - 1] == 0 {
-            // is already null terminated
-            let slice_z = ZStr::from_slice_with_nul(path);
-            named_pipe.connect(slice_z, ssl_config, owned_ctx)
-        } else {
-            named_pipe.connect(&bun_paths::Path::from(path), ssl_config, owned_ctx)
-        };
+        let connecting = this.named_pipe.connect(path, ssl_config, owned_ctx);
         if connecting.is_err() {
             return this.fail_open();
         }

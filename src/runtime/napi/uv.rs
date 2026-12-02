@@ -61,6 +61,7 @@ struct CallbackScope<'a> {
 
 impl<'a> CallbackScope<'a> {
     fn open(global: &'a JSGlobalObject) -> CallbackScope<'a> {
+        (runtime_state().uv_loop.callback_depth).update(|depth| depth + 1);
         CallbackScope {
             global,
             scope: HandleScopeImpl__open(global),
@@ -73,6 +74,7 @@ impl Drop for CallbackScope<'_> {
         // SAFETY: `scope` came from `HandleScopeImpl__open` on `global`, and the addon
         // closed the scopes it opened inside it.
         unsafe { HandleScopeImpl__close(self.global, self.scope) };
+        (runtime_state().uv_loop.callback_depth).update(|depth| depth - 1);
     }
 }
 
@@ -405,16 +407,37 @@ impl UvLoop {
     /// Runs the idle handles, then the prepare handles. `auto_tick` calls this before
     /// it polls. Returns true if the poll must not block.
     pub(crate) fn before_poll(&self, vm: &VirtualMachine) -> bool {
+        let has_called_back = vm.macro_mode.get() && self.call_back_for_macro(vm);
         let is_check_due = self.is_check_due.take() && !self.checks.is_empty();
         if self.idles.is_empty() && self.prepares.is_empty() {
-            return is_check_due;
+            return has_called_back || is_check_due;
         }
         if !vm.script_allowed() {
             return false;
         }
         self.idles.walk(vm);
         self.prepares.walk(vm);
-        is_check_due || !self.idles.is_empty()
+        has_called_back || is_check_due || !self.idles.is_empty()
+    }
+
+    /// The tasks for `async_cb` and `close_cb` wait on the regular loop, which stands still while a macro is awaited.
+    #[cold]
+    fn call_back_for_macro(&self, vm: &VirtualMachine) -> bool {
+        if !vm.script_allowed() || self.callback_depth.get() > 0 {
+            return false;
+        }
+        let _scope = vm.enter_event_loop_scope();
+        let state = self.shared.dispatch_state.load(Ordering::SeqCst);
+        let is_sent = state == DispatchState::Pending as u8;
+        if is_sent {
+            self.dispatch(vm);
+        }
+        let closing = self.pop_closing();
+        let is_closing = closing.is_some();
+        if let Err(err) = UvHandle::call_close_cb(closing, vm.global()) {
+            let _ = bun_jsc::task::report_error_or_terminate(vm.global(), err);
+        }
+        is_sent || is_closing
     }
 
     /// Runs the check handles. `auto_tick` calls this after it polls.
@@ -1233,7 +1256,11 @@ impl UvHandle {
     /// Runs `close_cb` one turn after `uv_close`. The callback usually frees the
     /// handle, so don't read it afterwards.
     pub(crate) fn run_close(global: &JSGlobalObject) -> JsResult<()> {
-        let Some((handle, close_cb)) = runtime_state().uv_loop.pop_closing() else {
+        Self::call_close_cb(runtime_state().uv_loop.pop_closing(), global)
+    }
+
+    fn call_close_cb(closing: Option<Closing>, global: &JSGlobalObject) -> JsResult<()> {
+        let Some((handle, close_cb)) = closing else {
             return Ok(());
         };
         bun_output::scoped_log!(uv, "uv_handle_t {:?}: close_cb", handle);

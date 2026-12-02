@@ -612,6 +612,36 @@ describe("uv stubs", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.each(["run", "build"])("a macro of bun %s gets async_cb and close_cb", async command => {
+    using dir = tempDir("uv-macro", {
+      "macro.ts": `
+        export async function events() {
+          const addon = { exports: {} };
+          process.dlopen(addon, ${JSON.stringify(addonPath)});
+          const events = [];
+          await new Promise(resolve => {
+            addon.exports.testAsync(false, true, event => {
+              events.push(event);
+              if (event === "close") resolve();
+            });
+          });
+          return events.join();
+        }`,
+      "main.ts": `import { events } from "./macro.ts" with { type: "macro" }; console.log(events());`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), command, "main.ts"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout).toContain("async,async,closing,close");
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("uv_queue_work from an addon thread calls back on the loop's thread", async () => {
     const { stdout, stderr, exitCode } = await runInChild(`
       console.log(JSON.stringify(addon.testQueueWorkFromThread()));

@@ -1654,7 +1654,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
           retry: getRetry(),
           parallelism: 40,
           timeout_in_minutes: 25,
-          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 5",
+          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 2.5",
         },
       ],
     };

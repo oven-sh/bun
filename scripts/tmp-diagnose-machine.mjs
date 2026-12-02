@@ -406,6 +406,34 @@ if (!isMainThread) {
     console.log("KERNEL", (await kernelLines.next()).value);
   }
   profile("last");
+
+  // Does a machine slow down while another one on the same host starts processes, as tests do? In every second
+  // window of 15 s of the clock, the odd jobs start 4 at a time. The even jobs measure in all windows.
+  {
+    const odd = Number(process.env.BUILDKITE_PARALLEL_JOB ?? 0) % 2 === 1;
+    const window = () => Math.floor(Date.now() / 15_000);
+    for (let at = window() + 1, end = at + 10; at < end; at++) {
+      while (window() < at) await new Promise(resolve => setTimeout(resolve, 50));
+      const busy = at % 2 === 1;
+      let count = 0;
+      const start = now();
+      if (odd) {
+        if (busy)
+          await Promise.all(
+            [0, 1, 2, 3].map(async () => {
+              for (; window() === at; count++)
+                await new Promise(resolve => spawn(bun, ["-e", "0"], { stdio: "ignore" }).on("exit", resolve));
+            }),
+          );
+        console.log("WINDOW", JSON.stringify({ at, odd, busy, ms: count ? +((now() - start) / count).toFixed(2) : 0 }));
+      } else {
+        for (const stop = now() + 6000; now() < stop; count++) spawnSync(bun, ["-e", "0"], { stdio: "ignore" });
+        const ms = +((now() - start) / count).toFixed(2);
+        kernel.stdin.write("1\n");
+        console.log("WINDOW", JSON.stringify({ at, odd, busy, ms, ...JSON.parse((await kernelLines.next()).value) }));
+      }
+    }
+  }
   kernel.kill();
 
   typeperf.kill();
@@ -428,24 +456,7 @@ if (!isMainThread) {
     "tasks at the end",
     `${boot} Get-ScheduledTask | % { $i=$_ | Get-ScheduledTaskInfo; if ($i.LastRunTime -gt $boot -or $_.State -eq 'Running') { $i.LastRunTime.ToString('HH:mm:ss') + ' ' + $_.State + ' ' + $_.TaskPath + $_.TaskName } }`,
   );
-  ps("events: system", boot + events("System", "; Level=1,2,3") + "; " + events("System", "; Id=7036,7040"));
-  for (const log of [
-    "Microsoft-Windows-Windows Defender/Operational",
-    "Microsoft-Windows-WindowsUpdateClient/Operational",
-    "Microsoft-Windows-Bits-Client/Operational",
-    "Microsoft-Windows-CodeIntegrity/Operational",
-    "Microsoft-Windows-AppXDeploymentServer/Operational",
-    "Microsoft-Windows-Kernel-Processor-Power/Diagnostic",
-  ])
-    ps("events: " + log, boot + events(log));
-  ps(
-    "events: storage latency",
-    `${boot} Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Storage-Storport/Operational'; StartTime=$boot} | select -first 12 | % { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.Id + ' ' + (($_.Message -replace '\\s+',' ') -replace '^(.{0,1200}).*','$1' -replace '(.{200})',"\`$1\`n") }`,
-  );
-  ps(
-    "event logs that grew",
-    `${boot} Get-WinEvent -ListLog * | ? { $_.RecordCount -and $_.LastWriteTime -gt $boot } | % { [pscustomobject]@{n=(Get-WinEvent -FilterHashtable @{LogName=$_.LogName; StartTime=$boot} -MaxEvents 3000 | measure).Count; log=$_.LogName} } | sort n -desc | select -first 14 | ft`,
-    120_000,
-  );
+  ps("events: system", boot + events("System", "; Id=7040"));
+  for (const log of ["Microsoft-Windows-WindowsUpdateClient/Operational"]) ps("events: " + log, boot + events(log));
   process.exit(0);
 }

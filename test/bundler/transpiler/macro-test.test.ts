@@ -1620,6 +1620,7 @@ describe.concurrent("the thread that runs macros", () => {
       expect(result).toEqual(ok("= 1,= 2"));
     });
 
+    // Lists the threads through /proc.
     test.skipIf(!isLinux)("and so do the threads that waited for it", async () => {
       const code = `
         import { readdirSync, readFileSync } from "node:fs";
@@ -1689,7 +1690,7 @@ describe.concurrent("the thread that runs macros", () => {
     });
   });
 
-  test.skipIf(!isLinux)("fails if only the program has a child that the waiter thread watches", async () => {
+  test("fails if only the program has a child that the waiter thread watches", async () => {
     const files = {
       "m.ts": `export const never = () => new Promise(() => {});`,
       "calls.ts": calls("never"),

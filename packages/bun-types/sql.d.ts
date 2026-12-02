@@ -257,13 +257,13 @@ declare module "bun" {
       constructor(message: string, options: { code: string; errno: number; byteOffset?: number | undefined });
     }
 
-    type AwaitPromisesArray<T extends Array<PromiseLike<any>>> = {
+    type AwaitPromisesArray<T extends readonly PromiseLike<any>[]> = {
       [K in keyof T]: Awaited<T[K]>;
     };
 
     type ContextCallbackResult<T> = T extends ResultMetadata
       ? T
-      : T extends Array<PromiseLike<any>>
+      : T extends readonly PromiseLike<any>[]
         ? AwaitPromisesArray<T>
         : Awaited<T>;
     type ContextCallback<T, SQL> = (sql: SQL) => Bun.MaybePromise<T>;

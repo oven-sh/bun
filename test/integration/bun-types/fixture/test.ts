@@ -518,11 +518,37 @@ expectType<Matchers<undefined>>(expect());
   // @ts-expect-error - the second row is missing
   expect(tuple).toEqual([{ id: 1 }]);
 
-  // A result inside another value keeps its metadata in the expected type
+  // A result that is a property of the object, or an element of the array
+  expect({ rows: typed, total: 1 }).toEqual({ rows: [{ id: 1 }], total: 1 });
+  expect({ rows: typed, other: untyped }).toStrictEqual({ rows: [{ id: 1 }], other: [] });
+  expect([typed, untyped]).toEqual([[{ id: 1 }], [{ x: 1 }]]);
+  expect(await Promise.all([Bun.sql<{ id: number }[]>`SELECT 1 AS id`, Bun.sql`SELECT 2 AS x`])).toEqual([
+    [{ id: 1 }],
+    [{ x: 2 }],
+  ]);
+  expect({ match: "abc".match(/b/) }).toEqual({ match: ["b"] });
+  // @ts-expect-error - Property 'id' is missing
+  expect({ rows: typed }).toEqual({ rows: [{ nope: 1 }] });
+  // @ts-expect-error - Type 'string' is not assignable to type 'number'
+  expect({ rows: typed, total: 1 }).toEqual({ rows: [{ id: 1 }], total: "1" });
+  // @ts-expect-error - Property 'total' is missing
+  expect({ rows: typed, total: 1 }).toEqual({ rows: [{ id: 1 }] });
+  // @ts-expect-error - the second result is missing
+  expect(await Promise.all([Bun.sql`SELECT 1`, Bun.sql`SELECT 2`])).toEqual([[{ x: 1 }]]);
+
+  // A result that is deeper keeps its metadata in the expected type
   // @ts-expect-error
-  expect({ rows: typed }).toEqual({ rows: [{ id: 1 }] });
-  expect({ rows: [...typed] }).toEqual({ rows: [{ id: 1 }] });
-  expect({ rows: typed }).toEqual<unknown>({ rows: [{ id: 1 }] });
+  expect({ outer: { rows: typed } }).toEqual({ outer: { rows: [{ id: 1 }] } });
+  expect({ outer: { rows: [...typed] } }).toEqual({ outer: { rows: [{ id: 1 }] } });
+  expect({ outer: { rows: typed } }).toEqual<unknown>({ outer: { rows: [{ id: 1 }] } });
+
+  // An object without the private members of a class is not equal to an instance
+  class Report {
+    private generated = 1;
+    rows = typed;
+  }
+  // @ts-expect-error
+  expect(new Report()).toEqual({ rows: [{ id: 1 }] });
 
   // @ts-expect-error - the rows are in another order
   expect(tuple).toEqual([{ id: 2 }, { id: 1 }]);

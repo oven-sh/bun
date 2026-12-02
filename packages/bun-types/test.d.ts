@@ -1013,6 +1013,25 @@ declare module "bun:test" {
       : never;
 
     /**
+     * `T` where each element or property that has a {@link PlainArray} also takes it. `never` if none has one.
+     * It does not look deeper than the elements of an array and the properties of an object.
+     */
+    type PlainArrayInside<T> = T extends readonly unknown[]
+      ? [{ [K in keyof T]: PlainArray<T[K]> }[number]] extends [never]
+        ? never
+        : { [K in keyof T]: T[K] | PlainArray<T[K]> }
+      : T extends object
+        ? [{ [K in keyof T]-?: PlainArray<T[K]> }[keyof T]] extends [never]
+          ? never
+          : { [K in keyof T]: T[K] } extends T
+            ? { [K in keyof T]: T[K] | PlainArray<T[K]> }
+            : never // a class with private members: an object without them is not equal
+        : never;
+
+    /** What `toEqual()` and `toStrictEqual()` take for a `T` */
+    type EqualTo<T> = T | PlainArray<T> | PlainArrayInside<T>;
+
+    /**
      * Accepts `[1, 2, 3] | ["a", "b", "c"]` and returns `[1 | "a", 2 | "b", 3 | "c"]`
      */
     type Flatten<T, Copy extends T = T> = { [Key in keyof T]: Copy[Key] };
@@ -2084,7 +2103,7 @@ declare module "bun:test" {
      * @param expected the expected value
      */
     toEqual(expected: T): R;
-    toEqual<X = T | __internal.PlainArray<T>>(expected: NoInfer<X>): R;
+    toEqual<X = __internal.EqualTo<T>>(expected: NoInfer<X>): R;
 
     /**
      * Asserts that a value is deeply and strictly equal to
@@ -2110,7 +2129,7 @@ declare module "bun:test" {
      * @param expected the expected value
      */
     toStrictEqual(expected: T): R;
-    toStrictEqual<X = T | __internal.PlainArray<T>>(expected: NoInfer<X>): R;
+    toStrictEqual<X = __internal.EqualTo<T>>(expected: NoInfer<X>): R;
 
     /**
      * Asserts that the value is deeply equal to an element in the expected array.

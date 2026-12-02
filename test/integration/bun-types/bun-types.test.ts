@@ -1191,11 +1191,14 @@ describe("@types/bun integration test", () => {
            const [first] = rows;
            rows.map(row => row.id) satisfies any[];
            expect(rows).toEqual([{ id: first.id }]);
+           expect({ rows }).toEqual({ rows: [{ id: 1 }] });
+           expect(await Promise.all([sql\`SELECT 1\`, sql\`SELECT 2\`])).toEqual([[{ id: 1 }], [{ id: 2 }]]);
            // @ts-expect-error
            expect(rows).toEqual({ id: 1 });
            (await sql.unsafe("SELECT 1")).count satisfies number;
            (await sql.file("query.sql")).count satisfies number;
            (await sql.begin(async tx => await tx\`SELECT 1\`)).count satisfies number;
+           (await sql.begin(async tx => [tx\`SELECT 1\`]))[0].count satisfies number;
            (await sql<any>\`SELECT 1\`).anything;`,
       });
 
@@ -1233,6 +1236,8 @@ describe("@types/bun integration test", () => {
         expect(counted)[matcher]([1]);
         expect(rows)[matcher]([{ x: 1 }]);
         expect(rows).not[matcher]([{ x: 2 }]);
+        expect({ rows, counted })[matcher]({ rows: [{ x: 1 }], counted: [1] });
+        expect([rows, counted])[matcher]([[{ x: 1 }], [1]]);
         expect(counted).not[matcher]([2]);
         expect(counted).not[matcher]<unknown>({ 0: 1, length: 1, count: 1 });
       }

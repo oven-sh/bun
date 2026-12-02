@@ -274,6 +274,12 @@ expectType(await queryA).is<any[] & Bun.SQL.ResultMetadata>();
   expectType(await sql.begin(async tx => await tx<{ id: number }[]>`SELECT 1`)).is<
     { id: number }[] & Bun.SQL.ResultMetadata
   >();
+
+  // A transaction that returns queries resolves to their results
+  const [inserted, updated] = await sql.begin(async tx => [tx`INSERT`, tx<{ id: number }[]>`UPDATE`]);
+  expectType(inserted).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(updated).is<{ id: number }[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.transaction("read write", tx => [tx`SELECT 1`])).is<readonly [any[] & Bun.SQL.ResultMetadata]>();
 }
 
 const queryB = sql({ foo: "bar" });

@@ -44,8 +44,9 @@ bun scripts/pack-icu-data.ts
 Run it after each change of `format/` or `src/icu_pack`. The input is `icudt79l.dat` in the sources of ICU4C's release. The
 output depends on nothing else, which CI checks, and the packer reads back what it has written.
 
-No call may take longer than with ICU4C's package, neither the first one (`bench/snippets/intl-first-use.mjs`) nor those
-that follow (`bench/snippets/intl-hot-paths.mjs`). So nothing is expanded that the call does not read, and nothing twice.
+No call may take longer than with ICU4C's package, neither the first one nor those that follow
+(`bench/snippets/intl-hot-paths.mjs`, with and without `FIRST=1`). So nothing is expanded that the call does not read,
+and nothing twice.
 
 | What                                | Form                                                                    | Expanded                |
 | ----------------------------------- | ----------------------------------------------------------------------- | ----------------------- |

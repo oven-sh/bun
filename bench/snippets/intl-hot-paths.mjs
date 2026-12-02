@@ -9,15 +9,16 @@
 //   RUNS=<count>     processes for each case and build
 //   JOBS=<count>     processes at a time
 //   MS=<count>       milliseconds to measure, after half as many to warm up
-//   FIRST=<counts>   instead: the time of the first so many calls of the process, such as 1,10,100
+//   FIRST=<counts>   instead: the time of the first so many calls of the process, such as 1,10,100, in the time zone of
+//                    the machine
 import { execFile } from "node:child_process";
 import { once as nextEvent } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { domainToASCII, domainToUnicode, fileURLToPath } from "node:url";
 import { inspect, promisify } from "node:util";
-import { isMainThread, parentPort, Worker } from "node:worker_threads";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
 const sentences = {
   en: "All human beings are born free and equal in dignity and rights. They are endowed with reason and conscience. ",
@@ -37,8 +38,12 @@ const sentences = {
 };
 const withoutSpaces = ["ja", "zh", "th", "lo", "km", "my"];
 const sorted = ["de", "sv", "pl", "cs", "tr", "uk", "he", "dz", "zh-TW", ...Object.keys(sentences)];
+const normalized = ["en", "fr", "vi", "el", "ko", "ja"];
+const hosts = ["bücher", "例え", "пример", "مثال", "παράδειγμα", "उदाहरण", "실례", "ตัวอย่าง"].map(
+  it => it + ".example",
+);
 
-/** All executables get the same, whatever their version of ICU. */
+/** All executables get the same, whatever their version of ICU, and do not have to call ICU to make them. */
 function makeInputs() {
   let state = 1;
   const random = limit => ((state = (Math.imul(state, 1103515245) + 12345) >>> 0) >>> 8) % limit;
@@ -72,10 +77,31 @@ function makeInputs() {
   ]) {
     words[name] = some(1024, () => String.fromCodePoint(...some(1 + random(3), () => first + random(count))));
   }
+  const respell = (all, change) => {
+    const changed = all.filter(word => change(word) !== word);
+    return [changed, changed.map(change)];
+  };
+  const ligatures = words.en.map(word => word.replace(/[aeiou]/g, vowel => "ĳﬃǆ½㎒"["aeiou".indexOf(vowel)]));
+  const normalize = form =>
+    Object.fromEntries(
+      normalized.map(locale => {
+        // The first call has to reach ICU.
+        const first = words[locale].find(word => word.normalize("NFD") !== word);
+        return [locale, words[locale].with(0, first).map(word => word.normalize(form))];
+      }),
+    );
   return {
     codes,
     locales,
     words,
+    spellings: {
+      vi: respell(words.vi, word => word.normalize("NFD")),
+      cs: respell(words.cs, word => word.replace(/[rsz]|c(?!h)/g, "$&\u0323\u0301")),
+      he: respell(words.he, word => word.replace(/[א-ת]/g, "$&\u05bc\u05b8")),
+      ligatures: respell(ligatures, word => word.normalize("NFKD")),
+    },
+    forms: { NFC: normalize("NFC"), NFD: normalize("NFD") },
+    asciiHosts: hosts.map(domainToASCII),
     zones: Intl.supportedValuesOf("timeZone"),
     units: Intl.supportedValuesOf("unit"),
     systems: Intl.supportedValuesOf("numberingSystem"),
@@ -86,7 +112,7 @@ function makeInputs() {
 }
 
 const inputs = process.env.INPUTS ? JSON.parse(readFileSync(process.env.INPUTS, "utf8")) : makeInputs();
-const { codes, locales, words, zones, units, systems, numbers, counts, times } = inputs;
+const { codes, locales, words, spellings, forms, asciiHosts, zones, units, systems, numbers, counts, times } = inputs;
 /** The number of calls after which all arguments have had their turn. */
 let period = 1;
 const at = (list, i) => {
@@ -100,7 +126,9 @@ const popular = [...few, "en-GB", "fr-FR", "es-ES", "es-MX", "pt-BR", "it-IT", "
 popular.push("uk-UA", "tr-TR", "he-IL", "hi-IN", "th-TH", "vi-VN", "id-ID", "ko-KR", "zh-CN", "zh-TW");
 // ICU drops what has not been used from caches with more than 1,000 entries.
 const tooMany = ["", "-u-nu-latn", "-u-nu-arab", "-u-kn"].flatMap(keyword => locales.map(locale => locale + keyword));
-const longText = locale => words[locale].slice(0, 400).join(withoutSpaces.includes(locale) ? "" : " ");
+const longText = (locale, all = words) => all[locale].slice(0, 400).join(withoutSpaces.includes(locale) ? "" : " ");
+/** Resolves ropes. */
+const flat = strings => JSON.parse(JSON.stringify(strings));
 const count = segments => {
   let found = 0;
   for (const _ of segments) found++;
@@ -110,6 +138,10 @@ const count = segments => {
 /** By group and name: a function that returns what is measured, which gets the number of the call. */
 const cases = {};
 const add = (group, name, setUp) => (cases[`${group}: ${name}`] = setUp);
+const now = () => performance.now() * 1e6;
+/** With FIRST, the set-up counts as part of the first call, unless it starts the clock again. */
+let started;
+const startClock = () => (started = now());
 const reuse = (service, locale, options, name, call) =>
   add(service, `${name} ${locale}`, () => call.bind(undefined, new Intl[service](locale, options)));
 
@@ -205,17 +237,16 @@ for (const [locale, text] of collations) {
   reuse("Collator", locale, {}, `compare long ${text} in`, it => it.compare(lower, upper));
 }
 // The same letters in two spellings, which are read to the end.
-const ligatures = words.en.map(word => word.replace(/[aeiou]/g, vowel => "æﬃǆ½㎒"["aeiou".indexOf(vowel)]));
-for (const [locale, name, all, respell] of [
-  ["en", "marks in order", words.vi, word => word.normalize("NFD")],
-  ["vi", "marks in order", words.vi, word => word.normalize("NFD")],
-  ["cs", "marks after contractions", words.cs, word => word.replace(/[rsz]|c(?!h)/g, "$&\u0323\u0301")],
-  ["he", "marks out of order", words.he, word => word.replace(/[א-ת]/g, "$&\u05bc\u05b8")],
-  ["en", "ligatures", ligatures, word => word.normalize("NFKD")],
+for (const [locale, name, text] of [
+  ["en", "marks in order", "vi"],
+  ["vi", "marks in order", "vi"],
+  ["cs", "marks after contractions", "cs"],
+  ["he", "marks out of order", "he"],
+  ["en", "ligatures", "ligatures"],
 ]) {
-  const respelled = all.map(respell);
-  reuse("Collator", locale, {}, `compare ${name} in`, (it, i) => it.compare(at(all, i), at(respelled, i)));
-  const [left, right] = [all, respelled].map(list => list.slice(0, 200).join(" "));
+  const [all, others] = spellings[text];
+  reuse("Collator", locale, {}, `compare ${name} in`, (it, i) => it.compare(at(all, i), at(others, i)));
+  const [left, right] = [all, others].map(list => list.slice(0, 200).join(" "));
   reuse("Collator", locale, {}, `compare long ${name} in`, it => it.compare(left, right));
 }
 for (const options of [{ numeric: true }, { sensitivity: "base" }, { ignorePunctuation: true }, { usage: "search" }]) {
@@ -236,7 +267,8 @@ for (const [locale, prefix, zero] of [
   for (const [name, all] of Object.entries({ counts, times })) {
     add("Collator", `sort ${name} as numbers ${locale}`, () => {
       const digits = number => String.fromCodePoint(...Array.from(String(number), digit => zero + Number(digit)));
-      const files = all.map(number => `${prefix}${digits(number)}.txt`);
+      const files = flat(all.map(number => `${prefix}${digits(number)}.txt`));
+      startClock();
       const { compare } = new Intl.Collator(locale, { numeric: true });
       return () => files.toSorted(compare);
     });
@@ -256,6 +288,7 @@ for (const [locale, text] of [
         new Intl.Collator(other.split("-")[0], { collation }).compare("a" + others, "A" + others);
       }
     }
+    startClock();
     const [{ compare }, all] = [new Intl.Collator(locale), words[text]];
     return i => compare(at(all, i), at(all, i + 1));
   });
@@ -332,17 +365,12 @@ for (const locale of ["en", "fr", "ru", "ko", "ja", "zh"]) {
     () => i => at(all, i).localeCompare(at(all, i + 1), locale, { numeric: true }),
   );
 }
-for (const locale of ["en", "fr", "vi", "el", "ko", "ja"]) {
+for (const locale of normalized) {
   for (const form of ["NFC", "NFD", "NFKC", "NFKD"]) {
-    const other = form.endsWith("C") ? "NFD" : "NFC";
-    add("String", `normalize ${form} ${locale} short`, () => {
-      const all = words[locale].map(word => word.normalize(other));
-      return i => at(all, i).normalize(form);
-    });
-    add("String", `normalize ${form} ${locale} long`, () => {
-      const text = longText(locale).normalize(other);
-      return () => text.normalize(form);
-    });
+    const other = forms[form.endsWith("C") ? "NFD" : "NFC"];
+    const text = longText(locale, other);
+    add("String", `normalize ${form} ${locale} short`, () => i => at(other[locale], i).normalize(form));
+    add("String", `normalize ${form} ${locale} long`, () => () => text.normalize(form));
   }
 }
 for (const locale of ["fr", "tr", "ru", "el"]) {
@@ -358,6 +386,7 @@ for (const name of ["fr", "ru", "ja", "emoji"]) {
 }
 add("String", "identifiers", () => {
   const names = [...words.Han, ...words.Hangul].join();
+  startClock();
   return i => new Function(`var ${names}, _${i};`);
 });
 
@@ -367,17 +396,16 @@ add("Date", "new, fields", () => i => new Date(1950 + at(counts, i), i % 12, 1 +
 add("Date", "setHours", () => i => new Date(at(times, i)).setHours(i % 24));
 add("Date", "toString", () => i => new Date(at(times, i)).toString());
 add("Date", "parse, local time", () => {
-  const all = dates.map(date => date.toISOString().slice(0, 19));
+  const all = flat(dates.map(date => date.toISOString().slice(0, 19)));
+  startClock();
   return i => Date.parse(at(all, i));
 });
 
-const hosts = ["bücher", "例え", "пример", "مثال", "παράδειγμα", "उदाहरण", "실례", "ตัวอย่าง"].map(
-  it => it + ".example",
-);
 add("URL", "new", () => i => new URL(`https://${at(hosts, i)}/`));
 add("URL", "domainToASCII", () => i => domainToASCII(at(hosts, i)));
 add("URL", "domainToUnicode", () => {
-  const all = hosts.map(domainToASCII);
+  const all = asciiHosts.map(host => Buffer.from(host).toString("latin1"));
+  startClock();
   return i => domainToUnicode(at(all, i));
 });
 
@@ -462,9 +490,9 @@ const firstCalls = process.env.FIRST?.split(",").map(Number);
 
 /** Returns nanoseconds. */
 function measure(setUp) {
-  const now = () => performance.now() * 1e6;
-  let [i, start] = [0, now()];
+  startClock();
   const call = setUp();
+  let [i, start] = [0, started];
   if (firstCalls) {
     let [last, slowest] = [start, 0];
     const totals = firstCalls.map(calls => {
@@ -500,7 +528,13 @@ async function compare() {
   const builds = columns.map(column => column.at(-1).split(","));
   const runs = Number(process.env.RUNS ?? 9);
   const directory = mkdtempSync(join(tmpdir(), "intl-hot-paths-"));
-  const env = { ...process.env, INPUTS: join(directory, "inputs.json"), TZ: "Europe/London", LANG: "en_US.UTF-8" };
+  const env = { ...process.env, INPUTS: join(directory, "inputs.json"), TZ: "Europe/London", LC_ALL: "en_US.UTF-8" };
+  if (firstCalls) {
+    // Bun looks it up when it starts, which is before the clock.
+    delete env.TZ;
+    // This throws if it is no link. ICU4C would search all zones then.
+    if (process.platform !== "win32") console.log(`Time zone: ${readlinkSync("/etc/localtime")}\n`);
+  }
   writeFileSync(env.INPUTS, JSON.stringify(inputs));
 
   process.on("exit", () => rmSync(directory, { recursive: true }));
@@ -585,9 +619,17 @@ if (!CASE) {
 } else if (!CASE.startsWith("4 threads")) {
   console.log(JSON.stringify(measure(cases[CASE])));
 } else if (isMainThread) {
-  const start = async () => (await nextEvent(new Worker(new URL(import.meta.url)), "message"))[0];
-  const results = await Promise.all(Array.from({ length: 4 }, start));
+  const go = new Int32Array(new SharedArrayBuffer(4));
+  const workers = Array.from({ length: 4 }, () => new Worker(new URL(import.meta.url), { workerData: go }));
+  const messages = () => Promise.all(workers.map(async worker => (await nextEvent(worker, "message"))[0]));
+  await messages();
+  const measured = messages();
+  Atomics.store(go, 0, 1);
+  Atomics.notify(go, 0);
+  const results = await measured;
   console.log(JSON.stringify(results[0].map((_, i) => mean(results.map(result => result[i])))));
 } else {
+  parentPort.postMessage("ready");
+  if (Atomics.wait(workerData, 0, 0, 1e4) === "timed-out") throw new Error("A thread is missing");
   parentPort.postMessage(measure(cases[CASE]));
 }

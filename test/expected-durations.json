@@ -3191,6 +3191,10 @@
     "default": 2600,
     "asan": 10400
   },
+  "aot/re-export-with-code-type.test.ts": {
+    "default": 1400,
+    "asan": 5600
+  },
   "aot/typed-import-beside-query.test.ts": {
     "default": 700,
     "asan": 2800

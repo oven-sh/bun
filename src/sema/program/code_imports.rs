@@ -137,6 +137,10 @@ pub(super) fn resolve_code_imports<'s, 'r>(
                     | ImportSiteKind::ExportFrom(_)
                     | ImportSiteKind::ExportStar(_)
             ),
+            is_export: matches!(
+                site.kind,
+                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_)
+            ),
             increases_depth: (alternatives.iter())
                 .any(|&specifier| !is_relative(constant_prefix(atoms, specifier))),
             is_name_followed: false,
@@ -856,6 +860,7 @@ struct TargetOrigin<'a> {
     may_have_unread_type: bool,
     embed_attribute: Option<&'a [u8]>,
     is_statement: bool,
+    is_export: bool,
     increases_depth: bool,
     is_name_followed: bool,
     may_import_module_form: bool,
@@ -868,6 +873,7 @@ const IMPLIED_IMPORT: TargetOrigin<'static> = TargetOrigin {
     may_have_unread_type: false,
     embed_attribute: None,
     is_statement: true,
+    is_export: false,
     increases_depth: false,
     is_name_followed: false,
     may_import_module_form: false,
@@ -887,6 +893,7 @@ fn add_target<'r>(
         may_have_unread_type,
         embed_attribute,
         is_statement,
+        is_export,
         increases_depth,
         is_name_followed,
         may_import_module_form,
@@ -906,6 +913,10 @@ fn add_target<'r>(
         loader,
     };
     let index = targets.len() as u32;
+    let is_export_of_code = is_export && host.loads_as_code(file.path, loader) && {
+        let untyped = resolver.loader_request(file.path, kind, None, None);
+        host.loads_as_code(file.path, host.loader_of(&untyped))
+    };
     let has_type_of_shared_kind =
         may_have_unread_type || type_attribute.is_some_and(|it| it != b"json");
     targets.push(CodeTarget {
@@ -918,6 +929,7 @@ fn add_target<'r>(
         is_loaded_with_importer: is_statement,
         has_shared_type: is_statement && has_type_of_shared_kind,
         has_type_of_shared_kind,
+        is_export_of_code,
         is_name_followed,
     });
     index

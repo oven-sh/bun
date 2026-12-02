@@ -2200,7 +2200,7 @@ fn share_modules_among_types<'r>(
         false => vec![entry_points],
     };
     for mut later in graphs {
-        let mut first_forms: FxHashMap<&'r [u8], u32> = FxHashMap::default();
+        let mut first_forms = FirstForms::default();
         // What one load reaches by statements runs before the calls in it do.
         while let Some(root) = later.pop_front() {
             let mut level = VecDeque::from([root]);
@@ -2233,10 +2233,46 @@ fn share_modules_among_types<'r>(
     }
 }
 
+#[derive(Default)]
+struct FirstForms<'r> {
+    of_imports: FxHashMap<&'r [u8], u32>,
+    of_exports_of_code: FxHashMap<&'r [u8], u32>,
+}
+
+impl<'r> FirstForms<'r> {
+    fn form_of_import(
+        &mut self,
+        host: &dyn CodeHost,
+        LoadKey { path, loader }: LoadKey<'r>,
+        asked_for: u32,
+    ) -> u32 {
+        let exported = match host.loads_as_code(path, loader) {
+            true => self.of_exports_of_code.get(path).copied(),
+            false => None,
+        };
+        let first = exported.unwrap_or(asked_for);
+        *self.of_imports.entry(path).or_insert(first)
+    }
+
+    fn form_of_export_of_code(
+        &mut self,
+        host: &dyn CodeHost,
+        files: &[WalkedFile<'_, 'r>],
+        path: &'r [u8],
+        asked_for: u32,
+    ) -> u32 {
+        let imported = self.of_imports.get(path).copied().filter(|&it| {
+            let LoadKey { path, loader } = files[it as usize].target.key;
+            host.loads_as_code(path, loader)
+        });
+        imported.unwrap_or_else(|| *self.of_exports_of_code.entry(path).or_insert(asked_for))
+    }
+}
+
 fn share_form<'r>(
     host: &dyn CodeHost,
     files: &mut [WalkedFile<'_, 'r>],
-    first_forms: &mut FxHashMap<&'r [u8], u32>,
+    first_forms: &mut FirstForms<'r>,
     index: u32,
     next: usize,
 ) {
@@ -2248,10 +2284,18 @@ fn share_form<'r>(
         let payload = parsed.and_then(|it| it.payload.as_ref());
         payload.is_some_and(|it| host.stands_for_text_that_cannot_be_read(it))
     };
-    if !first_forms.contains_key(path) && cannot_be_read() {
+    let CodeTarget {
+        key,
+        is_export_of_code,
+        ..
+    } = file.code_targets()[next];
+    if !first_forms.of_imports.contains_key(path) && cannot_be_read() {
         return;
     }
-    let reached = *first_forms.entry(path).or_insert(asked_for);
+    let reached = match is_export_of_code {
+        true => first_forms.form_of_export_of_code(host, files, path, asked_for),
+        false => first_forms.form_of_import(host, key, asked_for),
+    };
     retarget_load(files, index, next, reached);
 }
 

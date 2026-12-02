@@ -1629,9 +1629,12 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
 
   const runners = ["run --shell=system a", "run --shell=bun a", "run --parallel a", "run --filter=bar a", "../../a.sh"];
   const quote = (command: string[]) => command.map(arg => `'${arg}'`).join(" ");
-  /** The script of `bar` is `command`, for which there are `a` and `fail`. */
+  /** The script of `bar` is `command`, for which there are `a`, `fail` and `wait`. */
   const withRunner = (command: string[], a: string) =>
-    fromFile({ scripts: { postinstall: quote(command), a, fail: "exit 3" } }, { "a.sh": a, "bun.exe": "" });
+    fromFile(
+      { scripts: { postinstall: quote(command), a, fail: "exit 3", wait: "exec sleep 60" } },
+      { "a.sh": a, "bun.exe": "" },
+    );
   const failsByScript = (...said: string[]) => ({
     said: [...said, `error: postinstall script from "bar" exited with ${isWindows ? 23 : 137}`],
     exitCode: isWindows ? 23 : 137,
@@ -2313,7 +2316,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     .each([
       [noManifest, "-e", "fs.readFileSync(`package.json`)"],
       [noManifest, "-p", "process.exitCode = 1; new Promise(resolve => setTimeout(resolve).unref())"],
-      ...(isWindows ? [] : [["ENOSPC watch *pidfd*", "run", "--parallel", "a"]]),
+      ...(isWindows ? [] : [["ENOSPC watch *pidfd*", "run", "--parallel", "wait"]]),
     ])("is left out if a program picks the exit code, or Bun kills it: %s, bun %s %s", async (failure, ...args) => {
     expect(await withFailureInScript(failure, "bun", ...args)).toEqual({ said: [], exitCode: 0, saved: "something" });
   });

@@ -1094,10 +1094,12 @@ pub mod waiter_thread_posix {
                 .stack_size(STACK_SIZE)
                 .spawn(loop_)
                 .map_err(|err| {
-                    bun_sys::Error::from_code_int(
-                        err.raw_os_error().unwrap_or(libc::EAGAIN),
-                        bun_sys::Tag::pthread_create,
-                    )
+                    let errno = err.raw_os_error().unwrap_or(libc::EAGAIN);
+                    // Without memory for the stack, it is `EAGAIN` too.
+                    if errno == libc::EAGAIN {
+                        bun_sys::note_out_of_memory(bun_sys::Tag::pthread_create);
+                    }
+                    bun_sys::Error::from_code_int(errno, bun_sys::Tag::pthread_create)
                 })?;
             INSTANCE.started.store(1, Ordering::Release);
             Ok(())

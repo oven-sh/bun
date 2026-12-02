@@ -71,6 +71,54 @@ describe.skipIf(!isLinux || isMusl || isASAN || !cc)(
   },
 );
 
+// The thread that waits for processes is the only one with a stack of this size.
+const noWaiterThreadC = /* c */ `
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
+  size_t size;
+  if (attr && pthread_attr_getstacksize(attr, &size) == 0 && size == 512 * 1024) return EAGAIN;
+  return ((int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *))dlsym(RTLD_NEXT, "pthread_create"))(thread, attr, start, arg);
+}
+`;
+
+test.skipIf(!isLinux || isMusl || isASAN || !cc).each(["hoisted", "isolated"])(
+  "bun install fails when there is no thread to wait for the script of an optional dependency, %s",
+  async linker => {
+    const manifest = { name: "dep", version: "1.0.0", scripts: { postinstall: "exec sleep 60" } };
+    using dir = tempDir("install-no-waiter-thread", {
+      "shim.c": noWaiterThreadC,
+      "package.json": JSON.stringify({ optionalDependencies: { dep: "file:./dep.tgz" }, trustedDependencies: ["dep"] }),
+      "dep.tgz": await new Bun.Archive(
+        { "package/package.json": JSON.stringify(manifest) },
+        { compress: "gzip" },
+      ).bytes(),
+    });
+    const shim = compileFixture(join(String(dir), "shim.c"), { flags: ["-ldl"] });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "install", "--linker", linker],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+        BUN_INSTALL_CACHE_DIR: join(String(dir), "cache"),
+        LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stderr, , exitCode] = await Promise.all([proc.stderr.text(), proc.stdout.text(), proc.exited]);
+
+    expect(stderr).toContain("could not finish (pthread_create)");
+    expect(await readdir(String(dir))).not.toContain("bun.lock");
+    expect(exitCode).toBe(1);
+  },
+);
+
 // Only the first thread starts: the HTTP client's.
 const onlyTheFirstThreadC = /* c */ `
 #define _GNU_SOURCE

@@ -99,7 +99,7 @@ impl CopyFile {
     fn try_copy_file(&self) -> Option<sys::Result<SizeType>> {
         let [from, to] = [&self.source, &self.destination].map(|target| match target {
             Target::Path {
-                resolved_path,
+                resolved_path: Ok(resolved_path),
                 original_path,
             } if can_use_copy_file(resolved_path.as_bytes()) => {
                 Some((resolved_path.as_zstr(), &**original_path))

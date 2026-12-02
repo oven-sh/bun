@@ -571,33 +571,56 @@ test.skipIf(!isWindows)("relative paths resolve against the cwd at call time", a
   expect(await proc.exited).toBe(0);
 });
 
-test.skipIf(!isWindows)(
-  "a relative path longer than MAX_PATH fails like in node:fs if long paths are off",
-  async () => {
-    const longName = Buffer.alloc(200, "a").toString();
+describe.skipIf(!isWindows)("if long paths are off", () => {
+  async function run(cwd: string, script: string) {
+    const turnOff = `
+      const { dlopen, toArrayBuffer } = require("bun:ffi");
+      const { RtlGetCurrentPeb } = dlopen("ntdll.dll", { RtlGetCurrentPeb: { returns: "ptr" } }).symbols;
+      // IsLongPathAwareProcess, which is not set if LongPathsEnabled is 0.
+      new Uint8Array(toArrayBuffer(RtlGetCurrentPeb(), 3, 1))[0] &= 0x7f;
+      const report = async promises =>
+        console.log(...new Set((await Promise.allSettled(promises)).map(result => result.reason?.code)));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", turnOff + script], env: bunEnv, cwd, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    return { stdout, exitCode, entries: fs.readdirSync(cwd, { recursive: true }).sort() };
+  }
+  const [folder, file] = [Buffer.alloc(100, "a").toString(), Buffer.alloc(160, "b").toString()];
+
+  test.each([
+    ["relative", `""`],
+    ["rooted", `process.cwd().slice(2) + "/"`],
+  ])("a %s path longer than MAX_PATH fails like in node:fs", async (_, prefix) => {
     using dir = tempDir("bun-file-long-paths-off", { source: "source" });
-    await Bun.write(join(String(dir), longName, longName), "old");
-    const script = `
-    const { dlopen, toArrayBuffer } = require("bun:ffi");
-    const { RtlGetCurrentPeb } = dlopen("ntdll.dll", { RtlGetCurrentPeb: { returns: "ptr" } }).symbols;
-    // IsLongPathAwareProcess, which is not set if LongPathsEnabled is 0.
-    new Uint8Array(toArrayBuffer(RtlGetCurrentPeb(), 3, 1))[0] &= 0x7f;
-    const path = "${longName}/${longName}";
-    const results = await Promise.allSettled([
-      fs.promises.lstat(path),
-      Bun.file(path).text(),
-      Bun.write(path, "new", { createPath: false }),
-      Bun.write(path, new Blob(["new"]), { createPath: false }),
-      Bun.write(path, Bun.file("source"), { createPath: false }),
-      Bun.write("copy", Bun.file(path)),
-    ]);
-    console.log(...results.map(result => result.reason?.code));`;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "inherit" });
-    expect(await proc.stdout.text()).toBe("ENOENT ENOENT ENOENT ENOENT ENOENT ENOENT\n");
-    expect(await Bun.file(join(String(dir), longName, longName)).text()).toBe("old");
-    expect(await proc.exited).toBe(0);
-  },
-);
+    await Bun.write(join(String(dir), folder, file), "old");
+    const result = await run(
+      String(dir),
+      `const path = ${prefix} + "${folder}/${file}";
+       await report([
+         fs.promises.lstat(path),
+         Bun.file(path).text(),
+         Bun.write(path, "new"),
+         Bun.write(path, new Blob(["new"])),
+         Bun.write(path, Bun.file("source")),
+         Bun.write("copy", Bun.file(path)),
+         Bun.write(${prefix} + "new/${folder}/${file}", "new"),
+       ]);`,
+    );
+    expect(result).toEqual({ stdout: "ENOENT\n", exitCode: 0, entries: [folder, join(folder, file), "source"] });
+    expect(await Bun.file(join(String(dir), folder, file)).text()).toBe("old");
+  });
+
+  test("a path that is too long at call time fails after process.chdir() too", async () => {
+    using dir = tempDir("bun-file-long-paths-off-chdir", { [folder]: {} });
+    const result = await run(
+      String(dir),
+      `process.chdir("${folder}");
+       const writes = Array.from({ length: 20 }, (_, i) => Bun.write("${file}" + i, new Blob(["new"])));
+       process.chdir("..");
+       await report(writes);`,
+    );
+    expect(result).toEqual({ stdout: "ENOENT\n", exitCode: 0, entries: [folder] });
+  });
+});
 
 describe.concurrent("unawaited writes at exit", () => {
   async function run(script: string, stdoutKind: "pipe" | "file") {

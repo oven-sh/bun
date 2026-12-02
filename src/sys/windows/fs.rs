@@ -103,20 +103,25 @@ fn resolve_nt_path(path: &ZStr) -> Result<NtPath, Win32Error> {
     NtPath::new(buf, len)
 }
 
-/// Resolves `path` against the current directory into `\\?\` form, like the other calls here resolve it.
-pub fn verbatim_path(path: &ZStr) -> Option<ZBox> {
-    let nt_path = resolve_nt_path(path).ok()?;
+fn resolve_nt_path_to_open(path: &ZStr) -> Result<NtPath, Win32Error> {
+    let nt_path = resolve_nt_path(path)?;
     if path_syntax::to_console_path(nt_path.full_name()).is_some()
         && !path_syntax::is_device_path_or_stem(path.as_bytes())
     {
-        return None;
+        return Err(Win32Error::FILE_NOT_FOUND);
     }
-    let name = nt_path.full_name().strip_prefix(bun_core::w!("\\??\\"))?;
-    let mut buf = path_buffer_pool::get();
-    let len = wtf16::decode(name.iter().copied(), &mut buf[..])?;
-    Some(ZBox::from_vec_with_nul(
-        [b"\\\\?\\", &buf[..len], &[0]].concat(),
-    ))
+    Ok(nt_path)
+}
+
+/// Resolves `path` against the current directory into `\\?\` form. Fails like [`open`].
+pub fn verbatim_path(path: &ZStr) -> Maybe<ZBox> {
+    let result = resolve_nt_path_to_open(path).and_then(|nt_path| {
+        let name = nt_path.full_name().strip_prefix(bun_core::w!("\\??\\"));
+        let name = name.ok_or(Win32Error::PATH_NOT_FOUND)?.iter().copied();
+        let prefix = bun_core::w!("\\\\?\\").iter().copied();
+        Ok(ZBox::from_vec(wtf16::decode_until_nul(prefix.chain(name))))
+    });
+    map_path_error(result, Tag::open, path)
 }
 
 /// Whether `path` names a pipe, a console or another device.
@@ -232,12 +237,7 @@ fn into_crt_fd(file: OwnedHandle) -> Result<Fd, Win32Error> {
 
 /// Returns a CRT descriptor.
 pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
-    let result = resolve_nt_path(path).and_then(|nt_path| {
-        if path_syntax::to_console_path(nt_path.full_name()).is_some()
-            && !path_syntax::is_device_path_or_stem(path.as_bytes())
-        {
-            return Err(Win32Error::FILE_NOT_FOUND);
-        }
+    let result = resolve_nt_path_to_open(path).and_then(|nt_path| {
         let params = open_flags::translate(flags, mode & !current_umask())
             .ok_or(Win32Error::INVALID_PARAMETER)?;
         let file = create_file(&nt_path, &params)?;

@@ -2,7 +2,6 @@
 
 use bun_core::{ZBox, ZStr};
 use bun_sys::windows::named_pipe;
-use bun_sys::windows_format::wtf16;
 use bun_sys::{self as sys, E, Fd, File, FileKind, O, Tag};
 
 use super::blocking::BlockingIo;
@@ -15,7 +14,7 @@ use crate::webcore::node_types::PathOrFileDescriptor;
 pub(super) enum Target {
     Fd(Fd),
     Path {
-        resolved_path: ZBox,
+        resolved_path: sys::Result<ZBox>,
         /// Reported in errors.
         original_path: Box<[u8]>,
     },
@@ -28,12 +27,8 @@ impl Target {
             PathOrFileDescriptor::Fd(fd) => Self::Fd(*fd),
             PathOrFileDescriptor::Path(original_path) => {
                 let mut buf = bun_paths::Path::new();
-                let path = original_path.slice_z(&mut buf);
-                // A bad path is reported by the job's own system call.
-                let verbatim_path = sys::windows::verbatim_path(path);
                 Self::Path {
-                    resolved_path: verbatim_path
-                        .unwrap_or_else(|| ZBox::from_bytes(path.as_bytes())),
+                    resolved_path: sys::windows::verbatim_path(original_path.slice_z(&mut buf)),
                     original_path: original_path.slice().into(),
                 }
             }
@@ -87,7 +82,8 @@ impl JobFile {
     pub(super) fn open_source(target: &Target) -> sys::Result<Self> {
         match target {
             Target::Fd(fd) => Ok(Self::Borrowed(*fd)),
-            Target::Path { resolved_path, .. } => File::open(resolved_path.as_zstr(), O::RDONLY, 0)
+            Target::Path { resolved_path, .. } => (resolved_path.as_ref().map_err(Clone::clone))
+                .and_then(|path| File::open(path.as_zstr(), O::RDONLY, 0))
                 .map(Self::Opened)
                 .map_err(|err| target.attach_path(err)),
         }
@@ -101,18 +97,18 @@ impl JobFile {
         let (path, original_path) = match target {
             Target::Fd(fd) => return Ok(Self::Borrowed(*fd)),
             Target::Path {
-                resolved_path,
+                resolved_path: Ok(resolved_path),
                 original_path,
             } => (resolved_path.as_zstr(), &**original_path),
+            Target::Path {
+                resolved_path: Err(err),
+                original_path,
+            } => return Err(err.with_path(original_path)),
         };
         loop {
             match File::open(path, O::WRONLY | O::CREAT | extra_flags, DEFAULT_PERMISSION) {
                 Ok(file) => return Ok(Self::Opened(file)),
-                Err(err)
-                    if err.get_errno() == E::ENOENT
-                        && core::mem::take(&mut should_mkdirp)
-                        && !is_malformed(original_path) =>
-                {
+                Err(err) if err.get_errno() == E::ENOENT && core::mem::take(&mut should_mkdirp) => {
                     create_parent_dirs(path, original_path)?;
                 }
                 Err(err) => return Err(err.with_path(original_path)),
@@ -147,11 +143,6 @@ impl JobFile {
         }
         Ok(())
     }
-}
-
-fn is_malformed(path: &[u8]) -> bool {
-    let mut buf = bun_paths::w_path_buffer_pool::get();
-    wtf16::encode(path, &mut buf[..]).is_err_and(|err| err == wtf16::EncodeError::Malformed)
 }
 
 pub(super) fn create_parent_dirs(path: &ZStr, original_path: &[u8]) -> sys::Result<()> {

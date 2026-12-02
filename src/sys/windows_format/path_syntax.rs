@@ -87,11 +87,12 @@ fn find_console_device(device: &[u16]) -> Option<&'static WStr> {
         .find_map(|(name, path)| eql_case_insensitive_t(device, name).then_some(path))
 }
 
-/// Whether the Win32 path starts with `\\.\` or `\\?\`, or has no directory and no extension.
+/// Whether the Win32 path starts with `\\.\`, `\\?\` or `\??\`, or has no directory and no extension.
 #[cfg(windows)]
 pub(crate) fn is_device_path_or_stem(path: &[u8]) -> bool {
     match *path {
         [a, b, b'.' | b'?', c, ..] if [a, b, c].into_iter().all(is_sep) => true,
+        [b'\\', b'?', b'?', b'\\', ..] => true,
         _ => !bun_core::strings::contains_any(path, b"\\/."),
     }
 }

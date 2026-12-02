@@ -585,9 +585,11 @@ impl All {
             }
             drain.now = deadline;
         }
-        // Armed by this drain, which would not end for as long as `now` is ahead of the clock.
+        // Armed by this drain, which would not end for as long as its reading is ahead of the clock.
         let epoch = self.epoch.get();
-        if epoch.wrapping_sub(first.epoch.get()) < epoch.wrapping_sub(drain.epoch) {
+        if epoch.wrapping_sub(first.epoch.get()) < epoch.wrapping_sub(drain.epoch)
+            && (drain.now).greater(&Timespec::now(TimespecMockMode::ForceRealTime))
+        {
             return None;
         }
         if !drain.is_past_delay && first.tag != EventLoopTimerTag::UvTimer {

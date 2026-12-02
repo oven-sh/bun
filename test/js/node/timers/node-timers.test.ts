@@ -392,6 +392,26 @@ describe("_idleStart", () => {
     expect(exitCode).toBe(0);
   });
 
+  it.concurrent.each([
+    ["a new timer", `setTimeout(() => order.push("moved"), 1)._idleStart = first._idleStart`],
+    ["a later timer", `later._idleStart -= 120_000`],
+  ])("does not hold back due timers when a callback moves %s into the past", async (_, move) => {
+    const script = `
+      const order = [];
+      const later = setTimeout(() => order.push("moved"), 60_000).unref();
+      const first = setTimeout(() => {
+        ${move};
+        setImmediate(() => console.log(order.sort().join()));
+      }, 1);
+      setTimeout(() => order.push("due"), 2);
+      Bun.sleepSync(10);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("due,moved\n");
+    expect(exitCode).toBe(0);
+  });
+
   it("ignores non-finite values and cleared timers", async () => {
     const t1 = setTimeout(() => {}, 10) as any;
     t1._idleStart = "not a number";

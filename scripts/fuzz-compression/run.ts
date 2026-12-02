@@ -85,7 +85,7 @@ async function run({ name, mode, target, env }: (typeof jobs)[number], core: str
     ...["nice", "taskset", "-c", /RACE|tsan/.test(name) ? cores : core],
     ...(isArm64 ? ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"] : []),
     ...[`${mode}/${target}`, `-timeout=${isArm64 ? 900 : 300}`, `-artifact_prefix=crashes/${name}-`, ...more],
-    ..."-rss_limit_mb=6000 -malloc_limit_mb=5000 -print_final_stats=1 -report_slow_units=900".split(" "),
+    ..."-rss_limit_mb=16000 -malloc_limit_mb=5000 -print_final_stats=1 -report_slow_units=900".split(" "),
   ];
   const file = openSync(log, "w");
   writeSync(file, `${cmd.join(" ")}\n`);

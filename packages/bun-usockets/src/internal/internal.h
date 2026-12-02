@@ -139,10 +139,8 @@ enum {
   POLL_TYPE_POLLING_IN = 16,
 };
 
-#define POLL_TYPE_BITSIZE 5 // make sure to update epoll_kqueue.h if you change this
 #define POLL_TYPE_KIND_MASK 0b111
 #define POLL_TYPE_POLLING_MASK 0b11000
-#define POLL_TYPE_MASK (POLL_TYPE_KIND_MASK | POLL_TYPE_POLLING_MASK)
 
 /* Bun APIs implemented in Zig */
 void Bun__lock(zig_mutex_t *lock);
@@ -236,7 +234,6 @@ struct us_socket_t *us_internal_socket_close_raw(us_socket_r s, int code, void *
 void us_internal_socket_connect_failed(us_socket_r s, int error);
 struct us_socket_t *us_internal_ssl_close(us_socket_r s, int code, void *reason);
 int us_internal_loop_data_init(struct us_loop_t *loop,
-                               void (*wakeup_cb)(us_loop_r loop),
                                void (*pre_cb)(us_loop_r loop),
                                void (*post_cb)(us_loop_r loop));
 void us_internal_loop_data_free(us_loop_r loop);
@@ -256,16 +253,11 @@ struct lsquic_engine_api;
 struct lsquic_engine *us_quic_engine_new(unsigned flags, const struct lsquic_engine_api *api);
 
 /* Asyncs (old) */
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop,
-                                                   int fallthrough,
-                                                   unsigned int ext_size);
+struct us_internal_async *us_internal_create_async(struct us_loop_t *loop);
 void us_internal_async_close(struct us_internal_async *a);
-void us_internal_async_set(struct us_internal_async *a,
-                           void (*cb)(struct us_internal_async *));
 void us_internal_async_wakeup(struct us_internal_async *a);
 
 /* Eventing related */
-size_t us_internal_accept_poll_event(struct us_poll_t *p);
 int us_internal_poll_type(struct us_poll_t *p);
 void us_internal_poll_set_type(struct us_poll_t *p, int poll_type);
 #ifdef _WIN32
@@ -534,30 +526,6 @@ struct us_udp_socket_t {
     struct us_udp_socket_t *next;
 };
 
-#if defined(LIBUS_USE_KQUEUE) && defined(__APPLE__)
-/* Internal callback types are polls just like sockets */
-struct us_internal_callback_t {
-  alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
-  struct us_loop_t *loop;
-  int cb_expects_the_loop;
-  int leave_poll_ready;
-  void (*cb)(struct us_internal_callback_t *cb);
-  mach_port_t port;
-  void *machport_buf;
-};
-
-#else
-
-struct us_internal_callback_t {
-  alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
-  struct us_loop_t *loop;
-  int cb_expects_the_loop;
-  int leave_poll_ready;
-  void (*cb)(struct us_internal_callback_t *cb);
-};
-
-#endif
-
 /* Listen sockets are sockets, with their own embedded group for the listener
  * itself (for the accept-readable poll) plus the accepted-socket parameters
  * stamped on every accept(). The accepted sockets are linked into whatever
@@ -619,7 +587,7 @@ struct us_poll_deleter_t {
 /* NULL if the loop refuses `fd` (e.g. ENOSPC at fs.epoll.max_user_watches), with the reason in errno. */
 inline struct us_poll_t *us_internal_start_poll(struct us_loop_t *loop, LIBUS_SOCKET_DESCRIPTOR fd, int poll_type,
                                                 unsigned int ext_size, int events) {
-    std::unique_ptr<struct us_poll_t, us_poll_deleter_t> p{us_create_poll(loop, 0, ext_size), {loop}};
+    std::unique_ptr<struct us_poll_t, us_poll_deleter_t> p{us_create_poll(loop, ext_size), {loop}};
     us_poll_init(p.get(), fd, poll_type);
     return us_poll_start_rc(p.get(), loop, events) == 0 ? p.release() : NULL;
 }

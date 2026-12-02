@@ -45,15 +45,9 @@ test.concurrent("pre-aborted signal prevents connection attempt", async () => {
   const nonRoutableIP = "192.0.2.1";
   const port = 80;
 
-  const start = performance.now();
-  try {
-    await fetch(`http://${nonRoutableIP}:${port}/`, {
-      signal: AbortSignal.abort(),
-    });
-    expect.unreachable("Fetch should have aborted");
-  } catch (e: any) {
-    const elapsed = performance.now() - start;
-    expect(e.name).toBe("AbortError");
-    expect(elapsed).toBeLessThan(10); // Should fail immediately
-  }
+  const promise = fetch(`http://${nonRoutableIP}:${port}/`, {
+    signal: AbortSignal.abort(),
+  });
+  expect(Bun.peek.status(promise)).toBe("rejected");
+  expect(await promise.catch(e => e.name)).toBe("AbortError");
 });

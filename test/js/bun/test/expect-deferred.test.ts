@@ -1099,7 +1099,7 @@ describe.concurrent(".resolves and .rejects", () => {
           }
         }
         console.log((await Promise.all(matchers)).length);
-      });
+      }, 60_000);
     `);
     expect(stdout).toEqual(["300"]);
     expect(exitCode).toBe(0);

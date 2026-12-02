@@ -170,6 +170,8 @@ type Platform = Target & {
   tier?: Tier;
   /** What a test platform runs in place of every test, in one shard. */
   tests?: string[];
+  /** What a test platform leaves out of every test. The rest fits in half the shards. */
+  excludeTests?: string[];
 };
 
 type AzureVmTier = "build" | "test";
@@ -524,9 +526,10 @@ function getTestAgent(platform: Platform): Agent {
   }
 
   if (profile === "asan") {
-    // Same rationale as the aarch64 asan branch above.
+    // Same rationale as the aarch64 asan branch above. test/aot keeps every vCPU
+    // busy: one of r8a is a core, one of r7i half a core.
     return getEc2Agent(platform, {
-      instanceType: "r7i.2xlarge",
+      instanceType: "r8a.2xlarge",
     });
   }
   return getEc2Agent(platform, {
@@ -880,6 +883,7 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // source-tree lints and build-script unit tests that never touch the built
     // binary; run in .github/workflows/source-lints.yml instead
     args.push("--exclude=internal/source-lints");
+    args.push(...(platform.excludeTests ?? []).map(test => `--exclude=${test}`));
   }
 
   const depends: string[] = [];
@@ -904,11 +908,20 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // connected at upload but drops off during the build wait, so the
     // step sits `scheduled` with nobody to take it. That holds only this
     // PR's own build, and a cancel clears it.
-    parallelism: platform.tier === "beta" || platform.tests ? 1 : os === "darwin" ? 4 : os === "windows" ? 8 : 20,
+    parallelism:
+      platform.tier === "beta" || platform.tests
+        ? 1
+        : os === "darwin"
+          ? platform.excludeTests
+            ? 2
+            : 4
+          : os === "windows"
+            ? 8
+            : 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
-    // The beta lane runs the whole suite as one shard on one box, and an ASAN shard takes as long (~35 min).
+    // The beta lane runs the whole suite as one shard on one box (~35 min).
     // The runner ends a batch 5 minutes before the limit.
-    timeout_in_minutes: platform.tier === "beta" || profile === "asan" ? 60 : 45,
+    timeout_in_minutes: platform.tier === "beta" ? 60 : 45,
     env: {
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
       // Platform smoke check: runner.node.ts asserts the agent matches what
@@ -1797,7 +1810,14 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   // Untiered: any arm64 mac agent, whatever macOS it runs, can take it.
   const prDarwinTestPlatforms: Platform[] = [
     { os: "darwin", arch: "aarch64", release: "any" },
-    { os: "darwin", arch: "x64", release: "any" },
+    // There are 9 Intel machines for every PR, and a job that waits an hour for one expires and turns the build red.
+    // Linux x64 and macOS arm64 run what is left out here, and main runs all of it on Intel.
+    {
+      os: "darwin",
+      arch: "x64",
+      release: "any",
+      excludeTests: ["aot/", "cli/check/", "cli/lint/", "cli/format/"],
+    },
   ];
   const darwinTestsEnabled =
     isMainBranch() ||

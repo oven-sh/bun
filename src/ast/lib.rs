@@ -466,6 +466,29 @@ impl Kind {
             Kind::Verbose => b"verbose",
         }
     }
+
+    pub fn label(self) -> Label {
+        use bun_core::output::ansi::{BLUE, BOLD, DIM, RED, YELLOW};
+        let (color, text_color) = match self {
+            Kind::Err => (RED, BOLD),
+            Kind::Warn => (YELLOW, BOLD),
+            Kind::Note => (BLUE, BLUE),
+            Kind::Debug | Kind::Verbose => (DIM, const_format::concatcp!(DIM, BOLD)),
+        };
+        Label {
+            word: self.string(),
+            color,
+            text_color,
+        }
+    }
+}
+
+/// The word in front of the text of a message, and the colors of the two.
+#[derive(Copy, Clone)]
+pub struct Label {
+    pub word: &'static [u8],
+    pub color: &'static str,
+    pub text_color: &'static str,
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -709,6 +732,22 @@ impl Data {
         kind: Kind,
         redact_sensitive_information: bool,
     ) -> fmt::Result {
+        self.write_labeled::<ENABLE_ANSI_COLORS>(
+            to,
+            kind,
+            kind.label(),
+            redact_sensitive_information,
+        )
+    }
+
+    /// Laid out like a message of `kind`, under another label.
+    pub fn write_labeled<const ENABLE_ANSI_COLORS: bool>(
+        &self,
+        to: &mut impl fmt::Write,
+        kind: Kind,
+        label: Label,
+        redact_sensitive_information: bool,
+    ) -> fmt::Result {
         if self.text.is_empty() {
             return Ok(());
         }
@@ -726,21 +765,7 @@ impl Data {
             };
         }
 
-        // `pub const &'static str` — accepted by `const_format::concatcp!` below.
-        use bun_core::output::ansi::{BLUE, BOLD as B, DIM as D, RED, YELLOW};
-
-        let message_color: &'static str = match kind {
-            Kind::Err | Kind::Warn => B,
-            Kind::Note => BLUE,
-            _ => const_format::concatcp!(D, B),
-        };
-
-        let color_name: &'static str = match kind {
-            Kind::Err => RED,
-            Kind::Warn => YELLOW,
-            Kind::Note => BLUE,
-            _ => D,
-        };
+        let (message_color, color_name) = (label.text_color, label.color);
 
         if let Some(location) = &self.location {
             if let Some(line_text_) = location.line_text.as_deref() {
@@ -801,11 +826,11 @@ impl Data {
                     )?;
 
                     write_n_bytes(to, b' ', line_offset_for_second_line)?;
-                    if ENABLE_ANSI_COLORS && !message_color.is_empty() {
+                    if ENABLE_ANSI_COLORS {
                         to.write_str(message_color)?;
                         to.write_str(color_name)?;
                         // always bold the ^
-                        to.write_str(B)?;
+                        to.write_str(bun_core::output::ansi::BOLD)?;
 
                         to.write_char('^')?;
 
@@ -821,7 +846,7 @@ impl Data {
             to.write_str(color_name)?;
         }
 
-        write!(to, "{}", bstr::BStr::new(kind.string()))?;
+        write!(to, "{}", bstr::BStr::new(label.word))?;
 
         pretty_write!("<r><d>: <r>")?;
 

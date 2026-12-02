@@ -46,7 +46,7 @@ pub mod spawn_sys {
     #[cfg(unix)]
     pub use bun_sys::set_close_on_exec;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub use bun_sys::{MemfdFlags, MemfdFlags as MemfdFlag, can_use_memfd, memfd_create};
+    pub use bun_sys::{MemfdFlags as MemfdFlag, can_use_memfd, memfd_create};
 }
 
 bun_core::declare_scope!(PROCESS, visible);
@@ -89,7 +89,7 @@ pub use bun_spawn_sys::{
 #[cfg(unix)]
 const PROCESS_POLL_ONE_SHOT: bool = !cfg!(any(target_os = "linux", target_os = "android"));
 
-pub use crate::{ProcessExit, ProcessExitHandler, ProcessExitKind};
+pub use crate::{ProcessExit, ProcessExitHandler};
 
 /// An exit that is left to report. It does not borrow the process, which the handler may free.
 #[must_use]
@@ -1203,7 +1203,7 @@ mod spawn_process_body {
     use bun_sys::File;
 
     #[cfg(unix)]
-    pub use bun_spawn_sys::spawn_process_posix;
+    use bun_spawn_sys::spawn_process_posix;
 
     /// Without `envp`, the child inherits ours. Panics if neither `argv0` nor `argv[0]` is there.
     pub fn spawn_process(
@@ -2537,8 +2537,6 @@ mod spawn_process_body {
 } // mod spawn_process_body
 
 pub use spawn_process_body::spawn_process;
-#[cfg(unix)]
-pub use spawn_process_body::spawn_process_posix;
 pub use spawn_process_body::spawn_process_z;
 
 pub use spawn_process_body::sync;

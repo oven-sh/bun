@@ -597,8 +597,6 @@ version = "0.0.0"
 dependencies = [
  "bun_alloc",
  "bun_highway",
- "bun_pod",
- "bun_removable_features",
  "thiserror",
 ]
 
@@ -767,6 +765,7 @@ name = "bun_highway"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_pod",
 ]
 
 [[package]]
@@ -795,7 +794,6 @@ dependencies = [
  "bun_brotli",
  "bun_collections",
  "bun_core",
- "bun_deflate",
  "bun_dotenv",
  "bun_errno",
  "bun_event_loop",
@@ -929,7 +927,6 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_crash_handler",
- "bun_deflate",
  "bun_dns",
  "bun_dotenv",
  "bun_errno",
@@ -1691,7 +1688,6 @@ dependencies = [
  "bun_csrf",
  "bun_css",
  "bun_css_jsc",
- "bun_deflate",
  "bun_dns",
  "bun_dns_client",
  "bun_dotenv",
@@ -2284,7 +2280,6 @@ dependencies = [
  "bun_base64",
  "bun_collections",
  "bun_core",
- "bun_deflate",
  "bun_sha_hmac",
  "bun_wyhash",
  "bun_zlib",
@@ -2323,6 +2318,7 @@ dependencies = [
  "bun_core",
  "bun_deflate",
  "bun_highway",
+ "bun_removable_features",
  "thiserror",
 ]
 

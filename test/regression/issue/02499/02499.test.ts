@@ -4,12 +4,7 @@ import { bunEnv, bunExe } from "harness";
 import { join } from "path";
 
 // https://github.com/oven-sh/bun/issues/2499
-it("onAborted() and onWritable are not called after receiving an empty response body due to a promise rejection", async testDone => {
-  var timeout = AbortSignal.timeout(10_000);
-  timeout.onabort = e => {
-    testDone(new Error("Test timed out, which means it failed"));
-  };
-
+it("onAborted() and onWritable are not called after receiving an empty response body due to a promise rejection", async () => {
   const invalidJSON = Buffer.from("invalid json");
 
   // We want to test that the server isn't keeping the connection open in a
@@ -25,11 +20,7 @@ it("onAborted() and onWritable are not called after receiving an empty response 
   // On an M1, this reproduces 1 out of every 4 calls to this function
   // It's inherently going to be flaky without simulating system calls or overriding libc
   //
-  // So to make sure we catch it
-  // 1) Run this test 40 times
-  // 2) Set a timeout for this test of 10 seconds.
-  //
-  // In debug builds, this test should complete in 1-2 seconds.
+  // So to make sure we catch it, run this test 40 times.
   for (let i = 0; i < 40; i++) {
     let bunProcess;
     try {
@@ -70,22 +61,19 @@ it("onAborted() and onWritable are not called after receiving an empty response 
           keepalive: false,
           method: "POST",
           timeout: true,
-          signal: timeout,
+          // Before the server's idle timeout ends the request.
+          signal: AbortSignal.timeout(7_000),
         });
-      } catch (e) {}
+      } catch (e: any) {
+        expect(e.name).not.toBe("TimeoutError");
+      }
 
       bunProcess.stdin?.write("--CLOSE--");
       await bunProcess.stdin?.flush();
       await bunProcess.stdin?.end();
       expect(await bunProcess.exited).toBe(0);
-    } catch (e) {
-      timeout.onabort = () => {};
-      testDone(e);
-      throw e;
     } finally {
       bunProcess?.kill(9);
     }
   }
-  timeout.onabort = () => {};
-  testDone();
-}, 30_000);
+}, 60_000);

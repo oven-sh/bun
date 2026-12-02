@@ -544,11 +544,7 @@ describe.concurrent("WebSocket", () => {
     const expected = payload.byteLength * iterations;
 
     let total_received = 0;
-    const timeout = setTimeout(() => {
-      ws.close();
-    }, 4000);
     ws.addEventListener("close", e => {
-      clearTimeout(timeout);
       resolve(total_received);
     });
 

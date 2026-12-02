@@ -5,7 +5,6 @@ import http2 from "node:http2";
 import tls from "node:tls";
 import {
   F,
-  H2Result,
   RawH2,
   T,
   baseHeaders,
@@ -198,23 +197,13 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
   });
 
   test("a paused (slowly read) request body does not idle out the connection", async () => {
-    // usockets ticks timeouts in 4 s steps, so this needs real seconds.
+    // usockets ticks timeouts in 4 s steps, and with this timeout each tick closes whatever is not paused.
     await using fx = await startFixture({ tls: false, idleTimeout: 2 });
+    const tick = async () => (await RawH2.connect(fx.port, false)).waitForClose();
+    await tick();
     const session = await connectH2(fx.port, false);
-    const res = await new Promise<H2Result>((resolve, reject) => {
-      const r = session.request({ ":path": "/slow-read?ms=700", ":method": "POST" }, { endStream: false });
-      const chunks: Buffer[] = [];
-      let headers: http2.IncomingHttpHeaders = {};
-      r.on("response", h => (headers = h));
-      r.on("data", (c: Buffer) => chunks.push(c));
-      r.on("end", () => resolve({ status: Number(headers[":status"]), headers, body: Buffer.concat(chunks) }));
-      r.on("error", reject);
-      // 12 × 512 KB; at 700 ms per delivered chunk the stream sits paused
-      // (window closed) for well over idleTimeout in total.
-      let i = 0;
-      const next = () => (i++ < 12 ? r.write(Buffer.alloc(512 * 1024), next) : r.end());
-      next();
-    });
+    const response = request(session, { ":path": "/paused-read", ":method": "POST" }, Buffer.alloc(12 * 512 * 1024));
+    const [res] = await Promise.all([response, tick().then(() => request(session, { ":path": "/release-late-read" }))]);
     expect(res.body.toString()).toBe(String(12 * 512 * 1024));
     session.close();
   }, 40000);

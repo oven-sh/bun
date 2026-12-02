@@ -632,7 +632,11 @@ describe("uv stubs", () => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), command, "main.ts"],
       cwd: String(dir),
-      env: bunEnv,
+      // `bun build` does not tear down its macro VM.
+      env:
+        command === "build"
+          ? { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") }
+          : bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });

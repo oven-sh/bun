@@ -3086,6 +3086,11 @@ impl<'p, 's> Checker<'p, 's> {
                     first = other;
                 }
             }
+            // What reads as empty would also do so in a restart, whose results stay.
+            let is_marked = |it: &Sym| self.variances_marked_empty.contains(it);
+            if self.variances_in_progress[at..].iter().any(is_marked) {
+                first = sym;
+            }
             if first != sym && self.is_half_of_stack_in_use() {
                 // Not enough native stack to nest a restart (typescript-go's stack grows). Fall back to 7.0's
                 // order-dependent result.

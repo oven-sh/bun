@@ -559,6 +559,20 @@ fn types_in_a_circle_across_files_do_not_depend_on_the_threads() {
 }
 
 #[test]
+fn a_cycle_is_not_measured_again_while_a_class_in_it_reads_as_empty() {
+    let text = "export class N2<T> { m0!: <U extends T>(x: U) => N3<() => T>; }\n\
+             export class N3<T> { m0!: N0<N3<T>>; }\n\
+             export class N0<T> { m2!: (x: N1<T extends string ? T : number>) => void; }\n\
+             export class N1<T> {\n  m0(x: T): T { return null!; }\n  \
+             m1(x: N1<{ [K in keyof T]: T[K] }>): N1<{ [K in keyof T]: T[K] }> { return null!; }\n  \
+             m2(x: N2<N1<T>>): N2<N1<T>> { return null!; }\n}\n\
+             export const v: N0<number> = null! as N0<{ s: string }>;\n";
+    with_program(&[("main.ts", text)], &["./main.ts"], 1, |program| {
+        assert_eq!(check_only(program).codes(), [2322]);
+    });
+}
+
+#[test]
 fn variances_in_a_cycle_do_not_depend_on_the_threads() {
     let globals = "interface Array<T> { length: number; [n: number]: T; at(index: number): T | undefined }\n\
                    interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\

@@ -580,7 +580,7 @@ export = twice;
         "src/area.d.ts": `declare type Size = number;\n`,
       },
       {
-        "area-2.d.ts": `declare type Size = number;\n// Generated from ../src/area.d.ts\n`,
+        "area-2.d.ts": `declare type Size = number;\n// Written by bun build for shapes from ../src/area.d.ts\n`,
         "area.d.ts": `export declare const area: number;\n`,
         "index.d.ts": `/// <reference path="./area-2.d.ts" preserve="true" />\nexport { area } from "./area.js";\nexport declare const size: Size;\n`,
       },
@@ -631,7 +631,7 @@ export = twice;
       {
         "index.d.ts": `import "./theme.js";\nexport type { Options } from "./options.js";\nexport declare const one = 1;\n`,
         "options.d.ts": `import "./options.js";\ninterface Options { a: number }\n`,
-        "theme.d.ts": `export {};\ndeclare global {\n    interface Themed {\n    }\n}\n// Generated from ../src/theme.ts\n`,
+        "theme.d.ts": `export {};\ndeclare global {\n    interface Themed {\n    }\n}\n// Written by bun build for shapes from ../src/theme.ts\n`,
       },
     ],
     [
@@ -648,7 +648,7 @@ export = twice;
       },
       {
         "_.svg.d.ts": `/** Where it is. */\ndeclare const src: string;\nexport default src;\nexport const Component: () => null;\n`,
-        "a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n// Generated from ../src/a.d.ts\n`,
+        "a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n// Written by bun build for shapes from ../src/a.d.ts\n`,
         "index.d.ts": `/// <reference path="./a.d.ts" preserve="true" />\nexport { default as url, type Component } from "./_.svg.js";\n`,
       },
     ],
@@ -708,7 +708,7 @@ export = twice;
         "node_modules/host/client.d.ts": `declare module "v:*" {\n  interface Routes {}\n}\n`,
       },
       {
-        "index.d.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n    interface Routes {\n        a: 1;\n    }\n}\n// Generated from ../src/index.ts\n`,
+        "index.d.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n    interface Routes {\n        a: 1;\n    }\n}\n// Written by bun build for shapes from ../src/index.ts\n`,
       },
     ],
     [
@@ -731,7 +731,7 @@ export = twice;
         "src/v.d.ts": `declare module "v:*" {\n  interface A { a: 1 }\n}\n`,
       },
       {
-        "index.d.ts": `export type { A } from "./v__-2.js";\nexport type { A as B } from "./v__.js";\ndeclare module "./v__-2.js" {\n    interface A {\n        b: 2;\n    }\n}\n// Generated from ../src/index.ts\n`,
+        "index.d.ts": `export type { A } from "./v__-2.js";\nexport type { A as B } from "./v__.js";\ndeclare module "./v__-2.js" {\n    interface A {\n        b: 2;\n    }\n}\n// Written by bun build for shapes from ../src/index.ts\n`,
         "v__-2.d.ts": `export interface A { a: 1 }\nexport {};\n`,
         "v__.d.ts": `export interface A { a: 1 }\nexport {};\n`,
       },
@@ -803,7 +803,9 @@ export = twice;
         "src/old.js": `const old = 1;\nclass Old {}\nglobalThis.both = [old, Old];\n`,
         "src/old.d.ts": `declare const old: number;\ndeclare class Old {}\n`,
       },
-      { "old.d.ts": `declare const old: number;\ndeclare class Old {}\n// Generated from ../src/old.d.ts\n` },
+      {
+        "old.d.ts": `declare const old: number;\ndeclare class Old {}\n// Written by bun build for shapes from ../src/old.d.ts\n`,
+      },
     ],
     [
       "a .d.ts that only has globals does not count for the module beside it",

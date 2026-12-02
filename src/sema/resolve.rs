@@ -793,9 +793,8 @@ pub struct Options {
     pub roots_read_when_named: FxHashSet<Vec<u8>>,
     /// A root file, a script, whose global declarations and ambient modules count only where no other file declares the name.
     pub declarations_of_last_resort: Vec<u8>,
-    /// Where the build that writes declaration files for this program, or an earlier one, puts its files. See
-    /// `Files::is_earlier_output`.
-    pub output_directories: Vec<Vec<u8>>,
+    /// See `Files::is_earlier_output`.
+    pub build_files: crate::program::BuildFiles,
     /// Where `/// <reference types>` and an entry of `types` are looked up that are found nowhere else. It is none of `typeRoots`.
     pub type_root_of_last_resort: Option<Vec<u8>>,
     /// The project has Bun's types installed and its `types` don't name them, so `tsc` doesn't read them. A build does.

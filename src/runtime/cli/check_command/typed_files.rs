@@ -10,15 +10,15 @@ use bun_sema::json::Json;
 use bun_sema::program::FileId;
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
-use bun_sema_driver::host::{Disk, Provided, from_native};
+use bun_sema_driver::host::{Disk, Provided, from_native, to_native};
 use bun_sema_driver::typed_files::{
     ModuleTypes, Output, annotate_implicit_any, build_typed_files, emitted_declarations_of,
-    module_types, tsconfig_of_sources, typed_path_beside,
+    javascript_path_beside, module_types, tsconfig_of_sources, typed_path_beside,
 };
 use bun_sema_driver::{Diagnostic, PlanOptions, Report, Request};
 use bun_threading::Guarded;
 
-use super::declarations::{LIBS_WITHOUT_CONFIGURATION, bundler_path};
+use super::declarations::{LIBS_WITHOUT_CONFIGURATION, build_files, bundler_path};
 use super::{Entries, Paths, already_read, request, script_kinds_by_extension, with_pages};
 
 const SKIPPED_TYPED_FILES: &str =
@@ -294,8 +294,9 @@ pub(crate) fn typed_files_for_build(
         loop {
             let texts = typed.iter().chain(declarations).chain(libs);
             let texts = texts.chain(&without_sources);
+            let mut texts = texts.map(|file| (to_native(&file.0), &file.1[..]));
             let provided = Provided {
-                already_read: already_read(cwd, &mut texts.map(|file| (&file.0[..], &file.1[..]))),
+                already_read: already_read(cwd, &mut texts),
                 ..Default::default()
             };
             let provided = with_pages(cwd, provided);
@@ -339,9 +340,13 @@ pub(crate) fn typed_files_for_build(
             after_file: Some(&note),
             ..request(cwd, sources_tsconfig, &entries, options, 0, None)
         };
-        let mut texts = emitted.iter().map(|file| (&file.0[..], &file.1[..]));
+        let mut texts = emitted.iter().map(|file| (to_native(&file.0), &file.1[..]));
+        let entry_points = written.iter().filter_map(|it| it.entry_point);
+        let inputs = modules.iter().map(|it| to_native(&it.path));
+        let inputs = inputs.filter(|it| javascript_path_beside(it).is_none());
         let provided = Provided {
             already_read: already_read(cwd, &mut texts),
+            build_files: build_files(cwd, bundler_outdir, entry_points, inputs),
             ..Default::default()
         };
         bun_sema_driver::check_provided_then(&request, with_pages(cwd, provided), |_| ());

@@ -746,22 +746,20 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, shows_progress:
         loaders,
         entry_points,
         sources,
+        outdir,
         ..
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
     // The bundler knows each file's loader. Files in `node_modules` always go by their extension.
     let mut script_kinds: Vec<(Vec<u8>, ScriptKind)> = Vec::new();
-    let mut sources = sources.map(|(path, text, loader)| {
+    let sources = sources.map(|(path, text, loader)| {
         let script_kind = script_kind_of(loader).filter(|it| it.differs_from_name(path));
         if !bun_core::strings::contains(path, bun_paths::NODE_MODULES_NEEDLE) {
             script_kinds.extend(script_kind.map(|it| (path.to_vec(), it)));
         }
         (path, text)
     });
-    let provided = Provided {
-        already_read: already_read(cwd, &mut sources),
-        ..Default::default()
-    };
+    let sources: Vec<(&[u8], &[u8])> = sources.collect();
     // Excludes files like `App.svelte`, which a plugin turns into TypeScript.
     let is_source = |path: &&[u8]| {
         has_types_with(&by_extension, path) || script_kinds.iter().any(|it| it.0 == **path)
@@ -776,6 +774,15 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, shows_progress:
     if !check_entry_point_dirs(cwd, &paths, log) {
         return false;
     }
+    let (entry_points, inputs) = (
+        paths.iter().map(Vec::as_slice),
+        sources.iter().map(|it| it.0),
+    );
+    let provided = Provided {
+        already_read: already_read(cwd, &mut sources.iter().copied()),
+        build_files: declarations::build_files(cwd, outdir, entry_points, inputs),
+        ..Default::default()
+    };
     let paths = Paths::EntryPoints(Entries {
         paths: &paths,
         script_kinds: &script_kinds,

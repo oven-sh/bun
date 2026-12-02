@@ -804,6 +804,7 @@ impl BuildCommand {
             let request = super::compile_command::TypedOutputs {
                 working_directory: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 outdir: &ctx.bundler_options.outdir,
+                writes_to_outdir: true,
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
                 loaders: &opt_loaders,

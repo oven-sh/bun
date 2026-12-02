@@ -305,6 +305,7 @@ impl JSBundleCompletionTask {
                 let request = compile_command::TypedOutputs {
                     working_directory,
                     outdir: &outdir,
+                    writes_to_outdir: !config.outdir.list.is_empty(),
                     tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
                     conditions: config.conditions.keys(),
                     loaders: &declarations.loaders,

@@ -234,19 +234,34 @@ fn resolve_imports_in(
         });
     }
     list.sort_unstable_by_key(|import| import.start);
+    Imports {
+        list,
+        has_export_assignment,
+        is_module: parsed.has_module_syntax,
+        declares_globals: has_globals(&parsed, &atoms),
+    }
+}
+
+/// True if files that don't import the TypeScript file at `path` see what it declares.
+pub fn declares_globals(path: &[u8], text: &[u8]) -> bool {
+    let session = Session::new();
+    let atoms = Interner::new_in(&session);
+    let (dialect, arena) = (Dialect::default(), session.arena());
+    let parsed =
+        bun_sema_parser::summarize_as(dialect, arena, path, None, text, &atoms, false, true);
+    has_globals(&parsed, &atoms)
+}
+
+fn has_globals(parsed: &File<'_>, atoms: &Interner<'_>) -> bool {
     let is_seen_everywhere = |name: ModuleName| match name {
         ModuleName::Ident(_) => false,
         ModuleName::String(name) => !is_relative(atoms.bytes(name)),
         ModuleName::Global => true,
     };
-    Imports {
-        list,
-        has_export_assignment,
-        is_module: parsed.has_module_syntax,
-        declares_globals: !parsed.has_module_syntax
-            || parsed.modules.iter().any(|it| is_seen_everywhere(it.name))
-            || top_level().any(|it| matches!(parsed[it].kind, StmtKind::ExportAsNamespace(_))),
-    }
+    !parsed.has_module_syntax
+        || parsed.modules.iter().any(|it| is_seen_everywhere(it.name))
+        || (parsed.ids(parsed.body))
+            .any(|it| matches!(parsed[it].kind, StmtKind::ExportAsNamespace(_)))
 }
 
 /// `format`: the extension of a file that has the module format that the importer needs.

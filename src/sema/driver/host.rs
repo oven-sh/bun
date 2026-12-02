@@ -13,6 +13,7 @@ use bun_paths::{Path, path_buffer_pool};
 use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
+use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
     basename, case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized,
@@ -148,6 +149,13 @@ pub fn check_entry_point_dirs(
         }
     }
     true
+}
+
+/// `package_around` for a native path. The directory is native too.
+pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let path = from_native(path);
+    let (directory, name) = bun_sema::program::package_around(&UncachedDisk::new(&path), &path)?;
+    Some((to_native(directory).to_vec(), name))
 }
 
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
@@ -343,8 +351,8 @@ pub struct Disk {
     pub(crate) keeps_byte_order_marks: bool,
     /// `Provided::ends_the_process`
     pub(crate) ends_the_process: bool,
-    /// `Provided::output_directories`
-    pub(crate) output_directories: Vec<Vec<u8>>,
+    /// `Provided::build_files`
+    pub(crate) build_files: BuildFiles,
     /// `Host::drop_before_the_process_ends`
     pub(crate) to_drop_before_the_process_ends: bun_threading::Guarded<Vec<Session>>,
     /// The contents of `BUNDLED_LIBS`.
@@ -386,8 +394,8 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
-    /// `Options::output_directories`
-    pub output_directories: Vec<Vec<u8>>,
+    /// `Options::build_files`
+    pub build_files: BuildFiles,
 }
 
 /// For one directory, the names of the `AlreadyRead` files in it and of its subdirectories that lead to such files.
@@ -604,7 +612,7 @@ impl Disk {
             },
             keeps_byte_order_marks: false,
             ends_the_process: false,
-            output_directories: Vec::new(),
+            build_files: BuildFiles::default(),
             to_drop_before_the_process_ends: Default::default(),
             extended_configs: Default::default(),
             paths: Default::default(),

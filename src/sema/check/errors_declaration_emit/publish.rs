@@ -2,7 +2,7 @@
 
 use super::super::print::{ANY_LENGTH, IGNORE_ERRORS, to_valid_utf8};
 use super::*;
-use crate::resolve::{best_pattern, contains_path, split_package_name};
+use crate::resolve::{best_pattern, split_package_name};
 
 /// What a module specifier of a declaration file names.
 pub enum DeclaredImport<'p> {
@@ -47,23 +47,13 @@ impl<'p, 's> Checker<'p, 's> {
         is_own.then(|| &self.hir(file).text[..])
     }
 
-    pub fn is_earlier_output(&self, file: FileId) -> bool {
-        self.files().is_earlier_output(file)
-    }
-
     /// `is_from_external_library`, which is false for a file that `files`, `include` or a `/// <reference path>` names.
     fn is_installed(&self, file: FileId) -> bool {
         let files = self.files();
         let module = files.module(file);
-        let (path, cwd) = (module.file_name(), &files.options.current_directory);
-        // The project can be in `node_modules` itself.
-        let below_cwd = match contains_path(cwd, path, files.is_case_sensitive) {
-            true => path.get(cwd.len()..).unwrap_or(path),
-            false => path,
-        };
         module.is_from_external_library
             || matches!(module.facts.kind, FileKind::Declaration | FileKind::Json)
-                && strings::contains(below_cwd, b"/node_modules/")
+                && files.is_in_node_modules(module.file_name())
     }
 
     /// True if `import a from` in `file` gets the whole module, which only a CommonJS file gives.

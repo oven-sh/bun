@@ -5,12 +5,14 @@ use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind, write_saniti
 use bun_core::strings;
 use bun_options_types::Format;
 use bun_paths::Path;
-use bun_sema::program::GENERATED_FROM;
+use bun_sema::program::written_by_build;
 use bun_sema::resolve::{get_declaration_file_extension, is_declaration_file_name};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
     Import, ImportedDefault, Target, Written, write_imports,
 };
+
+use bun_sema_driver::host::package_around;
 
 use super::typed_files::is_typed_file;
 use crate::cli::check_command::{DeclarationFile, Origin, declaration_file_beside};
@@ -148,15 +150,22 @@ pub(crate) fn add_declaration_files(
 
 /// `tsconfig.json` can include `outdir`, and then the next build finds each global twice.
 pub(super) fn name_source(text: &mut Vec<u8>, written_at: &[u8], source: &[u8]) {
-    let directory = bun_paths::dirname(written_at).unwrap_or_default();
-    let source = Path::relative(directory, source).into_portable();
-    if strings::index_of_any(&source, b"\r\n").is_some() {
+    let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+    let (package_directory, package) = package_around(source).unwrap_or_default();
+    // The path would have the names of the folders that are above the project.
+    let is_in_project = [cwd, &Path::resolve(&[cwd, &package_directory])]
+        .iter()
+        .any(|directory| bun_paths::strip_prefix(written_at, directory).is_some());
+    if !is_in_project {
         return;
     }
+    let directory = bun_paths::dirname(written_at).unwrap_or_default();
+    let source = Path::relative(directory, source).into_portable();
     if !text.is_empty() && !text.ends_with(b"\n") {
         text.push(b'\n');
     }
-    text.extend_from_slice(&[GENERATED_FROM, &source, b"\n"].concat());
+    text.extend(written_by_build(&package, &source));
+    text.push(b'\n');
 }
 
 fn prefer_hand_written(placed: &mut [Placed], entry_points: &BTreeSet<Vec<u8>>) {

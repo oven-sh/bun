@@ -1,6 +1,7 @@
 use bun_ast::{Loader, Log};
 use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
 use bun_paths::Path;
+use bun_sema_driver::declaration_imports::declares_globals;
 use bun_sema_driver::typed_files::javascript_path_beside;
 
 use super::declarations::name_source;
@@ -12,6 +13,7 @@ use crate::cli::check_command::{
 pub(crate) struct TypedOutputs<'a> {
     pub(crate) working_directory: &'a [u8],
     pub(crate) outdir: &'a [u8],
+    pub(crate) writes_to_outdir: bool,
     pub(crate) tsconfig: Option<&'a [u8]>,
     pub(crate) conditions: &'a [Box<[u8]>],
     pub(crate) loaders: &'a bun_ast::LoaderHashTable,
@@ -103,10 +105,10 @@ pub(crate) fn add_typed_files(
         let javascript = javascript_path_beside(&typed.path);
         let own = (written.iter()).filter(|it| javascript.as_ref() == Some(&it.path));
         let source = own.chain(&written).find_map(|it| it.entry_point);
-        let declares_globals = [&b"declare global"[..], b"declare module"]
-            .iter()
-            .any(|it| bun_core::strings::contains(&typed.text, it));
-        if let Some(source) = source.filter(|_| declares_globals) {
+        if let Some(source) = source
+            && request.writes_to_outdir
+            && declares_globals(&typed.path, &typed.text)
+        {
             name_source(&mut typed.text, &typed.path, source);
         }
     }

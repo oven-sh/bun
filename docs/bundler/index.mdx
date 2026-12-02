@@ -1359,7 +1359,7 @@ A file that describes a CommonJS module, such as one with `export =`, is written
 Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun build --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
 
 - **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "asset"`.
-- **Keep `outdir` out of your `tsconfig.json`.** Add it to `exclude`, or `include` only your sources. Otherwise `bun check` and `tsc` see each global type that you publish twice. The build itself doesn't: a file that declares globals ends with a comment that names its source.
+- **Keep `outdir` out of your `tsconfig.json`.** Add it to `exclude`, or `include` only your sources. Otherwise `bun check` and `tsc` see each global type that you publish twice. The build itself doesn't: a file that it writes to `outdir` and that declares globals ends with a comment that names its source.
 - **`dts` can't be used with `compile`.**
 - **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one beside it, unless it's in `outdir`. Otherwise Bun infers it from the code and its JSDoc comments.
 - **Some options leave out `index.aot.ts`.** With `--minify-identifiers` (which `--minify` includes), `--no-bundle`, `--sourcemap=inline` or a `--format` other than `esm`, Bun writes the `.d.ts` files and warns about the rest.

@@ -1914,7 +1914,7 @@ pub fn check_provided_then<R>(
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
-    disk.output_directories = provided.output_directories;
+    disk.build_files = provided.build_files;
     if let Libs::Bundled(libs) = request.libs {
         disk.bundled_libs = Some(libs);
     }
@@ -2978,7 +2978,7 @@ fn check_project_of(
         }
     };
     let is_case_sensitive = disk.is_case_sensitive();
-    (project.options.output_directories).clone_from(&disk.output_directories);
+    project.options.build_files.clone_from(&disk.build_files);
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
             // Without a configuration file they are the project.

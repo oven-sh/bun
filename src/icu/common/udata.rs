@@ -1,6 +1,6 @@
 //! Finds a data item in files and packages. ICU4C: udata.cpp, udatamem.cpp
 
-use crate::common::bytes::U_IS_BIG_ENDIAN;
+use crate::common::bytes::{U_IS_BIG_ENDIAN, U32s};
 use crate::common::charstr::SmallChars;
 use crate::common::cstring::{find_last_byte, split_once};
 use crate::common::linked::{self, Text};
@@ -209,6 +209,25 @@ fn open_with_size(path: &CStr) -> Result<Option<(CloseOnDrop, usize)>, UErrorCod
     }))
 }
 
+/// Returns whether `item` is shorter than its indexes state. ICU4C does not check, and reads past the end.
+fn is_cut_off(item: &[u8]) -> bool {
+    let split = UDataInfo::split_item(item).filter(|(info, _)| info.matches_platform());
+    split.is_some_and(|(info, memory)| {
+        let word = |at| (U32s::of(memory).get(at)).map_or(usize::MAX, |word| word as usize);
+        let length = match (&info.data_format, info.format_version) {
+            (b"ResB", [1, 0, ..]) => 0,
+            (b"ResB", _) => word(4).saturating_mul(4),
+            (b"Brk ", _) => word(2),
+            (b"Dict", _) => word(3),
+            (b"Layo" | b"Nrm2", _) => word(7),
+            (b"Emoj", _) => word(13),
+            (b"UCol", _) => word(19),
+            _ => 0,
+        };
+        memory.len() < length
+    })
+}
+
 /// Returns a copy of the file, so that it can be replaced while the process runs. Only what `accepts` is kept.
 fn read_item_file(
     path: CString,
@@ -230,6 +249,8 @@ fn read_item_file(
     let mut contents = memory::try_filled(0, size)?;
     if ok_or_oom(file.pread_all(&mut contents, 0)) != Some(size) {
         return oom_checked(None);
+    } else if is_cut_off(&contents) {
+        return Err(U_INVALID_FORMAT_ERROR);
     }
     FILES.get_or_insert_with(path, || contents.leak()).map(Some)
 }
@@ -337,7 +358,7 @@ impl Search {
             self.keep_error(package_by_name(path.package))?
         };
         let item = package.and_then(|package| package.find(entry));
-        Ok(item.and_then(|item| self.accept(item)))
+        Ok((item.filter(|item| !is_cut_off(item))).and_then(|item| self.accept(item)))
     }
 }
 
@@ -408,7 +429,7 @@ pub(crate) fn open_bundle(
     do_open_choice(path, b"res", name, Some(is_acceptable), places)
 }
 
-/// Ends the search at the first item, and fails if that is for another platform.
+/// Ends the search at the first whole item, and fails if that is for another platform.
 pub(crate) fn open(path: &[u8], type_: &[u8], name: &[u8]) -> Result<UDataMemory, UErrorCode> {
     let data = do_open_choice(Some(path), type_, name, None, Places::All)?.into_item()?;
     (data.info.matches_platform())

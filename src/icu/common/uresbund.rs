@@ -275,8 +275,9 @@ fn prepare_entry(
 #[cold]
 fn attach_pool(entry: &mut UResourceDataEntry) -> Result<(), UErrorCode> {
     let pool = init_entry(POOL, entry.tree, true)?;
-    if pool.bogus != U_MISSING_RESOURCE_ERROR {
-        return entry.data.use_pool(&pool.data);
+    if pool.data.is_pool_of(&entry.data) {
+        entry.data.use_pool(&pool.data);
+        return Ok(());
     }
     entry.data = ResourceData::empty();
     let linked = res_load(entry.tree, entry.name(), Places::ExceptDirectories).ok();

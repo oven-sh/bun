@@ -395,17 +395,16 @@ impl ResourceData {
         U32s::of(self.bytes).get(1 + index).unwrap_or_default()
     }
 
-    pub(crate) fn use_pool(&mut self, pool: &'static Self) -> Result<(), UErrorCode> {
-        if !pool.is_pool_bundle
-            || self.index(URES_INDEX_POOL_CHECKSUM) != pool.index(URES_INDEX_POOL_CHECKSUM)
-        {
-            return Err(U_INVALID_FORMAT_ERROR);
-        }
+    pub(crate) fn is_pool_of(&self, user: &Self) -> bool {
+        self.is_pool_bundle
+            && self.index(URES_INDEX_POOL_CHECKSUM) == user.index(URES_INDEX_POOL_CHECKSUM)
+    }
+
+    pub(crate) fn use_pool(&mut self, pool: &'static Self) {
         self.pool_keys = pool
             .bytes
             .slice(4 * (1 + (pool.index(URES_INDEX_LENGTH) & 0xff) as usize)..);
         self.pool = Some(pool);
-        Ok(())
     }
 
     #[inline]

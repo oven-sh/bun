@@ -26,9 +26,11 @@ export const loadCases = (): Promise<Cases> => load(fixture);
 export type DataFiles = Record<string, Record<string, string>>;
 export const dataFiles = join(import.meta.dir, "data-files.json.gz");
 
-async function filesOf(directory: string) {
+export async function filesOf(directory: string) {
   const all: DataFiles = await load(dataFiles);
-  return Object.fromEntries(Object.entries(all[directory]).map(([path, bytes]) => [path, Buffer.from(bytes, "base64")]));
+  return Object.fromEntries(
+    Object.entries(all[directory]).map(([path, bytes]) => [path, Buffer.from(bytes, "base64")]),
+  );
 }
 
 /** glibc sets a locale of any name if `LOCPATH` has its files, and `locale.alias` does not list the name. */
@@ -43,11 +45,15 @@ export const canObserveIn = (environment: string) => environment.split(" ").ever
  * `SETLOCALE` is for `setlocale()`, from which JavaScriptCore takes its default locale. `FILES` names a directory of
  * data-files.txt, which is the working directory, and `ICU_DATA` unless that is given.
  */
-export async function observeIn(environment: string, sources: string[]): Promise<string[]> {
+export async function observeIn(
+  environment: string,
+  sources: string[],
+  edit = (files: Record<string, Buffer>) => files,
+): Promise<string[]> {
   const variables = Object.fromEntries(environment.split(" ").map(variable => variable.split("=")));
   using locales = tempDir("intl-golden", {});
   if (variables.SETLOCALE) symlinkSync(localeFiles, join(String(locales), variables.SETLOCALE));
-  using files = variables.FILES && tempDir("intl-golden", await filesOf(variables.FILES));
+  using files = variables.FILES && tempDir("intl-golden", edit(await filesOf(variables.FILES)));
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(import.meta.dir, "evaluate-fixture.ts")],
     cwd: String(files ?? import.meta.dir),

@@ -64,7 +64,8 @@ share an item only if they are removed together.
 
 `ICU_DATA` names directories and packages that replace items or add some, and `ICU_TIMEZONE_FILES_DIR` does so for the four
 time zone files. So the readers take all forms that ICU's tools write, and do not trust what they read. A file with a
-header that does not fit is passed over, and so is a bundle that comes without its `pool.res`.
+header that does not fit is passed over. Unlike in ICU4C, so is a file that lacks its end, and a bundle that comes without
+its own `pool.res`.
 
 Files can ask for more than the linked data do. For them the root bundles of the trees with text are complete, and so are
 the tables in `COLD` in `reach.rs`. What else they refer to has to be among the files. ICU4C's `icudt79l.dat` in one of the

@@ -161,8 +161,8 @@ const builds = new Map<string, Promise<{ executable: string; said: string }>>();
 // The tests run beside one another: a build or a start of a program takes a slot, so that no more of them run at once than the machine has processors.
 // A debug build of Bun is more than 1 GB and so is each executable, and a machine of 16 GB reads a dozen of them from disk page by page: there the tests run one by one.
 const declare = isDebug ? testOneByOne : test.concurrent;
-// A build or a start that hangs is killed at its limit, and gives its slot back.
-const limit = isASAN ? limitWithASAN : limitOfARun;
+// A build or a start that hangs is killed at its limit, and gives its slot back. On a debug build one build takes a minute of processor time: there the limit is that of a test.
+const limit = isDebug ? 600_000 : isASAN ? limitWithASAN : limitOfARun;
 const inSlot = (command: string[], folder: string) => slot(() => run(command, folder, bunEnv, limit));
 function build(program: Program, form: Form = "closed") {
   const executable = join(directory, program, "bin", form + (isWindows ? ".exe" : ""));

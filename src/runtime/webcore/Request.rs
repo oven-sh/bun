@@ -25,6 +25,7 @@ use bun_http_types::FetchRedirect::FetchRedirect;
 use bun_http_types::FetchRequestMode::FetchRequestMode;
 use bun_http_types::Method::Method;
 use bun_jsc::AbortSignalRef;
+use bun_jsc::ComptimeStringMapExt as _;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
@@ -83,10 +84,28 @@ pub(crate) struct Request {
     reported_estimated_size: Cell<usize>,
 }
 
-// A `#[repr(C)]` 4-byte struct for direct
+/// https://fetch.spec.whatwg.org/#requestcredentials
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum Credentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+bun_core::comptime_string_map! {
+    static CREDENTIALS: Credentials = {
+        b"omit" => Credentials::Omit,
+        b"same-origin" => Credentials::SameOrigin,
+        b"include" => Credentials::Include,
+    };
+}
+
+// A `#[repr(C)]` 5-byte struct for direct
 // field access — `Request` is only ever passed to C++ by **pointer**, so the absolute size is
 // not ABI-locked. `#[repr(C)]` + `assert_ffi_layout!` make the layout
-// deterministic and grep-discoverable.
+// deterministic and grep-discoverable. It sits in the 7 bytes between `method` and
+// `request_context`, so a field up to that size does not grow `Request`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Flags {
@@ -94,9 +113,12 @@ pub(crate) struct Flags {
     pub(crate) cache: FetchCacheMode,
     pub(crate) mode: FetchRequestMode,
     pub(crate) https: bool,
+    pub(crate) credentials: Credentials,
 }
 
-bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3);
+bun_core::assert_ffi_layout!(Flags, 5, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3, credentials @ 4);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Request>() == 104);
 
 impl Default for Flags {
     fn default() -> Self {
@@ -105,6 +127,7 @@ impl Default for Flags {
             cache: FetchCacheMode::Default,
             mode: FetchRequestMode::Cors,
             https: false,
+            credentials: Credentials::Include,
         }
     }
 }
@@ -627,7 +650,12 @@ impl Request {
     }
 
     pub(crate) fn get_credentials(&self, cx: &mut JsScope<'_>) -> JSValue {
-        cx.global().common_strings().include()
+        match self.flags.credentials {
+            Credentials::Omit => bun_jsc::CommonString::FetchOmit,
+            Credentials::SameOrigin => bun_jsc::CommonString::FetchSameOrigin,
+            Credentials::Include => bun_jsc::CommonString::FetchInclude,
+        }
+        .to_js(cx.global())
     }
 
     pub(crate) fn get_destination(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -883,7 +911,7 @@ enum Fields {
     // Referrer,
     // ReferrerPolicy,
     Mode,
-    // Credentials,
+    Credentials,
     Redirect,
     Cache,
     // Integrity,
@@ -993,6 +1021,11 @@ impl Request {
                     if !fields.contains(Fields::Cache) {
                         req.flags.cache = request.flags.cache;
                         fields.insert(Fields::Cache);
+                    }
+
+                    if !fields.contains(Fields::Credentials) {
+                        req.flags.credentials = request.flags.credentials;
+                        fields.insert(Fields::Credentials);
                     }
 
                     if !fields.contains(Fields::Mode) {
@@ -1178,6 +1211,24 @@ impl Request {
                 {
                     req.flags.cache = cache_value;
                     fields.insert(Fields::Cache);
+                }
+            }
+
+            // Converted as WebIDL converts an enum: undefined is absent, any other value becomes
+            // a string, and a string outside the enum throws. redirect, cache and mode are
+            // WebIDL enums too, and still take null as absent and refuse a non-string.
+            if !fields.contains(Fields::Credentials) {
+                if let Some(credentials_value) = value
+                    .get_common_string(cx.global(), bun_jsc::CommonString::FetchOptionCredentials)?
+                {
+                    let Some(credentials) = CREDENTIALS.from_js(cx.global(), credentials_value)?
+                    else {
+                        return Err(cx.global().throw_invalid_arguments(format_args!(
+                            "credentials must be one of 'omit', 'same-origin' or 'include'"
+                        )));
+                    };
+                    req.flags.credentials = credentials;
+                    fields.insert(Fields::Credentials);
                 }
             }
 

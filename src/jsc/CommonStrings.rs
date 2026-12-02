@@ -45,6 +45,9 @@ pub enum CommonStringsForRust {
     FetchOptionTls = 30,
     FetchOptionUnix = 31,
     FetchOptionVerbose = 32,
+    FetchOmit = 33,
+    FetchSameOrigin = 34,
+    FetchOptionCredentials = 35,
 }
 
 unsafe extern "C" {
@@ -110,11 +113,6 @@ impl<'a> CommonStrings<'a> {
     #[inline]
     pub fn error(self) -> JSValue {
         CommonStringsForRust::FetchError.to_js(self.global_object)
-    }
-    /// `"include"`
-    #[inline]
-    pub fn include(self) -> JSValue {
-        CommonStringsForRust::FetchInclude.to_js(self.global_object)
     }
     /// `"buffer"`
     #[inline]

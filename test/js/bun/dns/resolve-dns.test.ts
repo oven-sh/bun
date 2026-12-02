@@ -231,6 +231,12 @@ describe("dns", () => {
     expect(isIP(result[0].address)).toBeGreaterThan(0);
   });
 
+  test.each([0, 4] as const)("V4MAPPED has no effect on family %d", async family => {
+    expect(await dns.lookup("0.0.0.0", { family, flags: dns.V4MAPPED, backend: "system" })).toEqual([
+      { address: "0.0.0.0", family: 4, ttl: 0 },
+    ]);
+  });
+
   test("lookup with null flags treats them as unset", async () => {
     // `family: null` already meant unset; `flags: null` must too (node:dns
     // forwards a null `hints` here). https://github.com/oven-sh/bun/issues/37318

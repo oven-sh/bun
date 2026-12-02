@@ -52,6 +52,7 @@ unsafe extern "system" {
 }
 
 const NI_MAXSERV: usize = 32;
+const AI_V4MAPPED: c_int = 0x800;
 
 struct Query {
     host: Option<[u16; AddrInfoList::MAX_NAME_LEN + 1]>,
@@ -74,7 +75,11 @@ impl Query {
             host: host.map(encode).transpose()?,
             service: service.map(encode).transpose()?,
             hints: hints.map(|hints| ADDRINFOEXW {
-                ai_flags: hints.ai_flags,
+                // Only applies to `AF_INET6`, yet makes the lookup of "0.0.0.0" fail for the other families.
+                ai_flags: match hints.ai_family {
+                    ws2_32::AF_INET6 => hints.ai_flags,
+                    _ => hints.ai_flags & !AI_V4MAPPED,
+                },
                 ai_family: hints.ai_family,
                 ai_socktype: hints.ai_socktype,
                 ai_protocol: hints.ai_protocol,

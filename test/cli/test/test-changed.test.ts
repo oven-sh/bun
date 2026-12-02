@@ -1,5 +1,5 @@
 import { spawnSync } from "bun";
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -107,6 +107,20 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
+  const covered = tempDir("test-changed-covered", {
+    ...fixture,
+    "src/untested.ts": `export const untested = () => 0;\n`,
+    "d.test.ts": `
+    Bun.plugin({ setup: build => void build.onLoad({ filter: /query$/ }, () => ({ contents: "", loader: "ts" })) });
+    for (const name of ["other", "util"]) require("./src/" + name + ".ts?query");\n`,
+    "e.test.ts": `import { other } from "./link/other";\nother(), require("./link/" + ["util"]).util();\n`,
+    "f.test.ts": `(await import(URL.createObjectURL(Bun.file("src/other.ts")))).other();\n`,
+    ".gitignore": "link\n",
+    "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = { lines = 1, functions = 1, src = {} }\n`,
+  });
+  beforeAll(() => initRepo(String(covered)));
+  afterAll(() => covered[Symbol.dispose]());
+
   test.each<[string[], string[], string[], number]>([
     [["src/helper.ts"], ["--coverage"], ["All files", "helper.ts"], 0],
     [["src/helper.ts"], ["--coverage-include=src"], ["All files", "helper.ts"], 0],
@@ -132,19 +146,8 @@ describe.concurrent("bun test --changed", () => {
   ])(
     "coverage is reported for changed files and what changed tests import: %j %j",
     async (changed, flags, rows, expectedExitCode) => {
-      using dir = tempDir("test-changed-coverage", {
-        ...fixture,
-        "src/untested.ts": `export const untested = () => 0;\n`,
-        "d.test.ts": `
-        Bun.plugin({ setup: build => void build.onLoad({ filter: /query$/ }, () => ({ contents: "", loader: "ts" })) });
-        for (const name of ["other", "util"]) require("./src/" + name + ".ts?query");\n`,
-        "e.test.ts": `import { other } from "./link/other";\nother(), require("./link/" + ["util"]).util();\n`,
-        "f.test.ts": `(await import(URL.createObjectURL(Bun.file("src/other.ts")))).other();\n`,
-        ".gitignore": "link\n",
-        "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = { lines = 1, functions = 1, src = {} }\n`,
-      });
+      using dir = tempDir("test-changed-coverage", String(covered));
       symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
-      initRepo(String(dir));
       for (const file of changed) appendFileSync(join(String(dir), file), "// touched\n");
 
       const { stderr, exitCode } = await runTestChanged(String(dir), flags);

@@ -244,14 +244,12 @@ for (const mode of ctrlCModes) {
   // wait-and-cooperative-exit. The child does its cleanup on the first Ctrl+C and
   // dies of the second; `bun run` must still be around for both.
   test.concurrent(`a script killed by Ctrl+C stops bun run (${mode.name})`, async () => {
-    // Without a trap bash dies of a SIGINT that comes between two of its waits, and `bun run` forwards it a second one.
-    const trap = !isWindows && mode.name === "--shell=system" ? "trap 'trap - INT; kill -INT $$' INT; " : "";
     using dir = tempDir("run-ctrl-c-dies", {
       "package.json": JSON.stringify({
         name: "t",
         scripts: {
           // cmd.exe sequences with `&`; sh and the bun shell with `;`.
-          go: `${trap}bun child.js ${isWindows && mode.name === "--shell=system" ? "&" : ";"} bun -e "console.log(String.fromCharCode(78,79,80,69))"`,
+          go: `bun child.js ${isWindows && mode.name === "--shell=system" ? "&" : ";"} bun -e "console.log(String.fromCharCode(78,79,80,69))"`,
         },
       }),
       "node_modules/.bin/childbin":

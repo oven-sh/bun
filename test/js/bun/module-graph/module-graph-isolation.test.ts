@@ -68,6 +68,8 @@ const dir = String(
       // no step after that.
       const before = state.ticks;
       await hostTurnsPass(100);
+      // The next step of a loop that went on would take about as long as that one.
+      if (state.ticks === before + 1) await hostTurnsPass(2 * hostTurns);
       const quiet = state.ticks <= before + 1;
       writeSync(1, quiet ? "stops\\n" : "keeps running\\n");
       process.exit(0);

@@ -259,16 +259,11 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
             };
             await round();
             await round();
-            // A leak shows in every pair of rounds. The threads that the system's pool starts do not.
-            let handleGrowth = Infinity;
-            for (let pair = 0; pair < 3 && handleGrowth >= 6; pair++) {
-              const before = getHandleCount();
-              await round();
-              await round();
-              // Handles in use by a pool thread are closed when its task finishes.
-              for (const deadline = Date.now() + 2000; getHandleCount() - before >= 6 && Date.now() < deadline; ) await Bun.sleep(5);
-              handleGrowth = getHandleCount() - before;
-            }
+            const before = getHandleCount();
+            for (let i = 0; i < 6; i++) await round();
+            // Handles in use by a pool thread are closed when its task finishes.
+            for (const deadline = Date.now() + 2000; getHandleCount() - before >= 9 && Date.now() < deadline; ) await Bun.sleep(5);
+            const handleGrowth = getHandleCount() - before;
             console.log(JSON.stringify({ exitCodes: [...new Set(exitCodes)], handleGrowth }));
           })();
         `,
@@ -286,8 +281,8 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
       const { exitCodes, handleGrowth } = JSON.parse(stdout);
       expect(exitCodes).toEqual([expectedExitCode]);
-      // System thread pool threads start and exit on their own, which shifts the count by a few handles.
-      expect(handleGrowth).toBeLessThan(6);
+      // System thread pool threads start and exit on their own, which shifts the count by up to 6, however many rounds ran.
+      expect(handleGrowth).toBeLessThan(9);
     });
   });
 });

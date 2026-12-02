@@ -1,8 +1,8 @@
 // COPY ... FROM STDIN through query.writable() and COPY ... TO STDOUT through query.readable().
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, describeWithContainer, isLinux, tempDir, withoutAsanQuarantine } from "harness";
-import { readFileSync } from "node:fs";
+import { bunEnv, bunExe, describeWithContainer, tempDir, withoutAsanQuarantine } from "harness";
+import { existsSync, readFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -53,7 +53,7 @@ const copyOutOfMiB = (rows: number) =>
   `copy (select repeat('x', ${MiB - 1}) from generate_series(1, ${rows})) to stdout`;
 const largestBuffer = (name: string) => Number(readFileSync(`/proc/sys/net/ipv4/${name}`, "utf8").split(/\s/)[2]) / MiB;
 /** In MiB. The two sockets of a connection hold 10 MiB, or 36 since Linux 6.16, and a port proxy doubles that. */
-const moreThanTheSocketsHold = isLinux
+const moreThanTheSocketsHold = existsSync("/proc/sys/net/ipv4/tcp_rmem")
   ? Math.ceil(2 * (largestBuffer("tcp_rmem") + largestBuffer("tcp_wmem"))) + 12
   : 32;
 

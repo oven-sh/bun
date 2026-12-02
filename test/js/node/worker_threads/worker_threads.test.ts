@@ -3346,8 +3346,7 @@ test("a ShadowRealm in a worker can import node:worker_threads", async () => {
           'new ShadowRealm().importValue("node:worker_threads", "threadId").then(id => require("node:worker_threads").parentPort.postMessage(id))',
           { eval: true },
         );
-        const { threadId } = worker;
-        worker.once("message", id => console.log(id === threadId));
+        worker.once("message", id => console.log(id === worker.threadId));
       `,
     ],
     env: bunEnv,

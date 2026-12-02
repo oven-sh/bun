@@ -220,6 +220,11 @@ impl Requests {
         })
     }
 
+    pub(crate) fn is_signal(&self, packet: Packet) -> bool {
+        let slot = Token::from_raw(packet.context).and_then(|token| self.get(token));
+        slot.is_some_and(|slot| slot.state.get() == State::PendingSignal)
+    }
+
     fn abandon(&self, token: Token) {
         let Some(slot) = self.get(token) else { return };
         let Some(_callback) = self.take_callback(&slot) else {

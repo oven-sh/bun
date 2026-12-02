@@ -120,8 +120,8 @@ describe.each(["advanced", "json"])("ipc mode %s", mode => {
       stdio: ["inherit", "inherit", "inherit", "ignore"],
       serialization: mode,
       ipc: message => resolve(message),
+      onDisconnect: () => reject(new Error("disconnected before message")),
     });
-    child.exited.then(code => reject(new Error(`exited ${code} before message`)));
     expect(await promise).toBe("hello");
   });
 
@@ -995,6 +995,30 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
       onExit: child => resolve(child.connected),
     });
     expect(await promise).toBe(true);
+  });
+
+  it.serial.skipIf(!isWindows)("is not connected in onExit if the child ends before the loop turns", async () => {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const messages: unknown[] = [];
+    await using child = spawn({
+      cmd: [bunExe(), "-e", `process.send("last");`],
+      env: bunEnv,
+      stdio: ["ignore", "inherit", "inherit"],
+      serialization,
+      ipc: message => void messages.push(message),
+      onExit: child => resolve(child.connected),
+    });
+    const { symbols: kernel32, close } = dlopen("kernel32.dll", {
+      OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" },
+      WaitForSingleObject: { args: ["u64", "u32"], returns: "u32" },
+      CloseHandle: { args: ["u64"], returns: "i32" },
+    });
+    const SYNCHRONIZE = 0x100000;
+    const handle = kernel32.OpenProcess(SYNCHRONIZE, 0, child.pid);
+    expect(kernel32.WaitForSingleObject(handle, 60_000)).toBe(0);
+    kernel32.CloseHandle(handle);
+    close();
+    expect({ connected: await promise, messages }).toEqual({ connected: false, messages: ["last"] });
   });
 
   it("disconnects when the child is killed with messages still queued", async () => {

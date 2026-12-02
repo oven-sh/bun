@@ -364,6 +364,39 @@ fn hangup_is_dispatched_after_buffered_data() {
 }
 
 #[test]
+fn signal_is_dispatched_after_deferred_hangup() {
+    /// Like `start_read_loop`, and reports the end as a reader of a pipe does.
+    fn read_to_end(port: Rc<Port>, file: Rc<OverlappedFile>, log: Rc<RefCell<String>>) {
+        let (port_clone, file_clone, log_clone) = (port.clone(), file.clone(), log.clone());
+        let request = file.read(Vec::with_capacity(1), 1, move |completion| {
+            log_clone.borrow_mut().push(completion.buffer[0].into());
+            read_to_end(port_clone, file_clone, log_clone);
+        });
+        core::mem::forget(request.unwrap_or_else(|_| {
+            Request::defer(&port, move || log.borrow_mut().push('E')).mark_hangup()
+        }));
+    }
+    if !has_wait_packets() {
+        return;
+    }
+    for data in ["a", "abc"] {
+        let port = Port::new().unwrap();
+        let log = Rc::<RefCell<String>>::default();
+        let (input, writer) = create_pipe(&port, OverlappedFile::new_exclusive);
+        read_to_end(Rc::clone(&port), Rc::new(input), Rc::clone(&log));
+        let event = w::CreateEventW().unwrap();
+        let log_clone = Rc::clone(&log);
+        let on_signal = move || log_clone.borrow_mut().push('S');
+        let _exit = Request::wait(&port, event.as_handle(), on_signal).map(Request::mark_hangup);
+        writer.write_all(data.as_bytes()).unwrap();
+        drop(writer);
+        w::set_event(&event);
+        run_until(&port, || log.borrow().len() == data.len() + 2);
+        assert_eq!(*log.borrow(), format!("{data}ES"));
+    }
+}
+
+#[test]
 fn sync_read_can_be_deferred_to_next_iteration() {
     let port = Port::new().unwrap();
     let (file, peer) = create_pipe(&port, OverlappedFile::new_exclusive);

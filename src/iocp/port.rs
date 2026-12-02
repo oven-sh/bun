@@ -414,9 +414,18 @@ impl Port {
         count > 0
     }
 
+    /// A process has closed its pipes when it is signaled, so it also waits for their hangups.
+    fn must_hangup_wait(&self, packet: Packet) -> bool {
+        let is_hangup = |&deferred: &Packet| {
+            matches!(deferred.key, key::REQUEST | key::FILE) && self.requests.is_hangup(deferred)
+        };
+        self.deferred_read_count.get() > 0
+            || self.requests.is_signal(packet) && self.deferred.borrow().iter().any(is_hangup)
+    }
+
     fn should_queue_hangup(&self, packet: Packet) -> bool {
-        (self.deferred_read_count.get() > 0 || !self.pending_hangups.borrow().is_empty())
-            && self.requests.is_hangup(packet)
+        self.requests.is_hangup(packet)
+            && (!self.pending_hangups.borrow().is_empty() || self.must_hangup_wait(packet))
     }
 
     fn queue_hangup(&self, packet: Packet) {
@@ -430,22 +439,30 @@ impl Port {
                 !is_read
             });
         }
-        self.pending_hangups
-            .borrow_mut()
-            .push_back((packet, self.deferred_round.get()));
+        let mut pending = self.pending_hangups.borrow_mut();
+        let first_signal = (pending.iter())
+            .position(|&(queued, _)| self.requests.is_signal(queued))
+            .filter(|_| !self.requests.is_signal(packet));
+        match first_signal {
+            Some(index) => {
+                let (_, queued_round) = pending[index];
+                pending.insert(index, (packet, queued_round));
+            }
+            None => pending.push_back((packet, self.deferred_round.get())),
+        }
     }
 
     fn take_due_hangup(&self) -> Option<Packet> {
         /// Enough to drain what a pipe holds. An unrelated pipe may never run out of data.
         const MAX_WAIT_ROUNDS: u64 = 4;
-        let is_due = |queued_round| {
-            self.deferred_read_count.get() == 0
+        let is_due = |packet, queued_round| {
+            !self.must_hangup_wait(packet)
                 || self.deferred_round.get() > queued_round + MAX_WAIT_ROUNDS
         };
         let hangup = self
             .pending_hangups
             .borrow_mut()
-            .pop_front_if(|&mut (_, queued_round)| is_due(queued_round));
+            .pop_front_if(|&mut (packet, queued_round)| is_due(packet, queued_round));
         hangup.map(|(packet, _)| packet)
     }
 

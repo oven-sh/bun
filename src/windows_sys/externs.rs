@@ -1,6 +1,5 @@
 //! Raw Win32 extern fn declarations + tier-0 Win32 typedefs.
-//! `bun_sys::windows` re-exports FROM here (see the layering doc). This crate is a tier-0 leaf: it depends on nothing above
-//! `libuv_sys`.
+//! `bun_sys::windows` re-exports FROM here (see the layering doc). This crate is a tier-0 leaf.
 //!
 //! `#[link(name = "...")]` on every `extern` block is wrapped in
 //! `#[cfg_attr(windows, ...)]`. This crate is depended on unconditionally (not
@@ -22,17 +21,14 @@ pub type DWORD = c_ulong;
 type DWORD_PTR = usize;
 pub type UINT = c_uint;
 pub type ULONG = c_ulong;
-pub type LONG = c_long;
 pub type LARGE_INTEGER = i64;
 pub type WCHAR = u16;
-pub type CHAR = c_char;
+/// A `safe fn` may take one if a bad value fails the call, and the call neither closes nor keeps it.
 pub type HANDLE = *mut c_void;
 pub type HMODULE = *mut c_void;
 pub type HRESULT = c_long;
 pub type LPVOID = *mut c_void;
 pub type LPCVOID = *const c_void;
-pub type LPSTR = *mut CHAR;
-pub type LPCSTR = *const CHAR;
 pub type LPWSTR = *mut WCHAR;
 pub type LPCWSTR = *const WCHAR;
 pub type PWSTR = *mut WCHAR;
@@ -78,11 +74,7 @@ pub struct FILETIME {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Win32 POD structs shared by `bun_libuv_sys` (uv/win.h embeds) and
-// `bun_sys::windows`. Single source of truth.
-// All derive Clone+Copy: libuv embeds them in `uv_req_s`/`uv_tty_s`/
-// `uv_fs_s` which themselves derive Copy, so non-Copy here would break
-// the derive chain.
+// Win32 POD structs.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// `OVERLAPPED` (`minwinbase.h`) — 32 bytes / align 8 on x64.
@@ -94,19 +86,6 @@ pub struct OVERLAPPED {
     pub Offset: DWORD,
     pub OffsetHigh: DWORD,
     pub hEvent: HANDLE,
-}
-
-/// `RTL_CRITICAL_SECTION` (`winnt.h`) — 40 bytes / align 8 on x64.
-/// libuv aliases this as `uv_mutex_t`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CRITICAL_SECTION {
-    pub DebugInfo: *mut c_void,
-    pub LockCount: LONG,
-    pub RecursionCount: LONG,
-    pub OwningThread: HANDLE,
-    pub LockSemaphore: HANDLE,
-    pub SpinCount: ULONG_PTR,
 }
 
 /// `WIN32_FIND_DATAW` (`minwinbase.h`) — 592 bytes / align 4.
@@ -125,73 +104,13 @@ pub struct WIN32_FIND_DATAW {
     pub cAlternateFileName: [WCHAR; 14],
 }
 
-// ── Console input records (`wincon.h`) ────────────────────────────────────
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub union KEY_EVENT_RECORD_uChar {
-    pub UnicodeChar: WCHAR,
-    pub AsciiChar: CHAR,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KEY_EVENT_RECORD {
-    pub bKeyDown: BOOL,
-    pub wRepeatCount: WORD,
-    pub wVirtualKeyCode: WORD,
-    pub wVirtualScanCode: WORD,
-    pub uChar: KEY_EVENT_RECORD_uChar,
-    pub dwControlKeyState: DWORD,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MOUSE_EVENT_RECORD {
-    pub dwMousePosition: COORD,
-    pub dwButtonState: DWORD,
-    pub dwControlKeyState: DWORD,
-    pub dwEventFlags: DWORD,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WINDOW_BUFFER_SIZE_EVENT {
-    pub dwSize: COORD,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MENU_EVENT_RECORD {
-    pub dwCommandId: UINT,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FOCUS_EVENT_RECORD {
-    pub bSetFocus: BOOL,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub union INPUT_RECORD_Event {
-    pub KeyEvent: KEY_EVENT_RECORD,
-    pub MouseEvent: MOUSE_EVENT_RECORD,
-    pub WindowBufferSizeEvent: WINDOW_BUFFER_SIZE_EVENT,
-    pub MenuEvent: MENU_EVENT_RECORD,
-    pub FocusEvent: FOCUS_EVENT_RECORD,
-}
-/// `INPUT_RECORD` (`wincon.h`) — 20 bytes / align 4.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct INPUT_RECORD {
-    pub EventType: WORD,
-    pub Event: INPUT_RECORD_Event,
-}
-
-// Layout pins: a typo in any of the above is a silent ABI break across the
-// libuv embed boundary; assert the authoritative Windows-x64 sizes. Gated on
+// Layout pins: a typo in any of the above is a silent ABI break; assert the authoritative Windows-x64 sizes. Gated on
 // `windows` (not just pointer width) because `DWORD = c_ulong` is 4 bytes
 // under LLP64 but 8 under LP64, so the sizes differ on a Linux cross-check.
 #[cfg(all(windows, target_pointer_width = "64"))]
 const _: () = {
     assert!(core::mem::size_of::<OVERLAPPED>() == 32);
-    assert!(core::mem::size_of::<CRITICAL_SECTION>() == 40);
     assert!(core::mem::size_of::<WIN32_FIND_DATAW>() == 592);
-    assert!(core::mem::size_of::<INPUT_RECORD>() == 20);
 };
 
 #[repr(C)]
@@ -215,24 +134,6 @@ pub struct BY_HANDLE_FILE_INFORMATION {
     pub nFileIndexLow: DWORD,
 }
 
-/// `WIN32_FILE_ATTRIBUTE_DATA` — out-param of `GetFileAttributesExW` (fileapi.h).
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct WIN32_FILE_ATTRIBUTE_DATA {
-    pub dwFileAttributes: DWORD,
-    pub ftCreationTime: FILETIME,
-    pub ftLastAccessTime: FILETIME,
-    pub ftLastWriteTime: FILETIME,
-    pub nFileSizeHigh: DWORD,
-    pub nFileSizeLow: DWORD,
-}
-
-/// `GET_FILEEX_INFO_LEVELS` — enum(u32) selecting `GetFileAttributesExW` payload.
-pub(crate) type GET_FILEEX_INFO_LEVELS = u32;
-
-/// `FILE_INFO_BY_HANDLE_CLASS` (`winbase.h`), as a bare `u32`.
-pub type FILE_INFO_BY_HANDLE_CLASS = u32;
-
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct UNICODE_STRING {
@@ -255,6 +156,28 @@ pub struct OBJECT_ATTRIBUTES {
     pub SecurityQualityOfService: *mut c_void,
 }
 
+pub const OBJ_CASE_INSENSITIVE: ULONG = 0x0000_0040;
+
+/// `RTL_RELATIVE_NAME_U` (`ntrtl.h` of phnt).
+#[repr(C)]
+pub struct RTL_RELATIVE_NAME_U {
+    pub RelativeName: UNICODE_STRING,
+    pub ContainingDirectory: HANDLE,
+    pub CurDirRef: *mut c_void,
+}
+
+/// `SECURITY_QUALITY_OF_SERVICE` (`winnt.h`).
+#[repr(C)]
+pub struct SECURITY_QUALITY_OF_SERVICE {
+    pub Length: DWORD,
+    pub ImpersonationLevel: DWORD,
+    pub ContextTrackingMode: BOOLEAN,
+    pub EffectiveOnly: BOOLEAN,
+}
+
+// `SECURITY_IMPERSONATION_LEVEL` (`winnt.h`).
+pub const SecurityAnonymous: DWORD = 0;
+
 /// `IO_STATUS_BLOCK` (`wdm.h`) — output param of `Nt*` file calls.
 #[repr(C)]
 pub struct IO_STATUS_BLOCK {
@@ -266,7 +189,6 @@ pub struct IO_STATUS_BLOCK {
 pub const PATH_MAX_WIDE: usize = 32767;
 
 // `SetFilePointer` move methods.
-pub const FILE_BEGIN: DWORD = 0;
 pub const FILE_END: DWORD = 2;
 
 // `DuplicateHandle` options.
@@ -282,7 +204,6 @@ pub const FILE_ATTRIBUTE_READONLY: DWORD = 0x0000_0001;
 pub const FILE_ATTRIBUTE_HIDDEN: DWORD = 0x0000_0002;
 pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x0000_0010;
 pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
-pub const FILE_ATTRIBUTE_TEMPORARY: DWORD = 0x0000_0100;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
 
 // `NtCreateFile` CreateDisposition (`ntifs.h`).
@@ -297,6 +218,7 @@ pub const FILE_DIRECTORY_FILE: ULONG = 0x0000_0001;
 pub const FILE_SYNCHRONOUS_IO_NONALERT: ULONG = 0x0000_0020;
 pub const FILE_NON_DIRECTORY_FILE: ULONG = 0x0000_0040;
 pub const FILE_OPEN_REPARSE_POINT: ULONG = 0x0020_0000;
+pub const FILE_OPEN_FOR_FREE_SPACE_QUERY: ULONG = 0x0080_0000;
 
 // Standard access rights (`winnt.h`).
 pub const DELETE: ACCESS_MASK = 0x0001_0000;
@@ -313,9 +235,13 @@ pub const FILE_APPEND_DATA: ACCESS_MASK = 0x0004;
 pub const FILE_READ_EA: ACCESS_MASK = 0x0008;
 pub const FILE_TRAVERSE: ACCESS_MASK = 0x0020;
 pub const FILE_READ_ATTRIBUTES: ACCESS_MASK = 0x0080;
+pub const FILE_WRITE_ATTRIBUTES: ACCESS_MASK = 0x0100;
 
 // `CreateFileW` dwCreationDisposition (`winbase.h`).
+pub const CREATE_NEW: DWORD = 1;
+pub const CREATE_ALWAYS: DWORD = 2;
 pub const OPEN_EXISTING: DWORD = 3;
+pub const OPEN_ALWAYS: DWORD = 4;
 
 // `CreateFileW` dwFlagsAndAttributes (`winbase.h`).
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
@@ -330,11 +256,12 @@ pub const fn is_reparse_tag_name_surrogate(tag: DWORD) -> bool {
 }
 
 // `CreateNamedPipeW` dwOpenMode / dwPipeMode (`winbase.h`).
-pub const PIPE_ACCESS_INBOUND: DWORD = 0x0000_0001;
-pub const PIPE_ACCESS_OUTBOUND: DWORD = 0x0000_0002;
-pub const PIPE_TYPE_BYTE: DWORD = 0x0000_0000;
-pub const PIPE_READMODE_BYTE: DWORD = 0x0000_0000;
-pub const PIPE_WAIT: DWORD = 0x0000_0000;
+pub const PIPE_ACCESS_DUPLEX: DWORD = 0x0000_0003;
+
+// `NtCreateNamedPipeFile` NamedPipeType / ReadMode / CompletionMode (`ntifs.h`).
+pub const FILE_PIPE_BYTE_STREAM_TYPE: ULONG = 0;
+pub const FILE_PIPE_BYTE_STREAM_MODE: ULONG = 0;
+pub const FILE_PIPE_QUEUE_OPERATION: ULONG = 0;
 
 /// `CreateSymbolicLinkW` dwFlags (`winbase.h`).
 pub const SYMBOLIC_LINK_FLAG_DIRECTORY: DWORD = 0x1;
@@ -348,6 +275,8 @@ pub struct FILE_BASIC_INFORMATION {
     pub LastWriteTime: LARGE_INTEGER,
     pub ChangeTime: LARGE_INTEGER,
     pub FileAttributes: ULONG,
+    /// Tail padding; not a field in `wdm.h`.
+    pub Reserved: ULONG,
 }
 
 /// `FILE_DIRECTORY_INFORMATION` (`ntifs.h`) — `NtQueryDirectoryFile` record.
@@ -375,11 +304,19 @@ pub struct FILE_DIRECTORY_INFORMATION {
 pub struct FILE_INFORMATION_CLASS(pub u32);
 impl FILE_INFORMATION_CLASS {
     pub const FileDirectoryInformation: Self = Self(1);
+    pub const FileBasicInformation: Self = Self(4);
+    pub const FileStandardInformation: Self = Self(5);
+    pub const FileAccessInformation: Self = Self(8);
     pub const FileRenameInformation: Self = Self(10);
     pub const FileDispositionInformation: Self = Self(13);
+    pub const FilePositionInformation: Self = Self(14);
+    pub const FileModeInformation: Self = Self(16);
     pub const FileAllInformation: Self = Self(18);
     pub const FileEndOfFileInformation: Self = Self(20);
+    pub const FilePipeInformation: Self = Self(23);
+    pub const FileIdFullDirectoryInformation: Self = Self(38);
     pub const FileDispositionInformationEx: Self = Self(64);
+    pub const FileStatBasicInformation: Self = Self(77);
 }
 
 /// `FS_INFORMATION_CLASS` (`ntifs.h`) — selector for
@@ -390,6 +327,7 @@ impl FILE_INFORMATION_CLASS {
 pub struct FS_INFORMATION_CLASS(pub u32);
 impl FS_INFORMATION_CLASS {
     pub const FileFsVolumeInformation: Self = Self(1);
+    pub const FileFsSizeInformation: Self = Self(3);
     pub const FileFsDeviceInformation: Self = Self(4);
 }
 
@@ -428,6 +366,78 @@ pub struct FILE_ALL_INFORMATION {
     pub FileName: [WCHAR; 1],
 }
 
+/// `FILE_ACCESS_INFORMATION` (`ntifs.h`).
+#[repr(C)]
+pub struct FILE_ACCESS_INFORMATION {
+    pub AccessFlags: ULONG,
+}
+
+/// `FILE_MODE_INFORMATION` (`ntifs.h`).
+#[repr(C)]
+pub struct FILE_MODE_INFORMATION {
+    pub Mode: ULONG,
+}
+
+/// `FILE_PIPE_INFORMATION` (`ntifs.h`).
+#[repr(C)]
+pub struct FILE_PIPE_INFORMATION {
+    pub ReadMode: ULONG,
+    pub CompletionMode: ULONG,
+}
+
+/// `FILE_POSITION_INFORMATION` (`wdm.h`).
+#[repr(C)]
+pub struct FILE_POSITION_INFORMATION {
+    pub CurrentByteOffset: LARGE_INTEGER,
+}
+
+/// `FILE_STAT_BASIC_INFORMATION` (`winnt.h`, Windows 11 24H2).
+#[repr(C)]
+pub struct FILE_STAT_BASIC_INFORMATION {
+    pub FileId: LARGE_INTEGER,
+    pub CreationTime: LARGE_INTEGER,
+    pub LastAccessTime: LARGE_INTEGER,
+    pub LastWriteTime: LARGE_INTEGER,
+    pub ChangeTime: LARGE_INTEGER,
+    pub AllocationSize: LARGE_INTEGER,
+    pub EndOfFile: LARGE_INTEGER,
+    pub FileAttributes: ULONG,
+    pub ReparseTag: ULONG,
+    pub NumberOfLinks: ULONG,
+    pub DeviceType: ULONG,
+    pub DeviceCharacteristics: ULONG,
+    pub Reserved: ULONG,
+    pub VolumeSerialNumber: LARGE_INTEGER,
+    pub FileId128: [u8; 16],
+}
+
+/// `FILE_ID_FULL_DIR_INFORMATION` (`ntifs.h`). For a reparse point, `EaSize` holds the reparse tag.
+#[repr(C)]
+pub struct FILE_ID_FULL_DIR_INFORMATION {
+    pub NextEntryOffset: ULONG,
+    pub FileIndex: ULONG,
+    pub CreationTime: LARGE_INTEGER,
+    pub LastAccessTime: LARGE_INTEGER,
+    pub LastWriteTime: LARGE_INTEGER,
+    pub ChangeTime: LARGE_INTEGER,
+    pub EndOfFile: LARGE_INTEGER,
+    pub AllocationSize: LARGE_INTEGER,
+    pub FileAttributes: ULONG,
+    pub FileNameLength: ULONG,
+    pub EaSize: ULONG,
+    pub FileId: LARGE_INTEGER,
+    pub FileName: [WCHAR; 256],
+}
+
+/// `FILE_FS_SIZE_INFORMATION` (`ntddk.h`).
+#[repr(C)]
+pub struct FILE_FS_SIZE_INFORMATION {
+    pub TotalAllocationUnits: LARGE_INTEGER,
+    pub AvailableAllocationUnits: LARGE_INTEGER,
+    pub SectorsPerAllocationUnit: ULONG,
+    pub BytesPerSector: ULONG,
+}
+
 /// `FILE_FS_DEVICE_INFORMATION` (`ntifs.h`).
 #[repr(C)]
 pub struct FILE_FS_DEVICE_INFORMATION {
@@ -457,10 +467,18 @@ const _: () = {
     assert!(core::mem::offset_of!(FILE_ALL_INFORMATION, InternalInformation) == 64);
     assert!(core::mem::offset_of!(FILE_ALL_INFORMATION, CurrentByteOffset) == 80);
     assert!(core::mem::offset_of!(FILE_ALL_INFORMATION, FileNameLength) == 96);
+    assert!(core::mem::size_of::<FILE_STAT_BASIC_INFORMATION>() == 104);
+    assert!(core::mem::offset_of!(FILE_STAT_BASIC_INFORMATION, VolumeSerialNumber) == 80);
+    assert!(core::mem::size_of::<FILE_ID_FULL_DIR_INFORMATION>() == 592);
+    assert!(core::mem::offset_of!(FILE_ID_FULL_DIR_INFORMATION, FileId) == 72);
+    assert!(core::mem::size_of::<FILE_FS_SIZE_INFORMATION>() == 24);
     assert!(core::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(core::mem::size_of::<FILE_FS_VOLUME_INFORMATION>() == 24);
     assert!(core::mem::offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeSerialNumber) == 8);
 };
+
+pub const FSCTL_SET_REPARSE_POINT: ULONG = 0x0009_00A4;
+pub const FSCTL_GET_REPARSE_POINT: ULONG = 0x0009_00A8;
 
 /// `DEVICE_TYPE` values (`ntddk.h`).
 pub const FILE_DEVICE_NAMED_PIPE: ULONG = 0x00000011;
@@ -647,6 +665,26 @@ const _: () = {
     assert!(core::mem::offset_of!(CONTEXT, Pc) == 0x108);
 };
 
+/// `EXCEPTION_RECORD` (winnt.h).
+#[repr(C)]
+pub struct EXCEPTION_RECORD {
+    pub ExceptionCode: u32,
+    pub ExceptionFlags: u32,
+    pub ExceptionRecord: *mut EXCEPTION_RECORD,
+    pub ExceptionAddress: *mut c_void,
+    pub NumberParameters: u32,
+    pub ExceptionInformation: [usize; 15],
+}
+/// `EXCEPTION_POINTERS` (winnt.h) — passed to vectored handlers.
+#[cfg(windows)]
+#[repr(C)]
+pub struct EXCEPTION_POINTERS<'a> {
+    pub ExceptionRecord: &'a EXCEPTION_RECORD,
+    pub ContextRecord: Option<&'a CONTEXT>,
+}
+#[cfg(windows)]
+type ExceptionHandler = extern "system" fn(&EXCEPTION_POINTERS<'_>) -> i32;
+
 // ──────────────────────────────────────────────────────────────────────────
 // ntdll namespace (subset).
 // ──────────────────────────────────────────────────────────────────────────
@@ -656,6 +694,7 @@ pub mod ntdll {
     #[cfg(windows)]
     #[cfg_attr(windows, link(name = "ntdll"))]
     unsafe extern "system" {
+        pub safe fn NtCompareObjects(First: HANDLE, Second: HANDLE) -> NTSTATUS;
         pub fn RtlLookupFunctionEntry(
             ControlPc: u64,
             ImageBase: *mut u64,
@@ -693,6 +732,30 @@ pub mod ntdll {
             CreateOptions: ULONG,
             EaBuffer: *mut c_void,
             EaLength: ULONG,
+        ) -> NTSTATUS;
+        pub fn NtOpenFile(
+            FileHandle: *mut HANDLE,
+            DesiredAccess: ACCESS_MASK,
+            ObjectAttributes: *const OBJECT_ATTRIBUTES,
+            IoStatusBlock: *mut IO_STATUS_BLOCK,
+            ShareAccess: ULONG,
+            OpenOptions: ULONG,
+        ) -> NTSTATUS;
+        pub fn NtCreateNamedPipeFile(
+            FileHandle: *mut HANDLE,
+            DesiredAccess: ACCESS_MASK,
+            ObjectAttributes: *const OBJECT_ATTRIBUTES,
+            IoStatusBlock: *mut IO_STATUS_BLOCK,
+            ShareAccess: ULONG,
+            CreateDisposition: ULONG,
+            CreateOptions: ULONG,
+            NamedPipeType: ULONG,
+            ReadMode: ULONG,
+            CompletionMode: ULONG,
+            MaximumInstances: ULONG,
+            InboundQuota: ULONG,
+            OutboundQuota: ULONG,
+            DefaultTimeout: *const LARGE_INTEGER,
         ) -> NTSTATUS;
         pub fn NtQueryDirectoryFile(
             FileHandle: HANDLE,
@@ -736,7 +799,14 @@ pub mod ntdll {
             Length: ULONG,
             FsInformationClass: FS_INFORMATION_CLASS,
         ) -> NTSTATUS;
-        pub fn NtClose(Handle: HANDLE) -> NTSTATUS;
+        pub fn RtlDosPathNameToRelativeNtPathName_U_WithStatus(
+            DosFileName: LPCWSTR,
+            NtFileName: *mut UNICODE_STRING,
+            FilePart: *mut PWSTR,
+            RelativeName: *mut RTL_RELATIVE_NAME_U,
+        ) -> NTSTATUS;
+        pub fn RtlReleaseRelativeName(RelativeName: *mut RTL_RELATIVE_NAME_U);
+        pub fn RtlFreeUnicodeString(UnicodeString: *mut UNICODE_STRING);
 
         // ── futex (`WaitOnAddress`) — used by `bun_threading::Futex` ──
         // Linked from ntdll instead of `API-MS-Win-Core-Synch-l1-2-0.dll`
@@ -754,7 +824,7 @@ pub mod ntdll {
         /// `RtlExitUserProcess` (ntdll). The Win32 `ExitProcess` forwards to
         /// this; the freestanding `bun_shim_impl` calls it directly to avoid
         /// linking kernel32 in the standalone PE.
-        pub fn RtlExitUserProcess(ExitStatus: u32) -> !;
+        pub safe fn RtlExitUserProcess(ExitStatus: u32) -> !;
 
         /// `NtQueryInformationProcess` (`winternl.h`). With
         /// `ProcessBasicInformation` (0), fills a [`PROCESS_BASIC_INFORMATION`].
@@ -766,6 +836,18 @@ pub mod ntdll {
             ReturnLength: *mut ULONG,
         ) -> NTSTATUS;
 
+        pub fn NtFsControlFile(
+            FileHandle: HANDLE,
+            Event: HANDLE,
+            ApcRoutine: *mut c_void,
+            ApcContext: *mut c_void,
+            IoStatusBlock: *mut IO_STATUS_BLOCK,
+            FsControlCode: ULONG,
+            InputBuffer: *const c_void,
+            InputBufferLength: ULONG,
+            OutputBuffer: *mut c_void,
+            OutputBufferLength: ULONG,
+        ) -> NTSTATUS;
         pub fn NtReadFile(
             FileHandle: HANDLE,
             Event: HANDLE,
@@ -789,18 +871,7 @@ pub mod ntdll {
             Key: *const ULONG,
         ) -> NTSTATUS;
     }
-    pub use super::RtlNtStatusToDosError;
 }
-pub use ntdll::NtClose;
-
-/// `user32` namespace (subset placeholder; fill in as needed).
-pub mod user32 {}
-/// `advapi32` namespace (subset placeholder; fill in as needed).
-pub mod advapi32 {}
-
-// `bun.windows.libuv` is exposed from the higher-tier `bun_sys::windows`
-// module, NOT here — `bun_windows_sys` is the leaf Win32 externs crate and
-// must not depend on `bun_libuv_sys` (would invert the tier ordering).
 
 // ──────────────────────────────────────────────────────────────────────────
 // kernel32 namespace (subset).
@@ -854,6 +925,9 @@ pub mod kernel32 {
         pub safe fn GetStdHandle(nStdHandle: DWORD) -> HANDLE;
         /// No preconditions; returns the pseudo-handle constant `(HANDLE)-1`.
         pub safe fn GetCurrentProcess() -> HANDLE;
+        pub safe fn GetCurrentThreadId() -> DWORD;
+        /// A bad handle yields `WAIT_FAILED`.
+        pub safe fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
         pub fn DuplicateHandle(
             hSourceProcessHandle: HANDLE,
             hSourceHandle: HANDLE,
@@ -863,7 +937,7 @@ pub mod kernel32 {
             bInheritHandle: BOOL,
             dwOptions: DWORD,
         ) -> BOOL;
-        pub fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *mut LARGE_INTEGER) -> BOOL;
+        pub safe fn GetFileSizeEx(hFile: HANDLE, lpFileSize: &mut LARGE_INTEGER) -> BOOL;
         /// `ReadFile` (`fileapi.h`) — synchronous read on a HANDLE.
         /// `lpOverlapped` may be null for non-OVERLAPPED I/O.
         pub fn ReadFile(
@@ -883,7 +957,7 @@ pub mod kernel32 {
             lpOverlapped: *mut c_void,
         ) -> BOOL;
         pub fn LoadLibraryExW(lpLibFileName: LPCWSTR, hFile: HANDLE, dwFlags: DWORD) -> HMODULE;
-        pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+        pub safe fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: &mut DWORD) -> BOOL;
         /// `FlushFileBuffers` — fsync(2)-equivalent for HANDLE-backed files.
         pub safe fn FlushFileBuffers(hFile: HANDLE) -> BOOL;
         /// `lpOverlapped` is required even for synchronous handles: its `Offset` is the range start.
@@ -919,48 +993,39 @@ pub mod kernel32 {
     #[cfg_attr(windows, link(name = "kernel32"))]
     unsafe extern "system" {
         /// `GetConsoleScreenBufferInfo` (`wincon.h`).
-        pub fn GetConsoleScreenBufferInfo(
+        pub safe fn GetConsoleScreenBufferInfo(
             hConsoleOutput: HANDLE,
-            lpConsoleScreenBufferInfo: *mut CONSOLE_SCREEN_BUFFER_INFO,
+            lpConsoleScreenBufferInfo: &mut CONSOLE_SCREEN_BUFFER_INFO,
         ) -> BOOL;
         /// `FillConsoleOutputAttribute` (`wincon.h`).
-        pub fn FillConsoleOutputAttribute(
+        pub safe fn FillConsoleOutputAttribute(
             hConsoleOutput: HANDLE,
             wAttribute: WORD,
             nLength: DWORD,
             dwWriteCoord: COORD,
-            lpNumberOfAttrsWritten: *mut DWORD,
+            lpNumberOfAttrsWritten: &mut DWORD,
         ) -> BOOL;
         /// `FillConsoleOutputCharacterW` (`wincon.h`).
-        pub fn FillConsoleOutputCharacterW(
+        pub safe fn FillConsoleOutputCharacterW(
             hConsoleOutput: HANDLE,
             cCharacter: WCHAR,
             nLength: DWORD,
             dwWriteCoord: COORD,
-            lpNumberOfCharsWritten: *mut DWORD,
+            lpNumberOfCharsWritten: &mut DWORD,
         ) -> BOOL;
         /// `SetConsoleCursorPosition` (`wincon.h`).
-        pub fn SetConsoleCursorPosition(hConsoleOutput: HANDLE, dwCursorPosition: COORD) -> BOOL;
-        /// `CreateNamedPipeW` (`winbase.h`).
-        pub fn CreateNamedPipeW(
-            lpName: LPCWSTR,
-            dwOpenMode: DWORD,
-            dwPipeMode: DWORD,
-            nMaxInstances: DWORD,
-            nOutBufferSize: DWORD,
-            nInBufferSize: DWORD,
-            nDefaultTimeOut: DWORD,
-            lpSecurityAttributes: *mut c_void,
-        ) -> HANDLE;
+        pub safe fn SetConsoleCursorPosition(
+            hConsoleOutput: HANDLE,
+            dwCursorPosition: COORD,
+        ) -> BOOL;
         /// `AddVectoredExceptionHandler` (`errhandlingapi.h`).
-        pub fn AddVectoredExceptionHandler(
-            First: u32,
-            Handler: unsafe extern "system" fn(*mut c_void) -> i32,
-        ) -> *mut c_void;
+        #[cfg(windows)]
+        pub fn AddVectoredExceptionHandler(First: u32, Handler: ExceptionHandler) -> *mut c_void;
         /// `SetUnhandledExceptionFilter` (`errhandlingapi.h`). Runs after all
         /// frame-based (SEH) handlers have declined.
+        #[cfg(windows)]
         pub fn SetUnhandledExceptionFilter(
-            lpTopLevelExceptionFilter: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
+            lpTopLevelExceptionFilter: Option<ExceptionHandler>,
         ) -> Option<unsafe extern "system" fn(*mut c_void) -> i32>;
         /// `GetModuleHandleW` (`libloaderapi.h`). `lpModuleName == null` returns
         /// the base address of the calling process's executable image.
@@ -970,14 +1035,14 @@ pub mod kernel32 {
     }
     // Re-export externs declared at the crate root so `kernel32::Foo` resolves.
     pub use super::{
-        GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, SetConsoleCP, SetConsoleOutputCP,
+        GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, SetConsoleCP, SetConsoleMode,
+        SetConsoleOutputCP,
     };
-    pub use super::{GetSystemInfo, SYSTEM_INFO, SetCurrentDirectoryW, SetFilePointerEx};
 }
-pub use kernel32::{GetCurrentProcess, GetExitCodeProcess, GetLastError};
+pub use kernel32::GetCurrentProcess;
 
 pub const INFINITE: DWORD = 0xFFFF_FFFF;
-pub const WAIT_TIMEOUT: DWORD = 258;
+pub const WAIT_OBJECT_0: DWORD = 0;
 pub const WAIT_FAILED: DWORD = 0xFFFF_FFFF;
 pub const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
 
@@ -1008,7 +1073,7 @@ impl NTSTATUS {
     /// `STATUS_FILE_DELETED` — an I/O request other than close was performed on
     /// a file after it was deleted (typically `NtCreateFile` against a name
     /// that has already been POSIX-delete-pended).
-    pub(crate) const FILE_DELETED: NTSTATUS = NTSTATUS(0xC000_0123);
+    pub const FILE_DELETED: NTSTATUS = NTSTATUS(0xC000_0123);
     pub const SHARING_VIOLATION: NTSTATUS = NTSTATUS(0xC000_0043);
     /// `STATUS_CANNOT_DELETE` — the file has `FILE_ATTRIBUTE_READONLY` (and the
     /// filesystem rejected `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`), or a
@@ -1016,6 +1081,10 @@ impl NTSTATUS {
     /// `NtSetInformationFile(FileDispositionInformation)`.
     pub const CANNOT_DELETE: NTSTATUS = NTSTATUS(0xC000_0121);
     pub const NOT_IMPLEMENTED: NTSTATUS = NTSTATUS(0xC000_0002);
+    pub const NO_MEMORY: NTSTATUS = NTSTATUS(0xC000_0017);
+    pub const INSUFFICIENT_RESOURCES: NTSTATUS = NTSTATUS(0xC000_009A);
+    pub const BUFFER_OVERFLOW: NTSTATUS = NTSTATUS(0x8000_0005);
+    pub const IO_TIMEOUT: NTSTATUS = NTSTATUS(0xC000_00B5);
     pub const NO_MORE_FILES: NTSTATUS = NTSTATUS(0x8000_0006);
     pub const NO_SUCH_FILE: NTSTATUS = NTSTATUS(0xC000_000F);
     /// `STATUS_TIMEOUT` — returned by `NtWaitForSingleObject` /
@@ -1024,6 +1093,12 @@ impl NTSTATUS {
     pub const PENDING: NTSTATUS = NTSTATUS(0x0000_0103);
     /// `STATUS_END_OF_FILE` — `NtReadFile` past EOF.
     pub const END_OF_FILE: NTSTATUS = NTSTATUS(0xC000_0011);
+    pub const CANCELLED: NTSTATUS = NTSTATUS(0xC000_0120);
+    pub const DATATYPE_MISALIGNMENT: NTSTATUS = NTSTATUS(0x8000_0002);
+    pub const PIPE_BROKEN: NTSTATUS = NTSTATUS(0xC000_014B);
+    pub const PIPE_CLOSING: NTSTATUS = NTSTATUS(0xC000_00B1);
+    pub const PIPE_CONNECTED: NTSTATUS = NTSTATUS(0xC000_00B2);
+    pub const PIPE_EMPTY: NTSTATUS = NTSTATUS(0xC000_00D9);
 
     #[inline]
     pub const fn from_raw(raw: u32) -> Self {
@@ -1053,7 +1128,6 @@ pub mod ws2_32 {
     use super::*;
 
     pub const AF_UNSPEC: c_int = 0;
-    pub const AF_UNIX: c_int = 1;
     pub const AF_INET: c_int = 2;
     pub const AF_INET6: c_int = 23;
     pub const SOCK_STREAM: c_int = 1;
@@ -1063,6 +1137,7 @@ pub mod ws2_32 {
     pub const IPPROTO_IPV6: c_int = 41;
     pub const SOL_SOCKET: c_int = 0xffff;
     pub const SO_RCVBUF: c_int = 0x1002;
+    pub const SO_PROTOCOL_INFOW: c_int = 0x2005;
     pub const SO_RANDOMIZE_PORT: c_int = 0x3005;
     pub const TCP_NODELAY: c_int = 1;
     pub const IPV6_V6ONLY: c_int = 27;
@@ -1090,13 +1165,6 @@ pub mod ws2_32 {
 
     #[cfg_attr(windows, link(name = "ws2_32"))]
     unsafe extern "system" {
-        pub fn getaddrinfo(
-            node: *const c_char,
-            service: *const c_char,
-            hints: *const addrinfo,
-            res: *mut *mut addrinfo,
-        ) -> c_int;
-        pub fn freeaddrinfo(ai: *mut addrinfo);
         pub fn getnameinfo(
             address: *const sockaddr,
             address_len: socklen_t,
@@ -1158,13 +1226,36 @@ pub mod ws2_32 {
         pub s6_addr: [u8; 16],
     }
 
+    #[repr(C)]
+    pub struct WSAPROTOCOL_INFOW {
+        pub dwServiceFlags: [u32; 4],
+        pub dwProviderFlags: u32,
+        pub ProviderId: [u32; 4],
+        pub dwCatalogEntryId: u32,
+        pub ProtocolChain: [u32; 8],
+        pub iVersion: c_int,
+        pub iAddressFamily: c_int,
+        pub iMaxSockAddr: c_int,
+        pub iMinSockAddr: c_int,
+        pub iSocketType: c_int,
+        pub iProtocol: c_int,
+        pub iProtocolMaxOffset: c_int,
+        pub iNetworkByteOrder: c_int,
+        pub iSecurityScheme: c_int,
+        pub dwMessageSize: u32,
+        pub dwProviderReserved: u32,
+        pub szProtocol: [u16; 256],
+    }
+    const _: () = assert!(core::mem::size_of::<WSAPROTOCOL_INFOW>() == 628);
+
     #[cfg_attr(windows, link(name = "ws2_32"))]
     unsafe extern "system" {
+        fn WSAStartup(wVersionRequested: u16, lpWSAData: *mut WSADATA) -> c_int;
         pub fn WSASocketW(
             af: c_int,
             kind: c_int,
             protocol: c_int,
-            protocol_info: *const c_void,
+            protocol_info: *const WSAPROTOCOL_INFOW,
             group: u32,
             flags: u32,
         ) -> usize;
@@ -1173,6 +1264,13 @@ pub mod ws2_32 {
         pub fn bind(s: usize, name: *const sockaddr, len: socklen_t) -> c_int;
         pub fn connect(s: usize, name: *const sockaddr, len: socklen_t) -> c_int;
         pub fn getsockname(s: usize, name: *mut sockaddr, len: *mut socklen_t) -> c_int;
+        pub fn getsockopt(
+            s: usize,
+            level: c_int,
+            name: c_int,
+            value: *mut c_char,
+            len: *mut socklen_t,
+        ) -> c_int;
         pub fn setsockopt(
             s: usize,
             level: c_int,
@@ -1188,24 +1286,36 @@ pub mod ws2_32 {
             from: *mut sockaddr,
             from_len: *mut socklen_t,
         ) -> c_int;
-        pub fn recv(s: usize, buf: *mut c_void, len: c_int, flags: c_int) -> c_int;
         pub fn send(s: usize, buf: *const c_void, len: c_int, flags: c_int) -> c_int;
-        /// `WSAPoll` (`winsock2.h`). Returns count of ready fds, 0 on timeout,
-        /// or `SOCKET_ERROR` (-1) on failure (`WSAGetLastError` for the code).
-        pub fn WSAPoll(fdArray: *mut WSAPOLLFD, fds: u32, timeout: c_int) -> c_int;
     }
 
-    /// `WSAPOLLFD` (`winsock2.h`). `fd` is a `SOCKET` (= `UINT_PTR`).
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    pub struct WSAPOLLFD {
-        pub fd: usize,
-        pub events: i16,
-        pub revents: i16,
+    #[repr(C, align(8))]
+    struct WSADATA([u8; 408]);
+
+    /// Call before any other Winsock function. The first call takes milliseconds.
+    pub fn ensure_started() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        const WINSOCK_VERSION: u16 = 0x0202;
+        static IS_STARTED: AtomicBool = AtomicBool::new(false);
+        if IS_STARTED.load(Ordering::Acquire) {
+            return;
+        }
+        let mut data = core::mem::MaybeUninit::uninit();
+        // SAFETY: `data` is a valid out-param. Racing threads each add a reference, which is never released.
+        let rc = unsafe { WSAStartup(WINSOCK_VERSION, data.as_mut_ptr()) };
+        IS_STARTED.store(rc == 0, Ordering::Release);
     }
-    pub const SOCKET_ERROR: c_int = -1;
-    /// `POLLWRNORM` (`winsock2.h`).
-    pub const POLLWRNORM: i16 = 0x0010;
+
+    // `ws2tcpip.h`
+    pub const EAI_AGAIN: c_int = 11002;
+    pub const EAI_BADFLAGS: c_int = Win32Error::WSAEINVAL.0 as c_int;
+    pub const EAI_FAIL: c_int = 11003;
+    pub const EAI_FAMILY: c_int = Win32Error::WSAEAFNOSUPPORT.0 as c_int;
+    pub const EAI_MEMORY: c_int = Win32Error::NOT_ENOUGH_MEMORY.0 as c_int;
+    pub const EAI_NONAME: c_int = Win32Error::WSAHOST_NOT_FOUND.0 as c_int;
+    pub const EAI_SERVICE: c_int = 10109;
+    pub const EAI_SOCKTYPE: c_int = Win32Error::WSAESOCKTNOSUPPORT.0 as c_int;
+    pub const WSA_E_CANCELLED: c_int = 10111;
 }
 // ──────────────────────────────────────────────────────────────────────────
 // Win32Error — a transparent newtype with associated consts so unmapped
@@ -1232,6 +1342,7 @@ impl Win32Error {
     pub const INVALID_DRIVE: Win32Error = Win32Error(15);
     pub const NOT_SAME_DEVICE: Win32Error = Win32Error(17);
     pub const WRITE_PROTECT: Win32Error = Win32Error(19);
+    pub const NOT_READY: Win32Error = Win32Error(21);
     pub const CRC: Win32Error = Win32Error(23);
     pub const GEN_FAILURE: Win32Error = Win32Error(31);
     pub const SHARING_VIOLATION: Win32Error = Win32Error(32);
@@ -1240,6 +1351,7 @@ impl Win32Error {
     pub const HANDLE_DISK_FULL: Win32Error = Win32Error(39);
     pub const NOT_SUPPORTED: Win32Error = Win32Error(50);
     pub const NETNAME_DELETED: Win32Error = Win32Error(64);
+    pub const BAD_NET_NAME: Win32Error = Win32Error(67);
     pub const FILE_EXISTS: Win32Error = Win32Error(80);
     pub const CANNOT_MAKE: Win32Error = Win32Error(82);
     pub const INVALID_PARAMETER: Win32Error = Win32Error(87);
@@ -1269,6 +1381,7 @@ impl Win32Error {
     pub const DELETE_PENDING: Win32Error = Win32Error(303);
     pub const ELEVATION_REQUIRED: Win32Error = Win32Error(740);
     pub const OPERATION_ABORTED: Win32Error = Win32Error(995);
+    pub const REQUEST_ABORTED: Win32Error = Win32Error(1235);
     pub const IO_PENDING: Win32Error = Win32Error(997);
     pub const NOACCESS: Win32Error = Win32Error(998);
     pub const INVALID_FLAGS: Win32Error = Win32Error(1004);
@@ -1299,6 +1412,7 @@ impl Win32Error {
     pub const CANT_RESOLVE_FILENAME: Win32Error = Win32Error(1921);
     pub const NOT_CONNECTED: Win32Error = Win32Error(2250);
     pub const IO_REISSUE_AS_CACHED: Win32Error = Win32Error(3950);
+    pub const NOT_A_REPARSE_POINT: Win32Error = Win32Error(4390);
     pub const INVALID_REPARSE_DATA: Win32Error = Win32Error(4392);
 
     // — WSA pseudo-variants —
@@ -1382,22 +1496,18 @@ pub type HPCON = *mut c_void;
 
 #[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
-    pub fn GetFileInformationByHandle(
+    pub safe fn GetFileInformationByHandle(
         hFile: HANDLE,
-        lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
+        lpFileInformation: &mut BY_HANDLE_FILE_INFORMATION,
     ) -> BOOL;
 
     pub fn FindFirstFileW(lpFileName: LPCWSTR, lpFindFileData: *mut WIN32_FIND_DATAW) -> HANDLE;
 
     pub fn FindClose(hFindFile: HANDLE) -> BOOL;
 
-    pub fn SetCurrentDirectoryW(lpPathName: LPCWSTR) -> BOOL;
-
     pub fn GetCurrentDirectoryW(nBufferLength: DWORD, lpBuffer: LPWSTR) -> DWORD;
 
     pub fn GetSystemDirectoryW(lpBuffer: LPWSTR, uSize: DWORD) -> DWORD;
-
-    pub fn GetFileAttributesW(lpFileName: LPCWSTR) -> DWORD;
 
     pub fn CreateFileW(
         lpFileName: LPCWSTR,
@@ -1409,10 +1519,10 @@ unsafe extern "system" {
         hTemplateFile: HANDLE,
     ) -> HANDLE;
 
-    pub fn SetFilePointerEx(
+    pub safe fn SetFilePointerEx(
         hFile: HANDLE,
         liDistanceToMove: LARGE_INTEGER,
-        lpNewFilePointer: *mut LARGE_INTEGER,
+        lpNewFilePointer: &mut LARGE_INTEGER,
         dwMoveMethod: DWORD,
     ) -> BOOL;
 }
@@ -1434,7 +1544,7 @@ pub struct SYSTEM_INFO {
 }
 #[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
-    pub fn GetSystemInfo(lpSystemInfo: *mut SYSTEM_INFO);
+    pub safe fn GetSystemInfo(lpSystemInfo: &mut SYSTEM_INFO);
 }
 
 pub const TOKEN_QUERY: DWORD = 0x0008;
@@ -1472,24 +1582,31 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn CopyFileW(source: LPCWSTR, dest: LPCWSTR, bFailIfExists: BOOL) -> BOOL;
 
-    pub fn GetHostNameW(lpBuffer: PWSTR, nSize: c_int) -> BOOL;
+    pub fn CopyFileExW(
+        lpExistingFileName: LPCWSTR,
+        lpNewFileName: LPCWSTR,
+        lpProgressRoutine: unsafe extern "system" fn(
+            LARGE_INTEGER,
+            LARGE_INTEGER,
+            LARGE_INTEGER,
+            LARGE_INTEGER,
+            DWORD,
+            DWORD,
+            HANDLE,
+            HANDLE,
+            *const c_void,
+        ) -> DWORD,
+        lpData: *const c_void,
+        pbCancel: *mut BOOL,
+        dwCopyFlags: DWORD,
+    ) -> BOOL;
 
-    pub fn SetEnvironmentVariableW(lpName: LPCWSTR, lpValue: LPCWSTR) -> BOOL;
+    pub fn GetHostNameW(lpBuffer: PWSTR, nSize: c_int) -> BOOL;
 
     pub fn GetTempPathW(
         nBufferLength: DWORD, // [in]
         lpBuffer: LPCWSTR,    // [out]
     ) -> DWORD;
-
-    pub fn CreateJobObjectA(
-        lpJobAttributes: *mut c_void, // [in, optional]
-        lpName: LPCSTR,               // [in, optional]
-    ) -> HANDLE;
-
-    pub fn AssignProcessToJobObject(
-        hJob: HANDLE,     // [in]
-        hProcess: HANDLE, // [in]
-    ) -> BOOL;
 
     pub fn SetInformationJobObject(
         hJob: HANDLE,
@@ -1497,8 +1614,6 @@ unsafe extern "system" {
         lpJobObjectInformation: LPVOID,
         cbJobObjectInformationLength: DWORD,
     ) -> BOOL;
-
-    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
 }
 
 unsafe extern "C" {
@@ -1509,8 +1624,6 @@ unsafe extern "C" {
 // NOTE: These are the SINGLE canonical definitions. bun_sys::windows and
 // bun_core re-export these types directly; do NOT re-declare them downstream.
 
-/// `JOBOBJECTINFOCLASS::JobObjectAssociateCompletionPortInformation` (`winnt.h`).
-pub const JobObjectAssociateCompletionPortInformation: DWORD = 7;
 /// `JOBOBJECTINFOCLASS::JobObjectExtendedLimitInformation` (`winnt.h`).
 pub const JobObjectExtendedLimitInformation: DWORD = 9;
 
@@ -1534,14 +1647,6 @@ pub struct PROCESS_BASIC_INFORMATION {
 }
 /// `PROCESSINFOCLASS::ProcessBasicInformation` (`winternl.h`).
 pub const ProcessBasicInformation: ULONG = 0;
-
-/// `JOBOBJECT_ASSOCIATE_COMPLETION_PORT` (`winnt.h`).
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-    pub CompletionKey: LPVOID, // PVOID
-    pub CompletionPort: HANDLE,
-}
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1649,8 +1754,9 @@ pub struct CURDIR {
 pub struct RTL_USER_PROCESS_PARAMETERS {
     // {MaximumLength, Length, Flags, DebugFlags} — 4 × ULONG.
     _reserved1: [u8; 16],
-    // {ConsoleHandle, ConsoleFlags+pad} — 2 × pointer-size.
-    _reserved2: [*mut c_void; 2],
+    pub ConsoleHandle: HANDLE,
+    // {ConsoleFlags+pad}
+    _reserved2: *mut c_void,
     pub hStdInput: HANDLE,
     pub hStdOutput: HANDLE,
     pub hStdError: HANDLE,
@@ -1663,8 +1769,6 @@ pub struct RTL_USER_PROCESS_PARAMETERS {
     pub CommandLine: UNICODE_STRING,
     // (fields beyond CommandLine are not read by Bun)
 }
-/// CamelCase alias (`bun_core` callers).
-pub type ProcessParameters = RTL_USER_PROCESS_PARAMETERS;
 // `RTL_USER_PROCESS_PARAMETERS` places `StandardInput` at 0x20,
 // `CurrentDirectory.Handle` at 0x48, and `ImagePathName` at 0x60 on x64.
 #[cfg(target_pointer_width = "64")]
@@ -1771,12 +1875,6 @@ pub const CTRL_CLOSE_EVENT: DWORD = 2;
 
 #[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
-    pub fn CreateDirectoryExW(
-        lpTemplateDirectory: *const u16,
-        lpNewDirectory: *const u16,
-        lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
-    ) -> BOOL;
-
     pub fn GetModuleHandleExW(
         dwFlags: u32,              // [in]
         lpModuleName: *mut c_void, // [in, optional]
@@ -1796,8 +1894,6 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
-    pub fn SetStdHandle(nStdHandle: u32, hHandle: *mut c_void) -> u32;
-
     /// No preconditions.
     pub safe fn GetConsoleOutputCP() -> u32;
 
@@ -1813,7 +1909,9 @@ unsafe extern "system" {
     /// No preconditions; returns 0 on failure.
     pub safe fn SetConsoleOutputCP(wCodePageID: UINT) -> BOOL;
 
-    pub fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *mut DWORD) -> BOOL;
+    pub safe fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: &mut DWORD) -> BOOL;
+
+    pub safe fn SetConsoleMode(hConsoleHandle: HANDLE, dwMode: DWORD) -> BOOL;
 
     pub fn InitializeProcThreadAttributeList(
         lpAttributeList: *mut u8,
@@ -1832,16 +1930,6 @@ unsafe extern "system" {
         lpReturnSize: *mut usize,     // [in, optional]
     ) -> BOOL;
 
-    pub fn IsProcessInJob(process: HANDLE, job: HANDLE, result: *mut BOOL) -> BOOL;
-
-    pub fn CreatePseudoConsole(
-        size: COORD,
-        hInput: HANDLE,
-        hOutput: HANDLE,
-        dwFlags: DWORD,
-        phPC: *mut HPCON,
-    ) -> HRESULT;
-
     pub fn ResizePseudoConsole(hPC: HPCON, size: COORD) -> HRESULT;
 
     pub fn ClosePseudoConsole(hPC: HPCON);
@@ -1855,14 +1943,6 @@ unsafe extern "system" {
         dwFlags: DWORD,
     ) -> DWORD;
 
-    pub fn DeleteFileW(lpFileName: *const u16) -> BOOL;
-
-    pub fn CreateSymbolicLinkW(
-        lpSymlinkFileName: *const u16,
-        lpTargetFileName: *const u16,
-        dwFlags: DWORD,
-    ) -> BOOLEAN;
-
     pub safe fn GetCurrentThread() -> HANDLE;
 
     pub fn GetCommandLineW() -> LPWSTR;
@@ -1872,14 +1952,12 @@ unsafe extern "system" {
         lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
     ) -> BOOL;
 
-    pub safe fn SetEndOfFile(hFile: HANDLE) -> BOOL;
-
-    pub fn GetProcessTimes(
+    pub safe fn GetProcessTimes(
         in_hProcess: HANDLE,
-        out_lpCreationTime: *mut FILETIME,
-        out_lpExitTime: *mut FILETIME,
-        out_lpKernelTime: *mut FILETIME,
-        out_lpUserTime: *mut FILETIME,
+        out_lpCreationTime: &mut FILETIME,
+        out_lpExitTime: &mut FILETIME,
+        out_lpKernelTime: &mut FILETIME,
+        out_lpUserTime: &mut FILETIME,
     ) -> BOOL;
 
     /// `RegisterWaitForSingleObject` (`winbase.h`). Queues `Callback` to the
@@ -1894,14 +1972,8 @@ unsafe extern "system" {
         dwMilliseconds: ULONG,
         dwFlags: ULONG,
     ) -> BOOL;
-
-    pub fn GetFileAttributesExW(
-        lpFileName: LPCWSTR,
-        fInfoLevelId: GET_FILEEX_INFO_LEVELS,
-        lpFileInformation: LPVOID,
-    ) -> BOOL;
 }
 
 unsafe extern "C" {
-    pub fn windows_enable_stdio_inheritance();
+    pub safe fn windows_enable_stdio_inheritance();
 }

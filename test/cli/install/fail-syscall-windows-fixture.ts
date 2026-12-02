@@ -1,7 +1,7 @@
 // fail-syscall-windows-fixture.ts <status> <call,...> <pattern> <spared> <command...>
 //
 // Like fail-syscall-fixture.c, as a debugger with a breakpoint on each <call> of ntdll.
-// <pattern> is a regular expression for the name of the object, or for the control code in hex.
+// <pattern> is a regular expression for the name of the object, or for the control code or the information in hex.
 import { dlopen, ptr } from "bun:ffi";
 
 const [status, calls, pattern, spared, ...command] = process.argv.slice(2);
@@ -102,7 +102,7 @@ const names = {
   NtQueryAttributesFile: () => nameInAttributes(0),
   NtQueryObject: nameOfHandle,
   NtReadFile: nameOfHandle,
-  NtSetInformationFile: nameOfHandle,
+  NtSetInformationFile: () => nameOfHandle() || read(argument(2), Number(argument(3) & 0xffffffffn)).toString("hex"),
   NtWriteFile: nameOfHandle,
 };
 

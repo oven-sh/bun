@@ -2082,6 +2082,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     },
     "the cache, beside a link, isolated": besideLink,
     "an address": () => project({}, "http://127.0.0.1:PORT/bar.tgz"),
+    "an address, tried once": () => ({ ...from["an address"](), env: { BUN_CONFIG_HTTP_RETRY_COUNT: "0" } }),
     "two addresses": () => fromLocalhost("PORT"),
     "two addresses that refuse": () => fromLocalhost("1"),
     "two addresses that refuse, tried at once": () => fromLocalhost("1", { BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS: "0" }),
@@ -2224,9 +2225,11 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ["git, with what it bundles, for `bun prune`", "ENOMEM open package.json", "open"],
   ];
   const [IOCTL_AFD_RECEIVE, IOCTL_AFD_POLL] = ["^12017$", "^12024$"];
+  /** What Bun, and not Winsock, sets on the socket that carries the polls. */
+  const NOTIFICATION_MODES = "^03000000$";
   const failuresOnWindows: typeof failures = [
     ["a registry", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint", "recv"],
-    ["a registry", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Bun", "recv"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtSetInformationFile " + NOTIFICATION_MODES, "recv"],
     ["a registry", "INSUFFICIENT_RESOURCES NtDeviceIoControlFile " + IOCTL_AFD_RECEIVE, "recv"],
     ["a registry", "COMMITMENT_LIMIT NtDeviceIoControlFile " + IOCTL_AFD_POLL, "poll"],
     ["a registry", "NO_MEMORY NtCreateFile lib.a$", "open"],
@@ -2236,7 +2239,8 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ["a registry", "INSUFFICIENT_RESOURCES NtQueryObject cache$", "GetFinalPathNameByHandle"],
     ["a registry", "INSUFFICIENT_RESOURCES NtQueryAttributesFile modules.bar.cli.js$", "access"],
     ["an address", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint", "recv"],
-    ["an address", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Bun", "recv"],
+    ["an address", "INSUFFICIENT_RESOURCES NtSetInformationFile " + NOTIFICATION_MODES, "recv"],
+    ["an address, tried once", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint 1", "recv"],
     ["the cache", "INSUFFICIENT_RESOURCES NtQueryAttributesFile @@@1.package.json$", "access"],
     ["the cache", "INSUFFICIENT_RESOURCES NtOpenFile,NtCreateFile @@@1.cli.js$", "copyfile"],
     ["the cache, in place", "INSUFFICIENT_RESOURCES NtSetInformationFile bun-tmp-\\w+$", "NtSetInformationFile"],

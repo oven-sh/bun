@@ -328,6 +328,8 @@ describe("dns", () => {
             static const wchar loopback[] = {'1', '2', '7', '.', '0', '.', '0', '.', '1', 0};
             if (current_thread() == main_thread) main_thread_calls++;
             if (name[0] == 'a') return 11002; /* WSATRY_AGAIN */
+            if (name[0] == 'b') return 10055; /* WSAENOBUFS */
+            if (name[0] == 'c') return 1455; /* ERROR_COMMITMENT_LIMIT */
             return original(loopback, service, hints, result);
           }
           void install(void **slot, void *function, void *get_current_thread) {
@@ -400,6 +402,10 @@ describe("dns", () => {
         result: "EAI_AGAIN",
         exitCode: 0,
       });
+    });
+
+    test.each(["buffers.invalid", "commitment.invalid"])("a lack of memory is ENOMEM: %s", async name => {
+      expect(await run(`return all("${name}")`)).toEqual({ result: ["ENOMEM", "ENOMEM", "ENOMEM"], exitCode: 0 });
     });
   });
 

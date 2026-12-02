@@ -6,7 +6,7 @@ use core::ptr::{self, NonNull};
 
 use bun_core::ZStr;
 
-use super::ws2_32;
+use super::{Win32Error, ws2_32};
 use crate::windows_format::addr_info::{encode_name, extract_ip_sockaddr};
 
 #[repr(C)]
@@ -77,8 +77,10 @@ impl AddrInfoList {
                 &raw mut list,
             )
         };
+        let err = Win32Error::from_u32(status as u32);
         match NonNull::new(list) {
             Some(list) if status == 0 => Ok(AddrInfoList(list)),
+            _ if err == Win32Error::WSAENOBUFS || err.is_out_of_memory() => Err(ws2_32::EAI_MEMORY),
             _ => Err(status),
         }
     }

@@ -973,7 +973,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         };
         let handle = StrongWrapper::new(this_value, global_this);
         if is_short || is_done {
-            Job::<PendingWrite<Self>>::run_here(&thread, write, handle);
+            Job::<PendingWrite<Self>>::run_inline(&thread, write, handle);
         } else {
             Job::<PendingWrite<Self>>::schedule(&thread, write, handle);
         }
@@ -1126,7 +1126,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         if write.result.is_some() {
             write.stream.end_loan();
             write.stream.context.free_state();
-            Job::<PendingWriteAll<Self>>::run_here(&thread, write, js);
+            Job::<PendingWriteAll<Self>>::run_inline(&thread, write, js);
         } else {
             Job::<PendingWriteAll<Self>>::schedule(&thread, write, js);
         }

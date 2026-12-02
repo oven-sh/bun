@@ -10,7 +10,7 @@ use bun_semver::Version;
 use bun_sys as sys;
 
 use bun_archive::{ArchiveAppender, ExtractOptions};
-use bun_install::install::{self as Install, DependencyID, ExtractData};
+use bun_install::install::{self as Install, ExtractData};
 use bun_install::integrity::Integrity;
 use bun_install::npm::registry::FolderCacheKey;
 use bun_install::package_manager_real::PackageManager;
@@ -25,7 +25,7 @@ pub struct ExtractTarball {
     pub(crate) name: StringOrTinyString,
     pub(crate) resolution: Resolution,
     pub(crate) temp_dir: &'static TemporaryDirectory,
-    pub(crate) dependency_id: DependencyID,
+    pub(crate) subject: crate::package_manager_task::Subject,
     /// The value of `PackageManager::skips_verify`, which the cache lookup also uses.
     pub(crate) skip_verify: bool, // = false
     pub(crate) in_trusted_dependencies: bool,

@@ -1,5 +1,6 @@
 //! `bun pm diff` — show what changed between two versions of a package (or a package and a folder/tarball).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 
@@ -28,6 +29,7 @@ use crate::cli::pm_diff_normalize as normalize;
 use crate::cli::pm_diff_normalize::{Otherwise, Pair};
 use crate::cli::pm_diff_semantic::Operation;
 use crate::cli::pm_diff_semantic::{self as semantic, Op};
+use crate::cli::pm_diff_unseen::{defang, defang_controls, gained_invisible};
 
 #[derive(Clone, Copy)]
 pub(crate) struct DiffFlags {
@@ -1108,6 +1110,7 @@ struct FileChange<'a> {
     became_binary: bool,
     gained_terminal_escapes: bool,
     gained_bidi_controls: bool,
+    gained_invisible: usize,
     /// `*.js.map`: regenerated on every build, never worth reading.
     sourcemap: bool,
     /// Textually different shown lines folded away as equivalent by the key.
@@ -1128,6 +1131,25 @@ impl FileChange<'_> {
 
     fn is_js(&self) -> bool {
         matches!(normalize::kind_for(self.path), Some(normalize::Kind::Js(_)))
+    }
+
+    fn is_formatting_only(&self) -> bool {
+        self.formatting_only && self.gained_invisible == 0
+    }
+
+    /// [`Self::invisible_label`] follows.
+    fn formatting_label(&self) -> &'static str {
+        match self.gained_invisible {
+            0 => "formatting only",
+            _ => "formatting,",
+        }
+    }
+
+    fn invisible_label(&self) -> String {
+        match self.gained_invisible {
+            0 => String::new(),
+            gained => format!(" +{gained} invisible"),
+        }
     }
 
     fn is_sourcemap(&self) -> bool {
@@ -1231,44 +1253,6 @@ fn has_bidi_controls(bytes: &[u8]) -> bool {
         from = i + 1;
     }
     false
-}
-
-/// Makes bytes that come from a package safe to print to a terminal. C0 and C1 control characters
-/// (except tab), bidi overrides and the two Unicode line separators become visible stand-ins.
-fn defang(text: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let suspicious = |b: u8| ((b < 0x20) & (b != b'\t')) | (b == 0x7f) | (b == 0xc2) | (b == 0xe2);
-    // No branches, so that the compiler looks at many bytes at once.
-    if !text.iter().fold(false, |found, &b| found | suspicious(b)) {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = Vec::with_capacity(text.len() + 16);
-    let mut i = 0;
-    while i < text.len() {
-        let b = text[i];
-        if b == 0x1b {
-            out.extend_from_slice("␛".as_bytes());
-        } else if (b < 0x20 && b != b'\t') || b == 0x7f {
-            out.push(b'^');
-            out.push(if b == 0x7f { b'?' } else { b + 0x40 });
-        } else if b == 0xc2 && text.get(i + 1).is_some_and(|c| (0x80..=0x9f).contains(c)) {
-            let _ = write!(out, "‹U+{:04X}›", u32::from(text[i + 1]));
-            i += 2;
-            continue;
-        } else if b == 0xe2
-            && i + 2 < text.len()
-            && ((text[i + 1] == 0x80 && (0xa8..=0xae).contains(&text[i + 2]))
-                || (text[i + 1] == 0x81 && (0xa6..=0xa9).contains(&text[i + 2])))
-        {
-            let cp = 0x2000 + (u32::from(text[i + 1] & 0x3f) << 6) + u32::from(text[i + 2] & 0x3f);
-            let _ = write!(out, "‹U+{cp:04X}›");
-            i += 3;
-            continue;
-        } else {
-            out.push(b);
-        }
-        i += 1;
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Drops a `\r` that ends a line (before `\n` or at end of file); a CR in the middle of a line stays (and is drawn).
@@ -1569,6 +1553,10 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     let gained = |has: fn(&[u8]) -> bool| new.is_some_and(has) && !old.is_some_and(has);
     change.gained_terminal_escapes = !change.binary && gained(has_terminal_escapes);
     change.gained_bidi_controls = !change.binary && gained(has_bidi_controls);
+    if let (Some(new), Some(false)) = (new, new_binary) {
+        let old = old.filter(|_| old_binary == Some(false));
+        change.gained_invisible = gained_invisible(old, new);
+    }
     change.sourcemap = change.is_sourcemap();
     if change.binary || change.sourcemap {
         return;
@@ -1935,9 +1923,14 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         return;
     }
 
+    let shown_path = if style.escape {
+        defang
+    } else {
+        defang_controls
+    };
     let path_width = changes
         .iter()
-        .map(|c| defang(c.path).len())
+        .map(|c| shown_path(c.path).len())
         .max()
         .unwrap_or(0)
         .min(60);
@@ -1954,7 +1947,8 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             _ => "M",
         };
         if flags.name_only {
-            Output::print(format_args!("{status} {}\n", BStr::new(&defang(c.path))));
+            let path = shown_path(c.path);
+            Output::print(format_args!("{status} {}\n", BStr::new(&path)));
             continue;
         }
         if flags.stat {
@@ -1968,41 +1962,50 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
                 }
             };
             let (bar_add, bar_del) = ("+".repeat(scale(c.added)), "-".repeat(scale(c.removed)));
-            let padded = format!("{:<width$}", BStr::new(&defang(c.path)), width = path_width);
+            let padded = format!("{:<path_width$}", BStr::new(&shown_path(c.path)));
             let sep = if style.pretty { "│" } else { "|" };
+            let invisible = c.invisible_label();
             if let Semantic::FormattingOnly
             | Semantic::WhitespaceOnly
             | Semantic::LineEndingsOnly
             | Semantic::ModeOnly = c.semantic
             {
                 let what = match c.semantic {
-                    Semantic::FormattingOnly => "formatting only".to_string(),
+                    Semantic::FormattingOnly => c.formatting_label().to_string(),
                     Semantic::WhitespaceOnly => "whitespace only".to_string(),
                     Semantic::LineEndingsOnly => "line endings only".to_string(),
                     _ => c
                         .mode_change
                         .map_or(String::new(), |(o, n)| format!("mode {o:o} → {n:o}")),
                 };
-                pretty!(" {} <d>{}<r> <d>{}<r>\n", padded, sep, what);
+                pretty!(
+                    " {} <d>{}<r> <d>{}<r><yellow>{}<r>\n",
+                    padded,
+                    sep,
+                    what,
+                    invisible
+                );
                 continue;
             }
             if c.binary || c.sourcemap {
                 pretty!(
-                    " {} <d>{}<r> <yellow>{}<r>   {} → {} bytes\n",
+                    " {} <d>{}<r> <yellow>{}<r>   {} → {} bytes<yellow>{}<r>\n",
                     padded,
                     sep,
                     if c.sourcemap { "map" } else { "bin" },
                     c.old.map_or(0, <[u8]>::len),
-                    c.new.map_or(0, <[u8]>::len)
+                    c.new.map_or(0, <[u8]>::len),
+                    invisible
                 );
             } else {
                 pretty!(
-                    " {} <d>{}<r> {:>5} <green>{}<r><red>{}<r>\n",
+                    " {} <d>{}<r> {:>5} <green>{}<r><red>{}<r><yellow>{}<r>\n",
                     padded,
                     sep,
                     c.added + c.removed,
                     bar_add,
-                    bar_del
+                    bar_del,
+                    invisible
                 );
             }
             continue;
@@ -2254,7 +2257,7 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
         }
         let formatting_only = changes
             .iter()
-            .filter(|c| c.semantic == Semantic::FormattingOnly)
+            .filter(|c| c.semantic == Semantic::FormattingOnly && c.gained_invisible == 0)
             .count();
         if formatting_only > 0 {
             line.push_str(&format!("  <d>·  {formatting_only} formatting only<r>"));
@@ -2370,6 +2373,27 @@ fn collect_notes(
             ));
         }
     }
+    let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
+    if !invisible.is_empty() {
+        invisible.sort_by_key(|c| core::cmp::Reverse(c.gained_invisible));
+        let (shown, more) = invisible.split_at(if colors {
+            invisible.len().min(6)
+        } else {
+            invisible.len()
+        });
+        let shown: Vec<String> = (shown.iter())
+            .map(|c| format!("{} (+{})", BStr::new(c.path), c.gained_invisible))
+            .collect();
+        let mut note = note!(
+            colors,
+            "invisible characters in <b>{}<r>",
+            &[shown.join(", ")]
+        );
+        if !more.is_empty() {
+            note += &note!(colors, " <d>… and {} more<r>", &[more.len().to_string()]);
+        }
+        notes.push(note);
+    }
     notes
 }
 
@@ -2409,7 +2433,7 @@ fn print_json(left: &Tree, right: &Tree, changes: &[FileChange<'_>], flags: Diff
             status,
             c.binary,
             c.sourcemap,
-            c.formatting_only,
+            c.is_formatting_only(),
             c.added,
             c.removed,
             c.old.map_or(0, <[u8]>::len),
@@ -2418,6 +2442,9 @@ fn print_json(left: &Tree, right: &Tree, changes: &[FileChange<'_>], flags: Diff
                 ", \"modeBefore\": \"{o:o}\", \"modeAfter\": \"{n:o}\""
             )),
         );
+        if c.gained_invisible > 0 {
+            let _ = write!(out, ", \"invisibleAdded\": {}", c.gained_invisible);
+        }
         if !flags.name_only && !flags.stat && !c.binary && !c.sourcemap {
             let _ = write!(out, ", \"patch\": {}", js(&c.hunks));
         }
@@ -2446,7 +2473,7 @@ fn print_json(left: &Tree, right: &Tree, changes: &[FileChange<'_>], flags: Diff
             js(n.as_bytes())
         );
     }
-    let formatting_only = changes.iter().filter(|c| c.formatting_only).count();
+    let formatting_only = changes.iter().filter(|c| c.is_formatting_only()).count();
     let _ = write!(
         out,
         "],\n  \"totals\": {{ \"files\": {}, \"added\": {}, \"deleted\": {}, \"linesAdded\": {}, \"linesRemoved\": {}, \"formattingOnly\": {} }}\n}}\n",
@@ -3128,13 +3155,18 @@ impl Style {
         }
         // Nothing from the package may drive the terminal: CR, ESC and friends become visible marks.
         let text = text.strip_suffix(b"\r").unwrap_or(text);
-        let emph = emph.map(|(lo, hi)| {
-            (
-                defang(&text[..lo.min(text.len())]).len(),
-                defang(&text[..hi.min(text.len())]).len(),
-            )
-        });
-        let text: &[u8] = &defang(text);
+        // Each part on its own, so that a joiner or a selector is drawn if it is all that differs.
+        let (lo, hi) = emph.map_or((0, 0), |(lo, hi)| (lo.min(text.len()), hi.min(text.len())));
+        let parts = [&text[..lo], &text[lo..hi], &text[hi..]].map(defang);
+        let emph = emph.map(|_| (parts[0].len(), parts[0].len() + parts[1].len()));
+        let joined;
+        let text: &[u8] = match &parts {
+            [Cow::Borrowed(_), Cow::Borrowed(_), Cow::Borrowed(_)] => text,
+            _ => {
+                joined = parts.concat();
+                &joined
+            }
+        };
         // Changed lines get a tinted background so the foreground is free for syntax colours.
         let (num, accent, tint, strong) = match op {
             // Unchanged text whose meaning moved (now dead, or newly live): flagged, not tinted.
@@ -3251,8 +3283,7 @@ impl Style {
     /// `path ─────────────── +3 -1`, sized to the terminal.
     fn file_header(self, out: &mut Vec<u8>, c: &FileChange<'_>) {
         let note = match c.semantic {
-            Semantic::Text => "",
-            Semantic::FormattingOnly => "\x1b[2mformatting only\x1b[0m",
+            Semantic::Text | Semantic::FormattingOnly => "",
             Semantic::WhitespaceOnly => "\x1b[2mwhitespace only\x1b[0m",
             Semantic::LineEndingsOnly => "\x1b[2mline endings only\x1b[0m",
             Semantic::ModeOnly => "",
@@ -3261,9 +3292,14 @@ impl Style {
             Semantic::Reprinted => "\x1b[2mnormalized\x1b[0m ",
         };
         let mut badge = match (c.old, c.new, c.binary) {
+            _ if c.semantic == Semantic::FormattingOnly => format!(
+                "\x1b[2m{}\x1b[0m\x1b[33m{}\x1b[0m",
+                c.formatting_label(),
+                c.invisible_label()
+            ),
             _ if matches!(
                 c.semantic,
-                Semantic::FormattingOnly | Semantic::WhitespaceOnly | Semantic::LineEndingsOnly
+                Semantic::WhitespaceOnly | Semantic::LineEndingsOnly
             ) =>
             {
                 note.to_string()
@@ -3303,6 +3339,9 @@ impl Style {
             } else {
                 format!("{mode} {badge}")
             };
+        }
+        if c.gained_invisible > 0 && c.semantic != Semantic::FormattingOnly {
+            badge = format!("\x1b[33m+{} invisible\x1b[0m {badge}", c.gained_invisible);
         }
         if c.hidden > 0 {
             badge = format!("\x1b[2m{} folded\x1b[0m {badge}", c.hidden);

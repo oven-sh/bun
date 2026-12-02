@@ -804,17 +804,34 @@ impl<'s> Program<'s> {
     /// True if the variances the task has noted contradict an earlier commit, so that this commit must be discarded.
     /// They're compared with every earlier commit. A task only notes variances it computed itself, which it only does
     /// if it found none. They stay noted, because the task keeps using them.
+    ///
+    /// What depends on where a cycle was entered and no earlier commit has noted is noted by the first task in program
+    /// order, not by the first to finish, so it doesn't depend on the threads.
     fn is_invalid(&self, task: &Task<'s>) -> bool {
         if task.order_dependent_variances.is_empty() {
             return false;
         }
         let serial = self.serial_variances.lock();
         let mut noted = task.order_dependent_variances.iter();
-        noted.any(|it| {
-            serial
-                .get(&it.sym)
-                .is_some_and(|first| it.conflicts_with(first))
+        noted.any(|it| match serial.get(&it.sym) {
+            Some(first) => it.conflicts_with(first),
+            None => it.depends_on_entry && !task.decides_variances(),
         })
+    }
+
+    /// The symbols whose variances the task has noted and no commit has, and another file decides.
+    fn undecided_variances(&self, task: &Task<'s>) -> Vec<Sym> {
+        let serial = self.serial_variances.lock();
+        let noted = task.order_dependent_variances.iter();
+        let noted = noted.filter(|it| it.depends_on_entry).map(|it| it.sym);
+        noted.filter(|sym| !serial.contains_key(sym)).collect()
+    }
+
+    /// True if the variances of all of `undecided` are known to every task by now. Removes those that are.
+    pub fn are_variances_decided(&self, undecided: &mut Vec<Sym>) -> bool {
+        let serial = self.serial_variances.lock();
+        undecided.retain(|sym| !serial.contains_key(sym));
+        undecided.is_empty()
     }
 
     /// Call once `task`'s commit is known to be valid. Later commits are compared with what the task noted.
@@ -842,6 +859,13 @@ impl<'s> Checker<'_, 's> {
             false => self.p.commits.immediate_tables,
         };
         self.task.see_commits(view, is_alone, immediate_tables);
+    }
+
+    /// Call right after `begin_task`, for a task that publishes nothing and only lives inside another one. It sees other
+    /// tasks' commits.
+    pub(super) fn begin_probe(&mut self) {
+        let files = self.p.files.modules.len();
+        self.task.see_commits(self.p.commits.view(files), false, 0);
     }
 
     /// For a task that sees commits, returns a greater number than last time if a commit may have added to the tables
@@ -983,6 +1007,18 @@ impl<'s> Checker<'_, 's> {
     /// before the last round.
     pub fn can_recheck_early(&self) -> bool {
         self.task.can_recheck_early()
+    }
+
+    /// True if the visit of the last file measured variances that it didn't share because another file decides them. See
+    /// `Task::decides_variances`.
+    pub fn has_left_variances_undecided(&self) -> bool {
+        self.task.has_left_variances_undecided()
+    }
+
+    /// Returns the symbols whose variances got this task discarded, because it measured them in a cycle before the first
+    /// file in program order did. A recheck measures them again as long as `Program::are_variances_decided` is false.
+    pub fn take_undecided_variances(&mut self) -> Vec<Sym> {
+        std::mem::take(&mut self.undecided_variances)
     }
 
     /// Returns hashes of the queries in the cycle that got this task discarded. Empty if that cycle is already committed.
@@ -1140,6 +1176,11 @@ impl<'s> Checker<'_, 's> {
         (self.task).set_first_in_order(is_first, is_first_in_component);
     }
 
+    /// Call after `set_first_in_order`. See `Task::decides_variances`.
+    pub fn set_first_before_last_round(&self, is_first: bool) {
+        self.task.set_first_before_last_round(is_first);
+    }
+
     /// Call after `check_file` and any later queries about the file. `is_last` means the task ends with this file.
     ///
     /// Returns true if the file is checked for good. Otherwise the task is discarded and the file has to be rechecked. A
@@ -1213,6 +1254,7 @@ impl<'s> Checker<'_, 's> {
         let is_invalid =
             !self.task.is_trusted() && self.task.view().is_some() && p.is_invalid(&self.task);
         if is_invalid {
+            self.undecided_variances = p.undecided_variances(&self.task);
             let held = entered.elapsed();
             drop(committing);
             p.commits.note_commit([0; 2], waited, held);

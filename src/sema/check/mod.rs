@@ -1050,6 +1050,8 @@ impl<'s> Program<'s> {
             has_uncommitted_measurement_cycle: false,
             variances_awaiting_commit: Default::default(),
             in_progress_variance_reads: 0,
+            measurements_crossed: 0,
+            undecided_variances: Vec::new(),
             variances_measured: Vec::new(),
             failed_type_argument: 0,
             order_dependent: Default::default(),
@@ -2227,6 +2229,11 @@ pub struct Checker<'p, 's> {
     size_refusals_in_queries: u64,
     /// Counts requests for the variances of a symbol that is still being measured.
     in_progress_variance_reads: u64,
+    /// Counts what makes the measurement of one symbol depend on that of another that's still in progress: reads of its
+    /// variances, and comparisons of its marker types.
+    measurements_crossed: u64,
+    /// The variances that the last commit was discarded for, because no earlier file had decided them.
+    undecided_variances: Vec<Sym>,
     /// How many times variances in `order_dependent` were used.
     order_dependent_uses: u64,
     /// Mapped types whose members are being resolved. See `has_base_type_in_progress`.

@@ -2880,9 +2880,14 @@ impl<'p, 's> Checker<'p, 's> {
         if !modifiers.is_empty() {
             return false;
         }
-        self.variances_in_progress.contains(&sym)
-            || self.suspended_variances.contains(&sym)
-            || self.p.variances.get(&self.task, &sym).is_some()
+        if self.variances_in_progress.last() == Some(&sym) {
+            return true;
+        }
+        if self.variances_in_progress.contains(&sym) || self.suspended_variances.contains(&sym) {
+            self.measurements_crossed += 1;
+            return true;
+        }
+        self.p.variances.get(&self.task, &sym).is_some()
     }
 
     /// True if `checkTypeParameterDeferred` has reached a declaration of the type parameter `param`
@@ -3038,8 +3043,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// A restart can store "succeeded" for a comparison that a suspended measurement is still
     /// working on and then fails. typescript-go overwrites the entry. A published entry can't be
     /// replaced, so until the next commit the task keeps what it stores in its own buffer.
-    fn note_variance_cycle(&mut self) {
+    fn note_variance_cycle(&mut self, sym: Sym) {
         self.in_progress_variance_reads += 1;
+        if self.variances_in_progress.last() != Some(&sym) {
+            self.measurements_crossed += 1;
+        }
         self.task.stop_writing_immediately();
     }
 
@@ -3063,7 +3071,7 @@ impl<'p, 's> Checker<'p, 's> {
             return self.take_shared_variances(sym, &[COVARIANT]);
         }
         if self.variances_marked_empty.contains(&sym) {
-            self.note_variance_cycle();
+            self.note_variance_cycle(sym);
             self.close_cycle_through_measurement(sym);
             return &[];
         }
@@ -3071,7 +3079,7 @@ impl<'p, 's> Checker<'p, 's> {
         // On re-entry, restart from the cycle's first-declared type with an empty stack and keep those results. For a
         // type in two cycles the result can still depend on which type is compared first, as in 7.1.
         if let Some(at) = (self.variances_in_progress.iter()).position(|&it| it == sym) {
-            self.note_variance_cycle();
+            self.note_variance_cycle(sym);
             let mut first = sym;
             for &other in &self.variances_in_progress[at + 1..] {
                 if self.compare_symbols(other, first).is_lt() {
@@ -3258,12 +3266,15 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Returns the counters that a measurement must leave unchanged to be shared immediately: the
-    /// diagnostics reported, the diagnostics settled, and the uses of order-dependent variances.
-    fn sharing_blockers(&self) -> (usize, usize, u64) {
+    /// diagnostics reported, the diagnostics settled, the uses of order-dependent variances, the reads of variances
+    /// that were being measured, and `measurements_crossed`.
+    fn sharing_blockers(&self) -> (usize, usize, u64, u64, u64) {
         (
             self.reported.len(),
             self.task.diagnostics.len(),
             self.order_dependent_uses,
+            self.in_progress_variance_reads,
+            self.measurements_crossed,
         )
     }
 
@@ -3282,6 +3293,13 @@ impl<'p, 's> Checker<'p, 's> {
     ///   in the cycle with them and closes no cycle, so they wait for the commit that has the query's result.
     ///   `share_variances_awaiting_commit` is the exception: if a limit discards the visit of the first file in program
     ///   order that isn't checked yet, its commit won't come, and it shares the measurements that it has finished.
+    /// - No variances were read while they were being measured, or no symbol's measurement depended on that of another that
+    ///   was in progress (`measurements_crossed`). The results of a cycle of several symbols can depend on where it was
+    ///   entered, and then the first task in program order decides them (`Program::is_invalid`). That task can share them,
+    ///   and any task can if they're the same from everywhere (`is_measured_alike_from_everywhere`).
+    /// - The task has recorded nothing that wasn't shared, or it's the first in program order. The commit of any other task
+    ///   can be discarded for what it recorded, with the errors it reported. A thread that takes the result then doesn't
+    ///   evaluate the code that reported them.
     ///
     /// A value that isn't shared is recorded (`OrderDependent`) as if every variance in it had been used.
     /// The next commit compares it with the entry in `serial_variances` at that point, and registers it
@@ -3301,13 +3319,22 @@ impl<'p, 's> Checker<'p, 's> {
     fn share_measured_variances(
         &mut self,
         (sym, has_claim): (Sym, bool),
-        before: (usize, usize, u64),
+        before: (usize, usize, u64, u64, u64),
         is_open: bool,
     ) {
         let now = self.sharing_blockers();
+        let has_crossed = now.3 != before.3 && now.4 != before.4;
+        let decides = self.task.decides_variances();
+        let has_notes = !self.task.order_dependent_variances.is_empty();
+        let depends_on_entry = !decides
+            && !self.task.was_discarded()
+            && (now.2 != before.2 && self.task.has_variances_that_depend_on_entry()
+                || has_crossed && (is_open || !self.is_measured_alike_from_everywhere()));
+        let is_decided_elsewhere = depends_on_entry || has_notes && !decides;
         let reason = match () {
             _ if (now.0, now.1) != (before.0, before.1) => Some(NotShared::Diagnostic),
             _ if now.2 != before.2
+                || is_decided_elsewhere
                 || self.has_uncommitted_measurement_cycle
                 || self.task.overlaps_a_cycle_commit()
                 || self.task.was_discarded() =>
@@ -3316,6 +3343,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => None,
         };
+        if is_decided_elsewhere && reason == Some(NotShared::Notes) && !self.task.was_discarded() {
+            self.task.note_undecided_variances();
+        }
         if reason == Some(NotShared::Notes) && self.has_uncommitted_measurement_cycle {
             self.note_variances_awaiting_commit();
         }
@@ -3334,12 +3364,48 @@ impl<'p, 's> Checker<'p, 's> {
             self.task.order_dependent_variances.push(OrderDependent {
                 sym,
                 variances,
+                depends_on_entry,
                 compared: u32::MAX,
                 failed: 0,
                 void_targets: 0,
                 inferred: 0,
             });
         }
+    }
+
+    /// True if every symbol of `variances_measured` has the same variances whichever of them is measured first. Then it
+    /// makes no difference which task measures them, and no visit is thrown away because another file decides.
+    ///
+    /// Each measurement is made in a task of its own, which finds what is published and nothing else of this one. It's
+    /// dropped with everything it stored and reported.
+    ///
+    /// That's as many symbols as there are in the cycle, from each of them. For a large cycle a thrown-away visit is cheaper.
+    fn is_measured_alike_from_everywhere(&self) -> bool {
+        const LARGEST_CYCLE: usize = 16;
+        let measured = &self.variances_measured;
+        if measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
+            return false;
+        }
+        measured.iter().all(|&(first, _)| {
+            let mut checker = Box::new(self.p.checker_reusing(None));
+            checker.set_requested(self.expected);
+            checker.set_left_out_as_in(self);
+            checker.stack_base = self.stack_base;
+            checker.stack_limit = self.stack_limit;
+            checker.begin_task(u32::MAX, 0);
+            checker.begin_probe();
+            // Inside another measurement a task neither claims nor shares.
+            checker.in_variance_computation = true;
+            checker.variances_of(first);
+            for &(sym, _) in measured {
+                checker.variances_of(sym);
+            }
+            !checker.task.was_discarded()
+                && checker.task.order_dependent_variances.is_empty()
+                && (checker.variances_measured.iter()).all(|&(sym, variances)| {
+                    (measured.iter().find(|it| it.0 == sym)).is_none_or(|it| it.1 == variances)
+                })
+        })
     }
 
     fn note_variances_awaiting_commit(&mut self) {

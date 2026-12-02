@@ -159,6 +159,8 @@ pub struct Task<'s> {
     /// See `close_cycle`.
     is_first_in_order: Cell<bool>,
     is_first_in_component: Cell<bool>,
+    is_first_before_last_round: Cell<bool>,
+    has_left_variances_undecided: Cell<bool>,
     /// See `take_cycle_members`.
     cycle_members: RefCell<Vec<u64>>,
     members_in_progress: RefCell<RangesInProgress>,
@@ -211,6 +213,8 @@ impl<'s> Task<'s> {
             can_recheck_early: Cell::new(false),
             is_first_in_order: Cell::new(false),
             is_first_in_component: Cell::new(false),
+            is_first_before_last_round: Cell::new(false),
+            has_left_variances_undecided: Cell::new(false),
             cycle_members: RefCell::default(),
             members_in_progress: RefCell::default(),
             cycle_members_added: Cell::new(0),
@@ -376,6 +380,33 @@ impl<'s> Task<'s> {
 
     pub(super) fn is_trusted_about_every_cycle(&self) -> bool {
         self.is_first_in_order.get() || self.is_trusted
+    }
+
+    /// `is_first`: every earlier file in program order is final or waits for the last round.
+    pub(super) fn set_first_before_last_round(&self, is_first: bool) {
+        self.is_first_before_last_round.set(is_first);
+        self.has_left_variances_undecided.set(false);
+    }
+
+    /// True if something that the task measured depends on where it entered a cycle.
+    pub(super) fn has_variances_that_depend_on_entry(&self) -> bool {
+        (self.order_dependent_variances.iter()).any(|it| it.depends_on_entry)
+    }
+
+    /// The task didn't share variances that it measured, only because it doesn't decide them.
+    pub(super) fn note_undecided_variances(&self) {
+        self.has_left_variances_undecided.set(true);
+    }
+
+    pub(super) fn has_left_variances_undecided(&self) -> bool {
+        self.has_left_variances_undecided.get()
+    }
+
+    /// True if the variances that the task measures are those that every other task uses, wherever it enters a cycle. A
+    /// file that waits for the last round, because it reached a limit, doesn't decide them: the last round finds what
+    /// was committed before it.
+    pub(super) fn decides_variances(&self) -> bool {
+        self.is_first_before_last_round.get() || self.is_trusted_about_every_cycle()
     }
 
     /// The task has re-entered a query that's in progress, and the results of that cycle's members depend on where the
@@ -632,6 +663,8 @@ impl<'s> Task<'s> {
             can_recheck_early,
             is_first_in_order,
             is_first_in_component,
+            is_first_before_last_round,
+            has_left_variances_undecided,
             cycle_members,
             members_in_progress,
             cycle_members_added,
@@ -659,6 +692,8 @@ impl<'s> Task<'s> {
         can_recheck_early.set(false);
         is_first_in_order.set(false);
         is_first_in_component.set(false);
+        is_first_before_last_round.set(false);
+        has_left_variances_undecided.set(false);
         cycle_members.get_mut().clear();
         members_in_progress.get_mut().clear();
         cycle_members_added.set(0);
@@ -703,6 +738,8 @@ impl<'s> Task<'s> {
 pub struct OrderDependent<'s> {
     pub(super) sym: Sym,
     pub(super) variances: &'s [u8],
+    /// The value depends on where a cycle was entered, so the first file in program order that measures it decides it.
+    pub(super) depends_on_entry: bool,
     /// Two different type arguments were compared under this variance and are related.
     pub(super) compared: u32,
     /// Two type arguments were compared under this variance and aren't related, so comparing the type argument lists

@@ -5328,6 +5328,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     // Which files are final, and the length of the final prefix in program order. The task that checks the next file
     // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_first_in_order`.
     let final_files = Guarded::new((vec![false; to_check.len()], 0usize));
+    // The files that gave up at a limit, which only the last round checks. Locked under `final_files` or alone, and no
+    // lock is taken under it.
+    let left_to_last_round = Guarded::new(vec![false; to_check.len()]);
+    // Whether every file from `next` up to `index` is final or left to the last round.
+    let is_first_before_last_round = |index: usize, final_files: &(Vec<bool>, usize)| {
+        let (is_checked, next) = final_files;
+        let is_left = left_to_last_round.lock();
+        (*next..index).all(|before| is_checked[before] || is_left[before])
+    };
     // Number of files that are final.
     let files_done = AtomicUsize::new(0);
     /// The driver's record of a file's last check.
@@ -5341,6 +5350,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         files_done: usize,
         /// `Checker::can_recheck_early`
         can_recheck_early: bool,
+        /// The visit reached a limit, but it measured variances that only the first file in program order shares. The file is
+        /// rechecked once when it's that, so that the last round finds them, and is left to the last round after it.
+        waits_to_be_first: bool,
+        /// `Checker::take_undecided_variances`. The file isn't rechecked before another task decides them, or it's first.
+        undecided_variances: Vec<bun_sema::program::Sym>,
         /// The visit was discarded at a cycle that no commit had resolved.
         was_discarded_at_cycle: bool,
         /// The file was already rechecked early once after a visit that was discarded for another reason.
@@ -5610,6 +5624,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let asked = Instant::now();
             let final_now = final_files.lock();
             let next = final_now.1;
+            let is_next =
+                |file: usize| file == next || is_first_before_last_round(file, &final_now);
             let done = files_done.load(Ordering::Acquire);
             let last = program.last_commit();
             let (mut lost, mut visits) = (lost.lock(), visits.lock());
@@ -5629,7 +5645,16 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             };
             let mut can_recheck = |file: usize| {
                 let visit = &mut visits[file];
+                if visit.waits_to_be_first {
+                    return is_next(file);
+                }
                 if !visit.can_recheck_early {
+                    return false;
+                }
+                if !visit.undecided_variances.is_empty()
+                    && !is_next(file)
+                    && !program.are_variances_decided(&mut visit.undecided_variances)
+                {
                     return false;
                 }
                 let after = std::mem::replace(&mut visit.commits_compared, last);
@@ -5639,7 +5664,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 visit.unresolved_cycle.is_empty()
                     && visit.files_done < done
                     && (is_idle || visit.was_discarded_at_cycle || !visit.was_retried_without_cycle)
-                    || file == next && !visit.was_retried_as_first
+                    || is_next(file) && !visit.was_retried_as_first
                     || is_behind_its_imports(file, visit)
             };
             let candidates = lost.iter().enumerate();
@@ -5649,7 +5674,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let &(file, at) = candidates.iter().min()?;
             visits[file].was_retried_behind_imports |=
                 is_behind_its_imports(file, &mut visits[file]);
-            visits[file].was_retried_as_first |= file == next;
+            visits[file].was_retried_as_first |= is_next(file);
             visits[file].was_retried_without_cycle |= !visits[file].was_discarded_at_cycle;
             visits[file].rechecks += 1;
             lost.swap_remove(at);
@@ -5710,6 +5735,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         (*next..index).all(|before| is_checked[before]),
                         is_first_in_component(index, &final_files),
                     );
+                    checker.set_first_before_last_round(is_first_before_last_round(
+                        index,
+                        &final_files,
+                    ));
                 }
                 if let Some(work) = file_work {
                     checker.set_requested((work.requested)(file));
@@ -5718,6 +5747,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let questions = file_work.and_then(|work| Some((work, work.after_file?)));
                 let parts_run = AtomicUsize::new(0);
                 let has_part_given_up = AtomicBool::new(false);
+                let has_part_left_variances_undecided = AtomicBool::new(false);
                 let run_parts = |count: usize,
                                  ask: &(dyn Fn(&mut Checker<'_, 's>, usize) + Sync),
                                  meanwhile: &mut dyn FnMut()| {
@@ -5731,6 +5761,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         (
                             (*next..index).all(|before| is_checked[before]),
                             is_first_in_component(index, &final_files),
+                            is_first_before_last_round(index, &final_files),
                         )
                     };
                     let first_part = parts_run.fetch_add(count, Ordering::Relaxed);
@@ -5742,9 +5773,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         checker.begin_task(first_round + round as u32, number as u32);
                         checker.see_commits(is_last_round);
                         checker.set_first_in_order(order.0, order.1);
+                        checker.set_first_before_last_round(order.2);
                         checker.set_requested(work.requested_while_asked(program.files, file));
                         checker.begin_questions(file);
                         ask(&mut checker, part);
+                        if checker.has_left_variances_undecided() {
+                            has_part_left_variances_undecided.store(true, Ordering::Relaxed);
+                        }
                         if checker.was_discarded() {
                             was_discarded.store(true, Ordering::Relaxed);
                             if !checker.can_recheck_early() {
@@ -5858,6 +5893,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         gave_up_in_parts.lock().push(index);
                     }
                     let can_recheck_early = checker.can_recheck_early() && !has_part_given_up;
+                    let waits_to_be_first = !can_recheck_early
+                        && (checker.has_left_variances_undecided()
+                            || has_part_left_variances_undecided.into_inner());
                     let imports_awaited = {
                         let component_of = |index: usize| {
                             (program.files.components.of_file).get(to_check[index].idx())
@@ -5875,9 +5913,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     {
                         let visit = &mut visits.lock()[index];
                         visit.can_recheck_early = can_recheck_early;
+                        visit.waits_to_be_first = waits_to_be_first;
                         visit.unresolved_cycle = checker.take_unresolved_cycle();
+                        visit.undecided_variances = checker.take_undecided_variances();
                         visit.was_discarded_at_cycle = !visit.unresolved_cycle.is_empty();
                         visit.imports_awaited = imports_awaited;
+                    }
+                    if !can_recheck_early && !waits_to_be_first {
+                        left_to_last_round.lock()[index] = true;
                     }
                     lost.lock().push(index);
                     visits_thrown_away.fetch_add(1, Ordering::Relaxed);
@@ -5968,7 +6011,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         };
         let has_file_to_recheck = || {
             let (lost, visits) = (lost.lock(), visits.lock());
-            lost.iter().any(|&file| visits[file].can_recheck_early)
+            let mut lost = lost.iter().map(|&file| &visits[file]);
+            lost.any(|visit| visit.can_recheck_early || visit.waits_to_be_first)
         };
         // Call while no worker is active. Returns the first unchecked file if it was discarded, however often it was
         // rechecked before. Its task is trusted about cycles, and no other task is running that could commit and

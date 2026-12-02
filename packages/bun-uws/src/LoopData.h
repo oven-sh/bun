@@ -37,6 +37,8 @@ struct SharedDeflate;
 extern "C" SharedDeflate *Bun__SharedDeflate__create();
 extern "C" void Bun__SharedDeflate__destroy(SharedDeflate *);
 
+struct us_socket_t;
+
 namespace uWS {
 
 struct Loop;
@@ -71,8 +73,8 @@ private:
 public:
     /* A read whose handlers are on the stack. If one of them ticks the loop, `hold` keeps the socket's next read from overtaking the rest of this one. */
     struct Read {
-        struct us_socket_t *socket;
-        void (*hold)(struct us_socket_t *);
+        us_socket_t *socket;
+        void (*hold)(us_socket_t *);
         Read *outer;
         bool isHeld = false;
     };

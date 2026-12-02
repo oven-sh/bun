@@ -614,8 +614,10 @@ static int us_internal_classify_failed_send(struct us_socket_t *s, int unclassif
      * connection (buffered bytes never drain and no error ever
      * surfaces). After the limit, report the errno like the peer-gone
      * class so the caller can fail the write. */
+    /* EPROTOTYPE is the race above and never the answer: the next send gives the real one. */
+    int retry_limit = errno == EPROTOTYPE ? US_UNCLASSIFIED_SEND_RETRY_LIMIT : unclassified_retry_limit;
     if (!us_internal_send_errno_is_peer_gone(errno) &&
-        s->unclassified_send_failures < unclassified_retry_limit) {
+        s->unclassified_send_failures < retry_limit) {
         s->unclassified_send_failures++;
         return 0;
     }

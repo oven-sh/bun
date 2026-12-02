@@ -352,13 +352,10 @@ impl Channel {
     #[cfg(not(windows))]
     fn on_write_error(&self, errno: bun_sys::E) {
         use bun_sys::E;
-        let is_peer_gone = match errno {
-            E::EPIPE | E::ECONNRESET | E::ECONNABORTED | E::ENOTCONN => true,
-            // What macOS can return while the peer closes. libuv reads it as ECONNRESET.
-            #[cfg(target_os = "macos")]
-            E::EPROTOTYPE => true,
-            _ => false,
-        };
+        let is_peer_gone = matches!(
+            errno,
+            E::EPIPE | E::ECONNRESET | E::ECONNABORTED | E::ENOTCONN
+        );
         // The close event ends the channel for a peer that is gone, once what it sent has been read.
         if !is_peer_gone {
             self.failure.set(Some(Failure::Write(errno)));

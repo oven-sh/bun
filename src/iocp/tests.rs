@@ -5,7 +5,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, AsRawSocket, OwnedHandle};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Barrier, OnceLock, mpsc};
@@ -730,6 +730,24 @@ fn registrations_spanning_poll_groups_are_released() {
 }
 
 #[test]
+fn each_provider_has_its_own_peer_socket() {
+    let port = Port::new().unwrap();
+    let (tcp, _peer) = create_socket_pair();
+    let [udp, udp6] = ["127.0.0.1:0", "[::1]:0"].map(|address| UdpSocket::bind(address).unwrap());
+    let (_guard, created_count) = count_calls(Call::WSASocketW);
+    let registrations = [
+        register_socket(&port, &tcp),
+        register_socket(&port, &udp),
+        register_socket(&port, &udp6),
+    ];
+    assert_eq!(created_count.get(), 2);
+    for (registration, events) in &registrations {
+        registration.set_interest(Readiness::SEND);
+        run_until(&port, || !events.borrow().is_empty());
+    }
+}
+
+#[test]
 fn shutdown_returns_once_polls_complete() {
     let port = Port::new().unwrap();
     let (socket, _peer) = create_socket_pair();
@@ -1073,7 +1091,8 @@ fn failed_registration_can_be_retried_until_shutdown() {
     let (socket, mut peer) = create_socket_pair();
     peer.write_all(b"x").unwrap();
     for (call, result) in [
-        (Call::NtCreateFile, NO_RESOURCES),
+        (Call::getsockopt, usize::MAX),
+        (Call::WSASocketW, usize::MAX),
         (Call::CreateIoCompletionPort, WIN32_FAILURE),
         (Call::SetFileCompletionNotificationModes, WIN32_FAILURE),
     ] {

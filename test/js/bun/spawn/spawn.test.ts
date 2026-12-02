@@ -714,10 +714,13 @@ describe("spawn unref and kill should not hang", () => {
   it("should not hang after unref", async () => {
     const proc = spawn({
       cmd: [bunExe(), path.join(import.meta.dir, "does-not-hang.js")],
+      env: bunEnv,
+      stdin: "pipe",
     });
 
-    await proc.exited;
-    expect().pass();
+    const exitCode = await proc.exited;
+    await proc.stdin.end();
+    expect(exitCode).toBe(0);
   });
 });
 

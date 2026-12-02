@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="c" Name="NT Kernel Logger"><BufferSize Value="1024"/><Buffers Value="64"/></SystemCollector>
+    <SystemProvider Id="p"><Keywords><Keyword Value="ProcessThread"/><Keyword Value="Loader"/><Keyword Value="SampledProfile"/></Keywords></SystemProvider>
+    <Profile Id="S.Verbose.File" Name="S" Description="S" LoggingMode="File" DetailLevel="Verbose"><Collectors><SystemCollectorId Value="c"><SystemProviderId Value="p"/></SystemCollectorId></Collectors></Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

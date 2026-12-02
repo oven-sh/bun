@@ -1652,9 +1652,9 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
           label: `${getPlatformLabel(measured)} - diagnose`,
           agents: getTestAgent(measured),
           retry: getRetry(),
-          parallelism: 24,
+          parallelism: 40,
           timeout_in_minutes: 25,
-          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 7",
+          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 5",
         },
       ],
     };

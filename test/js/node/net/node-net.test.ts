@@ -3282,11 +3282,20 @@ it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TI
 // The writev fast path is `#[cfg(unix)]`, and on Windows the amount a send
 // accepts is machine dependent, so the buffered precondition cannot be built there.
 describe.skipIf(isWindows)("socket write while data is buffered natively", () => {
+  const blockUntil = /* js */ `
+    function blockUntil(file) {
+      for (const end = Date.now() + 60_000; !existsSync(file); Bun.sleepSync(1)) {
+        if (Date.now() > end) throw new Error("nobody wrote " + file);
+      }
+    }
+  `;
+
   // Counts received bytes per fill value. It never reads while the client writes, or the kernel could take all of a
   // write: it waits for the file "drain", reads as many bytes as that says, writes "drained", and waits for "rest".
   const serverFixture = /* js */ `
     import { existsSync, readFileSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
     const KNOWN = [0x61, 0x69, 0x73]; // 'a', 'i', 's'
     const counts = { a: 0, i: 0, s: 0, other: 0 };
     const runs = [];
@@ -3326,13 +3335,13 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
       c.on("end", done);
       c.on("close", done);
       c.on("error", done);
-      while (!existsSync("drain")) Bun.sleepSync(1);
+      blockUntil("drain");
       const toDrain = Number(readFileSync("drain", "utf8"));
       c.on("data", function stall() {
         if (total < toDrain) return;
         c.off("data", stall);
         writeFileSync("drained", "");
-        while (!existsSync("rest")) Bun.sleepSync(1);
+        blockUntil("rest");
       });
     });
     server.listen(0, "127.0.0.1", () => {
@@ -3346,6 +3355,7 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
   const clientFixture = /* js */ `
     import { existsSync, renameSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
     const drain = bytes => {
       writeFileSync("drain.tmp", String(bytes));
       renameSync("drain.tmp", "drain");
@@ -3384,7 +3394,7 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
         // ...then block the loop while the peer drains, so the next writev takes
         // the whole remainder plus a prefix of the new chunk (written > buffered.len).
         drain(sent.a - C.length);
-        while (!existsSync("drained")) Bun.sleepSync(1);
+        blockUntil("drained");
         finalChunk = Buffer.alloc(32 * 1024 * 1024, 0x69);
         sent.i = finalChunk.length;
       }

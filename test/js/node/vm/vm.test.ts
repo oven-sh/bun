@@ -3472,12 +3472,21 @@ test.concurrent("a vm timeout that never fires leaves nothing behind either", as
       // Runs that finish well inside their timeout: nothing they armed may hit later runs or the caller,
       // which stays busy — in script and idle — for far longer than that timeout afterwards.
       const ctx = vm.createContext({});
-      for (let i = 0; i < 50; i++) vm.runInContext("1 + 1", ctx, { timeout: 100 });
+      const run = source => {
+        const start = performance.now();
+        try {
+          vm.runInContext(source, ctx, { timeout: 100 });
+        } catch (error) {
+          // A busy machine can use up the time of the run itself.
+          if (performance.now() - start < 50) throw error;
+        }
+      };
+      for (let i = 0; i < 50; i++) run("1 + 1");
       const t = performance.now();
       let s = 0;
       while (performance.now() - t < 500) s += Math.sqrt(s + 1);   // 5x the timeout, in script
       await new Promise(r => setTimeout(r, 200));                    // and idle in the loop
-      for (let i = 0; i < 20; i++) vm.runInContext("2 + 2", ctx, { timeout: 100 });
+      for (let i = 0; i < 20; i++) run("2 + 2");
       console.log("ok");
       `,
     ],

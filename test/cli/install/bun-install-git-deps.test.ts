@@ -1714,6 +1714,30 @@ exec ${quote(Bun.which("git", { PATH: gitEnv.PATH })!)} "$@"
   30_000,
 );
 
+// Another install uses a clone as soon as it is in the cache.
+test.concurrent.skipIf(isWindows)("a clone does not enter the cache before its config is written", async () => {
+  using dir = tempDir("git-dep-config-first", {});
+  const root = String(dir);
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh
+${quote(Bun.which("git", { PATH: gitEnv.PATH })!)} "$@" || exit
+for folder; do :; done
+case "$*" in *" clone "*" --bare "*) rm "$folder/config" && mkdir "$folder/config" ;; esac
+`,
+    { mode: 0o755 },
+  );
+  const project = writeProject(root, { [nameOf("c")]: `git+${pathToFileURL(sharedBare)}#pkg-c` });
+  const cache = join(root, "cache");
+
+  const { stderr, exitCode } = await runInstall(project, cache, { PATH: `${bin}:${gitEnv.PATH}` });
+  expect(stderr).toContain(`error: writing "config" for "${nameOf("c")}" failed: EISDIR`);
+  expect(readdirSync(cache)).toEqual([]);
+  expect(exitCode).toBe(1);
+});
+
 // The same race on Windows, where a script can't replace git, so nothing orders the installs. There, the install that
 // lost the race deleted the published folder by name, and three of four installs failed with "fatal:
 // 'C:\$Extend\$Deleted\<id>' does not appear to be a git repository" or "moving <name> to cache dir failed: ENOTEMPTY".

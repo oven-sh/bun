@@ -149,7 +149,7 @@ fn finish_checkout(
 ) -> Result<ExtractData, Error> {
     let (name, resolved) = (req.name.slice(), req.resolved.slice());
 
-    let dir = bun_sys::Dir::borrow(&staging.entry.parent()).open_at(staging.entry.name())?;
+    let dir = staging.open()?;
     let _ = dir.delete_tree(b".git");
     // `.bun-tag` is the cache-hit marker; a checked-in one is replaced.
     let _ = dir.delete_tree(b".bun-tag");
@@ -509,6 +509,10 @@ impl CacheStaging {
         bun_sys::Dir::borrow(&self.entry.parent()).make_path(self.entry.name())
     }
 
+    fn open(&self) -> bun_sys::Maybe<bun_sys::Dir> {
+        bun_sys::Dir::borrow(&self.entry.parent()).open_at(self.entry.name())
+    }
+
     /// Opens `folder_name`, which is either the staging folder renamed into place, or a folder that
     /// already exists and passes `is_complete`.
     fn publish(
@@ -716,10 +720,7 @@ fn finish_clone(
     replaces: bool,
 ) -> Result<bun_sys::Dir, Error> {
     let name = req.name.slice();
-    let repo = staging.publish(log, name, &bare_repo_folder_name(id), &|repo| {
-        !replaces && is_own_clone(repo)
-    })?;
-    if let Err(err) = write_clone_config(&repo, url) {
+    let config_failed = |log: &mut bun_ast::Log, err: bun_sys::Error| {
         log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -729,8 +730,19 @@ fn finish_clone(
                 BStr::new(err.name())
             ),
         );
-        return Err(Error::InstallFailed);
-    }
+        Error::InstallFailed
+    };
+    // Other installs use the folder as soon as it is published, and Windows can't replace a file
+    // that their git has open.
+    staging
+        .open()
+        .and_then(|staged| write_clone_config(&staged, url))
+        .map_err(|err| config_failed(log, err))?;
+    let repo = staging.publish(log, name, &bare_repo_folder_name(id), &|repo| {
+        !replaces && is_own_clone(repo)
+    })?;
+    // The clone that was kept may record another form of the URL.
+    write_clone_config(&repo, url).map_err(|err| config_failed(log, err))?;
     Ok(repo)
 }
 

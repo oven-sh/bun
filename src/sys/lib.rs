@@ -3565,11 +3565,10 @@ mod windows_impl {
     }
     pub fn mkdirat(dir: impl AsFd, path: &ZStr, _mode: Mode) -> Maybe<()> {
         let dir = dir.as_fd();
-        // Open with `op = OnlyCreate`, then close the resulting handle on
-        // success.
         let options = super::WindowsOpenDirOptions {
             iterable: false,
-            can_rename_or_delete: true,
+            // A rename into the directory is a sharing violation while a handle has `DELETE` access.
+            can_rename_or_delete: false,
             op: super::WindowsOpenDirOp::OnlyCreate,
             ..Default::default()
         };

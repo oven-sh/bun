@@ -845,6 +845,92 @@ differential.each(loopShapes)("matches tsc for a variable in a loop that's assig
   expect(onlyBunReports).toEqual([]);
 });
 
+// A loop resolves a call again from each type that a name without an annotation has on the way. A callback of the call
+// keeps what its first contextual check assigned, and the arguments of a call that no candidate accepted are checked
+// once the call is.
+const callbackLoopDeclarations = [
+  "interface A { k: 1; next(): B } interface B { k: 2; next(): C } interface C { k: 3; next(): A }",
+  "interface L { v: number; go(): L; pick(x: string): number; pick(x: number): string; pick(x: unknown): L }",
+  "declare const n: number; declare const c: boolean; declare const first: A; declare const second: B; declare const l: L; declare const anyf: any;",
+  "declare function gen<T>(x: T): T; declare function g3<T>(xs: T[]): T; declare function both<T, V>(a: T, b: V): T | V;",
+  "declare function cb<T>(f: (x: T) => T, x: T): T; declare function cbk<T>(x: T, f: (x: T) => T): T; declare function cb2<T, U>(x: T, f: (x: T) => U): U; declare function pipe<T, R>(v: T, f: (v: T) => R): R;",
+  "declare function pred<T, S extends T>(xs: T[], p: (v: T) => v is S): S[]; declare function pred2<T, S extends T>(xs: T[], p: (v: T) => v is S, q: (v: T) => void): S[];",
+  "declare function lit<T>(x: T, f: (v: T) => 'keep' | 'drop'): T; declare class Box<T> { constructor(v: T); v: T; map<U>(f: (v: T) => U): Box<U> }",
+];
+// `d` is made from `t`, which is made from `d`. `W`: a call with a callback, alone or inside another call.
+const callbacksInLoops = [
+  ...product(
+    ["let b = 0; let d = null;", "let b = true; let d = [];", "let b = true; let d = null;"],
+    ["for (const x of [1, 2])", "while (c)", "for (const k in l)"],
+    [
+      "d; const t = gen(d); d = [t]; d = W;",
+      "d; const t = d; d = [t, t]; d = W;",
+      "if (c) { d; } d = W; let t = both(d, b); d = { v: t };",
+      "var t = [d]; d = t; d = W;",
+    ],
+    ["C", "gen(C)", "g3([C])", "both(C, d)", "both(d, C)", "[C]", "gen({ v: C })", "new Box(C)"],
+    [
+      "cb(y => b, d)",
+      "cb(y => y, d)",
+      "cb(function (y) { return b; }, d)",
+      "cbk(d, y => b)",
+      "cb2(d, y => [y])",
+      "pipe(d, y => b)",
+      "pred([d], y => b)",
+      "pred([d], y => { return b; })",
+      "pred([d], function (y) { return b; })",
+      "lit(d, y => 'keep')",
+      "new Box(d).map(y => b)",
+    ],
+  ),
+].map(([start, head, step, wrapper, call], index) => {
+  const assigned = wrapper.replace("C", () => call);
+  return `export function f${index}() { ${start} ${head} { ${step.replace("W", () => assigned)} } return b; }`;
+});
+// `@`: a call that no candidate may accept, in a branch in a loop in a loop. `t1` closes a cycle.
+const failingCallsInLoops = [
+  ...product(
+    [
+      "let a: L | string | number | L[] = l; let b: A | B = second; let d: string | number = 1;",
+      "let a: A | B | C = first; let b: A | B = second; let d: string | number = 1;",
+      "let a: L | string | number | L[] = l; let b: A | B = second; let d = null;",
+      "let a: A | B | C = first; let b: A | B | C = first; let d = null;",
+    ],
+    [
+      "for (let i = 0; i < n; i++) { while (i) { I } [a] = [b.next()]; }",
+      "while (c) { I [a] = [b.next()]; }",
+      "for (const x of [1, 2]) { for (const k in l) { I } a = b.next(); }",
+    ],
+    ["switch (a.k) { case 1: { @ } }", "if (c) { @ }", "{ @ }", "switch (b.k) { case 2: { @ } }"],
+    [
+      "const t1 = b.next(); d = anyf(t1);",
+      "const t1 = gen(b); d = anyf(t1);",
+      "const t1 = b.next(); b = anyf(t1);",
+      "const t1 = both(b, d); d = t1;",
+    ],
+    [
+      "pred({ v: d }, p => true)",
+      "pred([d], p => true)",
+      "pred(d, p => p)",
+      "pred2({ v: d }, p => true, q => {})",
+      "cb(p => true, { v: d })",
+      "pipe({ v: d }, p => true)",
+      "gen(pred({ v: d }, p => true))",
+      "new Box({ v: d }).map(p => true)",
+    ],
+  ),
+].map(([start, loop, guard, use, call], index) => {
+  const inner = `d = d.toString(); ${guard.replace("@", () => `b = ${call};`)} ${use}`;
+  return `export function f${index}() { ${start} ${loop.replace("I", () => inner)} return d; }`;
+});
+
+differential("matches tsc for a callback of a call in a loop around a name that's made from itself", async () =>
+  expect(await casesThatDiffer({}, callbackLoopDeclarations, callbacksInLoops)).toEqual([]),
+);
+differential("matches tsc for a call with a callback that no candidate accepts in a branch of a loop", async () =>
+  expect(await casesThatDiffer({}, callbackLoopDeclarations, failingCallsInLoops)).toEqual([]),
+);
+
 // A walk that gets 2,000 levels deep fails with TS2563. A statement in a loop can be on the stack one more time for
 // each enclosing loop. A debug build can run out of stack before it hits the limit.
 test.concurrent.skipIf(!tsc || isDebug || isASAN)(
@@ -1459,18 +1545,44 @@ const circularDeclarations: [reference: string, declaration: string][] = [
   ["this.p", "class X { p = g(() => [B]); }"],
   ["this.p()", "class X { p() { return g(() => [B]); } }"],
 ];
-const callsAfterCircularReferences = [...product(circularDeclarations, callContexts, overloadedCalls)].map(
-  ([[reference, declaration], callContext, call], index) =>
+const aroundCircularReferences = (calls: string[]) =>
+  [...product(circularDeclarations, callContexts, calls)].map(([[reference, declaration], callContext, call], index) =>
     declaration
       .replace("B", () => callContext.replace(/\bR\b/g, () => reference).replace(/\bC\b/g, () => call))
       .replace(/\bX\b/g, () => `x${index}`),
-);
+  );
+const callsAfterCircularReferences = aroundCircularReferences(overloadedCalls);
+// The type of what these callbacks return depends on the return type that the parameter gives them.
+const returningDeclarations = [
+  "declare function lit<T>(x: T, f: (v: T) => 'keep' | 'drop'): T; declare function cb<T>(f: (x: T) => T, x: T): T; declare function cb2<T, U>(x: T, f: (x: T) => U): U;",
+  "declare function pred<T, S extends T>(xs: T[], p: (v: T) => v is S): S[]; declare function tup<T>(x: T, f: (v: T) => [T, 'a' | 'b']): T;",
+  "declare function obj<T>(x: T, f: (v: T) => { type: 'add' | 'remove' }): T; declare function num<T>(x: T, f: (v: T) => 1 | 2): T; declare function boo<T>(x: T, f: (v: T) => true): T;",
+];
+const callsWithReturningCallbacks = aroundCircularReferences([
+  "lit(1, v => 'keep')",
+  "lit(1, function (v) { return 'keep'; })",
+  "cb(y => 1, 2)",
+  "cb2(1, y => [y])",
+  "pred([1], v => true)",
+  "pred([1], (v): v is 1 => true)",
+  "tup(1, v => [v, 'a'])",
+  "obj(1, v => ({ type: 'add' }))",
+  "num(1, v => 1)",
+  "boo(1, v => true)",
+]);
 
 for (const noImplicitAny of [true, false]) {
   differential(
     `matches tsc on a circular reference around an overloaded call with a callback, noImplicitAny: ${noImplicitAny}`,
     async () =>
       expect(await casesThatDiffer({ noImplicitAny }, overloadDeclarations, callsAfterCircularReferences)).toEqual([]),
+  );
+  differential(
+    `matches tsc on a circular reference around a call with a callback that returns a value, noImplicitAny: ${noImplicitAny}`,
+    async () => {
+      const declarations = [overloadDeclarations[0], overloadDeclarations[1], ...returningDeclarations];
+      expect(await casesThatDiffer({ noImplicitAny }, declarations, callsWithReturningCallbacks)).toEqual([]);
+    },
   );
 }
 

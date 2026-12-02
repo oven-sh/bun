@@ -5,6 +5,7 @@ use super::relate::Relation;
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, ScopeId, ScopeKind};
 use smallvec::{SmallVec, smallvec};
+use std::sync::atomic::Ordering::SeqCst;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedCall {
@@ -367,6 +368,11 @@ impl<'p, 's> Checker<'p, 's> {
         let resolved = self.resolve_signature(file, call);
         self.resolutions_with_unused_result -= u32::from(is_assigned);
         let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
+        if outcome != CallOutcome::Chosen {
+            self.note_unstored_failure(file, call);
+        } else {
+            self.forget_unstored_failure(file, call);
+        }
         self.is_call_re_resolved = is_re_resolved;
         let reported = std::mem::replace(&mut self.call_resolution_errors, outer_errors);
         self.resolution_start = resolution_start;
@@ -423,9 +429,7 @@ impl<'p, 's> Checker<'p, 's> {
         if is_in_progress {
             // Each resolution from the temporary types of a loop reports, as below.
             if self.is_in_flow_loop() {
-                if let Some(reported) = reported {
-                    self.keep_call_errors_in_flow_loop(file, call, reported);
-                }
+                self.reported.extend(reported.unwrap_or_default());
             } else if let Some(reported) = reported {
                 let all = &mut self.errors_of_nested_resolutions;
                 match all.iter_mut().find(|r| r.0 == file && r.1 == call) {
@@ -464,14 +468,22 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some(reported) = reported {
                 (self.p.call_diagnostics).insert_ref(&self.task, (file, call), reported, stored);
             }
-            self.publish_context_checks_kept_for(self.stack.len(), serial);
+            // `Program::call_diagnostics` says it from here on.
+            if outcome != CallOutcome::Chosen {
+                self.forget_unstored_failure(file, call);
+            }
+            if !self.context_checked_under.is_empty() {
+                self.publish_context_checks_kept_for(self.stack.len(), serial);
+            }
             return self.cache_call(file, call, resolved, stored);
         } else if let Some(reported) = reported {
+            // `len(c.flowLoopStack) != 0`: the signature isn't stored, and the errors that `resolveCall` reported from the
+            // temporary types stay.
             if self.is_in_flow_loop() {
                 if !reported.is_empty() {
                     self.note_reported();
                 }
-                self.keep_call_errors_in_flow_loop(file, call, reported);
+                self.reported.extend(reported);
             } else if replaces_untyped_inner_call
                 && self.rejected_at < serial
                 && (self.p.diagnostics_of_re_resolved_calls)
@@ -518,48 +530,88 @@ impl<'p, 's> Checker<'p, 's> {
                         | Kind::JsxSelfClosingElement
                 )
         };
-        for under in &mut self.context_checked_under {
-            if under.0 > enclosing
-                && under.2.0 == file
-                && matches!(bound.fns[under.2.1.idx()].owner, FnOwner::Expr(function)
+        for kept in &mut self.context_checked_under {
+            if kept.under.at > enclosing
+                && kept.function.0 == file
+                && matches!(bound.fns[kept.function.1.idx()].owner, FnOwner::Expr(function)
                     if hir.find_ancestor(hir.parent(hir.node(function)), is_call) == call)
             {
-                (under.0, under.1) = (enclosing, serial);
+                kept.under = FrameId {
+                    at: enclosing,
+                    serial,
+                };
             }
         }
     }
 
     /// The resolution whose frame was `stack[at]`, with the serial number `serial`, is over and its result is stored.
     /// What `keep_context_checks_for_enclosing_resolution` kept for it is final: nothing checks those functions again.
+    #[cold]
     fn publish_context_checks_kept_for(&mut self, at: usize, serial: u64) {
-        for i in 0..self.context_checked_under.len() {
-            let (under, of, function, assigned, assigned_this) = self.context_checked_under[i];
-            if (under, of) == (at, serial) {
-                (self.p.context_checked).insert(&self.task, function, assigned, Stored::new());
-                self.context_checked_here.insert(function);
-                if let Some(this) = assigned_this {
-                    let hir = self.hir(function.0);
-                    let name = (function.0, hir[hir[function.1].this_param].pat);
-                    (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
-                }
+        let mut next = 0;
+        while let Some(&kept) = self.context_checked_under.get(next) {
+            if kept.under != (FrameId { at, serial }) {
+                next += 1;
+                continue;
+            }
+            self.context_checked_under.remove(next);
+            self.publish_kept_context_check(kept);
+        }
+    }
+
+    /// True if `getCandidateForOverloadFailure` ended the last resolution of `call`. It begins with
+    /// `checkNodeDeferred(node)`, so `checkDeferredNode` checks the arguments and nothing before it does.
+    #[inline]
+    pub(super) fn is_call_deferred(&self, file: FileId, call: ExprId) -> bool {
+        (self.p.call_diagnostics)
+            .get_ref(&self.task, &(file, call))
+            .is_some()
+            || (!self.calls_failed_unstored.is_empty()
+                || self.p.has_published_unstored_failures.load(SeqCst))
+                && self.is_unstored_failure(file, call)
+    }
+
+    /// `is_call_deferred` for a call whose signature isn't stored. `Program::deferred_nodes` says it for a call that
+    /// another task resolved: `publish_unstored_failures`.
+    #[cold]
+    #[inline(never)]
+    fn is_unstored_failure(&self, file: FileId, call: ExprId) -> bool {
+        self.calls_failed_unstored.contains(&(file, call))
+            || (self.p.deferred_nodes.get(&self.task, &(file, call))).is_some()
+    }
+
+    /// Call at a commit. A task that finds what this one stored for a call of another file doesn't resolve the call, so
+    /// it finds here that the call's last resolution failed.
+    #[cold]
+    pub(super) fn publish_unstored_failures(&self) {
+        for &(file, call) in &self.calls_failed_unstored {
+            if self.task.file != Some(file) {
+                // Before the commit, so whoever sees the entry sees this.
+                self.p.has_published_unstored_failures.store(true, SeqCst);
+                (self.p.deferred_nodes).insert(&self.task, (file, call), (), Stored::new());
             }
         }
     }
 
-    /// `len(c.flowLoopStack) != 0`: the signature isn't stored, and the errors that `resolveCall`
-    /// reported from the temporary types stay. `getCandidateForOverloadFailure` has deferred the
-    /// call, so the second visit of the check in progress doesn't visit the arguments.
-    fn keep_call_errors_in_flow_loop(
-        &mut self,
-        file: FileId,
-        call: ExprId,
-        reported: Vec<Reported>,
-    ) {
-        self.reported.extend(reported);
-        if let Some(check) = self.check_in_flow_loop {
-            let deferred = Query::ExprInFlowLoop(file, call);
-            self.checked_in_flow_loop.insert(deferred, (0, check.work));
+    #[cold]
+    #[inline(never)]
+    fn note_unstored_failure(&mut self, file: FileId, call: ExprId) {
+        self.calls_failed_unstored.insert((file, call));
+    }
+
+    /// Drops `call` from `calls_failed_unstored`: a later resolution of it has chosen a candidate, which checks the
+    /// arguments itself, or its signature is stored with its errors.
+    #[inline(always)]
+    pub(super) fn forget_unstored_failure(&mut self, file: FileId, call: ExprId) {
+        if !self.calls_failed_unstored.is_empty() {
+            self.remove_unstored_failure(file, call);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_unstored_failure(&mut self, file: FileId, call: ExprId) {
+        self.calls_failed_unstored.remove(&(file, call));
     }
 
     fn store_errors_of_nested_resolutions(&mut self, file: FileId, call: ExprId) {
@@ -596,6 +648,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.resolution_start = self.stack.len();
         let outer_errors = self.call_resolution_errors.take();
         let resolved = self.resolve_signature(file, call);
+        // Only `resolved_signature` reads it, for the `resolve_call` of its own call.
+        self.last_call_outcome = CallOutcome::Chosen;
         self.call_resolution_errors = outer_errors;
         self.resolution_start = resolution_start;
         self.push_resolved_meanwhile(file, call, resolved, false);

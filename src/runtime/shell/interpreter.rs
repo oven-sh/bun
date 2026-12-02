@@ -284,9 +284,8 @@ pub(crate) struct Interpreter {
 
     pub(crate) async_commands_executing: Cell<u32>,
 
-    // JSC_BORROW: always borrowed, never owned. Stored raw because the struct
-    // is heap-allocated and outlives any single &JSGlobalObject borrow scope.
-    pub global_this: Cell<*mut crate::jsc::JSGlobalObject>,
+    /// `None` on the mini event loop.
+    global_this: Option<crate::jsc::GlobalRef>,
 
     pub(crate) flags: Cell<InterpreterFlags>,
     pub(crate) exit_code: Cell<Option<ExitCode>>,
@@ -488,16 +487,9 @@ impl Interpreter {
         // ── stdin ──────────────────────────────────────────────────────────
         log!("Duping stdin");
         let stdin_fd_res = if bun_core::output::stdio::is_stdin_null() {
-            #[cfg(unix)]
-            {
-                File::open(bun_core::zstr!("/dev/null"), bun_sys::O::RDONLY, 0)
-            }
-            #[cfg(windows)]
-            {
-                File::open(bun_core::zstr!("NUL"), bun_sys::O::RDONLY, 0)
-            }
+            File::open(NULL_DEVICE, bun_sys::O::RDONLY, 0)
         } else {
-            shell_dup(Fd::stdin())
+            bun_sys::dup(Fd::stdin()).map(File::from_fd)
         };
         let stdin_fd = match stdin_fd_res {
             Ok(fd) => fd,
@@ -534,7 +526,7 @@ impl Interpreter {
             keep_alive: bun_io::JsKeepAlive::default(),
             context: Cell::new(None),
             async_commands_executing: Cell::new(0),
-            global_this: Cell::new(core::ptr::null_mut()),
+            global_this: None,
             flags: Cell::new(InterpreterFlags::default()),
             // Starts at `None` so `async_cmd_done` only finishes once
             // `on_root_child_done` has recorded the real exit code.
@@ -1034,21 +1026,9 @@ impl Interpreter {
         self.estimated_size_for_gc
     }
 
-    /// Safe accessor for the set-once `global_this: Cell<*mut JSGlobalObject>`
-    /// backref. `None` on the mini-event-loop path (never set); `Some` once
-    /// `create_shell_interpreter` populates it. Single `unsafe` deref site —
-    /// callers (`throw`, `finish_internal`) read through this instead of
-    /// open-coding the raw `&*self.global_this.get()` deref.
     #[inline]
     pub(crate) fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
-        let g = self.global_this.get();
-        if g.is_null() {
-            return None;
-        }
-        // `JSGlobalObject` is an `opaque_ffi!` ZST — `opaque_ref` is the safe
-        // deref. `global_this` is set exactly once by `create_shell_interpreter`
-        // from a live `&JSGlobalObject`; the global is process-lifetime.
-        Some(crate::jsc::JSGlobalObject::opaque_ref(g))
+        self.global_this.as_deref()
     }
 
     /// The `idx`th JS object interpolated into the script.
@@ -1101,7 +1081,7 @@ impl Interpreter {
         let stdout = if bun_core::output::stdio::is_stdout_null() {
             open_null_device()?
         } else {
-            shell_dup(Fd::stdout())?
+            File::from_fd(bun_sys::dup(Fd::stdout())?)
         };
 
         // ── dup stderr ─────────────────────────────────────────────────────
@@ -1109,7 +1089,7 @@ impl Interpreter {
         let stderr = if bun_core::output::stdio::is_stderr_null() {
             open_null_device()?
         } else {
-            shell_dup(Fd::stderr())?
+            File::from_fd(bun_sys::dup(Fd::stderr())?)
         };
 
         let [stdout_writer, stderr_writer] = [stdout, stderr].map(|file| {
@@ -1179,7 +1159,7 @@ impl Interpreter {
                 } else if let Some(resolve) = js::resolve_get_cached(this_jsvalue) {
                     let loop_ = self.event_loop;
                     // `global_this` is `Some` on the `EventLoopHandle::Js` path
-                    // (set by `create_shell_interpreter`); see `global_this_ref`.
+                    // (set by `create_shell_interpreter`).
                     let global_this = self
                         .global_this_ref()
                         .expect("global_this set on Js event-loop path");
@@ -1490,8 +1470,7 @@ impl Drop for Interpreter {
             "Interpreter(0x{:x}) drop",
             std::ptr::from_ref(self) as usize
         );
-        // `Cmd` has no `Drop`. Windows leaks them, see `abort_after_failed_start`.
-        #[cfg(not(windows))]
+        // `Cmd` has no `Drop`.
         if self.free_list.get().len() != self.nodes.get().len() {
             let node_count = self.nodes.get().len();
             for i in 0..node_count {
@@ -1864,29 +1843,23 @@ pub(crate) use crate::shell::io_reader::IOReader;
 pub(crate) use crate::shell::io_writer::IOWriter;
 pub(crate) use crate::shell::states::assigns::AssignCtx;
 
+const NULL_DEVICE: &bun_core::ZStr =
+    bun_core::ZStr::from_slice_with_nul(concat!(bun_core::null_device!(), "\0").as_bytes());
+
 /// Open `/dev/null` `O_RDWR`
 /// on POSIX, `nul` on Windows. Used when a stdio stream was closed at process
 /// start so we have *something* to dup into the shell's root IO. Must be
 /// writable: `setup_io_before_run` installs the result as the stdout/stderr
 /// `IOWriter` target (and `init` uses it for stdin), so `RDWR` covers both.
 fn open_null_device() -> bun_sys::Result<File> {
-    #[cfg(unix)]
-    {
-        File::open(bun_core::zstr!("/dev/null"), bun_sys::O::RDWR, 0)
-    }
-    #[cfg(windows)]
-    {
-        // Windows NUL is bidirectional regardless of the open flags.
-        File::open(bun_core::zstr!("nul"), bun_sys::O::RDWR, 0)
-    }
+    File::open(NULL_DEVICE, bun_sys::O::RDWR, 0)
 }
 
-/// `false` (synchronous writes) if `fstat` fails, as on Windows.
+/// `false` (synchronous writes) if `fstat` fails.
 fn is_pollable(fd: Fd) -> bool {
     #[cfg(windows)]
     {
-        let _ = fd;
-        false
+        !bun_sys::windows::is_disk_file(fd)
     }
     #[cfg(unix)]
     {
@@ -1951,14 +1924,6 @@ impl Drop for OwnedFd {
     }
 }
 
-/// Same as `bun_sys::dup` on POSIX; on Windows the duped handle is converted
-/// to a libuv-owned fd via `make_lib_uv_owned_for_syscall` so
-/// the IOWriter/IOReader uv-based async write/read paths receive a uv fd
-/// instead of a raw NT handle.
-pub(crate) fn shell_dup(fd: Fd) -> bun_sys::Result<File> {
-    File::from_fd(bun_sys::dup(fd)?).make_lib_uv_owned_for_syscall(bun_sys::Tag::dup)
-}
-
 /// Joins `parts` into an owned, normalized path. Fails with `ENAMETOOLONG` if the result is
 /// too long for the `MAX_PATH_BYTES` buffers that the fs layers copy paths into.
 pub(crate) fn shell_join_path(
@@ -1998,7 +1963,7 @@ fn shell_get_path<'a>(
     syscall: bun_sys::Tag,
 ) -> bun_sys::Result<&'a bun_core::ZStr> {
     if to.as_bytes() == b"/dev/null" {
-        return Ok(crate::shell::shell_body::WINDOWS_DEV_NULL);
+        return Ok(NULL_DEVICE);
     }
     if bun_paths::is_fully_qualified(to) && !to.starts_with(b"/") {
         return Ok(to);
@@ -2057,9 +2022,8 @@ pub(crate) fn shell_lstatat(dir: Fd, path_: &bun_core::ZStr) -> bun_sys::Result<
 
 /// POSIX: `bun_sys::openat` with the error tagged `.with_path(path)`.
 /// Windows: for `O_DIRECTORY` opens, rewrite POSIX-absolute paths via
-/// `shell_get_path` and use `openDirAtWindowsA(.iterable=true)` +
-/// `makeLibUVOwnedForSyscall`; for file opens, resolve via `shell_get_path`
-/// then `bun_sys::open`.
+/// `shell_get_path` and use `openDirAtWindowsA(.iterable=true)`; for file
+/// opens, resolve via `shell_get_path` then `bun_sys::open`.
 pub(crate) fn shell_openat(
     dir: Fd,
     path: &bun_core::ZStr,
@@ -2081,10 +2045,7 @@ pub(crate) fn shell_openat(
                         ..Default::default()
                     },
                 )
-                .map(bun_sys::File::from_fd)
-                .map_err(|e| e.with_path(path.as_bytes()))?
-                .make_lib_uv_owned_for_syscall(bun_sys::Tag::open)
-                .map(bun_sys::File::into_raw);
+                .map_err(|e| e.with_path(path.as_bytes()));
             }
             return bun_sys::open_dir_at_windows_a(
                 dir,
@@ -2095,15 +2056,10 @@ pub(crate) fn shell_openat(
                     ..Default::default()
                 },
             )
-            .map(bun_sys::File::from_fd)
-            .map_err(|e| e.with_path(path.as_bytes()))?
-            .make_lib_uv_owned_for_syscall(bun_sys::Tag::open)
-            .map(bun_sys::File::into_raw);
+            .map_err(|e| e.with_path(path.as_bytes()));
         }
         let mut buf = bun_paths::Path::new();
         let p = shell_get_path(dir, path, &mut buf, bun_sys::Tag::open)?;
-        // No `makeLibUVOwnedForSyscall` here: `bun_sys::open` on Windows
-        // routes through `sys_uv` and already yields a uv-owned fd.
         return bun_sys::open(p, flags, perm);
     }
     #[cfg(not(windows))]
@@ -2317,9 +2273,7 @@ pub(crate) fn create_shell_interpreter<'a>(
     };
 
     interpreter.update_flags(|f| f.set_quiet(quiet));
-    interpreter
-        .global_this
-        .set(std::ptr::from_ref::<crate::jsc::JSGlobalObject>(global).cast_mut());
+    interpreter.global_this = Some(global.into());
     interpreter.estimated_size_for_gc = interpreter.memory_cost();
 
     let this_value = interpreter.into_js(&cx.heap);

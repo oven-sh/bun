@@ -251,6 +251,16 @@ impl HTTPRequestBody {
     }
 
     pub(crate) fn from_js(cx: &bun_jsc::JsThread<'_>, value: JSValue) -> JsResult<HTTPRequestBody> {
+        if let Some(string) = value.as_string()
+            && let Some(bytes) = string.rope_to_utf8(cx.global())
+        {
+            return Ok(HTTPRequestBody::AnyBlob(AnyBlob::InternalBlob(
+                InternalBlob {
+                    bytes,
+                    was_string: true,
+                },
+            )));
+        }
         let mut body_value = BodyValue::from_js(cx.global(), value)?;
         if matches!(body_value, BodyValue::Used)
             || (matches!(&body_value, BodyValue::Locked(l) if !l.action.is_none() || l.is_disturbed2(cx.global())))
@@ -2690,13 +2700,13 @@ pub(crate) struct FetchTaskletPromiseSettle {
 impl FetchTaskletPromiseSettle {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(mut self: Box<Self>) -> JsResult<()> {
-        let prom = self.promise.value_or_empty().as_any_promise().unwrap();
+        let prom = self.promise.get();
         let res = self.held.swap();
         res.ensure_still_alive();
         if self.success {
             prom.resolve(&self.global_object, res)
         } else {
-            prom.reject_with_async_stack(&self.global_object, res)
+            prom.reject_with_async_stack(&self.global_object, Ok(res))
         }
     }
 }

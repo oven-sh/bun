@@ -21,7 +21,7 @@ use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
 use crate::{
     self as jsc, Exception, JSGlobalObject, JSInternalPromise, JSValue, JsCell, JsResult,
-    PlatformEventLoop, ResolvedSource, VM, ZigException,
+    ResolvedSource, VM, ZigException,
 };
 
 pub use crate::process_auto_killer as ProcessAutoKiller;
@@ -156,8 +156,24 @@ pub enum BuiltinEntryPoint {
     Bake = 1,
 }
 
+/// What the engine made for a [`VirtualMachine`], null until it has. Only this module can store one.
+pub struct EnginePtr<T>(Cell<*mut T>);
+
+impl<T> EnginePtr<T> {
+    pub fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+/// Takes no argument: thousands of call sites inline the accessors that reach it.
+#[cold]
+#[inline(never)]
+fn used_before_init() -> ! {
+    panic!("VirtualMachine used before init() finished");
+}
+
 pub struct VirtualMachine {
-    pub global: Cell<*mut JSGlobalObject>,
+    pub global: EnginePtr<JSGlobalObject>,
     // allocator dropped per §Allocators (global mimalloc)
     // LIFETIME-ERASED: `Transpiler<'a>` borrows `log`/`allocator`; VM is
     // self-referential and cannot carry `<'a>`, so we erase to `'static` and the
@@ -208,14 +224,9 @@ pub struct VirtualMachine {
     /// both types are owned by `bun_runtime` (forward dep). Access goes through
     /// [`RuntimeHooks::timer_insert`] / [`RuntimeHooks::body_value_hive_ref`].
     pub runtime_state: Cell<*mut c_void>,
-    #[cfg(not(windows))]
     pub event_loop_handle: Cell<Option<&'static uws::ThreadLoop>>,
-    #[cfg(windows)]
-    pub event_loop_handle: Cell<Option<*mut PlatformEventLoop>>,
     /// Pending `unref` count drained by the event-loop thread. Atomic because
-    /// `KeepAlive::unref_on_next_tick` increments it from OTHER threads
-    /// (POSIX only; on Windows that path calls `loop_dec()` instead and the
-    /// counter stays at zero).
+    /// `KeepAlive::unref_on_next_tick` increments it from OTHER threads.
     pub pending_unref_counter: core::sync::atomic::AtomicI32,
     pub preload: JsCell<Vec<Box<[u8]>>>,
     // Note: layering — the concrete `bun_standalone_graph::Graph` lives
@@ -237,7 +248,7 @@ pub struct VirtualMachine {
 
     /// `--hot` / `--watch` mode this VM runs under.
     pub hot_reload: Cell<HotReload>,
-    pub jsc_vm: Cell<*mut VM>,
+    pub(crate) jsc_vm: EnginePtr<VM>,
 
     /// hide bun:wrap from stack traces
     pub(crate) hide_bun_stackframes: Cell<bool>,
@@ -684,7 +695,7 @@ static MAIN_THREAD_VM: core::sync::atomic::AtomicPtr<VirtualMachine> =
 // `run_callback`. Const-init `Cell<ptr>` has no destructor, so no
 // `LocalKey` registration is needed. Module-level because Rust forbids
 // associated `static`s; the `VMHolder` namespace is preserved via the
-// `#[inline(always)]` accessors below.
+// `#[inline(always)]` accessor below.
 #[thread_local]
 static VM: Cell<Option<*mut VirtualMachine>> = Cell::new(None);
 #[thread_local]
@@ -692,19 +703,16 @@ static CACHED_GLOBAL_OBJECT: Cell<Option<*mut JSGlobalObject>> = Cell::new(None)
 
 impl VMHolder {
     #[inline(always)]
-    pub(crate) fn set_vm(vm: Option<*mut VirtualMachine>) {
-        VM.set(vm)
-    }
-    #[inline(always)]
     fn set_cached_global_object(g: Option<*mut JSGlobalObject>) {
         CACHED_GLOBAL_OBJECT.set(g)
     }
 
+    /// SAFETY: `global` is this thread's, and stays reachable until another replaces it or the heap is destroyed.
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__setDefaultGlobalObject(global: *mut JSGlobalObject) {
+    unsafe extern "C" fn Bun__setDefaultGlobalObject(global: *mut JSGlobalObject) {
         if let Some(vm_instance) = VM.get() {
             let vm = VirtualMachine::get();
-            vm.global.set(global);
+            vm.global.0.set(global);
             if vm.is_main_thread.get() {
                 MAIN_THREAD_VM.store(vm_instance, core::sync::atomic::Ordering::Release);
             }
@@ -958,7 +966,6 @@ impl VirtualMachine {
 
     /// Returns the main thread's VM. Callable from any thread. The VM is never freed, but other
     /// threads may only touch its thread-safe state.
-    #[cfg(unix)]
     pub fn get_main_thread_vm() -> Option<*mut VirtualMachine> {
         let p = MAIN_THREAD_VM.load(core::sync::atomic::Ordering::Acquire);
         if p.is_null() { None } else { Some(p) }
@@ -969,15 +976,11 @@ impl VirtualMachine {
         VM.get().is_some()
     }
 
-    /// Same `'static`-on-the-JS-thread
-    /// contract as [`JSGlobalObject::bun_vm`] — the global lives for the VM
-    /// lifetime, and the VM is the per-thread singleton.
+    /// Live until teardown or an isolation swap, whatever the lifetime says.
     #[inline(always)]
     pub fn global(&self) -> &'static JSGlobalObject {
-        // `global` is set during init and live for the VM lifetime.
-        // `JSGlobalObject` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-        // centralised non-null-ZST deref proof.
-        JSGlobalObject::opaque_ref(self.global.get())
+        // SAFETY: null, or a global object that C++ keeps reachable until then.
+        unsafe { self.global.get().as_ref() }.unwrap_or_else(|| used_before_init())
     }
 
     /// The active event loop: `regular_event_loop`, or `macro_event_loop` while a macro runs.
@@ -1399,10 +1402,8 @@ impl VirtualMachine {
     /// `init()` and live for the VM lifetime.
     #[inline(always)]
     pub fn jsc_vm(&self) -> &VM {
-        // `jsc_vm` set in `init()`, valid for VM lifetime. `VM` is an
-        // `opaque_ffi!` ZST handle; `opaque_ref` is the centralised
-        // non-null-ZST deref proof.
-        VM::opaque_ref(self.jsc_vm.get())
+        // SAFETY: null, or a `JSC::VM` on which C++ holds a ref until `teardown` destroys it.
+        unsafe { self.jsc_vm.get().as_ref() }.unwrap_or_else(|| used_before_init())
     }
 
     /// Call it after the transpile jobs have ended: their copies of the transpiler hold no count.
@@ -1446,28 +1447,11 @@ impl VirtualMachine {
         self.fs().top_level_dir()
     }
 
-    /// Safe `&PlatformEventLoop` accessor for `event_loop_handle` (the
-    /// uws loop on POSIX, libuv loop on Windows). `None` only before
-    /// `ensure_waker()` runs.
-    #[inline(always)]
-    pub(crate) fn platform_loop_opt(&self) -> Option<&PlatformEventLoop> {
-        #[cfg(not(windows))]
-        {
-            self.event_loop_handle.get().map(|h| &**h)
-        }
-        #[cfg(windows)]
-        {
-            // SAFETY: set to this thread's libuv loop or spawnSync's, which last as long as the VM runs.
-            self.event_loop_handle.get().map(|h| unsafe { &*h })
-        }
-    }
-
     /// Read-then-zero `pending_unref_counter`. `swap(0)` so a concurrent
     /// `increment_pending_unref_counter()` from another thread can't be lost
     /// between the read and the reset.
     #[inline]
-    #[cfg(not(windows))]
-    pub(crate) fn take_pending_unref(&self) -> i32 {
+    pub fn take_pending_unref(&self) -> i32 {
         self.pending_unref_counter
             .swap(0, core::sync::atomic::Ordering::Relaxed)
     }
@@ -1524,7 +1508,7 @@ impl VirtualMachine {
     #[inline(never)]
     fn init_rare_data(&self) -> &RareData {
         self.rare_data.get_or_init(|| {
-            let rd = Box::new(RareData::default());
+            let rd = Box::new(RareData::new());
             // Lets LSAN trace `RareData → group.head_sockets → us_socket_t`.
             bun_core::asan::register_root_region(
                 core::ptr::from_ref::<RareData>(&*rd).cast(),
@@ -1565,20 +1549,13 @@ impl VirtualMachine {
     /// `event_loop_handle.is_some()`.
     #[inline(always)]
     pub fn uws_loop(&self) -> &'static uws::ThreadLoop {
-        #[cfg(unix)]
-        {
-            debug_assert!(
-                self.event_loop_handle.get().is_some(),
-                "uws event_loop_handle is null"
-            );
-            // SAFETY: set in `init()` on the JS thread before any host_fn /
-            // event-loop tick runs; never cleared while the VM is live.
-            unsafe { self.event_loop_handle.get().unwrap_unchecked() }
-        }
-        #[cfg(not(unix))]
-        {
-            uws::Loop::get()
-        }
+        debug_assert!(
+            self.event_loop_handle.get().is_some(),
+            "uws event_loop_handle is null"
+        );
+        // SAFETY: set in `init()` on the JS thread before any host_fn /
+        // event-loop tick runs; never cleared while the VM is live.
+        unsafe { self.event_loop_handle.get().unwrap_unchecked() }
     }
 
     pub fn on_after_event_loop(&self) {
@@ -1590,8 +1567,8 @@ impl VirtualMachine {
         }
     }
 
-    fn is_platform_loop_active(&self) -> bool {
-        self.platform_loop_opt().is_some_and(|h| h.is_active())
+    fn is_uws_loop_active(&self) -> bool {
+        self.event_loop_handle.get().is_some_and(|h| h.is_active())
     }
 
     fn has_queued_work_excluding_immediates(&self) -> bool {
@@ -1606,9 +1583,14 @@ impl VirtualMachine {
         self.event_loop().immediate_task_count() > 0
     }
 
+    /// What keeps the event loop alive beside the handles of the platform's loop.
+    pub fn has_queued_work(&self) -> bool {
+        self.has_queued_work_excluding_immediates() || self.has_immediates()
+    }
+
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
-            && (self.is_platform_loop_active() || self.has_queued_work_excluding_immediates())
+            && (self.is_uws_loop_active() || self.has_queued_work_excluding_immediates())
     }
 
     pub fn is_event_loop_alive(&self) -> bool {
@@ -1617,9 +1599,7 @@ impl VirtualMachine {
 
     /// `is_event_loop_alive` for `bun test`, which keeps running after an unhandled error.
     pub(crate) fn is_event_loop_alive_despite_errors(&self) -> bool {
-        self.is_platform_loop_active()
-            || self.has_queued_work_excluding_immediates()
-            || self.has_immediates()
+        self.is_uws_loop_active() || self.has_queued_work()
     }
 
     /// Unlike `is_event_loop_alive`, also counts unref'd handles and timers, since they can still run JS.
@@ -1629,7 +1609,7 @@ impl VirtualMachine {
         if bun_spawn::process::WaiterThread::is_watching() {
             return true;
         }
-        if self.has_queued_work_excluding_immediates() || self.has_immediates() {
+        if self.has_queued_work() {
             return true;
         }
         let timers =
@@ -1649,26 +1629,24 @@ impl VirtualMachine {
     }
 
     /// `num_polls` also counts plain loop refs, so subtract the entries that can't settle anything a test waits on.
-    #[cfg(not(windows))]
     fn has_handles(&self, timers_hold_loop_ref: bool) -> bool {
         let rare = self.rare_data.get();
         // A `--parallel` worker's IPC group only ever holds the socket to its coordinator.
-        let has_coordinator =
-            rare.is_some_and(|rare| !rare.test_parallel_ipc_group.head_sockets.get().is_null());
+        #[cfg(not(windows))]
+        let has_coordinator = rare.is_some_and(|rare| rare.test_parallel_ipc_group.has_sockets());
+        #[cfg(windows)]
+        let has_coordinator = rare.is_some_and(|rare| rare.has_test_coordinator_pipe.get());
         // e.g. `process.stdout` on a pipe with nothing left to write.
+        #[cfg(not(windows))]
         let disarmed = rare
             .and_then(|rare| rare.file_polls.get())
             .map_or(0, |polls| polls.disarmed_count());
+        #[cfg(windows)]
+        let disarmed = 0;
         let fires_nothing = i32::from(timers_hold_loop_ref) + i32::from(has_coordinator) + disarmed;
-        self.platform_loop_opt()
-            .is_some_and(|h| h.num_polls.get() > fires_nothing)
-    }
-
-    /// Over-reports: `uv_loop_alive` can't exclude the timers' ref or a `--parallel` worker's pipe to its coordinator.
-    #[cfg(windows)]
-    fn has_handles(&self, _timers_hold_loop_ref: bool) -> bool {
-        self.platform_loop_opt()
-            .is_some_and(|h| h.is_active() || h.has_active_io_handles())
+        self.event_loop_handle
+            .get()
+            .is_some_and(|h| h.poll_count() > fires_nothing)
     }
 
     pub fn wakeup(&self) {
@@ -1750,9 +1728,7 @@ impl VirtualMachine {
     pub(crate) fn enable_macro_mode(&self) {
         if !self.has_enabled_macro_mode.get() {
             self.has_enabled_macro_mode.set(true);
-            self.macro_event_loop
-                .global
-                .set(NonNull::new(self.global.get()));
+            self.macro_event_loop.copy_global_from(self);
         }
         self.transpiler.with_mut(|t| {
             t.options.target = bun_ast::Target::BunMacro;
@@ -1853,7 +1829,7 @@ impl VirtualMachine {
         function_name: &[u8],
         specifier: &[u8],
         hash: i32,
-    ) -> crate::CrateResult<*mut JSInternalPromise> {
+    ) -> crate::CrateResult<&JSInternalPromise> {
         use bun_bundler::entry_points::{Fs, MacroEntryPoint};
         use bun_collections::hash_map::Entry;
         self.macro_entry_points
@@ -2201,7 +2177,7 @@ impl VirtualMachine {
             vm.teardown(Teardown::Worker);
             bun_core::heap::destroy(this);
         }
-        VMHolder::set_vm(None);
+        VM.set(None);
         exit_code
     }
 
@@ -2244,10 +2220,10 @@ impl VirtualMachine {
     ///     parked; RareData's JS handles released.
     ///  C. JSC VM destroyed (finalizers close what only they own; JSC's RunLoop
     ///     timers ride the timer heap until ~VM returns); sockets they closed
-    ///     drained; then the timer heap's loop handles closed.
-    ///  D. worker: keep-alive delta folded, uSockets loop freed and (Windows)
-    ///     the uv loop closed — every handle unlinks while its owner is still
-    ///     allocated. Main proceeds to process exit instead.
+    ///     drained.
+    ///  D. worker: keep-alive delta folded, uSockets loop freed (Windows: once
+    ///     writes to synchronous pipes have ended). Main proceeds to process
+    ///     exit instead.
     /// Returns whether the VM can be dropped, which a worker's always can.
     ///
     /// # Safety
@@ -2265,44 +2241,28 @@ impl VirtualMachine {
         // 'close'/'error' handler runs after 'exit', and nothing can reopen what
         // a sweep just closed.
         self.forbid_script();
+        #[cfg(windows)]
+        if matches!(kind, Teardown::Worker) {
+            self.uws_loop().port().set_thread_exiting();
+        }
         Zig__GlobalObject__prepareForDestruction(self.global());
         // SAFETY: fn contract.
-        let sweep = || unsafe {
+        unsafe {
             let _ = self.stop_phase_sweep(kind);
             let second = self.stop_phase_sweep(kind);
             debug_assert!(
                 second == SweepResult::Idle,
                 "a native close path registered a stoppable resource during teardown"
             );
-        };
-        sweep();
-        // A worker closes its uv loop below (D), so requests still in flight
-        // complete here, against this live VM: their handles were just closed,
-        // so what remains finishes on its own (threadpool work), and a
-        // completion may start more — open a handle, schedule pool work (still
-        // accepted, and awaited in B) — hence sweep again after each drain.
-        // The exiting main thread neither closes its loop nor may nest uv_run
-        // here: process.exit() can be running inside a libuv completion callback.
-        #[cfg(windows)]
-        if matches!(kind, Teardown::Worker) {
-            while bun_sys::windows::libuv::Loop::drain_requests() {
-                sweep();
-            }
         }
         teardown_log!("teardown: stopped");
 
         // ---- B. release ------------------------------------------------------
-        #[cfg(windows)]
-        if let Some(t) = self.event_loop().forever_timer.take() {
-            // SAFETY: live usockets timer from `hold_forever_poll`; closed like
-            // any us_timer (freed by its close callback when the loop turns).
-            unsafe { uws::Timer::close::<true>(t.as_ptr()) };
-        }
         if let Some(hooks) = hooks {
             (hooks.stop_watches_for_vm_teardown)();
             // Drop every TimeoutObject/ImmediateObject's heap node, JS pin and
             // loop ref while runtime state and the JSC heap are alive. The heap itself
-            // (and the loop handle it embeds) stays up: JSC's own RunLoop timers
+            // stays up: JSC's own RunLoop timers
             // — GC activity callbacks, sweeper, deferred work — are WTFTimers on
             // this heap and keep being scheduled until ~VM returns.
             (hooks.cancel_timers)(self, None);
@@ -2319,7 +2279,7 @@ impl VirtualMachine {
         // checkpoint and close, before finalizers could.
         self.close_sqlite_databases_for_exit();
         // The one place the invariant is enforced: nothing below runs until
-        // everything that left this thread (pool jobs, fetches, uv work, C++
+        // everything that left this thread (pool jobs, fetches, C++
         // work-queue tasks, child threads) has come back. Whatever arrives
         // meanwhile — and whatever was already queued — is released here, on
         // this thread with the heap alive, never run.
@@ -2356,6 +2316,8 @@ impl VirtualMachine {
         teardown_log!("teardown: script forbidden, resources cancelled, off-thread work back");
 
         // ---- C. JSC VM -------------------------------------------------------
+        // Windows can still wait in D.
+        #[cfg(not(windows))]
         if let Some(worker) = self.worker_ref() {
             worker.will_wait_for_nothing_more();
         }
@@ -2370,20 +2332,13 @@ impl VirtualMachine {
         }
         // Finalizers just closed the sockets only they owned; `us_socket_close`
         // queues onto `loop->data.closed_head`, normally freed on the next tick.
-        self.uws_loop().drain_closed_sockets();
-        // Nothing schedules a WTFTimer any more: the timer heap's loop handles
-        // can go (Windows uv_timer/uv_idle), before the loop close unlinks them.
-        if let Some(hooks) = hooks {
-            // SAFETY: fn contract; runtime state still installed.
-            unsafe { (hooks.close_timer_loop_handles_after_vm_destroyed)() };
-        }
+        // SAFETY: teardown holds no socket, and does not return to an event that called `process.exit()`.
+        unsafe { uws::us_internal_free_closed_sockets(self.uws_loop()) };
         teardown_log!("teardown: JSC VM destroyed");
 
         // ---- D. loops (worker; main exits the process instead) ----------------
         if matches!(kind, Teardown::Worker) {
-            // Whatever B/C unref'd through the concurrent counter, folded now:
-            // on Windows it shares `active_handles` with libuv and a residue
-            // would keep the loop close below spinning.
+            // Whatever B/C unref'd through the concurrent counter, folded now.
             self.event_loop().apply_concurrent_ref_delta();
             if let Some(rare) = self.rare_data.get() {
                 rare.detach_socket_groups_from_loop();
@@ -2391,12 +2346,7 @@ impl VirtualMachine {
             let uws_loop = self.uws_loop();
             uws_loop.internal_loop_data.jsc_vm.set(core::ptr::null());
             // SAFETY: what was on the loop has been closed, and the thread only frees from here on.
-            unsafe {
-                bun_uws::free_thread_loop();
-                teardown_log!("teardown: uSockets loop freed");
-                #[cfg(windows)]
-                bun_sys::windows::libuv::Loop::close_thread_loop();
-            }
+            unsafe { bun_uws::free_thread_loop() };
             teardown_log!("teardown: loops closed");
         }
         true
@@ -2422,8 +2372,8 @@ impl Drop for VirtualMachine {
 
 impl VirtualMachine {
     /// One stop-phase sweep: armed handles (servers, listeners, watchers,
-    /// duplex/named-pipe sockets, resolvers), a worker's uv stream/process
-    /// handles, every socket group, the VM-global dns client. Reports whether
+    /// duplex/named-pipe sockets, resolvers), a worker's pipes, consoles and
+    /// files on Windows, every socket group, the VM-global dns client. Reports whether
     /// it found anything.
     ///
     /// # Safety
@@ -2439,16 +2389,10 @@ impl VirtualMachine {
             Some(hooks) => unsafe { (hooks.stop_active_handles_for_vm_teardown)(self) },
             None => self.stop_context_handles(crate::StopReason::VmTeardown),
         });
-        // A worker's uv loop is closed in D, so every pipe / tty / child-process
-        // handle open on it closes now — through whoever drives it (reader,
-        // writer, IPC channel, named pipe, Process), or directly if nothing
-        // adopted it — so pending writes complete (ECANCELED) against a live VM
-        // and no request on them can hold up the loop drain in B. The exiting
-        // main thread keeps its loop (the OS reclaims the handles); sweeping
-        // them there only re-enters stream owners under still-running script.
+        // The exiting main thread leaves its pipes, consoles and files for the OS to close.
         #[cfg(windows)]
         if matches!(kind, Teardown::Worker) {
-            bun_sys::windows::libuv::open_handles::stop_all_for_vm_teardown();
+            self.uws_loop().port().stop_exit_handlers();
         }
         let _ = kind;
         if self.rare_data.get().is_some() {
@@ -2621,9 +2565,9 @@ pub struct RuntimeHooks {
     /// Frees what `init_runtime_state` returned and clears the high tier's thread-local.
     pub deinit_runtime_state: unsafe fn(state: RuntimeState),
     /// `loadPreloads()` — runs `--preload` scripts. Returns the first rejected
-    /// preload promise if any, else null. Errors propagate
+    /// preload promise if any. Errors propagate
     /// (resolver failures / `ModuleNotFound`).
-    pub load_preloads: fn(vm: &VirtualMachine) -> crate::CrateResult<*mut JSInternalPromise>,
+    pub load_preloads: fn(vm: &VirtualMachine) -> crate::CrateResult<Option<&JSInternalPromise>>,
     /// `ensureDebugger(block_until_connected)` — no-op when no debugger.
     pub ensure_debugger: fn(vm: &VirtualMachine, block_until_connected: bool),
     /// `eventLoop().autoTick()` — needs `Timer::All` for the timeout calc.
@@ -2744,7 +2688,7 @@ pub struct RuntimeHooks {
     /// `TestReporterAgent::next_test_id` through by value; no-op returns it
     /// unchanged.
     pub retroactively_report_discovered_tests:
-        fn(agent: &mut crate::debugger::TestReporterHandle, next_test_id: i32) -> i32,
+        fn(agent: &crate::debugger::TestReporterHandle, next_test_id: i32) -> i32,
     /// Cancel every `TimeoutObject` / `ImmediateObject` still in the calling
     /// thread's `timer::All` heap so their JS pins drop
     /// before the GC sweep. `timer::All` lives in `bun_runtime` (forward-dep);
@@ -2769,13 +2713,6 @@ pub struct RuntimeHooks {
     pub stop_active_handles_for_vm_teardown: unsafe fn(vm: &VirtualMachine) -> SweepResult,
     /// Teardown only (never on a live VM): unlink every remaining EventLoopTimer.
     pub disarm_all_timers_for_vm_teardown: unsafe fn(),
-    /// Teardown-only, after ~VM (JSC's RunLoop timers use the heap until then):
-    /// close the loop handles the timer heap embeds (Windows uv_timer/uv_idle)
-    /// so the loop close unlinks them before the runtime state is freed.
-    ///
-    /// # Safety
-    /// JS thread; `runtime_state` installed.
-    pub close_timer_loop_handles_after_vm_destroyed: unsafe fn(),
 }
 
 bun_io::link_impl_EventLoopCtx! {
@@ -2887,11 +2824,10 @@ unsafe extern "C" {
     ) -> *mut JSGlobalObject;
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
     // ABI-identical to a non-null `*mut`); remaining args are by-value scalars.
-    // The returned cell pointer is GC-owned (caller checks before deref).
     safe fn Bun__loadBuiltinEntryPoint(
         global: &JSGlobalObject,
         entry_point: BuiltinEntryPoint,
-    ) -> *mut JSInternalPromise;
+    ) -> Option<&JSInternalPromise>;
     safe fn NodeModuleModule__callOverriddenRunMain(
         global: &JSGlobalObject,
         argv1: JSValue,
@@ -2899,7 +2835,7 @@ unsafe extern "C" {
     safe fn JSC__JSInternalPromise__resolvedPromise(
         global: &JSGlobalObject,
         value: JSValue,
-    ) -> *mut JSInternalPromise;
+    ) -> Option<&JSInternalPromise>;
 }
 
 fn get_origin_timestamp() -> u64 {
@@ -2958,7 +2894,7 @@ impl VirtualMachine {
         let mut regular_event_loop = EventLoop::new(this);
         let _ = (regular_event_loop.tasks.get_mut()).ensure_unused_capacity(64);
         let vm = VirtualMachine {
-            global: Cell::new(core::ptr::null_mut()),
+            global: EnginePtr(Cell::new(core::ptr::null_mut())),
             transpiler: JsCell::new(transpiler),
             bun_watcher: JsCell::new(None),
             console,
@@ -2992,7 +2928,7 @@ impl VirtualMachine {
             sampling_profiler_directory: Cell::new(None),
             counters: Default::default(),
             hot_reload: Cell::new(HotReload::None),
-            jsc_vm: Cell::new(core::ptr::null_mut()),
+            jsc_vm: EnginePtr(Cell::new(core::ptr::null_mut())),
             hide_bun_stackframes: Cell::new(true),
             is_shutting_down: Cell::new(false),
             has_run_cleanup_hooks: Cell::new(false),
@@ -3115,15 +3051,15 @@ impl VirtualMachine {
             Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, opts.worker_ptr);
         // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
         bun_core::StackCheck::configure_thread();
-        vm.global.set(global);
-        // SAFETY: freshly created, and live for the VM's lifetime.
+        vm.global.0.set(global);
+        vm.regular_event_loop.copy_global_from(vm);
+        // SAFETY: freshly created; live until teardown or an isolation swap.
         let global_ref = unsafe { &*global };
         vm.root_context.bind(crate::ContextId::from_raw(
             Zig__GlobalObject__contextIdentifier(global_ref),
         ));
-        vm.regular_event_loop.global.set(NonNull::new(global));
-        let jsc_vm = global_ref.vm_ptr();
-        vm.jsc_vm.set(jsc_vm);
+        let jsc_vm = global_ref.vm().as_mut_ptr();
+        vm.jsc_vm.0.set(jsc_vm);
         VMHolder::set_cached_global_object(Some(global));
 
         // `uws.Loop.get().internal_loop_data.jsc_vm
@@ -3229,7 +3165,7 @@ impl VirtualMachine {
     pub(crate) fn reload_entry_point(
         &self,
         entry_path: Option<&[u8]>,
-    ) -> crate::CrateResult<*mut JSInternalPromise> {
+    ) -> crate::CrateResult<&JSInternalPromise> {
         let entry_path = entry_path.map(crate::compiled_program::entry_module_key);
         self.has_loaded.set(false);
         self.set_main(entry_path);
@@ -3320,8 +3256,7 @@ impl VirtualMachine {
         if !self.transpiler.get().options.disable_transpilation {
             if !self.preload.get().is_empty() {
                 if let Some(hooks) = hooks {
-                    let p = (hooks.load_preloads)(self)?;
-                    if !p.is_null() {
+                    if let Some(p) = (hooks.load_preloads)(self)? {
                         self.set_pending_internal_promise(Some(p));
                         return Ok(p);
                     }
@@ -3344,7 +3279,7 @@ impl VirtualMachine {
                         (_, Some(main)) => main,
                     };
                     let argv1 = bun_string_jsc::create_utf8_for_js(global_ref, run_main_path)?;
-                    let promise: *mut JSInternalPromise =
+                    let promise: &JSInternalPromise =
                         match jsc::from_js_host_call_generic(global_ref, || {
                             NodeModuleModule__callOverriddenRunMain(global_ref, argv1)
                         }) {
@@ -3359,6 +3294,7 @@ impl VirtualMachine {
                                 jsc::call_check_slow(global_ref, || {
                                     JSC__JSInternalPromise__resolvedPromise(global_ref, ret)
                                 })?
+                                .ok_or(crate::CrateError::JSError)?
                             }
                             Err(err) => {
                                 let rejected =
@@ -3373,7 +3309,7 @@ impl VirtualMachine {
                                 // Whoever loads the entry point reports its promise, so, like the
                                 // loader's, it is not for the rejection tracker as well.
                                 rejected.set_handled();
-                                core::ptr::from_mut(rejected).cast()
+                                rejected
                             }
                         };
                     self.set_pending_internal_promise(Some(promise));
@@ -3399,32 +3335,24 @@ impl VirtualMachine {
             if !self.transpiler.get().options.disable_transpilation {
                 self.has_loaded.set(true);
             }
-            let p: *mut JSInternalPromise = jsc::from_js_host_call_generic(global, || {
-                Bun__loadBuiltinEntryPoint(global, builtin)
-            })?;
-            if p.is_null() {
-                return Err(crate::CrateError::JSError);
-            }
-            p
+            jsc::from_js_host_call_generic(global, || Bun__loadBuiltinEntryPoint(global, builtin))?
+                .ok_or(crate::CrateError::JSError)?
         } else if self.main_entry_point.get() != MainEntryPoint::File
             && !self.transpiler.get().options.disable_transpilation
         {
             // The path is the key of the module: there is nothing to resolve.
             let main = (self.main()).expect("the entry point has a path");
             let main_str = bun_core::StringView::from_bytes(main);
-            jsc::JSModuleLoader::load_and_evaluate_module_ptr(global, &main_str)
-                .map(NonNull::as_ptr)
+            jsc::JSModuleLoader::load_and_evaluate_module(global, &main_str)
                 .ok_or(crate::CrateError::JSError)?
         } else if !self.transpiler.get().options.disable_transpilation {
             let name = bun_core::StringView::borrow_utf8(MAIN_FILE_NAME);
-            jsc::JSModuleLoader::load_and_evaluate_module_ptr(global, &name)
-                .map(NonNull::as_ptr)
+            jsc::JSModuleLoader::load_and_evaluate_module(global, &name)
                 .ok_or(crate::CrateError::JSError)?
         } else {
             let main = (self.main()).expect("a file entry point has a path");
             let main_str = bun_core::StringView::from_bytes(main);
-            jsc::JSModuleLoader::resolve_and_load_and_evaluate_module_ptr(global, &main_str)
-                .map(NonNull::as_ptr)
+            jsc::JSModuleLoader::resolve_and_load_and_evaluate_module(global, &main_str)
                 .ok_or(crate::CrateError::JSError)?
         };
 
@@ -3437,7 +3365,7 @@ impl VirtualMachine {
     pub fn load_entry_point(
         &self,
         entry_path: Option<&[u8]>,
-    ) -> crate::CrateResult<*mut JSInternalPromise> {
+    ) -> crate::CrateResult<&JSInternalPromise> {
         let promise = self.reload_entry_point(entry_path)?;
 
         // pending_internal_promise can change if hot module reloading is enabled
@@ -3446,25 +3374,22 @@ impl VirtualMachine {
                 let Some(p) = self.pending_internal_promise() else {
                     break;
                 };
-                // SAFETY: `p` is a live JSC heap cell tracked by the VM.
-                if crate::JSPromise::status_ptr(p) != crate::js_promise::Status::Pending {
+                if p.status() != crate::js_promise::Status::Pending {
                     break;
                 }
                 self.event_loop().tick();
                 let Some(p) = self.pending_internal_promise() else {
                     break;
                 };
-                // SAFETY: see above.
-                if crate::JSPromise::status_ptr(p) == crate::js_promise::Status::Pending {
+                if p.status() == crate::js_promise::Status::Pending {
                     self.auto_tick();
                 }
             }
         } else {
-            // SAFETY: `promise` is a live JSC heap cell.
-            if crate::JSPromise::status_ptr(promise) == crate::js_promise::Status::Rejected {
+            if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
             }
-            let _ = self.wait_for_promise(jsc::AnyPromise::Internal(promise));
+            let _ = self.wait_for_promise(jsc::AnyPromise(promise));
         }
 
         Ok(self.pending_internal_promise().unwrap_or(promise))
@@ -3897,21 +3822,6 @@ impl VirtualMachine {
             .unwrap_or(UnhandledRejections::Bun)
     }
 
-    /// Returns this VM's libuv event loop handle (must already be initialized).
-    pub fn uv_loop(&self) -> Async::LoopRef {
-        #[cfg(debug_assertions)]
-        {
-            return self
-                .event_loop_handle
-                .get()
-                .expect("libuv event_loop_handle is null");
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            self.event_loop_handle.get().unwrap()
-        }
-    }
-
     /// Whether TLS certificate verification is enforced, from the cached override or the env loader.
     pub fn get_tls_reject_unauthorized(&self) -> bool {
         if let Some(v) = self.default_tls_reject_unauthorized.get() {
@@ -3995,7 +3905,7 @@ impl VirtualMachine {
                     .filter(|&n| n >= 0)
                 {
                     Some(fd) => self.pending_ipc.set(Some(PendingIpc {
-                        fd: bun_sys::Fd::from_uv(fd),
+                        fd: bun_sys::Fd::from_crt(fd),
                         advanced,
                     })),
                     None => bun_core::warn!(
@@ -4179,14 +4089,16 @@ impl VirtualMachine {
 
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,
     /// long after it has settled and the module loader has let go of it.
-    pub fn pending_internal_promise(&self) -> Option<*mut JSInternalPromise> {
-        Some(self.pending_internal_promise.get().get()?.to_cell()?.cast())
+    pub fn pending_internal_promise(&self) -> Option<&JSInternalPromise> {
+        let cell = self.pending_internal_promise.get().get()?.to_cell()?;
+        // SAFETY: only the setter below fills the slot. It roots the cell, and once it holds another the stack does.
+        Some(unsafe { &*cell.cast() })
     }
 
-    pub fn set_pending_internal_promise(&self, promise: Option<*mut JSInternalPromise>) {
+    pub fn set_pending_internal_promise(&self, promise: Option<&JSInternalPromise>) {
         self.pending_internal_promise
             .with_mut(|slot| match promise {
-                Some(promise) => slot.set(self.global(), JSValue::from_cell(promise)),
+                Some(promise) => slot.set(self.global(), promise.to_js()),
                 None => slot.clear_without_deallocation(),
             })
     }
@@ -4194,8 +4106,7 @@ impl VirtualMachine {
     /// After a hot reload, surfaces the entry-point promise's rejection (if any) and re-arms the watcher.
     pub fn report_exception_in_hot_reloaded_module_if_needed(&self) {
         while let Some(promise) = self.pending_internal_promise() {
-            // SAFETY: `promise` is a live JSC heap cell tracked by the VM.
-            match crate::JSPromise::status_ptr(promise) {
+            match promise.status() {
                 crate::js_promise::Status::Pending => break,
                 crate::js_promise::Status::Rejected => {
                     if self.pending_internal_promise_reported_at.get()
@@ -4204,11 +4115,9 @@ impl VirtualMachine {
                         self.pending_internal_promise_reported_at
                             .set(self.hot_reload_counter.get());
                         let global_ref = self.global();
-                        // `opaque_mut`: the VM's slot keeps this JSC heap cell alive.
-                        let result = crate::JSPromise::opaque_mut(promise).result(global_ref.vm());
-                        let promise_js = JSValue::from_cell(promise);
-                        self.unhandled_rejection(global_ref, result, promise_js);
-                        crate::JSPromise::opaque_mut(promise).set_handled();
+                        let result = promise.result(global_ref.vm());
+                        self.unhandled_rejection(global_ref, result, promise.to_js());
+                        promise.set_handled();
                     }
                 }
                 crate::js_promise::Status::Fulfilled => {}
@@ -4289,8 +4198,7 @@ impl VirtualMachine {
         }
 
         if let Some(p) = self.pending_internal_promise() {
-            // SAFETY: `p` is a live JSC heap cell tracked by the VM.
-            match crate::JSPromise::status_ptr(p) {
+            match p.status() {
                 crate::js_promise::Status::Pending => {
                     self.hot_reload_deferred.set(true);
                     return;
@@ -4327,7 +4235,7 @@ impl VirtualMachine {
         // the JSC module loader registry.
         self.global().reload().expect("Failed to reload");
         // An unhandled error stops all timers. The next run starts them again, without those of the failed run.
-        // libuv fires timers on Windows, error or not.
+        // On Windows they fire, error or not.
         let timers_ran = self.timers_ran_after_error.take() || cfg!(windows);
         let cancel = if self.unhandled_error_counter.take() == 0 {
             CancelHotRunTimers::None
@@ -4374,7 +4282,7 @@ impl VirtualMachine {
         if let Ok(rejected) = rejected {
             // The run loop reports the entry promise's rejection, so keep it out of the unhandled rejection tracker.
             rejected.set_handled();
-            self.set_pending_internal_promise(Some(core::ptr::from_mut(rejected)));
+            self.set_pending_internal_promise(Some(rejected));
         }
     }
 
@@ -4505,14 +4413,10 @@ impl VirtualMachine {
         // swap the global.
         let vm = Self::init(log, init_opts)?;
         let new_global = BakeCreateProdGlobal();
-        vm.global.set(new_global);
+        vm.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));
-        vm.regular_event_loop.global.set(NonNull::new(new_global));
-        // `new_global` is freshly created and live for VM lifetime; safe
-        // ZST-handle deref. `vm_ptr()` returns the FFI `*mut VM` directly
-        // (no `&VM` reborrow).
-        vm.jsc_vm
-            .set(JSGlobalObject::opaque_ref(new_global).vm_ptr());
+        vm.regular_event_loop.copy_global_from(vm);
+        vm.jsc_vm.0.set(vm.global().vm().as_mut_ptr());
         uws::Loop::get()
             .internal_loop_data
             .jsc_vm
@@ -5285,7 +5189,7 @@ impl VirtualMachine {
     pub(crate) fn reload_entry_point_for_test_runner(
         &self,
         entry_path: &[u8],
-    ) -> crate::CrateResult<*mut JSInternalPromise> {
+    ) -> crate::CrateResult<&JSInternalPromise> {
         let entry_path = crate::compiled_program::entry_module_key(entry_path);
         self.has_loaded.set(
             crate::compiled_program::runs_in_place()
@@ -5304,8 +5208,7 @@ impl VirtualMachine {
 
         if !self.transpiler.get().options.disable_transpilation {
             if let Some(hooks) = runtime_hooks() {
-                let p = (hooks.load_preloads)(self)?;
-                if !p.is_null() {
+                if let Some(p) = (hooks.load_preloads)(self)? {
                     self.set_pending_internal_promise(Some(p));
                     return Ok(p);
                 }
@@ -5318,21 +5221,20 @@ impl VirtualMachine {
         let global = self.global();
         let main = (self.main()).expect("set to the test file above");
         let main_str = bun_core::StringView::from_bytes(main);
-        let promise = match jsc::JSModuleLoader::resolve_and_load_and_evaluate_module_ptr(
-            global, &main_str,
-        ) {
-            Some(promise) => promise.as_ptr(),
-            // Not resolving is this file's failure, like not loading.
-            None => {
-                let rejected = crate::JSPromise::rejected_promise_with_caught_exception(
-                    self.global(),
-                    jsc::JsError::Thrown,
-                )?;
-                // Like the loader's: whoever loads the file reports it, not the rejection tracker.
-                rejected.set_handled();
-                std::ptr::from_mut(rejected)
-            }
-        };
+        let promise =
+            match jsc::JSModuleLoader::resolve_and_load_and_evaluate_module(global, &main_str) {
+                Some(promise) => promise,
+                // Not resolving is this file's failure, like not loading.
+                None => {
+                    let rejected = crate::JSPromise::rejected_promise_with_caught_exception(
+                        self.global(),
+                        jsc::JsError::Thrown,
+                    )?;
+                    // Like the loader's: whoever loads the file reports it, not the rejection tracker.
+                    rejected.set_handled();
+                    rejected
+                }
+            };
         self.set_pending_internal_promise(Some(promise));
         Ok(promise)
     }
@@ -5344,10 +5246,10 @@ impl VirtualMachine {
     pub(crate) fn load_entry_point_for_web_worker(
         &self,
         entry_path: &[u8],
-    ) -> crate::CrateResult<*mut JSInternalPromise> {
+    ) -> crate::CrateResult<&JSInternalPromise> {
         let promise = self.reload_entry_point(Some(entry_path))?;
         self.event_loop()
-            .wait_for_worker_entry_evaluation(jsc::AnyPromise::Internal(promise));
+            .wait_for_worker_entry_evaluation(jsc::AnyPromise(promise));
         if let Some(worker) = self.worker_ref() {
             if worker.has_requested_terminate() {
                 return Err(crate::CrateError::WorkerTerminated);
@@ -5360,12 +5262,11 @@ impl VirtualMachine {
     pub fn wait_for_test_runner_load(
         &self,
         module: core::fmt::Arguments<'_>,
-    ) -> Option<*mut JSInternalPromise> {
+    ) -> Option<&JSInternalPromise> {
         // pending_internal_promise can change if hot module reloading is enabled
         let waited = self.event_loop().wait_at_top_level(|| {
-            self.pending_internal_promise().is_none_or(|promise| {
-                crate::JSPromise::status_ptr(promise) != crate::js_promise::Status::Pending
-            })
+            self.pending_internal_promise()
+                .is_none_or(|promise| promise.status() != crate::js_promise::Status::Pending)
         });
         let Err(nothing_left @ crate::event_loop::TopLevelWaitError::NothingLeft) = waited else {
             return None;
@@ -5380,7 +5281,6 @@ impl VirtualMachine {
         );
         // The caller reports it, so keep it away from the unhandled-rejection tracker.
         rejected.set_handled();
-        let rejected = std::ptr::from_mut(rejected);
         self.set_pending_internal_promise(Some(rejected));
         Some(rejected)
     }
@@ -5389,12 +5289,10 @@ impl VirtualMachine {
     pub fn load_entry_point_for_test_runner(
         &self,
         entry_path: &[u8],
-    ) -> crate::CrateResult<*mut JSInternalPromise> {
+    ) -> crate::CrateResult<&JSInternalPromise> {
         let promise = self.reload_entry_point_for_test_runner(entry_path)?;
 
-        if !self.is_watcher_enabled()
-            && crate::JSPromise::status_ptr(promise) == crate::js_promise::Status::Rejected
-        {
+        if !self.is_watcher_enabled() && promise.status() == crate::js_promise::Status::Rejected {
             return Ok(promise);
         }
         if let Some(rejected) =
@@ -5475,11 +5373,12 @@ impl VirtualMachine {
         data.iterator.set(data.head());
         while let Some(group) = NonNull::new(data.iterator.get()) {
             let group = group.as_ptr();
-            // SAFETY: `group` is a live `us_socket_group_t` linked in the loop.
+            // SAFETY: `group` is a live `us_socket_group_t` linked in the loop. The caller's
+            // `stop_context_handles` stops whoever listens in it.
             unsafe {
-                data.iterator.set((*group).next.get());
+                data.iterator.set((*group).next());
                 if !self.is_test_runner_socket_group(group) {
-                    (*group).close_all();
+                    uws::socket_group::us_socket_group_close_all(group);
                 }
             }
         }
@@ -5493,7 +5392,7 @@ impl VirtualMachine {
                 return true;
             }
             // SAFETY: `group` is a live `us_socket_group_t` linked in the loop.
-            maybe_group = unsafe { (*group.as_ptr()).next.get() };
+            maybe_group = unsafe { (*group.as_ptr()).next() };
         }
         false
     }
@@ -5610,13 +5509,11 @@ impl VirtualMachine {
         self.module_loader.macro_load_states.clear();
 
         let old_global = self.global.get();
-        // `old_global` valid for VM lifetime (safe ZST-handle deref).
-        let new_global: *mut JSGlobalObject =
-            JSGlobalObject::create_for_test_isolation(JSGlobalObject::opaque_ref(old_global));
-        self.global.set(new_global);
+        let new_global = JSGlobalObject::create_for_test_isolation(self.global());
+        self.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));
-        self.regular_event_loop.global.set(NonNull::new(new_global));
-        self.macro_event_loop.global.set(NonNull::new(new_global));
+        self.regular_event_loop.copy_global_from(self);
+        self.macro_event_loop.copy_global_from(self);
         if let Some(rare) = self.rare_data.get() {
             rare.cleanup_hooks.with_mut(|hooks| {
                 for hook in hooks {
@@ -5684,14 +5581,10 @@ impl VirtualMachine {
 
     /// Loads and evaluates a macro entry module, waiting for its promise.
     #[inline]
-    pub(crate) fn _load_macro_entry_point(
-        &self,
-        entry_path: &[u8],
-    ) -> Option<*mut JSInternalPromise> {
+    pub(crate) fn _load_macro_entry_point(&self, entry_path: &[u8]) -> Option<&JSInternalPromise> {
         let path_str = bun_core::StringView::from_bytes(entry_path);
-        let promise =
-            jsc::JSModuleLoader::load_and_evaluate_module_ptr(self.global(), &path_str)?.as_ptr();
-        let _ = self.wait_for_promise(jsc::AnyPromise::Internal(promise));
+        let promise = jsc::JSModuleLoader::load_and_evaluate_module(self.global(), &path_str)?;
+        let _ = self.wait_for_promise(jsc::AnyPromise(promise));
         Some(promise)
     }
 
@@ -6616,7 +6509,7 @@ impl VirtualMachine {
         let code_string: Option<bun_core::String>;
         let code: Option<&[u8]> = if is_error_instance {
             // SAFETY: `is_error_instance` ⇒ `get_object()` is `Some`.
-            let obj = unsafe { &mut *error_instance.get_object().unwrap_unchecked() };
+            let obj = unsafe { error_instance.get_object().unwrap_unchecked() };
             if let Some(code_value) = obj.get_code_property_vm_inquiry(global_ref) {
                 // Not `is_string()`: converting a String object runs its `toString` /
                 // `Symbol.toPrimitive`. The property loop below prints one.
@@ -7275,8 +7168,8 @@ fn wrap_unhandled_rejection_error_for_uncaught_exception(
     const MSG_1: &str = "This error originated either by throwing inside of an async function \
         without a catch block, or by rejecting a promise which was not handled with .catch(). \
         The promise rejected with the reason \"";
-    if reason_str.is_string_literal() {
-        let view = reason_str.as_string().view(global_object)?;
+    if let Some(reason_str) = reason_str.as_string() {
+        let view = reason_str.view(global_object)?;
         return Ok(global_object
             .err(
                 crate::ErrorCode::ERR_UNHANDLED_REJECTION,

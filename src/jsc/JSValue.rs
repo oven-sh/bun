@@ -8,13 +8,13 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 
 use crate::array_buffer::MarkedArrayBuffer_deallocator;
 use crate::{
-    AnyPromise, ArrayBuffer, BuiltinName, JSArrayIterator, JSGlobalObject, JSInternalPromise,
-    JSObject, JSPromise, JSString, JSStringView, JSType, JsClass, JsError, JsResult,
-    StringJsc as _, WrapperGuard, ZigException, bun_string_jsc, host_fn,
+    AnyPromise, ArrayBuffer, BuiltinName, JSArrayIterator, JSGlobalObject, JSObject, JSPromise,
+    JSString, JSStringView, JSType, JsClass, JsError, JsResult, StringJsc as _, WrapperGuard,
+    ZigException, bun_string_jsc, host_fn,
 };
 
 const DOUBLE_ENCODE_OFFSET: i64 = 1 << 49;
@@ -368,17 +368,15 @@ impl JSValue {
     /// `JSValue.isException(vm)` — true if this value is a
     /// `JSC::Exception` cell.
     #[inline]
-    pub fn is_exception(self, vm: *mut crate::VM) -> bool {
-        // `VM` is an `opaque_ffi!` ZST handle; `opaque_ref` is the centralised
-        // zero-byte deref proof, so no `unsafe` is needed at this call site.
-        JSC__JSValue__isException(self, crate::VM::opaque_ref(vm))
+    pub fn is_exception(self, vm: &crate::VM) -> bool {
+        JSC__JSValue__isException(self, vm)
     }
     /// `JSValue.asException(vm)` — cast to `*mut Exception`
     /// if `is_exception`, else null. The returned pointer borrows the GC cell;
     /// callers must keep `self` alive (the only callsite —
     /// `runErrorHandler` — holds it on the stack).
     #[inline]
-    pub fn as_exception(self, vm: *mut crate::VM) -> Option<*mut crate::Exception> {
+    pub fn as_exception(self, vm: &crate::VM) -> Option<*mut crate::Exception> {
         if self.is_exception(vm) {
             // SAFETY: `is_exception` proved the cell is a `JSC::Exception`;
             // the encoded value is the cell pointer.
@@ -430,6 +428,26 @@ impl JSValue {
             self.js_type()
         }
     }
+}
+
+macro_rules! cell_casts {
+    ($($v:vis fn $f:ident($t:ident) -> $T:ty;)*) => {
+        impl JSValue {$(
+            $v fn $f(&self) -> Option<&$T> {
+                // SAFETY: only a cell of class `$T` or a subclass has the type `$t`, and the value of a cell is its address.
+                (self.js_type() == JSType::$t).then(|| unsafe { &*(self.0 as *const $T) })
+            }
+        )*}
+    };
+}
+
+cell_casts! {
+    pub fn as_string(String) -> JSString;
+    pub fn as_promise(JSPromise) -> JSPromise;
+    pub(crate) fn as_big_int(HeapBigInt) -> crate::JSBigInt;
+    pub(crate) fn as_map(Map) -> crate::JSMap;
+    pub(crate) fn as_getter_setter(GetterSetter) -> crate::getter_setter::GetterSetter;
+    pub(crate) fn as_custom_getter_setter(CustomGetterSetter) -> crate::CustomGetterSetter;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -755,22 +773,24 @@ impl JSValue {
     #[track_caller]
     pub fn to_js_string<'a>(self, global: &'a JSGlobalObject) -> JsResult<&'a JSString> {
         crate::call_null_is_throw(global, || JSC__JSValue__toStringOrNull(self, global))
-            .map(|p| JSString::opaque_ref(p.as_ptr()))
     }
     /// [`to_js_string`] plus a borrowed view of its characters, in one FFI
     /// call. The returned guard keeps the characters' owner cell alive while in scope.
     #[track_caller]
     pub fn to_js_string_view<'a>(self, global: &'a JSGlobalObject) -> JsResult<JSStringView<'a>> {
         let mut view = bun_core::StringView::EMPTY;
-        let mut owner: *const JSString = core::ptr::null();
-        crate::call_null_is_throw(global, || {
-            JSC__JSValue__toJSStringView(self, global, &mut view, &mut owner)
-        })
-        .map(|p| JSStringView {
-            cell: JSString::opaque_ref(p.as_ptr()),
-            owner: JSString::opaque_ref(owner),
-            view,
-        })
+        let mut owner = MaybeUninit::uninit();
+        // SAFETY: C++ writes `owner` unless it throws. The guard holds both cells, which roots them while it is on the stack.
+        unsafe {
+            crate::call_null_is_throw(global, || {
+                JSC__JSValue__toJSStringView(self, global, &mut view, &mut owner)
+            })
+            .map(|cell| JSStringView {
+                cell,
+                owner: owner.assume_init(),
+                view,
+            })
+        }
     }
     pub fn to_bun_string(self, global: &JSGlobalObject) -> JsResult<bun_core::String> {
         bun_core::String::from_js(self, global)
@@ -795,10 +815,6 @@ impl JSValue {
     ) -> JsResult<E> {
         E::from_js_value(self, global, property_name)
     }
-    pub fn as_string(self) -> &'static JSString {
-        debug_assert!(self.is_string_literal());
-        JSString::opaque_ref(JSC__JSValue__asString(self))
-    }
     /// JS `typeof`, or `"array"` for arrays.
     pub fn type_name<'a>(self, global: &'a JSGlobalObject) -> bun_core::StringView<'a> {
         if self.js_type().is_array() {
@@ -810,10 +826,11 @@ impl JSValue {
     /// Never throws; the backing cell is GC-rooted by the VM's SmallStrings
     /// table.
     pub fn js_type_string<'a>(self, global: &'a JSGlobalObject) -> bun_core::StringView<'a> {
-        let cell = JSString::opaque_ref::<'a>(JSC__jsTypeStringForValue(global, self));
+        let cell = JSC__jsTypeStringForValue(global, self);
         crate::validation_scope!(scope, global);
-        let mut owner: *const JSString = cell;
-        let view = crate::js_string::JSC__JSString__view(cell, global, &mut owner);
+        let mut owner = cell;
+        // SAFETY: a small string is no rope, so it is the owner, and the VM roots it.
+        let view = unsafe { crate::js_string::JSC__JSString__view(cell, global, &mut owner) };
         scope.assert_no_exception();
         view
     }
@@ -869,32 +886,8 @@ impl JSValue {
     pub fn as_direct<T: JsClass>(&self) -> Option<WrapperGuard<'_, T>> {
         T::from_js_direct(self)
     }
-    /// `JSValue.asPromise()` — downcast to `JSPromise` (matches `JSInternalPromise` too).
-    /// Returns a raw pointer; conjuring a
-    /// `&'static mut` here would permit aliased `&mut` UB across two calls on
-    /// the same value (PORTING.md §Forbidden).
-    pub fn as_promise(self) -> Option<*mut JSPromise> {
-        if !self.is_cell() {
-            return None;
-        }
-        let p = JSC__JSValue__asPromise(self);
-        if p.is_null() { None } else { Some(p) }
-    }
-    pub fn as_any_promise(self) -> Option<AnyPromise> {
-        if !self.is_cell() {
-            return None;
-        }
-        // Check internal FIRST (JSInternalPromise extends JSPromise,
-        // so `asPromise` would also match it and misclassify).
-        let p = JSC__JSValue__asInternalPromise(self);
-        if !p.is_null() {
-            return Some(AnyPromise::Internal(p));
-        }
-        let p = JSC__JSValue__asPromise(self);
-        if !p.is_null() {
-            return Some(AnyPromise::Normal(p));
-        }
-        None
+    pub fn as_any_promise(&self) -> Option<AnyPromise<'_>> {
+        self.as_promise().map(AnyPromise)
     }
     /// `JSValue.attachAsyncStackFromPromise(global, promise)` — append the
     /// promise's await-chain frames to this error's stack.
@@ -902,7 +895,7 @@ impl JSValue {
     /// `this` is the error value (must be a `JSError` or `Exception` cell);
     /// no-op otherwise — see `AsyncStackTrace.cpp:Bun__attachAsyncStackFromPromise`.
     pub fn attach_async_stack_from_promise(self, global: &JSGlobalObject, promise: &JSPromise) {
-        Bun__attachAsyncStackFromPromise(global, self, promise)
+        Bun__attachAsyncStackFromPromise(global, self, Some(promise))
     }
     pub fn get_unix_timestamp(self) -> f64 {
         JSC__JSValue__getUnixTimestamp(self)
@@ -1281,12 +1274,12 @@ impl JSValue {
             )
         })
     }
-    pub fn get_object(self) -> Option<*mut JSObject> {
+    pub fn get_object(&self) -> Option<&JSObject> {
         if !self.is_object() {
             return None;
         }
-        // Cell-tagged JSValues *are* the cell pointer (NotCellMask bits are zero).
-        Some(self.0 as *mut JSObject)
+        // SAFETY: cell-tagged JSValues *are* the cell pointer (NotCellMask bits are zero).
+        Some(unsafe { &*(self.0 as *const JSObject) })
     }
     pub fn get_index(self, global: &JSGlobalObject, i: u32) -> JsResult<JSValue> {
         JSObject::get_index(self, global, i)
@@ -1980,15 +1973,18 @@ unsafe extern "C" {
         key: JSValue,
         value: JSValue,
     );
-    safe fn JSC__JSValue__toStringOrNull(this: JSValue, global: &JSGlobalObject) -> *mut JSString;
-    safe fn JSC__JSValue__toJSStringView<'a>(
+    safe fn JSC__JSValue__toStringOrNull(
+        this: JSValue,
+        global: &JSGlobalObject,
+    ) -> Option<&JSString>;
+    /// SAFETY: `owner` is kept alive for as long as the view is used.
+    fn JSC__JSValue__toJSStringView<'a>(
         this: JSValue,
         global: &'a JSGlobalObject,
         view: &mut bun_core::StringView<'a>,
-        owner: &mut *const JSString,
-    ) -> *mut JSString;
-    safe fn JSC__JSValue__asString(this: JSValue) -> *mut JSString;
-    safe fn JSC__jsTypeStringForValue(global: &JSGlobalObject, value: JSValue) -> *mut JSString;
+        owner: &mut MaybeUninit<&'a JSString>,
+    ) -> Option<&'a JSString>;
+    safe fn JSC__jsTypeStringForValue(global: &JSGlobalObject, value: JSValue) -> &JSString;
     safe fn JSC__JSValue__asArrayBuffer(
         this: JSValue,
         global: &JSGlobalObject,
@@ -1996,12 +1992,10 @@ unsafe extern "C" {
     ) -> bool;
     /// 0 = nothing to pin, 1 = pinned an ArrayBuffer (unpin later), 2 = held a bufferless view (nothing to unpin).
     safe fn JSC__JSValue__pinArrayBuffer(this: JSValue) -> u8;
-    safe fn JSC__JSValue__asPromise(this: JSValue) -> *mut JSPromise;
-    safe fn JSC__JSValue__asInternalPromise(this: JSValue) -> *mut JSInternalPromise;
     safe fn Bun__attachAsyncStackFromPromise(
         global: &JSGlobalObject,
         err: JSValue,
-        promise: &JSPromise,
+        promise: Option<&JSPromise>,
     );
     safe fn JSC__JSValue__isAnyError(this: JSValue) -> bool;
     // safe: `JSValue` is a by-value scalar; `&mut *const u8` / `&mut usize` are
@@ -2181,8 +2175,8 @@ impl JSValue {
         }
     }
     /// `JSValue.toObject` — ECMA `ToObject`; throws on null/undefined.
-    pub fn to_object(self, global: &JSGlobalObject) -> JsResult<*mut JSObject> {
-        Ok(crate::call_null_is_throw(global, || JSC__JSValue__toObject(self, global))?.as_ptr())
+    pub fn to_object(self, global: &JSGlobalObject) -> JsResult<&JSObject> {
+        crate::call_null_is_throw(global, || JSC__JSValue__toObject(self, global))
     }
     /// `JSValue.unwrapBoxedPrimitive` — unwraps Number,
     /// Boolean, String, and BigInt objects to their primitive forms.
@@ -2250,11 +2244,12 @@ impl JSValue {
         self,
         global: &JSGlobalObject,
         property_name: impl AsRef<[u8]>,
-    ) -> JsResult<Option<*mut JSObject>> {
+    ) -> JsResult<Option<&JSObject>> {
         let property_name = property_name.as_ref();
         match self.get_own_truthy(global, property_name)? {
             Some(v) => match v.get_object() {
-                Some(obj) => Ok(Some(obj)),
+                // SAFETY: a live cell, which the reference keeps alive from the stack.
+                Some(obj) => Ok(Some(unsafe { bun_ptr::detach_lifetime_ref(obj) })),
                 None => Err(global.throw_invalid_arguments(format_args!(
                     "{} must be an object",
                     bstr::BStr::new(property_name),
@@ -2585,7 +2580,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
     ) -> bool;
     safe fn Bun__JSValue__toNumber(this: JSValue, global: &JSGlobalObject) -> f64;
-    safe fn JSC__JSValue__toObject(this: JSValue, global: &JSGlobalObject) -> *mut JSObject;
+    safe fn JSC__JSValue__toObject(this: JSValue, global: &JSGlobalObject) -> Option<&JSObject>;
     safe fn JSC__JSValue__unwrapBoxedPrimitive(global: &JSGlobalObject, this: JSValue) -> JSValue;
     safe fn JSC__JSValue__getPrototype(this: JSValue, global: &JSGlobalObject) -> JSValue;
     safe fn JSC__JSValue__getName(

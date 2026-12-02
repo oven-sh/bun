@@ -1499,7 +1499,8 @@ describe.skipIf(isWindows)("--parallel: a write to the IPC channel fails", () =>
       cwd: String(dir),
       stderr: "pipe",
       stdout: "ignore",
-      // A run that never ends is the failure here.
+      // A run that never ends is the failure here. This ends it before the test times out: after that nothing would,
+      // and a worker of such a run uses a full core.
       timeout: 15_000,
       killSignal: "SIGKILL",
     });
@@ -1509,6 +1510,8 @@ describe.skipIf(isWindows)("--parallel: a write to the IPC channel fails", () =>
       exitCode,
     };
   }
+
+  const longerThanTheRunMayTake = 20_000;
 
   const unfinished = (errno: string) => ({
     results: [
@@ -1521,85 +1524,109 @@ describe.skipIf(isWindows)("--parallel: a write to the IPC channel fails", () =>
     exitCode: 1,
   });
 
-  test.concurrent("a test closes fd 3", async () => {
-    const results = await run({
-      "a.test.js": `import {test} from "bun:test"; import {closeSync} from "fs";
+  test.concurrent(
+    "a test closes fd 3",
+    async () => {
+      const results = await run({
+        "a.test.js": `import {test} from "bun:test"; import {closeSync} from "fs";
           test("a", () => { closeSync(3); });`,
-      "b.test.js": passing("b"),
-    });
-    expect(results).toEqual(unfinished("EBADF: Bad file descriptor"));
-  });
+        "b.test.js": passing("b"),
+      });
+      expect(results).toEqual(unfinished("EBADF: Bad file descriptor"));
+    },
+    longerThanTheRunMayTake,
+  );
 
-  test.concurrent("a test closes fd 3 while a frame is queued", async () => {
-    const results = await run({
-      // The result of the first test is more than the socket takes at once, and a closed descriptor gives no writable event.
-      "a.test.js": `import {test} from "bun:test"; import {closeSync} from "fs";
+  test.concurrent(
+    "a test closes fd 3 while a frame is queued",
+    async () => {
+      const results = await run({
+        // The result of the first test is more than the socket takes at once, and a closed descriptor gives no writable event.
+        "a.test.js": `import {test} from "bun:test"; import {closeSync} from "fs";
           test(Buffer.alloc(1024 * 1024, "-").toString(), () => {});
           test("a", () => { closeSync(3); });`,
-      "b.test.js": passing("b"),
-    });
-    expect(results).toEqual(unfinished("EBADF: Bad file descriptor"));
-  });
+        "b.test.js": passing("b"),
+      });
+      expect(results).toEqual(unfinished("EBADF: Bad file descriptor"));
+    },
+    longerThanTheRunMayTake,
+  );
 
   describe.skipIf(!socketFaultInjection.available())("with an errno", () => {
     const EPERM = 1;
 
-    test.concurrent("in a worker, for a frame that is queued", async () => {
-      const results = await run({
-        // Nothing is taken at first, so the write that fails is the one that a writable event starts.
-        "a.test.js": `${withFault}
+    test.concurrent(
+      "in a worker, for a frame that is queued",
+      async () => {
+        const results = await run({
+          // Nothing is taken at first, so the write that fails is the one that a writable event starts.
+          "a.test.js": `${withFault}
             test("a1", () => { fault.set({ syscall: "send", action: "zero", fd: 3, repeat: -1 }); });
             test("a2", () => { fault.set({ syscall: "send", action: "errno", errno: ${EPERM}, fd: 3, repeat: -1 }); });`,
-        "b.test.js": passing("b"),
-      });
-      expect(results).toEqual(unfinished("EPERM: Operation not permitted"));
-    });
+          "b.test.js": passing("b"),
+        });
+        expect(results).toEqual(unfinished("EPERM: Operation not permitted"));
+      },
+      longerThanTheRunMayTake,
+    );
 
-    test.concurrent("EPROTOTYPE, which macOS can return for a send to a live peer, is no failure", async () => {
-      const results = await run({
-        "a.test.js": `${withFault}
+    test.concurrent(
+      "EPROTOTYPE, which macOS can return for a send to a live peer, is no failure",
+      async () => {
+        const results = await run({
+          "a.test.js": `${withFault}
             test("a1", () => { fault.set({ syscall: "send", action: "errno", errno: "EPROTOTYPE", fd: 3, repeat: 1 }); });
             test("a2", () => {});`,
-        "b.test.js": passing("b"),
-      });
-      expect(results).toEqual({ results: ["(pass) a1", "(pass) a2", "(pass) b", " 3 pass", " 0 fail"], exitCode: 0 });
-    });
+          "b.test.js": passing("b"),
+        });
+        expect(results).toEqual({ results: ["(pass) a1", "(pass) a2", "(pass) b", " 3 pass", " 0 fail"], exitCode: 0 });
+      },
+      longerThanTheRunMayTake,
+    );
 
-    test.concurrent("in the coordinator, for a file", async () => {
-      const results = await run(
-        { "a.test.js": passing("a"), "b.test.js": passing("b") },
-        { BUN_TEST_COORDINATOR_SEND_FAULT: String(EPERM) },
-      );
-      expect(results).toEqual({
-        results: [
-          "✗ a.test.js (worker killed: could not write to its IPC channel: EPERM)",
-          // No new worker: the coordinator could not hand it a file either.
-          "✗ b.test.js (no live workers)",
-          " 0 pass",
-          " 2 fail",
-        ],
-        exitCode: 1,
-      });
-    });
+    test.concurrent(
+      "in the coordinator, for a file",
+      async () => {
+        const results = await run(
+          { "a.test.js": passing("a"), "b.test.js": passing("b") },
+          { BUN_TEST_COORDINATOR_SEND_FAULT: String(EPERM) },
+        );
+        expect(results).toEqual({
+          results: [
+            "✗ a.test.js (worker killed: could not write to its IPC channel: EPERM)",
+            // No new worker: the coordinator could not hand it a file either.
+            "✗ b.test.js (no live workers)",
+            " 0 pass",
+            " 2 fail",
+          ],
+          exitCode: 1,
+        });
+      },
+      longerThanTheRunMayTake,
+    );
 
-    test.concurrent("in the coordinator, for the command to shut down", async () => {
-      const results = await run(
-        { "a.test.js": passing("a"), "b.test.js": passing("b") },
-        // The two files are sent. The command that follows them is not.
-        { BUN_TEST_COORDINATOR_SEND_FAULT: `${EPERM}:2` },
-      );
-      expect(results).toEqual({
-        results: [
-          "(pass) a",
-          "(pass) b",
-          "error: test worker 1 killed outside a test file: could not write to its IPC channel: EPERM",
-          " 2 pass",
-          " 0 fail",
-          " 1 error",
-        ],
-        exitCode: 1,
-      });
-    });
+    test.concurrent(
+      "in the coordinator, for the command to shut down",
+      async () => {
+        const results = await run(
+          { "a.test.js": passing("a"), "b.test.js": passing("b") },
+          // The two files are sent. The command that follows them is not.
+          { BUN_TEST_COORDINATOR_SEND_FAULT: `${EPERM}:2` },
+        );
+        expect(results).toEqual({
+          results: [
+            "(pass) a",
+            "(pass) b",
+            "error: test worker 1 killed outside a test file: could not write to its IPC channel: EPERM",
+            " 2 pass",
+            " 0 fail",
+            " 1 error",
+          ],
+          exitCode: 1,
+        });
+      },
+      longerThanTheRunMayTake,
+    );
   });
 });
 

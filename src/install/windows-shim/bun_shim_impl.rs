@@ -62,7 +62,7 @@ use crate::bun_core;
 use crate::compat as w;
 #[cfg(not(feature = "shim_standalone"))]
 use bun_sys::windows as w;
-use w::{BOOL, DWORD, HANDLE, IO_STATUS_BLOCK, LARGE_INTEGER, NTSTATUS, PVOID, ULONG};
+use w::{BOOL, DWORD, HANDLE, IO_STATUS_BLOCK, NTSTATUS};
 
 mod command_line;
 use command_line::{CommandLine, InvalidShim, Metadata};
@@ -76,74 +76,26 @@ const IS_STANDALONE: bool = cfg!(feature = "shim_standalone");
 #[cfg(not(feature = "shim_standalone"))]
 bun_output::declare_scope!(bun_shim_impl, hidden);
 
-/// A copy of all ntdll declarations this program uses
+/// All ntdll functions this program uses
 mod nt {
     use super::*;
-
-    pub(super) type Status = NTSTATUS;
 
     /// https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile
     #[cfg(feature = "shim_standalone")]
     pub(super) use w::ntdll::NtCreateFile;
+    pub(super) use w::ntdll::{NtReadFile, NtWriteFile, RtlExitUserProcess};
 
-    // SAFETY: ntdll syscalls; signatures match WDK headers. Declared locally as
-    // `safe fn` (vs. re-exporting the `unsafe fn` from `w::ntdll`) because
-    // neither has memory-safety preconditions: all arguments are by-value,
+    // SAFETY: ntdll syscalls; signatures match WDK headers. `safe fn` because
     // `HANDLE` is an opaque kernel token validated kernel-side (bad handle →
-    // `STATUS_INVALID_HANDLE`, not UB), and `RtlExitUserProcess` diverges
-    // (matches `ExitProcess`, already `safe fn` in `bun_windows_sys`). This
-    // freestanding `no_std` shim owns every handle it closes; no
-    // `OwnedHandle`-style I/O-safety invariant exists to violate.
+    // `STATUS_INVALID_HANDLE`, not UB), and this file owns every handle it closes.
     #[link(name = "ntdll")]
     unsafe extern "system" {
-        /// undocumented
-        pub(super) safe fn RtlExitUserProcess(ExitStatus: u32) -> !;
-
         /// https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntclose
-        pub(super) safe fn NtClose(Handle: HANDLE) -> Status;
-    }
-
-    // Declared locally (not in `bun_sys::windows::ntdll`) so the standalone PE
-    // build, whose `w` alias is `crate::compat`, needs no extra re-export.
-    // SAFETY: ntdll syscalls; signatures match WDK headers. Kept `unsafe fn`
-    // (not `safe fn`) because both write through caller-supplied out-pointers
-    // (`IoStatusBlock`, `Buffer`) — validity is a genuine caller precondition.
-    unsafe extern "system" {
-        /// https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntreadfile
-        #[link_name = "NtReadFile"]
-        pub(super) fn NtReadFile(
-            FileHandle: HANDLE, // [in]
-            // `Option<*mut c_void>` is not pointer-sized (raw pointers can
-            // already be null → no niche → 16-byte tagged enum, passed
-            // by-reference under Win64 ABI). Use a plain HANDLE and pass
-            // null_mut() for "no event".
-            Event: HANDLE,                       // [in, optional]
-            ApcRoutine: *mut c_void,             // [in, optional]
-            ApcContext: PVOID,                   // [in, optional]
-            IoStatusBlock: *mut IO_STATUS_BLOCK, // [out]
-            Buffer: PVOID,                       // [out]
-            Length: ULONG,                       // [in]
-            ByteOffset: *const LARGE_INTEGER,    // [in, optional]
-            Key: *const ULONG,                   // [in, optional]
-        ) -> Status;
-
-        /// https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntwritefile
-        #[link_name = "NtWriteFile"]
-        pub(super) fn NtWriteFile(
-            FileHandle: HANDLE,                  // [in]
-            Event: HANDLE, // [in, optional] (see NtReadFile note re: Option<HANDLE>)
-            ApcRoutine: *mut c_void, // [in, optional]
-            ApcContext: PVOID, // [in, optional]
-            IoStatusBlock: *mut IO_STATUS_BLOCK, // [out]
-            Buffer: *const u8, // [in]
-            Length: ULONG, // [in]
-            ByteOffset: *const LARGE_INTEGER, // [in, optional]
-            Key: *const ULONG, // [in, optional]
-        ) -> Status;
+        pub(super) safe fn NtClose(Handle: HANDLE) -> NTSTATUS;
     }
 }
 
-/// A copy of all kernel32 declarations this program uses
+/// All kernel32 functions this program uses
 mod k32 {
     use super::*;
 
@@ -152,29 +104,9 @@ mod k32 {
     pub(super) use w::kernel32::GetLastError;
     /// https://learn.microsoft.com/en-us/windows/console/setconsolectrlhandler
     pub(super) use w::kernel32::SetConsoleCtrlHandler;
-
-    // SAFETY: kernel32 externs; signatures match SDK. Declared locally as
-    // `safe fn` (vs. re-exporting `unsafe fn` from `w::kernel32`) because
-    // none has a memory-safety precondition the type system can't encode:
-    // `HANDLE` is opaque and validated kernel-side (bad handle → `WAIT_FAILED`
-    // / `FALSE` + `GetLastError`, not UB); by-value scalars are trivially
-    // sound; the two `LPDWORD` out-params are taken as `&mut DWORD` (ABI-
-    // identical to `*mut DWORD`, but Rust guarantees non-null/aligned/valid-
-    // for-write so the kernel write cannot fault).
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        /// https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject
-        pub(super) safe fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
-
-        /// https://learn.microsoft.com/en-us/windows/console/setconsolemode
-        pub(super) safe fn SetConsoleMode(hConsoleHandle: HANDLE, dwMode: DWORD) -> BOOL;
-
-        /// https://learn.microsoft.com/en-us/windows/console/getconsolemode
-        pub(super) safe fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: &mut DWORD) -> BOOL;
-
-        /// https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess
-        pub(super) safe fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: &mut DWORD) -> BOOL;
-    }
+    pub(super) use w::kernel32::{
+        GetConsoleMode, GetExitCodeProcess, SetConsoleMode, WaitForSingleObject,
+    };
 }
 
 macro_rules! debug {
@@ -319,7 +251,7 @@ pub(crate) fn write_to_handle(handle: HANDLE, data: &[u8]) -> usize {
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &mut io,
-            data.as_ptr(),
+            data.as_ptr().cast(),
             u32::try_from(data.len()).expect("int cast"),
             core::ptr::null(),
             core::ptr::null(),
@@ -659,11 +591,7 @@ fn launcher(#[cfg(not(feature = "shim_standalone"))] bun_ctx: FromBunRunContext<
         // Prepare stdio for the child process, as after this we are going to *immediatly* exit
         // it is likely that the c-runtime's atexit will not be called as we end the process ourselves.
         bun_core::output::source::stdio::restore();
-        // `safe fn`: the C++ side only flips `HANDLE_FLAG_INHERIT` on the three standard handles.
-        unsafe extern "C" {
-            safe fn windows_enable_stdio_inheritance();
-        }
-        windows_enable_stdio_inheritance();
+        w::windows_enable_stdio_inheritance();
     }
 
     #[cfg(feature = "shim_standalone")]

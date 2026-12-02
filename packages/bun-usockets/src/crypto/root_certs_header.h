@@ -19,10 +19,15 @@ template <auto free_fn> struct us_deleter {
 };
 template <typename T, auto free_fn> using us_unique_ptr = std::unique_ptr<T, us_deleter<free_fn>>;
 
+CPPDECL void Bun__noteRefusedAllocation();
+
 // Leaves `buffer` as it was when there is no memory.
 template <typename T> bool us_grow(us_unique_ptr<T, us_free> &buffer, size_t size) {
   auto *grown = (decltype(buffer.get()))us_realloc(buffer.get(), size);
-  if (!grown) return false;
+  if (!grown) {
+    Bun__noteRefusedAllocation();
+    return false;
+  }
   buffer.release();
   buffer.reset(grown);
   return true;

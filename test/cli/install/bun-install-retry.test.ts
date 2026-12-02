@@ -1432,6 +1432,27 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
   describe.skipIf(!isASAN)("fails the install", () => {
     const withoutManifest = fails("recv", "error: OutOfMemory downloading package manifest bar");
 
+    // Elsewhere, BoringSSL keeps to `malloc` under ASAN.
+    it.skipIf(!isLinux)("the certificate of its server", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls,
+        fetch: async () => new Response(await shortTarball()),
+      });
+      // It fits, but not with the third that BoringSSL adds to a buffer that grows.
+      const skipped = Buffer.alloc(65 * 1024 * 15 * CAP, Buffer.alloc(64, "A") + "\n");
+      using app = project(
+        { "ca.pem": `-----BEGIN PUBLIC KEY-----\n${skipped}-----END PUBLIC KEY-----\n${tls.cert}` },
+        `https://127.0.0.1:${server.port}/bar.tgz`,
+      );
+      const more = { NODE_EXTRA_CA_CERTS: app.path("ca.pem") };
+      const result = await app.withoutMemory(["install"], { ...capped, ...more });
+      expect(result).toEqual(fails("mmap", ...result.said.slice(0, -1)));
+      expect(await app.run(["install"], more)).toEqual({ said: [], exitCode: 0 });
+      expect(existsSync(app.path("node_modules", "bar", "package.json"))).toBeTrue();
+    });
+
     it.each(Object.keys(encoders) as (keyof typeof encoders)[])("manifest, %s", async encoding => {
       using app = project();
       Object.assign(app.served, { long: "manifest", encoding });

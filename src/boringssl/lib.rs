@@ -74,6 +74,21 @@ pub fn ssl_ctx_setup(ctx: &boring::OwnedSslCtx) {
     });
 }
 
+/// What comes of it is a connection that ends, or a certificate that is not trusted.
+#[cold]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__noteRefusedAllocation() {
+    bun_sys::note_out_of_memory(bun_sys::Tag::mmap);
+}
+
+#[inline]
+fn noted_if_refused(block: *mut c_void) -> *mut c_void {
+    if block.is_null() {
+        Bun__noteRefusedAllocation();
+    }
+    block
+}
+
 // void*, OPENSSL_memory_alloc, (size_t size)
 // void, OPENSSL_memory_free, (void *ptr)
 // size_t, OPENSSL_memory_get_size, (void *ptr)
@@ -112,7 +127,7 @@ pub(crate) extern "C" fn OPENSSL_memory_alloc(size: usize) -> *mut c_void {
     // below and `OPENSSL_realloc` touch `usable_size` bytes (`CBB_init(_, 0)`
     // then a grow is the first TLS handshake's ECDSA verify).
     let size = if cfg!(bun_asan) && size == 0 { 1 } else { size };
-    bun_alloc::default_alloc::malloc(size)
+    noted_if_refused(bun_alloc::default_alloc::malloc(size))
 }
 
 // BoringSSL always expects memory to be zero'd
@@ -139,7 +154,7 @@ pub(crate) extern "C" fn OPENSSL_memory_get_size(ptr: *const c_void) -> usize {
 // Backs the sites BoringSSL keeps off OPENSSL_malloc; see OPENSSL_system_malloc in crypto/internal.h.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn OPENSSL_system_malloc(size: usize) -> *mut c_void {
-    bun_alloc::default_alloc::malloc(size)
+    noted_if_refused(bun_alloc::default_alloc::malloc(size))
 }
 
 /// # Safety
@@ -151,7 +166,7 @@ pub(crate) unsafe extern "C" fn OPENSSL_system_realloc(
 ) -> *mut c_void {
     // SAFETY: BoringSSL only passes blocks it obtained from the two functions
     // above, which allocate from the default allocator.
-    unsafe { bun_alloc::default_alloc::realloc(ptr, size) }
+    noted_if_refused(unsafe { bun_alloc::default_alloc::realloc(ptr, size) })
 }
 
 /// # Safety

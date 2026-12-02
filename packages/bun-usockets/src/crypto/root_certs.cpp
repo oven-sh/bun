@@ -38,7 +38,7 @@ static void us_x509_crl_stack_free(STACK_OF(X509_CRL) *crls) { sk_X509_CRL_pop_f
 static void us_cert_file_into_bio(void *ctx, const uint8_t *data, size_t len) {
   us_cert_file_bio *file = static_cast<us_cert_file_bio *>(ctx);
   file->data.reset(static_cast<uint8_t *>(malloc(len ? len : 1)));
-  if (file->data == nullptr) return;
+  if (file->data == nullptr) return Bun__noteRefusedAllocation();
   memcpy(file->data.get(), data, len);
   file->bio.reset(BIO_new_mem_buf(file->data.get(), len));
 }

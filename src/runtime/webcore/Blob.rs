@@ -3639,7 +3639,7 @@ pub(crate) fn write_file_internal(
 ) -> JsResult<JSValue> {
     // S3 is no file system.
     let is_s3 = match destination {
-        PathOrBlob::Path(path_or_fd) => is_s3_url(path_or_fd),
+        PathOrBlob::Path(path_or_fd) => is_s3_path(path_or_fd),
         PathOrBlob::Blob(blob) => blob.is_s3(),
     };
     if is_s3 {
@@ -3711,7 +3711,7 @@ fn write_to_destination(
     // This is a heuristic, but it's a good one.
     {
         let mut needs_async = false;
-        let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(_))
+        let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(ref p) if !is_s3_path(p))
             || (matches!(*path_or_blob, PathOrBlob::Blob(ref b)
                 if b.offset.get() == 0 && !b.is_s3()
                     && !(b.store.get().is_some()
@@ -4533,8 +4533,8 @@ fn is_held_at_source_path(path: &PathOrFileDescriptor<'static>) -> bool {
             .is_some_and(|graph| graph.find_data(path.slice()).is_some())
 }
 
-fn is_s3_url(path_or_fd: &PathOrFileDescriptor<'_>) -> bool {
-    matches!(path_or_fd, PathOrFileDescriptor::Path(path) if path.slice().starts_with(b"s3://"))
+fn is_s3_path(path: &PathOrFileDescriptor<'_>) -> bool {
+    matches!(path, PathOrFileDescriptor::Path(path) if path.slice().starts_with(b"s3://"))
 }
 
 /// `find_or_create_file_from_path` with `check_s3`.
@@ -4543,7 +4543,7 @@ fn try_find_or_create_file_from_path(
     path_or_fd: &mut PathOrFileDescriptor<'static>,
     global_this: &JSGlobalObject,
 ) -> JsResult<Blob> {
-    if !is_s3_url(path_or_fd) {
+    if !is_s3_path(path_or_fd) {
         return Ok(Blob::find_or_create_file_from_path(
             path_or_fd,
             global_this,

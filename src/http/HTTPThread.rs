@@ -122,7 +122,7 @@ pub struct HttpThread {
     pub(crate) dead_ssl_contexts: Vec<NonNull<NewHttpContext<true>>>,
 
     pub(crate) timer: Instant,
-    pub(crate) lazy_libdeflater: Option<LibdeflateState>,
+    pub(crate) lazy_compressor: Option<CompressorState>,
 
     /// What each `InFlightRequest` owns, by the `async_http_id` that other threads' messages name.
     pub(crate) in_flight: ArrayHashMap<u64, NonNull<AsyncHttp<'static>>>,
@@ -160,7 +160,7 @@ impl HttpThread {
             has_pending_queued_abort: false,
             dead_ssl_contexts: Vec::new(),
             timer: Instant::now(),
-            lazy_libdeflater: None,
+            lazy_compressor: None,
             in_flight: ArrayHashMap::new(),
             held: ArrayHashMap::new(),
         }
@@ -202,11 +202,11 @@ struct CertCheckResumeMessage {
     async_http_id: u64,
 }
 
-pub(crate) const LIBDEFLATE_SHARED_BUFFER_LEN: usize = 512 * 1024;
+pub(crate) const SHARED_BUFFER_LEN: usize = 512 * 1024;
 
-pub struct LibdeflateState {
-    pub(crate) compressor: bun_deflate::Compressor,
-    /// `LIBDEFLATE_SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
+pub struct CompressorState {
+    pub(crate) compressor: bun_zlib::one_shot::Compressor,
+    /// `SHARED_BUFFER_LEN` bytes of capacity, never reallocated. Not zeroed, so that the pages that nothing is written to stay untouched.
     pub(crate) shared_buffer: Vec<u8>,
 }
 
@@ -275,12 +275,11 @@ impl HttpThread {
         u64::try_from(self.timer.elapsed().as_nanos()).expect("int cast")
     }
 
-    pub(crate) fn deflater(&mut self) -> &mut LibdeflateState {
-        self.lazy_libdeflater
-            .get_or_insert_with(|| LibdeflateState {
-                compressor: Default::default(),
-                shared_buffer: Vec::with_capacity(LIBDEFLATE_SHARED_BUFFER_LEN),
-            })
+    pub(crate) fn deflater(&mut self) -> &mut CompressorState {
+        self.lazy_compressor.get_or_insert_with(|| CompressorState {
+            compressor: Default::default(),
+            shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
+        })
     }
 
     /// One-shot lazy init of the default HTTPS context. See

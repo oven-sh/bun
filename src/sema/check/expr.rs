@@ -1423,18 +1423,17 @@ impl<'p, 's> Checker<'p, 's> {
                     self.early_grammar_error_at(right, 1111, &[Arg::Bytes(&name_text)]);
                 }
             }
-            // `isJSLiteralType`. A property missing from a JavaScript object literal's type is
-            // `any`.
+            // `isJSLiteralType`
             let is_unchecked_js = self.is_unchecked_js_suggestion(file, e, left);
-            if !target.written
-                && let Some(held) = self.type_of_name_that_some_literals_have(left, name)
-            {
-                return (held, may_short_circuit);
-            }
             if (!is_unchecked_js || self.p.files.is_compile_build())
-                && self.is_js_literal_type(left)
+                && let Some(found) = self.type_under_missing_name(
+                    Some((file, Some(obj))),
+                    left,
+                    Some(name),
+                    !target.written,
+                )
             {
-                return (TypeId::ANY, may_short_circuit);
+                return (found, may_short_circuit);
             }
             // `leftType.symbol == c.globalThisSymbol`
             if self.is_global_this_type(left) {
@@ -3996,7 +3995,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// In a compile build object literals of an untyped file may be widened each by itself (`are_widened_each_by_itself`), and
     /// then none has the names of the others. A name that only some of them have reads as `getWidenedType` would have it: what
     /// those hold, or `undefined`.
-    pub(super) fn type_of_name_that_some_literals_have(
+    fn type_of_name_that_some_literals_have(
         &mut self,
         literals: TypeId,
         name: Atom,
@@ -4026,8 +4025,73 @@ impl<'p, 's> Checker<'p, 's> {
         (self.parts(literals).iter()).find_map(|&member| self.prop_ref(member, name))
     }
 
-    /// `isJSLiteralType`
-    pub(super) fn is_js_literal_type(&mut self, ty: TypeId) -> bool {
+    /// What `ty` holds under the name `name`, which it doesn't have, if `ty` is of object literals of an untyped file
+    /// (`isJSLiteralType`): anything, or what some literals of a union hold under a name that is read
+    /// (`type_of_name_that_some_literals_have`). `None` for any other type.
+    ///
+    /// `ObjectFlagsJSLiteral` means nothing to tsc under noImplicitAny, which is one option of its whole program. A compile
+    /// build has the option file by file and an untyped file never reports implicit any, so its literals keep the flag.
+    /// `reader` is the file that reads, and the object of its access if it has one. A file that reports implicit any
+    /// gets `None` too, which is tsc's error. But tsc gives each literal of a union the names of the others, as
+    /// `undefined`, and a build may not (`are_widened_each_by_itself`). So a name that a literal of the union has is no
+    /// error there. Narrowing leaves one literal of a union: then the type that the object has where nothing narrows it
+    /// says what the others have.
+    pub(super) fn type_under_missing_name(
+        &mut self,
+        reader: Option<(FileId, Option<ExprId>)>,
+        ty: TypeId,
+        name: Option<Atom>,
+        is_read: bool,
+    ) -> Option<TypeId> {
+        if !self.is_js_literal_type(ty) {
+            return None;
+        }
+        let read = name.filter(|_| is_read);
+        let of_some = read.and_then(|name| self.type_of_name_that_some_literals_have(ty, name));
+        let held = reader.filter(|&(file, _)| self.reports_implicit_any(file));
+        let Some((file, object)) = held else {
+            return Some(of_some.unwrap_or(TypeId::ANY));
+        };
+        let name = name?;
+        if of_some.is_some() {
+            return of_some;
+        }
+        if self.property_that_some_literals_have(ty, name).is_some()
+            || self.is_stored_beside_module_exports(ty, name)
+        {
+            return Some(TypeId::ANY);
+        }
+        let unnarrowed = self.type_before_narrowing(file, object?)?;
+        let others_have = (self.parts(unnarrowed).iter())
+            .any(|&other| self.is_js_literal_type(other) && self.prop_ref(other, name).is_some());
+        others_have.then_some(if is_read {
+            TypeId::UNDEFINED
+        } else {
+            TypeId::ANY
+        })
+    }
+
+    /// The type of the reference `e` where no control flow narrows it or what it is a property of: the type of a name, or
+    /// of the property in `obj.name`. `None` for any other expression.
+    fn type_before_narrowing(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        match self.hir(file).exprs.get(e.idx())?.kind {
+            ExprKind::Ident(name) => {
+                let symbol = self.symbol_of_identifier(file, e, name)?;
+                Some(self.type_of_symbol(symbol))
+            }
+            ExprKind::Dot { obj, name, .. } => {
+                let object = match self.type_before_narrowing(file, obj) {
+                    Some(object) => object,
+                    None => self.type_of_expr(file, obj),
+                };
+                self.type_of_property(object, name)
+            }
+            _ => None,
+        }
+    }
+
+    /// `isJSLiteralType`. It does not ask who reads: see `type_under_missing_name`.
+    fn is_js_literal_type(&mut self, ty: TypeId) -> bool {
         // The flag has no effect under noImplicitAny.
         if self.p.files.options.no_implicit_any && !self.p.files.is_compile_build() {
             return false;

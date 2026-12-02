@@ -69,6 +69,33 @@ test("a type error in a preload is a warning", async () => {
   expect(exitCode).toBe(0);
 });
 
+// An object literal of a JavaScript file has the names that are written in it. A name that the file stores beside its
+// module.exports is there when the program runs, and what a JavaScript file reads is not checked. tsc gives each literal
+// of a union the names of the others, so a name of the other literal is no mistake where one literal is left.
+test("a name that the literal of a JavaScript file lacks is a warning where TypeScript uses it", async () => {
+  const { compilerOptions } = JSON.parse(files["tsconfig.json"]);
+  using dir = tempDir("run-aot-fails-file-with-type-error", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, allowJs: true } }),
+    "settings.cjs": `module.exports = { port: 1 };\nmodule.exports.ports = [1];\n`,
+    "reader.js": `import settings from "./settings.cjs";\nexport const absent = settings.absent;\n`,
+    "choices.js": `export const choice = Date.now() > 0 ? { low: 1 } : { high: 2 };\n`,
+    "a-reads.test.ts": `import settings from "./settings.cjs";
+import { absent } from "./reader.js";
+import { choice } from "./choices.js";
+test("reads the literal", () => {
+  expect([settings.port, settings.ports.length, absent]).toEqual([1, 1, undefined]);
+  expect(settings.absent).toBeUndefined();
+  expect("low" in choice ? choice.high : choice.low).toBeUndefined();
+});
+`,
+  });
+  const { said, exitCode } = await run(String(dir));
+  expect(errors(said)).toEqual([]);
+  expect(reported("warn", said)).toEqual(["a-reads.test.ts:6:19 TS2339"]);
+  expect(passed(said)).toEqual(["reads the literal"]);
+  expect(exitCode).toBe(0);
+});
+
 // A test file whose import names nothing fails when it is loaded, with the message of `bun test`, and the others run.
 test("an import that does not resolve fails the test files that reach it, and the others run", async () => {
   using dir = tempDir("run-aot-fails-file-with-type-error", files);

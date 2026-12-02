@@ -6,6 +6,7 @@ use super::shortcuts::task_fact;
 use super::*;
 use crate::bind::Decl;
 use crate::bind::Parent;
+use crate::bind::PatParent;
 use crate::resolve::{is_cased_since_unicode_16, to_lowercase_unicode_15, to_uppercase_unicode_15};
 use crate::util::SharedSort;
 use smallvec::SmallVec;
@@ -28,6 +29,20 @@ pub(super) enum AccessNode {
     /// The name of a property in an assignment pattern, or an element of one (`createSyntheticExpression`).
     Name(FileSpan),
     Other,
+}
+
+impl AccessNode {
+    /// The file that the node stands in. `None` and `Other` stand in none.
+    pub(super) fn file(self) -> Option<FileId> {
+        match self {
+            AccessNode::IndexedAccessType(file, _)
+            | AccessNode::ElementAccess(file, _)
+            | AccessNode::PropertyName(file, _)
+            | AccessNode::BindingName(file, _)
+            | AccessNode::Name((file, _, _)) => Some(file),
+            AccessNode::None | AccessNode::Other => None,
+        }
+    }
 }
 
 /// The target and key of a `getObjectTypeInstantiation` call on a mapped type.
@@ -1143,17 +1158,39 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// What an object literal of an untyped file, or a union of them, holds under a name that it doesn't have: anything. See
-    /// `type_of_name_that_some_literals_have`.
+    /// What the file of `access_node` finds in `object` under a name that it doesn't have, if `object` is of object literals
+    /// of an untyped file. See `type_under_missing_name`.
     fn type_under_name_in_literals(
         &mut self,
-        literals: TypeId,
+        object: TypeId,
         name: Option<Atom>,
+        access_node: AccessNode,
         access_flags: AccessFlags,
-    ) -> TypeId {
-        let name = name.filter(|_| !access_flags.contains(AccessFlags::WRITING));
-        let held = name.and_then(|name| self.type_of_name_that_some_literals_have(literals, name));
-        held.unwrap_or(TypeId::ANY)
+    ) -> Option<TypeId> {
+        let reader = access_node.file().map(|file| {
+            let (hir, bound) = (self.hir(file), self.bound(file));
+            let accessed = match access_node {
+                // `a["b"]` is stored as `a.b`.
+                AccessNode::ElementAccess(_, e) => match hir[e].kind {
+                    ExprKind::Index { obj, .. } | ExprKind::Dot { obj, .. } => Some(obj),
+                    _ => None,
+                },
+                // `const { b } = a`
+                AccessNode::PropertyName(_, property) => {
+                    match bound.pat_parent[hir[property].value.idx()] {
+                        PatParent::Prop(pattern, _) => match bound.pat_parent[pattern.idx()] {
+                            PatParent::Var(declaration) => Some(hir[declaration].init),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            (file, accessed)
+        });
+        let is_read = !access_flags.contains(AccessFlags::WRITING);
+        self.type_under_missing_name(reader, object, name, is_read)
     }
 
     /// `getPropertyTypeForIndexType`. `object` is a reduced apparent type, and `holder` is what
@@ -1342,8 +1379,10 @@ impl<'p, 's> Checker<'p, 's> {
             if index.is_never() {
                 return Some(TypeId::NEVER);
             }
-            if self.is_js_literal_type(object) {
-                return Some(self.type_under_name_in_literals(object, name, access_flags));
+            if let Some(found) =
+                self.type_under_name_in_literals(object, name, access_node, access_flags)
+            {
+                return Some(found);
             }
             if let Some((file, e)) = access_expression
                 && !self.is_const_enum_object(object)
@@ -1394,8 +1433,10 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return Some(TypeId::UNDEFINED);
         }
-        if self.is_js_literal_type(object) {
-            return Some(self.type_under_name_in_literals(object, name, access_flags));
+        if let Some(found) =
+            self.type_under_name_in_literals(object, name, access_node, access_flags)
+        {
+            return Some(found);
         }
         if let Some(index_node) = self.span_of_index_node(access_node) {
             let is_bigint_literal = match access_node {

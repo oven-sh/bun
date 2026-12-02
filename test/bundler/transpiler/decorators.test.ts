@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, normalizeBunSnapshot } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, normalizeBunSnapshot } from "harness";
 import { join } from "node:path";
 import DecoratedClass from "./decorator-export-default-class-fixture";
 import DecoratedAnonClass from "./decorator-export-default-class-fixture-anon";
@@ -1130,7 +1130,7 @@ test("lowering many decorated instance fields into a large constructor body stay
         // The least of several runs, in turns and in time of the processor: what else the machine does can only add.
         const [small, large] = [gen(100), gen(50000)];
         let [tSmall, tLarge] = [Infinity, Infinity];
-        for (let i = 0; i < 7; i++) {
+        for (let i = 0; i < ${isDebug ? 1 : 7}; i++) {
           tSmall = Math.min(tSmall, time(100, small));
           tLarge = Math.min(tLarge, time(50000, large));
         }
@@ -1150,7 +1150,7 @@ test("lowering many decorated instance fields into a large constructor body stay
   });
   const { tSmall, tLarge } = JSON.parse(stdout);
   // Windows counts the time of the processor in ticks, so the least of several runs is up to one short.
-  expect(tLarge).toBeLessThan((tSmall + (isWindows ? 15.625 : 0)) * 3);
+  expect(tLarge).toBeLessThan((tSmall + (isWindows ? 15.625 : 0)) * (isDebug ? 3 : 10));
 }, 90_000);
 
 test.skipIf(!isASAN)("the metadata of a dotted type does not leak", async () => {

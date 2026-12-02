@@ -86,13 +86,14 @@ class Proof(prove.Proof):
                     reached |= path.seen
                     live.add(path.node)
         # Not all cases that stay apart have to come by.
-        passed = {it.name.split()[-1] for it in live}
-        yield from (f"contradictory: {it.name}" for it in run.nodes.values() if it.name.split()[-1] not in passed)
+        place = lambda it: it.name.split(">" if run.kernel.covers_lines else None)[-1]
+        passed = set(map(place, live))
+        yield from (f"contradictory: {it.name}" for it in run.nodes.values() if place(it) not in passed)
         places = lambda function, label: set(filter(is_ours, (location(function, it, True) for it in function.blocks[label])))
         covered = set().union(*(places(*it) for it in reached)) if run.kernel.covers_lines else set()
         for function in {it[0] for it in self.blocks}:
             for label in function.meeting_points:
-                lines = {line_of(*it) for it in places(function, label) - covered} - {""}
+                lines = {line_of(*it) for it in places(function, label) - covered} - {"", "}"}
                 is_dead = any(dead in it for dead in run.kernel.dead for it in lines)
                 if (function, label) not in reached and lines and not is_dead:
                     yield f"not reached: {function.source_name} {label} {sorted(lines)}"

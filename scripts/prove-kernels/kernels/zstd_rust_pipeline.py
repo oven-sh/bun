@@ -227,7 +227,9 @@ class Pipeline(Exact):
 
         def moved(s):
             q = now(s)
-            same = [congruence(it, a, b) for it in TRACE.values() for a, b in [(s["first waiting"], firsts(q)[1])]]
+            pairs = [(s["first waiting"], firsts(q)[1])]
+            pairs += [(firsts(q)[2] - i, firsts(q)[1] + 8 - i) for i in range(9)]
+            same = [congruence(it, a, b) for it in TRACE.values() for a, b in pairs]
             s.assume(And(*same, *(Trace(firsts(q)[1] + it).advances(i) for it in (8, q["to_run"]) for i in range(8))))
             return {}
 

@@ -4301,9 +4301,11 @@ test.concurrent(
   async () => {
     using dir = tempDir("git-dep-link-chain", {});
     const root = String(dir);
-    const count = 4000;
+    const count = 1000;
+    // Parts that lead nowhere make a link dear to follow, so following one again shows in the CPU time.
+    const detour = Buffer.alloc(100, "./").toString();
     const linksTo = (target: (link: number) => string) =>
-      Object.fromEntries(Array.from({ length: count }, (_, link) => [`link-${link + 1}`, target(link)]));
+      Object.fromEntries(Array.from({ length: count }, (_, link) => [`link-${link + 1}`, detour + target(link)]));
     const bare = await makeSharedRepo(root, [
       { name: "dep", branch: "star", files: { "link-0": "end" }, links: linksTo(() => "link-0") },
       { name: "dep", branch: "chain", files: { "link-0": "end" }, links: linksTo(link => `link-${link}`) },

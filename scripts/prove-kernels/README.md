@@ -68,20 +68,18 @@ What `'^zlib:copy'` makes of some bugs:
 
 After a change to a file, run its row. Each covers x64 and arm64, and all SIMD targets that have code. Times are for two cores.
 
-| Code                                                                      | Property                                                              | Command                                                                | Hours     |
-| ------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- | --------- |
-| `highway_deflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^deflate'`                                             | 3         |
-| `highway_zlib.cpp`, `highway_checksums.cpp`                               | safe                                                                  | `./prove_ir.py '^(zlib\|checksums)'`                                   | 0.3       |
-| `highway_inflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^inflate'`                                             | 3         |
-| `highway_brotli_quick.cpp` (quality 2-9)                                  | safe                                                                  | `./prove_ir.py '^brotli_quick'`                                        | 4         |
-| `highway_brotli.cpp` (10-11)                                              | safe                                                                  | `./prove_ir.py '^brotli_encoder'`                                      | 0.2       |
-| `highway_zstd_stages.cpp` (level 1-4, entropy coding), `highway_zstd.cpp` | safe                                                                  | `./prove_ir.py '^zstd_(search\|encoder)'`                              | 3         |
-| `highway_zstd_ladder.cpp` (5-22)                                          | safe                                                                  | `./prove_ir.py '^zstd_ladder'`                                         | 4         |
-| `src/highway/brotli_decoder*`                                             | safe, the command loop is exact                                       | `./prove.py '^brotli'` and `./prove_ir.py '^brotli_(wrappers\|lists)'` | 4         |
-| `src/brotli/decoder`                                                      | tables are right, old output does not leak, no panics but for 5 lines | `./prove_ir.py '^brotli_(trees\|window\|panics)'`                      | 1         |
-| `src/highway/unzstd`                                                      | safe, most parts are exact                                            | `./prove.py '^zstd'` and `./prove_ir.py '^zstd_rust(?!_pipeline)'`     | 8 or more |
-
-`zstd_rust_pipeline`, which chains the exact parts, has not been seen to finish.
+| Code                                                                      | Property                                                              | Command                                                                | Hours      |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------- |
+| `highway_deflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^deflate'`                                             | 3          |
+| `highway_zlib.cpp`, `highway_checksums.cpp`                               | safe                                                                  | `./prove_ir.py '^(zlib\|checksums)'`                                   | 0.3        |
+| `highway_inflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^inflate'`                                             | 3          |
+| `highway_brotli_quick.cpp` (quality 2-9)                                  | safe                                                                  | `./prove_ir.py '^brotli_quick'`                                        | 4          |
+| `highway_brotli.cpp` (10-11)                                              | safe                                                                  | `./prove_ir.py '^brotli_encoder'`                                      | 0.2        |
+| `highway_zstd_stages.cpp` (level 1-4, entropy coding), `highway_zstd.cpp` | safe                                                                  | `./prove_ir.py '^zstd_(search\|encoder)'`                              | 3          |
+| `highway_zstd_ladder.cpp` (5-22)                                          | safe                                                                  | `./prove_ir.py '^zstd_ladder'`                                         | 4          |
+| `src/highway/brotli_decoder*`                                             | safe, the command loop is exact                                       | `./prove.py '^brotli'` and `./prove_ir.py '^brotli_(wrappers\|lists)'` | 4          |
+| `src/brotli/decoder`                                                      | tables are right, old output does not leak, no panics but for 5 lines | `./prove_ir.py '^brotli_(trees\|window\|panics)'`                      | 1          |
+| `src/highway/unzstd`                                                      | safe, exact but for how Huffman streams are split                     | `./prove.py '^zstd'` and `./prove_ir.py '^zstd_rust'`                  | 24 or more |
 
 ## What is not proved
 

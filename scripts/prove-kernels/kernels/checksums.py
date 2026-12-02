@@ -138,8 +138,12 @@ def target(arch, target, name):
 
     [symbol] = [it for it in module.bodies if it.startswith(f"_ZN3bun{len(target) + 2}N_{target}L{len(name)}{name}E")]
     contracts = {it[0]: anything for it in map(partial(re.match, OPAQUE), module.declared) if it}
+    if "Vpclmulqdq" in name:
+        narrow = (it for it in module.bodies if "N_AVX2L11FoldStridesILm6E" in it)
+        contracts |= dict.fromkeys(narrow, lambda s, *_: s.fail("long input goes the wide way"))
     copied = lambda s: {"copied": ForAll(out, lambda at: And(copies, at < out.stop))}
-    options = dict(contracts=contracts, opaque=["kFactors", "kShifts", "kGathers"])
+    options = dict(contracts=contracts, opaque=["kFactors", "kShifts", "kGathers"], covers_lines=True)
+    options["dead"] = ["padded"] * (target == "NEON")
     return highway.kernel(modules(arch), symbol, [input_, out], enter, cuts, copied, **options)
 
 

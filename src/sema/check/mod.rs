@@ -277,20 +277,15 @@ struct ContextCheck {
 /// An entry of `Checker::context_checked_under`.
 #[derive(Copy, Clone)]
 struct KeptContextCheck {
-    /// The lowest tainted frame when the check was made, or the resolution that keeps the check
-    /// (`keep_context_checks_for_enclosing_resolution`).
+    /// The lowest tainted frame at the check, or the resolution of `keep_context_checks_for_enclosing_resolution`.
     under: FrameId,
     function: (FileId, FnId),
     assigned: AssignedSignature,
     /// See `ContextCheck::assigned_this`.
     assigned_this: Option<TypeId>,
-    /// `signature.resolvedReturnType` as a check that `is_final` assigned it, if nothing has stored it and the next
-    /// request wouldn't compute another.
+    /// `signature.resolvedReturnType` of the first look, if `is_final` and the next request wouldn't compute another.
     first_look_return: Option<TypeId>,
-    /// The check read a loop's temporary types, and nothing else that the next check could find different. No later
-    /// check gets those types again, so the entry is published when `under` is popped. Any other entry is forgotten
-    /// then: after a cycle alone the next check starts from a clean state, and stores the types that it resolves on the
-    /// way.
+    /// The check read a loop's temporary types, which no later check gets again: it's published when `under` is popped.
     is_final: bool,
 }
 
@@ -548,8 +543,7 @@ pub struct Program<'s> {
         ByNode<(FileId, ExprId), TypeId, buffered!(call_return_types, of expressions), &'s Session>,
     /// `links.deferredNodes` for a file that the task wasn't checking at the time. See `check_node_deferred`.
     deferred_nodes: ByNode<(FileId, ExprId), (), buffered!(deferred_nodes), &'s Session>,
-    /// True once `Checker::publish_unstored_failures` has put a call into `deferred_nodes`. Until then
-    /// `is_call_deferred` doesn't look there.
+    /// Set by `Checker::publish_unstored_failures`. Until then `is_call_deferred` doesn't read `deferred_nodes`.
     has_published_unstored_failures: std::sync::atomic::AtomicBool,
     /// `links.jsxFragmentType` of a source file.
     jsx_fragment_types: ByKey<FileId, TypeId, buffered!(jsx_fragment_types), &'s Session>,
@@ -2736,9 +2730,9 @@ pub struct Checker<'p, 's> {
     /// The patterns of the parameters whose `links.resolvedType` is `unknown` while
     /// `assignParameterType` computes the type of the pattern to replace it.
     assigned_unknown: Vec<(FileId, PatId)>,
-    /// The functions whose first check isn't published because a frame in progress is tainted. tsgo sets
-    /// `NodeCheckFlagsContextChecked` and assigns the parameter types no matter what's in progress. So until that frame
-    /// is popped, the function counts as checked, with that signature. See `KeptContextCheck::is_final`.
+    /// The functions whose first check isn't published because a frame in progress is tainted, with the index and
+    /// serial of the lowest such frame. tsgo sets `NodeCheckFlagsContextChecked` and assigns the parameter types no
+    /// matter what's in progress. So until that frame is popped, the function counts as checked, with that signature.
     context_checked_under: Vec<KeptContextCheck>,
     /// The functions whose `this` parameter `type_of_this_parameter` is computing.
     this_parameters_in_progress: smallvec::SmallVec<[(FileId, crate::hir::FnId); 2]>,
@@ -2775,9 +2769,7 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<Vec<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
-    /// The calls that no candidate accepted the last time this checker resolved them, until `Program::call_diagnostics`
-    /// says so: the signature isn't stored, or a resolution inside the one in progress stored it. See
-    /// `is_call_deferred`.
+    /// The calls whose last resolution here failed, until `Program::call_diagnostics` says so. See `is_call_deferred`.
     calls_failed_unstored: crate::util::FxHashSet<(FileId, ExprId)>,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,

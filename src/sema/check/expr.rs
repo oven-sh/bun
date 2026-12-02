@@ -4841,16 +4841,15 @@ impl<'p, 's> Checker<'p, 's> {
                         self.left_frame = left_frame;
                         let returned = Query::Return(file, func);
                         self.cache_provisionally(returned, u64::from(ty.0), open);
-                        // `KeptContextCheck::first_look_return`. Not if the first look reported something, which
-                        // only the next computation reports again. And not if it ran without a check mode and a read
-                        // of a loop's incomplete type reached its frame: `checkExpressionCached` computes that type
-                        // apart from the loop.
-                        let is_kept = left_frame.is_some_and(|it| {
-                            !it.has_reported
-                                && (is_checked_under_mode
-                                    || self.lowest_taint_since(it.serial) > self.frames.len())
-                        });
-                        first_look_return = is_kept.then_some(ty);
+                        if let Some(first_look) = left_frame {
+                            // Only the next computation reports again what the first look reported.
+                            let is_reported_again = first_look.has_reported;
+                            // Without a check mode, `checkExpressionCached` computes the type apart from the loop.
+                            let is_computed_apart_from_loop = !is_checked_under_mode
+                                && self.lowest_taint_since(first_look.serial) <= self.frames.len();
+                            let is_kept = !is_reported_again && !is_computed_apart_from_loop;
+                            first_look_return = is_kept.then_some(ty);
+                        }
                     }
                     stored
                 }
@@ -4916,8 +4915,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Removes the entries of `context_checked_under` whose frame is gone, and publishes those that are final. The
-    /// next visit of its function checks any other again.
+    /// Removes the entries of `context_checked_under` whose frame is gone, and publishes those that are final.
     #[cold]
     #[inline(never)]
     pub(super) fn publish_context_checks_of_popped_frames(&mut self) {

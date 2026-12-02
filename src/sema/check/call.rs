@@ -477,8 +477,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return self.cache_call(file, call, resolved, stored);
         } else if let Some(reported) = reported {
-            // `len(c.flowLoopStack) != 0`: the signature isn't stored, and the errors that `resolveCall` reported from the
-            // temporary types stay.
+            // `len(c.flowLoopStack) != 0`: the signature isn't stored, and what `resolveCall` reported stays.
             if self.is_in_flow_loop() {
                 if !reported.is_empty() {
                     self.note_reported();
@@ -559,8 +558,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if `getCandidateForOverloadFailure` ended the last resolution of `call`. It begins with
-    /// `checkNodeDeferred(node)`, so `checkDeferredNode` checks the arguments and nothing before it does.
+    /// `checkNodeDeferred(node)` of `getCandidateForOverloadFailure`: the last resolution of `call` chose no candidate.
     #[inline]
     pub(super) fn is_call_deferred(&self, file: FileId, call: ExprId) -> bool {
         (self.p.call_diagnostics)
@@ -571,8 +569,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.is_unstored_failure(file, call)
     }
 
-    /// `is_call_deferred` for a call whose signature isn't stored. `Program::deferred_nodes` says it for a call that
-    /// another task resolved: `publish_unstored_failures`.
+    /// `is_call_deferred` for a signature that isn't stored. Another task's failures: `publish_unstored_failures`.
     #[cold]
     #[inline(never)]
     fn is_unstored_failure(&self, file: FileId, call: ExprId) -> bool {
@@ -580,8 +577,7 @@ impl<'p, 's> Checker<'p, 's> {
             || (self.p.deferred_nodes.get(&self.task, &(file, call))).is_some()
     }
 
-    /// Call at a commit. A task that finds what this one stored for a call of another file doesn't resolve the call, so
-    /// it finds here that the call's last resolution failed.
+    /// At a commit: tells the check of a call's own file, which finds this task's results and doesn't resolve the call.
     #[cold]
     pub(super) fn publish_unstored_failures(&self) {
         for &(file, call) in &self.calls_failed_unstored {
@@ -599,8 +595,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.calls_failed_unstored.insert((file, call));
     }
 
-    /// Drops `call` from `calls_failed_unstored`: a later resolution of it has chosen a candidate, which checks the
-    /// arguments itself, or its signature is stored with its errors.
+    /// A later resolution of `call` chose a candidate, or its stored signature has the failure in `call_diagnostics`.
     #[inline(always)]
     pub(super) fn forget_unstored_failure(&mut self, file: FileId, call: ExprId) {
         if !self.calls_failed_unstored.is_empty() {

@@ -302,19 +302,9 @@ pub(crate) fn has_eslintrc_file(directory: &[u8]) -> bool {
     })
 }
 
-/// `os.homedir()`
-fn home() -> Option<Vec<u8>> {
-    let home = paths::from_native(bun_core::env_var::HOME::get().filter(|it| !it.is_empty())?);
-    // `resolve` takes the style of its base: `C:/Users/a` below `/` would be `/C:/Users/a`.
-    Some(match paths::Style::of(&home) {
-        paths::Style::Windows => paths::resolve(&home, b""),
-        paths::Style::Posix => paths::resolve(b"/", &home),
-    })
-}
-
 /// `loadInDirectory(os.homedir(), { name: "PersonalConfig" })`
 pub(crate) fn personal(cwd: &[u8], modules: &mut Modules) -> Result<Option<LegacyFile>, Fatal> {
-    let Some(home) = home() else {
+    let Some(home) = fs::home() else {
         return Ok(None);
     };
     let file = in_directory(&home, cwd, modules)?;
@@ -330,7 +320,7 @@ pub(crate) fn cascade(
     cwd: &[u8],
     modules: &mut Modules,
 ) -> Result<Vec<LegacyFile>, Fatal> {
-    let (mut files, home) = (Vec::new(), home());
+    let (mut files, home) = (Vec::new(), fs::home());
     for ancestor in paths::ancestors(directory) {
         // ESLint stops at the home directory, unless it's running there.
         if home.as_deref() == Some(ancestor) && cwd != ancestor {

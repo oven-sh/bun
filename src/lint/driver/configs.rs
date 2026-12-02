@@ -20,7 +20,7 @@
 
 use crate::cli::{Options, Override, Tool, Wildcard, merge};
 use crate::embedded::Framework;
-use crate::gitignore::{self, Files, GitIgnores};
+use crate::gitignore::{self, Files, GitIgnores, GlobalExcludes};
 use crate::print_config::object;
 use crate::run::{Environment, Fatal};
 use crate::walk::AwaitTurn;
@@ -506,6 +506,8 @@ pub(crate) struct Loader<'l> {
     pub(crate) tsconfigs: Guarded<Vec<Vec<u8>>>,
     /// Cache for [`Loader::detect_frameworks`], keyed by directory.
     frameworks: Guarded<FxHashMap<Vec<u8>, Frameworks>>,
+    /// [`Loader::global_excludes`]
+    global_excludes: GlobalExcludes,
 }
 
 fn strings_of(items: &[Vec<u8>]) -> Json {
@@ -842,6 +844,7 @@ impl<'l> Loader<'l> {
             searched_from: Default::default(),
             tsconfigs: Default::default(),
             frameworks: Default::default(),
+            global_excludes: GlobalExcludes::new(false),
         }
     }
 
@@ -2909,6 +2912,12 @@ impl<'l> Loader<'l> {
         loaded.flavor == Flavor::Oxlint || (loaded.flavor == Flavor::BuiltIn && self.options.ignore)
     }
 
+    /// Git's global excludes file, if it applies in a directory with the configuration `loaded`: only without another
+    /// tool's config, where Git's other ignore files are read the way Git reads them.
+    pub(crate) fn global_excludes(&self, loaded: &Loaded) -> Option<&GlobalExcludes> {
+        (loaded.flavor == Flavor::BuiltIn).then_some(&self.global_excludes)
+    }
+
     /// The directory that patterns are relative to in the file given by `--ignore-path` or bunfig.toml's `ignorePath`.
     fn ignore_path_base_directory(&self) -> Vec<u8> {
         match self.options.bunfig_ignore_file_name {
@@ -2997,11 +3006,12 @@ impl<'l> Loader<'l> {
             return Some(Files::default());
         }
         let is_for_oxc = loaded.flavor == Flavor::Oxlint;
+        let global = self.global_excludes(loaded);
         let git_ignores =
-            match GitIgnores::for_search(directory, is_for_oxc, are_all_in_repositories) {
+            match GitIgnores::for_search(directory, is_for_oxc, are_all_in_repositories, global) {
                 Some(git_ignores) => git_ignores,
                 None if is_for_oxc => return None,
-                None => GitIgnores::above_and_in(directory, true, is_for_oxc),
+                None => GitIgnores::above_and_in(directory, true, is_for_oxc, global),
             };
         let name = self.ignore_file_name(loaded).map(paths::from_native);
         let pipes = &self.options.pipes;

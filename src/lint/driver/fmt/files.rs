@@ -4,7 +4,7 @@
 use super::Finished;
 use super::cli::Options;
 use super::config::{Configs, Flavor, Scope, oxc_glob, prettier_glob};
-use crate::gitignore::{self, Chain, GitIgnores};
+use crate::gitignore::{self, Chain, GitIgnores, GlobalExcludes};
 use crate::run::{Fatal, Pool};
 use crate::walk::{AwaitTurn, Worker, walk_and_work};
 use crate::{fs, paths};
@@ -481,6 +481,8 @@ pub(crate) struct Ignored {
     /// `Some` if every `.gitignore` applies, as in Git. Then none of them is in `files`. Caches the ones already read,
     /// keyed by directory.
     git_ignores: Option<Guarded<FxHashMap<Vec<u8>, GitIgnores>>>,
+    /// `Some` under the same condition. Git's global excludes file then applies too.
+    global_excludes: Option<GlobalExcludes>,
     cwd: Vec<u8>,
     /// Set when a search skips a matching file, or a directory it would enter, because of an ignore file.
     skipped_a_match: AtomicBool,
@@ -570,6 +572,7 @@ impl Ignored {
             exclusions: Exclusions::default(),
             files,
             git_ignores: follows_git.then(Guarded::default),
+            global_excludes: follows_git.then(|| GlobalExcludes::new(true)),
             cwd: cwd.to_vec(),
             skipped_a_match: AtomicBool::new(false),
         })
@@ -610,7 +613,8 @@ impl Ignored {
         if let Some(found) = known.lock().get(directory) {
             return Some(found.clone());
         }
-        let read = GitIgnores::above_and_in_for_fmt(directory, &self.cwd);
+        let global = self.global_excludes.as_ref();
+        let read = GitIgnores::above_and_in_for_fmt(directory, &self.cwd, global);
         known.lock().insert(directory.to_vec(), read.clone());
         Some(read)
     }
@@ -715,9 +719,8 @@ fn search(
         let is_ignored_by_configuration = directory.is_ignored_by_configuration && !starts_over;
         let mut git = directory.git.clone();
         if reads_gitignore && !directory.is_first {
-            git = git.and_in(&directory.path, |name| {
-                entries.iter().any(|it| it.name == name)
-            });
+            let has = |name: &[u8]| entries.iter().any(|it| it.name == name);
+            git = git.and_in(&directory.path, has, ignored.global_excludes.as_ref());
         }
         let (mut files, mut directories, mut now) = (Vec::new(), Vec::new(), Vec::new());
         // Links are neither followed nor formatted.
@@ -1061,7 +1064,8 @@ pub(crate) fn expand_as_oxfmt(
         if *kind == fs::Kind::Directory {
             let matches =
                 |relative: &[u8]| globs.is_empty() || globs.iter().any(|it| it.matches(relative));
-            let Some(git) = GitIgnores::for_search(path, true, || *are_all_in_repositories) else {
+            let is_in_repositories = || *are_all_in_repositories;
+            let Some(git) = GitIgnores::for_search(path, true, is_in_repositories, None) else {
                 continue;
             };
             found.append(&mut search(

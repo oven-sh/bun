@@ -172,6 +172,8 @@ ignorePatterns = ["vendor/", "**/*.gen.ts"]
 
 The patterns use `.gitignore` syntax and are relative to `bunfig.toml`. With an `eslint.config.*` file they're [ESLint `ignores`](/runtime/bunfig#lint-ignorepatterns) instead.
 
+Without an ESLint or oxlint config, `bun lint` also skips what your global Git excludes file ignores in a repository: the file `core.excludesFile` names, or `~/.config/git/ignore`. oxlint and ESLint don't read that file. It belongs to your machine, so a file it matches is still linted wherever that file is missing, which includes CI. `--no-ignore` turns it off along with `.gitignore`.
+
 ## ES modules and CommonJS
 
 `bun lint` works out whether a file is an ES module or CommonJS from the file itself, the way Node.js does:

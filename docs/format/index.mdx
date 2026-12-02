@@ -97,6 +97,10 @@ options = { printWidth = 120 }
 
 Every `.gitignore` in the repository counts, whichever directory you run `bun fmt` from. Outside a repository, those in the current directory and below it count. With a Prettier config, only the `.gitignore` in the current directory does, because that's the only one Prettier reads.
 
+In a repository, `bun fmt` also skips what your global Git excludes file ignores. That's the file `core.excludesFile` names in `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` or the repository's own config, and `~/.config/git/ignore` if none of them sets it. Prettier and oxfmt don't read that file, so `bun fmt` only reads it without a Prettier or oxfmt config and without `--ignore-path`. Config files pulled in with `[include]` and Git's system-wide config aren't read.
+
+The global excludes file belongs to your machine, not to the project. A file it matches is skipped on your machine and formatted wherever that file is missing, which includes CI.
+
 To skip more than `.gitignore` does, list the files in `bunfig.toml`. A `.prettierignore` file works too.
 
 ```toml bunfig.toml icon="settings"

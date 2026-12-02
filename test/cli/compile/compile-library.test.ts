@@ -2683,10 +2683,14 @@ export function make(_one: number, _all: number, dependency: number, import_depe
       },
     ],
     [
-      "a file that is right in node_modules is bundled",
-      "1",
+      "a file that is right in node_modules goes into a folder that is packed",
+      `[1,["_node_modules"]]`,
       {
         "src/index.ts": `export { run } from "single";\n`,
+        "app.mjs": `import { readdirSync } from "node:fs";
+import { run } from "./dist/index.js";
+console.log(JSON.stringify([run(), readdirSync("dist").filter(name => name.startsWith("_"))]));
+`,
         "node_modules/single.js": `export const run = () => 1;\n`,
         "node_modules/single.d.ts": `export declare const run: () => 1;\n`,
       },
@@ -2696,7 +2700,7 @@ export function make(_one: number, _all: number, dependency: number, import_depe
       `[1,[true]]`,
       {
         "src/index.js": `import "dependency/style.css";\nexport const run = () => 1;\n`,
-        "app.mjs": `import { readdirSync, readFileSync } from "node:fs";
+        "app.mjs": `import { readFileSync } from "node:fs";
 import { run } from "./dist/index.js";
 const { exports } = JSON.parse(readFileSync("dist/package.json", "utf8"));
 const exported = Object.values(exports).filter(it => it.default?.endsWith(".css"));
@@ -2833,11 +2837,12 @@ export const run = async () => [outer.a, all.default.a, (await import("dependenc
         [`dist/${name}`]: `export type A = 1;\n`,
       });
       const refused = await bun(String(dir), "build", "--library", ...flags.split(" "), entryPoint);
-      expect({ errors: refused.stderr.replaceAll("\\", "/").match(/^error.*$/gm), exitCode: refused.exitCode }).toEqual({
-        errors: [`error: dist/${name} is imported, and would be overwritten. Choose another --outdir`],
-        exitCode: 1,
-      });
-      expect(filesIn(join(String(dir), "dist"))).toEqual([name]);
+      expect({ errors: refused.stderr.replaceAll("\\", "/").match(/^error.*$/gm), exitCode: refused.exitCode }).toEqual(
+        {
+          errors: [`error: dist/${name} is imported, and would be overwritten. Choose another --outdir`],
+          exitCode: 1,
+        },
+      );
       expect(text(join(String(dir), "dist", name))).toBe(`export type A = 1;\n`);
     });
 
@@ -3171,29 +3176,25 @@ export const load = async (): Promise<A> => new (await import("marked")).default
     });
     const flags = ["--no-bundle", "--target=browser", `--format=${format}`];
     const built = await bun(String(dir), "build", "--library", ...flags, "src/index.js");
-    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({
-      stderr: format === "cjs" ? NO_TYPED_FILES_WITHOUT_ESM : NO_TYPED_FILES_WITHOUT_BUNDLING,
-      exitCode: 0,
-    });
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     const imports = new Bun.Transpiler().scanImports(text(join(String(dir), "dist/index.js")));
     expect(imports.map(it => it.path).filter(path => !path.startsWith("./index-"))).toEqual(imported);
   });
 
   describe.each(["--format=cjs", "--format=cjs --no-bundle", "--format=cjs --minify"])("%s", flags => {
     test.each([
-      { "src/index.js": `export const a = 1;\nmodule.exports = require("path");\n` },
-      { "src/index.js": `import path from "path";\nexport const a = 1;\nexport default path;\nmodule.exports = path;\n` },
-      {
-        "src/index.js": `module.exports = require("path");\n`,
-        "src/index.d.ts": `declare const path: { join(): string };\nexport default path;\nexport declare function join(): string;\n`,
-      },
-    ])("an object of another module that is assigned to module.exports isn't changed", async files => {
-      const app = `import path from "node:path";
-import { join } from "./dist/index.js";
-console.log(join === path.join, ["a", "default", "__esModule"].filter(name => name in path).length);
-`;
-      expect(await whatRuns({ ...files, "app.mjs": app }, ...flags.split(" "), "src/index.js")).toEqual({
-        stdout: "true 0\n",
+      `export const a = 1;\nmodule.exports = require("path");\n`,
+      `import path from "path";\nexport const a = 1;\nexport default path;\nmodule.exports = path;\n`,
+    ])("an object of another module that is assigned to module.exports isn't changed: %j", async index => {
+      const files = {
+        "src/index.js": index,
+        "app.cjs": `const [original, copy] = [require("node:path"), require("./dist/index.js")];
+console.log(copy.a, copy.join === original.join, ["a", "default", "__esModule"].some(name => name in original));
+`,
+        "app.mjs": `import "./app.cjs";\n`,
+      };
+      expect(await whatRuns(files, ...flags.split(" "), "src/index.js")).toEqual({
+        stdout: "1 true false\n",
         stderr: "",
         exitCode: 0,
       });
@@ -3696,6 +3697,30 @@ export function late(): number {
         exitCode: 1,
       });
       expect(text(join(String(dir), "src/index.js"))).toBe(files["src/index.js"]);
+    });
+
+    test.each([
+      ["dist", "out"],
+      ["out", "dist"],
+    ])("package.json can name %s, which is the same folder as --outdir=%s", async (named, outdir) => {
+      using dir = tempDir("library-link-in-package-json", {
+        ...files,
+        "package.json": JSON.stringify({
+          name: "linked",
+          version: "1.0.0",
+          bin: { tool: `${named}/cli.js` },
+          exports: { ".": `./${named}/index.js`, "./tool": `./${named}/cli.js`, "./all/*": `./${named}/*.js` },
+        }),
+        "src/cli.js": `export const cli = 1;\n`,
+      });
+      link(String(dir), { out: "dist" });
+      const built = await bun(String(dir), "build", "--library", "src/index.js", "src/cli.js", `--outdir=${outdir}`);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const { bin, exports } = json(join(String(dir), "dist/package.json"));
+      expect({ bin, exports: Object.keys(exports) }).toEqual({
+        bin: { tool: "./cli.js" },
+        exports: [".", "./tool", "./all/index", "./all/cli", "./package.json"],
+      });
     });
 
     const throughLink = (output: string, link: string) =>

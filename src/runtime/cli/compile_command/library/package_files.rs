@@ -596,8 +596,7 @@ impl WrittenFiles<'_> {
     // The project's package.json names a source file, or what this build makes of it.
     fn find(&self, written: &[u8]) -> Option<usize> {
         let path = absolute_path(self.project_directory, &from_portable(written));
-        let output = bun_paths::strip_prefix(&path, self.outdir).map(|it| {
-            let mut output = to_portable(it).to_vec();
+        let output = self.path_in_outdir(&path).map(|mut output| {
             make_output_path_portable(&mut output);
             output
         });
@@ -608,6 +607,17 @@ impl WrittenFiles<'_> {
             let mut output = output?;
             rename_css_module(&mut output);
             find(Some(&output))
+        })
+    }
+
+    fn path_in_outdir(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let below = |path: &[u8], outdir: &[u8]| {
+            bun_paths::strip_prefix(path, outdir).map(|it| to_portable(it).to_vec())
+        };
+        below(path, self.outdir).or_else(|| {
+            let folder = real_path(bun_paths::dirname(path)?);
+            let path = Path::from_parts(&[&folder, bun_paths::basename(path)]);
+            below(&path, &real_path(self.outdir))
         })
     }
 
@@ -743,6 +753,8 @@ impl WrittenFiles<'_> {
             return;
         };
         let pattern = Path::join(&[&from_portable(target)]).into_portable();
+        let in_outdir = absolute_path(self.project_directory, &from_portable(target));
+        let in_outdir = self.path_in_outdir(&in_outdir);
         for file in self.exported {
             let output = absolute_path(self.outdir, &file.output_as_named());
             let types = declaration_file_beside(&file.source).unwrap_or_default();
@@ -750,6 +762,8 @@ impl WrittenFiles<'_> {
                 let path = bun_paths::strip_prefix(it, self.project_directory)?;
                 match_of_stars(&pattern, &to_portable(path))
             });
+            let matched =
+                matched.or_else(|| match_of_stars(in_outdir.as_ref()?, &file.output_as_named()));
             matches.extend(matched.filter(|it| !it.is_empty() && !matches.contains(it)));
         }
     }

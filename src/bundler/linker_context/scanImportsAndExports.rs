@@ -528,10 +528,11 @@ pub(crate) fn scan_imports_and_exports(
                             )?,
                         });
                     }
-                    export_star_ctx
-                        .as_mut()
-                        .unwrap()
-                        .add_exports(&mut this.graph, &lazy_exports, source_index);
+                    export_star_ctx.as_mut().unwrap().add_exports(
+                        &mut this.graph,
+                        &lazy_exports,
+                        source_index,
+                    );
                 }
 
                 // Also add a special export so import stars can bind to it. This must be

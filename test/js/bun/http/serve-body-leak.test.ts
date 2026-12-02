@@ -189,9 +189,8 @@ describe.each([false, true])("request body leak (http2: %p)", http2 => {
         expect(report.peak_memory - report.start_memory).toBeLessThan(256 * 1024 * 1024);
         // acceptable memory leak
         expect(report.leak).toBeLessThanOrEqual(maxMemoryGrowth);
-        // ASAN + debug-assertions instrumentation inflate RSS; give the asan lane more
-        // headroom than a plain release build. The http2 variant also runs TLS.
-        const ceilingMB = (isASAN ? 768 : 512) + (http2 ? 256 : 0);
+        // The http2 variant also runs TLS.
+        const ceilingMB = http2 ? 768 : 512;
         expect(report.end_memory).toBeLessThanOrEqual(ceilingMB * 1024 * 1024);
       },
       isDebug || isASAN ? 60_000 : 40_000,

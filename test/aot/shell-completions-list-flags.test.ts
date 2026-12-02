@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux } from "harness";
+import { bunEnv, bunExe, isGlibc } from "harness";
 import { join } from "node:path";
 
 test("the table of flags for shell completions lists every --aot flag of bun build", async () => {
@@ -56,18 +56,15 @@ test.concurrent("bun.bash offers every flag of bun build", async () => {
   expect(exitCode).toBe(0);
 });
 
-// The bash of macOS has no associative arrays.
-test.concurrent.skipIf(!isLinux || !Bun.which("bash")).each(["build", "compile"])(
-  "bun.bash completes the word %s",
-  async word => {
-    const script = `source "$0"; COMP_WORDS=(bun ${word}); COMP_CWORD=1; _bun_completions; echo "\${COMPREPLY[*]}"`;
-    await using bash = Bun.spawn({
-      cmd: ["bash", "-c", script, join(import.meta.dir, "..", "..", "completions", "bun.bash")],
-      env: bunEnv,
-      stdout: "pipe",
-    });
-    const [stdout, exitCode] = await Promise.all([bash.stdout.text(), bash.exited]);
-    expect(stdout.trim().split(" ")).toContain(word);
-    expect(exitCode).toBe(0);
-  },
-);
+// The bash of macOS has no associative arrays, and Alpine comes without bash.
+test.concurrent.skipIf(!isGlibc).each(["build", "compile"])("bun.bash completes the word %s", async word => {
+  const script = `source "$0"; COMP_WORDS=(bun ${word}); COMP_CWORD=1; _bun_completions; echo "\${COMPREPLY[*]}"`;
+  await using bash = Bun.spawn({
+    cmd: ["bash", "-c", script, join(import.meta.dir, "..", "..", "completions", "bun.bash")],
+    env: bunEnv,
+    stdout: "pipe",
+  });
+  const [stdout, exitCode] = await Promise.all([bash.stdout.text(), bash.exited]);
+  expect(stdout.trim().split(" ")).toContain(word);
+  expect(exitCode).toBe(0);
+});

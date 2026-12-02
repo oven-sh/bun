@@ -165,9 +165,13 @@ pub fn has_zlib_header(bytes: &[u8]) -> bool {
 /// Makes room for what all of `input` is likely to stand for, as far as that is no more than `max` bytes, unless the decoder does it better.
 pub fn reserve_for(input: &[u8], is_gzip: bool, out: &mut Vec<u8>, max: usize) -> Result<()> {
     const MAX_TRUSTED: usize = 256 << 20;
+    /// 258 bytes for two bits.
+    const MAX_RATIO: usize = 1032;
     // The end of the gzip trailer (RFC 1952 2.3.1).
     let claimed = input.last_chunk().filter(|_| is_gzip && input.len() > 64);
-    if let Some(len @ 1..MAX_TRUSTED) = claimed.map(|&len| u32::from_le_bytes(len) as usize) {
+    if let Some(len @ 1..MAX_TRUSTED) = claimed.map(|&len| u32::from_le_bytes(len) as usize)
+        && len.div_ceil(MAX_RATIO) <= input.len()
+    {
         let spare = usize::from(len > input.len()) * SPARE_CAPACITY;
         if out
             .try_reserve_exact((len.min(max) + spare).max(64))

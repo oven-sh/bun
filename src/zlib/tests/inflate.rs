@@ -1804,3 +1804,17 @@ fn guesses_at_the_length_have_limits() {
         assert!(inflate_all(&stream).capacity() <= max);
     }
 }
+
+#[test]
+fn trailer_that_cannot_be_right_is_not_believed() {
+    let reserved = |claimed: u32| {
+        let (mut input, mut out) = (vec![0; 96], Vec::new());
+        input.extend(claimed.to_le_bytes());
+        reserve_for(&input, true, &mut out, usize::MAX).unwrap();
+        out.capacity() - SPARE_CAPACITY
+    };
+    assert_eq!(
+        [103_200, 103_201, 255 << 20].map(reserved),
+        [103_200, 400, 400]
+    );
+}

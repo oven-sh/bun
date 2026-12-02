@@ -1,6 +1,5 @@
 //! Process creation and termination.
 
-use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr;
 use std::os::windows::io::{
@@ -12,9 +11,9 @@ use bun_core::{SignalCode, WStr};
 use bun_windows_sys::externs::{self, WAIT_OBJECT_0};
 
 use super::{
-    BOOL, DWORD, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, HANDLE, HPCON,
-    INVALID_FILE_ATTRIBUTES, INVALID_HANDLE_VALUE, NTSTATUS, PROCESS_INFORMATION, PseudoConsole,
-    STARTUPINFOEXW, STARTUPINFOW, Win32Error, Win32ErrorExt as _, check, fill_utf16_buf, kernel32,
+    BOOL, DWORD, FILE_ATTRIBUTE_DIRECTORY, HANDLE, HPCON, INVALID_FILE_ATTRIBUTES,
+    INVALID_HANDLE_VALUE, NTSTATUS, PROCESS_INFORMATION, PseudoConsole, STARTUPINFOEXW,
+    STARTUPINFOW, Win32Error, Win32ErrorExt as _, check, fill_utf16_buf, kernel32,
 };
 use crate::windows_format::{command_line, crt_descriptors, environment};
 use crate::{E, File};
@@ -159,7 +158,7 @@ pub struct Options<'a> {
     pub hide_window: bool,
     /// The child has no console and is not terminated when this process exits.
     pub is_detached: bool,
-    /// A job to assign the child to at creation.
+    /// A job to assign the child to.
     pub job: Option<BorrowedHandle<'a>>,
 }
 
@@ -219,7 +218,7 @@ impl<'a> ProcThreadAttributeList<'a> {
     }
 
     fn set_handles(&mut self, attribute: usize, handles: &'a [HANDLE]) -> Result<(), Win32Error> {
-        // SAFETY: both callers pass an attribute whose value is an array of handles.
+        // SAFETY: the caller passes an attribute whose value is an array of handles.
         unsafe { self.set(attribute, handles.as_ptr().cast(), size_of_val(handles)) }
     }
 }
@@ -230,8 +229,6 @@ pub struct Command {
     command_line: Vec<u16>,
     cwd: Vec<u16>,
     environment: Vec<u16>,
-    /// `program` may be an app execution alias, which starts in its own job.
-    is_reparse_point: bool,
 }
 
 impl Command {
@@ -254,12 +251,10 @@ impl Command {
             // SAFETY: the name is NUL-terminated.
             should_check_cwd: unsafe { NeedCurrentDirectoryForExePathW(WStr::EMPTY.as_ptr()) } != 0,
         };
-        let program_attributes = Cell::new(0);
         let is_file = |path: &mut Vec<u16>| {
             // An app execution alias cannot be opened.
             let attributes = with_wstr(path, super::GetFileAttributesW);
-            program_attributes.set(attributes.unwrap_or(INVALID_FILE_ATTRIBUTES));
-            program_attributes.get() & FILE_ATTRIBUTE_DIRECTORY == 0
+            attributes.unwrap_or(INVALID_FILE_ATTRIBUTES) & FILE_ATTRIBUTE_DIRECTORY == 0
         };
         let found = command_line::find_program(&invocation.file, &search, is_file);
         let mut program = found.ok_or(E::ENOENT)?;
@@ -293,8 +288,6 @@ impl Command {
             command_line,
             cwd,
             environment: environment.block,
-            is_reparse_point: !is_batch_file
-                && program_attributes.get() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
         })
     }
 }
@@ -356,14 +349,10 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
     }
     startup_info.StartupInfo.cbReserved2 = descriptor_block.len() as u16;
 
-    let is_reparse_point = command.is_reparse_point;
-    let mut create_process = |jobs: &[HANDLE]| {
-        let mut attributes = ProcThreadAttributeList::new(3)?;
+    let mut create_process = || {
+        let mut attributes = ProcThreadAttributeList::new(2)?;
         if !handles.is_empty() && !should_inherit_all {
             attributes.set_handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-        }
-        if !jobs.is_empty() {
-            attributes.set_handles(super::PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, jobs)?;
         }
         if let Console::Pseudo(console) = options.console {
             // SAFETY: the value of this attribute is the `HPCON` itself, which is open while `console` is borrowed.
@@ -399,27 +388,13 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
             })
         }
     };
-    let jobs = [
-        (!options.is_detached).then(global_job).flatten(),
-        options.job,
-    ];
-    let jobs = jobs.into_iter().flatten();
-    let job_handles: Vec<_> = jobs.clone().map(|job| job.as_raw_handle()).collect();
-    let first_attempt =
-        (!is_reparse_point && !job_handles.is_empty()).then(|| create_process(&job_handles));
-    match first_attempt {
-        // Jobs that this process joined after `jobs` were created can conflict with them.
-        Some(Err(
-            Win32Error::ACCESS_DENIED | Win32Error::INVALID_PARAMETER | Win32Error::NOT_SUPPORTED,
-        ))
-        | None => create_process(&[]).inspect(|child| {
-            for job in jobs {
-                let _ = super::AssignProcessToJobObject(&job, child.handle.as_raw_handle());
-            }
-        }),
-        Some(result) => result,
+    let global_job = (!options.is_detached).then(global_job).flatten();
+    let child = create_process().map_err(Win32Error::to_node_errno)?;
+    // Not at creation: a packaged app has to join the job that the processes of its package share first.
+    for job in [global_job, options.job].into_iter().flatten() {
+        let _ = super::AssignProcessToJobObject(&job, child.handle.as_raw_handle());
     }
-    .map_err(Win32Error::to_node_errno)
+    Ok(child)
 }
 
 pub fn exit_code(process: HANDLE) -> Result<u32, Win32Error> {

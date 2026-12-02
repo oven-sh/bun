@@ -222,6 +222,20 @@ for (const [form, read] of Object.entries(forms)) {
       );
     });
 
+    test(
+      "a view that is too small for a file without a size holds the part that fits",
+      { skip: process.platform !== "linux" },
+      async () => {
+        for (const view of [Buffer.alloc(16, 0x78), new Uint8Array(new ArrayBuffer(16, { maxByteLength: 64 }))]) {
+          await assert.rejects(
+            read("/proc/self/status", { buffer: view }),
+            tooSmall("options.buffer.byteLength", "is too small to contain the entire file", 16),
+          );
+          assert.strictEqual(Buffer.from(view.buffer, view.byteOffset, 5).toString(), "Name:");
+        }
+      },
+    );
+
     test("reads a FIFO until the writer closes it", { skip: process.platform === "win32" }, async () => {
       const fifo = path.join(dir, `fifo-${form}`);
       assert.strictEqual(spawnSync("mkfifo", [fifo]).status, 0);
@@ -315,6 +329,32 @@ describe("readFile with the buffer option", () => {
     await assert.rejects(pending, { name: "AbortError", code: "ABORT_ERR" });
     assert.strictEqual(calls, 0);
   });
+
+  // The length of the view is taken once the file is open.
+  for (const form of ["readFile", "promises.readFile"]) {
+    test(`${form} reads into a view of a buffer that grows right after the call`, async () => {
+      const resizable = new ArrayBuffer(4, { maxByteLength: 4096 });
+      const pending = forms[form](file, { buffer: new Uint8Array(resizable) });
+      resizable.resize(1024);
+      const data = (await pending) as Buffer;
+      assert.deepStrictEqual([data.buffer === resizable, data.toString()], [true, content]);
+
+      const growable = new SharedArrayBuffer(4, { maxByteLength: 4096 });
+      const shared = forms[form](file, { buffer: new Uint8Array(growable), encoding: "utf8" });
+      growable.grow(1024);
+      assert.strictEqual(await shared, content);
+      assert.strictEqual(Buffer.from(growable, 0, content.length).toString(), content);
+
+      // It is still too small if it has not grown enough.
+      const short = new ArrayBuffer(4, { maxByteLength: 4096 });
+      const refused = forms[form](file, { buffer: new Uint8Array(short) });
+      short.resize(8);
+      await assert.rejects(
+        refused,
+        tooSmall("options.buffer.byteLength", "is smaller than the file size of 11 bytes", 8),
+      );
+    });
+  }
 
   // `grow()` detaches a view of a `WebAssembly.Memory`. The bytes are read into the memory, and no Buffer can lie over them.
   for (const form of ["readFile", "promises.readFile", "FileHandle.readFile"]) {

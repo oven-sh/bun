@@ -3186,6 +3186,28 @@ describe("readFile `buffer` option", () => {
       expect((await pending) === bytes.toString()).toBe(true);
     });
 
+    // The bytes of such a view are read aside, and as many as the file has: it has no size to say how many.
+    it.skipIf(!isPosix)("fills a view of a resizable ArrayBuffer from a file without a size", async () => {
+      using dir = tempDir("readfile-buffer", {});
+      const fifo = join(String(dir), "fifo");
+      mkfifo(fifo, 0o666);
+      const length = 200 << 10;
+      await using writer = Bun.spawn({
+        cmd: [bunExe(), "-e", `require("fs").writeFileSync(process.argv[1], Buffer.alloc(${length}, "x"))`, fifo],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const backing = new ArrayBuffer(1 << 20, { maxByteLength: 1 << 21 });
+      const data = (await read(fifo, { buffer: new Uint8Array(backing, 8) })) as Buffer;
+      expect({ over: data.buffer === backing, byteOffset: data.byteOffset, length: data.length }).toEqual({
+        over: true,
+        byteOffset: 8,
+        length,
+      });
+      expect(data.equals(Buffer.alloc(length, "x"))).toBe(true);
+      expect(await writer.exited).toBe(0);
+    });
+
     // Node compares the sizes after `resize()`, with the same error, and reads nothing.
     it.each([undefined, "latin1"])(
       "a resizable ArrayBuffer that shrinks is too small (encoding: %p)",

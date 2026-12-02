@@ -1693,7 +1693,7 @@ mod _async_tasks {
         ) -> JsResult<()> {
             let signal = self.signal.as_deref();
             match &mut self.destination {
-                Some(destination) => destination.call_function(global, signal, flavor),
+                Some(destination) => destination.continue_on_js_thread(global, signal, flavor),
                 None => Ok(()),
             }
         }
@@ -4544,6 +4544,8 @@ pub(crate) mod args {
         pub(crate) opened: core::cell::Cell<Option<ReadFileOpened>>,
         /// For a view whose bytes a pin does not keep mapped while a job fills them.
         pub(crate) aside: Option<ReadFileAside>,
+        /// Whether `continue_on_js_thread` has run: the view is then as long as it was after `fstat`.
+        pub(crate) has_continued: bool,
     }
 
     /// What `readFile` has open, and the size that `fstat` reports for a regular file (0 for any other).
@@ -4596,6 +4598,7 @@ pub(crate) mod args {
                 function,
                 opened: core::cell::Cell::new(None),
                 aside: None,
+                has_continued: false,
             }))
         }
 
@@ -4651,21 +4654,21 @@ pub(crate) mod args {
             }
         }
 
-        /// JS thread, after the dispatch that opened the file: calls `options.buffer(size)` and keeps the view it returns.
-        /// If that fails, the file is closed.
+        /// JS thread, after the dispatch that opened the file: calls `options.buffer(size)` and keeps the view
+        /// that it returns, or takes the length of the view again. If that fails, the file is closed.
         #[cold]
-        pub(super) fn call_function(
+        pub(super) fn continue_on_js_thread(
             &mut self,
             global: &JSGlobalObject,
             signal: Option<&AbortSignal>,
             flavor: Flavor,
         ) -> JsResult<()> {
-            let (Some((options, function)), Some(opened)) = (&self.function, self.opened.get_mut())
-            else {
+            let Some(opened) = self.opened.get_mut() else {
                 return Ok(());
             };
             let size = opened.size;
-            // Node's promise form does not call the function once the signal has aborted. Its callback form does.
+            self.has_continued = true;
+            // Node's promise form does not go on once the signal has aborted. Its callback form calls the function first.
             // https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/promises.js#L1227-L1244
             let aborted = match flavor {
                 Flavor::Async => {
@@ -4673,9 +4676,14 @@ pub(crate) mod args {
                 }
                 Flavor::Sync => None,
             };
-            let kept = match aborted {
-                Some(abort_error) => Err(global.throw_value(abort_error)),
-                None => function
+            let kept = match (aborted, &self.function, self.view.take()) {
+                (Some(abort_error), ..) => Err(global.throw_value(abort_error)),
+                // The old pin keeps the view until the new one has it.
+                (None, _, Some(pinned)) => {
+                    self.aside = None;
+                    self.keep_view(global, pinned.value, flavor == Flavor::Async)
+                }
+                (None, Some((options, function)), None) => function
                     .value()
                     .call(global, options.value(), &[JSValue::js_number(size as f64)])
                     .and_then(|view| {
@@ -4688,6 +4696,7 @@ pub(crate) mod args {
                         }
                         self.keep_view(global, view, flavor == Flavor::Async)
                     }),
+                (None, None, None) => Ok(()),
             };
             if kept.is_err() {
                 self.close_opened(flavor);
@@ -7366,7 +7375,7 @@ impl NodeFS {
     ) -> Maybe<ret::ReadFile> {
         match &args.destination {
             None => self.read_file_as(args, flavor),
-            Some(destination) => self.read_file_into(args, destination),
+            Some(destination) => self.read_file_into(args, destination, flavor),
         }
     }
 
@@ -7378,6 +7387,7 @@ impl NodeFS {
         &mut self,
         args: &args::ReadFile,
         destination: &args::ReadFileDestination,
+        flavor: Flavor,
     ) -> Maybe<ret::ReadFile> {
         let opened = match destination.opened.take() {
             Some(opened) => opened,
@@ -7404,6 +7414,17 @@ impl NodeFS {
             destination.opened.set(Some(opened));
             return Ok(ret::ReadFile::NeedsDestination);
         };
+        let byte_len = view.byte_len;
+        // JS has run since an async form took the length of the view, and can have made a buffer
+        // under it longer. Node takes the length after `fstat`, so the JS thread takes it again.
+        if flavor == Flavor::Async
+            && opened.size > byte_len as u64
+            && view.resizable
+            && !destination.has_continued
+        {
+            destination.opened.set(Some(opened));
+            return Ok(ret::ReadFile::NeedsDestination);
+        }
         let args::ReadFileOpened { source, size } = opened;
         let into_buffer = |filled| ret::ReadFile::IntoBuffer {
             view: view.value,
@@ -7413,7 +7434,6 @@ impl NodeFS {
 
         // Node's async forms refuse a file of 2 GiB or more with ERR_FS_FILE_TOO_LARGE before they look at the buffer.
         // `readFile` has no such limit here, in any form.
-        let byte_len = view.byte_len;
         if size > byte_len as u64 {
             return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
                 byte_len,
@@ -7425,48 +7445,56 @@ impl NodeFS {
 
         // The descriptor is `Copy`; the pin keeps the bytes for as long as `args` lives.
         let mut bytes = **view;
-        let mut read_aside: Vec<u8> = Vec::new();
-        let mut filled = match &destination.aside {
-            None => BorrowedBuf::from(&mut bytes.byte_slice_mut()[..end]),
-            Some(_) => {
-                if read_aside.try_reserve_exact(end).is_err() {
-                    return Err(with_path_like(
-                        sys::Error::from_code(E::ENOMEM, sys::Tag::read),
-                        &args.path,
-                    ));
-                }
-                BorrowedBuf::from(&mut read_aside.spare_capacity_mut()[..end])
-            }
+        let mut sink = match &destination.aside {
+            None => ReadFileSink::View(BorrowedBuf::from(&mut bytes.byte_slice_mut()[..end])),
+            Some(_) => ReadFileSink::Aside {
+                bytes: Vec::new(),
+                limit: end,
+                // A file with a size gets its bytes at once. One without gets them as it is read.
+                step: if size == 0 { 64 << 10 } else { end },
+            },
         };
+        let out_of_memory = |err| with_path_like(err, &args.path);
+        let mut did_not_fit = false;
         match &source {
-            ReadFileSource::Embedded(contents) => filled.unfilled().append(contents),
+            ReadFileSource::Embedded(contents) => sink
+                .read_with(|mut spare| {
+                    spare.append(contents);
+                    Ok(contents.len())
+                })
+                .map(drop)
+                .map_err(out_of_memory)?,
             ReadFileSource::Disk(file) => {
                 let mut ended = false;
-                while !ended && filled.len() < end {
+                while !ended && sink.len() < end {
                     if args.aborted() {
                         return Err(abort_err());
                     }
-                    ended = read_descriptor(file.fd(), filled.unfilled())? == 0;
+                    ended = sink
+                        .read_with(|spare| read_descriptor(file.fd(), spare))
+                        .map_err(out_of_memory)?
+                        == 0;
                 }
                 if size == 0 && !ended {
                     let mut one = [0u8; 1];
-                    if read_descriptor(file.fd(), BorrowedBuf::from(&mut one[..]).unfilled())? != 0
-                    {
-                        return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
-                            byte_len,
-                            file_size: None,
-                        }));
-                    }
+                    did_not_fit =
+                        read_descriptor(file.fd(), BorrowedBuf::from(&mut one[..]).unfilled())?
+                            != 0;
                 }
             }
         }
         // Closes a file that this opened, on the thread that read it.
         drop(source);
-        let bytes_read = filled.len();
-        if let Some(aside) = &destination.aside {
-            // SAFETY: the reads filled `bytes_read` bytes of the spare capacity.
-            unsafe { bun_core::vec::commit_spare(&mut read_aside, bytes_read) };
-            aside.bytes.set(read_aside);
+        let bytes_read = sink.len();
+        if let (ReadFileSink::Aside { bytes, .. }, Some(aside)) = (sink, &destination.aside) {
+            aside.bytes.set(bytes);
+        }
+        // As in Node, the view then holds the part of the file that it has room for.
+        if did_not_fit {
+            return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
+                byte_len,
+                file_size: None,
+            }));
         }
 
         if args.limit_size_for_javascript
@@ -9553,6 +9581,46 @@ node_fs_ops! {
 pub(crate) enum RealpathVariant {
     Native,
     Emulated,
+}
+
+/// Where `read_file_into` reads to.
+enum ReadFileSink<'a> {
+    /// The bytes of the view.
+    View(BorrowedBuf<'a, u8>),
+    /// Bytes of its own, of which `ReadFileAside` says why: up to `limit`, and `step` more each time that they are full.
+    Aside {
+        bytes: Vec<u8>,
+        limit: usize,
+        step: usize,
+    },
+}
+
+impl ReadFileSink<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::View(filled) => filled.len(),
+            Self::Aside { bytes, .. } => bytes.len(),
+        }
+    }
+
+    /// Appends what `read` writes to its cursor, which has no room once the sink is full.
+    fn read_with(
+        &mut self,
+        read: impl FnOnce(BorrowedCursor<'_, u8>) -> Maybe<usize>,
+    ) -> Maybe<usize> {
+        match self {
+            Self::View(filled) => read(filled.unfilled()),
+            Self::Aside { bytes, limit, step } => {
+                let room = *limit - bytes.len();
+                if bytes.capacity() == bytes.len()
+                    && bytes.try_reserve_exact(room.min(*step)).is_err()
+                {
+                    return Err(sys::Error::from_code(E::ENOMEM, sys::Tag::read));
+                }
+                append_with(bytes, room, read)
+            }
+        }
+    }
 }
 
 /// Where `readFile` reads from, for its `buffer` option.

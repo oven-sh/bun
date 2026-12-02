@@ -44,10 +44,6 @@ pub enum Error {
     InvalidValue,
     #[error("ConnectionFailed")]
     ConnectionFailed,
-    #[error("FailedToInitPipe")]
-    FailedToInitPipe,
-    #[error("FailedToBindPipe")]
-    FailedToBindPipe,
     #[error("HTTPForbidden")]
     HTTPForbidden,
     #[error("ExampleNotFound")]
@@ -324,8 +320,6 @@ impl Error {
             Self::TooSmall => "TooSmall",
             Self::InvalidValue => "InvalidValue",
             Self::ConnectionFailed => "ConnectionFailed",
-            Self::FailedToInitPipe => "FailedToInitPipe",
-            Self::FailedToBindPipe => "FailedToBindPipe",
             Self::HTTPForbidden => "HTTPForbidden",
             Self::ExampleNotFound => "ExampleNotFound",
             Self::GitHubRepositoryNotFound => "GitHubRepositoryNotFound",

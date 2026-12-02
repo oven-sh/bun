@@ -73,6 +73,9 @@ impl TransportHandle {
 /// What a socket handle drives when it isn't a `us_socket_t`: TLS over a JS stream, a Windows named pipe, a pipe descriptor. `bun_runtime::socket` has the implementors.
 pub trait Transport {
     fn is_closed(&self) -> bool;
+    fn is_established(&self) -> bool {
+        !self.is_closed()
+    }
     fn is_shutdown(&self) -> bool;
     /// Returns the bytes taken and the errno of a write that failed for good. Fewer bytes with no errno owe the owner one `on_writable`.
     fn write(&self, data: &[u8]) -> (i32, i32);
@@ -261,7 +264,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     pub fn is_established(&self) -> bool {
         on_socket!(self.socket;
             connected s => s.is_established(),
-            transport t => !t.is_closed(),
+            transport t => t.is_established(),
             else => false,
         )
     }
@@ -424,7 +427,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     }
 
     /// Write `data` and pass `file_descriptor` over the socket via SCM_RIGHTS.
-    /// POSIX-only — Windows IPC fd passing goes through libuv pipes instead.
+    /// POSIX-only — Windows IPC fd passing goes through pipes instead.
     ///
     /// LAYERING: takes the raw POSIX fd (`c_int`) rather than `bun_sys::Fd` —
     /// `bun_uws_sys` sits below `bun_sys`; callers extract `.native()` at the

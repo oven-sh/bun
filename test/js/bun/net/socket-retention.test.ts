@@ -445,8 +445,8 @@ test("node:net socket nothing references still connects when GC runs during the 
   }
 });
 
-// Windows routes `unix:` through WindowsNamedPipe. libuv reports a missing pipe
-// from the loop, but refuses a name with a NUL in it at once. By then the native
+// Windows routes `unix:` through WindowsNamedPipe. A missing pipe is reported from
+// the loop, but a name with a NUL in it is refused at once. By then the native
 // socket and its pipe exist, and the failed attempt has to release both.
 test.skipIf(!isWindows)(
   "a named-pipe connect that fails synchronously does not leak the native socket",

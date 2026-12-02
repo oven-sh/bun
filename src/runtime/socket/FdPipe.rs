@@ -69,7 +69,8 @@ impl FdPipe {
     /// Returns true if `on_poll` will report that the descriptor takes bytes again.
     #[cfg(not(windows))]
     fn wait_until_writable(&self) -> bool {
-        use bun_io::posix_event_loop::{Flags, Owner, PollTag};
+        use bun_io::posix_event_loop::Flags;
+        use bun_io::{Owner, PollTag};
         // kqueue doesn't reliably report a FIFO's readiness on macOS, and the write could wait forever.
         if !cfg!(target_os = "linux") {
             return false;

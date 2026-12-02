@@ -196,12 +196,6 @@ struct us_quic_stream_s : us_allocated_t {
  * free the stream while a method is still touching it.
  */
 
-#ifdef LIBUS_USE_LIBUV
-static void us_quic_on_timer(struct us_timer_t *t) {
-    us_quic_loop_process(us_timer_loop(t), US_QUIC_BEFORE_POLL);
-}
-#endif
-
 /* lsquic forbids entering the engine from a callback it made. Every engine
  * call that can make callbacks sits between this pair. */
 static int us_quic_driver_enter(us_quic_driver_t *d) {
@@ -270,16 +264,8 @@ void us_quic_loop_process(struct us_loop_t *loop, enum us_quic_pass_point point)
         if (diff >= 0 && (min_diff < 0 || diff < min_diff)) min_diff = diff;
     }
     us_quic_loop_end_walk(loop);
-    /* Relative µs from now. us_loop_run_bun_tick folds this into the poll timeout. libuv has no such hook, so arm a fallthrough uv_timer. */
+    /* Relative µs from now. us_loop_run_bun_tick folds this into the poll timeout. */
     loop->data.quic_next_tick_us = min_diff;
-#ifdef LIBUS_USE_LIBUV
-    if (min_diff >= 0) {
-        if (!loop->data.quic_timer)
-            loop->data.quic_timer = us_create_timer(loop, 1);
-        int ms = min_diff == 0 ? 1 : (min_diff + 999) / 1000;
-        us_timer_set(loop->data.quic_timer, us_quic_on_timer, ms, 0);
-    }
-#endif
 }
 
 /* Called after the deferred-task queue drains. Only does work when a
@@ -738,13 +724,8 @@ static lsquic_conn_ctx_t *us_quic_on_new_conn(void *if_ctx, lsquic_conn_t *conn)
     qs->ctx = ctx;
     /* QUIC connections share one UDP fd, so they aren't real polls. Count
      * each as a virtual poll so the loop stays alive while conns are open —
-     * the same invariant H1 gets from each TCP socket being a us_poll_t.
-     * libuv loop liveness is per-handle (uv_ref) rather than per-poll-count;
-     * the listen socket's uv_poll_t already keeps the loop alive until
-     * conn_count drops to 0 and we close it. */
-#ifndef LIBUS_USE_LIBUV
+     * the same invariant H1 gets from each TCP socket being a us_poll_t. */
     ctx->driver->loop->num_polls++;
-#endif
     ctx->conn_count++;
     /* Arm the sweep-timer refcount so DateHeaderTimer runs for h3-only
      * servers; the TCP path does this per-socket in context.cpp. */
@@ -764,9 +745,7 @@ static void us_quic_on_conn_closed(lsquic_conn_t *conn) {
     for (us_quic_socket_t **pp = &ctx->conns; *pp; pp = &(*pp)->next) {
         if (*pp == qs.get()) { *pp = qs->next; break; }
     }
-#ifndef LIBUS_USE_LIBUV
     ctx->driver->loop->num_polls--;
-#endif
     ctx->conn_count--;
     us_internal_disable_sweep_timer(ctx->driver->loop);
     if (ctx->conn_count == 0) {

@@ -496,6 +496,9 @@ impl WebSocketUpgradeContext {
             let adopted = us_socket_adopt(socket, group, kind as u8, -1, -1);
             assert!(!adopted.is_null());
         }
+        // Until the socket is closed, which can be long after the close event.
+        #[cfg(windows)]
+        Loop::get().ref_();
         ws.set_timeout(self.timeouts.get().idle);
         ws
     }
@@ -1153,6 +1156,8 @@ extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     let state = ws.state();
+    #[cfg(windows)]
+    Loop::get().unref();
     c::uws_socket_on_upgraded_close(ws.socket());
     if !state.is_shutting_down() {
         ws.leave_topics();

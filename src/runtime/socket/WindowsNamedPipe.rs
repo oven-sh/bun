@@ -13,25 +13,21 @@
 //! - Provides streaming writer interface that mirrors uSockets' write operations
 //! - Maintains the same connection lifecycle and state management as network sockets
 //! - Enables transparent use of Named Pipes in contexts expecting standard socket APIs
-//!
-//! Uses libuv for the underlying Named Pipe operations while maintaining compatibility
-//! with µWebSockets, bridging the gap between libuv's pipe handling and uSockets'
-//! unified socket interface.
 
 use core::cell::{Cell, OnceCell};
-use core::ffi::{c_uint, c_void};
+use core::ffi::c_uint;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_boringssl_sys as boringssl;
-use bun_collections::ByteVecExt;
-use bun_core::{ZStr, timespec};
-use bun_io::{IoEvent, Owner, PollTag, StreamingWriter, WriteHandler, WriteStatus};
+use bun_core::timespec;
+use bun_io::{
+    BufferedReader, IoEvent, Owner, Pipe, PipeConnect, PollTag, ReadResult, StreamingWriter,
+    WriteHandler, WriteStatus,
+};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{GlobalRef, JsCell, SysErrorJsc};
-use bun_libuv_sys::{UvHandle as _, UvStream as _};
-use bun_ptr::{AliasableBox, RefPtr};
-use bun_sys::windows::libuv as uv;
-use bun_sys::{self, Fd, ReturnCodeExt as _, SystemErrno};
+use bun_jsc::{GlobalRef, SysErrorJsc};
+use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
+use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
     self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport,
@@ -65,20 +61,15 @@ pub(crate) struct WindowsNamedPipe {
     /// Set before the pipe opens and freed with `self`: a `handle_traffic` frame can be on the stack when the pipe closes.
     wrapper: OnceCell<SSLWrapper>,
     pub(crate) root: Cell<*mut WindowsNamedPipe>,
-    /// Until [`start`](Self::start) hands it to `writer`.
-    pipe: JsCell<Option<uv::Owned<uv::Pipe>>>,
+    pending_connect: Cell<Option<PipeConnect>>,
     /// The per-thread VM singleton outlives this struct (it is torn down only
     /// at thread exit, after every named pipe is closed), so `&'static` is the
     /// honest model here rather than a threaded lifetime.
     pub(crate) vm: &'static VirtualMachine,
+    reader: BufferedReader,
     writer: StreamingWriter,
     /// Held while a write is in flight.
     inflight_write_ref: Cell<Option<RefPtr<Self>>>,
-
-    pub(crate) incoming: JsCell<Vec<u8>>, // Maybe we should use IPCBuffer here as well
-    pub(crate) connect_req: JsCell<uv::uv_connect_t>,
-    /// Held while libuv has `connect_req`.
-    connect_ref: Cell<Option<RefPtr<Self>>>,
 
     pub(crate) event_loop_timer: EventLoopTimer,
     pub(crate) current_timeout: Cell<u32>,
@@ -90,12 +81,11 @@ bun_event_loop::impl_timer_owner!(WindowsNamedPipe; from_timer_ptr => event_loop
 // `close` re-enters `on_close`, which may queue the free of `this`.
 bun_jsc::impl_abort_handle_owner!(WindowsNamedPipe, abort_handle, |this, _cause| {
     // SAFETY: trait contract: `this` is live.
-    unsafe { &*this }.close_or_cancel_connect()
+    unsafe { &*this }.close()
 });
 
 /// What a new pipe is opened over.
 enum Target<'a> {
-    /// A libuv descriptor.
     Fd(Fd),
     /// The name of the pipe to connect to.
     Path(&'a [u8]),
@@ -140,15 +130,12 @@ macro_rules! match_socket {
 bitflags::bitflags! {
     #[repr(transparent)]
     #[derive(Clone, Copy, Default)]
-    pub struct Flags: u16 {
+    pub struct Flags: u8 {
         const DISCONNECTED = 1 << 0;
         const IS_CLOSED    = 1 << 1;
-        /// `writer` has taken the pipe.
-        const PIPE_ADOPTED = 1 << 4;
         /// `shutdown()` ran on a plain pipe. The write side ends once queued data drains, and reads continue.
-        const SHUTDOWN_REQUESTED = 1 << 7;
-        /// libuv has the `uv_shutdown` request.
-        const SHUTDOWN_SENT = 1 << 8;
+        const SHUTDOWN_REQUESTED = 1 << 2;
+        const SHUTDOWN_SENT = 1 << 3;
     }
 }
 
@@ -176,25 +163,6 @@ impl WindowsNamedPipe {
         self.wrapper.get()
     }
 
-    /// Runs `f` on the pipe, which is dropped if that fails.
-    fn try_pipe(
-        &self,
-        tag: bun_sys::Tag,
-        f: impl FnOnce(&mut uv::Pipe) -> uv::ReturnCode,
-    ) -> bun_sys::Result<()> {
-        let rc = (self.pipe).with_mut(|pipe| f(pipe.as_mut().expect("not started")));
-        rc.to_result(tag).inspect_err(|_| self.pipe.set(None))
-    }
-
-    fn init_pipe(&self) -> bun_sys::Result<()> {
-        let uv_loop = self.vm.uv_loop();
-        self.try_pipe(bun_sys::Tag::pipe, |pipe| pipe.init(uv_loop, false))?;
-        // Until the writer records itself as the owner.
-        (self.pipe.get().as_ref().expect("not started"))
-            .set_owner(self.root_ptr().cast(), Self::stop_for_vm_teardown);
-        Ok(())
-    }
-
     /// Holds a ref on `self` until the returned guard drops.
     ///
     /// `self` frees itself from a task it queues when [`on_close`] releases
@@ -203,7 +171,7 @@ impl WindowsNamedPipe {
     /// that way), which runs that task. A callback that uses `self` after it
     /// dispatched to a handler holds this guard, so the free waits until the
     /// callback is done. `inflight_write_ref` does the same around an in-flight write,
-    /// and `connect_ref` around the connect.
+    /// and the `PipeConnect` callback around the connect.
     ///
     /// Only for paths that cannot run after `on_close` released the
     /// connection's ref (reads stop and the wrapper goes away in
@@ -229,32 +197,46 @@ impl WindowsNamedPipe {
         unsafe { SocketWithOwner::new(owner, uws::NewSocketHandler::from_transport(&self.handle)) }
     }
 
-    pub(crate) fn on_writer_io(&self, event: IoEvent) {
+    pub(crate) fn on_io(&self, event: IoEvent) {
         let _keep_alive = self.keep_alive();
-        self.writer.on_io(self, event);
+        if let IoEvent::Write(_) = event {
+            return self.writer.on_io(self, event);
+        }
+        let result = self
+            .reader
+            .read_chunks(self.vm.loop_ctx(), Some(event), |chunk, _| {
+                self.on_read(&chunk);
+                true
+            });
+        match result {
+            ReadResult::Pending => return,
+            // we received FIN but we dont allow half-closed connections right now
+            ReadResult::Done => {
+                match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
+                    fold(owner.on_end());
+                });
+            }
+            ReadResult::Err(err) => {
+                self.on_error(bun_sys::Error::from_code(
+                    err.get_errno(),
+                    bun_sys::Tag::read,
+                ));
+            }
+        }
+        self.writer.close(self);
     }
 
     fn dispatch_writable(&self) {
         match_socket!(self, |s| NewSocket::dispatch_writable(s));
     }
 
-    fn on_read(&self, nread: usize) {
-        bun_output::scoped_log!(WindowsNamedPipe, "onRead ({})", nread);
-        let _keep_alive = self.keep_alive();
-        // SAFETY: `nread` bytes written by libuv into on_read_alloc's slice.
-        self.incoming
-            .with_mut(|incoming| unsafe { incoming.uv_commit(nread) });
-
+    fn on_read(&self, data: &[u8]) {
+        bun_output::scoped_log!(WindowsNamedPipe, "onRead ({})", data.len());
         self.reset_timeout();
-
-        let mut data = self.incoming.replace(Vec::new());
-
         match self.wrapper_ref() {
-            Some(w) => w.receive_data(&mut &*self, data.as_slice()),
-            None => self.on_data(data.as_slice()),
+            Some(w) => w.receive_data(&mut &*self, data),
+            None => self.on_data(data),
         }
-        data.clear();
-        self.incoming.set(data);
     }
 
     #[inline]
@@ -262,21 +244,6 @@ impl WindowsNamedPipe {
         let p = self.root.get();
         debug_assert!(!p.is_null(), "WindowsNamedPipe root not recorded");
         p
-    }
-
-    fn on_read_error(&self, err: bun_sys::E) {
-        bun_output::scoped_log!(WindowsNamedPipe, "onReadError");
-        let _keep_alive = self.keep_alive();
-        if err == bun_sys::E::EOF {
-            // we received FIN but we dont allow half-closed connections right now
-            match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
-                fold(owner.on_end());
-            });
-            self.writer.close(self);
-            return;
-        }
-        self.on_error(bun_sys::Error::from_code(err, bun_sys::Tag::read));
-        self.writer.close(self);
     }
 
     /// `connectError` is the last event of a socket whose connect failed, so this pipe forgets the socket: neither `on_close`, which still fires on the asynchronous failure path, nor `Drop` touches it again.
@@ -390,14 +357,12 @@ impl WindowsNamedPipe {
             global_this,
             is_open: Cell::new(false),
             abort_handle: bun_jsc::AbortHandle::for_owner::<WindowsNamedPipe>(),
-            pipe: JsCell::new(Some(uv::Owned::zeroed())),
+            pending_connect: Cell::new(None),
             wrapper: OnceCell::new(),
             root: Cell::new(core::ptr::null_mut()),
+            reader: BufferedReader::init(),
             writer: StreamingWriter::default(),
             inflight_write_ref: Cell::new(None),
-            incoming: JsCell::new(Vec::new()),
-            connect_req: JsCell::new(bun_core::ffi::zeroed::<uv::uv_connect_t>()),
-            connect_ref: Cell::new(None),
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::WindowsNamedPipe),
             current_timeout: Cell::new(0),
             flags: Cell::new(Flags::DISCONNECTED),
@@ -428,7 +393,7 @@ impl WindowsNamedPipe {
         match_socket!(pipe, |s| s.attach());
         let started = match target {
             Target::Fd(fd) => pipe.open(fd, ssl_ctx),
-            Target::Path(path) => pipe.connect_path(path, ssl_ctx),
+            Target::Path(path) => pipe.connect(path, ssl_ctx),
         };
         if started.is_ok() {
             return Ok(());
@@ -438,7 +403,7 @@ impl WindowsNamedPipe {
         Err(SystemErrno::ENOENT)
     }
 
-    /// Makes a pipe over the libuv descriptor `fd` the transport of `socket`.
+    /// Makes a pipe over `fd` the transport of `socket`.
     pub(crate) fn from_fd(
         cx: &bun_jsc::JsThread<'_>,
         fd: Fd,
@@ -458,102 +423,43 @@ impl WindowsNamedPipe {
         Self::attach(cx, Target::Path(path), ssl_ctx, socket)
     }
 
-    fn connect_path(
-        &self,
-        path: &[u8],
-        ssl_ctx: Option<boringssl::OwnedSslCtx>,
-    ) -> bun_sys::Result<()> {
-        if path[path.len() - 1] == 0 {
-            return self.connect(ZStr::from_slice_with_nul(path), ssl_ctx);
-        }
-        self.connect(&bun_paths::Path::from(path), ssl_ctx)
-    }
-
-    /// `extern "C"` trampoline matching `uv_connect_cb` (`Pipe::connect`'s
-    /// `on_connect` parameter). Recovers `*mut Self` from `req->data` (set in
-    /// `connect()`) and forwards to the safe `&self` body. Only ever invoked
-    /// by libuv (coerces to the `uv_connect_cb` fn-pointer type at the
-    /// `Pipe::connect` call site).
-    extern "C" fn uv_on_connect(req: *mut uv::uv_connect_t, status: uv::ReturnCode) {
-        // SAFETY: `req` is `self.connect_req`, whose `data` was set to
-        // `self as *mut Self` in `connect`, and `connect_ref` keeps it alive.
-        let this = unsafe { &*(*req).data.cast::<Self>() };
-        let _connect_ref = this.connect_ref.take();
-        this.on_connect(status);
-    }
-
-    fn on_connect(&self, status: uv::ReturnCode) {
-        if let Some(err) = status.to_error(bun_sys::Tag::connect) {
-            self.pipe.set(None);
-            // The writer has no source to close, so it does not report `on_close`.
-            self.on_error(err);
-            self.on_close();
-            return;
-        }
-
-        self.update_flags(|f| f.set(Flags::DISCONNECTED, false));
-        if self.start() {
-            match self.wrapper_ref() {
-                // trigger onOpen and start the handshake
-                Some(w) => w.start(&mut &*self),
-                None => self.on_open(),
+    fn on_connect(&self, result: bun_sys::Result<Pipe>) {
+        let pipe = match result {
+            Ok(pipe) => pipe,
+            Err(err) => {
+                // The writer has no source to close, so it does not report `on_close`.
+                self.on_error(err);
+                return self.on_close();
             }
-        }
+        };
+        self.start(pipe);
         self.flush();
         // With nothing queued, no `on_write(Drained)` follows to send a shutdown requested before the connect.
         self.send_shutdown_if_drained();
     }
 
-    pub(crate) fn get_accepted_by(
-        &self,
-        server: &mut uv::Pipe,
-        ssl_ctx: Option<&boringssl::OwnedSslCtx>,
-    ) -> bun_sys::Result<()> {
-        debug_assert!(self.pipe.get().is_some());
-        self.update_flags(|f| f.set(Flags::DISCONNECTED, true));
-
-        self.init_tls_wrapper(ssl_ctx.cloned(), false);
-        self.init_pipe()?;
-        self.try_pipe(bun_sys::Tag::accept, |pipe| server.accept(pipe))?;
-
-        self.update_flags(|f| f.set(Flags::DISCONNECTED, false));
-        if self.start() {
-            match self.wrapper_ref() {
-                // trigger onOpen and start the handshake
-                Some(w) => w.start(&mut &*self),
-                None => self.on_open(),
-            }
-        }
-        bun_sys::Result::Ok(())
+    pub(crate) fn accept(&self, pipe: Pipe, ssl_ctx: Option<boringssl::OwnedSslCtx>) {
+        self.init_tls_wrapper(ssl_ctx, false);
+        self.start(pipe);
     }
 
     fn open(&self, fd: Fd, ssl_ctx: Option<boringssl::OwnedSslCtx>) -> bun_sys::Result<()> {
-        debug_assert!(self.pipe.get().is_some());
-        self.update_flags(|f| f.set(Flags::DISCONNECTED, true));
-
         self.init_tls_wrapper(ssl_ctx, true);
-        self.init_pipe()?;
-        self.try_pipe(bun_sys::Tag::open, |pipe| pipe.open(fd.uv()))?;
-
-        self.on_connect(uv::ReturnCode::ZERO);
-        bun_sys::Result::Ok(())
+        let pipe = Pipe::open_duplex(self.vm.uws_loop().port(), fd)?;
+        self.on_connect(Ok(pipe));
+        Ok(())
     }
 
     fn connect(&self, path: &[u8], ssl_ctx: Option<boringssl::OwnedSslCtx>) -> bun_sys::Result<()> {
-        debug_assert!(self.pipe.get().is_some());
-        self.update_flags(|f| f.set(Flags::DISCONNECTED, true));
-
         self.init_tls_wrapper(ssl_ctx, true);
-        self.init_pipe()?;
-
-        let ctx: *mut Self = self.root_ptr();
-        self.connect_req.with_mut(|req| {
-            req.data = ctx.cast::<c_void>();
-            self.try_pipe(bun_sys::Tag::connect2, |pipe| {
-                pipe.connect(req, path, ctx.cast::<c_void>(), Self::uv_on_connect)
-            })
+        let this = self.keep_alive();
+        let port = self.vm.uws_loop().port();
+        let queues = &crate::jsc_hooks::runtime_state_of(self.vm).pipe_connect_queues;
+        let pending_connect = PipeConnect::start(port, queues, path, move |result| {
+            this.pending_connect.take();
+            this.on_connect(result);
         })?;
-        self.connect_ref.set(Some(self.keep_alive()));
+        self.pending_connect.set(Some(pending_connect));
         Ok(())
     }
 
@@ -564,57 +470,39 @@ impl WindowsNamedPipe {
             .get_or_init(|| SSLWrapper::init_with_ctx(ctx, is_client));
     }
 
-    fn start(&self) -> bool {
-        let Some(mut pipe) = self.pipe.take() else {
-            return false;
-        };
-        pipe.unref();
-        let this: *mut Self = self.root_ptr();
-        self.update_flags(|f| f.insert(Flags::PIPE_ADOPTED));
-        let owner = Owner::new(PollTag::WindowsNamedPipe, this.cast());
+    fn start(&self, pipe: Pipe) {
+        self.update_flags(|f| f.remove(Flags::DISCONNECTED));
+        pipe.update_ref(false);
+        let owner = Owner::new(PollTag::WindowsNamedPipe, self.root_ptr().cast());
         // SAFETY: `owner` points to `self`, which is heap-allocated.
-        unsafe { self.writer.set_owner(owner) };
-        self.writer.start_with_pipe(self, pipe);
-        let Some(stream) = self.writer.get_stream() else {
-            self.on_error(bun_sys::Error::from_code(
-                bun_sys::E::PIPE,
-                bun_sys::Tag::read,
-            ));
-            return false;
-        };
-
-        // SAFETY: `stream` is the live `*mut uv_stream_t` for our pipe
-        // (returned by `writer.get_stream()`); the `StreamReader` impl
-        // below routes the trampolines back to `self`.
-        let read_start_result =
-            unsafe { (*stream).read_start_ctx::<Self>(this) }.to_result(bun_sys::Tag::listen);
-        if let bun_sys::Result::Err(err) = read_start_result {
-            self.on_error(err);
-            return false;
+        unsafe {
+            self.reader.set_owner(owner);
+            self.writer.set_owner(owner);
         }
-        true
-    }
-
-    /// `uv::open_handles` closes a not-yet-adopted pipe through here at teardown.
-    unsafe fn stop_for_vm_teardown(this: *mut core::ffi::c_void) {
-        // SAFETY: recorded right after `pipe.init` by this live object; replaced by
-        // the writer at adoption or dropped with the pipe.
-        unsafe { &*this.cast::<Self>() }.close_or_cancel_connect();
-    }
-
-    /// `close`, for a pipe that may still be connecting. That one is not the writer's yet, so
-    /// `close` has nothing to end and the connection would open later all the same: discarding the
-    /// pipe cancels the connect (libuv completes it with `UV_ECANCELED`), and `on_connect` reports
-    /// the error and the close.
-    pub(crate) fn close_or_cancel_connect(&self) {
-        if !self.flags.get().contains(Flags::PIPE_ADOPTED) {
-            self.pipe.set(None);
+        self.reader.set_pipe(pipe.clone());
+        self.writer.start_with_pipe(self, pipe);
+        // A failed write of the queued data has already closed the pipe.
+        if !self.reader.has_source() {
             return;
         }
-        self.close();
+        if let Err(err) = self.reader.start_with_current_source() {
+            return self.on_error(err);
+        }
+        match self.wrapper_ref() {
+            // trigger onOpen and start the handshake
+            Some(w) => w.start(&mut &*self),
+            None => self.on_open(),
+        }
     }
 
-    /// Half-closes with `uv_shutdown` once libuv has every queued byte. `writer.end()` would close the read side too and drop the peer's reply.
+    fn close_pipe(&self) {
+        if let Some(w) = self.wrapper_ref() {
+            let _ = w.shutdown(&mut &*self, false);
+        }
+        self.writer.end(self);
+    }
+
+    /// `writer.end()` would close the read side too and drop the peer's reply.
     fn send_shutdown_if_drained(&self) {
         let flags = self.flags.get();
         if !flags.contains(Flags::SHUTDOWN_REQUESTED)
@@ -625,28 +513,12 @@ impl WindowsNamedPipe {
         {
             return;
         }
-        let Some(stream) = self.writer.get_stream() else {
-            self.writer.end(self);
-            return;
-        };
         self.update_flags(|f| f.insert(Flags::SHUTDOWN_SENT));
-        let req = bun_core::heap::alloc(bun_core::ffi::zeroed::<uv::uv_shutdown_t>());
-        // SAFETY: `stream` is the live pipe stream owned by `self.writer`. libuv
-        // owns `req` until it calls `uv_on_shutdown`, with `UV_ECANCELED` if the handle
-        // closes first.
-        let rc = unsafe { uv::uv_shutdown(req, stream, Some(Self::uv_on_shutdown)) };
-        if rc.is_err() {
-            // SAFETY: libuv didn't take `req`, so the callback never runs.
-            unsafe { bun_core::heap::destroy(req) };
-            // Close the whole handle so the peer still sees EOF.
+        if self.reader.has_source() {
+            self.writer.shutdown_pipe();
+        } else {
             self.writer.end(self);
         }
-    }
-
-    /// Only frees the request. A canceled shutdown can run after its `WindowsNamedPipe` is gone.
-    extern "C" fn uv_on_shutdown(req: *mut uv::uv_shutdown_t, _status: core::ffi::c_int) {
-        // SAFETY: `req` comes from `heap::alloc` in `send_shutdown_if_drained`, and libuv calls this once.
-        unsafe { bun_core::heap::destroy(req) };
     }
 
     pub(crate) fn reset_timeout(&self) {
@@ -671,17 +543,13 @@ impl WindowsNamedPipe {
     /// Free internal resources, it can be called multiple times.
     // Private idempotent helper invoked from on_close and Drop.
     // Owned fields (writer, wrapper) free themselves via their own Drop impls; only
-    // the side effects (timer cancel, read_stop, take()) remain explicit here.
+    // the side effects (timer cancel, close, take()) remain explicit here.
     fn release_resources(&self) {
         bun_output::scoped_log!(WindowsNamedPipe, "deinit");
         // clear the timer
         self.set_timeout(0);
         // After a TLS close_notify the pipe is still open.
-        if let Some(stream) = self.writer.get_stream() {
-            // SAFETY: `stream` is the live pipe stream; `uv_read_stop`
-            // always succeeds and is a no-op if not reading.
-            unsafe { (*stream).read_stop() };
-        }
+        self.reader.deinit();
         self.writer.close_without_reporting(self);
         self.writer.discard_queued();
         if let Some(w) = self.wrapper_ref() {
@@ -696,6 +564,10 @@ impl Transport for WindowsNamedPipe {
             return wrapper.is_closed();
         }
         self.flags.get().disconnected()
+    }
+
+    fn is_established(&self) -> bool {
+        !self.flags.get().disconnected() && !self.is_closed()
     }
 
     fn is_shutdown(&self) -> bool {
@@ -740,44 +612,37 @@ impl Transport for WindowsNamedPipe {
         self.send_shutdown_if_drained();
     }
 
+    /// Cancels a pending connect, which `on_connect` reports as `ECANCELED`, or else closes the pipe.
     fn close(&self) {
-        if let Some(w) = self.wrapper_ref() {
-            let _ = w.shutdown(&mut &*self, false);
-        }
-        self.writer.end(self);
+        let Some(pending_connect) = self.pending_connect.take() else {
+            return self.close_pipe();
+        };
+        let _keep_alive = self.keep_alive();
+        drop(pending_connect);
+        self.on_connect(Err(bun_sys::Error::from_code(
+            bun_sys::E::ECANCELED,
+            bun_sys::Tag::connect,
+        )));
     }
 
     fn pause_stream(&self) -> bool {
-        let Some(stream) = self.writer.get_stream() else {
-            return self.pipe.get().is_some();
-        };
-        // SAFETY: `stream` is the live pipe stream.
-        unsafe { (*stream).read_stop() };
-        true
+        self.reader.pause();
+        self.reader.has_source() || self.pending_connect.is_some()
     }
 
     fn resume_stream(&self) -> bool {
-        let Some(stream) = self.writer.get_stream() else {
-            return false;
-        };
-        let this: *mut Self = self.root_ptr();
-        // SAFETY: `stream` is the live `*mut uv_stream_t` for our pipe
-        // (returned by `writer.get_stream()`); the `StreamReader` impl
-        // below routes the trampolines back to `self`.
-        let read_start_result =
-            unsafe { (*stream).read_start_ctx::<Self>(this) }.to_result(bun_sys::Tag::listen);
-        read_start_result.is_ok()
+        let has_source = self.reader.has_source();
+        if has_source {
+            let _ = self.reader.unpause();
+        }
+        has_source
     }
 
     fn shutdown_read(&self) {
         if let Some(wrapper) = self.wrapper_ref() {
             wrapper.shutdown_read();
         } else {
-            if let Some(stream) = self.writer.get_stream() {
-                // SAFETY: `stream` is the live pipe stream; `uv_read_stop`
-                // always succeeds and is a no-op if not reading.
-                unsafe { (*stream).read_stop() };
-            }
+            self.reader.pause();
         }
     }
 
@@ -854,12 +719,12 @@ impl WriteHandler for WindowsNamedPipe {
         } else {
             self.fail_connect(SystemErrno::from_raw(err.errno));
         }
-        self.close();
+        self.close_pipe();
     }
 
     fn on_close(&self) {
         bun_output::scoped_log!(WindowsNamedPipe, "onClose");
-        self.pipe.set(None);
+        self.reader.deinit();
         if !self.flags.get().is_closed() {
             self.update_flags(|f| f.set(Flags::IS_CLOSED, true)); // only call onClose once
             match_socket!(self, |s| if let Some(owner) = s.owner().take() {
@@ -881,30 +746,5 @@ impl WriteHandler for WindowsNamedPipe {
     fn set_has_inflight_write(&self, value: bool) {
         self.inflight_write_ref
             .set(value.then(|| self.keep_alive()));
-    }
-}
-
-/// The three `stream.readStart` callbacks (alloc/error/read) baked into a
-/// trait so the
-/// `extern "C"` libuv trampoline is monomorphised over `WindowsNamedPipe`.
-// SAFETY: nothing touches `incoming` between `on_read_alloc` and the report of the read.
-unsafe impl uv::StreamReader for WindowsNamedPipe {
-    #[inline]
-    fn on_read_alloc(this: &Self, suggested_size: usize) -> *mut [u8] {
-        this.incoming
-            .with_mut(|incoming| incoming.uv_alloc_spare(suggested_size))
-    }
-    #[inline]
-    fn on_read_error(this: &Self, err: core::ffi::c_int) {
-        // The trampoline only reaches this arm when `nreads < 0`, and for any
-        // negative code `translate_uv_error_to_e` already
-        // yields a concrete `E` (falling back to `UNKNOWN` for unmapped
-        // codes). Pass it straight through; do NOT remap UNKNOWN→CANCELED.
-        let e = bun_sys::windows::translate_uv_error_to_e(err);
-        this.on_read_error(e);
-    }
-    #[inline]
-    unsafe fn on_read(this: &Self, nread: usize) {
-        this.on_read(nread);
     }
 }

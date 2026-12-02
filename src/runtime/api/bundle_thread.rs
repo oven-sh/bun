@@ -497,10 +497,6 @@ fn spawn(name: &str, main: fn()) -> std::io::Result<()> {
     thread.spawn(main).map(drop)
 }
 
-/// Used to keep the bundle thread from spinning on Windows
-#[cfg(windows)]
-extern "C" fn timer_callback(_: *mut bun_sys::windows::libuv::Timer) {}
-
 fn thread_main() {
     Output::Source::configure_named_thread(zstr!("Bundler"));
     let uws_loop: &bun_uws::Loop = match bun_uws::Loop::try_get() {
@@ -511,15 +507,6 @@ fn thread_main() {
             return fail_next(state, &<&str>::from(err));
         }
     };
-
-    // At function scope: the loop holds its address.
-    #[cfg(windows)]
-    let mut timer: bun_sys::windows::libuv::Timer = bun_core::ffi::zeroed();
-    #[cfg(windows)]
-    {
-        timer.init(uws_loop.uv_loop());
-        timer.start(u64::MAX, u64::MAX, Some(timer_callback));
-    }
 
     let seat: &'static Seat = Box::leak(Box::new(Seat {
         cancelled: AtomicBool::new(false),

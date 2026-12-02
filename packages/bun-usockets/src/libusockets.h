@@ -171,7 +171,6 @@ enum {
 /* Library types publicly available */
 struct us_socket_t;
 struct us_connecting_socket_t;
-struct us_timer_t;
 struct us_socket_group_t;
 struct us_socket_vtable_t;
 struct us_listen_socket_t;
@@ -233,25 +232,6 @@ struct us_udp_socket_t *us_create_udp_socket_from_fd(us_loop_r loop, void (*data
 
 /* This one is ugly, should be ext! not user */
 void *us_udp_socket_user(struct us_udp_socket_t *s);
-
-/* Public interfaces for timers. libuv (Windows) only — epoll/kqueue schedules
- * on bun.JSC.EventLoopTimer, no file descriptor or syscall. */
-#ifdef _WIN32
-
-/* Create a new high precision, low performance timer. May fail and return null */
-struct us_timer_t *us_create_timer(us_loop_r loop, int fallthrough);
-
-/* */
-void us_timer_close(struct us_timer_t *timer, int fallthrough);
-
-/* Arm a timer with a delay from now and eventually a repeat delay.
- * Specify 0 as repeat delay to disable repeating. Specify both 0 to disarm. */
-void us_timer_set(struct us_timer_t *timer, void (*cb)(struct us_timer_t *t), int ms, int repeat_ms);
-
-/* Returns the loop for this timer */
-struct us_loop_t *us_timer_loop(struct us_timer_t *t);
-
-#endif
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Socket groups & dispatch
@@ -590,7 +570,7 @@ void *us_socket_session_sink(us_socket_r s);
 /* Public interfaces for loops */
 
 /* Returns a new event loop with user data extension */
-struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(us_loop_r loop),
+struct us_loop_t *us_create_loop(void (*wakeup_cb)(us_loop_r loop),
     void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
 
 /* Frees the loop immediately */
@@ -599,16 +579,9 @@ void us_loop_free(us_loop_r loop) nonnull_fn_decl;
 /* Returns the loop user data extension */
 void *us_loop_ext(us_loop_r loop) nonnull_fn_decl;
 
-/* Blocks the calling thread and drives the event loop until no more non-fallthrough polls are scheduled */
-void us_loop_run(us_loop_r loop) nonnull_fn_decl;
-
-
 /* Signals the loop from any thread to wake up and execute its wakeup handler from the loop's own running thread.
  * This is the only fully thread-safe function and serves as the basis for thread safety */
 void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
-
-/* Hook up timers in existing loop */
-void us_loop_integrate(us_loop_r loop) nonnull_fn_decl;
 
 /* Public interfaces for polls */
 
@@ -757,7 +730,7 @@ int us_socket_get_error(us_socket_r s);
 /* A writable event's write made zero progress: does that prove the peer is
  * gone? On epoll/kqueue a writable event implies real send-buffer space, so
  * no progress means the send itself failed (EPIPE/ECONNRESET folded to 0) and
- * the answer is always yes. The libuv backend's completion model can deliver
+ * the answer is always yes. The IOCP backend's completion model can deliver
  * a writable completion for space the same loop iteration already refilled,
  * making a stall there routine backpressure, so it asks the kernel
  * (SO_ERROR, then a zero-byte send probe). */
@@ -768,9 +741,6 @@ int us_socket_stalled_write_means_peer_gone(us_socket_r s);
 int us_socket_delivered_bytes(us_socket_r s, uint64_t *bytes);
 /* Returns 1 and moves *mark forward if at least min_bytes were delivered since us_socket_delivered_bytes() read *mark. */
 int us_socket_delivered_since(us_socket_r s, uint64_t *mark, uint64_t min_bytes);
-
-void us_socket_ref(us_socket_r s);
-void us_socket_unref(us_socket_r s);
 
 void us_socket_nodelay(us_socket_r s, int enabled);
 int us_socket_keepalive(us_socket_r s, int enabled, unsigned int delay);
@@ -789,9 +759,9 @@ void us_socket_read_now(us_socket_r s);
 #endif
 
 /* Decide what eventing system to use by default */
-#if !defined(LIBUS_USE_EPOLL) && !defined(LIBUS_USE_LIBUV) && !defined(LIBUS_USE_GCD) && !defined(LIBUS_USE_KQUEUE) && !defined(LIBUS_USE_ASIO)
+#if !defined(LIBUS_USE_EPOLL) && !defined(LIBUS_USE_IOCP) && !defined(LIBUS_USE_GCD) && !defined(LIBUS_USE_KQUEUE) && !defined(LIBUS_USE_ASIO)
 #if defined(_WIN32)
-#define LIBUS_USE_LIBUV
+#define LIBUS_USE_IOCP
 #elif defined(__APPLE__) || defined(__FreeBSD__)
 #define LIBUS_USE_KQUEUE
 #else

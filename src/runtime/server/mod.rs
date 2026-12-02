@@ -1242,7 +1242,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             self.base_url_string_for_joining
                 .set(self.config.get().base_url_string_for_joining(Some(port)));
         }
-        self.vm().event_loop_handle.set(Some(bun_io::Loop::get()));
+        self.vm().event_loop_handle.set(Some(bun_uws::Loop::get()));
         if !SSL {
             self.vm().add_listening_socket_for_watch_mode(listener.fd());
         }
@@ -2108,7 +2108,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             if !tcp {
                                 jsc::VirtualMachine::get()
                                     .event_loop_handle
-                                    .set(Some(bun_io::Loop::get()));
+                                    .set(Some(bun_uws::Loop::get()));
                             }
                         }
                     }

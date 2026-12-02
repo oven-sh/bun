@@ -1,6 +1,5 @@
 import { setSocketOptions } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { isPosix } from "harness";
 
 /**
  * `tick()` resolves once an in-process receiver has read everything written to loopback before the call.
@@ -124,7 +123,7 @@ function chunkedRequest(path = "/") {
   return `POST ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n`;
 }
 
-describe.if(isPosix)("HTTP server handles chunked transfer encoding", () => {
+describe("HTTP server handles chunked transfer encoding", () => {
   test.concurrent("writes separated by a loopbackClock() tick arrive as separate reads", async () => {
     // If the writes coalesced, the split-segment cases below would still pass, but on unsplit input.
     // The kernel promises no order between two connections, so a round may coalesce. Most must not.
@@ -332,7 +331,7 @@ describe.if(isPosix)("HTTP server handles chunked transfer encoding", () => {
   });
 });
 
-describe.if(isPosix)("HTTP server handles fragmented requests", () => {
+describe("HTTP server handles fragmented requests", () => {
   test.concurrent("parses pipelined requests trickling in through a tiny send buffer", async () => {
     // A 1-byte send buffer delivers the requests a few bytes at a time, so over 20 pipelined requests
     // the reads end at offsets all over the request, including right after the request line.

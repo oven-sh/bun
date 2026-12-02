@@ -7,8 +7,8 @@ import net from "node:net";
 import tls from "node:tls";
 import { bytesWrittenUntil, patterned, receive } from "./unsent-bytes-helpers";
 
-// Windows uses the libuv eventing backend; bsd_recv/bsd_send are still the
-// chokepoints there but errno semantics differ. Land POSIX coverage first.
+// bsd_recv/bsd_send are the chokepoints on Windows too, but errno semantics
+// differ there. Land POSIX coverage first.
 const skip = !fault.available() || isWindows;
 
 afterEach(() => fault.clear());

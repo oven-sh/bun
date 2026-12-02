@@ -342,9 +342,6 @@ private:
 
     template <bool IsNodeHttp>
     static us_socket_t *onData(us_socket_t *s, char *data, int length) {
-        // ref the socket to make sure we process it entirely before it is closed
-        us_socket_ref(s);
-
         // total overhead is about 210k down to 180k
         // ~210k req/sec is the original perf with write in data
         // ~200k req/sec is with cork and formatting
@@ -368,9 +365,6 @@ private:
 
         /* Do not accept any data while in shutdown state. node:http is half-open: the socket of 'connect' or 'upgrade' and the body of the request in flight still read after socket.end(). */
         if (us_socket_is_shut_down((us_socket_t *) s) && !(IsNodeHttp && httpResponseData->isParserDetached()) && !readsBodyBehindOwnFin(httpResponseData)) {
-            /* Balance the us_socket_ref above — every other return path
-             * reaches the unref via returnedData. */
-            us_socket_unref(s);
             return s;
         }
 
@@ -387,17 +381,14 @@ private:
                 unsigned int n = (unsigned int) length < 24u - matched ? (unsigned int) length : 24u - matched;
                 bool isPrefix = memcmp(data, preface + matched, n) == 0;
                 if (isPrefix && matched + n >= 4) {
-                    us_socket_unref(s);
                     return httpContextData->onHttp2(httpContextData->http2Context, s, data, length, matched);
                 }
                 if (isPrefix) {
                     httpResponseData->h2PrefaceMatched = (unsigned char) (matched + n);
-                    us_socket_unref(s);
                     return s;
                 }
                 httpResponseData->h2PrefaceMatched = HttpResponseData<SSL>::PROTOCOL_DECIDED;
                 if (!httpContextData->allowHttp1) {
-                    us_socket_unref(s);
                     return rejectHttp1(s);
                 }
                 if (matched) {
@@ -414,7 +405,6 @@ private:
             if (httpContextData->onHttp2 && httpResponseData->h2PrefaceMatched != HttpResponseData<SSL>::PROTOCOL_DECIDED) {
                 httpResponseData->h2PrefaceMatched = HttpResponseData<SSL>::PROTOCOL_DECIDED;
                 if (!httpContextData->allowHttp1) {
-                    us_socket_unref(s);
                     return rejectHttp1(s);
                 }
             }
@@ -424,11 +414,7 @@ private:
             if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData) [[unlikely]] {
                 httpContextData->nodeHttpHooks->onRawRead(httpResponseData->socketData, data, length);
                 /* That ran JavaScript: a closed or upgraded socket no longer has an HttpResponseData. */
-                if (us_socket_is_closed(s)) {
-                    return s;
-                }
-                if (us_socket_kind(s) != socketKind()) {
-                    us_socket_unref(s);
+                if (isClosedOrUpgraded(s)) {
                     return s;
                 }
             }
@@ -443,17 +429,12 @@ private:
                 HttpParserError parseError = ((HttpResponseData<SSL, true> *) httpResponseData)->parseError;
                 if (parseError != HTTP_PARSER_ERROR_NONE && httpContextData->onClientError && !httpResponseData->isParserDetached()) {
                     httpContextData->onClientError(SSL, s, parseError, data, length);
-                    if (us_socket_is_closed(s)) {
-                        return s;
-                    }
                 }
-                us_socket_unref(s);
                 return s;
             }
         }
         /* Nor is anything parsed behind a complete response that closes the connection, while that response drains (onWritable closes then). */
         if (httpResponseData->isDrainingBeforeClose() && !httpResponseData->isConnectRequest) [[unlikely]] {
-            us_socket_unref(s);
             return s;
         }
 
@@ -712,7 +693,6 @@ private:
                         return nullptr;
                     }
                     /* A socket whose write side is shut down stays, with its parser detached. The rest of this read isn't HTTP either. */
-                    us_socket_unref((us_socket_t *) user);
                     ((AsyncSocket<SSL> *) user)->uncork();
                     return nullptr;
                 }
@@ -749,11 +729,6 @@ private:
                 httpContextData->onClientError(SSL, s, result.error, data, length);
                 if (!isClosedOrUpgraded(s) && httpResponseData->socketData) {
                     httpContextData->nodeHttpHooks->onParseFailed(httpResponseData->socketData);
-                }
-                /* Balance the parsing ref taken at the top of onData (the
-                 * success path does this through returnedData). */
-                if (!us_socket_is_closed(s)) {
-                    us_socket_unref(s);
                 }
                 if (!isClosedOrUpgraded(s)) {
                     /* JavaScript destroyed the socket earlier in this read: run the deferred close now. */
@@ -807,9 +782,6 @@ private:
 
         /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
         if (returnedData != nullptr) {
-            /* We don't want open sockets to keep the event loop alive between HTTP requests */
-            us_socket_unref((us_socket_t *) returnedData);
-
             if constexpr (IsNodeHttp) {
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_NOTIFY_READ_PARSED) {
                     httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_NODE_NOTIFY_READ_PARSED;
@@ -878,13 +850,6 @@ private:
 
         /* If we upgraded, check here (differ between nullptr close and nullptr upgrade) */
         if (us_socket_kind(s) != socketKind()) {
-            /* The socket of 'connect' or 'upgrade' holds the loop through its own handle, which unref() and the peer's FIN release. */
-            if constexpr (IsNodeHttp) {
-                if (!us_socket_is_closed(s)) {
-                    us_socket_unref(s);
-                }
-            }
-
             /* Uncork here as well (note: what if we failed to uncork and we then pub/sub before we even upgraded?) */
             ((AsyncSocket<SSL> *) s)->uncork();
 
@@ -911,7 +876,6 @@ private:
 
     /* RFC 9112 9.6: nothing behind a complete response that closes the connection is a request. Ends the parse of this read and runs onData's tail. onData drops later reads. */
     static void *stopBehindClosingResponse(us_socket_t *s, HttpResponseData<SSL> *httpResponseData) {
-        us_socket_unref(s);
         ((AsyncSocket<SSL> *) s)->uncork();
         ((HttpResponse<SSL> *) s)->closeIfDoneAndMarked(httpResponseData);
         return nullptr;
@@ -932,7 +896,7 @@ private:
                 /* onEnd deferred close for these bytes; a writable event that
                  * moves nothing (EPIPE) means the peer is gone and this would
                  * otherwise spin the writable dispatch until idle timeout.
-                 * Except on libuv, where a stale SEND completion can move
+                 * Except on Windows, where a stale SEND completion can move
                  * nothing on a healthy socket; there the kernel is asked. */
                 if (flushed == 0
                     && (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN)
@@ -981,7 +945,7 @@ private:
                 /* Bun.serve: onEnd deferred close for a tryEnd tail (offset < total,
                  * nothing in AsyncSocketData::buffer). A retry that moves zero bytes
                  * after the peer's FIN is EPIPE; close instead of spinning. Except
-                 * on libuv, where the retry can stall while the TLS layer's spill
+                 * on Windows, where the retry can stall while the TLS layer's spill
                  * is still blocked on a healthy socket; there the kernel is asked.
                  * A file body never moves offset. Its failed sendfile() or write() closes the socket. */
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RECEIVED_FIN)
@@ -1345,28 +1309,20 @@ public:
         return options | LIBUS_LISTEN_DEFER_ACCEPT;
     }
 
-    static us_listen_socket_t *unrefListenSocket(us_listen_socket_t *socket) {
-        // we dont depend on libuv ref for keeping it alive
-        if (socket) {
-            us_socket_unref(&socket->s);
-        }
-        return socket;
-    }
-
     /* Listen to port using this HttpContext. ssl_ctx may be nullptr for plain HTTP. */
     us_listen_socket_t *listen(struct ssl_ctx_st *sslCtx, const char *host, int port, int options, int *error, int *dnsError) {
-        return unrefListenSocket(us_socket_group_listen(&group, socketKind(), sslCtx, host, port, tcpListenOptions(options), socketExtSize(), error, dnsError));
+        return us_socket_group_listen(&group, socketKind(), sslCtx, host, port, tcpListenOptions(options), socketExtSize(), error, dnsError);
     }
 
     /* Listen to unix domain socket using this HttpContext */
     us_listen_socket_t *listen_unix(struct ssl_ctx_st *sslCtx, const char *path, size_t pathlen, int options, int *error) {
-        return unrefListenSocket(us_socket_group_listen_unix(&group, socketKind(), sslCtx, path, pathlen, options, socketExtSize(), error));
+        return us_socket_group_listen_unix(&group, socketKind(), sslCtx, path, pathlen, options, socketExtSize(), error);
     }
 
     /* Listen on a descriptor the caller already bound. On failure the caller keeps it and *error holds the errno. */
     us_listen_socket_t *listen_fd(struct ssl_ctx_st *sslCtx, LIBUS_SOCKET_DESCRIPTOR fd, int options, int *error) {
         /* 511 is Node's default backlog: node:http's listen({ fd }) is the one caller. */
-        return unrefListenSocket(us_socket_group_listen_fd(&group, socketKind(), sslCtx, fd, 511, tcpListenOptions(options), socketExtSize(), error));
+        return us_socket_group_listen_fd(&group, socketKind(), sslCtx, fd, 511, tcpListenOptions(options), socketExtSize(), error);
     }
 };
 

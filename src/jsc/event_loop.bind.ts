@@ -13,7 +13,7 @@ export const ActiveTasks = b.dictionary({
   numPolls: b.i32,
   iteration: b.u64,
   sweepTimerCount: b.i32,
-  sweepDeadline: b.f64.optional,
+  sweepDeadline: b.f64,
 });
 
 export const getActiveTasks = b.fn({ returns: ActiveTasks, capability: "heap" });

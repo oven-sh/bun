@@ -43,13 +43,9 @@ struct us_internal_unresumable_socket_t {
 };
 
 struct us_internal_loop_data_t {
-#ifdef LIBUS_USE_LIBUV
-    struct us_timer_t *sweep_timer;
-#else
     /* Absolute monotonic ns of the next sweep, or -1. Folded into the poll
      * timeout — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
-#endif
     /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context. The sweep timer is armed while this isn't 0. */
     int sweep_timer_count;
     /* Counts the sweeps. us_socket_t.timeout is the count at which that socket's timeout is due. */
@@ -68,12 +64,6 @@ struct us_internal_loop_data_t {
     int quic_walk_depth;
     /* µs until a driver wants its next pass, or -1. us_quic_loop_process writes it, and us_loop_run_bun_tick bounds the poll timeout with it right after loop_pre. */
     long long quic_next_tick_us;
-#ifdef LIBUS_USE_LIBUV
-    /* A fallthrough us_timer_t armed to quic_next_tick_us so the uv loop wakes
-     * for lsquic's time-driven state. POSIX folds the deadline into the
-     * epoll_pwait2 timeout via getTimeout() instead. */
-    struct us_timer_t *quic_timer;
-#endif
     struct us_socket_group_t *iterator;
     char *recv_buf;
     char *send_buf;
@@ -93,20 +83,17 @@ struct us_internal_loop_data_t {
     /* We do not care if this flips or not, it doesn't matter */
     size_t iteration_nr;
     void* jsc_vm;
-    /* Reentrancy depth of us_loop_run / us_loop_run_bun_tick (and us_loop_pump
-     * on libuv). When >1, we are inside a nested tick (e.g. waitForPromise from
-     * a poll callback). Freeing closed sockets must be deferred to the
-     * outermost tick so the outer dispatch doesn't read a freed poll. */
+    /* Reentrancy depth of us_loop_run_bun_tick. When >1, we are inside a
+     * nested tick (e.g. waitForPromise from a poll callback). Freeing closed
+     * sockets must be deferred to the outermost tick so the outer dispatch
+     * doesn't read a freed poll. */
     int tick_depth;
     /* Filled by us_socket_resume(), closed by us_internal_loop_post(). */
     int num_unresumable_sockets;
     struct us_internal_unresumable_socket_t *unresumable_sockets;
     /* No later than the earliest staggered connect attempt on this loop, monotonic ns, or -1.
-     * POSIX folds it into the poll timeout with the sweep; libuv arms connect_timer. */
+     * Folded into the poll timeout with the sweep. */
     long long connect_next_tick_ns;
-#ifdef LIBUS_USE_LIBUV
-    struct us_timer_t *connect_timer;
-#endif
 };
 
 #endif // LOOP_DATA_H

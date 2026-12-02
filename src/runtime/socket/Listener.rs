@@ -33,16 +33,9 @@ use crate::socket::WindowsNamedPipe;
 use crate::socket::uws_jsc::throw_listen_errno;
 
 #[cfg(windows)]
-use core::ptr::NonNull;
-
-#[cfg(windows)]
 use bun_core::strings;
 #[cfg(windows)]
 use bun_jsc::GlobalRef;
-#[cfg(windows)]
-use bun_libuv_sys::UvHandle as _;
-#[cfg(windows)]
-use bun_sys::windows::libuv as uv;
 
 bun_output::define_scoped_log!(log, Listener, visible);
 
@@ -110,7 +103,9 @@ pub(crate) enum Connections {
 pub(crate) enum ListenerType {
     Uws(uws_sys::OwnedListenSocket),
     #[cfg(windows)]
-    NamedPipe(ListeningPipe),
+    NamedPipe {
+        _server: bun_io::PipeServer,
+    },
     #[default]
     None,
 }
@@ -357,26 +352,18 @@ impl Listener {
                         .into_js_wrapper(cx.global());
                 let js_value = this_value.to_js();
                 let this_ref = this_value.payload_guard();
-                let this: *mut Listener = this_ref.as_ptr();
                 stop_stale(&this_ref.handlers);
                 // TODO: server_name is not supported on named pipes, I belive its , lets wait for
                 // someone to ask for it
 
-                // we need to add support for the backlog parameter on listen here we use the
-                // default value of nodejs
-                match WindowsNamedPipeListeningContext::listen(
-                    cx.global(),
-                    &pipe_buf[..pipe_len],
-                    511,
-                    this,
-                ) {
-                    Ok(named_pipe) => this_ref.listener.set(ListenerType::NamedPipe(named_pipe)),
-                    Err(e) => {
-                        // EUNKNOWN and UV_EAI_* (>= 3000) aren't codes Node reports for a listen().
-                        if let ListenPipeError::Sys(sys_err) = &e
-                            && let Some((_, errno)) = sys_err.get_error_code_tag_name()
+                match listen_on_named_pipe(cx.global(), &pipe_buf[..pipe_len], &this_ref) {
+                    Ok(server) => {
+                        (this_ref.listener).set(ListenerType::NamedPipe { _server: server })
+                    }
+                    Err(err) => {
+                        // EUNKNOWN isn't a code Node reports for a listen().
+                        if let Some((_, errno)) = err.get_error_code_tag_name()
                             && errno != bun_sys::SystemErrno::EUNKNOWN
-                            && (errno as u16) < 3000
                         {
                             return Err(throw_listen_errno(
                                 cx.global(),
@@ -385,15 +372,9 @@ impl Listener {
                                 errno,
                             ));
                         }
-                        let detail = match &e {
-                            ListenPipeError::Other(err) => err.name(),
-                            // Sys whose errno has no node-style code (EUNKNOWN / UV_EAI_*).
-                            ListenPipeError::Sys(..) => "UNKNOWN",
-                        };
                         return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "Failed to listen at {}: {}",
+                            "Failed to listen at {}: UNKNOWN",
                             bstr::BStr::new(&pipe_buf[..pipe_len]),
-                            detail
                         )));
                     }
                 }
@@ -412,7 +393,7 @@ impl Listener {
                 this_value.set_js_ref_strong(cx.global());
                 this_ref.poll_ref.ref_(bun_io::js_vm_ctx());
                 // SAFETY: its address does not change; leaves its context in `Drop`.
-                unsafe { bun_jsc::AbortHandle::arm_owner(this, cx.context()) };
+                unsafe { bun_jsc::AbortHandle::arm_owner(this_ref.as_ptr(), cx.context()) };
                 this_ref.register_for_hot_reload(hot_key);
                 return Ok(js_value);
             }
@@ -694,12 +675,9 @@ impl Listener {
     pub(crate) fn get_fd<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         let fd = match self.listener.get() {
             ListenerType::Uws(uws_listener) => {
-                // On Windows the listening socket fd is a system-kind SOCKET
-                // handle; routing it through `.uv()` panics for anything but
-                // stdio. The sys_jsc helper branches on kind
-                // (system→u64, uv→i32, posix→i32).
+                // On Windows the fd is a SOCKET handle, for which `.crt()` panics.
                 use bun_sys_jsc::FdJsc as _;
-                uws_listener.fd().to_js_without_making_lib_uv_owned()
+                uws_listener.fd().to_js_without_making_crt_owned()
             }
             _ => JSValue::js_number(-1.0),
         };
@@ -1071,97 +1049,39 @@ pub(crate) fn named_pipe<'a>(
     connection: &UnixOrHost,
     buffer: &'a mut [u8],
 ) -> Option<NamedPipe<'a>> {
-    use bun_sys::FdExt as _;
+    use bun_sys::windows as w;
     match connection {
         // we check if the path is a named pipe otherwise we try to connect using AF_UNIX
         UnixOrHost::Unix(path) => normalize_pipe_name(path, buffer).map(NamedPipe::Path),
         UnixOrHost::Fd(fd) if fd.kind() == bun_core::FdKind::System => None,
         UnixOrHost::Fd(fd) => {
-            let uvfd = fd.uv();
-            let fd_type = uv::uv_guess_handle(uvfd);
-            if fd_type == uv::HandleType::NamedPipe {
-                return Some(NamedPipe::Fd(*fd));
-            }
-            // is not a libuv fd, check if it's a named pipe
-            let osfd: uv::uv_os_fd_t = uvfd as usize as uv::uv_os_fd_t;
-            if fd_type != uv::HandleType::Unknown
-                || bun_sys::windows::GetFileType(osfd) != bun_sys::windows::FILE_TYPE_PIPE
-            {
-                return None;
-            }
-            // yay its a named pipe lets make it a libuv fd
-            Some(NamedPipe::Fd(
-                Fd::from_system(osfd)
-                    .make_lib_uv_owned()
-                    .unwrap_or_else(|_| panic!("failed to allocate file descriptor")),
-            ))
+            let fd = if fd.native() == w::INVALID_HANDLE_VALUE {
+                Fd::from_system(core::ptr::without_provenance_mut(fd.crt() as usize))
+            } else {
+                *fd
+            };
+            (w::GetFileType(fd.native()) == w::FILE_TYPE_PIPE).then_some(NamedPipe::Fd(fd))
         }
         UnixOrHost::Host { .. } => None,
     }
 }
 
+/// `listener` drops the result before it is torn down.
 #[cfg(windows)]
-pub(crate) struct WindowsNamedPipeListeningContext {
-    pub(crate) uv_pipe: uv::Pipe,
-    /// BACKREF: the parent `Listener` allocated this context in
-    /// `listen_named_pipe` and outlives it (cleared to `None` in
-    /// `ListeningPipe::drop` before the listener is torn down). `BackRef`
-    /// centralises the safe deref so call sites don't open-code a raw
-    /// `NonNull::as_ref`.
-    pub(crate) listener: Option<bun_ptr::BackRef<Listener>>,
-    pub global_this: GlobalRef,
-    /// JSC_BORROW: process-lifetime singleton; `&'static` so call sites read
-    /// `self.vm.is_shutting_down()` without a raw-pointer deref.
-    pub(crate) vm: &'static VirtualMachine,
-}
-
-/// A context whose pipe is on the loop, so it is freed once libuv has closed the pipe.
-#[cfg(windows)]
-pub(crate) struct ListeningPipe(NonNull<WindowsNamedPipeListeningContext>);
-
-#[cfg(windows)]
-impl Drop for ListeningPipe {
-    fn drop(&mut self) {
-        extern "C" fn on_closed(pipe: *mut uv::Pipe) {
-            // SAFETY: `data` is the box `listen` leaked, and libuv is done with it.
-            unsafe {
-                bun_core::heap::destroy((*pipe).data.cast::<WindowsNamedPipeListeningContext>())
-            };
-        }
-        let this = self.0.as_ptr();
-        // SAFETY: live until `on_closed` runs.
-        unsafe {
-            (*this).listener = None;
-            (*this).uv_pipe.data = this.cast::<c_void>();
-            (*this).uv_pipe.close(on_closed);
-        }
-    }
-}
-
-#[cfg(windows)]
-enum ListenPipeError {
-    Sys(bun_sys::Error),
-    Other(crate::Error),
-}
-
-#[cfg(windows)]
-impl WindowsNamedPipeListeningContext {
-    fn on_client_connect(this: *mut Self, status: uv::ReturnCode) {
-        // SAFETY: `this` is the `data` pointer libuv hands back; it was set to a
-        // live heap `WindowsNamedPipeListeningContext` in `listen_named_pipe`.
-        // Shared borrow — `on_create` re-enters JS; the one `&mut`
-        // (the `uv_pipe` field) is taken through the root pointer below.
-        let this_ref = unsafe { &*this };
-        if status != uv::ReturnCode::ZERO || this_ref.listener.is_none() {
-            // connection dropped, or we are deiniting/closing
-            return;
-        }
-        // `BackRef` deref — owner `Listener` outlives this context (see field doc).
-        let listener_ref = this_ref.listener.unwrap();
-        let listener: &Listener = listener_ref.get();
+fn listen_on_named_pipe(
+    global_this: &JSGlobalObject,
+    path: &[u8],
+    listener: &Listener,
+) -> bun_sys::Result<bun_io::PipeServer> {
+    use crate::socket::windows_named_pipe::OwnedSocket;
+    let listener = bun_ptr::BackRef::new(listener);
+    let global_this = GlobalRef::from(global_this);
+    let vm = global_this.bun_vm();
+    //TODO: add readableAll and writableAll support if someone needs it
+    bun_io::PipeServer::listen(vm.uws_loop().port(), path, move |pipe| {
+        let listener = listener.get();
         // An accepted pipe is the listening script's.
-        let entered = this_ref.vm.enter_context(listener.context);
-        use crate::socket::windows_named_pipe::OwnedSocket;
+        let entered = vm.enter_context(listener.context);
         // Owned for the whole accept: JS below can replace the slot through setSecureContext().
         let ssl_ctx = listener.secure_ctx.get().clone();
         let socket: OwnedSocket = if ssl_ctx.is_some() {
@@ -1169,89 +1089,9 @@ impl WindowsNamedPipeListeningContext {
         } else {
             OwnedSocket::of(Listener::on_create::<false>(listener))
         };
-
-        let client =
-            WindowsNamedPipe::create(&this_ref.global_this.js_thread(entered.context()), socket);
-
-        // SAFETY: from the root pointer, and `this_ref` (shared) never touches `uv_pipe`.
-        let server = unsafe { &mut (*this).uv_pipe };
-        if client.get_accepted_by(server, ssl_ctx.as_ref()).is_err() {
-            // connection dropped
-            client.self_ref.set(None);
-        }
-    }
-
-    /// `uv_connection_cb` trampoline — recovers `*Self` from `handle.data`
-    /// (set by `Pipe::listen`) and forwards to [`on_client_connect`].
-    /// Only ever invoked by libuv (coerces to the `uv_connection_cb` fn-pointer
-    /// type at the `Pipe::listen_named_pipe` call site); body wraps its derefs
-    /// explicitly — matches the `extern "C" fn` callback convention used in
-    /// `udp_socket.rs` / `bun_io::BufferedReader`.
-    extern "C" fn uv_on_client_connect(handle: *mut uv::uv_stream_t, status: uv::ReturnCode) {
-        // SAFETY: `data` was set to `*mut Self` by `Pipe::listen` below.
-        let this = unsafe { (*handle).data.cast::<WindowsNamedPipeListeningContext>() };
-        Self::on_client_connect(this, status);
-    }
-
-    fn listen(
-        global_this: &JSGlobalObject,
-        path: &[u8],
-        backlog: i32,
-        listener: *mut Listener,
-    ) -> Result<ListeningPipe, ListenPipeError> {
-        // Heap-allocate at the final address so libuv can
-        // store a pointer back into `uv_pipe`.
-        let mut owned = bun_ptr::AliasableBox::new(WindowsNamedPipeListeningContext {
-            uv_pipe: bun_core::ffi::zeroed(),
-            listener: NonNull::new(listener).map(bun_ptr::BackRef::from),
-            global_this: GlobalRef::from(global_this),
-            vm: global_this.bun_vm(),
-        });
-        let this = owned.as_ptr();
-
-        let loop_ = owned.vm.uv_loop();
-        if owned.uv_pipe.init(loop_, false).is_err() {
-            return Err(ListenPipeError::Other(crate::Error::FailedToInitPipe));
-        }
-        let pipe = ListeningPipe(owned.into_non_null());
-
-        // SAFETY: `this` is live; `&mut uv_pipe` is scoped to this call.
-        let listen_rc = unsafe {
-            (*this).uv_pipe.listen_named_pipe(
-                &bun_paths::Path::from(path.strip_suffix(b"\0").unwrap_or(path)),
-                backlog,
-                this.cast::<c_void>(),
-                Self::uv_on_client_connect,
-            )
-        };
-        if listen_rc.is_err() {
-            // Surface the real error code: EADDRINUSE (name taken) vs
-            // EACCES (pipe namespace denied) need different caller
-            // handling, and a generic bind failure hides that.
-            use bun_sys::ReturnCodeExt as _;
-            return Err(match listen_rc.to_error(bun_sys::Tag::listen) {
-                Some(err) => ListenPipeError::Sys(err),
-                // Unreachable in practice: the uv→errno mapping is total.
-                None => ListenPipeError::Other(crate::Error::FailedToBindPipe),
-            });
-        }
-        //TODO: add readableAll and writableAll support if someone needs it
-        // if(uv.uv_pipe_chmod(&this.uvPipe, uv.UV_WRITABLE | uv.UV_READABLE) != 0) {
-        // this.closePipeAndDeinit();
-        // return error.FailedChmodPipe;
-        //}
-
-        // `uv_listen` made the pipe an active+ref'd uv handle. Strip libuv's
-        // loop ref so the owning `Listener`'s `poll_ref` is the only thing
-        // keeping the process alive (the contract usockets' libuv backend
-        // applies to its handles); otherwise `server.unref()` drops the
-        // `poll_ref` but the uv handle still pins `uv_loop_alive` and the
-        // process never exits.
-        // SAFETY: `this` is live; `&mut uv_pipe` is scoped to this call.
-        unsafe { (*this).uv_pipe.unref() };
-
-        Ok(pipe)
-    }
+        WindowsNamedPipe::create(&global_this.js_thread(entered.context()), socket)
+            .accept(pipe, ssl_ctx);
+    })
 }
 
 /// What the JS `serverName` handler answered.

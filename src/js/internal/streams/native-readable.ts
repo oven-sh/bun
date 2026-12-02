@@ -30,7 +30,6 @@ let dynamicallyAdjustChunkSize = (_?) => (
 
 interface NativeReadable extends $Node.Readable {
   $bunNativePtr: NativePtr | undefined;
-  $start?: typeof ensureConstructed;
   ref: typeof ref;
   unref: typeof unref;
   [kRefCount]: number;
@@ -98,10 +97,6 @@ function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal):
 
   stream.ref = ref;
   stream.unref = unref;
-  if (process.platform === "win32") {
-    // Only used by node:tty on Windows
-    stream.$start = ensureConstructed;
-  }
 
   // Not through `options`: an aborted signal destroys the stream at once, and only `destroy` above cancels the handle.
   if (signal) addAbortSignal(signal, stream);
@@ -109,17 +104,6 @@ function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal):
   $debug(`[${stream.debugId}] constructed!`);
 
   return stream;
-}
-
-function ensureConstructed(this: NativeReadable, cb: null | (() => void)) {
-  $debug(`[${this.debugId}] ensureConstructed`);
-  if (this[kConstructed]) return;
-  this[kConstructed] = true;
-  const ptr = this.$bunNativePtr;
-  if (!ptr) return;
-  $assert(typeof ptr.start === "function", "NativeReadable.start is not a function");
-  ptr.start(this[kHighWaterMark]);
-  if (cb) cb();
 }
 
 // maxToRead can be the highWaterMark (by default) or the remaining amount of the stream to read

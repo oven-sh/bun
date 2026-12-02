@@ -1,8 +1,6 @@
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 
-#[cfg(windows)]
-use crate::Timer;
 use crate::{ConnectingSocket, Loop, SocketGroup, udp, us_socket_t};
 
 /// Layout placeholder for the `mutex` field of `us_internal_loop_data_t`.
@@ -28,21 +26,16 @@ bun_opaque::opaque_ffi! {
 /// never reads it.
 #[repr(C)]
 pub struct InternalLoopData {
-    #[cfg(windows)]
-    sweep_timer: Cell<*mut Timer>,
-    #[cfg(not(windows))]
     sweep_next_tick_ns: Cell<i64>,
     sweep_timer_count: Cell<i32>,
     sweep_tick: Cell<u32>,
     sweep_time_ms: Cell<u64>,
     accept_batches_ns: Cell<u64>,
-    wakeup_async: Cell<*mut us_internal_async>,
+    pub(crate) wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,
     quic_head: Cell<*mut c_void>,
     quic_walk_depth: Cell<c_int>,
     quic_next_tick_us: Cell<i64>,
-    #[cfg(windows)]
-    quic_timer: Cell<*mut Timer>,
     pub iterator: Cell<*mut SocketGroup>,
     recv_buf: Cell<*mut u8>,
     send_buf: Cell<*mut u8>,
@@ -74,8 +67,6 @@ pub struct InternalLoopData {
     /// `us_internal_unresumable_socket_t *`. Only `loop.c` reads or frees this list.
     unresumable_sockets: Cell<*mut c_void>,
     connect_next_tick_ns: Cell<i64>,
-    #[cfg(windows)]
-    connect_timer: Cell<*mut Timer>,
 }
 
 impl InternalLoopData {
@@ -106,7 +97,6 @@ impl InternalLoopData {
     }
 
     /// When the next timeout sweep is due.
-    #[cfg(not(windows))]
     pub fn sweep_next_tick_ns(&self) -> i64 {
         self.sweep_next_tick_ns.get()
     }

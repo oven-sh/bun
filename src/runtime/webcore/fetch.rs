@@ -1152,19 +1152,10 @@ fn fetch_impl(
             let opened_fd_res: bun_sys::Result<bun_sys::Fd> = {
                 let store = body.store().expect("needs_to_read_file implies store");
                 match &store.data.as_file().pathlike {
-                    // On Windows `read_file` would wrap dup's HANDLE in a CRT fd that the close below never frees.
-                    PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd).and_then(|duped| {
-                        bun_sys::CloseOnDrop::new(duped)
-                            .make_lib_uv_owned_for_syscall(bun_sys::Tag::dup)
-                            .map(bun_sys::CloseOnDrop::into_raw)
-                    }),
+                    PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
                     PathOrFileDescriptor::Path(path) => {
                         let zpath = path.slice_z(&mut open_path_buf);
-                        let flags = if cfg!(windows) {
-                            bun_sys::O::RDONLY
-                        } else {
-                            bun_sys::O::RDONLY | bun_sys::O::NOCTTY
-                        };
+                        let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
                         // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
                         bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
                     }

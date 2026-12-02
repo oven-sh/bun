@@ -571,7 +571,7 @@ impl SocketConfig {
                     if mode.is_server() || generated.fd_is_raw_socket {
                         return Fd::from_system(v as u32 as usize as *mut core::ffi::c_void);
                     }
-                    Fd::from_uv(v)
+                    Fd::from_crt(v)
                 }),
                 fd_is_write_only: false,
                 local_binding: generated.local_address.map(|address| {

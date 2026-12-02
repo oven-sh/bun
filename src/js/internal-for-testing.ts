@@ -1009,12 +1009,12 @@ export const getEventLoopStats: () => {
   numPolls: number;
   loopActive: boolean;
   eventLoopAlive: boolean;
-  /** usockets/libuv loop iterations so far (us_internal_loop_pre count). */
+  /** usockets loop iterations so far (us_internal_loop_pre count). */
   iteration: number;
   /** The sockets the usockets timeout sweep runs for. Its timer is armed while this isn't 0. */
   sweepTimerCount: number;
-  /** When the next sweep is due, in ns of the monotonic clock, or -1 while the timer is off. Not on Windows, where libuv has the timer. */
-  sweepDeadline?: number;
+  /** When the next sweep is due, in ns of the monotonic clock, or -1 while the timer is off. */
+  sweepDeadline: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
 /** Runs the event loop under the caller until `promise` settles. Throws what it rejects with. */
@@ -1024,8 +1024,6 @@ export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),
   fromUrl: $bindgen("hosted_git_info_jsc.bind.ts", "fromUrl"),
 };
-
-export const translateUVErrorToE = $bindgen("error_jsc.bind.ts", "translateUVErrorToE");
 
 export const translateNtStatusToE = $bindgen("error_jsc.bind.ts", "translateNtStatusToE");
 

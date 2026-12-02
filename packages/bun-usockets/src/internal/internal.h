@@ -59,8 +59,8 @@ void us_internal_loop_update_pending_ready_polls(struct us_loop_t *loop,
 #include "internal/eventing/epoll_kqueue.h"
 #endif
 
-#ifdef LIBUS_USE_LIBUV
-#include "internal/eventing/libuv.h"
+#ifdef LIBUS_USE_IOCP
+#include "internal/eventing/iocp.h"
 #endif
 
 #ifndef LIKELY
@@ -118,7 +118,7 @@ struct us_allocated_t {
 #define LIBUS_ECONNREFUSED WSAECONNREFUSED
 #define LIBUS_EADDRINUSE WSAEADDRINUSE
 #define LIBUS_ETIMEDOUT WSAETIMEDOUT
-/* What libuv translates to UV_ECANCELED (uv_translate_sys_error). */
+/* The Winsock code that the runtime maps to ECANCELED. */
 #define LIBUS_ECANCELED WSAEINTR
 #else
 #include <errno.h>
@@ -222,13 +222,11 @@ void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
 /* Makes the next sweep a whole period from now. */
 void us_internal_restart_sweep_timer(struct us_loop_t *loop);
-/* CLOCK_MONOTONIC (uv_hrtime on libuv) in ns: the clock the sweep and connect
- * deadlines are measured against, so anything comparing against one must read it. */
+/* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
+ * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
-#ifndef LIBUS_USE_LIBUV
 long long us_internal_sweep_timeout_ns(struct us_loop_t *loop);
 void us_internal_sweep_if_due(struct us_loop_t *loop);
-#endif
 /* Wake the loop no later than `ns` to start a staggered connect attempt. */
 void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns);
 /* Start every staggered attempt that is due and re-arm for the next one. */
@@ -270,10 +268,21 @@ void us_internal_async_wakeup(struct us_internal_async *a);
 size_t us_internal_accept_poll_event(struct us_poll_t *p);
 int us_internal_poll_type(struct us_poll_t *p);
 void us_internal_poll_set_type(struct us_poll_t *p, int poll_type);
-/* Closes a stopped poll's descriptor. On epoll/kqueue this is bsd_close_socket.
- * On libuv the descriptor must outlive the handle's uv_close, which can be
- * deferred (see us_poll_stop in eventing/libuv.c). */
-void us_internal_poll_close_fd(struct us_poll_t *p);
+#ifdef _WIN32
+void us_internal_poll_set_shared(struct us_poll_t *p);
+#endif
+struct timespec;
+int us_internal_loop_has_polls(us_loop_r loop);
+/* Nonzero if us_internal_loop_wait is known not to block. */
+int us_internal_loop_prepare_wait(us_loop_r loop);
+/* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
+void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
+void us_internal_loop_dispatch(us_loop_r loop);
+#ifndef LIBUS_USE_IOCP
+/* A poll callback re-entered the loop (expect().rejects -> waitForPromise) before the outer tick dispatched its whole batch. Polling now
+ * would overwrite the rest of it, and a one-shot poll in it would never fire again. Nonzero if there was a rest. */
+int us_internal_loop_dispatch_rest_of_batch(us_loop_r loop);
+#endif
 
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
@@ -612,9 +621,6 @@ struct us_internal_callback_t {
   int cb_expects_the_loop;
   int leave_poll_ready;
   void (*cb)(struct us_internal_callback_t *cb);
-#ifdef LIBUS_USE_LIBUV
-  unsigned has_added_timer_to_event_loop;
-#endif
 };
 
 #endif

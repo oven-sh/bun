@@ -1646,19 +1646,27 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   if (measured) {
     return {
       priority,
-      steps: ["D4pds_v7", "D4pds_v5", "E4pds_v6", "D8pds_v6", "D4pds_v6"].flatMap((size, index) =>
-        [0, 1, 2, 3].map(wave => ({
-          key: `diagnose-machine-${index}${wave}`,
-          label: `${getPlatformLabel(measured)} - diagnose ${size} ${wave}`,
-          agents: getEc2Agent(measured, { instanceType: `Standard_${size}` }),
-          retry: getRetry(),
-          depends_on: wave ? [`diagnose-machine-${index}${wave - 1}`] : [],
-          allow_dependency_failure: true,
-          parallelism: 6,
+      steps: [
+        getBuildBunStep(
+          buildPlatforms.find(({ os, arch }) => os === "windows" && arch === "aarch64")!,
+          options,
+        ),
+        {
+          key: "diagnose-machine-0",
+          label: `${getPlatformLabel(measured)} - diagnose`,
+          agents: getEc2Agent(measured, { instanceType: "Standard_D4pds_v7" }),
+          parallelism: 3,
           timeout_in_minutes: 15,
-          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 1",
-        })),
-      ),
+          env: { DIAGNOSE_ALL: 1 },
+          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 1.5",
+        },
+        // There is only quota for a few at a time.
+        {
+          ...getTestBunStep(measured, options),
+          agents: getEc2Agent(measured, { instanceType: "Standard_D4pds_v7" }),
+          ...{ concurrency: 3, concurrency_group: "tmp-windows-aarch64-v7" },
+        },
+      ],
     };
   }
 

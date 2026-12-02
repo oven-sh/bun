@@ -137,7 +137,7 @@ if (!isMainThread) {
     }
     const median = seconds.toSorted((a, b) => a - b)[seconds.length >> 1];
     console.log("SCREEN", median, seconds.join(" "));
-    if (median < 23) process.exit(0);
+    if (median < 23 && !process.env.DIAGNOSE_ALL) process.exit(0);
   }
   const work = fs.mkdtempSync(join(os.tmpdir(), "diagnose-"));
   const counters = [

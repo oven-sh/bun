@@ -14,7 +14,7 @@ use bun_core::WStr;
 use bun_core::strings::u16_is_lead;
 use bun_windows_sys::{CONSOLE_SCREEN_BUFFER_INFO, COORD, SMALL_RECT};
 
-use super::kernel32_2::{GetConsoleMode, SetConsoleMode};
+use super::kernel32::{GetConsoleMode, SetConsoleMode};
 use super::{BOOL, DWORD, HANDLE, ULONG, Win32Error, check, kernel32};
 use crate::windows_format::key_input::InputRecord;
 

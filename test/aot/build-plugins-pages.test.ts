@@ -28,6 +28,16 @@ buildBothWays("compile/aot/pages and files of an executable, and the plugins of 
     },
     prints: "true true true\n",
   },
+  "the script of a page calls a macro": {
+    files: {
+      "main.ts": serve("./page.html", `script.includes("made by the macro"), script.includes("join")`),
+      "types.d.ts": types,
+      "page.html": `<!doctype html><html><head><script type="module" src="./client.ts"></script></head><body></body></html>`,
+      "client.ts": `import { made } from "./macro.ts" with { type: "macro" }; console.log(made());`,
+      "macro.ts": `export const made = () => ["made", "by", "the", "macro"].join(" ");`,
+    },
+    prints: "true false\n",
+  },
   "onLoad changes the script and the style sheet of a page": {
     files: {
       "main.ts": serve(

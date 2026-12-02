@@ -328,7 +328,7 @@ pub mod defines {
         }
     }
 
-    /// Threads share it only through the read-only `Box<Define>`, and the `StoreRef`s in `value` point into immutable, process-lifetime AST stores.
+    /// Threads share it only through the read-only `Box<Define>`, and the `StoreRef`s in `value` point into immutable nodes in the arena of the transpiler that loaded them.
     #[derive(Clone)]
     pub struct DefineData {
         pub value: ExprData,

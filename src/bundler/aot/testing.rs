@@ -109,6 +109,5 @@ pub fn with_front_end_inputs<R>(
     let result = then(&options, &services, log);
     drop(services.shut_down());
     drop(bundle);
-    bun_sema_driver::wake_idle_region_threads();
     Some(result)
 }

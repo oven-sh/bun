@@ -181,6 +181,8 @@ pub struct VirtualMachine {
     // self-referential and cannot carry `<'a>`, so we erase to `'static` and the
     // owner guarantees the borrowed `log` outlives the VM (see `init`).
     pub transpiler: JsCell<Transpiler<'static>>,
+    /// The arena of `transpiler`, except on the main thread.
+    _transpiler_heap: Option<bun_ptr::AliasableBox<bun_alloc::Arena>>,
     /// `None` when hot reload is disabled.
     pub bun_watcher: JsCell<Option<bun_watcher::OwnedWatcher>>,
     pub(crate) console: Box<crate::console_object::ConsoleObject>,
@@ -2768,7 +2770,13 @@ impl VirtualMachine {
 
         // Saves a `mi_heap_new`/`mi_heap_destroy` pair.
         static MAIN_HEAP: bun_core::Once<bun_alloc::Arena> = bun_core::Once::new();
-        let heap = MAIN_HEAP.get_or_init(bun_alloc::Arena::borrowing_default);
+        let own_heap =
+            (!opts.is_main_thread).then(|| bun_ptr::AliasableBox::new(bun_alloc::Arena::new()));
+        let heap = match &own_heap {
+            // SAFETY: moves into the VM, which drops it after the transpiler.
+            Some(heap) => unsafe { heap.as_non_null().as_ref() },
+            None => MAIN_HEAP.get_or_init(bun_alloc::Arena::borrowing_default),
+        };
 
         let mut args = core::mem::take(&mut opts.transform_options);
         let preserve_symlinks = args.preserve_symlinks.unwrap_or(false);
@@ -2788,6 +2796,7 @@ impl VirtualMachine {
         let vm = VirtualMachine {
             global: EnginePtr(Cell::new(core::ptr::null_mut())),
             transpiler: JsCell::new(transpiler),
+            _transpiler_heap: own_heap,
             bun_watcher: JsCell::new(None),
             console,
             log: Cell::new(NonNull::new(log)),

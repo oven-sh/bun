@@ -287,7 +287,6 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         further_package_names.sort_by(|a, b| a.path.cmp(&b.path));
     }
     drop(bundle);
-    bun_sema_driver::wake_idle_region_threads();
 
     match result {
         Ok(compilation) => {

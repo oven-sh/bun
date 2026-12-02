@@ -111,8 +111,8 @@ impl AstAllocState {
         debug_assert!(size != 0 && size <= BUMP_MAX && align.is_power_of_two());
         debug_assert!(align <= mimalloc::MI_MAX_ALIGN_SIZE);
         debug_assert!(self.bump_cursor <= BUMP_CHUNK);
-        // SAFETY: `bump_cursor <= BUMP_CHUNK` (invariant: only advanced below
-        // after the bounds check), so `add` is at most one-past-the-end.
+        // SAFETY: `bump_cursor <= BUMP_CHUNK` (invariant: advanced below after
+        // the bounds check, or set to the end), so `add` is at most one-past-the-end.
         let cur = unsafe {
             self.bump_chunk
                 .as_mut_ptr()
@@ -232,6 +232,14 @@ pub fn reset_active_state() {
 pub fn set_active_spill_heap(heap: *mut mimalloc::Heap) {
     if let Some(state) = active_state() {
         state.set_spill_heap(heap);
+    }
+}
+
+/// Sends small allocations of the *installed* state to its spill heap too, so that they outlive the state.
+#[inline]
+pub fn always_spill() {
+    if let Some(state) = active_state() {
+        state.bump_cursor = BUMP_CHUNK;
     }
 }
 

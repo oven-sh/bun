@@ -793,6 +793,40 @@ describe.concurrent("the thread that runs macros", () => {
     expect(await bun(["index.ts"], files, twoThreads)).toEqual(ok(`"1,10"`, `"2,20"`, `"3,30"`));
   });
 
+  test.each([
+    ["a string", `'"' + Buffer.alloc(1 << 20, "a") + '"'`, `SMALL`],
+    ["an array", `"[" + Buffer.alloc(1 << 17, "0,") + "0]"`, `SMALL`],
+    [
+      "a string that the Worker of a macro inherits",
+      `'"' + Buffer.alloc(1 << 20, "a") + '"'`,
+      `new Promise((resolve, reject) => {
+        const worker = new Worker(import.meta.dir + "/worker.ts");
+        worker.onmessage = ({ data }) => resolve(data);
+        worker.onerror = reject;
+      })`,
+    ],
+  ])("a build does not leak a define that is %s", async (_, large, returns) => {
+    const files = {
+      "worker.ts": `postMessage(SMALL);`,
+      "m.ts": `export const m = () => ${returns};`,
+      "calls.ts": calls("m"),
+      "index.ts": `
+        import { heapStats } from "bun:jsc";
+        const inLargeBlocks = () => (Bun.gc(true), heapStats().mimalloc.malloc_huge.current / 1024 / 1024);
+        const before = inLargeBlocks();
+        for (let i = 0; i < 4; i++) {
+          const { outputs } = await Bun.build({ entrypoints: ["calls.ts"], define: { LARGE: ${large}, SMALL: String(i) } });
+          console.log((await outputs[0].text()).match(/value = (.*);/)[1]);
+        }
+        // The threads of the last builds are still on their way out. Each copy that leaks is 1 MiB.
+        const deadline = performance.now() + 1000;
+        while (inLargeBlocks() - before > 2.5 && performance.now() < deadline) await Bun.sleep(5);
+        console.log(inLargeBlocks() - before > 2.5 ? "leaked" : "freed");
+      `,
+    };
+    expect(await bun(["index.ts"], files)).toEqual(ok("0", "1", "2", "3", "freed"));
+  });
+
   test.each(["--hot", "--watch", "build --watch"])("%s runs the macro again when its module changes", async flags => {
     const macro = (version: number) =>
       `import { dep } from "./dep.ts";\nlet calls = 0;\nexport const version = () => [${version}, dep, ++calls].join();`;

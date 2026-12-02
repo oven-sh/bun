@@ -71,10 +71,6 @@ pub unsafe extern "C" fn run_on_region_thread(
     region_pool().schedule(unsafe { Batch::from(call.cast::<Task>()) });
 }
 
-pub fn wake_idle_region_threads() {
-    region_pool().wake_for_idle_events();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1407,6 +1407,10 @@ impl Thread {
         CURRENT.with(|c| c.get())
     }
 
+    pub fn pool(&self) -> bun_ptr::BackRef<ThreadPool> {
+        self.thread_pool
+    }
+
     pub fn push_idle_task(&self, Batch { head, tail, .. }: Batch) {
         let list = node::List {
             head: Task::node_of(head.expect("not empty")),

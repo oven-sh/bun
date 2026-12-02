@@ -17,13 +17,6 @@ impl Stmt {
         data::Store::reset();
     }
 
-    /// Initializes the thread-local statement-data `Store` for the current
-    /// thread; counterpart of `data_store_reset()`.
-    #[inline]
-    pub fn data_store_create() {
-        data::Store::create();
-    }
-
     pub fn assign(a: Expr, b: Expr) -> Stmt {
         Stmt::alloc(
             S::SExpr {

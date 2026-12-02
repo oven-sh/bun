@@ -1763,8 +1763,7 @@ impl<'a> BundleOptions<'a> {
         // `&self.env` here instead — disjoint from the `self.define` /
         // `self.defines_loaded` writes below, so borrowck splits it cleanly.
         //
-        // The `arena` param is kept (spec passes `this.arena`, i.e.
-        // `bun.default_allocator`) because `DefineData::from_input` JSON-parses
+        // The `arena` param is kept because `DefineData::from_input` JSON-parses
         // each define value into `EString` nodes whose `.data` slices borrow
         // the arena — they must outlive `self.define`, not just this call.
         if self.defines_loaded {

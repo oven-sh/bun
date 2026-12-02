@@ -102,13 +102,6 @@ impl Expr {
     pub fn data_store_reset() {
         data::Store::reset();
     }
-
-    /// Initializes the thread-local expression-data `Store` for the current
-    /// thread; counterpart of `data_store_reset()`.
-    #[inline]
-    pub fn data_store_create() {
-        data::Store::create();
-    }
 }
 
 impl Expr {

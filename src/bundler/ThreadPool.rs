@@ -132,14 +132,6 @@ impl ThreadPool {
         matches!(self.worker_pool, WorkerPool::Owned(_))
     }
 
-    /// Sends every thread that may hold a [`Worker`] through its idle queue.
-    pub(crate) fn wake_for_idle_events(&self) {
-        self.worker_pool().wake_for_idle_events();
-        if let Some(io) = self.io_pool {
-            io.wake_for_idle_events();
-        }
-    }
-
     pub(crate) fn start(&self) {
         self.worker_pool().warm(8);
         if let Some(io) = self.io_pool {
@@ -240,19 +232,20 @@ impl ThreadPool {
 impl Drop for ThreadPool {
     fn drop(&mut self) {
         let (_, workers) = core::mem::take(self.workers_assignments.get_mut()).into_entries();
-        if workers.is_empty() {
-            return;
-        }
+        let mut pools = Vec::new();
         for worker in workers {
             // One without a pool thread drops here: this thread made it, or one that has been joined.
             if let Some(thread) = worker.thread {
+                if !pools.contains(&thread.pool()) {
+                    pools.push(thread.pool());
+                }
                 let worker = worker.into_raw();
                 // SAFETY: a field of the box above, which the task's callback takes back on `thread`.
                 let task = unsafe { ThreadPoolLib::Batch::from(&raw mut (*worker).drop_task) };
                 thread.push_idle_task(task);
             }
         }
-        self.wake_for_idle_events();
+        pools.iter().for_each(|pool| pool.wake_for_idle_events());
     }
 }
 
@@ -290,8 +283,8 @@ pub struct Worker {
 
     /// `ThreadPoolLib.Thread.current` — `None` when called off a pool thread.
     /// `ParentRef` (not raw `*mut`) because the pool-owned `Thread` strictly
-    /// outlives the per-thread `Worker` it created, and the only access is
-    /// `push_idle_task(&self)` — so the safe `Deref` projection suffices.
+    /// outlives the per-thread `Worker` it created, and is only accessed
+    /// through `&self` — so the safe `Deref` projection suffices.
     thread: Option<bun_ptr::ParentRef<ThreadPoolLib::Thread>>,
     drop_task: ThreadPoolLib::Task,
 

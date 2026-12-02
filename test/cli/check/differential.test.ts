@@ -920,11 +920,19 @@ differential(
     const between = [
       ...["", "f();", "await 0;", "x = x;", "w = w;", "w.p = w.p;", "w.q = w.q;", "for (const e of [1]) { e; }"],
     ];
-    const functions = [...product(references, guards, flows, between)].map(([reference, guard, flow, statement]) => {
+    const combinations = [...product(references, guards, flows, between)];
+    const functions = combinations.map(([reference, guard, flow, statement], index) => {
       // The message prints the narrowed type.
+      const read = `const r: never = ${reference};`;
+      // In a type, a name after `typeof` is not the expression that it looks like, and is narrowed by other rules. At a
+      // loop TypeScript gives the name and the expression the type of whichever it checks first, and `bun check` that
+      // of the expression. So behind the statement that is a loop, the expression is read first.
+      const query = `const q: never = null! as typeof ${reference};`;
+      const reads = [`${read} ${query}`, query, `${query} ${read}`];
+      const use = /^[\w.]+$/.test(reference) ? reads[statement.startsWith("for") ? 0 : index % reads.length] : read;
       const body = flow
         .replace("G", () => withReference(guard, reference))
-        .replace("USE", () => `const r: never = ${reference};`)
+        .replace("USE", () => use)
         .replace("M", () => statement);
       return `(x: U, w: W, arr: U[], tup: [U, U], cw: Readonly<W>, { d }: { d: U }) { ${body} }`;
     });
@@ -974,6 +982,12 @@ differential(
     );
     const { theirs, ours } = await checkBoth(declarations, functions);
     expect([...ours]).toEqual([...theirs]);
+    // In a type, `x.length` is a name, and the name of a list that still has no type does not read its length.
+    const queries = [...product(variables, writes, flows)].map(
+      ([variable, write, flow]) => `() { ${variable} ${flow.replace("W", () => write)} let n: typeof x.length; }`,
+    );
+    const ofQueries = await checkBoth(declarations, queries);
+    expect([...ofQueries.ours]).toEqual([...ofQueries.theirs]);
   },
 );
 

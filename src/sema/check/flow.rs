@@ -123,6 +123,18 @@ pub(super) struct Reference {
     /// `!` or parentheses in between. `containsMatchingReference` stops there. 0 for the qualified
     /// name `a.b` in `typeof a.b`.
     accesses: usize,
+    /// `Unknown` until `is_type_query_name` is asked.
+    kind: std::cell::Cell<ReferenceKind>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ReferenceKind {
+    Unknown,
+    NameOfTypeQuery,
+    /// The name of a type query whose walk is above a loop label (`flow_type`).
+    NameAboveALoop,
+    /// It isn't the name of a type query.
+    Expression,
 }
 
 impl Reference {
@@ -162,7 +174,45 @@ impl Reference {
             unkeyed: usize::MAX,
             satisfies: usize::MAX,
             assigned: usize::MAX,
+            kind: std::cell::Cell::new(ReferenceKind::Expression),
         }
+    }
+
+    /// True if it's the `QualifiedName` of a type query: `a.b` in `typeof a.b`. tsgo tests the kind
+    /// of the reference's node, and a qualified name is no access expression. `x` in `typeof x` is an
+    /// identifier like any other. `bound` is that of its file.
+    ///
+    /// In tsgo the `this` of `typeof this` is an identifier too, and not the keyword. Here it's
+    /// narrowed as the keyword.
+    ///
+    /// False while its walk is above a loop label, where it's narrowed as the expression.
+    fn is_type_query_name(&self, bound: &Bound) -> bool {
+        if self.kind.get() == ReferenceKind::Unknown {
+            let is_name =
+                !self.path.is_empty() && self.at.is_some() && bound.is_in_type_query(self.at);
+            self.kind.set(match is_name {
+                true => ReferenceKind::NameOfTypeQuery,
+                false => ReferenceKind::Expression,
+            });
+        }
+        self.kind.get() == ReferenceKind::NameOfTypeQuery
+    }
+
+    /// The same, wherever its walk is.
+    fn is_name(&self, bound: &Bound) -> bool {
+        self.is_type_query_name(bound) || self.kind.get() == ReferenceKind::NameAboveALoop
+    }
+
+    /// Returns how far the walk for it goes: as far as `of_expression`, unless it's the name of a
+    /// type query. `getTypeAtFlowNode` stops at the start of a function for a property or element
+    /// access expression. A qualified name is neither, so its walk continues, and
+    /// `containsMatchingReference` finds no access expression in it.
+    fn crossing(&mut self, bound: &Bound, of_expression: Crossing) -> Crossing {
+        if !self.is_type_query_name(bound) {
+            return of_expression;
+        }
+        self.accesses = 0;
+        Crossing::Yes
     }
 }
 
@@ -940,6 +990,13 @@ struct Walk {
     /// invocation ends at a shared node that an earlier one has visited. It never gets less deep.
     /// If it gets too deep, an exact walk decides.
     may_be_too_deep: bool,
+}
+
+/// What the walk for the name of a type query has found by the rules for a name, while it narrows
+/// as the expression above a loop label. See `flow_type`.
+struct FoundAsName {
+    shared_flows: SharedFlows,
+    after_finally_blocks: FxHashMap<AfterFinallyBlock, (FlowType, u32)>,
 }
 
 const MAX_STEPS: u32 = 2_000_000;
@@ -2138,6 +2195,7 @@ impl<'p, 's> Checker<'p, 's> {
                 satisfies: usize::MAX,
                 assigned: usize::MAX,
                 accesses: 0,
+                kind: std::cell::Cell::new(ReferenceKind::Expression),
             };
         }
         let mut path: SmallVec<[Step; 4]> = SmallVec::new();
@@ -2216,6 +2274,7 @@ impl<'p, 's> Checker<'p, 's> {
             satisfies,
             assigned,
             accesses,
+            kind: std::cell::Cell::new(ReferenceKind::Unknown),
         }
     }
 
@@ -2478,30 +2537,34 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `isMatchingReference` of `e` and the first `len` steps of `reference`. The source is the
-    /// reference, or `e` if `is_source`.
-    fn matches_prefix(
+    /// reference, or `e` if `IS_SOURCE`.
+    fn matches_prefix<const IS_SOURCE: bool>(
         &mut self,
         reference: &Reference,
         len: usize,
         e: ExprId,
-        is_source: bool,
     ) -> bool {
         let file = reference.file;
         let hir = self.hir(file);
+        // No source matches a target that is the name of a type query. microsoft/TypeScript#64232
+        // swaps the two in `optionalChainContainsReference`, and then this isn't so.
+        let is_query_name = IS_SOURCE && reference.is_type_query_name(self.bound(file));
         let (mut at, mut remaining) = (e, len);
         loop {
             // At this point the reference is an assignment, which is only looked through in the
             // target.
-            if !is_source && remaining == reference.assigned {
+            if !IS_SOURCE && remaining == reference.assigned {
                 return false;
             }
             // At this point it's an access, not a `satisfies`, which is only looked through in the
             // source.
-            let is_access = remaining != 0 && !(is_source && remaining == reference.satisfies);
+            let is_access = remaining != 0
+                && !(IS_SOURCE && remaining == reference.satisfies)
+                && !is_query_name;
             match hir.checked_kind(at) {
                 ExprKind::NonNull(x) => at = x,
-                ExprKind::Assign { target, .. } if !is_source => at = target,
-                ExprKind::Satisfies { expr, .. } if is_source => at = expr,
+                ExprKind::Assign { target, .. } if !IS_SOURCE => at = target,
+                ExprKind::Satisfies { expr, .. } if IS_SOURCE => at = expr,
                 ExprKind::Binary {
                     op: BinOp::Comma,
                     right,
@@ -2518,7 +2581,7 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Index { obj, index, .. } => {
                     // The source's name is resolved first, whatever the target is. The target's
                     // name is resolved only if the source has one.
-                    let source = if is_source {
+                    let source = if IS_SOURCE {
                         self.literal_key(file, index)
                     } else if is_access {
                         self.name_of_step(reference, remaining - 1)
@@ -2530,7 +2593,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     let target = match source {
                         None => None,
-                        Some(_) if is_source => self.name_of_step(reference, remaining - 1),
+                        Some(_) if IS_SOURCE => self.name_of_step(reference, remaining - 1),
                         Some(_) => self.literal_key(file, index),
                     };
                     let is_same_key = if target.is_some() {
@@ -2549,12 +2612,12 @@ impl<'p, 's> Checker<'p, 's> {
                     at = obj;
                 }
                 _ if remaining != 0 => {
-                    if !is_source {
+                    if !IS_SOURCE {
                         self.name_of_step(reference, remaining - 1);
                     }
                     return false;
                 }
-                _ if is_source && reference.satisfies == 0 => return false,
+                _ if IS_SOURCE && reference.satisfies == 0 => return false,
                 ExprKind::Ident(name) => {
                     return reference.root == self.root_of_identifier(file, at, name);
                 }
@@ -2569,7 +2632,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isMatchingReference(reference, e)`
     pub(super) fn matches(&mut self, reference: &Reference, e: ExprId) -> bool {
-        self.matches_prefix(reference, reference.path.len(), e, false)
+        self.matches_prefix::<false>(reference, reference.path.len(), e)
     }
 
     /// True if an entry of `flow_loops` pushed when `stack` had `depth` frames is on
@@ -2654,7 +2717,7 @@ impl<'p, 's> Checker<'p, 's> {
         let shortest = len - reference.accesses;
         while len > shortest {
             len -= 1;
-            if self.matches_prefix(reference, len, e, false) {
+            if self.matches_prefix::<false>(reference, len, e) {
                 return true;
             }
         }
@@ -2686,7 +2749,7 @@ impl<'p, 's> Checker<'p, 's> {
             if chain == Chain::No {
                 return false;
             }
-            if self.matches_prefix(reference, reference.path.len(), expression, true) {
+            if self.matches_prefix::<true>(reference, reference.path.len(), expression) {
                 return true;
             }
             if is_parenthesized(hir, expression) {
@@ -3036,6 +3099,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// was stored in a constant.
     pub(super) fn is_constant_reference(&mut self, reference: &Reference) -> bool {
         let file = reference.file;
+        if reference.is_type_query_name(self.bound(file)) {
+            return false;
+        }
         let hir = self.hir(file);
         if !reference.path.is_empty() {
             self.flow_memo.chains_asked_where_they_stand += 1;
@@ -5063,7 +5129,7 @@ impl<'p, 's> Checker<'p, 's> {
         // (`containsMissingType`).
         if reference.accesses != 0
             && self.contains_missing_type(ty)
-            && self.matches_prefix(reference, reference.path.len() - 1, right, false)
+            && self.matches_prefix::<false>(reference, reference.path.len() - 1, right)
         {
             let key = self.get_type_of_expression(file, left);
             if let Some(key) = self.property_name_of_type(key)
@@ -5151,7 +5217,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, hir[c].callee)
         {
             let obj = self.reference_candidate(file, obj);
-            if self.matches_prefix(reference, reference.path.len() - 1, obj, false)
+            if self.matches_prefix::<false>(reference, reference.path.len() - 1, obj)
                 && self.atoms().bytes(name) == b"hasOwnProperty"
                 && hir[c].args.len() == 1
                 && let Some(last) = self.name_of_step(reference, reference.path.len() - 1)
@@ -5193,8 +5259,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let sig = match hir.checked_kind(data.callee) {
             // `checkPropertyAccessExpression` of a member of the reference being narrowed: the type
-            // of the object is already available here, and querying it would re-enter.
-            ExprKind::Dot { obj, name, .. } if self.matches(reference, obj) => {
+            // of the object is already available here, and querying it would re-enter. The walk for
+            // the name of a type query has another type than the object, so it asks as tsgo does.
+            ExprKind::Dot { obj, name, .. }
+                if self.matches(reference, obj) && !reference.is_name(self.bound(file)) =>
+            {
                 // `links.effectsSignature`: only the first evaluation takes the type of this walk.
                 let known = self.p.effects_signatures.get(&self.task, &(file, call));
                 match known {
@@ -5231,6 +5300,10 @@ impl<'p, 's> Checker<'p, 's> {
                                     &mut required_resolution,
                                 )
                             }
+                            // Nothing is left of the type of this walk without `undefined` and
+                            // `null`. The object of the callee can have more: `x!` has the declared
+                            // type of `x` then (`get_flow_type_of_reference`).
+                            None if receiver.is_never() => self.effects_signature(file, call),
                             _ => None,
                         };
                         self.assign_effects_signature(file, call, sig, begun, required_resolution);
@@ -7030,18 +7103,11 @@ impl<'p, 's> Checker<'p, 's> {
             return declared;
         }
         let is_automatic = self.is_automatic_type(declared);
-        let crossing = if !reference.path.is_empty() {
-            // `getTypeAtFlowNode` stops at the start of a function for a property or element access
-            // expression. `a.b` in `typeof a.b` is a qualified name, and continues.
-            if bound.is_in_type_query(e) {
-                reference.accesses = 0;
-                Crossing::Yes
-            } else {
-                Crossing::No
-            }
-        } else {
-            name_crossing
+        let of_expression = match reference.path.is_empty() {
+            true => name_crossing,
+            false => Crossing::No,
         };
+        let crossing = reference.crossing(bound, of_expression);
         let mut initial = declared;
         // `removeOptionalityFromDeclaredType`: `(x: T | undefined = d)` starts without `undefined`.
         if self.p.files.options.strict_null_checks
@@ -7081,6 +7147,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getFlowTypeOfReferenceEx`, once the `FlowState` is set up.
     fn get_flow_type_of_reference(&mut self, walk: &mut Walk, flow: FlowId) -> TypeId {
         let (file, e, declared) = (walk.reference.file, walk.reference.at, walk.declared);
+        debug_assert!(
+            !walk.reference.is_name(self.bound(file)) || matches!(walk.crossing, Crossing::Yes),
+            "the walk for the name of a type query goes on where a function starts"
+        );
         if !self.flow_analysis_disabled.is_empty() && self.flow_analysis_disabled.contains(&file) {
             cold_path();
             return TypeId::ERROR;
@@ -7102,6 +7172,15 @@ impl<'p, 's> Checker<'p, 's> {
                 self.flow_memo.far_short_cuts_get_too_deep_in = Some(file);
             }
             walk.start_over();
+            evolved = self.flow_type(walk, flow);
+        }
+        // Above a loop label the walk for the name of a type query doesn't look up what it found
+        // below, so it can get deeper than tsgo's, which has one table. Narrowed as the expression
+        // all the way, it has one too.
+        if walk.too_deep && walk.reference.kind.get() == ReferenceKind::NameOfTypeQuery {
+            cold_path();
+            walk.start_over();
+            walk.reference.kind.set(ReferenceKind::Expression);
             evolved = self.flow_type(walk, flow);
         }
         if let Some(begun) = begun {
@@ -7370,8 +7449,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return TypeId::AUTO;
         }
-        let reference = self.reference_of(file, e);
-        let mut walk = Walk::new(reference, TypeId::AUTO, initial, Crossing::No);
+        let mut reference = self.reference_of(file, e);
+        let crossing = reference.crossing(self.bound(file), Crossing::No);
+        let mut walk = Walk::new(reference, TypeId::AUTO, initial, crossing);
         self.get_flow_type_of_reference(&mut walk, flow)
     }
 
@@ -7637,9 +7717,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         // Only the direct syntactic parent of `x.push` and `x[n]` counts. `(x.push)(v)` and
-        // `(x[n]) = v` don't qualify.
+        // `(x[n]) = v` don't qualify, and neither does the qualified name in `typeof x.length`.
         match hir.checked_kind(parent) {
-            ExprKind::Dot { obj, name, .. } if obj == root => {
+            ExprKind::Dot { obj, name, .. } if obj == root && !bound.is_in_type_query(parent) => {
                 name == known::length
                     || (name == known::push || name == known::unshift)
                         && !is_parenthesized(hir, parent)
@@ -7992,6 +8072,9 @@ impl<'p, 's> Checker<'p, 's> {
         // What is to be added to `ty`. Only the outermost invocation of a walk leaves it for later:
         // nothing looks up what that one adds to `sharedFlows`. See `skip_compound_assignments`.
         let mut unmade: Option<ElementsSoFar> = None;
+        // What the walk for the name of a type query has found below the loop label that this
+        // invocation has reached. See there.
+        let mut found_as_name: Option<Box<FoundAsName>> = None;
         let mut ty = loop {
             walk.steps += 1;
             if walk.steps >= MAX_STEPS {
@@ -8392,6 +8475,22 @@ impl<'p, 's> Checker<'p, 's> {
                             break FlowType::new(so_far, true).ty;
                         }
                     }
+                    // The name in `typeof a.b` and the expression `a.b` share the entry, from
+                    // whichever asks first. So the tests above this label narrow the name as they
+                    // narrow the expression, as they did before there were rules for a name. tsc has
+                    // that type if the expression asked first. What the walk finds by the one set of
+                    // rules, it doesn't look up by the other.
+                    //
+                    // Only `kind` changes. The walk still goes on where a function starts and
+                    // passes an assignment to its object (`Reference::crossing`), so the entry still
+                    // depends on who asks first where one of those is above the label.
+                    if walk.reference.is_type_query_name(bound) {
+                        walk.reference.kind.set(ReferenceKind::NameAboveALoop);
+                        found_as_name = Some(Box::new(FoundAsName {
+                            shared_flows: std::mem::take(&mut walk.shared_flows),
+                            after_finally_blocks: std::mem::take(&mut walk.after_finally_blocks),
+                        }));
+                    }
                     let entry = self.flow_type(walk, edges[0]);
                     // The result is incomplete only if the first antecedent is.
                     incomplete = entry.incomplete;
@@ -8472,6 +8571,11 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         };
+        if let Some(found) = found_as_name {
+            walk.reference.kind.set(ReferenceKind::NameOfTypeQuery);
+            walk.shared_flows = found.shared_flows;
+            walk.after_finally_blocks = found.after_finally_blocks;
+        }
         // It only rose in the loop.
         walk.reached = walk.reached.max(walk.depth);
         (walk.depth, walk.crossed) = (depth, crossed);

@@ -29,7 +29,7 @@ import {
   startRenegotiatingWssServer,
   TLS_RECORD,
 } from "../../web/websocket/proxy-test-utils";
-import { closePayload, createPeer, encodeFrame, OP } from "../../web/websocket/raw-peer";
+import { closedPort, closePayload, createPeer, encodeFrame, OP } from "../../web/websocket/raw-peer";
 
 describe("Channel", () => {
   // test-diagnostics-channel-has-subscribers.js
@@ -1841,12 +1841,6 @@ const recordRequests = (describe = (event: string, message: any): unknown => eve
     ],
     describe,
   );
-
-/** A port that nothing listens on. */
-async function closedPort() {
-  await using server = await listening(net.createServer());
-  return server.port;
-}
 
 describe("undici:* of fetch()", () => {
   /** `/to?<url>` redirects there, `/hang` sends a part of a body, and anything else gets the headers it was sent. */

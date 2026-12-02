@@ -1,7 +1,7 @@
 //! Bun's filesystem watcher implementation for windows using kernel32
 
 use core::ptr;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::Arc;
 
 use crate::watcher_impl::{
@@ -184,8 +184,7 @@ impl WindowsWatcher {
         let mut root = Path::from(root);
         root.push_trailing_sep();
         Ok(Self {
-            // SAFETY: just created.
-            port: Arc::new(unsafe { OwnedHandle::from_raw_handle(port) }),
+            port: Arc::new(port),
             watcher: DirWatcher {
                 overlapped: bun_core::ffi::zeroed(),
                 buf: [0u8; 64 * 1024],

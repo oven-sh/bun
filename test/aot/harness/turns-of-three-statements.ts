@@ -1,8 +1,9 @@
 // For turns-of-three-statements-*.test.ts. `fuzz/fuzzilli/write-turn-sweep.ts` writes every turn of three small statements, some millions of programs in eleven rows. Here it writes out a few of each row, spread
 // over the row, and a few by name. Each is built alone, into an executable of its own: does the build end with an executable, and does that print what `bun <file>` prints?
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, tempDir } from "harness";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { bunOfScripts } from "./bun-of-scripts";
 import { ask } from "./everyday-programs";
 
 const writer = join(import.meta.dir, "..", "fuzz", "fuzzilli", "write-turn-sweep.ts");
@@ -34,7 +35,7 @@ function written(write: (run: (...args: string[]) => void, folder: string) => vo
   using dir = tempDir("aot-turns-of-three-statements", {});
   const folder = String(dir);
   write((...args) => {
-    const { exitCode, stderr } = Bun.spawnSync({ cmd: [bunExe(), writer, ...args], env: bunEnv, stderr: "pipe" });
+    const { exitCode, stderr } = Bun.spawnSync({ cmd: [bunOfScripts, writer, ...args], env: bunEnv, stderr: "pipe" });
     if (exitCode !== 0) throw new Error(`the writer ended with ${exitCode}: ${stderr}`);
   }, folder);
   return readdirSync(folder)

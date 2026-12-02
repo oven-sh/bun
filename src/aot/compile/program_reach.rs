@@ -4053,14 +4053,11 @@ fn find_who_hands_on_what(
                 ExportBinding::Synthetic(shown) => {
                     let shown = input.graph.synthetic_export(shown);
                     let commonjs = input.graph.commonjs();
-                    commonjs.member_behind_getter(shown.module, shown.name)
+                    commonjs.variable_behind_getter(shown.module, shown.name)
                 }
                 _ => None,
             };
-            let behind = match behind {
-                Some(Member::Variable(returned)) => Some(ExportedItem::Name(returned)),
-                _ => None,
-            };
+            let behind = behind.map(ExportedItem::Name);
             for item in [Some(item), behind].into_iter().flatten() {
                 let exporters = exporters.entry(item).or_default();
                 match exporters.last_mut().filter(|last| last.file == file) {

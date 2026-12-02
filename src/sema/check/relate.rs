@@ -1492,10 +1492,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.relation_too_complex |= entry & COMPLEXITY_OVERFLOW != 0;
             return entry & SUCCEEDED != 0;
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0 && !is_trial {
             let (key, _) = self.relation_key(source, target, relation, state, false);
             if let Some(&(under, is_related)) = self.relations_cut_short.get(&key)
@@ -3114,10 +3111,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.take_shared_variances(sym, variances);
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0
             && let Some((under, known)) = self.variances_cut_short.get(&sym)
             && *under == outermost
@@ -3153,6 +3147,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.resolution_start = self.stack.len();
         }
         let scope = self.begin_scope();
+        let any_returns = self.any_returns_in_resolution;
         let flags = self.files().flags(sym);
         let is_alias = flags.contains(SymFlags::TYPE_ALIAS)
             && !flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE);
@@ -3218,8 +3213,16 @@ impl<'p, 's> Checker<'p, 's> {
         let mut is_open = false;
         // If a restart already measured `sym`, the loop above stopped early and `variances` is incomplete.
         let known = self.p.variances.get(&self.task, &sym);
+        let has_any_for_return =
+            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
         let variances = match (self.end_scope(scope), known) {
             (Ok(_), Some(known)) => known,
+            (Err(_), None) if has_any_for_return && self.cuts() == cuts => {
+                self.has_uncommitted_measurement_cycle = true;
+                self.close_cycle(0);
+                self.variances_measured.push((sym, variances));
+                (self.p.variances).insert(&self.task, sym, variances, Stored::new())
+            }
             (Ok(stored), None) => {
                 self.variances_measured.push((sym, variances));
                 self.p.variances.insert(&self.task, sym, variances, stored)

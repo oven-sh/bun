@@ -7,7 +7,7 @@ import { createZipArchive, createZipArchiveSync, ZipBuffer, ZipEntry, ZipFile, z
 
 const folder = mkdtempSync(join(tmpdir(), "trim-zlib-zip-"));
 const path = join(folder, "out.zip");
-const data = Buffer.from("zip ".repeat(30_000));
+const data = Buffer.alloc(120_000, "zip ");
 const entries: unknown[] = [];
 for (const method of ["deflate", "store", "zstd"]) {
   entries.push(ZipEntry.createSync("sync-" + method, data, { method }));

@@ -13,6 +13,7 @@ import {
   tempDir,
 } from "harness";
 import { mkfifo } from "mkfifo";
+import { once } from "node:events";
 import {
   chmodSync,
   closeSync,
@@ -30,6 +31,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { open, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { freemem, constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { constants, crc32, deflateRawSync, gunzipSync, zstdCompressSync } from "node:zlib";
@@ -210,21 +212,17 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
   });
 
   const hasRoom = canMount && freemem() > 2 * wrap;
-  test.skipIf(!hasRoom || isDebug || isASAN)(
-    "with a file that is shorter once it is compressed",
-    async () => {
-      using dir = tempDir("zip-wrapped", { out: {} });
-      writeWithoutZip64(join(String(dir), "in.zip"), [["a", compressed, compressed.length, 257 * zeros.length, sum]]);
-      const script = `console.log(await new Bun.Archive(Bun.file("in.zip")).extract("out"), Bun.file("out/a").size)`;
-      const mounted = `mount -t tmpfs -o size=5g none out && exec "$@"`;
-      expect(await run(["unshare", "-Urm", "sh", "-c", mounted, "sh", bunExe(), "-e", script], String(dir))).toEqual({
-        stdout: `1 ${257 * zeros.length}\n`,
-        stderr: "",
-        exitCode: 0,
-      });
-    },
-    30_000,
-  );
+  test.skipIf(!hasRoom || isDebug || isASAN)("with a file that is shorter once it is compressed", async () => {
+    using dir = tempDir("zip-wrapped", { out: {} });
+    writeWithoutZip64(join(String(dir), "in.zip"), [["a", compressed, compressed.length, 257 * zeros.length, sum]]);
+    const script = `console.log(await new Bun.Archive(Bun.file("in.zip")).extract("out"), Bun.file("out/a").size)`;
+    const mounted = `mount -t tmpfs -o size=5g none out && exec "$@"`;
+    expect(await run(["unshare", "-Urm", "sh", "-c", mounted, "sh", bunExe(), "-e", script], String(dir))).toEqual({
+      stdout: `1 ${257 * zeros.length}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 describe.concurrent("creating a zip archive", () => {
@@ -839,6 +837,22 @@ describe.each([
       expect(lstatSync(fifo).isFIFO()).toBe(true);
     });
 
+    test.concurrent.skipIf(!isWindows)("to a named pipe, over the first connection", async () => {
+      using dir = tempDir("archive-write", { a: text });
+      const archive = new Bun.Archive(filesIn(String(dir)), options);
+      const pipe = `\\\\.\\pipe\\archive-${crypto.randomUUID()}`;
+      symlinkSync(pipe, join(String(dir), "link"), "file");
+      symlinkSync("link", join(String(dir), "chain"), "file");
+      let first: PromiseWithResolvers<Buffer[]>;
+      await using server = createServer(socket => first.resolve(Array.fromAsync(socket)));
+      await once(server.listen(pipe), "listening");
+      for (const path of [pipe, join(String(dir), "link"), join(String(dir), "chain")]) {
+        first = Promise.withResolvers();
+        const [chunks] = await Promise.all([first.promise, Bun.write(path, archive)]);
+        expect(Buffer.concat(chunks).equals(await archive.bytes())).toBe(true);
+      }
+    });
+
     test.concurrent("to S3", async () => {
       using dir = tempDir("archive-write", { a: text });
       const received: { type: string | null; acl: string | null; body: Uint8Array }[] = [];
@@ -917,8 +931,7 @@ describe.each([
     chmodSync(out, 0o640);
     await Bun.write(out, archive);
     expect(readFileSync(hard).equals(bytes)).toBe(true);
-    if (isWindows) return;
-    expect(permissions(out)).toBe(0o640);
+    if (isPosix) expect(permissions(out)).toBe(0o640);
     symlinkSync("out", soft);
     symlinkSync("target", dangling);
     writeFileSync(out, "");
@@ -961,6 +974,46 @@ describe.each([
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.concurrent("takes a path for what Bun.file() takes it for", async () => {
+    using dir = tempDir("archive-path", { "near/x": "", "far/cwd/x": "kept" });
+    symlinkSync(join(String(dir), "far", "cwd"), join(String(dir), "near", "cwd"), "junction");
+    const script = `
+      const { parse, resolve, sep } = require("path");
+      const rooted = process.cwd().slice(parse(process.cwd()).root.length - 1);
+      for (const path of ["dot.", "space ", "../up", "//" + rooted + "/slashes", resolve("nul"), "./a:x.y"]) {
+        await Bun.write(path, "entry");
+        const archive = new Bun.Archive({ in: Bun.file(path) }, ${JSON.stringify(options)});
+        const length = await Bun.write(path, archive);
+        const files = await new Bun.Archive(Bun.file(path)).files();
+        console.log(length === (await Bun.file(path).bytes()).length, await files.get("in").text());
+      }
+      for (const path of ["x/", "x/ ", "x/...", resolve("x") + sep]) {
+        const archive = new Bun.Archive({ in: Bun.file("x") }, ${JSON.stringify(options)});
+        console.log(await Bun.write(path, archive).then(String, () => "rejected"), await Bun.file("x").text());
+      }`;
+    expect(await run([bunExe(), "-e", script], join(String(dir), "near", "cwd"))).toEqual({
+      stdout: Buffer.alloc(66, "true entry\n").toString() + Buffer.alloc(56, "rejected kept\n").toString(),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.skipIf(!isWindows)("leaves a file alone that has the name of a share or a stream", async () => {
+    using dir = tempDir("archive-share", { in: "in" });
+    const script = `
+      const archive = new Bun.Archive({ in: Bun.file("in") }, ${JSON.stringify(options)});
+      for (const write of [Bun.write, Bun.Archive.write]) {
+        console.log(await write("//127.0.0.1/in", archive, { createPath: false }).then(String, () => "rejected"));
+      }
+      await Bun.Archive.write("q:in", archive).catch(() => {});`;
+    expect(await run([bunExe(), "-e", script], String(dir))).toEqual({
+      stdout: "rejected\nrejected\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(readFileSync(join(String(dir), "in"), "utf8")).toBe("in");
   });
 
   test.concurrent.skipIf(!isPosix)("is not written to the path of a directory", async () => {
@@ -1193,6 +1246,28 @@ describe.each([
       await check(Bun.file(join(String(dir), "in")), String(dir));
     });
 
+    test.concurrent("a Bun.file() whose path has more than 260 characters", async () => {
+      using dir = tempDir("archive-input", { short: Buffer.from(await made) });
+      const name = Buffer.alloc(200, "a").toString();
+      mkdirSync(join(String(dir), name));
+      for (let i = 0; i < 2; i++) {
+        await Bun.Archive.write(join(String(dir), name, name), new Bun.Archive(Bun.file(join(String(dir), "short"))));
+      }
+      await check(Bun.file(join(String(dir), name, name)), String(dir));
+      const script = `console.log([...(await new Bun.Archive(Bun.file("${name}/${name}")).files()).keys()].join())`;
+      expect(await run([bunExe(), "-e", script], String(dir))).toEqual({
+        stdout: "a.txt,sub/b.txt\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent.each(["in.", "in "])("a Bun.file() called %j", async name => {
+      using dir = tempDir("archive-input", { in: "another file" });
+      await Bun.write(join(String(dir), name), Buffer.concat([await made, noise(1000)]));
+      await check(Bun.file(join(String(dir), name)).slice(0, (await made).length), String(dir));
+    });
+
     test.concurrent("a slice of a Bun.file() and of a Blob", async () => {
       const padded = Buffer.concat([noise(1000), await made, build([{ name: "behind" }])]);
       using dir = tempDir("archive-input", { in: padded });
@@ -1231,6 +1306,14 @@ describe.each([
       const slice = Bun.file(fifo).slice(0, (await made).length);
       const [read] = await Promise.all([texts(new Bun.Archive(slice)), writeFile(fifo, await made)]);
       expect(read).toEqual({ "a.txt": text, "sub/b.txt": "b" });
+    });
+
+    test.concurrent.skipIf(!isWindows)("a named pipe, over the first connection", async () => {
+      const [pipe, replies] = [`\\\\.\\pipe\\archive-${crypto.randomUUID()}`, [await made]];
+      await using server = createServer(socket => socket.on("error", () => {}).end(replies.shift() ?? ""));
+      await once(server.listen(pipe), "listening");
+      expect(await failure(new Bun.Archive({ it: Bun.file(pipe) }, options).bytes())).toMatchObject({ code: "ENODEV" });
+      expect(await texts(new Bun.Archive(Bun.file(pipe)))).toEqual({ "a.txt": text, "sub/b.txt": "b" });
     });
 
     test.concurrent("standard input, once", async () => {
@@ -2084,6 +2167,28 @@ describe.concurrent.each([undefined, "**"])("extracting a zip archive with the g
     const fork = isMacOS ? "a/_.namedfork" : "a/..namedfork";
     expect(await extracted(entries)).toEqual({ count: 1, a: "/", [fork]: "/", [`${fork}/rsrc`]: "x" });
     expect(await failure(extracted(entries, { a: "old" }))).toMatchObject({ code: expect.any(String) });
+    const top = fork.slice(2);
+    const names = ["/", "/rsrc/", "/rsrc/sub/", "/rsrc/x", "/other", "/..namedfork", ".not", "s/rsrc"];
+    expect(await extracted(names.map(rest => ({ name: `..namedfork${rest}` })))).toEqual({
+      "count": 8,
+      [top]: "/",
+      [`${top}/rsrc`]: "/",
+      [`${top}/rsrc/sub`]: "/",
+      [`${top}/rsrc/x`]: "",
+      [`${top}/other`]: "",
+      [`${top}/${top}`]: "",
+      "..namedfork.not": "",
+      "..namedforks": "/",
+      "..namedforks/rsrc": "",
+    });
+    if (isWindows) return;
+    const upper = top.toUpperCase();
+    expect(await extracted([{ name: "..NAMEDFORK/x" }, link("l", ".//..namedfork/x")])).toEqual({
+      count: 2,
+      [upper]: "/",
+      [`${upper}/x`]: "",
+      l: `-> .//${top}/x`,
+    });
   });
 
   test("a path has up to 256 names", async () => {

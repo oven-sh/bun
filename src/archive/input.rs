@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
+use bun_core::ZStr;
 use bun_core::vec::append_with;
+use bun_paths::Path;
 use bun_sys::{E, Fd, File, MaybeOwnedFile, O, S, Stat, Tag};
 use bun_zip::{PART_LEN, Problem, Source};
 
@@ -16,6 +18,56 @@ pub type SharedBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 pub enum Location {
     Path(Box<[u8]>),
     Fd(Fd),
+}
+
+/// As `Bun.file()` and `Bun.write()` hand it to the system.
+pub fn resolved(path: &[u8]) -> Path {
+    let mut resolved = Path::from(path);
+    if bun_paths::has_leading_sep(path) {
+        resolved.add_current_drive();
+    } else if bun_paths::is_absolute(path) {
+        resolved.make_long_path();
+        if path.ends_with(b"\\") {
+            resolved.push_trailing_sep();
+        }
+    }
+    #[cfg(windows)]
+    if let Some(full) = bun_sys::windows::verbatim_path(&resolved) {
+        resolved.set(full.as_bytes());
+    }
+    resolved
+}
+
+/// By its name: to ask about a pipe is to connect to it.
+#[cfg(windows)]
+pub fn is_device(path: &ZStr) -> bool {
+    bun_paths::has_leading_sep(path) && bun_sys::windows::is_device_path(path)
+}
+
+fn stat(path: &ZStr) -> bun_sys::Result<Stat> {
+    #[cfg(windows)]
+    if is_device(path) {
+        let st_mode = S::IFCHR.into();
+        return Ok(Stat {
+            st_mode,
+            ..Stat::default()
+        });
+    }
+    bun_sys::stat(path)
+}
+
+#[cfg(unix)]
+fn open(path: &ZStr) -> bun_sys::Result<File> {
+    File::open(path, O::RDONLY | O::NONBLOCK | O::NOCTTY, 0)
+}
+
+#[cfg(windows)]
+fn open(path: &ZStr) -> bun_sys::Result<File> {
+    if is_device(path) {
+        return Err(bun_sys::Error::from_code(E::ENODEV, Tag::open));
+    }
+    // Of a descriptor of the C runtime, the position is put back after every read.
+    bun_sys::dup(File::open(path, O::RDONLY, 0)?.fd()).map(File::from_fd)
 }
 
 /// Up to `max_len` bytes from `offset` on.
@@ -44,7 +96,7 @@ impl FileRange {
 
     fn stat(&self) -> bun_sys::Result<Stat> {
         let stat = match &self.location {
-            Location::Path(path) => bun_sys::stat(&bun_paths::Path::from(&**path)),
+            Location::Path(path) => stat(&resolved(path)),
             Location::Fd(fd) => bun_sys::fstat(*fd),
         };
         stat.map_err(|err| self.with_path(&err))
@@ -68,15 +120,9 @@ impl FileRange {
 
     /// Only a regular file: a thread could wait for anything else forever.
     fn open_file(&self) -> bun_sys::Result<(MaybeOwnedFile, Stat)> {
-        #[cfg(unix)]
-        const FLAGS: i32 = O::RDONLY | O::NONBLOCK | O::NOCTTY;
-        #[cfg(windows)]
-        const FLAGS: i32 = O::RDONLY;
         let file = match &self.location {
             Location::Path(path) => {
-                let mut path = bun_paths::Path::from(&**path);
-                path.add_current_drive();
-                let file = File::openat(Fd::cwd(), &path, FLAGS, 0);
+                let file = open(&resolved(path));
                 file.map_err(|err| self.with_path(&err))?.into()
             }
             Location::Fd(fd) => MaybeOwnedFile::Borrowed(*fd),

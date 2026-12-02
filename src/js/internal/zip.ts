@@ -64,7 +64,7 @@ interface Handle {
   fd: number;
   closing: boolean;
   reads: number;
-  drain: (() => void) | undefined;
+  drain: Promise<void> | undefined;
 }
 /** Where a serialization leaves the headers that it wrote. */
 interface Written {
@@ -169,7 +169,8 @@ function beginRead(handle: Handle) {
 }
 
 function endRead(handle: Handle) {
-  if (--handle.reads === 0) handle.drain?.();
+  const { drain } = handle;
+  if (--handle.reads === 0 && drain) $resolvePromiseWithFirstResolvingFunctionCallCheck(drain, undefined);
 }
 
 async function readFully(handle: Handle, position: number, length: number) {
@@ -208,11 +209,16 @@ function readInFrontSync(handle: Handle, position: number) {
 
 // As in Node, it is the `write` and the `writeSync` that node:fs exports at the time that write.
 function write(fd: number, buffer: Buffer, offset: number, length: number, position: number) {
-  return new Promise<number>((resolve, reject) => {
-    require("node:fs").write(fd, buffer, offset, length, position, (error, written) =>
-      error ? reject(error) : resolve(written!),
-    );
-  });
+  const promise = $newPromise<number>();
+  try {
+    require("node:fs").write(fd, buffer, offset, length, position, (error, written) => {
+      if (error) $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, error);
+      else $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, written!);
+    });
+  } catch (error) {
+    $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, error);
+  }
+  return promise;
 }
 
 /** Returns the length, which `buffer` does not have any more once it is detached. */
@@ -1458,7 +1464,7 @@ class ZipFile {
     handle.closing = this.#pendingOperations === 0;
     return (this.#closed = this.#enqueue(async () => {
       handle.closing = true;
-      if (handle.reads > 0) await new Promise<void>(resolve => (handle.drain = resolve));
+      if (handle.reads > 0) await (handle.drain = $newPromise<void>());
       try {
         if (this.#isToBeRestored) await this.#write(this.#endWithout());
       } finally {

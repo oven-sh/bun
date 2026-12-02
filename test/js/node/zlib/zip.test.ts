@@ -1068,6 +1068,21 @@ describe.concurrent("a writable ZipFile", () => {
     });
   });
 
+  test("rejects once if fs.write() throws and calls back as well", async () => {
+    using dir = tempDir("zlib-zip-throws", { "in.zip": original });
+    const script = `
+      const fs = require("node:fs");
+      const archive = require("node:zlib").ZipFile.openSync("in.zip", { writable: true });
+      const { write } = fs;
+      fs.write = (...args) => {
+        fs.write = write;
+        process.nextTick(args.at(-1), new Error("called back"));
+        throw new Error("thrown");
+      };
+      console.log(await archive.add("c", Buffer.from("new")).catch(error => error.message));`;
+    expect(await run(script, { cwd: String(dir) })).toEqual({ stdout: "thrown\n", stderr: "", exitCode: 0 });
+  });
+
   test("is intact if a buffer is detached while it is written", async () => {
     using dir = tempDir("zlib-zip-detached", { "in.zip": original });
     const script = `

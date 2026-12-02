@@ -120,7 +120,7 @@ const zip = new Bun.Archive({ "video.mp4": Bun.file("video.mp4") }, { format: "z
 await Bun.write("output.zip", zip);
 ```
 
-A new zip archive, or a new tarball with `Bun.file()` entries, streams to a temporary file in the same directory without being held in memory. Bun does not touch the destination until the archive is complete, so an existing file is still there when an entry cannot be read. For a destination that is not the path of a file, such as S3 or a pipe, Bun creates the archive in memory first. It does the same for `files()` and `extract()` of a new archive.
+A new zip archive, or a new tarball with `Bun.file()` entries, streams to a temporary file in the same directory without being held in memory. Bun does not touch the destination until the archive is complete, so an existing file is still there when an entry cannot be read. For a destination that is not the path of a file, such as S3, a pipe or a symlink on Windows, Bun creates the archive in memory first. It does the same for `files()` and `extract()` of a new archive.
 
 ### Getting Archive Bytes
 
@@ -448,7 +448,7 @@ When Bun extracts a zip archive, with or without a glob:
 - A directory that the glob does not select still gets its permissions if Bun creates it for an entry inside.
 - An absolute path becomes relative to the target directory. A path can have up to 256 names.
 - On Windows, Bun replaces the characters that a name cannot have (`<>:"|?*`, control characters, and dots and spaces at its end) with `_`, and also the `~` of a name like `PROGRA~1`. It puts `_` in front of the name of a device, such as `nul` or `aux.c`.
-- On macOS, `a/..namedfork/rsrc` becomes `a/_.namedfork/rsrc`.
+- On macOS, the name `..namedfork` becomes `_.namedfork`, in upper or lower case and also in the target of a symlink.
 - Bun does not restore modification times.
 - `extract()` rejects when it cannot create a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry.
 - Bun skips a symlink entry whose target leads out of the target directory, that has no place where it belongs, or that the file system does not support. If the directory is not writable, or the disk is full or fails, `extract()` rejects.

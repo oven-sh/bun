@@ -1237,16 +1237,29 @@ fn try_out_drafts(dir: &Dir) -> bun_sys::Result<()> {
 
 struct NewArchiveFile<'a> {
     path: &'a [u8],
+    resolved: Path,
     usual_mode: Mode,
     exact_mode: Option<Mode>,
     mkdirp: bool,
 }
 
 impl NewArchiveFile<'_> {
-    fn path_to_open(&self) -> Path {
-        let mut path = Path::from(self.path);
-        path.add_current_drive();
-        path
+    /// What is embedded in an executable is looked up without the prefix.
+    fn path_to_open(&self) -> &[u8] {
+        match self.resolved.strip_prefix(br"\\?\") {
+            Some(path @ [_, b':', b'\\', ..]) if cfg!(windows) => path,
+            _ => &self.resolved,
+        }
+    }
+
+    /// On Windows, `openat` has rules of its own.
+    fn is_same_to_openat(&self) -> bool {
+        let mut normal = Path::from(self.resolved.as_bytes());
+        normal.make_nt_path();
+        let both = (normal.get(4..)).zip(self.resolved.strip_prefix(br"\\?\"));
+        cfg!(unix)
+            || (both.is_some_and(|(normal, resolved)| normal.eq_ignore_ascii_case(resolved))
+                && !bun_paths::basename(&normal).eq_ignore_ascii_case(b"nul"))
     }
 
     fn mode(&self) -> Mode {
@@ -1255,8 +1268,8 @@ impl NewArchiveFile<'_> {
 
     fn create(&self) -> bun_sys::Result<File> {
         let path = self.path_to_open();
-        creating_parents(&mut { self.mkdirp }, &path, || {
-            self.create_at(Fd::cwd(), &path, 0)
+        creating_parents(&mut { self.mkdirp }, path, || {
+            self.create_at(Fd::cwd(), path, 0)
         })
     }
 
@@ -1275,14 +1288,22 @@ impl NewArchiveFile<'_> {
 
     /// `None` if there is nothing yet.
     fn is_regular(&self) -> Option<bool> {
-        let stat = bun_sys::stat(&Path::from(self.path)).ok()?;
-        Some(S::ISREG(stat.st_mode as _))
+        #[cfg(unix)]
+        let stat = bun_sys::stat(&self.resolved);
+        #[cfg(windows)]
+        if bun_archive::input::is_device(&self.resolved) {
+            return Some(false);
+        }
+        // To follow a symlink to a pipe is to connect to it.
+        #[cfg(windows)]
+        let stat = bun_sys::lstat(&self.resolved);
+        Some(S::ISREG(stat.ok()?.st_mode as _))
     }
 
     fn open_parent(&self) -> bun_sys::Result<Dir> {
         let path = self.path_to_open();
-        let parent = Path::from(path.dirname().unwrap_or(b"."));
-        creating_parents(&mut { self.mkdirp }, &path, || {
+        let parent = Path::from(bun_paths::dirname(path).unwrap_or(b"."));
+        creating_parents(&mut { self.mkdirp }, path, || {
             #[cfg(unix)]
             return beneath::open_dir(Fd::cwd(), &parent, Symlinks::Follow);
             #[cfg(windows)]
@@ -1292,8 +1313,15 @@ impl NewArchiveFile<'_> {
 
     /// Without holding the archive in memory, and without touching the path before it is complete. `None` if that cannot be done.
     fn stream(&self, write: &dyn Fn(&File) -> Fallible<u64>) -> Fallible<Option<u64>> {
-        let name = Path::from(bun_paths::basename(self.path));
-        if name.is_empty() || !self.path.ends_with(&name) || self.is_regular() == Some(false) {
+        let name = Path::from(bun_paths::basename(&self.resolved));
+        // A share and `c:name` are not in the working directory, and nothing is renamed to a stream.
+        let is_below_root = bun_paths::dirname(&self.resolved).is_some();
+        if (!is_below_root && !bun_paths::root(&self.resolved).is_empty())
+            || (cfg!(windows) && strings::contains_char(&name, b':'))
+        {
+            return Ok(None);
+        }
+        if name.is_empty() || !self.resolved.ends_with(&name) || self.is_regular() == Some(false) {
             return Ok(None);
         }
         // Windows does not open it once more to rename it.
@@ -1610,8 +1638,11 @@ impl Task {
                 outcome => Ok(outcome),
             },
             Operation::Write { path } => {
+                let mut resolved = Path::from(&**path);
+                resolved.add_current_drive();
                 let file = NewArchiveFile {
                     path,
+                    resolved,
                     usual_mode: 0o644,
                     exact_mode: None,
                     mkdirp: false,
@@ -1629,11 +1660,12 @@ impl Task {
                 let path = (destination.store_path()).filter(|_| destination.needs_to_read_file());
                 let file = path.map(|path| NewArchiveFile {
                     path,
+                    resolved: bun_archive::input::resolved(path),
                     usual_mode: crate::node::fs::DEFAULT_PERMISSION,
                     exact_mode: *mode,
                     mkdirp: mkdirp.unwrap_or(true),
                 });
-                match file.filter(|file| file.is_regular() != Some(false)) {
+                match file.filter(|it| it.is_same_to_openat() && it.is_regular() != Some(false)) {
                     Some(file) => self.write(&file).map_err(|error| file.name_in(error)),
                     None => self.make(),
                 }

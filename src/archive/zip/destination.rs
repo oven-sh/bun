@@ -112,10 +112,20 @@ fn legal_on_windows(path: &[u8]) -> Result<Vec<u8>, AllocError> {
     Ok(legal)
 }
 
+/// To macOS, `a/..namedfork/rsrc` is a part of `a`.
+fn make_legal_on_macos(mut path: &mut [u8]) {
+    while !path.is_empty() {
+        let len = strings::index_of_char_usize(path, b'/').map_or(path.len(), |slash| slash + 1);
+        let (name, rest) = path.split_at_mut(len);
+        if strings::trim_right(name, b"/").eq_ignore_ascii_case(b"..namedfork") {
+            name[0] = b'_';
+        }
+        path = rest;
+    }
+}
+
 /// Where an entry is extracted, written with `/`, and with one at the end of a directory. `None` for one to skip.
 pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>, AllocError> {
-    /// To macOS, this is a part of the file that is named in front of it.
-    const RESOURCE_FORK: &[u8] = b"/..namedfork/rsrc";
     let mut path = resolved(name)?;
     if path.is_empty() {
         return Ok(None);
@@ -123,9 +133,8 @@ pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>
     if cfg!(windows) {
         path = legal_on_windows(&path)?;
     }
-    if cfg!(target_os = "macos") && path.ends_with(RESOURCE_FORK) {
-        let dot = path.len() - RESOURCE_FORK.len() + 1;
-        path[dot] = b'_';
+    if cfg!(target_os = "macos") {
+        make_legal_on_macos(&mut path);
     }
     if is_directory {
         path.push(b'/');
@@ -398,6 +407,11 @@ impl DeferredSymlinks {
     ) -> Result<(), Failure> {
         /// In bytes of memory. Targets take next to nothing once they are compressed.
         const LIMIT: usize = 128 * 1024 * 1024;
+        let mut target = Path::from(target);
+        if cfg!(target_os = "macos") {
+            make_legal_on_macos(target.as_mut_slice());
+        }
+        let target = target.as_bytes();
         if strings::contains_char(target, 0)
             || !is_symlink_target_safe(path, target)
             || !may_lead(path, target)

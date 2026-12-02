@@ -1,8 +1,8 @@
 //! `.gitignore` and other files in its format. ESLint doesn't read them. oxlint does, so they apply when the config is
 //! an `.oxlintrc.json` and when there's no config. Prettier only reads the ones in the working directory. With a
 //! Prettier config, `bun fmt` reads those plus the `info/exclude` of the repository that contains the working
-//! directory. Without another tool's config, it reads every `.gitignore`, like Git, and so does `bun lint`. Both then
-//! also read Git's global excludes file, which none of the other tools does.
+//! directory. Without another tool's config, it reads every `.gitignore`, like Git.
+//! Then it also reads Git's global excludes file, and so does `bun lint`. None of the other tools reads that file.
 //!
 //! This module finds the files and tracks which directory each file's lines belong to. [`bun_lint::ignore`] decides
 //! what a line matches.
@@ -123,8 +123,8 @@ fn with_file(chain: Chain, directory: &[u8], file: &[u8], is_for_oxc: bool) -> C
     }
 }
 
-/// Returns `chain` plus `text`, the contents of a repository's `info/exclude` or of the global excludes file. The lines
-/// are relative to `root`, the root of the working tree.
+/// Returns `chain` plus `text`, the contents of a repository's `info/exclude`. The lines are relative to `root`, the
+/// root of the working tree. Git's global excludes file is read the same way.
 pub(crate) fn with_excludes(chain: Chain, root: &[u8], text: &[u8], is_for_oxc: bool) -> Chain {
     let is_info_exclude = true;
     with_rules(
@@ -225,8 +225,7 @@ fn after_line(text: &[u8]) -> &[u8] {
     (strings::split_once_char(text, b'\n').map(|it| it.1)).unwrap_or_default()
 }
 
-/// Git's `parse_value`, for what follows the `=` of a line in a config file. Returns the value, and the text after its
-/// last line. `None` where Git rejects the file.
+/// Git's `parse_value`: the value that follows a `=` and the text after its last line. `None` where Git rejects it.
 fn config_value_at(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let (mut value, mut is_quoted) = (Vec::new(), false);
     // Unquoted whitespace after this length is trailing, unless something follows it.
@@ -260,8 +259,7 @@ fn config_value_at(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     Some((value, rest))
 }
 
-/// Reads `core.excludesFile` from `text`, the contents of a Git config file, the way Git parses one. It answers
-/// [`ExcludesFile::AskGit`] wherever that takes more than this file.
+/// Reads `core.excludesFile` from `text`, the contents of a Git config file, the way Git parses one.
 fn excludes_file_in(text: &[u8]) -> ExcludesFile {
     // Git reads `\r\n` as `\n`.
     let unix;
@@ -355,8 +353,7 @@ fn variable(name: &[u8]) -> Option<&'static [u8]> {
     bun_core::getenv_z(&bun_core::ZBox::from_bytes(name))
 }
 
-/// The home directory that Git uses. Git for Windows prefers `HOME`, and then `HOMEDRIVE` with `HOMEPATH` if that
-/// directory exists, which can be on a network share.
+/// Git's home directory. Git for Windows prefers `HOME`, then `HOMEDRIVE` with `HOMEPATH` if that directory exists.
 fn home_for_git() -> Option<Vec<u8>> {
     if cfg!(windows) {
         let share = || {
@@ -372,8 +369,7 @@ fn home_for_git() -> Option<Vec<u8>> {
     fs::home()
 }
 
-/// Where Git has its system-wide config if the system's package manager installed it, or Homebrew on macOS. Git for
-/// Windows has it in the directory that it's installed in.
+/// Git's system-wide config, if a package manager installed Git. Git for Windows has it where it's installed itself.
 const SYSTEM_CONFIGS: &[&[u8]] = if cfg!(windows) {
     &[]
 } else if cfg!(target_os = "macos") {
@@ -409,8 +405,7 @@ impl UserConfig {
         };
         let mut answers = files.into_iter().flatten().filter_map(read);
         let excludes_file = answers.find(|it| *it != ExcludesFile::Unset);
-        // Below those files is the system-wide one. Where it is depends on where Git is installed, so what one of
-        // `SYSTEM_CONFIGS` says is only a reason to ask Git. A Git that's elsewhere isn't asked.
+        // The Git in `PATH` can have its system-wide config elsewhere, so what these say is only a reason to ask it.
         let is_off = |it: &[u8]| {
             let off: [&[u8]; 5] = [b"", b"0", b"false", b"no", b"off"];
             off.iter().any(|off| it.eq_ignore_ascii_case(off))
@@ -440,19 +435,13 @@ impl UserConfig {
     }
 }
 
-/// Git's global excludes file: the one that `core.excludesFile` names or, if no config file sets that,
-/// `$XDG_CONFIG_HOME/git/ignore`. oxlint, oxfmt and Prettier don't read it, so it only applies when `bun fmt` and
-/// `bun lint` run without another tool's config. A run has one of these. The user's config files are read once, when
-/// the first repository is found. A repository's own config, which can also set `core.excludesFile`, and the file
-/// itself are read once per working tree. No Git process runs for config files that [`excludes_file_in`] can answer
-/// for, which is nearly all of them.
+/// Finds Git's global excludes file for a run: `core.excludesFile`, or `$XDG_CONFIG_HOME/git/ignore` if that's not set.
 pub(crate) struct GlobalExcludes<'e> {
     /// Parse the lines the way Prettier does. See [`PRETTIER_OPTIONS`].
     reads_like_prettier: bool,
     run_git: &'e RunGit<'e>,
     user: OnceLock<UserConfig>,
-    /// Keyed by the root of the working tree, which the lines are relative to. With the file they are from. Each is
-    /// read once, by the first thread that needs it.
+    /// The rules and their file, by root of the working tree. Each is read once, by the first thread that needs it.
     by_root: Guarded<FxHashMap<Vec<u8>, Arc<OnceLock<(Chain, Vec<u8>)>>>>,
 }
 
@@ -495,8 +484,7 @@ impl<'e> GlobalExcludes<'e> {
         }
     }
 
-    /// Returns the global excludes file for the working tree at `root`. `common` is [`common_directory`] of its
-    /// `.git`.
+    /// Returns the global excludes file for the working tree at `root`. Its `.git` has [`common_directory`] `common`.
     fn file_for(&self, root: &[u8], common: &[u8]) -> Option<Vec<u8>> {
         let user = self.user.get_or_init(UserConfig::read);
         let own = (fs::read(&paths::join(common, b"config")).ok())
@@ -558,8 +546,7 @@ impl<'e> GlobalExcludes<'e> {
         slot.get_or_init(read).0.clone()
     }
 
-    /// Returns a line for `--doctor` about each file whose rules apply in a working tree that the run has seen. The
-    /// file isn't part of the project, so nothing else tells why a run skips a file here and not on another machine.
+    /// Returns a line for `--doctor` about each file that applies in a working tree that the run has seen.
     pub(crate) fn notes(&self) -> Vec<Vec<u8>> {
         let by_root = self.by_root.lock();
         let applied = by_root.values().filter_map(|it| it.get());
@@ -699,8 +686,8 @@ impl GitIgnores {
     }
 
     /// Adds the files in `directory`, which the search has just entered. `has` returns whether the directory may have
-    /// an entry with that name. Without `global`, what was read of the global excludes file further up no longer
-    /// applies: a directory with an oxlint config can be below one without a config.
+    /// an entry with that name.
+    /// Without `global`, what was read of the global excludes file further up no longer applies: oxlint reads none.
     pub(crate) fn and_in(
         mut self,
         directory: &[u8],

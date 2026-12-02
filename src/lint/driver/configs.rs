@@ -2912,8 +2912,7 @@ impl<'l> Loader<'l> {
         loaded.flavor == Flavor::Oxlint || (loaded.flavor == Flavor::BuiltIn && self.options.ignore)
     }
 
-    /// Git's global excludes file, if it applies in a directory with the configuration `loaded`: only without another
-    /// tool's config, where Git's other ignore files are read the way Git reads them.
+    /// The run's [`GlobalExcludes`], if `loaded` is no other tool's config: Git's global excludes file applies then.
     pub(crate) fn global_excludes(&self, loaded: &Loaded) -> Option<&GlobalExcludes<'l>> {
         (loaded.flavor == Flavor::BuiltIn).then_some(&self.global_excludes)
     }

@@ -398,7 +398,7 @@ pub(crate) fn cluster_raw_bind<'a>(
     }
     #[cfg(not(windows))]
     {
-        use bun_sys::net::{Address, bind, getsockname, setsockopt_int, socket};
+        use bun_sys::net::{Address, getsockname, setsockopt_int, socket};
         use bun_sys::{CloseOnDrop, Fd};
         use core::ffi::c_int;
         use core::net::{Ipv4Addr, Ipv6Addr};
@@ -416,8 +416,8 @@ pub(crate) fn cluster_raw_bind<'a>(
             flags: i32,
             address: &[u8],
         ) -> Result<Fd, i32> {
-            let negated_errno = |err: bun_sys::Error| -i32::from(err.errno);
-            let socket = CloseOnDrop::new(socket(family, socktype).map_err(negated_errno)?);
+            let socket =
+                CloseOnDrop::new(socket(family, socktype).map_err(|err| -i32::from(err.errno))?);
             let fd = socket.fd();
             let _ = bun_sys::set_close_on_exec(fd);
             let _ = bun_sys::set_nonblocking(fd);
@@ -434,7 +434,9 @@ pub(crate) fn cluster_raw_bind<'a>(
                 let _ = setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, flags & 0x1);
             }
 
-            bind(fd, address).map_err(negated_errno)?;
+            if !bun_uws::socket_transfer::bind(fd.native(), address) {
+                return Err(-bun_sys::last_errno());
+            }
             Ok(socket.into_raw())
         }
 

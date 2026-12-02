@@ -16,6 +16,7 @@ import {
   expectMaxObjectTypeCount,
   getMaxFD,
   isLinux,
+  isMacOS,
   isWindows,
   libcPathForDlopen,
   normalizeBunSnapshot,
@@ -7002,4 +7003,56 @@ it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver",
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout).toBe("true served served served received received\n");
   expect(exitCode).toBe(0);
+});
+
+// macOS can give an IPv6 socket the port of a socket that then gets the connections.
+it.skipIf(!isMacOS)("port 0 is not a port in use", async () => {
+  const listen = (hostname: string) => Bun.listen({ hostname, port: 0, socket: { data() {} } });
+  const portOf = (server: { port?: number; stop(close: boolean): unknown }) => {
+    const { port } = server;
+    server.stop(true);
+    return port!;
+  };
+  const fetch = () => new Response();
+  using peer = listen("::1");
+  const cases: [string, string, () => number | Promise<number>][] = [
+    ["Bun.listen", "0.0.0.0", () => portOf(listen("::"))],
+    ["Bun.listen", "127.0.0.1", () => portOf(listen("::"))],
+    ["Bun.listen", "::1", () => portOf(listen("::"))],
+    ["Bun.serve", "127.0.0.1", () => portOf(Bun.serve({ port: 0, fetch }))],
+    ["reusePort", "127.0.0.1", () => portOf(Bun.serve({ port: 0, fetch, reusePort: true }))],
+    [
+      "localAddress",
+      "0.0.0.0",
+      async () => {
+        const socket = net.connect({ host: "::1", port: peer.port, localAddress: "::" });
+        await once(socket, "connect");
+        const { localPort } = socket;
+        socket.destroy();
+        return localPort!;
+      },
+    ],
+  ];
+
+  // TCP ports are handed out in order: each case holds a few, and has its turn when they come round again.
+  const next = () => portOf(listen("127.0.0.1"));
+  const held = cases.map(([, hostname]) => {
+    for (let i = 0; i < 100; i++) next();
+    return Array.from({ length: 20 }, () => listen(hostname));
+  });
+  try {
+    const shared: string[] = [];
+    let steps = 20_000;
+    for (const [i, [name, hostname, open]] of cases.entries()) {
+      const first = held[i][0].port;
+      for (let port = first; steps > 0 && (port >= first || port < first - 10); steps--) port = next();
+      for (let j = 0; j < 20; j++) {
+        const port = await open();
+        if (held.flat().some(it => it.port === port)) shared.push(`${name} beside ${hostname}`);
+      }
+    }
+    expect([...new Set(shared)]).toEqual([]);
+  } finally {
+    for (const it of held.flat()) it.stop(true);
+  }
 });

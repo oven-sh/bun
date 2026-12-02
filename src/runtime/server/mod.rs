@@ -2729,7 +2729,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                                 &uws_sys::h3::ListenConfig {
                                     port: h3_port,
                                     host,
-                                    options,
+                                    options: if port == 0 {
+                                        options | uws_sys::LIBUS_LISTEN_UNUSED_PORT
+                                    } else {
+                                        options
+                                    },
                                 },
                             );
                             if this_ref.h3_listener.get().is_none() {

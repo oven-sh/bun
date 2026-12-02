@@ -31,6 +31,7 @@ pub const LIBUS_LISTEN_REUSE_PORT: core::ffi::c_int = 4;
 pub const LIBUS_SOCKET_IPV6_ONLY: core::ffi::c_int = 8;
 pub const LIBUS_LISTEN_REUSE_ADDR: core::ffi::c_int = 16;
 pub const LIBUS_SOCKET_OPEN_PAUSED: core::ffi::c_int = 256;
+pub const LIBUS_LISTEN_UNUSED_PORT: core::ffi::c_int = 512;
 
 /// BoringSSL `SSL_CTX` (alias so callers don't need a direct boringssl dep).
 pub type SslCtx = bun_boringssl_sys::SSL_CTX;
@@ -183,6 +184,18 @@ pub mod socket_transfer {
             out_port: &mut c_int,
             error: &mut c_int,
         ) -> LIBUS_SOCKET_DESCRIPTOR;
+        fn bsd_bind(
+            fd: LIBUS_SOCKET_DESCRIPTOR,
+            addr: *const c_void,
+            addrlen: c_int,
+            options: c_int,
+        ) -> c_int;
+    }
+
+    /// `address` is the bytes of a `sockaddr_*`. On `false`, the error is in `errno`.
+    pub fn bind(fd: LIBUS_SOCKET_DESCRIPTOR, address: &[u8]) -> bool {
+        // SAFETY: reads at most `address.len()` bytes of `address`.
+        unsafe { bsd_bind(fd, address.as_ptr().cast(), address.len() as c_int, 0) == 0 }
     }
 }
 

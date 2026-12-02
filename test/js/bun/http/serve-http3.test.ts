@@ -2,7 +2,7 @@ import type { ServerWebSocket } from "bun";
 import { describe, expect, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, X509Certificate } from "crypto";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, tempDir, tls } from "harness";
 import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
@@ -246,6 +246,31 @@ test.skipIf(!canUnshare)("port 0 finds the port that is free for TCP and UDP", a
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, exitCode }, stderr).toEqual({ stdout: "40042\n", exitCode: 0 });
+});
+
+// macOS lets [::]:N be bound beside 0.0.0.0:N, which then gets the datagrams.
+test.skipIf(!isMacOS).each([
+  ["0.0.0.0", {}],
+  ["0.0.0.0", { reusePort: true }],
+  ["0.0.0.0", { http1: false }],
+  ["127.0.0.1", { reusePort: true, hostname: "0.0.0.0" }],
+])("port 0 is not a UDP port that is in use on %s (%j)", async (hostname, more) => {
+  const options = { ...more, tls, http3: true, fetch: () => new Response("served") };
+  const open: { port?: number; stop(): unknown }[] = [];
+  try {
+    // UDP ports are picked at random: about ten of these were the same.
+    for (let i = 0; i < 800; i++) {
+      const socket = await Bun.udpSocket({ hostname, port: 0 });
+      open.push({ port: socket.port, stop: () => socket.close() });
+    }
+    for (let i = 0; i < 200; i++) open.push(Bun.serve({ ...options, port: 0 }));
+    expect(new Set(open.map(it => it.port)).size).toBe(open.length);
+    const { port } = open.at(-1)!;
+    expect(await (await fetchH3(port!, "/")).text()).toBe("served");
+    if ("reusePort" in more) open.push(Bun.serve({ ...options, port }));
+  } finally {
+    for (const it of open) it.stop();
+  }
 });
 
 test("the TCP port is released if the UDP port is taken", async () => {

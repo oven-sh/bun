@@ -166,6 +166,8 @@ enum {
      * for connects, and ignored for TLS sockets: the handshake needs the reads, the owner pauses
      * those sockets itself. */
     LIBUS_SOCKET_OPEN_PAUSED = 256,
+    /* The port of a UDP socket stands for port 0: it was picked for a TCP socket, and another one will do. */
+    LIBUS_LISTEN_UNUSED_PORT = 512,
 };
 
 /* Library types publicly available */

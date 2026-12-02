@@ -5,6 +5,7 @@ import {
   bunRun,
   isIPv6,
   isLinux,
+  isMacOS,
   isWindows,
   joinP,
   tempDir,
@@ -1632,5 +1633,43 @@ test.concurrent("a Worker thread that sets up node:cluster does not take the mes
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr }).toEqual({ stdout: "listening\nexit 0 null\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
+// macOS can give an IPv6 socket the port of a socket that then gets the datagrams.
+test.skipIf(!isMacOS)("the primary does not bind port 0 to a port in use", async () => {
+  using dir = tempDir("cluster-port-in-use", {
+    "index.js": `
+      const cluster = require("node:cluster");
+      const bind = (type, address) =>
+        new Promise(resolve => {
+          const socket = require("node:dgram").createSocket(type);
+          socket.bind(0, address, () => resolve(socket.address().port));
+        });
+      (async () => {
+        const ports = [];
+        if (cluster.isPrimary) {
+          // Ports are picked at random: about ten of these were the same.
+          for (let i = 0; i < 800; i++) ports.push(await bind("udp4", "0.0.0.0"));
+          cluster.fork().on("message", more => {
+            console.log(more.length, more.filter(port => ports.includes(port)).length);
+            process.exit(0);
+          });
+        } else {
+          for (let i = 0; i < 200; i++) ports.push(await bind("udp6", "::"));
+          process.send([...new Set(ports)]);
+        }
+      })();
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--no-orphans", "index.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "200 0\n", stderr: "" });
   expect(exitCode).toBe(0);
 });

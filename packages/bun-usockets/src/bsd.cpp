@@ -1156,10 +1156,74 @@ int bsd_send_is_transient_error() {
 #endif
 }
 
+#ifdef __APPLE__
+static int bsd_socket_option(LIBUS_SOCKET_DESCRIPTOR fd, int level, int name) {
+    int value = 0;
+    socklen_t len = sizeof(value);
+    getsockopt(fd, level, name, &value, &len);
+    return value;
+}
+
+/* XNU lets [::]:N be bound beside 0.0.0.0:N and does not look at IPv4 sockets when it picks N. It does refuse
+ * 127.0.0.1:N if any of those has N, and [::]:N if any other socket has. */
+static int bsd_bind_dual_stack(LIBUS_SOCKET_DESCRIPTOR fd, struct sockaddr_in6 addr) {
+    const int type = bsd_socket_option(fd, SOL_SOCKET, SO_TYPE);
+    const in_port_t wanted = addr.sin6_port;
+    /* About 10 ms, if nearly every port is in use on another address. */
+    for (int tries = wanted ? 1 : 1024; tries; tries--) {
+        struct sockaddr_in ipv4 = { .sin_len = sizeof(ipv4), .sin_family = AF_INET, .sin_port = wanted, .sin_addr = { htonl(INADDR_LOOPBACK) } };
+        socklen_t len = sizeof(ipv4);
+        {
+            /* Closed first: a child that another thread is spawning has a copy, which has to refuse the port, not share it. */
+            us_fd_t probe{bsd_create_socket(AF_INET, type, 0, NULL)};
+            if (!probe || bind(probe.get(), (struct sockaddr *) &ipv4, len) || getsockname(probe.get(), (struct sockaddr *) &ipv4, &len)) {
+                return -1;
+            }
+        }
+        addr.sin6_port = ipv4.sin_port;
+        if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0) {
+            return 0;
+        }
+        if (errno != EADDRINUSE) {
+            break;
+        }
+    }
+    return -1;
+}
+#endif
+
+int bsd_bind(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int addrlen, int options) {
+#ifdef __APPLE__
+    struct sockaddr_in6 ipv6 = {};
+    if (addrlen == sizeof(ipv6)) {
+        memcpy(&ipv6, addr, sizeof(ipv6));
+    }
+    const bool is_ipv6 = ipv6.sin6_family == AF_INET6, pick = is_ipv6 && ipv6.sin6_port == 0;
+    if (pick || (options & LIBUS_LISTEN_UNUSED_PORT)) {
+        /* With either of these XNU only looks for sockets that have this very address. */
+        const int off = 0, reuseaddr = bsd_socket_option(fd, SOL_SOCKET, SO_REUSEADDR), reuseport = bsd_socket_option(fd, SOL_SOCKET, SO_REUSEPORT);
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &off, sizeof(off));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &off, sizeof(off));
+        const bool dual_stack = is_ipv6 && IN6_IS_ADDR_UNSPECIFIED(&ipv6.sin6_addr) && !bsd_socket_option(fd, IPPROTO_IPV6, IPV6_V6ONLY);
+        const int result = dual_stack ? bsd_bind_dual_stack(fd, ipv6) : bind(fd, addr, (socklen_t) addrlen);
+        const int error = errno;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuseaddr, sizeof(reuseaddr));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuseport, sizeof(reuseport));
+        if (result == 0 || (!pick && error == EADDRINUSE)) {
+            errno = error;
+            return result;
+        }
+    }
+#else
+    (void) options;
+#endif
+    return bind(fd, addr, (socklen_t) addrlen);
+}
+
 static int us_internal_bind_and_listen(LIBUS_SOCKET_DESCRIPTOR listenFd, struct sockaddr *listenAddr, socklen_t listenAddrLength, int backlog, int* error) {
     int result;
     do
-        result = bind(listenFd, listenAddr, listenAddrLength);
+        result = bsd_bind(listenFd, listenAddr, (int) listenAddrLength, 0);
     while (IS_EINTR(result));
 
     if (result == -1) {
@@ -1383,7 +1447,7 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket(const char *host, int port, int 
 #endif
             int rc;
             do
-                rc = bind(candidate.get(), a->ai_addr, (socklen_t) a->ai_addrlen);
+                rc = bsd_bind(candidate.get(), a->ai_addr, (int) a->ai_addrlen, 0);
             while (IS_EINTR(rc));
             if (rc != 0) {
                 *error = LIBUS_ERR;
@@ -1770,7 +1834,7 @@ int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int
             return -1;
         }
     }
-    if (bind(fd, addr, (socklen_t) addrlen) != 0) {
+    if (bsd_bind(fd, addr, addrlen, 0) != 0) {
         return -1;
     }
     return 0;
@@ -1847,7 +1911,7 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err)
     bsd_apply_udp_recv_options(listenFd.get(), listenAddr->ai_family, options);
 
     /* We bind here as well */
-    if (bind(listenFd.get(), listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen)) {
+    if (bsd_bind(listenFd.get(), listenAddr->ai_addr, (int) listenAddr->ai_addrlen, options)) {
         if (err != NULL) {
 #ifdef _WIN32
             *err = WSAGetLastError();
@@ -2017,7 +2081,7 @@ us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr
         setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
 #endif
         socklen_t local_len = local_addr->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
-        if (bind(fd.get(), (struct sockaddr *) local_addr, local_len)) {
+        if (bsd_bind(fd.get(), (struct sockaddr *) local_addr, (int) local_len, 0)) {
             return {};
         }
     }

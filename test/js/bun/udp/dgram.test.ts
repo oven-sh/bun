@@ -2,7 +2,7 @@ import { describe, expect, jest, test } from "bun:test";
 import { createSocket } from "dgram";
 import { Worker } from "node:worker_threads";
 
-import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isWindows } from "harness";
+import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isMacOS, isWindows } from "harness";
 import path from "path";
 import { nodeDataCases } from "./testdata";
 
@@ -954,5 +954,34 @@ test("a worker exiting from its first 'message' of a batch does not crash", asyn
     // Reaps the worker if it never exited (the normal path already saw its
     // 'exit'). Not awaited: terminate() after an exit never settles.
     worker.terminate();
+  }
+});
+
+// macOS can give an IPv6 socket the port of a socket that then gets the datagrams.
+test.skipIf(!isMacOS).each([
+  ["0.0.0.0", "::", false],
+  ["127.0.0.1", "::", false],
+  ["0.0.0.0", "::", true],
+  ["::1", "::", true],
+  ["::", "::1", true],
+])("port 0 is not a port in use on %s (address: %s, reuseAddr: %p)", async (held, address, reuseAddr) => {
+  const sockets: ReturnType<typeof createSocket>[] = [];
+  try {
+    // Ports are picked at random: about ten of these were the same.
+    for (let i = 0; i < 1000; i++) {
+      const host = i < 800 ? held : address;
+      const socket = createSocket({ type: host.includes(":") ? "udp6" : "udp4", reuseAddr: i >= 800 && reuseAddr });
+      sockets.push(socket);
+      await new Promise<void>((resolve, reject) => socket.once("error", reject).bind(0, host, resolve));
+    }
+    expect(new Set(sockets.map(socket => socket.address().port)).size).toBe(sockets.length);
+    if (reuseAddr) {
+      const second = createSocket({ type: "udp6", reuseAddr });
+      const { port } = sockets.at(-1)!.address();
+      sockets.push(second);
+      await new Promise<void>((resolve, reject) => second.once("error", reject).bind(port, address, resolve));
+    }
+  } finally {
+    for (const socket of sockets) socket.close();
   }
 });

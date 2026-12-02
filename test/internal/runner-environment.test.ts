@@ -7,12 +7,23 @@ import { bunEnv, isCI, isMacOS, tempDir } from "harness";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-// Only where the runner starts the tests: a developer's shell does not have its environment.
-test.skipIf(!isMacOS || !isCI)("Python that a test starts on macOS writes no bytecode", () => {
+/** Whether `python3` runs here. On a Mac without the Command Line Tools, /usr/bin/python3 only asks for them. */
+function python3Runs(): boolean {
+  try {
+    const probe = Bun.spawnSync({ cmd: ["python3", "-c", "pass"], env: bunEnv, stdout: "ignore", stderr: "ignore" });
+    return probe.exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
+// Only where the runner starts the tests: a developer's shell does not have its environment. And only where there is
+// a Python to tell: without one, nothing writes bytecode.
+test.skipIf(!isMacOS || !isCI || !python3Runs())("Python that a test starts on macOS writes no bytecode", async () => {
   using dir = tempDir("python-bytecode", { "imported_by_the_test.py": "value = 1\n" });
   /** Imports the module with `python3`, and says where this Python keeps the module's bytecode and whether it is there. */
-  const importIt = (env: typeof bunEnv) => {
-    const { stdout, stderr, exitCode } = Bun.spawnSync({
+  const importIt = async (env: typeof bunEnv) => {
+    await using proc = Bun.spawn({
       cmd: [
         "python3",
         "-c",
@@ -30,21 +41,24 @@ test.skipIf(!isMacOS || !isCI)("Python that a test starts on macOS writes no byt
         String(dir),
       ],
       env,
+      stdout: "pipe",
+      stderr: "pipe",
     });
-    const said = stdout.toString().trim();
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const said = stdout.trim();
     const python = said.startsWith("{") ? JSON.parse(said) : { said };
-    return { stderr: stderr.toString(), exitCode, ...python, written: existsSync(python.bytecode ?? "") };
+    return { stderr, exitCode, ...python, written: existsSync(python.bytecode ?? "") };
   };
 
   // This Python does write bytecode where nothing tells it otherwise. The folder for it is inside the test's own.
-  const untold = importIt({
+  const untold = await importIt({
     ...bunEnv,
     PYTHONDONTWRITEBYTECODE: undefined,
     PYTHONPYCACHEPREFIX: join(String(dir), "kept"),
   });
   expect(untold).toMatchObject({ stderr: "", exitCode: 0, dontWriteBytecode: false, written: true });
 
-  const asTheRunnerStartedIt = importIt(bunEnv);
+  const asTheRunnerStartedIt = await importIt(bunEnv);
   // Which Python this was: Apple's has the prefix, another one keeps bytecode beside the source.
   console.log(`${asTheRunnerStartedIt.python}, prefix ${asTheRunnerStartedIt.prefix}`);
   expect(asTheRunnerStartedIt).toMatchObject({ stderr: "", exitCode: 0, dontWriteBytecode: true, written: false });

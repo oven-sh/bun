@@ -92,20 +92,22 @@ describe("Structured Clone Fast Path", () => {
   test("structuredClone should use a constant amount of memory for simple object inputs", () => {
     // Create a 512KB string to test fast path
     const largeValue = { property: Buffer.alloc(512 * 1024, "a").toString() };
+    const clones: Array<object> = [];
     for (let i = 0; i < 100; i++) {
-      structuredClone(largeValue);
+      clones.push(structuredClone(largeValue));
     }
     Bun.gc(true);
     const rss1 = rss();
     for (let i = 0; i < 10000; i++) {
-      structuredClone(largeValue);
+      clones.push(structuredClone(largeValue));
     }
     Bun.gc(true);
     const rss2 = rss();
     const delta = rss2 - rss1;
     // ASAN's free quarantine (default 256 MB) plus redzones and glibc page
     // retention inflate RSS even when nothing is leaking.
-    expect(delta).toBeLessThan(isASAN ? 1024 * 1024 * 400 : 1024 * 1024);
+    expect(delta).toBeLessThan(isASAN ? 1024 * 1024 * 400 : 1024 * 1024 * 8);
+    expect(clones.length).toBe(10000 + 100);
   });
 
   // === Array fast path tests ===

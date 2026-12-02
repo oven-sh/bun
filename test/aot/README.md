@@ -98,7 +98,7 @@ A test that does not pass today is a `test.todo(..)` with its body.
 
 - A test file that asks the operating system something (processes, files, sockets, memory, native code) runs on every platform only if `aotTestsThatAskTheSystem` in `scripts/runner.node.ts` lists it. Everything else runs on Linux alone, because the compiler is deterministic.
 - A platform or a sanitizer that cannot run a program has a line for it in `test/expectations.txt`, with the reason.
-- On the lane with a sanitizer, a file that `aotTestsThatAskTheSystem` does not list runs with `AOT_PROGRAMS_ALONE=1`: its builds write the program without a copy of Bun around it. A file that looks into the executable, or builds over one, imports `harness/real-executables.ts`.
+- On the lane with a sanitizer, a file that neither `aotTestsThatAskTheSystem` nor `test/parallel-allowlist.json` takes in runs with `AOT_PROGRAMS_ALONE=1`: its builds write the program without a copy of Bun around it. A file that looks into the executable, or builds over one, imports `harness/real-executables.ts`.
 - A script that only writes the input of a test is started with `bunOfScripts` of `harness/bun-of-scripts.ts`.
 - A file is killed after three minutes.
 - A file that judges by a clock or by memory has a line `// Runs alone: <why>`.

@@ -522,8 +522,10 @@ const validatesExceptionChecks = {
 };
 /** See bun-of-scripts.ts and program-alone.ts in test/aot/harness. An executable is 650 MB here, and the disk takes 125 MB a second. */
 function envOfAotTestUnderSanitizer(path: string): SpawnEnv {
-  const asksTheSystem = aotTestsThatAskTheSystem.some(beginning => path.startsWith(beginning));
-  return { AOT_BUN_OF_SCRIPTS: which(["bun"]), AOT_PROGRAMS_ALONE: asksTheSystem ? undefined : "1" };
+  // A bucket has one environment, and whether a file that may run in one does so goes by how the shards are dealt.
+  const buildsExecutables =
+    isParallelAllowlisted(path) || aotTestsThatAskTheSystem.some(beginning => path.startsWith(beginning));
+  return { AOT_BUN_OF_SCRIPTS: which(["bun"]), AOT_PROGRAMS_ALONE: buildsExecutables ? undefined : "1" };
 }
 const spawnTimeout = 5_000;
 const spawnBunTimeout = 20_000; // when running with ASAN/LSAN bun can take a bit longer to exit, not a bug.

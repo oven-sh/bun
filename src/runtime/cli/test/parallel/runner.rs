@@ -539,10 +539,7 @@ impl RunningFile {
     }
 }
 
-/// Test hook: `send` fails in the coordinator with the errno that BUN_TEST_COORDINATOR_SEND_FAULT holds, once as many sends as
-/// follow a `:` have passed. A test can make the sends of a worker fail from its own code, and those of a whole run with
-/// seccomp, but not those of the coordinator alone. Only in builds with fault injection, so a stray variable cannot break
-/// --parallel in a release build.
+/// Test hook: BUN_TEST_COORDINATOR_SEND_FAULT=`errno[:sends that pass first]`. No test can fail the sends of the coordinator alone.
 #[cfg(socket_fault_injection)]
 fn fail_sends_of_coordinator_for_test(vm: &VirtualMachine) {
     use bun_uws_sys::fault_inject as fault;

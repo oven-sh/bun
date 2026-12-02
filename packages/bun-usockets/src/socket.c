@@ -588,8 +588,7 @@ static int us_internal_send_errno_is_peer_gone(int e) {
 
 /* Classifies a send() on `s` that just returned < 0: 0 = retry from a writable event, else the
  * platform's error code (errno, a WSA code on Windows) of a send that no retry can save.
- * `unclassified_retry_limit` is how many consecutive failures an errno outside the
- * would-block and peer-gone classes gets before it is reported (POSIX only). */
+ * `unclassified_retry_limit` bounds the retries of an errno in neither class (POSIX only). */
 static int us_internal_classify_failed_send(struct us_socket_t *s, int unclassified_retry_limit) {
     /* bsd_send already retries EINTR; bsd_would_block() reads errno on
      * POSIX and WSAGetLastError() on Windows. ENOBUFS/ENOMEM are

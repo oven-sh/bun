@@ -40,8 +40,7 @@ pub(crate) struct Channel {
     #[cfg(not(windows))]
     out: JsCell<Vec<u8>>,
     pub(crate) done: Cell<bool>,
-    /// What made this end give the channel up, where that has a report of its own. Set together with `done`.
-    /// The coordinator kills such a worker and reports this rather than the exit status it caused.
+    /// Set together with `done`. The coordinator reports it in place of the exit status of the worker that it killed for it.
     pub(crate) failure: Cell<Option<Failure>>,
     /// A corrupt frame or a failed write that the coordinator has not killed the worker for yet.
     pub(crate) kill_pending: Cell<bool>,
@@ -51,8 +50,7 @@ pub(crate) struct Channel {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Failure {
-    /// The peer's byte stream stopped decoding as frames, i.e. something in
-    /// the peer wrote straight to fd 3: a length `next_frame` rejected.
+    /// `next_frame` rejected what the peer sent: something in the peer wrote straight to fd 3.
     CorruptFrame,
     /// A write failed while the peer still held its end, so no retry can send the frame.
     #[cfg_attr(windows, expect(dead_code))]
@@ -361,8 +359,7 @@ impl Channel {
             E::EPROTOTYPE => true,
             _ => false,
         };
-        // A peer that closed its end or exited is the end of the channel and no failure of this end.
-        // The close event reports it, once everything that the peer sent has been read.
+        // The close event ends the channel for a peer that is gone, once what it sent has been read.
         if !is_peer_gone {
             self.failure.set(Some(Failure::Write(errno)));
             self.mark_failed();

@@ -31,7 +31,7 @@ pub const NOW_NS_UNKNOWN: u64 = 0;
 pub struct Loop {
     pub internal_loop_data: InternalLoopData,
 
-    /// Number of non-fallthrough polls in the loop
+    /// Number of polls that keep the loop running
     pub num_polls: Cell<i32>,
 
     /// Number of ready polls this iteration
@@ -118,14 +118,6 @@ pub type EventType = libc::kevent64_s;
 // so ready_polls is `struct kevent[1024]` there.
 #[cfg(target_os = "freebsd")]
 pub type EventType = libc::kevent;
-
-/// Loop handler trait with optional `pre`/`post` hooks. Implementors override
-/// `PRE`/`POST` if they have them.
-pub trait LoopHandler {
-    const WAKEUP: unsafe extern "C" fn(*mut Loop);
-    const PRE: Option<unsafe extern "C" fn(*mut Loop)> = None;
-    const POST: Option<unsafe extern "C" fn(*mut Loop)> = None;
-}
 
 impl Loop {
     /// The epoll / kqueue descriptor.
@@ -252,7 +244,7 @@ impl Loop {
     }
 
     pub fn get() -> &'static ThreadLoop {
-        // SAFETY: never null, and freed only by `free_thread_loop` or as this thread exits.
+        // SAFETY: never null, and freed only by `free_thread_loop`.
         unsafe { &*c::uws_get_loop() }
     }
 
@@ -275,10 +267,11 @@ impl Loop {
         unsafe { c::us_quic_loop_flush_if_pending(self) };
     }
 
-    /// `None` if the epoll/kqueue descriptor or completion port cannot be created.
-    pub fn create<H: LoopHandler>() -> Option<NonNull<Loop>> {
+    /// `None` if the epoll/kqueue descriptor or completion port cannot be created. On Linux `errno` says why.
+    pub fn create() -> Option<NonNull<Loop>> {
+        extern "C" fn noop(_: *mut Loop) {}
         // SAFETY: us_create_loop allocates and returns a new loop
-        let p = unsafe { c::us_create_loop(Some(H::WAKEUP), H::PRE, H::POST, 0) };
+        let p = unsafe { c::us_create_loop(Some(noop), Some(noop), 0) };
         NonNull::new(p)
     }
 
@@ -411,10 +404,9 @@ impl LoopData {
     }
 }
 
-/// Null if there are no descriptors left.
+/// Null if there is no loop. `uws_get_loop` then reads the `errno` that `us_create_loop` left.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__ThreadLoop__create() -> *mut Loop {
-    unsafe extern "C" fn wakeup(_: *mut Loop) {}
     unsafe extern "C" fn pre(loop_: *mut Loop) {
         // SAFETY: the one that is created here.
         unsafe { LoopData::of(loop_) }.flush_pending_writes();
@@ -427,7 +419,7 @@ extern "C" fn Bun__ThreadLoop__create() -> *mut Loop {
     let size = size_of::<LoopData>() as c_uint;
     // SAFETY: a new loop, with room for the data.
     unsafe {
-        let loop_ = c::us_create_loop(Some(wakeup), Some(pre), Some(post), size);
+        let loop_ = c::us_create_loop(Some(pre), Some(post), size);
         if !loop_.is_null() {
             c::us_loop_ext(loop_).cast::<LoopData>().write(LoopData {
                 date: Cell::new([0; 29]),
@@ -463,7 +455,6 @@ mod c {
     // `safe fn` only where a live loop on its own thread is all that C asks for.
     unsafe extern "C" {
         pub(super) fn us_create_loop(
-            wakeup_cb: Option<LoopCb>,
             pre_cb: Option<LoopCb>,
             post_cb: Option<LoopCb>,
             ext_size: c_uint,

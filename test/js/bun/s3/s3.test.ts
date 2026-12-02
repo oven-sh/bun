@@ -24,16 +24,19 @@ const [localServer, tlsServer] = await Promise.all([
   spawnServer({ ...serverOptions, region: "us-east-1" }),
   spawnServer({
     ...serverOptions,
-    region: "auto",
+    // What a client that is told no region signs for.
+    region: process.env.S3_REGION || process.env.AWS_REGION || "auto",
     tls: {
       cert: path.join(import.meta.dir, "../http/fixtures/cert.pem"),
       key: path.join(import.meta.dir, "../http/fixtures/cert.key"),
     },
   }),
 ]);
+const { NODE_TLS_REJECT_UNAUTHORIZED } = process.env;
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 afterAll(async () => {
-  delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  if (NODE_TLS_REJECT_UNAUTHORIZED === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  else process.env.NODE_TLS_REJECT_UNAUTHORIZED = NODE_TLS_REJECT_UNAUTHORIZED;
   await Promise.all([localServer.stop(), tlsServer.stop()]);
 });
 const localCredentials: S3Credentials = {

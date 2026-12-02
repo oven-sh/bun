@@ -6,7 +6,7 @@
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isMusl, readdirSorted, tempDir } from "harness";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 type Tarball = { tgz: Uint8Array; integrity: string };
@@ -86,7 +86,8 @@ const ok = { stderr: expect.not.stringContaining("error:"), exitCode: 0 };
 async function raceInstalls(s: ReturnType<typeof scaffold>, rounds: number, env: NodeJS.Dict<string> = {}) {
   for (let round = 0; round < rounds; round++) {
     await Promise.all([
-      rm(s.cache, { recursive: true, force: true }),
+      // On Windows nothing can be renamed into a folder while another process creates it.
+      rm(s.cache, { recursive: true, force: true }).then(() => mkdir(s.cache)),
       ...s.projects.flatMap(project => [
         rm(join(project, "node_modules"), { recursive: true, force: true }),
         rm(join(project, "bun.lock"), { force: true }),

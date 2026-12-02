@@ -5,7 +5,6 @@
 #include <cerrno>
 
 extern "C" size_t Bun__formatIpAddress(char (&buffer)[64], bool is_ipv6);
-extern "C" int bun_is_exiting();
 extern "C" void __attribute__((__noreturn__)) Bun__panic(const char *message, size_t length);
 #ifndef _WIN32
 extern "C" void __attribute__((__noreturn__)) Bun__loopInitFailed(int err);
@@ -13,20 +12,7 @@ extern "C" void __attribute__((__noreturn__)) Bun__loopInitFailed(int err);
 extern "C" us_loop_t *Bun__ThreadLoop__create();
 extern "C" void Bun__ThreadLoop__free(us_loop_t *);
 
-struct ThreadLoop {
-  ~ThreadLoop() {
-    // At exit it is wasted work, and it would free what must stay.
-    if (loop && !bun_is_exiting()) {
-      free();
-    }
-  }
-  void free() {
-    Bun__ThreadLoop__free(loop);
-    loop = nullptr;
-  }
-  us_loop_t *loop = nullptr;
-};
-static thread_local ThreadLoop threadLoop;
+static thread_local us_loop_t *threadLoop = nullptr;
 
 extern "C"
 {
@@ -37,9 +23,9 @@ extern "C"
 
   struct us_loop_t *uws_get_loop()
   {
-    if (!threadLoop.loop) {
-      threadLoop.loop = Bun__ThreadLoop__create();
-      if (!threadLoop.loop) {
+    if (!threadLoop) {
+      threadLoop = Bun__ThreadLoop__create();
+      if (!threadLoop) {
 #ifndef _WIN32
         Bun__loopInitFailed(errno);
 #else
@@ -48,7 +34,7 @@ extern "C"
 #endif
       }
     }
-    return threadLoop.loop;
+    return threadLoop;
   }
 
   us_socket_t *uws_socket_next(us_socket_r s) { return s->next; }
@@ -99,8 +85,9 @@ extern "C"
 
   // A thread that ran a uws loop (a Worker) is exiting; free its loop.
   extern "C" void bun_free_loop_at_thread_exit() {
-      if (threadLoop.loop) {
-          threadLoop.free();
+      if (threadLoop) {
+          Bun__ThreadLoop__free(threadLoop);
+          threadLoop = nullptr;
       }
   }
 

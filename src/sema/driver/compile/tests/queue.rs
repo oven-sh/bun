@@ -1,7 +1,7 @@
 use super::support::{TestProgram, check, with_program};
 use crate::Report;
-use crate::compile::FileWork;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
+use crate::compile::{CompileRequest, FileWork};
 use bun_sema::check::{Checker, Requested};
 use bun_sema::program::{FileId, Files, ReadingTask};
 use bun_sema::util::SharedSort;
@@ -735,4 +735,75 @@ fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the
         }
         assert_eq!(codes_reported(&report, ring), [0; 0]);
     });
+}
+
+fn check_file_at_limits(limited: &str, discards_first_visits: bool) -> (usize, [usize; 2]) {
+    let letters = ('a'..='z').chain('A'..='Z');
+    let letters: Vec<String> = letters.map(|it| format!("\"{it}\"")).collect();
+    let types = format!(
+        "type Letter = {};\n\
+         type Triple = `${{Letter}}${{Letter}}${{Letter}}`;\n\
+         type Triples<A extends string> = {{ [K in A]: `${{K}}${{Triple}}` }};\n",
+        letters.join(" | ")
+    );
+    let limited = format!("import type {{ Count }} from \"./count\";\n{limited}\n");
+    let files = [
+        (
+            "main.ts",
+            "import \"./limited\";\nimport \"./types\";\nexport const last: string = 1;\n",
+        ),
+        ("limited.ts", &limited[..]),
+        (
+            "count.ts",
+            "export type Count<N, A extends 0[] = []> = A[\"length\"] extends N ? A : Count<N, [...A, 0]>;\n",
+        ),
+        ("types.ts", &types[..]),
+    ];
+    with_program(&files, &["./main.ts"], 1, |program| {
+        let request = CompileRequest {
+            discards_first_visits,
+            ..*program.request
+        };
+        let mut to_check: Vec<FileId> = (0..program.files().modules.len() as u32)
+            .map(FileId)
+            .collect();
+        to_check.shared_sort_by_key(|&file| program.files().rank_of_file(file));
+        let report = run_queue(
+            program.loaded,
+            program.host,
+            &request,
+            to_check,
+            &FileWork {
+                requested: &|_| Requested::All,
+                after_file: None,
+                after_commit: &|_| {},
+                frees_tree: &|_| false,
+                is_last_pass: &|| false,
+                note_cycles_entered: None,
+                cycles_entered_before: &Default::default,
+                first_round: LOWERING_ROUNDS,
+                left_out_bodies: None,
+            },
+        );
+        let (limited, main) = (program.file("limited.ts"), program.file("main.ts"));
+        assert_eq!(count_reported(&report, main, 2322), 1);
+        let reported = [2589, 2590].map(|code| count_reported(&report, limited, code));
+        (report.rounds.len(), reported)
+    })
+}
+
+const COUNT: &str = "export const count: { k: number } = null! as Count<1001>;";
+const TRIPLE: &str = "export function triple(): Triples<\"x\" | \"y\">[\"x\"] { return null!; }";
+
+#[test]
+fn a_limit_that_every_evaluation_reaches_does_not_wait_for_the_last_round() {
+    assert_eq!(check_file_at_limits(COUNT, false), (1, [1, 0]));
+    assert_eq!(check_file_at_limits(TRIPLE, false), (1, [0, 1]));
+}
+
+#[test]
+fn a_limit_is_reported_again_after_its_visit_is_thrown_away() {
+    let both = format!("{TRIPLE}\n{COUNT}");
+    let (_, reported) = check_file_at_limits(&both, true);
+    assert_eq!(reported, [1, 1]);
 }

@@ -510,9 +510,7 @@ pub mod fault_inject {
         us_fault_armed.load(Ordering::Acquire) != 0 && us_fault_hit(hook, -1, &mut 0, &mut 0) != 0
     }
 }
-pub use socket::{
-    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
-};
+pub use socket::{AnySocket, InternalSocket, NewSocketHandler, SocketHandler};
 
 // ───────────────────────────── re-exports ────────────────────────────────────
 

@@ -1,5 +1,5 @@
 import { afterAll, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isCI, withoutAsanQuarantine } from "harness";
 import path from "path";
 import { spawnServer } from "s3-server";
 
@@ -15,14 +15,16 @@ it.each(["s3().stream()", "s3().text()", "s3().writer().write()", "s3().write()"
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--smol", path.join(import.meta.dir, "s3-leak-fixture.js"), transfer],
       env: {
-        ...bunEnv,
-        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=4"].filter(Boolean).join(":"),
+        ...withoutAsanQuarantine(bunEnv),
         BUN_JSC_gcMaxHeapSize: "503316",
         NODE_EXTRA_CA_CERTS: cert,
-        AWS_ACCESS_KEY_ID: s3Options.accessKeyId,
-        AWS_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
-        AWS_ENDPOINT: s3Options.endpoint,
-        AWS_BUCKET: s3Options.bucket,
+        S3_ACCESS_KEY_ID: s3Options.accessKeyId,
+        S3_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
+        S3_ENDPOINT: s3Options.endpoint,
+        S3_BUCKET: s3Options.bucket,
+        S3_REGION: s3Options.region,
+        S3_SESSION_TOKEN: undefined,
+        AWS_SESSION_TOKEN: undefined,
       },
       stderr: "pipe",
       stdout: "pipe",
@@ -34,5 +36,5 @@ it.each(["s3().stream()", "s3().text()", "s3().writer().write()", "s3().write()"
     expect(parseInt(stdout)).toBeLessThan(50);
     expect(exitCode).toBe(0);
   },
-  30 * 1000,
+  isCI ? undefined : 30_000,
 );

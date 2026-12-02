@@ -638,14 +638,7 @@ describe("Server", () => {
     test("drain", done => ({
       backpressureLimit: 1,
       open(ws) {
-        const data = new Uint8Array(1 * 1024 * 1024);
-        // send data until backpressure is triggered
-        for (let i = 0; i < 10; i++) {
-          if (ws.send(data) < 1) {
-            // backpressure or dropped
-            break;
-          }
-        }
+        if (!sendUntilBackpressure(ws)) done(new Error("backpressure not triggered"));
       },
       drain(ws) {
         expect(ws).toBeDefined();
@@ -759,14 +752,7 @@ describe("Server", () => {
       open(ws) {
         const data = new Uint8Array(1 * 1024 * 1024);
         expect(ws.send(data.slice(0, 1))).toBe(1); // sent
-        let backpressure;
-        for (let i = 0; i < 10; i++) {
-          if (ws.send(data) === -1) {
-            backpressure = true;
-            break;
-          }
-        }
-        if (!backpressure) {
+        if (!sendUntilBackpressure(ws)) {
           done(new Error("backpressure not triggered"));
           return;
         }
@@ -788,12 +774,7 @@ describe("Server", () => {
       closeOnBackpressureLimit: true,
       backpressureLimit: 1,
       open(ws) {
-        const data = new Uint8Array(1 * 1024 * 1024);
-        let backpressure = false;
-        for (let i = 0; i < 10 && !backpressure; i++) {
-          backpressure = ws.send(data) === -1;
-        }
-        if (!backpressure) {
+        if (!sendUntilBackpressure(ws)) {
           done(new Error("backpressure not triggered"));
           return;
         }
@@ -802,7 +783,7 @@ describe("Server", () => {
           done(new Error("closed by the send that caused backpressure"));
           return;
         }
-        ws.send(data);
+        ws.send("over the limit");
       },
       close(_, code) {
         expect(code).toBe(1006);
@@ -1637,6 +1618,15 @@ describe("ServerWebSocket", () => {
     expect((await clientClose).code).toBe(1006);
   });
 });
+
+// The receive window of Windows grows to 16 MiB, and the client reads meanwhile.
+function sendUntilBackpressure(ws: ServerWebSocket<unknown>) {
+  const data = new Uint8Array(1024 * 1024);
+  for (let i = 0; i < 256; i++) {
+    if (ws.send(data) === -1) return true;
+  }
+  return false;
+}
 
 function test(
   label: string,

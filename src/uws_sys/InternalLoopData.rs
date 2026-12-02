@@ -28,7 +28,7 @@ bun_opaque::opaque_ffi! {
 pub struct InternalLoopData {
     sweep_next_tick_ns: Cell<i64>,
     sweep_timer_count: Cell<i32>,
-    pub(crate) wakeup_async: Cell<*mut us_internal_async>,
+    wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,
     quic_head: Cell<*mut c_void>,
     quic_next_tick_us: Cell<i64>,

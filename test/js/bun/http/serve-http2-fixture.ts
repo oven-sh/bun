@@ -231,13 +231,12 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
           },
         }),
       );
-    case "/slow-read": {
-      // Consumes the body with a pause after every chunk; ?ms= sets the pause.
-      const ms = Number(url.searchParams.get("ms") ?? "0");
+    case "/paused-read": {
+      // Reads one chunk, and the rest once GET /release-late-read arrives.
       let n = 0;
       for await (const c of req.body!) {
+        if (n === 0) await (lateRead ??= Promise.withResolvers()).promise;
         n += c.length;
-        if (ms) await Bun.sleep(ms);
       }
       return new Response(String(n));
     }

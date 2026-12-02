@@ -1505,7 +1505,7 @@ describe.skipIf(isWindows)("--parallel: a write to the IPC channel fails", () =>
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     return {
-      results: stderr.match(/^(\(pass\) \w+|✗ .*|E[A-Z]+: .*| \d+ (pass|fail))/gm),
+      results: stderr.match(/^(\(pass\) \w+|✗ .*|E[A-Z]+: .*|error: .*| \d+ (pass|fail|error))/gm),
       exitCode,
     };
   }
@@ -1568,7 +1568,7 @@ describe.skipIf(isWindows)("--parallel: a write to the IPC channel fails", () =>
     );
 
     test.concurrent(
-      "in the coordinator",
+      "in the coordinator, for a file",
       async () => {
         const results = await run(
           { "a.test.js": passing("a"), "b.test.js": passing("b") },
@@ -1577,9 +1577,33 @@ describe.skipIf(isWindows)("--parallel: a write to the IPC channel fails", () =>
         expect(results).toEqual({
           results: [
             "✗ a.test.js (worker killed: could not write to its IPC channel: EPERM)",
-            "✗ b.test.js (worker killed: could not write to its IPC channel: EPERM)",
+            // No new worker: the coordinator could not hand it a file either.
+            "✗ b.test.js (no live workers)",
             " 0 pass",
             " 2 fail",
+          ],
+          exitCode: 1,
+        });
+      },
+      20_000,
+    );
+
+    test.concurrent(
+      "in the coordinator, for the command to shut down",
+      async () => {
+        const results = await run(
+          { "a.test.js": passing("a"), "b.test.js": passing("b") },
+          // The two files are sent. The command that follows them is not.
+          { BUN_TEST_COORDINATOR_SEND_FAULT: `${EPERM}:2` },
+        );
+        expect(results).toEqual({
+          results: [
+            "(pass) a",
+            "(pass) b",
+            "error: test worker 1 killed outside a test file: could not write to its IPC channel: EPERM",
+            " 2 pass",
+            " 0 fail",
+            " 1 error",
           ],
           exitCode: 1,
         });

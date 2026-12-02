@@ -539,24 +539,28 @@ impl RunningFile {
     }
 }
 
-/// Test hook: every `send` of the coordinator fails with the errno that BUN_TEST_COORDINATOR_SEND_FAULT holds. A test can make
-/// the sends of a worker fail from its own code, and those of a whole run with seccomp, but not those of the coordinator alone.
-/// Only in builds with fault injection, so a stray variable cannot break --parallel in a release build.
+/// Test hook: `send` fails in the coordinator with the errno that BUN_TEST_COORDINATOR_SEND_FAULT holds, once as many sends as
+/// follow a `:` have passed. A test can make the sends of a worker fail from its own code, and those of a whole run with
+/// seccomp, but not those of the coordinator alone. Only in builds with fault injection, so a stray variable cannot break
+/// --parallel in a release build.
 #[cfg(socket_fault_injection)]
 fn fail_sends_of_coordinator_for_test(vm: &VirtualMachine) {
     use bun_uws_sys::fault_inject as fault;
 
-    let Some(errno) = vm.env_loader().get(b"BUN_TEST_COORDINATOR_SEND_FAULT") else {
+    use bun_core::fmt::parse_int;
+
+    let Some(value) = vm.env_loader().get(b"BUN_TEST_COORDINATOR_SEND_FAULT") else {
         return;
     };
-    let Ok(errno_value) = bun_core::fmt::parse_int(errno, 10) else {
+    let (errno, after) = bun_core::strings::split_once_char(value, b':').unwrap_or((value, b"0"));
+    let (Ok(errno_value), Ok(after_n_calls)) = (parse_int(errno, 10), parse_int(after, 10)) else {
         return;
     };
     let rule = fault::UsFaultRule {
         action: fault::ACTION_ERRNO,
         errno_value,
         clamp_bytes: 0,
-        after_n_calls: 0,
+        after_n_calls,
         repeat: -1,
         target_fd: -1,
     };

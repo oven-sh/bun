@@ -888,7 +888,9 @@ test.concurrent.skipIf(isWindows)(
     // `--check` starts the process again after a change, which sends the signal: SIGTERM without the flag.
     await using proc = spawnBake(String(dir), ["--watch-kill-signal", "SIGUSR2", "bake", "--check", "--port=0"]);
     const output = collectOutput(proc);
-    await output.waitFor(/url: /);
+    const [, url] = await output.waitFor(/url: (http:\/\/\S+)\n/);
+    // A process that is still busy with its start after 500 ms starts again without the signal.
+    expect(await get(url, "/")).toBe("200 v1");
 
     await save(
       join(String(dir), "app/server.ts"),

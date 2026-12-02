@@ -4176,9 +4176,7 @@ bool JSC__JSValue__asArrayBuffer(
 // pressure. Such a view cannot be detached without JS first touching
 // `.buffer`. Known gap: if JS does that mid-op, the new ArrayBuffer is
 // unpinned, so `transfer(0)` frees the storage at once and a same-length
-// `transfer()` frees it when the new owner is collected. `readFile` gives the
-// view of its `buffer` option an ArrayBuffer before the pin: its result is a
-// Buffer over that ArrayBuffer, so it needs one anyway.
+// `transfer()` frees it when the new owner is collected.
 // The caller keeps the returned kind and only calls unpin for `Pinned`; a
 // held view is kept alive by the caller's own root, and nothing here needs
 // undoing for it.

@@ -68,8 +68,7 @@ function internalBinding(name: string) {
       return $processBindingConstants;
     case "quic":
       return require("internal/quic/binding");
-    // Bun's own binding, whose functions take other arguments than node's. `node:fs` reads files
-    // in native code, so a vendored test that replaces `fstat` here changes no size that `readFile` sees.
+    // Bun's own binding: its functions take other arguments than node's, and native code does not call them.
     case "fs":
       return require("internal/fs/binding");
     case "uv": {

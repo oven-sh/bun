@@ -20,10 +20,7 @@ const operation = (length: number, ...returns: readonly (string | table.TableTyp
     length,
   }) as const;
 
-/**
- * `x` and `xSync` run what an argument names while they parse it, and nothing else: `NodeFS::dispatch` never enters JavaScript.
- * `readFile` also calls a function under `buffer` of its options, between two dispatches.
- */
+/** `x` and `xSync` run what an argument names while they parse it, and `readFile` a function under `buffer` of its options: `NodeFS::dispatch` never enters JavaScript. */
 const parsesArguments = (length: number, returns: table.TableType, args: readonly table.UseSpec[] = fsOperandUses) =>
   ({
     ...operation(length, returns.spec),

@@ -1559,8 +1559,7 @@ mod _async_tasks {
         }
         /// Runs on the JS thread before the result reaches JS. See [`PinnedArrayBuffer::write_back`].
         fn write_back(&mut self, _bytes_read: u64) {}
-        /// Runs on the JS thread for a result that [`FsReturn::continues_on_js_thread`]: `NodeFS::dispatch`
-        /// never enters JS. The operation is dispatched again after it.
+        /// JS thread, for a result that [`FsReturn::continues_on_js_thread`]. The operation is dispatched again after it.
         #[inline]
         fn continue_on_js_thread(
             &mut self,
@@ -1660,10 +1659,7 @@ mod _async_tasks {
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
     // `const _ = assert!(…::HAVE_ABORT_SIGNAL)` invariants in `async_` hold and
     // `signal()` exposes it to `AsyncFSTask::run_from_js_thread`.
-    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe. Of the `buffer`
-    // option a job reads the pinned view and takes or sets the cells, which only the thread that
-    // holds the job touches; the function, its options and the target of `aside` are read and
-    // dropped on the JS thread.
+    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe.
     unsafe impl ThreadIsolatedArg for args::ReadFile<'static> {}
     // SAFETY: see above.
     unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}
@@ -1867,9 +1863,7 @@ mod _async_tasks {
         pub args: ThreadIsolated<A>,
     }
     // SAFETY: results are plain data / owned buffers / WTF strings built off
-    // thread for hand-off (`ret::*`), or name a view that the arguments root and
-    // that only the JS thread reads (`ret::ReadFile`); `ThreadIsolated<A>` is Send
-    // by its contract.
+    // thread for hand-off (`ret::*`); `ThreadIsolated<A>` is Send by its contract.
     unsafe impl<R: FsReturn, A: ThreadIsolatedArg, const F: NodeFSFunctionEnum> Send
         for AsyncFSTask<R, A, F>
     {
@@ -4531,16 +4525,13 @@ pub(crate) mod args {
         }
     }
 
-    /// The `buffer` option of `readFile`: the view that the file is read into, or a function
-    /// that is called with the size of the file and returns that view.
-    /// https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/utils.js#L1039-L1083
+    /// The `buffer` option of `readFile`: https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/utils.js#L1039-L1083
     pub(crate) struct ReadFileDestination {
         /// `None` until the function has returned it.
         pub(crate) view: Option<PinnedArrayBuffer>,
-        /// `options` and its `buffer`, where that is a function.
+        /// `options` and its `buffer`, where that is a function. Only the JS thread reads them.
         function: Option<(bun_jsc::ProtectedJSValue, bun_jsc::ProtectedJSValue)>,
-        /// The file that the first dispatch opened for the function form, for the second one to read.
-        /// A dispatch sets it and the next one takes it, so that the thread which reads also closes.
+        /// The file that one dispatch has opened, for the next one to read and close.
         pub(crate) opened: core::cell::Cell<Option<ReadFileOpened>>,
         /// For a view whose bytes a pin does not keep mapped while a job fills them.
         pub(crate) aside: Option<ReadFileAside>,
@@ -4554,8 +4545,7 @@ pub(crate) mod args {
         pub(crate) size: u64,
     }
 
-    /// The bytes that a job has read for a view that `ArrayBuffer::can_be_freed_while_pinned`,
-    /// and where `write_back` copies them on the JS thread.
+    /// What a job has read for a view that `ArrayBuffer::can_be_freed_while_pinned`, and where `write_back` copies it.
     pub(crate) struct ReadFileAside {
         /// The view, or the `WebAssembly.Memory` that it is a view of: `grow()` detaches the view and keeps the offset valid.
         target: bun_jsc::ProtectedJSValue,
@@ -4609,8 +4599,7 @@ pub(crate) mod args {
             view: JSValue,
             will_be_async: bool,
         ) -> JsResult<()> {
-            // A job fills the view while JS runs. The pin of a view without an ArrayBuffer does not hold
-            // against a transfer (`pinStorage` in bindings.cpp), and the result needs the ArrayBuffer anyway.
+            // A pin holds against a `transfer()` while a job reads only for a view that has its ArrayBuffer (`pinStorage` in bindings.cpp).
             if will_be_async && !view.materialize_array_buffer_view_buffer() {
                 return Err(ctx.throw_out_of_memory());
             }
@@ -4654,8 +4643,7 @@ pub(crate) mod args {
             }
         }
 
-        /// JS thread, after the dispatch that opened the file: calls `options.buffer(size)` and keeps the view
-        /// that it returns, or takes the length of the view again. If that fails, the file is closed.
+        /// JS thread, between two dispatches: keeps the view that `options.buffer(size)` returns, or takes the length of the view again.
         #[cold]
         pub(super) fn continue_on_js_thread(
             &mut self,
@@ -4668,8 +4656,7 @@ pub(crate) mod args {
             };
             let size = opened.size;
             self.has_continued = true;
-            // Node's promise form does not go on once the signal has aborted. Its callback form calls the function first.
-            // https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/promises.js#L1227-L1244
+            // As Node's promise form, which calls no function once the signal has aborted: https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/promises.js#L1227-L1244
             let aborted = match flavor {
                 Flavor::Async => {
                     signal.and_then(|signal| signal.node_abort_error_if_aborted(global))
@@ -4749,8 +4736,7 @@ pub(crate) mod args {
                     encoding = Encoding::assert(arg, ctx, encoding)?;
                 // `fs.readFile(path, callback)` passes the callback here. Node's `getOptions` takes a function for no options.
                 } else if arg.is_object() && !arg.is_callable() {
-                    // Node checks the encoding, then the signal, then the buffer, then the flag, and the path after the buffer.
-                    // The path is parsed first here, as for every other operation.
+                    // In Node's order: the encoding, the signal, the buffer, the flag.
                     encoding = get_encoding(arg, ctx, encoding)?;
                     if let Some(value) = arg.fast_get_truthy(ctx, bun_jsc::BuiltinName::signal)? {
                         if let Some(signal) = AbortSignal::ref_from_js(value) {
@@ -5208,15 +5194,13 @@ pub(crate) mod ret {
     }
 
     pub(crate) enum ReadFileFilled {
-        /// The first `bytes_read` bytes of the view are the file, in `encoding`.
-        /// `file_size` is 0 for a file without a size.
+        /// The first `bytes_read` bytes of the view are the file. `file_size` is 0 for a file without a size.
         Read {
             bytes_read: usize,
             file_size: u64,
             encoding: Encoding,
         },
-        /// The view has `byte_len` bytes, which the file does not fit in.
-        /// `file_size` is `None` for a file without a size that did not end where the view does.
+        /// The file does not fit in the `byte_len` bytes of the view. `file_size` is `None` for a file without a size.
         TooSmall {
             byte_len: usize,
             file_size: Option<u64>,
@@ -7379,9 +7363,7 @@ impl NodeFS {
         }
     }
 
-    /// Reads the file into `destination`, as Node's `readFileSync` does for its `buffer` option:
-    /// `fstat` first, and no byte past the size it reports.
-    /// https://github.com/nodejs/node/blob/v26.4.0/lib/fs.js#L485-L602
+    /// `fstat` first, and no byte past the size it reports: https://github.com/nodejs/node/blob/v26.4.0/lib/fs.js#L485-L602
     #[cold]
     fn read_file_into(
         &mut self,
@@ -7415,8 +7397,7 @@ impl NodeFS {
             return Ok(ret::ReadFile::NeedsDestination);
         };
         let byte_len = view.byte_len;
-        // JS has run since an async form took the length of the view, and can have made a buffer
-        // under it longer. Node takes the length after `fstat`, so the JS thread takes it again.
+        // Node takes the length of the view after `fstat`, and JS can have made a buffer longer since the call.
         if flavor == Flavor::Async
             && opened.size > byte_len as u64
             && view.resizable
@@ -7432,8 +7413,6 @@ impl NodeFS {
             filled,
         };
 
-        // Node's async forms refuse a file of 2 GiB or more with ERR_FS_FILE_TOO_LARGE before they look at the buffer.
-        // `readFile` has no such limit here, in any form.
         if size > byte_len as u64 {
             return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
                 byte_len,

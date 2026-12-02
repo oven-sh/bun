@@ -9366,11 +9366,11 @@
     "windows-aarch64": 4400
   },
   "cli/test/test-changed.test.ts": {
-    "default": 500,
-    "asan": 2000,
-    "musl": 400,
-    "windows": 4500,
-    "windows-aarch64": 10800
+    "default": 1000,
+    "asan": 3300,
+    "musl": 1000,
+    "windows": 7100,
+    "windows-aarch64": 23900
   },
   "cli/test/test-filter-lifecycle-snapshot.test.ts": {
     "default": 100,

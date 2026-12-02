@@ -107,55 +107,58 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
-  const covered = tempDir("test-changed-covered", {
-    ...fixture,
-    "src/untested.ts": `export const untested = () => 0;\n`,
-    "d.test.ts": `
-    Bun.plugin({ setup: build => void build.onLoad({ filter: /query$/ }, () => ({ contents: "", loader: "ts" })) });
-    for (const name of ["other", "util"]) require("./src/" + name + ".ts?query");\n`,
-    "e.test.ts": `import { other } from "./link/other";\nother(), require("./link/" + ["util"]).util();\n`,
-    "f.test.ts": `(await import(URL.createObjectURL(Bun.file("src/other.ts")))).other();\n`,
-    ".gitignore": "link\n",
-    "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = { lines = 1, functions = 1, src = {} }\n`,
+  // Its hooks keep these cases from waiting while the others run git.
+  describe("coverage", () => {
+    const covered = tempDir("test-changed-covered", {
+      ...fixture,
+      "src/untested.ts": `export const untested = () => 0;\n`,
+      "d.test.ts": `
+      Bun.plugin({ setup: build => void build.onLoad({ filter: /query$/ }, () => ({ contents: "", loader: "ts" })) });
+      for (const name of ["other", "util"]) require("./src/" + name + ".ts?query");\n`,
+      "e.test.ts": `import { other } from "./link/other";\nother(), require("./link/" + ["util"]).util();\n`,
+      "f.test.ts": `(await import(URL.createObjectURL(Bun.file("src/other.ts")))).other();\n`,
+      ".gitignore": "link\n",
+      "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = { lines = 1, functions = 1, src = {} }\n`,
+    });
+    beforeAll(() => initRepo(String(covered)));
+    afterAll(() => covered[Symbol.dispose]());
+
+    test.each<[string[], string[], string[], number]>([
+      [["src/helper.ts"], ["--coverage"], ["All files", "helper.ts"], 0],
+      [["src/helper.ts"], ["--coverage-include=src"], ["All files", "helper.ts"], 0],
+      [["src/helper.ts", "c.test.ts"], ["--coverage-include=src", "--parallel=2"], ["All files", "helper.ts"], 0],
+      [["src/helper.ts", "b.test.ts"], ["--coverage"], ["All files", "helper.ts", "other.ts"], 0],
+      [["src/helper.ts", "src/untested.ts"], ["--coverage"], ["All files", "helper.ts"], 0],
+      [["src/helper.ts", "src/untested.ts"], ["--coverage-include=src"], ["All files", "helper.ts", "untested.ts"], 1],
+      [["src/untested.ts"], ["--coverage-include=src"], ["All files", "untested.ts"], 1],
+      [["src/untested.ts"], ["--coverage"], [], 0],
+      [["src/other.ts", "d.test.ts"], ["--coverage", "./d.test.ts"], ["All files", "other.ts?query"], 0],
+      [["src/other.ts", "f.test.ts"], ["--coverage", "./f.test.ts"], ["All files", "other.ts"], 0],
+      [["a.test.ts"], ["--coverage-include=src"], ["All files", "util.ts"], 0],
+      [["c.test.ts"], ["--coverage-include=src"], ["All files"], 0],
+      [["e.test.ts"], ["--coverage", "--preserve-symlinks"], ["All files", "other.ts"], 0],
+      [
+        ["e.test.ts", "src/helper.ts"],
+        ["--coverage", "--preserve-symlinks", "./e.test.ts"],
+        ["All files", "helper.ts", "other.ts"],
+        0,
+      ],
+      [["a.test.ts"], ["--coverage-include=scr"], ["All files"], 1],
+      [[], ["--coverage-include=src"], [], 0],
+    ])(
+      "is reported for changed files and what changed tests import: %j %j",
+      async (changed, flags, rows, expectedExitCode) => {
+        using dir = tempDir("test-changed-coverage", String(covered));
+        symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
+        for (const file of changed) appendFileSync(join(String(dir), file), "// touched\n");
+
+        const { stderr, exitCode } = await runTestChanged(String(dir), flags);
+        expect([...stderr.matchAll(/^ ?(\S.*?) +\| +\d/gm)].map(it => basename(it[1]))).toEqual(rows);
+        expect(stderr).not.toContain("not checked");
+        expect(exitCode).toBe(expectedExitCode);
+      },
+    );
   });
-  beforeAll(() => initRepo(String(covered)));
-  afterAll(() => covered[Symbol.dispose]());
-
-  test.each<[string[], string[], string[], number]>([
-    [["src/helper.ts"], ["--coverage"], ["All files", "helper.ts"], 0],
-    [["src/helper.ts"], ["--coverage-include=src"], ["All files", "helper.ts"], 0],
-    [["src/helper.ts", "c.test.ts"], ["--coverage-include=src", "--parallel=2"], ["All files", "helper.ts"], 0],
-    [["src/helper.ts", "b.test.ts"], ["--coverage"], ["All files", "helper.ts", "other.ts"], 0],
-    [["src/helper.ts", "src/untested.ts"], ["--coverage"], ["All files", "helper.ts"], 0],
-    [["src/helper.ts", "src/untested.ts"], ["--coverage-include=src"], ["All files", "helper.ts", "untested.ts"], 1],
-    [["src/untested.ts"], ["--coverage-include=src"], ["All files", "untested.ts"], 1],
-    [["src/untested.ts"], ["--coverage"], [], 0],
-    [["src/other.ts", "d.test.ts"], ["--coverage", "./d.test.ts"], ["All files", "other.ts?query"], 0],
-    [["src/other.ts", "f.test.ts"], ["--coverage", "./f.test.ts"], ["All files", "other.ts"], 0],
-    [["a.test.ts"], ["--coverage-include=src"], ["All files", "util.ts"], 0],
-    [["c.test.ts"], ["--coverage-include=src"], ["All files"], 0],
-    [["e.test.ts"], ["--coverage", "--preserve-symlinks"], ["All files", "other.ts"], 0],
-    [
-      ["e.test.ts", "src/helper.ts"],
-      ["--coverage", "--preserve-symlinks", "./e.test.ts"],
-      ["All files", "helper.ts", "other.ts"],
-      0,
-    ],
-    [["a.test.ts"], ["--coverage-include=scr"], ["All files"], 1],
-    [[], ["--coverage-include=src"], [], 0],
-  ])(
-    "coverage is reported for changed files and what changed tests import: %j %j",
-    async (changed, flags, rows, expectedExitCode) => {
-      using dir = tempDir("test-changed-coverage", String(covered));
-      symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
-      for (const file of changed) appendFileSync(join(String(dir), file), "// touched\n");
-
-      const { stderr, exitCode } = await runTestChanged(String(dir), flags);
-      expect([...stderr.matchAll(/^ ?(\S.*?) +\| +\d/gm)].map(it => basename(it[1]))).toEqual(rows);
-      expect(stderr).not.toContain("not checked");
-      expect(exitCode).toBe(expectedExitCode);
-    },
-  );
 
   test("direct change to a test file runs only that test", async () => {
     using dir = tempDir("test-changed-direct", fixture);

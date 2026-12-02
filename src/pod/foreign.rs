@@ -78,7 +78,6 @@ mod windows {
         w::FILE_FS_VOLUME_INFORMATION,
         w::BY_HANDLE_FILE_INFORMATION,
         w::CONSOLE_SCREEN_BUFFER_INFO,
-        w::WIN32_FILE_ATTRIBUTE_DATA,
         w::WIN32_FIND_DATAW,
         w::FILETIME,
         w::IO_COUNTERS,

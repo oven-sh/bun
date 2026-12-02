@@ -1224,7 +1224,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stdout,
         subprocess.stdout_maxbuf.get().as_ref(),
-        is_sync,
     ));
     subprocess.stderr.set(Readable::init(
         &stderr,
@@ -1232,7 +1231,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stderr,
         subprocess.stderr_maxbuf.get().as_ref(),
-        is_sync,
     ));
 
     // Inline terminals keep slave_fd until on_process_exit (BSD kernels flush

@@ -115,7 +115,7 @@ void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns)
 }
 
 /* -1 if the wakeup async cannot be created; nothing is left allocated in loop->data. */
-int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct us_loop_t *loop),
+int us_internal_loop_data_init(struct us_loop_t *loop,
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     // We allocate with calloc, so we only need to initialize the specific fields in use.
     loop->data.sweep_next_tick_ns = -1;
@@ -128,13 +128,12 @@ int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct 
     if (!loop->data.recv_buf || !loop->data.send_buf) Bun__outOfMemory();
     loop->data.pre_cb = pre_cb;
     loop->data.post_cb = post_cb;
-    loop->data.wakeup_async = us_internal_create_async(loop, 1, 0);
+    loop->data.wakeup_async = us_internal_create_async(loop);
     if (!loop->data.wakeup_async) {
         us_free(loop->data.recv_buf);
         us_free(loop->data.send_buf);
         return -1;
     }
-    us_internal_async_set(loop->data.wakeup_async, (void (*)(struct us_internal_async *)) wakeup_cb);
 #if ASSERT_ENABLED
     if (Bun__lock__size != sizeof(loop->data.mutex)) {
         BUN_PANIC("The size of the mutex must match the size of the lock");
@@ -144,9 +143,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct 
 }
 
 void us_internal_loop_data_free(struct us_loop_t *loop) {
-#ifndef LIBUS_NO_SSL
     if (loop->data.ssl_data) us_internal_free_loop_ssl_data(loop);
-#endif
 
     us_free(loop->data.recv_buf);
     us_free(loop->data.send_buf);
@@ -587,17 +584,9 @@ static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) 
 
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
     switch (us_internal_poll_type(p)) {
-#ifndef LIBUS_USE_IOCP
-    case POLL_TYPE_CALLBACK: {
-            struct us_internal_callback_t *cb = (struct us_internal_callback_t *) p;
-            /* Timers, asyncs should accept (read), while UDP sockets should obviously not */
-            if (!cb->leave_poll_ready) {
-                us_internal_accept_poll_event(p);
-            }
-            cb->cb(cb->cb_expects_the_loop ? (struct us_internal_callback_t *) cb->loop : (struct us_internal_callback_t *) &cb->p);
-            break;
-        }
-#endif
+    case POLL_TYPE_CALLBACK:
+        /* The wakeup async only has to end the wait. */
+        break;
     case POLL_TYPE_SEMI_SOCKET: {
             /* Both connect and listen sockets are semi-sockets
              * but they poll for different events. A connecting socket starts
@@ -636,7 +625,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     /* Todo: stop timer if any */
 
                     do {
-                        struct us_poll_t *accepted_p = us_create_poll(loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
+                        struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
                         us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
                         if (us_poll_start_rc(accepted_p, loop, listen_socket->accept_paused ? 0 : LIBUS_SOCKET_READABLE) != 0) {
                             /* EPOLL_CTL_ADD failed (e.g. ENOSPC). Close the fd so the

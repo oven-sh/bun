@@ -24,15 +24,11 @@
 #if defined(LIBUS_USE_EPOLL) || defined(LIBUS_USE_KQUEUE)
 
 void Bun__internal_dispatch_ready_poll(void* loop, void* poll);
-// void Bun__internal_dispatch_ready_poll(void* loop, void* poll) {}
 
-#ifndef WIN32
-/* Cannot include this one on Windows */
 #include <unistd.h>
 #include <stdint.h>
 #include <errno.h>
 #include <string.h> // memset
-#endif
 
 /* Pointer tags are used to indicate a Bun pointer versus a uSockets pointer */
 #define UNSET_BITS_49_UNTIL_64 0x0000FFFFFFFFFFFF
@@ -58,10 +54,8 @@ void us_loop_free(struct us_loop_t *loop) {
 }
 
 /* Poll */
-struct us_poll_t *us_create_poll(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
-    if (!fallthrough) {
-        loop->num_polls++;
-    }
+struct us_poll_t *us_create_poll(struct us_loop_t *loop, unsigned int ext_size) {
+    loop->num_polls++;
     return CLEAR_POINTER_TAG(us_xmalloc(sizeof(struct us_poll_t) + ext_size));
 }
 
@@ -214,7 +208,7 @@ static int bun_kevent64_wait(int kqfd, struct kevent64_s *eventlist, int nevents
 #endif
 
 /* Loop */
-struct us_loop_t *us_create_loop(void (*wakeup_cb)(struct us_loop_t *loop), void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop), unsigned int ext_size) {
+struct us_loop_t *us_create_loop(void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop), unsigned int ext_size) {
     struct us_loop_t *loop = (struct us_loop_t *) us_xcalloc(1, sizeof(struct us_loop_t) + ext_size);
     loop->num_polls = 0;
     /* These could be accessed if we close a poll before starting the loop */
@@ -241,7 +235,7 @@ struct us_loop_t *us_create_loop(void (*wakeup_cb)(struct us_loop_t *loop), void
         return NULL;
     }
 
-    if (us_internal_loop_data_init(loop, wakeup_cb, pre_cb, post_cb) != 0) {
+    if (us_internal_loop_data_init(loop, pre_cb, post_cb) != 0) {
         close(loop->fd);
         us_free(loop);
         return NULL;
@@ -621,10 +615,6 @@ int us_poll_start_rc(struct us_poll_t *p, struct us_loop_t *loop, int events) {
 #endif
 }
 
-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
-    us_poll_start_rc(p, loop, events);
-}
-
 int us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     int old_events = us_poll_events(p);
     int rc = 0;
@@ -682,75 +672,46 @@ void us_poll_stop(struct us_poll_t *p, struct us_loop_t *loop) {
     us_internal_loop_update_pending_ready_polls(loop, p, 0, old_events, new_events);
 }
 
-size_t us_internal_accept_poll_event(struct us_poll_t *p) {
-#ifdef LIBUS_USE_EPOLL
-    int fd = us_poll_fd(p);
-    uint64_t buf;
-    ssize_t read_length = 0;
-    do {
-         read_length = read(fd, &buf, 8);
-    } while (IS_EINTR(read_length));
-    return buf;
-#else
-    /* Kqueue has no underlying FD for user events */
-    return 0;
+/* Async (internal helper for loop's wakeup feature). Not counted in num_polls. */
+struct us_internal_async {
+    alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
+    struct us_loop_t *loop;
+#ifdef __APPLE__
+    mach_port_t port;
+    void *machport_buf;
 #endif
-}
+};
 
-/* Async (internal helper for loop's wakeup feature) */
 #ifdef LIBUS_USE_EPOLL
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
-    struct us_poll_t *p = us_create_poll(loop, fallthrough, sizeof(struct us_internal_callback_t) + ext_size);
-    memset(p, 0, sizeof(struct us_internal_callback_t) + ext_size);
-
+struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
     int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd == -1) {
         /* EMFILE/ENFILE: us_create_loop unwinds and returns NULL. */
-        if (!fallthrough) {
-            loop->num_polls--;
-        }
-        us_free(p);
         return NULL;
     }
-    us_poll_init(p, efd, POLL_TYPE_CALLBACK);
 
-    struct us_internal_callback_t *cb = (struct us_internal_callback_t *) p;
-    cb->loop = loop;
-    cb->cb_expects_the_loop = 1;
-    cb->leave_poll_ready = 1;  /* Edge-triggered: skip reading eventfd on wakeup */
+    struct us_internal_async *a = CLEAR_POINTER_TAG(us_xcalloc(1, sizeof(struct us_internal_async)));
+    a->loop = loop;
+    us_poll_init(&a->p, efd, POLL_TYPE_CALLBACK);
 
-    return (struct us_internal_async *) cb;
-}
-
-// identical code as for timer, make it shared for "callback types"
-void us_internal_async_close(struct us_internal_async *a) {
-    struct us_internal_callback_t *cb = (struct us_internal_callback_t *) a;
-
-    us_poll_stop(&cb->p, cb->loop);
-    close(us_poll_fd(&cb->p));
-
-    /* (regular) sockets are the only polls which are not freed immediately */
-    us_poll_free((struct us_poll_t *) a, cb->loop);
-}
-
-void us_internal_async_set(struct us_internal_async *a, void (*cb)(struct us_internal_async *)) {
-    struct us_internal_callback_t *internal_cb = (struct us_internal_callback_t *) a;
-
-    internal_cb->cb = (void (*)(struct us_internal_callback_t *)) cb;
-
-    us_poll_start((struct us_poll_t *) a, internal_cb->loop, LIBUS_SOCKET_READABLE);
-#ifdef LIBUS_USE_EPOLL
+    us_poll_start_rc(&a->p, loop, LIBUS_SOCKET_READABLE);
     /* Upgrade to edge-triggered to avoid reading the eventfd on each wakeup */
     struct epoll_event event;
     event.events = EPOLLIN | EPOLLET;
-    event.data.ptr = (struct us_poll_t *) a;
-    epoll_ctl(internal_cb->loop->fd, EPOLL_CTL_MOD,
-              us_poll_fd((struct us_poll_t *) a), &event);
-#endif
+    event.data.ptr = &a->p;
+    epoll_ctl(loop->fd, EPOLL_CTL_MOD, efd, &event);
+
+    return a;
+}
+
+void us_internal_async_close(struct us_internal_async *a) {
+    us_poll_stop(&a->p, a->loop);
+    close(us_poll_fd(&a->p));
+    us_free(a);
 }
 
 void us_internal_async_wakeup(struct us_internal_async *a) {
-    int fd = us_poll_fd((struct us_poll_t *) a);
+    int fd = us_poll_fd(&a->p);
     uint64_t val;
     for (val = 1; ; val = 1) {
         if (write(fd, &val, 8) >= 0) return;
@@ -766,94 +727,24 @@ void us_internal_async_wakeup(struct us_internal_async *a) {
 
 #define MACHPORT_BUF_LEN 1024
 
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
-    struct us_internal_callback_t *cb = us_xcalloc(1, sizeof(struct us_internal_callback_t) + ext_size);
-    cb->loop = loop;
-    cb->cb_expects_the_loop = 1;
-    cb->leave_poll_ready = 0;
-
-    /* Bug: us_internal_poll_set_type does not SET the type, it only CHANGES it */
-    cb->p.state.poll_type = POLL_TYPE_POLLING_IN;
-    us_internal_poll_set_type((struct us_poll_t *) cb, POLL_TYPE_CALLBACK);
-
-    if (!fallthrough) {
-        loop->num_polls++;
-    }
-
-    cb->machport_buf = us_xmalloc(MACHPORT_BUF_LEN);
-    mach_port_t self = mach_task_self();
-    kern_return_t kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &cb->port);
-
-    if (kr == KERN_SUCCESS) {
-        // Insert a send right into the port since we also use this to send
-        kr = mach_port_insert_right(self, cb->port, cb->port, MACH_MSG_TYPE_MAKE_SEND);
-        if (kr == KERN_SUCCESS) {
-            // Modify the port queue size to be 1 because we are only
-            // using it for notifications and not for any other purpose.
-            mach_port_limits_t limits = { .mpl_qlimit = 1 };
-            kr = mach_port_set_attributes(self, cb->port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT);
-            if (kr == KERN_SUCCESS) {
-                return (struct us_internal_async *) cb;
-            }
-        }
-        /* Dropping the receive right destroys the port; release the send
-         * right (now a dead name) so the port-name-table entry is freed too.
-         * mach_port_deallocate is a harmless KERN_INVALID_RIGHT no-op when
-         * insert_right failed and no send right exists. */
-        mach_port_mod_refs(self, cb->port, MACH_PORT_RIGHT_RECEIVE, -1);
-        mach_port_deallocate(self, cb->port);
-    }
-
-    if (!fallthrough) {
-        loop->num_polls--;
-    }
-    us_free(cb->machport_buf);
-    us_free(cb);
-    return NULL;
-}
-
-// identical code as for timer, make it shared for "callback types"
-void us_internal_async_close(struct us_internal_async *a) {
-    struct us_internal_callback_t *internal_cb = (struct us_internal_callback_t *) a;
-
-    struct kevent64_s event;
-    uint64_t ptr = (uint64_t)(void*)internal_cb;
-    EV_SET64(&event, ptr, EVFILT_MACHPORT, EV_DELETE, 0, 0, (uint64_t)(void*)internal_cb, 0,0);
-
-    int ret;
-    do {
-        ret = kevent64(internal_cb->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
-    } while (IS_EINTR(ret));
-
-    mach_port_deallocate(mach_task_self(), internal_cb->port);
-    us_free(internal_cb->machport_buf);
-
-    /* (regular) sockets are the only polls which are not freed immediately */
-    us_poll_free((struct us_poll_t *) a, internal_cb->loop);
-}
-
-void us_internal_async_set(struct us_internal_async *a, void (*cb)(struct us_internal_async *)) {
-    struct us_internal_callback_t *internal_cb = (struct us_internal_callback_t *) a;
-
-    internal_cb->cb = (void (*)(struct us_internal_callback_t *)) cb;
-
+static void us_internal_async_register(struct us_internal_async *a) {
     // EVFILT_MACHPORT benchmarks faster than EVFILT_USER when using multiple threads
     // Very old versions of macOS required them to be portsets instead of ports
     // but that is no longer the case
     // There are not many examples on the internet of using machports this way
     // you can find one in Chromium's codebase.
     struct kevent64_s event;
-    event.ident = internal_cb->port;
+    event.ident = a->port;
     event.filter = EVFILT_MACHPORT;
     event.flags = EV_ADD | EV_ENABLE;
     event.fflags = MACH_RCV_MSG | MACH_RCV_OVERWRITE;
-    event.ext[0] = (uint64_t)(void*)internal_cb->machport_buf;
+    event.ext[0] = (uint64_t)(void*)a->machport_buf;
     event.ext[1] = MACHPORT_BUF_LEN;
-    event.udata = (uint64_t)(void*)internal_cb;
+    event.udata = (uint64_t)(void*)a;
 
     int ret;
     do {
-        ret = kevent64(internal_cb->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
+        ret = kevent64(a->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
     } while (IS_EINTR(ret));
 
     if (UNLIKELY(ret == -1)) {
@@ -861,12 +752,61 @@ void us_internal_async_set(struct us_internal_async *a, void (*cb)(struct us_int
     }
 }
 
+struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
+    struct us_internal_async *a = us_xcalloc(1, sizeof(struct us_internal_async));
+    a->loop = loop;
+    a->p.state.poll_type = POLL_TYPE_POLLING_IN | POLL_TYPE_CALLBACK;
+
+    a->machport_buf = us_xmalloc(MACHPORT_BUF_LEN);
+    mach_port_t self = mach_task_self();
+    kern_return_t kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &a->port);
+
+    if (kr == KERN_SUCCESS) {
+        // Insert a send right into the port since we also use this to send
+        kr = mach_port_insert_right(self, a->port, a->port, MACH_MSG_TYPE_MAKE_SEND);
+        if (kr == KERN_SUCCESS) {
+            // Modify the port queue size to be 1 because we are only
+            // using it for notifications and not for any other purpose.
+            mach_port_limits_t limits = { .mpl_qlimit = 1 };
+            kr = mach_port_set_attributes(self, a->port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT);
+            if (kr == KERN_SUCCESS) {
+                us_internal_async_register(a);
+                return a;
+            }
+        }
+        /* Dropping the receive right destroys the port; release the send
+         * right (now a dead name) so the port-name-table entry is freed too.
+         * mach_port_deallocate is a harmless KERN_INVALID_RIGHT no-op when
+         * insert_right failed and no send right exists. */
+        mach_port_mod_refs(self, a->port, MACH_PORT_RIGHT_RECEIVE, -1);
+        mach_port_deallocate(self, a->port);
+    }
+
+    us_free(a->machport_buf);
+    us_free(a);
+    return NULL;
+}
+
+void us_internal_async_close(struct us_internal_async *a) {
+    struct kevent64_s event;
+    uint64_t ptr = (uint64_t)(void*)a;
+    EV_SET64(&event, ptr, EVFILT_MACHPORT, EV_DELETE, 0, 0, (uint64_t)(void*)a, 0,0);
+
+    int ret;
+    do {
+        ret = kevent64(a->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
+    } while (IS_EINTR(ret));
+
+    mach_port_deallocate(mach_task_self(), a->port);
+    us_free(a->machport_buf);
+    us_free(a);
+}
+
 void us_internal_async_wakeup(struct us_internal_async *a) {
-    struct us_internal_callback_t *internal_cb = (struct us_internal_callback_t *) a;
     mach_msg_header_t msg = {
         .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
         .msgh_size = sizeof(mach_msg_header_t),
-        .msgh_remote_port = internal_cb->port,
+        .msgh_remote_port = a->port,
         .msgh_local_port = MACH_PORT_NULL,
         .msgh_voucher_port = 0,
         .msgh_id = 0,
@@ -905,59 +845,44 @@ void us_internal_async_wakeup(struct us_internal_async *a) {
 }
 #else
 /* FreeBSD: kqueue async wakeup via EVFILT_USER + NOTE_TRIGGER. */
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop, int fallthrough, unsigned int ext_size) {
-    struct us_internal_callback_t *cb = us_xcalloc(1, sizeof(struct us_internal_callback_t) + ext_size);
-    cb->loop = loop;
-    cb->cb_expects_the_loop = 1;
-    cb->leave_poll_ready = 0;
-
-    cb->p.state.poll_type = POLL_TYPE_POLLING_IN;
-    us_internal_poll_set_type((struct us_poll_t *) cb, POLL_TYPE_CALLBACK);
-
-    if (!fallthrough) {
-        loop->num_polls++;
-    }
-
-    return (struct us_internal_async *) cb;
-}
-
-void us_internal_async_close(struct us_internal_async *a) {
-    struct us_internal_callback_t *internal_cb = (struct us_internal_callback_t *) a;
-    struct kevent64_s event;
-    EV_SET64(&event, (uintptr_t)internal_cb, EVFILT_USER, EV_DELETE, 0, 0, (uint64_t)(void*)internal_cb, 0, 0);
-    int ret;
-    do {
-        ret = kevent64(internal_cb->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
-    } while (IS_EINTR(ret));
-
-    us_poll_free((struct us_poll_t *) a, internal_cb->loop);
-}
-
-void us_internal_async_set(struct us_internal_async *a, void (*cb)(struct us_internal_async *)) {
-    struct us_internal_callback_t *internal_cb = (struct us_internal_callback_t *) a;
-    internal_cb->cb = (void (*)(struct us_internal_callback_t *)) cb;
+struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
+    struct us_internal_async *a = us_xcalloc(1, sizeof(struct us_internal_async));
+    a->loop = loop;
+    a->p.state.poll_type = POLL_TYPE_POLLING_IN | POLL_TYPE_CALLBACK;
 
     struct kevent64_s event;
-    EV_SET64(&event, (uintptr_t)internal_cb, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, (uint64_t)(void*)internal_cb, 0, 0);
+    EV_SET64(&event, (uintptr_t)a, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, (uint64_t)(void*)a, 0, 0);
     int ret;
     do {
-        ret = kevent64(internal_cb->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
+        ret = kevent64(loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
     } while (IS_EINTR(ret));
 
     if (UNLIKELY(ret == -1)) {
         abort();
     }
+
+    return a;
+}
+
+void us_internal_async_close(struct us_internal_async *a) {
+    struct kevent64_s event;
+    EV_SET64(&event, (uintptr_t)a, EVFILT_USER, EV_DELETE, 0, 0, (uint64_t)(void*)a, 0, 0);
+    int ret;
+    do {
+        ret = kevent64(a->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
+    } while (IS_EINTR(ret));
+
+    us_free(a);
 }
 
 void us_internal_async_wakeup(struct us_internal_async *a) {
-    struct us_internal_callback_t *internal_cb = (struct us_internal_callback_t *) a;
     struct kevent64_s event;
-    EV_SET64(&event, (uintptr_t)internal_cb, EVFILT_USER, 0, NOTE_TRIGGER, 0, (uint64_t)(void*)internal_cb, 0, 0);
+    EV_SET64(&event, (uintptr_t)a, EVFILT_USER, 0, NOTE_TRIGGER, 0, (uint64_t)(void*)a, 0, 0);
     int ret;
     do {
         /* Submit NOTE_TRIGGER only — no eventlist, otherwise this thread can
          * consume the wakeup it just posted instead of waking the loop thread. */
-        ret = kevent64(internal_cb->loop->fd, &event, 1, NULL, 0, KEVENT_FLAG_ERROR_EVENTS, NULL);
+        ret = kevent64(a->loop->fd, &event, 1, NULL, 0, KEVENT_FLAG_ERROR_EVENTS, NULL);
     } while (IS_EINTR(ret));
 }
 #endif

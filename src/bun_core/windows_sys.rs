@@ -9,8 +9,8 @@
 #![allow(non_snake_case)]
 
 pub use bun_windows_sys::{
-    BOOL, CONSOLE_SCREEN_BUFFER_INFO, COORD, DWORD, FALSE, HANDLE, HRESULT, INVALID_HANDLE_VALUE,
-    SHORT, SMALL_RECT, TRUE, WCHAR, WORD,
+    BOOL, CONSOLE_SCREEN_BUFFER_INFO, COORD, DWORD, HANDLE, INVALID_HANDLE_VALUE, SHORT, TRUE,
+    WCHAR, WORD,
 };
 
 pub const STD_INPUT_HANDLE: DWORD = (-10i32) as DWORD;
@@ -40,9 +40,7 @@ pub fn GetStdHandle(std_handle: DWORD) -> Option<HANDLE> {
 // `bun_windows_sys` leaf and are re-exported here for the
 // `crate::windows_sys::*` path used by callers.
 // ──────────────────────────────────────────────────────────────────────────
-pub use bun_windows_sys::{
-    CURDIR, PEB, ProcessParameters, RTL_USER_PROCESS_PARAMETERS, TEB, peb, teb,
-};
+pub use bun_windows_sys::peb;
 
 // kernel32 externs are owned by the tier-0 leaf `bun_windows_sys`; re-export
 // so existing `crate::windows_sys::kernel32::*` callers resolve.

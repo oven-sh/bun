@@ -323,19 +323,13 @@ export interface DirectBuild {
   configureInputs?: string[];
   /**
    * Fail the build if any object of this dep still has an undefined
-   * reference to one of `symbols` (llvm-nm over the objects, once they
-   * exist). `except` lists sources, as spelled in `sources`, that may
-   * reference them. Names are matched with and without the Mach-O leading
+   * reference to one of these symbols (llvm-nm over the objects, once they
+   * exist). Names are matched with and without the Mach-O leading
    * underscore. The use so far: deps whose allocations bun routes to
    * mimalloc must not reach the C library's allocator behind its back, see
    * LIBC_ALLOCATION_SYMBOLS. Skipped when llvm-nm was not found (cfg.nm).
    */
-  forbidUndefined?: ForbidUndefined;
-}
-
-export interface ForbidUndefined {
-  symbols: readonly string[];
-  except?: readonly string[];
+  forbidUndefined?: readonly string[];
 }
 
 /**
@@ -1346,7 +1340,10 @@ function emitDirect(
     return isC || isAsm ? cc(n, cfg, abs, opts) : cxx(n, cfg, abs, opts);
   });
 
-  const checks = spec.forbidUndefined === undefined ? [] : emitForbidUndefined(n, cfg, name, spec, objects, buildDir);
+  const checks =
+    spec.forbidUndefined === undefined
+      ? []
+      : emitForbidUndefined(n, cfg, name, spec.forbidUndefined, objects, buildDir);
 
   // ─── Generators ───
   const steps = spec.steps ?? [];
@@ -1476,30 +1473,18 @@ function emitDirect(
 }
 
 /**
- * The `forbidUndefined` edge: every object except the `except` sources' goes
- * in, the stamp comes out. Returns the stamp, or nothing when llvm-nm is
- * unavailable. The objects are in `spec.sources` order, which is how the
- * exceptions are mapped onto them.
+ * The `forbidUndefined` edge: the objects go in, the stamp comes out. Returns
+ * the stamp, or nothing when llvm-nm is unavailable.
  */
 function emitForbidUndefined(
   n: Ninja,
   cfg: Config,
   name: DepName,
-  spec: DirectBuild,
+  symbols: readonly string[],
   objects: string[],
   buildDir: string,
 ): string[] {
-  const { symbols, except = [] } = spec.forbidUndefined!;
-  assert(symbols.length > 0, `${name}: forbidUndefined.symbols is empty`);
-  const sourcePaths = spec.sources.map(src => (typeof src === "string" ? src : src.path));
-  for (const exception of except) {
-    assert(
-      sourcePaths.includes(exception),
-      `${name}: forbidUndefined.except lists ${exception}, which is not one of its sources`,
-    );
-  }
-  const checked = objects.filter((_, i) => !except.includes(sourcePaths[i]!));
-  assert(checked.length > 0, `${name}: forbidUndefined excepts every source`);
+  assert(symbols.length > 0, `${name}: forbidUndefined is empty`);
   if (cfg.nm === undefined) return [];
 
   mkdirSync(buildDir, { recursive: true });
@@ -1507,7 +1492,7 @@ function emitForbidUndefined(
   n.build({
     outputs: [stamp],
     rule: "dep_check_undefined",
-    inputs: checked,
+    inputs: objects,
     implicitInputs: [fetchCliPath],
     vars: { name, nm: quote(cfg.nm, cfg.host.os === "windows"), symbols: symbols.join(",") },
   });

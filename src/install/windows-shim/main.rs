@@ -138,9 +138,7 @@ pub(crate) extern "C" fn shim_main() -> ! {
 #[cfg(windows)]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    // Declared locally as `safe fn` (the `bun_windows_sys::ntdll` re-export
-    // is not yet `safe`-qualified): no memory-safety preconditions — by-value
-    // `u32`, diverges. Matches `ExitProcess`, already `safe fn` upstream.
+    // `safe fn`: no memory-safety preconditions — by-value `u32`, diverges.
     #[link(name = "ntdll")]
     unsafe extern "system" {
         safe fn RtlExitUserProcess(ExitStatus: u32) -> !;
@@ -211,17 +209,8 @@ pub mod compat {
     use core::ffi::c_void;
 
     pub use bun_windows_sys::*;
-    // Distinct sub-module so `w::ntdll::NtClose` etc. resolve.
-    pub use bun_windows_sys::ntdll;
 
     // ── aliases / consts not yet in bun_windows_sys ──
     pub(crate) type PVOID = *mut c_void;
     pub(crate) const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 0x0004;
-
-    // ── kernel32 surface (bun_sys::windows::kernel32 layers extras on top
-    //    of bun_windows_sys::kernel32; mirror just what the shim calls) ──
-    pub mod kernel32 {
-        pub use bun_windows_sys::externs::{GetConsoleMode, GetExitCodeProcess};
-        pub use bun_windows_sys::kernel32::*;
-    }
 }

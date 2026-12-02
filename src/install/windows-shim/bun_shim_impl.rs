@@ -659,12 +659,7 @@ fn launcher(#[cfg(not(feature = "shim_standalone"))] bun_ctx: FromBunRunContext<
         // Prepare stdio for the child process, as after this we are going to *immediatly* exit
         // it is likely that the c-runtime's atexit will not be called as we end the process ourselves.
         bun_core::output::source::stdio::restore();
-        // Declared locally as `safe fn` (the `bun_sys::windows` re-export
-        // forwards `bun_windows_sys::externs::windows_enable_stdio_inheritance`,
-        // which is not yet `safe`-qualified): zero args, zero memory-safety
-        // preconditions — the C++ shim only flips `HANDLE_FLAG_INHERIT` on the
-        // three process-lifetime standard handles. Matches the local `safe fn`
-        // redecl already used in `bun_sys::windows::become_watcher_manager`.
+        // `safe fn`: the C++ side only flips `HANDLE_FLAG_INHERIT` on the three standard handles.
         unsafe extern "C" {
             safe fn windows_enable_stdio_inheritance();
         }

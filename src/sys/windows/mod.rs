@@ -38,7 +38,6 @@ pub mod kernel32 {
         LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED, SRWLOCK, STARTUPINFOW,
         SYSTEMTIME, ULONG, ULONG_PTR,
     };
-    pub use bun_windows_sys::externs::{GetConsoleMode, GetExitCodeProcess};
     pub use bun_windows_sys::kernel32::*;
     use core::ffi::c_void;
 
@@ -160,7 +159,6 @@ pub mod kernel32 {
 
 pub use bun_windows_sys::BOOL;
 pub use bun_windows_sys::BOOLEAN;
-pub use bun_windows_sys::CHAR;
 pub use bun_windows_sys::DWORD;
 pub use bun_windows_sys::LPVOID;
 pub use bun_windows_sys::PATH_MAX_WIDE;
@@ -170,23 +168,17 @@ pub use bun_windows_sys::WORD;
 pub type PVOID = LPVOID;
 pub use bun_windows_sys::COORD;
 pub use bun_windows_sys::FALSE;
-pub use bun_windows_sys::FILE_BEGIN;
 pub use bun_windows_sys::FILE_END;
 pub use bun_windows_sys::FILE_OPEN;
 pub use bun_windows_sys::INVALID_HANDLE_VALUE;
 pub use bun_windows_sys::LARGE_INTEGER;
-pub use bun_windows_sys::LPCSTR;
-pub use bun_windows_sys::LPCVOID;
 pub use bun_windows_sys::LPCWSTR;
-pub use bun_windows_sys::LPSTR;
 pub use bun_windows_sys::LPWSTR;
 pub use bun_windows_sys::NT_ERROR;
 pub use bun_windows_sys::NT_SUCCESS;
 pub use bun_windows_sys::NTSTATUS;
 pub use bun_windows_sys::TRUE;
-pub use bun_windows_sys::UINT;
 pub use bun_windows_sys::ULONG;
-pub use bun_windows_sys::UNICODE_STRING;
 pub use bun_windows_sys::WCHAR;
 /// `STARTF_USESTDHANDLES` (winbase.h).
 pub use bun_windows_sys::externs::STARTF_USESTDHANDLES;
@@ -201,36 +193,20 @@ pub use bun_windows_sys::FILETIME;
 
 pub use bun_core::windows_sys::STD_ERROR_HANDLE;
 pub use bun_windows_sys::DUPLICATE_SAME_ACCESS;
-pub use bun_windows_sys::FILE_ALL_INFORMATION;
 pub use bun_windows_sys::FILE_ATTRIBUTE_DIRECTORY;
-pub use bun_windows_sys::FILE_ATTRIBUTE_HIDDEN;
 pub use bun_windows_sys::FILE_ATTRIBUTE_NORMAL;
 pub use bun_windows_sys::FILE_ATTRIBUTE_READONLY;
 pub use bun_windows_sys::FILE_ATTRIBUTE_REPARSE_POINT;
-pub use bun_windows_sys::FILE_ATTRIBUTE_TEMPORARY;
-pub use bun_windows_sys::FILE_BASIC_INFORMATION;
-pub use bun_windows_sys::FILE_DEVICE_CONSOLE;
-pub use bun_windows_sys::FILE_DEVICE_NAMED_PIPE;
-pub use bun_windows_sys::FILE_DEVICE_NULL;
 pub use bun_windows_sys::FILE_DIRECTORY_FILE;
-pub use bun_windows_sys::FILE_FS_DEVICE_INFORMATION;
-pub use bun_windows_sys::FILE_FS_VOLUME_INFORMATION;
-pub use bun_windows_sys::FILE_INFO_BY_HANDLE_CLASS;
-pub use bun_windows_sys::FILE_INFORMATION_CLASS;
 pub use bun_windows_sys::FILE_NON_DIRECTORY_FILE;
 pub use bun_windows_sys::FILE_OPEN_REPARSE_POINT;
 pub use bun_windows_sys::FILE_SHARE_DELETE;
 pub use bun_windows_sys::FILE_SHARE_READ;
 pub use bun_windows_sys::FILE_SHARE_WRITE;
 pub use bun_windows_sys::FILE_SYNCHRONOUS_IO_NONALERT;
-pub use bun_windows_sys::FS_INFORMATION_CLASS;
 pub use bun_windows_sys::IO_STATUS_BLOCK;
-pub use bun_windows_sys::OBJECT_ATTRIBUTES;
 pub use bun_windows_sys::STANDARD_RIGHTS_READ;
-pub use bun_windows_sys::advapi32;
 pub use bun_windows_sys::kernel32::SetConsoleCtrlHandler;
-pub use bun_windows_sys::user32;
-pub use bun_windows_sys::{CONSOLE_SCREEN_BUFFER_INFO, SMALL_RECT};
 pub use bun_windows_sys::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
 pub use bun_windows_sys::{DELETE, GENERIC_READ, GENERIC_WRITE, SYNCHRONIZE};
 pub use bun_windows_sys::{
@@ -245,9 +221,6 @@ pub(crate) const LONG_PATH_PREFIX: [u16; 4] =
     [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
 pub(crate) const NT_OBJECT_PREFIX_U8: [u8; 4] = *b"\\??\\";
-
-pub use bun_paths::PathBuffer;
-pub use bun_paths::WPathBuffer;
 
 pub use bun_windows_sys::HANDLE;
 pub use bun_windows_sys::HMODULE;
@@ -703,7 +676,6 @@ pub const FILE_TYPE_CHAR: DWORD = 0x0002;
 pub const FILE_TYPE_PIPE: DWORD = 0x0003;
 pub(crate) const FILE_TYPE_REMOTE: DWORD = 0x8000;
 
-pub use SetCurrentDirectoryW as SetCurrentDirectory;
 /// Each process has a single current directory made up of two parts:
 ///
 /// - A disk designator that is either a drive letter followed by a colon, or a server name and share name (\\servername\sharename)
@@ -713,8 +685,6 @@ pub use SetCurrentDirectoryW as SetCurrentDirectory;
 ///
 /// Note that the current directory for a process is locked while the process is executing. This will prevent the directory from being deleted, moved, or renamed.
 pub use bun_windows_sys::externs::SetCurrentDirectoryW;
-
-pub use bun_windows_sys::externs::RtlNtStatusToDosError;
 
 pub use bun_windows_sys::externs::SaferiIsExecutableFileType;
 
@@ -806,9 +776,6 @@ pub fn CopyFileW(source: &WStr, dest: &WStr, fail_if_exists: bool) -> Result<(),
     check(unsafe { externs::CopyFileW(path_ptr(source)?, dest, fail_if_exists.into()) })
 }
 
-/// `bun.windows.Error` — alias for `Win32Error`.
-pub type Error = Win32Error;
-
 /// `bun.windows.translateNTStatusToErrno` — thin wrapper over the canonical
 /// table in `bun_errno::windows::translate_ntstatus_to_errno`. This crate only
 /// adds the debug-build `Output::debug_warn` diagnostics (which `bun_errno`
@@ -865,7 +832,7 @@ pub fn GetCurrentProcessId() -> DWORD {
     GetCurrentProcessId()
 }
 
-pub use bun_windows_sys::{PEB, RTL_USER_PROCESS_PARAMETERS, TEB, teb};
+pub use bun_windows_sys::teb;
 
 pub fn AssignProcessToJobObject(job: &impl AsRawHandle, process: HANDLE) -> Result<(), Win32Error> {
     // SAFETY: by-value handles only; a bad one fails the call.
@@ -987,9 +954,7 @@ pub fn set_abort_handler(handler: Option<extern "C" fn(c_int)>) {
 // Job Object structures + JOBOBJECTINFOCLASS consts — canonical definitions
 // live in bun_windows_sys::externs. Do NOT re-declare here.
 pub use bun_windows_sys::externs::{
-    IO_COUNTERS, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
-    JobObjectExtendedLimitInformation,
+    IO_COUNTERS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
 };
 
 pub fn OpenProcess(desired_access: DWORD, process_id: DWORD) -> Result<OwnedHandle, Win32Error> {
@@ -1360,13 +1325,6 @@ pub const ENABLE_LINE_INPUT: DWORD = 0x002;
 pub const ENABLE_PROCESSED_INPUT: DWORD = 0x001;
 pub const ENABLE_WINDOW_INPUT: DWORD = 0x008;
 pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x200;
-pub const ENABLE_WRAP_AT_EOL_OUTPUT: DWORD = 0x0002;
-pub const ENABLE_PROCESSED_OUTPUT: DWORD = 0x0001;
-
-pub use bun_windows_sys::externs::GetConsoleCP;
-pub use bun_windows_sys::externs::GetConsoleOutputCP;
-pub use bun_windows_sys::externs::SetConsoleCP;
-pub use bun_windows_sys::externs::SetStdHandle;
 
 pub struct DeleteFileOptions {
     pub(crate) dir: Option<HANDLE>,
@@ -1471,7 +1429,6 @@ pub const MS_VC_EXCEPTION: u32 = 0x406d1388;
 #[allow(nonstandard_style)]
 pub mod disposition {
     use core::ffi::c_long;
-    pub const ExceptionContinueExecution: c_long = 0;
     pub const ExceptionContinueSearch: c_long = 1;
 }
 
@@ -1535,12 +1492,6 @@ pub fn detect_runtime_version() -> &'static str {
         std::format!("{}.{}", info.dwMajorVersion, info.dwBuildNumber)
     })
 }
-
-pub use bun_windows_sys::externs::InitializeProcThreadAttributeList;
-
-pub use bun_windows_sys::externs::UpdateProcThreadAttribute;
-
-pub use bun_windows_sys::externs::IsProcessInJob;
 
 pub(crate) const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x80000;
 pub(crate) const PROC_THREAD_ATTRIBUTE_JOB_LIST: DWORD = 0x2000D;
@@ -1612,8 +1563,6 @@ pub mod rescle {
 
     #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
     pub enum RescleError {
-        #[error("IconEditError")]
-        IconEditError,
         #[error("InvalidVersionFormat")]
         InvalidVersionFormat,
         #[error("FailedToLoadExecutable")]
@@ -1803,7 +1752,6 @@ pub fn GetProcessMemoryInfo(process: HANDLE) -> Result<PROCESS_MEMORY_COUNTERS, 
     check(unsafe { K32GetProcessMemoryInfo(process, &mut out, cb) })?;
     Ok(out)
 }
-pub use bun_windows_sys::externs::GetConsoleMode;
 
 #[derive(Default)]
 pub struct UpdateStdioModeFlagsOpts {
@@ -2066,8 +2014,6 @@ pub(crate) extern "C" fn Bun__LoadLibraryBunString(str_: &bun_core::String) -> *
         kernel32::LoadLibraryExW(buf.as_ptr(), ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
     }
 }
-
-pub use bun_windows_sys::externs::windows_enable_stdio_inheritance;
 
 /// With an open file source_fd, move it into the directory new_dir_fd with the name new_path_w.
 /// Does not close the file descriptor.

@@ -6337,12 +6337,17 @@ describe.concurrent("close() error after the peer resets the connection", () => 
 describe.concurrent("a socket closed by data() while its peer's reset is being dispatched", () => {
   it("does not consume the connect error of a socket opened from close()", async () => {
     const source = `
+      import { once } from "node:events";
       import { closeSync, openSync } from "node:fs";
+      import net from "node:net";
 
       // A port nothing listens on. The established connection keeps it bound, so no
-      // listener can take it while the test runs.
+      // listener can take it while the test runs. localAddress has bind() choose it: a port
+      // that connect() chose, Linux may also choose for the client that dials it, which then
+      // connects to itself.
       const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const holder = await Bun.connect({ hostname: "127.0.0.1", port: sink.port, socket: { data() {} } });
+      const holder = net.connect({ port: sink.port, host: "127.0.0.1", localAddress: "127.0.0.1" });
+      await once(holder, "connect");
       const refusedPort = holder.localPort;
 
       const outcome = Promise.withResolvers();
@@ -6381,7 +6386,7 @@ describe.concurrent("a socket closed by data() while its peer's reset is being d
       peer.terminate();
 
       console.log(await outcome.promise);
-      holder.terminate();
+      holder.destroy();
       sink.stop(true);
       server.stop(true);
     `;

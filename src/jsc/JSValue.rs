@@ -897,6 +897,10 @@ impl JSValue {
     pub fn attach_async_stack_from_promise(self, global: &JSGlobalObject, promise: &JSPromise) {
         Bun__attachAsyncStackFromPromise(global, self, Some(promise))
     }
+    /// [`Self::attach_async_stack_from_promise`] without the lookup of an own `stack`: only for an error that this native call just built.
+    pub fn attach_async_stack_to_fresh_error(self, global: &JSGlobalObject, promise: &JSPromise) {
+        Bun__attachAsyncStackToFreshError(global, self, promise)
+    }
     pub fn get_unix_timestamp(self) -> f64 {
         JSC__JSValue__getUnixTimestamp(self)
     }
@@ -1996,6 +2000,11 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         err: JSValue,
         promise: Option<&JSPromise>,
+    );
+    safe fn Bun__attachAsyncStackToFreshError(
+        global: &JSGlobalObject,
+        err: JSValue,
+        promise: &JSPromise,
     );
     safe fn JSC__JSValue__isAnyError(this: JSValue) -> bool;
     // safe: `JSValue` is a by-value scalar; `&mut *const u8` / `&mut usize` are

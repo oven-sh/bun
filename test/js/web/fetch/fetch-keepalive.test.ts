@@ -658,6 +658,8 @@ for (const [label, earlyReply, body, first, onWindows] of earlyReplyCases) {
               if (chunk.includes("GET /legit ")) {
                 sock.write("HTTP/1.1 299 Poisoned\\r\\nContent-Length: 0\\r\\n\\r\\n");
               }
+              // The upload stays unfinished however late the client reads the reply.
+              if (sock.bytesRead > 16 * 1024 * 1024) sock.pause();
               return;
             }
             buf += chunk;

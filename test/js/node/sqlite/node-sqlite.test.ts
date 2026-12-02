@@ -2248,7 +2248,8 @@ describe("row-shape structure caching", () => {
     }
     // A rename gives a new Structure, whichever column it hits.
     const stmt = db.prepare("SELECT * FROM t");
-    let previous = structureId(stmt.get());
+    // The row, because the id of a Structure that was collected is used again.
+    let previous = stmt.get()!;
     for (const [from, to, keys] of [
       ["a", "x", "x,b,c,d,e"],
       ["e", "z", "x,b,c,d,z"],
@@ -2257,9 +2258,9 @@ describe("row-shape structure caching", () => {
       db.exec(`ALTER TABLE t RENAME COLUMN ${from} TO ${to}`);
       const row = stmt.get()!;
       expect(Object.keys(row).join()).toBe(keys);
-      expect(structureId(row)).not.toBe(previous);
-      previous = structureId(row);
-      expect(structureId(stmt.get())).toBe(previous);
+      expect(structureId(row)).not.toBe(structureId(previous));
+      expect(structureId(stmt.get())).toBe(structureId(row));
+      previous = row;
     }
     db.close();
   });

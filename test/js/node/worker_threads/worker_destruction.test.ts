@@ -219,8 +219,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ["process.exit()", "process.exit(7)", 7],
     ["an uncaught exception", "throw new Error('expected')", 1],
   ])("after %s", (_, exitScript, expectedExitCode) => {
-    test.each(resources)("%s", async (_, openScript) => {
-      const rounds = 4;
+    test.each(resources)("%s", async (name, openScript) => {
       using dir = tempDir("worker-handles", {
         "worker.js": `
           ${prelude}
@@ -246,29 +245,38 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
           (async () => {
             // Start the pool threads first, because they hold handles too.
             const { readFile } = require("fs/promises");
-            await Promise.all(Array.from({ length: 64 }, () => [readFile("main.js"), Bun.file("main.js").bytes()]).flat());
+            await Promise.all(Array.from({ length: 64 }, () => [readFile(__filename), Bun.file(__filename).bytes()]).flat());
             const exitCodes = [];
-            const handleCounts = [];
-            for (let i = 0; i < ${rounds}; i++) {
+            const round = async () => {
               // Every round reuses the pipe names, so the previous round must have released them.
-              const worker = new Worker("./worker.js", { workerData: "bun-test-" + process.pid });
+              const worker = new Worker(__dirname + "/worker.js", { workerData: "bun-test-" + process.pid });
               worker.on("error", error => error.message === "expected" || console.error(error));
               const exited = new Promise(resolve => worker.once("exit", resolve));
               const [childPids] = await once(worker, "message");
               if (${!exitScript}) worker.terminate();
               exitCodes.push(await exited);
               for (const pid of childPids) try { process.kill(pid, "SIGKILL"); } catch {}
-              handleCounts.push(getHandleCount());
+            };
+            await round();
+            await round();
+            // A leak shows in every pair of rounds. The threads that the system's pool starts do not.
+            let handleGrowth = Infinity;
+            for (let pair = 0; pair < 3 && handleGrowth >= 6; pair++) {
+              const before = getHandleCount();
+              await round();
+              await round();
+              // Handles in use by a pool thread are closed when its task finishes.
+              for (const deadline = Date.now() + 2000; getHandleCount() - before >= 6 && Date.now() < deadline; ) await Bun.sleep(5);
+              handleGrowth = getHandleCount() - before;
             }
-            // Handles in use by a pool thread are closed when its task finishes.
-            for (const deadline = Date.now() + 2000; getHandleCount() - handleCounts[1] >= 6 && Date.now() < deadline; ) await Bun.sleep(5);
-            console.log(JSON.stringify({ exitCodes, handleGrowth: getHandleCount() - handleCounts[1] }));
+            console.log(JSON.stringify({ exitCodes: [...new Set(exitCodes)], handleGrowth }));
           })();
         `,
       });
       await using proc = Bun.spawn({
-        cmd: [bunExe(), "main.js"],
-        cwd: String(dir),
+        cmd: [bunExe(), join(String(dir), "main.js")],
+        // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
+        cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
         env: bunEnv,
         stdin: "pipe",
         stdout: "pipe",
@@ -277,7 +285,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
       const { exitCodes, handleGrowth } = JSON.parse(stdout);
-      expect(exitCodes).toEqual(Array(rounds).fill(expectedExitCode));
+      expect(exitCodes).toEqual([expectedExitCode]);
       // System thread pool threads start and exit on their own, which shifts the count by a few handles.
       expect(handleGrowth).toBeLessThan(6);
     });

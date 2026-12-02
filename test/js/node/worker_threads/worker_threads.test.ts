@@ -2566,13 +2566,14 @@ describe("'online' precedes the worker's first message", () => {
 // Each of these terminates a worker (or exits the process) while some off-thread
 // or cross-thread work of that worker is still pending. They exercise the
 // refusal / wait paths of VM teardown; a broken build crashes or trips ASAN
-// rather than failing an assertion.
+// rather than failing an assertion. A listener on `parentPort` keeps a worker
+// that is done early from ending by itself.
 describe("terminate with work in flight", () => {
   test("a transpile queued on the thread pool that starts after terminate()", async () => {
     using dir = tempDir("worker-terminate-transpile", {
       // large enough that the pool job is still queued/running at terminate
       "big.ts": Array.from({ length: 4000 }, (_, i) => `export const v${i}: number = ${i};`).join("\n"),
-      "w.js": `require("worker_threads").parentPort.postMessage("go"); import("./big.ts").then(() => {});`,
+      "w.js": `require("worker_threads").parentPort.on("message", () => {}).postMessage("go"); import("./big.ts").then(() => {});`,
     });
     for (let i = 0; i < 8; i++) {
       const w = new Worker(join(String(dir), "w.js"));
@@ -2586,7 +2587,7 @@ describe("terminate with work in flight", () => {
       const w = new Worker(
         `const { parentPort } = require("worker_threads");
          crypto.subtle.digest("SHA-256", new Uint8Array(64 << 20)).then(() => {});
-         parentPort.postMessage("go");`,
+         parentPort.on("message", () => {}).postMessage("go");`,
         { eval: true },
       );
       await new Promise(r => w.once("message", r));
@@ -2602,7 +2603,7 @@ describe("terminate with work in flight", () => {
          const buf = Buffer.alloc(32 << 20, "a");
          zlib.deflate(buf, () => {});
          zlib.brotliCompress(buf.subarray(0, 4 << 20), () => {});
-         parentPort.postMessage("go");`,
+         parentPort.on("message", () => {}).postMessage("go");`,
         { eval: true },
       );
       await new Promise(r => w.once("message", r));
@@ -3345,7 +3346,8 @@ test("a ShadowRealm in a worker can import node:worker_threads", async () => {
           'new ShadowRealm().importValue("node:worker_threads", "threadId").then(id => require("node:worker_threads").parentPort.postMessage(id))',
           { eval: true },
         );
-        worker.once("message", id => console.log(id === worker.threadId));
+        const { threadId } = worker;
+        worker.once("message", id => console.log(id === threadId));
       `,
     ],
     env: bunEnv,

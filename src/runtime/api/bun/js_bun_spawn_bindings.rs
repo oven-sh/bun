@@ -1384,7 +1384,7 @@ fn spawn_maybe_sync(
     let pipes = [&subprocess.stdout, &subprocess.stderr].map(|out| out.get().pipe());
     for pipe in pipes.iter().flatten() {
         pipe.start(!is_sync && lazy);
-        if is_sync || !lazy {
+        if !is_sync && !lazy {
             pipe.read_all();
         }
     }
@@ -1483,6 +1483,18 @@ fn spawn_maybe_sync(
 
     if !subprocess.has_exited() {
         jsc_vm.on_subprocess_spawn(&subprocess.process);
+
+        // Both behind the watch: `Process::kill` leaves alone what is not watched.
+        #[cfg(unix)]
+        if subprocess
+            .flags
+            .get()
+            .contains(Subprocess::Flags::ABORT_SIGNAL_KILLED)
+        {
+            let _ = subprocess.try_kill(subprocess.kill_signal);
+        }
+        // A read that passes `maxBuffer` kills the child.
+        pipes.iter().flatten().for_each(PipeReader::read_all);
     }
 
     let mut did_timeout = false;

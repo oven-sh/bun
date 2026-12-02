@@ -138,6 +138,8 @@ export class HMRModule {
   bound: any[] | null = null;
   /** Counts the loads of this record. A load that waited for an import checks it before it runs the body. */
   generation = 0;
+  /** The promise of the load that `generation` counts, if that load did not complete at once. */
+  loading: Promise<HMRModule> | null = null;
   /** When calling `import.meta.hot.dispose` */
   onDispose: HotDisposeFunction[] | null = null;
   /** When calling `import.meta.hot.accept` to self-accept */
@@ -363,6 +365,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     if (state === State.Stale) {
       mod.state = State.Pending;
       mod.generation++;
+      mod.loading = null;
       linkOnly.delete(mod);
       isUserDynamic = false;
     } else {
@@ -426,6 +429,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     if (state === State.Stale) {
       mod.state = State.Pending;
       mod.generation++;
+      mod.loading = null;
       linkOnly.delete(mod);
       isUserDynamic = false as IsUserDynamic;
     } else {
@@ -474,23 +478,29 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
 
     // Running evaluate synchronously when there are no promises is
     // not a performance optimization but a behavioral correctness issue.
+    let result: HMRModule | Promise<HMRModule>;
     if (!isAsync) {
-      return evaluate(
+      result = evaluate(
         mod,
         loadOrEsmModule,
         list as HMRModule[], // no promises as by assert above
       );
+    } else {
+      mod.state = State.Waiting;
+      // A hot update can load the module again while this load waits. Then this load gives the result of that one.
+      const { generation } = mod;
+      const superseded = () => mod.loading ?? loadModuleAsync(id, false, null);
+      result = Promise.all(list).then(
+        list => (mod.generation === generation ? evaluate(mod, loadOrEsmModule, list) : superseded()),
+        e => {
+          if (mod.generation !== generation) return superseded();
+          abandon(mod);
+          throw e;
+        },
+      );
     }
-    mod.state = State.Waiting;
-    // A hot update can load the module again while this load waits. Then this one has nothing left to run.
-    const { generation } = mod;
-    return Promise.all(list).then(
-      list => (mod.generation === generation ? evaluate(mod, loadOrEsmModule, list) : mod),
-      e => {
-        if (mod.generation === generation) abandon(mod);
-        throw e;
-      },
-    );
+    if (result !== mod) mod.loading = result as Promise<HMRModule>;
+    return result;
   }
 }
 

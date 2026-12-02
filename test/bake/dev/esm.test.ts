@@ -1551,6 +1551,58 @@ devTest("import cycle: saves of a module that waits for a top-level await", {
     await dev.fetch("/").equals("x is version 3");
   },
 });
+// The request waits for `x.ts`, which waits for the first gate. A save makes
+// `x.ts` wait for the second gate. When the first gate opens, the load that the
+// save replaced has to give `a.ts` the module that the save loads, once it
+// completed.
+devTest("a load that a save replaced waits for the load of the save", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { w } from '../a';
+      export default function (req, meta) {
+        return new Response('w is ' + w);
+      }
+    `,
+    "routes/gate.ts": `
+      export default function (req, meta) {
+        const gates = globalThis.gates ?? {};
+        const names = Object.keys(gates).join();
+        gates[new URL(req.url).searchParams.get('open')]?.();
+        return new Response(names);
+      }
+    `,
+    "a.ts": `
+      import { v } from './x';
+      export const w = v + 1;
+    `,
+    "x.ts": `
+      import './first';
+      export const v = 1;
+    `,
+    "first.ts": `
+      await new Promise(resolve => ((globalThis.gates ??= {}).first = resolve));
+    `,
+    "second.ts": `
+      await new Promise(resolve => ((globalThis.gates ??= {}).second = resolve));
+    `,
+  },
+  async test(dev) {
+    const first = dev.fetch("/").text();
+    while ((await dev.fetch("/gate").text()) !== "first");
+    await dev.write(
+      "x.ts",
+      `
+        import './second';
+        export const v = 2;
+      `,
+    );
+    while ((await dev.fetch("/gate").text()) !== "first,second");
+    await dev.fetch("/gate?open=first").equals("first,second");
+    await dev.fetch("/gate?open=second").equals("first,second");
+    expect(await first).toBe("w is 3");
+  },
+});
 // `b.ts` completes with the functions of the first instantiation of `a.ts`.
 // The load of `a.ts` stops at `c.cjs`. The next load instantiates `a.ts` again,
 // and `b.ts` has to call the functions of that one.

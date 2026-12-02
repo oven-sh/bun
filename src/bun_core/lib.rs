@@ -342,10 +342,10 @@ pub mod vec {
         unsafe { core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) }
     }
 
-    /// `reserve(n)` then [`spare_bytes_mut`] — the libuv `uv_alloc_cb` shape
-    /// (and the dominant call pattern at every C-ABI fill site that wants "at
-    /// least `n` bytes of headroom"). Prefer this over `fill_spare` when the
-    /// commit must happen on a separate control-flow arm from the obtain
+    /// `reserve(n)` then [`spare_bytes_mut`] — the dominant call pattern at
+    /// every C-ABI fill site that wants "at least `n` bytes of headroom".
+    /// Prefer this over `fill_spare` when the commit must happen on a separate
+    /// control-flow arm from the obtain
     /// (e.g. across an `await`, or after an error-early-return).
     ///
     /// # Safety
@@ -576,7 +576,7 @@ pub const unsafe fn container_of<P, F>(field: *const F, offset: usize) -> *mut P
 /// Recover a typed `&mut T` from a C-callback's opaque user-data pointer.
 ///
 /// This is the canonical spelling for the ubiquitous trampoline pattern where
-/// a C library (uWS, libuv, lol-html, BoringSSL, …) round-
+/// a C library (uWS, lol-html, BoringSSL, …) round-
 /// trips a Rust object through a `void *user_data` slot and hands it back to
 /// an `extern "C" fn` thunk. Earlier ports open-coded this as
 /// `unsafe { &mut *ctx.cast::<T>() }` at every site; centralising it here
@@ -837,6 +837,8 @@ macro_rules! intrusive_field {
             const OFFSET: usize = ::core::mem::offset_of!($T, $field);
             #[inline(always)]
             fn field_mut(&mut self) -> &mut $F {
+                // A reference would also accept a field that derefs to `$F`.
+                let _: *const $F = &raw const self.$field;
                 &mut self.$field
             }
         }
@@ -1511,6 +1513,37 @@ pub(crate) mod strings_impl {
         let input = WithUtf8Len::utf16_worst_case(utf16, list.capacity() - list.len())
             .unwrap_or_else(|| WithUtf8Len::utf16(utf16));
         append_utf16_as_utf8(list, input);
+    }
+
+    /// `None` without memory for it. A surrogate pair split between two of the Latin-1 and UTF-16 `parts` is two unpaired surrogates.
+    pub fn try_concat_to_utf8(parts: &[crate::StringView<'_>]) -> Option<Vec<u8>> {
+        enum Part<'a> {
+            Latin1(WithUtf8Len<'a, u8>),
+            Utf16(WithUtf8Len<'a, u16>),
+        }
+        let mut utf8_len = 0;
+        let mut measured = Vec::with_capacity(parts.len());
+        for part in parts {
+            debug_assert!(!part.is_utf8());
+            measured.push(if part.is_8bit() {
+                let input = WithUtf8Len::latin1(part.latin1());
+                utf8_len += input.utf8_len();
+                Part::Latin1(input)
+            } else {
+                let input = WithUtf8Len::utf16_with_replacement(part.utf16());
+                utf8_len += input.utf8_len();
+                Part::Utf16(input)
+            });
+        }
+        let mut list = Vec::new();
+        list.try_reserve_exact(utf8_len + 16).ok()?;
+        for part in measured {
+            match part {
+                Part::Latin1(input) => append_latin1_as_utf8(&mut list, input),
+                Part::Utf16(input) => append_utf16_as_utf8(&mut list, input),
+            }
+        }
+        Some(list)
     }
 
     pub fn to_utf8_alloc(utf16: &[u16]) -> Vec<u8> {
@@ -2368,7 +2401,7 @@ pub mod ffi {
     pub use bun_pod::{Zeroable, zeroed};
 
     /// Unchecked all-bits-zero — escape hatch for types not yet proven
-    /// [`Zeroable`] (libuv handles, bindgen structs in `_sys` crates that
+    /// [`Zeroable`] (bindgen structs in `_sys` crates that
     /// don't depend on `bun_core`, generic `T` where the bound can't be
     /// threaded). Prefer [`zeroed`] + `impl_zeroable!` whenever the
     /// type is reachable.

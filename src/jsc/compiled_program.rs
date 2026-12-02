@@ -65,12 +65,12 @@ unsafe extern "C" {
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes) -> bool,
     );
     fn Bun__AOT__forEachCountedFile(
-        vm: *mut crate::VM,
+        vm: &crate::VM,
         context: *mut core::ffi::c_void,
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, *const u64, usize),
     );
     fn Bun__AOT__forEachFirstLoad(
-        vm: *mut crate::VM,
+        vm: &crate::VM,
         context: *mut core::ffi::c_void,
         each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, bool),
     );
@@ -515,7 +515,7 @@ pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut dyn FnMut(&
     }
     let context = (&raw mut each).cast::<core::ffi::c_void>();
     // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachCountedFile(global.vm_ptr(), context, call) };
+    unsafe { Bun__AOT__forEachCountedFile(global.vm(), context, call) };
 }
 
 /// `Bun__AOT__isLoadedSynchronously`: the first load of a CommonJS file decides for every realm of the process, as the text that
@@ -536,7 +536,7 @@ pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut dyn FnMut(&[u
     }
     let context = (&raw mut each).cast::<core::ffi::c_void>();
     // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachFirstLoad(global.vm_ptr(), context, call) };
+    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), context, call) };
 }
 
 /// What `for_each_first_load` named in the process that ran the test files before those of this one.

@@ -36,6 +36,7 @@ mod evaluated_text;
 mod exposure;
 mod folding;
 mod imports;
+mod long_sources;
 mod module_cache;
 mod module_objects;
 mod module_values;
@@ -224,6 +225,7 @@ fn with_parts<R>(
         experimental_decorators: setup.emits_decorator_metadata,
         every_file_is_a_module: false,
         reads_jsdoc: true,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, source.as_bytes(), &atoms);

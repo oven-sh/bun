@@ -1035,7 +1035,7 @@ pub fn eql_case_insensitive_t<T: crate::NoUninit + Into<u32>>(a: &[T], b: &[u8])
     true
 }
 
-pub(crate) fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
+pub fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
     str: &[T],
     prefix: &[u8],
 ) -> bool {
@@ -2075,7 +2075,7 @@ unsafe extern "C" {
 pub use crate::strings_impl::{
     allocate_latin1_into_utf8_with_list, convert_utf16_to_utf8_append, encode_wtf8_rune,
     is_all_ascii, latin1_to_codepoint_bytes_assume_not_ascii, narrow_ascii_u16, to_utf8_alloc,
-    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1,
+    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1, try_concat_to_utf8,
 };
 
 #[inline]
@@ -2333,6 +2333,7 @@ pub fn decode_utf8_alloc(bytes: &[u8], fail_if_invalid: bool) -> Result<DecodedU
     }
 }
 
+#[inline(always)]
 fn non_ascii_to_utf16_alloc(
     bytes: &[u8],
     fail_if_invalid: bool,

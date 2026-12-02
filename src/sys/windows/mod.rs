@@ -1358,12 +1358,12 @@ pub fn final_path_name<C: bun_paths::PathUnit>(
     out: &mut [u16],
 ) -> Result<usize, Win32Error> {
     final_name(file, out, win32::VOLUME_NAME_DOS)
-        .or_else(|err| write_dos_name_along(path, file, out, err))
+        .or_else(|err| write_dos_name_along(&|| OSPath::from(path), file, out, err))
 }
 
 #[cold]
-fn write_dos_name_along<C: bun_paths::PathUnit>(
-    path: &[C],
+fn write_dos_name_along(
+    path: &dyn Fn() -> OSPath,
     file: HANDLE,
     out: &mut [u16],
     err: Win32Error,
@@ -1376,7 +1376,7 @@ fn write_dos_name_along<C: bun_paths::PathUnit>(
     {
         return Err(err);
     }
-    let name = dos_name_along(&OSPath::from(path), file).ok_or(err)?;
+    let name = dos_name_along(&path(), file).ok_or(err)?;
     let (nul, out) = (out.get_mut(..=name.len()))
         .and_then(<[u16]>::split_last_mut)
         .ok_or(Win32Error::FILENAME_EXCED_RANGE)?;

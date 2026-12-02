@@ -522,12 +522,13 @@ describe("Bun.stripANSI", () => {
       const input = Buffer.alloc(16 * 1024, "a").toString();
       Bun.stripANSI(input);
       heapStats();
+      Bun.gc(true);
 
       const before = heapStats().objectTypeCounts.string;
       const result = Bun.stripANSI(input);
       const after = heapStats().objectTypeCounts.string;
       expect(result).toBe(input);
-      expect(after).toBe(before); // no copy made
+      expect(after).toBeLessThanOrEqual(before); // no copy made; a collection can lower it
     });
 
     // A standalone C1 ST (0x9C) stops the escape scan but introduces

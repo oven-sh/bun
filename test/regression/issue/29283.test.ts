@@ -12,37 +12,43 @@ import { connect, createServer } from "node:net";
 // `timeout` after the configured interval.
 test("Socket.setTimeout resets on incoming data", async () => {
   // Server writes a chunk every 50ms — well under the 300ms timeout.
+  const writtenAt: number[] = [];
   await using server = createServer(socket => {
-    const id = setInterval(() => socket.write("ping"), 50);
+    const id = setInterval(() => {
+      writtenAt.push(performance.now());
+      socket.write("ping");
+    }, 50);
     socket.on("close", () => clearInterval(id));
     socket.on("error", () => clearInterval(id));
   }).listen(0);
   await once(server, "listening");
   const { port } = server.address() as { port: number };
 
-  let timedOut = false;
+  // The process can stall for longer than the timeout, and then the socket has been idle.
+  const tooEarly: number[] = [];
+  let activeSince = performance.now();
+  let bytes = 0;
   let chunks = 0;
   const { promise: enoughReads, resolve: readsDone } = Promise.withResolvers<void>();
 
   const client = connect({ host: "127.0.0.1", port, timeout: 300 });
-  client.on("data", () => {
+  client.on("data", chunk => {
+    activeSince = writtenAt[(bytes += chunk.length) / 4 - 1];
     // Receive enough chunks to clearly cross the timeout window:
     // 20 * 50ms = 1000ms >> 300ms timeout. If setTimeout() is not
     // an idle timer, the 300ms timer will fire before we hit 20.
     if (++chunks >= 20) readsDone();
   });
   client.on("timeout", () => {
-    timedOut = true;
-    client.destroy();
-    readsDone();
+    const idle = performance.now() - activeSince;
+    if (idle < 250) tooEarly.push(idle);
   });
 
   await once(client, "connect");
   await enoughReads;
   client.destroy();
 
-  expect(timedOut).toBe(false);
-  expect(chunks).toBeGreaterThanOrEqual(20);
+  expect(tooEarly).toEqual([]);
 });
 
 // The corollary: when the socket actually goes idle, the timeout

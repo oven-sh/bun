@@ -7350,10 +7350,8 @@ describe.concurrent("hoisting", async () => {
       const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
       expect(err).not.toContain("error:");
       expect(exitCode).toBe(0);
-      return err
-        .split(/\r?\n/)
-        .filter(line => line.includes("incorrect peer dependency"))
-        .sort();
+      // With --verbose, other threads can write between the label, the text and the end of the line.
+      return (err.match(/incorrect peer dependency .*? requires "[^"]*"/g) ?? []).map(text => "warn: " + text).sort();
     }
 
     /** The version of `name` that is loaded from the real directory of `from`, each resolved from the one before. */

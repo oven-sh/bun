@@ -12,6 +12,7 @@ import {
   readlinkSync,
   readSync,
   realpathSync,
+  truncateSync,
 } from "fs";
 import { chmod, exists, lstat, readdir, rm, symlink, truncate, writeFile } from "fs/promises";
 import {
@@ -1413,8 +1414,9 @@ test.concurrent.skipIf(!isLinux)("a file that gets shorter while it is read fail
     } catch {}
     return 0;
   }
-  while (proc.exitCode === null && bytesRead() === 0) await new Promise(setImmediate);
-  await truncate(bundle, 1024);
+  // No turn of the event loop: the other tests could take as long as the pack.
+  while (bytesRead() === 0 && readdirSync(`/proc/${proc.pid}/fd`).length > 0);
+  truncateSync(bundle, 1024);
 
   const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(err).toBe('error: file shrank while packing: "bundle.js"\n');

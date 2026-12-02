@@ -16,8 +16,8 @@ if (process.argv[2] === "child") {
     console.log("Parent received:", JSON.stringify(message));
   });
 
-  // Handle child process exit
-  child.on("exit", code => {
+  // After 'exit' and 'disconnect', which come in any order
+  child.on("close", code => {
     console.log(`Child process exited with code ${code}`);
     try {
       console.log("send returned", child.send({ msg: "uh oh" }));

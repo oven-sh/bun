@@ -463,21 +463,24 @@ for (let [gcTick, label] of [
       });
 
       it("stdin.end() rejects with EPIPE when the child exits before consuming the write", async () => {
-        // Child reads a single byte and exits; the parent queues 16MB on stdin
-        // (comfortably larger than kern.ipc.maxsockbuf on macOS and the 64KB
-        // named-pipe buffer on Windows) so end() is still draining when the
-        // read end closes.
+        // The parent queues 16MB on stdin (comfortably larger than
+        // kern.ipc.maxsockbuf on macOS and the 64KB named-pipe buffer on
+        // Windows) so end() is still draining when the read end closes. A child
+        // that exits while write() runs would reject write() instead.
         await using proc = spawn({
-          cmd: [bunExe(), "-e", `const b = Buffer.alloc(1); require("fs").readSync(0, b); process.exit(0);`],
+          cmd: [bunExe(), "-e", `process.on("message", () => process.exit(0));`],
           env: bunEnv,
           stdin: "pipe",
           stdout: "ignore",
           stderr: "ignore",
+          ipc() {},
         });
         proc.stdin!.write(Buffer.alloc(16 * 1024 * 1024, 0x41));
+        const ended = proc.stdin!.end();
+        proc.send("exit");
         let caught: any;
         try {
-          await proc.stdin!.end();
+          await ended;
         } catch (e) {
           caught = e;
         }

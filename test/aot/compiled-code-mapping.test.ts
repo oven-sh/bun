@@ -664,19 +664,20 @@ test.skipIf(!isLinux || isHardened)(
 console.log(readFileSync("/proc/self/maps", "utf8"));
 `,
     });
-    const starts: number[][] = [];
-    for (let turn = 0; turn < 3; turn++) {
+    // The kernel maps the data below a boundary of 2 MB, and on arm64 it draws from a few hundred of them: two runs can meet by chance.
+    const seen = new Set<number>();
+    let runsApart = 0;
+    for (let turn = 0; turn < 6 && runsApart < 3; turn++) {
       const { stdout, exitCode } = await run([bunExe(), "run", "--debug-aot", join(String(dir), "program.ts")]);
       expect(exitCode).toBe(0);
-      starts.push(
-        mappingsOf(stdout)
-          .filter(mapping => mapping.path.includes("bun-compiled-program"))
-          .map(mapping => mapping.start),
-      );
+      const starts = mappingsOf(stdout)
+        .filter(mapping => mapping.path.includes("bun-compiled-program"))
+        .map(mapping => mapping.start);
+      expect(starts).not.toBeEmpty();
+      if (!starts.some(start => seen.has(start))) runsApart++;
+      for (const start of starts) seen.add(start);
     }
-    expect(starts.map(ofRun => ofRun.length > 0)).toEqual([true, true, true]);
-    const seen = starts.flat();
-    expect(new Set(seen).size).toBe(seen.length);
+    expect(runsApart).toBe(3);
   },
   120_000,
 );

@@ -2831,7 +2831,7 @@ it(
       server.close();
     }
   },
-  15_000 * ASAN_MULTIPLIER,
+  isCI ? undefined : 15_000 * ASAN_MULTIPLIER,
 );
 
 it("http2.createServer validates input options", () => {

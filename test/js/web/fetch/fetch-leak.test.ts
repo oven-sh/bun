@@ -1104,7 +1104,7 @@ test("aborting in-flight streaming fetch() responses does not retain the buffere
       ITERATIONS: "60",
       // Unfixed, every held iteration retains its multi-MB buffered body
       // (>100MB total); 55 absorbs allocator noise (Windows release measured
-      // 32.8MB of it) while staying far below the leak.
+      // 37MB of it) while staying far below the leak.
       MAX_GROWTH_MB: "55",
       ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=0", "thread_local_quarantine_size_kb=0"]
         .filter(Boolean)

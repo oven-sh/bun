@@ -1467,11 +1467,11 @@ test("a fetch() Response still reports the Content-Length after .body created th
     hostname: "127.0.0.1",
     port: 0,
     socket: {
-      open(socket) {
+      // Not on open: a socket that is closed with an unread request sends a reset.
+      data(socket) {
         socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n`);
         gotUpstream(socket);
       },
-      data() {},
     },
   });
 

@@ -6384,6 +6384,8 @@ module.exports = {};
       "z/b.js": "b;\n",
       // Enough for the search to go on on several threads.
       ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}/b.js`, "b;\n"])),
+      // Enough for each thread to take files. If one alone does, it isn't woken for a file that another thread finds.
+      "large.js": "//" + Buffer.alloc(4 * 32 * 1024, "-").toString() + "\n",
     };
     const result = await format(all, [...flags, "--threads=4", "."], {
       reads: [...Object.keys(files), "z/was-read.txt"],

@@ -545,6 +545,13 @@ fn git_ran_out_of_memory(step: &Step, status: &Status, stderr: &[u8]) -> bool {
         b"cannot allocate memory",
         b": not enough space",
     ];
+    // The launcher of Git for Windows, which exits with 1. git exits with 128 after a server's.
+    const NOT_LAUNCHED: [&[u8]; 4] = [
+        b"not enough memory resources",
+        b"insufficient quota",
+        b"insufficient system resources",
+        b"paging file is too small",
+    ];
     // ssh passes on what `upload-pack` prints as it is.
     const FROM_SERVER: [&[u8]; 4] = [
         b"remote error:",
@@ -573,12 +580,18 @@ fn git_ran_out_of_memory(step: &Step, status: &Status, stderr: &[u8]) -> bool {
     let is_killed = || {
         matches!(status, Status::Signaled(9))
             || lines().any(|line| says(line, &[b"died of signal 9"]))
-            // All that git has to say if `index-pack` ends without a word.
-            || lines()
-                .find(|line| says(line, &REASON) || line.starts_with(b"BUG:"))
-                .is_some_and(|first| says(first, &[b"invalid index-pack output"]))
     };
-    lines().any(|line| says(line, &NO_MEMORY)) || (OUT_OF_MEMORY_SIGNAL == Some(9) && is_killed())
+    // All that git has to say if `index-pack` ends without a word.
+    let is_helper_killed = || {
+        lines()
+            .find(|line| says(line, &REASON) || line.starts_with(b"BUG:"))
+            .is_some_and(|first| says(first, &[b"invalid index-pack output"]))
+    };
+    lines().any(|line| says(line, &NO_MEMORY))
+        || matches!(status, Status::Exited(exit) if exit.is_out_of_memory()
+            || (exit.code == 1 && lines().any(|line| says(line, &NOT_LAUNCHED))))
+        || (OUT_OF_MEMORY_SIGNAL == Some(9) && is_killed())
+        || ((cfg!(windows) || OUT_OF_MEMORY_SIGNAL == Some(9)) && is_helper_killed())
 }
 
 /// `.bun-tag` is written last, so a checkout that has it is complete.

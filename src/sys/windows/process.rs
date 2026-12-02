@@ -18,7 +18,7 @@ use super::{
     kernel32_2,
 };
 use crate::windows_format::{command_line, crt_descriptors, environment};
-use crate::{E, File};
+use crate::{E, File, Tag};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -28,6 +28,10 @@ unsafe extern "system" {
 #[link(name = "ntdll")]
 unsafe extern "system" {
     safe fn RtlGetLastNtStatus() -> NTSTATUS;
+}
+
+fn to_errno(err: Win32Error) -> E {
+    super::note_if_out_of_memory(err, Tag::uv_spawn).to_node_errno()
 }
 
 fn with_wstr<R>(text: &mut Vec<u16>, f: impl FnOnce(&WStr) -> R) -> R {
@@ -241,10 +245,10 @@ impl Command {
         let mut cwd = invocation
             .cwd
             .map_or_else(current_directory, resolve_full_path)
-            .map_err(Win32Error::to_node_errno)?;
+            .map_err(to_errno)?;
         // `CreateProcessW` fails unless the directory, a separator and a NUL fit in `MAX_PATH`, even for an inherited directory.
         if cwd.len() + 2 > MAX_PATH {
-            cwd = resolve_short_path(&cwd).map_err(Win32Error::to_node_errno)?;
+            cwd = resolve_short_path(&cwd).map_err(to_errno)?;
         }
         let entries = invocation.environment.into_iter();
         let environment = environment::build(entries, read_env_var, super::to_upper);
@@ -264,18 +268,17 @@ impl Command {
         };
         let found = command_line::find_program(&invocation.file, &search, is_file);
         let mut program = found.ok_or(E::ENOENT)?;
-        let full_path = resolve_full_path(program.clone()).map_err(Win32Error::to_node_errno)?;
+        let full_path = resolve_full_path(program.clone()).map_err(to_errno)?;
         let arguments = &invocation.arguments;
         let is_verbatim = invocation.has_verbatim_arguments;
         let is_batch_file = command_line::is_batch_file(&full_path)
-            && !has_dos_signature(&mut program).map_err(Win32Error::to_node_errno)?;
+            && !has_dos_signature(&mut program).map_err(to_errno)?;
         let command_line = if is_batch_file {
             if program.starts_with(&super::LONG_PATH_PREFIX) && full_path != program {
                 return Err(E::EINVAL);
             }
             program.resize(MAX_PATH, 0);
-            let len =
-                super::GetSystemDirectoryW(&mut program).map_err(Win32Error::to_node_errno)?;
+            let len = super::GetSystemDirectoryW(&mut program).map_err(to_errno)?;
             program.truncate(len);
             program.extend_from_slice(bun_core::w!("\\cmd.exe"));
             let arguments = arguments.get(1..).unwrap_or_default();
@@ -420,7 +423,7 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
         }),
         Some(result) => result,
     }
-    .map_err(Win32Error::to_node_errno)
+    .map_err(to_errno)
 }
 
 pub fn exit_code(process: HANDLE) -> Result<u32, Win32Error> {

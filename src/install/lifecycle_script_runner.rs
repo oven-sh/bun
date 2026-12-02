@@ -785,8 +785,10 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         match status {
             Status::Exited(exit) => {
                 if exit.code > 0 {
-                    // How a shell reports a signal.
-                    if OUT_OF_MEMORY_SIGNAL.is_some_and(|signal| exit.code == 128 + signal) {
+                    if exit.is_out_of_memory()
+                        // How a shell reports a signal.
+                        || OUT_OF_MEMORY_SIGNAL.is_some_and(|signal| exit.code == 128 + signal)
+                    {
                         bun_sys::note_out_of_memory(bun_sys::Tag::waitpid);
                     } else if self.optional {
                         self.discard_failed_optional_package();

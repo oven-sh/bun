@@ -672,6 +672,7 @@ impl RunCommand {
                             made_dir = true;
                         }
                         _ => {
+                            win::note_if_out_of_memory(err, bun_sys::Tag::link);
                             bun_core::run_once! {{
                                 bun_core::warn!(
                                     "failed to create <b>node<r> alias in {}, scripts that run <b>node<r> will not find it",

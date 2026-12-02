@@ -35,7 +35,7 @@ import {
 } from "harness";
 import { connect, createServer, type AddressInfo } from "net";
 import { constants } from "os";
-import { join } from "path";
+import { delimiter, join } from "path";
 import { pathToFileURL } from "url";
 import { brotliCompressSync, gzipSync, constants as zlib } from "zlib";
 import {
@@ -1248,6 +1248,11 @@ describe.concurrent("a tarball that cannot be installed", () => {
 
 describe.concurrent("an optional dependency for which there is no memory", () => {
   const CAP = 8;
+  const capped = {
+    ASAN_OPTIONS: [env.ASAN_OPTIONS, "allocator_may_return_null=1", `max_allocation_size_mb=${CAP}`]
+      .filter(Boolean)
+      .join(":"),
+  };
   const long = () => Buffer.alloc(1.5 * CAP * 1024 * 1024, "a").toString();
   const manifestOf = (name: string, more?: object) => JSON.stringify({ name, version: "1.0.0", ...more });
   const tarball = async (files: Record<string, string>, level: 0 | 1) =>
@@ -1351,7 +1356,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
         .map(name => join(String(dir), name))
         .map(path => existsSync(path) && readFileSync(path, "utf8"))
         .join();
-    async function run(args: string[], more?: Record<string, string>, launcher: string[] = []) {
+    async function run(args: string[], more?: Record<string, string | undefined>, launcher: string[] = []) {
       await using proc = spawn({
         cmd: [...launcher, bunExe(), ...args.map(arg => arg.replace("PORT", port))],
         cwd: String(dir),
@@ -1379,15 +1384,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       async prepare(...args: string[]) {
         expect(await run(args)).toEqual({ said: [], exitCode: 0 });
       },
-      async withoutMemory(
-        args = ["install"],
-        more: Record<string, string> = {
-          ASAN_OPTIONS: [env.ASAN_OPTIONS, "allocator_may_return_null=1", `max_allocation_size_mb=${CAP}`]
-            .filter(Boolean)
-            .join(":"),
-        },
-        launcher?: string[],
-      ) {
+      async withoutMemory(args = ["install"], more: Record<string, string | undefined> = capped, launcher?: string[]) {
         const before = saved();
         const result = await run(args, more, launcher);
         return { ...result, saved: saved() === before ? "nothing" : "something" };
@@ -1596,6 +1593,51 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     expect(existsSync(app.path("node_modules", "bar", "package.json"))).toBeTrue();
   });
 
+  const withoutClone = (how: string) =>
+    fails(
+      "waitpid",
+      "warn: git failed with " + how,
+      'warn: "git clone" for "bar" failed',
+      "warn: InstallFailed cloning repository for bar",
+    );
+  async function expectInstalledOverSsh(app: ReturnType<typeof project>) {
+    using from = await fromGit(["package.json"]);
+    const result = await app.withoutMemory(["install"], {
+      PATH: app.path("bin"),
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: `url.${pathToFileURL(from.path("repo"))}.insteadOf`,
+      GIT_CONFIG_VALUE_0: "ssh://bar.invalid/bar",
+    });
+    expect(result).toEqual({ said: [], exitCode: 0, saved: "something" });
+    expect(existsSync(app.path("node_modules", "bar", "package.json"))).toBeTrue();
+  }
+  /** `parent` waits for the script of `bar`. */
+  async function withScript(script: string, linker: string, group = "optionalDependencies") {
+    const peer = { peerDependencies: { bar: "*" }, peerDependenciesMeta: { bar: { optional: true } } };
+    const isAgain = isWindows ? '[[ -n "$AGAIN" ]]' : '[ -n "$AGAIN" ]';
+    const files = {
+      "package.json": root({
+        devDependencies: { parent: "file:./parent.tgz" },
+        [group]: { bar: "file:./bar.tgz" },
+        trustedDependencies: ["bar"],
+      }),
+      "bar.tgz": await shortTarball({ scripts: { postinstall: `${isAgain} || ${script}` } }),
+      "parent.tgz": await tarball({ "package/package.json": manifestOf("parent", peer) }, 1),
+    };
+    return project(files, undefined, linker);
+  }
+
+  const runners = ["run --shell=system a", "run --shell=bun a", "run --parallel a", "run --filter=bar a", "../../a.sh"];
+  const quote = (command: string[]) => command.map(arg => `'${arg}'`).join(" ");
+  /** The script of `bar` is `command`, for which there are `a` and `fail`. */
+  const withRunner = (command: string[], a: string) =>
+    fromFile({ scripts: { postinstall: quote(command), a, fail: "exit 3" } }, { "a.sh": a, "bun.exe": "" });
+  const failsByScript = (...said: string[]) => ({
+    said: [...said, `error: postinstall script from "bar" exited with ${isWindows ? 23 : 137}`],
+    exitCode: isWindows ? 23 : 137,
+    saved: "nothing",
+  });
+
   describe.skipIf(isWindows)("in another program", () => {
     const withGit = (protocol: string, script: string, command = "clone") => {
       const git = `#!/bin/sh\ncase " $* " in *" ${command} "*) ${script};; esac\nexec ${Bun.which("git")} "$@"\n`;
@@ -1611,13 +1653,6 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       "fatal: cannot exec 'pack-objects': Cannot allocate memory",
       "remote: fatal: fetch-pack: invalid index-pack output",
     ];
-    const withoutClone = (how: string) =>
-      fails(
-        "waitpid",
-        "warn: git failed with " + how,
-        'warn: "git clone" for "bar" failed',
-        "warn: InstallFailed cloning repository for bar",
-      );
 
     it.skipIf(!isLinux).each([
       ["clone", withoutClone("signal 9")],
@@ -1643,8 +1678,20 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       expect({ ...result, said: said.filter(line => line !== message) }).toEqual(withoutClone("exit code 128"));
     });
 
+    const byLauncher = [
+      "error launching git: Not enough memory resources are available to process this command.",
+      "error launching git: Insufficient quota to complete the requested service.",
+      "error launching git: Insufficient system resources exist to complete the requested service.",
+      "error launching git: The paging file is too small for this operation to complete.",
+    ];
+    it.each(byLauncher)("fails the install: %s", async message => {
+      using app = withGit("ssh", `echo "${message}" >&2; exit 1`);
+      expect(await app.install()).toEqual(withoutClone("exit code 1"));
+    });
+
     it.each([
       ...byServer,
+      ...byLauncher,
       "banner.remote: fatal: Out of memory, malloc failed",
       "remote: 50%\rfatal: Out of memory, malloc failed",
       "usage.c:1 error remote error: out of memory",
@@ -1667,32 +1714,9 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     });
 
     it("is installed if there is for another protocol", async () => {
-      using from = await fromGit(["package.json"]);
       using app = withGit("ssh", `case "$*" in *https:*) kill -9 $$;; esac`);
-      const result = await app.withoutMemory(["install"], {
-        PATH: app.path("bin"),
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: `url.${pathToFileURL(from.path("repo"))}.insteadOf`,
-        GIT_CONFIG_VALUE_0: "ssh://bar.invalid/bar",
-      });
-      expect(result).toEqual({ said: [], exitCode: 0, saved: "something" });
-      expect(existsSync(app.path("node_modules", "bar", "package.json"))).toBeTrue();
+      await expectInstalledOverSsh(app);
     });
-
-    /** `parent` waits for the script of `bar`. */
-    async function withScript(script: string, linker: string, group = "optionalDependencies") {
-      const peer = { peerDependencies: { bar: "*" }, peerDependenciesMeta: { bar: { optional: true } } };
-      const files = {
-        "package.json": root({
-          devDependencies: { parent: "file:./parent.tgz" },
-          [group]: { bar: "file:./bar.tgz" },
-          trustedDependencies: ["bar"],
-        }),
-        "bar.tgz": await shortTarball({ scripts: { postinstall: `[ -n "$AGAIN" ] || ${script}` } }),
-        "parent.tgz": await tarball({ "package/package.json": manifestOf("parent", peer) }, 1),
-      };
-      return project(files, undefined, linker);
-    }
 
     it.skipIf(!isLinux).each([
       ["hoisted", "sh -c 'kill -9 $$' || exit $?", "exited with 137"],
@@ -1716,6 +1740,54 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     });
   });
 
+  describe.skipIf(!isWindows)("in another program, on Windows", () => {
+    const exitWithoutMemory = `exit ${0xc0000017 | 0}`;
+    const withGit = (argument: string, script: string) => {
+      const git = `@for %%a in (%*) do @if "%%~a"=="${argument}" (${script})\r\n@"${Bun.which("git")}" %*\r\n`;
+      return project({ "bin/git.cmd": git }, "git+ssh://bar.invalid/bar");
+    };
+
+    it.each([
+      ["clone", exitWithoutMemory, withoutClone("exit code 23")],
+      ["clone", "echo fatal: fetch-pack: invalid index-pack output>&2& exit 128", withoutClone("exit code 128")],
+      [
+        "config",
+        exitWithoutMemory,
+        fails("waitpid", "warn: git failed with exit code 23", "warn: ENOMEM cloning repository for bar"),
+      ],
+    ])("fails the install: git %s, %s", async (command, script, expected) => {
+      using app = withGit(command, script);
+      expect(await app.withoutMemory(["install"], { PATH: app.path("bin") })).toEqual(expected);
+    });
+
+    it("is installed if there is for another protocol", async () => {
+      using app = withGit("https://bar.invalid/bar", exitWithoutMemory);
+      await expectInstalledOverSsh(app);
+    });
+
+    it.each(["hoisted", "isolated"])("fails the install: a script, %s", async linker => {
+      using app = await withScript("cmd /c " + exitWithoutMemory, linker);
+      expect(await app.withoutMemory(["install"], {})).toEqual(failsByScript());
+      expect(await app.run(["install"], { AGAIN: "1" })).toEqual({ said: [], exitCode: 0 });
+      expect(existsSync(app.path("node_modules", ".bin", "bar.exe"))).toBeTrue();
+    });
+
+    it("is left out if a script has another reason", async () => {
+      using app = await withScript("cmd /c exit 23", "hoisted");
+      expect(await app.withoutMemory(["install"], {})).toEqual({ said: [], exitCode: 0, saved: "something" });
+    });
+  });
+
+  it.skipIf(isMacOS).each([...runners, "run --parallel --no-exit-on-error fail a"])(
+    "fails the install: a script that is run by `bun %s`",
+    async runner => {
+      const a = isWindows ? `cmd /c exit ${0xc0000017 | 0}` : "sh -c 'kill -9 $$' || exit $?";
+      using app = await withRunner([bunExe(), ...runner.split(" ")], a);
+      const result = await app.withoutMemory(["install"], {});
+      expect(result).toEqual(failsByScript(...result.said.slice(0, -1)));
+    },
+  );
+
   function launcher() {
     const dir = tempDir("fail-syscall", {});
     afterAll(() => dir[Symbol.dispose]());
@@ -1730,6 +1802,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     if (Bun.spawnSync({ cmd: [path, ...args], env }).exitCode === 1) return path;
   }
   const failSyscall = isLinux && Bun.which("cc") ? launcher() : undefined;
+  const failSyscallOnWindows = join(import.meta.dir, "fail-syscall-windows-fixture.ts");
 
   type App = ReturnType<typeof project> & {
     args?: string[];
@@ -1740,16 +1813,15 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     /** What is there once the command has run again. */
     next?: string[];
   };
-  const withoutCall = (app: App, failure: string) => {
-    const [errno, call, pattern, spared = "0"] = failure.split(" ");
-    return app.withoutMemory(app.args ?? ["install"], app.env ?? {}, [
-      failSyscall!,
-      String(constants.errno[errno]),
-      call,
-      pattern.replace("ROOT", app.path()),
-      spared,
-    ]);
-  };
+  function launcherFor(failure: string, root = "") {
+    const [error, call, pattern, spared = "0"] = failure.split(" ");
+    const program = isWindows
+      ? [bunExe(), failSyscallOnWindows, error]
+      : [failSyscall!, String(constants.errno[error])];
+    return [...program, call, pattern.replace("ROOT", root), spared];
+  }
+  const withoutCall = (app: App, failure: string) =>
+    app.withoutMemory(app.args ?? ["install"], app.env ?? {}, launcherFor(failure, app.path()));
   async function after<T extends App>(app: T, args: string[], ...removed: string[]) {
     await app.prepare(...args);
     for (const path of removed) rmSync(app.path(path), { recursive: true });
@@ -2034,6 +2106,10 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       keeps: ["node_modules/bar/mine"],
       next: ["node_modules/bar/built"],
     }),
+    "a file, with a script that needs `node`": async () => {
+      const app = await fromFile({ scripts: { postinstall: "node -e 0" } });
+      return { ...app, env: { PATH: app.path(), NODE: "", npm_node_execpath: "" }, next: ["node_modules/bar/cli.js"] };
+    },
     "a file, for `bun pm trust`": async () => {
       const files = { "bar.tgz": await shortTarball({ scripts: { postinstall: "exit 0" } }) };
       return { ...(await after(project(files, "file:./bar.tgz"), ["install"])), args: ["pm", "trust", "bar"] };
@@ -2134,6 +2210,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ],
     ["a file that is in the cache", "ENOMEM access @T@*/package.json", "access"],
     ["a file, with a script that needs a bin whose name is taken", "ENOMEM stat */b/cli.js 1", "stat"],
+    ["a file, with a script that needs `node`", "ENOMEM symlink */node", "symlink"],
     ["a file, for `bun pm trust`", "ENOMEM memfd *", "memfd_create"],
     ["git", "ENOMEM stat */git", "access", ["warn: ENOMEM cloning repository for bar"]],
     ["git", "ENOMEM vfork * 1", "posix_spawn"],
@@ -2143,10 +2220,34 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ["git, with what it bundles", "ENOMEM open package.json", "open"],
     ["git, with what it bundles, for `bun prune`", "ENOMEM open package.json", "open"],
   ];
+  const [IOCTL_AFD_RECEIVE, IOCTL_AFD_POLL] = ["^12017$", "^12024$"];
+  const failuresOnWindows: typeof failures = [
+    ["a registry", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint", "recv"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Bun", "recv"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtDeviceIoControlFile " + IOCTL_AFD_RECEIVE, "recv"],
+    ["a registry", "COMMITMENT_LIMIT NtDeviceIoControlFile " + IOCTL_AFD_POLL, "poll"],
+    ["a registry", "NO_MEMORY NtCreateFile lib.a$", "open"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtCreateFile lib.a$", "open"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtWriteFile lib.a$", "write"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtCreateFile cache.bar[^@]1", "symlink"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtQueryObject cache$", "GetFinalPathNameByHandle"],
+    ["a registry", "INSUFFICIENT_RESOURCES NtQueryAttributesFile modules.bar.cli.js$", "access"],
+    ["an address", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint", "recv"],
+    ["an address", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Bun", "recv"],
+    ["the cache", "INSUFFICIENT_RESOURCES NtQueryAttributesFile @@@1.package.json$", "access"],
+    ["the cache", "INSUFFICIENT_RESOURCES NtOpenFile,NtCreateFile @@@1.cli.js$", "copyfile"],
+    ["the cache, in place", "INSUFFICIENT_RESOURCES NtSetInformationFile bun-tmp-\\w+$", "NtSetInformationFile"],
+    ["a file, with a script that needs `node`", "INSUFFICIENT_RESOURCES NtSetInformationFile bun[-a-z]*.exe$", "link"],
+    ["git", "INSUFFICIENT_RESOURCES NtQueryAttributesFile git.exe$", "access"],
+    ["git", "COMMITMENT_LIMIT NtCreateUserProcess ^$", "uv_spawn"],
+    ["git", "INSUFFICIENT_RESOURCES NtReadFile ^$", "recv"],
+  ];
 
-  it.skipIf(!failSyscall).each(
-    // What `getaddrinfo` makes of it is up to the library.
-    failures.filter(([source]) => source !== "a name" || isGlibcVersionAtLeast("2.39")),
+  it.skipIf(!failSyscall && !isWindows).each(
+    isWindows
+      ? failuresOnWindows
+      : // What `getaddrinfo` makes of it is up to the library.
+        failures.filter(([source]) => source !== "a name" || isGlibcVersionAtLeast("2.39")),
   )("from %s fails the install: %s", async (...[source, failure, call, saidBefore]) => {
     using app: App = await from[source]();
     const missing = (paths: string[] = []) => paths.filter(path => !existsSync(app.path() + "/" + path));
@@ -2157,6 +2258,93 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     if (!app.next) return;
     expect(await app.run(app.args ?? ["install"], app.env)).toEqual({ said: [], exitCode: 0 });
     expect(missing(app.next)).toEqual([]);
+  });
+
+  it.skipIf(!isWindows).each([
+    ["an address", `NtDeviceIoControlFile ${IOCTL_AFD_POLL} -1`],
+    ["the cache", "NtSetInformationFile @@@1.cli.js$"],
+  ] as const)("from %s is installed if something makes up for %s", async (source, failure) => {
+    using app = await from[source]();
+    expect(await withoutCall(app, "INSUFFICIENT_RESOURCES " + failure)).toMatchObject({ said: [], exitCode: 0 });
+    expect(existsSync(app.path("node_modules", "bar", "cli.js"))).toBeTrue();
+  });
+
+  const noProcess = isWindows ? "COMMITMENT_LIMIT NtCreateUserProcess ^$" : "ENOMEM vfork *";
+  const noManifest = isWindows ? "INSUFFICIENT_RESOURCES NtCreateFile package.json$" : "ENOMEM open *package.json";
+  const noReport = { BUN_CRASH_REPORT_URL: undefined, BUN_ENABLE_CRASH_REPORTING: "0" };
+  const noTrace = "--debug-crash-handler-use-trace-string";
+  async function withFailureInScript(failure: string, program: string, ...args: string[]) {
+    const command = [...launcherFor(failure), program === "bun" ? bunExe() : program, ...args];
+    using app = await withRunner(command, "hostname");
+    const cache = app.path(".bun-cache");
+    const PATH = app.path() + delimiter + env.PATH;
+    const more = { ...noReport, PATH, BUN_INSTALL_CACHE_DIR: cache, TEMP: cache };
+    const result = await app.withoutMemory(["install"], more);
+    expect(existsSync(app.path("node_modules", "bar"))).toBeFalse();
+    return result;
+  }
+
+  it.skipIf(!failSyscall && !isWindows).each([
+    ...[...runners, "run bar", "x bar", "x baz", "exec hostname"].map(line => [noProcess, "bun", ...line.split(" ")]),
+    [noManifest, "bun", "run", "--if-present", "a"],
+    [noManifest, "bun", "install", "--ignore-scripts"],
+    ...(isWindows
+      ? [
+          [noProcess, "../.bin/bar.exe"],
+          ["INSUFFICIENT_RESOURCES NtCreateFile bunx$", "../.bin/bar.exe"],
+          ["COMMITMENT_LIMIT NtReadFile bunx$", "../.bin/bar.exe"],
+          ["INSUFFICIENT_RESOURCES NtDuplicateObject bar$", "bun", "exec", "(exit 0)"],
+          ["INSUFFICIENT_RESOURCES NtCreateIoCompletion ^$", "bun", "../../a.sh", noTrace],
+        ]
+      : [
+          ["ENOMEM open */bar/package.json 1", "bun", "run", "--if-present", "--filter=bar", "a"],
+          ["ENOMEM epoll *", "bun", "../../a.sh", noTrace],
+          ["ENOMEM getcwd * 1", "bun", "run", "--parallel", "a"],
+          ["ENOMEM getcwd *", "bun", "run", "--if-present", "a", noTrace],
+          ["ENOMEM readlink /proc/self/exe", "bun", "x", "baz"],
+        ]),
+  ])("fails the install if Bun is in the script: %s, %s %s %s", async (failure, program, ...args) => {
+    const result = await withFailureInScript(failure, program, ...args);
+    expect(result).toEqual(failsByScript(...result.said.slice(0, -1)));
+  });
+
+  it
+    .skipIf(!failSyscall && !isWindows)
+    .each([
+      [noManifest, "-e", "fs.readFileSync(`package.json`)"],
+      [noManifest, "-p", "process.exitCode = 1; new Promise(resolve => setTimeout(resolve).unref())"],
+      ...(isWindows ? [] : [["ENOSPC watch *pidfd*", "run", "--parallel", "a"]]),
+    ])("is left out if a program picks the exit code, or Bun kills it: %s, bun %s %s", async (failure, ...args) => {
+    expect(await withFailureInScript(failure, "bun", ...args)).toEqual({ said: [], exitCode: 0, saved: "something" });
+  });
+
+  it("fails the install if Bun crashes in the script", async () => {
+    const crash = [bunExe(), "-e", 'require("bun:internal-for-testing").crash_handler.outOfMemory()', noTrace];
+    using app = await withRunner(isMacOS ? crash : [bunExe(), "../../a.sh"], quote(crash));
+    expect(await app.withoutMemory(["install"], noReport)).toMatchObject(isMacOS ? { exitCode: 134 } : failsByScript());
+  });
+
+  it.skipIf(!isASAN || isMacOS)("fails the install if Bun aborts in the script", async () => {
+    using app = await withRunner(
+      [bunExe(), "exec", quote([bunExe(), "../../a.sh", noTrace])],
+      "echo $(cat ../../long)",
+    );
+    writeFileSync(app.path("long"), long());
+    expect(await app.withoutMemory(["install"], { ...capped, ...noReport })).toEqual(failsByScript());
+  });
+
+  it.skipIf(!failSyscall && !isWindows)("fails `bun run`, with the usual exit code outside of an install", async () => {
+    const app = project({ "package.json": root({ scripts: { a: "exit 0" } }) });
+    using run = { ...app, args: ["run", "--shell=system", "a"] };
+    expect(await withoutCall(run, noProcess)).toMatchObject({ exitCode: 1 });
+  });
+
+  it.skipIf(!isWindows)("keeps a script from starting without its configuration", async () => {
+    using app = { ...project({ "index.js": "" }), args: ["index.js"] };
+    expect(await withoutCall(app, "INSUFFICIENT_RESOURCES NtCreateFile bunfig.toml$")).toEqual({
+      ...fails("open"),
+      said: [`ENOMEM: ${app.path("bunfig.toml")}: Cannot allocate memory (open())`],
+    });
   });
 
   it.skipIf(!failSyscall)("fails the install between two files of a tarball", async () => {
@@ -2234,7 +2422,11 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
   ])("tells bunx that the copy that it has is untouched: %s", async (request, failure) => {
     using app = project({ "package.json": "{}" });
     app.served.refusesFullManifests = true;
-    const env = { BUN_INTERNAL_BUNX_INSTALL: app.path(), BUN_INTERNAL_BUNX_HAS_COPY: "true" };
+    const env = {
+      BUN_INTERNAL_BUNX_INSTALL: app.path(),
+      BUN_INTERNAL_BUNX_HAS_COPY: "true",
+      BUN_INTERNAL_SCRIPT_IS_OPTIONAL: "1",
+    };
     expect(await withoutCall({ ...app, args: ["add", request], env }, failure)).toMatchObject({ exitCode: 75 });
   });
 

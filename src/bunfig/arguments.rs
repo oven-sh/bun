@@ -93,10 +93,15 @@ fn load_bunfig(
     // Set this even if the read fails. Otherwise the later stages of `bun run` that check the flag
     // would try to load the file again and print the warning twice.
     ctx.debug.loaded_bunfig = true;
+    let _ = bun_sys::check_memory_of_thread();
     let source =
         match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
             Ok(s) => s,
             Err(err) => {
+                let err = match bun_sys::check_memory_of_thread() {
+                    Ok(()) => err,
+                    Err(err) => err.with_path(config_path.as_bytes()),
+                };
                 return unreadable_config(cmd, auto_loaded, &err, config_path.as_bytes());
             }
         };

@@ -224,6 +224,7 @@ enum FailReason<'a> {
     InterpreterNotFoundBun,
     ElevationRequired,
     BatchFileArgument,
+    OutOfMemory,
 }
 
 impl FailReason<'_> {
@@ -249,6 +250,7 @@ impl FailReason<'_> {
             FailReason::BinNotFound => "bin executable does not exist on disk",
             FailReason::ElevationRequired => "process requires elevation",
             FailReason::CreateProcessFailed => "could not create process",
+            FailReason::OutOfMemory => "out of memory",
             FailReason::BatchFileArgument => {
                 "cannot pass an argument containing % & | < > ^ to a .cmd or .bat file"
             }
@@ -295,6 +297,7 @@ impl core::fmt::Display for FailReason<'_> {
             FailReason::BatchFileArgument => {
                 "cmd.exe runs the file and would read the character as a command or a variable.\n\n"
             }
+            FailReason::OutOfMemory => "",
             _ => concat!(
                 "Bun failed to remap this bin to its proper location within node_modules.\n",
                 "This is an indication of a corrupted node_modules directory.\n",
@@ -372,7 +375,10 @@ fn fail_and_exit_with_reason(reason: FailReason<'_>) -> ! {
         }
     }
 
-    nt::RtlExitUserProcess(255)
+    nt::RtlExitUserProcess(match reason {
+        FailReason::OutOfMemory => NTSTATUS::NO_MEMORY.0,
+        _ => 255,
+    })
 }
 
 /// The child shares our console and gets Ctrl+C itself; outlive it to report its
@@ -499,6 +505,9 @@ impl MetadataFile {
         match rc {
             NTSTATUS::SUCCESS => Ok(Self(metadata_handle)),
             NTSTATUS::OBJECT_NAME_NOT_FOUND => Err(FailReason::ShimNotFound),
+            NTSTATUS::NO_MEMORY | NTSTATUS::INSUFFICIENT_RESOURCES | NTSTATUS::COMMITMENT_LIMIT => {
+                Err(FailReason::OutOfMemory)
+            }
             _ => Err(FailReason::CouldNotOpenShim),
         }
     }
@@ -579,7 +588,12 @@ fn launcher(#[cfg(not(feature = "shim_standalone"))] bun_ctx: FromBunRunContext<
         if DBG {
             debug!("error reading: {}", rc.0);
         }
-        fail_and_exit_with_reason(FailReason::CouldNotReadShim);
+        fail_and_exit_with_reason(match rc {
+            NTSTATUS::NO_MEMORY | NTSTATUS::INSUFFICIENT_RESOURCES | NTSTATUS::COMMITMENT_LIMIT => {
+                FailReason::OutOfMemory
+            }
+            _ => FailReason::CouldNotReadShim,
+        });
     }
     drop(metadata_file);
 
@@ -825,6 +839,10 @@ fn launcher(#[cfg(not(feature = "shim_standalone"))] bun_ctx: FromBunRunContext<
                     // https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew
                     w::Win32Error::ELEVATION_REQUIRED => {
                         fail_and_exit_with_reason(FailReason::ElevationRequired);
+                    }
+
+                    err if err.is_out_of_memory() => {
+                        fail_and_exit_with_reason(FailReason::OutOfMemory);
                     }
 
                     _ => fail_and_exit_with_reason(FailReason::CreateProcessFailed),

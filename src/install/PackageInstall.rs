@@ -763,7 +763,7 @@ impl HardLinkWindowsInstallTask {
 
     fn link(&mut self) -> Option<crate::Error> {
         use bun_core::WStr;
-        use bun_sys::windows::{self, Win32ErrorExt as _};
+        use bun_sys::windows;
         let (src, dest) = self.bytes.split_at(self.src_len + 1);
         let src = WStr::from_slice_with_nul(src);
         let dest = WStr::from_slice_with_nul(dest);
@@ -806,7 +806,7 @@ impl HardLinkWindowsInstallTask {
         }
 
         let err = windows::CopyFileW(src, dest, false).err()?;
-        Some(err.to_e().into())
+        Some(sys::Error::from_win32(err, sys::Tag::copyfile).into())
     }
 }
 
@@ -1496,7 +1496,7 @@ impl PackageFiles<'_> {
 
         #[cfg(windows)]
         let result = walk_install_dir_windows(&mut state, &mut |dest, src, entry_path| {
-            use bun_sys::windows::{self, Win32ErrorExt as _};
+            use bun_sys::windows;
             // `dest` can be a hardlink of `src`, which CopyFileW cannot overwrite.
             let mut result = windows::CopyFileW(src, dest, true);
             if let Err(windows::Win32Error::FILE_EXISTS | windows::Win32Error::ALREADY_EXISTS) =
@@ -1505,7 +1505,9 @@ impl PackageFiles<'_> {
                 let _ = sys::unlink_w(dest);
                 result = windows::CopyFileW(src, dest, true);
             }
-            result.map_err(|err| copy_failed(err.to_e().into(), entry_path, &mut failed_file))
+            result
+                .map_err(|err| sys::Error::from_win32(err, sys::Tag::copyfile))
+                .map_err(|err| copy_failed(err.into(), entry_path, &mut failed_file))
         });
         #[cfg(not(windows))]
         let result = copy(&state.subdir, &mut state.walker, &mut failed_file);

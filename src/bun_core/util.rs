@@ -2297,7 +2297,12 @@ pub fn os_entropy(bytes: &mut [u8]) -> bool {
 pub fn self_exe_path() -> crate::CrateResult<&'static ZStr> {
     static CELL: Once<crate::CrateResult<ZBox>> = Once::new();
     let r = CELL.get_or_init(|| {
-        let path = std::env::current_exe().map_err(|_| crate::CrateError::Unexpected)?;
+        let path = std::env::current_exe().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::OutOfMemory {
+                crate::Global::note_lack_of_memory();
+            }
+            crate::CrateError::Unexpected
+        })?;
         // Symlink resolution: Rust's
         // `current_exe()` already resolves on Linux (`readlink /proc/self/exe`),
         // but on Darwin it returns the raw `_NSGetExecutablePath` result and on
@@ -3590,10 +3595,14 @@ pub fn getcwd(buf: &mut PathBuffer) -> crate::CrateResult<&ZStr> {
     unsafe {
         let p = libc::getcwd(buf.0.as_mut_ptr().cast(), buf.0.len());
         if p.is_null() {
-            if crate::ffi::errno() == libc::ENOENT {
-                return Err(crate::CrateError::CurrentWorkingDirectoryUnlinked);
-            }
-            return Err(crate::CrateError::Unexpected);
+            return Err(match crate::ffi::errno() {
+                libc::ENOENT => crate::CrateError::CurrentWorkingDirectoryUnlinked,
+                libc::ENOMEM => {
+                    crate::Global::note_lack_of_memory();
+                    bun_alloc::AllocError.into()
+                }
+                _ => crate::CrateError::Unexpected,
+            });
         }
         Ok(ZStr::from_c_ptr(p))
     }

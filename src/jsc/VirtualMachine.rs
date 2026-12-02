@@ -2147,7 +2147,7 @@ impl VirtualMachine {
 
         if !self.should_destruct_main_thread_on_exit() {
             self.close_sqlite_databases_for_exit();
-            bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()))
+            bun_core::Global::exit_exactly(u32::from(self.exit_handler.exit_code.get()))
         }
         let this = Self::get_mut_ptr();
         // SAFETY: main-thread VM on the main thread; exit handlers have run.
@@ -2157,7 +2157,7 @@ impl VirtualMachine {
             // SAFETY: no frame of this thread resumes. The allocation stays for signal handlers.
             unsafe { core::ptr::drop_in_place(this) };
         }
-        bun_core::Global::exit(u32::from(exit_code))
+        bun_core::Global::exit_exactly(u32::from(exit_code))
     }
 
     /// Ends this thread's VM, which is not the main thread's: its exit handlers,

@@ -213,7 +213,7 @@ pub(crate) fn on_resolve_entry_point_result(cx: &mut JsScope<'_>, result: JsLoca
         global,
         &[result],
     );
-    bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
+    bun_core::Global::exit_exactly(u32::from(global.bun_vm().exit_handler.exit_code.get()));
 }
 
 pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, result: JsLocal<'_>) {
@@ -225,7 +225,7 @@ pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, result: JsLocal
         global,
         &[result],
     );
-    bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
+    bun_core::Global::exit_exactly(u32::from(global.bun_vm().exit_handler.exit_code.get()));
 }
 
 // `Bun__Chrome__autoDetect` / `Bun__Chrome__ensure` — exported from

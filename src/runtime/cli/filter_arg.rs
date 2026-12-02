@@ -192,6 +192,7 @@ pub(crate) fn select_packages(
             json,
         });
     })?;
+    bun_install::error::exit_if_out_of_memory();
 
     let posix_dirs: Vec<Box<[u8]>> = discovered
         .iter()

@@ -34,6 +34,7 @@ extern "C" fn Bun__loopInitFailed(err: core::ffi::c_int) -> ! {
     match err {
         libc::EMFILE => bun_crash_handler::handle_root_error("ProcessFdQuotaExceeded"),
         libc::ENFILE => bun_crash_handler::handle_root_error("SystemFdQuotaExceeded"),
+        libc::ENOMEM => bun_core::out_of_memory(),
         _ => bun_core::output::panic(format_args!("failed to create the event loop: errno {err}")),
     }
 }

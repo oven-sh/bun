@@ -127,7 +127,6 @@ pub struct Process {
     #[cfg(windows)]
     exit_wait: JsCell<Option<ExitWait>>,
     /// The signal that `kill` terminated the process with, or 0.
-    #[cfg(windows)]
     exit_signal: Cell<u8>,
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
     exit_handler: Cell<ProcessExitHandler>,
@@ -231,6 +230,15 @@ impl Process {
 
     pub fn on_exit(&self, status: Status) -> PendingExit {
         debug_assert!(!matches!(status, Status::Running));
+        #[cfg(unix)]
+        if self.exit_signal.get() == 0
+            && matches!(
+                status,
+                Status::Signaled(9) | Status::Exited(Exited { code: 137, .. })
+            )
+        {
+            bun_core::Global::note_lack_of_memory();
+        }
         let _ = self.status.set(status.clone());
         let exit = PendingExit {
             handler: self.exit_handler.get(),
@@ -454,6 +462,9 @@ impl Process {
 
     #[cfg(unix)]
     fn send_signal(&self, signal: u8) -> Maybe<()> {
+        if c_int::from(signal) == libc::SIGKILL {
+            self.exit_signal.set(signal);
+        }
         let err = bun_spawn_sys::ffi::kill(self.pid, signal as c_int);
         if err != 0 {
             let errno_ = bun_sys::get_errno(err as isize);
@@ -548,6 +559,17 @@ pub struct Exited {
     /// NTSTATUS crash codes only survive here (0xC0000409 → `code` 9).
     #[cfg(windows)]
     pub raw: u32,
+}
+
+impl Exited {
+    /// How Windows ends a program for which it has no memory.
+    pub fn is_out_of_memory(self) -> bool {
+        #[cfg(windows)]
+        return w::NT_ERROR(w::NTSTATUS(self.raw))
+            && w::Win32Error::from_ntstatus(w::NTSTATUS(self.raw)).is_out_of_memory();
+        #[cfg(not(windows))]
+        false
+    }
 }
 
 impl Status {
@@ -772,14 +794,20 @@ impl Process {
 #[cfg(windows)]
 fn query_exit_status(process: w::HANDLE) -> Status {
     match windows_process::exit_code(process) {
-        Ok(raw) => Status::Exited(Exited {
-            code: match raw as u8 {
-                0 if raw != 0 => 1,
-                low_byte => low_byte,
-            },
-            signal: 0,
-            raw,
-        }),
+        Ok(raw) => {
+            let exited = Exited {
+                code: match raw as u8 {
+                    0 if raw != 0 => 1,
+                    low_byte => low_byte,
+                },
+                signal: 0,
+                raw,
+            };
+            if exited.is_out_of_memory() {
+                bun_core::Global::note_lack_of_memory();
+            }
+            Status::Exited(exited)
+        }
         Err(err) => Status::Err(bun_sys::Error::from_win32(err, bun_sys::Tag::waitpid)),
     }
 }
@@ -1195,7 +1223,6 @@ impl SpawnResultExt for SpawnResult {
             handle: JsCell::new(self.handle),
             #[cfg(windows)]
             exit_wait: JsCell::new(None),
-            #[cfg(windows)]
             exit_signal: Cell::new(0),
             status: reaped.map_or_default(OnceCell::from),
             exit_handler: Cell::default(),

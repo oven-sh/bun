@@ -345,7 +345,10 @@ fn map_read_error(status: NTSTATUS) -> ReadEvent {
         NTSTATUS::PIPE_BROKEN => return ReadEvent::Eof,
         NTSTATUS::ACCESS_DENIED => sys::Error::from_code(E::ENOTCONN, Tag::recv),
         NTSTATUS::RETRY => sys::Error::from_code(E::EAGAIN, Tag::recv),
-        status => sys::Error::new(Win32Error::from_ntstatus(status).to_node_errno(), Tag::recv),
+        status => {
+            let err = w::note_if_out_of_memory(Win32Error::from_ntstatus(status), Tag::recv);
+            sys::Error::new(err.to_node_errno(), Tag::recv)
+        }
     })
 }
 

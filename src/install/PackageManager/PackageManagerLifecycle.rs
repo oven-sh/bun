@@ -367,6 +367,9 @@ impl PackageManager {
             None => path.append(original_path.as_slice())?,
         }
         script_env.put(b"PATH", path.slice())?;
+        if optional {
+            script_env.put(b"BUN_INTERNAL_SCRIPT_IS_OPTIONAL", b"1")?;
+        }
 
         put_npm_package_env(&mut script_env, cwd, &list.package_name)?;
 

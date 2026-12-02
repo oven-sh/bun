@@ -2053,12 +2053,18 @@ impl<'a> HTTPClient<'a> {
     }
 
     /// `socket(2)` / `connect(2)` / the poll registration failed synchronously:
-    /// keep what it failed with for `FailedToOpenSocket`. Winsock reports
-    /// through its own last-error, so there the generic code stays.
+    /// keep what it failed with for `FailedToOpenSocket`. On Windows the
+    /// generic code stays, unless memory has run out.
     pub(crate) fn record_socket_open_errno(&mut self) {
+        #[cfg(windows)]
+        use bun_sys::windows::Win32Error;
         #[cfg(not(windows))]
         {
             self.state.connect_errno = bun_sys::last_errno();
+        }
+        #[cfg(windows)]
+        if let err @ Win32Error::WSAENOBUFS = Win32Error::get() {
+            self.state.connect_errno = err.int().into();
         }
     }
 

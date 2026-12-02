@@ -681,8 +681,36 @@ unsafe extern "C" {
     safe fn quick_exit(code: c_int) -> !;
 }
 
-/// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code.
+static RAN_OUT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// In this process or in a child.
+pub fn note_lack_of_memory() {
+    RAN_OUT_OF_MEMORY.store(true, Ordering::Relaxed);
+}
+
+/// What keeps `bun install` from leaving out the package whose script this process is part of.
+pub fn status_without_memory() -> Option<u32> {
+    if cfg!(target_os = "macos") || !RAN_OUT_OF_MEMORY.load(Ordering::Relaxed) {
+        return None;
+    }
+    crate::env_var::BUN_INTERNAL_SCRIPT_IS_OPTIONAL.get()?;
+    #[cfg(windows)]
+    return Some(bun_windows_sys::NTSTATUS::NO_MEMORY.0);
+    #[cfg(not(windows))]
+    Some(128 + libc::SIGKILL as u32)
+}
+
+/// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code, or with
+/// [`status_without_memory`] in place of a failure.
 pub fn exit(code: u32) -> ! {
+    exit_exactly(match code {
+        0 => 0,
+        _ => status_without_memory().unwrap_or(code),
+    })
+}
+
+/// [`exit`] for a code that is not Bun's choice, or that the parent makes up for.
+pub fn exit_exactly(code: u32) -> ! {
     IS_EXITING.store(true, Ordering::Relaxed);
     // MOVE_DOWN: bun_analytics::features → bun_core (move-in pass).
     crate::features::EXITED.fetch_add(1, Ordering::Relaxed);

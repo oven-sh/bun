@@ -913,8 +913,12 @@ impl<T> MaybeExt for Result<T> {
 #[cfg(windows)]
 impl error::IntoErrnoInt for bun_windows_sys::NTSTATUS {
     #[inline]
-    fn into_errno_int(self) -> error::Int {
-        windows::translate_nt_status_to_errno(self) as error::Int
+    fn into_errno_int(self, call: Tag) -> error::Int {
+        let errno = windows::translate_nt_status_to_errno(self);
+        if errno == E::EUNKNOWN {
+            windows::note_if_out_of_memory(windows::Win32Error::from_ntstatus(self), call);
+        }
+        errno as error::Int
     }
 }
 
@@ -3509,7 +3513,7 @@ mod windows_impl {
         match locked {
             Ok(()) => Ok(true),
             Err(w::Win32Error::LOCK_VIOLATION) if nonblocking => Ok(false),
-            Err(er) => Err(Error::new(er.to_e(), Tag::flock).with_fd(fd)),
+            Err(er) => Err(Error::from_win32(er, Tag::flock).with_fd(fd)),
         }
     }
     pub fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
@@ -5885,9 +5889,7 @@ pub struct WindowsFileAttributes {
 #[cfg(windows)]
 pub fn get_file_attributes(path: &ZStr) -> Option<WindowsFileAttributes> {
     use bun_windows_sys::externs as w;
-    let dword = windows::GetFileAttributesW(&long_path(path, Tag::access).ok()?)
-        .map_err(|err| Error::from_win32(err, Tag::access))
-        .ok()?;
+    let dword = windows::GetFileAttributesW(&long_path(path, Tag::access).ok()?).ok()?;
     Some(WindowsFileAttributes {
         is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
@@ -5907,8 +5909,7 @@ pub fn exists_os_path(path: &bun_paths::OSPathSliceZ, file_only: bool) -> bool {
         use bun_windows_sys::externs as w;
         // `getFileAttributes(path)`; if `file_only` reject dirs;
         // if reparse point, open the target with `OPEN_EXISTING` to follow.
-        let to_error = |err| Error::from_win32(err, Tag::access);
-        let Ok(attrs) = windows::GetFileAttributesW(path).map_err(to_error) else {
+        let Ok(attrs) = windows::GetFileAttributesW(path) else {
             return false;
         };
         if file_only && (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -5938,7 +5939,6 @@ pub fn exists_os_path(path: &bun_paths::OSPathSliceZ, file_only: bool) -> bool {
                 w::OPEN_EXISTING,
                 w::FILE_FLAG_BACKUP_SEMANTICS,
             )
-            .map_err(to_error)
             .is_ok();
         }
         true

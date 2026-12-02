@@ -214,6 +214,8 @@ new!(pub NODE_DISABLE_COMPILE_CACHE: string, "NODE_DISABLE_COMPILE_CACHE", {});
 // Set by `bunx` for the `bun add` it spawns, to the directory that `bun add` installs into.
 // A command that inherits it but runs in any other directory ignores it.
 new!(pub BUN_INTERNAL_BUNX_INSTALL: string, "BUN_INTERNAL_BUNX_INSTALL", {});
+// Set by `bun install` for the scripts of an optional dependency.
+new!(pub BUN_INTERNAL_SCRIPT_IS_OPTIONAL: string, "BUN_INTERNAL_SCRIPT_IS_OPTIONAL", {});
 // Set by `bun run` for a script named `check`, `lint` or `format`: the packages whose script of that
 // name is running. In those, `bun check` is the type checker and not the script again.
 new!(pub BUN_INTERNAL_SCRIPTS_OF_COMMANDS: string, "BUN_INTERNAL_SCRIPTS_OF_COMMANDS", {});

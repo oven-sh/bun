@@ -40,14 +40,15 @@ describe.skipIf(!isLinux || isMusl || isASAN || !cc)(
       });
       const shim = compileFixture(join(String(dir), "shim.c"));
 
+      const env = {
+        ...bunEnv,
+        BUN_INSTALL_CACHE_DIR: join(String(dir), "cache"),
+        LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
+      };
       await using proc = Bun.spawn({
         cmd: [bunExe(), "install"],
         cwd: String(dir),
-        env: {
-          ...bunEnv,
-          BUN_INSTALL_CACHE_DIR: join(String(dir), "cache"),
-          LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":"),
-        },
+        env,
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -57,6 +58,15 @@ describe.skipIf(!isLinux || isMusl || isASAN || !cc)(
       expect(stderr.includes("ulimit -u")).toBe(hintApplies);
       expect(stderr).not.toContain("Bun has crashed");
       expect(exitCode).toBe(1);
+
+      await using inScript = Bun.spawn({
+        cmd: [bunExe(), "install"],
+        cwd: String(dir),
+        env: { ...env, BUN_INTERNAL_SCRIPT_IS_OPTIONAL: "1" },
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      expect(await inScript.exited).toBe(code === "EAGAIN" ? 137 : 1);
     });
   },
 );

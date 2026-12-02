@@ -408,7 +408,7 @@ pub(crate) fn check_memory() -> bun_sys::Maybe<()> {
 }
 
 /// Not while a linker runs, which has to take back what it could not finish.
-pub(crate) fn exit_if_out_of_memory() {
+pub fn exit_if_out_of_memory() {
     if let Err(err) = check_memory() {
         bun_core::Output::err(err, "could not finish", ());
         bun_core::Global::crash();

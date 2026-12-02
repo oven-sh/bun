@@ -957,7 +957,17 @@ mod _event_loop_draft {
     #[cold]
     #[inline(never)]
     fn exit_spawn_failed(err: &std::io::Error) -> ! {
-        match SystemErrno::from_io_error(err) {
+        let errno = SystemErrno::from_io_error(err);
+        // Without memory for the stack, it is `EAGAIN` too.
+        #[cfg(not(windows))]
+        let lacks_memory = matches!(errno, Some(SystemErrno::EAGAIN | SystemErrno::ENOMEM));
+        #[cfg(windows)]
+        let lacks_memory = (err.raw_os_error())
+            .is_some_and(|code| bun_sys::windows::Win32Error(code as u16).is_out_of_memory());
+        if lacks_memory {
+            bun_core::Global::note_lack_of_memory();
+        }
+        match errno {
             Some(errno) => {
                 bun_core::err_generic!("Failed to start HTTP Client thread: {}", errno);
                 if errno == SystemErrno::EAGAIN {

@@ -2595,8 +2595,9 @@ pub(crate) fn init_with_runtime(
     let mut init = INIT.lock();
     let result = init.unwrap_or_else(|| {
         let _ = bun_sys::check_memory_of_thread();
-        init_with_runtime_once(log, bun_install, cli, env, importer_dir)
-            .and_then(|()| Ok(bun_sys::check_memory_of_thread()?))
+        let result = init_with_runtime_once(log, bun_install, cli, env, importer_dir);
+        bun_sys::check_memory_of_thread()?;
+        result
     });
     // The next import may find the memory, unless there is a singleton by now.
     if !result.is_err_and(Error::note_if_out_of_memory) || !get().is_null() {

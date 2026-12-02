@@ -14,8 +14,8 @@ use bun_windows_sys::externs as w;
 use super::nt::{self, NtPath};
 use super::{
     FILE_OPEN_FOR_BACKUP_INTENT, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
-    HANDLE, Interrupt, NTSTATUS, NtCreateFile, Win32Error, Win32ErrorExt as _, check, ntdll,
-    sync_io,
+    HANDLE, Interrupt, NTSTATUS, NtCreateFile, Win32Error, Win32ErrorExt as _, check,
+    note_if_out_of_memory, ntdll, sync_io,
 };
 use crate::windows_format::reparse::{self, JunctionError, LinkTarget};
 use crate::windows_format::wtf16::{self, EncodeError};
@@ -38,6 +38,10 @@ fn map_nt_error<T>(result: Result<T, NTSTATUS>) -> Result<T, Win32Error> {
     result.map_err(Win32Error::from_ntstatus)
 }
 
+fn to_error(error: Win32Error, tag: Tag) -> Error {
+    Error::new(note_if_out_of_memory(error, tag).to_node_errno(), tag)
+}
+
 fn map_path_error<T>(result: Result<T, Win32Error>, tag: Tag, path: &ZStr) -> Maybe<T> {
     syslog!(
         "{}({}) = {:?}",
@@ -45,7 +49,7 @@ fn map_path_error<T>(result: Result<T, Win32Error>, tag: Tag, path: &ZStr) -> Ma
         bstr::BStr::new(path.as_bytes()),
         result.as_ref().err()
     );
-    result.map_err(|error| Error::new(error.to_node_errno(), tag).with_path(path.as_bytes()))
+    result.map_err(|error| to_error(error, tag).with_path(path.as_bytes()))
 }
 
 fn check_handle(fd: Fd) -> Result<HANDLE, Win32Error> {
@@ -85,7 +89,7 @@ fn map_fd_error<T>(result: Result<T, Win32Error>, tag: Tag, fd: Fd) -> Maybe<T> 
     // Not `with_fd`: a missing standard handle is `Fd::INVALID`.
     result.map_err(|error| Error {
         fd,
-        ..Error::new(error.to_node_errno(), tag)
+        ..to_error(error, tag)
     })
 }
 

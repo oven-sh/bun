@@ -280,8 +280,10 @@ fn cli_arena() -> &'static bun_alloc::Arena {
 
 /// The executable's directory if the working directory is gone, like Node's `Environment::GetCwd`.
 pub(crate) fn getcwd_or_exe_dir(buf: &mut bun_paths::PathBuffer) -> &[u8] {
-    if let Ok(cwd) = bun_core::getcwd(buf) {
-        return cwd;
+    match bun_core::getcwd(buf) {
+        Ok(cwd) => return cwd,
+        Err(bun_core::CrateError::Alloc(_)) => bun_core::out_of_memory(),
+        Err(_) => {}
     }
     let exe_dir = (bun_core::self_exe_path().ok()).and_then(|exe| bun_paths::dirname(exe));
     exe_dir.unwrap_or(if cfg!(windows) { b"C:\\" } else { b"/" })

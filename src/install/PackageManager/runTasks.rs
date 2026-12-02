@@ -1450,6 +1450,9 @@ fn is_bunx_install() -> bool {
 /// The error that a command returns when a request failed before it linked or saved anything.
 pub(crate) fn failed_request_error() -> crate::Error {
     if REQUEST_GOT_NO_ANSWER.load(Ordering::Relaxed) && is_bunx_install() {
+        if bun_core::env_var::feature_flag::BUN_INTERNAL_BUNX_HAS_COPY.get() == Some(true) {
+            bun_core::Global::exit_exactly(BUNX_REGISTRY_UNREACHABLE);
+        }
         bun_core::Global::exit(BUNX_REGISTRY_UNREACHABLE);
     }
     crate::Error::InstallFailed

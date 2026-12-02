@@ -20,7 +20,7 @@ use bun_windows_sys as windows;
 use bun_windows_sys::externs;
 
 use crate as bun_sys;
-use crate::{E, Fd, MaybeExt, NtCreateFileOptions, SystemErrno};
+use crate::{E, Fd, MaybeExt, NtCreateFileOptions, SystemErrno, Tag};
 
 pub use bun_windows_sys::CONTEXT;
 pub use bun_windows_sys::externs::SetFilePointerEx;
@@ -387,6 +387,19 @@ pub use bun_windows_sys::externs::BY_HANDLE_FILE_INFORMATION;
 pub use bun_windows_sys::externs::FILE_FLAG_BACKUP_SEMANTICS;
 pub use bun_windows_sys::externs::OPEN_EXISTING;
 
+/// For [`bun_sys::check_memory`]. Most of the codes are `EUNKNOWN`, as in Node.js.
+pub fn note_if_out_of_memory(err: Win32Error, call: Tag) -> Win32Error {
+    if err.is_out_of_memory() {
+        bun_sys::note_out_of_memory(call);
+    }
+    err
+}
+
+/// `GetLastError()` of a call whose failure is taken for a missing file.
+fn last_error(call: Tag) -> Win32Error {
+    note_if_out_of_memory(Win32Error::get(), call)
+}
+
 /// `Err(GetLastError())` if `rc` is `FALSE`.
 fn check(rc: BOOL) -> Result<(), Win32Error> {
     if rc == FALSE {
@@ -553,7 +566,7 @@ pub fn CreateFileW(
             ptr::null_mut(),
         ))
     };
-    OwnedHandle::try_from(handle).map_err(|_| Win32Error::get())
+    OwnedHandle::try_from(handle).map_err(|_| last_error(Tag::open))
 }
 
 pub fn MoveFileExW(from: &WStr, to: &WStr, flags: DWORD) -> Result<(), Win32Error> {
@@ -654,7 +667,7 @@ pub fn GetFileInformationByHandle(file: HANDLE) -> Result<BY_HANDLE_FILE_INFORMA
 pub fn GetFileAttributesW(file_name: &WStr) -> Result<DWORD, Win32Error> {
     // SAFETY: `file_name` is NUL-terminated.
     match unsafe { externs::GetFileAttributesW(path_ptr(file_name)?) } {
-        INVALID_FILE_ATTRIBUTES => Err(Win32Error::get()),
+        INVALID_FILE_ATTRIBUTES => Err(last_error(Tag::access)),
         attributes => Ok(attributes),
     }
 }
@@ -1083,7 +1096,7 @@ pub enum GetFinalPathNameByHandleError {
 
 enum FinalNameError {
     BufferTooSmall,
-    LastError(DWORD),
+    LastError(Win32Error),
 }
 
 fn final_name_raw(h: HANDLE, flags: DWORD, buf: &mut [u16]) -> Result<usize, FinalNameError> {
@@ -1091,7 +1104,9 @@ fn final_name_raw(h: HANDLE, flags: DWORD, buf: &mut [u16]) -> Result<usize, Fin
     let rc =
         unsafe { externs::GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, flags) };
     match rc as usize {
-        0 => Err(FinalNameError::LastError(GetLastError())),
+        0 => Err(FinalNameError::LastError(last_error(
+            Tag::GetFinalPathNameByHandle,
+        ))),
         len if len >= buf.len() => Err(FinalNameError::BufferTooSmall),
         len => Ok(len),
     }
@@ -1237,12 +1252,12 @@ pub fn GetFinalPathNameByHandleW(
     };
     let volume_kind =
         flags & (win32::VOLUME_NAME_GUID | win32::VOLUME_NAME_NT | win32::VOLUME_NAME_NONE);
-    if err != u32::from(Win32Error::ACCESS_DENIED.0)
+    if err != Win32Error::ACCESS_DENIED
         || volume_kind != win32::VOLUME_NAME_DOS
         || !is_app_container()
         || out.len() <= LONG_PATH_PREFIX.len()
     {
-        return Err(Win32Error::from_u32(err));
+        return Err(err);
     }
     let Ok(rest) = lowbox_dos_name_fallback(hFile, &mut out[LONG_PATH_PREFIX.len()..]) else {
         return Err(Win32Error::ACCESS_DENIED);
@@ -1274,7 +1289,7 @@ pub(crate) fn GetFinalPathNameByHandle(
             // behind the DOS volume-name translation while the NT form still
             // works; rebuild `X:\…` from the NT name (system volume only).
             if fmt.volume_name == win32::VolumeName::Dos
-                && err == u32::from(Win32Error::ACCESS_DENIED.0)
+                && err == Win32Error::ACCESS_DENIED
                 && is_app_container()
             {
                 return lowbox_dos_name_fallback(hFile, out_buffer);

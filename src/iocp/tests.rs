@@ -1097,9 +1097,25 @@ fn poll_is_retried_silently_on_insufficient_resources() {
     let (registration, events) = register_socket(&port, &socket);
     peer.write_all(b"x").unwrap();
     let _failure = fail(Call::NtDeviceIoControlFile, 3, NO_RESOURCES);
+    let _ = bun_sys::check_memory_of_thread();
     registration.set_interest(Readiness::RECEIVE);
     run_until(&port, || !events.borrow().is_empty());
     assert_eq!(events.borrow()[0], Readiness::RECEIVE);
+    drop(registration);
+    assert!(bun_sys::check_memory_of_thread().is_ok());
+}
+
+#[test]
+fn insufficient_resources_are_recorded_if_the_socket_is_given_up() {
+    let port = Port::new().unwrap();
+    let (socket, _peer) = create_socket_pair();
+    let (registration, _events) = register_socket(&port, &socket);
+    let _failure = fail(Call::NtDeviceIoControlFile, usize::MAX, NO_RESOURCES);
+    registration.set_interest(Readiness::RECEIVE);
+    run_iteration(&port, Duration::from_millis(1));
+    let _ = bun_sys::check_memory_of_thread();
+    drop(registration);
+    assert!(bun_sys::check_memory_of_thread().is_err());
 }
 
 #[test]
@@ -1391,6 +1407,21 @@ fn read_to_end_reads_pipes_concurrently() {
     let contents = crate::read_to_end(pipes).unwrap();
     assert!(contents == [vec![1; 300_000], vec![], vec![2; 300_000], vec![]]);
     writer.join().unwrap();
+}
+
+#[test]
+fn read_to_end_does_not_take_an_error_for_the_end() {
+    let ours = PipeMode::Overlapped;
+    let theirs = PipeMode::Synchronous;
+    let [first, second] =
+        [(); 2].map(|()| w::create_pipe_pair(ours, theirs, PipeDirection::Inbound).unwrap());
+    let mut count = 0;
+    let _failure = intercept(Call::NtReadFile, move |_| {
+        count += 1;
+        (count == 2).then_some(NO_RESOURCES)
+    });
+    let result = crate::read_to_end([Some(first.ours), Some(second.ours)]);
+    assert_eq!(result, Err(w::Win32Error::NO_SYSTEM_RESOURCES));
 }
 
 #[test]

@@ -53,6 +53,7 @@ pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
 #[cold]
 #[inline(never)]
 fn out_of_memory() -> ! {
+    bun_core::Global::note_lack_of_memory();
     draft::crash_handler(
         draft::CrashReason::OutOfMemory,
         draft::TraceSeed::BeginAddr(bun_core::return_address()),
@@ -1912,6 +1913,17 @@ mod draft {
         // this hook, a bare `panic!` would print the std
         // default hook + unwind with no trace string and no upload.
         std::panic::set_hook(Box::new(rust_panic_hook));
+        std::alloc::set_alloc_error_hook(alloc_error_hook);
+    }
+
+    fn alloc_error_hook(layout: core::alloc::Layout) {
+        bun_core::Global::note_lack_of_memory();
+        if bun_core::Global::status_without_memory().is_some() {
+            super::out_of_memory();
+        }
+        // Once this one is out of the way, it is the one of std.
+        let _ = std::alloc::take_alloc_error_hook();
+        std::alloc::take_alloc_error_hook()(layout);
     }
 
     /// `std::panic` hook: emit the same trace-string + auto-report as the fatal
@@ -3073,6 +3085,12 @@ mod draft {
     /// for panics) so the parent sees the real fault and core dumps are
     /// attributed correctly.
     fn crash(reason: CrashReason<'_>) -> ! {
+        if let Some(status) = bun_core::Global::status_without_memory() {
+            #[cfg(windows)]
+            bun_sys::windows::kernel32::ExitProcess(status);
+            #[cfg(not(windows))]
+            _exit(status as c_int);
+        }
         #[cfg(not(windows))]
         {
             let sig = reason.terminal_signal();

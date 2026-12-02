@@ -424,8 +424,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                         bstr::BStr::new(err.name()),
                     );
                 }
-                Output::flush();
-                return Ok(());
+                Global::exit(1);
             }
             Ok(Err(err)) => {
                 if !silent {
@@ -435,8 +434,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                         err,
                     );
                 }
-                Output::flush();
-                return Ok(());
+                Global::exit(1);
             }
             Ok(Ok(result)) => result,
         };
@@ -639,6 +637,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 }
                 Ok(Some(info)) => info,
             };
+        bun_install::error::exit_if_out_of_memory();
 
         this_transpiler.resolver.store_fd = false;
 

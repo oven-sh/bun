@@ -31,6 +31,7 @@ static const struct {
 } calls[] = {
     {"access", __NR_faccessat, PATH, 1},
     {"chmod", __NR_fchmod, DESCRIPTOR, 0},
+    {"epoll", __NR_epoll_create1},
     {"getcwd", __NR_getcwd},
     {"memfd", __NR_memfd_create},
     {"mkdir", __NR_mkdirat, PATH, 1},

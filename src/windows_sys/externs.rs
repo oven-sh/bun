@@ -1110,6 +1110,7 @@ impl NTSTATUS {
     /// `STATUS_END_OF_FILE` — `NtReadFile` past EOF.
     pub const END_OF_FILE: NTSTATUS = NTSTATUS(0xC000_0011);
     pub const CANCELLED: NTSTATUS = NTSTATUS(0xC000_0120);
+    pub const COMMITMENT_LIMIT: NTSTATUS = NTSTATUS(0xC000_012D);
     pub const DATATYPE_MISALIGNMENT: NTSTATUS = NTSTATUS(0x8000_0002);
     pub const PIPE_BROKEN: NTSTATUS = NTSTATUS(0xC000_014B);
     pub const PIPE_CLOSING: NTSTATUS = NTSTATUS(0xC000_00B1);
@@ -1391,6 +1392,8 @@ impl Win32Error {
     pub const CONNECTION_ABORTED: Win32Error = Win32Error(1236);
     pub const PRIVILEGE_NOT_HELD: Win32Error = Win32Error(1314);
     pub const DISK_CORRUPT: Win32Error = Win32Error(1393);
+    pub const NO_SYSTEM_RESOURCES: Win32Error = Win32Error(1450);
+    pub const COMMITMENT_LIMIT: Win32Error = Win32Error(1455);
     /// `WAIT_TIMEOUT` / `ERROR_TIMEOUT` (1460) — `SleepConditionVariableSRW`,
     /// `GetQueuedCompletionStatus`, etc.
     pub const TIMEOUT: Win32Error = Win32Error(1460);
@@ -1459,6 +1462,12 @@ impl Win32Error {
     #[inline]
     pub const fn int(self) -> u16 {
         self.0
+    }
+
+    /// In the range are the pools of the kernel, the working set and the paging file.
+    pub fn is_out_of_memory(self) -> bool {
+        matches!(self, Self::NOT_ENOUGH_MEMORY | Self::OUTOFMEMORY)
+            || (Self::NO_SYSTEM_RESOURCES.0..=Self::COMMITMENT_LIMIT.0).contains(&self.0)
     }
 
     #[inline]

@@ -83,8 +83,14 @@ unsafe extern "C" fn us_create_loop(
     post_cb: Option<LoopCb>,
     ext_size: c_uint,
 ) -> *mut Loop {
-    let Ok(port) = Port::new() else {
-        return ptr::null_mut();
+    let port = match Port::new() {
+        Ok(port) => port,
+        Err(err) => {
+            if err.is_out_of_memory() {
+                bun_core::Global::note_lack_of_memory();
+            }
+            return ptr::null_mut();
+        }
     };
     let loop_ = allocate::<Loop>(ext_size);
     // SAFETY: `loop_` is a new block of that size. `us_internal_loop_data_init` expects zeroed memory,
@@ -397,7 +403,10 @@ unsafe extern "C" fn us_poll_start_rc(p: NonNull<Poll>, loop_: &Loop, events: c_
             poll.set_type(poll.kind(), events);
             0
         }
-        Err(err) => {
+        Err(mut err) => {
+            if err.is_out_of_memory() {
+                err = bun_windows_sys::Win32Error::WSAENOBUFS;
+            }
             // Some callers read `errno`, others `WSAGetLastError()`.
             _set_errno(err.0.into());
             bun_windows_sys::kernel32::SetLastError(err.0.into());

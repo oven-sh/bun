@@ -7,7 +7,8 @@ use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 use std::rc::Rc;
 
 use bun_core::time::{NS_PER_MS, NS_PER_S};
-use bun_sys::windows::StatusBlock;
+use bun_sys::Tag;
+use bun_sys::windows::{StatusBlock, note_if_out_of_memory};
 use bun_windows_sys::{HANDLE, NT_ERROR, NTSTATUS, ULONG, Win32Error};
 
 use crate::port::{Event, Port, key, now_ns};
@@ -427,6 +428,13 @@ impl Sockets {
         };
         if let ReadinessHandler::Callback(_) = handler {
             self.callback_count.update(|count| count - 1);
+        }
+        if state.poll_status.get() != PollStatus::Idle
+            && let Some((status, _)) = state.requests[state.current_request.get()].result()
+            && NT_ERROR(status)
+        {
+            // All that the user of the socket has seen is a peer that is silent or gone.
+            note_if_out_of_memory(Win32Error::from_ntstatus(status), Tag::poll);
         }
         state.interest.take();
         for request in state.requests.iter().filter(|req| req.is_in_flight.get()) {

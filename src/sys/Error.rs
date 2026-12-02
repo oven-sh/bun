@@ -53,11 +53,11 @@ impl Default for Error {
 /// Anything that names an OS errno value. Used by
 /// `Error::from_code`/`Error::new`.
 pub trait IntoErrnoInt {
-    fn into_errno_int(self) -> Int;
+    fn into_errno_int(self, call: Tag) -> Int;
 }
 impl IntoErrnoInt for E {
     #[inline]
-    fn into_errno_int(self) -> Int {
+    fn into_errno_int(self, _: Tag) -> Int {
         self as Int
     }
 }
@@ -72,6 +72,7 @@ thread_local! {
 /// For a failure that does not become an [`Error`].
 #[cold]
 pub fn note_out_of_memory(call: Tag) {
+    bun_core::Global::note_lack_of_memory();
     CALL_WITHOUT_MEMORY_HERE.set(Some(call));
     let _ = FIRST_CALL_WITHOUT_MEMORY.compare_exchange(
         NO_CALL,
@@ -121,7 +122,7 @@ impl Error {
     /// constructor covers `E` and (Windows) `NTSTATUS`.
     #[inline]
     pub fn new<C: IntoErrnoInt>(errno: C, syscall_tag: Tag) -> Error {
-        Error::of_call(errno.into_errno_int(), syscall_tag)
+        Error::of_call(errno.into_errno_int(syscall_tag), syscall_tag)
     }
 
     /// The error for a Win32 call that returned its failure value; `code` is
@@ -129,8 +130,8 @@ impl Error {
     #[cfg(windows)]
     #[inline]
     pub fn from_win32(code: crate::windows::Win32Error, syscall_tag: Tag) -> Error {
-        use crate::windows::Win32ErrorExt as _;
-        Error::from_code(code.to_e(), syscall_tag)
+        use crate::windows::{Win32ErrorExt as _, note_if_out_of_memory};
+        Error::from_code(note_if_out_of_memory(code, syscall_tag).to_e(), syscall_tag)
     }
 
     pub fn from_code(errno: E, syscall_tag: Tag) -> Error {

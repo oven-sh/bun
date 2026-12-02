@@ -977,10 +977,10 @@ describe.each([
   });
 
   test.concurrent("takes a path for what Bun.file() takes it for", async () => {
-    using dir = tempDir("archive-path", { "near/x": "", "far/cwd/x": "kept" });
+    using dir = tempDir("archive-path", { "near/x": "", "far/cwd/x": "" });
     symlinkSync(join(String(dir), "far", "cwd"), join(String(dir), "near", "cwd"), "junction");
     const script = `
-      const { parse, resolve, sep } = require("path");
+      const { parse, resolve } = require("path");
       const rooted = process.cwd().slice(parse(process.cwd()).root.length - 1);
       for (const path of ["dot.", "space ", "../up", "//" + rooted + "/slashes", resolve("nul"), "./a:x.y"]) {
         await Bun.write(path, "entry");
@@ -988,16 +988,67 @@ describe.each([
         const length = await Bun.write(path, archive);
         const files = await new Bun.Archive(Bun.file(path)).files();
         console.log(length === (await Bun.file(path).bytes()).length, await files.get("in").text());
-      }
-      for (const path of ["x/", "x/ ", "x/...", resolve("x") + sep]) {
-        const archive = new Bun.Archive({ in: Bun.file("x") }, ${JSON.stringify(options)});
-        console.log(await Bun.write(path, archive).then(String, () => "rejected"), await Bun.file("x").text());
       }`;
     expect(await run([bunExe(), "-e", script], join(String(dir), "near", "cwd"))).toEqual({
-      stdout: Buffer.alloc(66, "true entry\n").toString() + Buffer.alloc(56, "rejected kept\n").toString(),
+      stdout: Buffer.alloc(66, "true entry\n").toString(),
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  const places = isWindows ? ["directory", "junction"] : ["directory"];
+  test.concurrent.each(places)("is written like its bytes to a path that ends with a separator, in a %s", async cwd => {
+    using dir = tempDir("archive-path", { directory: {} });
+    symlinkSync(join(String(dir), "directory"), join(String(dir), "junction"), "junction");
+    const archive = "archive of kept";
+    const refused = [isWindows ? "rejected" : expect.stringMatching(/^E/), { x: "kept" }];
+    const everywhere = { x: [true, { x: archive }], new: [true, { new: archive, x: "kept" }] };
+    const onPosix = {
+      "x/": refused,
+      "new/": refused,
+      "x/ ": refused,
+      "x/...": refused,
+      "x\\": [true, { "x": "kept", "x\\": archive }],
+      "new\\": [true, { "new\\": archive, "x": "kept" }],
+    };
+    // Behind a junction, Windows overlooks the separator.
+    const onWindows = cwd === "junction" ? {} : { "x/ ": refused, "x/...": refused, "x\\": refused, "new\\": refused };
+    const script = `
+      const fs = require("fs"), { join, parse, sep } = require("path");
+      const rooted = process.cwd().slice(parse(process.cwd()).root.length - 1);
+      let count = 0;
+      const outcome = async (start, end, isPacked) => {
+        const out = String(count++);
+        fs.mkdirSync(out);
+        fs.writeFileSync(join(out, "x"), "kept");
+        const archive = new Bun.Archive({ in: Bun.file(join(out, "x")) }, ${JSON.stringify(options)});
+        const bytes = await archive.bytes();
+        const label = "archive of " + (await (await archive.files()).get("in").text());
+        const result = await Bun.write(start + out + sep + end, isPacked ? archive : bytes).then(
+          length => length === bytes.length,
+          error => (${isWindows} ? "rejected" : error.code),
+        );
+        const files = fs.readdirSync(out).map(name => [name, fs.readFileSync(join(out, name))]);
+        return [result, Object.fromEntries(files.map(([name, it]) => [name, it.equals(bytes) ? label : String(it)]))];
+      };
+      const all = [];
+      for (const start of new Set(["", rooted + sep, process.cwd() + sep])) {
+        const [packed, plain] = [{}, {}];
+        for (const end of ${JSON.stringify(Object.keys({ ...everywhere, ...onPosix }))}) {
+          [packed[end], plain[end]] = [await outcome(start, end, true), await outcome(start, end, false)];
+        }
+        all.push({ packed, plain });
+      }
+      console.log(JSON.stringify(all));`;
+    const { stdout, stderr, exitCode } = await run([bunExe(), "-e", script], join(String(dir), cwd));
+    expect(stderr).toBe("");
+    const all = JSON.parse(stdout);
+    expect(all).toHaveLength(isWindows ? 3 : 2);
+    for (const { packed, plain } of all) {
+      expect(packed).toEqual(plain);
+      expect(packed).toEqual({ ...(isWindows ? { ...plain, ...onWindows } : onPosix), ...everywhere });
+    }
+    expect(exitCode).toBe(0);
   });
 
   test.concurrent.skipIf(!isWindows)("leaves a file alone that has the name of a share or a stream", async () => {

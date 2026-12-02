@@ -899,7 +899,7 @@ _ZN3bun6N_AVX2L11FarDistanceEjjj                                                
 _ZN3bun6N_AVX2L11GoFarInListERNS0_7WalkersEmmm                                  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L11LongCommandEjj                                                 [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L13FindLandmarksERKNS_12brotli_quick8SettingsERKNS1_6MemoryERKNS1_5InputEmmRNS1_5StateE  [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L13FindPromisingEPKhRKNS_12brotli_quick4PathEmmNS0_6RecentEbRNS3_12ParseScratchE  [AVX, AVX2, BMI1, BMI2, LZCNT]
+_ZN3bun6N_AVX2L13FindPromisingEPKhRNS_12brotli_quick4PathEmmNS0_6RecentEbRNS3_12ParseScratchE  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L13WriteCommandsERKNS_12brotli_quick6MemoryEmPKmRKNS1_12WriteScratchERNS0_6WriterE  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L14CountByContextILb0EEEvPKhPjmRNS_12brotli_quick12WriteScratchE  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L14CountByContextILb1EEEvPKhPjmRNS_12brotli_quick12WriteScratchE  [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -925,7 +925,7 @@ _ZN3bun6N_AVX2L5IndexILm2EEEvRKNS_12brotli_quick8SettingsERKNS2_6MemoryERKNS2_5I
 _ZN3bun6N_AVX2L5IndexILm3EEEvRKNS_12brotli_quick8SettingsERKNS2_6MemoryERKNS2_5InputEmmRNS2_5StateERNS2_12ParseScratchE  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L6ChooseEmmmlmiRNS_12brotli_quick12ParseScratchE                  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L6EncodeERKNS_12brotli_quick8SettingsERKNS1_6MemoryERKNS1_4PathEmmRKNS1_12ParseScratchERNS1_5StateE  [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZN3bun6N_AVX2L6RepeatERKNS_12brotli_quick8SettingsERKNS1_5InputEmmRKNS1_4PathEmmRS8_RNS1_12ParseScratchERNS1_5StateE  [AVX, AVX2, BMI1, BMI2, LZCNT]
+_ZN3bun6N_AVX2L6RepeatERKNS_12brotli_quick8SettingsERKNS1_5InputEmmRNS1_4PathEmmS9_RNS1_12ParseScratchERNS1_5StateE  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L6SettleERKNS_12brotli_quick8SettingsERKNS1_6MemoryERNS1_5StateEb  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L7ClusterERNS_12brotli_quick12WriteScratchEmiRA64_h               [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L7FillGapERKNS_12brotli_quick5InputERmmmRNS0_6RecentERNS1_4PathEmRNS1_5StateE  [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -939,7 +939,7 @@ _ZN3bun6N_AVX2L8WalkListEPKhmmRNS_12brotli_quick5StateERNS3_12ParseScratchERA6_m
 _ZN3bun6N_AVX2L9IndexSomeILb0EEEvRKNS_12brotli_quick8SettingsERKNS2_6MemoryERKNS2_5InputEmmRNS2_5StateERNS2_12ParseScratchE  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L9IndexSomeILb1EEEvRKNS_12brotli_quick8SettingsERKNS2_6MemoryERKNS2_5InputEmmRNS2_5StateERNS2_12ParseScratchE  [AVX, AVX2, BMI1, BMI2, LZCNT]
 _ZN3bun6N_AVX2L9WriteCodeEPjmmjPKhPmRNS0_6WriterE                               [AVX, AVX2, BMI1, BMI2, LZCNT]
-_ZZN3bun6N_AVX2L6RepeatERKNS_12brotli_quick8SettingsERKNS1_5InputEmmRKNS1_4PathEmmRS8_RNS1_12ParseScratchERNS1_5StateEENK3$_2clEmj  [AVX, AVX2, BMI1, BMI2, LZCNT]
+_ZZN3bun6N_AVX2L6RepeatERKNS_12brotli_quick8SettingsERKNS1_5InputEmmRNS1_4PathEmmS9_RNS1_12ParseScratchERNS1_5StateEENK3$_2clEmj  [AVX, AVX2, BMI1, BMI2, LZCNT]
 
 
 # ----------------------------------------------------------------------------

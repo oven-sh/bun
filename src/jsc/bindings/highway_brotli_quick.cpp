@@ -2193,6 +2193,7 @@ static HWY_NOINLINE void MakeCode(const uint32_t* counts, size_t size, size_t li
             }
         }
     }
+    HWY_DASSERT(!left);
     const DU16 du;
     alignas(32) uint16_t by_length[16];
     hn::Vec<DU16> seen[16 / kLanes16];

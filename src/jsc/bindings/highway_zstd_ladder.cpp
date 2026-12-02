@@ -842,7 +842,6 @@ struct Walk {
         w.tags[at] = tag;
         literal_price = by_literal, match_price = by_match & -(1 << kTagBits);
         price = Min(match_price, literal_price);
-        HWY_DASSERT(static_cast<uint32_t>(price[0]) < kNever / 8 * 7);
     }
 
     HWY_INLINE void Step(Work& w, uint8_t literal)

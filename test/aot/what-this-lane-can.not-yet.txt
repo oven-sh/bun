@@ -1,5 +1,4 @@
 a-hardened-build-runs-no-compiled-code-out-of-another-file.test.ts
-a-line-of-the-stage-log-goes-out-in-one-write.test.ts
 a-line-that-can-tell-nothing-fails-its-program.test.ts
 a-program-is-handed-over-where-no-thread-is-to-be-had.test.ts
 a-program-that-a-signal-ends-is-judged-at-once.test.ts

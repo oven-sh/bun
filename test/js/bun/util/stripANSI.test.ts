@@ -8,12 +8,13 @@ describe("Bun.stripANSI", () => {
   test("returns same string object when no ANSI sequences present", () => {
     var input = "hello world";
     const stripANSI = Bun.stripANSI;
-    const numStrings = heapStats().objectTypeCounts.string;
-    const result = stripANSI(input);
-    // Make sure the string wasn't modified
-    expect(result).toBe(input);
+    const liveStrings = () => (Bun.gc(true), heapStats().objectTypeCounts.string);
+    const before = liveStrings();
+    const results = Array.from({ length: 20_000 }, () => stripANSI(input));
     // Verify it's the same object, not a copy
-    expect(heapStats().objectTypeCounts.string).toBe(numStrings);
+    expect(liveStrings() - before).toBeLessThan(results.length / 2);
+    // Make sure the string wasn't modified
+    expect(new Set(results)).toEqual(new Set([input]));
   });
 
   test("returns new string when ANSI sequences are removed", () => {

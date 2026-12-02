@@ -63,17 +63,17 @@ int main(int argc, char *argv[]) {
     exit(EXIT_FAILURE);
   }
 
-  // Print port to stdout so test can read it
-  printf("%d\n", ntohs(address.sin_port));
-  fflush(stdout);
-  // Close stdout so we can simply read it.
-  close(1);
-
   // Listen
   if (listen(server_fd, 1) < 0) {
     perror("listen");
     exit(EXIT_FAILURE);
   }
+
+  // Print port to stdout so test can read it
+  printf("%d\n", ntohs(address.sin_port));
+  fflush(stdout);
+  // Close stdout so we can simply read it.
+  close(1);
 
   // Accept connection
   if ((client_fd = accept(server_fd, (struct sockaddr *)&address,

@@ -1,5 +1,5 @@
 // `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` asks the mount manager for the name of the volume, and fails if it
-// has none: virtual filesystems behind a junction, RAM disks, recovery partitions.
+// has none: a RAM disk, or a partition that only a junction leads to.
 // https://github.com/oven-sh/bun/issues/26192
 
 import { $ } from "bun";
@@ -222,6 +222,11 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
       expect(await realpathNative(host + "\\" + path)).toEqual(forEveryVariant(code));
     });
 
+    test("a drive in the device namespace", async () => {
+      const path = join(host, "a", "Dir");
+      expect(await realpathNative("\\\\.\\" + path)).toEqual(forEveryVariant(path));
+    });
+
     test("a path longer than MAX_PATH", async () => {
       const long = join(host, "a", ...Array(4).fill(Buffer.alloc(100, "x").toString()));
       fs.mkdirSync(long, { recursive: true });
@@ -364,6 +369,21 @@ describe.skipIf(!isElevatedWindows)("a volume without a drive letter or mount fo
     test("copies a junction to a drive as a link", async () => {
       await cp("junction-to-plain", "copy-of-junction");
       expect(fs.readlinkSync(join(host, "copy-of-junction"))).toBe(join(host, "plain", "dir"));
+    });
+  });
+
+  describe("fs.watch", () => {
+    test.each(["junction-to-root", "symlink-to-a", "symlink-to-volume"])("follows %s", async link => {
+      const name = "watched-through-" + link;
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const watcher = fs.watch(join(host, link), (_, filename) => filename === name && resolve());
+      watcher.on("error", reject);
+      fs.writeFileSync(join(host, link, name), "");
+      await promise.finally(() => watcher.close());
+    });
+
+    test("throws for a link to nothing", () => {
+      expect(() => fs.watch(join(host, "a", "dangling"))).toThrow(expect.objectContaining({ code: "ENOENT" }));
     });
   });
 

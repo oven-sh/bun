@@ -517,7 +517,7 @@ pub fn do_patch_commit(
         &new_folder,
     );
 
-    let Some(patchfile_contents) = diff_against_cache(manager, &old_folder, &new_folder) else {
+    let Some(patchfile_contents) = diff_against_cache(&old_folder, &new_folder) else {
         Global::crash();
     };
 
@@ -707,11 +707,7 @@ fn patch_applies(
 
 /// Returns `None` after printing an error. Calling `Global::crash()` in here would skip
 /// `HiddenFromDiff`'s drop.
-fn diff_against_cache(
-    manager: &PackageManager,
-    old_folder: &[u8],
-    new_folder: &[u8],
-) -> Option<Vec<u8>> {
+fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
     let mut cwdbuf = bun_paths::path_buffer_pool::get();
     let cwd = match sys::getcwd_z(&mut cwdbuf) {
         Ok(fd) => fd,
@@ -755,7 +751,7 @@ fn diff_against_cache(
             return None;
         }
     };
-    let spawned = bun_patch::spawn_git_diff(&paths[0], &paths[1], cwd, &git, manager.event_loop);
+    let spawned = bun_patch::spawn_git_diff(&paths[0], &paths[1], cwd, &git);
     let mut spawn_result = match spawned {
         Err(e) => {
             bun_core::pretty_error!("<r><red>error<r>: failed to make diff {}<r>\n", e.name(),);
@@ -1182,7 +1178,11 @@ fn resolve_links(path: &[u8]) -> sys::Result<Vec<u8>> {
             Ok(real) => {
                 return Ok(Path::join(&[real, &path[existing.len()..]]).to_vec());
             }
-            Err(e) if e.get_errno() == sys::E::ENOENT => {
+            // On Windows, `realpath` also says so for what exists and has no name.
+            Err(e)
+                if e.get_errno() == sys::E::ENOENT
+                    && (cfg!(not(windows)) || sys::stat(&existing_z).is_err()) =>
+            {
                 let parent = dirname_or_root(existing);
                 if parent.len() == existing.len() {
                     return Err(e);

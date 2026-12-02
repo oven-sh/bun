@@ -1,171 +1,40 @@
-import type { S3Options } from "bun";
-import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, getSecret, tempDir } from "harness";
+import { afterAll, expect, it } from "bun:test";
+import { bunEnv, bunExe, isCI, withoutAsanQuarantine } from "harness";
 import path from "path";
-const s3Options: S3Options = {
-  accessKeyId: getSecret("S3_R2_ACCESS_KEY"),
-  secretAccessKey: getSecret("S3_R2_SECRET_KEY"),
-  endpoint: getSecret("S3_R2_ENDPOINT"),
-};
+import { spawnServer } from "s3-server";
 
-const S3Bucket = getSecret("S3_R2_BUCKET");
+const cert = path.join(import.meta.dir, "../http/fixtures/cert.pem");
+const key = path.join(import.meta.dir, "../http/fixtures/cert.key");
+const server = await spawnServer({ bunExe: bunExe(), env: bunEnv, buckets: ["buntest"], tls: { cert, key } });
+afterAll(() => server.stop());
+const s3Options = server.clientOptions("buntest");
 
-describe.skipIf(!s3Options.accessKeyId)("s3", () => {
-  describe("leak tests", () => {
-    it(
-      "s3().stream() should not leak",
-      async () => {
-        await using dir = tempDir("s3-stream-leak-fixture", {
-          "s3-stream-leak-fixture.js": await Bun.file(path.join(import.meta.dir, "s3-stream-leak-fixture.js")).text(),
-          "out.bin": "here",
-        });
-
-        const dest = path.join(dir, "out.bin");
-
-        const { exitCode, stderr } = Bun.spawnSync(
-          [bunExe(), "--smol", path.join(dir, "s3-stream-leak-fixture.js"), dest],
-          {
-            env: {
-              ...bunEnv,
-              BUN_JSC_gcMaxHeapSize: "503316",
-              AWS_ACCESS_KEY_ID: s3Options.accessKeyId,
-              AWS_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
-              AWS_ENDPOINT: s3Options.endpoint,
-              AWS_BUCKET: S3Bucket,
-            },
-            stderr: "inherit",
-            stdout: "inherit",
-            stdin: "ignore",
-          },
-        );
-        expect(exitCode).toBe(0);
+it.each(["s3().stream()", "s3().text()", "s3().writer().write()", "s3().write()", "Bun.write"])(
+  "%s should not leak",
+  async transfer => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--smol", path.join(import.meta.dir, "s3-leak-fixture.js"), transfer],
+      env: {
+        ...withoutAsanQuarantine(bunEnv),
+        BUN_JSC_gcMaxHeapSize: "503316",
+        NODE_EXTRA_CA_CERTS: cert,
+        S3_ACCESS_KEY_ID: s3Options.accessKeyId,
+        S3_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
+        S3_ENDPOINT: s3Options.endpoint,
+        S3_BUCKET: s3Options.bucket,
+        S3_REGION: s3Options.region,
+        S3_SESSION_TOKEN: undefined,
+        AWS_SESSION_TOKEN: undefined,
       },
-      30 * 1000,
-    );
-    it(
-      "s3().text() should not leak",
-      async () => {
-        await using dir = tempDir("s3-text-leak-fixture", {
-          "s3-text-leak-fixture.js": await Bun.file(path.join(import.meta.dir, "s3-text-leak-fixture.js")).text(),
-          "out.bin": "here",
-        });
-
-        const dest = path.join(dir, "out.bin");
-
-        const { exitCode, stderr } = Bun.spawnSync(
-          [bunExe(), "--smol", path.join(dir, "s3-text-leak-fixture.js"), dest],
-          {
-            env: {
-              ...bunEnv,
-              BUN_JSC_gcMaxHeapSize: "503316",
-              AWS_ACCESS_KEY_ID: s3Options.accessKeyId,
-              AWS_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
-              AWS_ENDPOINT: s3Options.endpoint,
-              AWS_BUCKET: S3Bucket,
-            },
-            stderr: "pipe",
-            stdout: "inherit",
-            stdin: "ignore",
-          },
-        );
-        expect(exitCode).toBe(0);
-        expect(stderr.toString()).toBe("");
-      },
-      30 * 1000,
-    );
-    it(
-      "s3().writer().write() should not leak",
-      async () => {
-        await using dir = tempDir("s3-writer-leak-fixture", {
-          "s3-writer-leak-fixture.js": await Bun.file(path.join(import.meta.dir, "s3-writer-leak-fixture.js")).text(),
-          "out.bin": "here",
-        });
-
-        const dest = path.join(dir, "out.bin");
-
-        const { exitCode, stderr } = Bun.spawnSync(
-          [bunExe(), "--smol", path.join(dir, "s3-writer-leak-fixture.js"), dest],
-          {
-            env: {
-              ...bunEnv,
-              BUN_JSC_gcMaxHeapSize: "503316",
-              AWS_ACCESS_KEY_ID: s3Options.accessKeyId,
-              AWS_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
-              AWS_ENDPOINT: s3Options.endpoint,
-              AWS_BUCKET: S3Bucket,
-            },
-            stderr: "pipe",
-            stdout: "inherit",
-            stdin: "ignore",
-          },
-        );
-        expect(exitCode).toBe(0);
-        expect(stderr.toString()).toBe("");
-      },
-      30 * 1000,
-    );
-    it(
-      "s3().write() should not leak",
-      async () => {
-        await using dir = tempDir("s3-write-leak-fixture", {
-          "s3-write-leak-fixture.js": await Bun.file(path.join(import.meta.dir, "s3-write-leak-fixture.js")).text(),
-          "out.bin": "here",
-        });
-
-        const dest = path.join(dir, "out.bin");
-
-        const { exitCode, stderr } = Bun.spawnSync(
-          [bunExe(), "--smol", path.join(dir, "s3-write-leak-fixture.js"), dest],
-          {
-            env: {
-              ...bunEnv,
-              BUN_JSC_gcMaxHeapSize: "503316",
-              AWS_ACCESS_KEY_ID: s3Options.accessKeyId,
-              AWS_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
-              AWS_ENDPOINT: s3Options.endpoint,
-              AWS_BUCKET: S3Bucket,
-            },
-            stderr: "pipe",
-            stdout: "inherit",
-            stdin: "ignore",
-          },
-        );
-        expect(exitCode).toBe(0);
-        expect(stderr.toString()).toBe("");
-      },
-      30 * 1000,
-    );
-
-    it(
-      "Bun.write should not leak",
-      async () => {
-        await using dir = tempDir("bun-write-leak-fixture", {
-          "bun-write-leak-fixture.js": await Bun.file(path.join(import.meta.dir, "bun-write-leak-fixture.js")).text(),
-          "out.bin": "here",
-        });
-
-        const dest = path.join(dir, "out.bin");
-
-        const { exitCode, stderr } = Bun.spawnSync(
-          [bunExe(), "--smol", path.join(dir, "bun-write-leak-fixture.js"), dest],
-          {
-            env: {
-              ...bunEnv,
-              BUN_JSC_gcMaxHeapSize: "503316",
-              AWS_ACCESS_KEY_ID: s3Options.accessKeyId,
-              AWS_SECRET_ACCESS_KEY: s3Options.secretAccessKey,
-              AWS_ENDPOINT: s3Options.endpoint,
-              AWS_BUCKET: S3Bucket,
-            },
-            stderr: "pipe",
-            stdout: "inherit",
-            stdin: "ignore",
-          },
-        );
-        expect(exitCode).toBe(0);
-        expect(stderr.toString()).toBe("");
-      },
-      30 * 1000,
-    );
-  });
-});
+      stderr: "pipe",
+      stdout: "pipe",
+      stdin: "ignore",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    // Up to 15 without a leak, 100 if each payload stays.
+    expect(parseInt(stdout)).toBeLessThan(50);
+    expect(exitCode).toBe(0);
+  },
+  isCI ? undefined : 30_000,
+);

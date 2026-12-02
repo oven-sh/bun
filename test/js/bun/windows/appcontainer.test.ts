@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunExe, isWindows, tempDirWithFiles } from "harness";
 import { dirname, join } from "path";
 
 // Launches bun inside a real Windows AppContainer (lowbox token) and asserts
 // the sandbox-only behaviors: spawn with piped stdio, the LOCAL\ pipe
-// namespace, realpath, and the rewritten TEMP. No admin rights needed.
+// namespace, realpath denial, and the rewritten TEMP. No admin rights needed.
 //
 // The launch is done with bun:ffi (CreateAppContainerProfile +
 // PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES); results are written by the
@@ -246,15 +246,15 @@ const r = {};
 async function main() {
   r.tempRewritten = /\\\\AC\\\\Temp/i.test(process.env.TEMP || "");
 
-  // stdin must be inherit here: the NUL device ACL denies AppContainers
-  // ("ignore" opens NUL), and a piped fd 0 currently also fails uv_spawn
-  // inside a container.
+  // The NUL device ACL denies AppContainers ("ignore" opens NUL).
   const s = Bun.spawnSync({ cmd: [process.execPath, "-e", "console.log('SPAWN_OK')"], stdio: ["inherit", "pipe", "pipe"] });
   r.spawnPiped = s.exitCode === 0 && s.stdout.toString().includes("SPAWN_OK");
 
+  // realpathSync lstats the drive root (denied). realpathSync.native falls back
+  // to the NT path when the mount manager query is denied.
   r.realpath = (() => {
-    const result = fn => { try { return fn(); } catch (e) { return e.code || e.name; } };
-    return { sync: result(() => fs.realpathSync(".")), native: result(() => fs.realpathSync.native(".")) };
+    const errno = fn => { try { fn(); return "OK"; } catch (e) { return e.code || e.name; } };
+    return { sync: errno(() => fs.realpathSync(".")), native: errno(() => fs.realpathSync.native(".")) };
   })();
 
   r.pipeNonLocal = await new Promise(resolve => {
@@ -315,7 +315,7 @@ async function main() {
   })();
 
   // In an AppContainer, any call on a closed handle kills the process (exit 0xC0000008). When a socket
-  // is closed in its own data() handler, its libuv poll has to be closed before the socket.
+  // is closed in its own data() handler, its poll has to be closed before the socket.
   r.closeInHandler = await (async () => {
     let server;
     try {
@@ -364,13 +364,9 @@ main().then(
       // AppContainer children to the package's AC\Temp.
       expect(r.tempRewritten).toBe(true);
       expect(r.spawnPiped).toBe(true);
-      // The root of the drive and the mount manager are denied. The letter of the system drive is known without them.
-      const real = realpathSync.native(workDir);
-      const isOnSystemDrive = real[0].toUpperCase() === process.env.SystemRoot![0].toUpperCase();
-      expect(r.realpath).toEqual({ sync: "EPERM", native: isOnSystemDrive ? real : "EPERM" });
-      // Namespace denial vs name collision both surface as ERROR_ACCESS_DENIED;
-      // stock uv_pipe_bind2 maps that to EADDRINUSE. Tighten to EACCES once
-      // the disambiguation probe lands on the libuv side.
+      expect(r.realpath).toEqual({ sync: "EPERM", native: "OK" });
+      // Namespace denial vs name collision both surface as ERROR_ACCESS_DENIED,
+      // which maps to EADDRINUSE as in Node.js.
       expect(["EACCES", "EADDRINUSE"]).toContain(r.pipeNonLocal);
       expect(r.pipeLocal).toBe("LISTENED");
       expect(r.forkIpc).toBe("OK");

@@ -34,7 +34,7 @@ bool JSStringUTF8View::convert()
     size_t length = result.count;
     // simdutf refuses unpaired surrogates; each becomes U+FFFD.
     if (result.error != simdutf::error_code::SUCCESS) [[unlikely]]
-        length = WTF::Unicode::convertReplacingInvalidSequences(span, buffer).buffer.size();
+        length = WTF::Unicode::convertReplacingUnpairedSurrogates(span, buffer).buffer.size();
     m_converted = buffer.first(length);
     return true;
 }

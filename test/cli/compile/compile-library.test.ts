@@ -3837,6 +3837,7 @@ export function late(): number {
       [["--preload", "./index.ts", "--cwd", "packages/one", "build", "--library"]],
       [["--preload=./index.ts", "--cwd=packages/one", "build", "--library"]],
       [["--feature", "--filter", "--cwd", "packages/one", "build", "--library"]],
+      [["--conditions", "bun", "--cwd", "packages/one", "build", "--library"]],
     ])("%j builds the package", async args => {
       using dir = tempDir("library-cwd", workspace);
       const built = await bun(String(dir), ...args);
@@ -3856,6 +3857,10 @@ export function late(): number {
       [["-Fone", "build", "--library"], "scripted --library\n"],
       [["--workspaces", "build", "--library"], "scripted --library\n"],
       [["--filter=one", "--if-present", "build", "--library"], "scripted --library\n"],
+      [["--filter", "one", "compile", "--library"], "scripted --library\n"],
+      [["--filter=one", "compile", "--library"], "scripted --library\n"],
+      [["-F", "one", "compile", "--library"], "scripted --library\n"],
+      [["--workspaces", "compile", "--library"], "scripted --library\n"],
     ])("%j runs the script", async (args, printed) => {
       using dir = tempDir("library-script", workspace);
       const ran = await bun(String(dir), ...args);
@@ -3886,6 +3891,83 @@ export function late(): number {
         exitCode: 0,
       });
       expect(filesIn(String(dir))).toEqual(Object.keys(files));
+    });
+
+    describe.each(["bun", "build"])("where the value of a flag is %s", value => {
+      const files = {
+        "package.json": JSON.stringify({ name: "root", workspaces: [value], scripts: { build: "echo of the root" } }),
+        "entry.ts": `console.log("of the root");\n`,
+        [`${value}/package.json`]: JSON.stringify({ name: value, scripts: { build: "echo of the package" } }),
+        [`${value}/entry.ts`]: `console.log("of the package");\n`,
+      };
+
+      test.each([
+        [["--conditions", value, "build", "entry.ts"], "root"],
+        [["--conditions", value, "bun", "entry.ts"], "root"],
+        [["--feature", value, "build", "entry.ts"], "root"],
+        [["--conditions", value, "--target", "node", "build", "entry.ts"], "root"],
+        [["--conditions", value, "-d", "a:1", "build", "entry.ts"], "root"],
+        [["--conditions", value, "-e", "react", "build", "entry.ts"], "root"],
+        [["--cwd", value, "build", "entry.ts"], "package"],
+        [["--cwd", value, "bun", "entry.ts"], "package"],
+      ])("%j bundles the file", async (args, of) => {
+        using dir = tempDir("library-value-bundles", files);
+        expect(await bun(String(dir), ...args)).toEqual({
+          stdout: `// entry.ts\nconsole.log("of the ${of}");\n`,
+          stderr: "",
+          exitCode: 0,
+        });
+      });
+
+      test.each([
+        [["--title", value, "run", "build"], "of the root\n"],
+        [["--title", value, "build"], "of the root\n"],
+        [["--conditions", value, "run", "build"], "of the root\n"],
+        [["--conditions", value, "entry.ts"], "of the root\n"],
+        [["--conditions", value, "-e", "console.log('of the line')"], "of the line\n"],
+        [["--cwd", value, "run", "build"], "of the package\n"],
+        [["--filter", value, "run", "build"], `${value} build: of the package\n`],
+        [["--filter", value, "build"], `${value} build: of the package\n`],
+        [["-F", value, "build"], `${value} build: of the package\n`],
+      ])("%j runs it", async (args, printed) => {
+        using dir = tempDir("library-value-runs", files);
+        const ran = await bun(String(dir), ...args);
+        expect(ran.stdout).toStartWith(printed);
+        expect(ran.exitCode).toBe(0);
+      });
+
+      test.each(["--conditions", "--title"])("bun build bundles the file with %s in BUN_OPTIONS", async flag => {
+        using dir = tempDir("library-value-options", files);
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "build", "entry.ts"],
+          env: { ...bunEnv, BUN_OPTIONS: `${flag} ${value}` },
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout, stderr, exitCode }).toEqual({
+          stdout: `// entry.ts\nconsole.log("of the root");\n`,
+          stderr: "",
+          exitCode: 0,
+        });
+      });
+    });
+
+    test.each([
+      ["build", buildsOnePackage("--filter")],
+      ["compile", "error: bun compile builds an executable. To build a package, run bun build --library\n"],
+    ])("--filter one %s --library is refused with --parallel in BUN_OPTIONS", async (command, said) => {
+      using dir = tempDir("library-parallel-options", workspace);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--filter", "one", command, "--library"],
+        env: { ...bunEnv, NO_COLOR: "1", BUN_OPTIONS: "--parallel" },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: said, exitCode: 1 });
     });
 
     test.each([
@@ -3925,6 +4007,8 @@ export function late(): number {
     [["compile", "--library", "src/index.ts", "--no-aot"], {}],
     [["compile", "--library", "src/index.ts"], { compile: "echo the script" }],
     [["--library", "compile", "src/index.ts"], { compile: "echo the script" }],
+    [["--library", "--workspaces", "compile"], { compile: "echo the script" }],
+    [["--parallel", "--workspaces", "compile", "--library"], { compile: "echo the script" }],
   ])("%j with the scripts %j says to run bun build", async (args, scripts) => {
     const files = { ...sources, "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", scripts }) };
     using dir = tempDir("library-compile", files);

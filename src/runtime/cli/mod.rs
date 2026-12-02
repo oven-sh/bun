@@ -761,10 +761,10 @@ pub(crate) mod command {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
-            if starts_with_flag && super::script_or_command::only_reads_like_build(first_arg_name) {
-                return Tag::AutoCommand;
-            }
-            return Tag::BuildCommand;
+            return match starts_with_flag {
+                true => super::script_or_command::command_that_reads_like_build(),
+                false => Tag::BuildCommand,
+            };
         }
         if x == RootCommandMatcher::case(b"discord") {
             return Tag::DiscordCommand;

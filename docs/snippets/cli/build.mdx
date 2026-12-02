@@ -178,7 +178,7 @@ bun build <entry points>
 bun build --library [flags] [entry points]
 ```
 
-Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-types). Without an entry point, it builds the TypeScript files that `"exports"` in `package.json` points to. `dependencies` stay imports, and `devDependencies` are bundled.
+Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-types). Without an entry point, it builds the TypeScript files that `"exports"` in `package.json` points to. `dependencies` stay imports, and `devDependencies` are bundled. To pass the flag to a `"build"` script instead, use `bun run build --library`.
 
 <ParamField path="--library" type="boolean">
   Build a package to publish: JavaScript, <code>.d.ts</code> files and a <code>package.json</code>. Implies{" "}

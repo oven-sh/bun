@@ -1,5 +1,8 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const fetchAttempts = 4;
 
 /** Where an entry of test/vendor.json is checked out from, and to. */
 interface VendorCheckout {
@@ -16,19 +19,22 @@ interface VendorCheckout {
 export async function checkoutVendor(
   { repository, commit, vendorPath }: VendorCheckout,
   git: (...args: string[]) => Promise<void>,
+  backoffMs = 5_000,
 ): Promise<void> {
   if (!/^[0-9a-f]{40}$/.test(commit)) {
     throw new Error(`expected the full hash of a commit of ${repository}, got ${JSON.stringify(commit)}`);
   }
   await git("init", "--quiet", vendorPath);
+  // getFileUrl() links to the files of a vendor through its origin.
+  await git("-C", vendorPath, "config", "remote.origin.url", repository);
   for (let attempt = 1; ; attempt++) {
     try {
-      await git("-C", vendorPath, "fetch", "--depth", "1", repository, commit);
+      await git("-C", vendorPath, "fetch", "--depth", "1", "origin", commit);
       break;
     } catch (error) {
-      if (attempt === 3) throw error;
-      console.warn(error);
-      // A fetch that was killed at its time limit leaves this behind.
+      if (attempt === fetchAttempts) throw error;
+      await sleep(attempt * backoffMs);
+      // A fetch that was killed leaves it behind. By now it has closed it, which Windows asks for.
       rmSync(join(vendorPath, ".git", "shallow.lock"), { force: true });
     }
   }

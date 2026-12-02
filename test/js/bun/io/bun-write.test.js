@@ -2049,3 +2049,39 @@ describe.skipIf(!isLinux).concurrent("Bun.write() to a pipe that is full", () =>
     expect(await bunRun(["--cwd", String(dir), "-e", script], { UV_THREADPOOL_SIZE: "2" })).toSpawn("1");
   });
 });
+
+// Windows does not allow a colon in the name of a directory.
+it
+  .skipIf(isWindows)
+  .concurrent.each([
+    `Bun.write("s3://bucket/key", "data")`,
+    `Bun.write("s3://bucket/key", Buffer.from("data"))`,
+    `Bun.write(Buffer.from("s3://bucket/key"), "data")`,
+  ])("%s uploads when a directory is named like the URL", async write => {
+  using dir = tempDir("bun-write-s3-url", { "s3:/bucket/other": "" });
+  const requests = [];
+  using server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      requests.push([request.method, new URL(request.url).pathname, await request.text()]);
+      return new Response();
+    },
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `await ${write}`],
+    env: {
+      ...bunEnv,
+      S3_ENDPOINT: server.url.href,
+      S3_ACCESS_KEY_ID: "test",
+      S3_SECRET_ACCESS_KEY: "test",
+      S3_BUCKET: undefined,
+      AWS_BUCKET: undefined,
+    },
+    cwd: String(dir),
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const exitCode = await proc.exited;
+  expect(requests).toEqual([["PUT", "/bucket/key", "data"]]);
+  expect(exitCode).toBe(0);
+});

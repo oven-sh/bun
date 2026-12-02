@@ -906,19 +906,9 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // PR's own build, and a cancel clears it.
     parallelism: platform.tier === "beta" || platform.tests ? 1 : os === "darwin" ? 4 : os === "windows" ? 8 : 20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
-    // The beta lane runs the whole suite as one shard on one box (~35 min).
-    // The Linux asan lane and the Ubuntu lanes run the AOT suite. When their limits were set (2026-11) their longest
-    // shard of a run took 41 and 25 minutes, and an agent a fifth slower than the others ended a shard at the old limit.
-    timeout_in_minutes:
-      platform.tier === "beta"
-        ? 60
-        : os === "windows" || os === "darwin"
-          ? 45
-          : profile === "asan"
-            ? 60
-            : platform.distro === "ubuntu"
-              ? 45
-              : 30,
+    // The beta lane runs the whole suite as one shard on one box, and an ASAN shard takes as long (~35 min).
+    // The runner ends a batch 5 minutes before the limit.
+    timeout_in_minutes: platform.tier === "beta" || profile === "asan" ? 60 : 45,
     env: {
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
       // Platform smoke check: runner.node.ts asserts the agent matches what

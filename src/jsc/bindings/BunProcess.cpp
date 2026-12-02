@@ -1339,6 +1339,19 @@ extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalOb
 
 extern "C" void Bun__logUnhandledException(JSC::EncodedJSValue exception);
 
+// False when emitting left an exception pending.
+static bool emitUncaughtExceptionMonitor(JSC::VM& vm, Process* process, const MarkedArgumentBuffer& args)
+{
+    auto& wrapped = process->wrapped();
+    auto uncaughtExceptionMonitor = Identifier::fromString(vm, "uncaughtExceptionMonitor"_s);
+    if (wrapped.listenerCount(uncaughtExceptionMonitor) > 0) {
+        auto monitorScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        wrapped.emit(uncaughtExceptionMonitor, args);
+        RETURN_IF_EXCEPTION(monitorScope, false);
+    }
+    return true;
+}
+
 extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue exception, int isRejection)
 {
     // The exception can come from a node:vm context, which doesn't have its own process object.
@@ -1377,12 +1390,8 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
         args.append(jsString(vm, String("uncaughtException"_s)));
     }
 
-    auto uncaughtExceptionMonitor = Identifier::fromString(JSC::getVM(globalObject), "uncaughtExceptionMonitor"_s);
-    if (wrapped.listenerCount(uncaughtExceptionMonitor) > 0) {
-        auto monitorScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-        wrapped.emit(uncaughtExceptionMonitor, args);
-        RETURN_IF_EXCEPTION(monitorScope, true);
-    }
+    if (!emitUncaughtExceptionMonitor(vm, process, args))
+        return true;
 
     auto uncaughtExceptionIdent = Identifier::fromString(JSC::getVM(globalObject), "uncaughtException"_s);
 
@@ -1409,6 +1418,22 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
 
     return true;
 }
+
+extern "C" void Bun__emitUncaughtExceptionMonitorForRejection(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue error)
+{
+    // As in Bun__handleUncaughtException.
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    if (vm.hasPendingTerminationException()) [[unlikely]]
+        return;
+    Bun::ErrorHandlerContextScope inRealmsContext(globalObject, nullptr);
+
+    MarkedArgumentBuffer args;
+    args.append(error);
+    args.append(jsString(vm, String("unhandledRejection"_s)));
+    (void)emitUncaughtExceptionMonitor(vm, globalObject->processObject(), args);
+}
+
 extern "C" bool Bun__promises__isErrorLike(JSC::JSGlobalObject* globalObject, JSC::JSValue obj)
 {
     //   return typeof obj === 'object' &&

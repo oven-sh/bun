@@ -473,6 +473,7 @@ unsafe extern "C" {
         reason: JSValue,
         promise: JSValue,
     ) -> c_int;
+    safe fn Bun__emitUncaughtExceptionMonitorForRejection(global: &JSGlobalObject, err: JSValue);
     safe fn Bun__emitHandledPromiseEvent(global: &JSGlobalObject, promise: JSValue) -> bool;
     /// ModuleGraph.cpp: the context of the innermost `Bun.ModuleGraph` the
     /// current async context is inside of, or null.
@@ -4030,6 +4031,11 @@ impl VirtualMachine {
                 if handle_unhandled() {
                     return;
                 }
+                // The rejection is fatal, so `uncaughtExceptionMonitor` and `exit` see it as
+                // Node's do: https://github.com/nodejs/node/blob/ccf9d2d2f9bf62ecd56345e4e7688715c3d8c7a2/lib/internal/process/execution.js#L178-L199
+                let wrapped = unhandled_rejection_as_uncaught_error(global_object, reason);
+                Bun__emitUncaughtExceptionMonitorForRejection(global_object, wrapped);
+                self.exit_handler.exit_code.set(1);
                 // continue to default handler
             }
             Mode::None => {

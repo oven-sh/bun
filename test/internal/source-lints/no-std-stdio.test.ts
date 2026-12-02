@@ -23,6 +23,8 @@ test("Rust sources linked into Bun do not use the streams of the standard librar
     ["src/bun_core/Global.rs", 1],
     ["src/react_compiler/pipeline.rs", 4],
     ["src/router/lib.rs", 4],
+    ["src/simd/tests/framework/mod.rs", 1],
+    ["src/simd_kernels/tests/level.rs", 1],
     ["src/trim/tests/trimming_invariants.rs", 1],
   ]);
   // Programs of their own.

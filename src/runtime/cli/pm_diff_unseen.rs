@@ -204,7 +204,7 @@ pub(crate) fn gained_invisible(old: Option<&[u8]>, new: &[u8]) -> usize {
     };
     // More than the three characters that decide if one is seen.
     const MARGIN: usize = 16;
-    let head = bun_highway::common_prefix_length(old, new);
+    let head = bun_simd_kernels::common_prefix_length(old, new);
     let [old_end, new_end] = [old, new].map(|text| text[head..].as_rchunks::<256>().1.iter().rev());
     let tail = 256 * old_end.zip(new_end).take_while(|(a, b)| a == b).count();
     let [old, new] = [old, new]

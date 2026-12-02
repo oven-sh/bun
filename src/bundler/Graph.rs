@@ -8,10 +8,13 @@ use enum_map::EnumMap;
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::IndexStringMap::IndexStringMap;
 use crate::PathToSourceIndexMap::PathToSourceIndexMap;
-use crate::options;
+use crate::bun_node_fallbacks;
+use crate::bundled_ast::Flags as AstFlags;
+use crate::mal_prelude::*;
+use crate::options::{self, Loader};
 use crate::{AdditionalFile, BundleV2, ThreadPool};
 
-use bun_ast::Index;
+use bun_ast::{ExportsKind, ImportRecordFlags, Index};
 use bun_css::BundlerStyleSheet;
 
 // `bun.ast.Index.Int` — the underlying integer repr of `Index`.
@@ -174,6 +177,17 @@ bitflags::bitflags! {
         const IS_EXPORT_STAR_TARGET = 1 << 1;
         /// `source.contents` is what an `onLoad` plugin returned, not what is in the file.
         const IS_LOADED_BY_PLUGIN = 1 << 2;
+        /// It's an entry point because the package needs a file for an import of it.
+        const IS_ONLY_IMPORTED = 1 << 3;
+        /// See `ImportRecordFlags::CHUNK_NAMES_NAMESPACE`.
+        const NAMES_NAMESPACE = 1 << 4;
+        /// Another chunk can read `default` from the chunk of this file.
+        const DEFAULT_IS_IMPORTED = 1 << 5;
+        /// Through other files, which can call its functions before it runs. Only set with
+        /// `ImportRecordFlags::FOLLOWS_ES_MODULE_MARKER`.
+        const IMPORTS_ITSELF = 1 << 6;
+        /// `require.resolve()` gives the path of its chunk.
+        const CAN_BE_REQUIRED = 1 << 7;
     }
 }
 
@@ -206,6 +220,112 @@ impl<'a> Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
+    /// True for an ES module that uses `module` or `exports`, which are those of its chunk in CommonJS.
+    pub(crate) fn can_assign_module_exports(&self, entry_point: usize) -> bool {
+        self.ast.items_flags()[entry_point]
+            .contains(crate::bundled_ast::Flags::DECLARES_MODULE_AND_EXPORTS)
+            && !self.input_files.items_flags()[entry_point]
+                .contains(InputFileFlags::IS_ONLY_IMPORTED)
+    }
+
+    /// The same wherever the project is.
+    pub(crate) fn portable_path_of(&self, file: usize) -> Vec<u8> {
+        let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+        let path = self.input_files.items_source()[file].path.text;
+        let path = bun_paths::Path::relative(cwd, path);
+        path.into_portable().to_vec()
+    }
+
+    pub(crate) fn declared_exports_of(
+        &self,
+        source_index: usize,
+    ) -> Option<&options::DeclaredExports> {
+        let path = self.input_files.items_source()[source_index].path.text;
+        (self.declared_exports.iter()).find(|it| *it.entry_point == *path)
+    }
+
+    /// `a/lib` for `node_modules/a/lib/b.js`, if that's only an entry point because it's imported.
+    pub(crate) fn directory_in_node_modules(&self, file: usize) -> Option<&[u8]> {
+        if !self.input_files.items_flags()[file].contains(InputFileFlags::IS_ONLY_IMPORTED) {
+            return None;
+        }
+        let path = &self.input_files.items_source()[file].path;
+        (path
+            .name()
+            .dir
+            .strip_prefix(bun_node_fallbacks::IMPORT_PATH))
+        .or_else(|| {
+            let inside = options::path_in_node_modules(path.text)?;
+            Some(bun_paths::dirname(inside).unwrap_or_default())
+        })
+    }
+
+    pub(crate) fn is_commonjs(&self, file: usize) -> bool {
+        self.input_files.items_loader()[file].is_javascript_like()
+            && (self.ast.items_exports_kind()[file] == ExportsKind::Cjs
+                || self.ast.items_flags()[file].contains(AstFlags::COMMONJS_LIFTED_TO_ESM))
+    }
+
+    pub(crate) fn bundled_exports(&self) -> Vec<options::BundledExports<'_>> {
+        let (sources, loaders) = (
+            self.input_files.items_source(),
+            self.input_files.items_loader(),
+        );
+        let stars = self.ast.items_export_star_import_records();
+        let mut found = Vec::new();
+        for (file, records) in self.ast.items_import_records().iter().enumerate() {
+            if options::path_in_node_modules(sources[file].path.text).is_some() {
+                continue;
+            }
+            for (index, record) in records.as_slice().iter().enumerate() {
+                let target = record.source_index;
+                if (record
+                    .flags
+                    .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
+                    || stars[file].contains(&(index as u32)))
+                    && target.is_valid()
+                    && matches!(loaders[target.get() as usize], Loader::Js | Loader::Jsx)
+                    && let Some(names) = self.names_exported_by(target.get() as usize)
+                {
+                    found.push(options::BundledExports {
+                        importer: sources[file].path.text,
+                        specifier: record.original_path,
+                        names,
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn names_exported_by(&self, file: usize) -> Option<Vec<&[u8]>> {
+        let is_lifted = self.ast.items_flags()[file].contains(AstFlags::COMMONJS_LIFTED_TO_ESM);
+        let mut names: Vec<&[u8]> = is_lifted.then_some(&b"default"[..]).into_iter().collect();
+        let (mut files, mut next) = (vec![file], 0);
+        while let Some(&it) = files.get(next) {
+            next += 1;
+            if self.ast.items_exports_kind()[it] == ExportsKind::Cjs
+                || !self.input_files.items_loader()[it].is_javascript_like()
+            {
+                return None;
+            }
+            let own = self.ast.items_named_exports()[it]
+                .keys()
+                .iter()
+                .map(|it| &**it);
+            names.extend(own.filter(|name| it == file || *name != b"default"));
+            for &star in self.ast.items_export_star_import_records()[it].iter() {
+                let records = self.ast.items_import_records()[it].as_slice();
+                let target =
+                    Some(records[star as usize].source_index).filter(|it| it.is_valid())?;
+                if !files.contains(&(target.get() as usize)) {
+                    files.push(target.get() as usize);
+                }
+            }
+        }
+        Some(names)
+    }
+
     #[inline]
     pub(crate) fn pool(&self) -> &ThreadPool {
         &self.pool

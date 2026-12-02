@@ -152,6 +152,20 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         Ok(())
     }
 
+    fn local_type_named_by(&self, value: Expr) -> Option<&[u8]> {
+        let js_ast::ExprData::EIdentifier(ident) = value.data else {
+            return None;
+        };
+        if !TYPESCRIPT || ident.ref_.is_source_contents_slice() {
+            return None;
+        }
+        let symbol = &self.symbols[ident.ref_.inner_index() as usize];
+        let name = symbol.original_name.slice();
+        (symbol.kind == js_ast::symbol::Kind::Unbound
+            && self.local_type_names.get(name).copied() == Some(true))
+        .then_some(name)
+    }
+
     fn s_export_equals(
         p: &mut Self,
         stmts: &mut StmtList<'a>,
@@ -163,7 +177,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // (`module_exports` builds via `new_expr`, `visit_expr` mutates parser state).
         let lhs = p.module_exports(stmt.loc);
         p.visit_expr(&mut data.value);
-        stmts.push(Stmt::assign(lhs, data.value));
+        let type_name = p.local_type_named_by(data.value);
+        if type_name.is_none_or(|it| p.ambient_value_names.contains(&it)) {
+            stmts.push(Stmt::assign(lhs, data.value));
+        }
         p.record_usage(p.module_ref);
         Ok(())
     }
@@ -508,24 +525,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 );
 
                 // Discard type-only export default statements
-                if TYPESCRIPT {
-                    if let js_ast::ExprData::EIdentifier(ident) = expr.data {
-                        if !ident.ref_.is_source_contents_slice() {
-                            let symbol = &p.symbols[ident.ref_.inner_index() as usize];
-                            if symbol.kind == js_ast::symbol::Kind::Unbound {
-                                let original_name = symbol.original_name.slice();
-                                if p.local_type_names.get(original_name).copied() == Some(true) {
-                                    // the name points to a type — don't try to declare
-                                    // this symbol, drop the statement.
-                                    data.default_name.ref_ = Ref::NONE;
-                                    restore_dead!();
-                                    inject_for_dead_value!();
-                                    record_on_exit!();
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
+                if p.local_type_named_by(*expr).is_some() {
+                    // the name points to a type — don't try to declare
+                    // this symbol, drop the statement.
+                    data.default_name.ref_ = Ref::NONE;
+                    restore_dead!();
+                    inject_for_dead_value!();
+                    record_on_exit!();
+                    return Ok(());
                 }
 
                 if !data.default_name.ref_.is_symbol() {

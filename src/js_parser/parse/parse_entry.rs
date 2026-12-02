@@ -230,6 +230,9 @@ impl<'a> Options<'a> {
                 commonjs_named_exports: f.commonjs_named_exports,
                 minify_syntax: f.minify_syntax,
                 is_library: f.is_library,
+                output_has_filename: f.output_has_filename,
+                lower_import_meta: f.lower_import_meta,
+                lower_import_meta_main: f.lower_import_meta_main,
                 minify_identifiers: f.minify_identifiers,
                 minify_keep_names: f.minify_keep_names,
                 minify_whitespace: f.minify_whitespace,
@@ -731,6 +734,20 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn is_export_of_value(stmt: &Stmt) -> bool {
+    match &stmt.data {
+        js_ast::StmtData::SExportClause(it) => !it.items.is_empty(),
+        js_ast::StmtData::SExportFrom(it) => !it.items.is_empty(),
+        js_ast::StmtData::SExportDefault(_) | js_ast::StmtData::SExportStar(_) => true,
+        js_ast::StmtData::SLocal(it) => it.is_export,
+        js_ast::StmtData::SFunction(it) => it.func.flags.contains(G::FnFlags::IsExport),
+        js_ast::StmtData::SClass(it) => it.is_export,
+        js_ast::StmtData::SEnum(it) => it.is_export,
+        js_ast::StmtData::SNamespace(it) => it.is_export,
+        _ => false,
+    }
+}
+
 /// Takes the directive prologue off the front of a module's statements. The prologue is data on
 /// the AST (`Ast.directives`), and what prints it prints it ahead of the statements it adds.
 /// A legal comment inside the prologue stays with the statements.
@@ -1008,6 +1025,8 @@ impl<'a> Parser<'a> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Visit(source.path.text));
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
+        p.has_export_of_value =
+            p.options.features.is_library && stmts.iter().any(is_export_of_value);
         p.prepare_for_visit_pass()?;
 
         if p.options.features.react_compiler.is_enabled() {
@@ -1295,6 +1314,10 @@ impl<'a> Parser<'a> {
         //    var __dirname = "foo/bar"
         //    var __filename = "foo/bar/baz.js"
         //
+        let has_filename = p.options.features.output_has_filename;
+        if has_filename && p.options.output_format == options::Format::Cjs {
+            (uses_dirname, uses_filename) = (false, false);
+        }
         if p.options.bundle || !p.options.features.commonjs_at_runtime {
             if uses_dirname || uses_filename {
                 let count = (uses_dirname as usize) + (uses_filename as usize);
@@ -1311,13 +1334,16 @@ impl<'a> Parser<'a> {
                             },
                             bun_ast::Loc::EMPTY,
                         ),
-                        value: Some(p.new_expr(
-                            E::String {
-                                data: p.source.path.name().dir.into(),
-                                ..Default::default()
-                            },
-                            bun_ast::Loc::EMPTY,
-                        )),
+                        value: Some(match has_filename {
+                            true => p.property_of_import_meta(b"dirname", bun_ast::Loc::EMPTY),
+                            false => p.new_expr(
+                                E::String {
+                                    data: p.source.path.name().dir.into(),
+                                    ..Default::default()
+                                },
+                                bun_ast::Loc::EMPTY,
+                            ),
+                        }),
                     };
                     declared_symbols.append_assume_capacity(DeclaredSymbol {
                         ref_: p.dirname_ref,
@@ -1332,13 +1358,16 @@ impl<'a> Parser<'a> {
                             },
                             bun_ast::Loc::EMPTY,
                         ),
-                        value: Some(p.new_expr(
-                            E::String {
-                                data: p.source.path.text.into(),
-                                ..Default::default()
-                            },
-                            bun_ast::Loc::EMPTY,
-                        )),
+                        value: Some(match has_filename {
+                            true => p.property_of_import_meta(b"filename", bun_ast::Loc::EMPTY),
+                            false => p.new_expr(
+                                E::String {
+                                    data: p.source.path.text.into(),
+                                    ..Default::default()
+                                },
+                                bun_ast::Loc::EMPTY,
+                            ),
+                        }),
                     };
                     declared_symbols.append_assume_capacity(DeclaredSymbol {
                         ref_: p.filename_ref,
@@ -1904,6 +1933,10 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if let Some(part) = p.declare_module_and_exports()? {
+            before.insert(js_ast::NAMESPACE_EXPORT_PART_INDEX as usize + 1, part);
+        }
+
         // Analyze cross-part dependencies for tree shaking and code splitting.
         // The if/else-if/else-match below exhaustively assigns this on every path.
         let mut exports_kind: js_ast::ExportsKind;
@@ -1921,6 +1954,17 @@ impl<'a> Parser<'a> {
         let mut wrap_mode: WrapMode = WrapMode::None;
         // Checked after `to_ast`, which marks TypeScript type-only imports unused.
         let mut reject_import_statements = false;
+
+        // `export {}; module.exports = a;`
+        if p.options.features.is_library
+            && p.options.bundle
+            && p.has_es_module_syntax
+            && p.exports_variable_ref.is_empty()
+            && (p.commonjs_named_exports.count() == 0 || p.is_deoptimized_commonjs())
+            && (uses_exports_ref || uses_module_ref)
+        {
+            p.esm_export_keyword = bun_ast::Range::NONE;
+        }
 
         if p.is_deoptimized_commonjs() {
             exports_kind = js_ast::ExportsKind::Cjs;
@@ -2139,6 +2183,7 @@ impl<'a> Parser<'a> {
             && p.commonjs_named_exports.count() > 0
             && !p.unwrap_all_requires
             && !force_esm
+            && p.exports_variable_ref.is_empty()
         {
             exports_kind = js_ast::ExportsKind::EsmWithDynamicFallbackFromCjs;
         }

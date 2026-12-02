@@ -3614,7 +3614,10 @@ impl<'p, 's> Checker<'p, 's> {
         name: Span<NameId>,
         ignore_errors: bool,
     ) -> Option<Sym> {
-        let found = self.resolve_entity_name(file, scope, name, SymFlags::TYPE, ignore_errors)?;
+        let found = match self.name_through_default_member(file, scope, name) {
+            Some(names) => (self.files()).resolve_entity(file, scope, &names, SymFlags::TYPE),
+            None => self.resolve_entity_name(file, scope, name, SymFlags::TYPE, ignore_errors),
+        }?;
         // `resolveEntityName` resolves an alias to the first symbol in the chain that has a type meaning.
         let target = match self.files().flags(found).contains(SymFlags::ALIAS) {
             true => match self.combined_symbol_of_resolved_alias(found) {

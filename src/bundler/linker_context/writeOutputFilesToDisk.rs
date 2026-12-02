@@ -25,6 +25,53 @@ use bun_sys::{
 
 use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
 
+fn can_write(
+    c: &LinkerContext,
+    log: &mut bun_ast::Log,
+    root_path: &[u8],
+    chunks: &[Chunk],
+) -> bool {
+    let Some(before_writing) = c.options.before_writing else {
+        return true;
+    };
+    let source_maps: Vec<Box<[u8]>> = (chunks.iter())
+        .filter(|it| {
+            it.content
+                .sourcemap(c.options.source_maps)
+                .has_external_files()
+        })
+        .map(|it| strings::concat(&[&it.final_rel_path, b".map"]))
+        .collect();
+    let sources = c.parse_graph().input_files.items_source();
+    let writes = options::PendingWrites {
+        output_dir: root_path,
+        outputs: (chunks.iter().map(|it| &it.final_rel_path))
+            .chain(&source_maps)
+            .chain(
+                c.graph
+                    .additional_output_files
+                    .iter()
+                    .map(|it| &it.dest_path),
+            )
+            .map(|it| &**it)
+            .collect(),
+        entry_points: (chunks.iter())
+            .filter(|it| it.entry_point.is_entry_point() && !c.is_only_imported(it))
+            .map(|it| sources[it.entry_point.source_index() as usize].path.text)
+            .collect(),
+        modules: (sources
+            .iter()
+            .zip(c.parse_graph().input_files.items_loader()))
+        .filter(|(_, loader)| !loader.should_copy_for_bundling())
+        .map(|(source, _)| source.path.text)
+        .collect(),
+        inputs: (sources.iter().filter(|it| it.path.is_file()))
+            .map(|it| it.path.text)
+            .collect(),
+    };
+    before_writing(&writes, log)
+}
+
 pub(crate) fn write_output_files_to_disk(
     c: &mut LinkerContext,
     log: &mut bun_ast::Log,
@@ -35,6 +82,10 @@ pub(crate) fn write_output_files_to_disk(
     standalone_sourcemaps: &mut [Option<Box<[u8]>>],
 ) -> Result<(), Error> {
     let _trace = bun_core::perf::trace("Bundler.writeOutputFilesToDisk");
+
+    if !can_write(c, log, root_path, chunks) {
+        return Err(Error::WriteFailed);
+    }
 
     let root_dir = match bun_sys::Dir::cwd().make_open_path(root_path, Default::default()) {
         Ok(dir) => dir,

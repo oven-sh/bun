@@ -1967,14 +1967,15 @@ impl<'p> Printer<'_, 'p, '_> {
         let TypeNodeKind::Ref { name, args } = hir[node].kind else {
             return None;
         };
-        let names: Vec<Atom> = hir.texts(name).collect();
+        let scope = self.c.bound(file).type_scope[node.idx()];
+        let names = (self.c.name_through_default_member(file, scope, name))
+            .unwrap_or_else(|| hir.texts(name).collect());
         let &first = names.first()?;
         // The node builder replaces a reference whose name is missing. `transformTypeReference`
         // leaves it unchanged, and it is printed as nothing.
         if !self.is_transformer && names.contains(&known::empty) {
             return Some(Node::simple(b"any"));
         }
-        let scope = self.c.bound(file).type_scope[node.idx()];
         let declared = self.c.type_from_node(file, node);
         let is_type_parameter = files
             .resolve_entity(file, scope, &names, SymFlags::TYPE)

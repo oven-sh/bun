@@ -5,8 +5,9 @@ use bun_collections::{HashMap, VecExt};
 use bun_core::{FeatureFlags, strings};
 use bun_resolver::package_json::Package;
 
+use crate::Graph::InputFileFlags;
 use crate::bundled_ast;
-use crate::options::{self, Format, Loader};
+use crate::options::{self, DeclaredDefault, Format, Loader};
 use crate::perf;
 use crate::{
     EntryPoint, ExportData, ImportData, ImportTracker, Index, IndexInt, LinkerContext, LinkerGraph,
@@ -63,13 +64,20 @@ pub(crate) fn scan_imports_and_exports(
 ) -> Result<(), ScanImportsAndExportsError> {
     let _outer_trace = perf::trace("Bundler.scanImportsAndExports");
     let output_format = this.options.output_format;
+    let is_library = this.options.is_library;
 
     // `reachable_files` is borrowed out of `this.graph` while the
     // body also calls `&mut this.graph` methods. Snapshot the indices.
     let reachable: Vec<Index> = this.graph.reachable_files.slice().to_vec();
 
-    let input_files: &[Source] = this.parse_graph().input_files.items_source();
-    let loaders: &[Loader] = this.parse_graph().input_files.items_loader();
+    let keeps_external_stars = find_files_that_keep_external_stars(this, &reachable);
+    if is_library && output_format.keep_es6_import_export_syntax() {
+        add_raw_imports(this, &reachable)?;
+    }
+
+    let parse_graph = this.parse_graph();
+    let input_files: &[Source] = parse_graph.input_files.items_source();
+    let loaders: &[Loader] = parse_graph.input_files.items_loader();
 
     {
         let css_asts = &this.parse_graph().css_asts;
@@ -288,10 +296,21 @@ pub(crate) fn scan_imports_and_exports(
                             .contains(ImportRecordFlags::CONTAINS_DEFAULT_ALIAS)
                             && other_flags.contains(AstFlags::FORCE_CJS_TO_ESM)
                             && (!other_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                                || (record.flags)
+                                    .contains(ImportRecordFlags::FOLLOWS_ES_MODULE_MARKER)
                                 || LinkerContext::lifted_default_import_needs_wrapper(
                                     ast.module_type[id],
                                     &ast.named_exports[other_file],
                                 ))
+                        {
+                            ast.exports_kind[other_file] = ExportsKind::Cjs;
+                            meta.flags[other_file].wrap = WrapKind::Cjs;
+                        }
+
+                        // The types of the namespace object can have the `default` that `__toESM` adds.
+                        if is_library
+                            && (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
+                            && other_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
                         {
                             ast.exports_kind[other_file] = ExportsKind::Cjs;
                             meta.flags[other_file].wrap = WrapKind::Cjs;
@@ -363,6 +382,30 @@ pub(crate) fn scan_imports_and_exports(
                 }
             }
 
+            if ast.flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                && parse_graph.input_files.items_flags()[id]
+                    .contains(InputFileFlags::DEFAULT_IS_IMPORTED)
+                && !ast.named_exports[id].contains(b"default")
+            {
+                meta.flags[id].needs_synthetic_default_export = true;
+            }
+
+            // Its `export` statements wouldn't have a `default`.
+            if entry_point_kinds[id].is_entry_point()
+                && output_format == Format::Esm
+                && let Some(declared) = parse_graph.declared_exports_of(id)
+            {
+                let is_whole_module = declared.default == DeclaredDefault::WholeModule;
+                if !ast.flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM) {
+                    meta.flags[id].needs_synthetic_default_export |= is_whole_module;
+                } else if is_whole_module
+                    || declared.default == DeclaredDefault::MemberOrWholeModule
+                {
+                    ast.exports_kind[id] = ExportsKind::Cjs;
+                    meta.flags[id].wrap = WrapKind::Cjs;
+                }
+            }
+
             let kind = ast.exports_kind[id];
 
             // If the output format doesn't have an implicit CommonJS wrapper, any file
@@ -388,10 +431,9 @@ pub(crate) fn scan_imports_and_exports(
                 flags: meta.flags,
                 import_records: ast.import_records,
                 exports_kind: ast.exports_kind,
-                entry_point_kinds,
+                keeps_external_stars: &keeps_external_stars,
                 export_star_map: HashMap::default(),
                 export_star_records: ast.export_star_import_records,
-                output_format,
                 wrap_stack: Vec::new(),
                 export_star_stack: Vec::new(),
             };
@@ -451,19 +493,30 @@ pub(crate) fn scan_imports_and_exports(
         {
             let mut export_star_ctx: Option<ExportStarContext> = None;
             let _trace = perf::trace("Bundler.ResolveExportStarStatements");
+            let mut lazy_exports: HashMap<IndexInt, bun_ast::ast_result::NamedExports> =
+                HashMap::default();
+            for id in reachable.iter().map(|it| it.get()) {
+                // Expression-style loaders defer code generation until linking. Code
+                // generation is done here because at this point we know that the
+                // "ExportsKind" field has its final value and will not be changed.
+                if this.graph.ast.items_flags()[id as usize].contains(AstFlags::HAS_LAZY_EXPORT) {
+                    this.generate_code_for_lazy_export(log, id)?;
+                    if this.options.is_library {
+                        let exports = &this.graph.meta.items_resolved_exports()[id as usize];
+                        let names = lazy_exports.get_or_put(id)?.value_ptr;
+                        for (alias, export) in exports.keys().iter().zip(exports.values()) {
+                            let (ref_, alias_loc) = (export.data.import_ref, export.data.name_loc);
+                            names.put(alias, bun_ast::NamedExport { ref_, alias_loc })?;
+                        }
+                    }
+                }
+            }
             for source_index_ in &reachable {
                 let source_index = source_index_.get();
                 let id = source_index as usize;
                 let exports_ref = this.graph.ast.items_exports_ref()[id];
                 let has_export_stars =
                     this.graph.ast.items_export_star_import_records()[id].len() > 0;
-
-                // Expression-style loaders defer code generation until linking. Code
-                // generation is done here because at this point we know that the
-                // "ExportsKind" field has its final value and will not be changed.
-                if this.graph.ast.items_flags()[id].contains(AstFlags::HAS_LAZY_EXPORT) {
-                    this.generate_code_for_lazy_export(log, id as u32)?;
-                }
 
                 // Propagate exports for export star statements
                 if has_export_stars {
@@ -478,7 +531,7 @@ pub(crate) fn scan_imports_and_exports(
                     export_star_ctx
                         .as_mut()
                         .unwrap()
-                        .add_exports(&mut this.graph, source_index);
+                        .add_exports(&mut this.graph, &lazy_exports, source_index);
                 }
 
                 // Also add a special export so import stars can bind to it. This must be
@@ -689,9 +742,22 @@ pub(crate) fn scan_imports_and_exports(
 
             let is_entry_point = entry_point_kinds[id].is_entry_point();
             let aliases = &meta.sorted_and_filtered_export_aliases[id];
+            let export_kind = ast.exports_kind[id];
+            // In the order that `generate_entry_point_tail_js` takes their symbols.
+            let mut copied: Vec<&[u8]> = Vec::new();
+            if is_entry_point && output_format == Format::Esm {
+                let declared = parse_graph.declared_exports_of(id);
+                let read = LinkerContext::exports_read_at_run_time(declared, export_kind, aliases);
+                let is_commonjs = export_kind == ExportsKind::Cjs;
+                meta.flags[id].reads_exports_at_run_time = !read.is_empty() && !is_commonjs;
+                copied.extend(aliases.iter().map(|alias| &**alias).chain(read));
+                let needs_copy = declared.is_some()
+                    || parse_graph.input_files.items_flags()[id]
+                        .contains(InputFileFlags::CAN_BE_REQUIRED);
+                copied.extend((is_commonjs && needs_copy).then_some(&b"default"[..]));
+            }
             let flag = meta.flags[id];
             let wrap = flag.wrap;
-            let export_kind = ast.exports_kind[id];
             let source: &Source = &input_files[id];
 
             let exports_ref = exports_refs[id];
@@ -714,13 +780,11 @@ pub(crate) fn scan_imports_and_exports(
 
             let string_buffer_len: usize = 'brk: {
                 let mut count: usize = 0;
-                if is_entry_point && output_format == Format::Esm {
-                    for alias in aliases.iter() {
-                        count += bun_core::fmt::count(format_args!(
-                            "export_{}",
-                            bun_core::fmt::fmt_identifier(alias)
-                        ));
-                    }
+                for alias in &copied {
+                    count += bun_core::fmt::count(format_args!(
+                        "export_{}",
+                        bun_core::fmt::fmt_identifier(alias)
+                    ));
                 }
 
                 let ident_fmt_len = ident.len();
@@ -759,13 +823,12 @@ pub(crate) fn scan_imports_and_exports(
             // Pre-generate symbols for re-exports CommonJS symbols in case they
             // are necessary later. This is done now because the symbols map cannot be
             // mutated later due to parallelism.
-            if is_entry_point && output_format == Format::Esm {
+            if !copied.is_empty() {
                 let mut copies: bun_alloc::AstVec<Ref> =
-                    bun_alloc::AstAlloc::vec_with_capacity(aliases.len());
-                copies.resize(aliases.len(), Ref::NONE);
+                    bun_alloc::AstAlloc::vec_with_capacity(copied.len());
+                copies.resize(copied.len(), Ref::NONE);
 
-                debug_assert_eq!(aliases.len(), copies.len());
-                for (alias, copy) in aliases.iter().zip(copies.iter_mut()) {
+                for (alias, copy) in copied.iter().zip(copies.iter_mut()) {
                     let original_name = builder.fmt(format_args!(
                         "export_{}",
                         bun_core::fmt::fmt_identifier(alias)
@@ -840,6 +903,8 @@ pub(crate) fn scan_imports_and_exports(
                         runtime_export_cjs_symbol_ref = uses.runtime_function(b"__exportCjs");
                     }
                     runtime_export_cjs_symbol_ref
+                } else if uses.ast_flags[id].contains(AstFlags::DECLARES_MODULE_AND_EXPORTS) {
+                    uses.runtime_function(b"__export")
                 } else {
                     if !runtime_export_symbol_ref.is_valid() {
                         runtime_export_symbol_ref = uses.runtime_function(export_runtime_function);
@@ -906,6 +971,7 @@ pub(crate) fn scan_imports_and_exports(
             if is_entry_point {
                 let force_include_exports = flag.force_include_exports_for_entry_point;
                 let include_namespace = force_include_exports
+                    || flag.reads_exports_at_run_time
                     || LinkerContext::chunk_default_export_is_namespace(flag, uses.ast_flags[id]);
                 let add_wrapper = wrap != WrapKind::None;
 
@@ -1047,6 +1113,16 @@ pub(crate) fn scan_imports_and_exports(
                         if module_preload && is_external_dyn && kind == ImportKind::Dynamic {
                             preload_uses += 1;
                         }
+                        if is_external_dyn
+                            && ast.exports_kind[other_id] == ExportsKind::Cjs
+                            && (parse_graph.declared_exports_of(other_id))
+                                .is_some_and(|it| it.default.can_be_member())
+                        {
+                            meta.flags[other_id].chunk_names_module_exports = true;
+                            ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                .flags
+                                .insert(ImportRecordFlags::CHUNK_NAMES_MODULE_EXPORTS);
+                        }
 
                         // This is an external import. Check if it will be a "require()" call.
                         if kind == ImportKind::Require
@@ -1101,6 +1177,7 @@ pub(crate) fn scan_imports_and_exports(
                             // - The "default" and "__esModule" exports must not be accessed
                             //
                             if kind != ImportKind::Require
+                                && !rec_flags.contains(ImportRecordFlags::IS_UNBUNDLED_ES_MODULE)
                                 && (kind != ImportKind::Stmt
                                     || rec_flags.contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
                                     || rec_flags
@@ -1122,7 +1199,9 @@ pub(crate) fn scan_imports_and_exports(
                                         .flags
                                         .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
                                     to_esm_uses += 1;
-                                } else if kind != ImportKind::Dynamic {
+                                } else if kind != ImportKind::Dynamic
+                                    || rec_flags.contains(ImportRecordFlags::IS_UNBUNDLED)
+                                {
                                     // Static imports to external CJS modules need __toESM wrapping
                                     ast.import_records[id].as_mut_slice()
                                         [import_record_index as usize]
@@ -1264,8 +1343,8 @@ pub(crate) fn scan_imports_and_exports(
                         continue;
                     }
 
-                    let mut happens_at_runtime = rec_source_index.is_invalid()
-                        && (!is_entry_point || !output_format.keep_es6_import_export_syntax());
+                    let mut happens_at_runtime =
+                        rec_source_index.is_invalid() && !keeps_external_stars[id];
                     if rec_source_index.is_valid() {
                         let other_source_index = rec_source_index.get();
                         let other_id = other_source_index as usize;
@@ -1300,9 +1379,16 @@ pub(crate) fn scan_imports_and_exports(
                             Index::source(source_index),
                         )?;
                         uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
-                        ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                            .flags
-                            .insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                        let record_flags = &mut ast.import_records[id].as_mut_slice()
+                            [import_record_index as usize]
+                            .flags;
+                        record_flags.insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                        // "import * as ns from 'path'; __reExport(exports, ns)"
+                        if rec_source_index.is_invalid()
+                            && output_format.keep_es6_import_export_syntax()
+                        {
+                            record_flags.insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                        }
                         re_export_uses += 1;
                     }
                 }
@@ -1364,14 +1450,80 @@ fn should_call_runtime_require(format: options::Format) -> bool {
 // ──────────────────────────────────────────────────────────────────────────
 // DependencyWrapper
 // ──────────────────────────────────────────────────────────────────────────
+/// True where `export * from "external"` is printed as it's written, which only works in the chunk of an entry point.
+fn find_files_that_keep_external_stars(this: &LinkerContext, reachable: &[Index]) -> Vec<bool> {
+    let keeps_syntax = this.options.output_format.keep_es6_import_export_syntax();
+    let kinds = this.graph.files.items_entry_point_kind();
+    let mut keeps: Vec<bool> = (kinds.iter())
+        .map(|it| keeps_syntax && it.is_entry_point())
+        .collect();
+    let records = this.graph.ast.items_import_records();
+    for file in reachable.iter().filter(|_| this.options.is_library) {
+        for record in records[file.get() as usize].as_slice() {
+            if record.source_index.is_valid()
+                && !is_external_dynamic_import(this.graph.code_splitting, kinds, record, file.get())
+            {
+                keeps[record.source_index.get() as usize] = false;
+            }
+        }
+    }
+    keeps
+}
+
+/// What an `import` that stays makes of `__esModule` depends on who runs it.
+fn add_raw_imports(
+    this: &mut LinkerContext,
+    reachable: &[Index],
+) -> Result<(), bun_alloc::AllocError> {
+    let arena = this.arena();
+    for file in reachable.iter().map(|it| it.get()) {
+        let records = this.graph.ast.items_import_records()[file as usize].as_slice();
+        let imports = &this.graph.ast.items_named_imports()[file as usize];
+        let locals = (imports.keys().iter().zip(imports.values())).filter(|(local, import)| {
+            let record = &records[import.import_record_index as usize];
+            let status = this.graph.symbol(**local).import_item_status;
+            record.kind == ImportKind::Stmt
+                && record.is_external_with_es_module_marker()
+                && (import.alias_is_star
+                    || import.alias.is_some_and(|it| it.slice() == b"default")
+                        && status != bun_ast::ImportItemStatus::Generated)
+        });
+        let locals = locals.map(|(local, import)| {
+            let flags = records[import.import_record_index as usize].flags;
+            let has_default = flags.contains(ImportRecordFlags::HAS_DEFAULT_IN_DEFAULT);
+            (*local, import.alias_is_star, has_default)
+        });
+        let flags = this.parse_graph().input_files.items_flags()[file as usize];
+        for (local, is_namespace, has_default_in_default) in locals.collect::<Vec<_>>() {
+            let name = [b"_", this.graph.symbol(local).original_name.slice()].concat();
+            let name = arena.alloc_slice_copy(&name);
+            let raw = (this.graph).generate_new_symbol(file, SymbolKind::Other, name);
+            for part in this.graph.top_level_symbol_to_parts(file, local).to_vec() {
+                let parts = this.graph.ast.items_parts_mut()[file as usize].as_mut_slice();
+                (parts[part as usize].declared_symbols).append(bun_ast::DeclaredSymbol {
+                    ref_: raw,
+                    is_top_level: true,
+                })?;
+            }
+            let raw = bun_ast::ast_result::RawImport {
+                symbol: raw,
+                is_namespace,
+                has_default_in_default,
+                can_be_read_early: flags.contains(InputFileFlags::IMPORTS_ITSELF),
+            };
+            this.graph.raw_imports.put(local, raw)?;
+        }
+    }
+    Ok(())
+}
+
 struct DependencyWrapper<'a> {
     flags: &'a mut [js_meta::Flags],
     exports_kind: &'a mut [ExportsKind],
     import_records: &'a [ImportRecordList<'a>],
     export_star_map: HashMap<IndexInt, ()>,
-    entry_point_kinds: &'a [EntryPoint::Kind],
+    keeps_external_stars: &'a [bool],
     export_star_records: &'a [bun_alloc::AstVec<u32>],
-    output_format: options::Format,
     wrap_stack: Vec<IndexInt>,
     export_star_stack: Vec<ExportStarFrame>,
 }
@@ -1417,11 +1569,10 @@ impl DependencyWrapper<'_> {
             // This file has dynamic exports if the exported imports are from a file
             // that either has dynamic exports directly or transitively by itself
             // having an export star from a file with dynamic exports.
-            let kind = self.entry_point_kinds[source_index as usize];
             let rec_source_index =
                 self.import_records[source_index as usize].as_slice()[id as usize].source_index;
             let found_dynamic = if rec_source_index.is_invalid() {
-                !kind.is_entry_point() || !self.output_format.keep_es6_import_export_syntax()
+                !self.keeps_external_stars[source_index as usize]
             } else if rec_source_index.get() != source_index {
                 matches!(
                     self.enter_export_star(rec_source_index.get()),
@@ -1519,7 +1670,12 @@ impl ExportStarContext {
     /// Merges the re-exports reachable through `source_index`'s `export *`
     /// statements into its `resolved_exports`. `stack` is the
     /// `export *` path from `source_index` to the file being merged.
-    fn add_exports(&mut self, graph: &mut LinkerGraph, source_index: IndexInt) {
+    fn add_exports(
+        &mut self,
+        graph: &mut LinkerGraph,
+        lazy_exports: &HashMap<IndexInt, bun_ast::ast_result::NamedExports>,
+        source_index: IndexInt,
+    ) {
         let export_star_records = graph.ast.items_export_star_import_records();
         let import_records_list = graph.ast.items_import_records();
         let named_exports = graph.ast.items_named_exports();
@@ -1569,7 +1725,8 @@ impl ExportStarContext {
                 continue;
             }
 
-            let exports = &named_exports[other_id];
+            let exports =
+                (lazy_exports.get(&other_source_index)).unwrap_or(&named_exports[other_id]);
             'next_export: for (alias, &name) in exports.keys().iter().zip(exports.values()) {
                 // ES6 export star statements ignore exports named "default"
                 let alias_slice: &[u8] = alias.as_ref();

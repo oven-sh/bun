@@ -274,7 +274,11 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         // Compute the final hashes of each chunk, then use those to create the final
         // paths of each chunk.
         let hashes = c.final_chunk_hashes(chunks)?;
-        for index in 0..chunks.len() {
+        // Nobody asked for the path of what is only imported, so it takes one that is left.
+        let (imported, named): (Vec<usize>, Vec<usize>) =
+            (0..chunks.len()).partition(|&it| c.is_only_imported(&chunks[it]));
+        let first_imported = named.len();
+        for (turn, index) in named.into_iter().chain(imported).enumerate() {
             let chunk = &mut chunks[index];
             chunk.template.placeholder.hash = Some(hashes[index]);
 
@@ -295,6 +299,29 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             // which importers of the chunk would copy verbatim.
             while let Some(i) = strings::index_of(&rel_path, b"/./") {
                 rel_path.drain(i..i + 2);
+            }
+
+            if c.options.writes_package {
+                options::make_output_path_portable(&mut rel_path);
+                let extension = path::extension(&rel_path);
+                if !chunk.content.is_javascript() && matches!(extension, b".js" | b".mjs" | b".cjs")
+                {
+                    rel_path.truncate(rel_path.len() - extension.len() + 1);
+                    rel_path.extend_from_slice(chunk.content.ext());
+                }
+            }
+            if c.options.imports_css {
+                options::rename_css_module(&mut rel_path);
+            }
+            if turn >= first_imported {
+                let wanted = rel_path.clone();
+                let (stem, extension) =
+                    wanted.split_at(wanted.len() - path::extension(&wanted).len());
+                let mut count = 1;
+                while path_names_map.contains_key(&rel_path[..]) {
+                    count += 1;
+                    rel_path = [stem, format!("-{count}").as_bytes(), extension].concat();
+                }
             }
 
             let input: &[u8] = c.parse_graph().input_files.items_source()

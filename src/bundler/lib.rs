@@ -163,6 +163,7 @@ pub use bundled_ast::BundledAst;
 pub mod barrel_imports;
 #[path = "Chunk.rs"]
 pub mod chunk;
+mod data_types;
 pub mod defines;
 pub mod linker;
 #[path = "LinkerGraph.rs"]
@@ -178,6 +179,7 @@ pub mod options_impl;
 #[path = "ParseTask.rs"]
 pub mod parse_task;
 pub mod transpiler;
+mod unbundle;
 
 /// `linker_context/` submodule directory. Declared inline (no `mod.rs`).
 pub mod linker_context {

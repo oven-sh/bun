@@ -11,7 +11,7 @@ use bun_sema::config::find_config_of_package;
 use bun_sema::hir::*;
 use bun_sema::json::Json;
 use bun_sema::program::FileId;
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{Dialect, ScriptKind, is_declaration_file_name};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -633,6 +633,12 @@ impl<'a, 's> Syntax<'a, 's> {
             StmtKind::ImportEquals(import) => file[import].flags.contains(Flags::TYPE_ONLY),
             _ => false,
         }
+    }
+
+    fn is_function_without_declare(&self, id: StmtId) -> bool {
+        let file = self.file;
+        matches!(file[id].kind, StmtKind::Fn(_))
+            && !(file.modifiers_to_flags(file.stmt_modifiers(id))).contains(Flags::AMBIENT)
     }
 
     fn type_only_declarations(&self) -> Vec<(u32, u32)> {
@@ -1642,33 +1648,34 @@ impl<'a, 's> Syntax<'a, 's> {
         }
     }
 
-    fn namespace_objects(&self) -> Vec<NamespaceObject<'a>> {
+    /// Each `var exports_a = {}` with the second argument of a call of `helper` that fills it.
+    fn objects_filled_by(&self, helper: &[u8]) -> Vec<(&'a VarDecl, &'a Expr)> {
         let file = self.file;
         let variables: FxHashMap<&[u8], &'a VarDecl> = (file.var_decls.iter())
             .filter(|declaration| matches!(file[declaration.pat].kind, PatKind::Ident(_)) && file.exprs.get(declaration.init.idx()).is_some_and(|init| matches!(init.kind, ExprKind::Object(properties) if properties.is_empty())))
             .map(|declaration| (self.word(file[declaration.pat].pos), declaration))
             .collect();
-        let mut found = Vec::new();
-        for expr in file.exprs.iter() {
+        let filled = file.exprs.iter().filter_map(|expr| {
             let ExprKind::Call(call) = expr.kind else {
-                continue;
+                return None;
             };
-            let arguments: Vec<&Expr> = file
-                .ids(file[call].args)
-                .map(|argument| &file[argument])
-                .collect();
-            let (callee, [object, getters]) = (&file[file[call].callee], &arguments[..]) else {
-                continue;
+            let mut arguments = file.ids(file[call].args).map(|argument| &file[argument]);
+            let (callee, object) = (&file[file[call].callee], arguments.next()?);
+            let (ExprKind::Ident(_), ExprKind::Ident(_)) = (callee.kind, object.kind) else {
+                return None;
             };
-            let (ExprKind::Ident(_), ExprKind::Ident(_), ExprKind::Object(getters)) =
-                (callee.kind, object.kind, getters.kind)
-            else {
-                continue;
-            };
-            let Some(&variable) = variables
-                .get(self.word(object.pos))
-                .filter(|_| self.word(callee.pos) == b"__export")
-            else {
+            let variable = variables.get(self.word(object.pos));
+            let variable = variable.filter(|_| self.word(callee.pos) == helper)?;
+            Some((*variable, arguments.next()?))
+        });
+        filled.collect()
+    }
+
+    fn namespace_objects(&self) -> Vec<NamespaceObject<'a>> {
+        let file = self.file;
+        let mut found = Vec::new();
+        for (variable, getters) in self.objects_filled_by(b"__export") {
+            let ExprKind::Object(getters) = getters.kind else {
                 continue;
             };
             let members = getters.iter().map(|getter| &file[getter]).map(|getter| {
@@ -1683,8 +1690,7 @@ impl<'a, 's> Syntax<'a, 's> {
             });
             if let Some(members) = members.collect::<Option<Vec<_>>>() {
                 found.push(NamespaceObject {
-                    name: self.word(object.pos),
-                    variable,
+                    name: self.word(file[variable.pat].pos),
                     members,
                 });
             }
@@ -1973,7 +1979,6 @@ impl<'a, 's> Syntax<'a, 's> {
 
 struct NamespaceObject<'a> {
     name: &'a [u8],
-    variable: &'a VarDecl,
     members: Vec<(&'a [u8], &'a [u8])>,
 }
 
@@ -2851,6 +2856,8 @@ fn link(
         }
         if linked.ambient_enums.contains(&(index, statement.0))
             || linked.ambient_signatures.contains(&(index, statement.0))
+            || is_declaration_file_name(paths[index])
+                && module.syntax.is_function_without_declare(statement)
         {
             declarations.extend_from_slice(b"declare ");
         }
@@ -2877,6 +2884,79 @@ fn link(
     }
     linked.hoisted = [declarations, std::mem::take(&mut linked.hoisted)].concat();
     linked
+}
+
+/// Only Bun loads the file, and its `import` makes the check. What is imported can be a type too, which no variable is.
+fn without_checks_for_es_module_marker(
+    path: &[u8],
+    text: &[u8],
+    mappings: &mut Mappings,
+) -> Vec<u8> {
+    let session = Session::new();
+    let atoms = Interner::new_in(&session);
+    let has_checks = bun_core::strings::contains(text, b"?.__esModule");
+    let file = has_checks.then(|| parse_as(ScriptKind::Js, &session, &atoms, path, text));
+    let Some(Ok(file)) = file else {
+        return text.to_vec();
+    };
+    let syntax = Syntax { file: &file, text };
+    let is_check = |expr: ExprId| {
+        let code = text[file[expr].pos as usize..file[expr].end as usize].iter();
+        let code: Vec<u8> = code.copied().filter(|it| *it != b' ').collect();
+        mappings.original(file[expr].pos).is_none()
+            && code.starts_with(b"(m)=>m")
+            && code.ends_with(b"?m.default:m")
+    };
+    let mut replacements: Vec<(u32, u32, &[u8])> = Vec::new();
+    let mut locals: FxHashMap<&[u8], &[u8]> = FxHashMap::default();
+    // `import _a from "a"; var a = (check)(_a);`
+    for statement in file.ids(file.body).map(|it| &file[it]) {
+        if let StmtKind::Var(declarations) = statement.kind
+            && let Some(declaration) = declarations.iter().next().map(|it: VarDeclId| &file[it])
+            && declaration.init.is_some()
+            && let ExprKind::Call(_) = file[declaration.init].kind
+            && let [callee, argument] = syntax.children(declaration.init)[..]
+            && is_check(callee)
+            && let raw = syntax.word(file[argument].pos)
+            && let Some(at) = syntax.imported_names().find(|&it| syntax.word(it) == raw)
+        {
+            let local = syntax.word(file[declaration.pat].pos);
+            locals.insert(raw, local);
+            replacements.push((at, syntax.token_end(at), local));
+            let end = statement.loc.end;
+            let has_line_break = syntax.byte(end) == b'\n';
+            replacements.push((statement.start, end + u32::from(has_line_break), b""));
+        }
+    }
+    // `import("a").then(check)`
+    for (id, expr) in file.exprs.iter().enumerate() {
+        if let ExprKind::Call(_) = expr.kind
+            && let [callee, argument] = syntax.children(ExprId(id as u32))[..]
+            && let ExprKind::Dot { obj, .. } = file[callee].kind
+            && is_check(argument)
+        {
+            replacements.push((file[obj].end, expr.end, b""));
+        }
+        // `((check)(_a))`
+        if let ExprKind::Call(_) = expr.kind
+            && let [callee, argument] = syntax.children(ExprId(id as u32))[..]
+            && is_check(callee)
+            && text[..file[callee].pos as usize].ends_with(b"((")
+            && let Some(local) = locals.get(syntax.word(file[argument].pos))
+        {
+            replacements.push((file[callee].pos - 2, expr.end + 1, local));
+        }
+    }
+    replacements.shared_sort_unstable();
+    let mut rewritten = text.to_vec();
+    for (start, end, replacement) in replacements.into_iter().rev() {
+        rewritten.splice(start as usize..end as usize, replacement.iter().copied());
+        let behind = mappings.entries.partition_point(|entry| entry.0 < end);
+        for entry in &mut mappings.entries[behind..] {
+            entry.0 = entry.0 + replacement.len() as u32 - (end - start);
+        }
+    }
+    rewritten
 }
 
 fn with_comparisons_in_parentheses<'s>(
@@ -2935,6 +3015,7 @@ fn add_types(
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let mut mappings = Mappings::decode(mappings, javascript, sources)?;
+    let javascript = &without_checks_for_es_module_marker(path, javascript, &mut mappings)[..];
     let (javascript, mut output_file) =
         with_comparisons_in_parentheses(&session, &atoms, path, javascript, &mut mappings)?;
     let javascript = &javascript[..];
@@ -3684,12 +3765,10 @@ impl<'a> Transfer<'_, 'a, '_> {
                 insertions.add(output_file[obj].end, Order::Close(0), b" as any)".to_vec());
             }
         }
-        for object in output.namespace_objects() {
-            insertions.add(
-                output_file[object.variable.pat].end,
-                Order::Slot,
-                b": any".to_vec(),
-            );
+        let filled = [&b"__export"[..], b"__reExport"].map(|it| output.objects_filled_by(it));
+        let ends = (filled.iter().flatten()).map(|(variable, _)| output_file[variable.pat].end);
+        for end in ends.collect::<FxHashSet<u32>>() {
+            insertions.add(end, Order::Slot, b": any".to_vec());
         }
     }
 
@@ -4345,14 +4424,15 @@ fn target_of_declaration(
 }
 
 pub fn module_types(checker: &mut Checker<'_, '_>, file: FileId) -> Option<ModuleTypes> {
-    if !is_project_source(checker, file) {
+    // The check of a referenced project has the source.
+    if !is_project_source(checker, file) || checker.source_path(file) != checker.file_path(file) {
         return None;
     }
     let count = checker.p.files.modules.len();
     let paths: Vec<Option<Box<[u8]>>> = (0..count as u32)
         .map(|other| {
             is_project_source(checker, FileId(other))
-                .then(|| checker.p.files.module(FileId(other)).file_name().into())
+                .then(|| checker.source_path(FileId(other)).into())
         })
         .collect();
     let is_source = |file: FileId| paths.get(file.idx()).cloned().flatten();
@@ -4754,6 +4834,20 @@ fn import_typed_outputs(
     Ok(rewritten)
 }
 
+/// The bundle gets `__dirname` and `__filename` from there.
+fn cast_of_import_meta(text: &[u8], start: usize, end: usize) -> Vec<(usize, &'static [u8])> {
+    let before = text
+        .get(..start)
+        .and_then(|it| it.strip_suffix(b"import.meta."));
+    match (before, text.get(start..end)) {
+        (Some(before), Some(b"dirname" | b"filename")) => vec![
+            (before.len(), b"("),
+            (start - 1, b" as { dirname: string; filename: string })"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 pub fn annotate_implicit_any(
     typed: &mut [(Vec<u8>, Vec<u8>)],
     diagnostics: &[crate::Diagnostic],
@@ -4764,10 +4858,11 @@ pub fn annotate_implicit_any(
         let mut places: Vec<(usize, &[u8])> = (diagnostics
             .iter()
             .filter(|reported| reported.path == in_this_file))
-        .filter_map(|reported| match reported.code {
-            7006 | 7034 => Some((reported.end as usize, &b": any"[..])),
-            7019 => Some((reported.end as usize, &b": any[]"[..])),
-            _ => None,
+        .flat_map(|reported| match reported.code {
+            7006 | 7034 => vec![(reported.end as usize, &b": any"[..])],
+            7019 => vec![(reported.end as usize, &b": any[]"[..])],
+            2339 => cast_of_import_meta(text, reported.start as usize, reported.end as usize),
+            _ => Vec::new(),
         })
         .collect();
         places.shared_sort_unstable();

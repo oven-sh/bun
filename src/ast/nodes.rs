@@ -1048,6 +1048,8 @@ pub enum PartTag {
     Runtime,
     ReactCompiler,
     DirnameFilename,
+    /// `var module = { exports: namespace, .. }, exports = module.exports;`
+    ModuleAndExports,
     BunTest,
     DeadDueToInlining,
     CommonjsNamedExport,

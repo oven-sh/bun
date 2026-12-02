@@ -1,6 +1,6 @@
 use crate::mal_prelude::*;
 use bun_alloc::Arena;
-use bun_ast::ImportRecord;
+use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_collections::VecExt;
 
 use crate::{Index, LinkerContext};
@@ -80,6 +80,7 @@ pub(crate) fn find_imported_css_files_in_js_order(
                 let record = &records[import_record_index as usize];
                 if record.source_index.is_valid()
                     && !visited.is_set(record.source_index.get() as usize)
+                    && !record.flags.contains(ImportRecordFlags::CHUNK_IS_LOADED)
                 {
                     stack.push(Frame::Enter(record.source_index));
                 }

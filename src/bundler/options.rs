@@ -2,6 +2,7 @@
 //! into the concrete `BundleOptions` the bundler and runtime consume.
 
 use bun_analytics as analytics;
+use bun_ast::ImportRecordFlags;
 use bun_collections::{StringArrayHashMap, StringHashMap};
 use bun_core::strings;
 use bun_core::{Global, Output};
@@ -110,6 +111,15 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
 pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
     let package = external.package_of(specifier);
     external.matches_pattern(specifier) || package.is_some_and(|it| !is_node_builtin(it))
+}
+
+/// What follows the last `node_modules` in `path`. The project can be in `node_modules` itself.
+pub fn path_in_node_modules(path: &[u8]) -> Option<&[u8]> {
+    let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+    let inside = bun_paths::strip_prefix(path, cwd).map_or(path.len(), |it| it.len() + 1);
+    let path = &path[path.len().saturating_sub(inside)..];
+    let needle = bun_paths::NODE_MODULES_NEEDLE;
+    Some(&path[strings::last_index_of(path, needle)? + needle.len()..])
 }
 
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[
@@ -1082,6 +1092,16 @@ pub struct ResolveFileExtensions {
     pub(crate) default: ResolveFileExtensionsGroup,
 }
 
+impl ResolveFileExtensions {
+    /// For `./a`, so that the file which is bundled is the one that has been type checked.
+    pub fn try_those_of_typescript_first(&mut self) {
+        let tried: [&[u8]; 4] = [b".ts", b".tsx", b".js", b".jsx"];
+        for order in [&mut self.default.esm, &mut self.default.default] {
+            order.sort_by_key(|it| (tried.iter().position(|first| **first == **it)).unwrap_or(4));
+        }
+    }
+}
+
 impl Default for ResolveFileExtensions {
     fn default() -> Self {
         ResolveFileExtensions {
@@ -1301,25 +1321,181 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// With `is_library`, the entry points that aren't code, and a declaration file for each.
+    pub data_entry_points: &'i [(&'a [u8], Vec<u8>)],
+    /// The entry points that nobody named: with `is_library`, `transform_only` makes one of each module.
+    pub only_imported: &'i [&'a [u8]],
+    /// With `is_library`, the entry points whose `module` is that of the output, and whether they are CommonJS.
+    pub assigning: &'i [(&'a [u8], bool)],
     /// `output_dir`
     pub outdir: &'a [u8],
+    /// `output_format`. `None`: each file keeps its syntax.
+    pub format: Option<Format>,
+    /// All that the bundler matches in `imports` and `exports`, but for `import` and `require`.
+    pub matched_conditions: &'i [Box<[u8]>],
+    /// The specifiers that lead to a package in the bundle.
+    pub bundled_packages: &'i [&'a [u8]],
+    pub writes_package: bool,
+    pub own_package: &'a OwnPackage,
+    pub bundled_exports: &'i [BundledExports<'i>],
+    pub commonjs_imports: &'i [CommonJsImport<'i>],
     /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
     pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
     /// For the check to fill, if it emits declaration files.
     pub declared_exports: &'i mut Vec<DeclaredExports>,
+    pub imported_types: &'i mut Vec<ImportedType>,
+    /// The indices in `commonjs_imports` where it's `exports.default` to the types, and whether that has a `default`.
+    pub imports_of_default_member: &'i mut Vec<(usize, bool)>,
 }
 
-/// The names that `import` gets from the declaration file of an entry point. The linker names them in its output
+/// With `is_library`, an import whose `default` is all of `module.exports` in Node.js, unless the bundle sees to it.
+pub struct CommonJsImport<'a> {
+    pub importer: &'a [u8],
+    pub specifier: &'a [u8],
+    pub is_dynamic: bool,
+    /// To Node.js, and the target loads CommonJS too.
+    pub is_in_es_module: bool,
+}
+
+/// `import { name } from "specifier"` or `export { name } from "specifier"`, where only the types show that it's a type.
+pub struct ImportedType {
+    pub importer: Box<[u8]>,
+    pub specifier: Box<[u8]>,
+    pub name: Box<[u8]>,
+}
+
+/// What the name of the package that `--library` writes leads to, once that's installed.
+#[derive(Clone, Default)]
+pub struct OwnPackage {
+    pub name: Box<[u8]>,
+    /// If the project has no `exports`, so that what follows the name can be a path in it.
+    pub directory: Option<Box<[u8]>>,
+    pub exports: Vec<OwnExport>,
+    /// Another major version of them can be installed, which has other files.
+    pub flexible_peers: Vec<Box<[u8]>>,
+    /// The packages that are external because they are installed with it.
+    pub dependencies: Vec<Box<[u8]>>,
+}
+
+#[derive(Clone)]
+pub struct OwnExport {
+    pub specifier: Box<[u8]>,
+    pub entry_point: Box<[u8]>,
+    /// They lead to other entry points too.
+    pub has_conditions: bool,
+}
+
+impl OwnPackage {
+    fn export(&self, specifier: &[u8]) -> Option<&OwnExport> {
+        (self.exports.iter()).find(|it| *it.specifier == *specifier)
+    }
+
+    pub(crate) fn dependency_named_by(&self, specifier: &[u8]) -> Option<&[u8]> {
+        let is_named =
+            |name: &&[u8]| matches!(specifier.strip_prefix(*name), Some([] | [b'/', ..]));
+        self.dependencies.iter().map(|it| &**it).find(is_named)
+    }
+
+    /// True if `specifier` names a dependency, and another version of it is installed for the package that has `importer`.
+    pub fn finds_other_version(&self, importer: &[u8], specifier: &[u8]) -> bool {
+        let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+        let Some(name) = self.dependency_named_by(specifier) else {
+            return false;
+        };
+        if path_in_node_modules(importer).is_none()
+            && bun_paths::strip_prefix(importer, cwd).is_some()
+        {
+            return false;
+        }
+        let installed_for = |path: &[u8]| {
+            bun_paths::ancestors::<u8>(path).find_map(|it| {
+                let parts = [it, b"node_modules", name, b"package.json"];
+                let path = bun_paths::Path::from_parts(&parts);
+                bun_sys::File::read_from(bun_core::Fd::cwd(), &path).ok()
+            })
+        };
+        matches!((installed_for(cwd), installed_for(importer)), (Some(a), Some(b)) if a != b)
+    }
+
+    /// The path that `specifier` stands for, and how a record of it is linked.
+    pub(crate) fn find(&self, specifier: &[u8]) -> Option<(Vec<u8>, ImportRecordFlags)> {
+        if let Some(export) = self.export(specifier) {
+            let mut flags = ImportRecordFlags::NAMES_ENTRY_POINT;
+            flags.set(ImportRecordFlags::NAMES_OWN_PACKAGE, export.has_conditions);
+            return Some((export.entry_point.to_vec(), flags));
+        }
+        let subpath = specifier.strip_prefix(&*self.name)?;
+        let directory =
+            (self.directory.as_deref()).filter(|_| matches!(subpath, [] | [b'/', ..]))?;
+        Some(([directory, subpath].concat(), ImportRecordFlags::empty()))
+    }
+}
+
+/// All that the JavaScript exports which `export * from` or `import * as` names, if its syntax shows that.
+pub struct BundledExports<'a> {
+    pub importer: &'a [u8],
+    pub specifier: &'a [u8],
+    pub names: Vec<&'a [u8]>,
+}
+
+/// The values that `import` gets from the declaration file of an entry point. The linker names them in its output
 /// where the entry point's own exports are only known at run time.
 pub struct DeclaredExports {
     /// One of `TypeChecked::entry_points`.
     pub entry_point: Box<[u8]>,
-    pub names: Vec<Box<[u8]>>,
+    /// Without `default`.
+    pub names: Vec<(Box<[u8]>, DeclaredBy)>,
+    pub default: DeclaredDefault,
+    /// What it exports without a value.
+    pub types: Vec<Box<[u8]>>,
+    /// The names that `module.exports` can have from its prototype.
+    pub maybe_inherited: Vec<Box<[u8]>>,
+    /// Other packages can have what it assigns to `module.exports`.
+    pub assigns_shared_value: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredBy {
+    Bundle,
+    /// An `export *` that stays an import.
+    Import,
+    /// No statement exports it: a `declare const enum`, whose uses are inlined, and `__esModule`.
+    TypesOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredDefault {
+    None,
+    /// `export =`: all of `module.exports`.
+    WholeModule,
+    /// `export default`: `module.exports.default`.
+    Member,
+    /// `export default` for JavaScript that doesn't show which of the two it is.
+    MemberOrWholeModule,
+}
+
+impl DeclaredDefault {
+    pub(crate) fn can_be_member(self) -> bool {
+        matches!(self, Self::Member | Self::MemberOrWholeModule)
+    }
 }
 
 /// `BundleOptions::type_check`. Errors are added to `log`, or reported in another way. Returns
 /// whether the build goes on.
 pub type TypeCheck = fn(checked: TypeChecked<'_, '_>, log: &mut bun_ast::Log) -> bool;
+
+pub struct PendingWrites<'a> {
+    pub output_dir: &'a [u8],
+    /// Relative to `output_dir`.
+    pub outputs: Vec<&'a [u8]>,
+    pub entry_points: Vec<&'a [u8]>,
+    /// The `inputs` that aren't just copied.
+    pub modules: Vec<&'a [u8]>,
+    pub inputs: Vec<&'a [u8]>,
+}
+
+/// `BundleOptions::before_writing`. Errors are added to `log`. Returns whether the build goes on.
+pub type BeforeWriting = fn(writes: &PendingWrites<'_>, log: &mut bun_ast::Log) -> bool;
 
 /// BundleOptions is effectively webpack + babel
 pub struct BundleOptions<'a> {
@@ -1383,7 +1559,7 @@ pub struct BundleOptions<'a> {
     pub asset_naming: Box<[u8]>,
     pub chunk_naming: Box<[u8]>,
     pub public_path: Box<[u8]>,
-    pub(crate) extension_order: ResolveFileExtensions,
+    pub extension_order: ResolveFileExtensions,
     pub(crate) main_field_extension_order: &'static [&'static [u8]],
     /// This list applies to all extension resolution cases. The runtime uses
     /// this for implementing `require.extensions`
@@ -1445,6 +1621,10 @@ pub struct BundleOptions<'a> {
     pub minify_syntax: bool,
     /// See `Features::is_library` of the parser.
     pub is_library: bool,
+    pub before_writing: Option<BeforeWriting>,
+    /// `--library`: a `package.json` that the build writes says what each file is, and leads to it.
+    pub writes_package: bool,
+    pub own_package: OwnPackage,
     pub minify_identifiers: bool,
     pub keep_names: bool,
     pub dead_code_elimination: bool,
@@ -1685,6 +1865,9 @@ impl<'a> BundleOptions<'a> {
             minify_whitespace: self.minify_whitespace,
             minify_syntax: self.minify_syntax,
             is_library: self.is_library,
+            before_writing: self.before_writing,
+            writes_package: self.writes_package,
+            own_package: self.own_package.clone(),
             minify_identifiers: self.minify_identifiers,
             keep_names: self.keep_names,
             dead_code_elimination: self.dead_code_elimination,
@@ -1948,6 +2131,9 @@ impl<'a> BundleOptions<'a> {
             minify_whitespace: false,
             minify_syntax: false,
             is_library: false,
+            before_writing: None,
+            writes_package: false,
+            own_package: OwnPackage::default(),
             minify_identifiers: false,
             keep_names: false,
             dead_code_elimination: true,
@@ -2467,6 +2653,26 @@ pub fn write_sanitized_parent_dirs<W: bun_io::Write>(
         let Some(i) = sep else { return Ok(()) };
         PathTemplate::write_replacing_slashes_on_windows(writer, b"/")?;
         rest = &rest[i + 1..];
+    }
+}
+
+/// `\u{e9}#.js` is `_e9_23.js`. Node.js reads a path in a package as a URL, some tools only read ASCII names from a
+/// tarball, and Windows has no names with the rest.
+pub fn make_output_path_portable(path: &mut Vec<u8>) {
+    let is_portable = |it: char| {
+        it.is_ascii() && !matches!(it, '#' | '?' | '%' | '*' | '<' | '>' | ':' | '"' | '|')
+    };
+    let characters = bstr::ByteSlice::chars(&path[..]).map(|it| match is_portable(it) {
+        true => vec![it as u8],
+        false => format!("_{:x}", it as u32).into_bytes(),
+    });
+    *path = characters.flatten().collect();
+}
+
+/// `a.module.css` is `a-module.css`: the bundler of an application would rename the classes again.
+pub fn rename_css_module(path: &mut [u8]) {
+    if crate::bun_css::css_modules::is_module_path(path) {
+        path[path.len() - b".module.css".len()] = b'-';
     }
 }
 

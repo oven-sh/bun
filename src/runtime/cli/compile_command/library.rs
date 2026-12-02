@@ -1,5 +1,6 @@
 mod declarations;
 mod entry_points;
+mod links;
 mod package_files;
 mod typed_files;
 
@@ -9,9 +10,11 @@ use bun_ast::Expr;
 use bun_core::{Global, Output};
 use bun_options_types::context::ContextData;
 use bun_paths::{Path, without_trailing_sep};
+use bun_sema::util::SharedSort;
 
 pub(crate) use self::declarations::{add_declaration_files, is_declaration_file};
-pub(crate) use self::package_files::add_package_files;
+pub(crate) use self::links::{make_room_for_bundles, make_room_for_package};
+pub(crate) use self::package_files::{add_package_files, own_package};
 pub(crate) use self::typed_files::{TypedOutputs, add_typed_files, is_typed_file};
 use super::configuration::{exit_without_entry_point, load_script_as_code};
 use crate::cli::script_or_command::nearest_package_json;
@@ -26,6 +29,10 @@ const EXTERNAL_PACKAGE_FIELDS: [&[u8]; 3] = [
 pub(super) enum LibraryError {
     OutdirHoldsProject { outdir: Vec<u8> },
     EntryPointInsideOutdir { entry_point: Vec<u8> },
+    ModuleInsideOutdir { module: Vec<u8> },
+    OutputOutsideOutdir { output: Vec<u8> },
+    LinkedFolderInOutdir { output: Vec<u8>, link: Vec<u8> },
+    LinkNotReplaced { link: Vec<u8>, code: &'static [u8] },
     BackslashInEntryPoint { entry_point: Vec<u8> },
     UnparsablePackageJson { path: Vec<u8> },
     NoEntryPoint { directory: Vec<u8> },
@@ -45,6 +52,22 @@ impl LibraryError {
                 entry_point,
                 b" is inside --outdir, where it would be overwritten. Choose another --outdir",
             ]),
+            Self::ModuleInsideOutdir { module } => write(&[
+                module,
+                b" is imported, and would be overwritten. Choose another --outdir",
+            ]),
+            Self::OutputOutsideOutdir { output } => {
+                write(&[output, b" would be written outside --outdir"]);
+            }
+            Self::LinkedFolderInOutdir { output, link } => write(&[
+                output,
+                b" would be written through the link ",
+                link,
+                b". Remove the link, or choose another --outdir",
+            ]),
+            Self::LinkNotReplaced { link, code } => {
+                write(&[b"could not replace the link ", link, b": ", code]);
+            }
             Self::BackslashInEntryPoint { entry_point } => write(&[
                 b"the entry point ",
                 entry_point,
@@ -57,6 +80,13 @@ impl LibraryError {
                 b" or in its src folder",
             ]),
         }
+    }
+
+    fn add_to(&self, log: &mut bun_ast::Log) {
+        let mut message = Vec::new();
+        self.write_message(&mut message);
+        let message = BStr::new(&message);
+        log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{message}"));
     }
 
     #[cold]
@@ -204,6 +234,8 @@ fn find_external_packages(
             }
         }
     }
+    packages.shared_sort();
+    packages.dedup();
     Ok(packages)
 }
 

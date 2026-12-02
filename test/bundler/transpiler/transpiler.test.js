@@ -1983,6 +1983,24 @@ class Test extends Bar {
       ts.expectPrinted_("export = {foo: 123}", "module.exports = { foo: 123 }");
     });
 
+    it("export = of a type", () => {
+      ts.expectPrinted_("interface Foo {}\nexport = Foo", "");
+      ts.expectPrinted_("type Foo = 1;\nexport = Foo", "");
+      ts.expectPrinted_("declare namespace Foo { type A = 1 }\nexport = Foo", "");
+      ts.expectPrinted_("interface Foo {}\nfunction Foo() {}\nexport = Foo", "function Foo() {}\nmodule.exports = Foo");
+      for (const value of [
+        "const Foo: Foo",
+        "function Foo(): void",
+        "class Foo {}",
+        "enum Foo {}",
+        "namespace Foo { const a: 1 }",
+        "namespace Foo { export const a: 1 }",
+        "namespace Foo.Bar { function a(): void }",
+      ]) {
+        ts.expectPrinted_(`interface Foo {}\ndeclare ${value}\nexport = Foo`, "module.exports = Foo");
+      }
+    });
+
     it("export default class implements TypeScript regression", () => {
       expect(
         transpiler

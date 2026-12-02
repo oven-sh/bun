@@ -1248,6 +1248,7 @@ pub struct ScopeUses<'a> {
     parts: &'a [js_ast::Part],
     parts_live: &'a bun_collections::AutoBitSet,
     symbols: &'a symbol::Map,
+    raw_imports: &'a js_ast::ast_result::RawImports,
     index: core::cell::OnceCell<ScopeUseIndex>,
 }
 
@@ -1275,6 +1276,7 @@ impl<'a> ScopeUses<'a> {
         parts: &'a [js_ast::Part],
         parts_live: &'a bun_collections::AutoBitSet,
         symbols: &'a symbol::Map,
+        raw_imports: &'a js_ast::ast_result::RawImports,
     ) -> Self {
         ScopeUses {
             source_index,
@@ -1282,6 +1284,7 @@ impl<'a> ScopeUses<'a> {
             parts,
             parts_live,
             symbols,
+            raw_imports,
             index: core::cell::OnceCell::new(),
         }
     }
@@ -1347,6 +1350,9 @@ impl ScopeUseIndex {
     fn build(file: &ScopeUses<'_>) -> ScopeUseIndex {
         let mut index = ScopeUseIndex::default();
 
+        for raw in (file.raw_imports.values().iter()).filter(|it| it.can_be_read_early) {
+            index.everywhere.insert(raw.symbol, ());
+        }
         for (part_index, part) in file.parts.iter().enumerate() {
             if !file.parts_live.is_set(part_index) {
                 continue;

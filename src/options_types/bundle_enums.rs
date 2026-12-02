@@ -47,6 +47,15 @@ impl Format {
         self == Format::Esm
     }
 
+    /// The name of the format that the extension of `path` stands for, if it's another one.
+    pub fn required_instead_by(self, path: &[u8]) -> Option<&'static str> {
+        match self {
+            Format::Cjs if path.ends_with(b".mjs") => Some("esm"),
+            Format::Esm if path.ends_with(b".cjs") => Some("cjs"),
+            _ => None,
+        }
+    }
+
     pub const MAP: __ComptimeStringMap_FORMAT_MAP = __ComptimeStringMap_FORMAT_MAP(());
 
     // `to_js`/`from_js` live as extension-trait methods in the `*_jsc` crate.

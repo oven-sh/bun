@@ -271,6 +271,18 @@ pub type TsEnumsMap =
 /// The printer emits that symbol in place of the property access.
 pub type ImportMemberBindings =
     ArrayHashMap<Ref, StringHashMap<Ref, AstAlloc>, AutoContext, AstAlloc>;
+/// By `a` in `import _a from "commonjs"; var a = ..(_a);`
+pub type RawImports = ArrayHashMap<Ref, RawImport, AutoContext, AstAlloc>;
+
+#[derive(Clone, Copy)]
+pub struct RawImport {
+    /// `_a`
+    pub symbol: Ref,
+    pub is_namespace: bool,
+    pub has_default_in_default: bool,
+    /// Before `var a` has run.
+    pub can_be_read_early: bool,
+}
 
 impl<'a> Ast<'a> {
     pub fn from_parts(parts: Box<[Part]>, arena: &'a bun_alloc::MimallocArena) -> Ast<'a> {

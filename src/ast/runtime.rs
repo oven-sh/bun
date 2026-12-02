@@ -178,10 +178,12 @@ pub struct Imports {
     pub(crate) __MEMO_CACHE_SENTINEL: Ref,
     pub(crate) __EARLY_RETURN_SENTINEL: Ref,
     pub(crate) __rawTemplate: Ref,
+    pub(crate) __importMeta: Ref,
+    pub(crate) __isMain: Ref,
 }
 
 impl Imports {
-    pub const ALL: [&'static [u8]; 28] = [
+    pub const ALL: [&'static [u8]; 30] = [
         b"__name",
         b"__require",
         b"__export",
@@ -210,12 +212,14 @@ impl Imports {
         b"__MEMO_CACHE_SENTINEL",
         b"__EARLY_RETURN_SENTINEL",
         b"__rawTemplate",
+        b"__importMeta",
+        b"__isMain",
     ];
 
     /// Rust stable cannot sort in `const`; precomputed here and verified by
     /// the test in `tests` below.
     #[cfg(test)]
-    const ALL_SORTED: [&'static [u8]; 28] = [
+    const ALL_SORTED: [&'static [u8]; 30] = [
         b"$$typeof",
         b"__EARLY_RETURN_SENTINEL",
         b"__MEMO_CACHE_SENTINEL",
@@ -226,6 +230,8 @@ impl Imports {
         b"__export",
         b"__exportDefault",
         b"__exportValue",
+        b"__importMeta",
+        b"__isMain",
         b"__jsonParse",
         b"__legacyDecorateClassTS",
         b"__legacyDecorateParamTS",
@@ -248,35 +254,37 @@ impl Imports {
 
     /// When generating the list of runtime imports, we sort it for determinism.
     /// This is a lookup table so we don't need to resort the strings each time
-    pub const ALL_SORTED_INDEX: [usize; 28] = [
-        15, // __name
-        25, // __require
+    pub const ALL_SORTED_INDEX: [usize; 30] = [
+        17, // __name
+        27, // __require
         7,  // __export
-        24, // __reExport
+        26, // __reExport
         9,  // __exportValue
         8,  // __exportDefault
-        14, // __merge
-        11, // __legacyDecorateClassTS
-        12, // __legacyDecorateParamTS
-        13, // __legacyMetadataTS
-        22, // __publicField
-        18, // __privateIn
-        17, // __privateGet
-        16, // __privateAdd
-        20, // __privateSet
-        19, // __privateMethod
+        16, // __merge
+        13, // __legacyDecorateClassTS
+        14, // __legacyDecorateParamTS
+        15, // __legacyMetadataTS
+        24, // __publicField
+        20, // __privateIn
+        19, // __privateGet
+        18, // __privateAdd
+        22, // __privateSet
+        21, // __privateMethod
         6,  // __decoratorStart
         5,  // __decoratorMetadata
-        26, // __runInitializers
+        28, // __runInitializers
         4,  // __decorateElement
         0,  // $$typeof
-        27, // __using
+        29, // __using
         3,  // __callDispose
-        10, // __jsonParse
-        21, // __promiseAll
+        12, // __jsonParse
+        23, // __promiseAll
         2,  // __MEMO_CACHE_SENTINEL
         1,  // __EARLY_RETURN_SENTINEL
-        23, // __rawTemplate
+        25, // __rawTemplate
+        10, // __importMeta
+        11, // __isMain
     ];
 
     pub const NAME: &'static [u8] = b"bun:wrap";
@@ -313,6 +321,8 @@ impl Imports {
             25 => self.__MEMO_CACHE_SENTINEL,
             26 => self.__EARLY_RETURN_SENTINEL,
             27 => self.__rawTemplate,
+            28 => self.__importMeta,
+            29 => self.__isMain,
             _ => return None,
         };
         r.to_nullable()
@@ -349,6 +359,8 @@ impl Imports {
             25 => Some(&mut self.__MEMO_CACHE_SENTINEL),
             26 => Some(&mut self.__EARLY_RETURN_SENTINEL),
             27 => Some(&mut self.__rawTemplate),
+            28 => Some(&mut self.__importMeta),
+            29 => Some(&mut self.__isMain),
             _ => None,
         }
     }

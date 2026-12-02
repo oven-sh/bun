@@ -11,6 +11,7 @@ use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_js_parser::parser::Runtime;
 use bun_options_types::context::MacroOptions;
 use bun_options_types::schema::api;
+use bun_resolver::package_json::Package;
 use bun_sys::{self, Fd};
 
 extern crate bun_standalone_graph as bun_standalone_module_graph;
@@ -144,6 +145,36 @@ impl BuildCommand {
             Global::exit(1);
         }
 
+        if ctx.bundler_options.library {
+            if ctx.bundler_options.transform_only {
+                // What has no file of its own must not run once for each file that imports it.
+                ctx.bundler_options.code_splitting =
+                    ctx.bundler_options.output_format == options::Format::Esm;
+            }
+            let options = &ctx.bundler_options;
+            let namings = [
+                ("--entry-naming", &options.entry_naming),
+                ("--chunk-naming", &options.chunk_naming),
+            ];
+            for (flag, naming) in &namings[..1 + usize::from(options.code_splitting)] {
+                if let Some(format) = options.output_format.required_instead_by(naming) {
+                    Output::err_generic(
+                        "Node.js only loads the files that {}={} names as {}. Use --format={}, or another extension",
+                        (flag, bstr::BStr::new(naming), format, format),
+                    );
+                    Global::exit(1);
+                }
+                let extension = bun_paths::extension(naming);
+                if !matches!(extension, b"" | b".[ext]" | b".js" | b".mjs" | b".cjs") {
+                    Output::err_generic(
+                        "Node.js can't import the files that {}={} names. Use .js, .mjs, .cjs or .[ext]",
+                        (flag, bstr::BStr::new(naming)),
+                    );
+                    Global::exit(1);
+                }
+            }
+        }
+
         // Note: clone the first entry point so `outfile` can borrow owned
         // storage instead of `this_transpiler.options.entry_points[0]`, which
         // would otherwise hold an immutable borrow of `this_transpiler` across
@@ -191,8 +222,10 @@ impl BuildCommand {
             None
         };
 
+        // A package has all the modules that it imports, in the format that its `package.json` names.
+        let skips_bundler = ctx.bundler_options.transform_only && !ctx.bundler_options.library;
         if let Some(type_check) = type_check
-            && ctx.bundler_options.transform_only
+            && skips_bundler
         {
             // Nothing is bundled, so nothing has been resolved or read.
             let entry_points = this_transpiler.options.entry_points.iter();
@@ -204,13 +237,30 @@ impl BuildCommand {
                 conditions: &ctx.args.conditions,
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
+                data_entry_points: &[],
+                only_imported: &[],
+                assigning: &[],
                 sources: &mut core::iter::empty(),
                 outdir: &ctx.bundler_options.outdir,
+                format: None,
+                matched_conditions: &[],
+                bundled_packages: &[],
+                writes_package: false,
+                own_package: &Default::default(),
+                bundled_exports: &[],
+                commonjs_imports: &[],
+                imports_of_default_member: &mut Vec::new(),
                 is_external: &|it| {
-                    (are_packages_external || options::is_marked_external(external, it))
-                        .then_some(true)
+                    // `@/a` can only be one of the `paths`.
+                    let is_package = Package::parse_name(it).is_some_and(|it| {
+                        strings::is_npm_package_name(it) && !it.starts_with(b"@/")
+                    });
+                    (are_packages_external && is_package
+                        || options::is_marked_external(external, it))
+                    .then_some(true)
                 },
                 declared_exports: &mut Vec::new(),
+                imported_types: &mut Vec::new(),
             };
             if !type_check(checked, log_ref) {
                 log_ref.print(Output::error_writer())?;
@@ -285,6 +335,17 @@ impl BuildCommand {
         this_transpiler.options.split_require = ctx.bundler_options.split_require;
         this_transpiler.options.minify_syntax = ctx.bundler_options.minify_syntax;
         this_transpiler.options.is_library = ctx.bundler_options.dts;
+        if ctx.bundler_options.library {
+            this_transpiler.options.before_writing =
+                Some(super::compile_command::make_room_for_bundles);
+            this_transpiler.options.writes_package = true;
+            // Both have to know what each chunk imports.
+            this_transpiler.options.fold_chunks = !ctx.bundler_options.transform_only;
+            this_transpiler.options.split_require &= !ctx.bundler_options.transform_only;
+            if ctx.args.extension_order.is_empty() {
+                (this_transpiler.options.extension_order).try_those_of_typescript_first();
+            }
+        }
         this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
         this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
         this_transpiler.options.keep_names = ctx.bundler_options.keep_names;
@@ -513,6 +574,10 @@ impl BuildCommand {
         };
 
         this_transpiler.options.root_dir = src_root_dir.into();
+        if ctx.bundler_options.library {
+            this_transpiler.options.own_package =
+                super::compile_command::own_package(ctx, src_root_dir);
+        }
         this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
         this_transpiler.options.transform_only = ctx.bundler_options.transform_only;
 
@@ -554,7 +619,7 @@ impl BuildCommand {
             options::CompileTargetBuiltins::Host
         };
 
-        if !this_transpiler.options.production {
+        if !this_transpiler.options.production && !ctx.bundler_options.library {
             this_transpiler
                 .options
                 .conditions
@@ -615,12 +680,11 @@ impl BuildCommand {
         let opt_public_path: Box<[u8]> = this_transpiler.options.public_path.clone();
         let opt_output_format = this_transpiler.options.output_format;
         let opt_source_map = this_transpiler.options.source_map;
-        let opt_transform_only = this_transpiler.options.transform_only;
         let env_ptr = this_transpiler.env;
 
         let _watcher;
         let mut output_files: Vec<options::OutputFile> = 'brk: {
-            if ctx.bundler_options.transform_only {
+            if skips_bundler {
                 this_transpiler.options.import_path_format = options::ImportPathFormat::Relative;
                 this_transpiler.options.allow_runtime = false;
                 this_transpiler.resolver.opts.allow_runtime = false;
@@ -777,23 +841,24 @@ impl BuildCommand {
         }
 
         let mut already_in_outdir = Vec::new();
+        let declarations = crate::cli::check_command::take_declarations();
+        let declared: Vec<Vec<u8>> = (declarations.files.iter())
+            .map(|it| it.source.clone())
+            .collect();
         if ctx.bundler_options.dts {
-            match super::compile_command::add_declaration_files(
-                crate::cli::check_command::take_declaration_files(),
+            let Some(kept) = super::compile_command::add_declaration_files(
+                declarations,
                 src_root_dir,
                 Some(&ctx.bundler_options.outdir),
-                !ctx.bundler_options.transform_only,
-                ctx.bundler_options.output_format,
+                ctx.bundler_options.library,
+                log_ref,
                 &mut output_files,
-            ) {
-                Ok(paths) => already_in_outdir = paths,
-                Err(error) => {
-                    let mut message = Vec::new();
-                    error.write_message(&mut message);
-                    Output::err_generic("{}", (bstr::BStr::new(&message),));
-                    exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
-                }
-            }
+            ) else {
+                log_ref.print(Output::error_writer())?;
+                Output::flush();
+                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
+            };
+            already_in_outdir = kept;
             if let Some(option) = skips_typed_files_for {
                 crate::cli::check_command::warn_about_skipped_typed_files(option, log_ref);
             }
@@ -824,6 +889,16 @@ impl BuildCommand {
                 log_ref,
                 &mut output_files,
             );
+            if !super::compile_command::make_room_for_package(
+                ctx,
+                &declared,
+                &output_files,
+                log_ref,
+            ) {
+                log_ref.print(Output::error_writer())?;
+                Output::flush();
+                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
+            }
         }
 
         let output_files: &mut [options::OutputFile] = &mut output_files;
@@ -1144,7 +1219,7 @@ impl BuildCommand {
             }
 
             if log_ref.errors == 0 {
-                if opt_transform_only {
+                if skips_bundler {
                     bun_core::prettyln!(
                         "<green>Transpiled file in {}ms<r>",
                         (bun_core::time::nano_timestamp() - cli_start_time())

@@ -393,6 +393,8 @@ pub struct Resolver<'a> {
     /// Read the "browser" field in package.json files?
     /// For Bun's runtime, we don't.
     pub(crate) care_about_browser_field: bool,
+    /// `opts.main_fields` also says what is read from a `package.json` into the cache.
+    only_reads_main_field: bool,
 
     pub debug_logs: Option<DebugLogs>,
     pub elapsed: u64, // tracing
@@ -543,6 +545,7 @@ impl<'a> Resolver<'a> {
             care_about_bin_folder: from.care_about_bin_folder,
             care_about_scripts: from.care_about_scripts,
             care_about_browser_field: from.care_about_browser_field,
+            only_reads_main_field: false,
             // `DebugLogs` owns Vecs — per-worker fresh.
             debug_logs: None,
             elapsed: 0,
@@ -901,6 +904,7 @@ impl<'a> Resolver<'a> {
             log,
             extension_order: options::ExtOrder::DefaultDefault,
             care_about_browser_field,
+            only_reads_main_field: false,
             care_about_bin_folder: false,
             care_about_scripts: false,
             debug_logs: None,
@@ -1779,6 +1783,71 @@ impl<'a> Resolver<'a> {
             ResultUnion::NotFound => Err(crate::Error::ModuleNotFound),
             ResultUnion::Failure(e) => Err(e),
         }
+    }
+
+    /// The file that an import leads to if nothing is external.
+    pub fn resolve_external<'r>(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &'r [u8],
+        kind: ast::ImportKind,
+    ) -> Option<Result<'r>> {
+        let external = core::mem::take(&mut self.opts.external);
+        let packages = core::mem::take(&mut self.opts.packages);
+        let found = self.resolve(source_dir, import_path, kind);
+        (self.opts.external, self.opts.packages) = (external, packages);
+        found.ok()
+    }
+
+    /// The same for Node.js, whatever the target is.
+    pub fn resolve_external_like_node<'r>(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &'r [u8],
+        kind: ast::ImportKind,
+    ) -> Option<Result<'r>> {
+        let mut conditions = options::Conditions::default();
+        for (map, own) in [
+            (&mut conditions.import, &b"import"[..]),
+            (&mut conditions.require, b"require"),
+        ] {
+            for condition in [own, b"node", b"node-addons", b"default"] {
+                map.insert(condition, ());
+            }
+        }
+        let saved = (
+            core::mem::replace(&mut self.opts.conditions, conditions),
+            core::mem::take(&mut self.care_about_browser_field),
+        );
+        self.only_reads_main_field = true;
+        let found = self.resolve_external(source_dir, import_path, kind);
+        self.only_reads_main_field = false;
+        (self.opts.conditions, self.care_about_browser_field) = saved;
+        found
+    }
+
+    /// `a` for `#a`, if `package.json` has `"imports": { "#a": "a" }`.
+    pub fn package_imported_as(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &[u8],
+        kind: ast::ImportKind,
+    ) -> Option<Vec<u8>> {
+        let directory = self.read_dir_info_ignore_error(source_dir);
+        let package_json = core::iter::successors(directory, |it| it.get_parent())
+            .find_map(|it| it.package_json)?;
+        let found = ESModule {
+            conditions: match kind {
+                ast::ImportKind::Require | ast::ImportKind::RequireResolve => {
+                    &self.opts.conditions.require
+                }
+                _ => &self.opts.conditions.import,
+            },
+            debug_logs: None,
+            stack_check: StackCheck::init(),
+        }
+        .resolve_imports(import_path, &package_json.imports.as_ref()?.root);
+        (found.status == crate::package_json::Status::PackageResolve).then(|| found.path.to_vec())
     }
 
     /// Runs a resolution but also checking if a Bun Bake framework has an
@@ -5617,6 +5686,9 @@ impl<'a> Resolver<'a> {
 
                 for key in main_field_keys.iter() {
                     let key: &[u8] = key;
+                    if this.only_reads_main_field && key != b"main" {
+                        continue;
+                    }
                     let field_rel_path = match main_field_values.get(key) {
                         Some(v) => v,
                         None => {

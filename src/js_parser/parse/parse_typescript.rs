@@ -247,6 +247,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         };
 
         // Parse the statements inside the namespace
+        let ambient_values_before = p.ambient_value_names.len();
         let mut stmts: BumpVec<'_, Stmt> = BumpVec::new_in(p.arena);
         if p.lexer.token == T::TDot {
             let dot_loc = p.lexer.loc();
@@ -406,6 +407,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             p.pop_and_discard_scope(scope_index);
             if opts.scope.is_module() {
                 p.local_type_names.put(name_text, true)?;
+            }
+            if opts.is_typescript_declare
+                && (!stmts.is_empty() || p.ambient_value_names.len() > ambient_values_before)
+            {
+                p.ambient_value_names.push(name_text);
             }
             return Ok(p.s(S::TypeScript {}, loc));
         }
@@ -741,6 +747,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.expect(T::TCloseBrace)?;
 
         if opts.is_typescript_declare {
+            p.ambient_value_names.push(name_text);
             if opts.scope.is_namespace() && opts.is_export {
                 p.has_non_local_export_declare_inside_namespace = true;
             }

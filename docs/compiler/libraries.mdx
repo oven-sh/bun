@@ -99,7 +99,21 @@ bun build --library
 
 To keep your own `package.json`, run [`bun build --dts`](/bundler#dts) and add the `"aot"` condition yourself. Put it first, because the first condition that matches wins.
 
-`--format=cjs` writes a CommonJS package instead, with `"type": "commonjs"` and no `"aot"` condition. Node.js sees the named exports of each bundle, as it does for an ES module. Don't add `--no-bundle`, which keeps the `import` and `export` statements of each file.
+Each entry point gets the subpath that `exports` in your `package.json` has for it, or else the path of its source: `src/extra.ts` becomes `greeter/extra`. Without `exports`, `greeter` itself is the `index` file, or the entry point that `module`, `main` or `types` names. Your sources can import these names too. A pattern such as `"./features/*"` adds a subpath for each entry point that it matches, and `null` keeps a subpath or a condition closed. Style sheets are exported with their extension, as in `greeter/index.css`, and stay `.css` files if `--entry-naming` ends in `.mjs`.
+
+`import.meta`, `__dirname`, `__filename` and `require.resolve()` say where the package is installed, unless the target is `browser`. Bun writes the files that `require.resolve("./worker.js")` names, so that you can run or `require()` them. `import.meta.main` and `require.main === module` are only true in the file that is run.
+
+`--format=cjs` writes a CommonJS package instead, with `"type": "commonjs"` and no `"aot"` condition. Node.js sees the named exports of each bundle, as it does for an ES module. A file that only has the code of ES modules starts with `"use strict"`. If a file has `export` and also assigns to `module.exports`, `require()` gets the assigned value with the exports added to it.
+
+`dependencies` and `peerDependencies` stay imports, except where a package in the bundle has its own version of one. That holds for `imports` in `package.json`, `paths` in `tsconfig.json` and relative paths that lead to such a package too. In Node.js, `import` needs the whole name of a file in a package that has no `exports`, so `lodash/fp` becomes `lodash/fp.js`. Bun keeps the name and warns if the range of a peer dependency allows more than one major version, or if the name is a folder that has one file for Node.js and another for bundlers. The default import of a JSON file in a dependency gets `with { type: "json" }`. That's all that Node.js can import from the file, so Bun bundles it for other imports.
+
+`--no-bundle` writes one file for each module that the entry points import, in the format of the package. An ES module has no `require()`. With `--format=esm`, Bun puts the code of CommonJS modules and what they load into chunks, as `--splitting` does. Packages that aren't installed with yours, such as `devDependencies`, go into `_node_modules`. Where modules import each other and one exports the default import of a CommonJS dependency, Bun adds a file such as `_dependency.interop.js` that reads it first. Node.js can't import a style sheet, so with `--target=node` Bun writes the file and leaves out `import "./a.css"`.
+
+To check how each `moduleResolution` sees the package, run [Are the Types Wrong?](https://arethetypeswrong.github.io) on it. A CommonJS package passes the default profile. A package of ES modules passes the `esm-only` profile, because not every version of Node.js can `require()` it.
+
+```bash terminal icon="terminal"
+bunx @arethetypeswrong/cli --pack dist --profile esm-only
+```
 
 The build of a program doesn't report type errors in your package, so run `bun check` before you publish, and try the package in an app. There, `bun check --aot --all ./main.ts` lists them too.
 

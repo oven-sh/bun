@@ -1,6 +1,7 @@
 use bun_ast::{Loader, Log};
 use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
 use bun_paths::Path;
+use bun_sema::program::WrittenFor;
 use bun_sema_driver::declaration_imports::declares_globals;
 use bun_sema_driver::typed_files::javascript_path_beside;
 
@@ -109,7 +110,7 @@ pub(crate) fn add_typed_files(
             && request.writes_to_outdir
             && declares_globals(&typed.path, &typed.text)
         {
-            name_source(&mut typed.text, &typed.path, source, false);
+            name_source(&mut typed.text, &typed.path, source, WrittenFor::Code);
         }
     }
     drop(javascript);

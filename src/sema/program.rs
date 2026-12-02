@@ -23,7 +23,10 @@ pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
 pub use self::code_imports::may_name_type_at_run_time;
 pub use self::code_load::CompileInputs;
-pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
+pub use self::earlier_outputs::{
+    AssigningEntryPoint, BuildFiles, BundledExports, CommonJsImport, OwnExport, OwnPackage,
+    WrittenFor, package_around, written_by_build,
+};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
 
@@ -748,6 +751,8 @@ pub struct Files<'s> {
     /// The files that declare one of `rejected_merges`. Filled by `link`.
     files_with_rejected_merges: ArenaHashSet<'s, FileId>,
     earlier_outputs: ArenaHashSet<'s, FileId>,
+    /// By importer and module. See `is_imported_as_in_node`.
+    commonjs_imports: ArenaHashMap<'s, (FileId, FileId), bool>,
     /// `symbol.Parent` of a transient symbol, where `mergeSymbolTable` has set it to a symbol of
     /// another file.
     parents_in_other_files: ArenaHashMap<'s, Sym, Sym>,
@@ -7233,6 +7238,7 @@ impl<'s> Files<'s> {
             augmentations_of_non_modules: ArenaVec::new_in(arena),
             files_with_rejected_merges: set_in(arena),
             earlier_outputs: set_in(arena),
+            commonjs_imports: map_in(arena),
             circular_at_merge: ArenaVec::new_in(arena),
             resolved_at_merge: ArenaVec::new_in(arena),
             module_links_at_merge: Guarded::new(ArenaVec::new_in(arena)),
@@ -7327,6 +7333,7 @@ impl<'s> Files<'s> {
             }
         }
         files.set_earlier_outputs_aside(host, &mut declaring);
+        files.find_commonjs_imports();
         steps.end("errors of the program, order of declarations");
         host.parallel_while(side_jobs.len(), &|at| side_jobs[at](), &mut || {
             let last_resort = match options.declarations_of_last_resort.is_empty() {
@@ -10504,6 +10511,9 @@ impl<'s> Files<'s> {
         module: Sym,
         resolve_export_by_name: &mut dyn FnMut(Atom) -> Option<bool>,
     ) -> Option<Sym> {
+        if (usage.importer()).is_some_and(|it| self.is_imported_as_in_node(it, module.file)) {
+            return Some(self.external_module_symbol(module));
+        }
         let options = self.usage_options(usage);
         self.synthetic_default_in_mode(usage.mode(self), options, module, resolve_export_by_name)
     }
@@ -10626,7 +10636,8 @@ impl<'s> Files<'s> {
             .iter()
             .any(|d| matches!(d, Decl::File))
             && self.emit_syntax_of_import(from) == ResolutionMode::Import
-            && self.module(module.file).implied_format == ResolutionMode::Require
+            && (self.module(module.file).implied_format == ResolutionMode::Require
+                || self.is_imported_as_in_node(from, module.file))
     }
 
     /// True if the import is emitted as `require` (`getEmitSyntaxForModuleSpecifierExpression`, see
@@ -11316,7 +11327,7 @@ impl<'s> Files<'s> {
     }
 
     /// `symbol.Exports[InternalSymbolNameExportStar].Declarations`
-    fn export_stars_of(&self, symbol: Sym) -> SmallVec<[(FileId, StmtId); 4]> {
+    pub(crate) fn export_stars_of(&self, symbol: Sym) -> SmallVec<[(FileId, StmtId); 4]> {
         let mut stars = SmallVec::new();
         for &part in self.parts(symbol).iter() {
             for star in self.bound(part.file).export_stars.iter() {

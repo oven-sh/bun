@@ -158,6 +158,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 return;
             }
         }
+
+        p.record_usage_of_import_meta();
     }
 
     fn e_identifier(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
@@ -642,6 +644,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let expr = *e;
         let mut e_ = expr.data.e_template().expect("infallible: variant checked");
         if let Some(tag) = e_.tag.as_mut() {
+            p.called_binary = tag.expr.data.e_binary();
             p.visit_callee(&mut tag.expr, UsedAs::TemplateTag);
         }
 
@@ -1130,8 +1133,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             }
                             if inlined.can_be_inlined_from_property_access() {
                                 // "[obj.m][0]()" => "(0, obj.m)()"
-                                *e = if used_as == UsedAs::CallTarget
-                                    && inlined.has_value_for_this_in_call()
+                                *e = if used_as.is_callee() && inlined.has_value_for_this_in_call()
                                 {
                                     p.new_expr(E::Number::new(0.0), expr.loc)
                                         .join_with_comma(inlined)
@@ -1218,6 +1220,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         data: prefill::data::ZERO,
                     }
                     .join_with_comma(e_.value);
+                }
+
+                if let Data::EIdentifier(id) = e_.value.data
+                    && p.exports_variable_ref.is_valid()
+                    && (id.ref_ == p.module_ref || id.ref_ == p.exports_variable_ref)
+                    && p.options.output_format != crate::options::Format::Cjs
+                {
+                    p.ignore_usage(id.ref_);
+                    *e = p.new_expr(E::EString::from_static(b"undefined"), expr.loc);
+                    return;
                 }
 
                 if matches!(e_.value.data, Data::ERequireCallTarget) {
@@ -1535,7 +1547,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // "(1 ? fn : 2)()" => "fn()"
             // "(1 ? this.fn : 2)" => "this.fn"
             // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
-            if used_as == UsedAs::CallTarget && e_.yes.has_value_for_this_in_call() {
+            if used_as.is_callee() && e_.yes.has_value_for_this_in_call() {
                 *e = p
                     .new_expr(E::Number::new(0.0), e_.test.loc)
                     .join_with_comma(e_.yes);
@@ -1562,7 +1574,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // "(1 ? fn : 2)()" => "fn()"
             // "(1 ? this.fn : 2)" => "this.fn"
             // "(1 ? this.fn : 2)()" => "(0, this.fn)()"
-            if used_as == UsedAs::CallTarget && e_.no.has_value_for_this_in_call() {
+            if used_as.is_callee() && e_.no.has_value_for_this_in_call() {
                 *e = p
                     .new_expr(E::Number::new(0.0), e_.test.loc)
                     .join_with_comma(e_.no);

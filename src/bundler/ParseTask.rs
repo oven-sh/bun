@@ -292,8 +292,8 @@ impl<'a> ParseTask<'a> {
     /// Re-export of `parse_worker::get_runtime_source` as an associated fn so
     /// callers can spell it `ParseTask::get_runtime_source`.
     #[inline]
-    pub(crate) fn get_runtime_source(target: options::Target) -> RuntimeSource<'a> {
-        parse_worker::get_runtime_source(target)
+    pub(crate) fn get_runtime_source(options: &options::BundleOptions<'_>) -> RuntimeSource<'a> {
+        parse_worker::get_runtime_source(options.target, LibraryRuntime::of(options))
     }
 }
 
@@ -408,6 +408,74 @@ export var __require = /* @__PURE__ */ (x =>
   throw Error('Dynamic require of \"' + x + '\" is not supported')
 });
 ";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LibraryRuntime {
+    None,
+    ImportMeta,
+    IsMain,
+}
+
+impl LibraryRuntime {
+    fn of(options: &options::BundleOptions<'_>) -> LibraryRuntime {
+        let is_browser = options.target == options::Target::Browser;
+        match options.output_format {
+            _ if !options.is_library => LibraryRuntime::None,
+            options::Format::Cjs if options.writes_package || !is_browser => {
+                LibraryRuntime::ImportMeta
+            }
+            options::Format::Esm if options.target == options::Target::Node => {
+                LibraryRuntime::IsMain
+            }
+            options::Format::Esm if options.code_splitting && !is_browser => LibraryRuntime::IsMain,
+            _ => LibraryRuntime::None,
+        }
+    }
+}
+
+// For a Node.js without `import.meta.main`, and for the code of an entry point that is in another chunk.
+const RUNTIME_IS_MAIN: &str = r#"
+export var __isMain = (url, entry) => {
+  try {
+    var path = __require("url").fileURLToPath(new URL(entry, url));
+    return __require.resolve(path) === __require.resolve("" + process.argv[1]);
+  } catch {
+    return false;
+  }
+};
+"#;
+
+// `import.meta` in the CommonJS files of a library.
+const RUNTIME_IMPORT_META_NODE: &str = r#"
+export var __importMeta = /* @__PURE__ */ (() => {
+  var toURL = (path) => require("url").pathToFileURL(path).href;
+  return {
+    dir: __dirname,
+    dirname: __dirname,
+    env: globalThis.Bun?.env,
+    get file() {
+      return require("path").basename(__filename);
+    },
+    filename: __filename,
+    get main() {
+      return require.main?.filename === __filename;
+    },
+    path: __filename,
+    require,
+    resolve: (specifier) => {
+      if (/^(\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(specifier)) return new URL(specifier, toURL(__filename)).href;
+      var conditions = new Set(["node", "import"]);
+      var path = globalThis.Bun?.resolveSync(specifier, __dirname) ?? require.resolve(specifier, { conditions });
+      return require("path").isAbsolute(path) ? toURL(path) : globalThis.Bun ? path : "node:" + path;
+    },
+    get url() {
+      return toURL(__filename);
+    },
+  };
+})();
+"#;
+
+const RUNTIME_IMPORT_META_BROWSER: &str = "export var __importMeta = {};";
 
 // Code splitting, browser (`LinkerContext::module_preload`): an entry chunk
 // registers the chunks it can reach with `__chunks` — `nodes[i]` is chunk
@@ -527,7 +595,10 @@ export var __callDispose = (stack, error, hasError) => {
 pub mod parse_worker {
     use super::*;
 
-    fn get_runtime_source_comptime<'a>(target: options::Target) -> RuntimeSource<'a> {
+    fn get_runtime_source_comptime<'a>(
+        target: options::Target,
+        library: LibraryRuntime,
+    ) -> RuntimeSource<'a> {
         // The runtime module is the shared `runtime.js` body plus a per-target
         // `__require`/`__using` tail. Concatenating at compile time would embed
         // four copies of the 13 KB body, so each variant is assembled once on
@@ -545,13 +616,10 @@ pub mod parse_worker {
             options::Target::Node => Variant::Node,
             _ => Variant::Other,
         };
-        static SOURCES: [bun_core::Once<Box<[u8]>>; 4] = [
-            bun_core::Once::new(),
-            bun_core::Once::new(),
-            bun_core::Once::new(),
-            bun_core::Once::new(),
-        ];
-        let runtime_code: &'static [u8] = SOURCES[variant as usize].get_or_init(|| {
+        static SOURCES: [[bun_core::Once<Box<[u8]>>; 3]; 4] =
+            [const { [const { bun_core::Once::new() }; 3] }; 4];
+        let source = &SOURCES[variant as usize][library as usize];
+        let runtime_code: &'static [u8] = source.get_or_init(|| {
             let (require, using, preload): (&str, &str, &str) = match variant {
                 Variant::Bun => (RUNTIME_REQUIRE_BUN, RUNTIME_USING_BUN, ""),
                 Variant::BunMacro => (RUNTIME_REQUIRE_BUN, RUNTIME_USING_OTHER, ""),
@@ -562,7 +630,14 @@ pub mod parse_worker {
                     RUNTIME_PRELOAD_BROWSER,
                 ),
             };
-            [include_str!("../runtime.js"), require, using, preload]
+            let library = match (library, variant) {
+                (LibraryRuntime::None, _) => "",
+                (LibraryRuntime::IsMain, _) => RUNTIME_IS_MAIN,
+                (LibraryRuntime::ImportMeta, Variant::Other) => RUNTIME_IMPORT_META_BROWSER,
+                (LibraryRuntime::ImportMeta, _) => RUNTIME_IMPORT_META_NODE,
+            };
+            let shared = include_str!("../runtime.js");
+            [shared, require, using, preload, library]
                 .concat()
                 .into_bytes()
                 .into_boxed_slice()
@@ -618,8 +693,11 @@ pub mod parse_worker {
         RuntimeSource { parse_task, source }
     }
 
-    pub(crate) fn get_runtime_source<'a>(target: options::Target) -> RuntimeSource<'a> {
-        get_runtime_source_comptime(target)
+    pub(crate) fn get_runtime_source<'a>(
+        target: options::Target,
+        library: LibraryRuntime,
+    ) -> RuntimeSource<'a> {
+        get_runtime_source_comptime(target, library)
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -1083,7 +1161,7 @@ pub mod parse_worker {
                 );
 
                 let import_meta = Expr::init(E::ImportMeta {}, Loc { start: 0 });
-                let require_property = Expr::init(
+                let mut require_property = Expr::init(
                     E::Dot {
                         target: import_meta,
                         name_loc: Loc::EMPTY,
@@ -1092,6 +1170,9 @@ pub mod parse_worker {
                     },
                     Loc { start: 0 },
                 );
+                if opts.features.lower_import_meta {
+                    require_property.data = ast::ExprData::ERequireCallTarget;
+                }
                 let object_property = G::Property {
                     key: Some(Expr::init(
                         E::String {
@@ -2236,8 +2317,9 @@ pub mod parse_worker {
         opts.import_meta_glob = Some(unsafe { Resolver::import_meta_glob_host(resolver) });
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
-        opts.features.unwrap_commonjs_to_esm =
-            output_format == options::Format::Esm && FeatureFlags::UNWRAP_COMMONJS_TO_ESM;
+        opts.features.unwrap_commonjs_to_esm = output_format == options::Format::Esm
+            && FeatureFlags::UNWRAP_COMMONJS_TO_ESM
+            && !topts.transform_only;
         opts.features.top_level_await = output_format == options::Format::Esm
             || output_format == options::Format::InternalBakeDev;
         opts.features.auto_import_jsx = task.jsx.parse && topts.auto_import_jsx;
@@ -2254,6 +2336,11 @@ pub mod parse_worker {
         };
         opts.features.minify_syntax = topts.minify_syntax;
         opts.features.is_library = topts.is_library;
+        let library_runtime = LibraryRuntime::of(topts);
+        opts.features.output_has_filename = topts.is_library
+            && output_format != options::Format::Iife
+            && topts.target != options::Target::Browser;
+        opts.features.lower_import_meta = library_runtime == LibraryRuntime::ImportMeta;
         opts.features.minify_identifiers = topts.minify_identifiers;
         opts.features.minify_keep_names = topts.keep_names;
         opts.features.minify_whitespace = topts.minify_whitespace;
@@ -2407,6 +2494,8 @@ pub mod parse_worker {
         // in which we inline `true`.
         if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
             opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server());
+        } else if library_runtime == LibraryRuntime::IsMain {
+            opts.features.lower_import_meta_main = true;
         } else if target == options::Target::Node {
             opts.lower_import_meta_main_for_node_js = true;
         }
@@ -2424,7 +2513,7 @@ pub mod parse_worker {
             }
         }
         opts.module_type = task.module_type;
-        opts.is_entry_point = task.is_entry_point;
+        opts.is_entry_point = task.is_entry_point || topts.transform_only;
 
         task.jsx.parse = loader.is_jsx();
 

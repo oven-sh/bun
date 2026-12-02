@@ -1767,7 +1767,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let export = self.files().module_export(module, name)?;
-        let target = self.files().resolve_alias_if_needed(export)?;
+        let target = self.files().resolve_alias_as(export, SymFlags::VALUE)?;
         self.files()
             .flags(target)
             .intersects(SymFlags::VALUE)

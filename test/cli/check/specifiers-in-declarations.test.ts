@@ -32,7 +32,8 @@ async function declarationsOf(cwd: string, entryPoint: string, written: string, 
   return readFileSync(join(cwd, "out", written), "utf8");
 }
 
-// What is expected is what tsc 7.0.2 writes for the same project.
+// What is expected is what tsc 7.0.2 writes for the same project, with this where only `require()` finds the file.
+const required = `{ with: { "resolution-mode": "require" } }`;
 
 test("a file that `typesVersions` map is named by what is mapped to it", async () => {
   // `other` hands out types of `pkg` that its importer does not import.
@@ -52,7 +53,7 @@ test("a file that `typesVersions` map is named by what is mapped to it", async (
   });
   // TypeScript 6 maps `pkg/ts4.0/sub` once more, to `ts4.0/ts4.0/sub`, and finds nothing.
   expect(await declarationsOf(String(dir), "a.ts", "a.d.ts")).toBe(
-    `export declare const below: import("pkg/sub").T;\nexport declare const entry: import("pkg").Main;\n`,
+    `export declare const below: import("pkg/sub", ${required}).T;\nexport declare const entry: import("pkg").Main;\n`,
   );
 });
 
@@ -96,6 +97,6 @@ test("the output of a referenced project is named by its package alone, or not a
   const root = ["--root", join(String(dir), "packages")];
   // Not `@s/a/dist/sub`: `dist/sub.d.ts` is not the main file of `@s/a`, so the next path to the file is tried.
   expect(await declarationsOf(join(String(dir), "packages/b"), "src/index.ts", "b/src/index.d.ts", root)).toBe(
-    `export declare const value: import("@s/a/src/sub").T;\n`,
+    `export declare const value: import("@s/a/src/sub", ${required}).T;\n`,
   );
 });

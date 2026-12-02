@@ -268,7 +268,7 @@ impl JSBundleCompletionTask {
     fn add_declarations(&mut self, declarations: &DeclarationOutputs) {
         bun_removable_features::removable_body!(Check, Abort, {
             use crate::cli::{check_command, compile_command};
-            let emitted = check_command::take_declaration_files();
+            let emitted = check_command::take_declarations();
             let Ok(build) = &mut self.result else {
                 drop(check_command::take_module_types());
                 return;
@@ -278,22 +278,16 @@ impl JSBundleCompletionTask {
             let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
             let outdir =
                 paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
-            if let Err(error) = compile_command::add_declaration_files(
+            let kept = compile_command::add_declaration_files(
                 emitted,
                 &config.rootdir.list,
                 (!config.outdir.list.is_empty()).then_some(&outdir),
-                true,
-                config.format,
+                false,
+                &mut self.log,
                 output_files,
-            ) {
+            );
+            if kept.is_none() {
                 drop(check_command::take_module_types());
-                let mut message = Vec::new();
-                error.write_message(&mut message);
-                self.log.add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("{}", bstr::BStr::new(&message)),
-                );
                 self.result = Err(bun_bundler::Error::BuildFailed);
                 return;
             }

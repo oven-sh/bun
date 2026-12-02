@@ -108,7 +108,10 @@ use crate::util::{FxHashMap, List};
 use aot::DiagnosticClass;
 use bun_threading::Guarded;
 use errors_aliases::SpecifierSite;
-pub use errors_declaration_emit::DeclaredImport;
+pub use errors_declaration_emit::{
+    Addition, DeclaredGlobal, DeclaredImport, ExportedName, ImportedView, Importer, ModuleExports,
+    TypeParameters, ValueOrigin, javascript_typed_by,
+};
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_type_nodes::array_element_type_node;
 use errors_type_nodes::has_parse_diagnostics;
@@ -290,6 +293,8 @@ pub struct Program<'s> {
     auto_array_type: TypeId,
     /// See `Services::file_info`. Built on first use.
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
+    /// See `Checker::is_loaded_with`. Built on first use.
+    bundles: std::sync::OnceLock<errors_declaration_emit::Bundles>,
     /// See `Checker::modules_that_export`. Built on first use.
     exporting_modules: std::sync::OnceLock<errors_declaration_emit::ExportingModules>,
     /// What `exporting_modules` returns to a task that was discarded.
@@ -699,6 +704,7 @@ impl<'s> Program<'s> {
             properties_referenced_before: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
+            bundles: Default::default(),
             exporting_modules: Default::default(),
             no_exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -807,6 +813,7 @@ impl<'s> Program<'s> {
         *self.serial_variances.get_mut() = FxHashMap::default();
         *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
         *self.global_errors.get_mut() = Default::default();
+        self.bundles = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);
         self.diagnostics_of_re_resolved_calls = ByNodeIndirect::new_in(&no_nodes, session);

@@ -24,6 +24,18 @@ describe("css", () => {
     },
   });
 
+  itBundled("css-module/NamespaceObject", {
+    files: {
+      "/entry.js": `
+        import * as styles from './index.module.css'
+        console.log(Object.keys(styles).join())
+      `,
+      "/index.module.css": `.foo { color: red }`,
+    },
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "default,foo" },
+  });
+
   itBundled("css-module/BundleTwoFilesWithoutCodeSplitting", {
     files: {
       "/foo-entry.js": `

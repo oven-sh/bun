@@ -1118,6 +1118,15 @@ describe("Git's global excludes file", () => {
         "is in its default place, if the GIT_CONFIG_GLOBAL file doesn't name one",
         { user: { ...both, "elsewhere": "[user]\n\tname = A\n" }, global: "elsewhere", ignored: ["default.js"] },
       ],
+      // Windows has no variable without a value.
+      ...(isWindows
+        ? []
+        : ([
+            [
+              "is in its default place, if GIT_CONFIG_GLOBAL is empty",
+              { user: both, env: () => ({ GIT_CONFIG_GLOBAL: "" }), ignored: ["default.js"] },
+            ],
+          ] satisfies [string, Row][])),
       ["isn't read at all, if the name is empty", { user: { ".gitconfig": sets("") }, ignored: [] }],
       ["isn't there, and not the default one", { user: { ".gitconfig": sets("~/missing") }, ignored: [] }],
       [

@@ -350,9 +350,9 @@ fn xdg_git_file(home: Option<&[u8]>, name: &[u8]) -> Option<Vec<u8>> {
     Some(paths::join(&paths::join(&config, b"git"), name))
 }
 
-/// A variable in this process's environment. `None` if it's empty.
+/// A variable in this process's environment.
 fn variable(name: &[u8]) -> Option<&'static [u8]> {
-    bun_core::getenv_z(&bun_core::ZBox::from_bytes(name)).filter(|it| !it.is_empty())
+    bun_core::getenv_z(&bun_core::ZBox::from_bytes(name))
 }
 
 /// The home directory that Git uses. Git for Windows prefers `HOME`, and then `HOMEDRIVE` with `HOMEPATH` if that
@@ -364,7 +364,8 @@ fn home_for_git() -> Option<Vec<u8>> {
             let is_there = fs::kind(&paths::from_native(&share)) == Some(fs::Kind::Directory);
             is_there.then_some(share)
         };
-        if let Some(home) = variable(b"HOME").map(<[u8]>::to_vec).or_else(share) {
+        let home = variable(b"HOME").filter(|it| !it.is_empty());
+        if let Some(home) = home.map(<[u8]>::to_vec).or_else(share) {
             return Some(paths::resolve(&paths::from_native(&home), b""));
         }
     }
@@ -384,7 +385,7 @@ impl UserConfig {
         let home = home_for_git();
         let read = |file: Vec<u8>| fs::read(&file).ok().map(|text| excludes_file_in(&text));
         let files = match variable(b"GIT_CONFIG_GLOBAL") {
-            // It replaces both of the others, even if nothing is there.
+            // It replaces both of the others, even if it's empty or nothing is there.
             Some(file) => [Some(paths::from_native(file)), None],
             // Git reads `~/.gitconfig` last, so what it says wins.
             None => [
@@ -397,7 +398,7 @@ impl UserConfig {
         // Below those files is the system-wide one. Where it is depends on where Git is installed: this is the place
         // for `/usr`. So what it says is only a reason to ask Git. A Git that's elsewhere isn't asked.
         let is_off = |it: &[u8]| {
-            let off: [&[u8]; 4] = [b"0", b"false", b"no", b"off"];
+            let off: [&[u8]; 5] = [b"", b"0", b"false", b"no", b"off"];
             off.iter().any(|off| it.eq_ignore_ascii_case(off))
         };
         let system = match variable(b"GIT_CONFIG_NOSYSTEM").is_some_and(|it| !is_off(it)) {

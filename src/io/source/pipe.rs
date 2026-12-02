@@ -158,7 +158,10 @@ impl Pipe {
     /// For an end of unknown origin, which is returned if it is not a pipe.
     pub(super) fn open_for_reading(port: &Rc<Port>, end: sys::File) -> Result<Pipe, sys::File> {
         let pipe = if named_pipe::is_idle(end.fd().native()) {
-            Pipe::open(port, end)?
+            let pipe = Pipe::open(port, end)?;
+            // For the plain reads that can follow once this reader pauses.
+            named_pipe::ensure_blocking(pipe.0.handle.raw());
+            pipe
         } else {
             Pipe::new_shared(port, end.into_raw(), None)
         };

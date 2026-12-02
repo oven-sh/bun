@@ -80,6 +80,14 @@ pub fn set_blocking(handle: HANDLE) -> Result<(), NTSTATUS> {
     nt::set_file_info(handle, info)
 }
 
+pub fn ensure_blocking(handle: HANDLE) {
+    if nt::query_file_info::<FILE_PIPE_INFORMATION>(handle)
+        .is_ok_and(|info| info.CompletionMode != FILE_PIPE_QUEUE_OPERATION)
+    {
+        let _ = set_blocking(handle);
+    }
+}
+
 /// `None` if a read would block. An empty message yields `Some(0)`.
 pub fn peek_available(handle: HANDLE) -> Result<Option<usize>, NTSTATUS> {
     let [_state, available_len, message_count, _message_len] = nt::peek_pipe(handle)?;

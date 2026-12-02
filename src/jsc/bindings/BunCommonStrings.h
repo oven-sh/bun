@@ -9,6 +9,8 @@
     macro(binaryTypeBlob, blob) \
     macro(close, close) \
     macro(end, end) \
+    macro(fetchOptionMode, mode) \
+    macro(fetchOptionRedirect, redirect) \
     macro(flush, flush) \
     macro(write, write)
 
@@ -31,6 +33,7 @@
     macro(envHttpProxy, "http_proxy") \
     macro(envNO_PROXY, "NO_PROXY") \
     macro(envNoProxy, "no_proxy") \
+    macro(fetchOptionCache, "cache") \
     macro(fetchOptionCompress, "compress") \
     macro(fetchOptionCredentials, "credentials") \
     macro(fetchOptionDecompress, "decompress") \

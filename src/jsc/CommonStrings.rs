@@ -48,6 +48,9 @@ pub enum CommonStringsForRust {
     FetchOmit = 33,
     FetchSameOrigin = 34,
     FetchOptionCredentials = 35,
+    FetchOptionCache = 36,
+    FetchOptionMode = 37,
+    FetchOptionRedirect = 38,
 }
 
 unsafe extern "C" {

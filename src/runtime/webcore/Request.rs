@@ -1094,7 +1094,10 @@ impl Request {
                     fields.insert(Fields::Body);
                     // The spec throws before it extracts the body. The message is Node's.
                     if crate::webcore::ReadableStream::is_readable_stream(body_) {
-                        let keepalive = value.get(cx.global(), "keepalive")?;
+                        let keepalive = value.get_common_string(
+                            cx.global(),
+                            bun_jsc::CommonString::FetchOptionKeepalive,
+                        )?;
                         if keepalive.is_some_and(JSValue::to_boolean) {
                             return Err(cx.global().throw_type_error(format_args!("keepalive")));
                         }
@@ -1196,8 +1199,12 @@ impl Request {
 
             // Extract redirect option
             if !fields.contains(Fields::Redirect) {
-                if let Some(redirect_value) =
-                    value.get_optional_enum::<FetchRedirect>(cx.global(), "redirect")?
+                if let Some(redirect_value) = value
+                    .get_optional_enum_common_string::<FetchRedirect>(
+                        cx.global(),
+                        bun_jsc::CommonString::FetchOptionRedirect,
+                        "redirect",
+                    )?
                 {
                     req.flags.redirect = redirect_value;
                     fields.insert(Fields::Redirect);
@@ -1206,9 +1213,11 @@ impl Request {
 
             // Extract cache option
             if !fields.contains(Fields::Cache) {
-                if let Some(cache_value) =
-                    value.get_optional_enum::<FetchCacheMode>(cx.global(), "cache")?
-                {
+                if let Some(cache_value) = value.get_optional_enum_common_string::<FetchCacheMode>(
+                    cx.global(),
+                    bun_jsc::CommonString::FetchOptionCache,
+                    "cache",
+                )? {
                     req.flags.cache = cache_value;
                     fields.insert(Fields::Cache);
                 }
@@ -1234,8 +1243,12 @@ impl Request {
 
             // Extract mode option
             if !fields.contains(Fields::Mode) {
-                if let Some(mode_value) =
-                    value.get_optional_enum::<FetchRequestMode>(cx.global(), "mode")?
+                if let Some(mode_value) = value
+                    .get_optional_enum_common_string::<FetchRequestMode>(
+                        cx.global(),
+                        bun_jsc::CommonString::FetchOptionMode,
+                        "mode",
+                    )?
                 {
                     req.flags.mode = mode_value;
                     fields.insert(Fields::Mode);

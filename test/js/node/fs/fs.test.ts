@@ -8355,6 +8355,74 @@ describe("the buffer of a finished operation can be transferred from its callbac
 });
 
 describe("fs.Utf8Stream", () => {
+  it.each([
+    ["utf8", false],
+    ["utf8", true],
+    ["buffer", false],
+    ["buffer", true],
+  ])("writes everything (contentMode: %s, sync: %p)", async (contentMode, sync) => {
+    using dir = tempDir("utf8stream-everything", {});
+    const dest = path.join(String(dir), "out.log");
+    const stream: any = new fs.Utf8Stream({ fd: openSync(dest, "w"), contentMode, sync } as any);
+    for (const text of ["éééé", "abc"]) stream.write(contentMode === "buffer" ? Buffer.from(text) : text);
+    stream.end();
+    await new Promise((resolve, reject) => stream.on("error", reject).on("close", resolve));
+    expect(readFileSync(dest, "utf8")).toBe("ééééabc");
+  });
+
+  it("flushSync() writes every buffer after a write has failed", async () => {
+    let failed!: (error: unknown) => void;
+    const flushed: string[] = [];
+    const stream: any = new fs.Utf8Stream({
+      fd: 10,
+      contentMode: "buffer",
+      maxWrite: 4,
+      fs: {
+        write: (_fd: number, _data: Buffer, done: any) => (failed = done),
+        writeSync: (_fd: number, data: Buffer) => (flushed.push(String(data)), data.length),
+        fsyncSync() {},
+      },
+    } as any);
+    stream.on("error", () => {});
+    for (const text of ["w", "ab", "cd", "e", "f"]) stream.write(Buffer.from(text));
+    failed({ code: "EIO" });
+    stream.flushSync();
+    expect(flushed).toEqual(["w", "abcd", "ef"]);
+  });
+
+  it.each([
+    [10, null, false, ["write", "fsync"], ["close", "'write'", "'close'"]],
+    [10, null, true, ["write", "fsync"], ["close", "'write'", "'close'"]],
+    [10, "EIO", false, ["write", "fsync"], ["close", "'error'", "'close'"]],
+    // It never closes this one.
+    [1, null, false, ["write", "fsync", "'close'"], ["'write'"]],
+  ])(
+    "destroy() closes descriptor %d once, after a write (error: %p, end: %p)",
+    async (fd, code, end, before, after) => {
+      const log: string[] = [];
+      let written!: (error: unknown, count?: number) => void;
+      const atOnce = (name: string) => (_fd: number, done: () => void) => (log.push(name), process.nextTick(done));
+      const stream = new fs.Utf8Stream({
+        fd,
+        fs: {
+          write: (...args: any[]) => (log.push("write"), (written = args.at(-1))),
+          fsync: atOnce("fsync"),
+          close: atOnce("close"),
+        },
+      } as any);
+      for (const name of ["write", "error", "close"]) stream.on(name, () => log.push(`'${name}'`));
+
+      stream.write("a");
+      if (end) stream.end();
+      stream.destroy();
+      await new Promise(setImmediate);
+      expect(log.splice(0)).toEqual(before);
+      written(code && { code }, 1);
+      await new Promise(setImmediate);
+      expect(log).toEqual(after);
+    },
+  );
+
   // A write started from the reopen 'ready' listener is still in flight when the
   // reopen path announces 'drain'; the write's own completion is what must emit it.
   it("does not emit 'drain' after reopen while a write started in 'ready' is in flight", async () => {

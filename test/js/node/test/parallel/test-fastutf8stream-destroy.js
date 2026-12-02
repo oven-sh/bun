@@ -34,12 +34,13 @@ function getTempFile() {
 
   assert.throws(() => stream.write('hello world\n'), Error);
 
-  readFile(dest, 'utf8', common.mustSucceed((data) => {
-    assert.strictEqual(data, 'hello world\n');
-  }));
-
   stream.on('finish', common.mustNotCall());
-  stream.on('close', common.mustCall());
+  // Bun: upstream reads at once, while the write is in flight.
+  stream.on('close', common.mustCall(() => {
+    readFile(dest, 'utf8', common.mustSucceed((data) => {
+      assert.strictEqual(data, 'hello world\n');
+    }));
+  }));
 };
 
 {

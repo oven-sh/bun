@@ -87,6 +87,8 @@ class Utf8Stream extends EventEmitter {
   #fsWriteSync: () => number;
   #fsWrite: () => void;
   #fs: StreamFs;
+  #writesInFlight = 0;
+  #closeAfterWrite: (() => void) | undefined;
 
   constructor(options = kNullPrototype) {
     validateObject(options, "options");
@@ -150,7 +152,7 @@ class Utf8Stream extends EventEmitter {
     // Bound methods instead of node's rest/spread arrows: the arrows allocate an
     // arguments array on every write()/flush(), and the per-write inner release
     // callback allocated a fresh closure per fs.write. Bind once here.
-    const boundRelease = this.#release.bind(this) as (err: any, n: any) => void;
+    const boundRelease = this.#onWritten.bind(this) as (err: any, n: any) => void;
     if (contentMode === kContentModeBuffer) {
       this.#writingBuf = kEmptyBuffer;
       this.#write = this.#writeBuffer.bind(this);
@@ -161,7 +163,8 @@ class Utf8Stream extends EventEmitter {
         return this.#fs.writeSync(this.#fd, this.#writingBuf);
       }.bind(this);
       this.#fsWrite = function fsWriteBuffer(this: Utf8Stream) {
-        return this.#fs.write(this.#fd, this.#writingBuf, boundRelease);
+        this.#fs.write(this.#fd, this.#writingBuf, boundRelease);
+        this.#writesInFlight++;
       }.bind(this);
     } else {
       this.#writingBuf = "";
@@ -173,7 +176,8 @@ class Utf8Stream extends EventEmitter {
         return this.#fs.writeSync(this.#fd, this.#writingBuf, "utf8");
       }.bind(this);
       this.#fsWrite = function fsWriteUtf8(this: Utf8Stream) {
-        return this.#fs.write(this.#fd, this.#writingBuf, "utf8", boundRelease);
+        this.#fs.write(this.#fd, this.#writingBuf, "utf8", boundRelease);
+        this.#writesInFlight++;
       }.bind(this);
     }
 
@@ -346,6 +350,15 @@ class Utf8Stream extends EventEmitter {
     this.destroy();
   }
 
+  #onWritten(err, n) {
+    if (--this.#writesInFlight === 0) {
+      const close = this.#closeAfterWrite;
+      this.#closeAfterWrite = undefined;
+      close?.();
+    }
+    this.#release(err, n);
+  }
+
   #release(err?, n?) {
     if (err) {
       if (
@@ -514,6 +527,10 @@ class Utf8Stream extends EventEmitter {
   }
 
   #actualClose() {
+    if (this.#destroyed) {
+      return;
+    }
+
     if (this.#fd === -1) {
       this.once("ready", () => this.#actualClose());
       return;
@@ -541,10 +558,13 @@ class Utf8Stream extends EventEmitter {
 
     const closeWrapped = () => {
       // We skip errors in fsync
-      if (this.#fd !== 1 && this.#fd !== 2) {
-        this.#fs.close(this.#fd, done);
-      } else {
+      if (this.#fd === 1 || this.#fd === 2) {
         done(null);
+      } else if (this.#writesInFlight > 0) {
+        // Node does not wait: the write can then fail with EBADF, or go to the next file that gets the descriptor.
+        this.#closeAfterWrite = closeWrapped;
+      } else {
+        this.#fs.close(this.#fd, done);
       }
     };
 
@@ -602,6 +622,7 @@ class Utf8Stream extends EventEmitter {
 
     if (!this.#writing && this.#writingBuf.length > 0) {
       this.#bufs.unshift([this.#writingBuf]);
+      this.#lens.unshift(this.#writingBuf.length);
       this.#writingBuf = kEmptyBuffer;
     }
 
@@ -797,7 +818,7 @@ class Utf8Stream extends EventEmitter {
     }
 
     if (bufs.length === 0 || lens[lens.length - 1] + dataLength > this.#maxWrite) {
-      bufs.push([]);
+      bufs.push([data]);
       lens.push(dataLength);
     } else {
       (bufs[bufs.length - 1] as Uint8Array[]).push(data);
@@ -850,7 +871,9 @@ class Utf8Stream extends EventEmitter {
 function releaseWritingBuf<T extends string | Buffer>(writingBuf: T, len: number, n: number) {
   if (typeof writingBuf === "string") {
     const byteLength = Buffer.byteLength(writingBuf);
-    if (byteLength !== n) {
+    if (byteLength === n) {
+      n = writingBuf.length;
+    } else {
       // Since fs.write returns the number of bytes written, we need to find
       // how many complete characters fit within those n bytes. If a partial
       // write splits a multi-byte UTF-8 character, we must back up to the

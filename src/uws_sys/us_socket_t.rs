@@ -468,7 +468,7 @@ impl us_socket_t {
         let raw = c::us_socket_get_fd(self);
         // LIBUS_SOCKET_DESCRIPTOR is `c_int` on POSIX, `SOCKET` (`usize`) on
         // Windows. Tag kind=system explicitly — `from_native` would store raw
-        // bits verbatim and mis-tag `INVALID_SOCKET` (~0) as kind=uv.
+        // bits verbatim and mis-tag `INVALID_SOCKET` (~0) as kind=crt.
         #[cfg(windows)]
         {
             Fd::from_system(raw as *mut core::ffi::c_void)
@@ -525,14 +525,6 @@ impl us_socket_t {
 
     pub(crate) fn set_hangup_closes_unsent(&self) {
         c::uws_socket_set_hangup_closes_unsent(self);
-    }
-
-    pub(crate) fn ref_(&self) {
-        c::us_socket_ref(self);
-    }
-
-    pub(crate) fn unref(&self) {
-        c::us_socket_unref(self);
     }
 
     /// SAFETY: the old kind and `kind` lead to the vtable of the group, whose handlers find their ext, which stays in place.
@@ -693,8 +685,6 @@ pub(crate) mod c {
         pub(super) safe fn uws_socket_is_paused(s: &us_socket_t) -> bool;
         pub(super) safe fn uws_socket_set_allow_half_open(s: &us_socket_t, allows: bool);
         pub(super) safe fn uws_socket_set_hangup_closes_unsent(s: &us_socket_t);
-        pub(super) safe fn us_socket_ref(s: &us_socket_t);
-        pub(super) safe fn us_socket_unref(s: &us_socket_t);
         pub(super) safe fn us_socket_queued_input(s: &us_socket_t) -> c_int;
 
         pub(crate) fn us_socket_adopt(

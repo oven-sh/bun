@@ -37,10 +37,6 @@ impl ListenSocket {
         self.0.remote_address(buf).ok()
     }
 
-    pub(crate) fn unref(&self) {
-        self.0.unref()
-    }
-
     /// Call before another process gets a duplicate of this socket (see `bsd_accept_socket`).
     pub fn set_shared(&self) {
         us_listen_socket_set_shared(self)

@@ -454,6 +454,9 @@ impl uws_res {
             ws.socket().move_to(group, kind);
         }
         node::on_upgraded(ws.writer());
+        // Until the socket is closed, which can be long after the close event.
+        #[cfg(windows)]
+        Loop::get().ref_();
         ws.set_timeout(ctx.timeouts.get().idle);
         (ctx.loop_data).keeping_closed_sockets(|| ws.emit(Event::Open));
         ws.writer().uncork();
@@ -1112,6 +1115,8 @@ extern "C" fn on_close(socket: &us_socket_t, _: c_int, reason: *mut c_void) -> *
     let socket = socket.as_mut_ptr();
     let ws = AnyWebSocket(socket);
     let state = ws.state();
+    #[cfg(windows)]
+    Loop::get().unref();
     ws.writer().uncork_without_sending();
     node::on_closed(ws.writer(), 0, false);
     if !state.is_shutting_down() {

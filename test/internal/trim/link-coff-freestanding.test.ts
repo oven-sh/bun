@@ -90,8 +90,6 @@ for (const machine of machines) {
 
 describe.concurrent.each(machines)("a trimmable link with lld-link and no library, for %s", machine => {
   const testLink = test.skipIf(freestandingSkipReasons[machine] !== undefined);
-  // A link of thousands of functions. Beside twenty others on a machine with few processors it gets a twentieth of them, and a minute is not enough.
-  const testLargeLink = test.serial.skipIf(freestandingSkipReasons[machine] !== undefined);
   const optionsWith = (more: LinkOptions = {}): LinkOptions => ({ machine, isFreestanding: true, ...more });
   const sources = freestandingSources();
   // Where the size of the feature's code decides nothing.
@@ -105,15 +103,21 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     int main(int argc, char **argv) { return argc > 5 ? GUARDED(Extra, entered, argc) & 63 : ${result}; }
   `;
 
-  testLargeLink("removes a feature and cuts its pages out of the PE file", async () => {
-    using dir = tempDir("trim-coff-freestanding", freestandingSources(4000));
+  testLink("removes a feature and cuts its pages out of the PE file", async () => {
+    // 256 bytes in each function make the feature large without the compiler taking seconds over thousands of functions.
+    const files = freestandingSources(600);
+    const withLargerFunctions = files["feature_code.c"]!.replaceAll(
+      "return x ^",
+      `__asm__ volatile(".space 256, 0"); return x ^`,
+    );
+    using dir = tempDir("trim-coff-freestanding", { ...files, "feature_code.c": withLargerFunctions });
     const folder = String(dir);
     const { executable, trimmedExecutable, addressOf, featuresOf, summary, soundness } = await linked(
       folder,
       optionsWith(),
     );
     expect(peImage(executable).isArm64).toBe(machine === "arm64");
-    const removable = ["feature_code", "feature_code_0", "feature_code_3999", "entered", "feature_numbers"];
+    const removable = ["feature_code", "feature_code_0", "feature_code_599", "entered", "feature_numbers"];
     expect(removable.map(featuresOf)).toEqual(removable.map(() => [Extra]));
     expect(["retained", "main", "retained_table"].map(featuresOf)).toEqual([undefined, undefined, undefined]);
     expect(addressOf("feature_table")).toBe(addressOf("retained_table"));
@@ -385,8 +389,8 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     },
   );
 
-  testLargeLink("repoints the debug directory of a file whose sections were split", async () => {
-    using dir = tempDir("trim-coff-freestanding", freestandingSources(4000));
+  testLink("repoints the debug directory of a file whose sections were split", async () => {
+    using dir = tempDir("trim-coff-freestanding", freestandingSources(600));
     const folder = String(dir);
     const { soundness } = await linked(folder, optionsWith({ linkFlags: ["/debug", "/pdb:program.pdb"] }));
     expect(existsSync(join(folder, "program.pdb"))).toBe(true);

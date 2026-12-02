@@ -10,13 +10,13 @@ extern "C" void __attribute__((__noreturn__)) Bun__panic(const char *message, si
 #ifndef _WIN32
 extern "C" void __attribute__((__noreturn__)) Bun__loopInitFailed(int err);
 #endif
-extern "C" us_loop_t *Bun__ThreadLoop__create(void *nativeLoop);
+extern "C" us_loop_t *Bun__ThreadLoop__create();
 extern "C" void Bun__ThreadLoop__free(us_loop_t *);
 
 struct ThreadLoop {
   ~ThreadLoop() {
-    // At exit it is wasted work, and it would free what must stay, such as uv_tty_t.
-    if (loop && ownsNativeLoop && !bun_is_exiting()) {
+    // At exit it is wasted work, and it would free what must stay.
+    if (loop && !bun_is_exiting()) {
       free();
     }
   }
@@ -25,7 +25,6 @@ struct ThreadLoop {
     loop = nullptr;
   }
   us_loop_t *loop = nullptr;
-  bool ownsNativeLoop = false;
 };
 static thread_local ThreadLoop threadLoop;
 
@@ -36,10 +35,10 @@ extern "C"
 // out-of-line definitions are still emitted for non-LTO builds.
 #pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
 
-  struct us_loop_t *uws_get_loop_with_native(void *existing_native_loop)
+  struct us_loop_t *uws_get_loop()
   {
     if (!threadLoop.loop) {
-      threadLoop.loop = Bun__ThreadLoop__create(existing_native_loop);
+      threadLoop.loop = Bun__ThreadLoop__create();
       if (!threadLoop.loop) {
 #ifndef _WIN32
         Bun__loopInitFailed(errno);
@@ -48,14 +47,8 @@ extern "C"
         Bun__panic(msg, sizeof(msg) - 1);
 #endif
       }
-      threadLoop.ownsNativeLoop |= !existing_native_loop;
     }
     return threadLoop.loop;
-  }
-
-  struct us_loop_t *uws_get_loop()
-  {
-    return uws_get_loop_with_native(nullptr);
   }
 
   us_socket_t *uws_socket_next(us_socket_r s) { return s->next; }
@@ -104,8 +97,7 @@ extern "C"
     return Bun__formatIpAddress(b, *is_ipv6);
   }
 
-  // A thread that ran a uws loop (a Worker) is exiting; free its loop. On Windows the loop sits on
-  // the thread's libuv loop, which the caller closes after this returns.
+  // A thread that ran a uws loop (a Worker) is exiting; free its loop.
   extern "C" void bun_free_loop_at_thread_exit() {
       if (threadLoop.loop) {
           threadLoop.free();

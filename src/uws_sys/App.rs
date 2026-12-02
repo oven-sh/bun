@@ -372,7 +372,6 @@ impl<const SSL: bool> App<SSL> {
         let listener = unsafe {
             group.listen_with_ext::<Connection>(Self::SOCKET_KIND, ssl_ctx, target, options, &mut 0)
         }?;
-        listener.unref();
         if SSL {
             for (name, ssl_ctx) in &*context.server_names.borrow() {
                 listener.add_server_name(name, ssl_ctx);

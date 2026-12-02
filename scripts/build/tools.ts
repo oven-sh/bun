@@ -146,10 +146,13 @@ export function findBun(os: OS): string {
 export function checkImageTools(toolchain: { bun: string; cmake: string; clangVersion: string | undefined }): void {
   const tools: [name: string, expected: string, actual: { version: string } | { reason: string }][] = [
     ["bun", pins.bun.version, getToolVersion(toolchain.bun, "--version")],
-    ["cmake", pins.cmake.version, getToolVersion(toolchain.cmake, "--version")],
     // CI runs the build with the image's node.
     ["node", pins.nodejs.version, { version: process.versions.node }],
   ];
+  // The Windows images have the cmake of Scoop's bucket.
+  if (process.platform !== "win32") {
+    tools.push(["cmake", pins.cmake.version, getToolVersion(toolchain.cmake, "--version")]);
+  }
   // An explicit LLVM directory is its own pin (see toolchainOverride).
   if (toolchainOverride.llvm === undefined) {
     const version = toolchain.clangVersion;

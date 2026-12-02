@@ -155,7 +155,6 @@ extern "C" fn on_data<const IS_NODE: bool>(
                 && (connection.has(State::HTTP_NODE_PARSING_STOPPED)
                     || connection.is_draining_before_close())))
     {
-        res.raw().unref();
         return socket;
     }
 
@@ -173,7 +172,6 @@ extern "C" fn on_data<const IS_NODE: bool>(
         }
     }
 
-    res.raw().ref_();
     res.socket().cork();
     let outer = context.reading.replace(res);
     let was_idle = connection.is_idle.replace(false);
@@ -368,7 +366,6 @@ impl uws_res {
         let expected = &CLIENT_PREFACE[held_len..];
         let len = data.len().min(expected.len());
         if !self.is_ssl() && data[..len] == expected[..len] {
-            self.raw().unref();
             match held_len + len {
                 4.. => http2.app.adopt(self, held_len, data),
                 len => self.connection().preface_len.set(Some(len as u8)),
@@ -377,7 +374,6 @@ impl uws_res {
         }
         self.connection().preface_len.set(None);
         if !http2.allows_http1 {
-            self.raw().unref();
             self.reject(b"HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         }
         http2.allows_http1
@@ -418,7 +414,6 @@ impl uws_res {
             if !IS_NODE {
                 connection.with_parser(|parser| parser.is_closing = true);
             }
-            self.raw().unref();
             self.uncork();
             self.close_if_done();
             return false;
@@ -553,11 +548,9 @@ impl uws_res {
         if IS_NODE && let Some((on_client_error, user_data)) = context.on_client_error.get() {
             connection.mark(State::HTTP_NODE_PARSING_STOPPED);
             on_client_error(user_data, self.raw(), error as u8, data);
-            if !self.is_closed_or_upgraded() {
-                self.raw().unref();
-                if connection.has(State::HTTP_NODE_CLOSE_AFTER_MESSAGE) {
-                    return self.close_destroyed();
-                }
+            if !self.is_closed_or_upgraded() && connection.has(State::HTTP_NODE_CLOSE_AFTER_MESSAGE)
+            {
+                return self.close_destroyed();
             }
             self.uncork();
             if !self.is_closed_or_upgraded() && !self.raw().is_shutdown() {
@@ -571,8 +564,6 @@ impl uws_res {
 
     fn after_read<const IS_NODE: bool>(&self, was_idle: bool, was_tunnel: bool) {
         let connection = self.connection();
-        // Between requests, it does not keep the loop alive.
-        self.raw().unref();
         if IS_NODE && connection.has(State::HTTP_NODE_NOTIFY_READ_PARSED) {
             connection.unmark(State::HTTP_NODE_NOTIFY_READ_PARSED);
             node::on_read_parsed(self);

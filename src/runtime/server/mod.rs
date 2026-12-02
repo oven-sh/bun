@@ -1550,8 +1550,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             self.unref();
         }
         // A graceful stop with work in flight keeps the ref (deinit_if_we_can
-        // unrefs when the drain completes): on Windows uv_run skips I/O with
-        // zero ref'd handles, so unrefing here wedged server.close() teardown.
+        // unrefs when the drain completes).
 
         if !SSL {
             (self.vm()).remove_listening_socket_for_watch_mode(listener.fd());
@@ -1764,7 +1763,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
         let fd = (!SSL).then(|| listener.fd());
         self.listener.set(Some(listener));
-        self.vm().event_loop_handle.set(Some(bun_io::Loop::get()));
+        self.vm().event_loop_handle.set(Some(bun_uws::Loop::get()));
         if let Some(fd) = fd {
             self.vm().add_listening_socket_for_watch_mode(fd);
         }
@@ -2614,7 +2613,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             if !tcp {
                                 jsc::VirtualMachine::get()
                                     .event_loop_handle
-                                    .set(Some(bun_io::Loop::get()));
+                                    .set(Some(bun_uws::Loop::get()));
                             }
                         }
                     }

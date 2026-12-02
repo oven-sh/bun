@@ -1,7 +1,7 @@
 import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { closeSync, existsSync, openSync, readSync, renameSync, writeSync } from "fs";
-import { bunEnv, bunExe, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { constants } from "os";
 import { join } from "path";
 import { openFifo, untilWatched } from "../io/fifo-helpers";
@@ -99,7 +99,7 @@ describe.skipIf(isWindows).concurrent("300 reads wait", () => {
   async function run(script: string) {
     using dir = tempDir("bun-file-fd-read", {});
     const prelude = `
-      import { openFifo } from ${JSON.stringify(join(import.meta.dir, "..", "io", "fifo-helpers.ts"))};
+      import { openFifo, untilKqueueHas } from ${JSON.stringify(join(import.meta.dir, "..", "io", "fifo-helpers.ts"))};
       import { closeSync, constants, mkdirSync, openSync, writeSync } from "node:fs";
       const open = dir => (mkdirSync(dir), openFifo(dir));
       using shared = open("shared");
@@ -135,6 +135,8 @@ describe.skipIf(isWindows).concurrent("300 reads wait", () => {
       for (const byte of "ab") {
         const text = Bun.file(own.reader).slice(0, 1).text();
         await fence();
+        // close() never returns if another thread adds the fd to a kqueue meanwhile. The waker has an entry too.
+        if (${isMacOS} && byte === "a") await untilKqueueHas(readers.length + 2);
         if (${closed}) readers.splice(0).forEach(fd => closeSync(fd));
         if (byte === "a") graph.dispose();
         await fence();

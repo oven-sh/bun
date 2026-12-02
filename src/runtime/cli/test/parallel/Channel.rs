@@ -40,15 +40,42 @@ pub(crate) struct Channel {
     #[cfg(not(windows))]
     out: JsCell<Vec<u8>>,
     pub(crate) done: Cell<bool>,
-    /// The peer's byte stream stopped decoding as frames, i.e. something in
-    /// the peer wrote straight to fd 3: a length `next_frame` rejected. Set
-    /// together with `done`. The coordinator kills
-    /// such a worker and reports this rather than the exit status it caused.
-    pub(crate) corrupt_frame: Cell<bool>,
+    /// What made this end give the channel up, where that has a report of its own. Set together with `done`.
+    /// The coordinator kills such a worker and reports this rather than the exit status it caused.
+    pub(crate) failure: Cell<Option<Failure>>,
     /// A corrupt frame or a failed write that the coordinator has not killed the worker for yet.
     pub(crate) kill_pending: Cell<bool>,
 
     pub(crate) backend: Backend,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Failure {
+    /// The peer's byte stream stopped decoding as frames, i.e. something in
+    /// the peer wrote straight to fd 3: a length `next_frame` rejected.
+    CorruptFrame,
+    /// A write failed while the peer still held its end, so no retry can send the frame.
+    #[cfg_attr(windows, expect(dead_code))]
+    Write(bun_sys::E),
+}
+
+impl Failure {
+    fn write_error(errno: bun_sys::E) -> bun_sys::Error {
+        bun_sys::Error::from_code(errno, bun_sys::Tag::send)
+    }
+}
+
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Failure::CorruptFrame => f.write_str("corrupt IPC frame, something wrote to fd 3"),
+            Failure::Write(errno) => {
+                let error = Self::write_error(errno);
+                let name = bstr::BStr::new(error.name());
+                write!(f, "could not write to its IPC channel: {name}")
+            }
+        }
+    }
 }
 
 /// `in`, taken out while its frames are decoded.
@@ -208,17 +235,27 @@ impl Channel {
                 self.out.with_mut(|out| out.extend_from_slice(frame_bytes));
                 return;
             }
-            let wrote = self.backend.socket.get().write(frame_bytes);
-            let w: usize = if wrote > 0 {
-                usize::try_from(wrote).unwrap()
-            } else {
-                0
+            let Some(w) = self.write_some(frame_bytes) else {
+                return;
             };
             if w < frame_bytes.len() {
                 self.out
                     .with_mut(|out| out.extend_from_slice(&frame_bytes[w..]));
             }
         }
+    }
+
+    /// How much of `bytes` the kernel took. `None` if the write failed: the bytes are not sent later.
+    #[cfg(not(windows))]
+    fn write_some(&self, bytes: &[u8]) -> Option<usize> {
+        let socket = self.backend.socket.get();
+        let (wrote, errno) = socket.write_check_error_no_retry(bytes);
+        if errno != 0 {
+            let errno = u16::try_from(errno).map_or(bun_sys::E::EUNKNOWN, bun_sys::E::from_raw);
+            self.on_write_error(errno);
+            return None;
+        }
+        Some(usize::try_from(wrote).unwrap_or(0))
     }
 
     /// True while any encoded bytes are still queued or in flight.
@@ -233,9 +270,15 @@ impl Channel {
         }
     }
 
+    /// For before a wait. A descriptor that a test closed gives no writable event, so only a write finds that out.
+    pub(crate) fn retry_writes(&self) {
+        #[cfg(not(windows))]
+        self.flush();
+    }
+
     /// Best-effort drain of any buffered writes.
     #[cfg(not(windows))]
-    pub(crate) fn flush(&self) {
+    fn flush(&self) {
         while !self.done.get() {
             let mut pending = self.out.replace(Vec::new());
             let mut head = self.backend.out_head.get();
@@ -245,10 +288,11 @@ impl Channel {
                 self.out.set(pending);
                 return;
             }
-            let wrote = self.backend.socket.get().write(&pending[head..]);
-            let w = usize::try_from(wrote)
-                .unwrap_or(0)
-                .min(pending.len() - head);
+            let Some(w) = self.write_some(&pending[head..]) else {
+                self.backend.out_head.set(0);
+                return;
+            };
+            let w = w.min(pending.len() - head);
             head += w;
             if head == pending.len() {
                 pending.clear();
@@ -263,7 +307,7 @@ impl Channel {
                 pending.extend_from_slice(cur);
                 *cur = pending;
             });
-            if wrote <= 0 {
+            if w == 0 {
                 return;
             }
         }
@@ -303,8 +347,34 @@ impl Channel {
     }
 
     fn mark_corrupt(&self) {
-        self.corrupt_frame.set(true);
+        self.failure.set(Some(Failure::CorruptFrame));
         self.mark_failed();
+    }
+
+    #[cfg(not(windows))]
+    fn on_write_error(&self, errno: bun_sys::E) {
+        use bun_sys::E;
+        let is_peer_gone = match errno {
+            E::EPIPE | E::ECONNRESET | E::ECONNABORTED | E::ENOTCONN => true,
+            // What macOS can return while the peer closes. libuv reads it as ECONNRESET.
+            #[cfg(target_os = "macos")]
+            E::EPROTOTYPE => true,
+            _ => false,
+        };
+        // A peer that closed its end or exited is the end of the channel and no failure of this end.
+        // The close event reports it, once everything that the peer sent has been read.
+        if !is_peer_gone {
+            self.failure.set(Some(Failure::Write(errno)));
+            self.mark_failed();
+        }
+    }
+
+    /// The failed write that made this end give the channel up.
+    pub(crate) fn write_error(&self) -> Option<bun_sys::Error> {
+        match self.failure.get() {
+            Some(Failure::Write(errno)) => Some(Failure::write_error(errno)),
+            Some(Failure::CorruptFrame) | None => None,
+        }
     }
 }
 

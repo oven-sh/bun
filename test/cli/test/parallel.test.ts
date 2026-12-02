@@ -1,3 +1,4 @@
+import { socketFaultInjection } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "fs";
 import {
@@ -1482,6 +1483,109 @@ describe("--parallel: a frame that a test writes to fd 3", () => {
     });
     const xml = readFileSync(path.join(String(dir), "out.xml"), "utf8");
     expect(Number(/<testsuite name="a\.test\.js".* time="([^"]+)"/.exec(xml)![1])).toBeLessThan(1000);
+  });
+});
+
+// On Windows the channel is a named pipe with a writer of its own, which already ends the channel on a failed write.
+describe.skipIf(isWindows)("--parallel: a write to the IPC channel fails", () => {
+  const passing = (name: string) => `import {test} from "bun:test"; test("${name}", () => {});`;
+  const withFault = `import {test} from "bun:test"; import {socketFaultInjection as fault} from "bun:internal-for-testing";`;
+
+  async function run(files: Record<string, string>, env: Record<string, string> = {}) {
+    using dir = tempDir("parallel-failed-write", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--parallel=2", "--parallel-delay=1000000"],
+      env: { ...bunEnv, ...env },
+      cwd: String(dir),
+      stderr: "pipe",
+      stdout: "ignore",
+      // A run that never ends is the failure here.
+      timeout: 15_000,
+      killSignal: "SIGKILL",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    return {
+      results: stderr.match(/^(\(pass\) \w+|✗ .*|E[A-Z]+: .*| \d+ (pass|fail))/gm),
+      exitCode,
+    };
+  }
+
+  const unfinished = (errno: string) => ({
+    results: [
+      `${errno}: test worker could not write to its IPC channel (send)`,
+      "✗ a.test.js (worker crashed: exit code 74)",
+      "(pass) b",
+      " 1 pass",
+      " 1 fail",
+    ],
+    exitCode: 1,
+  });
+
+  test.concurrent(
+    "a test closes fd 3",
+    async () => {
+      const results = await run({
+        "a.test.js": `import {test} from "bun:test"; import {closeSync} from "fs";
+          test("a", () => { closeSync(3); });`,
+        "b.test.js": passing("b"),
+      });
+      expect(results).toEqual(unfinished("EBADF: Bad file descriptor"));
+    },
+    20_000,
+  );
+
+  test.concurrent(
+    "a test closes fd 3 while a frame is queued",
+    async () => {
+      const results = await run({
+        // The result of the first test is more than the socket takes at once, and a closed descriptor gives no writable event.
+        "a.test.js": `import {test} from "bun:test"; import {closeSync} from "fs";
+          test(Buffer.alloc(1024 * 1024, "-").toString(), () => {});
+          test("a", () => { closeSync(3); });`,
+        "b.test.js": passing("b"),
+      });
+      expect(results).toEqual(unfinished("EBADF: Bad file descriptor"));
+    },
+    20_000,
+  );
+
+  describe.skipIf(!socketFaultInjection.available())("with an errno", () => {
+    const EPERM = 1;
+
+    test.concurrent(
+      "in a worker, for a frame that is queued",
+      async () => {
+        const results = await run({
+          // Nothing is taken at first, so the write that fails is the one that a writable event starts.
+          "a.test.js": `${withFault}
+            test("a1", () => { fault.set({ syscall: "send", action: "zero", fd: 3, repeat: -1 }); });
+            test("a2", () => { fault.set({ syscall: "send", action: "errno", errno: ${EPERM}, fd: 3, repeat: -1 }); });`,
+          "b.test.js": passing("b"),
+        });
+        expect(results).toEqual(unfinished("EPERM: Operation not permitted"));
+      },
+      20_000,
+    );
+
+    test.concurrent(
+      "in the coordinator",
+      async () => {
+        const results = await run(
+          { "a.test.js": passing("a"), "b.test.js": passing("b") },
+          { BUN_TEST_COORDINATOR_SEND_FAULT: String(EPERM) },
+        );
+        expect(results).toEqual({
+          results: [
+            "✗ a.test.js (worker killed: could not write to its IPC channel: EPERM)",
+            "✗ b.test.js (worker killed: could not write to its IPC channel: EPERM)",
+            " 0 pass",
+            " 2 fail",
+          ],
+          exitCode: 1,
+        });
+      },
+      20_000,
+    );
   });
 });
 

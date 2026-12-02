@@ -578,16 +578,19 @@ static int us_internal_send_errno_is_peer_gone(int e) {
     }
 }
 
+#endif
+
 /* One retry runs per writable dispatch (one event-loop iteration), so 32
  * consecutive failures is far beyond any observed transient race window
  * (the macOS EPROTOTYPE race resolves within a dispatch or two) while still
  * surfacing a genuinely wedged transport within microseconds. */
 #define US_UNCLASSIFIED_SEND_RETRY_LIMIT 32
-#endif
 
 /* Classifies a send() on `s` that just returned < 0: 0 = retry from a writable event, else the
- * platform's error code (errno, a WSA code on Windows) of a send that no retry can save. */
-static int us_internal_classify_failed_send(struct us_socket_t *s) {
+ * platform's error code (errno, a WSA code on Windows) of a send that no retry can save.
+ * `unclassified_retry_limit` is how many consecutive failures an errno outside the
+ * would-block and peer-gone classes gets before it is reported (POSIX only). */
+static int us_internal_classify_failed_send(struct us_socket_t *s, int unclassified_retry_limit) {
     /* bsd_send already retries EINTR; bsd_would_block() reads errno on
      * POSIX and WSAGetLastError() on Windows. ENOBUFS/ENOMEM are
      * transient kernel resource exhaustion on a healthy connection -
@@ -613,7 +616,7 @@ static int us_internal_classify_failed_send(struct us_socket_t *s) {
      * surfaces). After the limit, report the errno like the peer-gone
      * class so the caller can fail the write. */
     if (!us_internal_send_errno_is_peer_gone(errno) &&
-        s->unclassified_send_failures < US_UNCLASSIFIED_SEND_RETRY_LIMIT) {
+        s->unclassified_send_failures < unclassified_retry_limit) {
         s->unclassified_send_failures++;
         return 0;
     }
@@ -628,12 +631,14 @@ static int us_internal_classify_failed_send(struct us_socket_t *s) {
      * backpressure). Keep 1 as the floor for a zero/garbage WSA value.
      * See a5e7ba5905 before widening what counts as fatal
      * (drain-into-RST on test-http-no-content-length). */
+    (void) unclassified_retry_limit;
     int wsa_send_error = WSAGetLastError();
     return wsa_send_error > 1 ? wsa_send_error : 1;
 #endif
 }
 
-int us_socket_write_check_error(struct us_socket_t *s, const char *data, int length, int *fatal_write_error) {
+/* Inlined so that each caller below keeps its limit as a constant. */
+__attribute__((always_inline)) static inline int us_internal_socket_write_check_error(struct us_socket_t *s, const char *data, int length, int *fatal_write_error, int unclassified_retry_limit) {
     if (fatal_write_error) *fatal_write_error = 0;
     if (us_socket_is_closed(s) || us_socket_is_shut_down(s)) {
         return 0;
@@ -646,7 +651,7 @@ int us_socket_write_check_error(struct us_socket_t *s, const char *data, int len
 
     int written = us_internal_reject_excess_send(s, bsd_send(us_poll_fd(&s->p), data, length), length);
     if (written < 0) {
-        int fatal_send_error = us_internal_classify_failed_send(s);
+        int fatal_send_error = us_internal_classify_failed_send(s, unclassified_retry_limit);
         if (!fatal_send_error) {
             s->flags.last_write_failed = 1;
             us_internal_rearm_writable(s);
@@ -663,6 +668,14 @@ int us_socket_write_check_error(struct us_socket_t *s, const char *data, int len
         us_internal_rearm_writable(s);
     }
     return written;
+}
+
+int us_socket_write_check_error(struct us_socket_t *s, const char *data, int length, int *fatal_write_error) {
+    return us_internal_socket_write_check_error(s, data, length, fatal_write_error, US_UNCLASSIFIED_SEND_RETRY_LIMIT);
+}
+
+int us_socket_write_check_error_no_retry(struct us_socket_t *s, const char *data, int length, int *fatal_write_error) {
+    return us_internal_socket_write_check_error(s, data, length, fatal_write_error, 0);
 }
 
 int us_socket_writev(struct us_socket_t *s, const struct us_iovec_t *iov, int count) {
@@ -703,7 +716,7 @@ int us_internal_socket_raw_write(struct us_socket_t *s, const char *data, int le
     if (written >= 0) {
         s->unclassified_send_failures = 0;
     } else if (fatal_send_error) {
-        fatal = *fatal_send_error = us_internal_classify_failed_send(s);
+        fatal = *fatal_send_error = us_internal_classify_failed_send(s, US_UNCLASSIFIED_SEND_RETRY_LIMIT);
     }
     if (written != length) {
         s->flags.last_write_failed = 1;

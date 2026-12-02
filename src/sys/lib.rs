@@ -3744,7 +3744,7 @@ mod windows_impl {
     pub fn get_file_size(fd: Fd) -> Maybe<u64> {
         // GetFileSizeEx.
         let mut size: i64 = 0;
-        let ok = unsafe { w::kernel32::GetFileSizeEx(fd.native() as w::HANDLE, &mut size) };
+        let ok = w::kernel32::GetFileSizeEx(fd.native(), &mut size);
         if ok == 0 {
             return Err(Error::from_win32(w::Win32Error::get(), Tag::fstat).with_fd(fd));
         }
@@ -3777,7 +3777,7 @@ mod windows_impl {
         let mut wpath = super::win32_path(path, Tag::chdir)?;
         // So that `C:` is the root of the drive, and not its saved working directory.
         wpath.push_trailing_sep();
-        if unsafe { w::SetCurrentDirectoryW(wpath.as_ptr()) } == 0 {
+        if w::kernel32::SetCurrentDirectoryW((&*wpath).into()) == 0 {
             return Err(
                 Error::from_win32(w::Win32Error::get(), Tag::chdir).with_path(path.as_bytes())
             );

@@ -742,8 +742,8 @@ pub fn copy_expected_file(source: &WStr, dest: &WStr, expected: &Stat) -> Result
     // SAFETY: both paths are NUL-terminated, and `expected` outlives the call.
     let result = check(unsafe {
         w::CopyFileExW(
-            super::path_ptr(source)?,
-            super::path_ptr(dest)?,
+            super::path_ref(source)?.as_ptr(),
+            super::path_ref(dest)?.as_ptr(),
             check_source,
             ptr::from_ref(expected).cast(),
             ptr::null_mut(),
@@ -1054,8 +1054,7 @@ fn compute_attributes(mode: Mode, attributes: u32) -> u32 {
 pub fn chmod(path: &ZStr, mode: Mode) -> Maybe<()> {
     let result = with_wide_path(path, |path| {
         let attributes = compute_attributes(mode, super::GetFileAttributesW(path)?);
-        // SAFETY: `path` is NUL-terminated.
-        check(unsafe { w::SetFileAttributesW(path.as_ptr(), attributes) })
+        check(super::kernel32::SetFileAttributesW(path.into(), attributes))
     });
     map_path_error(result, Tag::chmod, path)
 }

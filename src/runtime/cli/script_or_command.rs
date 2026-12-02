@@ -7,6 +7,7 @@ use bun_core::strings::without_trailing_slash;
 use bun_core::{Global, UnwrapOrOom, env_var};
 
 use super::check_command::working_directory;
+use super::command::Tag;
 
 /// The kind of thing `bun <command>` runs.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -161,23 +162,28 @@ pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
     (is_command(word) || (*word == b"build" && has_library(&args))).then_some(*word)
 }
 
+fn is_build(word: &[u8]) -> bool {
+    matches!(word, b"build" | b"bun")
+}
+
+/// Whether `flag` is one of `bun build`'s that has its value in the argument after it.
+fn has_value_for_build(flag: &[u8]) -> bool {
+    use bun_clap::Values;
+    let mut flags = super::arguments::BUILD_TABLE.params().iter();
+    let found = match flag {
+        [b'-', b'-', long @ ..] => flags.find(|it| it.names.matches_long(long)),
+        [b'-', short] => flags.find(|it| it.names.short == Some(*short)),
+        _ => None,
+    };
+    found.is_some_and(|it| matches!(it.takes_value, Values::One | Values::Many))
+}
+
 /// `args` up to `--`, without the values of flags of `bun` and `bun build`.
 fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
-    let of_build = |long: &[u8]| {
-        let mut flags = super::arguments::BUILD_ONLY_PARAMS.iter();
-        flags
-            .find(|it| it.names.matches_long(long))
-            .is_some_and(|it| {
-                matches!(
-                    it.takes_value,
-                    bun_clap::Values::One | bun_clap::Values::Many
-                )
-            })
-    };
     let mut args = args.iter().copied();
     core::iter::from_fn(move || {
         let arg = args.next().filter(|arg| *arg != b"--")?;
-        if has_value_in_next_argument(arg) || arg.strip_prefix(b"--").is_some_and(of_build) {
+        if has_value_in_next_argument(arg) || has_value_for_build(arg) {
             args.next();
         }
         Some(arg)
@@ -188,25 +194,59 @@ fn has_library(args: &[&[u8]]) -> bool {
     without_values(args).any(|arg| name_of(arg) == b"--library")
 }
 
-/// Whether `word` only reads like `bun build`. In `bun --cwd build server.ts` it's a directory, and in
-/// `bun --filter=<pattern> build --library` it's the name of a script, as in `bun --filter <pattern> build`.
+/// What `bun` is asked for by a line that starts with flags and then reads like `bun build`. In `bun --cwd build server.ts`
+/// that's a directory, and in `bun --filter=<pattern> build --library` it's the name of a script, as in
+/// `bun --filter <pattern> build`.
 #[cold]
 #[inline(never)]
-pub(crate) fn only_reads_like_build(word: &[u8]) -> bool {
+pub(crate) fn command_that_reads_like_build() -> Tag {
     let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
-    let Some(at) = place_of_command(word) else {
-        return true;
+    let (before, after) = args.split_at(place_of_first_word(&args).unwrap_or(args.len()));
+    let word = after.first().copied().unwrap_or_default();
+    let builds = match is_build(word) && has_library(&args) {
+        true => !(has_library(after) && chooses_packages(before)),
+        false => {
+            before.iter().skip(1).all(|arg| arg.starts_with(b"-")) || is_line_of_build(typed(&args))
+        }
     };
-    let (before, after) = args.split_at(at);
-    let typed = before.get(1 + bun_core::bun_options_argc()..);
-    let typed = || without_values(typed.unwrap_or_default());
-    let chooses_packages = |flag: &[u8]| {
+    match word {
+        _ if builds => Tag::BuildCommand,
+        b"run" => Tag::RunCommand,
+        _ => Tag::AutoCommand,
+    }
+}
+
+/// Whether `build` is the command behind flags that `bun build` has: `bun --conditions bun build`, but not
+/// `bun --filter bun build`.
+fn is_line_of_build(args: &[&[u8]]) -> bool {
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        if !arg.starts_with(b"-") {
+            return is_build(arg);
+        }
+        if has_value_for_build(arg) {
+            args.next();
+        } else if has_value_in_next_argument(arg) {
+            return false;
+        }
+    }
+    false
+}
+
+/// `args`, the first arguments of this process, without the executable and `BUN_OPTIONS`.
+fn typed<'a>(args: &'a [&'a [u8]]) -> &'a [&'a [u8]] {
+    (args.get(1 + bun_core::bun_options_argc()..)).unwrap_or_default()
+}
+
+/// Whether the flags `before` a name choose the packages whose script it is, which gets what follows the name.
+fn chooses_packages(before: &[&[u8]]) -> bool {
+    let chooses = |flag: &[u8]| {
         matches!(name_of(flag), b"--filter" | b"--workspaces")
             || short_with_value(flag) == Some(b'F')
     };
     // These take what follows for more scripts.
     let runs_several = |flag: &[u8]| matches!(flag, b"--parallel" | b"--sequential");
-    has_library(after) && typed().any(chooses_packages) && !typed().any(runs_several)
+    without_values(typed(before)).any(chooses) && !without_values(before).any(runs_several)
 }
 
 /// Scripts of several packages, whatever this one has, or none.
@@ -233,6 +273,8 @@ pub(crate) fn is_long_flag_about_scripts(name: &[u8]) -> bool {
 /// `bun compile --library` says to run `bun build --library`, and a script can ignore the flag and exit with code 0.
 fn asks_the_command(command: &[u8], arg: &[u8]) -> bool {
     match name_of(arg) {
+        // `bun fmt` takes that for "off", and goes on to write files.
+        _ if arg.ends_with(b"=false") => false,
         b"--help" | b"-h" | b"--no-script" => true,
         b"--help-all" | b"--doctor" => command != b"check" && command != b"compile",
         b"--aot" => command == b"check",
@@ -260,7 +302,8 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
         return false;
     }
     let mut of_command = of_command.iter().take_while(|arg| **arg != b"--");
-    if of_command.any(|arg| asks_the_command(command, arg)) {
+    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(before);
+    if of_command.any(|arg| asks_the_command(command, arg) && !is_for_scripts(arg)) {
         return false;
     }
     let is_before = |flags: &[&[u8]]| before.iter().any(|arg| flags.contains(arg));

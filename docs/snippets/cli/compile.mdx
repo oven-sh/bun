@@ -97,7 +97,7 @@ The entry point is a file, or the name of a command-line tool of an installed pa
 
 ### Libraries
 
-To build [a package to publish](/compiler/libraries#publish-a-package-with-its-types), run [`bun build --library`](/bundler#cli-usage). `bun compile --library` is an error, also if `package.json` has a `"compile"` script. To pass the flag to that script, use `bun run compile --library`.
+To build [a package to publish](/compiler/libraries#publish-a-package-with-its-types), run [`bun build --library`](/bundler#cli-usage). `bun compile --library` is an error, also if `package.json` has a `"compile"` script. To pass the flag to that script, use `bun run compile --library`, or `bun --filter <pattern> compile --library` in a workspace.
 
 ### Scripts
 

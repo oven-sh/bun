@@ -214,6 +214,13 @@ note: package.json has a "${command}" script, so bun ${command} runs that script
     expect(exitCode).toBe(0);
   });
 
+  test.each(["--help=false", "-h=false", "--doctor=false"])("%s is passed to the script", async flag => {
+    const files = { "package.json": JSON.stringify({ scripts: { [command]: "echo the script" } }) };
+    const { stdout, exitCode } = await runIn(files, command, flag);
+    expect(stdout).toBe(`the script ${flag}\n`);
+    expect(exitCode).toBe(0);
+  });
+
   test("-- --help is passed to the script", async () => {
     const files = { "package.json": JSON.stringify({ scripts: { [command]: "echo the script" } }) };
     const { stdout, exitCode } = await runIn(files, command, "--", "--help");
@@ -328,6 +335,19 @@ note: package.json has a "${command}" script, so bun ${command} runs that script
       ]);
       expect(after.stderr).toStartWith("error: ");
       expect(before).toEqual(after);
+    });
+
+    test("=false runs the script", async () => {
+      const [before, after, inOptions] = await Promise.all([
+        bun(script, ["--no-script=false", command, "a.ts"]),
+        bun(script, [command, "--no-script=false", "a.ts"]),
+        bun(script, [command, "a.ts"], ".", { env: { BUN_OPTIONS: "--no-script=false" } }),
+      ]);
+      expect({ before, after, inOptions }).toMatchObject({
+        before: { stdout: "the script a.ts\n", exitCode: 0, source },
+        after: { stdout: "the script --no-script=false a.ts\n", exitCode: 0, source },
+        inOptions: { stdout: "the script a.ts\n", exitCode: 0, source },
+      });
     });
 
     test("is a file name after --", async () => {

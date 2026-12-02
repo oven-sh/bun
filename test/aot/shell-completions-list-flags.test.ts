@@ -24,7 +24,7 @@ test("the table of flags for shell completions lists every --aot flag of bun bui
 });
 
 test.each([
-  ["bun.bash", /(?<=^ +compile\)\n.*[ "])--([\w-]+)(?=[ "])/gm],
+  ["bun.bash", /(?<=^ +compile\)\r?\n.*[ "])--([\w-]+)(?=[ "])/gm],
   ["bun.fish", / -l "([\w-]+)"/g],
   ["bun.zsh", /'--([\w-]+)\[/g],
 ])("%s offers every --aot flag of bun compile", async (file, offeredFlag) => {
@@ -51,7 +51,7 @@ test.concurrent("bun.bash offers every flag of bun build", async () => {
   expect(inHelp).toEqual(expect.arrayContaining(["--library", "--external", "--watch"]));
   const shared = ["--define", "--loader", "--tsconfig-override", "--env-file", "--main-fields", "--jsx-runtime"];
   const completions = await Bun.file(join(import.meta.dir, "..", "..", "completions", "bun.bash")).text();
-  const offered = completions.match(/^\s+build\)\n.* -W "(.*?)"/m)![1].split(" ");
+  const offered = completions.match(/^\s+build\)\r?\n.* -W "(.*?)"/m)![1].split(" ");
   expect([...inHelp, ...shared].filter(name => !offered.includes(name))).toEqual([]);
   expect(exitCode).toBe(0);
 });

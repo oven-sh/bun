@@ -13,7 +13,7 @@ use bun_windows_sys::externs::{self, WAIT_OBJECT_0};
 use super::{
     BOOL, DWORD, FILE_ATTRIBUTE_DIRECTORY, HANDLE, HPCON, INVALID_FILE_ATTRIBUTES,
     INVALID_HANDLE_VALUE, NTSTATUS, PROCESS_INFORMATION, PseudoConsole, STARTUPINFOEXW,
-    STARTUPINFOW, Win32Error, Win32ErrorExt as _, check, fill_utf16_buf, kernel32, kernel32_2,
+    STARTUPINFOW, Win32Error, Win32ErrorExt as _, check, fill_utf16_buf, kernel32,
 };
 use crate::windows_format::{command_line, crt_descriptors, environment};
 use crate::{E, File};
@@ -399,7 +399,7 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
 
 pub fn exit_code(process: HANDLE) -> Result<u32, Win32Error> {
     let mut code = 0;
-    check(kernel32_2::GetExitCodeProcess(process, &mut code)).map(|()| code)
+    check(kernel32::GetExitCodeProcess(process, &mut code)).map(|()| code)
 }
 
 fn has_exited(process: HANDLE) -> Result<bool, Win32Error> {

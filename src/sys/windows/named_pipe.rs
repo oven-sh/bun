@@ -7,7 +7,7 @@
 
 use core::ptr;
 use core::time::Duration;
-use std::os::windows::io::{AsRawHandle as _, HandleOrInvalid, OwnedHandle};
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
 use bun_core::WStr;
 use bun_windows_sys::externs::{
@@ -164,19 +164,16 @@ pub fn create_instance(name: &WStr, is_first: bool) -> Result<OwnedHandle, Win32
     } else {
         0
     };
-    // SAFETY: `name` is NUL-terminated; the result is a new handle or `INVALID_HANDLE_VALUE`.
-    let handle = unsafe {
-        HandleOrInvalid::from_raw_handle(kernel32::CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first_instance_flag,
-            PIPE_TYPE_BYTE,
-            PIPE_UNLIMITED_INSTANCES,
-            BUFFER_SIZE,
-            BUFFER_SIZE,
-            0,
-            ptr::null_mut(),
-        ))
-    };
+    let handle = kernel32::CreateNamedPipeW(
+        name.into(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first_instance_flag,
+        PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES,
+        BUFFER_SIZE,
+        BUFFER_SIZE,
+        0,
+        None,
+    );
     OwnedHandle::try_from(handle).map_err(|_| Win32Error::get())
 }
 

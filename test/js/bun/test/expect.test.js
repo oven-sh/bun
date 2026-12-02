@@ -1600,6 +1600,31 @@ describe("expect()", () => {
     expect(new Float32Array([0])).not.toEqual(new Uint8Array([0, 0, 0, 0]));
   });
 
+  // The types of toEqual() and toStrictEqual() take a plain array for such an array.
+  test("deepEquals compares the elements of an array and none of its other properties", async () => {
+    class Page extends Array {
+      total = 3;
+    }
+    const page = new Page();
+    page.push(1);
+    const counted = Object.assign([1], { count: 1 });
+    await using sql = new Bun.SQL("sqlite://:memory:");
+    const rows = await sql`SELECT 1 AS x`;
+    expect(rows.count).toBe(1);
+    for (const matcher of ["toEqual", "toStrictEqual"]) {
+      expect(/b/.exec("abc"))[matcher](["b"]);
+      expect(page)[matcher]([1]);
+      expect(counted)[matcher]([1]);
+      expect([1])[matcher](counted);
+      expect(rows)[matcher]([{ x: 1 }]);
+      expect(rows).not[matcher]([{ x: 2 }]);
+      expect({ rows, counted })[matcher]({ rows: [{ x: 1 }], counted: [1] });
+      expect([rows, counted])[matcher]([[{ x: 1 }], [1]]);
+      expect(counted).not[matcher]([2]);
+      expect(counted).not[matcher]({ 0: 1, length: 1, count: 1 });
+    }
+  });
+
   test("deepEquals throw getters", () => {
     let a = {
       get x() {

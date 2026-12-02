@@ -1218,32 +1218,6 @@ describe("@types/bun integration test", () => {
     });
   });
 
-  describe("an array with more properties", () => {
-    // The types of toEqual() and toStrictEqual() take a plain array for such an array.
-    test("equals a plain array of its elements at run time", async () => {
-      class Page extends Array<number> {
-        total = 3;
-      }
-      const page = new Page();
-      page.push(1);
-      const counted = Object.assign([1], { count: 1 });
-      await using sql = new Bun.SQL("sqlite://:memory:");
-      const rows = await sql`SELECT 1 AS x`;
-      expect(rows.count).toBe(1);
-      for (const matcher of ["toEqual", "toStrictEqual"] as const) {
-        expect(/b/.exec("abc")!)[matcher](["b"]);
-        expect(page)[matcher]([1]);
-        expect(counted)[matcher]([1]);
-        expect(rows)[matcher]([{ x: 1 }]);
-        expect(rows).not[matcher]([{ x: 2 }]);
-        expect({ rows, counted })[matcher]({ rows: [{ x: 1 }], counted: [1] });
-        expect([rows, counted])[matcher]([[{ x: 1 }], [1]]);
-        expect(counted).not[matcher]([2]);
-        expect(counted).not[matcher]<unknown>({ 0: 1, length: 1, count: 1 });
-      }
-    });
-  });
-
   // Runs on debug builds too, same as the Bun.mmap block above.
   describe('"vitest" types', () => {
     async function check(fixtureDir: string, types: string[], files: string[]) {

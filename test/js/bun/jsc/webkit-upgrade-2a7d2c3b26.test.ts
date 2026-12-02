@@ -1,15 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 
-// Coverage for the WebKit 587c9c9e6c sync. Five cases pin a difference between the old and the new JavaScriptCore: the
+// Coverage for the WebKit 2a7d2c3b26 sync. Five cases pin a difference between the old and the new JavaScriptCore: the
 // order of a store under a computed key to undefined or null, the order of a relational comparison with a symbol, the
 // body function that the calls of a generator share, the size of an object whose class has accessors, and the one pool
 // of threads that helps the collector and compiles. The others pin what had to stay the same in code that the sync
 // rewrote and that Bun's fork changes, or that only Bun reaches: the state of each call of a generator, a program given
 // with -e that starts no helper thread, a pool that does not count the VMs that run JavaScript, typeof tests over Bun's
 // kinds of function, for-of, positions behind every kind of line terminator, buffers with many views that Bun
-// transfers, and text with invalid UTF-8. Upstream's own tests of what the sync changed in the engine alone are
-// fixtures of test/js/bun/jsc-stress.
+// transfers, text with invalid UTF-8, a text of one character above Latin-1 in an array of atoms, deletes by index
+// beside Bun's Reflect.deleteProperty(), and the text of a date. Upstream's own tests of what the sync changed in the
+// engine alone are fixtures of test/js/bun/jsc-stress.
 
 // What depends on the compiler runs in two children: one with the interpreter alone, one in which every tier of
 // JavaScript compiles after a few calls, on the thread that asks.
@@ -53,7 +54,7 @@ function inBothTiers(result: unknown) {
   return { interpreter: run, compilers: run };
 }
 
-describe.concurrent("WebKit 587c9c9e6c upgrade", () => {
+describe.concurrent("WebKit 2a7d2c3b26 upgrade", () => {
   // PutValue asks whether the base is an object before it converts the key. The slow paths of put_by_val converted the
   // key first (b516585947), so the key's toString() ran, and its error won, before the TypeError.
   test("a store under a computed key to undefined or null throws before it converts the key", async () => {
@@ -646,5 +647,118 @@ describe.concurrent("WebKit 587c9c9e6c upgrade", () => {
         "Latin-1 bytes": 300,
       },
     });
+  });
+
+  // An array literal of constant strings, and what split("") returns, hold atoms, and indexOf() compares the elements
+  // of such an array by the string that they hold. Upstream answers one character above Latin-1 with a cell of a
+  // cache, which holds a string of its own (c133054ab6), and two makers of such arrays took that cell: the element was
+  // not found. The sync has the fix of WebKit/WebKit#82926.
+  test("an array of atoms finds a text of one character above Latin-1", async () => {
+    const body = `
+      function find(flag, text) {
+        // Compiled and never evaluated: nothing else turns the cells of these names into atoms.
+        if (flag) { class A { \\u03C0() {} static \\u4E2D() {} } }
+        return [["\\u03C0", "b", "c"].indexOf(text), ["a", "\\u4E2D"].includes(text), ["\\u03C0", "\\u4E2D"].lastIndexOf(text)];
+      }
+      const made = String.fromCharCode(0x3C0);
+      let out;
+      for (let round = 0; round < 200; round++)
+        out = [find(false, "\\u03C0"), find(false, made), find(false, "\\u4E2D"), find(false, "\\u5B57")];
+      // split("") where the cache has a cell for the character, and its string became an atom through another cell.
+      const shared = String.fromCharCode(0x3B6);
+      Reflect.has({}, new Error(shared).message);
+      const pieces = "\\u03B6\\u03B7".split("");
+      const literal = () => ["x", "\\u03B6"];
+      let afterSplit;
+      for (let round = 0; round < 200; round++)
+        afterSplit = [pieces.indexOf("\\u03B6"), pieces.includes(shared), pieces.lastIndexOf("\\u03B7"), literal().indexOf(shared)];
+      return { out, afterSplit };
+    `;
+    expect(await inEachTier(body)).toEqual(
+      inBothTiers({
+        out: [
+          [0, false, 0],
+          [0, false, 0],
+          [-1, true, 1],
+          [-1, false, -1],
+        ],
+        afterSplit: [0, true, 1, 1],
+      }),
+    );
+  });
+
+  // The inline cache of \`delete object[index]\` deletes an element of an array or a plain object itself (e1eeeb06cf).
+  // Reflect.deleteProperty() is a native function in Bun and asks the object. Both answer alike, whatever the object.
+  test("a delete by index answers as Reflect.deleteProperty() does", async () => {
+    const body = `
+      Error.stackTraceLimit = 0;
+      const sloppy = new Function("object", "key", "return delete object[key];");
+      const strict = new Function("object", "key", "'use strict'; try { return delete object[key]; } catch (error) { return error.name; }");
+      const make = {
+        "array": () => [0, 1, 2],
+        "array of doubles": () => [0.5, 1.5, 2.5],
+        "array of objects": () => [{}, {}, {}],
+        "array with a hole": () => [0, , 2],
+        "object": () => ({ 0: 0, 1: 1, 2: 2 }),
+        "arguments": () => (function () { return arguments; })(0, 1, 2),
+        "frozen array": () => Object.freeze([0, 1, 2]),
+        "sealed object": () => Object.seal({ 0: 0, 1: 1 }),
+        "typed array": () => new Uint8Array(3),
+        "string object": () => new String("abc"),
+      };
+      const out = {};
+      for (const [name, create] of Object.entries(make)) {
+        const seen = new Set();
+        for (let round = 0; round < 100; round++) {
+          const a = create(), b = create(), c = create();
+          seen.add([sloppy(a, 1), 1 in a, strict(b, 1), 1 in b, Reflect.deleteProperty(c, 1), 1 in c, sloppy(a, 7), Reflect.deleteProperty(c, 7)].join());
+        }
+        out[name] = [...seen];
+      }
+      return out;
+    `;
+    const deleted = ["true,false,true,false,true,false,true,true"];
+    const refused = ["false,true,TypeError,true,false,true,true,true"];
+    expect(await inEachTier(body, { BUN_JSC_useFTLJIT: "0" })).toEqual(
+      inBothTiers({
+        "array": deleted,
+        "array of doubles": deleted,
+        "array of objects": deleted,
+        "array with a hole": deleted,
+        "object": deleted,
+        "arguments": deleted,
+        "frozen array": refused,
+        "sealed object": refused,
+        "typed array": refused,
+        "string object": refused,
+      }),
+    );
+  });
+
+  // Upstream writes the 24 or 27 characters of toISOString() into a buffer now (72997da120). Bun's fork already made
+  // the text from the time value alone, and keeps its own code.
+  test("toISOString() of dates at the edges", async () => {
+    const body = `
+      const times = [0, -1, 1e12, 8.64e15, -8.64e15, Date.UTC(-1, 0), -62167219200000, Date.UTC(9999, 11, 31, 23, 59, 59, 999), Date.UTC(10000, 0), 8.64e15 + 1, NaN];
+      let out;
+      for (let round = 0; round < 200; round++)
+        out = times.map(time => { try { return new Date(time).toISOString(); } catch (error) { return error.name; } });
+      return out;
+    `;
+    expect(await inEachTier(body, { BUN_JSC_useFTLJIT: "0" })).toEqual(
+      inBothTiers([
+        "1970-01-01T00:00:00.000Z",
+        "1969-12-31T23:59:59.999Z",
+        "2001-09-09T01:46:40.000Z",
+        "+275760-09-13T00:00:00.000Z",
+        "-271821-04-20T00:00:00.000Z",
+        "-000001-01-01T00:00:00.000Z",
+        "0000-01-01T00:00:00.000Z",
+        "9999-12-31T23:59:59.999Z",
+        "+010000-01-01T00:00:00.000Z",
+        "RangeError",
+        "RangeError",
+      ]),
+    );
   });
 });

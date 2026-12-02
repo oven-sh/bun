@@ -335,6 +335,105 @@ export const shapes: Shape[] = [
   },
   // A step that walked all wrappers for each wrapper, for each round: 2,000 of them took two minutes.
   { name: "CommonJS modules that a bundler has wrapped into one file", counted: "wrappers", size: 400, entry: "main.js", isBundledFirst: true, write: commonJSModulesInARow },
+  // A file that only throws does not say by its text whether it is a module, so Load asks which require() calls may run it before an import does. Every module kept a list of
+  // the calls that lead to it and handed the whole list to the next module once more for each call that joined it: 400 levels took 5.8 G instructions in Load, and 1,600 took
+  // half a minute. That was so wherever the file lay: two calls lead to it under the first module, and one for each level under the last.
+  ...[false, true].map(isBelowTheLast => ({
+    name: `modules that each import the next and a CommonJS file that requires the one before, ${isBelowTheLast ? "the last of which imports" : "above"} a file that only throws`,
+    counted: "levels",
+    size: 200,
+    entry: "require.cjs",
+    write: (size: number) => ({
+      "package.json": `{ "name": "p" }\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [
+          [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : isBelowTheLast ? `import "./thrower.cjs";\n` : ""}import below from "./r${index}.cjs";\nexport const level = below.level;\n`],
+          [`r${index}.cjs`, index ? `module.exports = { level: require("./e${index - 1}.mjs").level + 1 };\n` : isBelowTheLast ? `module.exports = { level: 1 };\n` : `throw new Error("nothing here");\n`],
+        ]).flat(),
+      ),
+      ...(isBelowTheLast ? { "thrower.cjs": `throw new Error("nothing here");\n` } : {}),
+      "require.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+    }),
+  })),
+  // The calls that lead to one file are joined at the lowest file that stands above them all. A call is climbed from once for each file that is asked about, also where
+  // the call nearest to the file stands highest: 400 files that each sent every call up to the highest one anew read 2.44.
+  {
+    name: "modules in a row that CommonJS files in a row require, the last module from the first file, above 400 files that only set a global",
+    counted: "levels",
+    size: 200,
+    entry: "main.cjs",
+    write: size => ({
+      "package.json": `{ "name": "p" }\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [
+          [index ? `c${index}.cjs` : "main.cjs", `const here = require("./e${size - index}.mjs");\n${index < size ? `const next = require("./c${index + 1}.cjs");\n` : ""}module.exports = { level: here.level${index < size ? " + next.level" : ""} };\n`],
+          [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : lines(400, file => `import "./x${file}.cjs";`)}export const level = ${index};\n`],
+        ]).flat(),
+      ),
+      ...Object.fromEntries(upTo(400, file => [`x${file}.cjs`, `globalThis.found = ${file};\n`])),
+    }),
+  },
+  // Each file that is asked about is walked back from by itself, so the modules that lead to all of them are crossed once for each. Handing one list down the row crossed
+  // them once, and read 2.00 here.
+  {
+    name: "modules that each load the next by import() and import a file that only sets a global, below one require()",
+    counted: "modules",
+    size: 3200,
+    entry: "require.cjs",
+    growsSoFarInInstructions: "2.31 times in instructions",
+    write: size => ({
+      "package.json": `{ "name": "p" }\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [
+          [`e${index}.mjs`, `import "./u${index}.cjs";\n${index < size ? `import("./e${index + 1}.mjs");\n` : ""}export const level = ${index};\n`],
+          [`u${index}.cjs`, `globalThis.found = ${index};\n`],
+        ]).flat(),
+      ),
+      "require.cjs": `console.log("level", require("./e0.mjs").level);\n`,
+    }),
+  },
+  // Load asks of each such file whether an import has run it in front of every call that leads to it, and climbs from each call to the top of the program to see:
+  // files x calls x levels. 400 levels took 10.6 G instructions in Load while every module was handed the list of its calls, and take 1.9 G.
+  {
+    name: "modules that each import the next, a file that only sets a global and a CommonJS file that requires the one before, below a module that imports each of those files first",
+    counted: "levels",
+    size: 200,
+    entry: "require.cjs",
+    growsSoFarInInstructions: "3.99 times in instructions",
+    write: size => ({
+      "package.json": `{ "name": "p" }\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [
+          [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : ""}import "./u${index}.cjs";\nimport below from "./r${index}.cjs";\nexport const level = below.level;\n`],
+          [`r${index}.cjs`, index ? `module.exports = { level: require("./e${index - 1}.mjs").level + 1 };\n` : `module.exports = { level: 1 };\n`],
+          [`u${index}.cjs`, `globalThis.found = ${index};\n`],
+        ]).flat(),
+      ),
+      "top.mjs": `${lines(size + 1, index => `import "./u${index}.cjs";`)}import { level } from "./e0.mjs";\nexport { level };\n`,
+      "require.cjs": `let first;\ntry { first = require("./top.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
+    }),
+  },
+  // Which of an import and a require() runs such a file first depends on the format of the file before it, so a round of Load settles one of them and the next round asks about
+  // all of them again, with a walk back from each: rounds x files x the modules that lead to each. While one list was handed down the row of modules, a round crossed them once: 3.00.
+  {
+    name: "files that each load by import() a CommonJS file that requires the next of them, all of them below a row of modules that one require() starts",
+    counted: "files",
+    size: 100,
+    entry: "main.mjs",
+    growsSoFarInInstructions: "3.93 times in instructions",
+    write: size => ({
+      "package.json": `{ "name": "p" }\n`,
+      ...Object.fromEntries(
+        upTo(size + 1, index => [
+          [`c${index}.cjs`, index < size ? `import("./L${index + 1}.cjs");\n` : `globalThis.last = ${index};\n`],
+          [`L${index}.cjs`, `module.exports = require("./c${index}.cjs");\n`],
+          [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : lines(size + 1, file => `import("./c${file}.cjs");`)}export const level = ${index};\n`],
+        ]).flat(),
+      ),
+      "side.mjs": `export const level = require("./e0.mjs").level;\n`,
+      "main.mjs": `${lines(size + 1, index => `import "./c${index}.cjs";`)}import "./side.mjs";\nconsole.log("done");\n`,
+    }),
+  },
   {
     name: "typed modules that share the types of one module",
     counted: "modules",

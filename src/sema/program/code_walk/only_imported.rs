@@ -600,6 +600,127 @@ struct LoadsOfFile {
     requirer_by_unknown_name: Option<u32>,
 }
 
+/// A file that a `require()` of a module starts hands that start on to all that it loads otherwise than by a `require()`.
+struct LoadsHandedOn {
+    /// For each file that a start comes to, the files that hand it on to the file.
+    givers: FileLists,
+    /// `NOT_LOADED` for a file that no start comes to. Otherwise the last walk that met the file, or 0.
+    met_by: Vec<u32>,
+    /// For each file of `LoadOrder::above`, the last walk that climbed from it to join two starts, or 0.
+    climbed_by: Vec<u32>,
+    to_visit: Vec<u32>,
+}
+
+impl LoadsHandedOn {
+    /// `started`: the modules that a `require()` starts.
+    fn new(order: &LoadOrder, named: &NamedFiles, mut started: Vec<u32>) -> LoadsHandedOn {
+        let file_count = order.any_file() as usize;
+        let mut met_by = vec![NOT_LOADED; file_count];
+        let mut handed_on: Vec<(u32, u32)> = Vec::new();
+        while let Some(file) = started.pop() {
+            if std::mem::replace(&mut met_by[file as usize], 0) != NOT_LOADED {
+                continue;
+            }
+            for (target, kind) in named.loaded_by(file) {
+                if kind != Some(CodeImportKind::Require) {
+                    handed_on.push((target, file));
+                    started.push(target);
+                }
+            }
+        }
+        LoadsHandedOn {
+            givers: FileLists::new(file_count, &handed_on),
+            met_by,
+            climbed_by: vec![0; order.above.len()],
+            to_visit: started,
+        }
+    }
+
+    /// `LoadOrder::lowest_above_both` of `known` and `start`. `known` stands above all that `walk` has joined, so a climb ends at a file that `walk` has climbed from.
+    fn lowest_above_joined(
+        &mut self,
+        order: &LoadOrder,
+        walk: u32,
+        mut known: u32,
+        mut start: u32,
+    ) -> u32 {
+        while order.left_at[start as usize] < order.left_at[known as usize] {
+            if std::mem::replace(&mut self.climbed_by[start as usize], walk) == walk {
+                return known;
+            }
+            start = order.above[start as usize];
+        }
+        while start != known {
+            while order.left_at[known as usize] < order.left_at[start as usize] {
+                self.climbed_by[known as usize] = walk;
+                known = order.above[known as usize];
+            }
+            while order.left_at[start as usize] < order.left_at[known as usize] {
+                self.climbed_by[start as usize] = walk;
+                start = order.above[start as usize];
+            }
+        }
+        known
+    }
+
+    /// The loads behind which an import may run `file`: all of `started_behind` that is handed on to it. No two calls have the same `walk`, and none has 0.
+    fn find_behind(
+        &mut self,
+        order: &LoadOrder,
+        started_behind: &[Behind],
+        walk: u32,
+        file: u32,
+    ) -> Behind {
+        let mut behind = BEHIND_NO_LOAD;
+        if self.met_by[file as usize] == NOT_LOADED {
+            return behind;
+        }
+        self.met_by[file as usize] = walk;
+        self.to_visit.push(file);
+        while let Some(reached) = self.to_visit.pop() {
+            let started = &started_behind[reached as usize];
+            if started.lowest != NOT_LOADED {
+                behind.lowest = match behind.lowest {
+                    NOT_LOADED => started.lowest,
+                    known => self.lowest_above_joined(order, walk, known, started.lowest),
+                };
+                behind
+                    .amid_statements
+                    .extend_from_slice(&started.amid_statements);
+            }
+            for &giver in self.givers.of(reached) {
+                if std::mem::replace(&mut self.met_by[giver as usize], walk) != walk {
+                    self.to_visit.push(giver);
+                }
+            }
+        }
+        behind.amid_statements.shared_sort_unstable();
+        behind.amid_statements.dedup();
+        behind
+    }
+}
+
+/// What `LoadsHandedOn::find_behind` finds for one file, for every file: each start is handed on until nothing changes.
+#[cfg(test)]
+fn hand_on_to_all(
+    order: &LoadOrder,
+    named: &NamedFiles,
+    mut behind: Vec<Behind>,
+    mut to_visit: Vec<u32>,
+) -> Vec<Behind> {
+    while let Some(file) = to_visit.pop() {
+        let handed_on = behind[file as usize].clone();
+        for (target, kind) in named.loaded_by(file) {
+            if kind != Some(CodeImportKind::Require)
+                && order.note(&handed_on, &mut behind[target as usize])
+            {
+                to_visit.push(target);
+            }
+        }
+    }
+    behind
+}
+
 fn find_files_that_require_may_load(
     context: &CodeLoadContext<'_, '_, '_>,
     state: &WalkState<'_, '_>,
@@ -612,8 +733,8 @@ fn find_files_that_require_may_load(
     let is_module = |file: u32| is_module(&files[file as usize]);
     let mut named_behind = vec![BEHIND_NO_LOAD; files.len()];
     let mut required_behind = vec![BEHIND_NO_LOAD; files.len()];
-    let mut imported_behind = vec![BEHIND_NO_LOAD; files.len()];
-    let mut to_visit: Vec<u32> = Vec::new();
+    let mut started_behind = vec![BEHIND_NO_LOAD; files.len()];
+    let mut started: Vec<u32> = Vec::new();
     let imported = std::cell::OnceCell::new();
     let find_named = |is_asked: &dyn Fn(Option<ImportSiteKind>) -> bool| {
         let mut found = vec![false; files.len()];
@@ -652,8 +773,8 @@ fn find_files_that_require_may_load(
                 continue;
             }
             order.note(&behind, &mut named_behind[index as usize]);
-            if is_module(index) && order.note(&behind, &mut imported_behind[index as usize]) {
-                to_visit.push(index);
+            if is_module(index) && order.note(&behind, &mut started_behind[index as usize]) {
+                started.push(index);
             }
         }
     }
@@ -686,9 +807,9 @@ fn find_files_that_require_may_load(
             let starts_synchronous_load =
                 kind == Some(CodeImportKind::Require) && is_module(target);
             if starts_synchronous_load
-                && order.note(&order.load_in(index), &mut imported_behind[target as usize])
+                && order.note(&order.load_in(index), &mut started_behind[target as usize])
             {
-                to_visit.push(target);
+                started.push(target);
             }
         }
     }
@@ -712,22 +833,27 @@ fn find_files_that_require_may_load(
             order.note(&behind_unknown_names, behind);
         }
     }
-    while let Some(file) = to_visit.pop() {
-        let behind = imported_behind[file as usize].clone();
-        for (target, kind) in named.loaded_by(file) {
-            if kind != Some(CodeImportKind::Require)
-                && order.note(&behind, &mut imported_behind[target as usize])
-            {
-                to_visit.push(target);
-            }
-        }
-    }
+    #[cfg(test)]
+    let handed_to_all = hand_on_to_all(&order, &named, started_behind.clone(), started.clone());
+    let mut handed_on = (!started.is_empty()).then(|| LoadsHandedOn::new(&order, &named, started));
     let may_come_first = |file: u32, behind: &Behind| {
         behind.lowest != NOT_LOADED && !order.is_loaded_with(file, behind)
     };
     (asked.iter())
-        .map(|&(file, ())| {
-            let runs_inside_require = may_come_first(file, &imported_behind[file as usize]);
+        .zip(1..)
+        .map(|(&(file, ()), walk)| {
+            let imported_behind = match &mut handed_on {
+                Some(handed_on) => handed_on.find_behind(&order, &started_behind, walk, file),
+                None => BEHIND_NO_LOAD,
+            };
+            #[cfg(test)]
+            assert!(
+                imported_behind.lowest == handed_to_all[file as usize].lowest
+                    && imported_behind.amid_statements
+                        == handed_to_all[file as usize].amid_statements,
+                "the walk from file {file} finds other loads than handing every load on"
+            );
+            let runs_inside_require = may_come_first(file, &imported_behind);
             let is_named_first = may_come_first(file, &named_behind[file as usize]);
             let behind = &required_behind[file as usize];
             // Amid the statements that import it, require() races with them. The file runs once.

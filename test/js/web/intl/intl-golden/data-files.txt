@@ -1073,6 +1073,35 @@ fy{
 rm{
   calendar{gregorian{availableFormats{yMd{"'oz'"} Hm{"H 'uras' mm"} H{"H 'h'"}}}}
 }
+-- key-type-forms/keyTypeData.txt --
+keyTypeData:table(nofallback){
+    bcpTypeAlias{
+        ca{ oldcal:alias{"/ICUDATA/site/targets/older"} plain{"house"} }
+    }
+    keyMap{
+        calendar{"ca"}
+        housekey{"hk"}
+        kr{""}
+        other:alias{"/ICUDATA/site/keys/sitekey"}
+        rg{""}
+    }
+    typeAlias{
+        rg{ unread:int{1} }
+    }
+    typeMap{
+        calendar{ buddhist{""} gregorian{"gregory"} home:alias{"/ICUDATA/site/types/house-calendar"} }
+        housekey{"single"}
+        kr{ REORDER_CODE:array{"unread"} digit{""} }
+        rg{ RG_KEY_VALUE:int{1} }
+        sitekey{ long-name{"short"} }
+    }
+}
+-- key-type-forms/site.txt --
+site:table(nofallback){
+    keys{ sitekey{"sk"} }
+    targets{ older{"house"} }
+    types{ house-calendar{"house"} }
+}
 -- key-types/keyTypeData.txt --
 keyTypeData:table(nofallback){
     bcpTypeAlias{

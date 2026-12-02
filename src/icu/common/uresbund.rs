@@ -1032,10 +1032,6 @@ impl UResourceBundle {
         self.key.map(DataKey::as_bytes)
     }
 
-    pub(crate) fn get_data_key(&self) -> Option<DataKey> {
-        self.key
-    }
-
     #[inline]
     pub(crate) fn get_size(&self) -> usize {
         match self.size {
@@ -1193,6 +1189,18 @@ impl UResourceBundle {
     #[cold]
     fn key_of_item(&self, i: usize) -> Result<Option<DataKey>, UErrorCode> {
         Ok(self.get_by_index(i)?.key)
+    }
+
+    /// Yields the key and the value of `get_by_index(i)` for each `i`. Perf: for tables of strings.
+    pub(crate) fn entries(
+        &self,
+    ) -> impl Iterator<Item = Result<(Option<DataKey>, ResourceValue), UErrorCode>> {
+        let table = self.resource.get_table().ok();
+        let mut items = table.map(|table| table.iter_data_keys());
+        (0..self.get_size()).map(move |i| match items.as_mut().and_then(Iterator::next) {
+            Some((key, value)) if value.get_type() == URES_STRING => Ok((Some(key), value)),
+            _ => self.get_by_index(i).map(|item| (item.key, item.resource)),
+        })
     }
 
     /// Returns `None` if the item of a table or an array is not a string. Fails if the target of an alias is not.

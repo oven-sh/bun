@@ -493,6 +493,28 @@ describe("CompressionStream and DecompressionStream", () => {
       await drained;
     });
 
+    test("writing a 2MB chunk does not block the JS thread", async () => {
+      const big = randomBytes(2 * 1024 * 1024);
+      const cs = new CompressionStream("gzip");
+      const writer = cs.writable.getWriter();
+      const drained = cs.readable.pipeTo(new WritableStream({ write() {} }));
+
+      // The least share of several writes: a busy machine can stop this thread in any of them.
+      let share = 1;
+      for (let i = 0; i < 5; i++) {
+        const start = performance.now();
+        const written = writer.write(big);
+        for (let i = 0; i < 100; i++) await Promise.resolve();
+        const blocked = performance.now() - start;
+        await written;
+        share = Math.min(share, blocked / (performance.now() - start));
+      }
+      expect(share).toBeLessThan(0.5);
+
+      await writer.close();
+      await drained;
+    });
+
     // Async-codec × native-sink: deliverAsync's m_nativeSinkController arm. The other
     // >128KB tests drain via Response().arrayBuffer() (no native sink); the
     // other Bun.serve tests enqueue ≤64KB (below the async threshold).

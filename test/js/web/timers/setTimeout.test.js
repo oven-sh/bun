@@ -356,10 +356,21 @@ it("setImmediate -> fire -> unref -> ref does not keep the event loop alive", as
 });
 
 it("setTimeout should refresh N times", done => {
-  let count = 0;
+  const rounds = [];
   let timer = setTimeout(() => {
-    if (++count === 5) return done();
+    rounds.at(-1)?.push("refreshed");
+    if (rounds.length === 5) return;
+    // Timers run in the order of their deadlines, however late that is.
+    const round = [];
+    rounds.push(round);
+    setTimeout(() => round.push("sooner"), 9);
     expect(timer.refresh()).toBe(timer);
+    setTimeout(() => {
+      round.push("later");
+      if (rounds[4]?.length !== 3) return;
+      expect(rounds).toEqual(Array(5).fill(["sooner", "refreshed", "later"]));
+      done();
+    }, 11);
   }, 10);
 });
 

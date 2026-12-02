@@ -1,4 +1,5 @@
 import type { BunFile, Server, TLSOptions } from "bun";
+import { networkInterfaces } from "node:os";
 import { Advisories } from "./advisories.ts";
 import { Auth, type Credentials, type Token, type User } from "./auth.ts";
 import {
@@ -103,6 +104,10 @@ function takePackageName(segments: string[]): { name: PackageName; rest: string[
   return parsed && { name: parsed, rest };
 }
 
+function hasIPv6Loopback() {
+  return Object.values(networkInterfaces()).some(addresses => addresses?.some(({ address }) => address === "::1"));
+}
+
 /**
  * The host of the URL of a registry that listens on `hostname`. `localhost` reaches the loopback, which is the
  * default, and a registry that listens on every address. It does not reach another address.
@@ -155,12 +160,11 @@ export class Registry {
     const { hostname = "127.0.0.1", port = 0 } = this.options;
     for (let attempt = 1; this.#server === null; attempt++) {
       this.#server = this.#listen(hostname, port);
-      if (hostname !== "127.0.0.1") break;
+      if (hostname !== "127.0.0.1" || !hasIPv6Loopback()) break;
       try {
         // bun dials ::1 first for `localhost`, where the port could be another server's.
         this.#ipv6Server = this.#listen("::1", this.port);
-      } catch (error: any) {
-        if (error.code !== "EADDRINUSE") break;
+      } catch (error) {
         this.#server.stop(true);
         this.#server = null;
         if (port !== 0 || attempt === 20) throw error;

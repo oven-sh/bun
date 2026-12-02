@@ -517,7 +517,7 @@ describe.concurrent("socket", () => {
   it("should not call open if the connection had an error", async () => {
     // The accepted end of a connection keeps the port from other servers.
     const accepted = Promise.withResolvers<Socket>();
-    const server = Bun.listen({ port: 0, hostname: "127.0.0.1", socket: { open: accepted.resolve, data() {} } });
+    using server = Bun.listen({ port: 0, hostname: "127.0.0.1", socket: { open: accepted.resolve, data() {} } });
     const { port } = server;
     using holder = await Bun.connect({ port, hostname: "127.0.0.1", socket: { data() {} } });
     using peer = await accepted.promise;

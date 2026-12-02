@@ -379,7 +379,7 @@ fn signal_is_dispatched_after_deferred_hangup() {
     if !has_wait_packets() {
         return;
     }
-    for data in ["a", "abc"] {
+    for data in ["a", "abc", "abcdef"] {
         let port = Port::new().unwrap();
         let log = Rc::<RefCell<String>>::default();
         let (input, writer) = create_pipe(&port, OverlappedFile::new_exclusive);

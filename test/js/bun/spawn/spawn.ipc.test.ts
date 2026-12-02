@@ -120,8 +120,8 @@ describe.each(["advanced", "json"])("ipc mode %s", mode => {
       stdio: ["inherit", "inherit", "inherit", "ignore"],
       serialization: mode,
       ipc: message => resolve(message),
-      onDisconnect: () => reject(new Error("disconnected before message")),
     });
+    child.exited.then(code => reject(new Error(`exited ${code} before message`)));
     expect(await promise).toBe("hello");
   });
 
@@ -712,13 +712,22 @@ describe.concurrent.skipIf(!isWindows)("Windows IPC framing", () => {
   });
 });
 
-it.skipIf(!isWindows)("a large IPC write is received in full when the sender is killed mid-write", async () => {
-  const { OpenProcess, WaitForSingleObject, CloseHandle } = dlopen("kernel32.dll", {
+/** Windows only, for a child that is not reaped yet. Returns what WaitForSingleObject() does. */
+function blockUntilExit(pid: number, timeout: number) {
+  const { symbols, close } = dlopen("kernel32.dll", {
     OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" },
     WaitForSingleObject: { args: ["u64", "u32"], returns: "u32" },
     CloseHandle: { args: ["u64"], returns: "i32" },
-  }).symbols;
+  });
   const SYNCHRONIZE = 0x100000;
+  const processHandle = symbols.OpenProcess(SYNCHRONIZE, 0, pid);
+  const result = symbols.WaitForSingleObject(processHandle, timeout);
+  symbols.CloseHandle(processHandle);
+  close();
+  return result;
+}
+
+it.skipIf(!isWindows)("a large IPC write is received in full when the sender is killed mid-write", async () => {
   const lengths: number[] = [];
   let waitResult;
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -735,10 +744,8 @@ it.skipIf(!isWindows)("a large IPC write is received in full when the sender is 
     serialization: "json",
     ipc(message, child) {
       if (lengths.push(message.length) > 1) return;
-      const processHandle = OpenProcess(SYNCHRONIZE, 0, child.pid);
       child.kill("SIGKILL");
-      waitResult = WaitForSingleObject(processHandle, 4000);
-      CloseHandle(processHandle);
+      waitResult = blockUntilExit(child.pid, 4000);
     },
     onDisconnect: () => resolve(),
   });
@@ -1008,17 +1015,12 @@ describe.concurrent.each(["json", "advanced"] as const)("IPC message delivery in
       ipc: message => void messages.push(message),
       onExit: child => resolve(child.connected),
     });
-    const { symbols: kernel32, close } = dlopen("kernel32.dll", {
-      OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" },
-      WaitForSingleObject: { args: ["u64", "u32"], returns: "u32" },
-      CloseHandle: { args: ["u64"], returns: "i32" },
+    const waitResult = blockUntilExit(child.pid, 30_000);
+    expect({ waitResult, connected: await promise, messages }).toEqual({
+      waitResult: 0,
+      connected: false,
+      messages: ["last"],
     });
-    const SYNCHRONIZE = 0x100000;
-    const handle = kernel32.OpenProcess(SYNCHRONIZE, 0, child.pid);
-    expect(kernel32.WaitForSingleObject(handle, 60_000)).toBe(0);
-    kernel32.CloseHandle(handle);
-    close();
-    expect({ connected: await promise, messages }).toEqual({ connected: false, messages: ["last"] });
   });
 
   it("disconnects when the child is killed with messages still queued", async () => {

@@ -98,7 +98,7 @@ pub struct Port {
     next_iteration: RefCell<VecDeque<Packet>>,
     /// `key::DEFERRED_READ` packets in both queues.
     deferred_read_count: Cell<usize>,
-    /// Hangups that wait for those reads, each with the `deferred_round` in which it was queued.
+    /// Hangups that wait for those reads, and signals for failed I/O too, each with the `deferred_round` in which it was queued.
     pending_hangups: RefCell<VecDeque<(Packet, u64)>>,
     deferred_round: Cell<u64>,
     /// `(due_ns, key, context)` of packets to defer.
@@ -414,18 +414,11 @@ impl Port {
         count > 0
     }
 
-    /// A process has closed its pipes when it is signaled, so it also waits for their hangups.
-    fn must_hangup_wait(&self, packet: Packet) -> bool {
-        let is_hangup = |&deferred: &Packet| {
-            matches!(deferred.key, key::REQUEST | key::FILE) && self.requests.is_hangup(deferred)
-        };
-        self.deferred_read_count.get() > 0
-            || self.requests.is_signal(packet) && self.deferred.borrow().iter().any(is_hangup)
-    }
-
     fn should_queue_hangup(&self, packet: Packet) -> bool {
-        self.requests.is_hangup(packet)
-            && (!self.pending_hangups.borrow().is_empty() || self.must_hangup_wait(packet))
+        (self.deferred_read_count.get() > 0
+            || !self.pending_hangups.borrow().is_empty()
+            || self.requests.is_signal(packet))
+            && self.requests.is_hangup(packet)
     }
 
     fn queue_hangup(&self, packet: Packet) {
@@ -439,31 +432,33 @@ impl Port {
                 !is_read
             });
         }
-        let mut pending = self.pending_hangups.borrow_mut();
-        let first_signal = (pending.iter())
-            .position(|&(queued, _)| self.requests.is_signal(queued))
-            .filter(|_| !self.requests.is_signal(packet));
-        match first_signal {
-            Some(index) => {
-                let (_, queued_round) = pending[index];
-                pending.insert(index, (packet, queued_round));
-            }
-            None => pending.push_back((packet, self.deferred_round.get())),
-        }
+        self.pending_hangups
+            .borrow_mut()
+            .push_back((packet, self.deferred_round.get()));
+    }
+
+    fn may_dispatch_hangup(&self) -> bool {
+        self.batch_pos.get() < self.batch_len.get()
+            || self.deferred.borrow().iter().any(|&packet| {
+                matches!(packet.key, key::REQUEST | key::FILE) && self.requests.is_hangup(packet)
+            })
     }
 
     fn take_due_hangup(&self) -> Option<Packet> {
         /// Enough to drain what a pipe holds. An unrelated pipe may never run out of data.
         const MAX_WAIT_ROUNDS: u64 = 4;
-        let is_due = |packet, queued_round| {
-            !self.must_hangup_wait(packet)
-                || self.deferred_round.get() > queued_round + MAX_WAIT_ROUNDS
+        let mut pending = self.pending_hangups.borrow_mut();
+        let waited_rounds = self.deferred_round.get() - pending.front()?.1;
+        let is_failed_io = |&(packet, _): &(Packet, u64)| !self.requests.is_signal(packet);
+        let index = if self.deferred_read_count.get() > 0 {
+            (waited_rounds > MAX_WAIT_ROUNDS).then_some(0)
+        } else {
+            // A process has closed its pipes when it is signaled. The read behind the data fails a round later.
+            pending.iter().position(is_failed_io).or_else(|| {
+                (waited_rounds > MAX_WAIT_ROUNDS + 1 || !self.may_dispatch_hangup()).then_some(0)
+            })
         };
-        let hangup = self
-            .pending_hangups
-            .borrow_mut()
-            .pop_front_if(|&mut (packet, queued_round)| is_due(packet, queued_round));
-        hangup.map(|(packet, _)| packet)
+        pending.remove(index?).map(|(packet, _)| packet)
     }
 
     fn dispatch_packet(&self, packet: Packet, on_event: &impl Fn(Event)) {

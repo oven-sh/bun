@@ -301,7 +301,7 @@ impl Request {
         Request::defer_with_key(port, key::DEFERRED_READ, done)
     }
 
-    /// Orders the callback after deferred reads, like that of failed I/O.
+    /// Orders the callback after deferred reads, like that of failed I/O. That of a `wait` comes after both.
     pub fn mark_hangup(self) -> Request {
         if let Some(slot) = self.port.requests.get(self.token) {
             slot.is_hangup.set(true);

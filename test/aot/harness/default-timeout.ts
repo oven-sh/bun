@@ -22,13 +22,17 @@ export const isGivenThatMuchByTheRunner = (variable: string | undefined, executa
 
 const isStartedByTheRunner = isGivenThatMuchByTheRunner(process.env.TEST_TMPDIR, process.execPath);
 
+/** The runner multiplies its limits by the number of files that share the machine, so a limit that is handed on is multiplied too. */
+const filesOfTheRunnerAtATime = Number(process.env.TEST_FILES_AT_A_TIME ?? 1);
+
 /** Undefined: no limit is handed on, so that the flag of the runner holds. */
 export const atLeastWhatTheRunnerGave = (
   milliseconds: number,
   hasAssertions: boolean,
   byRunner = isStartedByTheRunner,
+  filesAtATime = filesOfTheRunnerAtATime,
 ) => {
-  if (!hasAssertions || milliseconds > givenToABunWithAssertions) return milliseconds;
+  if (!hasAssertions || milliseconds > givenToABunWithAssertions) return milliseconds * filesAtATime;
   return byRunner ? undefined : givenToABunWithAssertions;
 };
 
@@ -41,23 +45,24 @@ export function raisingLimits<T extends object>(
   hasAssertions: boolean,
   owner?: object,
   byRunner = isStartedByTheRunner,
+  filesAtATime = filesOfTheRunnerAtATime,
 ): T {
-  if (!hasAssertions) return registers;
+  if (!hasAssertions && filesAtATime === 1) return registers;
   return new Proxy(registers, {
     apply(target, _, operands) {
-      const raised = operands.filter((operand, index) => {
-        if (index === 0 || typeof operand !== "number") return true;
-        return atLeastWhatTheRunnerGave(operand, true, byRunner) !== undefined;
-      });
-      const limits = raised.map((operand, index) =>
-        index > 0 && typeof operand === "number" ? atLeastWhatTheRunnerGave(operand, true, byRunner) : operand,
+      const limits = operands.flatMap((operand, index) =>
+        index > 0 && typeof operand === "number"
+          ? (atLeastWhatTheRunnerGave(operand, hasAssertions, byRunner, filesAtATime) ?? [])
+          : [operand],
       );
       const result = Reflect.apply(target as Function, owner, limits);
-      return typeof result === "function" ? raisingLimits(result, true, undefined, byRunner) : result;
+      return typeof result === "function"
+        ? raisingLimits(result, hasAssertions, undefined, byRunner, filesAtATime)
+        : result;
     },
     get(target, name) {
       const value = Reflect.get(target, name, target);
-      return typeof value === "function" ? raisingLimits(value, true, target, byRunner) : value;
+      return typeof value === "function" ? raisingLimits(value, hasAssertions, target, byRunner, filesAtATime) : value;
     },
   });
 }

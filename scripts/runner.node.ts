@@ -2712,6 +2712,7 @@ async function spawnBunTest(
 
   const env: SpawnEnv = {
     GITHUB_ACTIONS: "true", // always true so annotations are parsed
+    TEST_FILES_AT_A_TIME: `${opts.filesAtATime ?? 1}`, // for the limits that a file brings: test/aot/harness/default-timeout.ts
     ...opts.env,
   };
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(relative(cwd, absPath))) {

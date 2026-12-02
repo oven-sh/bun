@@ -35,7 +35,8 @@ export function alwaysSkipped<T extends object>(skipped: T): T {
 
 // bun:test refuses `.serial` and `.concurrent` on what is concurrent already.
 function besideOneAnother(declares: typeof testAnywhere): typeof testAnywhere {
-  const calledOnItsOwner = raisingLimits(declares, true);
+  // 1: `declares` multiplies a limit by the number of files already.
+  const calledOnItsOwner = raisingLimits(declares, true, undefined, undefined, 1);
   return new Proxy(calledOnItsOwner.concurrent, {
     get: (concurrent, name) =>
       Reflect.get(name === "serial" || name === "concurrent" ? calledOnItsOwner : concurrent, name),

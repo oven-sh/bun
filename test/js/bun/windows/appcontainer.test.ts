@@ -275,21 +275,36 @@ async function main() {
     });
   });
 
-  // A free instance does not end the wait for a LOCAL name here, so a new client has to try for itself.
-  r.pipeBusy = await new Promise(resolve => {
+  // The free instance itself ends the wait: a retry would need a timer, not just turns of the loop.
+  r.pipeWake = await new Promise(async resolve => {
     const { CreateNamedPipeW } = require("bun:ffi").dlopen("kernel32.dll", {
       CreateNamedPipeW: { args: ["ptr", "u32", "u32", "u32", "u32", "u32", "u32", "ptr"], returns: "i64" },
     }).symbols;
-    const name = "\\\\\\\\.\\\\pipe\\\\LOCAL\\\\bun-test-ac-busy-" + process.pid;
-    const create = () => CreateNamedPipeW(Buffer.from(name + "\\0", "utf16le"), 3, 0, 3, 0, 0, 0, null);
-    const connect = label => net.connect(name, () => resolve(label)).on("error", e => resolve(label + ":" + e.code));
+    const name = "\\\\\\\\.\\\\pipe\\\\LOCAL\\\\bun-test-ac-wake-" + process.pid;
+    const create = () => CreateNamedPipeW(Buffer.from(name + "\\0", "utf16le"), 3, 0, 2, 0, 0, 0, null);
+    const turns = async () => {
+      for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+    };
     create();
     fs.openSync(name, "r+");
-    connect("waiting client");
-    setImmediate(() => {
-      create();
-      create();
-      connect("new client");
+    net.connect(name, () => resolve("connected")).on("error", e => resolve(e.code));
+    await turns();
+    create();
+    await turns();
+    resolve("still waiting");
+  });
+
+  // More clients at once than the server has free instances. The case of the prefix does not matter.
+  r.pipeBusy = await new Promise(resolve => {
+    const name = prefix => "\\\\\\\\.\\\\pipe\\\\" + prefix + "\\\\bun-test-ac-busy-" + process.pid;
+    let connected = 0;
+    const timer = setTimeout(() => resolve(connected), 15000);
+    const onConnect = () => {
+      if (++connected === 100) { clearTimeout(timer); resolve(connected); }
+    };
+    const onError = e => resolve(e.code);
+    net.createServer(() => {}).on("error", onError).listen(name("LOCAL"), () => {
+      for (let i = 0; i < 100; i++) net.connect(name(i % 2 ? "LOCAL" : "local"), onConnect).on("error", onError);
     });
   });
 
@@ -387,7 +402,7 @@ main().then(
       // which maps to EADDRINUSE as in Node.js.
       expect(["EACCES", "EADDRINUSE"]).toContain(r.pipeNonLocal);
       expect(r.pipeLocal).toBe("LISTENED");
-      expect(r.pipeBusy).toBe("new client");
+      expect({ wake: r.pipeWake, busy: r.pipeBusy }).toEqual({ wake: "connected", busy: 100 });
       expect(r.forkIpc).toBe("OK");
       // No network capability + no loopback exemption: the probe records a
       // classified outcome; this guards only an unset key, an unclassified

@@ -3,7 +3,7 @@ import protoLoader from "@grpc/proto-loader";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { rmSync } from "fs";
 import { cp } from "fs/promises";
-import { isArm64, isMacOS, tmpdirSync } from "harness";
+import { tmpdirSync } from "harness";
 import { tmpdir } from "os";
 import path, { join } from "path";
 
@@ -81,8 +81,7 @@ async function startServer(): Promise<Server> {
   }
 }
 
-// The server has never been built on the arm64 lanes of Linux and Windows.
-describe.skipIf(!cargoBin || (isArm64 && !isMacOS))("test tonic server", () => {
+describe.skipIf(!cargoBin)("test tonic server", () => {
   let server: Server;
 
   beforeAll(async () => {

@@ -2696,8 +2696,7 @@ async function spawnBunTest(
   const testArgs = ["test", ...args, `--timeout=${perTestTimeout}`, "--reporter=dots"];
   // A test holds the executables that it has built until it ends, and `bun test` has twenty tests under way. More of them than
   // there are processors end no sooner: their executables only lie there together.
-  if (buildsManyExecutables(pathInTests))
-    testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
+  if (buildsManyExecutables(pathInTests)) testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
 
   // This will be set if a JUnit file is generated
   let junitFilePath: string | null = null;

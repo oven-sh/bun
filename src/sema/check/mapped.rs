@@ -1159,8 +1159,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// What the file of `access_node` finds in `object` under a name that it doesn't have, if `object` is of object literals
-    /// of an untyped file. See `type_under_missing_name`.
+    /// `type_under_missing_name` for the file of `access_node` and what the node reads.
     fn type_under_name_in_literals(
         &mut self,
         object: TypeId,

@@ -128,9 +128,7 @@ fn codes_of_reader_of_held(untyped: &str, reader: &str) -> Vec<u32> {
 const ONE_OF_TWO: &str = "export const held = [].length ? { a: 1 } : { b: 2 };\n";
 const NARROWED: &str = "export const read = \"a\" in held ? held.b : held.a;\n";
 
-// tsc has one noImplicitAny for its program. Under it an object literal of a JavaScript file has the names that are written
-// in it, and no other. A build has the option file by file, so the file that reads the literal decides. tsc 7.0.2 reports
-// each of these.
+// tsc 7.0.2 reports each of these.
 #[test]
 fn a_checked_file_is_held_to_the_names_of_an_untyped_literal_however_it_uses_them() {
     let uses: [(&str, u32); 15] = [
@@ -257,9 +255,7 @@ fn a_checked_file_is_held_to_the_names_of_a_literal_that_an_untyped_file_widens_
     );
 }
 
-// tsc widens the object literals of one union together, and gives each the names of the others as `undefined`. A build
-// may widen each by itself, so a literal that narrowing leaves alone does not have them. What the others have is then
-// read off the type that the name had before it was narrowed. tsc 7.0.2 accepts each of these.
+// tsc 7.0.2 accepts each of these: it gives each literal of a union the names of the others, as `undefined`.
 #[test]
 fn a_checked_file_is_held_to_no_name_of_a_literal_that_tsc_widens_beside_others() {
     let inner =
@@ -427,8 +423,7 @@ fn a_checked_file_is_held_to_no_name_of_a_literal_that_tsc_widens_beside_others(
     }
 }
 
-// tsc infers one type parameter from the arguments of a call as one union, and widens it as one. tsc 7.0.2 reports what
-// is expected here.
+// tsc 7.0.2 reports what is expected here: it widens what one type parameter is inferred from as one union.
 #[test]
 fn a_checked_file_reads_the_literals_that_one_type_parameter_is_inferred_from_as_tsc_does() {
     let generic = "export function pick<T>(...of: T[]): T {\n  return of[0];\n}\nexport function valueOf<T>(of: { [name: string]: T }): T {\n  return of.first;\n}\n";
@@ -497,8 +492,7 @@ fn a_name_that_no_literal_of_a_union_has_is_an_error() {
     }
 }
 
-// tsc 7.0.2 reports TS2339 for both reads: each literal is widened where it is declared, and has its own names. A build
-// cannot tell these from the literals of one union that it has widened each by itself, so it reads them alike.
+// tsc 7.0.2 reports TS2339 for both reads. A build reads these like the literals of one conditional expression.
 #[test]
 fn a_name_that_some_literals_have_stops_no_build_where_they_are_declared_one_by_one() {
     let untyped =
@@ -507,8 +501,7 @@ fn a_name_that_some_literals_have_stops_no_build_where_they_are_declared_one_by_
     assert_eq!(codes, [0; 0]);
 }
 
-// tsc 7.0.2 reports TS2339: the literal has no such name. A build does not look up what an assignment pattern reads, and
-// narrowing may have left this literal of a union whose other literals have the name.
+// tsc 7.0.2 reports TS2339. A build does not look up what an assignment pattern reads.
 #[test]
 fn a_name_that_an_assignment_pattern_takes_stops_no_build() {
     let codes = codes_of_reader_of_held(
@@ -518,8 +511,7 @@ fn a_name_that_an_assignment_pattern_takes_stops_no_build() {
     assert_eq!(codes, [0; 0]);
 }
 
-// The name is there when the program runs, and a build stops for no use of it, as for a name that a file stores beside its
-// `module.exports` of any other kind. tsc 7.0.2 reports TS2551 or TS2339 for each use.
+// tsc 7.0.2 reports TS2551 or TS2339 for each use of `ports`. The name is there when the program runs.
 #[test]
 fn a_name_stored_beside_the_literal_of_module_exports_stops_nothing() {
     let untyped = (
@@ -549,8 +541,7 @@ fn a_name_stored_beside_the_literal_of_module_exports_stops_nothing() {
     assert_eq!(codes_of_reader(untyped, reader), [2339]);
 }
 
-// The names of the literal also say what a literal of the checked file is beside it: another member of a union, and the
-// one that an assignment leaves. tsc 7.0.2 reports TS2322 for each: the list holds two types, and `either` has two names.
+// tsc 7.0.2 reports TS2322 for each: the list holds two types, and `either` has two names.
 #[test]
 fn a_literal_of_a_checked_file_with_another_name_is_no_untyped_literal() {
     let readers: [&str; 2] = [

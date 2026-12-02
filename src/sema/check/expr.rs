@@ -4045,17 +4045,7 @@ impl<'p, 's> Checker<'p, 's> {
         (self.parts(literals).iter()).find_map(|&member| self.prop_ref(member, name))
     }
 
-    /// What `ty` holds under the name `name`, which it doesn't have, if `ty` is of object literals of an untyped file
-    /// (`isJSLiteralType`): anything, or what some literals of a union hold under a name that is read
-    /// (`type_of_name_that_some_literals_have`). `None` for any other type.
-    ///
-    /// `ObjectFlagsJSLiteral` means nothing to tsc under noImplicitAny, which is one option of its whole program. A compile
-    /// build has the option file by file and an untyped file never reports implicit any, so its literals keep the flag.
-    /// `reader` is the file that reads, and what its access reads. A file that reports implicit any gets `None` too,
-    /// which is tsc's error. But tsc gives each literal of a union the names of the others, as `undefined`, and a build
-    /// may not (`are_widened_each_by_itself`). So a name that a literal of the union has is no error there. Narrowing
-    /// leaves one literal of a union: then the type that the object has where nothing narrows it says what the others
-    /// have, and where that type is not found the name is anything.
+    /// What `ty` holds under a name that it lacks, if it is an `isJSLiteralType` type to `reader`.
     pub(super) fn type_under_missing_name(
         &mut self,
         reader: Option<(FileId, Accessed)>,
@@ -4079,6 +4069,7 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             ty
         };
+        // tsc gives each literal of a union the names of the others. A build may not (`are_widened_each_by_itself`).
         if self
             .property_that_some_literals_have(literals, name)
             .is_some()
@@ -4107,8 +4098,7 @@ impl<'p, 's> Checker<'p, 's> {
             })
     }
 
-    /// True if an object literal of an untyped file in `ty` has the name `name`. A type parameter stands for its
-    /// constraint.
+    /// True if an object literal of an untyped file in `ty` has the name `name`.
     fn has_literal_with_name(&mut self, ty: TypeId, name: Atom) -> bool {
         (self.parts(ty).iter()).any(|&part| {
             if self.is_deferred(part) {

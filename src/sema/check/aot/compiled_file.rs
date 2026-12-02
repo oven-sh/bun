@@ -133,9 +133,7 @@ impl<'s> Checker<'_, 's> {
         self.module_options(file).no_implicit_any && !self.is_inferred_file(file)
     }
 
-    /// True if `ty` is what an untyped file assigns to its `module.exports`, and the file stores `name` beside it:
-    /// `module.exports = { a }; module.exports.b = b;`. A build forgives a use of such a name
-    /// (`is_about_name_stored_beside_module_exports`).
+    /// True if an untyped file assigns `ty` to `module.exports` and stores `name` beside it: `module.exports.b = b`.
     pub(in crate::check) fn is_stored_beside_module_exports(
         &mut self,
         ty: TypeId,

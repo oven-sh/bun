@@ -1641,6 +1641,25 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
   const { buildPlatforms = [], testPlatforms = [] } = options;
 
+  // Temporary: nothing but the measurements.
+  const measured = testPlatforms.find(({ os, arch }) => os === "windows" && arch === "aarch64");
+  if (measured) {
+    return {
+      priority,
+      steps: [
+        {
+          key: "diagnose-machine",
+          label: `${getPlatformLabel(measured)} - diagnose`,
+          agents: getTestAgent(measured),
+          retry: getRetry(),
+          parallelism: 24,
+          timeout_in_minutes: 25,
+          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 7",
+        },
+      ],
+    };
+  }
+
   // A build makes sure every image of the spec exists, not only the ones its
   // own steps start from: which steps a build has depends on its options (a
   // manual build can pick platforms; verify-baseline, signing and symbol-order

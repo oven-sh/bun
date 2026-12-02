@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/promise-all-and-await-of-thenables.test.ts": {
+    "default": 1100,
+    "asan": 4400
+  },
   "aot/requires-of-failing-modules-and-handlers-that-are-found-again.test.ts": {
     "default": 700,
     "asan": 2800

@@ -2879,8 +2879,14 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some(pushed_at) = loop_pushed_at {
                 self.taint_from(pushed_at);
             }
+            let cuts = self.interruptions();
             let quick = self.quick_type_of_expr(file, e);
-            self.check_callee_in_flow_loop(file, e);
+            if !self.runs_checks_ahead_of_the_walk() {
+                self.check_callee_in_flow_loop(file, e);
+            } else if self.is_in_flow_loop() && cuts == self.interruptions() {
+                // `getQuickTypeOfExpression` checks the callee once, and what that check reports stays.
+                self.log_reported_in_flow_loop(self.frames[at].reported_from as usize, file, e);
+            }
             self.quick_initializers.pop();
             let _ = self.leave(Query::Expr(file, e));
             if let Some(quick) = quick {
@@ -2909,7 +2915,8 @@ impl<'p, 's> Checker<'p, 's> {
         ty
     }
 
-    /// `getQuickTypeOfExpression` checks the callee of `e`.
+    /// `getQuickTypeOfExpression` checks the callee of `e`. For a request that runs no check ahead of the walk
+    /// (`runs_checks_ahead_of_the_walk`), where the walk is what reports.
     fn check_callee_in_flow_loop(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
         match hir[e].kind {
@@ -2937,7 +2944,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.check_expression(file, e);
         self.is_checking_in_flow_loop = outer;
         // A check that was cut short hasn't reported everything. Its diagnostics stay with the frames in progress,
-        // which drop them, and the task that completes the check becomes the owner.
+        // which drop them, and a task that completes the check logs them. The first task that commits owns the entry,
+        // also with what the quick attempt for `e` alone has logged (`type_of_declaration_initializer_ex`).
         if cuts == self.interruptions() {
             self.log_reported_in_flow_loop(reported, file, e);
         }

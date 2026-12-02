@@ -133,6 +133,26 @@ impl Checker<'_, '_> {
         } else {
             self.chain_receiver(file, data.callee, data.chain).0
         };
+        self.check_invocation(file, e, c, is_new, called, resolved.sig, false);
+    }
+
+    /// What `resolveCallExpression` or `resolveNewExpression` reports itself for a callee of the type `called`, and
+    /// `checkCallExpression` for the signature `sig` that the call is resolved to. `is_resolving`: the resolution of the
+    /// call asks (`reports_invocation`), and it has the errors of `resolveCall` itself. FOR SPEED it's inlined:
+    /// `check_call` runs for every call of a file, with `is_resolving` known.
+    #[inline(always)]
+    pub(super) fn check_invocation(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        c: CallId,
+        is_new: bool,
+        called: TypeId,
+        sig: Option<SigId>,
+        is_resolving: bool,
+    ) {
+        let hir = self.hir(file);
+        let data = hir[c];
         let called = self.check_non_null_callee(file, data.callee, called, is_new);
         // `silentNeverSignature`
         if called == TypeId::SILENT_NEVER {
@@ -147,9 +167,10 @@ impl Checker<'_, '_> {
         // `getSignaturesOfType` uses `getReducedApparentType`: an intersection that reduces to never has no signatures.
         let reduced = self.reduced(apparent);
         // tsgo reports what the call found when it was resolved.
-        let found_none = (self.p.calls_before_signatures)
-            .get(&self.task, &(file, e))
-            .is_some();
+        let found_none = !is_resolving
+            && (self.p.calls_before_signatures)
+                .get(&self.task, &(file, e))
+                .is_some();
         // That resolution may have been nested in another resolution of the same call, which then continued with the
         // signatures. The errors of that one are reported too.
         if found_none {
@@ -214,8 +235,10 @@ impl Checker<'_, '_> {
                 self.invocation_error((file, start, end), code, data.callee, apparent, how, None);
                 return;
             }
-            self.report_call_resolution(file, e);
-            self.check_assertion_target(file, e, c, resolved.sig);
+            if !is_resolving {
+                self.report_call_resolution(file, e);
+                self.check_assertion_target(file, e, c, sig);
+            }
             return;
         }
         if self.is_any(apparent) {
@@ -252,18 +275,22 @@ impl Checker<'_, '_> {
                 );
                 return;
             }
-            self.report_call_resolution(file, e);
+            if !is_resolving {
+                self.report_call_resolution(file, e);
+            }
             return;
         }
         if !call_sigs.is_empty() {
-            self.report_call_resolution(file, e);
+            if !is_resolving {
+                self.report_call_resolution(file, e);
+            }
             let node_start = self.start_inside_parentheses(file, e);
             let only = match call_sigs[..] {
                 [only] => Some(only),
                 _ => None,
             };
             // `resolveCall` returns a signature whether or not one is applicable to the arguments.
-            let sig = resolved.sig.or(only);
+            let sig = sig.or(only);
             // `signature.declaration != nil`
             let has_declaration =
                 sig.map(|sig| self.sig_decl(self.types().sig_origin(sig)).is_some());
@@ -538,7 +565,26 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         let data = hir[c];
         self.resolved_signature(file, e);
+        // As in `check_call`.
+        let nested = &self.p.diagnostics_of_re_resolved_calls;
+        if let Some(reported) = nested.get_ref(&self.task, &(file, e)) {
+            self.reported.extend_from_slice(reported);
+        }
         let tag = self.type_of_expr(file, data.callee);
+        self.check_tag_invocation(file, e, c, tag, false);
+    }
+
+    /// What `resolveTaggedTemplateExpression` reports itself for a tag of the type `tag`. See `check_invocation`.
+    pub(super) fn check_tag_invocation(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        c: CallId,
+        tag: TypeId,
+        is_resolving: bool,
+    ) {
+        let hir = self.hir(file);
+        let data = hir[c];
         let apparent = self.apparent_type(tag);
         // `resolveErrorCall`
         if self.is_error_type(apparent) {
@@ -562,7 +608,9 @@ impl Checker<'_, '_> {
             }
             return;
         }
-        self.report_call_resolution(file, e);
+        if !is_resolving {
+            self.report_call_resolution(file, e);
+        }
     }
 
     /// `isUntypedFunctionCall`
@@ -795,9 +843,9 @@ impl Checker<'_, '_> {
             _ => None,
         };
         if let Some(&last) = s.candidates_for_argument_error.last() {
-            let from = self.reported.len();
-            self.is_signature_applicable(s, last, Relation::Assignable, CheckMode::empty(), true);
-            let reported = self.take_reported_from(from);
+            let mut reported = Vec::new();
+            let (relation, mode) = (Relation::Assignable, CheckMode::empty());
+            self.is_signature_applicable(s, last, relation, mode, Some(&mut reported));
             let is_overloaded = s.candidates_for_argument_error.len() > 1;
             let related = if reported.is_empty() {
                 Vec::new()
@@ -924,31 +972,38 @@ impl Checker<'_, '_> {
     }
 
     /// `isSignatureApplicable`. If something couldn't be determined the result is true, except in the subtype pass.
+    /// `errors` is `diagnosticOutput` of `getSignatureApplicabilityError`: it gets what the comparison that fails
+    /// reports. What the check of an argument reports on the way stays where it is.
     pub(super) fn is_signature_applicable(
         &mut self,
         s: &CallState<'_>,
         sig: SigId,
         relation: Relation,
         check_mode: CheckMode,
-        report: bool,
+        mut errors: Option<&mut Vec<Reported>>,
     ) -> bool {
         if let CallLike::Jsx(_) = s.node {
-            return self.check_applicable_signature_for_jsx_call_like_element(
+            let reported = self.reported.len();
+            let is_applicable = self.check_applicable_signature_for_jsx_call_like_element(
                 s.file,
                 s.call,
                 sig,
                 relation,
                 check_mode,
                 s.checks_arguments_once,
-                report,
+                errors.is_some(),
             );
+            if let Some(errors) = errors {
+                errors.extend(self.take_reported_from(reported));
+            }
+            return is_applicable;
         }
         let (file, e, node, args, this_arg) = (s.file, s.call, s.node, s.args, s.this_arg);
         let hir = self.hir(file);
         // A decorator's arguments are synthetic (`createSyntheticExpression`), so an error about one is reported at the
         // decorator expression.
         let decorator = match node {
-            CallLike::Decorator(_) if report => Some(self.decorator_position(file, e)),
+            CallLike::Decorator(_) if errors.is_some() => Some(self.decorator_position(file, e)),
             _ => None,
         };
         if let Some(expected) = self.sig_this_type(sig)
@@ -957,15 +1012,17 @@ impl Checker<'_, '_> {
         {
             let actual = self.this_argument_type(file, this_arg);
             if !self.related(actual, expected, relation) {
-                if report {
+                if let Some(errors) = errors {
                     let at = match (this_arg, decorator) {
                         (None, Some(decorator_span)) => {
                             (file, decorator_span.at_sign, decorator_span.end)
                         }
                         _ => self.span_of_parenthesized_expr(file, this_arg.unwrap_or(e)),
                     };
+                    let reported = self.reported.len();
                     // 2684, or a more specific error.
                     self.report_this_not_assignable(actual, expected, at);
+                    errors.extend(self.take_reported_from(reported));
                 }
                 return false;
             }
@@ -1007,7 +1064,7 @@ impl Checker<'_, '_> {
                 continue;
             }
             self.note_parameter_types_resolved(sig, &params, i + 1);
-            if report {
+            if let Some(errors) = errors.as_deref_mut() {
                 let check_node = self.effective_check_node(file, node);
                 let error_node = match decorator {
                     Some(decorator_span) => (file, decorator_span.start, decorator_span.end),
@@ -1043,6 +1100,7 @@ impl Checker<'_, '_> {
                 self.reported.extend(diagnostics);
                 let error_span = self.span_of_parenthesized_expr(file, node);
                 self.maybe_add_missing_await_info(error_span, actual, expected, reported);
+                errors.extend(self.take_reported_from(reported));
             }
             return false;
         }
@@ -1050,7 +1108,7 @@ impl Checker<'_, '_> {
         if let Some(rest) = rest {
             let actual = self.spread_argument_type(file, args, count, rest, None, check_mode);
             if !self.related(actual, rest, relation) {
-                if report {
+                if let Some(errors) = errors {
                     let (at, end) = match decorator {
                         Some(decorator_span) if count == args.len() => {
                             (decorator_span.at_sign, decorator_span.end)
@@ -1076,6 +1134,7 @@ impl Checker<'_, '_> {
                     let reported = self.reported.len();
                     self.check_assignable_with_end(file, actual, rest, at, end, ExprId::NONE, 2345);
                     self.maybe_add_missing_await_info((file, at, end), actual, rest, reported);
+                    errors.extend(self.take_reported_from(reported));
                 }
                 return false;
             }

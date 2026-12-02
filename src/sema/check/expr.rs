@@ -2210,7 +2210,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 // `check_source_file` reports errors for the stored type. A type derived from what
                 // a loop has collected so far isn't stored, but its errors are reported too.
-                if (self.frames.last()).is_some_and(|frame| frame.incomplete_flow) {
+                if self.is_in_flow_loop() {
                     check_satisfies(self, file, e, x, source, ty);
                 } else {
                     self.print_unsatisfied_types(file, source, ty);
@@ -4911,7 +4911,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Whoever asks for types alone (`Requested::Types`, `Requested::EarlyErrors`) walks next to no file, and a build asks for the
     /// types of a file behind its walk and of other files ahead of theirs. There nobody runs it ahead: the walk of the file does,
     /// so that the answer hangs on no order of tasks.
-    fn runs_checks_ahead_of_the_walk(&self) -> bool {
+    pub(super) fn runs_checks_ahead_of_the_walk(&self) -> bool {
         !matches!(self.expected, Requested::Types | Requested::EarlyErrors)
             && !self.files().is_compile_build()
     }
@@ -4921,7 +4921,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `checkExpressionWithTypeArguments`, `checkSignatureDeclaration`. It resolves more than
     /// `getTypeFromTypeNode` does, and some of that may already be in resolution:
     /// `class C { x = { a: null! as { p: C["x"] } } }`. Errors are dropped here. `check_expression`
-    /// visits the node again and reports them.
+    /// visits the node again and reports them. While a loop is analyzed they stay, see `precheck_with`.
     pub(super) fn precheck_type_node(&mut self, file: FileId, node: TypeNodeId) {
         if node.is_none() {
             return;
@@ -4948,7 +4948,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let reported = self.reported.len();
         self.check_type_node(file, node);
-        self.reported.truncate(reported);
+        if self.reported.len() != reported && !self.is_in_flow_loop() {
+            self.reported.truncate(reported);
+        }
     }
 
     /// `checkSourceElements` for the type arguments of an expression. See `precheck_type_node`.
@@ -4995,12 +4997,18 @@ impl<'p, 's> Checker<'p, 's> {
     /// Runs `check`, a part of `checkExpression` that here belongs to the walk or to a pass over
     /// the file, at the point where tsgo reaches it, because what `check` resolves may be in
     /// resolution. Errors it reports directly are dropped. The walk or the pass runs it again and
-    /// reports them.
+    /// reports them. While a loop is analyzed they stay with the frames in progress instead: tsgo reports with the types
+    /// that the loop has collected so far, and what runs `check` again finds other types.
     fn precheck_with(&mut self, check: impl FnOnce(&mut Self)) {
         if self.runs_checks_ahead_of_the_walk() {
             let (reported, requests) =
                 (self.reported.len(), self.reported_iteration_requests.len());
             check(self);
+            let has_reported = self.reported.len() != reported
+                || self.reported_iteration_requests.len() != requests;
+            if has_reported && self.is_in_flow_loop() {
+                return;
+            }
             self.reported.truncate(reported);
             self.settle_iteration_requests(requests, true);
         }
@@ -5058,8 +5066,15 @@ impl<'p, 's> Checker<'p, 's> {
             if param.default.is_some()
                 && !self.is_binding_pattern_in_ambient_or_type_node(file, param.pat)
             {
-                self.type_of_expr(file, param.default);
-                self.precheck_with(|c| c.check_parameter_initializer(file, p));
+                // `checkExpressionCached(initializer)`: a loop that's being analyzed is hidden from it.
+                let check = |c: &mut Self| {
+                    c.type_of_expr(file, param.default);
+                    c.precheck_with(|c| c.check_parameter_initializer(file, p));
+                };
+                match self.flow_loops.is_empty() {
+                    true => check(self),
+                    false => self.outside_flow_loops(check),
+                }
             }
             if is_name && param.flags.contains(Flags::REST) {
                 self.precheck_with(|c| c.check_rest_parameter_type(file, func, p));
@@ -5118,10 +5133,17 @@ impl<'p, 's> Checker<'p, 's> {
         self.precheck_with(|c| c.check_binding_element_accessibility(file, pattern, name));
         self.precheck_binding_name(file, name);
         if initializer.is_some() && !self.is_binding_pattern_in_ambient_or_type_node(file, name) {
-            self.type_of_expr(file, initializer);
-            self.precheck_with(|c| {
-                c.check_binding_element_initializer(file, name, initializer, None);
-            });
+            // `checkExpressionCached(initializer)`, as for the default of a parameter.
+            let check = |c: &mut Self| {
+                c.type_of_expr(file, initializer);
+                c.precheck_with(|c| {
+                    c.check_binding_element_initializer(file, name, initializer, None);
+                });
+            };
+            match self.flow_loops.is_empty() {
+                true => check(self),
+                false => self.outside_flow_loops(check),
+            }
         }
     }
 

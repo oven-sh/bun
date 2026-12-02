@@ -567,6 +567,8 @@ impl<'p, 's> Checker<'p, 's> {
                 .retain(|r| !(r.0 == file && r.1 == call));
             self.store_errors_of_nested_resolutions(file, call);
         }
+        let has_read_unassigned_type =
+            (self.frames.last()).is_some_and(|frame| frame.has_read_unassigned_type);
         // tsgo stores `links.resolvedSignature` even while `contextualBindingPatterns` is
         // non-empty.
         let left = self.leave(Query::Call(file, call));
@@ -613,8 +615,16 @@ impl<'p, 's> Checker<'p, 's> {
         } else if let Some(stored) = stored
             && !self.is_in_flow_loop()
         {
-            // A task that sees the call resolved also sees this, because one commit publishes both.
-            if let Some(reported) = reported {
+            // A task that sees the call resolved also sees this, because one commit publishes both. The exception is a
+            // call that `note_unassigned_type` keeps, where a resolution inside it has stored the signature. Until the call
+            // was kept, its frame dropped what it reported, and that stays so: it checks a function argument in context a
+            // second time, which tsgo doesn't, and reports from the parameter types of that check. `check_call` reports
+            // what the resolution inside found.
+            let is_told_within = has_read_unassigned_type
+                && self.cached_resolved_signature(file, call).is_some();
+            if let Some(reported) = reported
+                && !is_told_within
+            {
                 (self.p.call_diagnostics).insert_ref(&self.task, (file, call), reported, stored);
             }
             return self.cache_call(file, call, resolved, stored);
@@ -947,6 +957,11 @@ impl<'p, 's> Checker<'p, 's> {
                 ..
             } = hir[c];
             let callee = self.type_of_expr(file, tag);
+            if self.reports_invocation() {
+                let since = self.reported.len();
+                self.check_tag_invocation(file, call, c, callee, true);
+                self.take_call_resolution_errors_from(since);
+            }
             let apparent = self.apparent_type(callee);
             if self.is_error_type(apparent) {
                 return self.resolve_error_call(file, exprs);
@@ -1098,6 +1113,22 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
+    /// True if the resolution of a call reports what `resolveCallExpression`, `resolveNewExpression` or
+    /// `resolveTaggedTemplateExpression` reports itself (`check_invocation`). While a loop is analyzed the call isn't
+    /// stored, and `check_calls` finds another type for the callee. A request that runs no check ahead of the walk has
+    /// the walk of `check_expression_in_flow_loop` for it.
+    fn reports_invocation(&self) -> bool {
+        self.is_in_flow_loop() && self.runs_checks_ahead_of_the_walk()
+    }
+
+    /// Makes what was reported from index `since` on errors of the call that is being resolved.
+    fn take_call_resolution_errors_from(&mut self, since: usize) {
+        let reported = self.take_reported_from(since);
+        if !reported.is_empty() {
+            (self.call_resolution_errors.get_or_insert_default()).extend(reported);
+        }
+    }
+
     /// `resolveCallExpression`, `resolveNewExpression`
     fn resolve_call_or_new(
         &mut self,
@@ -1106,19 +1137,41 @@ impl<'p, 's> Checker<'p, 's> {
         id: CallId,
         is_new: bool,
     ) -> ResolvedCall {
+        let reports_invocation = self.reports_invocation();
+        let mut called = TypeId::UNRESOLVED;
+        let asked = reports_invocation.then_some(&mut called);
+        let resolved = self.resolve_call_or_new_of(file, call, id, is_new, asked);
+        if reports_invocation {
+            let since = self.reported.len();
+            self.check_invocation(file, call, id, is_new, called, resolved.sig, true);
+            self.take_call_resolution_errors_from(since);
+        }
+        resolved
+    }
+
+    /// `called`, if any, gets `getOptionalExpressionType` of the callee, for a caller that reports what follows from it.
+    #[inline(always)]
+    fn resolve_call_or_new_of(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        id: CallId,
+        is_new: bool,
+        called: Option<&mut TypeId>,
+    ) -> ResolvedCall {
         let hir = self.hir(file);
         let data = &hir[id];
         let is_re_resolved = self.is_call_re_resolved;
         // `getOptionalExpressionType`
         let callee = self.chain_receiver(file, data.callee, data.chain).0;
         // `check_call` reports it for the type that the callee has in the end.
-        let callee = if is_re_resolved {
+        let callee = if let Some(called) = called {
+            *called = callee;
+            self.non_null_type(callee)
+        } else if is_re_resolved {
             let since = self.reported.len();
             let callee = self.check_non_null_callee(file, data.callee, callee, is_new);
-            let reported = self.take_reported_from(since);
-            if !reported.is_empty() {
-                (self.call_resolution_errors.get_or_insert_default()).extend(reported);
-            }
+            self.take_call_resolution_errors_from(since);
             callee
         } else {
             self.non_null_type(callee)
@@ -1587,7 +1640,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !s.type_args.is_empty() || !self.has_correct_arity(s, candidate, &params) {
                 return None;
             }
-            if !self.is_signature_applicable(s, candidate, relation, CheckMode::empty(), false) {
+            if !self.is_signature_applicable(s, candidate, relation, CheckMode::empty(), None) {
                 s.candidates_for_argument_error.push(candidate);
                 return None;
             }
@@ -1640,7 +1693,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            if !self.is_signature_applicable(s, check_candidate, relation, s.arg_check_mode, false)
+            if !self.is_signature_applicable(s, check_candidate, relation, s.arg_check_mode, None)
             {
                 s.candidates_for_argument_error.push(check_candidate);
                 continue;
@@ -1668,7 +1721,7 @@ impl<'p, 's> Checker<'p, 's> {
                     check_candidate,
                     relation,
                     CheckMode::empty(),
-                    false,
+                    None,
                 ) {
                     s.candidates_for_argument_error.push(check_candidate);
                     continue;

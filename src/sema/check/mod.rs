@@ -1702,7 +1702,8 @@ struct QueryFrame {
     /// `checkExpression` doesn't store anything, and the next visit sees whatever members exist by then, so no
     /// type is stored here either. Not set if there's no next visit, see `note_members_in_place_read_above`.
     has_read_members_in_place: bool,
-    /// The next visit gets another type for a name that was read under it. See `note_unassigned_type`.
+    /// The next visit gets another type for a name that was read under it. See `note_unassigned_type`, also for a
+    /// `Query::Call` that has the mark and is stored all the same.
     has_read_unassigned_type: bool,
     /// Something was reported while it was the innermost one.
     has_reported: bool,
@@ -4230,7 +4231,20 @@ impl<'p, 's> Checker<'p, 's> {
             _ => true,
         };
         let innermost = (0..self.stack.len()).rposition(is_stored);
-        let from = innermost.map_or(0, |at| at + 1);
+        let mut from = innermost.map_or(0, |at| at + 1);
+        // It does store the signature of a call if `flowLoopStack` is empty when it returns: every loop in progress was
+        // pushed above the call. A loop that a resolution hides from the call counts here too. tsgo stores then as well,
+        // but here an expression of that loop that is entered a second time is rejected, and the signature would follow
+        // from the type that is missing.
+        let before_loops = (self.flow_loops.first()).map_or(0, |outermost| outermost.5);
+        let is_call = |at: &usize| matches!(self.stack[*at], Query::Call(..));
+        if let Some(kept) = (from..before_loops.min(self.stack.len())).rev().find(is_call) {
+            // `resolved_signature` reads the mark.
+            for at in from..=kept {
+                self.frames[at].has_read_unassigned_type |= is_call(&at);
+            }
+            from = kept + 1;
+        }
         if from == self.stack.len() {
             return;
         }

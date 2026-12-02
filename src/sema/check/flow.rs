@@ -8860,7 +8860,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let start = self.flow_invocation_count;
         let ty = self.type_of_declaration_initializer_ex(file, e, Some(CheckMode::TYPE_ONLY));
-        if self.flow_invocation_count != start && self.cached_type_of_expr(file, e).is_none() {
+        // `c.flowTypeCache[node] = t`: the next request in this traversal gets what this one returned. The shared cache
+        // can hold another type, because the walk that follows the check evaluates `e` again.
+        if self.flow_invocation_count != start && self.cached_type_of_expr(file, e) != Some(ty) {
             self.flow_type_cache.insert((file, e), ty);
         }
         ty

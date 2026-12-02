@@ -93,6 +93,34 @@ test.concurrent("the inner part of a dotted namespace is a namespace whatever it
   expect(exitCode).toBe(0);
 });
 
+// `b = cb(x => x, a)` in a loop: a rule gets the signature that the call keeps, where `a` is the argument for a parameter of
+// type `boolean | undefined`, and `b` is assigned that type. typescript-eslint 8 reports the same four.
+test.concurrent("a rule gets the signature that a call in a loop keeps", async () => {
+  const { errors, exitCode } = await lint(
+    {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...options, strict: true, module: "esnext", moduleResolution: "bundler", noEmit: true },
+      }),
+      "a.ts": `interface L { v: number; go(): L; pick(x: string): number; pick(x: number): string; pick(x: unknown): L }
+declare const n: number; declare const c: boolean; declare const l: L; declare const p: Promise<L>;
+declare function over(x: string): number; declare function over(x: number): string; declare function over(x: unknown): boolean;
+declare function id<T>(x: T): T; declare function first<T>(x: T[]): T; declare function both<T>(x: T, y: T): T;
+declare function cb<T>(f: (x: T) => T, x: T): T;
+declare class K<T> { constructor(x: T); m(): T; static of<U>(x: U): K<U>; }
+export async function f3(q: any) { let a = undefined; let b = [];  for (const x of [1, 2]) { do { if (c) { b = cb(x => x, a); } a = cb(x => b, a); if (b) { a = a!.pick(b as never as unknown); } } while (c); var t32 = [...a, b]; a = over(t32 as any); } return [a, b]; }
+`,
+    },
+    [...rule("no-unsafe-argument", "no-unsafe-assignment"), "a.ts"],
+  );
+  expect(errors).toEqual([
+    "7:123 Unsafe argument of type error typed assigned to a parameter of type `boolean | undefined`.",
+    "7:129 Unsafe assignment of an error typed value.",
+    "7:157 Unsafe assignment of an error typed value.",
+    "7:219 Unsafe spread of an error typed value in an array.",
+  ]);
+  expect(exitCode).toBe(1);
+});
+
 describe("`export *` from a package that the file also requires, and that has other types for `require`", () => {
   const names = Array.from({ length: 12 }, (_, i) => `dual-${i + 1}`);
   const files = {

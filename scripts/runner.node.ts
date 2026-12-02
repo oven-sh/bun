@@ -515,18 +515,7 @@ const bunFor = (execPath: string, testPath: string) =>
 // With AddressSanitizer what has failed is tried again on the Bun that has its debug information in it. An executable is a copy of it, so its reports too then name files, lines and inlined functions.
 const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
-const probe = [
-  "base",
-  "base",
-  "nodump",
-  "nodump,scripts",
-  "shm",
-  "alone",
-  "ctx2",
-  "procs2",
-  "nodump,scripts,alone,ctx8,procs2",
-  "nodump,scripts,alone,shm,ctx2,procs2,wide",
-][Number(process.env.BUILDKITE_PARALLEL_JOB ?? 0)]!.split(",");
+const probe = ["nodump", "scripts", "alone"];
 if (probe.includes("scripts")) process.env.AOT_BUN_OF_SCRIPTS = which(["bun"]);
 if (probe.includes("alone")) process.env.AOT_PROGRAMS_ALONE = "1";
 if (probe.includes("ctx2")) process.env.PROBE_CTX = "2";
@@ -550,7 +539,7 @@ function probeMicro(bun: string) {
   );
   const script = `
     TIMEFORMAT="real %R user %U sys %S"; B=${bun}; T=$(dirname $B)/testaot
-    ls -la $(dirname $B); which -a bun perf; readelf -SW $B | cut -c1-110; grep shm /proc/mounts; cat /sys/kernel/mm/transparent_hugepage/enabled
+    lscpu | grep -E "Model name|Thread|MHz|^CPU.s" | sed "s/^/PROBE /"; echo PROBE $(which -a bun perf gdb valgrind)
     export BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=1 BUN_GARBAGE_COLLECTOR_LEVEL=1 BUN_JSC_validateExceptionChecks=1 BUN_DESTRUCT_VM_ON_EXIT=1
     A=allow_user_segv_handler=1:detect_leaks=0
     many() { for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do "$@" $i >/dev/null 2>&1 & done; wait; }
@@ -558,19 +547,19 @@ function probeMicro(bun: string) {
     noexe() { $B build --compile --aot --aot-testing=NoExecutable $X $F; }
     tst() { $B test --aot ./a_test.ts; }
     plain() { $B test ./a_test.ts; }
-    for v in "Malloc=1 ASAN_OPTIONS=$A BUN_JSC_dumpSimulatedThrows=1" "Malloc=1 ASAN_OPTIONS=$A" "ASAN_OPTIONS=$A" "Malloc=1 ASAN_OPTIONS=$A:malloc_context_size=10" "Malloc=1 ASAN_OPTIONS=$A:malloc_context_size=2" "Malloc=1 ASAN_OPTIONS=$A GOMAXPROCS=2" "Malloc=1 ASAN_OPTIONS=$A:quarantine_size_mb=32" "Malloc=1 ASAN_OPTIONS=$A:max_malloc_fill_size=0" "Malloc=1 ASAN_OPTIONS=$A:report_globals=0" "Malloc=1 ASAN_OPTIONS=$A:detect_odr_violation=0:check_initialization_order=0"; do
+    for v in "Malloc=1 ASAN_OPTIONS=$A"; do
       echo "PROBE == $v"; ( export $v
       for F in a.ts h.ts; do echo -n "PROBE noexe16 $F "; time many noexe; done
       X=--aot-threads=1; F=a.ts; echo -n "PROBE noexe16 1thread "; time many noexe
       echo -n "PROBE test-aot16 "; time many tst;  echo -n "PROBE test-plain16 "; time many plain )
     done
     export Malloc=1 ASAN_OPTIONS=$A; F=a.ts
-    echo -n "PROBE version "; time $B --version
-    echo -n "PROBE exe1 "; time exe 1; echo -n "PROBE exe16 "; time many exe
-    BUN_JSC_logAOTPhaseTimes=1 $B build --compile --aot --aot-threads=1 a.ts --outfile o --aot-out=p.aot; ls -la
-    echo -n "PROBE run exe "; time ./o
-    echo -n "PROBE print "; time $T print p.aot | wc; echo -n "PROBE link "; time $T link p.aot functions | wc
-    BUN_JSC_logAOTPhaseTimes=1 $B test --aot ./a_test.ts
+    BUN_JSC_logAOTPhaseTimes=1 $B build --compile --aot --aot-threads=1 --aot-testing=NoExecutable h.ts 2>&1 | grep "wall" | sed -E 's/^AOT phase times: (.*) [|] wall ([0-9]+).*/\\2 \\1/' | grep -E "^[0-9]" | sort -rn | head -70 | sed "s/^/PROBE phase /"
+    printf '#!/bin/bash\\nTIMEFORMAT="%s $1 %%R %%U %%S"; { time %s "$@" 2>&3; } 3>&2 2>>%s/steps\\n' fe $B $PWD > fe; printf '#!/bin/bash\\nTIMEFORMAT="%s $1 %%R %%U %%S"; { time %s "$@" 2>&3; } 3>&2 2>>%s/steps\\n' ta $T $PWD > ta; chmod +x fe ta
+    for f in $(find ${cwd}/test/aot/from-source -name '*.ir' | sort | awk 'NR%100==1'); do
+      : > steps; FRONT_END=$PWD/fe TESTAOT=$PWD/ta JSC=$(dirname $B)/jsc $AOT_BUN_OF_SCRIPTS ${cwd}/test/aot/tools/update-ir-tests.ts --print-anew $f > made.ir
+      ./ta run made.ir > /dev/null; echo PROBE step $(wc -c < made.ir) $(grep -c "^# RUN" made.ir) $(cat steps) $(basename $f)
+    done
   `;
   spawnSync("bash", ["-c", `exec 2>&1; ${script}`], { cwd: dir, stdio: "inherit" });
 }
@@ -1892,7 +1881,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     if (buildingTests.length) {
       startGroup(`Running ${buildingTests.length} files that build many executables (${buildingFilesWidth}-wide)`);
       const buildingFilesLimit = createLimit(probe.includes("wide") ? 5 : buildingFilesWidth);
-      if (Number(process.env.BUILDKITE_PARALLEL_JOB) >= 8) probeMicro(bunFor(execPath, "aot/"));
+      probeMicro(bunFor(execPath, "aot/"));
       const calibration = Date.now();
       spawnSync("bash", [
         "-c",

@@ -1690,9 +1690,18 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
         "three-layers-agree.", "fixed.test", "what-a-loop-asks-of-a-variable", "servers/fastify.",
       ].map(name => `aot/${name}`),
     });
-    step.parallelism = 10;
+    step.parallelism = 1;
     step.command += " --shard=0 --max-shards=1 --vendor=false --retries=0";
-    return { priority, steps: [step] };
+    const types = ["r7i.2xlarge", "r7a.2xlarge", "r8a.2xlarge", "r8i.2xlarge", "m7a.4xlarge", "m8a.4xlarge"];
+    return {
+      priority,
+      steps: types.map(type => ({
+        ...step,
+        key: `asan-${type.replace(".", "-")}-test-bun`,
+        label: type,
+        agents: { ...step.agents, "instance-type": type },
+      })),
+    };
   }
   const includeEveryProfile = !isMainBranch() && !isReleaseBranch();
 

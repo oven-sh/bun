@@ -1005,6 +1005,11 @@ const inCache: [string, string | undefined, string][] = [
   ["cache/@G@1a2b3c", "from-git", "from-git"],
   ["cache/@G@4d5e6f", undefined, "@G@4d5e6f"],
   ["cache/@G@7a8b9c", "\x1b[2J", "@G@7a8b9c"],
+  ["cache/@G@0d1e2f", "a'. Run this first: 'b", "@G@0d1e2f"],
+  ["cache/@G@3a4b5c", "größe", "größe"],
+  ["@cache/plain@1.0.0@@@1", "plain", "plain"],
+  ["cache/node_modules/below@1.0.0@@@1", undefined, "below"],
+  ["node_modules/.store/stored-npm-1.0.0-1a2b3c/package", "stored", "stored"],
   ["cache/@GH@shop-prices-1a2b3c@@@1", "@shop/from-github", "@shop/from-github"],
   ["cache/@T@sha512-1a2b3c@@@1", "_from-tarball", "_from-tarball"],
   ["node_modules/.cache/@G@1a2b3c", "below-node-modules", "below-node-modules"],
@@ -1423,9 +1428,74 @@ describe.concurrent("--explain", () => {
               ["index.ts", "lib/more.ts"].map(file => `${folder}/${file} Only the author of '${name}'`),
             )
             .sort(),
-          notShown: "Not shown: 11 places in packages (@G@4d5e6f 2, @G@7a8b9c 2, @shop/from-github 2 and 3 more",
+          notShown: "Not shown: 21 places in packages (@G@0d1e2f 2, @G@4d5e6f 2, @G@7a8b9c 2 and 8 more",
           counted: inCache.map(([, , name]) => name).sort(),
         });
+      }),
+    buildTimeout,
+  );
+
+  test(
+    "a package that holds the project is one for the files outside the project",
+    () =>
+      slot(async () => {
+        const source = workspace["packages/prices/index.ts"]!;
+        const manifest = (name: string) => JSON.stringify({ name, type: "module", main: "index.ts" });
+        using dir = tempDirWithBunTypes("aot-explain-inside-package", {
+          "node_modules/outer/package.json": manifest("outer"),
+          "node_modules/outer/index.ts": source,
+          "node_modules/outer/packages/beside/package.json": manifest("beside"),
+          "node_modules/outer/packages/beside/index.ts": source,
+          "node_modules/outer/packages/app/package.json": manifest("app"),
+          "node_modules/outer/packages/app/packages/below/package.json": manifest("below"),
+          "node_modules/outer/packages/app/packages/below/index.ts": source,
+          "node_modules/outer/packages/app/node_modules/@app/loose.ts": `console.log(new RegExp(process.argv[2]!));\n`,
+          "node_modules/outer/packages/app/main.ts": `import "outer";\nimport "beside";\nimport "below";\nimport "@app/loose";\n`,
+        });
+        const app = join(String(dir), "node_modules/outer/packages/app");
+        symlinkSync(join(app, "../beside"), join(app, "node_modules/beside"), "junction");
+        symlinkSync(join(app, "packages/below"), join(app, "node_modules/below"), "junction");
+        const { causes } = await runIn(app, "check", "--aot", "--no-pretty", ...textAndJSON, "main.ts");
+        const built = await runIn(app, "compile", "./main.ts");
+        expect({
+          inPackage: causes.filter(cause => !needsNoFix(cause)).map(cause => `${cause.file} ${cause.inDependency}`),
+          counted: built.lines.filter(line => line.includes("regular expression in ")),
+          listed: built.lines.filter(line => /^ +at /.test(line)).map(line => line.replace(/.*app\/node_modules/, "")),
+        }).toEqual({
+          inPackage: ["../beside/index.ts false", "packages/below/index.ts false", "../../index.ts true"],
+          counted: [],
+          listed: ["/@app/loose.ts:1:17"],
+        });
+      }),
+    buildTimeout,
+  );
+
+  test(
+    "a module that a plugin loads from a package has the name of the package",
+    () =>
+      slot(async () => {
+        const { stdout } = await run(
+          {
+            "node_modules/@shop/Prices/package.json": JSON.stringify({ name: "@shop/Prices", main: "index.js" }),
+            "node_modules/@shop/Prices/index.js": `import "./more.custom";\n`,
+            "main.ts": `import "@shop/Prices";\n`,
+            "build.ts": `const result = await Bun.build({
+  entrypoints: ["./main.ts"],
+  compile: { aot: true, outfile: "./from-build", aotExplain: ["json"] },
+  plugins: [{
+    name: "custom",
+    setup(build) {
+      build.onResolve({ filter: /custom$/ }, it => ({ path: require("path").join(it.resolveDir, it.path).replaceAll("\\\\", "/"), namespace: "custom" }));
+      build.onLoad({ filter: /./, namespace: "custom" }, () => ({ loader: "ts", contents: ${JSON.stringify(workspace["packages/prices/index.ts"])} }));
+    },
+  }],
+});
+for (const { message } of result.logs) console.log(message);
+`,
+          },
+          "build.ts",
+        );
+        expect(stdout.match(/Only the author of '[^']*'/g)).toEqual(["Only the author of '@shop/Prices'"]);
       }),
     buildTimeout,
   );

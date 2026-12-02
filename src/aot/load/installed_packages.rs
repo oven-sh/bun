@@ -1,12 +1,20 @@
+use std::borrow::Cow;
+
+use bstr::{ByteSlice, ByteVec};
 use bun_core::strings;
-use bun_sema::resolve::{CodeHost, ancestors, basename, inside, parent_directory};
+use bun_sema::resolve::{CodeHost, ancestors, basename, contains_path, inside, parent_directory};
 use bun_sema::session::Session;
 use bun_sema_driver::host::from_native;
 use bun_threading::Guarded;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+use super::plugin_modules::path_given_by_plugin;
+
 const MAX_NAME_LENGTH: usize = 214;
+
+type Name = Box<[u8]>;
+type Folders<'p> = SmallVec<[&'p [u8]; 16]>;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Place {
@@ -28,6 +36,10 @@ fn is_scope(folder_name: &[u8]) -> bool {
     matches!(folder_name, [b'@', rest @ ..] if !strings::contains_char(rest, b'@'))
 }
 
+fn is_node_modules(folder: &[u8]) -> bool {
+    basename(folder).eq_ignore_ascii_case(b"node_modules")
+}
+
 /// What follows the `a` of `a@1.0.0@@@1`.
 fn version_in_cache(folder_name: &[u8]) -> Option<&[u8]> {
     let (package, version) = strings::split_once_char(folder_name, b'@')?;
@@ -47,13 +59,15 @@ fn package_at(folder: &[u8]) -> Option<Package<'_>> {
         false => (parent, folder_name),
     };
     let sources: [&[u8]; 3] = [b"@G@", b"@GH@", b"@T@"];
-    let (place, name_in_path) = if basename(holder) == b"node_modules" {
-        (Place::NodeModules, scoped_name)
-    } else if sources.iter().any(|it| folder_name.starts_with(it)) {
+    let (place, name_in_path) = if sources.iter().any(|it| folder_name.starts_with(it)) {
         (Place::CachedBySource, folder_name)
-    } else {
-        let end = scoped_name.len() - version_in_cache(folder_name)?.len();
+    } else if let Some(version) = version_in_cache(folder_name) {
+        let end = scoped_name.len() - version.len();
         (Place::CachedByName, &scoped_name[..end])
+    } else if is_node_modules(holder) && !is_scope(folder_name) {
+        (Place::NodeModules, scoped_name)
+    } else {
+        return None;
     };
     Some(Package {
         folder,
@@ -62,19 +76,18 @@ fn package_at(folder: &[u8]) -> Option<Package<'_>> {
     })
 }
 
+/// The innermost of `folders` comes first.
 fn find_package<'p>(
-    path: &'p [u8],
-    project_root: &[u8],
+    folders: &[&'p [u8]],
     has_manifest: impl Fn(&[u8]) -> bool,
 ) -> Option<Package<'p>> {
-    let folders: SmallVec<[&[u8]; 16]> = ancestors(parent_directory(path))
-        .take_while(|folder| bun_paths::strip_prefix(project_root, folder).is_none())
-        .collect();
     let mut found: Option<Package<'p>> = None;
-    for inner in folders.into_iter().rev().filter_map(package_at) {
+    for inner in folders.iter().rev().filter_map(|&it| package_at(it)) {
         // The cache can be in `node_modules`, and a package can have a folder that looks like one of the cache.
-        let is_cache =
-            |outer: Package<'_>| outer.place == Place::NodeModules && !has_manifest(outer.folder);
+        let is_cache = |outer: Package<'_>| {
+            has_manifest(inner.folder)
+                || outer.place == Place::NodeModules && !has_manifest(outer.folder)
+        };
         if inner.place == Place::NodeModules || found.is_none_or(is_cache) {
             found = Some(inner);
         }
@@ -82,46 +95,122 @@ fn find_package<'p>(
     found
 }
 
+fn is_package_name(text: &[u8]) -> bool {
+    let is_allowed = |it: char| it.is_alphanumeric() || matches!(it, '-' | '.' | '_' | '~');
+    let is_part = |part: &[u8]| !part.is_empty() && part.chars().all(is_allowed);
+    text.len() <= MAX_NAME_LENGTH
+        && match text {
+            [b'@', scoped @ ..] => strings::split_once_char(scoped, b'/')
+                .is_some_and(|(scope, rest)| is_part(scope) && is_part(rest)),
+            _ => is_part(text),
+        }
+}
+
+fn without_control_characters(text: &[u8]) -> Name {
+    let mut printable = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        printable.push_char(match character.is_control() {
+            true => char::REPLACEMENT_CHARACTER,
+            false => character,
+        });
+    }
+    printable.into()
+}
+
+fn path_on_disk(path: &[u8]) -> Cow<'_, [u8]> {
+    match path_given_by_plugin(path) {
+        Some(given) if bun_paths::is_absolute(&given) => Cow::Owned(from_native(&given)),
+        _ => Cow::Borrowed(path),
+    }
+}
+
+/// In `node_modules`, or in a scope there, but in no package.
+pub(crate) fn is_loose_in_node_modules(path: &[u8]) -> bool {
+    let path = path_on_disk(path);
+    let folder = parent_directory(&path);
+    is_node_modules(folder)
+        || is_scope(basename(folder)) && is_node_modules(parent_directory(folder))
+}
+
 /// The paths are in the format of the checker.
 pub(crate) struct InstalledPackages<'h> {
     host: &'h dyn CodeHost,
     project_root: Vec<u8>,
-    names_in_manifests: Guarded<FxHashMap<Box<[u8]>, Option<Box<[u8]>>>>,
+    names_in_manifests: Guarded<FxHashMap<Box<[u8]>, Option<Name>>>,
 }
 
 impl<'h> InstalledPackages<'h> {
     pub(crate) fn new(host: &'h dyn CodeHost, native_project_root: &[u8]) -> Self {
         InstalledPackages {
             host,
-            project_root: from_native(native_project_root),
+            project_root: host.realpath(&from_native(native_project_root)),
             names_in_manifests: Guarded::default(),
         }
     }
 
     /// A package of the workspace isn't installed, only linked into `node_modules`.
-    pub(crate) fn name_of_package_with(&self, path: &[u8]) -> Option<Box<[u8]>> {
+    pub(crate) fn name_of_package_with(&self, path: &[u8]) -> Option<Name> {
+        let path = path_on_disk(path);
+        let folders = self.folders_around(&path);
         let has_manifest = |folder: &[u8]| self.host.is_file(&inside(folder, b"package.json"));
-        let package = find_package(path, &self.project_root, has_manifest)?;
-        let in_manifest = (package.place == Place::CachedBySource).then(|| {
-            let mut names = self.names_in_manifests.lock();
-            let known = names.entry(package.folder.into());
-            known
-                .or_insert_with(|| self.read_name(package.folder))
-                .clone()
-        });
-        Some((in_manifest.flatten()).unwrap_or_else(|| package.name_in_path.into()))
+        let package = find_package(&folders, has_manifest)?;
+        let below = &folders[..folders.partition_point(|it| it.len() > package.folder.len())];
+        let name_below = || below.iter().rev().find_map(|it| self.name_in_manifest(it));
+        if self.holds_project(package.folder) && name_below().is_some() {
+            return None;
+        }
+        let in_path = package.name_in_path;
+        let in_manifest = match package.place {
+            // No package has such a name. Yarn keeps the packages in `.store`.
+            Place::NodeModules if in_path.starts_with(b".") => name_below(),
+            Place::NodeModules => None,
+            // The cache itself may be what looks like a scope.
+            Place::CachedByName if in_path.starts_with(b"@") => {
+                let name = self.name_in_manifest(package.folder);
+                name.filter(|it| **it == *basename(in_path))
+            }
+            Place::CachedByName => None,
+            Place::CachedBySource => self.name_in_manifest(package.folder),
+        };
+        Some(in_manifest.unwrap_or_else(|| without_control_characters(in_path)))
     }
 
-    fn read_name(&self, folder: &[u8]) -> Option<Box<[u8]>> {
+    pub(crate) fn name_of_linked_package_with(&self, path: &[u8]) -> Option<Name> {
+        let path = path_on_disk(path);
+        let folders = self.folders_around(&path);
+        let mut folders = folders.iter().take_while(|it| !is_node_modules(it));
+        folders.find_map(|it| self.name_in_manifest(it))
+    }
+
+    fn holds_project(&self, folder: &[u8]) -> bool {
+        contains_path(folder, &self.project_root, self.host.is_case_sensitive())
+    }
+
+    /// What is above the project says nothing about a file in it.
+    fn folders_around<'p>(&self, path: &'p [u8]) -> Folders<'p> {
+        let is_in_project = contains_path(&self.project_root, path, self.host.is_case_sensitive());
+        ancestors(parent_directory(path))
+            .take_while(|folder| !is_in_project || !self.holds_project(folder))
+            .collect()
+    }
+
+    fn name_in_manifest(&self, folder: &[u8]) -> Option<Name> {
+        let known = self.names_in_manifests.lock().get(folder).cloned();
+        known.unwrap_or_else(|| {
+            let name = self.read_name(folder);
+            (self.names_in_manifests.lock()).insert(folder.into(), name.clone());
+            name
+        })
+    }
+
+    fn read_name(&self, folder: &[u8]) -> Option<Name> {
         let path = inside(folder, b"package.json");
         let text = self.host.is_file(&path).then(|| self.host.read(&path))??;
         let session = Session::new();
         let manifest = (self.host).parse_runtime_package_json(session.arena(), &text)?;
         let (_, name) = manifest.as_object()?.iter().find(|it| it.0 == b"name")?;
         let name = name.as_str()?;
-        let can_be_printed = |byte: &u8| byte.is_ascii() && !byte.is_ascii_control();
-        ((1..=MAX_NAME_LENGTH).contains(&name.len()) && name.iter().all(can_be_printed))
-            .then(|| name.into())
+        is_package_name(name).then(|| name.into())
     }
 }
 
@@ -131,9 +220,12 @@ mod tests {
 
     use super::*;
 
-    fn found<'p>(path: &'p str, project_root: &str) -> Option<(&'p BStr, Place)> {
-        let has_manifest = |folder: &[u8]| !basename(folder).ends_with(b"cache");
-        let package = find_package(path.as_bytes(), project_root.as_bytes(), has_manifest)?;
+    fn found(path: &str) -> Option<(&BStr, Place)> {
+        let folders: Folders<'_> = ancestors(parent_directory(path.as_bytes())).collect();
+        let has_manifest = |folder: &[u8]| {
+            !basename(folder).ends_with(b"cache") && !strings::contains(folder, b"/fixtures/")
+        };
+        let package = find_package(&folders, has_manifest)?;
         Some((BStr::new(package.name_in_path), package.place))
     }
 
@@ -141,8 +233,7 @@ mod tests {
         for (folder, name) in names_by_folder {
             for file in ["index.js", "lib/deep/index.js", "lib/node_modules/file.js"] {
                 let path = format!("{folder}/{file}");
-                let expected = Some((BStr::new(name), place));
-                assert_eq!(found(&path, "/p"), expected, "{path}");
+                assert_eq!(found(&path), Some((BStr::new(name), place)), "{path}");
             }
         }
     }
@@ -151,13 +242,14 @@ mod tests {
     fn package_in_node_modules_is_named_by_its_innermost_folder() {
         let names_by_folder = [
             ("/p/node_modules/a", "a"),
+            ("/p/Node_Modules/a", "a"),
             ("/node_modules/a", "a"),
             ("/p/node_modules/@scope/a", "@scope/a"),
             ("/p/node_modules/a/node_modules/b", "b"),
             ("/p/node_modules/.bun/a@1.0.0/node_modules/a", "a"),
             ("/p/node_modules/.prisma/client", ".prisma"),
             ("/p/node_modules/a/fixtures/b@1.0.0@@@1", "a"),
-            ("/p/node_modules/a/@G@1a2b", "a"),
+            ("/p/node_modules/a/fixtures/@G@1a2b", "a"),
             ("/c/a@1.0.0@@@1/node_modules/bundled", "bundled"),
         ];
         expect_names(Place::NodeModules, &names_by_folder);
@@ -176,6 +268,9 @@ mod tests {
             ("/c/a@1.0.0@@@1/fixtures/@G@1a2b", "a"),
             ("/p/node_modules/.cache/a@1.0.0@@@1", "a"),
             ("/p/node_modules/bun-cache/@scope/a@1.0.0@@@1", "@scope/a"),
+            ("/c/node_modules/a@1.0.0@@@1", "a"),
+            ("/c/node_modules/@scope/a@1.0.0@@@1", "@scope/a"),
+            ("/lib/node_modules/bun/install/cache/a@1.0.0@@@1", "a"),
         ];
         expect_names(Place::CachedByName, &names_by_folder);
     }
@@ -188,38 +283,68 @@ mod tests {
             ("/c/@GH@owner-a-1a2b@@@1", "@GH@owner-a-1a2b@@@1"),
             ("/c/@T@sha512-1a2b@@@1", "@T@sha512-1a2b@@@1"),
             ("/p/node_modules/.bun-cache/@G@1a2b", "@G@1a2b"),
+            ("/c/node_modules/@G@1a2b", "@G@1a2b"),
+            ("/lib/node_modules/bun/install/cache/@G@1a2b", "@G@1a2b"),
         ];
         expect_names(Place::CachedBySource, &names_by_folder);
     }
 
     #[test]
     fn other_files_are_in_no_package() {
-        let paths = [
-            "/p/a.js",
-            "/p/packages/a/index.js",
-            "/p/packages/@scope/a/index.js",
-            "/p/packages/a@@@1/index.js",
-            "/p/packages/a@1.0.0/index.js",
-            "/p/packages/a@1.0.0@@@b/index.js",
-            "/p/packages/a/@G@1a2b",
-            "/p/node_modules/file.js",
+        let is_loose_by_path = [
+            ("/p/a.js", false),
+            ("/p/packages/a/index.js", false),
+            ("/p/packages/@scope/a/index.js", false),
+            ("/p/packages/@scope/file.js", false),
+            ("/p/packages/a@@@1/index.js", false),
+            ("/p/packages/a@1.0.0/index.js", false),
+            ("/p/packages/a@1.0.0@@@b/index.js", false),
+            ("/p/packages/a/@G@1a2b", false),
+            ("/p/node_modules/file.js", true),
+            ("/p/node_modules/@scope/file.js", true),
         ];
-        for path in paths {
-            assert_eq!(found(path, "/p"), None, "{path}");
+        for (path, is_loose) in is_loose_by_path {
+            assert_eq!(found(path), None, "{path}");
+            assert_eq!(
+                is_loose_in_node_modules(path.as_bytes()),
+                is_loose,
+                "{path}"
+            );
         }
     }
 
     #[test]
-    fn folder_that_holds_the_project_is_no_package() {
-        for above in ["/c/a@1.0.0@@@1", "/c/@G@1a2b", "/c/node_modules/a"] {
-            for root in [above.to_owned(), format!("{above}/p")] {
-                assert_eq!(found(&format!("{root}/packages/b/b.js"), &root), None);
-                let installed = format!("{root}/node_modules/b/b.js");
-                let expected = Some((BStr::new("b"), Place::NodeModules));
-                assert_eq!(found(&installed, &root), expected);
-            }
+    fn only_a_name_is_taken_from_a_manifest() {
+        for name in ["a", "_a", "JSONStream", "a.b-c~d", "@scope/a", "größe"] {
+            assert!(is_package_name(name.as_bytes()), "{name}");
         }
-        let beside = found("/c/node_modules/ab/ab.js", "/c/node_modules/a");
-        assert_eq!(beside, Some((BStr::new("ab"), Place::NodeModules)));
+        let too_long = "a".repeat(MAX_NAME_LENGTH + 1);
+        let others = [
+            "",
+            " ",
+            "a b",
+            "a'b",
+            "a:b",
+            "a/b",
+            "a@1",
+            "@a",
+            "@/a",
+            "@a/",
+            "@a/b/c",
+            "\x1b[2J",
+            "\u{9b}2J",
+            "\u{202e}a",
+            &too_long,
+        ];
+        for text in others {
+            assert!(!is_package_name(text.as_bytes()), "{text:?}");
+        }
+        assert!(!is_package_name(b"a\xff"));
+    }
+
+    #[test]
+    fn name_of_a_folder_controls_no_terminal() {
+        let printable = without_control_characters("\x1b[2J\u{9b}größe".as_bytes());
+        assert_eq!(BStr::new(&printable), "\u{fffd}[2J\u{fffd}größe");
     }
 }

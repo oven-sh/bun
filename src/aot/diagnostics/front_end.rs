@@ -51,8 +51,9 @@ impl Diagnostics {
             .iter()
             .map(|reported| {
                 let path = &reported.diagnostic.path[..];
-                let package = packages.name_of_package_with(path);
-                (package.unwrap_or_else(|| path.into()), path)
+                let package = (packages.name_of_package_with(path))
+                    .or_else(|| packages.name_of_linked_package_with(path));
+                (package.unwrap_or_else(|| to_native(path).into()), path)
             })
             .collect();
         places.sort_unstable();

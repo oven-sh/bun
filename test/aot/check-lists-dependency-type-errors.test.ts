@@ -92,6 +92,26 @@ test.concurrent("a package that is linked from the cache of bun install is calle
   ]);
 });
 
+test.concurrent("so is a package of the workspace", async () => {
+  const files = {
+    ...packageFiles("greeter", `import "./more";\n${oneError}`),
+    "node_modules/greeter/more.ts": oneError,
+  };
+  using dir = tempDir("aot-check-workspace-type-errors", {
+    ...app,
+    ...Object.fromEntries(
+      Object.entries(files).map(([path, text]) => [path.replace("node_modules", "packages"), text]),
+    ),
+    "node_modules/.keep": "",
+    "main.ts": 'import { greet } from "greeter";\ngreet("a");\n',
+  });
+  symlinkSync(join(String(dir), "packages/greeter"), join(String(dir), "node_modules/greeter"), "junction");
+  const { found } = await checkIn(String(dir));
+  expect(found.map(line => line.split(" in the ")[0])).toEqual([
+    `warning TS100308: The package "greeter" has 2 type errors`,
+  ]);
+});
+
 test.concurrent("with --all, each error of a package is listed like one of the program's own", async () => {
   const files = {
     ...app,

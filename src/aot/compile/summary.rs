@@ -4,7 +4,7 @@ use crate::ir::{InParallel, collect_from_each, for_each_mut};
 use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
 use crate::load::contents::worker_entries::source_path_of;
-use crate::load::installed_packages::InstalledPackages;
+use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
 use crate::load::sources::SourceKind;
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
@@ -19,7 +19,6 @@ use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::hir::ExprKind;
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedFrom, is_load_found_late};
 use bun_sema::program::{FileId, Files};
-use bun_sema::resolve::{basename, parent_directory};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::to_native;
 use rustc_hash::FxHashMap;
@@ -407,7 +406,7 @@ fn create_module_source(
     };
     if origin == ModuleOrigin::Dependency
         && package_name.is_none()
-        && basename(parent_directory(path_on_disk)) != b"node_modules"
+        && !is_loose_in_node_modules(path_on_disk)
     {
         origin = ModuleOrigin::Program;
     }

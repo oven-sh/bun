@@ -239,9 +239,17 @@ export const gaps: Patches[] = [
     [kernels("brotli")]: [
       withGaps("Work"),
       ["sizeof(Work) == 8 * 11270", "sizeof(Work) <= 8 * 12000"],
-      // It is initialized, so what is left may matter for a chunk that no encoder asks for.
-      ["memcpy(w.bytes + kSpan - before", "if (before == kSpan && after >= count) fuzz_forget(&w, sizeof(Work));\n$&"],
+      // Lengths are measured beyond both ends of the copy, and cut afterwards.
+      ["memcpy(w.bytes + kSpan - before", "memset(w.bytes, tables[0], sizeof(w.bytes));\n$&"],
       ["BUN_HWY_DISPATCH(BrotliFindMatches)", forbids("work->Gaps(how)")],
+    ],
+    // It is initialized, so what is left may matter for arguments that the encoder does not pass.
+    "src/brotli/encoder/optimal/finder.rs": [
+      [
+        "        find_matches(",
+        `unsafe extern "C" { safe fn fuzz_forget(start: *const u64, len: usize); }
+        fuzz_forget(self.scratch.as_ptr(), 8 * self.scratch.len());\n$&`,
+      ],
     ],
     "src/highway/brotli.rs": [["= 11270", "= 12000"]],
     [kernels("deflate")]: [

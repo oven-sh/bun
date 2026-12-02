@@ -32,6 +32,7 @@ export const fuzzed: Record<string, string[]> = {
   "msan-gaps-weak": searching,
   "arm64-guard-weak-chance": searching,
   "guard-small": ["brotli", "unbrotli", "zstd"],
+  "msan-gaps-small": ["brotli", "zstd"],
   "asan-race": racing,
   "asan-race-small": ["brotli", "unbrotli"],
   "asan-gaps-race-weak-chance": ["brotli", "brotli_kernels", "zstd", "zstd_kernels"],

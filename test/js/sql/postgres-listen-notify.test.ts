@@ -9,7 +9,7 @@
 
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, describeWithContainer, tempDir } from "harness";
+import { bunEnv, bunExe, describeWithContainer, isASAN, isDebug, tempDir } from "harness";
 import net from "node:net";
 import path from "node:path";
 import {
@@ -449,10 +449,11 @@ describe.concurrent("in a subprocess", () => {
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
     const growth = JSON.parse(result.stdout);
-    // Steady state moves by a few MiB between passes; a leak adds ~24 MiB.
+    // Steady state moves by a few MiB between passes, by up to 8 under ASAN; a leak adds ~24 MiB.
+    const limit = isASAN || isDebug ? 12 : 6;
     expect(growth).toEqual({ small: expect.any(Number), large: expect.any(Number) });
-    expect(growth.small, JSON.stringify(growth)).toBeLessThan(6);
-    expect(growth.large, JSON.stringify(growth)).toBeLessThan(6);
+    expect(growth.small, JSON.stringify(growth)).toBeLessThan(limit);
+    expect(growth.large, JSON.stringify(growth)).toBeLessThan(limit);
   }, 30_000);
 });
 

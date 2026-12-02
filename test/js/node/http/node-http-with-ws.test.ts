@@ -536,9 +536,10 @@ describe.concurrent("node:http socket behind a WebSocketServer connection", () =
     const count = 24;
     const size = 1024 * 1024;
     let callbacks = 0;
+    const endSent = Promise.withResolvers<void>();
     wss.on("connection", ws => {
       for (let i = 0; i < count; i++) ws.send(Buffer.alloc(size, i), () => callbacks++);
-      ws.send("end");
+      ws.send("end", () => endSent.resolve());
     });
     const client = new WebSocket(`ws://127.0.0.1:${await listen(server)}`);
     try {
@@ -551,6 +552,8 @@ describe.concurrent("node:http socket behind a WebSocketServer connection", () =
         };
         client.onclose = () => reject(new Error(`closed after ${received.length} messages`));
       });
+      // The client can have the last byte before the server hears that its buffer has drained.
+      await endSent.promise;
       expect({ received, callbacks }).toEqual({
         received: Array.from({ length: count }, (_, i) => `${i}:${size}`),
         callbacks: count,

@@ -328,12 +328,18 @@ describe.concurrent("WriteStream destroy()", () => {
 
         const held = [];
         let code;
-        try {
-          while (${exhaustDescriptors}) held.push(fs.openSync(process.execPath, "r"));
-        } catch (e) {
-          code = e.code;
-        }
-        const streams = [0, 1, 2].map(fd => new Sub(fd));
+        const streams = [0, 1, 2].map(fd => {
+          for (let attempt = 0; ; attempt++) {
+            try {
+              while (${exhaustDescriptors}) held.push(fs.openSync(process.execPath, "r"));
+            } catch (e) {
+              code = e.code;
+            }
+            const stream = new Sub(fd);
+            // Another thread closes the descriptor of the warmup, which can be after the last open.
+            if (!code || !hasSink(stream) || attempt === 10) return stream;
+          }
+        });
         held.forEach(fd => fs.closeSync(fd));
         await new Promise(resolve => setImmediate(resolve)); // a write before construction ends is only queued
         for (const stream of streams) {

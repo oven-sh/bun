@@ -4047,22 +4047,24 @@ it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TI
 // The writev fast path is `#[cfg(unix)]`, and on Windows the amount a send
 // accepts is machine dependent, so the buffered precondition cannot be built there.
 describe.skipIf(isWindows)("socket write while data is buffered natively", () => {
-  // Counts received bytes per fill value. pauseOnConnect keeps the kernel buffers
-  // full until the client writes a byte count to the file "submitted". The server
-  // creates the file "drained" once it has received that many bytes.
+  const blockUntil = /* js */ `
+    function blockUntil(file) {
+      for (const end = Date.now() + 60_000; !existsSync(file); Bun.sleepSync(1)) {
+        if (Date.now() > end) throw new Error("nobody wrote " + file);
+      }
+    }
+  `;
+
+  // Counts received bytes per fill value. It never reads while the client writes, or the kernel could take all of a
+  // write: it waits for the file "drain", reads as many bytes as that says, writes "drained", and waits for "rest".
   const serverFixture = /* js */ `
-    import fs from "node:fs";
+    import { existsSync, readFileSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
     const KNOWN = [0x61, 0x69, 0x73]; // 'a', 'i', 's'
     const counts = { a: 0, i: 0, s: 0, other: 0 };
     const runs = [];
     let total = 0;
-    let drainTo = Infinity;
-    function reportDrained() {
-      if (total < drainTo) return;
-      drainTo = Infinity;
-      fs.writeFileSync("drained", "");
-    }
     function scan(d) {
       total += d.length;
       let pos = 0;
@@ -4085,16 +4087,12 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
         pos = end;
       }
     }
-    const server = net.createServer({ pauseOnConnect: true }, c => {
-      c.on("data", d => {
-        scan(d);
-        reportDrained();
-      });
+    const server = net.createServer(c => {
+      c.on("data", scan);
       let printed = false;
       const done = () => {
         if (printed) return;
         printed = true;
-        clearInterval(poll);
         console.log(JSON.stringify({ total, counts, runs }));
         c.destroy();
         server.close();
@@ -4102,13 +4100,14 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
       c.on("end", done);
       c.on("close", done);
       c.on("error", done);
-      const poll = setInterval(() => {
-        if (!fs.existsSync("submitted")) return;
-        clearInterval(poll);
-        drainTo = Number(fs.readFileSync("submitted", "utf8"));
-        c.resume();
-        reportDrained();
-      }, 1);
+      blockUntil("drain");
+      const toDrain = Number(readFileSync("drain", "utf8"));
+      c.on("data", function stall() {
+        if (total < toDrain) return;
+        c.off("data", stall);
+        writeFileSync("drained", "");
+        blockUntil("rest");
+      });
     });
     server.listen(0, "127.0.0.1", () => {
       console.log(JSON.stringify({ port: server.address().port }));
@@ -4119,15 +4118,15 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
   // layer while data is still buffered. A _write callback that does not fire
   // synchronously means the chunk is now buffered natively.
   const clientFixture = /* js */ `
-    import fs from "node:fs";
+    import { existsSync, renameSync, writeFileSync } from "node:fs";
     import net from "node:net";
+    ${blockUntil}
+    const drain = bytes => {
+      writeFileSync("drain.tmp", String(bytes));
+      renameSync("drain.tmp", "drain");
+    };
     const phase = process.argv[2]; // "loss" | "dup"
     const port = Number(process.argv[3]);
-    // Tells the peer to start reading and to create "drained" after drainTo bytes.
-    function submitted(drainTo) {
-      fs.writeFileSync("submitted.tmp", String(drainTo));
-      fs.renameSync("submitted.tmp", "submitted");
-    }
     const sock = net.connect(port, "127.0.0.1", () => {
       sock.setNoDelay(true);
       const writeDirect = chunk => {
@@ -4151,34 +4150,16 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
         finalChunk = Buffer.alloc(64 * 1024, 0x73);
         sent.s = finalChunk.length;
       } else {
-        // Leave a small (< 64KB) native remainder...
-        const size = 64 * 1024;
-        for (let attempt = 0; attempt < 1024 && !sawPartial; attempt++) {
-          const C = Buffer.alloc(size, 0x61);
+        // Leave a small native remainder...
+        const C = Buffer.alloc(32 * 1024, 0x61);
+        for (let attempt = 0; attempt < 2048 && !sawPartial; attempt++) {
           sawPartial = !writeDirect(C);
           sent.a += C.length;
         }
-        // ...then block the loop so no writable event flushes the remainder while the
-        // peer reads all but the last chunk. The kernel buffers are nearly empty by then,
-        // so the next writev sends the whole remainder plus a prefix of the new chunk
-        // (written > buffered.len).
-        if (sawPartial) {
-          // sent.a includes the partial chunk, so this means the very first write was partial.
-          if (sent.a === size) {
-            console.error("precondition failed: the first write was partial, so the peer has nothing to drain first");
-            sock.destroy();
-            process.exit(3);
-          }
-          submitted(sent.a - size);
-          const deadline = Date.now() + 60_000;
-          while (!fs.existsSync("drained")) {
-            if (Date.now() > deadline) {
-              console.error("the peer did not drain the connection");
-              process.exit(4);
-            }
-            Bun.sleepSync(1);
-          }
-        }
+        // ...then block the loop while the peer drains, so the next writev takes
+        // the whole remainder plus a prefix of the new chunk (written > buffered.len).
+        drain(sent.a - C.length);
+        blockUntil("drained");
         finalChunk = Buffer.alloc(32 * 1024 * 1024, 0x69);
         sent.i = finalChunk.length;
       }
@@ -4193,12 +4174,8 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
       sock._write(finalChunk, "buffer", () => resolve());
       // bytesWritten counts flushed plus still-buffered bytes.
       sent.bw = sock.bytesWritten;
-      if (phase === "loss") submitted(sent.a + sent.s);
-      // The test runner doesn't kill a concurrent test's children when it times out.
-      setTimeout(() => {
-        console.error("the final write did not drain");
-        process.exit(5);
-      }, 60_000).unref();
+      writeFileSync("rest", "");
+      if (phase === "loss") drain(0);
       flushed.then(() => {
         console.log(JSON.stringify(sent));
         sock.end();
@@ -4227,7 +4204,7 @@ describe.skipIf(isWindows)("socket write while data is buffered natively", () =>
   // "loss": the writev stops inside the old buffered data, the new chunk must be kept.
   // "dup": the writev consumes the old data plus a prefix of the new chunk,
   // that prefix must not be resent.
-  describe.concurrent.each(["loss", "dup"] as const)("%s", phase => {
+  describe.each(["loss", "dup"] as const)("%s", phase => {
     it("a partial writev keeps exactly the unsent suffix", async () => {
       using dir = tempDir("writev-remainder", {
         "server-fixture.mjs": serverFixture,

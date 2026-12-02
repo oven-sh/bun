@@ -24,13 +24,13 @@ pub type ULONG = c_ulong;
 pub type LARGE_INTEGER = i64;
 pub type WCHAR = u16;
 pub type CHAR = c_char;
+/// A `safe fn` may take one if a bad value fails the call, and the call neither closes nor keeps it.
 pub type HANDLE = *mut c_void;
 pub type HMODULE = *mut c_void;
 pub type HRESULT = c_long;
 pub type LPVOID = *mut c_void;
 pub type LPCVOID = *const c_void;
 pub type LPSTR = *mut CHAR;
-pub type LPCSTR = *const CHAR;
 pub type LPWSTR = *mut WCHAR;
 pub type LPCWSTR = *const WCHAR;
 pub type PWSTR = *mut WCHAR;
@@ -687,6 +687,26 @@ const _: () = {
     assert!(core::mem::offset_of!(CONTEXT, Pc) == 0x108);
 };
 
+/// `EXCEPTION_RECORD` (winnt.h).
+#[repr(C)]
+pub struct EXCEPTION_RECORD {
+    pub ExceptionCode: u32,
+    pub ExceptionFlags: u32,
+    pub ExceptionRecord: *mut EXCEPTION_RECORD,
+    pub ExceptionAddress: *mut c_void,
+    pub NumberParameters: u32,
+    pub ExceptionInformation: [usize; 15],
+}
+/// `EXCEPTION_POINTERS` (winnt.h) — passed to vectored handlers.
+#[cfg(windows)]
+#[repr(C)]
+pub struct EXCEPTION_POINTERS<'a> {
+    pub ExceptionRecord: &'a EXCEPTION_RECORD,
+    pub ContextRecord: Option<&'a CONTEXT>,
+}
+#[cfg(windows)]
+type ExceptionHandler = extern "system" fn(&EXCEPTION_POINTERS<'_>) -> i32;
+
 // ──────────────────────────────────────────────────────────────────────────
 // ntdll namespace (subset).
 // ──────────────────────────────────────────────────────────────────────────
@@ -827,7 +847,7 @@ pub mod ntdll {
         /// `RtlExitUserProcess` (ntdll). The Win32 `ExitProcess` forwards to
         /// this; the freestanding `bun_shim_impl` calls it directly to avoid
         /// linking kernel32 in the standalone PE.
-        pub fn RtlExitUserProcess(ExitStatus: u32) -> !;
+        pub safe fn RtlExitUserProcess(ExitStatus: u32) -> !;
 
         /// `NtQueryInformationProcess` (`winternl.h`). With
         /// `ProcessBasicInformation` (0), fills a [`PROCESS_BASIC_INFORMATION`].
@@ -935,6 +955,9 @@ pub mod kernel32 {
         pub safe fn GetStdHandle(nStdHandle: DWORD) -> HANDLE;
         /// No preconditions; returns the pseudo-handle constant `(HANDLE)-1`.
         pub safe fn GetCurrentProcess() -> HANDLE;
+        pub safe fn GetCurrentThreadId() -> DWORD;
+        /// A bad handle yields `WAIT_FAILED`.
+        pub safe fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
         pub fn DuplicateHandle(
             hSourceProcessHandle: HANDLE,
             hSourceHandle: HANDLE,
@@ -944,7 +967,7 @@ pub mod kernel32 {
             bInheritHandle: BOOL,
             dwOptions: DWORD,
         ) -> BOOL;
-        pub fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *mut LARGE_INTEGER) -> BOOL;
+        pub safe fn GetFileSizeEx(hFile: HANDLE, lpFileSize: &mut LARGE_INTEGER) -> BOOL;
         /// `ReadFile` (`fileapi.h`) — synchronous read on a HANDLE.
         /// `lpOverlapped` may be null for non-OVERLAPPED I/O.
         pub fn ReadFile(
@@ -964,7 +987,7 @@ pub mod kernel32 {
             lpOverlapped: *mut c_void,
         ) -> BOOL;
         pub fn LoadLibraryExW(lpLibFileName: LPCWSTR, hFile: HANDLE, dwFlags: DWORD) -> HMODULE;
-        pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+        pub safe fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: &mut DWORD) -> BOOL;
         /// `FlushFileBuffers` — fsync(2)-equivalent for HANDLE-backed files.
         pub safe fn FlushFileBuffers(hFile: HANDLE) -> BOOL;
         /// `lpOverlapped` is required even for synchronous handles: its `Offset` is the range start.
@@ -1005,43 +1028,34 @@ pub mod kernel32 {
             lpConsoleScreenBufferInfo: &mut CONSOLE_SCREEN_BUFFER_INFO,
         ) -> BOOL;
         /// `FillConsoleOutputAttribute` (`wincon.h`).
-        pub fn FillConsoleOutputAttribute(
+        pub safe fn FillConsoleOutputAttribute(
             hConsoleOutput: HANDLE,
             wAttribute: WORD,
             nLength: DWORD,
             dwWriteCoord: COORD,
-            lpNumberOfAttrsWritten: *mut DWORD,
+            lpNumberOfAttrsWritten: &mut DWORD,
         ) -> BOOL;
         /// `FillConsoleOutputCharacterW` (`wincon.h`).
-        pub fn FillConsoleOutputCharacterW(
+        pub safe fn FillConsoleOutputCharacterW(
             hConsoleOutput: HANDLE,
             cCharacter: WCHAR,
             nLength: DWORD,
             dwWriteCoord: COORD,
-            lpNumberOfCharsWritten: *mut DWORD,
+            lpNumberOfCharsWritten: &mut DWORD,
         ) -> BOOL;
         /// `SetConsoleCursorPosition` (`wincon.h`).
-        pub fn SetConsoleCursorPosition(hConsoleOutput: HANDLE, dwCursorPosition: COORD) -> BOOL;
-        /// `CreateNamedPipeW` (`winbase.h`).
-        pub fn CreateNamedPipeW(
-            lpName: LPCWSTR,
-            dwOpenMode: DWORD,
-            dwPipeMode: DWORD,
-            nMaxInstances: DWORD,
-            nOutBufferSize: DWORD,
-            nInBufferSize: DWORD,
-            nDefaultTimeOut: DWORD,
-            lpSecurityAttributes: *mut c_void,
-        ) -> HANDLE;
+        pub safe fn SetConsoleCursorPosition(
+            hConsoleOutput: HANDLE,
+            dwCursorPosition: COORD,
+        ) -> BOOL;
         /// `AddVectoredExceptionHandler` (`errhandlingapi.h`).
-        pub fn AddVectoredExceptionHandler(
-            First: u32,
-            Handler: unsafe extern "system" fn(*mut c_void) -> i32,
-        ) -> *mut c_void;
+        #[cfg(windows)]
+        pub fn AddVectoredExceptionHandler(First: u32, Handler: ExceptionHandler) -> *mut c_void;
         /// `SetUnhandledExceptionFilter` (`errhandlingapi.h`). Runs after all
         /// frame-based (SEH) handlers have declined.
+        #[cfg(windows)]
         pub fn SetUnhandledExceptionFilter(
-            lpTopLevelExceptionFilter: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
+            lpTopLevelExceptionFilter: Option<ExceptionHandler>,
         ) -> Option<unsafe extern "system" fn(*mut c_void) -> i32>;
         /// `GetModuleHandleW` (`libloaderapi.h`). `lpModuleName == null` returns
         /// the base address of the calling process's executable image.
@@ -1051,9 +1065,10 @@ pub mod kernel32 {
     }
     // Re-export externs declared at the crate root so `kernel32::Foo` resolves.
     pub use super::{
-        GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, SetConsoleCP, SetConsoleOutputCP,
+        GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, SetConsoleCP, SetConsoleMode,
+        SetConsoleOutputCP,
     };
-    pub use super::{GetSystemInfo, SYSTEM_INFO, SetCurrentDirectoryW, SetFilePointerEx};
+    pub use super::{GetSystemInfo, SYSTEM_INFO, SetFilePointerEx};
 }
 pub use kernel32::{GetCurrentProcess, GetExitCodeProcess, GetLastError};
 
@@ -1482,24 +1497,18 @@ pub type HPCON = *mut c_void;
 
 #[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
-    pub fn GetFileInformationByHandle(
+    pub safe fn GetFileInformationByHandle(
         hFile: HANDLE,
-        lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
+        lpFileInformation: &mut BY_HANDLE_FILE_INFORMATION,
     ) -> BOOL;
 
     pub fn FindFirstFileW(lpFileName: LPCWSTR, lpFindFileData: *mut WIN32_FIND_DATAW) -> HANDLE;
 
     pub fn FindClose(hFindFile: HANDLE) -> BOOL;
 
-    pub fn SetCurrentDirectoryW(lpPathName: LPCWSTR) -> BOOL;
-
     pub fn GetCurrentDirectoryW(nBufferLength: DWORD, lpBuffer: LPWSTR) -> DWORD;
 
     pub fn GetSystemDirectoryW(lpBuffer: LPWSTR, uSize: DWORD) -> DWORD;
-
-    pub fn GetFileAttributesW(lpFileName: LPCWSTR) -> DWORD;
-
-    pub fn SetFileAttributesW(lpFileName: LPCWSTR, dwFileAttributes: DWORD) -> BOOL;
 
     pub fn CreateFileW(
         lpFileName: LPCWSTR,
@@ -1595,22 +1604,10 @@ unsafe extern "system" {
 
     pub fn GetHostNameW(lpBuffer: PWSTR, nSize: c_int) -> BOOL;
 
-    pub fn SetEnvironmentVariableW(lpName: LPCWSTR, lpValue: LPCWSTR) -> BOOL;
-
     pub fn GetTempPathW(
         nBufferLength: DWORD, // [in]
         lpBuffer: LPCWSTR,    // [out]
     ) -> DWORD;
-
-    pub fn CreateJobObjectA(
-        lpJobAttributes: *mut c_void, // [in, optional]
-        lpName: LPCSTR,               // [in, optional]
-    ) -> HANDLE;
-
-    pub fn AssignProcessToJobObject(
-        hJob: HANDLE,     // [in]
-        hProcess: HANDLE, // [in]
-    ) -> BOOL;
 
     pub fn SetInformationJobObject(
         hJob: HANDLE,
@@ -1618,8 +1615,6 @@ unsafe extern "system" {
         lpJobObjectInformation: LPVOID,
         cbJobObjectInformationLength: DWORD,
     ) -> BOOL;
-
-    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
 }
 
 unsafe extern "C" {
@@ -1893,12 +1888,6 @@ pub const CTRL_CLOSE_EVENT: DWORD = 2;
 
 #[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
-    pub fn CreateDirectoryExW(
-        lpTemplateDirectory: *const u16,
-        lpNewDirectory: *const u16,
-        lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
-    ) -> BOOL;
-
     pub fn GetModuleHandleExW(
         dwFlags: u32,              // [in]
         lpModuleName: *mut c_void, // [in, optional]
@@ -1935,7 +1924,9 @@ unsafe extern "system" {
     /// No preconditions; returns 0 on failure.
     pub safe fn SetConsoleOutputCP(wCodePageID: UINT) -> BOOL;
 
-    pub fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *mut DWORD) -> BOOL;
+    pub safe fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: &mut DWORD) -> BOOL;
+
+    pub safe fn SetConsoleMode(hConsoleHandle: HANDLE, dwMode: DWORD) -> BOOL;
 
     pub fn InitializeProcThreadAttributeList(
         lpAttributeList: *mut u8,
@@ -1954,16 +1945,6 @@ unsafe extern "system" {
         lpReturnSize: *mut usize,     // [in, optional]
     ) -> BOOL;
 
-    pub fn IsProcessInJob(process: HANDLE, job: HANDLE, result: *mut BOOL) -> BOOL;
-
-    pub fn CreatePseudoConsole(
-        size: COORD,
-        hInput: HANDLE,
-        hOutput: HANDLE,
-        dwFlags: DWORD,
-        phPC: *mut HPCON,
-    ) -> HRESULT;
-
     pub fn ResizePseudoConsole(hPC: HPCON, size: COORD) -> HRESULT;
 
     pub fn ClosePseudoConsole(hPC: HPCON);
@@ -1977,14 +1958,6 @@ unsafe extern "system" {
         dwFlags: DWORD,
     ) -> DWORD;
 
-    pub fn DeleteFileW(lpFileName: *const u16) -> BOOL;
-
-    pub fn CreateSymbolicLinkW(
-        lpSymlinkFileName: *const u16,
-        lpTargetFileName: *const u16,
-        dwFlags: DWORD,
-    ) -> BOOLEAN;
-
     pub safe fn GetCurrentThread() -> HANDLE;
 
     pub fn GetCommandLineW() -> LPWSTR;
@@ -1994,12 +1967,12 @@ unsafe extern "system" {
         lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
     ) -> BOOL;
 
-    pub fn GetProcessTimes(
+    pub safe fn GetProcessTimes(
         in_hProcess: HANDLE,
-        out_lpCreationTime: *mut FILETIME,
-        out_lpExitTime: *mut FILETIME,
-        out_lpKernelTime: *mut FILETIME,
-        out_lpUserTime: *mut FILETIME,
+        out_lpCreationTime: &mut FILETIME,
+        out_lpExitTime: &mut FILETIME,
+        out_lpKernelTime: &mut FILETIME,
+        out_lpUserTime: &mut FILETIME,
     ) -> BOOL;
 
     /// `RegisterWaitForSingleObject` (`winbase.h`). Queues `Callback` to the
@@ -2023,5 +1996,5 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
-    pub fn windows_enable_stdio_inheritance();
+    pub safe fn windows_enable_stdio_inheritance();
 }

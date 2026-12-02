@@ -694,12 +694,23 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
     a->loop = loop;
     us_poll_init(&a->p, efd, POLL_TYPE_CALLBACK);
 
-    us_poll_start_rc(&a->p, loop, LIBUS_SOCKET_READABLE);
-    /* Upgrade to edge-triggered to avoid reading the eventfd on each wakeup */
-    struct epoll_event event;
-    event.events = EPOLLIN | EPOLLET;
-    event.data.ptr = &a->p;
-    epoll_ctl(loop->fd, EPOLL_CTL_MOD, efd, &event);
+    int ret = us_poll_start_rc(&a->p, loop, LIBUS_SOCKET_READABLE);
+    if (ret == 0) {
+        /* Upgrade to edge-triggered to avoid reading the eventfd on each wakeup */
+        struct epoll_event event;
+        event.events = EPOLLIN | EPOLLET;
+        event.data.ptr = &a->p;
+        do {
+            ret = epoll_ctl(loop->fd, EPOLL_CTL_MOD, efd, &event);
+        } while (IS_EINTR(ret));
+    }
+    if (ret != 0) {
+        int err = errno;
+        close(efd);
+        us_free(a);
+        errno = err;
+        return NULL;
+    }
 
     return a;
 }
@@ -789,14 +800,14 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
 
 void us_internal_async_close(struct us_internal_async *a) {
     struct kevent64_s event;
-    uint64_t ptr = (uint64_t)(void*)a;
-    EV_SET64(&event, ptr, EVFILT_MACHPORT, EV_DELETE, 0, 0, (uint64_t)(void*)a, 0,0);
+    EV_SET64(&event, a->port, EVFILT_MACHPORT, EV_DELETE, 0, 0, (uint64_t)(void*)a, 0,0);
 
     int ret;
     do {
         ret = kevent64(a->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
     } while (IS_EINTR(ret));
 
+    mach_port_mod_refs(mach_task_self(), a->port, MACH_PORT_RIGHT_RECEIVE, -1);
     mach_port_deallocate(mach_task_self(), a->port);
     us_free(a->machport_buf);
     us_free(a);

@@ -10,8 +10,9 @@
 // in us_create_loop / SpawnSyncEventLoop::init; this
 // test exercises the POSIX half where the failure is reproducible with a file
 // descriptor limit.
+import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isPosix } from "harness";
+import { bunEnv, bunExe, isLinux, isPosix } from "harness";
 
 // Absolute argv[0] so PATH lookup (which_for_spawn) is skipped; on musl that
 // lookup fails under EMFILE before the event loop is created and turns the
@@ -46,7 +47,7 @@ const fixture = /* js */ `
 `;
 
 describe.skipIf(!isPosix)("Bun.spawnSync event-loop creation under EMFILE", () => {
-  test("throws instead of aborting the process", async () => {
+  test.concurrent("throws instead of aborting the process", async () => {
     await using proc = Bun.spawn({
       cmd: ["/bin/sh", "-c", `ulimit -n 512 && exec "$1" --no-install -e "$2"`, "sh", bunExe(), fixture],
       env: bunEnv,
@@ -61,3 +62,39 @@ describe.skipIf(!isPosix)("Bun.spawnSync event-loop creation under EMFILE", () =
     expect(exitCode).toBe(0);
   });
 });
+
+test.concurrent.skipIf(!isLinux || !fault.available())(
+  "Bun.spawnSync throws when epoll refuses the wakeup eventfd",
+  async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+       const { readdirSync, readlinkSync } = require("node:fs");
+       const loopFds = () => readdirSync("/proc/self/fd").filter(fd => {
+         try { return /eventfd|eventpoll/.test(readlinkSync("/proc/self/fd/" + fd)); } catch { return false; }
+       }).length;
+       const run = () => Bun.spawnSync({ cmd: ["/bin/sh", "-c", ":"], stdio: ["ignore", "ignore", "ignore"] });
+       const before = loopFds();
+       fault.set({ syscall: "poll_start", action: "errno", errno: "ENOMEM", repeat: 1 });
+       try {
+         run();
+         console.log("did not throw");
+       } catch (e) {
+         console.log(e.message);
+       }
+       console.log("leaked:", loopFds() - before);
+       console.log("retry exit:", run().exitCode);`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe(
+      "spawnSync failed to initialize its event loop (system resource exhaustion)\nleaked: 0\nretry exit: 0\n",
+    );
+    expect(exitCode).toBe(0);
+  },
+);

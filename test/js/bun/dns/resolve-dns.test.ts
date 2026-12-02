@@ -403,6 +403,10 @@ describe("dns", () => {
     });
   });
 
+  test.skipIf(!isWindows)("V4MAPPED is ignored unless the family is 6", async () => {
+    expect(await dns.lookup("0.0.0.0", { flags: dns.V4MAPPED })).toEqual([{ address: "0.0.0.0", family: 4, ttl: 0 }]);
+  });
+
   test.skipIf(!isWindows)("lookup() works while the thread impersonates at identification level", async () => {
     await using proc = Bun.spawn({
       cmd: [

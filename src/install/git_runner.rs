@@ -540,10 +540,21 @@ impl CacheStaging {
 
 /// A kernel without memory kills git or one of its helpers, or they say so, partly with `strerror`.
 fn git_ran_out_of_memory(step: &Step, status: &Status, stderr: &[u8]) -> bool {
-    const NO_MEMORY: [&[u8]; 3] = [
+    const NO_MEMORY: [&[u8]; 7] = [
         b"out of memory",
-        b"cannot allocate memory",
+        b"not allocate memory",
+        b"to allocate memory",
         b": not enough space",
+        b"no buffer space",
+        b":malloc failure",
+        b"curl_multi_init failed",
+    ];
+    const NOT_REACHED: [&[u8]; 5] = [
+        b" resolve host",
+        b" resolve proxy",
+        b"failed to connect",
+        b"unable to look up",
+        b"thread failed to start",
     ];
     // The launcher of Git for Windows, which exits with 1. git exits with 128 after a server's.
     const NOT_LAUNCHED: [&[u8]; 4] = [
@@ -592,6 +603,8 @@ fn git_ran_out_of_memory(step: &Step, status: &Status, stderr: &[u8]) -> bool {
             || (exit.code == 1 && lines().any(|line| says(line, &NOT_LAUNCHED))))
         || (OUT_OF_MEMORY_SIGNAL == Some(9) && is_killed())
         || ((cfg!(windows) || OUT_OF_MEMORY_SIGNAL == Some(9)) && is_helper_killed())
+        || (lines().any(|line| says(line, &NOT_REACHED))
+            && crate::error::check_memory_for_socket().is_err())
 }
 
 /// `.bun-tag` is written last, so a checkout that has it is complete.

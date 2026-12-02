@@ -407,6 +407,15 @@ pub(crate) fn check_memory() -> bun_sys::Maybe<()> {
     }
 }
 
+/// For when a server was not reached. Resolvers and curl do not say that they got no socket.
+pub(crate) fn check_memory_for_socket() -> Result<(), Error> {
+    let kind = bun_dns::SocketType::Stream.to_libc();
+    match bun_sys::net::Socket::new(bun_sys::posix::AF::INET, kind).map_err(Error::from) {
+        Err(err) if err.is_out_of_memory() => Err(err),
+        _ => Ok(()),
+    }
+}
+
 /// Not while a linker runs, which has to take back what it could not finish.
 pub fn exit_if_out_of_memory() {
     if let Err(err) = check_memory() {

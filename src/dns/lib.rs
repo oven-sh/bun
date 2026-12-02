@@ -67,7 +67,9 @@ impl AddrInfoList {
         // `list` is unspecified on failure.
         match NonNull::new(list) {
             Some(list) if status == 0 => Ok(Self(list)),
-            _ if status == libc::EAI_SYSTEM && bun_sys::last_errno() == libc::ENOMEM => {
+            _ if status == libc::EAI_SYSTEM
+                && matches!(bun_sys::last_errno(), libc::ENOMEM | libc::ENOBUFS) =>
+            {
                 Err(EAI_MEMORY)
             }
             _ => Err(status),
@@ -317,7 +319,7 @@ bun_core::comptime_string_map! {
 }
 
 impl SocketType {
-    pub(crate) fn to_libc(self) -> i32 {
+    pub fn to_libc(self) -> i32 {
         match self {
             SocketType::Unspecified => 0,
             SocketType::Stream => sock::SOCK_STREAM,

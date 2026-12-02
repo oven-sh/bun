@@ -24,6 +24,7 @@ import {
   isGlibcVersionAtLeast,
   isLinux,
   isMacOS,
+  isMusl,
   isWindows,
   readdirSorted,
   tempDir,
@@ -1672,9 +1673,14 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       ["ssh", "fatal: Out of memory, malloc failed"],
       ["ssh", "fatal: unable to write to remote: Cannot allocate memory"],
       ["ssh", "fatal: mmap failed: Not enough space"],
+      ["ssh", "socket: No buffer space available"],
+      ["ssh", "xvasprintf: could not allocate memory"],
+      ["ssh", "fatal: schannel: unable to allocate memory"],
+      ["ssh", "fatal: SSL: could not create a context: common libcrypto routines::malloc failure"],
+      ["ssh", "fatal: curl_multi_init failed"],
       ["ssh", "fatal: unable to access 'https://remote:1/pack-objects/': Out of memory"],
       ...byServer.map(message => ["file", message]),
-    ].filter(([, message]) => isLinux || /memory|space/.test(message));
+    ].filter(([, message]) => isLinux || !/signal 9|index-pack/.test(message));
     it.each(byGit)("fails the install: git over %s, %s", async (protocol, message) => {
       using app = withGit(protocol, `[ "$LANGUAGE" = C ] && echo "${message}" >&2; exit 128`);
       const { said, ...result } = await app.install();
@@ -1699,6 +1705,15 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       "remote: 50%\rfatal: Out of memory, malloc failed",
       "usage.c:1 error remote error: out of memory",
     ])("is left out if that is the server: %j", async message => {
+      using app = withGit("ssh", `echo "${message}" >&2; exit 128`);
+      expect(await app.install()).toMatchObject({ exitCode: 0 });
+    });
+
+    it.each([
+      "error: fetching ref refs/heads/jemalloc failed: reference already exists",
+      "ssl.SSLError: [SSL] malloc failure",
+      "child_info_fork::abort: couldn't allocate memory 0x1(0) for 'a.dll' alignment",
+    ])("is left out if it only reads like that: %s", async message => {
       using app = withGit("ssh", `echo "${message}" >&2; exit 128`);
       expect(await app.install()).toMatchObject({ exitCode: 0 });
     });
@@ -2087,6 +2102,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     "two addresses that refuse": () => fromLocalhost("1"),
     "two addresses that refuse, tried at once": () => fromLocalhost("1", { BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS: "0" }),
     "a name": () => project({}, "http://bar.invalid/bar.tgz"),
+    "a name that no server is asked for": () => project({}, "http://bar..invalid/bar.tgz"),
     "a file that is in the cache": async () => {
       const app = await after(await fromFile(), ["install", "--no-save"], "node_modules");
       const entry = readdirSync(app.path(".bun-cache")).find(name => name.startsWith("@T@"));
@@ -2120,6 +2136,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     },
     "git": () => fromGit(["package.json"]),
     "git, isolated": () => fromGit(["package.json"], undefined, "isolated"),
+    "git, at an address that refuses": () => project({}, "git+http://127.0.0.1:1/bar"),
     "git, with what it bundles": async () => ({
       ...(await fromGit(["package.json", "node_modules/a/package.json"], bundling)),
       next: ["node_modules/bar/node_modules/a"],
@@ -2212,6 +2229,13 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
       "recv",
       ["error: OutOfMemory downloading tarball bar@http://bar.invalid/bar.tgz"],
     ],
+    [
+      "a name",
+      "ENOBUFS socket *",
+      "recv",
+      isMusl ? ["error: OutOfMemory downloading tarball bar@http://bar.invalid/bar.tgz"] : undefined,
+    ],
+    ["a name that no server is asked for", "ENOBUFS socket *", "recv"],
     ["a file that is in the cache", "ENOMEM access @T@*/package.json", "access"],
     ["a file, with a script that needs a bin whose name is taken", "ENOMEM stat */b/cli.js 1", "stat"],
     ["a file, with a script that needs `node`", "ENOMEM symlink */node", "symlink"],
@@ -2221,6 +2245,8 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ["git", "ENOMEM vfork * 2", "posix_spawn", []],
     ["git", "ENOMEM wait *", "waitpid", ["warn: ENOMEM cloning repository for bar"]],
     ["git, isolated", "ENOMEM access @G@*/.bun-tag", "access"],
+    ["git, at an address that refuses", "ENOBUFS socket *", "waitpid"],
+    ["git, at an address that refuses", "ENOMEM socket *", "socket"],
     ["git, with what it bundles", "ENOMEM open package.json", "open"],
     ["git, with what it bundles, for `bun prune`", "ENOMEM open package.json", "open"],
   ];
@@ -2241,6 +2267,7 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ["an address", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint", "recv"],
     ["an address", "INSUFFICIENT_RESOURCES NtSetInformationFile " + NOTIFICATION_MODES, "recv"],
     ["an address, tried once", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint 1", "recv"],
+    ["a name that no server is asked for", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint", "recv"],
     ["the cache", "INSUFFICIENT_RESOURCES NtQueryAttributesFile @@@1.package.json$", "access"],
     ["the cache", "INSUFFICIENT_RESOURCES NtOpenFile,NtCreateFile @@@1.cli.js$", "copyfile"],
     ["the cache, in place", "INSUFFICIENT_RESOURCES NtSetInformationFile bun-tmp-\\w+$", "NtSetInformationFile"],
@@ -2249,13 +2276,14 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     ["git", "COMMITMENT_LIMIT NtCreateUserProcess ^$", "uv_spawn"],
     ["git", "INSUFFICIENT_RESOURCES NtAssignProcessToJobObject ^$", "uv_spawn"],
     ["git", "INSUFFICIENT_RESOURCES NtReadFile ^$", "recv"],
+    ["git, at an address that refuses", "INSUFFICIENT_RESOURCES NtCreateFile Afd.Endpoint", "waitpid"],
   ];
 
   it.skipIf(!failSyscall && !isWindows).each(
     isWindows
       ? failuresOnWindows
       : // What `getaddrinfo` makes of it is up to the library.
-        failures.filter(([source]) => source !== "a name" || isGlibcVersionAtLeast("2.39")),
+        failures.filter(([, failure]) => !failure.endsWith("resolv.conf") || isGlibcVersionAtLeast("2.39")),
   )("from %s fails the install: %s", async (...[source, failure, call, saidBefore]) => {
     using app: App = await from[source]();
     const missing = (paths: string[] = []) => paths.filter(path => !existsSync(app.path() + "/" + path));
@@ -2391,6 +2419,20 @@ describe.concurrent("an optional dependency for which there is no memory", () =>
     using app = project({}, spec);
     app.served.refuses = refuses;
     expect(await withoutCall(app, "ENOBUFS recv * -1")).toMatchObject({ exitCode });
+  });
+
+  it.each(["a name that no server is asked for", "git, at an address that refuses"] as const)(
+    "is left out if there is for a socket: %s",
+    async source => {
+      using app = from[source]();
+      expect(await app.withoutMemory(["install"], {})).toMatchObject({ exitCode: 0, saved: "something" });
+    },
+  );
+
+  it.skipIf(!failSyscall)("is left out if the server has told git that it is not there", async () => {
+    using app = project({}, "git+http://127.0.0.1:PORT/bar");
+    app.served.refuses = 404;
+    expect(await withoutCall(app, "ENOBUFS socket *")).toMatchObject({ exitCode: 0 });
   });
 
   it.skipIf(!failSyscall)("fails `bun pm migrate`", async () => {

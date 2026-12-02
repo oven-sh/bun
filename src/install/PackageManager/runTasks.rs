@@ -1256,6 +1256,11 @@ fn download_error(response: &http::HTTPClientResult<'static>) -> Option<crate::E
     if response.dns_error == bun_dns::EAI_MEMORY {
         return Some(crate::Error::Alloc(bun_alloc::AllocError));
     }
+    if response.dns_error != 0
+        && let Err(err) = crate::error::check_memory_for_socket()
+    {
+        return Some(err);
+    }
     match SystemErrno::init(i64::from(response.connect_errno)) {
         Some(errno @ (ENOMEM | ENOBUFS)) => Some(errno.into()),
         _ => response.fail.map(crate::Error::from),

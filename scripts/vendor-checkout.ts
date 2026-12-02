@@ -29,15 +29,13 @@ export async function checkoutVendor(
   await git("-C", vendorPath, "config", "remote.origin.url", repository);
   for (let attempt = 1; ; attempt++) {
     try {
-      // A transfer that stalls fails after 30 seconds, not at the time limit of the command.
-      const stalled = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"];
-      await git("-C", vendorPath, ...stalled, "fetch", "--depth", "1", "origin", commit);
+      await git("-C", vendorPath, "fetch", "--depth", "1", "origin", commit);
       break;
     } catch (error) {
       if (attempt === fetchAttempts) throw error;
-      // A fetch that was killed leaves it behind.
-      rmSync(join(vendorPath, ".git", "shallow.lock"), { force: true });
       await sleep(attempt * backoffMs);
+      // A fetch that was killed leaves it behind. By now it has closed it, which Windows asks for.
+      rmSync(join(vendorPath, ".git", "shallow.lock"), { force: true });
     }
   }
   await git("-C", vendorPath, "checkout", "--force", "--detach", commit);

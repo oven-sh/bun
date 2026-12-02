@@ -25,7 +25,7 @@ test("a file that runs beside others gets more, and the runner says that it is t
   expect(runner).toContain("const timeout = getTestTimeout(testPath) * (opts.filesAtATime ?? 1);");
   expect(runner).toContain("const perTestTimeout = Math.ceil(timeout / 2) * (isAsan ? 3 : 1);");
   expect(runner).toContain("TEST_TMPDIR: tmpdirPath,");
-  expect(runner).toContain("TEST_FILES_AT_A_TIME: `${opts.filesAtATime ?? 1}`,");
+  expect(runner).toContain("TEST_CASE_TIMEOUT: `${perTestTimeout}`,");
   expect(runner).toContain('const isAsan = basename(execPath).includes("asan");');
   expect({
     underTheRunner: isGivenThatMuchByTheRunner("/tmp", "/build/bun-asan-stripped"),
@@ -37,20 +37,28 @@ test("a file that runs beside others gets more, and the runner says that it is t
 
 test("a default is raised to what the runner gave, and never lowered", () => {
   expect({
-    withAssertions: atLeastWhatTheRunnerGave(120_000, true, false, 1),
-    withAssertionsAndALongerLimit: atLeastWhatTheRunnerGave(600_000, true, false, 1),
-    withoutAssertions: atLeastWhatTheRunnerGave(120_000, false, false, 1),
+    withAssertions: atLeastWhatTheRunnerGave(120_000, true, false, 0),
+    withAssertionsAndALongerLimit: atLeastWhatTheRunnerGave(600_000, true, false, 0),
+    withoutAssertions: atLeastWhatTheRunnerGave(120_000, false, false, 0),
   }).toEqual({ withAssertions: 270_000, withAssertionsAndALongerLimit: 600_000, withoutAssertions: 120_000 });
   expect({
-    withAssertions: atLeastWhatTheRunnerGave(120_000, true, true, 1),
-    withAssertionsAndALongerLimit: atLeastWhatTheRunnerGave(600_000, true, true, 1),
-    withoutAssertions: atLeastWhatTheRunnerGave(120_000, false, true, 1),
+    withAssertions: atLeastWhatTheRunnerGave(120_000, true, true, 0),
+    withAssertionsAndALongerLimit: atLeastWhatTheRunnerGave(600_000, true, true, 0),
+    withoutAssertions: atLeastWhatTheRunnerGave(120_000, false, true, 0),
   }).toEqual({ withAssertions: undefined, withAssertionsAndALongerLimit: 600_000, withoutAssertions: 120_000 });
   expect({
-    withAssertions: atLeastWhatTheRunnerGave(120_000, true, true, 3),
-    withAssertionsAndALongerLimit: atLeastWhatTheRunnerGave(600_000, true, true, 3),
-    withoutAssertions: atLeastWhatTheRunnerGave(120_000, false, true, 3),
-  }).toEqual({ withAssertions: undefined, withAssertionsAndALongerLimit: 1_800_000, withoutAssertions: 360_000 });
+    asan: atLeastWhatTheRunnerGave(120_000, true, true, 810_000),
+    asanAndALongerLimit: atLeastWhatTheRunnerGave(600_000, true, true, 810_000),
+    debug: atLeastWhatTheRunnerGave(120_000, true, false, 360_000),
+    release: atLeastWhatTheRunnerGave(240_000, false, false, 360_000),
+    releaseAndALongerLimit: atLeastWhatTheRunnerGave(600_000, false, false, 360_000),
+  }).toEqual({
+    asan: undefined,
+    asanAndALongerLimit: 810_000,
+    debug: 360_000,
+    release: 360_000,
+    releaseAndALongerLimit: 600_000,
+  });
 });
 
 test("a limit that a case brings as a number is raised too, whatever is chained in front of it", () => {
@@ -74,7 +82,7 @@ test("a limit that a case brings as a number is raised too, whatever is chained 
       },
     );
   const body = () => {};
-  const raising = raisingLimits(registers("test"), true, undefined, false, 1);
+  const raising = raisingLimits(registers("test"), true, undefined, false, 0);
   raising("a", body, 120_000);
   raising("b", body, 600_000);
   raising("c", body);
@@ -84,7 +92,7 @@ test("a limit that a case brings as a number is raised too, whatever is chained 
   raising.skipIf(0)("g", body, 60_000);
   raising.each([[1, 2]])("h", body, 240_000);
   raising.concurrent.each([1])("i", body, 1_000);
-  raisingLimits(registers("beforeAll"), true, undefined, false, 1)(body, 120_000);
+  raisingLimits(registers("beforeAll"), true, undefined, false, 0)(body, 120_000);
   expect(seen).toEqual([
     ["test", "a", 270_000],
     ["test", "b", 600_000],
@@ -101,13 +109,13 @@ test("a limit that a case brings as a number is raised too, whatever is chained 
     ["beforeAll", 270_000],
   ]);
   seen.length = 0;
-  const underRunner = raisingLimits(registers("test"), true, undefined, true, 1);
+  const underRunner = raisingLimits(registers("test"), true, undefined, true, 0);
   underRunner("a", body, 120_000);
   underRunner("b", body, 600_000);
   underRunner("d", body, noLongerThan(5_000));
   underRunner("e", 60_000, body);
   underRunner.concurrent.each([1])("i", body, 1_000);
-  raisingLimits(registers("beforeAll"), true, undefined, true, 1)(body, 120_000);
+  raisingLimits(registers("beforeAll"), true, undefined, true, 0)(body, 120_000);
   expect(seen).toEqual([
     ["test", "a"],
     ["test", "b", 600_000],
@@ -118,18 +126,18 @@ test("a limit that a case brings as a number is raised too, whatever is chained 
     ["beforeAll"],
   ]);
   seen.length = 0;
-  const besideOthers = raisingLimits(registers("test"), false, undefined, false, 4);
+  const besideOthers = raisingLimits(registers("test"), false, undefined, false, 360_000);
   besideOthers("a", body, 120_000);
   besideOthers("d", body, noLongerThan(5_000));
   besideOthers.concurrent.each([1])("i", body, 1_000);
   expect(seen).toEqual([
-    ["test", "a", 480_000],
+    ["test", "a", 360_000],
     ["test", "d", { timeout: 5_000 }],
     ["test", "concurrent", "each", [1]],
-    ["test", "concurrent", "each", "()", "i", 4_000],
+    ["test", "concurrent", "each", "()", "i", 360_000],
   ]);
   const untouched = registers("test");
-  expect(raisingLimits(untouched, false, undefined, false, 1)).toBe(untouched);
+  expect(raisingLimits(untouched, false, undefined, false, 0)).toBe(untouched);
 });
 
 // With small numbers, so that it runs on every lane: whose number it is that ends a case.

@@ -60,7 +60,7 @@ const enum ESMProps {
 const starGetters = new WeakSet<() => any>();
 /** The CommonJS modules that did not complete when `link` bound the imports of a module to them. */
 const unboundCommonJS = new Set<HMRModule>();
-/** The records that `link` made for modules that the loader did not reach yet. A hot update does not run them. */
+/** The records that `link` made, until the loader starts the module. A hot update does not run them. */
 const linkOnly = new Set<HMRModule>();
 /** `resolveStarNames` results that do not depend on where the walk started. A hot update clears them. */
 const starNames = new Map<Id, StarNames>();
@@ -360,6 +360,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     if (state === State.Error) throw mod.failure;
     if (state === State.Stale) {
       mod.state = State.Pending;
+      linkOnly.delete(mod);
       isUserDynamic = false;
     } else {
       return reuse(mod, importer);
@@ -421,6 +422,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     if (state === State.Error) throw mod.failure;
     if (state === State.Stale) {
       mod.state = State.Pending;
+      linkOnly.delete(mod);
       isUserDynamic = false as IsUserDynamic;
     } else {
       return reuse(mod, importer);
@@ -593,7 +595,6 @@ function linkedValue(dep: HMRModule) {
 
 /** Binds a CommonJS module that completed to the importers that `link` instantiated before that. */
 function bindLinkedImporters(mod: HMRModule) {
-  linkOnly.delete(mod);
   const exports = getEsmExports(mod);
   for (const importer of mod.importers) {
     const { bound, updateImport } = importer;
@@ -612,7 +613,6 @@ function evaluate(mod: HMRModule, unloaded: UnloadedESM, deps: HMRModule[]): HMR
       instantiate(mod, unloaded, deps, deps.map(getEsmExports));
     } else {
       // `link` called the load function. The loader can have made another record or namespace object for an import since.
-      linkOnly.delete(mod);
       mod.bound = null;
       mod.imports = deps;
       const { updateImport } = mod;
@@ -670,7 +670,6 @@ function failEvaluation(mod: HMRModule, namespace: any, e: unknown): never {
 /** A dependency threw before the body ran, so the next load evaluates the module again. */
 function abandon(mod: HMRModule) {
   mod.state = State.Stale;
-  linkOnly.delete(mod);
   if (mod.execute !== null) unlink(mod);
 }
 

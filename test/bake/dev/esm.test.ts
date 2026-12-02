@@ -1505,6 +1505,50 @@ devTest("import cycle: a save of a module that the failed load did not reach", {
     await dev.fetch("/").equals("fixed b sees a c=8 runs=1");
   },
 });
+// `link` makes the record of `x.ts` for the cycle of `a.ts` and `b.ts`. The
+// loader then starts `x.ts`, which waits for `gate.ts`. A save at that moment
+// must not make the runtime treat `x.ts` as a module that never ran.
+devTest("import cycle: saves of a module that waits for a top-level await", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import '../a';
+      export default function (req, meta) {
+        return new Response('x is version ' + globalThis.xVersion);
+      }
+    `,
+    "routes/gate.ts": `
+      export default function (req, meta) {
+        const state = typeof globalThis.openGate;
+        if (new URL(req.url).searchParams.has('open')) globalThis.openGate();
+        return new Response(state);
+      }
+    `,
+    "a.ts": `
+      import './b';
+      import './x';
+    `,
+    "b.ts": `
+      import './a';
+    `,
+    "x.ts": `
+      import './gate';
+      globalThis.xVersion = 1;
+    `,
+    "gate.ts": `
+      await new Promise(resolve => (globalThis.openGate = resolve));
+    `,
+  },
+  async test(dev) {
+    const first = dev.fetch("/").text();
+    while ((await dev.fetch("/gate").text()) !== "function");
+    await dev.patch("x.ts", { find: "xVersion = 1", replace: "xVersion = 2" });
+    await dev.fetch("/gate?open").equals("function");
+    expect(await first).toStartWith("x is version ");
+    await dev.patch("x.ts", { find: "xVersion = 2", replace: "xVersion = 3" });
+    await dev.fetch("/").equals("x is version 3");
+  },
+});
 // `b.ts` completes with the functions of the first instantiation of `a.ts`.
 // The load of `a.ts` stops at `c.cjs`. The next load instantiates `a.ts` again,
 // and `b.ts` has to call the functions of that one.

@@ -10,10 +10,12 @@ on:
       - "src/**/*.rs"
       - "src/**/Cargo.toml"
       - "src/pod/README.md"
+      - "src/icu/data/package.bin"
       - "src/**/*.bind.ts"
       - "src/codegen/**"
       - "scripts/build/**"
       - "scripts/build.ts"
+      - "scripts/pack-icu-data.ts"
       - "scripts/rust-miri.ts"
       - "scripts/rust-mordant.ts"
       - "package.json"
@@ -125,6 +127,38 @@ jobs:
         # dev-dependencies the Bun workspace does not), so run it in place.
         working-directory: vendor/lolhtml
         run: cargo test
+
+  icu-data:
+    name: ICU data
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The first parent of the merge commit is the base branch.
+          fetch-depth: 2
+
+      - name: Look for changes
+        id: changes
+        run: |
+          git diff --quiet HEAD^ -- src/icu/data/package.bin src/icu/format src/icu/i18n/collunsafe.rs src/icu_pack \
+            scripts/pack-icu-data.ts scripts/build/download.ts Cargo.toml rust-toolchain.toml \
+            .github/workflows/rust-lints.yml .github/actions ||
+            echo found=true >> "$GITHUB_OUTPUT"
+
+      - name: Setup
+        if: steps.changes.outputs.found || github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/rust-lint-setup
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          llvm-version: ${{ env.LLVM_VERSION_MAJOR }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Write package.bin again, and compare
+        if: steps.changes.outputs.found || github.event_name == 'workflow_dispatch'
+        run: bun scripts/pack-icu-data.ts --check
 
   mordant:
     name: mordant

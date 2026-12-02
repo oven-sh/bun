@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use crate::ThreadPool;
+use crate::{Mutex, ThreadPool};
 
 pub use crate::thread_pool::Batch;
 pub use crate::thread_pool::Task;
@@ -168,18 +168,21 @@ fn slow_io_pool() -> &'static ThreadPool {
     // A thread that waits needs no CPU, so small machines get more than one for each.
     const MIN_THREADS: u16 = 16;
     static SLOW_IO_POOL: OnceLock<ThreadPool> = OnceLock::new();
-    static HAS_THREAD: OnceLock<bool> = OnceLock::new();
+    /// `has_workers` counts a thread that another caller is still trying to start.
+    static START_LOCK: Mutex = Mutex::new();
     let pool = SLOW_IO_POOL.get_or_init(|| {
         create(MIN_THREADS)
             .named("Bun Slow IO")
             .without_spare_threads()
     });
     // If the OS cannot start the pool's first thread, what is scheduled on the pool never runs.
-    let has_thread = HAS_THREAD.get_or_init(|| {
-        pool.warm(1);
-        pool.has_workers()
-    });
-    if *has_thread { pool } else { WorkPool::get() }
+    let _guard = START_LOCK.lock_guard();
+    pool.warm(1);
+    if pool.has_workers() {
+        pool
+    } else {
+        WorkPool::get()
+    }
 }
 
 impl WorkPool {

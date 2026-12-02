@@ -1,17 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import {
-  bunEnv,
-  bunExe,
-  compileFixture,
-  Heap,
-  isASAN,
-  isDebug,
-  isMacOS,
-  isWindows,
-  normalizeBunSnapshot,
-  tempDir,
-  tls,
-} from "harness";
+import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
 import { mkfifo } from "mkfifo";
 import fs from "node:fs";
 import net from "node:net";
@@ -852,23 +840,24 @@ describe.concurrent("bun test --isolate", () => {
           #include <fcntl.h>
           #include <netdb.h>
           #include <unistd.h>
-          static void wait_for_writer_to_close(void) {
+          /* The second lookup has to join the first. */
+          static int hold_first_call(void) {
+            static int calls;
             char byte;
             int fd;
+            if (calls++) return EAI_FAIL;
             while ((fd = open("fifo", O_RDONLY)) < 0) {}
             while (read(fd, &byte, 1)) {}
-            close(fd);
+            return close(fd);
           }
           #ifdef __APPLE__
           static int hook(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
-            wait_for_writer_to_close();
-            return getaddrinfo(a, b, c, d);
+            return hold_first_call() ?: getaddrinfo(a, b, c, d);
           }
           __attribute__((used, section("__DATA,__interpose"))) static const void *interpose[] = {hook, getaddrinfo};
           #else
           int getaddrinfo(const char *a, const char *b, const struct addrinfo *c, struct addrinfo **d) {
-            wait_for_writer_to_close();
-            return ((typeof(&getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo"))(a, b, c, d);
+            return hold_first_call() ?: ((typeof(&getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo"))(a, b, c, d);
           }
           #endif
         `,
@@ -909,9 +898,12 @@ describe.concurrent("bun test --isolate", () => {
         `,
       });
       mkfifo(join(String(dir), "fifo"));
+      // compileFixture() blocks this process, whose servers the concurrent tests wait for.
+      await Bun.$`cc -shared -fPIC -o hook.so hook.c`.cwd(String(dir));
+      const preload = isMacOS ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
       const { stdout, stderr, exitCode } = await runTests(String(dir), [isolate], ["./a.test.ts", "./b.test.ts"], {
         ...bunEnv,
-        [isMacOS ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: compileFixture(join(String(dir), "hook.c")),
+        [preload]: [join(String(dir), "hook.so"), bunEnv[preload]].filter(Boolean).join(":"),
       });
       expect({
         stdout: stdout.replace(/^bun test .*\n/, ""),

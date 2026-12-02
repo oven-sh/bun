@@ -1,16 +1,6 @@
 import { SystemError, dns } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import {
-  bunEnv,
-  bunExe,
-  compileFixture,
-  isASAN,
-  isLinux,
-  isMacOS,
-  isWindows,
-  tempDir,
-  withoutAggressiveGC,
-} from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC } from "harness";
 import { isIP, isIPv4, isIPv6 } from "node:net";
 import { join } from "node:path";
 import type { Answer, Answers } from "./mdnsresponder-fixture";
@@ -388,7 +378,8 @@ describe("dns", () => {
           (async () => { ${script} })().then(result => console.log(JSON.stringify(result))).finally(() => server.stop(true));
         `,
       });
-      const hook = compileFixture(join(String(dir), "hook.c"));
+      const hook = join(String(dir), "hook.so");
+      await Bun.$`${cc} -shared -fPIC -o ${hook} hook.c`.cwd(String(dir));
       await using proc = Bun.spawn({
         cmd: [bunExe(), "main.js", hook],
         env: { ...bunEnv, LD_PRELOAD: [hook, bunEnv.LD_PRELOAD].filter(Boolean).join(":"), UV_THREADPOOL_SIZE: "2" },
@@ -408,14 +399,21 @@ describe("dns", () => {
       expect(await run(duringSlowLookups(way, otherName(way)))).toEqual({ result: [result, result], exitCode: 0 });
     });
 
-    test("lookup() uses the work pool if no thread can be started", async () => {
+    test("lookup() uses the work pool only while no thread can be started", async () => {
       const script = `
         await ${readFile};
         hook.refuse_threads(1);
         const lookup = ways.lookup("name.invalid");
-        return [hook.refuse_threads(0), await lookup];
+        const refused = [hook.refuse_threads(0), await lookup];
+        return [refused, await (async () => { ${duringSlowLookups("lookup", readFile)} })()];
       `;
-      expect(await run(script)).toEqual({ result: [1, "127.0.0.1"], exitCode: 0 });
+      expect(await run(script)).toEqual({
+        result: [
+          [1, "127.0.0.1"],
+          ["127.0.0.1", "127.0.0.1"],
+        ],
+        exitCode: 0,
+      });
     });
   });
 

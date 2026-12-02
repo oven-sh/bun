@@ -110,6 +110,20 @@ if (!isMainThread) {
       value("HypervisorServiceNumber"),
     );
   }
+  // Nearly all machines are normal (14 to 20 ms): leave those at once.
+  {
+    const bun = spawnSync("where", ["bun.exe"], { encoding: "utf8" }).stdout?.split(/\r?\n/)[0];
+    const seconds = [];
+    for (let i = 0; i < 75; i++) {
+      let count = 0;
+      const start = now();
+      for (; now() < start + 1000; count++) spawnSync(bun, ["-e", "0"], { stdio: "ignore" });
+      seconds.push(Math.round((now() - start) / count));
+    }
+    const median = seconds.toSorted((a, b) => a - b)[seconds.length >> 1];
+    console.log("SCREEN", median, seconds.join(" "));
+    if (median < 23) process.exit(0);
+  }
   const work = fs.mkdtempSync(join(os.tmpdir(), "diagnose-"));
   const counters = [
     "\\Processor(_Total)\\% User Time",
@@ -311,6 +325,7 @@ if (!isMainThread) {
   } catch (error) {
     console.log("symbols none", String(error));
   }
+  let rounds = 0;
   profile("first");
 
   for (const end = now() + minutes * 60_000; now() < end;) {
@@ -404,36 +419,10 @@ if (!isMainThread) {
     console.log("ROUND", JSON.stringify(r));
     kernel.stdin.write("1\n");
     console.log("KERNEL", (await kernelLines.next()).value);
+    if (++rounds % 8 === 0) profile("round " + rounds);
   }
   profile("last");
 
-  // Does a machine slow down while another one on the same host starts processes, as tests do? In every second
-  // window of 15 s of the clock, the odd jobs start 4 at a time. The even jobs measure in all windows.
-  {
-    const odd = Number(process.env.BUILDKITE_PARALLEL_JOB ?? 0) % 2 === 1;
-    const window = () => Math.floor(Date.now() / 15_000);
-    for (let at = window() + 1, end = at + 10; at < end; at++) {
-      while (window() < at) await new Promise(resolve => setTimeout(resolve, 50));
-      const busy = at % 2 === 1;
-      let count = 0;
-      const start = now();
-      if (odd) {
-        if (busy)
-          await Promise.all(
-            [0, 1, 2, 3].map(async () => {
-              for (; window() === at; count++)
-                await new Promise(resolve => spawn(bun, ["-e", "0"], { stdio: "ignore" }).on("exit", resolve));
-            }),
-          );
-        console.log("WINDOW", JSON.stringify({ at, odd, busy, ms: count ? +((now() - start) / count).toFixed(2) : 0 }));
-      } else {
-        for (const stop = now() + 6000; now() < stop; count++) spawnSync(bun, ["-e", "0"], { stdio: "ignore" });
-        const ms = +((now() - start) / count).toFixed(2);
-        kernel.stdin.write("1\n");
-        console.log("WINDOW", JSON.stringify({ at, odd, busy, ms, ...JSON.parse((await kernelLines.next()).value) }));
-      }
-    }
-  }
   kernel.kill();
 
   typeperf.kill();

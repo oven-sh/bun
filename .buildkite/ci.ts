@@ -1646,17 +1646,17 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   if (measured) {
     return {
       priority,
-      steps: [
-        {
-          key: "diagnose-machine",
-          label: `${getPlatformLabel(measured)} - diagnose`,
-          agents: getTestAgent(measured),
-          retry: getRetry(),
-          parallelism: 40,
-          timeout_in_minutes: 25,
-          command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 2.5",
-        },
-      ],
+      steps: Array.from({ length: 16 }, (_, wave) => ({
+        key: `diagnose-machine-${wave}`,
+        label: `${getPlatformLabel(measured)} - diagnose ${wave}`,
+        agents: getTestAgent(measured),
+        retry: getRetry(),
+        depends_on: wave < 2 ? [] : [`diagnose-machine-${wave - 2}`],
+        allow_dependency_failure: true,
+        parallelism: 10,
+        timeout_in_minutes: 30,
+        command: "node --expose-gc .\\scripts\\tmp-diagnose-machine.mjs 7",
+      })),
     };
   }
 

@@ -165,6 +165,36 @@ fn pipe_reads_and_writes_complete() {
 }
 
 #[test]
+fn pipe_flush_completes_once_peer_has_read() {
+    let port = Port::new().unwrap();
+    for new_file in FILE_CONSTRUCTORS {
+        let (file, peer) = create_pipe(&port, new_file);
+        let result = Rc::default();
+        let write_and_flush = |bytes: &[u8]| {
+            assert!(file.try_write(bytes.to_vec(), |_| unreachable!()).is_err());
+            file.flush_pipe(store_completion(&result))
+                .unwrap_or_else(|_| panic!("failed to start"))
+        };
+
+        let flush = write_and_flush(b"abc");
+        assert!(flush.is_pending_io());
+        assert_eq!(peer.read(&mut [0; 2]).unwrap(), 2);
+        run_iteration(&port, Duration::ZERO);
+        assert!(result.borrow().is_none());
+        assert_eq!(peer.read(&mut [0; 8]).unwrap(), 1);
+        run_until(&port, || result.borrow().is_some());
+        assert_eq!(result.take().unwrap().status, NTSTATUS::SUCCESS);
+
+        drop(write_and_flush(b"def"));
+        drop(file);
+        assert_eq!(peer.read(&mut [0; 8]).unwrap(), 3);
+        assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0);
+        run_until(&port, || !port.has_abandoned_requests());
+        assert!(result.borrow().is_none());
+    }
+}
+
+#[test]
 fn sync_write_completes_in_port_order() {
     let port = Port::new().unwrap();
     let mode = PipeMode::Overlapped;

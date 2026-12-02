@@ -1233,6 +1233,11 @@ fn is_js_like(path: &[u8]) -> bool {
     ) || path.ends_with(b".jsonc")
 }
 
+fn is_only_read(path: &[u8], text: &[u8]) -> bool {
+    const ENDINGS: [&[u8]; 5] = [b".d.ts", b".d.mts", b".d.cts", b".md", b".txt"];
+    ENDINGS.iter().any(|it| path.ends_with(it)) && !text.starts_with(b"#!")
+}
+
 fn has_terminal_escapes(bytes: &[u8]) -> bool {
     strings::contains_char(bytes, 0x1b) || strings::contains(bytes, b"\xc2\x9b")
 }
@@ -1572,13 +1577,13 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
     }
     // Like `formatting only`, a terminal-view summary; piped output stays a complete patch.
-    if flags.ignore_space && style.pretty {
-        if let (Some(o), Some(n)) = (old, new) {
-            if collapse_whitespace(o) == collapse_whitespace(n) {
-                change.semantic = Semantic::WhitespaceOnly;
-                return;
-            }
-        }
+    let only_spacing = flags.ignore_space
+        && style.pretty
+        && (old.zip(new)).is_some_and(|(o, n)| collapse_whitespace(o) == collapse_whitespace(n));
+    // To Python, YAML, make, a shell's here-document or a string, spacing is not layout.
+    if only_spacing && (flags.raw || new.is_some_and(|n| is_only_read(path, n))) {
+        change.semantic = Semantic::WhitespaceOnly;
+        return;
     }
     // Readable JS is compared on the aggressive key and shown as written; minified JS is shown re-printed,
     // so it gets the gentler display print.
@@ -1662,6 +1667,10 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     // Equal re-prints prove the code is the same; comments and TypeScript types are not in the re-print, so
     // those are checked separately before anything is called "formatting only".
     let reprint_equal = matches!((&norm_old, &norm_new), (Some(a), Some(b)) if a.text == b.text);
+    if only_spacing && reprint_equal {
+        change.semantic = Semantic::WhitespaceOnly;
+        return;
+    }
     change.formatting_only = reprint_equal && !js_family;
     match (old, new, &norm_old, &norm_new) {
         // Patch output must apply to the real files, so only the terminal view uses the re-print.

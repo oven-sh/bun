@@ -3,9 +3,9 @@
 
 mod calls;
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, c_char};
 use std::fmt::Debug;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use bun_icu as _;
 #[cfg(not(miri))]
@@ -36,6 +36,8 @@ declare! {
     unumf_openForSkeletonAndLocale(*const u16, i32, *const c_char, *mut Status) -> Handle;
     unumf_openResult(*mut Status) -> Handle;
     unumf_resultToString(Handle, *mut u16, i32, *mut Status) -> i32;
+    ures_close(Handle);
+    ures_open(*const c_char, *const c_char, *mut Status) -> Handle;
 }
 
 #[repr(C, align(16))]
@@ -171,6 +173,36 @@ fn names() {
         let locale = c"sr_Latn_ME".as_ptr();
         text(|to, room, status| uldn_localeDisplayName(names.0, locale, to, room, status))
     });
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "takes minutes to interpret")]
+#[expect(clippy::disallowed_methods)]
+fn missing_bundles_are_remembered_up_to_a_limit() {
+    // To look for files allocates.
+    if std::env::var_os("ICU_DATA").is_some() {
+        return;
+    }
+    set_up();
+    let allocates_more_than = |grants, locale: &str| {
+        let locale = CString::new(locale).unwrap();
+        // SAFETY: as above.
+        refuses(grants, 1, &(), &|| unsafe {
+            open(ures_close, |status| {
+                ures_open(null(), locale.as_ptr(), status)
+            })
+            .map(drop)
+        })
+    };
+    allocates_more_than(usize::MAX, "de");
+    let usual = (0..).find(|&it| !allocates_more_than(it, "de")).unwrap();
+    assert!(allocates_more_than(usual, "de_QO"));
+    allocates_more_than(usize::MAX, "de_QO");
+    assert!(!allocates_more_than(usual, "de_QO"));
+    for i in 0..1024 {
+        allocates_more_than(usize::MAX, &format!("de__V{i:04}"));
+    }
+    assert!(!allocates_more_than(usual, "de_QP"));
 }
 
 const PAIRS: [(&str, &str); 5] = [

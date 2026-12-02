@@ -12,7 +12,7 @@ use crate::common::memory::{
 };
 use crate::common::resource::{ResourceSink, ResourceValue};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
-use crate::common::udata::{Places, bundle_may_be_replaced, searches_files};
+use crate::common::udata::{Places, bundle_may_be_replaced};
 use crate::common::uinvchar::{append_invariant_chars, invariant_chars, invariant_prefix};
 use crate::common::uloc::{
     Language, Script, Subtag, Subtags, UKeywordsContext, find_row, uloc_get_default,
@@ -220,19 +220,16 @@ fn find_entry(name: &[u8], tree: Tree) -> Result<Option<Entry>, UErrorCode> {
     match look_up(name, tree)? {
         Found::Cached(entry) => Ok(Some(entry)),
         Found::New(entry) => finish_entry(entry, false).map(Some),
-        Found::Missing if searches_files()? => remember_missing(name, tree),
-        Found::Missing => Ok(None),
+        Found::Missing => Ok(remember_missing(name, tree)),
     }
 }
 
-/// Saves later searches of the file system. JavaScript chooses the names, so their number is limited.
+/// Saves later searches. JavaScript chooses the names, so their number is limited.
 #[cold]
-fn remember_missing(name: &[u8], tree: Tree) -> Result<Option<Entry>, UErrorCode> {
+fn remember_missing(name: &[u8], tree: Tree) -> Option<Entry> {
     static ROOM: AtomicU32 = AtomicU32::new(1024);
-    match ROOM.try_update(Relaxed, Relaxed, |room| room.checked_sub(1)) {
-        Ok(_) => missing_entry(name, tree).map(Some),
-        Err(_) => Ok(None),
-    }
+    (ROOM.try_update(Relaxed, Relaxed, |room| room.checked_sub(1))).ok()?;
+    best_effort(|| missing_entry(name, tree))
 }
 
 /// Caches `entry` and returns it, resolved. ICU4C: uresbund.cpp, init_entry

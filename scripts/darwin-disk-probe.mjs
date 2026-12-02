@@ -212,6 +212,28 @@ sh(
   { timeout: 180_000, most: 400 },
 );
 sh(
+  "What test/internal/runner-environment.test.ts of #49831 asks, on this machine's python3, three ways",
+  `folder=$(mktemp -d /tmp/disk-probe-python-XXXXXX)
+   printf 'value = 1\\n' > "$folder/imported_by_the_test.py"
+   script='import importlib.util, json, os, sys
+sys.path.insert(0, sys.argv[1])
+import imported_by_the_test
+bytecode = importlib.util.cache_from_source(imported_by_the_test.__file__)
+print(json.dumps({"python": sys.executable, "version": sys.version.split()[0], "prefix": sys.pycache_prefix, "dontWriteBytecode": sys.dont_write_bytecode, "bytecode": bytecode, "written": os.path.exists(bytecode)}))'
+   which -a python3
+   echo "== told nothing, with a cache folder of its own (the test expects: written true)"
+   env -u PYTHONDONTWRITEBYTECODE PYTHONPYCACHEPREFIX="$folder/kept" python3 -c "$script" "$folder"
+   echo "== told nothing, as a test runs on main (the test expects the opposite of this: written false)"
+   env -u PYTHONDONTWRITEBYTECODE -u PYTHONPYCACHEPREFIX python3 -c "$script" "$folder"
+   echo "== with PYTHONDONTWRITEBYTECODE=1, as the runner of #49831 starts a test (the test expects: written false)"
+   rm -rf "$HOME/Library/Caches/com.apple.python$folder" "$HOME/Library/Caches/com.apple.python/private$folder" "$folder/__pycache__"
+   env -u PYTHONPYCACHEPREFIX PYTHONDONTWRITEBYTECODE=1 python3 -c "$script" "$folder"
+   echo "== what is left of it in Apple's folder (nothing is expected)"
+   rm -rf "$folder"
+   ls -d "$HOME/Library/Caches/com.apple.python$folder" "$HOME/Library/Caches/com.apple.python/private$folder" 2>&1
+   rmdir "$HOME/Library/Caches/com.apple.python/tmp" 2>/dev/null; true`,
+);
+sh(
   "What an earlier run of this probe left in the bytecode cache",
   `left="$HOME/Library/Caches/com.apple.python/tmp"
    ls -ld "$left" "$left"/disk-probe-gyp-* 2>&1 | head -30

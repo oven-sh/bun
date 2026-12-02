@@ -1,5 +1,5 @@
-import { expect, it } from "bun:test";
-import { bunRun, isASAN, isWindows } from "harness";
+import { describe, expect, it } from "bun:test";
+import { bunEnv, bunExe, bunRun, isASAN, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 it("setInterval", async () => {
@@ -134,3 +134,99 @@ it.concurrent(
   },
   30_000,
 );
+
+it.skipIf(!isWindows)("an overrunning interval yields the CPU to other threads between iterations", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { dlopen } = require("bun:ffi");
+       const { Worker } = require("worker_threads");
+       const workerCounter = new Int32Array(new SharedArrayBuffer(4));
+       const worker = new Worker(
+         \`const { SwitchToThread } = require("bun:ffi").dlopen("kernel32.dll", { SwitchToThread: { returns: "i32" } }).symbols;
+          const { parentPort, workerData } = require("worker_threads");
+          parentPort.postMessage("running");
+          for (;;) { Atomics.add(workerData, 0, 1); SwitchToThread(); }\`,
+         { eval: true, workerData: workerCounter },
+       );
+       await require("events").once(worker, "message");
+       const { GetProcessAffinityMask, SetProcessAffinityMask } = dlopen("kernel32.dll", {
+         GetProcessAffinityMask: { args: ["i64", "ptr", "ptr"], returns: "i32" },
+         SetProcessAffinityMask: { args: ["i64", "u64"], returns: "i32" },
+       }).symbols;
+       const os = require("os");
+       os.setPriority(os.constants.priority.PRIORITY_ABOVE_NORMAL);
+       const affinityMask = new BigUint64Array(1);
+       GetProcessAffinityMask(-1n, affinityMask, new BigUint64Array(1));
+       console.log("pinned:", SetProcessAffinityMask(-1n, affinityMask[0] & -affinityMask[0]));
+       let iterationCount = 0, yieldCount = 0, lastCounter;
+       setInterval(() => {
+         yieldCount += iterationCount > 1 && Atomics.load(workerCounter, 0) !== lastCounter;
+         for (const deadline = performance.now() + 17; performance.now() < deadline; );
+         lastCounter = Atomics.load(workerCounter, 0);
+         if (++iterationCount < 8) return;
+         console.log(yieldCount > 3 ? "yielded" : yieldCount);
+         process.reallyExit(0);
+       }, 1);`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "pinned: 1\nyielded\n", stderr: "", exitCode: 0 });
+});
+
+describe.concurrent.skipIf(!isWindows)("I/O while an interval overruns", () => {
+  async function run(script) {
+    using dir = tempDir("interval-overrun-io", {
+      "in": Buffer.alloc(4 << 20),
+      "main.mjs": `
+        import fs from "fs";
+        const ready = Promise.withResolvers();
+        let iterationCount = 0, stepCount = 0, maxStepCount = 0;
+        setInterval(() => {
+          maxStepCount = Math.max(maxStepCount, stepCount);
+          stepCount = 0;
+          Bun.sleepSync(4);
+          if (++iterationCount === 3) ready.resolve();
+        }, 1);
+        await ready.promise;
+        ${script}
+        process.exit();`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it.each([
+    ["awaited calls", `await fs.promises.stat("in")`],
+    [
+      "chunks of a file stream",
+      `if ((await (reader ??= fs.createReadStream("in").iterator()).next()).done) reader = undefined`,
+    ],
+  ])("several %s fit between two callbacks", async (_, step) => {
+    const script = `
+      for (let reader; maxStepCount < 3 && iterationCount < 200; stepCount++) ${step};
+      console.log(maxStepCount >= 3 || maxStepCount);`;
+    expect(await run(script)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  it("writes to a pipe with free space do not take an iteration each", async () => {
+    const script = `
+      const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 30_000)"], { stdin: "pipe" });
+      const startIteration = iterationCount;
+      for (let i = 0; i < 5; i++) { child.stdin.write("x"); await child.stdin.write("y"); }
+      console.log(iterationCount - startIteration < 5 || iterationCount - startIteration);
+      child.kill();`;
+    expect(await run(script)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+});

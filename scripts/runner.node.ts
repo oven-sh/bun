@@ -1481,7 +1481,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           env.BUN_FEATURE_FLAG_NO_ORPHANS = "1";
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(testPath)) {
-          Object.assign(env, validatesExceptionChecks);
+          env.BUN_JSC_validateExceptionChecks = "1";
+          // On Linux too: without it the first stream of test-fs-read-stream-pos.js ends just ahead of the timer of the second, which finds nothing to read.
+          env.BUN_JSC_dumpSimulatedThrows = "1";
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateLeakSan(testPath)) {
           env.BUN_DESTRUCT_VM_ON_EXIT = "1";

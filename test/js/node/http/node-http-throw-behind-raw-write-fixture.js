@@ -129,6 +129,8 @@ async function scenario(mode) {
     if (until !== "close" && response.endsWith(until)) finished.resolve();
   });
   await once(client, isTLS ? "secureConnect" : "connect");
+  // macOS can drop a reset that arrives behind data. The probe of an idle connection brings another one.
+  if (resets) client.setKeepAlive(true, 1000);
   client.write(written);
   await thrown.promise;
   await turn();

@@ -1,11 +1,15 @@
-import { afterAll, describe, test } from "bun:test";
+import { afterEach, beforeEach, describe, test } from "bun:test";
 import { createAbortSignalLeakSuite } from "./abortsignal-leak-fixture";
 
 for (const http2 of [false, true]) {
   describe(http2 ? "http2" : "http/1.1", () => {
-    const suite = createAbortSignalLeakSuite({ http2 });
+    let suite: ReturnType<typeof createAbortSignalLeakSuite>;
 
-    afterAll(() => {
+    beforeEach(() => {
+      suite = createAbortSignalLeakSuite({ http2 });
+    });
+
+    afterEach(() => {
       suite.server.stop(true);
     });
 

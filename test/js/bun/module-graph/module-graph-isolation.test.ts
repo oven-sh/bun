@@ -1268,10 +1268,9 @@ const dir = String(
       graph.run(() => app.digests(20));
       const started = count() - baseline;
       graph.dispose();
-      // The same work asked for afterwards has finished: the graph's had too.
-      await crypto.subtle.digest("SHA-256", new Uint8Array(8 << 20));
+      // Each is released when the thread that works on it is done: no number of this thread's turns bounds that.
       let kept = started;
-      for (let turn = 0; turn < 200 && kept !== 0; turn++) {
+      for (const end = Date.now() + 20_000; kept !== 0 && Date.now() < end; ) {
         await new Promise(resolve => setImmediate(resolve));
         Bun.gc(true);
         kept = count() - baseline;

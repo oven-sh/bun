@@ -1,6 +1,5 @@
 import { ArrayBufferSink, readableStreamToText, spawn, spawnSync } from "bun";
 import { dlopen } from "bun:ffi";
-import { runEventLoopUntil } from "bun:internal-for-testing";
 import { beforeAll, describe, expect, it } from "bun:test";
 import {
   gcTick as _gcTick,
@@ -2451,39 +2450,6 @@ describe.skipIf(!isPosix)("startup with a closed or an O_PATH stdio fd", () => {
       if (reportFd !== undefined) closeSync(reportFd);
     }
   });
-});
-
-it("doesn't crash when a subprocess pipe is canceled and the event loop runs inside its read callback", async () => {
-  await using server = Bun.serve({
-    port: 0,
-    fetch: () => new Response("ok"),
-  });
-  // The second chunk arrives while the stream's read is pending.
-  await using proc = spawn({
-    cmd: [bunExe(), "-e", `process.stderr.write("ready\\n"); setInterval(() => process.stderr.write("tick\\n"), 1);`],
-    env: bunEnv,
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-
-  const decoder = new TextDecoder();
-  let stderr = "";
-  let chunks = 0;
-  for await (const chunk of proc.stderr) {
-    stderr += decoder.decode(chunk, { stream: true });
-    if (++chunks >= 2 && stderr.includes("tick")) break;
-  }
-  expect(stderr).toStartWith("ready\n");
-
-  let body: string | undefined;
-  runEventLoopUntil(
-    (async () => {
-      await Bun.sleep(1);
-      body = await (await fetch(server.url)).text();
-    })(),
-  );
-  expect(body).toBe("ok");
 });
 
 async function collectOutput(proc: Bun.Subprocess<any, "pipe", "pipe">) {

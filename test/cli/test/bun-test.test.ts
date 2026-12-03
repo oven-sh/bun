@@ -3369,23 +3369,6 @@ describe.concurrent("the next test doesn't start inside the call that ended the 
     expect({ results: results(stderr), exitCode }).toEqual({ results: ["(fail) ends", "(pass) next"], exitCode: 1 });
   });
 
-  test("a call that runs the event loop past the timeout of the test", async () => {
-    const { stderr, exitCode } = await runFiles({
-      "a.test.ts": `
-        import { expect, test } from "bun:test";
-        let isCalling = false;
-        test("ends", async () => {
-          await new Promise(resolve => setTimeout(resolve));
-          isCalling = true;
-          require("bun:internal-for-testing").runEventLoopUntil(new Promise(resolve => setTimeout(resolve, 300)));
-          isCalling = false;
-        }, 100);
-        test("next", () => expect(isCalling).toBe(false));
-      `,
-    });
-    expect({ results: results(stderr), exitCode }).toEqual({ results: ["(fail) ends", "(pass) next"], exitCode: 1 });
-  });
-
   test("two rejections in one tick are both attributed to the running test", async () => {
     const { stderr, errors, exitCode } = await runFiles({
       "a.test.ts": `

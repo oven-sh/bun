@@ -15,7 +15,6 @@ import {
   mysqlRawPacket,
   mysqlReadPackets,
   mysqlTextResultSet,
-  runEventLoopUntil,
 } from "./wire-frames";
 
 const COM_QUIT = 0x01;
@@ -1065,35 +1064,6 @@ describe("scripted server", () => {
     }
   });
 
-  test.each([0, 3])("the column transform runs the event loop with %p bytes left of its read", async behind => {
-    const reply = mysqlTextResultSet(1, [{ name: "owner", type: 0xfd }], [["A"], ["B"]]);
-    const firstRow = 5 + 4 + reply.readUIntLE(5, 3);
-    const asked = Promise.withResolvers<net.Socket>();
-    const { port, server } = await mysqlServer({ onCommand: socket => asked.resolve(socket) });
-    const write = (socket: net.Socket, bytes: Buffer) => (socket.write(bytes), loopbackFence());
-    try {
-      let socket: net.Socket;
-      await using sql = new SQL({
-        url: `mysql://root@127.0.0.1:${port}/db`,
-        max: 1,
-        transform: {
-          column: name => {
-            runEventLoopUntil(() => write(socket, reply.subarray(firstRow + behind)));
-            return name.toUpperCase();
-          },
-        },
-      });
-      const rows = outcome(sql.unsafe("A").simple());
-      socket = await asked.promise;
-      await write(socket, reply.subarray(0, 7));
-      // No fence: with kqueue, its connect event is lost if it comes in the batch that reaches the transform.
-      socket.write(reply.subarray(7, firstRow + behind));
-      expect(await rows).toEqual([{ OWNER: "A" }, { OWNER: "B" }]);
-    } finally {
-      server.close();
-    }
-  });
-
   test("a packet that is not the next one of the reply fails the connection, and nobody gets its rows", async () => {
     const { port, server } = await mysqlServer({
       onCommand(socket, payload) {
@@ -1140,26 +1110,6 @@ describe("scripted server", () => {
     }
   });
 
-  test("an ERR packet that comes while the parameters of a query are read is why the connection ends", async () => {
-    let socket!: net.Socket;
-    const { port, server } = await mysqlServer({ onSocket: accepted => void (socket = accepted) });
-    try {
-      await using sql = new SQL({ url: `mysql://root@127.0.0.1:${port}/db`, max: 1 });
-      await sql.connect();
-      const parameter = {
-        toJSON() {
-          socket.write(mysqlErrPacket(0, 1927, "70100", "Connection was killed"));
-          runEventLoopUntil(loopbackFence);
-          return 1;
-        },
-      };
-      const err: any = await sql`SELECT ${parameter}`.catch(err => err);
-      expect([err.code, err.errno]).toEqual(["ERR_MYSQL_SERVER_ERROR", 1927]);
-    } finally {
-      server.close();
-    }
-  });
-
   /** For what ends the process or patches a built-in. `serve(onCommand)` gives the URL of a server. */
   async function runWithServer(script: string) {
     const prelude = /* js */ `
@@ -1194,44 +1144,6 @@ describe("scripted server", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout, stderr, exitCode };
   }
-
-  test.concurrent("a reply that ends while its row is pushed leaves no count to the next execution", async () => {
-    const result = await runWithServer(/* js */ `
-      const columns = [{ name: "v", type: 3 }];
-      const reply = wire.mysqlBinaryResultSet(1, columns, [[wire.mysqlBinaryLong(7)]]);
-      const terminator = reply.length - wire.mysqlOkPacket(0).length;
-      let socket, executions = 0;
-      const url = await serve((accepted, payload) => {
-        socket = accepted;
-        if (payload[0] === ${COM_STMT_PREPARE}) {
-          socket.write(Buffer.concat([wire.mysqlStmtPrepareOk(1, 1, 1, 0), wire.mysqlColumnDefinition(2, columns[0])]));
-        } else {
-          socket.write(++executions === 1 ? reply.subarray(0, terminator) : reply);
-        }
-      });
-      const sql = new SQL({ url, max: 1 });
-      await sql.connect();
-      const pushed = Promise.withResolvers();
-      let armed = true;
-      Object.defineProperty(Array.prototype, "0", {
-        configurable: true,
-        set(value) {
-          Object.defineProperty(this, "0", { value, writable: true, enumerable: true, configurable: true });
-          if (!armed || value?.v !== 7) return;
-          armed = false;
-          socket.write(reply.subarray(terminator));
-          pushed.resolve(wire.runEventLoopUntil(wire.loopbackFence));
-        },
-      });
-      const first = await sql\`SELECT 7 AS v\`;
-      await pushed.promise;
-      delete Array.prototype[0];
-      const second = await sql\`SELECT 7 AS v\`;
-      console.log(first.count, second.count);
-      process.exit(0);
-    `);
-    expect(result).toEqual({ stdout: "1 1\n", stderr: "", exitCode: 0 });
-  });
 
   // Built-in JS runs a handle one time only.
   test.concurrent("a handle that is under way ignores a further run()", async () => {

@@ -303,8 +303,7 @@ plugin({
       expect(await stdout("main ran\n")).toContain("first ran\nsecond ran\nmain ran\n");
     });
 
-    // A nested turn of the event loop skips the microtask checkpoint after each immediate.
-    test("does not wait for the preloads of a reload inside a turn of the event loop", async () => {
+    test("runs microtasks after each immediate while a reload loads the preloads again", async () => {
       using dir = tempDir("preload-hot", {
         "first.js": `throw new Error("from first.js");`,
         "second.js": `

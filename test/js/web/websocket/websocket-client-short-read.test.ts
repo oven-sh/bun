@@ -1,5 +1,4 @@
 import { TCPSocketListener } from "bun";
-import { runEventLoopUntil } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, normalizeBunSnapshot } from "harness";
 import { once } from "node:events";
@@ -452,94 +451,6 @@ describe("aborting while CONNECTING", () => {
     ws[method]();
     await connection.closed;
     expect(connection.socketEvents).toEqual(["end", "close"]);
-  });
-});
-
-describe("data received while a handshake listener spins the event loop", () => {
-  // Call from a listener. Sends `bytes` from the peer, then blocks until `until` settles.
-  function sendAndWaitSynchronously(peer: RawSocket, bytes: string, until: Promise<void>) {
-    write(peer, bytes);
-    runEventLoopUntil(until);
-  }
-
-  test("a frame received during a 101's handshake listener is delivered after 'open'", async () => {
-    let peer!: RawSocket;
-    await using server = await listen(connection => {
-      peer = connection;
-      write(connection, response101(connection));
-    });
-    const order: string[] = [];
-    const frameDelivered = Promise.withResolvers<void>();
-    const done = Promise.withResolvers<void>();
-    const ws = new NativeWebSocket(server.url);
-    const fail = (why: string) => {
-      frameDelivered.reject(new Error(why));
-      done.reject(new Error(why));
-    };
-    ws.addEventListener("error", event => fail((event as ErrorEvent).message));
-    ws.addEventListener("close", event => fail(`closed: ${event.code} ${event.reason}`));
-    ws.addEventListener(
-      "handshake" as any,
-      () => {
-        order.push("handshake");
-        try {
-          sendAndWaitSynchronously(peer, textFrame("after the 101"), frameDelivered.promise);
-          order.push("handshake returns");
-          write(peer, textFrame("last"));
-        } catch (error) {
-          done.reject(error);
-        }
-      },
-      { once: true },
-    );
-    ws.addEventListener("open", () => order.push("open"));
-    ws.addEventListener("message", event => {
-      order.push(`message ${event.data}`);
-      if (event.data === "after the 101") frameDelivered.resolve();
-      if (event.data === "last") done.resolve();
-    });
-    try {
-      await done.promise;
-      expect(order).toEqual(["handshake", "open", "message after the 101", "handshake returns", "message last"]);
-    } finally {
-      ws.terminate();
-    }
-  });
-
-  test("a non-101 response still fails with its status code when more body arrives during the listener", async () => {
-    let peer!: RawSocket;
-    await using server = await listen(connection => {
-      peer = connection;
-      write(connection, "HTTP/1.1 503 Service Unavailable\r\n\r\n");
-    });
-    const order: string[] = [];
-    const failed = Promise.withResolvers<void>();
-    const done = Promise.withResolvers<void>();
-    const ws = new NativeWebSocket(server.url);
-    ws.addEventListener(
-      "handshake" as any,
-      () => {
-        order.push("handshake");
-        try {
-          sendAndWaitSynchronously(peer, "more of the body", failed.promise);
-          order.push("handshake returns");
-          done.resolve();
-        } catch (error) {
-          done.reject(error);
-        }
-      },
-      { once: true },
-    );
-    ws.addEventListener("error", event => {
-      order.push((event as ErrorEvent).message.replace(/^.* failed: /, ""));
-      failed.resolve();
-    });
-    try {
-      await done.promise;
-      expect(order).toEqual(["handshake", "Expected 101 status code: 503", "handshake returns"]);
-    } finally {
-      ws.terminate();
-    }
   });
 });
 

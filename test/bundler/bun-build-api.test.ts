@@ -1402,7 +1402,7 @@ describe("Bun.build", () => {
   describe("a plugin setup() that is still pending", () => {
     const input = { entrypoints: ["/a.js"], files: { "/a.js": "console.log(VALUE);" } };
 
-    test("does not run the event loop inside Bun.build()", async () => {
+    test("returns at once and runs the remaining setups in order", async () => {
       const events: string[] = [];
       const step = async (name: string) => {
         events.push(name);

@@ -517,68 +517,6 @@ test.skipIf(!isLinux)("dns.lookup uses getaddrinfo, not the c-ares resolver", as
   expect(exitCode).toBe(0);
 });
 
-// The resolver closes the UDP socket from inside the callback that reports it readable.
-test("dns.Resolver: a query's promise reaction can re-enter the event loop", async () => {
-  const rounds = 20;
-  const fixture = `
-    const dns = require("node:dns");
-    // Echoes the question back with one A record.
-    function answer(query) {
-      let off = 12;
-      while (off < query.length && query[off] !== 0) off += query[off] + 1;
-      off += 1 + 2 + 2;
-      const header = Buffer.alloc(12);
-      header[0] = query[0];
-      header[1] = query[1];
-      header[2] = 0x81; // QR=1, RD=1
-      header[3] = 0x80; // RA=1
-      header[5] = 1; // QDCOUNT
-      header[7] = 1; // ANCOUNT
-      const record = Buffer.from([
-        0xc0, 0x0c, // NAME: pointer to the question name
-        0x00, 0x01, // TYPE A
-        0x00, 0x01, // CLASS IN
-        0x00, 0x00, 0x00, 0x3c, // TTL 60
-        0x00, 0x04, // RDLENGTH
-        127, 0, 0, 1,
-      ]);
-      return Buffer.concat([header, query.subarray(12, off), record]);
-    }
-    const server = await Bun.udpSocket({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: { data(sock, buf, port, addr) { sock.send(answer(Buffer.from(buf)), port, addr); } },
-    });
-    const resolver = new dns.promises.Resolver({ timeout: 5000, tries: 1 });
-    resolver.setServers(["127.0.0.1:" + server.port]);
-
-    let reentries = 0;
-    function reenterEventLoop() {
-      const before = reentries;
-      require("bun:internal-for-testing").runEventLoopUntil(new Promise(resolve => setImmediate(() => { reentries++; resolve(); })));
-      if (reentries !== before + 1) throw new Error("returned without spinning the event loop");
-    }
-
-    // Each round uses a new name, because the resolver answers a repeated name from its cache without opening a socket.
-    for (let i = 0; i < ${rounds}; i++) {
-      const addresses = await resolver.resolve4("round" + i + ".example.test").then(addresses => {
-        reenterEventLoop();
-        return addresses;
-      });
-      if (addresses[0] !== "127.0.0.1") throw new Error("unexpected answer: " + addresses);
-    }
-    server.close();
-    console.log("reentries=" + reentries);
-  `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", fixture],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: `reentries=${rounds}\n`, stderr: "", exitCode: 0 });
-});
-
 test("dns.getServers", () => {
   function parseResolvConf() {
     const servers = [];
@@ -1757,8 +1695,6 @@ describe("resolve record types", () => {
     );
   });
 
-  const turnEventLoopUntil = `require("bun:internal-for-testing").runEventLoopUntil`;
-
   describe.concurrent.each([
     `dns.lookup("localhost", first), dns.lookup("localhost", second)`,
     `resolver.resolve4("${NAME}", first), resolver.resolve4("${NAME}", second)`,
@@ -1793,89 +1729,6 @@ describe("resolve record types", () => {
       `);
       expect(result).toSpawn("call undefined,tick 0,microtask 0\ncall undefined,tick 1,microtask 1");
     });
-
-    test("the first callback can turn the event loop until the second has run", async () => {
-      const result = await run(`
-        const { promise, resolve: second } = Promise.withResolvers();
-        function first() {
-          (${turnEventLoopUntil})(promise);
-          console.log("returned");
-        }
-      `);
-      expect(result).toSpawn("returned");
-    });
-  });
-
-  const turnEventLoopForever = `(globalThis.turn = ${turnEventLoopUntil}, "turn(new Promise(() => {}))")`;
-
-  test.concurrent("a callback that a timeout of node:vm ends does not keep the others from running", async () => {
-    const script = `
-      let timedOut = false;
-      dns.lookup("localhost", () => { while (!timedOut); });
-      dns.lookup("localhost", () => console.log("called", timedOut));
-      try {
-        vm.runInThisContext(${turnEventLoopForever}, { timeout: 100 });
-      } catch {
-        timedOut = true;
-      }
-    `;
-    expect(await bunRun(["-e", script])).toSpawn("called true");
-  });
-
-  test.concurrent.each([
-    ["ask()", "ETIMEOUT"],
-    ["ask(), ask()", "ETIMEOUT\nETIMEOUT"],
-    // No script runs between the timeout and the task that has the answers.
-    [`resolver.resolve4("a..b", block), ask(), ask(), resolver.cancel()`, "ECANCELLED\nECANCELLED"],
-    [
-      `resolver.resolve4("a..b", block), dns.lookupService("127.0.0.1", 22, () => console.log("named")), untilPosted()`,
-      "named",
-    ],
-  ])("callbacks run after a timeout of node:vm that was waiting for %s", async (calls, expected) => {
-    const { socket, resolver } = await startFakeServer();
-    socket.removeAllListeners("message");
-    try {
-      const script = `
-        import { getEventLoopStats } from "bun:internal-for-testing";
-        const [script, resolver] = [new vm.Script(${turnEventLoopForever}), new dns.Resolver({ timeout: 200, tries: 1 })];
-        const ask = () => resolver.resolve4("${NAME}", err => console.log(err.code));
-        const block = () => void Promise.resolve(100).then(Bun.sleepSync);
-        const untilPosted = () => { while (getEventLoopStats().concurrentTasksEmpty); };
-        resolver.setServers(${JSON.stringify(resolver.getServers())});
-        ${calls};
-        try {
-          script.runInThisContext({ timeout: 50 });
-        } catch {}
-      `;
-      expect(await bunRun(["-e", script])).toSpawn(expected);
-    } finally {
-      socket.close();
-    }
-  });
-
-  test.concurrent.each([
-    `lookup("localhost", callback)`,
-    `lookupService("127.0.0.1", 22, callback)`,
-    `resolve4("a..b", callback)`,
-  ])("the callback of %s is not in the async context of what turns the event loop", async call => {
-    const script = `
-      const [storage, { promise, resolve }] = [new async_hooks.AsyncLocalStorage(), Promise.withResolvers()];
-      const callback = () => resolve(console.log(storage.getStore()));
-      dns.${call};
-      storage.run("other", ${turnEventLoopUntil}, promise);
-    `;
-    expect(await bunRun(["-e", script])).toSpawn("undefined");
-  });
-
-  test.concurrent("the event loop does not wait for a query while its callback turns it", async () => {
-    const script = `
-      dns.resolve4("a..b", () => {
-        (${turnEventLoopUntil})(new Promise(setImmediate).then(() => {}));
-        console.log("returned");
-      });
-    `;
-    // That timer would end the wait.
-    expect(await bunRun(["-e", script], { BUN_GC_TIMER_DISABLE: "1" })).toSpawn("returned");
   });
 
   describe.concurrent.each([
@@ -1886,7 +1739,6 @@ describe("resolve record types", () => {
     test.each([
       ["under the callback", `inHost(goOn)`],
       ["after the callback", `resolve()`],
-      ["in a turn of the event loop", `inHost(() => (${turnEventLoopUntil})(new Promise(setImmediate).then(goOn)))`],
     ])("the graph's callback disposes it, and the host goes on %s", async (_, afterDispose) => {
       const script = `
         const [graph, inHost] = [new Bun.ModuleGraph(), async_hooks.AsyncLocalStorage.snapshot()];
@@ -1896,15 +1748,6 @@ describe("resolve record types", () => {
         promise.then(goOn);
         const callback = () => (graph.dispose(), ${afterDispose});
         graph.run(() => dns.${call});
-      `;
-      expect(await bunRun(["-e", script])).toSpawn("called");
-    });
-
-    test("the host's callback is called under one of fs that disposed its graph", async () => {
-      const script = `
-        const [graph, inHost] = [new Bun.ModuleGraph(), async_hooks.AsyncLocalStorage.snapshot()];
-        const ask = () => new Promise(callback => dns.${call}).then(() => console.log("called"));
-        graph.run(() => fs.stat(".", () => (graph.dispose(), inHost(() => (${turnEventLoopUntil})(ask())))));
       `;
       expect(await bunRun(["-e", script])).toSpawn("called");
     });

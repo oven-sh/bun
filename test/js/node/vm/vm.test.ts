@@ -3647,26 +3647,6 @@ test("SourceTextModule#evaluate() arms the timeout when the number is boxed as a
   expect(exitCode).toBe(0);
 });
 
-// A vm timeout that lands while a host function beneath the timed script is spinning a nested event-loop
-// wait must unwind to the run and surface as
-// ERR_SCRIPT_EXECUTION_TIMEOUT; the nested wait used to keep ticking over the pending termination (a hang).
-// In a child, like the other unbounded waits above.
-test.concurrent("timeout during a nested event-loop wait beneath the script", async () => {
-  const code = `
-    const vm = require("node:vm");
-    const never = new Promise(() => {}); const iv = setInterval(() => {}, 1);
-    const { runEventLoopUntil } = require("bun:internal-for-testing");
-    const wait = () => runEventLoopUntil(never);
-    try { vm.runInNewContext("wait()", { wait }, { timeout: 100 }); console.log("returned"); }
-    catch (e) { console.log(e.code); } finally { clearInterval(iv); }
-  `;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toBe("");
-  expect(stdout).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT\n");
-  expect(exitCode).toBe(0);
-});
-
 test("SourceTextModule applies lineOffset and columnOffset to reported positions the way Script does", async () => {
   const options = { lineOffset: 5, columnOffset: 10 };
   const position = (error: unknown) =>

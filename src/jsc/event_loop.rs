@@ -1322,18 +1322,6 @@ pub(crate) fn get_active_tasks(
     }
 }
 
-/// Testing API: what an async macro does to the code that is on the stack.
-pub(crate) fn run_event_loop_until(
-    cx: &mut crate::bindgen::JsScope<'_>,
-    promise: crate::bindgen::JsLocal<'_>,
-) -> JsResult<()> {
-    let (global, promise) = (cx.global(), promise.to_js());
-    let Some(promise) = promise.as_any_promise() else {
-        return Err(global.throw_invalid_arguments(format_args!("Expected a promise")));
-    };
-    (global.bun_vm().wait_for_promise(promise)).map_err(|stopped| stopped.throw(global))
-}
-
 // HOST_EXPORT(Bun__EventLoop__runCallback2, c)
 pub fn event_loop_run_callback2(
     global: &JSGlobalObject,

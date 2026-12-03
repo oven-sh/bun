@@ -31,19 +31,12 @@ export async function listeningServer(
 /**
  * What was written to a loopback socket of this process before the call has been read when it resolves: a read that
  * is due is done in the next turn of the event loop, and to open and close a connection takes more than one.
- * Not to be left running: on macOS its connect never ends if a callback runs the event loop meanwhile.
  */
 export async function loopbackFence(): Promise<void> {
   const { port, server } = await listeningServer(socket => void socket.on("error", () => {}));
   const socket = net.connect(port, "127.0.0.1", () => socket.end());
   await once(socket, "close");
   server.close();
-}
-
-/** Without a timer, the loop sleeps up to 1 s per fence. */
-export function runEventLoopUntil(settled: () => Promise<void>) {
-  const wake = setInterval(() => {}, 1);
-  require("bun:internal-for-testing").runEventLoopUntil(settled().finally(() => clearInterval(wake)));
 }
 
 const heldPorts: net.Socket[] = [];

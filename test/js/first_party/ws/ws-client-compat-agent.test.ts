@@ -1,6 +1,5 @@
 // `ws` client options that control how it connects: `createConnection`, `lookup`, `agent`, and the options passed
 // through to node:net. The server is a raw TCP peer. See ws-raw-peer.ts.
-import { runEventLoopUntil } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { tls as certificate, isLinux } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -441,27 +440,6 @@ describe.each(implementations)("ws client connection options ($name)", ({ ws: im
     );
     expect(await store).toBe("the caller's");
   });
-
-  // The handshake runs from the event loop, whoever turns it, here inside a store. With npm ws, node:tls runs the
-  // callback there.
-  test.skipIf(!builtin)(
-    "checkServerIdentity of a socket made outside every store doesn't run in the store of a caller that ticks the event loop",
-    async () => {
-      await using peer = await createPeer({ secure: true });
-      const storage = new AsyncLocalStorage<string>();
-      const { promise: checked, resolve } = Promise.withResolvers<void>();
-      let store: string | undefined;
-      using client = connect(peer.url, {
-        ca: certificate.cert,
-        checkServerIdentity: () => {
-          store = storage.getStore() ?? "no store";
-          resolve();
-        },
-      });
-      storage.run("the waiter's", () => runEventLoopUntil(checked));
-      expect(store).toBe("no store");
-    },
-  );
 
   test("a checkServerIdentity verdict that rejectUnauthorized: false dropped isn't reported later", async () => {
     await using peer = await createPeer({

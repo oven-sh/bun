@@ -296,62 +296,6 @@ describe("tcp socket binaryType", () => {
   }
 });
 
-it("stop(true) between ticks closes every socket when a close handler ticks the loop", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
-        const events = [];
-        const { promise: bothOpen, resolve: onBothOpen } = Promise.withResolvers();
-        let opened = 0;
-        const server = Bun.listen({
-          hostname: "127.0.0.1",
-          port: 0,
-          socket: {
-            open() {
-              if (++opened === 2) onBothOpen();
-            },
-            data() {},
-            close() {
-              events.push("close");
-              if (events.length === 1) {
-                // "timer" before "ticked" proves that the loop ticked.
-                const start = () =>
-                  new Promise(resolve =>
-                    setTimeout(() => {
-                      events.push("timer");
-                      resolve();
-                    }),
-                  );
-                require("bun:internal-for-testing").runEventLoopUntil(start());
-                events.push("ticked");
-              }
-            },
-          },
-        });
-        for (let i = 0; i < 2; i++) {
-          await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
-        }
-        await bothOpen;
-        // An immediate runs between event loop ticks.
-        setImmediate(() => {
-          server.stop(true);
-          events.push("stopped");
-          console.log(events.join(","));
-        });
-      `,
-    ],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("close,timer,ticked,close,stopped\n");
-  expect(stderr).toBe("");
-  expect(exitCode).toBe(0);
-});
-
 it("should not leak memory", async () => {
   // The fixture counts live Listener and TCPSocket objects after the sockets
   // close. The count is heap-wide, and under `bun test --parallel` this

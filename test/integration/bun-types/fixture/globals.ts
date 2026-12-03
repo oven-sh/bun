@@ -40,6 +40,9 @@ expectAssignable<Bun.ZlibCompressionOptions>({ windowBits: -11 });
 // Other
 expectType<Promise<number>>(Bun.write("test.json", "lol"));
 expectType<Promise<number>>(Bun.write("test.json", new ArrayBuffer(32)));
+// `mode` is an option for the body of a Response or a Request too.
+expectType<Promise<number>>(Bun.write("test.json", new Response("lol"), { mode: 0o600 }));
+expectType<Promise<number>>(Bun.write(Bun.file("test.json"), new Request("http://localhost/"), { mode: 0o600 }));
 expectType<URL>(Bun.pathToFileURL("/foo/bar.txt"));
 expectType<string>(Bun.fileURLToPath(new URL("file:///foo/bar.txt")));
 

@@ -1644,18 +1644,26 @@ describe("@types/bun integration test", () => {
     });
   });
 
-  describe("BunFile.write options", () => {
+  describe("Bun.write and BunFile.write options", () => {
     typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
       options: { exactOptionalPropertyTypes: true },
       files: {
-        "bunfile-write-options.ts": `
-          declare const settings: { createPath?: boolean; type?: string };
+        "write-options.ts": `
+          declare const settings: { createPath?: boolean; type?: string; mode?: number };
           Bun.file("out.txt").write("data", { createPath: settings.createPath, type: settings.type });
+
+          // Each overload of Bun.write.
+          const options = { createPath: settings.createPath, mode: settings.mode };
+          Bun.write("out.txt", "data", options);
+          Bun.write(Bun.file("out.txt"), new Response("data"), { createPath: settings.createPath });
+          Bun.write("out.txt", new Response("data"), { createPath: settings.createPath });
+          Bun.write(Bun.file("out.txt"), Bun.file("in.txt"), options);
+          Bun.write("out.txt", Bun.file("in.txt"), options);
         `,
       },
       emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
       diagnostics: diagnostics => {
-        expect(diagnostics.filter(d => d.line?.startsWith("bunfile-write-options.ts"))).toEqual([]);
+        expect(diagnostics.filter(d => d.line?.startsWith("write-options.ts"))).toEqual([]);
       },
     });
   });

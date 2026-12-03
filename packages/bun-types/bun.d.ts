@@ -2111,7 +2111,7 @@ declare module "bun" {
        * `mode` has no effect when `input` is a string, a `TypedArray`, an
        * `ArrayBuffer`, an `Archive`, or a `Blob` that holds data.
        */
-      mode?: number;
+      mode?: number | undefined;
       /**
        * If `true`, create the parent directory if it doesn't exist.
        *
@@ -2119,7 +2119,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2150,7 +2150,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2175,7 +2175,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2216,7 +2216,7 @@ declare module "bun" {
        * await Bun.write(Bun.file("./secret.txt"), Bun.file("./source.txt"), { mode: 0o600 });
        * ```
        */
-      mode?: number;
+      mode?: number | undefined;
       /**
        * If `true`, create the parent directory if it doesn't exist.
        *
@@ -2224,7 +2224,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 
@@ -2262,7 +2262,7 @@ declare module "bun" {
        * await Bun.write("./secret.txt", Bun.file("./source.txt"), { mode: 0o600 });
        * ```
        */
-      mode?: number;
+      mode?: number | undefined;
       /**
        * If `true`, create the parent directory if it doesn't exist.
        *
@@ -2270,7 +2270,7 @@ declare module "bun" {
        *
        * @default true
        */
-      createPath?: boolean;
+      createPath?: boolean | undefined;
     },
   ): Promise<number>;
 

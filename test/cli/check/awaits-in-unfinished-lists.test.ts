@@ -85,6 +85,40 @@ class C {
 `,
     ["(1,21) TS1144", "(1,40) TS1005", "(1,44) TS1128"],
   ],
+  [
+    "a property in front of an export",
+    `export {};
+([({ .await ] 1)) export function f() {}
+`,
+    ["(2,6) TS1003", "(2,13) TS1005", "(2,15) TS1005", "(2,16) TS1005", "(2,17) TS1128"],
+  ],
+  [
+    "behind an arrow function without an arrow",
+    `export {};
+([() {] = ([await
+`,
+    ["(2,6) TS1005", "(2,7) TS1128", "(2,18) TS1109", "(3,1) TS1005"],
+  ],
+  [
+    "behind an unfinished export",
+    `export {({ {} q = await
+`,
+    ["(1,9) TS1003", "(1,12) TS1136", "(1,24) TS1109"],
+  ],
+  [
+    "in an unfinished object literal",
+    `export {};
+([({() {(await
+`,
+    ["(2,5) TS1136", "(2,8) TS1005", "(2,9) TS1136", "(2,15) TS1109", "(3,1) TS1005"],
+  ],
+  [
+    "in a class in front of an unfinished object literal",
+    `export {};
+do { class C { p = await } } while = ({() {
+`,
+    ["(2,36) TS1005", "(2,40) TS1136", "(2,41) TS1136", "(2,43) TS1136", "(3,1) TS1005"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

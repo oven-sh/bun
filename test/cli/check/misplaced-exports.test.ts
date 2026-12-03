@@ -1,0 +1,205 @@
+// Exports in functions and blocks, where they aren't allowed.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { run } from "../../aot/harness/run";
+
+const compilerOptions = {
+  strict: true,
+  noEmit: true,
+  target: "esnext",
+  module: "esnext",
+  moduleResolution: "bundler",
+  lib: ["esnext"],
+  types: [],
+  skipLibCheck: true,
+};
+
+// The errors are those of TypeScript 7.0.2.
+test.concurrent.each<[string, object, string, string[]]>([
+  [
+    "a return in a namespace in a function",
+    {},
+    `function g() {
+  return f;
+  namespace N {
+    return;
+  }
+  function f() {
+    export = missing;
+  }
+}
+`,
+    [
+      "main.ts(3,3): TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "main.ts(7,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "the type that such a function returns",
+    {},
+    `function g() {
+  return 1;
+  namespace N {
+    return "a";
+  }
+}
+const n: boolean = g();
+`,
+    [
+      "main.ts(3,3): TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
+      "main.ts(7,7): TS2322: Type 'number' is not assignable to type 'boolean'.",
+    ],
+  ],
+  [
+    "a method whose name is a symbol",
+    {},
+    `class C {
+  [Symbol.iterator]() {
+    export default missing;
+  }
+  m() {
+    export default absent;
+  }
+}
+const a: number = new C()[Symbol.iterator];
+const b: number = new C().m;
+`,
+    [
+      "main.ts(3,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(6,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(6,20): TS2304: Cannot find name 'absent'.",
+      "main.ts(9,7): TS2322: Type '() => void' is not assignable to type 'number'.",
+      "main.ts(10,7): TS2322: Type '{ (): void; default: any; }' is not assignable to type 'number'.",
+    ],
+  ],
+  [
+    "such a method of an object",
+    {},
+    `declare const k: unique symbol;
+const o = {
+  [k]() {
+    export = missing;
+  },
+  m() {
+    export = absent;
+  },
+};
+const a: number = o[k];
+const b: number = o.m;
+`,
+    [
+      "main.ts(4,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(7,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(7,14): TS2304: Cannot find name 'absent'.",
+      "main.ts(10,7): TS2322: Type '() => void' is not assignable to type 'number'.",
+      "main.ts(11,7): TS2322: Type '{ (): void; \"export=\": any; }' is not assignable to type 'number'.",
+    ],
+  ],
+  [
+    "such a method of a generic class",
+    {},
+    `class C<T> implements C<any> {
+  [Symbol.iterator]() {
+    export default missing;
+  }
+}
+`,
+    ["main.ts(3,5): TS1258: A default export must be at the top level of a file or module declaration."],
+  ],
+  [
+    "a decorated method",
+    {},
+    `class C {
+  @(() => ({ missing: 1 }))
+  m() {
+    export = absent;
+  }
+}
+`,
+    [
+      "main.ts(2,4): TS1241: Unable to resolve signature of method decorator when called as an expression.",
+      "main.ts(2,4): TS1270: Decorator function return type '{ missing: number; }' is not assignable to type 'void | (() => void)'.",
+      "main.ts(4,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "a method with a legacy decorator",
+    { experimentalDecorators: true },
+    `class C {
+  @((t: any, k: any, d: any) => ({ missing: 1 }))
+  m() {
+    export = absent;
+  }
+}
+`,
+    [
+      "main.ts(2,4): TS1270: Decorator function return type '{ missing: number; }' is not assignable to type 'void | TypedPropertyDescriptor<{ (): void; \"export=\": any; }>'.",
+      "main.ts(4,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(4,14): TS2304: Cannot find name 'absent'.",
+    ],
+  ],
+  [
+    "a name that a misplaced export references",
+    { noUnusedLocals: true },
+    `{
+  export class C {}
+  class D {}
+  export = C;
+}
+export {};
+`,
+    [
+      "main.ts(2,3): TS1184: Modifiers cannot appear here.",
+      "main.ts(3,9): TS6196: 'D' is declared but never used.",
+      "main.ts(4,3): TS1231: An export assignment must be at the top level of a file or module declaration.",
+    ],
+  ],
+  [
+    "names that an unresolved name makes the checker resolve",
+    { noUnusedLocals: true },
+    `{
+  class C {}
+  class D {}
+  class E {}
+  export { C };
+  export default D;
+}
+missing;
+export {};
+`,
+    [
+      "main.ts(4,9): TS6196: 'E' is declared but never used.",
+      "main.ts(5,3): TS1233: An export declaration can only be used at the top level of a namespace or module.",
+      "main.ts(6,3): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(8,1): TS2304: Cannot find name 'missing'.",
+    ],
+  ],
+  [
+    "names that nothing resolves",
+    { noUnusedLocals: true },
+    `{
+  class C {}
+  export { C };
+  export default C;
+}
+export {};
+`,
+    [
+      "main.ts(2,9): TS6196: 'C' is declared but never used.",
+      "main.ts(3,3): TS1233: An export declaration can only be used at the top level of a namespace or module.",
+      "main.ts(4,3): TS1258: A default export must be at the top level of a file or module declaration.",
+    ],
+  ],
+])("%s", async (_, options, program, errors) => {
+  using dir = tempDir("check-misplaced-exports", {
+    "main.ts": program,
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options } }),
+  });
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  const told = [...(stdout + stderr).matchAll(/^main\.ts\((\d+),(\d+)\): error TS(\d+): .*/gm)];
+  told.sort((a, b) => +a[1] - +b[1] || +a[2] - +b[2] || +a[3] - +b[3]);
+  expect({ told: told.map(([line]) => line.replace(": error", ":")), exitCode }).toEqual({ told: errors, exitCode: 1 });
+});

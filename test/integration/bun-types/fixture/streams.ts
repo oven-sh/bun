@@ -104,3 +104,10 @@ new ReadableStream({
 expectType(new ReadableStream({ type: "bytes" })).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
 expectType(new ReadableStream<Uint8Array>({ type: "bytes" })).is<ReadableStream<Uint8Array>>();
 expectType(new ReadableStream<string>({} as any)).is<ReadableStream<string>>();
+
+// https://github.com/oven-sh/bun/issues/29401
+declare const plainStream: ReadableStream;
+expectType(plainStream.text()).is<Promise<string>>();
+expectType(plainStream.bytes()).is<Promise<Uint8Array<ArrayBuffer>>>();
+expectType(plainStream.json()).is<Promise<any>>();
+expectType(plainStream.blob()).is<Promise<Blob>>();

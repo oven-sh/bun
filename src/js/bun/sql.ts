@@ -88,7 +88,7 @@ const enum Kind {
   savepoint,
 }
 
-/// Never references its handle: a FinalizationRegistry releases a reservation whose handle was dropped.
+/// Only a query that runs references its handle: a FinalizationRegistry releases a reservation whose handle was dropped.
 class Scope implements Target {
   client: Client;
   pool: Pool;
@@ -276,7 +276,8 @@ function dispatch(this: Scope, query: Query, handle: QueryHandle) {
   start(this, query, handle);
 }
 
-/// A statement of the caller on a reservation. It is bound to the handle, so a query keeps the handle until it runs.
+/// A statement of the caller on a reservation. It is bound to the handle, so a query keeps the handle until it settles:
+/// a COPY stream whose reservation is dropped goes on.
 function dispatchToReservation(this: Scope, _reserved: Bun.ReservedSQL, query: Query, handle: QueryHandle) {
   dispatch.$call(this, query, handle);
 }
@@ -994,7 +995,7 @@ const handleName = { __proto__: null, value: "sql", configurable: true };
 function makeHandle(target: Client | Scope) {
   const { client, pool, flags } = target;
   const isReservation = target instanceof Scope && target.kind === Kind.reservation;
-  // Not the scope itself, which never references its handle.
+  // Not the scope itself, which does not reference its handle.
   const queries: Target = isReservation ? { client, pool, flags, handler: target.handler } : target;
   const handle: any = tag.bind(queries);
   if (isReservation) {

@@ -18,7 +18,13 @@ import {
   pgAuthenticationOk,
   pgBindComplete,
   pgCommandComplete,
+  pgCopyData,
+  pgCopyDone,
+  pgCopyInResponse,
+  pgCopyOutResponse,
   pgErrorResponse,
+  pgHold,
+  pgMockServer as pgFrameServer,
   pgNoData,
   pgParameterDescription,
   pgParseComplete,
@@ -1970,6 +1976,129 @@ describe("what a handle keeps", () => {
       });
     }),
   );
+
+  const passes = async (count: number, done = () => false) => {
+    for (let i = 0; i < count && !done(); i++) {
+      Bun.gc(true);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  };
+  /** Whether a query that waits for the one connection of the pool gets it. */
+  const isGivenBack = async (sql: SQL) => {
+    let served = false;
+    const query = sql.unsafe("SELECT 'next'").then(() => void (served = true));
+    await passes(50, () => served);
+    if (served) await query;
+    else query.catch(() => {});
+    return served;
+  };
+
+  test.each(adapters)("$adapter: a dropped reservation goes back when what runs on it has settled", entry =>
+    withServer(entry, async ({ sql, log, hold }) => {
+      const held = hold("SELECT 'held'");
+      const open = async () => {
+        const reserved = await sql.reserve();
+        return [reserved.unsafe("SELECT 'held'").execute(), reserved.unsafe("SELECT 'behind'").execute()];
+      };
+      const queries = await open();
+      await held.seen;
+      let served = false;
+      outcome(sql.unsafe("SELECT 'waits'")).then(() => void (served = true));
+      await passes(5);
+      expect(log()).not.toContain("SELECT 'waits'");
+      held.answer();
+      expect(await Promise.all(queries.map(outcome))).toEqual(["resolved", "resolved"]);
+      await passes(50, () => served);
+      expect({ served, log: log(), queries: queries.length }).toEqual({
+        served: true,
+        log: ["SELECT 'held'", "SELECT 'behind'", "SELECT 'waits'"],
+        queries: 2,
+      });
+    }),
+  );
+
+  describe("a COPY stream goes on when its reservation is dropped", () => {
+    const toStdout = "copy t to stdout";
+    const fromStdin = "copy t from stdin";
+
+    /** COPY TO STDOUT: one row, then `rest` behind release(). */
+    async function withCopyServer(
+      rest: Buffer[],
+      run: (server: { sql: SQL; wire: string[]; release(): void }) => Promise<void>,
+    ) {
+      const wire: string[] = [];
+      const { port, server, release } = await pgFrameServer((type, body) => {
+        const text = body.toString().replaceAll("\0", "");
+        wire.push(`${type} ${text}`);
+        if (type === "c") return [pgCommandComplete("COPY 2"), pgReadyForQuery()];
+        if (type === "f") return [pgErrorResponse({ S: "ERROR", C: "57014", M: text }), pgReadyForQuery()];
+        if (type !== "Q") return;
+        if (text === fromStdin) return pgCopyInResponse([0]);
+        if (text !== toStdout) return [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+        return [pgCopyOutResponse([0]), pgCopyData(Buffer.from("1\n")), pgHold, ...rest, pgReadyForQuery()];
+      });
+      const sql = new SQL(`postgres://u@127.0.0.1:${port}/db`, { max: 1 });
+      try {
+        await run({ sql, wire, release });
+      } finally {
+        release();
+        await sql.close({ timeout: 0 }).catch(() => {});
+        server.close();
+      }
+    }
+    const readFrom = async (sql: SQL) => (await sql.reserve()).unsafe(toStdout).readable().getReader();
+    const writeTo = async (sql: SQL) => (await sql.reserve()).unsafe(fromStdin).writable().getWriter();
+    const rowOf = ({ value }: { value?: Uint8Array }) => Buffer.from(value!).toString();
+    const secondRow = [pgCopyData(Buffer.from("2\n")), pgCopyDone(), pgCommandComplete("COPY 2")];
+    const refusal = [pgErrorResponse({ S: "ERROR", C: "22012", M: "division by zero" })];
+
+    test("readable() is read to its end", () =>
+      withCopyServer(secondRow, async ({ sql, release }) => {
+        const reader = await readFrom(sql);
+        expect(rowOf(await reader.read())).toBe("1\n");
+        await passes(5);
+        release();
+        expect(rowOf(await reader.read())).toBe("2\n");
+        expect(await reader.read()).toEqual({ done: true, value: undefined });
+        expect(await isGivenBack(sql)).toBe(true);
+        reader.releaseLock();
+      }));
+
+    test("readable() fails with the error of the server", () =>
+      withCopyServer(refusal, async ({ sql, release }) => {
+        const reader = await readFrom(sql);
+        expect(rowOf(await reader.read())).toBe("1\n");
+        await passes(5);
+        release();
+        expect((await errorOf(reader.read()))?.errno).toBe("22012");
+        expect(await isGivenBack(sql)).toBe(true);
+        reader.releaseLock();
+      }));
+
+    test("writable() is written to its end", () =>
+      withCopyServer([], async ({ sql, wire }) => {
+        const writer = await writeTo(sql);
+        await writer.write("1\n");
+        await passes(5);
+        expect(await outcome(writer.write("2\n"))).toBe("resolved");
+        expect(await outcome(writer.close())).toBe("resolved");
+        expect(wire).toEqual([`Q ${fromStdin}`, "d 1\n", "d 2\n", "c "]);
+        expect(await isGivenBack(sql)).toBe(true);
+        writer.releaseLock();
+      }));
+
+    test("writable() is aborted with the reason of the caller", () =>
+      withCopyServer([], async ({ sql, wire }) => {
+        const writer = await writeTo(sql);
+        writer.closed.catch(() => {});
+        await writer.write("1\n");
+        await passes(5);
+        await writer.abort("why");
+        expect(wire).toEqual([`Q ${fromStdin}`, "d 1\n", "f why"]);
+        expect(await isGivenBack(sql)).toBe(true);
+        writer.releaseLock();
+      }));
+  });
 
   test.each(adapters)("$adapter: close() cancels no statement that begin() or savepoint() sent itself", entry =>
     withServer(entry, async ({ sql, log, hold }) => {

@@ -6874,7 +6874,7 @@ declare module "bun" {
      * - `1` gives least compression, fastest speed
      * - `9` gives best compression, slowest speed
      */
-    level?: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+    level?: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | undefined;
     /**
      * How much memory to allocate for the internal compression state.
      *
@@ -6882,7 +6882,7 @@ declare module "bun" {
      *
      * A value of `9` uses maximum memory for optimal speed. The default is `8`. Any other value throws.
      */
-    memLevel?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+    memLevel?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | undefined;
     /**
      * The base 2 logarithm of the window size (the size of the history buffer).
      *
@@ -6894,7 +6894,8 @@ declare module "bun" {
      * {@link ZlibDecompressionOptions.windowBits}.
      */
     windowBits?:
-      -9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31;
+      | (-9 | -10 | -11 | -12 | -13 | -14 | -15 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 25 | 26 | 27 | 28 | 29 | 30 | 31)
+      | undefined;
     /**
      * Tunes the compression algorithm. One of these `constants` of `node:zlib`; any other value throws.
      *
@@ -6910,14 +6911,14 @@ declare module "bun" {
      * somewhat intermediate between `Z_DEFAULT_STRATEGY` and `Z_HUFFMAN_ONLY`.
      * Filtered data consists mostly of small values with a somewhat random distribution.
      */
-    strategy?: number;
+    strategy?: number | undefined;
 
-    library?: "zlib";
+    library?: "zlib" | undefined;
   }
 
   interface LibdeflateCompressionOptions {
-    level?: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
-    library?: "libdeflate";
+    level?: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | undefined;
+    library?: "libdeflate" | undefined;
   }
 
   /** Decompression options for `Bun.inflateSync` and `Bun.gunzipSync` */

@@ -1298,29 +1298,50 @@ describe("@types/bun integration test", () => {
     });
   });
 
-  describe("zlib decompression options", () => {
+  describe("zlib options", () => {
     typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
       options: { exactOptionalPropertyTypes: true },
       files: {
-        "zlib-decompression-options.ts": `
+        "zlib-options.ts": `
           declare const data: Uint8Array<ArrayBuffer>;
-          declare const settings: {
-            windowBits?: -15 | 15 | 31 | 47;
+          declare const zlib: {
+            windowBits?: -15 | 15 | 31;
             level?: 9;
             memLevel?: 6;
             strategy?: number;
             library?: "zlib";
           };
+          declare const libdeflate: { level?: 12; library?: "libdeflate" };
+          declare const decompressOnly: { windowBits?: 0 | 47 };
           for (const decompress of [Bun.inflateSync, Bun.gunzipSync]) {
-            decompress(data, { windowBits: settings.windowBits, library: settings.library });
-            decompress(data, { level: settings.level, memLevel: settings.memLevel, strategy: settings.strategy });
+            decompress(data, { windowBits: zlib.windowBits, library: zlib.library });
+            decompress(data, { windowBits: decompressOnly.windowBits });
+            decompress(data, { level: zlib.level, memLevel: zlib.memLevel, strategy: zlib.strategy });
+            decompress(data, { level: libdeflate.level, library: libdeflate.library });
+          }
+          for (const compress of [Bun.deflateSync, Bun.gzipSync]) {
+            compress(data, { windowBits: zlib.windowBits, library: zlib.library });
+            compress(data, { level: zlib.level, memLevel: zlib.memLevel, strategy: zlib.strategy });
+            compress(data, { level: libdeflate.level, library: libdeflate.library });
           }
         `,
       },
       emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
       diagnostics: diagnostics => {
-        expect(diagnostics.filter(d => d.line?.startsWith("zlib-decompression-options.ts"))).toEqual([]);
+        expect(diagnostics.filter(d => d.line?.startsWith("zlib-options.ts"))).toEqual([]);
       },
+    });
+
+    // zlib-rules-inflate.test.ts compares the declared values with what Bun.inflateSync and Bun.gunzipSync take.
+    test("docs/runtime/utils.mdx shows the windowBits values that ZlibDecompressionOptions declares", () => {
+      const valuesOf = (file: string, type: string) => {
+        const text = readFileSync(join(BUN_REPO_ROOT, file), "utf8");
+        const union = /^ +windowBits\?:([^;]+);/m.exec(text.slice(text.indexOf(type)))?.[1] ?? "";
+        return [...union.matchAll(/-?\d+/g)].map(Number).sort((a, b) => a - b);
+      };
+      const declared = valuesOf("packages/bun-types/bun.d.ts", "interface ZlibDecompressionOptions {");
+      expect(declared).not.toEqual([]);
+      expect(valuesOf("docs/runtime/utils.mdx", "type ZlibDecompressionOptions = {")).toEqual(declared);
     });
   });
 

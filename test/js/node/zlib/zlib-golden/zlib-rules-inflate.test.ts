@@ -822,19 +822,17 @@ describe("Bun.inflateSync() and Bun.gunzipSync() take the container from windowB
     }
   });
 
-  test("and the types and the docs declare the values that they take", async () => {
-    const declared = async (file: string, type: string) => {
-      const text = await Bun.file(join(import.meta.dir, "../../../../..", file)).text();
-      const union = /^ +windowBits\?:([^;]+);/m.exec(text.slice(text.indexOf(type)))?.[1] ?? "";
-      return [...union.matchAll(/-?\d+/g)].map(Number).sort((a, b) => a - b);
-    };
+  test("and the types declare the values that they take", async () => {
+    const types = await Bun.file(join(import.meta.dir, "../../../../../packages/bun-types/bun.d.ts")).text();
+    const options = types.slice(types.indexOf("interface ZlibDecompressionOptions {"));
+    const union = /^ +windowBits\?:([^;]+);/m.exec(options)?.[1] ?? "";
+    const declared = [...union.matchAll(/-?\d+/g)].map(Number).sort((a, b) => a - b);
     const taken: number[] = [];
     for (let windowBits = -70; windowBits <= 70; windowBits++) {
       const results = [Bun.inflateSync, Bun.gunzipSync].flatMap(decompress => resultsOf(decompress, windowBits));
       if (!results.includes(invalid)) taken.push(windowBits);
     }
-    expect(await declared("packages/bun-types/bun.d.ts", "interface ZlibDecompressionOptions {")).toEqual(taken);
-    expect(await declared("docs/runtime/utils.mdx", "type ZlibDecompressionOptions = {")).toEqual(taken);
+    expect(declared).toEqual(taken);
   });
 
   test.each([-9, -10, 25, 41])("and let a stream refer to all of its own output, with windowBits %d", windowBits => {

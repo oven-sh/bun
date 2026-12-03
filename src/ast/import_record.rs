@@ -104,7 +104,8 @@ bitflags::bitflags! {
         /// import), and those records must never be resolved.
         const IS_BARREL_DEFERRED = 1 << 18;
 
-        /// The bundler's onResolve plugins have this record and have not answered. Only their answer gives it a module.
+        /// The bundler's onResolve plugins have this record and have not answered, or the record waits for their
+        /// answer to an earlier record of its file. Only the answer gives it a module.
         const AT_ON_RESOLVE_PLUGINS = 1 << 19;
 
         /// The bundler keyed this record's module by (path, loader), not by path alone.

@@ -218,6 +218,7 @@ impl PluginRequests {
             range: Range::NONE,
             original_target: Target::Bun,
             loader: None,
+            waits: false,
         };
         let waiter = self.waiters.lock().acquire();
         self.with_bundle(|bundle| {

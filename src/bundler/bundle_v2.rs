@@ -51,12 +51,26 @@ pub use api::JSBundler::Plugin as JSBundlerPlugin;
 pub use api::JSBundler::FileMap;
 
 /// The import records of one file that are at the onResolve plugins.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct RecordsAtPlugins {
     /// The answers that are still to come.
     pub(crate) pending: u32,
     /// An answer gave a record its module.
     pub(crate) patched: bool,
+    /// The records that resolve when the last answer is back, each with the target of its pass: see
+    /// `BundleV2::wait_for_plugin_answers`.
+    pub(crate) waiting: Vec<(u32, options::Target)>,
+}
+
+/// An entry point of the dev server that is in the bundle from the start, and whose parse waits until the scan is
+/// idle for the loader that its imports ask for: see `bake_types::EntryPoint::waits`.
+pub(crate) struct WaitingEntry<'a> {
+    /// Has no loader yet.
+    pub(crate) task: Box<ParseTask<'a>>,
+    /// What the import records of the bundle ask for, those that count.
+    pub(crate) asks: bake_types::ImportAsks,
+    /// The import records that found the entry, as (importer, record): see `patch_import_record_source_indices`.
+    pub(crate) importers: Vec<(crate::IndexInt, u32)>,
 }
 
 pub struct BundleV2<'a> {
@@ -96,6 +110,10 @@ pub struct BundleV2<'a> {
 
     /// The files that have import records at the onResolve plugins, by source index.
     pub(crate) records_at_plugins: ArrayHashMap<IndexInt, RecordsAtPlugins>,
+
+    /// The entry points of the dev server that wait for what the imports of the bundle ask for:
+    /// `start_waiting_entries`.
+    pub(crate) entries_waiting_for_imports: Vec<WaitingEntry<'a>>,
 
     /// Allocations not tracked by a threadlocal heap.
     pub(crate) free_list: Vec<Box<[u8]>>,
@@ -369,7 +387,7 @@ impl<'a> BundleV2<'a> {
 // ══════════════════════════════════════════════════════════════════════════
 
 pub mod bv2_impl {
-    use super::ResolveQueue;
+    use super::{ResolveQueue, WaitingEntry};
     use crate::IndexInt;
     use crate::mal_prelude::*;
     use bun_collections::string_hash_map::EntryRef;
@@ -487,11 +505,38 @@ pub mod bv2_impl {
             Asset = 2,
             Css = 3,
         }
+        /// What the imports of a file ask for: see `ImportRecordFlags::ASKS_FOR_LOADER`.
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        pub enum ImportAsks {
+            Nothing,
+            One(Option<bun_ast::Loader>),
+            /// Two imports ask for two loaders: the file takes the loader of its path.
+            Two,
+        }
+        impl ImportAsks {
+            pub fn and(self, request: Option<bun_ast::Loader>) -> ImportAsks {
+                match self {
+                    ImportAsks::Nothing => ImportAsks::One(request),
+                    ImportAsks::One(ask) if ask == request => self,
+                    ImportAsks::One(_) | ImportAsks::Two => ImportAsks::Two,
+                }
+            }
+            pub fn merged(self, other: ImportAsks) -> ImportAsks {
+                match other {
+                    ImportAsks::Nothing => self,
+                    ImportAsks::One(request) => self.and(request),
+                    ImportAsks::Two => ImportAsks::Two,
+                }
+            }
+        }
         #[derive(Copy, Clone)]
         pub struct CacheEntry {
             pub kind: CacheKind,
             /// False when the module was made with another loader than the import asks for.
             pub exact: bool,
+            /// The file is not cached: it waits for what the imports of the bundle ask for (`EntryPoint::waits`).
+            /// `Some(false)`: what this import asks for does not count.
+            pub waits: Option<bool>,
         }
         /// INTERNAL_PREFIX ++ "/asset" = "/_bun/asset".
         pub(crate) const ASSET_PREFIX: &str = "/_bun/asset";
@@ -540,6 +585,9 @@ pub mod bv2_impl {
         pub struct EntryPoint<'a> {
             pub abs_path: &'a [u8],
             pub flags: EntryPointFlags,
+            /// The graphs of `flags` in which the file is parsed when the scan is idle, with the loader of
+            /// `DevServerHandle::loader_of_waiting_entry`: see `BundleV2::entries_waiting_for_imports`.
+            pub waits: EntryPointFlags,
             pub client_loader: Option<bun_ast::Loader>,
             pub server_loader: Option<bun_ast::Loader>,
         }
@@ -1097,6 +1145,8 @@ pub mod bv2_impl {
                 pub(crate) original_target: Target,
                 /// Set for the html file of a dev server route, see `BundleV2::requested_file_loader`.
                 pub(crate) loader: Option<Loader>,
+                /// An entry point of the dev server that waits: see `BundleV2::entries_waiting_for_imports`.
+                pub(crate) waits: bool,
             }
 
             /// Mirrors `JSBundler.Resolve.Value.success` payload.
@@ -2241,6 +2291,10 @@ pub mod bv2_impl {
             }
 
             if self.graph.pending_items == 0 {
+                // Before the deferred tasks: `defer()` of an onLoad plugin waits for every other file.
+                if self.start_waiting_entries() {
+                    return false;
+                }
                 if self.drain_deferred_tasks() {
                     return false;
                 }
@@ -2248,6 +2302,69 @@ pub mod bv2_impl {
             }
 
             false
+        }
+
+        /// The scan is idle: entry points that waited are parsed, each with the loader that the dev server gives it for
+        /// what its imports ask for. True when the scan has work again.
+        fn start_waiting_entries(&mut self) -> bool {
+            if self.entries_waiting_for_imports.is_empty() {
+                return false;
+            }
+            // The dev server has one record of a file for both server graphs, so the two entry points of the
+            // file take one loader: for what the imports of both graphs ask for.
+            for i in 0..self.entries_waiting_for_imports.len() {
+                for j in i + 1..self.entries_waiting_for_imports.len() {
+                    let [first, second] =
+                        [i, j].map(|at| &self.entries_waiting_for_imports[at].task);
+                    if first.known_target.bake_graph() == bake_types::Graph::Client
+                        || second.known_target.bake_graph() == bake_types::Graph::Client
+                        || first.path.text != second.path.text
+                    {
+                        continue;
+                    }
+                    let asks = self.entries_waiting_for_imports[i]
+                        .asks
+                        .merged(self.entries_waiting_for_imports[j].asks);
+                    self.entries_waiting_for_imports[i].asks = asks;
+                    self.entries_waiting_for_imports[j].asks = asks;
+                }
+            }
+            // An entry point that an import of the bundle asks for goes first: it can have the imports that
+            // another one waits for. Those start when the scan is idle again.
+            let any_asked = self
+                .entries_waiting_for_imports
+                .iter()
+                .any(|entry| entry.asks != bake_types::ImportAsks::Nothing);
+            let (now, later): (Vec<_>, Vec<_>) =
+                core::mem::take(&mut self.entries_waiting_for_imports)
+                    .into_iter()
+                    .partition(|entry| !any_asked || entry.asks != bake_types::ImportAsks::Nothing);
+            self.entries_waiting_for_imports = later;
+            for entry in now {
+                let index = entry.task.source_index.get() as usize;
+                let path = self.graph.input_files.items_source()[index].path;
+                let from_dev_server = self.dev_server.and_then(|dev_server| {
+                    dev_server.loader_of_waiting_entry(
+                        path.key_for_incremental_graph(),
+                        entry.task.known_target.bake_graph(),
+                        entry.asks,
+                    )
+                });
+                let loader = self.requested_file_loader(&path, from_dev_server);
+                self.graph.input_files.items_loader_mut()[index] = loader;
+                if loader.is_css() {
+                    // These records saw a file that was not a stylesheet yet.
+                    for &(importer, record) in &entry.importers {
+                        let records = self.graph.ast.items_import_records_mut()[importer as usize]
+                            .as_mut_slice();
+                        if let Some(record) = records.get_mut(record as usize) {
+                            record.source_index = Index::init(index as u32);
+                        }
+                    }
+                }
+                self.start_entry_task(entry.task, loader);
+            }
+            true
         }
 
         pub(crate) fn wait_for_parse(&mut self) {
@@ -2569,9 +2686,11 @@ pub mod bv2_impl {
                 target,
                 loader,
                 EntryPathSource::Resolver,
+                false,
             )
         }
 
+        /// `waits`: the module is in the bundle, and its parse starts in `start_waiting_entries`.
         fn enqueue_entry_item_impl(
             &mut self,
             result: &_resolver::Result<'_>,
@@ -2579,6 +2698,7 @@ pub mod bv2_impl {
             target: options::Target,
             loader: Option<Loader>,
             path_source: EntryPathSource,
+            waits: bool,
         ) -> Result<Option<IndexInt>, Error> {
             let path = result.path_const().expect(
                 "resolve_entry_point rejects disabled results and FileMap results have a path",
@@ -2598,10 +2718,15 @@ pub mod bv2_impl {
             {
                 return Ok(None);
             }
-            self.increment_scan_counter();
             let source_index = Index::source(self.graph.input_files.len() as u32);
 
-            let loader = self.requested_file_loader(path, loader);
+            let mut loader = self.requested_file_loader(path, loader);
+            // An import record that finds a stylesheet gets its source index (`patch_import_record_source_indices`),
+            // and the printer reads the index of an `import()`. Only `start_waiting_entries` says that an entry
+            // point that waits is a stylesheet.
+            if waits && loader.is_css() {
+                loader = Loader::File;
+            }
 
             let path = self.path_with_pretty_initialized(path, target)?;
             path.assert_pretty_is_valid();
@@ -2624,13 +2749,35 @@ pub mod bv2_impl {
             })?;
             let task_path = self.parse_task_path(result, path, target);
             let mut task = Box::new(ParseTask::init(result, task_path, source_index, self));
-            task.loader = Some(loader);
             task.is_entry_point = is_entry_point;
             task.known_target = target;
             task.jsx.development = self
                 .transpiler_for_target(target)
                 .options
                 .forced_jsx_development();
+
+            if waits {
+                self.entries_waiting_for_imports.push(WaitingEntry {
+                    task,
+                    asks: bake_types::ImportAsks::Nothing,
+                    importers: Vec::new(),
+                });
+            } else {
+                self.start_entry_task(task, loader);
+            }
+
+            self.graph
+                .entry_points
+                .push(bun_ast::Index::init(source_index.get()));
+
+            Ok(Some(source_index.get()))
+        }
+
+        /// Starts the parse of an entry point with `loader`, which its row in `input_files` has too.
+        fn start_entry_task(&mut self, mut task: Box<ParseTask<'a>>, loader: Loader) {
+            self.increment_scan_counter();
+            task.loader = Some(loader);
+            let source_index = task.source_index;
 
             // Handle onLoad plugins as entry points
             if let Some(task) = self.enqueue_on_load_plugin_if_needed(task) {
@@ -2647,12 +2794,6 @@ pub mod bv2_impl {
 
                 self.graph.pool().schedule(task);
             }
-
-            self.graph
-                .entry_points
-                .push(bun_ast::Index::init(source_index.get()));
-
-            Ok(Some(source_index.get()))
         }
 
         /// `heap` is not freed when the BundleV2 drops
@@ -2714,6 +2855,7 @@ pub mod bv2_impl {
                 thread_lock: bun_core::ThreadLock::init_locked(),
                 late_resolve_queue: ResolveQueue::default(),
                 records_at_plugins: ArrayHashMap::new(),
+                entries_waiting_for_imports: Vec::new(),
                 free_list: Vec::new(),
                 unique_key: 0,
                 dynamic_import_entry_points: ArrayHashMap::new(),
@@ -2875,6 +3017,7 @@ pub mod bv2_impl {
                     self.transpiler.options.target,
                     None,
                     Some(self.graph.entry_points.len()),
+                    false,
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
                     self.graph.entry_points.push(bun_ast::Index::INVALID);
@@ -3005,8 +3148,9 @@ pub mod bv2_impl {
             } else {
                 record.original_target
             };
-            // A file that a plugin resolved the record to instead keeps its own loader.
-            let loader = record.loader.filter(|_| path.text == record.specifier);
+            // A file that a plugin resolved the record to instead keeps its own loader, and does not wait.
+            let same_file = path.text == record.specifier;
+            let loader = record.loader.filter(|_| same_file);
             let mut made_by_import = false;
             let source_index = match self.enqueue_entry_item_impl(
                 answer,
@@ -3014,6 +3158,7 @@ pub mod bv2_impl {
                 target,
                 loader,
                 EntryPathSource::OnResolvePlugin,
+                record.waits && same_file,
             ) {
                 Ok(Some(source_index)) => {
                     // It takes the place held for it, not the end of the list.
@@ -3073,22 +3218,26 @@ pub mod bv2_impl {
                     should_dispatch: bool,
                     target: options::Target,
                     loader: Option<Loader>,
+                    waits: bool,
                 }
                 let targets_to_check = [
                     TargetCheck {
                         should_dispatch: flags.client(),
                         target: Target::Browser,
                         loader: client_loader,
+                        waits: entry.waits.client(),
                     },
                     TargetCheck {
                         should_dispatch: flags.server(),
                         target: server_target,
                         loader: entry.server_loader,
+                        waits: entry.waits.server(),
                     },
                     TargetCheck {
                         should_dispatch: flags.ssr(),
                         target: Target::ServerComponentsSsr,
                         loader: entry.server_loader,
+                        waits: entry.waits.ssr(),
                     },
                 ];
 
@@ -3100,6 +3249,7 @@ pub mod bv2_impl {
                             target_info.target,
                             target_info.loader,
                             None,
+                            target_info.waits,
                         ) {
                             any_plugin_matched = true;
                         }
@@ -3123,18 +3273,24 @@ pub mod bv2_impl {
                     Err(err) => {
                         let log = transpiler.log;
                         let dev = self.dev_server.expect("unreachable");
-                        dev.handle_parse_task_failure(
-                            err,
-                            if flags.client() {
-                                bake::Graph::Client
-                            } else {
-                                bake::Graph::Server
-                            },
-                            abs_path,
-                            log.cast_const(),
-                            std::ptr::from_mut(self),
-                        )
-                        .expect("oom");
+                        // Each graph that has a module of the file bundles the importers of that graph,
+                        // as the parse task of each graph does for a file that it cannot read.
+                        let server = flags.server() || flags.ssr() || !flags.client();
+                        for (has_module, graph) in [
+                            (flags.client(), bake::Graph::Client),
+                            (server, bake::Graph::Server),
+                        ] {
+                            if has_module {
+                                dev.handle_parse_task_failure(
+                                    err,
+                                    graph,
+                                    abs_path,
+                                    log.cast_const(),
+                                    std::ptr::from_mut(self),
+                                )
+                                .expect("oom");
+                            }
+                        }
                         // SAFETY: `transpiler.log` is the `'a`-owned log; sole writer here.
                         unsafe { (*log).reset() };
                         continue;
@@ -3143,11 +3299,13 @@ pub mod bv2_impl {
 
                 if flags.client() {
                     'brk: {
-                        let Some(source_index) = self.enqueue_entry_item(
+                        let Some(source_index) = self.enqueue_entry_item_impl(
                             &resolved,
                             true,
                             Target::Browser,
                             client_loader,
+                            EntryPathSource::Resolver,
+                            entry.waits.client(),
                         )?
                         else {
                             break 'brk;
@@ -3163,19 +3321,23 @@ pub mod bv2_impl {
                     }
                 }
                 if flags.server() {
-                    let _ = self.enqueue_entry_item(
+                    let _ = self.enqueue_entry_item_impl(
                         &resolved,
                         true,
                         self.transpiler.options.target,
                         entry.server_loader,
+                        EntryPathSource::Resolver,
+                        entry.waits.server(),
                     )?;
                 }
                 if flags.ssr() {
-                    let _ = self.enqueue_entry_item(
+                    let _ = self.enqueue_entry_item_impl(
                         &resolved,
                         true,
                         Target::ServerComponentsSsr,
                         entry.server_loader,
+                        EntryPathSource::Resolver,
+                        entry.waits.ssr(),
                     )?;
                 }
             }
@@ -3202,9 +3364,9 @@ pub mod bv2_impl {
                     bake::Side::Server => self.transpiler.options.target,
                 };
 
-                if self
-                    .enqueue_entry_point_on_resolve_plugin_if_needed(abs_path, target, None, None)
-                {
+                if self.enqueue_entry_point_on_resolve_plugin_if_needed(
+                    abs_path, target, None, None, false,
+                ) {
                     continue;
                 }
 
@@ -4418,7 +4580,8 @@ pub mod bv2_impl {
             }
         }
 
-        /// Runs the barrel pass that skipped the plugin-routed records of the file (#40606), once all of them are back.
+        /// Once all the plugin-routed records of the file are back: resolves the records that waited for them, and runs
+        /// the barrel pass that skipped those records (#40606).
         fn plugin_answer_done(&mut self, importer_source_index: IndexInt) {
             let Some(at_plugins) = self.records_at_plugins.get_mut(&importer_source_index) else {
                 return;
@@ -4427,11 +4590,53 @@ pub mod bv2_impl {
             if at_plugins.pending > 0 {
                 return;
             }
-            let patched = at_plugins.patched;
+            let mut patched = at_plugins.patched;
+            let mut waiting = core::mem::take(&mut at_plugins.waiting);
             self.records_at_plugins.swap_remove(&importer_source_index);
+            // In the order of the file: a record that waited can be the first import of a module for a later one.
+            waiting.sort_unstable_by_key(|&(record, _)| record);
+            for (record, target) in waiting {
+                let scheduled = self.resolve_records_of_parsed_file(
+                    importer_source_index,
+                    target,
+                    &[record],
+                    PluginAnswer::Declined,
+                );
+                self.graph.pending_items += u32::try_from(scheduled).expect("int cast");
+                patched = true;
+            }
             if patched {
                 self.schedule_barrel_imports_after_plugin_resolve(importer_source_index);
             }
+        }
+
+        /// Makes the import record `record` of `importer` resolve later, when the onResolve plugins have answered for
+        /// every record of the file that they have, if one of the records before it (`earlier`) is there. That one
+        /// can be the first import of the module of `record`, and the first import of a module in a file decides
+        /// its loader. False when no such record is there.
+        fn wait_for_plugin_answers(
+            &mut self,
+            importer: IndexInt,
+            earlier: [&[ImportRecord<'_>]; 2],
+            record: u32,
+            target: options::Target,
+        ) -> bool {
+            let at_plugins = |records: &[ImportRecord<'_>]| {
+                records.iter().any(|record| {
+                    record
+                        .flags
+                        .contains(bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS)
+                })
+            };
+            if !at_plugins(earlier[0]) && !at_plugins(earlier[1]) {
+                return false;
+            }
+            // No answer is to come for a record whose plugin failed.
+            let Some(at_plugins) = self.records_at_plugins.get_mut(&importer) else {
+                return false;
+            };
+            at_plugins.waiting.push((record, target));
+            true
         }
 
         /// Re-run the idempotent barrel seeding pass after a plugin `onResolve` result patches a record that the importer's parse-completion pass saw unresolved and skipped (#40606).
@@ -4518,17 +4723,36 @@ pub mod bv2_impl {
 
                             let target = resolve.import_record.original_target;
                             let dot_slash = OnceCell::new();
-                            let Ok(resolved) = this
-                                .transpiler_for_target(target)
+                            let transpiler = this.transpiler_for_target(target);
+                            let log = transpiler.log;
+                            let resolved = match transpiler
                                 .resolve_entry_point(resolve.import_record.specifier, &dot_slash)
-                            else {
-                                return;
+                            {
+                                Ok(resolved) => resolved,
+                                Err(err) => {
+                                    // As in `enqueue_entry_points_dev_server`: the file is gone.
+                                    if let Some(dev) = this.dev_server {
+                                        dev.handle_parse_task_failure(
+                                            err,
+                                            target.bake_graph(),
+                                            resolve.import_record.specifier,
+                                            log.cast_const(),
+                                            std::ptr::from_mut(this),
+                                        )
+                                        .expect("oom");
+                                        // SAFETY: `transpiler.log` is the `'a`-owned log; sole writer here.
+                                        unsafe { (*log).reset() };
+                                    }
+                                    return;
+                                }
                             };
-                            let Ok(source_index) = this.enqueue_entry_item(
+                            let Ok(source_index) = this.enqueue_entry_item_impl(
                                 &resolved,
                                 true,
                                 target,
                                 resolve.import_record.loader,
+                                EntryPathSource::Resolver,
+                                resolve.import_record.waits,
                             ) else {
                                 return;
                             };
@@ -5275,6 +5499,7 @@ pub mod bv2_impl {
                         range: import_record.range,
                         original_target,
                         loader: None,
+                        waits: false,
                     });
                     return true;
                 }
@@ -5291,6 +5516,7 @@ pub mod bv2_impl {
             target: options::Target,
             loader: Option<Loader>,
             slot: Option<usize>,
+            waits: bool,
         ) -> bool {
             if let Some(plugins) = self.plugins_ref() {
                 let mut temp_path = Fs::Path::init(entry_point);
@@ -5314,6 +5540,7 @@ pub mod bv2_impl {
                         range: bun_ast::Range::NONE,
                         original_target: target,
                         loader,
+                        waits,
                     });
                     return true;
                 }
@@ -5517,6 +5744,7 @@ pub mod bv2_impl {
                     target,
                     only_records: None,
                     plugin_answer: PluginAnswer::NotAsked,
+                    importer_failed: false,
                 },
                 resolve_queue,
             );
@@ -5524,6 +5752,12 @@ pub mod bv2_impl {
             if let Some(err) = last_error {
                 bun_core::scoped_log!(Bundle, "failed with error: {}", err.name());
                 resolve_queue.clear();
+                if let Some(dev_server) = this.dev_server {
+                    dev_server.import_pass_failed(
+                        result.source.path.key_for_incremental_graph(),
+                        target.bake_graph(),
+                    );
+                }
 
                 // A failed file's imports are not followed: the queue is cleared
                 // above. That includes the records barrel optimization deferred, so
@@ -5601,7 +5835,8 @@ pub mod bv2_impl {
     pub(crate) enum PluginAnswer<'r, 'a> {
         /// The plugins have not seen the records of this pass.
         NotAsked,
-        /// Every callback returned nothing for the one record of this pass. It resolves like any other record.
+        /// No callback named a module for the one record of this pass: each one returned nothing, or the record waited
+        /// for the answers to other records (`wait_for_plugin_answers`). It resolves like any other record.
         Declined,
         /// A callback named the module of the one record of this pass. This stands in for the resolver's answer.
         Path(&'r mut _resolver::Result<'a>),
@@ -5617,6 +5852,9 @@ pub mod bv2_impl {
         /// See `only_selected_record`.
         pub(crate) only_records: Option<&'r [u32]>,
         pub(crate) plugin_answer: PluginAnswer<'r, 'a>,
+        /// A late pass for a file of the dev server that failed: its last good module is the one that runs, so the
+        /// pass changes no module for what its records ask for.
+        pub(crate) importer_failed: bool,
     }
 
     /// `only_records`: barrel un-deferral passes the ascending indices of the records
@@ -5697,6 +5935,9 @@ pub mod bv2_impl {
 
             let mut last_error: Option<Error> = None;
             let for_dev_server = self.dev_server.is_some();
+            // (entry point, record, what the record asks for when that counts): see `WaitingEntry`.
+            let mut found_waiting_entries: Vec<(IndexInt, u32, Option<Option<Loader>>)> =
+                Vec::new();
 
             'outer: for i in 0..ctx.import_records.len() {
                 let (earlier_records, rest) = ctx.import_records.split_at_mut(i);
@@ -6223,7 +6464,8 @@ pub mod bv2_impl {
                 }
 
                 let mut html_import = HtmlImport::No;
-                if let Some(dev_server) = self.dev_server_handle() {
+                let mut counts_for_waiting_entry: Option<bool> = None;
+                if let Some(dev_server) = self.dev_server {
                     'brk: {
                         let is_html_import = path.loader(&self.transpiler.options.loaders)
                             == Some(Loader::Html)
@@ -6258,12 +6500,24 @@ pub mod bv2_impl {
 
                         import_record.source_index = Index::INVALID;
 
+                        let cached = dev_server.is_file_cached(
+                            path.text,
+                            bake_graph,
+                            source.path.key_for_incremental_graph(),
+                            request,
+                        );
+                        // An entry point that waits (`entries_waiting_for_imports`) has no module of another
+                        // bundle to keep. The import finds it below, and what it asks for counts or not.
+                        counts_for_waiting_entry = cached.and_then(|entry| entry.waits);
                         // An onResolve callback can name a module that the watcher never reports: the cache cannot tell when it is stale.
-                        if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
-                            && let Some(entry) =
-                                dev_server.is_file_cached(path.text, bake_graph, request)
-                            // The first import of a module in a file decides its loader, as it does for a new module.
-                            && (entry.exact
+                        let cached = cached.filter(|entry| {
+                            entry.waits.is_none()
+                                && !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
+                        });
+                        // The first import of a module in a file decides its loader, as it does for a new module.
+                        let keeps_module = cached.is_some_and(|entry| {
+                            entry.exact
+                                || ctx.importer_failed
                                 || has_import_of(ctx.records_before, path)
                                 || has_import_of(earlier_records, path)
                                 // The code of a file that imports a stylesheet is not the code for an import of
@@ -6272,6 +6526,23 @@ pub mod bv2_impl {
                                 || request
                                     .or_else(|| path.loader(self.loaders_for_target(target)))
                                     .is_some_and(Loader::is_css)
+                        });
+                        if cached.is_some()
+                            && !keeps_module
+                            && self.wait_for_plugin_answers(
+                                source.index.0,
+                                [ctx.records_before, &*earlier_records],
+                                (ctx.records_before.len() + i) as u32,
+                                ctx.target,
+                            )
+                        {
+                            import_record
+                                .flags
+                                .insert(bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS);
+                            continue 'outer;
+                        }
+                        if let Some(entry) = cached
+                            && (keeps_module
                                 || !dev_server.bundle_again_for_import(
                                     path.text,
                                     bake_graph,
@@ -6349,6 +6620,20 @@ pub mod bv2_impl {
                     .path_to_source_index_map(target)
                     .get_keyed(path, key_loader)
                 {
+                    if !self.entries_waiting_for_imports.is_empty()
+                        && self
+                            .entries_waiting_for_imports
+                            .iter()
+                            .any(|entry| entry.task.source_index.get() == id)
+                    {
+                        // A stylesheet does not ask the cache. It is in use, and it asks for the loader of the path.
+                        let counts = counts_for_waiting_entry == Some(true) || loader.is_css();
+                        found_waiting_entries.push((
+                            id,
+                            (ctx.records_before.len() + i) as u32,
+                            (counts && !ctx.importer_failed).then_some(request),
+                        ));
+                    }
                     if self.dev_server.is_some() && loader != Loader::Html {
                         import_record.path =
                             self.graph.input_files.items_source()[id as usize].path;
@@ -6422,6 +6707,23 @@ pub mod bv2_impl {
                     HtmlImport::AfterOnLoad => resolve_task.on_load_decides_html_import = true,
                 }
                 entry.insert(resolve_task);
+            }
+
+            for (id, record, asks) in found_waiting_entries {
+                let Some(entry) = self
+                    .entries_waiting_for_imports
+                    .iter_mut()
+                    .find(|entry| entry.task.source_index.get() == id)
+                else {
+                    continue;
+                };
+                entry.importers.push((source.index.0, record));
+                // The code of a file that fails here is not delivered.
+                if let Some(request) = asks
+                    && last_error.is_none()
+                {
+                    entry.asks = entry.asks.and(request);
+                }
             }
 
             last_error
@@ -6693,6 +6995,9 @@ pub mod bv2_impl {
                     target,
                     only_records,
                     plugin_answer,
+                    // The dev server keeps a file that failed with no parts.
+                    importer_failed: self.dev_server.is_some()
+                        && self.graph.ast.items_parts()[idx].len() == 0,
                 },
                 &mut resolve_queue,
             );

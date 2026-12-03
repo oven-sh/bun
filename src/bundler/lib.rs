@@ -409,10 +409,14 @@ bun_dispatch::link_interface! {
         fn handle_parse_task_failure(err: crate::Error, graph: bake_types::Graph, abs_path: &[u8], log: *const bun_ast::Log, bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), crate::Error>;
         fn put_or_overwrite_asset(path: *const (), contents: &[u8], content_hash: u64) -> Result<(), crate::Error>;
         fn track_resolution_failure(import_source: &[u8], specifier: &[u8], renderer: bake_types::Graph, loader: bun_ast::Loader) -> Result<(), crate::Error>;
-        // `request`: what the import asks for, see `ImportRecordFlags::ASKS_FOR_LOADER`.
-        fn is_file_cached(abs_path: &[u8], side: bake_types::Graph, request: Option<bun_ast::Loader>) -> Option<bake_types::CacheEntry>;
+        // `request`: what the import in `importer` asks for, see `ImportRecordFlags::ASKS_FOR_LOADER`.
+        fn is_file_cached(abs_path: &[u8], side: bake_types::Graph, importer: &[u8], request: Option<bun_ast::Loader>) -> Option<bake_types::CacheEntry>;
         // After a `CacheEntry` that is not `exact`, for a module that is not a stylesheet: true when the file is bundled again for the import. The file is then stale.
         fn bundle_again_for_import(abs_path: &[u8], side: bake_types::Graph, importer: &[u8], request: Option<bun_ast::Loader>) -> bool;
+        // The first pass over the imports of `importer` failed, and the bundler dropped the modules that it queued: a module that `bundle_again_for_import` made stale for `importer` is cached again.
+        fn import_pass_failed(importer: &[u8], side: bake_types::Graph);
+        // For an entry point with `EntryPoint::waits`, when the scan is idle: its loader, where `None` is the loader of its path. `asks` is what the import records of the bundle ask for.
+        fn loader_of_waiting_entry(abs_path: &[u8], side: bake_types::Graph, asks: bake_types::ImportAsks) -> Option<bun_ast::Loader>;
         fn asset_hash(abs_path: &[u8]) -> Option<u64>;
         fn current_bundle_start_data() -> *mut ();
         fn register_barrel_with_deferrals(path: &[u8]) -> Result<(), crate::Error>;

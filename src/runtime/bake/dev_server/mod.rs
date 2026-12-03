@@ -425,6 +425,9 @@ pub(crate) struct CurrentBundle {
     /// Unlike parse failures (`handleParseTaskFailure`), the resolution
     /// failures can be created asynchronously, and out of order.
     pub(crate) resolution_failure_entries: ArrayHashMap<serialized_failure::OwnerPacked, Log>,
+    /// The modules that `DevServer::bundle_again_for_import` made stale, each with the importer that
+    /// asked and the graph: see `DevServer::import_pass_failed`.
+    pub(crate) stale_for_imports: Vec<(Box<[u8]>, bake::Side, u32)>,
     pub(crate) pending_request: Option<PendingRequest>,
 }
 

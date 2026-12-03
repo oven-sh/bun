@@ -462,9 +462,12 @@ fn finalize_bundle_inner(
             *ctx.get_cached_index(bake::Side::Client, index) =
                 CachedFileIndex::from(Some(file_index));
             let built = ctx.built(index, bake::Graph::Client);
-            dev.graphs
-                .client
-                .restore_failed_css_root(file_index, hash(entry_key), built);
+            let was_css_root =
+                dev.graphs
+                    .client
+                    .restore_failed_css_root(file_index, hash(entry_key), built);
+            // As in `receive_client_chunk`, which this chunk does not reach.
+            dev.graphs.incremental_result.had_adjusted_edges |= !was_css_root;
             // This lets a server route's trace reach the failed client file.
             if metadata.imported_on_server {
                 dev.graphs

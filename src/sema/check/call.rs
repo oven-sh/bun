@@ -585,7 +585,7 @@ impl<'p, 's> Checker<'p, 's> {
         // reports its errors in the state at that time.
         if is_in_progress {
             if let Some(reported) = reported
-                && !self.ran_out_of_stack.get()
+                && self.rejected_at < serial
             {
                 let all = &mut self.errors_of_nested_resolutions;
                 match all.iter_mut().find(|r| r.0 == file && r.1 == call) {

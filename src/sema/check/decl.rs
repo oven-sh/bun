@@ -1689,43 +1689,45 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn local_type_params_of_several_declarations(&self, sym: Sym) -> SmallVec<[TypeId; 4]> {
-        let lists = self.files().type_param_lists(sym);
-        if let [(file, params)] = lists[..] {
+        let lists = self.files().type_param_lists_and_owners(sym);
+        if let [(file, params, _)] = lists[..] {
             return self.types_of_distinct_type_params(file, params);
         }
         // Each declaration has its own type parameters here. They're taken from a single
         // declaration as far as it has them, so that whatever a constraint or a default references
         // is among them. That's the declaration with the most type parameters, and among those the
         // first that specifies defaults.
-        let mut best: Option<(FileId, Span<TypeParamId>, bool)> = None;
-        for &(file, params) in &lists {
+        let mut best: Option<(FileId, Span<TypeParamId>, (bool, u32), bool)> = None;
+        for &(file, params, owner) in &lists {
             let hir = self.hir(file);
             let has_defaults = params.iter().any(|tp| hir[tp].default.is_some());
-            if best.is_none_or(|(_, most, with_defaults)| {
+            if best.is_none_or(|(_, most, _, with_defaults)| {
                 params.len() > most.len()
                     || params.len() == most.len() && has_defaults && !with_defaults
             }) {
-                best = Some((file, params, has_defaults));
+                best = Some((file, params, owner, has_defaults));
             }
         }
-        let Some((best_file, best, _)) = best else {
+        let Some((best_file, best, best_owner, _)) = best else {
             return SmallVec::new();
         };
-        let mut all: SmallVec<[(Atom, TypeId); 4]> = SmallVec::new();
-        for &(file, params) in &lists {
+        let mut all: SmallVec<[(Atom, (bool, u32), TypeId); 4]> = SmallVec::new();
+        for &(file, params, owner) in &lists {
             for tp in params.iter() {
                 let name = self.hir(file)[tp].name;
-                if all.iter().any(|known| known.0 == name) {
+                if all.iter().any(|known| known.0 == name && known.1 == owner) {
                     continue;
                 }
-                let param = match best.iter().find(|&b| self.hir(best_file)[b].name == name) {
+                let is_best =
+                    |&b: &TypeParamId| owner == best_owner && self.hir(best_file)[b].name == name;
+                let param = match best.iter().find(is_best) {
                     Some(b) => self.type_param(best_file, b),
                     None => self.type_param(file, tp),
                 };
-                all.push((name, param));
+                all.push((name, owner, param));
             }
         }
-        all.into_iter().map(|known| known.1).collect()
+        all.into_iter().map(|known| known.2).collect()
     }
 
     /// `getOuterTypeParametersOfClassOrInterface`: the type parameters of the declarations that

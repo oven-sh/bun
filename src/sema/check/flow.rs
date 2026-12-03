@@ -9284,6 +9284,50 @@ impl<'p, 's> Checker<'p, 's> {
         if !matches!(self.data(ty), TypeData::EvolvingArray(_)) {
             return ty;
         }
+        if self.task.commits()
+            && let Some(visited) = self.task.file.filter(|&visited| visited != file)
+            && self.is_checked_no_later_than(file, visited)
+        {
+            // The check of `file` resolves what is added in its own context before it asks for the array.
+            if self.task.was_discarded() {
+                return ty;
+            }
+            if self.task.is_trusted_about_every_cycle() {
+                self.resolve_array_mutation(file, expr);
+            }
+            let before = self.type_arguments_from_any;
+            let ty = self.add_mutation(file, ty, expr, unmade, delays_union);
+            if self.type_arguments_from_any != before {
+                self.task.discard_unless_first(|| false);
+            }
+            return ty;
+        }
+        self.add_mutation(file, ty, expr, unmade, delays_union)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_array_mutation(&mut self, file: FileId, expr: ExprId) {
+        let hir = self.hir(file);
+        match hir[expr].kind {
+            ExprKind::Call(_) if !self.is_in_flight(Query::Call(file, expr)) => {
+                self.resolved_signature(file, expr);
+            }
+            ExprKind::Assign { value, .. } if !self.is_in_flight(Query::Expr(file, value)) => {
+                self.type_of_expr(file, value);
+            }
+            _ => {}
+        }
+    }
+
+    fn add_mutation(
+        &mut self,
+        file: FileId,
+        ty: TypeId,
+        expr: ExprId,
+        unmade: &mut Option<ElementsSoFar>,
+        delays_union: bool,
+    ) -> TypeId {
         let hir = self.hir(file);
         match hir[expr].kind {
             ExprKind::Call(c) => {

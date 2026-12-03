@@ -67,7 +67,7 @@ void* mmap(void* address, size_t length, int protection, int flags, int fd, off_
     int page = (uintptr_t)address / PAGE;
     if (flags & MAP_FIXED) {
         if (has("free") || (has("min4096") && page)) return take("MAP_FIXED", address);
-        if (has("selinux") && page) return fail("MAP_FIXED", address, EACCES, "EACCES");
+        if (has("selinux")) return fail("MAP_FIXED", address, EACCES, "EACCES");
         return fail("MAP_FIXED", address, EPERM, "EPERM");
     }
     if (has("eopnotsupp")) return fail("MAP_FIXED_NOREPLACE", address, EOPNOTSUPP, "EOPNOTSUPP");
@@ -77,7 +77,7 @@ void* mmap(void* address, size_t length, int protection, int flags, int fd, off_
         say("hint", address, "elsewhere");
         return rawMap(has("free") || !address ? NULL : (void*)65536, length, protection, flags & ~MAP_FIXED_NOREPLACE, fd, offset);
     }
-    if (has("selinux") && page) return fail("MAP_FIXED_NOREPLACE", address, EACCES, "EACCES");
+    if (has("selinux")) return fail("MAP_FIXED_NOREPLACE", address, EACCES, "EACCES");
     if (isMapped[page]) return fail("MAP_FIXED_NOREPLACE", address, EEXIST, "EEXIST");
     if (has("free")) return take("MAP_FIXED_NOREPLACE", address);
     return fail("MAP_FIXED_NOREPLACE", address, EPERM, "EPERM");

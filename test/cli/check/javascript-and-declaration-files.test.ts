@@ -1,0 +1,52 @@
+// JavaScript files and declaration files: signatures and casts made from JSDoc tags, properties assigned in constructors,
+// CommonJS files that require themselves, globals of modules, and names in augmentations.
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { run } from "../../aot/harness/run";
+
+const compilerOptions = {
+  strict: true,
+  noEmit: true,
+  checkJs: true,
+  target: "esnext",
+  module: "preserve",
+  moduleResolution: "bundler",
+  lib: ["esnext"],
+  types: [],
+  skipLibCheck: true,
+};
+
+// The errors are those of TypeScript 7.0.2.
+test.concurrent.each<[string, Record<string, unknown>, Record<string, string>, string[]]>([
+  [
+    "a module's global in declaration files",
+    { skipLibCheck: false },
+    {
+      "lib.d.ts": `export as namespace Lib;
+export class A {}
+export class B extends Lib.A {}
+export let c: typeof Lib;
+export let d: Lib.A;
+`,
+      "other.d.ts": `export class C extends Lib.A {}
+`,
+      "main.js": `export {};
+`,
+    },
+    ["lib.d.ts(3,24) TS2686", "lib.d.ts(4,22) TS2686", "other.d.ts(1,24) TS2686"],
+  ],
+])("%s", async (_, options, files, errors) => {
+  using dir = tempDir("check-javascript-and-declaration-files", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),
+    ...files,
+  });
+  const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  const told = (stdout + stderr).matchAll(/^([\w.]+\(\d+,\d+\)): error (TS\d+)/gm);
+  expect({ told: [...told].map(([, at, code]) => `${at} ${code}`).sort(), exitCode }).toEqual({
+    told: errors.sort(),
+    exitCode: 1,
+  });
+});

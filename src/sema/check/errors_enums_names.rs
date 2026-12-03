@@ -41,6 +41,7 @@ impl Checker<'_, '_> {
         // files too. The other passes only support source files.
         if hir.kind == FileKind::Declaration {
             self.check_built_in_global_names(file);
+            self.check_umd_globals(file);
             return;
         }
         self.check_built_in_global_names(file);

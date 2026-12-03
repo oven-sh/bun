@@ -53,7 +53,8 @@ pub(crate) enum State {
         next: usize,
         missing: bool,
     },
-    Yes(Box<yes::Yes>),
+    /// Stdout is an fd. The line, tiled out to ~BUFSIZ.
+    Yes(Vec<u8>),
 }
 
 macro_rules! shell_builtins {
@@ -304,7 +305,6 @@ impl Builtin {
     /// impl the heap sweep already deleted; see
     /// `ShellSubprocess::defuse_array_buffer_unpins`. VM-shutdown finalizer
     /// only.
-    #[cfg(not(windows))]
     pub(crate) fn defuse_array_buf_pins(&mut self) {
         if let BuiltinInput::ArrayBuf { buf, .. } = &mut self.stdin {
             buf.defuse();
@@ -374,7 +374,7 @@ impl Builtin {
                 let mut is_socket = false;
                 let mut is_nonblocking = false;
 
-                let redirfd: bun_sys::Fd = if redirect.stdin() {
+                let redirfd: bun_sys::File = if redirect.stdin() {
                     let flags = redirect.to_flags();
                     let opened = shell_openat(cwd_fd, path, flags, perm).or_else(|error| {
                         let cwd = Self::shell(interp, cmd).cwd();
@@ -393,7 +393,7 @@ impl Builtin {
                                 ),
                             ));
                         }
-                        Ok(f) => f,
+                        Ok(f) => bun_sys::File::from_fd(f),
                     }
                 } else {
                     let cwd = Self::shell(interp, cmd).cwd();
@@ -429,29 +429,30 @@ impl Builtin {
                         }
                         Ok(f) => {
                             note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
-                            f.into_raw()
+                            f
                         }
                     }
                 };
 
                 if redirect.stdin() {
-                    let r = IOReader::init(redirfd, evtloop);
+                    let r = IOReader::init_exclusive(redirfd, evtloop);
                     r.set_interp(interp);
                     Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
-                }
-
-                if !redirect.stdout() && !redirect.stderr() {
                     return None;
                 }
 
                 // Honor the `pollable` computed by `open_for_writing_impl` on
                 // POSIX so a FIFO/socket target (whose fd is now O_NONBLOCK)
-                // takes the pollable path; Windows keeps the async writer.
+                // takes the pollable path.
+                #[cfg(windows)]
+                let pollable = !bun_sys::windows::is_disk_file(redirfd.fd());
                 let redirect_writer = IOWriter::init(
                     redirfd,
                     io_writer::Flags {
-                        pollable: if cfg!(windows) { true } else { pollable },
+                        pollable,
+                        #[cfg(not(windows))]
                         nonblock: is_nonblocking,
+                        #[cfg(not(windows))]
                         is_socket,
                         ..Default::default()
                     },
@@ -476,8 +477,6 @@ impl Builtin {
             }
             Some(ast::Redirect::JsBuf(jsbuf)) => {
                 // ── JS object redirect (`> ${arraybuf}` / `> ${blob}`).
-                // Safe accessor — single `unsafe` deref lives in
-                // `Interpreter::global_this_ref`.
                 let Some(global) = interp.global_this_ref() else {
                     interp.throw(crate::shell::ShellErr::Custom(
                         b"Invalid JS object reference in shell"
@@ -739,7 +738,7 @@ impl Builtin {
             (State::Exiting(_) | State::Which { .. } | State::Yes(_), Some(code))
             | (&State::Exiting(code), None) => Self::done(interp, cmd, code),
             (&State::Which { next, missing }, None) => which::print(interp, cmd, next, missing),
-            (State::Yes(_), None) => yes::Yes::write(interp, cmd),
+            (State::Yes(_), None) => yes::write(interp, cmd),
             (State::Idle | State::Mv(_), _) => Yield::suspended(),
         }
     }

@@ -30,7 +30,7 @@ import {
   tempDir,
 } from "harness";
 import { constants as osConstants, type as osType, tmpdir } from "os";
-import { join, sep } from "path";
+import { delimiter, join, parse, sep } from "path";
 import { TestRegistry } from "registry";
 import { pathToFileURL } from "url";
 
@@ -2380,14 +2380,17 @@ describe("the trusted set", () => {
       expect(exitCode).toBe(0);
     });
 
-    test.concurrent.skipIf(isWindows)("keeps commands in PATH", async () => {
+    test.concurrent.skipIf(isWindows).each([
+      ["keeps commands in PATH", "system"],
+      ["keeps commands in a PATH directory whose name ends with a backslash", "system\\"],
+    ])("%s", async (_, system) => {
       using ctx = await project("hoisted", {
         ...projectFiles(true),
-        "system/what-bin": "#!/bin/sh\nprintf system > what-bin.txt\n",
+        [`${system}/what-bin`]: "#!/bin/sh\nprintf system > what-bin.txt\n",
       });
-      await chmod(join(ctx.packageDir, "system", "what-bin"), 0o755);
+      await chmod(join(ctx.packageDir, system, "what-bin"), 0o755);
       const { err, exitCode } = await bun(ctx, ["install"], {
-        PATH: `${join(ctx.packageDir, "system")}:${ctx.env.PATH}`,
+        PATH: `${join(ctx.packageDir, system)}:${ctx.env.PATH}`,
       });
       expect(err).not.toContain("error:");
       expect(await readOutput(ctx, "hoisted")).toBe("system");
@@ -2442,6 +2445,29 @@ describe("the trusted set", () => {
     expect(await file(env.RUNS).text()).toBe(".");
     expect(exitCode).toBe(0);
   });
+
+  // `C:` is the current directory of that drive, not `C:\`.
+  test.concurrent(
+    "a dependency's script gets the entries of PATH without a trailing separator, but for a root",
+    async () => {
+      const printPath = `${bunExe()} -e 'await Bun.write("path.txt", String(process.env.PATH))'`;
+      using ctx = await project("hoisted", {
+        "package.json": { name: "foo", dependencies: { native: "file:./native" }, trustedDependencies: ["native"] },
+        "native/package.json": { name: "native", version: "1.0.0", scripts: { postinstall: printPath } },
+      });
+      const { root } = parse(ctx.packageDir);
+      const extra = join(ctx.packageDir, "extra");
+
+      const { err, exitCode } = await bun(ctx, ["install"], {
+        PATH: [ctx.env.PATH, root, extra + sep].join(delimiter),
+      });
+
+      expect(err).not.toContain("error:");
+      const path = await textOf(ctx.packageDir, "node_modules", "native", "path.txt");
+      expect(path!.split(delimiter)).toEqual(expect.arrayContaining([root, extra]));
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // A working directory keeps the case it was typed in, and `bun run` writes PATH from it.
   test.concurrent.skipIf(!isWindows)(
@@ -7211,6 +7237,26 @@ for (const forceWaiterThread of isLinux ? [false, true] : [false]) {
         expect(await proc.exited).toBe(0);
         assertManifestsPopulated(join(packageDir, ".bun-cache"), verdaccio.registryUrl());
 
+        expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
+      });
+
+      test("a script waits for another one to exit", async () => {
+        const pkg = { scripts: { postinstall: `if mkdir ../first; then ${bunExe()} -e 'Bun.sleepSync(1000)'; fi` } };
+        using ctx = await setupScriptPackages("hoisted", { a: pkg, b: pkg });
+        await writeFile(
+          ctx.packageJson,
+          JSON.stringify({ dependencies: { a: "1.0.0", b: "1.0.0" }, trustedDependencies: ["a", "b"] }),
+        );
+
+        await using proc = spawn({
+          cmd: [bunExe(), "install", "--concurrent-scripts=1"],
+          cwd: ctx.packageDir,
+          stdio: ["ignore", "ignore", "ignore"],
+          env: forceWaiterThread ? { ...ctx.env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" } : ctx.env,
+        });
+
+        expect(await proc.exited).toBe(0);
+        expect(existsSync(ctx.installed("first"))).toBeTrue();
         expect(proc.resourceUsage()?.cpuTime.total).toBeLessThan(750_000);
       });
 

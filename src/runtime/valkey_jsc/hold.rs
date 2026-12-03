@@ -1,7 +1,8 @@
 //! Who keeps the client's JS object alive.
 
+use core::cell::Cell;
 use core::marker::PhantomData;
-use std::rc::Rc;
+use core::ptr::NonNull;
 
 use bun_jsc::bindgen::JsWrapper;
 use bun_jsc::{JSValue, JsCell, Strong, WrapperGuard};
@@ -33,16 +34,19 @@ impl<'a> From<&'a WrapperGuard<'_, JSValkeyClient>> for Object<'a> {
 }
 
 /// Keeps the client and its object alive. Whatever will call back owns one.
+#[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct Hold {
+    ref_count: Cell<u32>,
     /// The VM's teardown finalizes rooted objects too.
     pub(crate) client: RefPtr<JSValkeyClient>,
     object: Strong,
 }
 
 impl Hold {
-    pub(crate) fn new(client: &JSValkeyClient, object: Object<'_>) -> Self {
+    pub(crate) fn new(client: &RefPtr<JSValkeyClient>, object: Object<'_>) -> Self {
         Self {
-            client: client.ref_guard(),
+            ref_count: Cell::new(1),
+            client: client.clone(),
             object: Strong::create(object.0, &client.global_object),
         }
     }
@@ -52,9 +56,10 @@ impl Hold {
     }
 }
 
-/// From a dial until its close event.
+/// From a dial until its close event. The socket has the [`Hold`].
 pub(crate) struct Dial {
-    pub(crate) hold: Rc<Hold>,
+    /// Only compared.
+    pub(crate) hold: NonNull<Hold>,
     pub(crate) attempt: Attempt,
     /// The error it failed with; none if it was only closed, by either side.
     pub(crate) failure: Option<Strong>,
@@ -69,8 +74,8 @@ impl SocketDial {
         self.0.set(Some(dial));
     }
 
-    pub(crate) fn hold(&self) -> Option<Rc<Hold>> {
-        Some(Rc::clone(&self.0.get().as_ref()?.hold))
+    pub(crate) fn hold(&self) -> Option<NonNull<Hold>> {
+        Some(self.0.get().as_ref()?.hold)
     }
 
     pub(crate) fn fail(&self, error: Strong) {

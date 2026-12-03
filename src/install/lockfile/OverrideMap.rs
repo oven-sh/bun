@@ -12,7 +12,6 @@ use bun_install::dependency::{
 };
 use bun_install::{PackageManager, PackageNameHash};
 use bun_output::{declare_scope, scoped_log};
-use bun_paths::resolve_path;
 use bun_semver::String as SemverString;
 use bun_semver::Version as SemverVersion;
 use bun_semver::string::Builder as SemverBuilder;
@@ -577,21 +576,6 @@ impl OverrideMap {
         });
     }
 
-    pub(crate) fn count(&self, string_bytes: &[u8], builder: &mut StringBuilder) {
-        for dep in self.map.values() {
-            dep.count(string_bytes, builder);
-        }
-        for rule in &self.scoped {
-            if let Some(parent) = &rule.parent {
-                parent.count(string_bytes, builder);
-            }
-            if rule.has_target_range() {
-                builder.count(rule.target_range.literal.slice(string_bytes));
-            }
-            rule.dep.count(string_bytes, builder);
-        }
-    }
-
     pub(crate) fn clone<PM: NpmAliasRegistry>(
         &self,
         pm: &mut PM,
@@ -737,66 +721,6 @@ impl OverrideMap {
     }
 
     // the rest of this struct is expression parsing code:
-
-    pub(crate) fn parse_count(
-        &mut self,
-        pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
-        json_source: &bun_ast::Source,
-        workspace_names: &WorkspaceMap,
-        expr: Expr,
-        builder: &mut StringBuilder,
-    ) {
-        if let Some((field, property)) = Field::of(&expr) {
-            property.expr.for_each_property(|key, _key_loc, value| {
-                if is_comment_key(key) {
-                    return;
-                }
-                builder.count(key);
-                if let Some(value) = value.as_utf8_string_literal() {
-                    if let Ok(Selector { parent, target }) = parse_selector(key) {
-                        builder.count(target.name);
-                        builder.count(target.range);
-                        if let Some(parent) = parent {
-                            builder.count(parent.name);
-                            builder.count(parent.range);
-                        }
-                    }
-                    builder.count(value);
-                    count_ref_value(pm, log, json_source, workspace_names, &expr, value, builder);
-                    return;
-                }
-                if field != Field::Overrides || !value.is_object() {
-                    return;
-                }
-                if let Ok(parent) = parse_package_segment(key) {
-                    builder.count(parent.name);
-                    builder.count(parent.range);
-                }
-                value.for_each_property(|child_key, _child_key_loc, child_value| {
-                    if is_comment_key(child_key) {
-                        return;
-                    }
-                    if let Ok(selector) = parse_selector(child_key) {
-                        builder.count(selector.target.name);
-                        builder.count(selector.target.range);
-                    }
-                    if let Some(child_value) = child_value.as_utf8_string_literal() {
-                        builder.count(child_value);
-                        count_ref_value(
-                            pm,
-                            log,
-                            json_source,
-                            workspace_names,
-                            &expr,
-                            child_value,
-                            builder,
-                        );
-                    }
-                });
-            });
-        }
-    }
 
     pub(crate) fn parse_append(
         &mut self,
@@ -1378,29 +1302,6 @@ fn declared_dependency(root: &Expr, name: &[u8]) -> Option<Expr> {
     })
 }
 
-fn count_ref_value(
-    pm: &mut PackageManager,
-    log: &mut bun_ast::Log,
-    source: &bun_ast::Source,
-    workspace_names: &WorkspaceMap,
-    root_json: &Expr,
-    value: &[u8],
-    builder: &mut StringBuilder,
-) {
-    let Some(ref_name) = value.strip_prefix(b"$") else {
-        return;
-    };
-    if let Some(declared) = declared_dependency(root_json, ref_name) {
-        if let Some(literal) = declared.as_utf8_string_literal() {
-            builder.count(literal);
-        }
-        return;
-    }
-    if let Ok(Some(literal)) = workspace_ref_literal(pm, log, source, workspace_names, ref_name) {
-        builder.count(&literal);
-    }
-}
-
 fn workspace_ref_literal(
     pm: &mut PackageManager,
     log: &mut bun_ast::Log,
@@ -1412,21 +1313,11 @@ fn workspace_ref_literal(
         return Ok(None);
     }
     let root_dir: &[u8] = package_json_dir(source);
-    let mut path_buf = bun_paths::path_buffer_pool::get();
     let mut found: Option<Vec<u8>> = None;
     for relative_dir in workspace_names.keys() {
-        let Some(abs_package_json_path) =
-            resolve_path::join_abs_string_buf_checked::<bun_paths::platform::Auto>(
-                root_dir,
-                &mut path_buf.0,
-                &[&relative_dir[..], b"package.json"],
-            )
-        else {
-            continue;
-        };
         let GetResult::Entry(entry) = pm.workspace_package_json_cache.get_with_path(
             log,
-            abs_package_json_path,
+            &bun_paths::Path::resolve(&[root_dir, relative_dir, b"package.json"]),
             GetJSONOptions {
                 init_reset_store: false,
                 guess_indentation: true,

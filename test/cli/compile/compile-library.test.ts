@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isCI, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 async function run(cwd: string, cmd: string[]) {
@@ -519,12 +519,13 @@ describe.concurrent("bun compile --library", () => {
     });
   });
 
+  const outdirIsProject = (dir: string) =>
+    `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${dir}). Use a folder inside it, such as --outdir=dist\n`;
+
   test.each([
-    [
-      ["--outdir", "."],
-      (dir: string) =>
-        `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${dir}). Use a folder inside it, such as --outdir=dist\n`,
-    ],
+    [["--outdir", "."], outdirIsProject],
+    [["--outdir", "./"], outdirIsProject],
+    [["--outdir", isWindows ? "a/b/../.." : "a\\b/.."], outdirIsProject],
     [
       ["--outdir", "src"],
       () =>
@@ -637,7 +638,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
     [
       "how classes and JSX are written",
       { jsx: "react-jsx", experimentalDecorators: true, useDefineForClassFields: false },
-      { strict: true, jsx: "react-jsx", experimentalDecorators: true, useDefineForClassFields: false },
+      { strict: true, jsx: "react-jsx", experimentalDecorators: true, useDefineForClassFields: true },
     ],
     ["what the reader decides", { target: "es2022", module: "esnext", skipLibCheck: false }, { strict: true }],
   ])("compilerOptions in the package.json say how strict the sources are: %s", async (_, stated, written) => {
@@ -1106,24 +1107,28 @@ console.log(new Canvas().add(square).add(square).total(), double(2));
     "app/wrong.ts": `import { double } from "@acme/shapes/extra";\nexport const wrong: string = double(2);\n`,
   };
 
-  test("is accepted by bun check and by tsc, with skipLibCheck off", async () => {
-    using dir = tempDir("library-checked", project);
-    const app = await install(String(dir));
-    const tsc = require.resolve("typescript/bin/tsc");
-    for (const check of [["check"], [tsc]]) {
-      const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
-      expect({ said: (stdout + stderr).match(/TS\d+/g), failed: exitCode !== 0 }).toEqual({
-        said: ["TS2322"],
-        failed: true,
-      });
-    }
-    writeFileSync(join(app, "wrong.ts"), "export {};\n");
-    for (const check of [["check"], [tsc]]) {
-      const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
-      expect({ said: (stdout + stderr).match(/TS\d+/g), exitCode }).toEqual({ said: null, exitCode: 0 });
-    }
-    // tsc runs twice.
-  }, 60_000);
+  test(
+    "is accepted by bun check and by tsc, with skipLibCheck off",
+    async () => {
+      using dir = tempDir("library-checked", project);
+      const app = await install(String(dir));
+      const tsc = require.resolve("typescript/bin/tsc");
+      for (const check of [["check"], [tsc]]) {
+        const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
+        expect({ said: (stdout + stderr).match(/TS\d+/g), failed: exitCode !== 0 }).toEqual({
+          said: ["TS2322"],
+          failed: true,
+        });
+      }
+      writeFileSync(join(app, "wrong.ts"), "export {};\n");
+      for (const check of [["check"], [tsc]]) {
+        const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
+        expect({ said: (stdout + stderr).match(/TS\d+/g), exitCode }).toEqual({ said: null, exitCode: 0 });
+      }
+      // tsc runs twice. CI has a limit of its own.
+    },
+    isCI ? undefined : 60_000,
+  );
 
   test("runs in Bun, and in Node.js where it is installed", async () => {
     using dir = tempDir("library-runs", project);

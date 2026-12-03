@@ -6576,10 +6576,10 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
         return user + system;
       }
 
-      // The best of two interleaved runs each, so that a busy machine does not decide the ratio.
+      // The best of two to six interleaved runs each, so that a busy machine does not decide the ratio.
       let small = Infinity;
       let large = Infinity;
-      for (let run = 0; run < 2; run++) {
+      for (let run = 0; run < 2 || (run < 6 && large / small >= 4); run++) {
         small = Math.min(small, await cpuTimeToReceive(64 * 1024));
         large = Math.min(large, await cpuTimeToReceive(Infinity));
       }

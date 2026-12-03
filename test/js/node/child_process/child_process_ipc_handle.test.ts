@@ -1,9 +1,71 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, nodeExe, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, nodeExe, tempDir, tls } from "harness";
 
 const node = nodeExe();
 
-describe.skipIf(isWindows)("process.send(message, handle)", () => {
+// After the handoff, the parent and the child both poll one listening socket. On Windows, libuv
+// submitted each AFD poll as exclusive. An exclusive poll completes the exclusive polls of every
+// process that shares the socket, so the two processes completed each other's polls in a loop.
+// There is no event to wait for, so the test measures the CPU time of both processes while idle.
+test.concurrent.skipIf(!isWindows)(
+  "a parent and a child that share a listening socket do not spin while idle",
+  async () => {
+    using dir = tempDir("ipc-handle-shared-idle", {
+      "parent.js": `
+const { fork } = require('node:child_process');
+const net = require('node:net');
+const child = fork('child.js');
+const server = net.createServer();
+server.listen(0, '127.0.0.1', () => child.send('server', server));
+child.once('message', () => {
+  const start = process.cpuUsage();
+  setTimeout(() => {
+    const usage = process.cpuUsage(start);
+    child.once('message', childMs => {
+      console.log(JSON.stringify({ parentMs: Math.round((usage.user + usage.system) / 1000), childMs }));
+      server.close();
+      child.disconnect();
+    });
+    child.send('report');
+  }, 2000);
+});
+`,
+      "child.js": `
+let server, start;
+process.on('message', (m, handle) => {
+  if (m === 'server') {
+    server = handle;
+    start = process.cpuUsage();
+    process.send('listening');
+  } else if (m === 'report') {
+    const usage = process.cpuUsage(start);
+    process.send(Math.round((usage.user + usage.system) / 1000));
+  }
+});
+process.on('disconnect', () => server.close());
+`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "parent.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringMatching(/^\{.*\}\n$/),
+      stderr: "",
+      exitCode: 0,
+    });
+    const { parentMs, childMs } = JSON.parse(stdout);
+    // In the 2 s window, the spin costs the two processes 1000 ms or more of CPU time. Without the
+    // spin, the two processes use less than 250 ms, also on a debug build.
+    expect(parentMs + childMs).toBeLessThan(600);
+  },
+);
+
+describe("process.send(message, handle)", () => {
   test.concurrent("bun parent -> bun child: net.Server handle and message both arrive", async () => {
     using dir = tempDir("ipc-handle-bun-bun", {
       "parent.js": `
@@ -246,6 +308,57 @@ process.on('message', (m, server) => {
       });
     });
 
+  // macOS answers EMSGSIZE where Linux answers EAGAIN. The lengths leave different room behind.
+  // On Windows the channel is framed, and fs.writeSync() blocks when it is full.
+  test.concurrent.skipIf(isWindows).each([2, 13])(
+    "a handle waits for room in a channel filled with lines of %d bytes",
+    async length => {
+      using dir = tempDir("ipc-handle-full-channel", {
+        "parent.js": `
+const child = require("node:child_process").fork("child.js");
+child.on("message", (message, handle) => handle?.close(() => (console.log("got", message), child.disconnect())));
+const deadline = Date.now() + 120_000;
+while (!require("node:fs").existsSync("waited") && Date.now() < deadline) Bun.sleepSync(1);
+`,
+        "child.js": `
+const fs = require("node:fs");
+const { getEventLoopStats } = require("bun:internal-for-testing");
+process.on("disconnect", () => server.close());
+process.on("exit", () => fs.writeFileSync("waited", ""));
+const server = require("node:net").createServer().listen(0, "127.0.0.1", () => process.send("open", () => {
+  for (const length of [1000, ${length}]) {
+    try {
+      for (;;) fs.writeSync(3, Buffer.alloc(length - 1, "1") + "\\n");
+    } catch (error) {
+      if (error.code !== "EAGAIN") throw error;
+    }
+  }
+  process.send("server", server);
+  const { iteration } = getEventLoopStats();
+  // No event says that the channel did not close and the loop did not spin.
+  setTimeout(() => {
+    console.log("connected", process.connected, "spins", getEventLoopStats().iteration - iteration > 50);
+    fs.writeFileSync("waited", "");
+  }, 100);
+}));
+`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--no-orphans", "parent.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: "connected true spins false\ngot server\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
   test.concurrent("destroying a socket right after send() does not lose the queued handle", async () => {
     using dir = tempDir("ipc-handle-destroy-race", {
       "parent.js": `
@@ -442,9 +555,12 @@ process.on('message', (m, socket) => {
     });
   });
 
-  test.concurrent("dgram.Socket handle arrives as a bound dgram.Socket the child can send/receive on", async () => {
-    using dir = tempDir("ipc-handle-dgram", {
-      "parent.js": `
+  // As in Node.js, a UDP socket cannot be sent on Windows.
+  test.concurrent.skipIf(isWindows)(
+    "dgram.Socket handle arrives as a bound dgram.Socket the child can send/receive on",
+    async () => {
+      using dir = tempDir("ipc-handle-dgram", {
+        "parent.js": `
 const { fork } = require('node:child_process');
 const dgram = require('node:dgram');
 
@@ -480,7 +596,7 @@ server.bind(0, '127.0.0.1', () => {
   });
 });
 `,
-      "child.js": `
+        "child.js": `
 const dgram = require('node:dgram');
 process.on('message', (m, socket) => {
   if (!(socket instanceof dgram.Socket)) return process.send({ error: 'handle was ' + typeof socket });
@@ -491,22 +607,23 @@ process.on('message', (m, socket) => {
   process.send('ready');
 });
 `,
-    });
+      });
 
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "parent.js"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ exitCode, stderr, response: stdout.includes("RESPONSE:pong:ping") }).toEqual({
-      exitCode: 0,
-      stderr: expect.any(String),
-      response: true,
-    });
-  });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "parent.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ exitCode, stderr, response: stdout.includes("RESPONSE:pong:ping") }).toEqual({
+        exitCode: 0,
+        stderr: expect.any(String),
+        response: true,
+      });
+    },
+  );
 
   test.concurrent("received net.Socket has connecting=false and remoteAddress synchronously", async () => {
     using dir = tempDir("ipc-handle-connecting", {
@@ -666,7 +783,8 @@ server.listen(0, '127.0.0.1', () => {
     },
   );
 
-  test.concurrent("a received handle that lands on fd 0 is adopted", async () => {
+  // Sockets are not file descriptors on Windows.
+  test.concurrent.skipIf(isWindows)("a received handle that lands on fd 0 is adopted", async () => {
     using dir = tempDir("ipc-handle-fd0", {
       "parent.js": `
 const { fork } = require('node:child_process');
@@ -704,7 +822,10 @@ process.on('message', (m, sock) => {
     });
     expect(exitCode).toBe(0);
   });
+});
 
+const runtimes = [["bun", bunExe()], ...(node ? [["node", node]] : [])];
+describe.each(runtimes)("%s: process.send(message, handle), then disconnect()", (runtime, exe) => {
   // node: a sent socket is detached from the sender's net.Socket (no 'end'/'close' there when the
   // receiver finishes with it), and disconnect() waits for the messages queued behind an un-acked
   // handle to be delivered. https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js
@@ -745,7 +866,7 @@ process.on('disconnect', () => process.exit(sawQueued ? 0 : 3));
 `,
       });
       await using proc = Bun.spawn({
-        cmd: [bunExe(), "parent.js"],
+        cmd: [exe, "parent.js"],
         env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",
@@ -797,7 +918,7 @@ const server = net.createServer().listen(0, '127.0.0.1', () => {
 `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "parent.js"],
+      cmd: [exe, "parent.js"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
@@ -814,4 +935,159 @@ const server = net.createServer().listen(0, '127.0.0.1', () => {
     });
     expect(exitCode).toBe(0);
   });
+
+  // "big" does not fit in the buffer of the channel, so what follows is still queued.
+  test.concurrent.each([
+    { from: "parent", serialization: "json", sends: ["big", "a+handle", "b"] },
+    { from: "parent", serialization: "advanced", sends: ["big", "a+handle", "b"] },
+    { from: "parent", serialization: "json", sends: ["big+handle", "a"] },
+    { from: "parent", serialization: "json", sends: ["big", "a+handle", "b", "c+handle", "d"] },
+    { from: "child", serialization: "json", sends: ["big", "a+handle", "b"] },
+    { from: "child", serialization: "advanced", sends: ["big", "a+handle", "b"] },
+    // On Windows, a write is reported later whatever its size.
+    { from: "parent", serialization: "json", sends: ["a+handle", "b"] },
+  ])("the $from delivers $sends ($serialization)", async ({ from, serialization, sends }) => {
+    using dir = tempDir("ipc-handle-queued-disconnect", {
+      "index.js": `
+const isChild = process.argv[2] === "child";
+const open = () => isChild ? process : require("node:child_process").fork(__filename, ["child"], { serialization: "${serialization}" });
+const log = [];
+process.on("exit", () => console.log(JSON.stringify(log)));
+if (isChild === ${from === "child"}) {
+  const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
+    const channel = open();
+    channel.on("disconnect", () => server.close());
+    for (const send of ${JSON.stringify(sends)}) {
+      const [name, handle] = send.split("+");
+      const message = { name, pad: Buffer.alloc(name === "big" ? 2 << 20 : 0, "x").toString() };
+      channel.send(message, handle && server, error => log.push("sent " + send + " " + error));
+    }
+    channel.disconnect();
+    log.push("connected " + channel.connected);
+  });
+} else {
+  open().on("message", ({ name }, handle) => {
+    log.push(name + (handle ? "+handle" : ""));
+    handle?.close();
+  });
+}
+`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [exe, "index.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const logs = stdout.trim().split("\n").sort();
+    const sender = ["connected false", ...sends.map(send => `sent ${send} null`)];
+    expect({ logs, stderr }).toEqual({ logs: [JSON.stringify(sends), JSON.stringify(sender)], stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.skipIf(isWindows)("a handle that found the channel full arrives", async () => {
+    using dir = tempDir("ipc-handle-full-channel", {
+      "parent.js": `
+const child = require("node:child_process").fork("child.js");
+child.on("message", (message, handle) => handle?.close(() => console.log(message)));
+const deadline = Date.now() + 120_000;
+while (!require("node:fs").existsSync("full") && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+`,
+      "child.js": `
+const fs = require("node:fs");
+const server = require("node:net").createServer().listen(0, "127.0.0.1", () => process.send("open", () => {
+  for (const line of ['"' + Buffer.alloc(1000, "x") + '"\\n', "0\\n"]) {
+    try {
+      for (;;) fs.writeSync(3, line);
+    } catch (error) {
+      if (error.code !== "EAGAIN") throw error;
+    }
+  }
+  // Nothing can be written before the parent reads.
+  process.send("server", server, () => fs.existsSync("full") || (console.log("lost"), process.exit()));
+  process.disconnect();
+  process.on("disconnect", () => server.close());
+  setImmediate(setImmediate, () => fs.writeFileSync("full", ""));
+}));
+process.on("exit", () => fs.writeFileSync("full", ""));
+`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [exe, "parent.js"],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: "1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // Not as node on macOS, which takes EMSGSIZE for a failure and then waits for an ack that cannot come.
+    const log = runtime === "node" && isMacOS ? "lost\n" : "server\n";
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: log, stderr: "", exitCode: 0 });
+  });
+
+  // The child never reads the channel. Windows waits for the write in progress before it closes a pipe.
+  test.concurrent.each([
+    {
+      ends: "when the peer is killed",
+      handle: "server",
+      turns: 10,
+      // Not as node, which calls disconnect() a second time at the end of the channel.
+      log: { bun: "kill\ndisconnect\n", node: "kill\nERR_IPC_DISCONNECTED\n" }[runtime],
+    },
+    ...(isWindows ? [] : [{ ends: "at once without a handle", handle: undefined, turns: 0, log: "disconnect\n" }]),
+  ])("the wait ends $ends", async ({ handle, turns, log }) => {
+    using dir = tempDir("ipc-handle-queued-disconnect-ends", {
+      "parent.js": `
+const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
+  const child = require("node:child_process").fork("child.js", { stdio: ["pipe", "inherit", "inherit", "ipc"] });
+  const end = event => { console.log(event); child.kill("SIGKILL"); server.close(); };
+  child.on("disconnect", () => end("disconnect")).on("error", error => end(error.code));
+  child.send(Buffer.alloc(2 << 20, "x").toString());
+  child.send("a", ${handle});
+  child.disconnect();
+  let turns = ${turns};
+  if (turns) setImmediate(function turn() {
+    if (--turns) return setImmediate(turn);
+    console.log("kill");
+    child.kill("SIGKILL");
+  });
+});
+`,
+      "child.js": `require("node:fs").readSync(0, Buffer.alloc(1));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [exe, "parent.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: log, stderr: "", exitCode: 0 });
+  });
+});
+
+test.skipIf(!isWindows)("sending a dgram.Socket fails with ENOTSUP on Windows", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const child = require("child_process").spawn(process.execPath, ["-e", "process.on('message', () => {})"], {
+         stdio: ["ignore", "inherit", "inherit", "ipc"],
+       });
+       const socket = require("dgram").createSocket("udp4").bind(0, "127.0.0.1", () => {
+         child.send("x", socket, error => {
+           console.log(error.code);
+           socket.close();
+           child.disconnect();
+         });
+       });`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("ENOTSUP\n");
+  expect(await proc.exited).toBe(0);
 });

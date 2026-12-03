@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use bun_paths::resolve_path::basename;
+use bun_paths::basename;
 use bun_sema::atom::{Interner, known};
 use bun_sema::bind::{BindOptions, RuntimeBindOptions};
 use bun_sema::file_analysis::{FileInputs, analyze_file};
@@ -40,6 +40,7 @@ pub(crate) fn imports_vitest(path: &[u8], text: &[u8]) -> bool {
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
+        accepts_legacy_octal: true,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text, &atoms);

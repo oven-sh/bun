@@ -48,10 +48,6 @@ pub enum Error {
     ConnectionFailed,
     #[error("InvalidOptions")]
     InvalidOptions,
-    #[error("FailedToInitPipe")]
-    FailedToInitPipe,
-    #[error("FailedToBindPipe")]
-    FailedToBindPipe,
     #[error("HTTPForbidden")]
     HTTPForbidden,
     #[error("ExampleNotFound")]
@@ -214,8 +210,6 @@ pub enum Error {
     #[error(transparent)]
     Resolver(#[from] bun_resolver::Error),
     #[error(transparent)]
-    Paths(#[from] bun_paths::Error),
-    #[error(transparent)]
     Parsers(#[from] bun_parsers::Error),
     #[error(transparent)]
     Bunfig(#[from] bun_bunfig::Error),
@@ -242,13 +236,6 @@ pub enum Error {
 impl From<bun_sys::Error> for Error {
     fn from(e: bun_sys::Error) -> Self {
         Self::Sys(e.into())
-    }
-}
-
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
     }
 }
 
@@ -349,8 +336,6 @@ impl Error {
             Self::InvalidValue => "InvalidValue",
             Self::ConnectionFailed => "ConnectionFailed",
             Self::InvalidOptions => "InvalidOptions",
-            Self::FailedToInitPipe => "FailedToInitPipe",
-            Self::FailedToBindPipe => "FailedToBindPipe",
             Self::HTTPForbidden => "HTTPForbidden",
             Self::ExampleNotFound => "ExampleNotFound",
             Self::GitHubRepositoryNotFound => "GitHubRepositoryNotFound",
@@ -433,7 +418,6 @@ impl Error {
             Self::Spawn(e) => e.name(),
             Self::Install(e) => e.name(),
             Self::Resolver(e) => e.name(),
-            Self::Paths(e) => e.name(),
             Self::Parsers(e) => e.name(),
             Self::Bunfig(e) => e.name(),
             Self::JsParser(e) => e.name(),

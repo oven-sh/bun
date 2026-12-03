@@ -271,7 +271,7 @@ fn finish_migration(
     if let Some(path) = crate::lockfile_real::join_top_level_dir(&[b"package.json"])
         && let crate::GetJsonResult::Entry(root) = manager
             .workspace_package_json_cache
-            .get_with_path(log, path.slice(), Default::default())
+            .get_with_path(log, &path, Default::default())
     {
         bun_core::handle_oom(crate::lockfile_real::package::append_patched_dependencies(
             lockfile,
@@ -305,9 +305,6 @@ pub(crate) fn parse_root_overrides(
     }
     let root_package = *this.packages.get(0);
     let (mut builder, lf) = this.string_builder_split();
-    lf.overrides
-        .parse_count(manager, log, source, workspace_names, json, &mut builder);
-    builder.allocate()?;
     lf.overrides.parse_append(
         manager,
         lf.dependencies.as_slice(),
@@ -317,9 +314,7 @@ pub(crate) fn parse_root_overrides(
         workspace_names,
         json,
         &mut builder,
-    )?;
-    builder.clamp();
-    Ok(())
+    )
 }
 
 /// True when the migrator already printed the version warn/error + upgrade note, so lockfile-load reporters must stay quiet.
@@ -518,7 +513,6 @@ fn migrate_npm_lockfile(
                 NamesArray::Immutable(json_array.get(), json_array_loc),
                 &json_src,
                 wksp_loc,
-                None,
                 MissingWorkspace::Skip,
             )?;
             debug!("found {} workspace packages", workspace_packages_count);

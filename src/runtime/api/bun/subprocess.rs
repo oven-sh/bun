@@ -4,7 +4,7 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 
-use bun_ptr::{RefCount, RefPtr};
+use bun_ptr::{Attached, RefCount, RefPtr};
 
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{
@@ -18,16 +18,12 @@ use enumset::{EnumSet, EnumSetType};
 // external `bun_spawn` crate. The `bun_spawn` workspace crate only carries the
 // platform-thin `Stdio`/`Status` shims used by `bun.spawnSync` callers.
 use crate::api::bun::Terminal;
-#[cfg(not(windows))]
-use crate::api::bun_process::ExtraPipe;
-use crate::api::bun_process::{Process, Rusage, Status};
+use crate::api::bun_process::{ExtraPipe, Process, Rusage, Status};
 use crate::ipc as IPC;
 use crate::node::node_cluster_binding;
 use crate::timer::{EventLoopTimer, EventLoopTimerState};
 use crate::webcore::streams::SourceHandle;
 use crate::webcore::{self, AbortSignal, FileSink};
-#[cfg(windows)]
-use bun_libuv_sys::UvHandle as _;
 
 #[path = "subprocess/ResourceUsage.rs"]
 pub(crate) mod resource_usage;
@@ -55,13 +51,7 @@ bun_output::declare_scope!(IPC, visible);
 
 pub(crate) use crate::generated_bindgen::subprocess::js_Subprocess as js;
 
-/// Platform-dependent stdio result type.
 pub(crate) use bun_spawn::subprocess::StdioResult;
-
-#[cfg(windows)]
-type StdioPipeItem = StdioResult;
-#[cfg(not(windows))]
-type StdioPipeItem = ExtraPipe;
 
 pub(crate) type StaticPipeWriter = static_pipe_writer::StaticPipeWriter<webcore::AnyBlob>;
 
@@ -86,12 +76,11 @@ pub(crate) use bun_spawn::process::StdioKind;
 #[derive(bun_ptr::RefCounted)]
 pub struct Subprocess<'a> {
     pub(crate) ref_count: RefCount<Subprocess<'a>>,
-    /// The construction ref on the `Process` (detached in [`Subprocess::finalize`]).
-    pub(crate) process: RefPtr<Process>,
+    pub(crate) process: bun_spawn::ProcessHandle,
     pub(crate) stdin: JsCell<Writable>,
     pub(crate) stdout: JsCell<Readable>,
     pub(crate) stderr: JsCell<Readable>,
-    pub(crate) stdio_pipes: JsCell<Vec<StdioPipeItem>>,
+    pub(crate) stdio_pipes: JsCell<Vec<ExtraPipe>>,
     pub(crate) pid_rusage: Cell<Option<Rusage>>,
 
     /// Terminal attached to this subprocess (if spawned with terminal option)
@@ -103,14 +92,14 @@ pub struct Subprocess<'a> {
     pub closed: Cell<EnumSet<StdioKind>>,
     pub this_value: JsCell<JsRef>,
 
-    pub(crate) ipc_data: JsCell<Option<RefPtr<IPC::SendQueue>>>,
+    pub(crate) ipc_data: JsCell<Option<Attached<IPC::SendQueue>>>,
     pub(crate) flags: Cell<Flags>,
 
     /// Weak observer of the stdin `FileSink` — holds no ownership/ref. `onStdinDestroyed`
     /// nulls this before the sink is freed, so it is never dereferenced after the sink dies.
     pub(crate) weak_file_sink_stdin_ptr: Cell<Option<NonNull<FileSink>>>,
     /// Held for the stdin `FileSink`, which points back here.
-    pub(crate) stdin_sink_ref: JsCell<Option<RefPtr<Subprocess<'a>>>>,
+    pub(crate) stdin_sink_ref: Cell<Option<RefPtr<Subprocess<'a>>>>,
     /// Follows the `signal` option until `clear_abort_signal`; armed only in a
     /// `Bun.ModuleGraph` context, which kills it when disposed (children
     /// of the realm's own script are the process auto-killer's).
@@ -164,10 +153,8 @@ impl Subprocess<'_> {
         self.flags.set(v);
     }
 
-    pub(crate) fn hold_for_stdin_sink(&self) {
-        // SAFETY: `self` is the live heap allocation.
-        let this = unsafe { RefPtr::init_ref(self.as_ctx_ptr()) };
-        self.stdin_sink_ref.set(Some(this));
+    pub(crate) fn hold_for_stdin_sink(self: &RefPtr<Self>) {
+        self.stdin_sink_ref.set(Some(self.clone()));
     }
 }
 
@@ -177,7 +164,6 @@ bitflags::bitflags! {
     pub struct Flags: u8 {
         const IS_SYNC                      = 1 << 0;
         const HAS_STDIN_DESTRUCTOR_CALLED  = 1 << 2;
-        const FINALIZED                    = 1 << 3;
         const IS_STDIN_A_READABLE_STREAM   = 1 << 5;
         /// Terminal was created inline by spawn (vs. an existing Terminal passed
         /// by the caller). Owned terminals are closed when the subprocess exits
@@ -402,12 +388,11 @@ impl Subprocess<'_> {
         }
         self.observable_getters
             .set(self.observable_getters.get() | ObservableGetter::Stderr);
-        let exited = self.has_exited();
         // The stream is the script's that reads the property.
-        self.stderr.with_mut(|s| s.to_js(&cx.js_thread(), exited))
+        self.stderr.with_mut(|s| s.to_js(&cx.js_thread()))
     }
 
-    pub(crate) fn get_stdin(&self, cx: &mut JsScope<'_>) -> JSValue {
+    pub(crate) fn get_stdin(self: &RefPtr<Self>, cx: &mut JsScope<'_>) -> JSValue {
         // When terminal is used, stdin goes through the terminal
         if self.terminal.get().is_some() {
             return JSValue::NULL;
@@ -429,9 +414,8 @@ impl Subprocess<'_> {
         // NOTE: ownership of internal buffers is transferred to the JSValue, which
         // gets cached on JSSubprocess (created via bindgen). This makes it
         // re-accessable to JS code but not via `self.stdout`, which is now `.closed`.
-        let exited = self.has_exited();
         // The stream is the script's that reads the property.
-        self.stdout.with_mut(|s| s.to_js(&cx.js_thread(), exited))
+        self.stdout.with_mut(|s| s.to_js(&cx.js_thread()))
     }
 
     pub(crate) fn async_dispose(
@@ -497,22 +481,15 @@ impl Subprocess<'_> {
     pub(crate) fn close_readable_pipes(&self) {
         for out in [&self.stdout, &self.stderr] {
             if let Some(pipe) = out.get().pipe() {
-                PipeReader::close(&pipe);
+                #[cfg(windows)]
+                pipe.read_available();
+                pipe.close();
             }
         }
     }
 
-    pub(crate) fn kill(
-        &self,
-        this_value: JsWrapper<'_, Self>,
-        cx: &mut JsScope<'_>,
-        signal: JsLocal<'_>,
-    ) -> JsResult<()> {
+    pub(crate) fn kill(&self, cx: &mut JsScope<'_>, signal: JsLocal<'_>) -> JsResult<()> {
         let global_this = cx.global();
-        // Safe: this method can only be called while the object is alive (reachable from JS)
-        // The finalizer only runs when the object becomes unreachable
-        self.this_value
-            .with_mut(|v| v.update(global_this, this_value.to_js()));
 
         // If signal is 0, then no actual signal is sent, but error checking
         // is still performed.
@@ -545,25 +522,15 @@ impl Subprocess<'_> {
     }
 
     fn close_process(&self) {
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            return;
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            self.process().close();
-        }
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
+        self.process().close();
     }
 
     pub(crate) fn on_stdin_destroyed(&self) {
         let _stdin_sink_ref = self.stdin_sink_ref.replace(None);
         self.update_flags(|f| f.insert(Flags::HAS_STDIN_DESTRUCTOR_CALLED));
         self.weak_file_sink_stdin_ptr.set(None);
-
-        if !self.flags.get().contains(Flags::FINALIZED) {
-            // otherwise update the pending activity flag
-            self.update_has_pending_activity();
-        }
+        self.update_has_pending_activity();
     }
 
     pub(crate) fn send(
@@ -626,60 +593,19 @@ impl Subprocess<'_> {
         array.push(global, JSValue::NULL)?; // TODO: align this with options
         array.push(global, JSValue::NULL)?; // TODO: align this with options
 
-        // Once the values are visible to JS the caller owns them (it hands
-        // them to `net.connect({ fd })`, which closes them with the socket).
-        // Our `uv_pipe_t` would close the same HANDLE again when this
-        // Subprocess is finalized, so expose a duplicate instead. The pipe is
-        // closed right away: as long as our handle stayed open, the child
-        // would not see EOF when the caller closes its copy. The duplicate is
-        // kept so later reads return the same value.
-        #[cfg(windows)]
-        self.stdio_pipes.with_mut(|pipes| {
-            for slot in pipes.iter_mut() {
-                let buffer = match core::mem::take(slot) {
-                    StdioResult::Buffer(buffer) => buffer,
-                    other => {
-                        *slot = other;
-                        continue;
-                    }
-                };
-                let handle = buffer.fd();
-                // On failure the slot stays `Unavailable` and reads as null.
-                if handle != bun_sys::windows::libuv::INVALID_HANDLE_VALUE {
-                    if let Ok(dup) = bun_sys::dup(bun_sys::Fd::from_system(handle)) {
-                        *slot = StdioResult::UnownedFd(dup);
-                    }
-                }
-            }
-        });
-
         for item in self.stdio_pipes.get().iter() {
-            #[cfg(windows)]
-            {
-                if let StdioResult::UnownedFd(fd) = item {
-                    // Expose the numeric HANDLE value.
-                    let handle: usize = fd.native() as usize;
-                    array.push(global, JSValue::js_number(handle as f64))?;
-                } else {
-                    array.push(global, JSValue::NULL)?;
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                match item {
-                    ExtraPipe::OwnedFd(_) | ExtraPipe::UnownedFd(_) => {
-                        array.push(global, JSValue::js_number(item.fd().native() as f64))?;
-                    }
-                    ExtraPipe::Unavailable => {
-                        array.push(global, JSValue::NULL)?;
-                    }
-                }
-            }
+            let value = match item {
+                ExtraPipe::Unavailable => JSValue::NULL,
+                #[cfg(windows)]
+                item => JSValue::js_number(item.fd().native().addr() as f64),
+                #[cfg(not(windows))]
+                item => JSValue::js_number(item.fd().native() as f64),
+            };
+            array.push(global, value)?;
         }
         // The raw fd numbers are now visible to JS and the caller owns them.
         // Downgrade so finalize_streams never closes a number JS may have
         // already closed (whose value the kernel may have since recycled).
-        #[cfg(not(windows))]
         self.stdio_pipes
             .with_mut(|pipes| pipes.iter_mut().for_each(ExtraPipe::release_to_caller));
         Ok(array)
@@ -770,7 +696,7 @@ impl Subprocess<'_> {
         // is moot once the direct child has exited.
         for out in [&self.stdout, &self.stderr] {
             if let Some(pipe) = out.get().pipe() {
-                PipeReader::resume(&pipe);
+                pipe.resume();
             }
         }
 
@@ -956,11 +882,6 @@ impl Subprocess<'_> {
 
     pub fn finalize(&self) {
         bun_output::scoped_log!(Subprocess, "finalize");
-        // Ensure any code which references the "this" value doesn't attempt to
-        // access it after it's been freed We cannot call any methods which
-        // access GC'd values during the finalizer
-        self.this_value.with_mut(|v| v.finalize());
-
         self.clear_abort_signal();
 
         debug_assert!(
@@ -984,23 +905,12 @@ impl Subprocess<'_> {
             self.stdin_sink_ref.set(None);
         }
 
-        self.process().detach();
         self.event_loop_timer.disarm();
         self.set_event_loop_timer_refd(false);
 
         self.stdout_maxbuf.set(None);
         self.stderr_maxbuf.set(None);
-
-        if let Some(ipc_data) = self.ipc_data.take() {
-            // In normal operation the socket is already `.closed` by the time we
-            // get here (that is what allowed `compute_has_pending_activity` to drop
-            // to false and let GC collect us). Detach and release our ref; any
-            // still-queued close task holds its own ref and frees the SendQueue
-            // when it runs.
-            ipc_data.detach();
-        }
-
-        self.update_flags(|f| f.insert(Flags::FINALIZED));
+        self.ipc_data.set(None);
     }
 
     pub(crate) fn get_exited(
@@ -1133,7 +1043,7 @@ impl Subprocess<'_> {
     }
 
     pub(crate) fn ipc(&self) -> Option<&IPC::SendQueue> {
-        self.ipc_data.get().as_deref()
+        self.ipc_data.get().as_ref().map(|ipc| &***ipc)
     }
 }
 
@@ -1146,39 +1056,14 @@ impl static_pipe_writer::Source for webcore::AnyBlob {
     }
 }
 
-/// Windows: the extra stdio pipes (`stdio_pipes`) are uv handles this
-/// Subprocess owns without a reader/writer in front of them; record that so a
-/// thread teardown closes them through us (and `finalize_streams` then finds
-/// the slots empty) instead of anyone closing them twice.
-#[cfg(windows)]
-impl Subprocess<'_> {
-    pub(crate) fn record_stdio_pipe_ownership(this: *mut Self) {
-        // SAFETY: `this` is the live boxed Subprocess (stable address).
-        let me = unsafe { &*this };
-        for item in me.stdio_pipes.get().iter() {
-            if let StdioResult::Buffer(buffer) = item {
-                buffer.set_owner(this.cast(), Self::stop_for_vm_teardown);
-            }
-        }
-    }
-
-    /// `uv::open_handles` entry point: close every stdio pipe still held here.
-    unsafe fn stop_for_vm_teardown(this: *mut core::ffi::c_void) {
-        // SAFETY: recorded by `record_stdio_pipe_ownership` for this live
-        // Subprocess; each pipe leaves the list as its uv_close is issued.
-        unsafe { &*this.cast::<Self>() }.stdio_pipes.set(Vec::new());
-    }
-}
-
 pub(crate) mod testing_apis {
     use super::*;
 
     /// Inject a synthetic read error into a subprocess's stdout/stderr
-    /// PipeReader, as if the underlying read() syscall (Posix) or libuv read
-    /// callback (Windows) had failed with EBADF. Used by tests to exercise
+    /// PipeReader, as if the underlying read had failed with EBADF. Used by tests to exercise
     /// the `on_read_result` cleanup path, which is otherwise very hard to
     /// trigger deterministically — on Windows in particular, peer death on
-    /// a named pipe maps to UV_EOF rather than an error.
+    /// a named pipe maps to EOF rather than an error.
     ///
     /// Returns true if an error was injected, false if the given stdio is
     /// not (or no longer) a buffered pipe reader.
@@ -1201,10 +1086,8 @@ pub(crate) mod testing_apis {
             return Ok(false);
         };
 
-        // Mirror what the real error path does (onStreamRead on Windows,
-        // read() on Posix) so the teardown exercised is identical.
         let fake_err = bun_sys::Error::from_code(bun_sys::Errno::EBADF, bun_sys::Tag::read);
-        PipeReader::inject_error(&pipe, fake_err);
+        pipe.inject_error(fake_err);
         Ok(true)
     }
 

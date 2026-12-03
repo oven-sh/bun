@@ -145,7 +145,7 @@ unsafe extern "C" fn SHA256_Final(out: *mut u8, sha: *mut SHA256_CTX) -> c_int {
     1
 }
 
-static SHA256_MARKER: u8 = 0;
+static SHA256_MARKER: usize = 0;
 
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
@@ -332,7 +332,7 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
 extern "C" fn bun_initialize_process() {
-    for (stream, is_terminal) in (0..).map(bun_core::Fd::from_uv).zip(&bun_stdio_tty) {
+    for (stream, is_terminal) in (0..).map(bun_core::Fd::from_crt).zip(&bun_stdio_tty) {
         is_terminal.store(bun_sys::isatty(stream).into(), Ordering::Relaxed);
     }
 }

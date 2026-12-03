@@ -14,6 +14,7 @@
 #[cfg(unix)]
 use core::ffi::c_int;
 use core::fmt::Arguments;
+use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
@@ -23,45 +24,12 @@ use bun_core::strings;
 #[cfg(unix)]
 use bun_core::tty;
 use bun_core::{Environment, Output, env_var, fmt, identifier};
+use bun_jsc::cpp::{Bun__REPL__evaluate, Bun__REPL__getCompletions, Bun__REPL__getProperty};
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, ProtectedJSValue};
 use bun_paths as path;
 use bun_sys::{self as sys, Fd};
-
-// ============================================================================
-// C++ Bindings
-// ============================================================================
-
-// NOTE: `globalObject` is `*const` here because `JSGlobalObject` is an opaque
-// FFI handle (zero Rust-visible bytes). All mutation happens on the C++ side;
-// Rust only ever holds `&JSGlobalObject`, so deriving a `*mut` from that shared
-// reference would violate provenance. This matches the convention in
-// `src/jsc/lib.rs`.
-unsafe extern "C" {
-    fn Bun__REPL__evaluate(
-        globalObject: *const JSGlobalObject,
-        sourcePtr: *const u8,
-        sourceLen: usize,
-        filenamePtr: *const u8,
-        filenameLen: usize,
-        exception: *mut JSValue,
-    ) -> JSValue;
-
-    fn Bun__REPL__getCompletions(
-        globalObject: *const JSGlobalObject,
-        targetValue: JSValue,
-        prefixPtr: *const u8,
-        prefixLen: usize,
-    ) -> JSValue;
-
-    fn Bun__REPL__getProperty(
-        globalObject: *const JSGlobalObject,
-        baseValue: JSValue,
-        namePtr: *const u8,
-        nameLen: usize,
-    ) -> JSValue;
-}
 
 // ============================================================================
 // Constants
@@ -199,17 +167,10 @@ impl History {
             return Ok(());
         }
 
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        // Skip the history file if `$HOME` is too long.
-        let Some(path) = path::resolve_path::join_z_buf_checked::<path::platform::Auto>(
-            &mut path_buf[..],
-            &[home_path, HISTORY_FILENAME],
-        ) else {
-            return Ok(());
-        };
+        let path = path::Path::join(&[home_path, HISTORY_FILENAME]);
         self.file_path = Some(Box::<[u8]>::from(path.as_bytes()));
 
-        let content: Box<[u8]> = match sys::File::read_from(Fd::cwd(), path) {
+        let content: Box<[u8]> = match sys::File::read_from(Fd::cwd(), &path) {
             sys::Result::Ok(bytes) => bytes.into(),
             sys::Result::Err(_) => return Ok(()),
         };
@@ -1071,7 +1032,7 @@ impl<'a> Repl<'a> {
     }
 
     /// Temporarily enable SIGINT delivery during blocking promise waits
-    fn enable_signals_during_wait(&mut self) {
+    fn enable_signals_during_wait(&mut self) -> SignalsEnabled<'_, 'a> {
         SIGINT_ARMED.store(true, core::sync::atomic::Ordering::Release);
 
         #[cfg(unix)]
@@ -1092,47 +1053,25 @@ impl<'a> Repl<'a> {
             }
         }
         // On Windows, ENABLE_PROCESSED_INPUT is already set so Ctrl+C works
+        SignalsEnabled(self)
     }
 
     /// Drive the loop until `promise` settles; `true` if a SIGINT (see `sigint_handler`) cut the wait short.
-    fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: *mut jsc::JSPromise) -> bool {
+    fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: &jsc::JSPromise) -> bool {
         use core::sync::atomic::Ordering;
         SIGINT_DURING_WAIT.store(false, Ordering::Release);
-        while jsc::JSPromise::opaque_mut(promise).status() == PromiseStatus::Pending {
+        while promise.status() == PromiseStatus::Pending {
             if SIGINT_DURING_WAIT.swap(false, Ordering::AcqRel) {
                 return true;
             }
             vm.event_loop().tick();
-            if jsc::JSPromise::opaque_mut(promise).status() == PromiseStatus::Pending
+            if promise.status() == PromiseStatus::Pending
                 && !SIGINT_DURING_WAIT.load(Ordering::Acquire)
             {
                 vm.event_loop().auto_tick();
             }
         }
         false
-    }
-
-    /// Restore raw terminal mode after promise wait
-    fn disable_signals_during_wait(&mut self) {
-        SIGINT_ARMED.store(false, core::sync::atomic::Ordering::Release);
-
-        #[cfg(unix)]
-        {
-            // Back to raw mode
-            let _ = self
-                .tty_state
-                .set_mode(0, tty::Mode::Raw, tty::SetAttrWhen::Drain);
-
-            // Restore default SIGINT handling
-            // SAFETY: zeroed `sigaction` is a valid empty mask + null restorer; SIG_DFL
-            // restores the default disposition. `act` is valid for the duration of the call.
-            unsafe {
-                let mut act: bun_sys::posix::Sigaction = bun_core::ffi::zeroed();
-                act.sa_sigaction = libc::SIG_DFL;
-                act.sa_flags = 0;
-                bun_sys::posix::sigaction(libc::SIGINT, &raw const act, core::ptr::null_mut());
-            }
-        }
     }
 
     fn write(&self, data: &[u8]) {
@@ -1457,9 +1396,7 @@ impl<'a> Repl<'a> {
             if !identifier::is_identifier(part) || current.is_undefined_or_null() {
                 return JSValue::UNDEFINED;
             }
-            // SAFETY: `global` is a live opaque `JSGlobalObject` handle; `part` borrows
-            // from `expr`, which outlives the call.
-            current = unsafe { Bun__REPL__getProperty(global, current, part.as_ptr(), part.len()) };
+            current = Bun__REPL__getProperty(global, current, part);
         }
         current
     }
@@ -1501,11 +1438,7 @@ impl<'a> Repl<'a> {
             }
         }
 
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; the prefix ptr/len
-        // pair is valid for the duration of the call.
-        let completions = unsafe {
-            Bun__REPL__getCompletions(global, target, ctx.prefix.as_ptr(), ctx.prefix.len())
-        };
+        let completions = Bun__REPL__getCompletions(global, target, ctx.prefix);
 
         let mut best_len: usize = usize::MAX;
 
@@ -1617,18 +1550,7 @@ impl<'a> Repl<'a> {
 
         // Evaluate the transformed code
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                transformed_code.as_ptr(),
-                transformed_code.len(),
-                b"[repl]".as_ptr(),
-                b"[repl]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, &transformed_code, b"[repl]", &mut exception);
 
         // Check for exception
         if !exception.is_undefined() && !exception.is_null() {
@@ -1641,45 +1563,39 @@ impl<'a> Repl<'a> {
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
             // Mark as handled BEFORE waiting to prevent unhandled rejection output
-            jsc::JSPromise::opaque_mut(promise).set_handled();
+            promise.set_handled();
 
             // Temporarily re-enable signal delivery so Ctrl+C can interrupt
             // the blocking waitForPromise call
-            self.enable_signals_during_wait();
-            // Note: reshaped for borrowck — call disable_signals_during_wait() explicitly on each return path below
+            let mut this = self.enable_signals_during_wait();
 
             // Wait for the promise to settle, or for a SIGINT.
             if Self::wait_for_promise_or_sigint(vm, promise) {
-                self.print(format_args!("\n"));
-                self.disable_signals_during_wait();
+                this.print(format_args!("\n"));
                 return;
             }
 
-            // SAFETY: `vm.jsc_vm` is the live JSC VM handle for this thread.
             let jsc_vm_ref = vm.jsc_vm();
             // Check promise status after waiting
-            match jsc::JSPromise::opaque_mut(promise).status() {
+            match promise.status() {
                 PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    resolved_result = promise.result(jsc_vm_ref);
                 }
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
-                    self.set_last_error(rejection);
+                    let rejection = promise.result(jsc_vm_ref);
+                    this.set_last_error(rejection);
                     // Set _error on the global object
                     let global_this = global.to_js_value();
                     global_this.put(global, b"_error", rejection);
-                    self.print_js_error(rejection);
-                    self.disable_signals_during_wait();
+                    this.print_js_error(rejection);
                     return;
                 }
                 PromiseStatus::Pending => {
                     // Interrupted by signal or timed out
-                    self.print(format_args!("\n"));
-                    self.disable_signals_during_wait();
+                    this.print(format_args!("\n"));
                     return;
                 }
             }
-            self.disable_signals_during_wait();
         }
 
         // Extract the value from the result wrapper { value: expr }
@@ -1761,18 +1677,7 @@ impl<'a> Repl<'a> {
         let Some(transformed_code) = self.transform_for_repl(code) else {
             // Transform failed — fall back to raw evaluation for the error message
             let mut exception: JSValue = JSValue::UNDEFINED;
-            // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-            // are valid for the duration of the call; `exception` is a stack local.
-            unsafe {
-                let _ = Bun__REPL__evaluate(
-                    global,
-                    code.as_ptr(),
-                    code.len(),
-                    b"[eval]".as_ptr(),
-                    b"[eval]".len(),
-                    &raw mut exception,
-                );
-            }
+            let _ = Bun__REPL__evaluate(global, code, b"[eval]", &mut exception);
             if !exception.is_undefined() && !exception.is_null() {
                 self.print_js_error_to(exception, Output::error_writer(), stderr_colors);
             }
@@ -1780,18 +1685,7 @@ impl<'a> Repl<'a> {
         };
 
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                transformed_code.as_ptr(),
-                transformed_code.len(),
-                b"[eval]".as_ptr(),
-                b"[eval]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, &transformed_code, b"[eval]", &mut exception);
 
         if !exception.is_undefined() && !exception.is_null() {
             self.print_js_error_to(exception, Output::error_writer(), stderr_colors);
@@ -1801,18 +1695,14 @@ impl<'a> Repl<'a> {
         // If the transform wrapped in an async IIFE (top-level await), wait for it
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
-            // SAFETY: `promise` is a live JSC heap cell; `vm.jsc_vm` is the
-            // owning JSC VM handle for this thread.
-            jsc::JSPromise::opaque_mut(promise).set_handled();
+            promise.set_handled();
             // Interrupted (SIGINT forbids execution) ⇒ handled just below.
-            let _ = vm.wait_for_promise(jsc::AnyPromise::Normal(promise));
+            let _ = vm.wait_for_promise(jsc::AnyPromise(promise));
             let jsc_vm_ref = vm.jsc_vm();
-            match jsc::JSPromise::opaque_mut(promise).status() {
-                PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref)
-                }
+            match promise.status() {
+                PromiseStatus::Fulfilled => resolved_result = promise.result(jsc_vm_ref),
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    let rejection = promise.result(jsc_vm_ref);
                     self.print_js_error_to(rejection, Output::error_writer(), stderr_colors);
                     return true;
                 }
@@ -1869,18 +1759,7 @@ impl<'a> Repl<'a> {
         };
 
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                code.as_ptr(),
-                code.len(),
-                b"[repl]".as_ptr(),
-                b"[repl]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, code, b"[repl]", &mut exception);
 
         if !exception.is_undefined() && !exception.is_null() {
             self.set_last_error(exception);
@@ -1918,18 +1797,7 @@ impl<'a> Repl<'a> {
         };
 
         let mut exception: JSValue = JSValue::UNDEFINED;
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; slice ptr/len pairs
-        // are valid for the duration of the call; `exception` is a stack local.
-        let result = unsafe {
-            Bun__REPL__evaluate(
-                global,
-                transformed_code.as_ptr(),
-                transformed_code.len(),
-                b"[repl]".as_ptr(),
-                b"[repl]".len(),
-                &raw mut exception,
-            )
-        };
+        let result = Bun__REPL__evaluate(global, &transformed_code, b"[repl]", &mut exception);
 
         if !exception.is_undefined() && !exception.is_null() {
             self.set_last_error(exception);
@@ -1939,34 +1807,24 @@ impl<'a> Repl<'a> {
 
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
-            // SAFETY: `promise` is a live JSC heap cell; `vm.jsc_vm` is the
-            // owning JSC VM handle for this thread.
-            jsc::JSPromise::opaque_mut(promise).set_handled();
-            self.enable_signals_during_wait();
+            promise.set_handled();
+            let mut this = self.enable_signals_during_wait();
             // Wait for the promise to settle, or for a SIGINT.
             if Self::wait_for_promise_or_sigint(vm, promise) {
-                self.print(format_args!("\n"));
-                self.disable_signals_during_wait();
+                this.print(format_args!("\n"));
                 return;
             }
             let jsc_vm_ref = vm.jsc_vm();
-            match jsc::JSPromise::opaque_mut(promise).status() {
-                PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref)
-                }
+            match promise.status() {
+                PromiseStatus::Fulfilled => resolved_result = promise.result(jsc_vm_ref),
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
-                    self.set_last_error(rejection);
-                    self.print_js_error(rejection);
-                    self.disable_signals_during_wait();
+                    let rejection = promise.result(jsc_vm_ref);
+                    this.set_last_error(rejection);
+                    this.print_js_error(rejection);
                     return;
                 }
-                PromiseStatus::Pending => {
-                    self.disable_signals_during_wait();
-                    return;
-                }
+                PromiseStatus::Pending => return,
             }
-            self.disable_signals_during_wait();
         }
 
         let mut actual_result = resolved_result;
@@ -2711,7 +2569,6 @@ impl<'a> Repl<'a> {
             return;
         };
         let word_start = ctx.prefix_start;
-        let prefix = ctx.prefix;
 
         let mut target = JSValue::UNDEFINED;
         if !ctx.object_expr.is_empty() {
@@ -2722,10 +2579,7 @@ impl<'a> Repl<'a> {
             }
         }
 
-        // SAFETY: `global` is a live opaque `JSGlobalObject` handle; `prefix` ptr/len
-        // are valid for the duration of the call.
-        let completions =
-            unsafe { Bun__REPL__getCompletions(global, target, prefix.as_ptr(), prefix.len()) };
+        let completions = Bun__REPL__getCompletions(global, target, ctx.prefix);
 
         if completions.is_undefined() || !completions.is_array() {
             self.insert_tab_spaces();
@@ -2812,6 +2666,47 @@ impl<'a> Repl<'a> {
                 Color::RESET
             ));
             self.refresh_line();
+        }
+    }
+}
+
+/// Restores raw terminal mode on drop.
+#[must_use]
+struct SignalsEnabled<'r, 'a>(&'r mut Repl<'a>);
+
+impl<'a> Deref for SignalsEnabled<'_, 'a> {
+    type Target = Repl<'a>;
+    fn deref(&self) -> &Repl<'a> {
+        self.0
+    }
+}
+
+impl<'a> DerefMut for SignalsEnabled<'_, 'a> {
+    fn deref_mut(&mut self) -> &mut Repl<'a> {
+        self.0
+    }
+}
+
+impl Drop for SignalsEnabled<'_, '_> {
+    fn drop(&mut self) {
+        SIGINT_ARMED.store(false, core::sync::atomic::Ordering::Release);
+
+        #[cfg(unix)]
+        {
+            // Back to raw mode
+            let _ = self
+                .tty_state
+                .set_mode(0, tty::Mode::Raw, tty::SetAttrWhen::Drain);
+
+            // Restore default SIGINT handling
+            // SAFETY: zeroed `sigaction` is a valid empty mask + null restorer; SIG_DFL
+            // restores the default disposition. `act` is valid for the duration of the call.
+            unsafe {
+                let mut act: bun_sys::posix::Sigaction = bun_core::ffi::zeroed();
+                act.sa_sigaction = libc::SIG_DFL;
+                act.sa_flags = 0;
+                bun_sys::posix::sigaction(libc::SIGINT, &raw const act, core::ptr::null_mut());
+            }
         }
     }
 }

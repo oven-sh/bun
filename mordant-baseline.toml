@@ -33,14 +33,10 @@
 [bun_dotenv]
 "generic_body_not_generic:src/dotenv/env_loader.rs" = 1
 
-[bun_errno]
-"unused_pub:src/errno/windows_errno.rs" = 29
-
 [bun_format]
 "field_valid_only_when:src/format/css/postcss.rs" = 1
 
 [bun_http]
-"bound_checked_only_in_debug:src/http/websocket.rs" = 1
 "freed_while_borrowed:src/http/AsyncHTTP.rs" = 1
 "generic_body_not_generic:src/http/HTTPContext.rs" = 1
 "generic_body_not_generic:src/http/lib.rs" = 2
@@ -93,13 +89,6 @@
 "safe_fn_returns_shared_mut:src/jsc/event_loop.rs" = 2
 "unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 3
 
-[bun_libuv_sys]
-"bound_checked_only_in_debug:src/libuv_sys/libuv.rs" = 1
-"reimplemented_helper:src/libuv_sys/libuv.rs" = 1
-"unused_pub:src/libuv_sys/lib.rs" = 2
-"unused_pub:src/libuv_sys/libuv.rs" = 41
-"unused_pub:src/libuv_sys/open_handles.rs" = 1
-
 [bun_lint]
 "bool_cluster:src/lint/estree/schema.rs" = 1
 "bool_cluster:src/lint/linter/config/flat.rs" = 1
@@ -108,10 +97,6 @@
 "generic_body_not_generic:src/parsers/xml.rs" = 1
 "parallel_vecs:src/parsers/xml.rs" = 1
 "unused_pub:src/parsers/yaml.rs" = 2
-
-[bun_paths]
-"generic_body_not_generic:src/paths/resolve_path.rs" = 1
-"safe_fn_returns_shared_mut:src/paths/resolve_path.rs" = 2
 
 [bun_ptr]
 "bound_checked_only_in_debug:src/ptr/weak_ptr.rs" = 1
@@ -184,8 +169,6 @@
 "unsafe_send_covers_more_than_pointers:src/runtime/node/fs_events.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/runtime/node/node_fs.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/runtime/node/path_watcher.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/runtime/webcore/blob/copy_file.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/runtime/webcore/blob/read_file.rs" = 1
 
 [bun_sema]
 "parallel_vecs:src/sema/check/mod.rs" = 1
@@ -216,3 +199,6 @@
 
 [bun_uws_sys]
 "unused_pub:src/uws_sys/Loop.rs" = 2
+
+[bun_websocket]
+"bound_checked_only_in_debug:src/websocket/frame.rs" = 1

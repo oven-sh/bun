@@ -25,8 +25,6 @@ use bstr::ByteSlice;
 use bun_core::file_steps::{self, FileStep};
 use bun_core::strings;
 use bun_paths::path_buffer_pool;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::dirname;
 use bun_sema::atom::{Interner, RecentAtoms};
 use bun_sema::bind::find_commonjs_indicator;
 use bun_sema::check::aot::{DiagnosticClass, DiagnosticSubject};
@@ -47,7 +45,8 @@ use bun_sema::resolve::{
     AOT_CONDITION, Host, ModuleDetection, Options, ParseOptions, ProjectFile, ProjectFiles,
     ancestors, contains_path, displayed_path, get_relative_path_from_directory, inside,
     is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path, join,
-    output_declaration_file_name, run_with_current_helpers, to_path, to_path_in, typescript_path,
+    output_declaration_file_name, parent_directory, run_with_current_helpers, to_path, to_path_in,
+    typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -132,18 +131,19 @@ impl ThreadCaches {
 /// The allocator retains a thread's free pages for that thread, and only that thread can release them. Each thread of
 /// `pool` does so when it's next idle, like the bundler's `ThreadPool::drop`.
 fn release_free_pages_of(pool: &bun_threading::ThreadPool) {
-    use bun_threading::thread_pool::{Node, Task};
-    unsafe fn release(task: *mut Task) {
-        // SAFETY: `task` was allocated below and queued once.
-        drop(unsafe { bun_core::heap::take(task) });
-        bun_core::Global::mimalloc_cleanup(true);
+    use bun_threading::work_pool::{Batch, OwnedTask, Task};
+    #[derive(Default)]
+    struct Release {
+        task: Task,
     }
-    pool.push_idle_task_to_each_thread(|| {
-        bun_core::heap::into_raw(Box::new(Task {
-            node: Node::default(),
-            callback: release,
-        }))
-    });
+    bun_threading::intrusive_work_task!(Release, task);
+    impl OwnedTask for Release {
+        fn run(self: Box<Self>) {
+            drop(self);
+            bun_core::Global::mimalloc_cleanup(true);
+        }
+    }
+    pool.push_idle_task_to_each_thread(|| Batch::from_owned(Box::<Release>::default()));
 }
 
 /// The buffers of the parser and the binder
@@ -400,6 +400,9 @@ pub const WORKER_STACK_SIZE: u32 = 8 * bun_threading::thread_pool::DEFAULT_THREA
 /// Whoever lowers walks the tree too and asks the checker from wherever it stands, so there is as much again for a question.
 pub const LOWERING_STACK_SIZE: u32 = 2 * WORKER_STACK_SIZE;
 
+/// For the last round, if a file in it needs more stack than a thread of the pool has. TypeScript's stack grows to 1 GB.
+const LAST_ROUND_STACK_SIZE: usize = 512 << 20;
+
 static INLINE_REGION_THREADS: Guarded<Vec<ThreadId>> = Guarded::new(Vec::new());
 
 /// From now on, parallel regions that start on the calling thread run only on that thread, like they do on a pool
@@ -432,6 +435,21 @@ fn runs_regions_inline() -> bool {
     INLINE_REGION_THREADS
         .lock()
         .contains(&std::thread::current().id())
+}
+
+/// Runs `work` on a thread with `LAST_ROUND_STACK_SIZE`, or on a thread of the pool if there can be no such thread.
+fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
+    let started = std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(LAST_ROUND_STACK_SIZE);
+        let started = thread.spawn_scoped(scope, || {
+            bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
+            host.run_regions_inline(&mut || work());
+        });
+        started.is_ok()
+    });
+    if !started {
+        host.parallel(1, &|_| work());
+    }
 }
 
 /// A pool thread that waited until other pool threads have started its tasks could wait forever, because they may all be waiting like it.
@@ -595,6 +613,21 @@ fn region_pool() -> &'static bun_threading::ThreadPool {
     dedicated_pool().unwrap_or_else(|| bun_threading::WorkPool::get())
 }
 
+thread_local! {
+    /// The innermost `ask` of `Region::work_off_asking` on this thread.
+    static ASK_TO_JOIN: std::cell::Cell<Option<*mut (dyn FnMut(usize) + 'static)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Call between two steps of a run. Threads that have become idle since the run began join the region, which they
+/// otherwise do only before the next run.
+fn ask_idle_threads_to_join() {
+    if let Some(ask) = ASK_TO_JOIN.get() {
+        // SAFETY: `work_off_asking` on this thread hasn't returned, and calls nothing that calls this while it calls `ask`.
+        unsafe { (*ask)(0) };
+    }
+}
+
 /// State shared by the threads of [`for_each_parallel_in_runs`].
 struct Region<'a> {
     caches: &'a ThreadCaches,
@@ -661,21 +694,23 @@ impl JoinableRegion {
     const IS_CLOSED: u32 = 1;
     const ONE_HELPER: u32 = 2;
 
-    /// Asks the pool threads that have nothing to do right now to help, as far as there is a run for each.
+    /// Asks the pool threads that have nothing to do right now to help, as far as there is a run for each, and the next `own`
+    /// for this thread.
     ///
     /// # Safety
     /// `region` is valid: the caller started the region, or `state` counts it.
-    unsafe fn ask_idle_threads(self: &Arc<JoinableRegion>) {
-        use bun_threading::thread_pool::{Batch, Node, Task};
+    unsafe fn ask_idle_threads(self: &Arc<JoinableRegion>, own: usize) {
+        use bun_threading::thread_pool::{Batch, Task};
         #[repr(C)]
         struct Helper {
             task: Task,
             region: Arc<JoinableRegion>,
         }
-        unsafe fn help(task: *mut Task) {
-            // SAFETY: the first field of a `Helper` allocated below, which is queued once.
-            let helper = unsafe { bun_core::heap::take(task.cast::<Helper>()) };
-            helper.region.help();
+        bun_threading::intrusive_work_task!(Helper, task);
+        impl bun_threading::OwnedTask for Helper {
+            fn run(self: Box<Self>) {
+                self.region.help();
+            }
         }
         if self.helpers_left.load(Ordering::Relaxed) == 0 {
             return;
@@ -683,7 +718,7 @@ impl JoinableRegion {
         let pool = region_pool();
         // SAFETY: the caller's.
         let runs_left = unsafe { (*self.region).runs_left() };
-        let wanted = pool.available_threads().min(runs_left.saturating_sub(1));
+        let wanted = pool.available_threads().min(runs_left.saturating_sub(own));
         if wanted == 0 {
             return;
         }
@@ -698,13 +733,10 @@ impl JoinableRegion {
         }
         let mut batch = Batch::default();
         for _ in 0..helpers {
-            let task = Task {
-                node: Node::default(),
-                callback: help,
-            };
-            let region = Arc::clone(self);
-            let helper = bun_core::heap::into_raw(Box::new(Helper { task, region }));
-            batch.push(Batch::from(helper.cast::<Task>()));
+            batch.push(Batch::from_owned(Box::new(Helper {
+                task: Task::default(),
+                region: Arc::clone(self),
+            })));
         }
         pool.schedule_all_at_once(batch);
     }
@@ -720,7 +752,7 @@ impl JoinableRegion {
             return;
         }
         // SAFETY: `state` counts this thread.
-        unsafe { (*self.region).work_off_asking(&mut || self.ask_idle_threads()) };
+        unsafe { (*self.region).work_off_asking(&mut |own| self.ask_idle_threads(own)) };
         self.state
             .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
         let before = self
@@ -768,7 +800,7 @@ impl<'a> Region<'a> {
             return self.work_off();
         }
         let mut joinable: Option<Arc<JoinableRegion>> = None;
-        self.work_off_asking(&mut || {
+        self.work_off_asking(&mut |own| {
             if joinable.is_none() && region_pool().available_threads() == 0 {
                 return;
             }
@@ -780,7 +812,7 @@ impl<'a> Region<'a> {
                 })
             });
             // SAFETY: this thread started the region.
-            unsafe { joinable.ask_idle_threads() };
+            unsafe { joinable.ask_idle_threads(own) };
         });
         if let Some(joinable) = joinable {
             joinable.close_and_wait_for_helpers();
@@ -792,15 +824,20 @@ impl<'a> Region<'a> {
         self.count.saturating_sub(claimed).div_ceil(self.run)
     }
 
-    /// `work_off` that calls `ask` before each run.
-    fn work_off_asking(&self, ask: &mut dyn FnMut()) {
+    /// `work_off` that calls `ask(1)` before each run. A run that takes long calls `ask(0)` with `ask_idle_threads_to_join`.
+    fn work_off_asking(&self, ask: &mut dyn FnMut(usize)) {
         let _lent = self.caches.lend();
+        // SAFETY: only the lifetime changes, and the pointer is gone from `ASK_TO_JOIN` when this returns. A run doesn't unwind.
+        let ask: *mut (dyn FnMut(usize) + 'static) = unsafe { core::mem::transmute(ask) };
+        let outer = ASK_TO_JOIN.replace(Some(ask));
         loop {
-            ask();
+            // SAFETY: as in `ask_idle_threads_to_join`.
+            unsafe { (*ask)(1) };
             if !self.works_on_next_run() {
                 break;
             }
         }
+        ASK_TO_JOIN.set(outer);
     }
 
     /// `work_off`, for a thread that already has its caches. Before each run it looks for spare threads to help.
@@ -1319,7 +1356,7 @@ fn overriding_options(request: &Request, is_build: bool) -> Vec<(Vec<u8>, Json)>
 
 /// Returns the `node_modules/typescript` nearest to the configuration file at `config`.
 fn installed_typescript(host: &dyn Host, config: &[u8]) -> Option<Vec<u8>> {
-    ancestors(dirname::<Posix>(config))
+    ancestors(parent_directory(config))
         .map(|directory| inside(directory, b"node_modules/typescript"))
         .find(|package| host.is_dir(package))
 }
@@ -1977,7 +2014,7 @@ fn dependencies_not_installed(
         let package = package.join(&b'/');
         let from = match &reported.path[..] {
             b"" => project,
-            path => dirname::<Posix>(path),
+            path => parent_directory(path),
         };
         if !missing.iter().any(|it| it.0 == from && it.1 == package) {
             missing.push((from, package));
@@ -2198,7 +2235,7 @@ impl Projects {
                 break;
             }
             // Up to the root. The parent of `/C:` is `/`, which isn't a directory on Windows.
-            let parent = ancestors(dirname::<Posix>(&below)).nth(1);
+            let parent = ancestors(parent_directory(&below)).nth(1);
             let Some(above) = parent.and_then(|it| config::find_config(disk, it)) else {
                 break;
             };
@@ -2490,7 +2527,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
                 add(first, Extent::Project, path.clone());
                 continue;
             }
-            let nearest = config_in(dirname::<Posix>(path));
+            let nearest = config_in(parent_directory(path));
             match projects.owner_of(disk, request, nearest.clone(), path) {
                 // A solution has no files of its own.
                 Err(None)
@@ -2533,7 +2570,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
         for config in std::iter::once(config_in(path)).chain(below.into_iter().map(Some)) {
             let is_below =
                 |dir: &&[u8]| !is_same(dir, path) && contains_path(path, dir, is_case_sensitive);
-            let top = (config.as_deref().map(dirname::<Posix>))
+            let top = (config.as_deref().map(parent_directory))
                 .filter(is_below)
                 .unwrap_or(path);
             // A configuration file that can't be read excludes nothing. `check_project_of` reports it.
@@ -2544,7 +2581,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             };
             let (mut included, mut others) = (Vec::new(), Vec::new());
             for file in files {
-                if config_in(dirname::<Posix>(&file)) == config {
+                if config_in(parent_directory(&file)) == config {
                     match projects.owner_of(disk, request, config.clone(), &file) {
                         Ok(owner) => included.push((owner, file)),
                         Err(nearest) => others.push((nearest, file)),
@@ -3210,14 +3247,14 @@ struct Expected {
 
 impl Expected {
     fn add(&mut self, path: Vec<u8>, project: usize) {
-        let mut directory = dirname::<Posix>(&path);
+        let mut directory = parent_directory(&path);
         while directory.len() > 1 {
             let projects = self.directories.entry(directory.to_vec()).or_default();
             if projects.last() == Some(&project) {
                 break;
             }
             projects.push(project);
-            directory = dirname::<Posix>(directory);
+            directory = parent_directory(directory);
         }
         self.files.entry(path).or_default().push(project);
     }
@@ -3256,9 +3293,9 @@ impl Emitted {
         }
         let mut directories: FxHashSet<Vec<u8>> = FxHashSet::default();
         for (path, text) in files {
-            let mut directory = dirname::<Posix>(&path);
+            let mut directory = parent_directory(&path);
             while directory.len() > 1 && directories.insert(directory.to_vec()) {
-                directory = dirname::<Posix>(directory);
+                directory = parent_directory(directory);
             }
             let per_project = self.files.insert_ref(path, Guarded::default());
             per_project.lock().push((project, text));
@@ -3316,7 +3353,7 @@ impl WithOutputs<'_> {
         {
             return None;
         }
-        let on_disk = ancestors(dirname::<Posix>(path))
+        let on_disk = ancestors(parent_directory(path))
             .find(|dir| dir.len() <= 1 || self.disk.is_dir(dir))?;
         let real = self.disk.realpath(on_disk);
         (real != on_disk).then(|| [&real[..], &path[on_disk.len()..]].concat())
@@ -3598,7 +3635,7 @@ fn check_with_references(
                 .into_iter()
                 .find(|dir| !dir.is_empty())?;
             let root_dir = if options.root_dir.is_empty() {
-                dirname::<Posix>(&p.project.config_path)
+                parent_directory(&p.project.config_path)
             } else {
                 options.root_dir.as_slice()
             };
@@ -4224,7 +4261,7 @@ pub fn check_project(
 /// True if the dependencies of the project at `config` aren't installed: its `package.json` lists packages, and none of
 /// them is in a `node_modules`. Then the types of Node, of the test runner and so on aren't available.
 fn has_no_installed_dependencies(host: &dyn Host, config: &[u8]) -> bool {
-    let above = || ancestors(dirname::<Posix>(config));
+    let above = || ancestors(parent_directory(config));
     let mut manifests = above().map(|it| inside(it, b"package.json"));
     let manifest = manifests.find(|it| host.is_file(it));
     let text = manifest.and_then(|it| host.read(&it));
@@ -4550,7 +4587,7 @@ fn find_files_others_cannot_see(
             .flatten();
         if let Some(text) = &text {
             for_each_augmented_file(text, &mut |name| {
-                let path = path_from_folder(dirname::<Posix>(file), name);
+                let path = path_from_folder(parent_directory(file), name);
                 if let Some(augmented) = find_listed_file(&listed, &path) {
                     may_be_seen[augmented].store(true, Ordering::Relaxed);
                 }
@@ -4565,7 +4602,7 @@ fn find_files_others_cannot_see(
                     if !is_relative(name) {
                         named.push((name.to_vec(), at));
                     } else if !leads_beyond {
-                        let path = path_from_folder(dirname::<Posix>(file), name);
+                        let path = path_from_folder(parent_directory(file), name);
                         leads_beyond = find_listed_file(&listed, &path).is_none();
                     }
                 });
@@ -4615,7 +4652,7 @@ fn check_named_files(
         config_path
             if request.plan_options.uses_project_directory_as_cwd && !config_path.is_empty() =>
         {
-            dirname::<Posix>(config_path).to_vec()
+            parent_directory(config_path).to_vec()
         }
         _ => host::from_native(request.cwd),
     };
@@ -4882,7 +4919,7 @@ fn check_named_files(
                     && it.ends_with(b".html")
                     && is_relative(it)
             });
-            let directory = dirname::<Posix>(modules[i].file_name());
+            let directory = parent_directory(modules[i].file_name());
             let scripts = pages.flat_map(|page| host.scripts_of_page(&join(directory, page)));
             let scripts = scripts.filter_map(|script| {
                 let here = program.files.by_path.get(&script);
@@ -5052,6 +5089,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let emit_diagnostics: Guarded<Vec<Vec<Diagnostic>>> = Guarded::new(Vec::new());
     let incomplete: Guarded<Vec<Incomplete>> = Guarded::new(Vec::new());
     let deepest_stack = AtomicUsize::new(0);
+    let has_run_out_of_stack = AtomicBool::new(false);
     let queries = AtomicUsize::new(0);
     // `Files::parse_and_bind` retains the text of every file except those of the default library.
     let text_of = |file: FileId| {
@@ -5789,7 +5827,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     }
                     checker.leave_depth_limit_unreported(false);
                 }
-                checker.take_ran_out_of_stack();
+                if checker.take_ran_out_of_stack() {
+                    has_run_out_of_stack.store(true, Ordering::Relaxed);
+                }
                 if let Some(progress) = request.progress {
                     progress.checked.fetch_add(1, Ordering::Relaxed);
                     let bytes = bytes_of(index);
@@ -6043,11 +6083,16 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         };
         let work = || {
             let mut run_a_task = worker(true);
-            while run_a_task() {}
+            while run_a_task() {
+                ask_idle_threads_to_join();
+            }
         };
         match host.helpers_now() {
             Some(_) if workers > 1 => {
                 run_with_current_helpers(host, 0, &mut worker(false), &work);
+            }
+            _ if is_last_round && has_run_out_of_stack.load(Ordering::Relaxed) => {
+                run_with_stack_of_last_round(host, &work)
             }
             _ => host.parallel(workers, &|_| work()),
         }

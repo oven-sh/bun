@@ -25,6 +25,42 @@ impl Drop for File {
     }
 }
 
+/// A [`File`], or a descriptor that someone else closes.
+pub enum MaybeOwnedFile {
+    Owned(File),
+    Borrowed(Fd),
+}
+
+impl MaybeOwnedFile {
+    pub const INVALID: Self = Self::Borrowed(Fd::INVALID);
+
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+}
+
+impl Default for MaybeOwnedFile {
+    fn default() -> Self {
+        Self::INVALID
+    }
+}
+
+impl From<File> for MaybeOwnedFile {
+    fn from(file: File) -> Self {
+        Self::Owned(file)
+    }
+}
+
+impl core::ops::Deref for MaybeOwnedFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        match self {
+            Self::Owned(file) => file,
+            Self::Borrowed(fd) => File::borrow(fd),
+        }
+    }
+}
+
 /// `{ bytes, err? }` pair so callers can recover the partially-read
 /// buffer even on error.
 #[derive(Default)]
@@ -57,15 +93,17 @@ impl File {
     pub fn into_raw(self) -> Fd {
         core::mem::ManuallyDrop::new(self).handle
     }
-    /// As [`FdExt::make_lib_uv_owned`].
-    pub fn make_lib_uv_owned(mut self) -> core::result::Result<Self, MakeLibUvOwnedError> {
-        self.handle = self.handle.make_lib_uv_owned()?;
-        Ok(self)
-    }
-    /// As [`FdExt::make_lib_uv_owned_for_syscall`].
-    pub fn make_lib_uv_owned_for_syscall(mut self, syscall_tag: Tag) -> Maybe<Self> {
-        self.handle = self.handle.make_lib_uv_owned_for_syscall(syscall_tag)?;
-        Ok(self)
+    /// Converts a `HANDLE` to a CRT descriptor, the number that JavaScript uses. `None` if the CRT cannot allocate one.
+    pub fn make_crt_owned(self) -> Option<Self> {
+        #[cfg(windows)]
+        if self.handle.kind() == bun_core::FdKind::System {
+            let crt_fd = crate::windows::open_osfhandle(self.handle.native());
+            return (crt_fd != -1).then(|| {
+                self.into_raw();
+                Self::from_fd(Fd::from_crt(crt_fd))
+            });
+        }
+        Some(self)
     }
     /// Non-owning `&File` view of an [`Fd`]. Mirrors `Path::new(&OsStr)`.
     #[inline]
@@ -220,7 +258,7 @@ impl File {
     }
     pub fn pwrite_all(&self, mut buf: &[u8], mut off: i64) -> Maybe<()> {
         while !buf.is_empty() {
-            let n = pwrite(self.handle, buf, off)?;
+            let n = pwrite_no_restore(self.handle, buf, off)?;
             if n == 0 {
                 return Ok(());
             }
@@ -238,7 +276,7 @@ impl File {
         let start = cursor.written();
         while cursor.capacity() != 0 {
             let at = offset as i64 + (cursor.written() - start) as i64;
-            if pread_buf(self.handle, cursor.reborrow(), at)? == 0 {
+            if pread_no_restore_buf(self.handle, cursor.reborrow(), at)? == 0 {
                 break;
             }
         }
@@ -259,8 +297,6 @@ impl File {
         lseek(self.handle, 0, libc::SEEK_CUR).map(|p| p as u64)
     }
     /// The file's size in bytes.
-    /// On Windows that's `GetFileSizeEx` directly on the HANDLE (NOT via
-    /// libuv `fstat`, which would require a uv-kind fd).
     pub fn get_end_pos(&self) -> Maybe<usize> {
         get_file_size(self.handle).map(|n| n as usize)
     }
@@ -301,17 +337,6 @@ impl File {
             })
         }
     }
-    /// `File.closeAndMoveTo` — atomically rename `src` → `dest` (cwd-relative),
-    /// closing the handle after the rename so `move_file_z_with_handle`'s
-    /// EXDEV fallback (fstat/lseek/copy on `from_handle`) sees a live handle.
-    /// (On Windows the rename goes through `rename_at_w` →
-    /// `NtSetInformationFile`, which opens its own source handle, so keeping
-    /// `self` open across the call is fine and avoids passing a closed handle
-    /// into the EXDEV fallback.)
-    pub fn close_and_move_to(self, src: &ZStr, dest: &ZStr) -> Maybe<()> {
-        let cwd = Fd::cwd();
-        move_file_z_with_handle(self.handle, cwd, src, cwd, dest)
-    }
     /// `bun.sys.File.getPath` — `getFdPath(self.handle, buf)`.
     #[inline]
     pub fn get_path<'a>(&self, buf: &'a mut bun_paths::PathBuffer) -> Maybe<&'a [u8]> {
@@ -338,13 +363,9 @@ impl File {
         input_path: &[u8],
     ) -> Maybe<Vec<u8>> {
         let dir = dir.as_fd();
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let Some(normalized) = bun_paths::resolve_path::join_abs_string_buf_z_checked::<
-            bun_paths::platform::Loose,
-        >(top_level_dir, &mut buf.0, &[input_path]) else {
-            return Err(Error::from_code(E::ENAMETOOLONG, Tag::open).with_path(input_path));
-        };
-        Self::read_from(dir, normalized.as_bytes())
+        let mut path = bun_paths::Path::resolve(&[top_level_dir, input_path]);
+        path.copy_trailing_sep_from(input_path);
+        Self::read_from(dir, &path)
     }
     /// `bun.sys.File.writeFile` — open + write + close.
     pub fn write_file(dir: impl AsFd, path: &ZStr, data: &[u8]) -> Maybe<()> {
@@ -355,6 +376,7 @@ impl File {
     }
     /// Like [`File::write_file`] but takes the platform-native path type so Windows
     /// callers can pass a `&WStr` without round-tripping through UTF-8.
+    #[cfg(windows)]
     pub fn write_file_os_path(
         dir: impl AsFd,
         path: &bun_paths::OSPathSliceZ,

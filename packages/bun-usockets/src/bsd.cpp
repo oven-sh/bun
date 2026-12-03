@@ -60,6 +60,7 @@ static void init_debug_logging() {
 #include <errno.h>
 #else /* _WIN32 */
 #include <mstcpip.h>
+#include <mswsock.h>
 #endif
 
 #if defined(__APPLE__)
@@ -73,10 +74,9 @@ extern "C" int Bun__doesMacOSVersionSupportSendRecvMsgX();
 #endif
 
 #if defined(_WIN32)
-/* libuv initializes Winsock on first use; every entry point below that creates
+/* Winsock is initialized on first use; every entry point below that creates
  * a socket or resolves an address makes sure that has happened first. */
-extern "C" void uv__winsock_ensure(void);
-#define bsd_winsock_ensure() uv__winsock_ensure()
+extern "C" void bsd_winsock_ensure(void);
 
 /* Winsock takes the value as a `const char *`. */
 static int setsockopt(SOCKET fd, int level, int name, const void *value, int length) {
@@ -344,24 +344,12 @@ LIBUS_SOCKET_DESCRIPTOR apple_no_sigpipe(LIBUS_SOCKET_DESCRIPTOR fd) {
     return fd;
 }
 
-static LIBUS_SOCKET_DESCRIPTOR win32_set_nonblocking(LIBUS_SOCKET_DESCRIPTOR fd) {
-#if _WIN32
-    if (fd != LIBUS_SOCKET_ERROR) {
-        // libuv will set non-blocking, but only on poll init!
-        // we need it to be set on connect as well
-        DWORD yes = 1;
-        ioctlsocket(fd, FIONBIO, &yes);
-    }
-    return fd;
-#else
-    return fd;
-#endif
-}
-
 LIBUS_SOCKET_DESCRIPTOR bsd_set_nonblocking(LIBUS_SOCKET_DESCRIPTOR fd) {
-/* Libuv will set windows sockets as non-blocking */
-#ifndef _WIN32
     if (LIKELY(fd != LIBUS_SOCKET_ERROR)) {
+#ifdef _WIN32
+        u_long yes = 1;
+        ioctlsocket(fd, FIONBIO, &yes);
+#else
         int flags = fcntl(fd, F_GETFL, 0);
 
         // F_GETFL supports O_NONBLOCK
@@ -371,8 +359,8 @@ LIBUS_SOCKET_DESCRIPTOR bsd_set_nonblocking(LIBUS_SOCKET_DESCRIPTOR fd) {
 
         // F_GETFD supports FD_CLOEXEC
         fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-    }
 #endif
+    }
 
     return fd;
 }
@@ -831,11 +819,84 @@ int bsd_addr_get_port(struct bsd_addr_t *addr) {
     return addr->port;
 }
 
+#ifdef _WIN32
+/* Winsock's accept() on a non-blocking socket is two steps: it polls, then waits for the
+ * connection it saw. If another holder of the socket takes that connection in between, the wait
+ * lasts until the next client arrives. An overlapped AcceptEx() can be called off instead. */
+static SOCKET win32_accept_shared(SOCKET fd, struct bsd_addr_t *addr) {
+    WSAPOLLFD pending = {fd, POLLRDNORM, 0};
+    if (WSAPoll(&pending, 1, 0) == 0) {
+        WSASetLastError(WSAEWOULDBLOCK);
+        return INVALID_SOCKET;
+    }
+
+    WSAPROTOCOL_INFOW info;
+    int info_length = (int) sizeof(info);
+    GUID id = WSAID_ACCEPTEX;
+    LPFN_ACCEPTEX accept_ex;
+    DWORD bytes, flags;
+    /* CancelIoEx() needs a socket that is a kernel handle. */
+    if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL_INFOW, (char *) &info, &info_length) != 0
+            || !(info.dwServiceFlags1 & XP1_IFS_HANDLES)
+            || info.iProtocol != IPPROTO_TCP
+            || WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), &accept_ex, sizeof(accept_ex), &bytes, NULL, NULL) != 0) {
+        return accept(fd, (struct sockaddr *) addr, &addr->len);
+    }
+
+    /* A new socket of the same provider, not a duplicate. */
+    info.dwProviderReserved = 0;
+    us_fd_t accepted{WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
+                                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT)};
+    if (!accepted) {
+        return INVALID_SOCKET;
+    }
+    WSAEVENT event = WSACreateEvent();
+    if (event == WSA_INVALID_EVENT) {
+        return INVALID_SOCKET;
+    }
+
+    /* The low bit keeps the completion off a port that another holder has tied the socket to. */
+    OVERLAPPED overlapped = {};
+    overlapped.hEvent = (HANDLE) ((ULONG_PTR) event | 1);
+    constexpr DWORD address_length = sizeof(struct sockaddr_storage) + 16;
+    char addresses[2 * address_length];
+    BOOL ok = accept_ex(fd, accepted.get(), addresses, 0, address_length, address_length, &bytes, &overlapped);
+    if (!ok && WSAGetLastError() == WSA_IO_PENDING) {
+        /* A queued connection has completed it by now. One that arrives later may still do so. */
+        if (!HasOverlappedIoCompleted(&overlapped)) {
+            CancelIoEx((HANDLE) fd, &overlapped);
+            /* The request writes to this frame until it is over, whatever becomes of fd. */
+            WaitForSingleObject(event, INFINITE);
+        }
+        ok = WSAGetOverlappedResult(fd, &overlapped, &bytes, FALSE, &flags);
+    }
+    int error = ok ? 0 : WSAGetLastError();
+    WSACloseEvent(event);
+    if (!ok) {
+        WSASetLastError(error == WSA_OPERATION_ABORTED ? WSAEWOULDBLOCK : error);
+        return INVALID_SOCKET;
+    }
+
+    if (setsockopt(accepted.get(), SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *) &fd, sizeof(fd)) != 0) {
+        return INVALID_SOCKET;
+    }
+    /* A connection that the peer already reset has no address. The first read reports the reset. */
+    if (getpeername(accepted.get(), (struct sockaddr *) addr, &addr->len) != 0) {
+        addr->mem.ss_family = AF_UNSPEC;
+    }
+    return accepted.release();
+}
+#endif
+
 // called by dispatch_ready_poll
-LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr) {
+LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr, int shared) {
     ssize_t injected = 0; int unused = 0;
     if (US_FAULT_CHECK(US_FAULT_ACCEPT, fd, injected, unused)) return LIBUS_SOCKET_ERROR;
     (void)injected; (void)unused;
+#ifndef _WIN32
+    /* A POSIX accept() honors O_NONBLOCK on a shared socket too. */
+    (void)shared;
+#endif
 
     while (1) {
         addr->len = sizeof(addr->mem);
@@ -843,8 +904,10 @@ LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd
 #if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
         // Linux, FreeBSD
         us_fd_t accepted_fd{accept4(fd, (struct sockaddr *) addr, &addr->len, SOCK_CLOEXEC | SOCK_NONBLOCK)};
+#elif defined(_WIN32)
+        us_fd_t accepted_fd{shared ? win32_accept_shared(fd, addr) : accept(fd, (struct sockaddr *) addr, &addr->len)};
 #else
-        // Windows, OS X
+        // OS X
         us_fd_t accepted_fd{accept(fd, (struct sockaddr *) addr, &addr->len)};
 #endif
 
@@ -883,8 +946,8 @@ LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd
 
         internal_finalize_bsd_addr(addr);
 
-#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
-        // skip the extra fcntl calls.
+#if (defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)) || defined(_WIN32)
+        // skip the extra fcntl calls. On Windows the socket inherits non-blocking mode from the listener.
         return accepted_fd.release();
 #else
         return bsd_set_nonblocking(apple_no_sigpipe(accepted_fd.release()));
@@ -1230,16 +1293,10 @@ int bsd_set_defer_accept(LIBUS_SOCKET_DESCRIPTOR listenFd) {
 
 // return LIBUS_SOCKET_ERROR or the fd that represents listen socket
 // listen both on ipv6 and ipv4
-int bsd_socket_export_size(void) {
-#ifdef _WIN32
-    return (int) sizeof(WSAPROTOCOL_INFOW);
-#else
-    return 0;
-#endif
-}
-
 int bsd_socket_export(LIBUS_SOCKET_DESCRIPTOR fd, unsigned int target_pid, void *info_out) {
 #ifdef _WIN32
+    static_assert(sizeof(WSAPROTOCOL_INFOW) == 628, "SOCKET_INFO_LEN in src/sys/windows_format/ipc_frame.rs");
+    static_assert(alignof(WSAPROTOCOL_INFOW) == 4, "ProtocolInfo in src/runtime/ipc.rs");
     if (WSADuplicateSocketW(fd, (DWORD) target_pid, (WSAPROTOCOL_INFOW *) info_out) != 0) {
         return WSAGetLastError();
     }
@@ -1267,10 +1324,7 @@ LIBUS_SOCKET_DESCRIPTOR bsd_socket_import(void *info, int *err) {
 #endif
 }
 
-/* Windows rejects listen() on a duplicate of an already-listening socket, where POSIX
- * no-ops it; cluster workers each listen on their own dup of one shared fd. libuv
- * sidesteps this by listening before the xfer (UV_HANDLE_SHARED_TCP_SOCKET, win/tcp.c). */
-int bsd_socket_listen_error_is_benign(LIBUS_SOCKET_DESCRIPTOR fd) {
+int bsd_socket_is_listening(LIBUS_SOCKET_DESCRIPTOR fd) {
 #ifdef _WIN32
     int listening = 0;
     int optlen = (int) sizeof(listening);
@@ -1969,8 +2023,6 @@ us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr
     }
 
 #ifdef _WIN32
-    win32_set_nonblocking(fd.get());
-
     // On windows we can't connect to the null address directly.
     // To match POSIX behavior, we need to connect to localhost instead.
     struct sockaddr_storage converted;
@@ -2014,8 +2066,6 @@ static us_fd_t internal_bsd_create_connect_socket_unix(const char *server_path, 
     if (!fd) {
         return {};
     }
-
-    win32_set_nonblocking(fd.get());
 
     int rc = bsd_do_connect_raw(fd.get(), (struct sockaddr *)server_address, addrlen);
     if (rc != 0) {

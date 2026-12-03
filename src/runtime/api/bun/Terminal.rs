@@ -12,29 +12,28 @@
 use core::cell::Cell;
 #[cfg(not(windows))]
 use core::ffi::c_int;
-#[cfg(windows)]
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::node::StringOrBuffer;
 use bun_core::EncodedSlice;
 use bun_core::SignalCode;
-#[cfg(unix)]
-use bun_io::pipe_reader::PosixFlags;
+use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{
     BufferedReader, IoEvent, Owner, PollTag, ReadResult, StreamingWriter, WriteHandler, WriteStatus,
 };
 use bun_jsc::EncodedSliceJsc as _;
+use bun_jsc::HasJsRef as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{
     self as jsc, EventLoopHandle, JSGlobalObject, JSValue, JsCell, JsRef, JsResult,
     MarkedArrayBuffer, SysErrorJsc,
 };
-use bun_sys::{self as sys, Fd, File};
+use bun_ptr::OptionCellExt as _;
+#[cfg(unix)]
+use bun_sys::Fd;
+use bun_sys::{self as sys, File};
 
 #[cfg(windows)]
 use bun_sys::windows;
-#[cfg(windows)]
-use std::os::windows::io::{IntoRawHandle as _, OwnedHandle};
 
 bun_output::declare_scope!(Terminal, hidden);
 
@@ -58,8 +57,7 @@ pub(crate) struct Terminal {
     #[cfg(unix)]
     slave: JsCell<Option<File>>,
 
-    /// Windows ConPTY handle. Used for resize and passed to uv_spawn via
-    /// uv_process_options_t.pseudoconsole.
+    /// Windows ConPTY handle. Used for resize and passed to spawn.
     #[cfg(windows)]
     hpcon: JsCell<Option<windows::PseudoConsole>>,
 
@@ -80,17 +78,17 @@ pub(crate) struct Terminal {
     reader: BufferedReader,
 
     /// Held until the writer closes.
-    writer_ref: JsCell<Option<bun_ptr::RefPtr<Terminal>>>,
+    writer_ref: Cell<Option<bun_ptr::RefPtr<Terminal>>>,
     /// Held while a write is in flight.
     #[cfg(windows)]
     inflight_write_ref: Cell<Option<bun_ptr::RefPtr<Terminal>>>,
 
     /// Held until the reader is done.
-    reader_ref: JsCell<Option<bun_ptr::RefPtr<Terminal>>>,
+    reader_ref: Cell<Option<bun_ptr::RefPtr<Terminal>>>,
 
     /// The JS wrapper, which roots the callbacks in its cached slots. Strong
     /// until no callback can fire, then weak (`maybe_downgrade_after_eof`).
-    this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsCell<JsRef>,
 
     /// State flags
     flags: Cell<Flags>,
@@ -284,11 +282,11 @@ impl Terminal {
     // ─────────────────────────────────────────────────────────────────────────
 
     fn is_reader_done(&self) -> bool {
-        self.reader_ref.get().is_none()
+        self.reader_ref.is_none()
     }
 
     fn is_writer_done(&self) -> bool {
-        self.writer_ref.get().is_none()
+        self.writer_ref.is_none()
     }
 
     /// Hold a ref on `self` for the guard's lifetime (across re-entrant JS).
@@ -328,10 +326,10 @@ impl Terminal {
             global_this: bun_ptr::BackRef::new(global_object),
             writer: StreamingWriter::default(),
             reader: BufferedReader::init(),
-            writer_ref: JsCell::new(None),
+            writer_ref: Cell::new(None),
             #[cfg(windows)]
             inflight_write_ref: Cell::new(None),
-            reader_ref: JsCell::new(None),
+            reader_ref: Cell::new(None),
             this_value: JsCell::new(JsRef::empty()),
             flags: Cell::new(Flags::empty()),
             writer_has_buffered: Cell::new(false),
@@ -347,15 +345,14 @@ impl Terminal {
         }
         let event_loop = terminal.event_loop_handle.as_event_loop_ctx();
 
-        // Start writer with the write fd - adds a ref. On `Err` the unused closure drops the file.
+        // Start writer with the write fd - adds a ref.
         match terminal
             .writer
-            .start(&*terminal, event_loop, pty_result.write.fd(), true)
-            .map(|()| pty_result.write.into_raw())
+            .start_exclusive_pipe(&*terminal, event_loop, pty_result.write)
         {
-            sys::Result::Ok(_) => terminal.writer_ref.set(Some(terminal.clone())),
+            sys::Result::Ok(()) => terminal.writer_ref.set(Some(terminal.clone())),
             sys::Result::Err(_) => {
-                // The writer took neither its ref nor the fd, and the reader never started.
+                // The writer did not take its ref, and the reader never started.
                 drop(pty_result.read);
                 terminal.close_internal();
                 return Err(InitError::WriterStartFailed);
@@ -365,23 +362,19 @@ impl Terminal {
         // Start reader with the read fd - adds a ref.
         let Ok(result) = terminal
             .reader
-            .start(event_loop, pty_result.read.fd(), true)
+            .start_exclusive_pipe(event_loop, pty_result.read)
         else {
-            // The reader did not take the fd.
-            drop(pty_result.read);
             return Err(terminal.fail_reader_start());
         };
-        pty_result.read.into_raw();
         terminal.reader_ref.set(Some(terminal.clone()));
         terminal.on_read_result(result);
         if terminal.is_reader_done() {
             return Err(terminal.fail_reader_start());
         }
         // PTY behaves like a pipe, not a socket
-        #[cfg(unix)]
         terminal
             .reader
-            .update_flags(|f| f.insert(PosixFlags::NONBLOCKING));
+            .update_flags(|f| f.insert(ReaderFlags::NONBLOCKING));
         terminal.update_flags(|f| f.insert(Flags::READER_STARTED));
 
         // Start reading data
@@ -402,10 +395,6 @@ impl Terminal {
         options: &Options,
         this_value: JSValue,
     ) {
-        // Start with strong ref since we're actively reading.
-        self.this_value
-            .set(JsRef::init_strong(this_value, global_object));
-
         // Store callbacks via generated gc setters (prevents GC of callbacks while terminal is alive)
         // Note: callbacks were already validated in parseFromJS() and may be wrapped in AsyncContextFrame
         // by withAsyncContextIfNeeded(), so we don't re-check isCallable() here
@@ -467,11 +456,11 @@ impl Terminal {
                 global_object.throw(format_args!("Failed to start terminal reader"))
             }
         })?;
-        let this = terminal.this_ptr();
         let this_value = structure.create(&cx.heap, terminal);
         let global_object = cx.global();
         let context = global_object.bun_vm().context_of_caller();
-        this.attach(global_object, context, &options, this_value.to_js());
+        this_value.set_js_ref_strong(global_object);
+        Self::wrapped_by(this_value).attach(global_object, context, &options, this_value.to_js());
         Ok(this_value)
     }
 
@@ -482,6 +471,7 @@ impl Terminal {
         options: &Options,
     ) -> Result<jsc::WrapperGuard<'a, Self>, InitError> {
         let terminal = js::wrap(Self::open(cx.global(), options)?, cx.global());
+        terminal.set_js_ref_strong(cx.global());
         terminal.attach(cx.global(), cx.context(), options, terminal.to_js());
         Ok(terminal)
     }
@@ -523,14 +513,10 @@ impl Terminal {
         self.close_internal();
     }
 
-    /// Windows: get the ConPTY handle to pass to uv_spawn via
-    /// uv_process_options_t.pseudoconsole.
+    /// Windows: get the ConPTY handle to pass to spawn.
     #[cfg(windows)]
-    pub(crate) fn get_pseudoconsole(&self) -> Option<windows::HPCON> {
-        self.hpcon
-            .get()
-            .as_ref()
-            .map(windows::PseudoConsole::as_raw)
+    pub(crate) fn get_pseudoconsole(&self) -> Option<&windows::PseudoConsole> {
+        self.hpcon.get().as_ref()
     }
 
     /// Mark a terminal created inline by `Bun.spawn` so it cannot be reused
@@ -626,10 +612,7 @@ impl Terminal {
             Err(_) => {
                 // CreateThread failed — the process is in a bad state. Close the
                 // reader so `on_read_result` runs (releasing the reader
-                // ref) instead of hanging on an EOF that will never come. Leak hpcon;
-                // calling ClosePseudoConsole here would deadlock since reader.close()
-                // is async (uv_close) and the pipe HANDLE is still open. Conhost sees
-                // broken-pipe once libuv's deferred close runs.
+                // ref) instead of hanging on an EOF that will never come, and leak hpcon.
                 let flags = self.flags.get();
                 if flags.contains(Flags::READER_STARTED) && !self.is_reader_done() {
                     self.on_read_result(self.reader.close());
@@ -900,86 +883,26 @@ fn create_pty_posix(cols: u16, rows: u16) -> Result<PtyResult, CreatePtyError> {
 }
 
 #[cfg(windows)]
-struct PipePair {
-    /// Has a libuv fd, for `uv_pipe_open`.
-    pub server: File,
-    pub client: OwnedHandle,
-}
-
-/// Create one end of a pipe pair as an overlapped named pipe (server) and the
-/// other as a synchronous client. The "server" end is suitable for libuv (uv_pipe_open) and
-/// the "client" end is suitable for ConPTY (which uses synchronous I/O).
-#[cfg(windows)]
-fn create_overlapped_pipe_pair(
-    // PIPE_ACCESS_INBOUND: server reads, client writes.
-    // PIPE_ACCESS_OUTBOUND: server writes, client reads.
-    server_access: u32,
-) -> Result<PipePair, CreatePtyError> {
-    let pid: u32 = windows::GetCurrentProcessId();
-    let counter = PIPE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let mut name_utf8_buf = [0u8; 96];
-    let name = {
-        use std::io::Write;
-        let mut cursor = &mut name_utf8_buf[..];
-        // An AppContainer may only create server pipes under `\\.\pipe\LOCAL\`;
-        // insert the segment only then so the name is unchanged outside one
-        // (matches libuv's uv__unique_pipe_name).
-        let local = if windows::is_app_container() {
-            r"LOCAL\"
-        } else {
-            ""
-        };
-        if write!(cursor, r"\\.\pipe\{local}bun-conpty-{pid}-{counter}").is_err() {
-            return Err(CreatePtyError::OpenPtyFailed);
-        }
-        let written = 96 - cursor.len();
-        &name_utf8_buf[..written]
-    };
-    let mut name_w_buf = [0u16; 97]; // [96:0]u16
-    let name_w_len = bun_core::convert_utf8_to_utf16_in_buffer(&mut name_w_buf, name).len();
-    name_w_buf[name_w_len] = 0;
-    // SAFETY: name_w_buf[name_w_len] == 0 written above.
-    let name_w = bun_core::WStr::from_buf(&name_w_buf[..], name_w_len);
-
-    let server =
-        windows::CreateNamedPipeW(name_w, server_access | windows::FILE_FLAG_OVERLAPPED, 65536)
-            .map_err(|_| CreatePtyError::OpenPtyFailed)?;
-
-    let client_access: u32 = if server_access == windows::PIPE_ACCESS_INBOUND {
-        windows::GENERIC_WRITE
-    } else {
-        windows::GENERIC_READ
-    };
-
-    let client = windows::CreateFileW(name_w, client_access, 0, windows::OPEN_EXISTING, 0)
-        .map_err(|_| CreatePtyError::OpenPtyFailed)?;
-
-    let server = File::from_fd(Fd::from_system(server.into_raw_handle()))
-        .make_lib_uv_owned()
-        .map_err(|_| CreatePtyError::DupFailed)?;
-    Ok(PipePair { server, client })
-}
-
-#[cfg(windows)]
-static PIPE_SERIAL: AtomicU32 = AtomicU32::new(0);
-
-#[cfg(windows)]
 fn create_pty_windows(cols: u16, rows: u16) -> Result<PtyResult, CreatePtyError> {
-    // Output pipe: ConPTY writes (client), we read (overlapped server).
-    let output = create_overlapped_pipe_pair(windows::PIPE_ACCESS_INBOUND)?;
-    // Input pipe: we write (overlapped server), ConPTY reads (client).
-    let input = create_overlapped_pipe_pair(windows::PIPE_ACCESS_OUTBOUND)?;
+    use windows::{PipeDirection, PipeMode};
+    // ConPTY uses synchronous I/O.
+    let create_pipe = |direction| {
+        windows::create_pipe_pair(PipeMode::Overlapped, PipeMode::Synchronous, direction)
+            .map_err(|_| CreatePtyError::OpenPtyFailed)
+    };
+    let output = create_pipe(PipeDirection::Inbound)?;
+    let input = create_pipe(PipeDirection::Outbound)?;
 
     let size = windows::COORD {
         X: clamp_to_coord(cols),
         Y: clamp_to_coord(rows),
     };
-    let hpcon = windows::PseudoConsole::new(size, &input.client, &output.client)
+    let hpcon = windows::PseudoConsole::new(size, &input.theirs, &output.theirs)
         .ok_or(CreatePtyError::OpenPtyFailed)?;
 
     Ok(PtyResult {
-        read: output.server,
-        write: input.server,
+        read: output.ours.into(),
+        write: input.ours.into(),
         hpcon,
     })
 }
@@ -1556,7 +1479,6 @@ impl Terminal {
     pub(crate) fn finalize(&self) {
         bun_output::scoped_log!(Terminal, "finalize");
         jsc::mark_binding();
-        self.this_value.with_mut(|v| v.finalize());
         self.update_flags(|f| f.insert(Flags::FINALIZED));
         self.close_internal();
     }

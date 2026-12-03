@@ -20,7 +20,7 @@ use core::cell::UnsafeCell;
 use bun_io::{
     BufferedWriteHandler, BufferedWriter, IoEvent, Owner, PollTag, WriteHandler, WriteStatus,
 };
-use bun_sys::{self as sys, E, Fd};
+use bun_sys::{self as sys, E, Fd, MaybeOwnedFile};
 
 use crate::shell::interpreter::{EventLoopHandle, Interpreter, NodeId};
 use crate::shell::yield_::Yield;
@@ -100,7 +100,9 @@ pub(crate) enum WriterTag {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Flags {
     pub(crate) pollable: bool,
+    #[cfg(not(windows))]
     pub(crate) nonblock: bool,
+    #[cfg(not(windows))]
     pub(crate) is_socket: bool,
     pub(crate) broken_pipe: bool,
 }
@@ -116,7 +118,6 @@ struct Writer {
 }
 
 impl Writer {
-    #[cfg(not(windows))]
     #[inline]
     fn wrote_everything(&self) -> bool {
         self.written >= self.len
@@ -158,7 +159,7 @@ const SHRINK_THRESHOLD: usize = 1024 * 128;
 /// Mutable state. Wrapped in `UnsafeCell` so `Rc<IOWriter>`-shared callers can
 /// mutate via `&self` (single-threaded shell).
 struct State {
-    fd: Fd,
+    file: sys::CloseOnDrop,
     writers: Writers,
     buf: Vec<u8>,
     writer_idx: usize,
@@ -224,14 +225,17 @@ impl IOWriter {
         self.state().flags.is_socket
     }
 
-    pub(crate) fn init(fd: Fd, flags: Flags, evtloop: EventLoopHandle) -> std::rc::Rc<IOWriter> {
+    pub(crate) fn init(
+        file: sys::File,
+        flags: Flags,
+        evtloop: EventLoopHandle,
+    ) -> std::rc::Rc<IOWriter> {
         let this = std::rc::Rc::new_cyclic(|w| IOWriter {
-            // `State` closes the file descriptor.
-            writer: BufferedWriter::borrowing_fd(),
+            writer: BufferedWriter::default(),
             #[cfg(windows)]
             inflight_write_ref: Cell::new(None),
             state: UnsafeCell::new(State {
-                fd,
+                file: file.into(),
                 writers: Writers::new(),
                 buf: Vec::new(),
                 writer_idx: 0,
@@ -249,7 +253,7 @@ impl IOWriter {
         let owner = Owner::new(PollTag::ShellIoWriter, ptr.cast());
         // SAFETY: `owner` points to the heap allocation that holds this writer.
         unsafe { this.writer.set_owner(owner) };
-        crate::shell_log!("IOWriter(0x{:x}, fd={}) init", ptr as usize, fd);
+        crate::shell_log!("IOWriter(0x{:x}, fd={}) init", ptr as usize, this.fd());
         this
     }
 
@@ -263,7 +267,7 @@ impl IOWriter {
 
     #[inline]
     pub(crate) fn fd(&self) -> Fd {
-        self.state().fd
+        self.state().file.fd()
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -291,7 +295,9 @@ impl IOWriter {
     fn __start(&self) -> sys::Result<()> {
         let (fd, pollable) = (self.fd(), self.state().flags.pollable);
         crate::shell_log!("IOWriter(fd={}) __start()", fd);
-        let started = self.writer.start(self, self.io_evtloop(), fd, pollable);
+        let file = MaybeOwnedFile::Borrowed(fd);
+        let started = self.writer.start(self, self.io_evtloop(), file, pollable);
+        #[cfg(not(windows))]
         let s = self.state();
         if let Err(e) = started {
             #[cfg(not(windows))]
@@ -305,7 +311,7 @@ impl IOWriter {
                 // same file descriptor. The shell code here makes sure to
                 // _not_ run into that case, but it is possible.
                 if e.get_errno() == E::EINVAL {
-                    crate::shell_log!("IOWriter(fd={}) got EINVAL", s.fd);
+                    crate::shell_log!("IOWriter(fd={}) got EINVAL", fd);
                     s.flags.pollable = false;
                     s.flags.nonblock = false;
                     s.flags.is_socket = false;
@@ -323,29 +329,7 @@ impl IOWriter {
                     }
                 }
             }
-            #[cfg(windows)]
-            {
-                // This might happen if the file descriptor points to NUL.
-                // On Windows GetFileType(NUL) returns FILE_TYPE_CHAR, so
-                // `this.writer.start()` will try to open it as a tty with
-                // uv_tty_init, but this returns EBADF. As a workaround,
-                // we'll try opening the file descriptor as a file.
-                if e.get_errno() == E::EBADF {
-                    s.flags.pollable = false;
-                    s.flags.nonblock = false;
-                    s.flags.is_socket = false;
-                    self.writer.start_with_file(self, self.io_evtloop(), fd);
-                    return Ok(());
-                }
-            }
             return Err(e);
-        }
-        #[cfg(windows)]
-        {
-            // libuv closes the HANDLE of a pipe or a tty.
-            if self.writer.is_stream() {
-                s.fd = Fd::INVALID;
-            }
         }
         #[cfg(not(windows))]
         {
@@ -372,15 +356,14 @@ impl IOWriter {
     /// re-entering `Yield::run` (see `DbgDepthGuard`).
     fn write(&self) -> WriteOutcome {
         let s = self.state();
-        #[cfg(not(windows))]
         debug_assert!(s.flags.pollable);
 
         if !s.started {
-            crate::shell_log!("IOWriter(fd={}) starting", s.fd);
+            crate::shell_log!("IOWriter(fd={}) starting", s.file.fd());
             // Set before the fallible `__start` so a later enqueue does not
             // retry it.
             s.started = true;
-            // A first write that libuv refuses runs the children, which may drop every other `Rc`.
+            // A first write that fails synchronously runs the children, which may drop every other `Rc`.
             #[cfg(windows)]
             let _keepalive = self.keepalive();
             if let Err(e) = self.__start() {
@@ -402,12 +385,16 @@ impl IOWriter {
 
         #[cfg(windows)]
         {
-            crate::shell_log!("IOWriter(fd={}) write() is_writing={}", s.fd, s.is_writing);
+            crate::shell_log!(
+                "IOWriter(fd={}) write() is_writing={}",
+                s.file.fd(),
+                s.is_writing
+            );
             if s.is_writing {
                 return WriteOutcome::Suspended;
             }
             s.is_writing = true;
-            self.writer.start_with_current_pipe(self);
+            self.writer.start_with_current_source(self);
             return WriteOutcome::Suspended;
         }
 
@@ -418,8 +405,9 @@ impl IOWriter {
             if self.writer.is_watching() {
                 return WriteOutcome::Suspended;
             }
-            let (fd, pollable) = (s.fd, s.flags.pollable);
-            if let Err(e) = self.writer.start(self, self.io_evtloop(), fd, pollable) {
+            let file = MaybeOwnedFile::Borrowed(s.file.fd());
+            let pollable = s.flags.pollable;
+            if let Err(e) = self.writer.start(self, self.io_evtloop(), file, pollable) {
                 return WriteOutcome::Failed(e);
             }
             WriteOutcome::Suspended
@@ -560,7 +548,6 @@ impl IOWriter {
 
     /// Tee `amt` bytes from the current buffer position into `writers[idx]`'s
     /// capture and advance its `written` / `total_bytes_written` counters.
-    #[cfg(not(windows))]
     fn record_write_progress(&self, idx: usize, amt: usize) {
         let s = self.state();
         let lo = s.total_bytes_written;
@@ -569,8 +556,7 @@ impl IOWriter {
         s.writers[idx].written += amt;
     }
 
-    /// POSIX-only. `child` is the writer being enqueued (see `on_sync_error`).
-    #[cfg(not(windows))]
+    /// `child` is the writer being enqueued (see `on_sync_error`).
     fn do_file_write(&self, child: ChildPtr) -> Yield {
         {
             let s = self.state();
@@ -592,6 +578,12 @@ impl IOWriter {
         // holding a stale `&mut`.
         let amt = match result {
             bun_io::WriteResult::Done(amt) | bun_io::WriteResult::Wrote(amt) => amt,
+            #[cfg(windows)]
+            bun_io::WriteResult::Pending(_) => {
+                let err = sys::Error::from_code(E::EAGAIN, sys::Tag::write);
+                return self.on_sync_error(child, &err);
+            }
+            #[cfg(not(windows))]
             bun_io::WriteResult::Pending(amt) => {
                 // EAGAIN from a target that was classified non-pollable (a
                 // FIFO or chardev opened by path with O_NONBLOCK). Record the
@@ -637,7 +629,6 @@ impl IOWriter {
         // (matches the ordering in `on_error`).
         self.set_writing(false);
         let s = self.state();
-        #[cfg(not(windows))]
         debug_assert!(s.flags.pollable);
 
         if s.writer_idx >= s.writers.len() {
@@ -811,7 +802,6 @@ impl IOWriter {
         None
     }
 
-    #[cfg(not(windows))]
     fn enqueue_file(&self, child: ChildPtr) -> Yield {
         let s = self.state();
         if s.is_writing {
@@ -829,7 +819,6 @@ impl IOWriter {
     fn enqueue_internal(&self, child: ChildPtr) -> Yield {
         debug_assert!(!self.state().flags.broken_pipe);
         debug_assert!(self.state().err.is_none());
-        #[cfg(not(windows))]
         if !self.state().flags.pollable {
             return self.enqueue_file(child);
         }
@@ -907,11 +896,10 @@ impl WriteHandler for IOWriter {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// drainBufferedData / tryWrite (POSIX file path)
+// drainBufferedData / tryWrite (file path)
 // ──────────────────────────────────────────────────────────────────────────
 
 /// TODO: This function is a copy of PipeWriter's.
-#[cfg(not(windows))]
 fn try_write_with_write_fn(
     fd: Fd,
     buf: &[u8],
@@ -938,7 +926,6 @@ fn try_write_with_write_fn(
     bun_io::WriteResult::Wrote(offset)
 }
 
-#[cfg(not(windows))]
 fn drain_buffered_data(
     parent: &IOWriter,
     buf: &[u8],
@@ -951,7 +938,7 @@ fn drain_buffered_data(
     };
     let mut drained: usize = 0;
     while drained < trimmed.len() {
-        match try_write_with_write_fn(parent.state().fd, buf, sys::write) {
+        match try_write_with_write_fn(parent.fd(), buf, sys::write) {
             bun_io::WriteResult::Pending(pending) => {
                 drained += pending;
                 return bun_io::WriteResult::Pending(drained);
@@ -972,19 +959,6 @@ fn drain_buffered_data(
         }
     }
     bun_io::WriteResult::Wrote(drained)
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Drop
-// ──────────────────────────────────────────────────────────────────────────
-
-impl Drop for State {
-    fn drop(&mut self) {
-        crate::shell_log!("IOWriter(fd={}) deinit", self.fd);
-        if self.fd != Fd::INVALID {
-            let _ = sys::close(self.fd);
-        }
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────

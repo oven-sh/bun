@@ -172,6 +172,30 @@ export function f(a: unknown) { return missing }
     },
     ["main.ts(2,40) TS2304"],
   ],
+  [
+    "an awaited return value in an ambient function",
+    {},
+    {
+      "main.ts": `declare function run(f: unknown): number;
+declare function f(): void {
+  run(async () => {
+    if (1) {
+      return await run(async () => missing);
+    }
+  });
+}
+export {};
+`,
+    },
+    [
+      "main.ts(2,28) TS1183",
+      "main.ts(3,7) TS1040",
+      "main.ts(3,19) TS1183",
+      "main.ts(5,7) TS1036",
+      "main.ts(5,24) TS1040",
+      "main.ts(5,36) TS2304",
+    ],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-misplaced-declarations", {
     ...files,

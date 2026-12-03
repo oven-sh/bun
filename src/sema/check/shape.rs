@@ -1812,13 +1812,19 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         list.push(sig);
                     }
-                    if let [(file, func)] = decls[..] {
+                    if let Some(&(file, func)) = decls.first() {
                         let bound = c.bound(file);
                         let symbol = bound.symbol_of_function(c.hir(file), func);
                         // `lateBindMember` creates a symbol without exports.
                         let has_exports =
                             symbol.is_some() && bound.symbol(symbol).exports.is_some();
-                        if has_exports && !c.is_late_bound_function(file, func, symbol) {
+                        let is_of_symbol = |&(of, func): &(FileId, FnId)| {
+                            of == file && bound.symbol_of_function(c.hir(file), func) == symbol
+                        };
+                        if has_exports
+                            && decls.iter().all(is_of_symbol)
+                            && !c.is_late_bound_function(file, func, symbol)
+                        {
                             shape = c.with_expandos(shape, file, symbol);
                         }
                     }
